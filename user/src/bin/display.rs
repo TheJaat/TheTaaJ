@@ -19,6 +19,9 @@
 //!   7  reports, to the window manager (`wm`, K?-window-manager): the
 //!      pointer, and the windows opened and closed (gui::wm::Report)
 //!   8  the window manager's decisions (gui::wm::Decision)
+//!   9  its crash record (K148), a page - only for `Hold::find`
+//!  10  its hold (K146, K204): each program's window left with init,
+//!      taken back by a display started again (`restore_windows`)
 //!
 //! What is on the screen, bottom to top: the desktop (the amber band
 //! with the system's name, and the navy-to-teal gradient), then the
@@ -237,9 +240,10 @@ struct Screen {
     /// screen (K124, `gui::screen`): 1 but on a screen of many pixels.
     scale: u32,
     /// A virtio GPU's screen (K123): where the flushes are told, and what
-    /// changed since the last one, in the screen's pixels.
+    /// changed since the last one, in the screen's pixels - rectangles
+    /// kept apart (gpu-2), so the host copies only what changed.
     gpu: Option<Handle>,
-    changed: Rect,
+    changed: virtio::gpu::Batch,
 }
 
 impl Screen {
@@ -257,25 +261,62 @@ impl Screen {
     /// `rect` of the screen (its pixels) was drawn: for the GPU to show.
     fn touch(&mut self, rect: Rect) {
         if self.gpu.is_some() {
-            self.changed = if self.changed.is_empty() { rect } else { self.changed.union(&rect) };
+            let on = rect.clip(&Rect::new(0, 0, self.fb.width, self.fb.height));
+            if !on.is_empty() {
+                // Clipped to the screen: x and y are not negative.
+                self.changed.add(virtio::gpu::Rect { x: on.x as u32, y: on.y as u32, width: on.width, height: on.height });
+            }
         }
     }
 
     /// What changed, told to the GPU's driver (K123): it copies it to the
-    /// host's screen and shows it.
+    /// host's screen and shows it. One message, every rectangle in it.
     fn flush(&mut self) {
         let Some(gpu) = self.gpu else { return };
-        let changed = core::mem::take(&mut self.changed).clip(&Rect::new(0, 0, self.fb.width, self.fb.height));
-        if changed.is_empty() {
+        if self.changed.is_empty() {
             return;
         }
-        let mut message = [0u8; 16];
-        for (n, field) in [changed.x as u32, changed.y as u32, changed.width, changed.height].iter().enumerate() {
-            message[4 * n..4 * n + 4].copy_from_slice(&field.to_le_bytes());
+        let mut message = [0u8; 16 * virtio::gpu::BATCH_MAX];
+        let mut length = 0;
+        for r in self.changed.rects() {
+            for field in [r.x, r.y, r.width, r.height] {
+                message[length..length + 4].copy_from_slice(&field.to_le_bytes());
+                length += 4;
+            }
         }
-        // A driver with no room: this flush joins the next.
-        if taaj::send(gpu, &message, &[]).is_err() {
-            self.changed = changed;
+        // A driver with no room: these join the next flush.
+        if taaj::send(gpu, &message[..length], &[]).is_ok() {
+            self.changed = virtio::gpu::Batch::default();
+        }
+    }
+
+    /// `display bench`: the GPU's driver asked what the flushes since
+    /// the last report cost - it prints it, `part` naming the part. What
+    /// changed is sent first, so it counts in this part. Neither may be
+    /// lost: on one CPU the bench keeps the driver from running, its
+    /// channel fills, and a refused flush only joins the next - but a
+    /// refused report would never come. So both wait for room, a second
+    /// at most - asleep a tick at a time, not yielding: the display runs
+    /// at the interactive priority and the driver below it, and a yield
+    /// gives the CPU only to a thread as high (the first try lost both
+    /// reports exactly so).
+    fn report(&mut self, part: u32) {
+        let Some(gpu) = self.gpu else { return };
+        let deadline = taaj::ticks() + 100;
+        self.flush();
+        while !self.changed.is_empty() && taaj::ticks() < deadline {
+            taaj::sleep(1);
+            self.flush();
+        }
+        let mut message = [0u8; 16];
+        message[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        message[4..8].copy_from_slice(&part.to_le_bytes());
+        while taaj::send(gpu, &message, &[]).is_err() {
+            if taaj::ticks() >= deadline {
+                println!("[display] the GPU's driver took no report for a second: part {part} not reported");
+                return;
+            }
+            taaj::sleep(1);
         }
     }
 
@@ -322,6 +363,8 @@ struct Backdrop {
     format: Format,
     /// High contrast (K127): the desktop black, not a gradient.
     contrast: bool,
+    /// The light theme (K231): a pale gradient. High contrast wins.
+    light: bool,
 }
 
 impl Backdrop {
@@ -330,6 +373,9 @@ impl Backdrop {
             self.band
         } else if self.contrast {
             self.navy
+        } else if self.light {
+            let t = (y * 255 / self.height) as u8;
+            self.format.pixel(0xE8 - t / 8, 0xEC - t / 10, 0xF2 - t / 12)
         } else {
             let t = (y * 255 / self.height) as u8;
             self.format.pixel(0x10, 0x18 + t / 6, 0x30 + t / 4)
@@ -544,8 +590,10 @@ struct Server {
     glyphs: Option<Glyphs>,
     /// The minute the clock shows (K119), from the realtime clock.
     clock_minute: u64,
-    /// High contrast (K127), and the pixel format to make its colours in.
+    /// High contrast (K127), the light theme (K231), and the pixel
+    /// format to make their colours in.
     contrast: bool,
+    light: bool,
     format: Format,
     /// The magnifier (K127): 1, or the desktop round the pointer shown
     /// this many times bigger; where the pointer is, for it.
@@ -561,6 +609,18 @@ struct Server {
     /// what is typed): a passphrase's keys are said as "star", the
     /// heading once.
     trusted_last: (&'static str, usize),
+    /// The display's hold (K146, K204): each program's window - its
+    /// channel, its pixels, its size and place - left with init, so that a
+    /// display started again finds the windows as they were, and their
+    /// programs go on (before, every one of them lost its window and
+    /// ended). The terminal's is not kept: it opens its window again on
+    /// its own (K115), and shows its text again.
+    hold: Option<taaj::hold::Hold>,
+}
+
+/// The name a window is kept under.
+fn kept_name(id: Id) -> String {
+    format!("window.{id}")
 }
 
 /// The panel's menu (K119): the programs it starts, in its order - the
@@ -644,6 +704,13 @@ impl Server {
             let title = core::str::from_utf8(title.as_bytes()).unwrap_or("?");
             println!("[display] focus: window {to} \"{title}\"");
             self.say(&format!("{title}, window"));
+        }
+        // The focus went to no window (K233: an empty desktop shown).
+        if let Some(id) = response.blurred {
+            if let Some(client) = self.client(id) {
+                client.send(Event::Focus(false));
+            }
+            println!("[display] focus: no window");
         }
         if let Some((id, x, y)) = response.moved {
             println!("[display] window {id} moved to ({x}, {y})");
@@ -820,6 +887,12 @@ impl Server {
             KEY_F9 if held(ALT) => Some(Shortcut::Minimise),
             KEY_F10 if held(ALT) => Some(Shortcut::Maximise),
             KEY_ESCAPE if held(CONTROL) => Some(Shortcut::Menu),
+            // Virtual desktops (K233): Ctrl+Alt+arrow, with Shift the
+            // window with the focus carried along.
+            KEY_LEFT | KEY_RIGHT if held(CONTROL | ALT) => {
+                let step = if code == KEY_RIGHT { 1 } else { -1 };
+                Some(if self.modifiers & gui::protocol::SHIFT != 0 { Shortcut::CarryToDesk(step) } else { Shortcut::Desk(step) })
+            }
             2..=10 if self.desktop.menu_open() => Some(Shortcut::Choose((code - 2) as u8)),
             KEY_ESCAPE if self.desktop.menu_open() => Some(Shortcut::Dismiss),
             _ => None,
@@ -1005,10 +1078,33 @@ impl Server {
 
     /// `display contrast` (K127): the frames, the panel and the menu in
     /// black, white and yellow, or as they were.
+    fn set_light(&mut self, on: bool) {
+        // The light theme (K231, desktop-4): the frames, the panel, the
+        // menu and the desktop in pale colours - high contrast, if on,
+        // still wins - and every window's program told, as for high
+        // contrast: their content follows. From the settings window or
+        // the shell (abi::display::THEME).
+        if self.light == on {
+            return;
+        }
+        self.light = on;
+        self.theme = Theme::chosen(self.format, self.contrast, on);
+        self.backdrop.light = on;
+        println!("[display] light theme {}", if on { "on" } else { "off" });
+        let mut told = 0;
+        for client in self.clients.iter().flatten() {
+            client.send(Event::Light(on));
+            told += 1;
+        }
+        println!("[display] light theme told to {told} windows");
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
     fn set_contrast(&mut self, on: bool) {
         self.contrast = on;
         let format = self.format;
-        self.theme = if on { Theme::high_contrast(format) } else { Theme::new(format) };
+        self.theme = Theme::chosen(format, on, self.light);
         (self.backdrop.band, self.backdrop.navy) = if on { (format.pixel(0xFF, 0xFF, 0), format.pixel(0, 0, 0)) } else { (format.pixel(0xE8, 0xA8, 0x38), format.pixel(0x10, 0x18, 0x30)) };
         self.backdrop.contrast = on;
         println!("[display] high contrast {}", if on { "on" } else { "off" });
@@ -1193,6 +1289,10 @@ impl Server {
         if self.contrast {
             client.send(Event::Contrast(true));
         }
+        // And the light theme (K231).
+        if self.light {
+            client.send(Event::Light(true));
+        }
         if self.reader {
             client.send(Event::Reader(true));
         }
@@ -1228,6 +1328,9 @@ impl Server {
         // (it has it here already): told it opened, and where the
         // terminal's goes - none of the rest go anywhere in particular.
         self.tell_wm(WmReport::Opened { id, width: request.width, height: request.height, closable: !terminal, at });
+        if !terminal {
+            self.keep_window(id);
+        }
         let frame = self.desktop.window(id).expect("just opened").frame();
         let title = self.title(id);
         println!(
@@ -1318,6 +1421,7 @@ impl Server {
                     self.damage.add(bar);
                     // Its task bar button shows the title too (K40).
                     self.damage.add(self.desktop.task_bar());
+                    self.keep_window(id);
                 }
             }
             None => {}
@@ -1361,6 +1465,89 @@ impl Server {
         self.tell_wm(WmReport::Sized { id, width, height });
         println!("[display] window {id} resized to {width}x{height}");
         self.apply(response);
+        // Its new pixels, kept in place of the old (K204).
+        self.keep_window(id);
+    }
+
+    /// Leaves a program's window in the hold (K204), in place of what was
+    /// kept of it: its channel, its pixels, and `Window::kept`'s bytes.
+    /// Not the terminal's.
+    fn keep_window(&self, id: Id) {
+        let Some(hold) = &self.hold else { return };
+        if self.terminal == Some(id) {
+            return;
+        }
+        let (Some(window), Some(client)) = (self.desktop.window(id), self.client(id)) else { return };
+        hold.keep(&kept_name(id), &window.kept(), &[client.channel, client.memory]);
+    }
+
+    /// The windows a display before this one kept (K204), back on the
+    /// screen where they were, under the same numbers: their programs
+    /// never knew the display had gone. Each program is asked to paint
+    /// again - told high contrast is off, as a new display starts - its
+    /// pixels are shown meanwhile as they were. A kept window that no
+    /// longer fits (its memory too small, its number in use) is let go:
+    /// its program finds its window closed, as before K204.
+    fn restore_windows(&mut self) {
+        // Out of `self` while the windows are put back, and back after.
+        let Some(hold) = self.hold.take() else { return };
+        let mut restored = 0;
+        for name in hold.list("window.") {
+            let hold = &hold;
+            let Some((data, handles)) = hold.take(&name) else { continue };
+            let give_up = |hold: &taaj::hold::Hold, handles: &[Handle]| {
+                hold.forget(&name);
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
+            };
+            let (Some(id), Some(gui::desktop::Kept { width, height, x, y, closable, minimised, title }), &[channel, memory]) =
+                (name.strip_prefix("window.").and_then(|n| n.parse::<Id>().ok()), gui::desktop::Kept::read(&data), handles.as_slice())
+            else {
+                give_up(hold, &handles);
+                continue;
+            };
+            let Some(slot) = self.clients.iter().position(Option::is_none) else {
+                give_up(hold, &handles);
+                continue;
+            };
+            if !taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4) {
+                give_up(hold, &handles);
+                continue;
+            }
+            let Ok(pixels) = taaj::memory_map(memory, false) else {
+                give_up(hold, &handles);
+                continue;
+            };
+            let pixels = pixels.cast::<u32>().cast_const();
+            let Ok(_) = self.desktop.open_as(id, title, width, height, closable, Some((x, y))) else {
+                let _ = taaj::memory_unmap(pixels.cast_mut().cast());
+                give_up(hold, &handles);
+                continue;
+            };
+            if minimised {
+                self.desktop.minimise(id);
+            }
+            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false };
+            // Paint again: a program draws everything when its colours
+            // change (`taaj::app`'s Theme), and a new display has high
+            // contrast off.
+            client.send(Event::Contrast(false));
+            self.clients[slot] = Some(client);
+            let frame = self.desktop.window(id).map(|window| window.frame()).unwrap_or_default();
+            self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised, desk: self.desktop.desk() });
+            println!(
+                "[display] window {id} \"{}\" kept across the restart: {width}x{height} at ({}, {})",
+                core::str::from_utf8(title).unwrap_or("?"),
+                frame.x,
+                frame.y
+            );
+            restored += 1;
+        }
+        self.hold = Some(hold);
+        if restored > 0 {
+            self.damage.add(self.desktop.screen());
+        }
     }
 
     /// Closes a program's window: its handles, its mapping, its place.
@@ -1370,6 +1557,9 @@ impl Server {
         let _ = taaj::close(client.memory);
         let _ = taaj::close(client.channel);
         println!("[display] window {} closed", client.id);
+        if let Some(hold) = &self.hold {
+            hold.forget(&kept_name(client.id));
+        }
         if self.terminal == Some(client.id) {
             self.terminal = None;
         }
@@ -1406,7 +1596,7 @@ impl Server {
             // window bottom first, where it is, and the focus.
             Decision::Hello => {
                 let screen = self.desktop.screen();
-                self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: self.desktop.cascaded(), menu: LAUNCHERS.len() as u8 });
+                self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: self.desktop.cascaded(), menu: LAUNCHERS.len() as u8, desk: self.desktop.desk() });
                 let mut windows = [None; WINDOWS_MAX];
                 for (slot, window) in windows.iter_mut().zip(self.desktop.stack()) {
                     let frame = window.frame();
@@ -1418,6 +1608,7 @@ impl Server {
                         x: frame.x,
                         y: frame.y,
                         minimised: window.minimised,
+                        desk: window.desk,
                     });
                 }
                 let count = windows.iter().flatten().count();
@@ -1430,14 +1621,31 @@ impl Server {
                 println!("[display] a window manager said hello: told it {count} windows");
                 return;
             }
-            Decision::Place { id, x, y } => self.desktop.place(id, x, y),
+            // Where a window is, and whether it is put away, kept as it
+            // changes (K204) - not at each step of a drag: at its end.
+            Decision::Place { id, x, y } => {
+                let response = self.desktop.place(id, x, y);
+                self.keep_window(id);
+                response
+            }
             Decision::Raise { id } => self.desktop.bring_to_top(id),
             Decision::Focus { id } => self.desktop.focus_on(id),
             Decision::Deliver { id, x, y, buttons } => Response { deliver: Some((id, x, y, buttons)), ..Response::default() },
             Decision::Close { id } => Response { close: Some(id), ..Response::default() },
-            Decision::Moved { id, x, y } => Response { moved: Some((id, x, y)), ..Response::default() },
-            Decision::Minimise { id } => self.desktop.minimise(id),
-            Decision::Restore { id } => self.desktop.restore(id),
+            Decision::Moved { id, x, y } => {
+                self.keep_window(id);
+                Response { moved: Some((id, x, y)), ..Response::default() }
+            }
+            Decision::Minimise { id } => {
+                let response = self.desktop.minimise(id);
+                self.keep_window(id);
+                response
+            }
+            Decision::Restore { id } => {
+                let response = self.desktop.restore(id);
+                self.keep_window(id);
+                response
+            }
             // The panel's menu (K119).
             Decision::Menu { open } => {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
@@ -1463,6 +1671,17 @@ impl Server {
                 self.say(said);
                 self.key_mode = on;
                 return;
+            }
+            // Virtual desktops (K233): this copy follows the manager's.
+            Decision::Desk { desk } => {
+                let response = self.desktop.switch_desk(desk);
+                println!("[display] desktop {} of {}", desk + 1, gui::desktop::DESKS);
+                self.say(&format!("desktop {}", desk + 1));
+                response
+            }
+            Decision::SendToDesk { id, desk } => {
+                println!("[display] window {id} to desktop {}", desk + 1);
+                self.desktop.send_to_desk(id, desk)
             }
             // Its program is asked to draw at that size (K40); the window
             // takes it when the program answers (`resized`).
@@ -1498,12 +1717,17 @@ impl Server {
         let drawn = mouse.arrow.shown().is_some();
         self.screen.hide_arrow(&mut mouse.arrow);
 
+        // On a virtio GPU: what was flushed before the bench, apart.
+        self.screen.report(0);
         const TIMES: usize = 21;
         let mut took = [0u64; TIMES];
         for time in took.iter_mut() {
             let start = taaj::monotonic_ns();
             self.compose(self.desktop.screen());
             *time = taaj::monotonic_ns() - start;
+            // To the GPU, if there is one - outside the composition's
+            // time.
+            self.screen.flush();
         }
         took.sort_unstable();
         let screen = self.desktop.screen();
@@ -1514,6 +1738,9 @@ impl Server {
             took[TIMES / 2] / 1000,
             took[0] / 1000
         );
+        // On a virtio GPU, what those cost the driver: each composition
+        // is the whole screen copied to the host.
+        self.screen.report(1);
 
         const STEPS: i32 = 100;
         let Some(frame) = self.terminal.and_then(|id| self.desktop.window(id)).map(|window| window.frame()) else {
@@ -1530,6 +1757,7 @@ impl Server {
             let response = server.desktop.pointer(x, y, buttons);
             server.apply(response);
             server.flush();
+            server.screen.flush();
         };
         step(self, x, LEFT);
         for dx in (1..=STEPS).chain((0..STEPS).rev()) {
@@ -1543,6 +1771,26 @@ impl Server {
             elapsed / 1_000_000,
             frames * 1_000_000_000 / elapsed
         );
+        self.screen.report(2);
+
+        // Two small changes at opposite corners each frame - an arrow at
+        // one, a clock at the other (gpu-2): on a virtio GPU, two small
+        // copies to the host, where one rectangle joining them was the
+        // whole screen.
+        const CORNER: u32 = 16;
+        let start = taaj::monotonic_ns();
+        for _ in 0..STEPS {
+            self.compose(Rect::new(0, 0, CORNER, CORNER));
+            self.compose(Rect::new(screen.width as i32 - CORNER as i32, screen.height as i32 - CORNER as i32, CORNER, CORNER));
+            self.screen.flush();
+        }
+        let elapsed = (taaj::monotonic_ns() - start).max(1);
+        println!(
+            "[display] two corners changed each frame: {STEPS} frames in {} us, {} frames/s",
+            elapsed / 1000,
+            STEPS as u64 * 1_000_000_000 / elapsed
+        );
+        self.screen.report(3);
 
         if drawn {
             self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
@@ -1563,7 +1811,7 @@ impl Server {
         // notifications (K119, K126).
         let over = (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty());
-        let top = self.desktop.stack().rev().find(|window| !window.minimised && !window.frame().clip(&area).is_empty()).copied().filter(|_| !over);
+        let top = self.desktop.stack().rev().find(|window| !window.hidden() && !window.frame().clip(&area).is_empty()).copied().filter(|_| !over);
         let notice_rects: [Rect; NOTICES] = core::array::from_fn(|n| self.notice_rect(n));
         if self.trusted.active() {
             self.compose_trusted(area);
@@ -1594,7 +1842,7 @@ impl Server {
                     }
                     for window in desktop.stack() {
                         // Put away (K40): not drawn.
-                        if window.minimised || window.frame().clip(&area).is_empty() {
+                        if window.hidden() || window.frame().clip(&area).is_empty() {
                             continue;
                         }
                         draw_frame(&mut region, window, focus == Some(window.id), theme, -area.x, -area.y);
@@ -1783,6 +2031,7 @@ fn main() -> i64 {
         navy: format.pixel(0x10, 0x18, 0x30),
         format,
         contrast: false,
+        light: false,
     };
 
     // Where the terminal's window goes: worked out from the screen's
@@ -1797,7 +2046,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, format, scale: screen_scale, gpu, changed: Rect::default() },
+        screen: Screen { fb, base, format, scale: screen_scale, gpu, changed: virtio::gpu::Batch::default() },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -1823,18 +2072,22 @@ fn main() -> i64 {
         glyphs: None,
         clock_minute: taaj::realtime_ns() / 60_000_000_000,
         contrast: false,
+        light: false,
         format,
         zoom: 1,
         pointer_at: (width as i32 / 2, height as i32 / 2),
         settings: Vec::new(),
         reader: false,
         trusted_last: ("", 0),
+        hold: taaj::hold::Hold::find(),
     };
     server.desktop.set_menu_entries(LAUNCHERS.len());
     server.compose(server.desktop.screen());
     // A new screen, with no windows: the manager forgets those it knew.
     let screen = server.desktop.screen();
-    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8 });
+    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8, desk: 0 });
+    // The windows the display before this one kept (K204).
+    server.restore_windows();
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
     if screen_scale > 1 {
         println!("[display] a screen of many pixels: the desktop is {width}x{height}, each of its pixels {screen_scale}x{screen_scale}");
@@ -2010,7 +2263,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -2064,6 +2317,9 @@ fn main() -> i64 {
         }
         // The test of a display that has stopped: what was asked for
         // is on the screen, and then nothing is done.
+        if batch.crash {
+            return 1;
+        }
         if batch.stall > 0 {
             println!("[display] asked to stall: drawing nothing for {} ticks", batch.stall);
             taaj::sleep(batch.stall);
@@ -2122,6 +2378,8 @@ struct Batch {
     bench: bool,
     /// Ticks to read nothing for, answering pings (`display deaf`).
     deaf: u64,
+    /// `display crash` (K204): end after this batch.
+    crash: bool,
 }
 
 impl Server {
@@ -2163,6 +2421,7 @@ impl Server {
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),
             [abi::display::BENCH] => batch.bench = true,
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
+            [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
             [abi::display::ACCEL, level] if level <= abi::display::ACCEL_MAX => {
@@ -2170,6 +2429,12 @@ impl Server {
                 println!("[display] pointer acceleration {level}");
             }
             // The test of a window manager that crashes: passed on to it.
+            // The test of a display that crashes (K204): it ends after
+            // this batch, and init starts it again.
+            [abi::display::CRASH] => {
+                println!("[display] asked to crash: ending, for init to start it again");
+                batch.crash = true;
+            }
             [abi::display::CRASH_WM] => {
                 println!("[display] asking the window manager to crash");
                 self.tell_wm(WmReport::Crash);

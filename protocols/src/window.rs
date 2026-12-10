@@ -821,6 +821,33 @@ impl<'a> Speak<'a> {
     }
 }
 
+/// Server to program: kind 17 (LIGHT), the light theme 1 on, 0 off (K231) - high contrast, when on, still wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Light {
+    pub kind: u8,
+    pub on: u8,
+}
+
+impl Light {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Light { kind, on })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -969,5 +996,9 @@ mod written_tests {
         let sent = Speak { kind: 7, text: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Speak::decode(&out[..n]), Some(sent));
+        let sent = Light { kind: 7, on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Light::decode(&out[..n]), Some(sent));
+        assert_eq!(Light::decode(&out[..n + 1]), None);
     }
 }

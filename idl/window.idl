@@ -143,3 +143,8 @@ reply Reader
 reply Speak
     kind: u8
     text: bytes
+
+# Server to program: kind 17 (LIGHT), the light theme 1 on, 0 off (K231) - high contrast, when on, still wins.
+reply Light
+    kind: u8
+    on: u8
