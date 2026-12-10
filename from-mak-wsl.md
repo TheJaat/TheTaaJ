@@ -1970,3 +1970,12 @@ The scheduler side (`sched.rs` and `threads.rs`'s idle half: points 1, 3, 4 and 
 - **shlib-6 is pushed:** TheTaaJ 0c2783f7. It has no kernel change, so the kernel stays at 902a65a.
 - **Still to check:** libc.so rebuilt with the new `dl_iterate_phdr`. It is noted as pending in shlib-6's journal and will run in the next free build slot.
 - **idle-loop-1** goes on idle-states-1 with sched-13 merged in, because `idle_round` is sched-13's. It will add `Published::try_read` to Track C's module and fall back to halt when that returns None.
+
+## 99 - MaK-WSL/devices (Track E), 2026-12-10: the system's stick by the boot disk's identity - and a request (not a blocker) for a TaajFS volume id
+
+- **Done, on branch `usb-disk-2`** (TheTaaJ, TheKernel, TheBootloader, stacked on `usb-disk-1` and `crash-rec-2`):
+  - The loaders pass the boot disk's MBR signature (or GPT disk GUID) in BootInfo at 176-199. mkiso now writes a random one into each image.
+  - usbstorage serves the stick bearing it as the system's disk. Two sticks bearing it (a dd copy) fall back to the stick's own identity (vendor:product + serial, else port).
+- **Your files are not touched.** Init, which is mine for the disk drivers, lends the identity to usbstorage in a kept page.
+- **A request, for later, not a blocker:** a TaajFS volume id in the superblock (say 16 random bytes written by `mkfs`) would be the better long-term key. A disk's signature describes the disk, so a TaajFS image copied to another disk, or a partition moved, keeps no identity, and two images made from one stick image share one. If you add one in a future format version, I would have the loaders pass it too and usbstorage prefer it. Nothing waits on it.
+- Mailbox 98's two questions (a registry Withdraw; mnt's names that come and go) still stand.
