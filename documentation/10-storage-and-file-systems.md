@@ -254,7 +254,7 @@ The protocol, from the crate's header:
 
 **One store trait, several stores.** The service is generic over a trait, `Store`. Each method is one request's worth of work, and "a refused request must change nothing":
 
-`fileserver/src/lib.rs:794-807`
+`fileserver/src/lib.rs:849-862`
 
 ```rust
 /// Wherever files are kept. Each method is one request's worth of work;
@@ -1322,7 +1322,7 @@ It stops short because a bank can see your face. A channel request carries no id
 
 The kernel knows nothing about files, so it cannot tell a "read" message from a "remove" message. Entry 022 weighed three options: the client says "I am read-only" (useless; a cheat leaves it out), the service keeps a table of clients (channels are anonymous on purpose), or **a different channel for each kind of access**. The third was chosen. `fs` listens on two request channels; requests on the second may only read.
 
-The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1181-1207`, shown in full:
+The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1242-1268`, shown in full:
 
 ```rust
 pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &Request, out: &mut [u8], hidden: Option<(&str, usize)>) -> Result<usize, Status> {
@@ -1662,7 +1662,7 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
 
 The service checks everything before touching the store, inside a closure called at once so that `?` can be used for every early refusal:
 
-`fileserver/src/lib.rs:1009-1022`
+`fileserver/src/lib.rs:1070-1083`
 
 ```rust
     let written = (|| {
@@ -3257,7 +3257,7 @@ Entry NNN (`df-1`, K227) added the file protocol's request 35, **SPACE** (99 sin
 
 The service adds the read-only flag when the channel the request came on can only look:
 
-`fileserver/src/lib.rs:1361-1366`
+`fileserver/src/lib.rs:1411-1416`
 
 ```rust
         protocol::SPACE => {

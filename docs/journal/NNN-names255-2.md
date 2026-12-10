@@ -65,6 +65,17 @@
 - **std64 and aarch64-std,** not run for want of the host's LLVM build.
 - **Old programs on old disks.** One built before this protocol gets `EIO` (`OldProtocol`) from every request. No compatibility path is kept: every program is built from this tree.
 
+## With df-1 (branch `files-v2-df`)
+
+df-1's SPACE was the file protocol's version 1 request 35. `files-v2-df` is names255-2 with origin/df-1 merged in, in both repositories:
+- SPACE is `LONG + 35` (99), its path a `text16`, as every request of version 2.
+- `abi.lock` keeps df-1's version-1 line and gains version 2's; `make idl-check` passes.
+- df-1's book section is 10.37, after 10.35 (names255-1) and 10.36 (trim-1).
+- The test disks' change is the same on both sides, so it merged cleanly.
+- `fileserver` passed 98 tests, df-1's SPACE tests among them; `mnt64-test` passed, with df saying both FAT volumes' sizes through SPACE at 99.
+
+For the merge night: queue `files-v2-df` in place of names255-2 if df-1 comes first, or after both; either way SPACE ends at 99.
+
 ## What I learned
 
 - A version number in a protocol helps only if each message shows which version it is. A request numbered by the version it belongs to is refused, never misread.
