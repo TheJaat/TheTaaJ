@@ -945,6 +945,9 @@ pub struct Volume<D: BlockDevice> {
     pinned: Option<(Ptr, Bitmap)>,
     /// A scrub under way: what each commit freed, for it (scrub-steps-1).
     scrub_log: Option<ScrubLog>,
+    /// What the commit under way frees and writes, worked out with its
+    /// free map: the scrub's once the superblock is on the disk.
+    scrub_pending: Option<ScrubLog>,
     /// Whether the blocks commits free are told to the device (J117,
     /// `set_discard`), and those the last commit freed: told at the next
     /// commit, if still free then.
@@ -1075,6 +1078,7 @@ impl<D: BlockDevice> Volume<D> {
             own_indexes: None,
             pinned: None,
             scrub_log: None,
+            scrub_pending: None,
             discarding: false,
             freed: Vec::new(),
             quotas: None,
@@ -3164,6 +3168,13 @@ impl<D: BlockDevice> Volume<D> {
         // the superblock, it already frees what the old tree and the old
         // map alone used.
         if let Some(map) = written_map {
+            // On the disk: the scrub is told what this commit freed and
+            // wrote (`write_free_map` put it aside).
+            if let (Some(log), Some(pending)) = (self.scrub_log.as_mut(), self.scrub_pending.take()) {
+                log.freed.extend(pending.freed);
+                log.came.extend(pending.came);
+                log.rewalk |= pending.rewalk;
+            }
             self.used = map.used;
             self.used_count = map.count;
             self.fresh.clear();
@@ -3214,7 +3225,15 @@ impl<D: BlockDevice> Volume<D> {
         // Repairing: the new tree, walked - the old one may not be read.
         // The snapshots changed: walked too (`tree_changes`), with the map
         // on the disk, which stays in use until this one is committed.
-        let (gone, came, mut used, mut count, fresh) = match self.tree_changes(self.committed_root(), new_root)? {
+        let changes = self.tree_changes(self.committed_root(), new_root)?;
+        // A scrub under way is told, once this commit lands, what it frees
+        // (the old tree's blocks, and the map's own, which the new map
+        // replaces) and what it writes - or that it could not say.
+        self.scrub_pending = self.scrub_log.as_ref().map(|_| match &changes {
+            Some((gone, came)) => ScrubLog { freed: gone.iter().copied().chain(self.map_blocks()).collect(), came: came.clone(), rewalk: false },
+            None => ScrubLog { rewalk: true, ..ScrubLog::default() },
+        });
+        let (gone, came, mut used, mut count, fresh) = match changes {
             Some((gone, came)) => (gone, came, self.used.clone(), self.used_count, self.fresh.clone()),
             None => {
                 let (mut used, mut count) = self.walked(new_root)?;
@@ -12801,5 +12820,52 @@ mod tests {
         for i in 0..40 {
             assert_eq!(read(&mut v, &format!("n{i}")), bytes(2 * BLOCK_SIZE, 100 + i as u8), "n{i}");
         }
+    }
+
+    #[test]
+    fn finished_blocks_freed_and_given_out_again_are_walked_again() {
+        // A volume with a free map (every one from version 7): its commits
+        // say what they freed through the map they write.
+        let mut device = MemDevice::new(16384);
+        format8(&mut device, 16384).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.allow_copies().unwrap();
+        for d in 0..8 {
+            v.make_directory(&format!("d{d}")).unwrap();
+            for n in 0..30 {
+                v.put(&format!("d{d}/f{n}"), &bytes(10 + n, n as u8)).unwrap();
+            }
+        }
+        let mut scrub = v.scrub_start().unwrap();
+        // Until a directory is finished.
+        let finished_dir = loop {
+            assert!(!v.scrub_step(&mut scrub, 8).unwrap(), "finished before any directory was");
+            if let Some(d) = (0..8).find(|d| {
+                let first = v.lookup(&format!("d{d}")).unwrap().inode;
+                scrub.finished.get(first as usize) == Some(true)
+            }) {
+                break d;
+            }
+        };
+        // It goes, and new files take its blocks, the root's among them.
+        for n in 0..30 {
+            v.delete(&format!("d{finished_dir}/f{n}")).unwrap();
+        }
+        v.delete(&format!("d{finished_dir}")).unwrap();
+        for n in 0..60 {
+            v.put(&format!("new{n}"), b"x").unwrap();
+            if n % 10 == 0 {
+                assert!(!v.scrub_step(&mut scrub, 8).unwrap() || n > 0);
+            }
+        }
+        while !v.scrub_step(&mut scrub, 8).unwrap() {}
+        // Every file there from the start was read with its copy.
+        for d in (0..8).filter(|&d| d != finished_dir) {
+            for n in 0..30 {
+                let inode = v.lookup(&format!("d{d}/f{n}")).unwrap().inode;
+                assert_eq!(scrub.done.get(inode as usize), Some(true), "d{d}/f{n}'s inode never read");
+            }
+        }
+        clean(v);
     }
 }
