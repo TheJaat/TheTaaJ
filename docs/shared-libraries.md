@@ -123,7 +123,7 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
   - `libc_nonshared.a` goes into every program linked with it. It holds the float-ABI note, `__dso_handle`, where the program's constructors are, and the compiler's helpers.
   - Because of `-Bsymbolic`, a program cannot override libc's own calls to itself (`malloc`).
 - **The images are kept** by content (`imaged/cache.rs`): the program's SHA-256 with `link::VERSION`, and each library's signed SHA-256.
-  - The library hashes come from packagefs (`TAAJ:sha256`, pkgfs-hash).
+  - The library hashes come from packagefs (`taaj:sha256`, pkgfs-hash).
   - There are at most 32 images and 32 MiB, least recently used out first, in memory only.
 - **What the numbers say** (journal NNN-shlib-2): linking takes about 0.2 ms.
   - The image holds all of libc.so (1.2 MB), but the kernel loads a sealed image by mapping its whole pages (J29, K87), not copying them.
