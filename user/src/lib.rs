@@ -927,6 +927,17 @@ pub fn energy_info(system: Handle, profile: u64) -> Result<[u64; abi::energy::WO
     Ok(words)
 }
 
+/// ENERGY_INFO's longer reply (idle-stats-1): the WORDS words, then the
+/// idle states' counters for up to `cpus` CPUs (abi::energy::IDLE_*);
+/// only the WORDS words from a kernel without them.
+pub fn energy_info_with_idle(system: Handle, cpus: usize) -> Result<alloc::vec::Vec<u64>, Error> {
+    let mut words = alloc::vec![0u64; abi::energy::words_with_idle(cpus)];
+    words[0] = abi::energy::IDLE_ASK | (cpus as u64 & 0xFFFF_FFFF);
+    let n = abi::decode(syscall(call::ENERGY_INFO, system, words.as_mut_ptr() as u64, abi::energy::KEEP))?;
+    words.truncate((n as usize).min(words.len()));
+    Ok(words)
+}
+
 /// The idle states every CPU may enter (K157, idle-states-1): `table`,
 /// abi::idle's entries, on the system handle with rights::POWER (the
 /// power service's "system.power"). The entries taken; InvalidArgument
