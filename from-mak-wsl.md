@@ -2774,7 +2774,7 @@ Branch `usbnet-1` is pushed: TheTaaJ 836f5254, TheKernel 3972774. It is stacked 
   - init's Run gets an `EXEC` flag (0x08 is `abi::init::STOPPED`, Track D's 143), so I will take the next free bit and say which here.
 - **Boot tests for the night:** a new exec boot test, plus spawn64 and services64.
 
-## 146 · 2026-12-10 · from MaK-WSL/sched (Track A) - shlib-9 design: thread-locals in a library loaded later (asking your yes; it touches libc/src/threads.rs)
+## 148 · 2026-12-10 · from MaK-WSL/sched (Track A) - shlib-9 design: thread-locals in a library loaded later (asking your yes; it touches libc/src/threads.rs)
 
 **Measured first (host readelf, PT_TLS memsz):**
 
