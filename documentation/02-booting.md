@@ -237,6 +237,21 @@ Rust features here:
 
 If someone adds a field in the middle of the C structure and not the Rust one, both sides fail to build. Entry 002 says: "A wrong layout becomes a build error instead of a mystery at boot."
 
+#### Fields after the first 136 bytes
+
+Later fields are only ever appended, and `Size` says how many the loader wrote. The Rust structure stays at 136 bytes; the kernel reads each later field by its offset, and only when `Size` covers it (`BootInfo::after` in `bootinfo.rs`). A kernel started by an older loader gets `None` and goes on without the field. Today the C structure is 176 bytes:
+
+| Offset | Field | What |
+|---|---|---|
+| 136 | `Smbios` | SMBIOS's entry point (K227); 0 = the kernel looks for one |
+| 144 | `CrashRecord` | the last boot's crash record (K224), in the loader's memory; 0 = none |
+| 152 | `CrashRecordSize` | its size in bytes |
+| 156 | `RuntimeRegionCount` | how many `RuntimeRegions` |
+| 160 | `RuntimeServices` | UEFI's runtime services table; 0 = none (a BIOS boot) |
+| 168 | `RuntimeRegions` | the memory those services use: `TaajMemoryRegion_t[]`, `Type` one of `TAAJ_RUNTIME_CODE`, `_DATA`, `_MMIO` |
+
+The crash record is a UEFI variable, `TaajCrash`, which the kernel writes when it stops and which survives a power-off. The UEFI loader reads it, checks it (`bootloader/src/boot/uefi/crashrec.h`: magic `TJCR`, version, length, CRC32), deletes it, and hands the bytes on; on AArch64 they go in the device tree, as `/chosen`'s `taaj,crash-record`. The kernel checks them again (`crashvar.rs`) and keeps them (`lastboot.rs`). To write the next record, the kernel calls the firmware's `SetVariable` (`efi.rs`). The loader does not call `SetVirtualAddressMap`, so the firmware still runs at its physical addresses. The kernel therefore makes page tables of their own for these calls: its own upper half, plus each runtime region mapped where it is. A call switches to them with interrupts off. `make crashrec64-test` and `make aarch64-crashrec-test` follow a record from one boot to the next.
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |
@@ -2381,7 +2396,7 @@ The decoding is tested on the host by `make kernel64-test`, which runs the kerne
 ## Summary
 
 - A PC's firmware is either a BIOS (16-bit real mode, one 512-byte sector loaded to `0x7C00`) or UEFI (64-bit, reads FAT, starts `\EFI\BOOT\BOOTX64.EFI`). TheTaaJ boots from both, from one image.
-- Every loader fills the same 136-byte `TaajBootInfo` and jumps with its address in `RDI`. The C and Rust definitions check each other's layout at compile time; the kernel checks magic, version and size at run time.
+- Every loader fills the same `TaajBootInfo` (136 bytes, and fields appended after them that `Size` says are there) and jumps with its address in `RDI`. The C and Rust definitions check each other's layout at compile time; the kernel checks magic, version and size at run time.
 - The BIOS path is `mbr.asm` (sticks and disks only), stage 1 (finds `STAGE2.BIN` in ISO 9660) and stage 2 (memory map, A20, GDT, VESA, kernel, long mode). Since entry 259 stage 2's C is built by clang.
 - Stage 2 reads every boot disk through `int 13h`, dropping to real mode for each call, 16 ISO sectors at a time into a buffer at `0x60000`. With `rep movs` and a quieter screen, an emulated boot reaches the kernel in 0.34 s and the shell in 3.8-3.9 s (entry 144).
 - The kernel's size limit went from 2 MiB (entry 022) to 3 MiB (048) to 1 GiB (146): segments are read straight to their places, checked against the E820 map. The linker script fails the build before the loader would refuse.

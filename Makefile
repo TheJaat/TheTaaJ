@@ -7,7 +7,7 @@ KERNEL_DIR = kernel
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -1448,6 +1448,17 @@ endif
 	@$(KERNEL64_DIR)/scripts/secureboot-test.sh x86_64 $(ISO64_DIR) $(BUILD_DIR) $(KERNEL_KEY).pub
 	@echo "secureboot64-test passed"
 
+# The last boot's crash, kept by the firmware (K224): the UEFI variable
+# TaajCrash, planted by the loader (crashrec=plant) and written by the
+# kernel through SetVariable (crashrec=write), each handed to the next
+# boot's kernel once and deleted (scripts/crashrec-test.sh).
+crashrec64-test: iso64
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the UEFI loader needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@$(KERNEL64_DIR)/scripts/crashrec-test.sh x86_64 $(ISO64_DIR) $(BUILD_DIR)
+	@echo "crashrec64-test passed"
+
 # A relocatable kernel (K135): the UEFI loader puts the kernel where the
 # firmware has room, and at a random place with "place=random" - booted
 # four times to the kernel's idle loop, each finding its image whole
@@ -2289,6 +2300,16 @@ endif
 # The same on AArch64 (K107): AAVMF's Secure Boot firmware, with the same
 # test key, and swtpm's TPM on virt's memory-mapped interface
 # (scripts/secureboot-test.sh aarch64).
+# The last boot's crash on AArch64 (K224): planted by the loader, handed
+# over in /chosen's taaj,crash-record, deleted (scripts/crashrec-test.sh).
+aarch64-crashrec-test: aarch64-esp
+ifeq ($(HAVE_A64_UEFI),yes)
+	@$(KERNEL64_DIR)/scripts/crashrec-test.sh aarch64 $(A64_ESP_IMG) $(BUILD_DIR)
+	@echo "aarch64-crashrec-test passed"
+else
+	@echo "NOTE: aarch64-crashrec-test skipped - it needs clang, lld and QEMU's firmware (sudo apt install clang lld qemu-efi-aarch64)"
+endif
+
 aarch64-secureboot-test: aarch64-esp
 ifeq ($(HAVE_A64_UEFI),yes)
 	@$(KERNEL64_DIR)/scripts/secureboot-test.sh aarch64 $(A64_ESP_IMG) $(BUILD_DIR) $(KERNEL_KEY).pub
@@ -3730,6 +3751,7 @@ TEST64_PARTS = \
 	boot64-uefi-test \
 	uefi-menu64-test \
 	secureboot64-test \
+	crashrec64-test \
 	la57-64-test \
 	uefi-place64-test \
 	ahci64-test \
@@ -3784,6 +3806,7 @@ TEST64_PARTS = \
 	aarch64-uefi-test \
 	aarch64-menu-test \
 	aarch64-secureboot-test \
+	aarch64-crashrec-test \
 	net64-test \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
