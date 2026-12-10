@@ -127,7 +127,7 @@ From entry 007's design decisions:
 
 ### See it work
 
-The boot self-tests print the thread tests on the serial log. Any boot does; the simplest is `make run64` (QEMU, on the development machine), or the headless `make boot64-test`, whose log is `build/serial64.log`. The lines are printed by `kernel/kernel64/src/selftest.rs:356`, `:379` and `:435`:
+The boot self-tests print the thread tests on the serial log. Any boot does; the simplest is `make run64` (QEMU, on the development machine), or the headless `make boot64-test`, whose log is `build/serial64.log`. The lines are printed at lines 356, 379 and 435 of `kernel/kernel64/src/selftest.rs`:
 
 ```
 [selftest] threads: two yielding threads ran as "ababab"
@@ -852,7 +852,7 @@ From entries 047, 181 and 252:
 
 ### See it work
 
-Every boot with more than one CPU prints (`kernel/kernel64/src/selftest/system.rs:215`):
+Every boot with more than one CPU prints this line (from line 215 of `kernel/kernel64/src/selftest/system.rs`):
 
 ```
 [selftest] wake-ups: a thread woken by a busy CPU ran on an idle one {median} us later (median of {ROUNDS}; slowest {slowest} us; {told} interrupts between CPUs, {judged} rounds with a CPU idling)
@@ -860,7 +860,7 @@ Every boot with more than one CPU prints (`kernel/kernel64/src/selftest/system.r
 
 That is the format string from the code; the braces are filled in at run time. Entry 047 recorded a run of this test as "243 us later (median of 40; slowest 4397 us; 41 interrupts between CPUs)", before the last part was added. The numbers vary from boot to boot, and the test does not judge the rounds in which the other CPUs were busy. With one CPU the line is `[selftest] wake-ups: 1 CPU, so nobody to tell`. `scripts/check-boot.sh` checks both forms.
 
-The tickless idle prints (`kernel/kernel64/src/selftest/system.rs:116`):
+The tickless idle prints this line, with its own count (from line 116 of `kernel/kernel64/src/selftest/system.rs`):
 
 ```
 [selftest] idle CPUs: at most 2 timer interrupts each in 50 ticks (K72)
@@ -1151,7 +1151,7 @@ Each process has a **ceiling**: the most important priority it may give itself. 
 
 The policy for "who gets priority -5" is not in the kernel. It is in init, which reads each service's file:
 
-`user/src/bin/init.rs:377-392`
+`user/src/bin/init.rs:379-394`
 ```rust
 const INTERACTIVE_PRIORITY: i64 = -5;
 const WATCHED_PRIORITY: i64 = -3;
@@ -1296,7 +1296,7 @@ From entry 128:
 
 ### See it work
 
-Entry 128 measured `nanosleep(1 ms)` at 1.025 ms (was 10-20 ms), and a `setitimer` every 5 ms rang 12 times in 60 ms. The boot self-test checks that the tick count does not run ahead when timer interrupts are late (`kernel/kernel64/src/selftest.rs:315`):
+Entry 128 measured `nanosleep(1 ms)` at 1.025 ms (was 10-20 ms), and a `setitimer` every 5 ms rang 12 times in 60 ms. The boot self-test checks that the tick count does not run ahead when timer interrupts are late (the line printed at line 315 of `kernel/kernel64/src/selftest.rs`, from one run):
 
 ```
 [selftest] late interrupts: 35 ms without any, then 1 came; the tick count moved on by 3 (at least 3)

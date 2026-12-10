@@ -369,11 +369,14 @@ The trait has *default methods* (`send_on` has a body, so a type only has to wri
 
 The stack's whole interface takes `now`, a number of milliseconds that is only ever compared:
 
-`net/src/stack.rs:1103`, `1163`, `832`, `1332` (signatures)
+`net/src/stack.rs:832-1332` (four signatures from it, at lines 832, 1103, 1163 and 1332)
 ```rust
-    pub fn send_udp(&mut self, from_port: u16, to: impl Into<Ip>, to_port: u16, payload: &[u8], now: u64, wire: &mut dyn Wire) -> Sent {
-    pub fn send_echo(&mut self, to: impl Into<Ip>, identifier: u16, sequence: u16, data: &[u8], now: u64, wire: &mut dyn Wire) -> Sent {
     pub fn receive<'a>(&mut self, frame: &'a [u8], now: u64, wire: &mut dyn Wire) -> Received<'a> {
+    // ...
+    pub fn send_udp(&mut self, from_port: u16, to: impl Into<Ip>, to_port: u16, payload: &[u8], now: u64, wire: &mut dyn Wire) -> Sent {
+    // ...
+    pub fn send_echo(&mut self, to: impl Into<Ip>, identifier: u16, sequence: u16, data: &[u8], now: u64, wire: &mut dyn Wire) -> Sent {
+    // ...
     pub fn tick(&mut self, now: u64, wire: &mut dyn Wire, gave_up: &mut dyn FnMut(Ip)) {
 ```
 

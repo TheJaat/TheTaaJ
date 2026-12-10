@@ -1506,7 +1506,7 @@ A key code is a seat number in a theatre; the character is the name of whoever s
         for &byte in &bytes[..length] {
             event = self.decoder.feed(byte);
         }
-        terminal_bytes(event?, self.decoder.control_held())
+        terminal_bytes(event?, self.decoder.control_held(), self.decoder.alt_held())
     }
 ```
 
@@ -2131,7 +2131,7 @@ The undo list is a ledger of every change with how to reverse it: "wrote 'hello'
 
 **Keys from bytes.** `gui::text::Keys` is a small state machine: `ESC [` sequences become arrows and page keys, and UTF-8 lead bytes collect their continuation bytes:
 
-`gui/src/text.rs:123-163`
+`gui/src/text.rs:131-171`
 
 ```rust
     fn ground(&mut self, byte: u8) -> Option<Key> {
@@ -2181,7 +2181,7 @@ The undo list is a ledger of every change with how to reverse it: "wrote 'hello'
 
 **Undo and redo (entry 228).** Every change goes through two primitives, put text in and take text out, each recorded as a `Change`:
 
-`gui/src/text.rs:198-212`
+`gui/src/text.rs:205-219`
 
 ```rust
 /// One change to the text, kept to be undone (J49): text put in at
@@ -2203,7 +2203,7 @@ struct Change {
 
 A letter typed right after another, where it ended, joins the last change, so Ctrl+Z takes back a word; a space ends a word:
 
-`gui/src/text.rs:857-873`
+`gui/src/text.rs:865-881`
 
 ```rust
     fn type_char(&mut self, c: char, typing: bool) {
@@ -2227,7 +2227,7 @@ A letter typed right after another, where it ended, joins the last change, so Ct
 
 Undo pops changes, applying each backwards, and continues while a change was marked `with_previous` (a selection typed over is two changes undone as one):
 
-`gui/src/text.rs:917-934`
+`gui/src/text.rs:925-942`
 
 ```rust
     fn undo_one(&mut self) {

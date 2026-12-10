@@ -230,7 +230,7 @@ The service is split the way the kernel is. The **logic** is a library crate, `f
 
 The protocol, from the crate's header:
 
-`fileserver/src/lib.rs:49-60`
+`fileserver/src/lib.rs:51-62`
 
 ```rust
 /// The protocol: one request per message, one reply per request.
@@ -251,7 +251,7 @@ pub mod protocol {
 
 **One store trait, several stores.** The service is generic over a trait, `Store`. Each method is one request's worth of work, and "a refused request must change nothing":
 
-`fileserver/src/lib.rs:676-689`
+`fileserver/src/lib.rs:678-691`
 
 ```rust
 /// Wherever files are kept. Each method is one request's worth of work;
@@ -1316,7 +1316,7 @@ It stops short because a bank can see your face. A channel request carries no id
 
 The kernel knows nothing about files, so it cannot tell a "read" message from a "remove" message. Entry 022 weighed three options: the client says "I am read-only" (useless; a cheat leaves it out), the service keeps a table of clients (channels are anonymous on purpose), or **a different channel for each kind of access**. The third was chosen. `fs` listens on two request channels; requests on the second may only read.
 
-The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1035-1059`, shown in full:
+The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1037-1061`, shown in full:
 
 ```rust
 pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &Request, out: &mut [u8], hidden: Option<(&str, usize)>) -> Result<usize, Status> {
@@ -1654,7 +1654,7 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
 
 The service checks everything before touching the store, inside a closure called at once so that `?` can be used for every early refusal:
 
-`fileserver/src/lib.rs:872-885`
+`fileserver/src/lib.rs:874-887`
 
 ```rust
     let written = (|| {
@@ -1977,13 +1977,15 @@ The rules a C program sees (entry 118): `rename` between two mounts fails with `
 
 Every program's own start builds its namespace this way:
 
-`user/src/lib.rs:1337-1341`
+`user/src/lib.rs:1337-1343`
 
 ```rust
     let files = mount(files, "/tmp", "tmp");
     // /mnt (J67): the FAT volume on the disk, by the mnt service.
     let files = mount(files, "/mnt", "mnt");
     let files = mount(files, "/dev", "dev");
+    // /system (J99): the packages in use, by the packages service.
+    let files = mount(files, "/system", "packages");
     Some(mount(files, "/proc", "proc"))
 ```
 

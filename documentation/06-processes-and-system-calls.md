@@ -110,7 +110,7 @@ Entry 008 has no design table; these rows come from its text. Reasons marked "in
 
 ### See it work
 
-Every boot runs the user-mode self-test. Its line is printed by `kernel/kernel64/src/selftest/user.rs:64-69`:
+Every boot runs the user-mode self-test. Its line is printed at lines 64-69 of `kernel/kernel64/src/selftest/user.rs`:
 
 ```
 [selftest] user: hello exited 42, ... exited 0, ... were killed; ... processes, nothing leaked
@@ -670,7 +670,7 @@ Why flags and not a fixed layout ("handle 1 is always standard output")? Entry 0
 
 **The program's side.** Every Rust program for TheTaaJ ends with `taaj::program!(main);`. The macro writes `_start`:
 
-`user/src/lib.rs:1519-1528` (trimmed)
+`user/src/lib.rs:1521-1530` (trimmed)
 ```rust
 #[macro_export]
 macro_rules! program {
@@ -685,7 +685,7 @@ macro_rules! program {
 
 and `set_startup` stores the two values, then states the ABI version (section 3):
 
-`user/src/lib.rs:1390-1400`
+`user/src/lib.rs:1392-1402`
 ```rust
 pub fn set_startup(count: u64, argument: u64) {
     STARTUP_HANDLES.store(count, Ordering::Relaxed);
@@ -979,7 +979,7 @@ From entry 017's text (no design table there):
 
 ### See it work
 
-Every boot prints (`kernel/kernel64/src/selftest/user.rs:250`):
+Every boot prints (line 250 of `kernel/kernel64/src/selftest/user.rs`):
 
 ```
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started - each stopped within 3 ticks; nothing leaked

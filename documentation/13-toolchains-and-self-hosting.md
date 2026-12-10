@@ -672,7 +672,7 @@ Each recipe is short because a command, its arguments and its environment must f
 
 **Header dependencies** are written by hand (`format.o stdio.o: format.h`, `format.o float.o: u128.h`). Entry 245 found `u128.h` missing from them and added it. Generated dependencies (`tcc -MD`) would need TCC to learn `-MT`, because each file is compiled from its own directory and the dependency file would name its target as that directory sees it.
 
-**`make install` (entry 245)** copies `libc.a` over `/lib/libc.a` (which `tcc` links with) and the twelve programs into `/bin`, each beside its place and then renamed over it: TheTaaJ's `cp` will not replace a file, and its `mv` replaces in one step. One of the twelve programs is `sh`, so the shell that make runs its recipes through is itself built and installed by make.
+**`with programs make install` (entry 245)**, in `/src/libc/c`, copies `libc.a` over `/lib/libc.a` (which `tcc` links with) and the twelve programs into `/bin`, each beside its place and then renamed over it: TheTaaJ's `cp` will not replace a file, and its `mv` replaces in one step. One of the twelve programs is `sh`, so the shell that make runs its recipes through is itself built and installed by make.
 
 ```
  cd /src/libc/c; with programs make
@@ -718,8 +718,8 @@ builds the eleven C programs with tcc (`with programs` grants the right to start
 
 On the host:
 
-- `make make64-test` (and `aarch64-make-test`) builds a small project of two files and a header. It types `with programs make`, `./prog`, then appends to `util.c` and `util.h` and runs make again, tries `make -n`, `make -t`, a failing target and a recipe with `&&`. It ends with `make on TheTaaJ (x86_64) built prog with tcc, then only what each change put out of date; -n, -t, a failure, a refusal; main.o, util.o and prog byte for byte the host's tcc's`.
-- `make libmake64-test` (and `aarch64-libmake-test`) types `time with programs make` in `/src/libc/c`, then `with programs make` again, then appends a comment to `ctype.c` and runs make, then runs the built `sh`, then `with programs make install`. It ends with `make on TheTaaJ (x86_64) built the C library and its 12 programs (sh one of them, which then ran), then after one change only ctype.o, libc.a and the links, and installed them over /lib's and into /bin; all N files byte for byte the host's tcc's`.
+- `make make64-test` (and `aarch64-make-test`) builds a small project of two files and a header. It types `with programs make`, `./prog`, then appends to `util.c` and `util.h` and runs make again, tries `make -n`, `make -t`, a failing target and a recipe with `&&`. It ends with the line "make on TheTaaJ (x86_64) built prog with tcc, then only what each change put out of date; -n, -t, a failure, a refusal; main.o, util.o and prog byte for byte the host's tcc's".
+- `make libmake64-test` (and `aarch64-libmake-test`) types `time with programs make` in `/src/libc/c`, then `with programs make` again, then appends a comment to `ctype.c` and runs make, then runs the built `sh`, then `with programs make install`. It ends with the line "make on TheTaaJ (x86_64) built the C library and its 12 programs (sh one of them, which then ran), then after one change only ctype.o, libc.a and the links, and installed them over /lib's and into /bin; all N files byte for byte the host's tcc's".
 
 ### Read more
 
@@ -1238,7 +1238,7 @@ Installing zlib is shelving a reference book where every reader looks for it, ra
 
 ### How TheTaaJ does it
 
-**zlib (entry 333).** zlib had been built for TheTaaJ for host-built programs only. `tools/put-zlib.sh` now installs it as `make install` would: `/lib/libz.a` and `/include/zlib.h`, plus `zconf.h` configured as `./configure` does, with the `HAVE_UNISTD_H` test set to 1 (the library is compiled with `-DZ_HAVE_UNISTD_H`, so `z_off_t` is `off_t` on both sides):
+**zlib (entry 333).** zlib had been built for TheTaaJ for host-built programs only. `tools/put-zlib.sh` now installs it as zlib's own `install` target would: `/lib/libz.a` and `/include/zlib.h`, plus `zconf.h` configured as `./configure` does, with the `HAVE_UNISTD_H` test set to 1 (the library is compiled with `-DZ_HAVE_UNISTD_H`, so `z_off_t` is `off_t` on both sides):
 
 `tools/put-zlib.sh:30-39`
 ```sh
@@ -1969,7 +1969,7 @@ Nothing to run yet for J22 and J25: they are plans. What runs today is everythin
 - Self-hosting means a system builds its own software with tools running on it. TheTaaJ's check for every tool is strict: the same tool, same sources, same flags, on TheTaaJ and on the host, must write the same bytes.
 - TCC was the first compiler: one C program that compiles, assembles and links. It runs on TheTaaJ as a new target OS (`__TAAJ__`, static only, no `-run` because of W^X), compiles TheTaaJ's C library and C programs from a script (`source /src/build`), and compiles itself into tcc2 and tcc3, which are the same file.
 - The C half of the library is built there; the Rust half arrives ready-made as `/lib/libc-rust.o`. The C library stays inside what TCC can compile (`u128.h` for 128-bit arithmetic, no thread-locals, no atomics in its C files).
-- make (pdpmake) builds incrementally using TaajFS change stamps instead of a clock; `/src/libc/c/Makefile` rebuilds only what changed and `make install` puts the results in place by rename.
+- make (pdpmake) builds incrementally using TaajFS change stamps instead of a clock; `/src/libc/c/Makefile` rebuilds only what changed, and its `install` target puts the results in place by rename.
 - C++ needed libunwind, libc++abi and libc++, built without CMake, with unwind tables kept by `user/cxx.ld` and found between linker-script symbols. Headers are copied only when they change, so LLVM is not recompiled for nothing.
 - `tools/build-llvm.py` builds LLVM, clang and lld without CMake, reading upstream's `CMakeLists.txt` for the source lists. The port is LLVM 23.1.5, the release rustc 1.100.0 uses, with a host LLVM 23 built by the project. AArch64's LLVM 23 is still to do (J110).
 - clang and lld on TheTaaJ write the host's objects and the build's own programs byte for byte; to find their files, programs now learn their name (`argv[0]`) and their file (`__taaj_executable`).
