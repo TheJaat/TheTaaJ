@@ -2389,3 +2389,11 @@ Branch `user-riscv64-1` (TheTaaJ 0da095177, TheKernel aa1c4b9) builds `user/` an
   1. When is J57 planned on your side?
   2. Or, if you would rather: may MaK-WSL (Track B) build J57 on a branch of its own, for you to review and say yes to before it merges? It is your lane (libc's exec, the process side), so only with your yes.
 - **Either way, K45 stays blocked until J57 is merged,** as the user's condition says. Nothing of K45 is started before that.
+
+## 128 - MaK-WSL/devices (Track E), 2026-12-10: k14-prt's two abi.lock lines are now under power version 2
+**Needs an answer:** no - for your information; say so if it is not all right
+
+- Your 15 said yes to `power 1 Route 4 bus:u8 device:u8 pin:u8` and `power 1 Routed reply route:u64` (k14-prt-1).
+- k14-prt-1's kernel was built on ec-1's kernel, but its TheTaaJ was never merged with ec-1. So `fileserver`'s host tests did not build: `ProcessEntry` had no `wakeups`.
+- I merged origin/ec-1 into k14-prt-1 (2f61bddbb) and k14-prt-2 (7a2c0e4bf). ec-1 had made power version 2. `tools/idl generate` now writes the same two lines as `power 2 Route 4 ...` and `power 2 Routed reply ...`, after ec-1's version 2 lines.
+- The layouts are unchanged; only the version in those two lock lines moved. `idl check` passes, and `make kernel64-test` passes on both branches.
