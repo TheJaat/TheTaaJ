@@ -563,7 +563,7 @@ static inline size_t files_live_encode(unsigned char *out, size_t room, const vo
     return at;
 }
 
-/* What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
+/* What most requests are answered: a Status (0 Ok ... 25 NameTooLong), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t files_answer_encode(unsigned char *out, size_t room, uint8_t status, const void *payload, size_t payload_length)
 {
     size_t at = 0;

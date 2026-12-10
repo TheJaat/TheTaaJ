@@ -648,7 +648,10 @@ mod tests {
             });
             let mut reply = [0u8; MESSAGE_MAX];
             serve(&mut files, Access::ReadWrite, &message[..n], &mut reply);
-            assert_eq!(Status::from_u8(reply[0]), Status::BadName, "{name:?}");
+            // A name past 255 bytes - `long` is one of 4096 - is too
+            // long; the rest are not names.
+            let wanted = if name == &long[..] || name == &wide[..] { Status::NameTooLong } else { Status::BadName };
+            assert_eq!(Status::from_u8(reply[0]), wanted, "{name:?}");
         }
         assert_eq!(files.count(), 0);
         let mut reply = [0u8; MESSAGE_MAX];

@@ -343,6 +343,8 @@ pub(crate) fn reason(error: FileError) -> c_int {
         FileError::Refused(No::BadQuery) => EINVAL,
         FileError::Refused(No::NotIndexed) => crate::errno::ENOTSUP,
         FileError::Refused(No::Quota) => crate::errno::EDQUOT,
+        // A name past 255 bytes (J118).
+        FileError::Refused(No::NameTooLong) => crate::errno::ENAMETOOLONG,
         // Still a link after LINKS_MAX of them were followed (J77).
         FileError::Refused(No::Link) => crate::errno::ELOOP,
         FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned | No::OldProtocol) => EIO,

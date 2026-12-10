@@ -517,7 +517,7 @@ mod tests {
         assert_eq!(call(&mut s, rw, "notes", "nowhere/x"), Status::NotFound);
         assert_eq!(call(&mut s, rw, "docs", "notes/today/x"), Status::NotDirectory);
         assert_eq!(call(&mut s, rw, "notes", "a/../b"), Status::BadName);
-        assert_eq!(call(&mut s, rw, "notes", &"n".repeat(256)), Status::BadName, "too long for TaajFS");
+        assert_eq!(call(&mut s, rw, "notes", &"n".repeat(256)), Status::NameTooLong, "too long for TaajFS");
         assert_eq!(call(&mut s, rw, "notes", &"a-name-of-forty-bytes-for-the-notes-dir."), Status::Ok);
         assert_eq!(call(&mut s, rw, "a-name-of-forty-bytes-for-the-notes-dir.", "notes"), Status::Ok);
         assert_eq!(call(&mut s, rw, "notes", ""), Status::BadName);
