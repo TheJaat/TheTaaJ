@@ -200,6 +200,19 @@ int __taaj_audited_ecdsa_p384_vrfy(const uint8_t *hash, size_t hash_length, cons
     return (int)br_ecdsa_i31_vrfy_raw(&br_ec_prime_i31, hash, hash_length, &key, signature, 96);
 }
 
+/* ECDSA on P-256, signed (BearSSL's i31 code over ec_p256_m31, its nonce
+   RFC 6979's under the message's own hash): r || s into signature; its
+   length (64), or 0 if the key is not one. hash: 0 SHA-256, 1 SHA-384,
+   2 SHA-512. */
+size_t __taaj_audited_ecdsa_p256_sign(uint8_t signature[64], const uint8_t key[32], const uint8_t *hash_value, int hash)
+{
+    static const br_hash_class *const classes[3] = { &br_sha256_vtable, &br_sha384_vtable, &br_sha512_vtable };
+    br_ec_private_key private_key = { BR_EC_secp256r1, (unsigned char *)key, 32 };
+    if (hash < 0 || hash > 2)
+        return 0;
+    return br_ecdsa_i31_sign_raw(&br_ec_p256_m31, classes[hash], hash_value, &private_key, signature);
+}
+
 void __taaj_audited_x25519_public(uint8_t public_key[32], const uint8_t secret[32])
 {
     crypto_x25519_public_key(public_key, secret);

@@ -27,6 +27,8 @@ following each undefined symbol to the file that defines it):
   i31_decmod i31_decode i31_encode i31_fmont i31_iszero i31_modpow
   i31_modpow2 i31_montmul i31_muladd i31_ninv31 i31_rshift i31_sub
   i31_tmont i32_div32 (.c). BearSSL 0.6 has no RSA-PSS.
+Also copied (tls-3, for ECDSA signing on P-256 with RFC 6979's nonces):
+  ec/ecdsa_i31_sign_raw.c rand/hmac_drbg.c.
 Not copied: the rest of src/ (TLS, X.509, RSA, the other EC code, the other AES and
 GHASH implementations), the tests, tools, samples, T0.
 

@@ -31,6 +31,8 @@ const BEARSSL: &[&str] = &[
     "src/codec/ccopy.c",
     "src/ec/ec_p256_m31.c",
     "src/ec/ec_prime_i31.c",
+    "src/ec/ecdsa_i31_sign_raw.c",
+    "src/rand/hmac_drbg.c",
     "src/ec/ec_secp256r1.c",
     "src/ec/ec_secp384r1.c",
     "src/ec/ec_secp521r1.c",

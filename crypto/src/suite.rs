@@ -58,6 +58,10 @@ pub trait Suite {
     /// ECDSA on P-256: the DER `signature` by the key x || y over a
     /// message whose hash is `hashed`. BadKey for a key not on the curve.
     fn ecdsa_p256_verify(public: &[u8; 64], hashed: &[u8], signature: &[u8]) -> Result<(), Error>;
+    /// ECDSA on P-256, signed with the private key (32 bytes, 1 to n - 1):
+    /// r || s over a message whose `digest` hash is `hashed`, the nonce
+    /// RFC 6979's under the same hash - so both suites give the same bytes.
+    fn ecdsa_p256_sign(private: &[u8; 32], hashed: &[u8], digest: crate::rsa::Digest) -> Result<[u8; 64], Error>;
     /// ECDSA on P-384, as `ecdsa_p256_verify`; the key x || y, 96 bytes.
     fn ecdsa_p384_verify(public: &[u8; 96], hashed: &[u8], signature: &[u8]) -> Result<(), Error>;
     /// BadKey for an all-zero result.
@@ -140,6 +144,9 @@ impl Suite for Ours {
     }
     fn ecdsa_p384_verify(public: &[u8; 96], hashed: &[u8], signature: &[u8]) -> Result<(), Error> {
         crate::ecdsa::verify_p384(public, hashed, signature)
+    }
+    fn ecdsa_p256_sign(private: &[u8; 32], hashed: &[u8], digest: crate::rsa::Digest) -> Result<[u8; 64], Error> {
+        crate::ecdsa::sign_p256(private, hashed, digest)
     }
     fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
         crate::ed25519::public(seed)

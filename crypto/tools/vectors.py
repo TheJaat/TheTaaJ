@@ -17,6 +17,8 @@ Two kinds:
 ecdsa_secp384r1_sha384_test,
 rsa_signature_2048_sha256_test and rsa_pss_2048_sha256_mgf1_32_test).
 
+`vectors.py --signing` makes only host-ecdsa-sign.txt (it needs no files).
+
 Run it again only to change the vectors; the tests read the files.
 """
 
@@ -285,7 +287,36 @@ def signatures(directory):
         write(out, lines)
 
 
+
+def signing():
+    """Signatures made (tls-3): OpenSSL's deterministic ECDSA on P-256
+    (RFC 6979, deterministic_signing), keys and messages from a seeded
+    generator - so the file is the same each run. Ours and BearSSL's must
+    give these bytes exactly."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    rng = random.Random(6979)
+    message = lambda: bytes(rng.randrange(256) for _ in range(rng.randrange(0, 200)))
+    digests = [("sha256", hashes.SHA256()), ("sha384", hashes.SHA384()), ("sha512", hashes.SHA512())]
+    order = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+    lines = []
+    for _ in range(4):
+        d = rng.randrange(1, order)
+        key = ec.derive_private_key(d, ec.SECP256R1())
+        lines.append(f"key {d.to_bytes(32, 'big').hex()}")
+        for name, algorithm in digests:
+            for _ in range(3):
+                m = message()
+                r, s = decode_dss_signature(key.sign(m, ec.ECDSA(algorithm, deterministic_signing=True)))
+                lines.append(f"sign {name} {h(m)} {r.to_bytes(32, 'big').hex()}{s.to_bytes(32, 'big').hex()}")
+    write("host-ecdsa-sign.txt", lines)
+
+
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--signing":
+        os.makedirs(OUT, exist_ok=True)
+        signing()
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--signatures":
         os.makedirs(OUT, exist_ok=True)
         signatures(sys.argv[2])
@@ -297,6 +328,7 @@ def main():
     host()
     rfc()
     signatures(sys.argv[1])
+    signing()
 
 
 main()

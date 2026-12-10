@@ -13,6 +13,8 @@ aarch64-unknown-none-softfloat 5 Poly1305::update
 aarch64-unknown-none-softfloat 4 argon2::compress
 aarch64-unknown-none-softfloat 1 chacha20::block_into
 aarch64-unknown-none-softfloat 6 ct::equal
+aarch64-unknown-none-softfloat 1 ecdsa Nonces::next
+aarch64-unknown-none-softfloat 1 ecdsa sign_with
 aarch64-unknown-none-softfloat 1 ed25519 Point::multiply
 aarch64-unknown-none-softfloat 0 p256 EcPoint::add
 aarch64-unknown-none-softfloat 0 p256 EcPoint::from_x
@@ -20,6 +22,9 @@ aarch64-unknown-none-softfloat 1 p256 EcPoint::multiply
 aarch64-unknown-none-softfloat 0 p256 Fp::from_bytes_masked
 aarch64-unknown-none-softfloat 1 p256 Fp::pow
 aarch64-unknown-none-softfloat 0 p256 Scalar::add
+aarch64-unknown-none-softfloat 1 p256 Scalar::invert
+aarch64-unknown-none-softfloat 0 p256 Scalar::is_zero
+aarch64-unknown-none-softfloat 0 p256 Scalar::mul
 aarch64-unknown-none-softfloat 0 p256 map_to_curve
 aarch64-unknown-none-softfloat 2 scalar25519::reduce
 aarch64-unknown-none-softfloat 1 x25519::x25519
@@ -35,6 +40,8 @@ x86_64-unknown-none 6 Poly1305::update
 x86_64-unknown-none 4 argon2::compress
 x86_64-unknown-none 1 chacha20::block_into
 x86_64-unknown-none 6 ct::equal
+x86_64-unknown-none 1 ecdsa Nonces::next
+x86_64-unknown-none 1 ecdsa sign_with
 x86_64-unknown-none 1 ed25519 Point::multiply
 x86_64-unknown-none 0 p256 EcPoint::add
 x86_64-unknown-none 0 p256 EcPoint::from_x
@@ -42,6 +49,9 @@ x86_64-unknown-none 1 p256 EcPoint::multiply
 x86_64-unknown-none 0 p256 Fp::from_bytes_masked
 x86_64-unknown-none 1 p256 Fp::pow
 x86_64-unknown-none 0 p256 Scalar::add
+x86_64-unknown-none 1 p256 Scalar::invert
+x86_64-unknown-none 0 p256 Scalar::is_zero
+x86_64-unknown-none 0 p256 Scalar::mul
 x86_64-unknown-none 0 p256 map_to_curve
 x86_64-unknown-none 2 scalar25519::reduce
 x86_64-unknown-none 1 x25519::x25519

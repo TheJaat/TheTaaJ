@@ -56,6 +56,11 @@ FUNCTIONS = {
     "p256 Fp::from_bytes_masked": "17from_bytes_masked",
     "p256 Scalar::add": "Scalar3add",
     "p256 map_to_curve": "12map_to_curve",
+    "ecdsa sign_with": "9sign_with",
+    "ecdsa Nonces::next": "6Nonces4next",
+    "p256 Scalar::invert": "Scalar6invert",
+    "p256 Scalar::mul": "Scalar3mul",
+    "p256 Scalar::is_zero": "Scalar7is_zero",
 }
 
 CONDITIONAL = {

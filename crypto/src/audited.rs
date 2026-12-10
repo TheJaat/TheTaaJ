@@ -9,6 +9,7 @@
 //! | SHA-512, HMAC-SHA-512, HKDF-SHA-512, BLAKE2b, ChaCha20-Poly1305, X25519, Ed25519, Argon2id | Monocypher |
 //! | P-256 (multiplying a point by a scalar) | BearSSL (`ec_p256_m31`) |
 //! | RSA PKCS #1 v1.5, ECDSA P-256 and P-384 checked | BearSSL (`rsa_i31`, `ecdsa_i31` over `ec_p256_m31` and `ec_prime_i31`); the DER of ECDSA's signature read by ours |
+//! | ECDSA P-256 signed (RFC 6979) | BearSSL (`ecdsa_i31_sign_raw`, `hmac_drbg`) |
 //! | RSA-PSS checked | BearSSL's RSA (`rsa_i31_public`), the PSS block read by ours (BearSSL 0.6 has none) |
 //! | BLAKE2s | neither: `Error::Unsupported` |
 //!
@@ -41,6 +42,7 @@ extern "C" {
     fn __taaj_audited_rsa_public(x: *mut u8, length: usize, n: *const u8, n_length: usize, e: *const u8, e_length: usize) -> i32;
     fn __taaj_audited_ecdsa_p256_vrfy(hash: *const u8, hash_length: usize, point: *const u8, signature: *const u8) -> i32;
     fn __taaj_audited_ecdsa_p384_vrfy(hash: *const u8, hash_length: usize, point: *const u8, signature: *const u8) -> i32;
+    fn __taaj_audited_ecdsa_p256_sign(signature: *mut u8, key: *const u8, hash: *const u8, which: i32) -> usize;
     fn __taaj_audited_ed25519_public(out: *mut u8, seed: *const u8);
     fn __taaj_audited_ed25519_sign(signature: *mut u8, seed: *const u8, message: *const u8, length: usize);
     fn __taaj_audited_ed25519_verify(signature: *const u8, public: *const u8, message: *const u8, length: usize) -> i32;
@@ -282,6 +284,27 @@ impl Suite for Audited {
             Ok(())
         } else {
             Err(Error::Forged)
+        }
+    }
+    fn ecdsa_p256_sign(private: &[u8; 32], hashed: &[u8], digest: crate::rsa::Digest) -> Result<[u8; 64], Error> {
+        // Ours decides which keys and hashes are allowed, so both suites
+        // refuse the same; BearSSL signs.
+        if hashed.len() != digest.length() {
+            return Err(Error::Parameters);
+        }
+        crate::p256::Scalar::from_bytes(private).filter(|d| !d.is_zero()).ok_or(Error::BadKey)?;
+        let which = match digest {
+            crate::rsa::Digest::Sha256 => 0,
+            crate::rsa::Digest::Sha384 => 1,
+            crate::rsa::Digest::Sha512 => 2,
+        };
+        let mut signature = [0u8; 64];
+        // SAFETY: see above; the hash is `digest`'s length, as BearSSL reads it.
+        let length = unsafe { __taaj_audited_ecdsa_p256_sign(signature.as_mut_ptr(), private.as_ptr(), hashed.as_ptr(), which) };
+        if length == 64 {
+            Ok(signature)
+        } else {
+            Err(Error::BadKey)
         }
     }
     fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
