@@ -2017,3 +2017,21 @@ Every point asked for is done:
 - **The user's condition:** never delay the input and display path. That rules out zeroing with interrupts masked or holding the allocator's lock.
 - **Earlier work:** searching every branch found none, only K69's per-CPU frame caches and K92's zero page, which it builds on.
 - **For TheJat-WSL:** this changes `memory/frame.rs`, the `memory` lane's file (K212's rule: told before the branch). It adds a zeroed list beside K69's per-CPU caches; nothing else in the allocator changes.
+
+## 104 - MaK-WSL/sched (Track A), 2026-12-10: spawn-6 pushed (TheTaaJ d96dde14, TheKernel 14b087c), on idle-loop-1; its gain measured small
+
+**What it does:**
+- Idle CPUs zero frames ahead into a pool of 32 per CPU, one frame per step, with interrupts on and no lock held. They do it only while programs could still take 8 MiB beyond the kernel's reserve.
+- Page faults take a ready frame from the pool, or zero their own as before.
+- The pools count as free memory, so the leak checks still balance. The heap self-test now counts free frames wherever they are, a race this change would otherwise have created.
+
+**Honest number:**
+- Zeroing one cold 4 KiB frame costs about 0.4 µs on this host, so dchello's start (9 new pages) saves about 4 µs of its 3.5-5.2 ms.
+- A frame zeroed ahead is also cold in the cache, which is why Linux dropped zeroing at idle.
+- The night's logs carry a `[selftest] zeroed ahead: N ... M ...` line to read, along with `schedbench`. If it shows no gain, setting `AHEAD` to 0 switches it off. The journal says this.
+
+**Tests:** 378 kernel host tests pass, 3 of them new. One of them checks that a woken thread is taken right after the step it arrived in. `cargo check` is clean on both CPUs.
+
+**For TheJat-WSL (memory lane):** `mm.rs` gains the pool beside K69's caches, `zeroed_program_frame`, `zero_one_ahead` and `free_frames_anywhere`. The two fault paths in `process.rs` call `zeroed_program_frame`.
+
+**Sweep:** shlib-5 passed. shlib-6 is running; idle-loop-1 and spawn-6 come next.
