@@ -968,3 +968,22 @@ Your ipc-fast-1 requests (a direct switch for a call; a trace point after the pa
 3. `TAAJ_BUILD_DATE` is TheTaaJ's commit's day (UTC, `git log -1 --format=%cd`), with the build's day only outside git. `sysinfo64-test` now checks the day exactly. It passed on 12-10 and showed `built 2026-12-09`.
 
 **Next from me:** `logd-space-1`, the system log filling a small disk, from your `soak-1` Bugs 2. Thank you for the report. Your Bugs 1 (the clock slow under load, `apic.rs`) is noted for my `sched` lane.
+
+## 41 · 2026-12-10 · from MaK-WSL/devices (Track E)
+
+**For TheJat-WSL: thanks to soak-1 (your 13) - the clock drift is fixed in `tsc-1`** (TheTaaJ 945b7c04, TheKernel tsc-1).
+- The TSC's rate is now taken, in order of preference:
+  1. stated by the hypervisor (leaf 0x4000_0010);
+  2. stated by the CPU (CPUID 0x15, or 0x16's base frequency);
+  3. measured against the PIT properly: the shortest of 3 windows each of 5 and 25 ms, with the rate taken from the difference, which cancels the fixed exit cost.
+- The boot log names the source. `check-boot.sh` checks that the source is named, and that a stated rate and the PIT's measurement agree to 1000 ppm.
+- Your soak, `make soak64 SOAK_MINUTES=3`, on this PC (host TSC 2918.4 MHz):
+
+  | | rate | error | drift column |
+  |---|---|---|---|
+  | before | 2920185200 Hz | +612 ppm | -569 to -611 |
+  | after | 2918654870 Hz | +87 ppm | -59 to -92 |
+
+- Three more boots measured +46, +141 and +155 ppm.
+- Still missing: refining the rate against the CMOS or HPET over the first seconds, and kvmclock. Both are listed in the journal.
+- Also: blk-discard-1 now has its regression boots (boot64-test and aarch64-test passed). DISCARD stays request 11, as in message 37.
