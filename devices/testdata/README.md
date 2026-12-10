@@ -38,3 +38,9 @@ For `acpi_cstate` (cst-1): a processor `\_SB.CPX0` (ACPI0007) whose
 port 0x415):
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-cstates.aml --cst 1
+
+For `acpi_pstate` (pss-1): the same processor with `_PCT` (both
+registers Intel's fixed hardware, the MSRs), `_PSS` at 2400, 1800 and
+800 MHz, and a `_PPC` method returning 1:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-pstates.aml --pss 1
