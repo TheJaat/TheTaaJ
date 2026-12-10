@@ -1423,6 +1423,7 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | Japanese input (ime-4) | Romaji to kana by a table and the n and doubled-consonant rules, the kana committed (hiragana, or katakana by F7 or Ctrl+K) | Kanji now: a dictionary of readings to kanji is large (SKK's or Mozc's), a later step. Kana keys (the JIS kana layout): few type on it, and it needs a Japanese keyboard's extra keys |
 | Touchscreens (touch-1) | The drivers say only where fingers are (one frame form for every touchscreen); the display reads gestures from them in one place and makes pointer reports, taken as a mouse's | Gestures in each driver: virtio's and USB's touchscreens would behave differently, and the thresholds would be in two places. A pointer path of its own for touch: everything a pointer does (drags, the window manager, the wheel) would be done twice |
 | The screen reader's order (reader-queue-1) | The display's own words first, never cut off by a window's text, which waits for them; newer text of the same kind still cuts off older | One queue saying everything in order: a reader that is behind says what the user has already left. Newest-cuts-off for everything (as before): a window's line drowned the display's "Window: ...", and the user did not know where they were |
+| More keyboard layouts (layouts-1) | UK, Spanish and Italian as Linux's xkb has them, three levels (plain, Shift, AltGr), on the same 87-key tables and dead keys as German and French | Windows' variants (Italian's { } on AltGr+Shift, the UK's AltGr vowels): a fourth level for rare signs; xkb's is what a Linux user of these keyboards already knows. A layout file read at run time: the tables are small, checked by host tests, and the display must not wait on the disk |
 
 ### See it work
 
@@ -1608,6 +1609,13 @@ The display waits for messages *or* the next repeat, with the deadline wait from
 ```
 
 **German and French** (desktop-5, K234). The layouts' tables are characters, not ASCII bytes, and reach the ISO keyboards' extra key (scancode 0x56). `de` (QWERTZ) and `fr` (AZERTY) have a third layer, **AltGr** (the right Alt, which on those layouts makes characters instead of being an Alt): AltGr+Q is `@` on a German keyboard. **Dead keys** (keys that make no character but mark the next one) are combining marks in the tables: the decoder keeps the mark and `input::compose` joins it with the next letter (^ then e is ê), a space makes the accent alone, and anything else comes as it is. `display layout de` or `fr` chooses them.
+
+**The UK, Spain and Italy** (layouts-1, K234), on the same tables, as Linux's xkb has them:
+- **`uk`:** £ on Shift+3, `"` and `@` swapped from the US's, `#` `~` beside Enter, `\` `|` on the ISO key, and AltGr+4 for €. The right Alt is AltGr, as on every UK keyboard.
+- **`es`:** ñ, ç, º and ¡ on their own keys, and ¿ ª with Shift. The dead keys are ` and ´, then ^ and ¨ with Shift, and ~ on AltGr: ´ then a is á, and AltGr+¡ then n is ñ. AltGr gives `|` `@` `#` `~` `€` `[` `]` `{` `}` `\`.
+- **`it`:** è ò à ù ì on their own keys, and é ç ° § with Shift. AltGr gives `[` `]` on è and +, `@` `#` on ò and à, `{` `[` `]` `}` on 7 to 0, and €. It has no dead keys.
+
+xkb's fourth level, AltGr with Shift, is not kept: these layouts need it only for rare signs. `search` offers "keyboard uk", "es" and "it".
 
 ### Why this way
 
