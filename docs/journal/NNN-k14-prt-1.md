@@ -85,7 +85,14 @@ No boot can use the route yet: that is step 2.
 
 ## Bugs
 
-None found: nothing has run at boot yet.
+No bug found at boot: nothing has run at boot yet. One found by the host tests.
+
+1. **The branch's host tests did not build: its kernel and its TheTaaJ commits came from different bases.**
+   - Evidence: the sweep of 2026-12-10 (`make kernel64-test` on each branch's tip) failed `fileserver`'s tests: "missing field `wakeups` in initializer of `abi::ProcessEntry`" (`fileserver/src/proc.rs`), on both k14-prt-1 and k14-prt-2.
+   - Cause: the kernel commit is built on ec-1's kernel, which has power-2's `ProcessEntry::wakeups`. But the TheTaaJ side was never merged with ec-1's TheTaaJ, so `fileserver` still made a `ProcessEntry` without it.
+   - Fix: origin/ec-1 merged into the branch. One conflict, `idl/abi.lock`: ec-1 made the power protocol version 2 (its Description grew), while this branch had added `Route` and `Routed` under version 1. Resolved by taking ec-1's lock and running `tools/idl generate`, which writes the two lines as `power 2 Route 4 ...` and `power 2 Routed reply ...`. The code generated from the IDL is unchanged; only the version in those two lock lines moved from 1 to 2. `idl check` passes.
+   - TheJat-WSL said yes to the two lines (mailbox 15) under version 1; they are told of the move (mailbox).
+   - Proof: `make kernel64-test` on the merged tree: exit 0, 79 test runs passed (2026-12-10).
 
 ## What is still missing
 

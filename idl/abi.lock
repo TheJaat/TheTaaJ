@@ -220,5 +220,11 @@ files 1 Attrs 26 name:text8 number:u64 data:bytes &answer
 files 1 AttrRead 27 name:text8 number:u64 data:bytes &answer
 files 1 AttrWrite 28 name:text8 number:u64 data:bytes &answer
 files 1 AttrRemove 29 name:text8 number:u64 data:bytes &answer
-power 1 Route 4 bus:u8 device:u8 pin:u8
-power 1 Routed reply route:u64
+power 2 Version 0 version:u16 &answer
+power 2 Off 1
+power 2 Reset 2
+power 2 Button 3
+power 2 Failed reply why:text
+power 2 Description reply kind:u8 dsdt:u64 dsdt_length:u32 pm1a_control:u16 pm1b_control:u16 pm1_control_length:u8 smi_command:u16 acpi_enable:u8 reset_port:u16 reset_value:u8 reset_from_fadt:u8 pm1a_event:u16 pm1b_event:u16 pm1_event_length:u8 sci:u16 ssdts:u8 ec_data:u16 ec_command:u16
+power 2 Route 4 bus:u8 device:u8 pin:u8
+power 2 Routed reply route:u64
