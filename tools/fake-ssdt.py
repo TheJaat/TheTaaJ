@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -13,7 +13,15 @@ chooses them by making the table:
               with _STA/_ON/_OFF over a name (FONN) the test can see
               through the log;
   \\_SB.BAT0   a battery (PNP0C0A): _STA, _BIF, _BST (mWh, mW);
-  \\_SB.ADP0   an AC adapter (ACPI0003): _PSR.
+  \\_SB.ADP0   an AC adapter (ACPI0003): _PSR;
+  \\_SB.EC0    with --ec (ec-1): an embedded controller (PNP0C09), _CRS
+              ports 0x62/0x66, _GPE 0x17, an EmbeddedControl region
+              ECOR with fields TMPC (byte 0: degrees Celsius) and BRMC
+              (bytes 2-3: the battery's remaining mWh), _REG (stores its
+              second argument in ECOK), _Q50 (stores 1 in QHIT). With
+              --ec, the zone's _TMP is a method reading TMPC (--tmp is
+              then not needed), and the battery's _BST its remaining
+              capacity from BRMC.
 
 Hand-assembled AML (no iasl on these machines): the encodings are
 ACPI 6.5's section 20.2. Also used to make the host tests' tables
@@ -139,17 +147,69 @@ def table(body, oem_table=b"TAAJFAKE"):
     return bytes(data)
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None):
+def region(n, space, offset, length):
+    return b"\x5B\x80" + namestring(n) + bytes([space]) + integer(offset) + integer(length)
+
+
+def field(region_name, flags, fields):
+    # Named fields (a NameSeg and its width in bits, PkgLength-coded
+    # without counting itself) and reserved gaps (0x00, then the bits).
+    body = namestring(region_name) + bytes([flags])
+    for n, bits in fields:
+        assert bits < 0x40
+        body += (b"\x00" if n is None else seg(n)) + bytes([bits])
+    return b"\x5B\x81" + pkg_length(len(body)) + body
+
+
+def buffer(data):
+    body = integer(len(data)) + data
+    return b"\x11" + pkg_length(len(body)) + body
+
+
+def io_port(port):
+    # IO (Decode16, port, port, 0, 1): a small descriptor, type 8.
+    return bytes([0x47, 0x01]) + struct.pack("<HH", port, port) + bytes([0x00, 0x01])
+
+
+EMBEDDED_CONTROL = 3
+ARG1 = b"\x69"
+
+
+def add(a, b):
+    return b"\x72" + a + b + b"\x00"
+
+
+def multiply(a, b):
+    return b"\x77" + a + b + b"\x00"
+
+
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None):
     sb = b""
     tz = b""
-    if tmp is not None:
+    if ec:
+        sb += device("EC0", name("_HID", eisa_id("PNP0C09"))
+                     + name("_CRS", buffer(io_port(0x62) + io_port(0x66) + b"\x79\x00"))
+                     + name("_GPE", integer(0x17))
+                     + name("ECOK", integer(0))
+                     + name("QHIT", integer(0))
+                     + region("ECOR", EMBEDDED_CONTROL, 0, 0xFF)
+                     # ByteAcc (1), Lock (0x10), Preserve.
+                     + field("ECOR", 0x11, [("TMPC", 8), (None, 8), ("BRMC", 16)])
+                     + method("_REG", 2, store(ARG1, "ECOK"))
+                     + method("_Q50", 0, store(integer(1), "QHIT")))
+    if tmp is not None or ec:
         sb += power_resource("PFAN", 0, 0,
                              name("FONN", integer(0))
                              + method("_STA", 0, ret(namestring("FONN")))
                              + method("_ON", 0, store(integer(1), "FONN"))
                              + method("_OFF", 0, store(integer(0), "FONN")))
         sb += device("FAN0", name("_HID", eisa_id("PNP0C0B")) + name("_PR0", package([namestring("\\_SB.PFAN")])))
-        zone = name("_TMP", dk(tmp)) + name("_TSP", integer(100))
+        if ec:
+            # Celsius from the EC, into tenths of a kelvin.
+            temperature = method("_TMP", 0, ret(add(multiply(namestring("\\_SB.EC0.TMPC"), integer(10)), integer(2732))))
+        else:
+            temperature = name("_TMP", dk(tmp))
+        zone = temperature + name("_TSP", integer(100))
         if crt is not None:
             zone += name("_CRT", dk(crt))
         if psv is not None:
@@ -161,8 +221,17 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None):
         state, remaining, full, rate = battery
         bif = package([integer(0), integer(50000), integer(full), integer(1), integer(11100), integer(full // 10), integer(full // 20),
                        integer(1), integer(1), string("FAKE1"), string("0001"), string("LION"), string("TheTaaJ")])
-        bst = package([integer(state), integer(rate), integer(remaining), integer(11100)])
-        sb += device("BAT0", name("_HID", eisa_id("PNP0C0A")) + name("_UID", integer(1)) + name("_STA", integer(0x1F)) + name("_BIF", bif) + name("_BST", bst))
+        if ec:
+            # _BST as firmware writes it: a package whose remaining
+            # capacity is stored from the EC at each call - Store
+            # (\_SB.EC0.BRMC, Index (PBST, 2)); Return (PBST). (A name
+            # inside a Package is a reference, not read.)
+            index = b"\x88" + namestring("PBST") + integer(2) + b"\x00"
+            bst = (name("PBST", package([integer(state), integer(rate), integer(0), integer(11100)]))
+                   + method("_BST", 0, b"\x70" + namestring("\\_SB.EC0.BRMC") + index + ret(namestring("PBST"))))
+        else:
+            bst = name("_BST", package([integer(state), integer(rate), integer(remaining), integer(11100)]))
+        sb += device("BAT0", name("_HID", eisa_id("PNP0C0A")) + name("_UID", integer(1)) + name("_STA", integer(0x1F)) + name("_BIF", bif) + bst)
     if ac is not None:
         sb += device("ADP0", name("_HID", string("ACPI0003")) + name("_PSR", integer(ac)))
     body = (scope("\\_SB", sb) if sb else b"") + tz
@@ -181,6 +250,8 @@ def main(argv):
             kw["battery"] = tuple(int(x) for x in v.split(","))
         elif k == "--ac":
             kw["ac"] = int(v)
+        elif k == "--ec":
+            kw["ec"] = int(v)
         else:
             kw[k[2:]] = float(v)
     with open(out, "wb") as f:

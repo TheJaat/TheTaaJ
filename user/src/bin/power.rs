@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_battery, acpi_thermal};
+use devices::{acpi_battery, acpi_ec, acpi_thermal};
 use taaj::{println, Handle};
 
 extern crate alloc;
@@ -97,35 +97,53 @@ struct Firmware {
     /// The batteries as last logged, so that a change is logged once.
     seen: alloc::vec::Vec<acpi_battery::Battery>,
     looked: bool,
+    /// The interpreter's host: the EC, if one answers (ec-1).
+    machine: Machine,
+    /// The EC device's path, when it is used: its `_Qxx` events run.
+    ec: Option<alloc::string::String>,
+    /// Its death said (once).
+    ec_dead_said: bool,
 }
 
-/// The machine as the interpreter sees it: nothing yet. A region's read
-/// or write is refused, so a method that needs the hardware fails (and
-/// says so) - the thermal zones of firmware that computes them from the
-/// embedded controller or the chipset's registers need a host with
-/// those handles (a next step: K243's journal). Tables that give values
-/// - and the tests' - work.
-struct NoMachine;
+/// The EC's two ports (ec-1), as `acpi_ec` drives them: enabled at
+/// start with the rest of the kernel's port handles.
+struct EcPorts;
 
-impl aml::Host for NoMachine {
-    fn read(&mut self, space: u8, _: u64, _: u8) -> Result<u64, aml::Error> {
-        Err(aml::Error::Host(space))
+impl acpi_ec::Ports for EcPorts {
+    fn inb(&mut self, port: u16) -> u8 {
+        // SAFETY: the EC's data or status port, enabled at start;
+        // reading data takes the byte the protocol is waiting for.
+        #[cfg(target_arch = "x86_64")]
+        return unsafe { taaj::port::in8(port) };
+        #[cfg(not(target_arch = "x86_64"))]
+        return { let _ = port; 0xFF };
     }
-    fn write(&mut self, space: u8, _: u64, _: u8, _: u64) -> Result<(), aml::Error> {
-        Err(aml::Error::Host(space))
+    fn outb(&mut self, port: u16, value: u8) {
+        // SAFETY: as for inb; the protocol's bytes.
+        #[cfg(target_arch = "x86_64")]
+        unsafe { taaj::port::out8(port, value) };
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (port, value);
     }
 }
+
+/// The machine as the interpreter sees it: `EmbeddedControl` regions
+/// through the EC when there is one (ec-1); every other space refused,
+/// so a method that needs other hardware (the chipset's registers,
+/// SMBus) fails and says so.
+type Machine = acpi_ec::Board<EcPorts>;
 
 /// How often the thermal zones, batteries and adapters are read: every 2 s.
 const LOOK_TICKS: u64 = 200;
 
 impl Firmware {
     /// The tables (the DSDT first) loaded; None if none loads.
-    fn load(tables: &[&[u8]]) -> Option<Firmware> {
+    fn load(tables: &[&[u8]], ec_ports: Option<(u16, u16)>) -> Option<Firmware> {
         let mut aml = aml::Interpreter::new();
+        let mut machine = Machine { ec: None, ports: EcPorts };
         let mut loaded = 0;
         for (i, table) in tables.iter().enumerate() {
-            match aml.load(table, &mut NoMachine) {
+            match aml.load(table, &mut machine) {
                 Ok(()) => {
                     println!("[power] ACPI: {} loaded ({} bytes)", core::str::from_utf8(table.get(..4).unwrap_or(b"????")).unwrap_or("?"), table.len());
                     loaded += 1;
@@ -140,15 +158,81 @@ impl Firmware {
         if loaded == 0 {
             return None;
         }
+        let ec = ec_ports.and_then(|ports| Self::connect_ec(&mut aml, &mut machine, ports));
         let zones = acpi_thermal::zones(&aml).into_iter().map(|z| (z, acpi_thermal::Policy::default())).collect();
-        let batteries = acpi_battery::batteries(&mut aml, &mut NoMachine);
-        let adapters = acpi_battery::adapters(&mut aml, &mut NoMachine);
-        Some(Firmware { aml, zones, batteries, adapters, on_battery: None, seen: alloc::vec::Vec::new(), looked: false })
+        let batteries = acpi_battery::batteries(&mut aml, &mut machine);
+        let adapters = acpi_battery::adapters(&mut aml, &mut machine);
+        Some(Firmware { aml, zones, batteries, adapters, on_battery: None, seen: alloc::vec::Vec::new(), looked: false, machine, ec, ec_dead_said: false })
+    }
+
+    /// The EC (ec-1) at the ports the kernel handed, if the namespace's
+    /// PNP0C09 device names the same ones (`_CRS`) and something
+    /// answers there; then `_REG`, so the firmware knows its regions
+    /// work. Its path, or None (and why, said).
+    fn connect_ec(aml: &mut aml::Interpreter, machine: &mut Machine, (data, command): (u16, u16)) -> Option<alloc::string::String> {
+        let Some((path, crs)) = acpi_ec::find(aml, machine) else {
+            println!("[power] EC: ports {data:#x}/{command:#x} handed, but no PNP0C09 device in the namespace - not used");
+            return None;
+        };
+        if let Some((d, c)) = crs.filter(|&p| p != (data, command)) {
+            println!("[power] EC {path}: its _CRS names {d:#x}/{c:#x}, not the ports handed ({data:#x}/{command:#x}) - not used");
+            return None;
+        }
+        let mut ec = acpi_ec::Ec::new(data, command);
+        let status = match ec.probe(&mut machine.ports) {
+            Ok(status) => status,
+            Err(status) => {
+                println!("[power] EC {path} at {data:#x}/{command:#x}: nothing answers (status {status:#x}) - its regions are not read");
+                return None;
+            }
+        };
+        machine.ec = Some(ec);
+        let reg = match acpi_ec::connect(aml, &path, machine) {
+            Ok(true) => alloc::string::String::from("; _REG run"),
+            Ok(false) => alloc::string::String::from("; no _REG"),
+            Err(error) => alloc::format!("; _REG failed ({error:?})"),
+        };
+        println!("[power] EC {path} at {data:#x}/{command:#x}: status {status:#x}, its regions read through it{reg}");
+        Some(path)
+    }
+
+    /// The EC's events (ec-1): while SCI_EVT says one waits, its query
+    /// number read and the firmware's `_Qxx` run - the lid, a hot key,
+    /// a battery plugged in. Polled here, every LOOK_TICKS: the SCI's
+    /// GPE is not routed yet (ec-1's journal). At most 8 a look, so a
+    /// stuck SCI_EVT cannot hold `power`.
+    fn look_at_events(&mut self) {
+        let Some(path) = self.ec.clone() else { return };
+        for _ in 0..8 {
+            let acpi_ec::Board { ec, ports } = &mut self.machine;
+            let Some(ec) = ec.as_mut() else { return };
+            let q = match ec.query(ports) {
+                Ok(Some(q)) => q,
+                Ok(None) => break,
+                Err(error) => {
+                    println!("[power] EC {path}: a query failed ({error:?})");
+                    break;
+                }
+            };
+            let method = acpi_ec::query_method(&path, q);
+            if self.aml.get(&method).is_none() {
+                println!("[power] EC {path}: event {q:#04x}, and no {method} to run");
+                continue;
+            }
+            match self.aml.evaluate(&method, &[], &mut self.machine) {
+                Ok(_) => println!("[power] EC {path}: event {q:#04x} - {method} run"),
+                Err(error) => println!("[power] EC {path}: event {q:#04x} - {method} failed ({error:?})"),
+            }
+        }
+        if self.machine.ec.as_ref().is_some_and(|ec| ec.is_dead()) && !self.ec_dead_said {
+            self.ec_dead_said = true;
+            println!("[power] EC {path}: no answer {} times running - taken for dead, its regions no longer read", acpi_ec::FAILS_MAX);
+        }
     }
 
     /// Anything to read every LOOK_TICKS.
     fn watching(&self) -> bool {
-        !self.zones.is_empty() || !self.batteries.is_empty() || !self.adapters.is_empty()
+        !self.zones.is_empty() || !self.batteries.is_empty() || !self.adapters.is_empty() || self.ec.is_some()
     }
 
     /// The batteries and adapters read (battery-1): a battery's state
@@ -157,8 +241,8 @@ impl Firmware {
     /// the source when it changes - under `profile auto` it then holds
     /// the saver on battery (energy::effective).
     fn look_at_batteries(&mut self, system: Option<Handle>) {
-        let read: alloc::vec::Vec<_> = self.batteries.iter().map(|b| acpi_battery::read(&mut self.aml, b, &mut NoMachine)).collect();
-        let online: alloc::vec::Vec<_> = self.adapters.iter().map(|a| acpi_battery::online(&mut self.aml, a, &mut NoMachine)).collect();
+        let read: alloc::vec::Vec<_> = self.batteries.iter().map(|b| acpi_battery::read(&mut self.aml, b, &mut self.machine)).collect();
+        let online: alloc::vec::Vec<_> = self.adapters.iter().map(|a| acpi_battery::online(&mut self.aml, a, &mut self.machine)).collect();
         for (n, b) in read.iter().enumerate() {
             let step = |b: &acpi_battery::Battery| (b.present, b.state, b.percent().map(|p| p / 5));
             if self.seen.get(n).is_some_and(|old| step(old) == step(b)) {
@@ -209,11 +293,12 @@ impl Firmware {
     /// power button does, so the system stops cleanly.
     fn look(&mut self, requests: Handle, system: Option<Handle>) {
         use acpi_thermal::{celsius, Action};
+        self.look_at_events();
         self.look_at_batteries(system);
         let first = !self.looked;
         self.looked = true;
         for (path, policy) in self.zones.iter_mut() {
-            let zone = acpi_thermal::read(&mut self.aml, path, &mut NoMachine);
+            let zone = acpi_thermal::read(&mut self.aml, path, &mut self.machine);
             let Some(t) = zone.temperature else {
                 if first {
                     println!("[power] thermal: {path}: its temperature cannot be read (_TMP)");
@@ -244,7 +329,7 @@ impl Firmware {
                             if done { "" } else { " (not done: no system handle)" }
                         );
                     }
-                    Action::Fan(device, on) => match acpi_thermal::set_fan(&mut self.aml, &device, on, &mut NoMachine) {
+                    Action::Fan(device, on) => match acpi_thermal::set_fan(&mut self.aml, &device, on, &mut self.machine) {
                         Ok(ran) => println!("[power] thermal: {path} at {} °C - fan {device} {} ({ran})", celsius(t), if on { "on" } else { "off" }),
                         Err(error) => println!("[power] thermal: fan {device} could not be switched {} ({error:?})", if on { "on" } else { "off" }),
                     },
@@ -328,7 +413,8 @@ fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmw
             }
         }
     }
-    let firmware = Firmware::load(&tables);
+    let ec_ports = (info.ec_data != 0).then_some((info.ec_data, info.ec_command));
+    let firmware = Firmware::load(&tables, ec_ports);
     let button = sci.and_then(|line| arm_button(info, &controls).map(|events| (events, line)));
     Ok((Way::Acpi(controls, types, button), firmware))
 }

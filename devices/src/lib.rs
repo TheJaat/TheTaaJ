@@ -25,6 +25,7 @@ extern crate alloc;
 
 pub mod power;
 pub mod acpi_battery;
+pub mod acpi_ec;
 pub mod acpi_thermal;
 
 /// What a driver is to the rest of the system: the service it stands
