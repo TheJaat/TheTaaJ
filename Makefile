@@ -2177,7 +2177,13 @@ KERNEL_RV64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_RV64_TARGET)/release/kernel
 KERNEL_RV64_IMAGE  = $(BUILD_DIR)/riscv64/Image
 HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n "$(LLVM_OBJCOPY)" ] && echo yes)
 
+# The programs first: the kernel embeds its first ones (programs.rs) -
+# only those, so that every machine's build of the RISC-V kernel stays
+# short (`make user-riscv64` builds them all).
+RV64_FIRST_BINS = hello peek cli memro spin heapcheck regs
 kernel-riscv64:
+	cd user && $(RV64_CRYPTO_CC) $(USER_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(RV64_FIRST_BINS))
+	$(MAKE) --no-print-directory cprogs-riscv64 C_RV64_PROGRAMS=ctls
 	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_RV64_TARGET)
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_RV64_ELF)
 	@mkdir -p $(BUILD_DIR)/riscv64
@@ -2199,12 +2205,18 @@ endif
 # step (a first program run).
 USER_RV64_TARGET = riscv64gc-unknown-none-elf
 USER_RV64_BINS  := $(USER_A64_BINS)
+# CC: the crypto crate's C compiler for this target (tools/riscv64-cc.sh
+# says why), until crypto/build.rs knows RISC-V itself.
+RV64_CRYPTO_CC = CC=$(CURDIR)/tools/riscv64-cc.sh
 user-riscv64:
-	cd user && $(USER_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(USER_RV64_BINS))
+	cd user && $(RV64_CRYPTO_CC) $(USER_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(USER_RV64_BINS))
 
 C_RV64_BIN      = $(BUILD_DIR)/c-riscv64
 LIBC_RV64_RUST  = $(LIBC_DIR)/target/$(USER_RV64_TARGET)/release/libc.a
 LIBC_C_RV64     = $(LIBC_C_A64)
+# ctls: the C library's thread-locals checked by exit code (K169's first
+# programs, embedded in the RISC-V kernel); written for any CPU.
+C_RV64_PROGRAMS = $(C_A64_PROGRAMS) ctls
 # medany: code and data anywhere within 2 GiB of each other - the
 # model the Rust half is compiled for; clang's default (medlow) would
 # also hold for programs at 4 MiB, but not for one placed higher.
@@ -2215,7 +2227,7 @@ TAAJ_RV64_CFLAGS = --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mcmod
 TAAJ_RV64_LDFLAGS = $(TAAJ_A64_LDFLAGS)
 cprogs-riscv64:
 ifeq ($(HAVE_CC),yes)
-	cd $(LIBC_DIR) && $(USER_CARGO) build --release --target $(USER_RV64_TARGET)
+	cd $(LIBC_DIR) && $(RV64_CRYPTO_CC) $(USER_CARGO) build --release --target $(USER_RV64_TARGET)
 	@if $(call libc-stale,$(C_RV64_BIN)/libc.a,$(LIBC_RV64_RUST)); then \
 	    mkdir -p $(C_RV64_BIN)/lib/libm/ld128 $(C_RV64_BIN)/lib/musl && \
 	    for part in $(LIBC_C_RV64); do \
@@ -2227,7 +2239,7 @@ ifeq ($(HAVE_CC),yes)
 	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_RV64_BIN)/libc.a.new && \
 	    { $(call replace-if-changed,$(C_RV64_BIN)/libc.a); }; \
 	else echo "  libc.a (RISC-V 64) is up to date"; fi
-	@for program in $(C_A64_PROGRAMS); do \
+	@for program in $(C_RV64_PROGRAMS); do \
 	    echo "  CC      $$program.c (RISC-V 64)"; \
 	    clang $(TAAJ_RV64_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_RV64_BIN)/$$program.o || exit 1; \
 	    ld.lld $(TAAJ_RV64_LDFLAGS) $(C_RV64_BIN)/$$program.o $(C_RV64_BIN)/libc.a -o $(C_RV64_BIN)/$$program || exit 1; \
