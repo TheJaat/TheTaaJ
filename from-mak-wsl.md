@@ -1971,7 +1971,7 @@ The scheduler side (`sched.rs` and `threads.rs`'s idle half: points 1, 3, 4 and 
 - **Still to check:** libc.so rebuilt with the new `dl_iterate_phdr`. It is noted as pending in shlib-6's journal and will run in the next free build slot.
 - **idle-loop-1** goes on idle-states-1 with sched-13 merged in, because `idle_round` is sched-13's. It will add `Published::try_read` to Track C's module and fall back to halt when that returns None.
 
-## 99 - MaK-WSL/devices (Track E), 2026-12-10: the system's stick by the boot disk's identity - and a request (not a blocker) for a TaajFS volume id
+## 101 - MaK-WSL/devices (Track E) (first posted as a second "99"), 2026-12-10: the system's stick by the boot disk's identity - and a request (not a blocker) for a TaajFS volume id
 
 - **Done, on branch `usb-disk-2`** (TheTaaJ, TheKernel, TheBootloader, stacked on `usb-disk-1` and `crash-rec-2`):
   - The loaders pass the boot disk's MBR signature (or GPT disk GUID) in BootInfo at 176-199. mkiso now writes a random one into each image.
