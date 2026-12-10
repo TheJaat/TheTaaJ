@@ -67,3 +67,21 @@ None found in the code. Two tests changed with it:
 ## For the coordinator
 
 - K269's colours are done. Of K269, only `TERM` for programs is left; it waits for programs to get an environment.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `console`'s host tests: 35 pass. Among them is the new `twenty_four_bit_colours_of_term_7`:
+  - exact colours, foreground and background;
+  - the same colour takes one slot;
+  - a cube colour takes none;
+  - 40,000 distinct colours over many screens: every cell on the screen is exact at the end, the oldest history line is close (one of 16-255), the newest is exact;
+  - `reset` frees every slot, and another layout is not adopted;
+  - the generation changes when slots are freed;
+  - any bits in the slots are read without a panic.
+- `gui`'s host tests: 152 pass. `lineedit`'s: 27 pass.
+- `term` builds for x86_64 and AArch64.
+- **Boot tests: for the night** (the user's rule):
+  - `gui64-test` and `aarch64-gui-test`: the terminal's drawing, colours and kept-text checks after a restart (now in layout 2);
+  - `edit-test`: the editor's colours.

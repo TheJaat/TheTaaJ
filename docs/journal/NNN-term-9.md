@@ -35,3 +35,17 @@ None found.
 ## For the coordinator
 
 - K271: every part of it is now built. A boot check comes with it for the night.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `gui`'s host tests: 153 pass. The new `the_keys_move_to_the_pane_that_way` builds a tab split three ways:
+  - left; on the right, top above a bottom that is split again;
+  - each direction from each pane, the edges, a pane not shown, and a single pane.
+- `term` builds for x86_64.
+- `kernel64/scripts/gui-test.sh` (TheKernel), after pane 3's `exit`, in tab 2's two panes:
+  - `ctrl-shift-right` must give pane 2 the keys;
+  - `ctrl-shift-left` must give them back to pane 1;
+  - a second `ctrl-shift-left` at the window's edge must log nothing more. It is checked as exactly one `pane 1 has the keys (Left)` line.
+- **Boot tests: for the night:** `gui64-test` and `aarch64-gui-test`.
