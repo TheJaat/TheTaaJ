@@ -297,7 +297,9 @@ struct Shell {
     /// `/bin` watched while colours are on (shell-13): when a program is
     /// added or taken away, the commands known are listed again - at the
     /// next key, not at each one (one wait that returns at once).
-    bin_watch: RefCell<Option<taaj::files::Watch>>,
+    /// COMMAND_DIRECTORIES' watches, while the colours are on (shell-13,
+    /// 15): each with its directory, "" the root.
+    command_watches: RefCell<Vec<(&'static str, taaj::files::Watch)>>,
     /// The file service again, by its read-only channel: what the shell
     /// itself uses - it only ever reads the programs it runs.
     look: Option<Files>,
@@ -824,17 +826,11 @@ impl Shell {
         // shell's, the language's and the programs on the disk -
         // Tab's list (`completions`).
         let commands = if highlight { self.completions("", true) } else { Vec::new() };
-        // /bin watched while the colours are on (shell-13), from the
-        // first prompt that has them; dropped (the watch ended) when
-        // they are turned off.
-        if highlight {
-            let mut watch = self.bin_watch.borrow_mut();
-            if watch.is_none() {
-                *watch = self.files.as_ref().and_then(|files| files.watch("bin").ok());
-            }
-        } else {
-            self.bin_watch.borrow_mut().take();
-        }
+        // The directories the commands come from - the root and /bin -
+        // watched while the colours are on (shell-13, 15), from the first
+        // prompt that has them; dropped (the watches ended) when they are
+        // turned off.
+        self.watch_commands(highlight);
         let mut editor = self.editor.borrow_mut();
         editor.set_colours(highlight, suggest, commands);
         // Syntax errors marked as typed (shell-12), with the colours: the
@@ -858,27 +854,64 @@ impl Shell {
         editor.begin(&prompt, columns);
     }
 
-    /// `/bin` changed since the commands known were listed (shell-13):
-    /// what its watch heard drained, the commands listed again and the
-    /// line's colours brought up to date. Called when the watch's channel
-    /// wakes the prompt's wait (`attend`): nothing is asked at a key, and
-    /// `/bin` is never listed but when it changed.
-    fn commands_changed(&self) {
-        let heard = {
-            let watch = self.bin_watch.borrow();
-            let Some(watch) = watch.as_ref() else { return };
-            let mut heard = 0;
-            // Drained: many programs put in at once are one listing.
-            while heard < 64 && watch.next(0).is_some() {
-                heard += 1;
+    /// COMMAND_DIRECTORIES watched (`on`), or their watches dropped: the
+    /// one place both are made (shell-13's /bin, shell-15's root). One
+    /// that cannot be watched (no file service, a read-only one that
+    /// refuses) is left out: its programs keep the colour they were
+    /// listed with until the next prompt.
+    fn watch_commands(&self, on: bool) {
+        let mut watches = self.command_watches.borrow_mut();
+        if !on {
+            watches.clear();
+            return;
+        }
+        if !watches.is_empty() {
+            return;
+        }
+        let Some(files) = self.files.as_ref() else { return };
+        for directory in lineedit::complete::COMMAND_DIRECTORIES {
+            if let Ok(watch) = files.watch(directory) {
+                watches.push((directory, watch));
             }
-            heard
-        };
-        if heard == 0 {
+        }
+    }
+
+    /// A directory the commands come from changed since they were listed
+    /// (shell-13, 15): what the watches heard drained, and if a name came
+    /// or went (`complete::changes_commands` - not the history written in
+    /// the root at each line), the commands listed again and the line's
+    /// colours brought up to date. Called when a watch's channel wakes
+    /// the prompt's wait (`attend`): nothing is asked at a key, and
+    /// nothing listed but when a name changed.
+    fn commands_changed(&self) {
+        use lineedit::complete::{changes_commands, Heard};
+        use taaj::files::Event;
+        let mut heard = 0;
+        let mut changed: Vec<&str> = Vec::new();
+        for (directory, watch) in self.command_watches.borrow().iter() {
+            // Drained: many programs put in at once are one listing.
+            let mut n = 0;
+            while n < 64 {
+                let Some(event) = watch.next(0) else { break };
+                n += 1;
+                let what = match &event {
+                    Event::Made(name) | Event::Removed(name) => Heard::Names(name, None),
+                    Event::Renamed(from, to) => Heard::Names(from, Some(to)),
+                    Event::Changed(_) => Heard::Changed,
+                    Event::Overflowed => Heard::Overflowed,
+                };
+                if changes_commands(what) && !changed.contains(directory) {
+                    changed.push(directory);
+                }
+            }
+            heard += n;
+        }
+        if changed.is_empty() {
             return;
         }
         let commands = self.completions("", true);
-        println!("[shell] /bin changed ({heard} events): {} commands known", commands.len());
+        let names: Vec<String> = changed.iter().map(|d| if d.is_empty() { String::from("the root") } else { alloc::format!("/{d}") }).collect();
+        println!("[shell] {} changed ({heard} events): {} commands known", names.join(" and "), commands.len());
         let mut out = Vec::new();
         self.editor.borrow_mut().set_commands(commands, &mut out);
         self.screen_only(&out);
@@ -941,7 +974,7 @@ impl Shell {
                     words.push(String::from(name));
                 }
             }
-            for directory in ["", "bin"] {
+            for directory in lineedit::complete::COMMAND_DIRECTORIES {
                 let _ = files.list(directory, |name, kind, _| {
                     if kind != Kind::Directory && name.starts_with(word) && !hidden(name, word) && words.len() < COMPLETIONS_MAX {
                         words.push(String::from(name));
@@ -2391,7 +2424,8 @@ impl Shell {
             /// This job's input channel, when its input is the
             /// keyboard: where the program says it wants a line.
             Asking(usize),
-            /// `/bin` changed (shell-13): the commands known listed again.
+            /// The root or /bin changed (shell-13, 15): the commands known
+            /// listed again.
             Bin,
         }
         let mut keys = Some(self.keys);
@@ -2475,12 +2509,13 @@ impl Shell {
             if let Some(keys) = keys {
                 watch(keys, Source::Keys);
             }
-            // At the prompt, with the colours on: /bin's watch, so that a
-            // program put in while a line is typed turns its name green
-            // at once (shell-13) - nothing is asked at each key.
+            // At the prompt, with the colours on: the root's and /bin's
+            // watches, so that a program put in while a line is typed
+            // turns its name green at once (shell-13, 15) - nothing is
+            // asked at each key.
             if until == Until::Key {
-                if let Some(bin) = self.bin_watch.borrow().as_ref() {
-                    watch(bin.channel(), Source::Bin);
+                for (_, directory) in self.command_watches.borrow().iter() {
+                    watch(directory.channel(), Source::Bin);
                 }
             }
             for (at, job) in jobs.iter().enumerate() {
@@ -3880,7 +3915,7 @@ fn main() -> i64 {
         // `> /dev/null`, `cat /proc/uptime` here mean what they mean
         // there.
         files: service("files").map(|files| with_mounts(Files::new(files), [("/tmp", service("tmp")), ("/dev", service("dev")), ("/proc", service("proc"))])),
-        bin_watch: RefCell::new(None),
+        command_watches: RefCell::new(Vec::new()),
         disk: service("disk.look").map(Disk::new),
         look: service("files.look").map(|look| with_mounts(Files::new(look), [("/tmp", service("tmp.look")), ("/dev", service("dev")), ("/proc", service("proc"))])),
         directory: RefCell::new(String::new()),

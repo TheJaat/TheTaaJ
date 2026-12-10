@@ -226,6 +226,36 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("setting", "1 list get set watch\n* none\n"),
 ];
 
+/// The directories the commands known are listed from (shell-13, 15):
+/// the root (where LLVM's tools go) and /bin - each watched while the
+/// colours are on, so a program put in either turns its name green.
+pub const COMMAND_DIRECTORIES: [&str; 2] = ["", "bin"];
+
+/// What a watch on one of COMMAND_DIRECTORIES heard (shell-15).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Heard<'a> {
+    /// A name made, removed, or renamed from one name to another.
+    Names(&'a str, Option<&'a str>),
+    /// A file's bytes or time changed: its name did not.
+    Changed,
+    /// Events were lost: anything may have changed.
+    Overflowed,
+}
+
+/// Whether what was heard may change the commands known (shell-15): a
+/// name came or went that is not hidden (a dot first, as the listing
+/// leaves out), or events were lost. A file's bytes changing never - the
+/// shell writes `.sh_history` in the root at each line, and that must not
+/// list the root again each time.
+pub fn changes_commands(heard: Heard) -> bool {
+    let shown = |name: &str| !name.is_empty() && !name.starts_with('.');
+    match heard {
+        Heard::Names(name, to) => shown(name) || to.is_some_and(shown),
+        Heard::Changed => false,
+        Heard::Overflowed => true,
+    }
+}
+
 /// The description `BUILT_IN` has for `program`.
 pub fn built_in(program: &str) -> Option<Spec> {
     BUILT_IN.iter().find(|(name, _)| *name == program).map(|(_, text)| Spec::parse(text))
@@ -626,5 +656,23 @@ mod tests {
         // A huge one is read to SPEC_LINES_MAX lines.
         let long: String = (0..1000).map(|n| alloc::format!("-o{n}\n")).collect();
         assert_eq!(Spec::parse(&long).options.len(), SPEC_LINES_MAX);
+    }
+}
+
+#[cfg(test)]
+mod heard_tests {
+    use super::*;
+
+    #[test]
+    fn only_names_coming_or_going_change_the_commands() {
+        assert!(changes_commands(Heard::Names("llc", None)));
+        assert!(changes_commands(Heard::Names("old", Some("new"))));
+        assert!(changes_commands(Heard::Names(".tmp", Some("tool"))), "renamed to a shown name");
+        assert!(changes_commands(Heard::Overflowed));
+        assert!(!changes_commands(Heard::Changed), "the history written at each line");
+        assert!(!changes_commands(Heard::Names(".sh_history", None)));
+        assert!(!changes_commands(Heard::Names(".a", Some(".b"))));
+        assert!(!changes_commands(Heard::Names("", None)), "the directory itself");
+        assert_eq!(COMMAND_DIRECTORIES, ["", "bin"]);
     }
 }
