@@ -262,8 +262,9 @@ impl Firmware {
 
     /// The firmware's Notifys since the last turn (cpu-notify-1): a
     /// processor's `_CST` changed (0x81) - read and handed to the kernel
-    /// again; its `_PPC` changed (0x80) - read and said again (handed
-    /// over with P-states' step 2). Everything recorded is taken.
+    /// again; its `_PPC` changed (0x80) - read, said and handed to the
+    /// kernel again with the new limit (pss-2). Everything recorded is
+    /// taken.
     fn on_notices(&mut self, system: Option<Handle>) {
         if self.aml.notified.is_empty() {
             return;
@@ -276,7 +277,7 @@ impl Firmware {
         }
         if asked.pstates {
             println!("[power] P-states: the firmware says the limit changed (Notify 0x80) - read again");
-            say_pstates(self);
+            say_pstates(self, system);
         }
     }
 
@@ -1177,16 +1178,32 @@ fn on_press(action: acpi_lid::Action, firmware: Option<&mut Firmware>, woke_at: 
 /// one's `_PSS`, `_PCT` and `_PPC`, read and said - only said: which
 /// speed a CPU runs at is a policy to agree with Track A before anything
 /// reaches the kernel. Processors with the same states are said once.
-fn say_pstates(f: &mut Firmware) {
+fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
     let mut without = 0;
     let mut said: alloc::vec::Vec<acpi_pstate::PStates> = alloc::vec::Vec::new();
+    let mut tables: alloc::vec::Vec<Result<(alloc::vec::Vec<u8>, u64), alloc::string::String>> = alloc::vec::Vec::new();
+    let mut software = false;
     for path in &cpus {
         match acpi_pstate::read(&mut f.aml, path, &mut f.machine) {
-            Some(Ok(states)) if said.contains(&states) => {}
             Some(Ok(states)) => {
-                println!("[power] P-states of {path}: {}", acpi_pstate::describe(&states));
-                said.push(states);
+                if !said.contains(&states) {
+                    println!("[power] P-states of {path}: {}", acpi_pstate::describe(&states));
+                    said.push(states.clone());
+                }
+                tables.push(acpi_pstate::kernel_table(&states));
+                // pss-2: a domain coordinated by software (SW_ALL,
+                // SW_ANY) needs one request for all its CPUs - a later
+                // step; a `_PSD` that cannot be read is treated so too.
+                match acpi_pstate::read_psd(&mut f.aml, path, &mut f.machine) {
+                    None => {}
+                    Some(Ok(d)) if d.per_cpu() => {}
+                    Some(Ok(_)) => software = true,
+                    Some(Err(why)) => {
+                        println!("[power] P-states of {path}: {why}");
+                        software = true;
+                    }
+                }
             }
             Some(Err(why)) => println!("[power] P-states of {path}: could not be read ({why})"),
             None => without += 1,
@@ -1194,6 +1211,32 @@ fn say_pstates(f: &mut Firmware) {
     }
     if without > 0 {
         println!("[power] P-states: {without} of {} processors have no _PSS", cpus.len());
+    }
+    // pss-2: handed to the kernel - one table for every CPU, the same
+    // in every processor's `_PSS`, coordinated by the hardware.
+    let Some(first) = tables.first() else { return };
+    let (table, limit) = match first {
+        Ok(t) => t,
+        Err(why) => {
+            println!("[power] P-states: not handed over - {why}");
+            return;
+        }
+    };
+    if tables.iter().any(|t| t != first) {
+        println!("[power] P-states: the processors' _PSS differ - none handed to the kernel (one table per CPU is a later step)");
+        return;
+    }
+    if software {
+        println!("[power] P-states: software-coordinated domains (_PSD) - a later step; not handed over");
+        return;
+    }
+    let Some(system) = system else { return };
+    match taaj::perf_states(system, table, *limit) {
+        Ok(n) if n & abi::perf::HWP != 0 => println!("[power] P-states: the CPU chooses its own speed (HWP) - _PSS not used; _PPC made its maximum (ratio {})", n & 0xFF),
+        Ok(n) => println!("[power] P-states: the kernel took {n} states for every CPU, the fastest allowed {limit}"),
+        Err(taaj::Error::NotFound) => println!("[power] P-states: not handed over - the kernel cannot set this CPU's speed (not Intel's EIST, or a virtual machine)"),
+        Err(taaj::Error::AccessDenied) => println!("[power] P-states: not handed over - power's system handle has no POWER right (power.service's grant)"),
+        Err(error) => println!("[power] P-states: the kernel refused them ({error:?})"),
     }
 }
 
@@ -1310,7 +1353,7 @@ fn main() -> i64 {
     // said. Using them is the kernel's idle loop's - the next step.
     if let Some(f) = firmware.as_mut() {
         say_cstates(f, system);
-        say_pstates(f);
+        say_pstates(f, system);
     }
     // What the lid and the button do (lid-setting-1, power-setting-2):
     // `power.lid` and `power.button` in settingsd, read now and watched -

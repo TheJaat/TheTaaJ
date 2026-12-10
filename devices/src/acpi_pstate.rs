@@ -19,6 +19,12 @@
 //! Everything here comes from the firmware and is not trusted: a package
 //! of the wrong shape is refused with why, numbers are clamped, and a
 //! `_PPC` past the last state is said as such (Linux then ignores it).
+//!
+//! pss-2 hands the table to the kernel (`call::PERF_STATES`):
+//! `kernel_table` makes abi::perf's entries of it - only for the CPU's
+//! MSRs, never a port - and `_PSD` (ACPI 6.5, 8.4.5.5) says whether the
+//! CPUs' requests are coordinated by the hardware (taken) or must be by
+//! software for a domain (a later step: not handed over).
 
 use alloc::format;
 use alloc::string::String;
@@ -130,6 +136,73 @@ pub fn read(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<Re
     Some(result)
 }
 
+/// `_PSD`'s coordination types.
+pub const SW_ALL: u64 = 0xFC;
+pub const SW_ANY: u64 = 0xFD;
+pub const HW_ALL: u64 = 0xFE;
+
+/// A processor's `_PSD`: its domain, how its CPUs' requests are
+/// coordinated, and how many CPUs the domain has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dependency {
+    pub domain: u64,
+    pub coordination: u64,
+    pub processors: u64,
+}
+
+impl Dependency {
+    /// Each CPU may ask for its own speed: the hardware coordinates.
+    pub fn per_cpu(&self) -> bool {
+        self.coordination == HW_ALL || self.processors <= 1
+    }
+}
+
+/// `_PSD`'s value: a package holding one package of five integers
+/// (entries 5, revision 0, domain, coordination type, processors).
+pub fn parse_psd(psd: &Object) -> Result<Dependency, &'static str> {
+    let Object::Package(outer) = psd else { return Err("_PSD is not a package") };
+    let Some(Object::Package(inner)) = outer.first() else { return Err("_PSD holds no package") };
+    let words: Vec<u64> = inner.iter().filter_map(|o| if let Object::Integer(n) = o { Some(*n) } else { None }).collect();
+    if inner.len() != 5 || words.len() != 5 || words[0] != 5 {
+        return Err("_PSD is not five integers");
+    }
+    if ![SW_ALL, SW_ANY, HW_ALL].contains(&words[3]) {
+        return Err("_PSD's coordination type is none of SW_ALL, SW_ANY, HW_ALL");
+    }
+    Ok(Dependency { domain: words[2], coordination: words[3], processors: words[4] })
+}
+
+/// Processor `path`'s `_PSD`: None if it has none (each CPU its own).
+pub fn read_psd(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<Result<Dependency, String>> {
+    let name = format!("{path}._PSD");
+    aml.get(&name)?;
+    Some(aml.evaluate(&name, &[], host).map_err(|e| format!("_PSD: {e:?}")).and_then(|v| parse_psd(&v).map_err(String::from)))
+}
+
+/// The table for `call::PERF_STATES`: abi::perf's entries, fastest
+/// first, and the limit (`_PPC`; one past the last is 0, as Linux
+/// ignores it). Refused, with why, where the kernel could not use it:
+/// a control register that is not the CPU's MSRs, more states than the
+/// ABI takes, a control value past 32 bits.
+pub fn kernel_table(p: &PStates) -> Result<(Vec<u8>, u64), String> {
+    use abi::perf::ENTRIES_MAX;
+    if p.control != Register::FixedHardware {
+        return Err(format!("control {} - not the kernel's to write", register_name(p.control)));
+    }
+    if p.states.len() > ENTRIES_MAX {
+        return Err(format!("{} states, more than the kernel takes ({ENTRIES_MAX})", p.states.len()));
+    }
+    let mut table = Vec::new();
+    for s in &p.states {
+        let control = u32::try_from(s.control).map_err(|_| format!("{} MHz: a control value past 32 bits", s.mhz))?;
+        for word in [s.mhz, control, s.latency_us, s.power_mw] {
+            table.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    let limit = if (p.limit as usize) < p.states.len() { p.limit } else { 0 };
+    Ok((table, limit))
+}
+
 fn register_name(r: Register) -> String {
     match r {
         Register::FixedHardware => String::from("the CPU's MSRs"),
@@ -226,6 +299,41 @@ mod tests {
             parse_pct(&Object::Package(vec![generic(SYSTEM_IO, 16, 0xB2), generic(3, 8, 0)])),
             Ok((Register::Io { port: 0xB2, bits: 16 }, Register::Unknown { space: 3 }))
         );
+    }
+
+    #[test]
+    fn the_kernels_table() {
+        let mut aml = Interpreter::new();
+        aml.load(PSTATES, &mut Nothing).unwrap();
+        let p = read(&mut aml, "\\_SB_.CPX0", &mut Nothing).unwrap().unwrap();
+        let (table, limit) = kernel_table(&p).unwrap();
+        assert_eq!((table.len(), limit), (3 * abi::perf::ENTRY_BYTES, 1));
+        assert_eq!(table[..16], [0x60, 0x09, 0, 0, 0x00, 0x18, 0, 0, 10, 0, 0, 0, 0xB8, 0x88, 0, 0], "2400 MHz, 0x1800, 10 us, 35000 mW");
+        let mut io = p.clone();
+        io.control = Register::Io { port: 0xB2, bits: 8 };
+        assert!(kernel_table(&io).unwrap_err().contains("not the kernel's"));
+        let mut many = p.clone();
+        many.states = vec![p.states[2]; abi::perf::ENTRIES_MAX + 1];
+        assert!(kernel_table(&many).is_err());
+        let mut wide = p.clone();
+        wide.states[0].control = 1 << 32;
+        assert!(kernel_table(&wide).is_err());
+        let mut past = p;
+        past.limit = 7;
+        assert_eq!(kernel_table(&past).unwrap().1, 0, "a _PPC past the end is ignored");
+    }
+
+    #[test]
+    fn psd_says_who_coordinates() {
+        let psd = |words: [u64; 5]| Object::Package(vec![Object::Package(words.iter().map(|w| Object::Integer(*w)).collect())]);
+        let hw = parse_psd(&psd([5, 0, 0, HW_ALL, 4])).unwrap();
+        assert!(hw.per_cpu());
+        assert!(!parse_psd(&psd([5, 0, 1, SW_ANY, 2])).unwrap().per_cpu());
+        assert!(parse_psd(&psd([5, 0, 1, SW_ALL, 1])).unwrap().per_cpu(), "a domain of one CPU is its own");
+        assert_eq!(parse_psd(&psd([5, 0, 0, 0x12, 4])), Err("_PSD's coordination type is none of SW_ALL, SW_ANY, HW_ALL"));
+        assert_eq!(parse_psd(&psd([4, 0, 0, HW_ALL, 4])), Err("_PSD is not five integers"));
+        assert_eq!(parse_psd(&Object::Integer(0)), Err("_PSD is not a package"));
+        assert_eq!(parse_psd(&Object::Package(vec![])), Err("_PSD holds no package"));
     }
 
     #[test]

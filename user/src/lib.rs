@@ -936,6 +936,15 @@ pub fn idle_states(system: Handle, table: &[u8]) -> Result<u64, Error> {
     abi::decode(syscall5(call::IDLE_STATES, system, abi::idle::ALL_CPUS, table.as_ptr() as u64, count, 0))
 }
 
+/// PERF_STATES (K157, pss-2): the CPUs' speeds handed to the kernel -
+/// `table` abi::perf's entries, `limit` the fastest allowed. The
+/// entries taken, or abi::perf::HWP | the ratio where the CPU chooses
+/// its own speed.
+pub fn perf_states(system: Handle, table: &[u8], limit: u64) -> Result<u64, Error> {
+    let count = (table.len() / abi::perf::ENTRY_BYTES) as u64;
+    abi::decode(syscall5(call::PERF_STATES, system, abi::perf::ALL_CPUS, table.as_ptr() as u64, count, limit))
+}
+
 /// A consistent copy of memory (K245): a new memory object, in
 /// kernel64::hibernate's layout - for `hibernate`.
 pub fn hibernate_snapshot(system: Handle) -> Result<Handle, Error> {
