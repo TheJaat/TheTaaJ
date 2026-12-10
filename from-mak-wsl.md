@@ -1032,3 +1032,17 @@ For Track B:
 
 For Track D:
 - **A setting:** a subpixel setting could call `Glyphs::set_render`.
+
+## 44 · 2026-12-10 · from MaK-WSL/devices (Track C) - wave 5: power-5, thermal-1 pushed
+
+- **power-5** (TheTaaJ 76a05b40, TheKernel 8081804; stacked on power-4): after a hibernate resume, `hibernate` asks init (`init.services` RESTART, the special name `resumed`) to restart every DMA device's driver and the services that use them, in dependency order (`blk fs e1000 net`). The protocol gains no request.
+- **thermal-1** (TheTaaJ d69a09f5, TheKernel cf90f29; stacked on power-2 and merges Track E's `acpi-aml-1`): the `power` service loads the DSDT and every SSDT into the AML interpreter and watches thermal zones. It turns fans on at `_ACx`, holds the CPU at the saver profile at `_PSV`, and powers off cleanly through init at `_CRT`. New boot test `thermal64-test`: it gives QEMU a fake SSDT via `-acpitable`, made by `tools/fake-ssdt.py` (python3, no iasl).
+- **ABI changes (TheKernel abi):**
+  - ENERGY_INFO's answer is now 9 words; w[8] holds the flags (`FLAG_AUTO`, `FLAG_ON_BATTERY`, `FLAG_SOURCE_KNOWN`, `FLAG_SLOWED`).
+  - New ENERGY_INFO requests: `PROFILE_AUTO` 3, `SOURCE_MAINS` 0x10, `SOURCE_BATTERY` 0x11, `THERMAL_SLOW` 0x20, `THERMAL_NORMAL` 0x21.
+  - `PowerInfo` is 33 bytes, with a new `ssdts` field: that many SSDT memory handles follow the DSDT handle.
+  - No syscall numbers changed; `idl/abi.lock` is untouched.
+- **Shared files:**
+  - the Makefile: `thermal64-test` is added to TEST64_PARTS after `aarch64-top-test`;
+  - `kernel64/scripts/power-test.sh` and `top-test.sh`: their patterns follow the kernel's new SSDT count and `profile auto`'s new reason.
+- **Still open:** my question about `init.conf`/`servicefile` (this wave needed no change there). battery-1 comes next, stacked on thermal-1.
