@@ -4001,7 +4001,22 @@ fn main() -> i64 {
     // prompt, so that what .shrc says comes before it. A file service
     // not up yet: neither, this time.
     shell.load_history();
-    if shell.read_file(START_FILE).is_ok() {
+    // The directory it was started in (shell-16): a new tab's or pane's
+    // shell, or one typed, starts where the shell that started it was,
+    // as a Unix shell does. Given as every program is told it
+    // (abi::startup::DIRECTORY); the first shell is given none. One that
+    // is not a directory now - removed meanwhile - is the root, said.
+    if let Some(given) = taaj::start_directory() {
+        let wanted = path::resolve("", &given);
+        if !wanted.is_empty() {
+            match shell.chdir(&wanted) {
+                Ok(()) => println!("[shell] started in {}", path::display(&wanted)),
+                Err(why) => println!("[shell] started in {}: {why} - in / instead", path::display(&wanted)),
+            }
+        }
+    }
+    // Before .shrc, which may `cd` elsewhere: /.shrc, wherever it starts.
+    if shell.read_file(&alloc::format!("/{START_FILE}")).is_ok() {
         println!("[shell] running /{START_FILE}");
         run_line(&shell, &mut language, &alloc::format!(". /{START_FILE}"));
         if language.take_exit().is_some() {

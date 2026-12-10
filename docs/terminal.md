@@ -189,6 +189,11 @@ it did not open) is not part of it.
 | Ctrl+Shift+W | the pane with the keys closed (not the terminal's own first one) |
 | a click | in a pane: it gets the keys; on the tabs' bar: that tab |
 
+A new tab's or pane's shell **starts in the directory of the shell it
+was opened from** - the one with the keys (shell-16), as any shell
+started from a shell does. A layout put back after a restart starts
+its shells at `/`.
+
 `exit` in a pane's shell closes the pane; the last pane of a tab closes
 the tab. The tabs' bar, across the top, is there only with more than one
 tab: each tab's number, "split" if it has more than one pane, the one
