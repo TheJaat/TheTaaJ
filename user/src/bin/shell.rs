@@ -2024,6 +2024,17 @@ impl Shell {
     ) -> Option<Handle> {
         let Stdin { channel: stdin, keyboard } = stdin;
         let on_screen = matches!(stdout, Output::Screen);
+        // Standard error is this shell's screen - except for a program
+        // that gets a screen of its own: a pane's or another terminal's
+        // shell writes its complaints to its own screen, and a terminal
+        // has none to write (it logs). Given ours, it held our screen's
+        // channel open after we ended, so `exit` in a pane whose shell
+        // had opened other panes never closed it (term-5, term-4's bug 4).
+        let stderr = match (&grant, &stdout) {
+            (Grant::Shell, Output::Channel(own)) => Self::delegate(Some(*own)),
+            (Grant::Terminal, _) => None,
+            _ => Self::delegate(self.screen),
+        };
         let stdout = match stdout {
             Output::Screen => Self::delegate(self.screen),
             Output::Channel(handle) => Some(handle),
@@ -2097,7 +2108,7 @@ impl Shell {
             // Standard error is the screen, wherever the output goes:
             // a complaint is for whoever is watching, not for the file
             // or the next program.
-            (abi::startup::STDERR, Self::delegate(self.screen)),
+            (abi::startup::STDERR, stderr),
         ];
         for (flag, handle) in offered {
             if let Some(handle) = handle {
