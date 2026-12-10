@@ -63,6 +63,12 @@ The image's drivers waited for devices that would never answer. init's watchdog 
 - **Devices that init does not start as services**, such as the sound card (started by init itself, K47), are not restarted. No device of `hibernate64-test`'s machine is one.
 - **The file system's view across a restart is the disk's,** which is what the restarted file service reads. Writes the image's file service had cached and not yet written are lost. That is an acceptable rule for a resume after power-off, and Linux has it too unless the image's caches were synced, as `hibernate image` could do first (a next step).
 
+**Found by the kernel64-test sweep (Track C, 2026-12-10): the file service's test did not compile.**
+- **Evidence:** `make kernel64-test` stopped at `error[E0063]: missing field 'wakeups' in initializer of 'abi::ProcessEntry'` (fileserver's lib test).
+- **Cause:** this branch's kernel has power-2's `ProcessEntry::wakeups`, but its TheTaaJ was not stacked on power-2, so it lacked power-2's matching test line.
+- **Fix:** that one test-only line (power-2's 475f4cf0f; TheJat-WSL's file, their yes in mailbox 63).
+- **Proof:** the sweep's rerun of this branch.
+
 ## Testing note
 
 `hibernate64-test` boot 3 also writes and reads a file after the resume (about 10 s more), and boot 4 reads it.
