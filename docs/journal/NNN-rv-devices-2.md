@@ -1,0 +1,51 @@
+# RISC-V 64: init, the serial terminal and the shell (rv-devices-2)
+
+*Journal entry #NNN · MaK-WSL/boot (a track of the MaK-WSL/sched session), 2026-12-10. On top of `rv-devices-1`. Development only that night: built and host-tested, not booted.*
+
+## What was missing
+
+`rv-devices-1` ended the RISC-V boot after its checks: no init, so no terminal and no shell. Two things stood between it and AArch64's interactive system:
+- `serial`, the user-mode driver that is keyboard and screen in one on a machine without either, spoke only the PL011, AArch64's port. RISC-V's `virt` has a 16550.
+- The RISC-V kernel built in only the programs its checks run, and had no `start_init`.
+
+## What was done
+
+**`serial` speaks the 16550** (`user/src/bin/serial.rs`):
+- `Port` is now the PL011's or the 16550's, by the CPU: each machine QEMU makes for one has the one kind.
+- **The 16550's part:** the received-data interrupt only (`IER` bit 0, which with the queues on also covers a byte that waited: one typed letter does not wait for more); `OUT2` set; bytes read while `LSR` says one is ready.
+- **What the kernel touches:** only the transmit register, writing its log, polling (`arch/riscv64/uart.rs`). The interrupt and receive registers are the driver's alone, as the PL011's are on AArch64.
+- **The PL011's code** is unchanged, moved into a module with the same three calls (`start`, `acknowledge`, `next`).
+
+**The kernel:**
+- **Programs:** RISC-V builds in every program, as AArch64 does (`programs.rs`'s `program!` reads the RISC-V build's own directory), and shares AArch64's launcher list (serial, init, the services, the drivers).
+- **The build:** `make kernel-riscv64` builds all of `user/` for RISC-V first (`user-riscv64`), as `kernel-aarch64` does. The short list of `user-riscv64-2` is gone.
+- **`start_init`:** `main.rs`'s, now for both CPUs. It hands init the serial port's line and registers (the 16550's: line 10, level-triggered), every virtio device and the command line, and starts keeper. RISC-V has no screen yet, and no power handle (its SBI reset is not offered: `power.rs`).
+- **The RISC-V boot:** after its checks it starts init and goes idle, as AArch64's does. With `noinit` on the command line it switches the machine off instead, so the checks' boots still end by themselves.
+
+**`riscv64-test`:**
+- The five check boots pass `-append noinit`, and expect the new last line ("the checks done; no init").
+- **A new boot, `init`:** two harts, no `noinit`. It waits for the shell's prompt (up to 300 s, under TCG), types `echo risc-v says hello` through QEMU's serial line (a FIFO on its standard input), and needs the answer at the start of a line.
+- **What the `init` boot must also show:** the 16550 handed to init, the kernel idle, `serial` ready, and no panic, kernel fault or unexpected interrupt.
+
+**Unchanged:** init itself. It already treats every CPU but the PC as a serial-terminal machine (`cfg(not(target_arch = "x86_64"))`), and with no disk the file service keeps its files in memory.
+
+## Bugs
+
+None found in this step.
+
+## Risks (known only by booting)
+
+- **First on RISC-V:** init, keeper, the services and the shell. Each has been built for RISC-V since `user-riscv64-1`, but none has run.
+- **The 16550's interrupt** through the PLIC is new. If the driver never sees one, typing stops after the first key. `serial` says after 8 interrupts that they arrive.
+- **300 s for the prompt** is a guess for TCG with two harts.
+- **No screen and no power control.** `virt` offers ramfb, as AArch64's does, but the kernel does not use it on RISC-V yet. The SBI's system reset could back a power handle.
+
+## Testing note
+
+- `make kernel-riscv64`: builds all 118 programs for RISC-V, `ctls` and the kernel (image 4.6 MiB, inside the boot tables' 32 MiB).
+- `serial` builds for RISC-V and AArch64.
+- The kernel's host tests: 348 passed.
+- `make unsafe-check`: clean.
+- `cargo check` of the AArch64 and x86_64 kernels: clean.
+- `sh -n` on `riscv64-test.sh`: the syntax is fine.
+- **For the night:** `make riscv64-test`, six boots and the fault kernels. Also `aarch64-test` (`serial.rs` and `start_init` are shared with it).

@@ -2177,12 +2177,10 @@ KERNEL_RV64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_RV64_TARGET)/release/kernel
 KERNEL_RV64_IMAGE  = $(BUILD_DIR)/riscv64/Image
 HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n "$(LLVM_OBJCOPY)" ] && echo yes)
 
-# The programs first: the kernel embeds its first ones (programs.rs) -
-# only those, so that every machine's build of the RISC-V kernel stays
-# short (`make user-riscv64` builds them all).
-RV64_FIRST_BINS = hello peek cli memro spin heapcheck regs echod echoc fs fscheck forever blk blkcheck
-kernel-riscv64:
-	cd user && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(RV64_FIRST_BINS))
+# The programs first: the kernel embeds them (programs.rs), as
+# AArch64's does - every one built for RISC-V, and ctls for the boot's
+# check of the C library's thread-locals.
+kernel-riscv64: user-riscv64
 	$(MAKE) --no-print-directory cprogs-riscv64 C_RV64_PROGRAMS=ctls
 	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_RV64_TARGET)
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_RV64_ELF)
