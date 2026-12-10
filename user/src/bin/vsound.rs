@@ -206,6 +206,7 @@ impl Transport for Device {
                     return Some(used);
                 }
             }
+            taaj::device::check_queue("vsound", "control", &self.control);
             if taaj::ticks() >= deadline {
                 self.control_lost = Some(descriptor);
                 return None;
@@ -242,7 +243,10 @@ impl Transport for Device {
 
     fn played(&mut self) -> Option<(u32, [u8; vsound::PCM_STATUS])> {
         loop {
-            let (descriptor, used) = self.tx.take_used()?;
+            let Some((descriptor, used)) = self.tx.take_used() else {
+                taaj::device::check_queue("vsound", "transmit", &self.tx);
+                return None;
+            };
             let slot = usize::from(self.tx_of[usize::from(descriptor) % DESCRIPTORS_MAX]) % TX_SLOTS;
             // A descriptor that carried no buffer of ours: not counted.
             if !self.tx_busy[slot] {
@@ -282,7 +286,10 @@ impl Transport for Device {
 
     fn heard(&mut self, into: &mut [u8]) -> Option<u32> {
         loop {
-            let (descriptor, used) = self.rx.take_used()?;
+            let Some((descriptor, used)) = self.rx.take_used() else {
+                taaj::device::check_queue("vsound", "receive", &self.rx);
+                return None;
+            };
             let slot = usize::from(self.rx_of[usize::from(descriptor) % DESCRIPTORS_MAX]) % RX_SLOTS;
             if !self.rx_busy[slot] {
                 continue;
@@ -296,7 +303,10 @@ impl Transport for Device {
     }
 
     fn event(&mut self) -> Option<(u32, [u8; vsound::EVENT_SIZE])> {
-        let (descriptor, used) = self.events.take_used()?;
+        let Some((descriptor, used)) = self.events.take_used() else {
+            taaj::device::check_queue("vsound", "event", &self.events);
+            return None;
+        };
         let n = usize::from(self.event_of[usize::from(descriptor) % DESCRIPTORS_MAX]) % EVENTS;
         let mut bytes = [0u8; vsound::EVENT_SIZE];
         self.get(EVENTS_AT + n * vsound::EVENT_SIZE, &mut bytes);

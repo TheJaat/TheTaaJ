@@ -113,7 +113,7 @@ The search found no virtio-snd work on any branch. sound-5 to sound-8 are unmerg
   - the log must show vsound finding its output, playing, and "0 underrun(s), 0 message(s) ... dropped";
   - `wav-tones.py` must find 440 Hz for 500 ms and 1000 Hz for 300 ms in the recording.
   - It doesn't check recording: QEMU's `wav` audio driver has no input, so the input stream would never give anything back. Recording is host-tested.
-- **Not here:** reporting `Queue::lies()` and `broken()` (virtio-used-1, a separate branch from main). Once both are merged, vsound's transport calls `taaj::device::check_queue` after each take, as `blk`, `nic`, `hid` and `gpu` do.
+- **Not here:** reporting `Queue::lies()` and `broken()` (virtio-used-1, a separate branch from main). That is done in **`vsound-2`**: vsound-1 with virtio-used-1 merged in, and vsound's transport calling `taaj::device::check_queue` after each take, as `blk`, `nic`, `hid` and `gpu` do. Merge order: sound-8, vsound-1, virtio-used-1, vsound-2.
 
 ## How I checked it
 
