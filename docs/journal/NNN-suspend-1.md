@@ -89,6 +89,21 @@ S3 resets everything except memory: the CPU, the interrupt controllers, the time
 2. **thermal-test's boot 6 checked lid-1's old text** ("cannot suspend yet (K18)"). It now checks the new one ("no \_S3, or no FACS"). QEMU's PC has no `\_S3` unless asked, so the boot's meaning is unchanged.
 3. **power-2's `ProcessEntry.wakeups` broke the file service's test** (Track E). The fix is on power-2 itself and was merged forward (mailbox 63). It is recorded in power-2's journal.
 
+## What is still missing / the user's decisions
+
+- **The other CPUs.** SUSPEND refuses with more than one CPU (AccessDenied), as hibernation does. To suspend a 4-CPU machine, the other CPUs must be parked before the sleep and restarted by INIT-SIPI after it (Linux's `freeze_secondary_cpus`). That changes Track A's scheduler: threads have to move off the parked CPUs, and the per-CPU state has to be rebuilt. s2idle has the same issue, since every CPU idles while user threads are frozen. **Options for the user:**
+  - **(A)** single-CPU S3 only for now (what is built);
+  - **(B)** Track A parks and restarts the CPUs, and suspend then works everywhere (recommended next);
+  - **(C)** s2idle first.
+- **Hibernating from the lid needs a passphrase.** `hibernate image PASSPHRASE` seals the image with a key derived from the passphrase, and nobody is there to type one when the lid closes. The wiring is done: power sends HIBERNATE and init receives it. Until the user decides where the passphrase comes from, init reports it and does nothing. **Options:**
+  - (1) a key kept by keyd (the keyring), unlocked at login (recommended);
+  - (2) a passphrase typed at `lid hibernate`, held in init's memory;
+  - (3) no lid hibernate.
+- **Not done yet:**
+  - wake devices (`_PRW`/`_PSW`) on real hardware;
+  - the display's mode after S3;
+  - the external-display check (lid-1's follow-up).
+
 ## Testing note
 
 **Boot tests: for the night:**
@@ -104,18 +119,3 @@ S3 resets everything except memory: the CPU, the interrupt controllers, the time
 
 - whether `-no-reboot` lets QEMU's wake through. QEMU's wake resets the machine without a reset request, so I expect it does;
 - whether the restarted display driver draws, since S3 resets the VGA's mode registers. If it does not, the bochs VBE registers will need putting back (next step).
-
-## What is still missing / the user's decisions
-
-- **The other CPUs.** SUSPEND refuses with more than one CPU (AccessDenied), as hibernation does. To suspend a 4-CPU machine, the other CPUs must be parked before the sleep and restarted by INIT-SIPI after it (Linux's `freeze_secondary_cpus`). That changes Track A's scheduler: threads have to move off the parked CPUs, and the per-CPU state has to be rebuilt. s2idle has the same issue, since every CPU idles while user threads are frozen. **Options for the user:**
-  - **(A)** single-CPU S3 only for now (what is built);
-  - **(B)** Track A parks and restarts the CPUs, and suspend then works everywhere (recommended next);
-  - **(C)** s2idle first.
-- **Hibernating from the lid needs a passphrase.** `hibernate image PASSPHRASE` seals the image with a key derived from the passphrase, and nobody is there to type one when the lid closes. The wiring is done: power sends HIBERNATE and init receives it. Until the user decides where the passphrase comes from, init reports it and does nothing. **Options:**
-  - (1) a key kept by keyd (the keyring), unlocked at login (recommended);
-  - (2) a passphrase typed at `lid hibernate`, held in init's memory;
-  - (3) no lid hibernate.
-- **Not done yet:**
-  - wake devices (`_PRW`/`_PSW`) on real hardware;
-  - the display's mode after S3;
-  - the external-display check (lid-1's follow-up).
