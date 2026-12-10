@@ -81,3 +81,23 @@ tsc-1 brought the clock's rate under KVM from about +600 ppm to about +90 ppm by
 
 - kvmclock's time as the clock itself, for a TSC KVM does not mark stable. This KVM marks it stable. Such a host would now log it.
 - The same on AArch64, whose CNTFRQ states its rate and needs none of this.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- Host tests: `kvmclock_rate` (this PC's 2918.4 MHz scale, a slow TSC, nonsense scales, offered only by KVM with the bit) and `rate_from_cmos_edges`. Together with tsc-1's tests, the `tscrate` and `hypervisor` tests (9) pass.
+- **soak-1's measure** (`make soak64 SOAK_MINUTES=3`, KVM, this PC, host TSC 2918.400 MHz). Each run used soak-1 with this kernel merged locally; the merge was not pushed. "Refined" is the same run with QEMU given `-cpu qemu64,kvmclock=off` by a wrapper for the run only, so that the PIT path and its refinement were used.
+
+  | | rate | vs the host's TSC | drift column (64 s, 124 s, 182 s) |
+  |---|---|---|---|
+  | before tsc-1 | 2920185200 Hz | +612 ppm | -569, -599, -611 |
+  | tsc-1 | 2918654870 Hz | +87 ppm | -59, -92, -82 |
+  | tsc-2, kvmclock | 2918400000 Hz | 0 ppm | +49, -30, -19 |
+  | tsc-2, refined (PIT -35 ppm) | 2918382284 Hz | -6 ppm | +78, +7, +25 |
+
+  The rate is now exact under KVM, and within 10 ppm where it is refined. The drift column no longer follows the rate: it moves by ±50-80 ppm around zero from sample to sample. That is the soak's own resolution (the guest's time is read through the shell), not the clock's.
+- Boots: `make boot64-test smp64-test` (KVM) passed, with `TSC 2918400000 Hz: stated by KVM (kvmclock's scale) ...; the PIT measured ... (+70 ppm)`.
+- TCG (The-Jat's way): `make boot64-test TAAJ_ACCEL=tcg` (which runs `smp64-test` first) passed after bugs 2-4 below. Under TCG there is no kvmclock, so the PIT path and the refiner run: `[clock] the TSC's rate refined against the CMOS clock over 5 s: 2918387177 Hz, to within 1 ppm; the PIT's was +35 ppm`. One edge was retried, so the span was 5 s.
+- KVM again after those fixes: `make boot64-test` (with `smp64-test`) passed.
+- The soak runs above were taken before the thread was moved and kept (bugs 2 and 3). Those changes do not touch the measurement.
