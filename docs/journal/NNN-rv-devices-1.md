@@ -44,6 +44,8 @@ Those seven programs join the built-in ones (`programs.rs`, `RV64_FIRST_BINS`).
   - the disk check passed twice;
   - the image afterwards as the test leaves it.
 
+**`tools/riscv64-cc.sh` removed.** TheJat-WSL agreed to the RISC-V arm in `crypto/build.rs` (mailbox 125, their 22), and it is now on `user-riscv64-1`, merged in here. So the `CC` script `user-riscv64-2` used until then has gone, and with it the cleaning of crypto's build when the script changed. The RISC-V builds keep their own target directories (`RV64_CARGO`), so a crypto build that was compiled for the host can never be reused.
+
 ## Bugs
 
 1. **A debugger's breakpoint on RISC-V could be missed.**
@@ -61,7 +63,7 @@ Those seven programs join the built-in ones (`programs.rs`, `RV64_FIRST_BINS`).
 
 ## Testing note
 
-- `make kernel-riscv64`: builds, with the 14 built-in programs and `ctls`.
+- `make kernel-riscv64`: builds, with the 14 built-in programs and `ctls`; again after the merge of `user-riscv64-1`'s crypto arm and with the `CC` script gone.
 - The kernel's host tests: 348 passed.
 - `make unsafe-check`: clean.
 - `cargo check` of the AArch64 and x86_64 kernels: clean. Their code is unchanged; the `Mmio` cfgs now say "AArch64 or RISC-V".

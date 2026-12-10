@@ -2182,7 +2182,6 @@ HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n 
 # short (`make user-riscv64` builds them all).
 RV64_FIRST_BINS = hello peek cli memro spin heapcheck regs echod echoc fs fscheck forever blk blkcheck
 kernel-riscv64:
-	@$(call rv64-crypto-fresh,user)
 	cd user && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(RV64_FIRST_BINS))
 	$(MAKE) --no-print-directory cprogs-riscv64 C_RV64_PROGRAMS=ctls
 	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_RV64_TARGET)
@@ -2205,21 +2204,13 @@ endif
 # apart). The RISC-V kernel embeds its first ones (kernel-riscv64).
 USER_RV64_TARGET = riscv64gc-unknown-none-elf
 USER_RV64_BINS  := $(USER_A64_BINS)
-# CC: the crypto crate's C compiler for this target (tools/riscv64-cc.sh
-# says why), until crypto/build.rs knows RISC-V itself.
-#
 # In a target directory of their own (target/riscv64-cc, in user/ and
-# libc/): cargo does not see CC change, so a crypto build made without
-# the script - compiled for the host - would otherwise be taken again,
-# and the link fail. And when the script itself changes, crypto's
-# build there is cleaned (rv64-crypto-fresh), for the same reason.
-RV64_CRYPTO_CC = CC=$(CURDIR)/tools/riscv64-cc.sh
-RV64_CARGO     = $(RV64_CRYPTO_CC) CARGO_TARGET_DIR=target/riscv64-cc $(USER_CARGO)
-rv64-crypto-fresh = cd $(1) && if [ ! -f target/riscv64-cc/cc.stamp ] || [ ../tools/riscv64-cc.sh -nt target/riscv64-cc/cc.stamp ]; then \
-        CARGO_TARGET_DIR=target/riscv64-cc $(USER_CARGO) clean --quiet --release --target $(USER_RV64_TARGET) -p crypto 2>/dev/null; \
-        mkdir -p target/riscv64-cc && touch target/riscv64-cc/cc.stamp; fi
+# libc/): before crypto/build.rs knew RISC-V (user-riscv64-1), a build
+# for it compiled crypto's C for the host, and cargo - which does not
+# see a build script's output go wrong - would take that again. Nothing
+# made before the arm is in these directories.
+RV64_CARGO     = CARGO_TARGET_DIR=target/riscv64-cc $(USER_CARGO)
 user-riscv64:
-	@$(call rv64-crypto-fresh,user)
 	cd user && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(USER_RV64_BINS))
 
 C_RV64_BIN      = $(BUILD_DIR)/c-riscv64
@@ -2238,7 +2229,6 @@ TAAJ_RV64_CFLAGS = --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mcmod
 TAAJ_RV64_LDFLAGS = $(TAAJ_A64_LDFLAGS)
 cprogs-riscv64:
 ifeq ($(HAVE_CC),yes)
-	@$(call rv64-crypto-fresh,$(LIBC_DIR))
 	cd $(LIBC_DIR) && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET)
 	@if $(call libc-stale,$(C_RV64_BIN)/libc.a,$(LIBC_RV64_RUST)); then \
 	    mkdir -p $(C_RV64_BIN)/lib/libm/ld128 $(C_RV64_BIN)/lib/musl && \
