@@ -148,6 +148,7 @@ Text is UTF-8 everywhere, in every language (K117): the terminal, the editor and
 | arrows, Home, End, Page Up, Page Down | Move; Home goes to the line's text after its indentation, and pressed again to the line's start |
 | Ctrl+Left, Ctrl+Right | Move by words (letters, digits and `_`; a run of punctuation is a word of its own); with Shift, select |
 | Ctrl+Backspace, Ctrl+Delete | Delete the word before or after the cursor - one Ctrl+Z each. Delete in a line's leading spaces takes out up to the next stop |
+| Alt+Up, Alt+Down | Move the line, or the selected lines, up or down - the cursor and the selection go with them; Alt+Shift+Down copies them below (Alt+Shift+Up the same, the cursor staying on the first). One Ctrl+Z each |
 | Shift with a move, or a drag | Select; Ctrl+A selects everything, Escape drops the selection |
 | Ctrl+Shift+C, Ctrl+Shift+X, Ctrl+Shift+V | Copy, cut, paste (between windows too) |
 | Enter, Tab, Shift+Tab | A new line keeps the indentation of the one it was made from; Tab over several selected lines moves each a stop in (4 spaces; empty lines left), Shift+Tab moves the line or the selected lines a stop out - one Ctrl+Z each. Backspace in a line's leading spaces takes out back to the stop before |

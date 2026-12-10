@@ -292,6 +292,8 @@ pub struct Editor {
     /// Control held (edit-6): the arrows, Backspace and Delete then go
     /// by words.
     control: bool,
+    /// Alt held (edit-7): Up and Down then move the lines.
+    alt: bool,
     undo: Vec<Change>,
     redo: Vec<Change>,
     /// How many changes the undo list held when the text was last as
@@ -343,6 +345,7 @@ impl Editor {
             anchor: None,
             shift: false,
             control: false,
+            alt: false,
             undo: Vec::new(),
             redo: Vec::new(),
             saved_at: Some(0),
@@ -554,6 +557,7 @@ impl Editor {
     pub fn set_modifiers(&mut self, modifiers: u8) {
         self.shift = modifiers & crate::protocol::SHIFT != 0;
         self.control = modifiers & crate::protocol::CONTROL != 0;
+        self.alt = modifiers & crate::protocol::ALT != 0;
     }
 
     /// The next byte from the keyboard.
@@ -658,7 +662,10 @@ impl Editor {
         self.message.clear();
         let mut outcome = Outcome::Nothing;
         let typing = core::mem::replace(&mut self.typing, false);
-        let moving = matches!(key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown);
+        // Alt+Up and Down (edit-7) move lines, not the cursor: the
+        // selection stays.
+        let lines_moved = self.alt && matches!(key, Key::Up | Key::Down);
+        let moving = !lines_moved && matches!(key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown);
         if moving {
             self.select_from((self.row, self.column), self.shift);
         }
@@ -749,6 +756,11 @@ impl Editor {
                     self.column = 0;
                 }
             }
+            // The lines, or the selection's, copied below them (edit-7);
+            // the cursor on the copy with Down, on the first with Up.
+            Key::Up | Key::Down if lines_moved && self.shift => self.duplicate_lines(key == Key::Down),
+            // The lines, or the selection's, one up or down (edit-7).
+            Key::Up | Key::Down if lines_moved => self.move_lines(key == Key::Down),
             Key::Up => self.up(),
             Key::Down => self.down(),
             // Home (edit-5): to the first character after the line's
@@ -1159,6 +1171,59 @@ impl Editor {
         self.anchor = anchor.map(|a| moved(a, self));
         self.redone_at(count);
         self.action = Some("indented");
+        self.damage = Damage::All;
+    }
+
+    /// The cursor's line, or the selection's lines, one place up or down
+    /// (edit-7, Alt+Up, Alt+Down): the line they pass taken round to
+    /// the other side. The cursor and the selection go with them. At the
+    /// first or last line, nothing. One undo: the lines' text taken out
+    /// and put back in the new order.
+    fn move_lines(&mut self, down: bool) {
+        let lines = self.indented_lines();
+        let (first, last) = (*lines.start(), *lines.end());
+        if (!down && first == 0) || (down && last + 1 >= self.lines.len()) {
+            return;
+        }
+        let (low, high) = if down { (first, last + 1) } else { (first - 1, last) };
+        let mut order: Vec<Vec<char>> = self.lines[low..=high].to_vec();
+        if down {
+            let passed = order.pop().unwrap_or_default();
+            order.insert(0, passed);
+        } else {
+            let passed = order.remove(0);
+            order.push(passed);
+        }
+        let text = order.join(&'\n');
+        let (cursor, anchor) = ((self.row, self.column), self.anchor);
+        let end = self.lines[high].len();
+        self.remove((low, 0), (high, end), false);
+        self.put(&text, true);
+        let shift = |(row, column): Place| if down { (row + 1, column) } else { (row - 1, column) };
+        (self.row, self.column) = shift(cursor);
+        self.anchor = anchor.map(shift);
+        self.redone_at(2);
+        self.action = Some("moved");
+        self.damage = Damage::All;
+    }
+
+    /// The cursor's line, or the selection's lines, copied below them
+    /// (edit-7, Alt+Shift+Down; Up the same, the cursor left on the
+    /// first). One undo.
+    fn duplicate_lines(&mut self, down: bool) {
+        let lines = self.indented_lines();
+        let (first, last) = (*lines.start(), *lines.end());
+        let mut text = vec!['\n'];
+        text.extend(self.lines[first..=last].join(&'\n'));
+        let (cursor, anchor) = ((self.row, self.column), self.anchor);
+        (self.row, self.column) = (last, self.lines[last].len());
+        self.put(&text, false);
+        let count = last - first + 1;
+        let shift = |(row, column): Place| if down { (row + count, column) } else { (row, column) };
+        (self.row, self.column) = shift(cursor);
+        self.anchor = anchor.map(shift);
+        self.redone_at(1);
+        self.action = Some("duplicated");
         self.damage = Damage::All;
     }
 
@@ -2535,6 +2600,83 @@ mod tests {
         assert_eq!(e.selection(), Some(((0, 0), (2, 0))));
         e.command(Key::Tab);
         assert_eq!(e.text(), "    a\n    b\nc");
+    }
+
+    #[test]
+    fn alt_moves_and_duplicates_lines() {
+        // edit-7.
+        use crate::protocol::{ALT, SHIFT};
+        let mut e = editor("one\ntwo\nthree\nfour");
+        e.command(Key::Down);
+        e.command(Key::Right);
+        e.set_modifiers(ALT);
+        e.command(Key::Down);
+        assert_eq!(e.text(), "one\nthree\ntwo\nfour");
+        assert_eq!(e.cursor(), (2, 1), "the cursor with its line");
+        e.command(Key::Down);
+        e.command(Key::Down);
+        assert_eq!(e.text(), "one\nthree\nfour\ntwo", "at the last line: no further");
+        assert_eq!(e.cursor(), (3, 1));
+        e.set_modifiers(0);
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "one\nthree\ntwo\nfour", "one undo a move");
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "one\ntwo\nthree\nfour");
+        e.command(Key::Control(b'y'));
+        assert_eq!(e.text(), "one\nthree\ntwo\nfour");
+        assert_eq!(e.cursor(), (2, 1), "redo puts the cursor with the line");
+        // A selection over two lines moves up as one, and stays.
+        let mut e = editor("a\nb\nc\nd");
+        e.command(Key::Down);
+        e.command(Key::Down);
+        e.set_modifiers(SHIFT);
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.set_modifiers(ALT);
+        e.command(Key::Up);
+        assert_eq!(e.text(), "a\nc\nd\nb");
+        assert_eq!(e.selection(), Some(((1, 0), (2, 1))));
+        e.command(Key::Up);
+        assert_eq!(e.text(), "c\nd\na\nb");
+        e.command(Key::Up);
+        assert_eq!(e.text(), "c\nd\na\nb", "at the first line: no further");
+        // A selection ending at a line's start leaves that line be.
+        let mut e = editor("x\ny\nz");
+        e.set_modifiers(SHIFT);
+        e.command(Key::Down);
+        e.set_modifiers(ALT);
+        e.command(Key::Down);
+        assert_eq!(e.text(), "y\nx\nz");
+        // Duplicate: below, the cursor on the copy with Down; on the
+        // first with Up; a selection's lines all.
+        let mut e = editor("p\nq");
+        e.command(Key::Right);
+        e.set_modifiers(ALT | SHIFT);
+        e.command(Key::Down);
+        assert_eq!(e.text(), "p\np\nq");
+        assert_eq!(e.cursor(), (1, 1));
+        e.command(Key::Up);
+        assert_eq!(e.text(), "p\np\np\nq");
+        assert_eq!(e.cursor(), (1, 1));
+        e.set_modifiers(0);
+        e.command(Key::Control(b'z'));
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "p\nq", "one undo each");
+        let mut e = editor("1\n2\n3");
+        e.set_modifiers(SHIFT);
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.set_modifiers(ALT | SHIFT);
+        e.command(Key::Down);
+        assert_eq!(e.text(), "1\n2\n1\n2\n3");
+        assert_eq!(e.selection(), Some(((2, 0), (3, 1))), "the copy selected");
+        // A single line file: a move does nothing; a copy works.
+        let mut e = editor("only");
+        e.set_modifiers(ALT);
+        e.command(Key::Up);
+        e.command(Key::Down);
+        assert_eq!(e.text(), "only");
+        assert!(!e.modified());
     }
 
     #[test]
