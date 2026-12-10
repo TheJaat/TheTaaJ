@@ -3167,6 +3167,7 @@ Entry NNN (`names255-1`) added version 17.
 - **A free map of two levels.** A map of more chunks than its index names (past about 32 GiB) has the magic "JAM9". Each pointer in its index names a group block of 341 chunk pointers. That reaches about 10.6 TiB. A commit writes again only the groups whose chunks moved.
 - **A features word.** Version 16 meant "every metadata block has a copy" (section 10.34). From 17 on, copies are a bit in the superblock's spare word, so a volume can have long names without paying for copies.
 - **`Volume::resize`** changes the block count in one commit, the tree unchanged. Growing needs the device to have the blocks. Shrinking needs every block past the new end free; otherwise it fails with how many are in use, changing nothing. Copies are placed by the volume's size (`copy_of`), so a volume with them has them dropped, resized, and made again at their new places.
+- **Growing while mounted** (entry NNN, `fstools-1`): the file protocol's RESIZE (104) and the program `growfs` make the volume as big as its disk or partition, or a number of blocks given, while programs use it. Never smaller: shrinking is `tfstool shrink`'s, on a volume nothing has mounted. A volume with copies has them dropped and made again, as `Volume::resize` does offline; the service refuses while a scrub or a trim runs, whose places would move.
 
 `taajfs/src/format.rs:926-936`
 
@@ -3221,6 +3222,7 @@ A library returns shelves to the building only after the new catalogue is printe
 
 Entry NNN (`trim-1`) added version 18.
 - **Discards, a commit late.** A commit writes its new tree into one superblock slot; the other slot still names the tree before. That older tree is what a check falls back to, so its blocks must stay readable. So the blocks a commit frees are discarded at the next commit, and only those still free then. They are told in runs, one request per run. `BlockDevice::discard` does nothing unless a device says otherwise; the host tool punches holes in the image. On TheTaaJ (entry NNN, `trim-2`) the file service asks its disk once, at mount, whether it takes the block protocol's DISCARD, and sends each range rounded inward to the disk's unit and split at its largest count. A disk that answers Unsupported is asked for none again.
+- **On TheTaaJ** (entry NNN, `fstools-1`): `fstrim` asks the file service's TRIM (101), done in steps between other requests, as a scrub is. A commit between two steps changes which tree the other slot holds, so the next step walks it again first. The whole-volume pass also keeps the other slot's free map, which a mount of that slot reads. A disk that takes no discards answers NotSupported: no count of blocks nothing was told of. `quota` reads and sets quotas through QUOTA_GET (102) and QUOTA_SET (103), and libc's `quotactl` (Q_GETQUOTA, Q_SETQUOTA) does the same for C programs. All four requests are answered only on the root channel that may change files: ReadOnly on one for reading, NotPermitted on an opened file's.
 - **A whole-volume pass** (`Volume::trim`, `tfstool trim`, like Linux's `fstrim`) tells every free block, except those the other slot's tree reaches.
 - **Quotas in a hidden file.** `\x7fquotas` in the root, beside the inode table and the snapshots, holds each owner's limits and use. A feature bit in the superblock says the volume keeps them.
 - **Counted at each commit.** What a change does to each owner is found from the two trees' difference, the way the free map is kept: only the directories whose blocks differ are read. A directory moved whole is no change. A change that takes an owner past a limit is refused, and nothing is written. Shrinking and deleting are always allowed, and so is a roll back to a snapshot.
@@ -3250,12 +3252,13 @@ impl Quota {
 
 ### See it work
 
-On the host: `tfstool quota v.img 0 100 5` sets owner 0's limits; `tfstool quota v.img` lists every owner. A `put` past the limit says "would be past its quota". `tfstool rm` then `tfstool trim v.img` gives the space back: `du v.img` shrinks. `tfstool compress v.img log` compresses a file already there; a log of 47 blocks takes 12. `cargo test` in `taajfs/` cuts the power at every write while discarding, counting quotas and compressing, checks the counts against a walk after every commit, and compares 120 random writes and cuts to a compressed file with a plain copy.
+At TheTaaJ's shell: `quota set 0 1 0`, then any write is refused, "over the disk quota"; `quota` lists each owner; `fstrim` says how many blocks it discarded; `growfs` grows `/` to its disk. `make fstools64-test` does all of it on a disk the host made 4 MiB bigger. On the host: `tfstool quota v.img 0 100 5` sets owner 0's limits; `tfstool quota v.img` lists every owner. A `put` past the limit says "would be past its quota". `tfstool rm` then `tfstool trim v.img` gives the space back: `du v.img` shrinks. `tfstool compress v.img log` compresses a file already there; a log of 47 blocks takes 12. `cargo test` in `taajfs/` cuts the power at every write while discarding, counting quotas and compressing, checks the counts against a walk after every commit, and compares 120 random writes and cuts to a compressed file with a plain copy.
 
 ### Read more
 
 - Entry NNN, trim-1: TRIM, quotas per owner and compressed files, version 18 ([the journal's list](../docs/journal/README.md))
 - Entry NNN, trim-2: TRIM on TheTaaJ's own disks, through the block protocol's DISCARD ([the journal's list](../docs/journal/README.md))
+- Entry NNN, fstools-1: TRIM, quotas and growth on TheTaaJ - fstrim, quota, growfs, quotactl ([the journal's list](../docs/journal/README.md))
 
 ---
 

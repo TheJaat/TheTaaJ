@@ -120,6 +120,7 @@ pub mod semaphores;
 pub mod spawn;
 pub mod status;
 pub mod statvfs;
+pub mod quota;
 pub mod string;
 pub mod words;
 pub mod sh;
