@@ -1,7 +1,8 @@
-//! `record FILE MS [RATE [CHANNELS]]`: the microphone (or line in) to a
-//! WAV file, for MS milliseconds (TheTaaJ K48's second half). 16-bit
-//! PCM, at RATE Hz (22050 if not said; any rate the card takes:
-//! `hda::format`), one channel if not said.
+//! `record FILE MS [RATE [CHANNELS [BITS]]]`: the microphone (or line
+//! in) to a WAV file, for MS milliseconds (TheTaaJ K48's second half).
+//! PCM of BITS (16 if not said, or 24: sound-7 - if the card's input
+//! takes 24, else 16, and said), at RATE Hz (22050 if not said; any
+//! rate the card takes: `hda::format`), one channel if not said.
 //!
 //! The samples are taken from the `audio` driver as they come, a few
 //! times a tick's worth at a time, gathered in memory, and written as
@@ -14,7 +15,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use taaj::audio::{Audio, TAKE_MAX};
+use taaj::audio::{Audio, AudioError, TAKE_MAX};
 use taaj::{eprintln, println};
 
 taaj::program!(main);
@@ -22,10 +23,11 @@ taaj::program!(main);
 /// The longest recording: a minute. (At 48 kHz stereo, 11 MiB.)
 const LONGEST_MS: u64 = 60_000;
 
-/// A WAV file's header for `length` bytes of 16-bit PCM.
-fn header(rate: u32, channels: u8, length: u32) -> [u8; 44] {
+/// A WAV file's header for `length` bytes of PCM of `bits` (16 or 24:
+/// a plain PCM "fmt " chunk, which every player reads at 24 bits too).
+fn header(rate: u32, channels: u8, bits: u8, length: u32) -> [u8; 44] {
     let mut h = [0u8; 44];
-    let frame = 2 * u32::from(channels);
+    let frame = u32::from(bits / 8) * u32::from(channels);
     h[0..4].copy_from_slice(b"RIFF");
     h[4..8].copy_from_slice(&(36 + length).to_le_bytes());
     h[8..16].copy_from_slice(b"WAVEfmt ");
@@ -35,7 +37,7 @@ fn header(rate: u32, channels: u8, length: u32) -> [u8; 44] {
     h[24..28].copy_from_slice(&rate.to_le_bytes());
     h[28..32].copy_from_slice(&(rate * frame).to_le_bytes());
     h[32..34].copy_from_slice(&(frame as u16).to_le_bytes());
-    h[34..36].copy_from_slice(&16u16.to_le_bytes());
+    h[34..36].copy_from_slice(&u16::from(bits).to_le_bytes());
     h[36..40].copy_from_slice(b"data");
     h[40..44].copy_from_slice(&length.to_le_bytes());
     h
@@ -47,24 +49,25 @@ fn number(text: &str) -> Option<u64> {
 
 fn main() -> i64 {
     let arguments = taaj::arguments();
-    let (name, ms, rate, channels) = match &arguments[..] {
-        [name, ms] => (name, number(ms), Some(22_050), Some(1)),
-        [name, ms, rate] => (name, number(ms), number(rate), Some(1)),
-        [name, ms, rate, channels] => (name, number(ms), number(rate), number(channels)),
+    let (name, ms, rate, channels, bits) = match &arguments[..] {
+        [name, ms] => (name, number(ms), Some(22_050), Some(1), Some(16)),
+        [name, ms, rate] => (name, number(ms), number(rate), Some(1), Some(16)),
+        [name, ms, rate, channels] => (name, number(ms), number(rate), number(channels), Some(16)),
+        [name, ms, rate, channels, bits] => (name, number(ms), number(rate), number(channels), number(bits)),
         _ => {
-            eprintln!("usage: record FILE MS [RATE [CHANNELS]]");
+            eprintln!("usage: record FILE MS [RATE [CHANNELS [BITS]]]");
             return 2;
         }
     };
-    let (Some(ms), Some(rate), Some(channels)) = (ms, rate, channels) else {
-        eprintln!("record: MS, RATE and CHANNELS are numbers");
+    let (Some(ms), Some(rate), Some(channels), Some(bits)) = (ms, rate, channels, bits) else {
+        eprintln!("record: MS, RATE, CHANNELS and BITS are numbers");
         return 2;
     };
-    if !(1..=LONGEST_MS).contains(&ms) || !(1..=2).contains(&channels) || rate > 192_000 {
-        eprintln!("record: 1 to {LONGEST_MS} ms, one or two channels");
+    if !(1..=LONGEST_MS).contains(&ms) || !(1..=2).contains(&channels) || rate > 192_000 || !matches!(bits, 16 | 24) {
+        eprintln!("record: 1 to {LONGEST_MS} ms, one or two channels, 16 or 24 bits");
         return 2;
     }
-    let (rate, channels) = (rate as u32, channels as u8);
+    let (rate, channels, mut bits) = (rate as u32, channels as u8, bits as u8);
     let Some(files) = taaj::file_service() else {
         eprintln!("record: started without the file service");
         return 2;
@@ -76,22 +79,37 @@ fn main() -> i64 {
             return 1;
         }
     };
-    // The bytes wanted, in whole frames.
-    let frame = 2 * u64::from(channels);
-    let wanted = (u64::from(rate) * ms / 1000 * frame) as usize;
-    let mut sound: Vec<u8> = Vec::new();
-    if sound.try_reserve_exact(wanted).is_err() {
-        eprintln!("record: not enough memory for {ms} ms");
-        return 1;
-    }
-    if let Err(why) = card.record(rate, channels) {
+    // 24 bits if asked and the card's input takes them; else 16, said.
+    let started = match card.record_bits(rate, channels, bits) {
+        Err(AudioError::Refused(abi::audio::UNSUPPORTED)) if bits == 24 => {
+            println!("record: the card records 16 bits at most - recording 16");
+            bits = 16;
+            card.record_bits(rate, channels, 16)
+        }
+        other => other,
+    };
+    if let Err(why) = started {
         eprintln!("record: {}", why.describe());
         return 1;
     }
+    // The bytes wanted, in whole frames: as taken (24 bits come in four
+    // bytes, the sample at their top) and as kept (three, as WAV keeps
+    // 24 bits).
+    let (taken_sample, kept_sample) = if bits == 16 { (2, 2) } else { (4, 3) };
+    let frames = u64::from(rate) * ms / 1000;
+    let wanted = (frames * taken_sample * u64::from(channels)) as usize;
+    let kept = (frames * kept_sample * u64::from(channels)) as usize;
+    let mut sound: Vec<u8> = Vec::new();
+    if sound.try_reserve_exact(kept).is_err() {
+        let _ = card.record_stop();
+        eprintln!("record: not enough memory for {ms} ms");
+        return 1;
+    }
+    let mut got = 0;
     let mut buffer = alloc::vec![0u8; TAKE_MAX];
     // Nothing new for this long means the card is not recording.
     let mut idle = 0;
-    while sound.len() < wanted {
+    while got < wanted {
         match card.take(&mut buffer) {
             Ok(0) => {
                 idle += 1;
@@ -102,8 +120,17 @@ fn main() -> i64 {
             }
             Ok(n) => {
                 idle = 0;
-                let n = n.min(wanted - sound.len());
-                sound.extend_from_slice(&buffer[..n]);
+                // Takes are whole frames (the driver's are multiples of
+                // 8 bytes), and so is what is wanted.
+                let n = n.min(wanted - got);
+                got += n;
+                if bits == 16 {
+                    sound.extend_from_slice(&buffer[..n]);
+                } else {
+                    for sample in buffer[..n].chunks_exact(4) {
+                        sound.extend_from_slice(&sample[1..]);
+                    }
+                }
             }
             Err(why) => {
                 let _ = card.record_stop();
@@ -113,17 +140,19 @@ fn main() -> i64 {
         }
     }
     let (_, lost) = card.record_stop().unwrap_or((0, 0));
-    if sound.len() < wanted {
-        eprintln!("record: the card stopped giving sound after {} of {wanted} bytes", sound.len());
+    if got < wanted {
+        eprintln!("record: the card stopped giving sound after {got} of {wanted} bytes");
         return 1;
     }
     let mut file = Vec::with_capacity(44 + sound.len());
-    file.extend_from_slice(&header(rate, channels, sound.len() as u32));
+    file.extend_from_slice(&header(rate, channels, bits, sound.len() as u32));
     file.extend_from_slice(&sound);
     if let Err(why) = files.write(name, &file) {
         eprintln!("record: {name}: {}", why.describe());
         return 1;
     }
-    println!("record: {name}: {ms} ms at {rate} Hz, {channels} channel(s), {} bytes, {lost} lost", sound.len());
+    // 16 bits as before; 24 said.
+    let size = if bits == 16 { "" } else { ", 24-bit" };
+    println!("record: {name}: {ms} ms at {rate} Hz, {channels} channel(s){size}, {} bytes, {lost} lost", sound.len());
     0
 }

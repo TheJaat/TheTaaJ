@@ -497,8 +497,11 @@ fn taken_too_late_the_oldest_is_lost_and_counted() {
     let n = p.take(&mut buffer).unwrap();
     let (recorded, lost) = p.record_stop().unwrap();
     assert!(lost > 0, "nothing counted lost");
-    assert_eq!(lost + n as u64, recorded, "each byte either taken or lost");
-    assert!(lost % 4 == 0, "lost in whole frames");
+    // Taken in multiples of 8 bytes (sound-7): 15876 recorded leaves 4
+    // for the next take.
+    let left = recorded - lost - n as u64;
+    assert!(left < 8, "each byte taken, lost, or (under 8) left for the next take: {left} left");
+    assert!(lost % 8 == 0 && n % 8 == 0, "lost and taken in whole frames of any format");
     assert!(buffer[..n].iter().enumerate().all(|(k, &b)| b == heard(lost + k as u64)), "what is taken follows on from what was lost");
 }
 
@@ -649,6 +652,31 @@ fn the_dacs_sample_sizes_are_read() {
     assert_eq!(bits(1 << 17 | 1 << 19 | 1 << 20, 0, false), 32);
     assert_eq!(bits(0, 1 << 17 | 1 << 20, false), 32, "the group's, when the DAC says none");
     assert_eq!(bits(1 << 20, 0, true), 16, "kept at 16 by its quirk");
+}
+
+/// sound-7: the ADC's sizes, read as the DAC's are; QEMU's micro codec
+/// says 16 only.
+#[test]
+fn the_adcs_sample_sizes_are_read() {
+    let mut nodes = qemu_micro();
+    let mut bits = |adc_pcm: u32, group_pcm: u32, only_16: bool| {
+        static SIXTEEN: &[quirks::Quirk] = &[quirks::Quirk { id: 0x1234_5678, name: "16 only", pins: &[], only_16_bits: true, note: "records 24 bits as noise" }];
+        nodes[0].vendor = 0x1234_5678;
+        nodes[4].pcm = adc_pcm;
+        nodes[1].pcm = group_pcm;
+        let mut c = Controller::start(machine(nodes.clone(), 8)).unwrap();
+        if only_16 {
+            c.quirks = SIXTEEN;
+        }
+        let way = c.find_input().unwrap();
+        c.adc_bits(&way)
+    };
+    assert_eq!(bits(1 << 17, 0, false), 16, "16 bits only (QEMU's)");
+    assert_eq!(bits(1 << 17 | 1 << 18, 0, false), 16, "20 bits is used at 16");
+    assert_eq!(bits(1 << 17 | 1 << 19, 0, false), 24);
+    assert_eq!(bits(1 << 17 | 1 << 19 | 1 << 20, 0, false), 32);
+    assert_eq!(bits(0, 1 << 17 | 1 << 19, false), 24, "the group's, when the ADC says none");
+    assert_eq!(bits(1 << 19, 0, true), 16, "kept at 16 by its quirk");
 }
 
 #[test]

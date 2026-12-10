@@ -158,9 +158,18 @@ impl Audio {
 
     /// Recording `rate` Hz, `channels` channels, 16 bits, from now.
     pub fn record(&self, rate: u32, channels: u8) -> Result<(), AudioError> {
-        let mut request = [audio::RECORD, 0, 0, 0, 0, channels];
+        self.record_bits(rate, channels, 16)
+    }
+
+    /// As `record`, with samples of `bits` (sound-7): 16, or 24 or 32 -
+    /// each taken as four bytes, the sample at their top. A card whose
+    /// input does not take them refuses (`AudioError::Refused` with
+    /// UNSUPPORTED): ask for 16. 16 is asked as before, in five bytes.
+    pub fn record_bits(&self, rate: u32, channels: u8, bits: u8) -> Result<(), AudioError> {
+        let mut request = [audio::RECORD, 0, 0, 0, 0, channels, bits];
         request[1..5].copy_from_slice(&rate.to_le_bytes());
-        self.ask(&request, &mut [0; 160]).map(|_| ())
+        let length = if bits == 16 { 6 } else { 7 };
+        self.ask(&request[..length], &mut [0; 160]).map(|_| ())
     }
 
     /// What has been recorded since the last take, into `buffer` (a

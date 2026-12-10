@@ -356,14 +356,26 @@ fn main() -> i64 {
                 if drained { audio::OK } else { audio::DEVICE }
             }
             Some((&audio::SAMPLES | &audio::DRAIN, _)) => audio::NOT_STARTED,
-            Some((&audio::RECORD, &[a, b, c, d, channels])) => {
-                let rate = u32::from_le_bytes([a, b, c, d]);
-                match hda::format(rate, channels) {
+            Some((&audio::RECORD, record)) if record.len() == 5 || record.len() == 6 => {
+                let rate = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+                let channels = record[4];
+                // sound-7: a sixth byte asks for 24 or 32 bits, as
+                // START's does - only if the ADC takes them.
+                let bits = record.get(5).copied().unwrap_or(16);
+                let most = match &player.recorder {
+                    Some(recorder) => {
+                        let path = recorder.path.clone();
+                        player.controller.adc_bits(&path)
+                    }
+                    None => 16,
+                };
+                let word = if bits > most { None } else { hda::format_bits(rate, channels, bits) };
+                match word {
                     None => audio::UNSUPPORTED,
                     Some(_) if player.recorder.is_none() => audio::NO_INPUT,
                     Some(format) => match player.record(format) {
                         Ok(()) => {
-                            println!("[audio] recording: {rate} Hz, {channels} channel(s)");
+                            println!("[audio] recording: {rate} Hz, {channels} channel(s), {bits}-bit");
                             audio::OK
                         }
                         Err(_) => audio::DEVICE,

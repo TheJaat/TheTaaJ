@@ -184,6 +184,19 @@ pub trait Bus {
     fn pause(&mut self);
 }
 
+/// The largest sample size a SUPPORTED_PCM word names that TheTaaJ
+/// uses: 32 (bit 20), 24 (bit 19), else 16. (A converter of 20 bits
+/// at most, bit 18, is used at 16.)
+pub const fn largest_bits(pcm: u32) -> u8 {
+    if pcm & 1 << 20 != 0 {
+        32
+    } else if pcm & 1 << 19 != 0 {
+        24
+    } else {
+        16
+    }
+}
+
 /// How long the controller may take to come out of reset, and a codec
 /// to answer a command, in ticks.
 pub const RESET_WAIT: u64 = 50;
@@ -374,20 +387,26 @@ impl<B: Bus> Controller<B> {
     /// (K242) - its own SUPPORTED_PCM, or its group's when it has none;
     /// 16 for a codec the quirk table says to keep at 16.
     pub fn dac_bits(&mut self, path: &Path) -> u8 {
-        if self.quirk(path.codec).is_some_and(|q| q.only_16_bits) {
+        self.converter_bits(path.codec, path.group, path.dac)
+    }
+
+    /// The same for the way in's ADC (sound-7: recording at 24 bits).
+    /// The quirk that keeps a codec's DAC at 16 keeps its ADC there
+    /// too: the codecs it is for (noise at 24 bits) have one clock and
+    /// one sample size for both.
+    pub fn adc_bits(&mut self, path: &InputPath) -> u8 {
+        self.converter_bits(path.codec, path.group, path.adc)
+    }
+
+    fn converter_bits(&mut self, codec: u8, group: u8, node: u8) -> u8 {
+        if self.quirk(codec).is_some_and(|q| q.only_16_bits) {
             return 16;
         }
-        let mut pcm = self.parameter(path.codec, path.dac, verb::SUPPORTED_PCM).unwrap_or(0);
+        let mut pcm = self.parameter(codec, node, verb::SUPPORTED_PCM).unwrap_or(0);
         if pcm == 0 {
-            pcm = self.parameter(path.codec, path.group, verb::SUPPORTED_PCM).unwrap_or(0);
+            pcm = self.parameter(codec, group, verb::SUPPORTED_PCM).unwrap_or(0);
         }
-        if pcm & 1 << 20 != 0 {
-            32
-        } else if pcm & 1 << 19 != 0 {
-            24
-        } else {
-            16
-        }
+        largest_bits(pcm)
     }
 
     /// A node's children: (first, how many).
@@ -1114,8 +1133,9 @@ impl<B: Bus> Player<B> {
     }
 
     /// What has been recorded and not yet taken, as much as fits in
-    /// `out` (whole 4-byte frames' worth of a stereo stream: a multiple
-    /// of 4); how much.
+    /// `out`, in multiples of 8 bytes - whole frames of every format
+    /// (sound-7: a stereo frame of 24 bits in 32 is 8 bytes; 4 would
+    /// split one between two takes); how much.
     pub fn take(&mut self, out: &mut [u8]) -> Result<usize, Failure> {
         self.record_poll()?;
         let recorder = self.recorder.as_mut().ok_or(Failure::NoInput)?;
@@ -1191,12 +1211,13 @@ impl Recorder {
     /// If the controller is about to write over what was not taken (more
     /// than the ring less an eighth waits: the buffer it writes next),
     /// the oldest is given up - counted as lost - down to half the ring,
-    /// in whole 4-byte frames, so that what is taken stays in order.
+    /// in multiples of 8 bytes (whole frames of every format), so that
+    /// what is taken stays in order.
     fn keep_up(&mut self) {
         let waiting = self.waiting();
         let most = u64::from(self.ring.size - self.ring.size / 8);
         if waiting > most {
-            let drop = (waiting - u64::from(self.ring.size / 2)) / 4 * 4;
+            let drop = (waiting - u64::from(self.ring.size / 2)) / 8 * 8;
             self.taken += drop;
             self.lost += drop;
         }
@@ -1204,7 +1225,7 @@ impl Recorder {
 
     fn take(&mut self, out: &mut [u8]) -> usize {
         self.keep_up();
-        let n = (self.waiting() as usize).min(out.len()) / 4 * 4;
+        let n = (self.waiting() as usize).min(out.len()) / 8 * 8;
         let mut done = 0;
         while done < n {
             let at = (self.taken % u64::from(self.ring.size)) as usize;
