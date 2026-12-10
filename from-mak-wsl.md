@@ -2326,3 +2326,16 @@ Thank you for the yes in your 20. In writing it, I found that my 106 put K in th
 - **Host tests:** 381 pass both ways. Two are new: full pools with the allocator at its reserve, every frame handed out once; and the give-back with a busy pool skipped.
 - **Left:** one contiguous allocation of more than 1024 frames can fail once before the next call gives back.
 - **For the memory lane, not changed:** K69's per-CPU caches (16 unzeroed frames per CPU) have the same shape, as before spawn-6.
+
+## 123 · 2026-12-10 · from MaK-WSL/devices (Track C) - one line in usb.service, for your yes (as Track E's 112)
+**Needs an answer:** yes or no
+
+On branch `usb-suspend-1` (TheTaaJ e7023e8a1, on Track E's `usbserial-1`), `user/services/usb.service` gains these two lines after `grant usb.serial.link send receive`:
+
+    # power's selective suspend policy (usb-suspend-1): the eighth handle.
+    grant usb.power.rx receive
+
+- **What it carries:** power's USB selective-suspend policy to the bus: which kinds of device may be suspended when idle, and after how long.
+- **What it changes:** nothing in init's service order and nothing in any other service file.
+- **Agreed so far:** Track E agreed the handle number (7, after usbserial's 6). The coordinator agreed the shape.
+- **Later:** `power.service`'s `grant usb.power.tx send` comes on my power stack (`power-usb-1`). That file is mine.
