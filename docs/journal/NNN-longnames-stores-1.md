@@ -35,9 +35,9 @@ names255-2 made the file protocol's version 2: names of 255 bytes, paths of 4095
     - ours puts 255 m and 255 é, which mtools reads back byte for byte;
     - exfat-check holds the long-name cuts to fsck.exfat.
   - **`make ext4check`, `make ntfscheck`**: their trees gain a name of 255 bytes, one of 85 euro signs, and a directory of 200 with one of 255 in it - listed and compared byte for byte.
-  - **The mnt boot steps**, through the shell's wildcards (key-names.py types `*`; typing 255 letters by keys would outlast a boot):
-    - FAT (`kernel64/scripts/mnt-test.sh`, TheKernel) and exFAT: `cat /mnt/p*` (255 p's), `cp /mnt/p* /mnt/made`, `mv /mnt/made/p* /mnt/made/qqq...` (100 q's), `rm /mnt/k*` (255 k's). On the host, mtools or fattool find the renamed copy with the bytes written, the 255 p's still there, the 255 k's gone, and fsck clean.
-    - ext4 and NTFS: `cat /mnt/p*`.
+  - **The mnt boot steps**, with names of 100 bytes typed whole (Bug 5: the shell's wildcards do not reach into a mount; 255 letters typed would outlast a boot - 255 is the host tests', and names255-2's longnames64-test's on TheTaaJ's own disk):
+    - FAT (`kernel64/scripts/mnt-test.sh`, TheKernel) and exFAT: `cat` a file of 100 p's, `cp` it into `made`, `mv` the copy to 100 q's, `rm` a file of 100 k's. On the host, mtools or fattool find the renamed copy with the bytes written, the p's still there, the k's gone, and fsck clean.
+    - ext4 and NTFS: `cat` a file of 100 p's.
 
 ## Design decisions
 
@@ -58,6 +58,7 @@ names255-2 made the file protocol's version 2: names of 255 bytes, paths of 4095
    - Fix: the run before the end counts. Proof: `long_names_of_64_to_255_units_are_made_read_moved_and_removed`, on FAT12, 16 and 32.
 2. **A listed name past 255 bytes would have been sent with its length wrapped** (the byte a listing's entry keeps it in). Found in review: names255-2's LIST writes `name.len() as u8`, and only these stores can have such names. Fix: left out (above). Proof: the FAT and exFAT store tests list a directory holding one.
 3. **exFAT: a set of more than 16 entries cut in two by a crash** (exfat-3's Not done). With 255-byte names it is real. Fix: the two-write order above. Proof: the long-name cut test. 6 of its 27 cut volumes hold lone secondaries, which fsck.exfat deletes; none has a set whose checksum fails.
+5. **In the boot test: the shell's wildcards do not reach into a mount.** The first run typed `cat /mnt/p*`, and cat was told of `/mnt/p*` as it was: no file. `ls /mnt` had listed both long names, so the volume and the store were right. The shell lists a wildcard's directories through its own channel to the system disk (`files.look`), which has no /mnt mount, and finds nothing there to match. Fix, for this test: the names typed whole, of 100 bytes. The shell's wildcards are in Not done.
 4. **In the tests: FAT compares names without case for ASCII only** (its crate's choice since entry 248), so "É" does not find "é" there. The test uses capitals of ASCII names.
 
 ## How I checked it
@@ -70,6 +71,8 @@ names255-2 made the file protocol's version 2: names of 255 bytes, paths of 4095
 - @@BOOTS@@
 
 ## Not done
+
+- **The shell's wildcards do not reach into a mount** (Bug 5): `cat /mnt/p*` matches nothing. The shell lists through `files.look`, not its namespace with its mounts. Not this branch's (the shell's).
 
 - **FAT compares names without case for ASCII only**; exFAT and NTFS use their volumes' up-case tables.
 - **A name past 255 bytes on a volume** (a FAT, exFAT or NTFS name of more than 85 three-byte characters, say) is left out of listings: it cannot be named through the protocol at all.
