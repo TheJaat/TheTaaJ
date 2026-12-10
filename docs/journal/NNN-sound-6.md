@@ -18,6 +18,7 @@ The HD Audio card in QEMU takes 16 bits. sound-4's boot showed it: "the card sta
   - The result is clamped: dither at full scale cannot wrap.
 - **`clip` and `mix`** take a `&mut Dither`. The 32-bit card format is unchanged: 24 bits reach it whole.
 - **`mixer`**: one `Dither` in its `Card`, kept from block to block, so the noise does not restart with each block.
+- **`usbaudio`** (the second commit): it makes the mixer's 24 bits a 16-bit speaker's samples, and it had simply dropped the low 8 bits. That cut is the rounding error sound-4 listed, and worse: it biases every sample down by half a step. Its `put_frame` now uses `Dither::narrow` too, from one `Dither` in its `Driver`. Speakers of 24 or 32 bits get the top bytes as before.
 
 ## How I checked it
 
@@ -29,23 +30,27 @@ The HD Audio card in QEMU takes 16 bits. sound-4's boot showed it: "the card sta
     - Silence stays zero; full scale is clipped, not wrapped.
   - `the_card_is_given_24_bits_in_32` (changed): it had asked for 0x12_3480 to round to exactly 0x1235. Now it asks for 0x1234 or 0x1235, about half and half over 4000 frames. 0x12_3400 is still 0x1234 every time.
   - The other mixer tests use whole 16-bit values and pass unchanged: those values are not dithered.
-- **Builds:** `mixer` for x86_64 and AArch64.
+- **Builds:** `mixer` for x86_64 and AArch64; `usbaudio` for x86_64.
+- **The boot tests' checks, read for exact sample values the dither would change** (the coordinator's question): there are none.
+  - `wav-tones.py` and `mixed-tones.py` count a sample as sound only above 1/20 of full scale (1638 steps).
+  - `speech-wav.py` uses 1/50 (655 steps).
+  - The peak comparisons allow 5-15%.
+  - The `record` check is of the input path, which does not go through the mixer.
 
-**Boot tests: for the night:** `make audio64-test` (the card takes 16 bits in QEMU, so every sound now goes through the dither). Its checks allow for it:
+**Boot tests: for the night:** `make audio64-test` and `make usbaudio64-test`. `audio64-test` (the card takes 16 bits in QEMU, so every sound now goes through the dither). Its checks allow for it:
 - the byte counts are unchanged;
 - the tones' lengths and pitches are unaffected by one step of noise;
 - the peak comparisons are within 5 to 15%; one step is 0.01% of the tones' 8192.
 
-`usbaudio64-test` takes the 32-bit stream: no dither there.
+`make usbaudio64-test` (QEMU's speaker is 16-bit, so `usbaudio` now dithers; its checks are byte counts, lengths and pitches).
 
 ## Bugs
 
-None found: the item is the fix for sound-4's listed defect (rounding without dither).
+1. **`usbaudio` cut a 16-bit speaker's samples, not rounded** (found while looking for the other place 24 bits become 16). *Evidence:* `put_frame` copied the top two bytes of the 32-bit sample, dropping the low 8 bits. *Cause:* written in sound-4 for every sample size at once ("the top `bytes` bytes"), which is right for 24 and 32 bits and a truncation for 16. *Fix:* 16-bit samples go through `Dither::narrow`, as the mixer's do. *Proof:* `narrow`'s host test (no DC: the bias is gone; a sound under a step is kept); the boot is for the night.
 
 ## What is still missing
 
 - Noise shaping, which moves the hiss up to where hearing is less sensitive. It is worth it only for a 16-bit card on real speakers; plain TPDF first.
-- `usbaudio`'s own resampler, for a speaker that takes only 44.1 kHz, writes what the mixer gives it and does not cut bits, so it needs nothing.
 
 ## Testing note
 

@@ -118,6 +118,9 @@ struct Driver {
     /// The sound buffer, mapped; its handle.
     buffer: Option<(*mut u8, Handle)>,
     speaker: Option<Speaker>,
+    /// The noise that dithers the mixer's 24 bits for a 16-bit speaker
+    /// (sound-6; `mix::Dither`), kept from batch to batch.
+    dither: mix::Dither,
     stream: Option<Stream>,
     in_flight: VecDeque<InFlight>,
     seq: u32,
@@ -209,7 +212,7 @@ impl Driver {
             // (`Speaker::batch`), in its own page.
             let page = unsafe { core::slice::from_raw_parts_mut(base.add(at), BATCH_SPAN) };
             for (n, frame) in stream.queue.drain(..frames).enumerate() {
-                put_frame(frame, &speaker.sound, &mut page[n * bytes..(n + 1) * bytes]);
+                put_frame(frame, &speaker.sound, &mut self.dither, &mut page[n * bytes..(n + 1) * bytes]);
             }
             self.seq = self.seq.wrapping_add(1);
             let request = Message::Iso {
@@ -452,24 +455,30 @@ fn map_buffer(memory: Handle) -> Option<*mut u8> {
     taaj::memory_map(memory, true).ok()
 }
 
-/// A frame of the mixer's (16-bit stereo) as the speaker's: its first
-/// two channels left and right (one: their mean; more: silence in the
-/// rest - K242 will place 5.1 and 7.1 properly), each sample in its
-/// bytes, little-endian, at the top (USB audio's samples are
-/// MSB-justified: 16 bits in 3 bytes are the top two).
-fn put_frame(frame: Frame, sound: &Sound, out: &mut [u8]) {
+/// A frame of the mixer's (24-bit stereo, K242) as the speaker's: its
+/// first two channels left and right (one: their mean; more: silence in
+/// the rest), each sample in its bytes, little-endian, at the top (USB
+/// audio's samples are MSB-justified: 16 bits in 3 bytes are the top
+/// two). A 16-bit speaker's samples are dithered to 16 (sound-6), as the
+/// mixer's are for a 16-bit card: before, their low 8 bits were cut
+/// off, which is rounding's buzz and a half-step's bias too.
+fn put_frame(frame: Frame, sound: &Sound, dither: &mut mix::Dither, out: &mut [u8]) {
     let bytes = usize::from(sound.sample_bytes);
     for channel in 0..usize::from(sound.channels) {
-        // The resampler's frames are 24-bit (K242).
         let sample = match (sound.channels, channel) {
             (1, _) => (frame.0 + frame.1) / 2,
             (_, 0) => frame.0,
             (_, 1) => frame.1,
             _ => 0,
         };
-        let wide = (sample.clamp(-mix::FULL, mix::FULL - 1) << 8).to_le_bytes();
-        // The top `bytes` bytes of the 32-bit sample.
-        out[channel * bytes..(channel + 1) * bytes].copy_from_slice(&wide[4 - bytes..]);
+        let sample = sample.clamp(-mix::FULL, mix::FULL - 1);
+        let slot = &mut out[channel * bytes..(channel + 1) * bytes];
+        if bytes == 2 {
+            slot.copy_from_slice(&dither.narrow(sample).to_le_bytes());
+        } else {
+            // The top `bytes` bytes of the 32-bit sample.
+            slot.copy_from_slice(&(sample << 8).to_le_bytes()[4 - bytes..]);
+        }
     }
 }
 
@@ -488,7 +497,7 @@ fn main() -> i64 {
         println!("[usbaudio] usb is not there");
         return 2;
     }
-    let mut driver = Driver { link, buffer: None, speaker: None, stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0 };
+    let mut driver = Driver { link, buffer: None, speaker: None, dither: mix::Dither::new(), stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0 };
     let mut welcomed = false;
     let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
