@@ -34,6 +34,8 @@ struct Pch {
     phy_resets: u32,
     /// LANPHYPC toggles seen (OVERRIDE set, then cleared).
     toggles: u32,
+    global_resets: u32,
+    reset_with_flag: bool,
 }
 
 impl Bus for Pch {
@@ -88,6 +90,19 @@ impl Bus for Pch {
             reg::FDATA0 => panic!("a write to the flash's data register"),
             mac::CTRL => {
                 let before = *self.registers.get(&register).unwrap_or(&0);
+                if value & mac::CTRL_RST != 0 {
+                    // The global reset: the flag cleared by the hardware,
+                    // the bit itself clearing.
+                    self.global_resets += 1;
+                    let extcnf = *self.registers.get(&reg::EXTCNF_CTRL).unwrap_or(&0);
+                    self.reset_with_flag = extcnf & reg::EXTCNF_CTRL_SWFLAG != 0;
+                    self.registers.insert(reg::EXTCNF_CTRL, extcnf & !reg::EXTCNF_CTRL_SWFLAG);
+                    if value & mac::CTRL_PHY_RST != 0 {
+                        self.phy_resets += 1;
+                    }
+                    self.registers.insert(register, value & !(mac::CTRL_RST | mac::CTRL_PHY_RST));
+                    return;
+                }
                 if value & mac::CTRL_PHY_RST != 0 {
                     self.phy_resets += 1;
                 }
@@ -532,4 +547,30 @@ fn the_nvm_configures_the_phy_read_only_and_an_unreachable_page_refuses() {
     let mut s = Start { bus: &mut sim2, phy: Phy::new(super::Pch::Spt), notes: Notes::default(), i217: false };
     assert_eq!(s.phy_reset(), Err(Refusal::PhyPage(5)));
     assert!(flag_free(&mut sim2));
+}
+
+#[test]
+fn the_mac_is_reset_with_the_flag_held_and_the_phy_too_unless_the_me_blocks_it() {
+    let mut sim = lan();
+    let mut s = Start { bus: &mut sim, phy: Phy::new(super::Pch::Adp), notes: Notes::default(), i217: false };
+    assert_eq!(s.reset_mac(), Ok(()));
+    assert_eq!((sim.pch.global_resets, sim.pch.phy_resets), (1, 1));
+    assert!(flag_free(&mut sim));
+    // The flag was held when the reset was written.
+    assert!(sim.pch.reset_with_flag);
+    assert_eq!(sim.read(mac::RCTL), 0);
+    assert_eq!(sim.read(mac::TCTL), mac::TCTL_PSP);
+    assert_ne!(sim.read(mac::KABGTXD) & mac::KABGTXD_BGSQLBIAS, 0);
+    // The ME blocks the PHY's reset: the MAC alone.
+    let mut sim = lan();
+    sim.pch.fwsm = Some(0);
+    let mut s = Start { bus: &mut sim, phy: Phy::new(super::Pch::Adp), notes: Notes::default(), i217: false };
+    assert_eq!(s.reset_mac(), Ok(()));
+    assert_eq!((sim.pch.global_resets, sim.pch.phy_resets), (1, 0));
+    // The ME keeps the flag: no reset at all.
+    let mut sim = lan();
+    sim.pch.me_holds = true;
+    let mut s = Start { bus: &mut sim, phy: Phy::new(super::Pch::Adp), notes: Notes::default(), i217: false };
+    assert!(matches!(s.reset_mac(), Err(Refusal::Semaphore { .. })));
+    assert_eq!(sim.pch.global_resets, 0);
 }

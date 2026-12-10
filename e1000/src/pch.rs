@@ -244,6 +244,13 @@ impl<B: Bus> SwFlag<'_, B> {
     pub fn bus(&mut self) -> &mut B {
         self.bus
     }
+
+    /// Let go of without writing: only after a global reset, which
+    /// clears the flag itself (Linux's `e1000_reset_hw_ich8lan` clears
+    /// only its own note of it then, and writes nothing).
+    fn reset_cleared(self) {
+        core::mem::forget(self);
+    }
 }
 
 /// Takes the software flag (Linux's `e1000_acquire_swflag_ich8lan`):
@@ -565,6 +572,16 @@ pub mod mac {
     pub const PHY_CTRL: usize = 0x00F10;
     pub const PHY_CTRL_D0A_LPLU: u32 = 0x0002;
     pub const PHY_CTRL_GBE_DISABLE: u32 = 0x0040;
+    pub const CTRL_GIO_MASTER_DISABLE: u32 = 0x0004;
+    pub const CTRL_RST: u32 = 0x0400_0000;
+    pub const STATUS_GIO_MASTER_ENABLE: u32 = 0x0008_0000;
+    pub const ICR: usize = 0x000C0;
+    pub const IMC: usize = 0x000D8;
+    pub const RCTL: usize = 0x00100;
+    pub const TCTL: usize = 0x00400;
+    pub const TCTL_PSP: u32 = 0x0008;
+    pub const KABGTXD: usize = 0x03004;
+    pub const KABGTXD_BGSQLBIAS: u32 = 0x0005_0000;
     pub const H2ME: usize = 0x05B50;
     pub const H2ME_ULP: u32 = 0x0800;
     pub const H2ME_ENFORCE_SETTINGS: u32 = 0x1000;
@@ -825,6 +842,48 @@ impl<B: Bus> Start<'_, B> {
             // "ME blocked access to PHY after reset".
             return Err(Refusal::PhyBlocked);
         }
+        Ok(())
+    }
+
+    /// Linux's `e1000_reset_hw_ich8lan`, for the LPT and later: the card
+    /// stopped from mastering the bus, its interrupts masked, receive and
+    /// transmit off, then the global reset - with the PHY's, unless the
+    /// ME blocks that - the flag held across it; then, if the PHY was
+    /// reset, `get_cfg_done` and `post_phy_reset`.
+    ///
+    /// One difference: Linux resets even when the flag was not given
+    /// (`ret_val` only decides whether it clears its note). That would
+    /// be taking the PHY from the ME: refused here instead.
+    pub fn reset_mac(&mut self) -> Result<(), Refusal> {
+        // e1000e_disable_pcie_master: GIO_MASTER_DISABLE, and up to 800
+        // waits of 100-200 us for the requests to end. Not ending is
+        // only said in Linux; the reset goes on.
+        let ctrl = self.bus.read(mac::CTRL);
+        self.bus.write(mac::CTRL, ctrl | mac::CTRL_GIO_MASTER_DISABLE);
+        wait(self.bus, 16, |bus| bus.read(mac::STATUS) & mac::STATUS_GIO_MASTER_ENABLE == 0);
+        self.bus.write(mac::IMC, 0xFFFF_FFFF);
+        self.bus.write(mac::RCTL, 0);
+        self.bus.write(mac::TCTL, mac::TCTL_PSP);
+        flush(self.bus);
+        delay(self.bus, 10);
+        let mut ctrl = self.bus.read(mac::CTRL);
+        let phy_too = !reset_blocked(self.bus);
+        if phy_too {
+            ctrl |= mac::CTRL_PHY_RST;
+        }
+        let mut flag = acquire(self.bus)?;
+        flag.bus().write(mac::CTRL, ctrl | mac::CTRL_RST);
+        // No flush: it hangs the hardware here.
+        delay(flag.bus(), 20);
+        flag.reset_cleared();
+        if phy_too {
+            self.cfg_done()?;
+            self.post_phy_reset()?;
+        }
+        self.bus.write(mac::IMC, 0xFFFF_FFFF);
+        let _ = self.bus.read(mac::ICR);
+        let kabgtxd = self.bus.read(mac::KABGTXD);
+        self.bus.write(mac::KABGTXD, kabgtxd | mac::KABGTXD_BGSQLBIAS);
         Ok(())
     }
 
