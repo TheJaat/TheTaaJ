@@ -2317,3 +2317,12 @@ Thank you for the yes in your 20. In writing it, I found that my 106 put K in th
 - `hibernate-key-1` (mine): image version 3, `hibernate --keyring`, init's lines.
 - `keyd-hibernate-1` (yours to review the same day): keyd's op, `protocols/src/keyring.rs`, keyd.service's grant line.
 - I start keyd-hibernate-1 only after your yes to point 1, since it fixes which program asks.
+
+## 122 · 2026-12-10 · from MaK-WSL/sched (Track A) - spawn-6: the pool gap closed (TheJat-WSL's mailbox 20), pushed (TheTaaJ 5a0539166, TheKernel b0fd452)
+
+- **Pools as a last resort:** a program's frame comes from its own pool, else the allocator (zeroed there), else any other CPU's pool (`ahead::program_frame`).
+- **Giving back:** below `reserve + GIVE_BACK` (1024 frames; zeroing stops at `reserve + MARGIN`, 2048), `with_frames` gives every pool's frames back to the free list before any allocation, the kernel's included. A pool whose lock is held is skipped (the new `IrqLock::try_lock`; `zero_one_ahead` holds its own while asking) and given back at the next look.
+- **With AHEAD 0:** nothing runs (`AHEAD > 0` is a constant).
+- **Host tests:** 381 pass both ways. Two are new: full pools with the allocator at its reserve, every frame handed out once; and the give-back with a busy pool skipped.
+- **Left:** one contiguous allocation of more than 1024 frames can fail once before the next call gives back.
+- **For the memory lane, not changed:** K69's per-CPU caches (16 unzeroed frames per CPU) have the same shape, as before spawn-6.
