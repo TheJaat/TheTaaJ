@@ -36,9 +36,17 @@ The coordinator's rules (2026-12-10):
 
 The `usb` program does not hand adapters on yet: that is part 3, with `usbserial` itself.
 
-## How I checked it
+## Bugs
 
-`cargo test` in `usb`: 46 passed - part 1's 7 and part 2's 2 in `tests/serial.rs`, and `Attached`'s round trip with both adapters. `cargo check --release --bin usb --bin usbhid --bin usbstorage`: clean.
+1. **Part 2 was pushed with `usbhid` not building.** `usbhid` matches `What` exhaustively, and part 2 added `What::Serial` without the arm.
+   - Evidence: `cargo check --bin usbhid` gave E0004, ``What::Serial { .. }` not covered``. That check ran in the same command as the commit and push, and its result was read only after the push.
+   - Cause: I checked only `usb`, `usbhid` and `usbstorage` together, and pushed in the same step instead of after reading the check.
+   - Fix: `usbhid` ignores adapters as it ignores sticks.
+   - Proof: `cargo check --release --bins` for x86_64 and AArch64 is clean.
+   - From now on, every user program is checked, and the result read, before a commit.
+
+
+`cargo test` in `usb`: 46 passed - part 1's 7 and part 2's 2 in `tests/serial.rs`, and `Attached`'s round trip with both adapters. `cargo check --release --bins` (every user program) for x86_64 and AArch64: clean.
 - Finding adapters: FTDI by its IDs and not otherwise; CDC-ACM with and without its parts; a stick is not an adapter.
 - The divisors (115200, 9600, 38400, a 3/8 fraction) and both kinds' requests.
 - FTDI's status bytes.

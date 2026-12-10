@@ -64,7 +64,7 @@ impl Driver {
                 let (dci, keyboard) = match device.what {
                     What::Keyboard { dci, .. } => (dci, true),
                     What::Mouse { dci, .. } => (dci, false),
-                    What::Stick(_) => return,
+                    What::Stick(_) | What::Serial { .. } => return,
                 };
                 // Said once it is this program's: what is typed from
                 // here on arrives (tests wait for this line, not for
