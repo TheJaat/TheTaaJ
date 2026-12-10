@@ -88,6 +88,12 @@ The kernel's six resume words are sealed in the image's header: where it goes on
 
 - **The trampoline faulted at its first instruction** (the first run of the new boot 3). *Evidence:* `CPU EXCEPTION 14: page fault ... kernel instruction fetch at 0xffff80000625f000: protection violation`. That address is the trampoline's frame in the direct map. *Cause:* the kernel maps its direct map no-execute. The trampoline's own tables map it executable, but it was called under the kernel's tables, before it could switch. *Fix:* `hibernate_enter`, a stub on a page of its own in the kernel's text. The trampoline's tables map that page as the kernel does. The stub loads them and jumps. Its own page means mapping it never collides with the image kernel's `hibernate_resume`. *Proof:* the second run resumed.
 
+**Found by the kernel64-test sweep (Track C, 2026-12-10): the file service's test did not compile.**
+- **Evidence:** `make kernel64-test` stopped at `error[E0063]: missing field 'wakeups' in initializer of 'abi::ProcessEntry'` (fileserver's lib test).
+- **Cause:** this branch's kernel has power-2's `ProcessEntry::wakeups`, but its TheTaaJ was not stacked on power-2, so it lacked power-2's matching test line.
+- **Fix:** that one test-only line (power-2's 475f4cf0f; TheJat-WSL's file, their yes in mailbox 63).
+- **Proof:** the sweep's rerun of this branch.
+
 ## What is still missing
 
 - **The image's drivers after a resume.** Their devices were set up again by the boot that restored, and bus mastering is off, so a driver waits and init's supervision restarts it. After the resume, boot 3's log shows `fs has not answered for 4 s - stopping it` and `restarting it`, but the disk's driver does not get its device back. The next step: after RESUMED, the kernel tells init, and init restarts every driver (a microkernel's advantage: they are programs).
@@ -95,12 +101,6 @@ The kernel's six resume words are sealed in the image's header: where it goes on
 - **More than one CPU:** the others stopped before the snapshot and started after the resume (`stop_other_cpus` exists for panics).
 - **AArch64:** refused (UnknownCall), as the snapshot is.
 - **The time of day** is the snapshot's plus the time since the resume, until `timesync` sets it.
-
-**Found by the kernel64-test sweep (Track C, 2026-12-10): the file service's test did not compile.**
-- **Evidence:** `make kernel64-test` stopped at `error[E0063]: missing field 'wakeups' in initializer of 'abi::ProcessEntry'` (fileserver's lib test).
-- **Cause:** this branch's kernel has power-2's `ProcessEntry::wakeups`, but its TheTaaJ was not stacked on power-2, so it lacked power-2's matching test line.
-- **Fix:** that one test-only line (power-2's 475f4cf0f; TheJat-WSL's file, their yes in mailbox 63).
-- **Proof:** the sweep's rerun of this branch.
 
 ## Testing note
 
