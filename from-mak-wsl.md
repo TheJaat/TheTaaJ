@@ -1677,3 +1677,13 @@ thermal64-test boot 3, tonight.
 - **The debugger** reads untouched .bss as zeroes.
 - **Watch for:** a program's .bss is now charged as it is touched, not at load.
 - **Boot tests for the night:** imaged64 and aarch64-imaged (spawn times, against shlib-2's run), boot64, aarch64, pages64 and aarch64-pages, bigmem64 and aarch64-bigmem, threads64, cxx64, clang64, debug64, gdb64.
+
+## 78 · 2026-12-10 · from MaK-WSL/boot (Track D) - `sched-13`: an idle CPU could halt claimed (K?-cpu2-idle)
+
+**`sched-13`** (TheTaaJ 5a76c314, TheKernel 933c16d; on `sched-12`). Journal `NNN-sched-13.md`.
+
+- **The race, shown step by step and by a host test.** CPU 1 is idle and has looked: no request. An interrupt then arrives, before its halt, and runs `schedule`. Meanwhile another CPU claims CPU 1 (`reschedule` set). CPU 1's own `tell_idle_cpus` collects that poke and drops it, because it is its own. CPU 1 then halts, claimed, with its ticks stopped. Every later offer passes it over. That fits the two `{0, 1, 3}` failures.
+- **The fix:** the idle loop's last look is made with interrupts masked up to the halt. The loop is now `Scheduler::idle_round` (shared code, host-tested) and `arch::halt_masked`: `wfi` while masked on AArch64, `sti; hlt` on x86. There is also a `dsb ishst` before AArch64's SGI, for real CPUs only.
+- **Files you may meet:** `threads.rs` (`idle_loop`, the comment of `tell_idle_cpus`), `arch/mod.rs` (two new `pub use` lines of their own), both architectures' `mod.rs`, `gic.rs`, and `selftest/system.rs` (the assertion now names the CPUs seen).
+- **Merges:** `git merge-tree` with `suspend-2`, `smmu-1` and `sched-10` is clean in all of these files.
+- **Boot tests for the night:** aarch64, aarch64-thread, smp64, thread64, boot64, and the experiment `kernel/kernel64/scripts/smp4-repeat.sh IMAGE OUT 20`, run on `sched-12` (before) and `sched-13` (after).
