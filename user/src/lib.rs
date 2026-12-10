@@ -721,23 +721,7 @@ pub mod port {
 /// as its startup handles. They leave this process. Returns a handle to
 /// the new process.
 pub fn spawn(launcher: Handle, name: &str, handles: &[(Handle, u32)], argument: u64) -> Result<Handle, Error> {
-    let mut pairs = [0u64; 2 * abi::SPAWN_HANDLES_MAX as usize];
-    if handles.len() > abi::SPAWN_HANDLES_MAX as usize {
-        return Err(Error::InvalidArgument);
-    }
-    for (n, &(handle, rights)) in handles.iter().enumerate() {
-        pairs[2 * n] = handle;
-        pairs[2 * n + 1] = u64::from(rights);
-    }
-    abi::decode(syscall6(
-        call::PROCESS_SPAWN,
-        launcher,
-        name.as_ptr() as u64,
-        name.len() as u64,
-        pairs.as_ptr() as u64,
-        handles.len() as u64,
-        argument,
-    ))
+    spawn_from(launcher, None, name, handles, argument, false)
 }
 
 /// Starts a program from an ELF file in the memory object `image` -
@@ -750,6 +734,20 @@ pub fn spawn_image(
     handles: &[(Handle, u32)],
     argument: u64,
 ) -> Result<Handle, Error> {
+    spawn_from(launcher, Some(image), name, handles, argument, false)
+}
+
+/// `spawn` (no image) or `spawn_image`; `stopped`: the program is
+/// started stopped before its first instruction, for whoever holds the
+/// handle returned to debug (abi::SPAWN_STOPPED, debug::reason::ENTRY).
+pub fn spawn_from(
+    launcher: Handle,
+    image: Option<Handle>,
+    name: &str,
+    handles: &[(Handle, u32)],
+    argument: u64,
+    stopped: bool,
+) -> Result<Handle, Error> {
     let mut pairs = [0u64; 2 * abi::SPAWN_HANDLES_MAX as usize];
     if handles.len() > abi::SPAWN_HANDLES_MAX as usize {
         return Err(Error::InvalidArgument);
@@ -758,9 +756,14 @@ pub fn spawn_image(
         pairs[2 * n] = handle;
         pairs[2 * n + 1] = u64::from(rights);
     }
-    let request: [u64; abi::SPAWN_REQUEST_WORDS] =
-        [name.as_ptr() as u64, name.len() as u64, pairs.as_ptr() as u64, handles.len() as u64, argument];
-    abi::decode(syscall(call::PROCESS_SPAWN_IMAGE, launcher, image, request.as_ptr() as u64))
+    let count = handles.len() as u64 | if stopped { abi::SPAWN_STOPPED } else { 0 };
+    match image {
+        None => abi::decode(syscall6(call::PROCESS_SPAWN, launcher, name.as_ptr() as u64, name.len() as u64, pairs.as_ptr() as u64, count, argument)),
+        Some(image) => {
+            let request: [u64; abi::SPAWN_REQUEST_WORDS] = [name.as_ptr() as u64, name.len() as u64, pairs.as_ptr() as u64, count, argument];
+            abi::decode(syscall(call::PROCESS_SPAWN_IMAGE, launcher, image, request.as_ptr() as u64))
+        }
+    }
 }
 
 /// Waits until any of `handles` is ready (a channel to receive from, a
