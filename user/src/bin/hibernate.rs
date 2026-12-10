@@ -78,6 +78,18 @@ fn usage() -> i64 {
     2
 }
 
+/// The image's file, for hibernate::Writing: each call one commit.
+struct ImageFile<'a>(&'a taaj::files::Files);
+
+impl hibernate::Out for ImageFile<'_> {
+    fn replace(&mut self, data: &[u8]) -> bool {
+        self.0.write(FILE, data).is_ok()
+    }
+    fn write_at(&mut self, at: u64, data: &[u8]) -> bool {
+        self.0.write_from(FILE, at, data).is_ok()
+    }
+}
+
 /// Where the image's key comes from.
 enum Secret<'a> {
     Passphrase(&'a str),
@@ -249,12 +261,15 @@ fn image(given: &Given, secret: &Secret) -> i64 {
         }
     };
     let _ = files.make_directory("var");
-    if files.write(FILE, &header.encode_resume(&key, &resume)).is_err() {
+    // The header last (hibernate::Writing): a cut anywhere - power, or
+    // init killing a run that took too long - leaves no image, never a
+    // torn one taken for whole.
+    let mut out = ImageFile(files);
+    let Some(mut writing) = hibernate::Writing::begin(&mut out) else {
         eprintln!("hibernate: cannot write /{FILE}");
         return 1;
-    }
+    };
     let mut batch = alloc::vec![0u8; BATCH * RECORD];
-    let mut at = HEADER as u64;
     let mut i = 0u64;
     while i < count {
         let n = (count - i).min(BATCH as u64) as usize;
@@ -269,15 +284,18 @@ fn image(given: &Given, secret: &Secret) -> i64 {
             };
             hibernate::seal_record(&header, k, frame, page, &key, out.try_into().unwrap());
         }
-        if files.write_from(FILE, at, &batch[..n * RECORD]).is_err() {
+        if !writing.body(&mut out, &batch[..n * RECORD]) {
             eprintln!("hibernate: writing /{FILE} failed at page {i}");
             return 1;
         }
-        at += (n * RECORD) as u64;
         i += n as u64;
     }
     let _ = taaj::memory_unmap(base);
     let _ = taaj::close(snapshot);
+    if !writing.finish(&mut out, &header.encode_resume(&key, &resume)) {
+        eprintln!("hibernate: writing /{FILE}'s header failed: no image");
+        return 1;
+    }
     println!(
         "hibernate: {count} pages ({} MiB) of a {} MiB machine copied in {took} ms with nothing else running, sealed and written to /{FILE} ({} MiB)",
         count * PAGE as u64 >> 20,
