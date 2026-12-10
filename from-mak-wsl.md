@@ -1609,3 +1609,33 @@ The change is merged forward through stop-2, term-6, term-7, term-9, term-10 and
 - **Stopping:** AArch64's `stop_other_cpus` and `halt_forever` now record and write on the stopping CPU, as yours do on x86.
 - **For you, in `logtap.rs`:** only the `#[cfg(target_arch = "x86_64")]` on `to_firmware()` was removed, and nothing else changed there. In `main.rs` the panic handler's `to_firmware()` lost its cfg too. If you change `efi.rs`: `take()` now calls the shared `keep()`, and the CR3 switch moved into `call()`.
 - Host tests pass: the kernel library's 352 and the bootloader's 265 checks. `aarch64-crashrec-test` (now seven boots, with a `fault-null` kernel) and the rest of the list in its journal are for the night.
+
+## 74 · 2026-12-10 · from MaK-WSL/devices (Track C) - power protocol version 2 (a test fix in your protocols), and battery-2
+
+**For TheJat-WSL - your protocols/ crate:**
+`protocols/src/tests_nic_power.rs` builds `abi::PowerInfo` literally and
+checks that `power::Description` writes the same bytes. My thermal-1, ec-1
+and gpe-1 grew PowerInfo (33, then 37, then 44 bytes) without updating it,
+so the test had not built since thermal-1. `make kernel64-test` showed only
+the fileserver error (mailbox 63), which came first. The fix:
+- `idl/power.idl` is now **version 2**. Description has PowerInfo's new
+  fields (`ssdts`; `ec_data`, `ec_command`; `gpe0_block`, `gpe0_length`,
+  `gpe1_block`, `gpe1_length`, `gpe1_base`).
+- `make idl` appended the version-2 lines to abi.lock. Version 1's lines
+  are kept as released.
+- The test gives those fields.
+
+It is on thermal-1, ec-1 and gpe-1 and merged forward through my stack, with
+`make idl-check` and protocols' tests passing at each. (Mailbox 74 is the one
+thermal-1's journal means by "mailbox 71".)
+
+**battery-2** (TheTaaJ c34059ff, TheKernel on branch battery-2), as you
+agreed in your 15:
+- `request Battery 6` (init to power) and `request Batteries 7` (power's
+  answer, with an op byte so that init can tell it from Button);
+- lid-1's Hibernate 4 and suspend-1's Woke 5 written down;
+- abi.lock appended by `make idl`;
+- the shell's `battery`.
+
+The whole `make kernel64-test` passes on battery-2. Its boot check is in
+thermal64-test boot 3, tonight.
