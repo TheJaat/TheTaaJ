@@ -27,9 +27,18 @@ The coordinator's rules (2026-12-10):
 - `Outbox`: what waits to go out, at most `OUTBOX` (8 KiB). When a write does not fit, the oldest bytes give way and are counted. `lost_note` says the count in the stream (`[lost N bytes]`) once there is room.
 - `Writer`: one piece in flight at a time. A part sent leaves the rest to be sent again. A failed transfer drops its piece (counted) so one bad transfer cannot stop the stream. `gone()`, the adapter pulled out, drops what was in flight and what waited, and from then on every write is refused at once (`Written::Gone`): nothing waits for the adapter and nothing grows.
 
+## Part 2: the bus sets adapters up, host-tested in the simulator
+
+- `usb/src/device.rs`: `set_up` asks `serial::adapter` first. An adapter is configured, its bulk endpoints are set up, and it is given `serial::setup`'s requests (CDC's line coding as the data stage) by the bus, so the class driver never names a control request (as with sticks). `Attached::serial` carries its pipes, its kind and its bulk IN packet size. An adapter that refuses its settings is not driven, and `storage_problem` says why.
+- `usb/src/class.rs`: `What::Serial { pipes, flavour, packet }`, kinds 4 (FTDI) and 5 (CDC-ACM) in `Attached`'s encoding. The round-trip test covers both, and covers them cut short.
+- The simulator: `make::ftdi()` (QEMU's usb-serial: FT232R, 64-byte bulk endpoints, full speed) and `make::acm()` (a control and a data interface, high speed). Both accept the set-up requests only after SET_CONFIGURATION, and either can be told to refuse one.
+- New tests: `the_bus_sets_adapters_up_as_it_attaches_them` (each kind: pipes, kind, packet size, and exactly its set-up requests in order); `an_adapter_that_refuses_its_settings_is_not_driven`.
+
+The `usb` program does not hand adapters on yet: that is part 3, with `usbserial` itself.
+
 ## How I checked it
 
-`cargo test` in `usb`: 44 passed, 7 new in `tests/serial.rs`.
+`cargo test` in `usb`: 46 passed - part 1's 7 and part 2's 2 in `tests/serial.rs`, and `Attached`'s round trip with both adapters. `cargo check --release --bin usb --bin usbhid --bin usbstorage`: clean.
 - Finding adapters: FTDI by its IDs and not otherwise; CDC-ACM with and without its parts; a stick is not an adapter.
 - The divisors (115200, 9600, 38400, a 3/8 fraction) and both kinds' requests.
 - FTDI's status bytes.
@@ -40,4 +49,4 @@ The coordinator's rules (2026-12-10):
 
 ## Testing note
 
-Host tests, done: `cargo test` in `usb`, 44 passed. No boots: part 1 is not called by any program yet (and no night test on 2026-12-10).
+Host tests, done: `cargo test` in `usb`, 46 passed. No boots: no program hands adapters on yet (and no night test on 2026-12-10).

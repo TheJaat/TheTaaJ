@@ -2,7 +2,10 @@
 //! set-up, what they send in, the gate on input, and the bounded output -
 //! a write cut off by pulling the adapter out included.
 
+use super::sim::{make, Sim};
+use super::start;
 use crate::descriptor::{Configuration, Interface};
+use crate::device;
 use crate::serial::*;
 
 fn interface(number: u8, class: u8, subclass: u8, bulk: bool) -> Interface {
@@ -197,4 +200,39 @@ fn an_adapter_pulled_out_mid_write_refuses_everything_after() {
     }
     assert!(writer.outbox.is_empty());
     assert_eq!(writer.next(&mut piece), None);
+}
+
+/// The bus sets an adapter up as it attaches it: configured, its bulk
+/// endpoints, and 115200 8N1 - then it is handed on, with nothing for
+/// the class driver to ask of endpoint 0.
+#[test]
+fn the_bus_sets_adapters_up_as_it_attaches_them() {
+    for (adapter, flavour, packet, wanted) in [
+        (make::ftdi(), Flavour::Ftdi, 64, std::vec![(0x40, 0), (0x40, 2), (0x40, 3), (0x40, 4)]),
+        (make::acm(), Flavour::CdcAcm, 512, std::vec![(0x21, 0x20), (0x21, 0x22)]),
+    ] {
+        let sim = Sim::new(4, 2);
+        sim.plug(1, adapter);
+        let mut controller = start(&sim).expect("it starts");
+        let attached = device::attach(&mut controller, 1).expect("it attaches");
+        let (pipes, got, got_packet) = attached.serial.expect("an adapter");
+        assert_eq!((got, got_packet), (flavour, packet));
+        assert!(pipes.out_dci != 0 && pipes.in_dci != 0);
+        assert!(attached.storage.is_none() && attached.functions.iter().all(Option::is_none));
+        let s = sim.0.borrow();
+        let set_up: std::vec::Vec<(u8, u8)> =
+            s.devices[0].requests.iter().filter(|r| r.request_type & 0x60 != 0).map(|r| (r.request_type, r.request)).collect();
+        assert_eq!(set_up, wanted, "{flavour:?}'s set-up, in order");
+    }
+}
+
+/// An adapter that refuses its line settings is not driven, and says why.
+#[test]
+fn an_adapter_that_refuses_its_settings_is_not_driven() {
+    let sim = Sim::new(4, 2);
+    sim.plug(1, super::sim::Device { serial_refuses: Some(3), ..make::ftdi() });
+    let mut controller = start(&sim).expect("it starts");
+    let attached = device::attach(&mut controller, 1).expect("it attaches");
+    assert_eq!(attached.serial, None);
+    assert_eq!(attached.storage_problem, Some("the adapter would not take its line settings"));
 }

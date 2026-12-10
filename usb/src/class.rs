@@ -51,6 +51,10 @@ pub enum What {
     Mouse { dci: u8, packet: u16 },
     /// A stick: its bulk pipes, configured.
     Stick(Pipes),
+    /// A serial adapter (`serial`): its bulk pipes, configured and set to
+    /// 115200 8N1 by the bus; its kind (FTDI's packets carry status
+    /// bytes) and its bulk IN packet size.
+    Serial { pipes: Pipes, flavour: crate::serial::Flavour, packet: u16 },
 }
 
 /// A device, as the bus hands it over.
@@ -94,6 +98,8 @@ const DONE: u8 = 9;
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
 const STICK: u8 = 3;
+const SERIAL_FTDI: u8 = 4;
+const SERIAL_CDC_ACM: u8 = 5;
 
 /// `Done`'s result: the bytes moved, a completion code, or -1 for "no
 /// answer in time".
@@ -140,6 +146,16 @@ impl Message {
                         for b in [p.interface, p.out_dci, p.in_dci, p.out_address, p.in_address] {
                             put.u8(b);
                         }
+                    }
+                    What::Serial { pipes: p, flavour, packet } => {
+                        put.u8(match flavour {
+                            crate::serial::Flavour::Ftdi => SERIAL_FTDI,
+                            crate::serial::Flavour::CdcAcm => SERIAL_CDC_ACM,
+                        });
+                        for b in [p.interface, p.out_dci, p.in_dci, p.out_address, p.in_address] {
+                            put.u8(b);
+                        }
+                        put.u16(packet);
                     }
                 }
             }
@@ -216,6 +232,18 @@ impl Message {
                         out_address: *b.get(16)?,
                         in_address: *b.get(17)?,
                     }),
+                    kind @ (SERIAL_FTDI | SERIAL_CDC_ACM) => What::Serial {
+                        pipes: Pipes {
+                            slot,
+                            interface: *b.get(13)?,
+                            out_dci: *b.get(14)?,
+                            in_dci: *b.get(15)?,
+                            out_address: *b.get(16)?,
+                            in_address: *b.get(17)?,
+                        },
+                        flavour: if kind == SERIAL_FTDI { crate::serial::Flavour::Ftdi } else { crate::serial::Flavour::CdcAcm },
+                        packet: u16_at(b, 18)?,
+                    },
                     _ => return None,
                 };
                 Message::Attached(Device { slot, port, route, speed, vendor, product, what })
@@ -323,6 +351,8 @@ mod tests {
             Message::Attached(device(What::Keyboard { dci: 3, packet: 8 })),
             Message::Attached(device(What::Mouse { dci: 5, packet: 4 })),
             Message::Attached(device(What::Stick(pipes))),
+            Message::Attached(device(What::Serial { pipes, flavour: crate::serial::Flavour::Ftdi, packet: 64 })),
+            Message::Attached(device(What::Serial { pipes, flavour: crate::serial::Flavour::CdcAcm, packet: 512 })),
             Message::Detached { slot: 7 },
             Message::Report { slot: 7, dci: 3, length: 8, data },
             Message::Report { slot: 1, dci: 3, length: 0, data: [0; REPORT_MAX] },
