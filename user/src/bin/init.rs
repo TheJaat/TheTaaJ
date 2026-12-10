@@ -823,9 +823,11 @@ fn main() -> i64 {
     let mut command_line = [0u8; abi::COMMAND_LINE_MAX];
     let mut command_line_len = 0;
     // The disk booted from, as written on it (K78, the kernel's
-    // "bootdisk": kind, length, 16 bytes): lent to usbstorage, which
-    // serves the stick bearing it as the system's disk.
-    let mut boot_disk = [0u8; abi::BOOT_DISK_SIZE];
+    // "bootdisk": kind, length, 16 bytes; then, from a kernel of
+    // usb-volid-1 on, the TaajFS volume id's length and 16 bytes - a
+    // shorter message leaves them zero, none): lent to usbstorage,
+    // which serves the stick bearing them as the system's disk.
+    let mut boot_disk = [0u8; abi::BOOT_RECORD_SIZE];
     loop {
         // Room for the longest message: "cmdline" and a command line.
         let mut message = [0u8; 8 + abi::COMMAND_LINE_MAX];
@@ -1098,7 +1100,7 @@ fn main() -> i64 {
     if usbstorage_boot != 0 {
         if let Ok(page) = taaj::memory_map(usbstorage_boot, true) {
             // SAFETY: the page was just mapped, writable, and is at least
-            // BOOT_DISK_SIZE bytes; nothing else here touches it.
+            // BOOT_RECORD_SIZE bytes; nothing else here touches it.
             unsafe { core::ptr::copy_nonoverlapping(boot_disk.as_ptr(), page, boot_disk.len()) };
             let _ = taaj::memory_unmap(page);
         }

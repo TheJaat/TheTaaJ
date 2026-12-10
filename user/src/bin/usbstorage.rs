@@ -184,6 +184,10 @@ struct Stick {
     /// none, or its first sectors could not be read - then it is never
     /// the system's disk by it.
     bears: Option<BootDisk>,
+    /// Its TaajFS volume's id (usb-volid-1), read once when it came if
+    /// the boot volume's is known: None if it has none, or it could not
+    /// be read.
+    volume: Option<[u8; 16]>,
 }
 
 impl Stick {
@@ -258,6 +262,10 @@ struct Driver {
     /// The disk booted from, as written on it (from the loader, through
     /// the kernel and init): the system's stick is the one bearing it.
     boot: Option<BootDisk>,
+    /// The system's TaajFS volume id, from the loader the same way
+    /// (usb-volid-1): looked for first - the volume, wherever it was
+    /// copied, before the disk it was on.
+    boot_volume: Option<[u8; 16]>,
     /// Two sticks bore it (a copy): said once.
     copies: bool,
     /// The stick that was the system's disk, this life: found again by
@@ -340,9 +348,12 @@ impl Driver {
                     if storage.read_only { ", read-only" } else { "" },
                 );
                 // What is written on it, if that tells the system's disk.
-                let mut stick = Stick { device, storage, bears: None };
-                if self.boot.is_some() {
+                let mut stick = Stick { device, storage, bears: None, volume: None };
+                if self.boot.is_some() || self.boot_volume.is_some() {
                     stick.bears = self.read_identity(&mut stick);
+                }
+                if self.boot_volume.is_some() {
+                    stick.volume = self.read_volume(&mut stick);
                 }
                 // Which it is - the system's disk or one of its own - is
                 // `settle`'s, once usb has said everything it had.
@@ -383,6 +394,31 @@ impl Driver {
         BootDisk::of_disk(data)
     }
 
+    /// The TaajFS volume id on `stick` (usb-volid-1), read as the loaders
+    /// read the boot volume's: its first two sectors, its volume found
+    /// (whole, or an MBR's or a GPT's partition), its two superblock
+    /// slots. A sector at a time: a few reads, once a stick.
+    fn read_volume(&mut self, stick: &mut Stick) -> Option<[u8; 16]> {
+        let slot = stick.device.slot;
+        let mut read = |driver: &mut Driver, sector: u64| -> Option<[u8; 512]> {
+            if sector >= stick.storage.sectors {
+                return None;
+            }
+            stick.storage.transfer(&mut OnBus { bus: &mut driver.bus, slot }, false, sector, 1).ok()?;
+            block_service::Device::data(driver, 512).get(..512)?.try_into().ok()
+        };
+        let mut start = [0u8; 1024];
+        start[..512].copy_from_slice(&read(self, 0)?);
+        if let Some(second) = read(self, 1) {
+            start[512..].copy_from_slice(&second);
+        }
+        let id = usb::disks::volume::of_disk(&start, &mut |sector| read(self, sector));
+        if id.is_none() {
+            println!("[usbstorage] port {}: no TaajFS volume id read on it", stick.place());
+        }
+        id
+    }
+
     /// After what usb said: the system's disk chosen, if one is to be and
     /// is not yet; every other stick named.
     ///
@@ -400,11 +436,29 @@ impl Driver {
                 // A stick already named is not the system's disk.
                 ids[n] = stick.as_ref().filter(|s| self.names.of(s.device.slot).is_none()).map(Stick::identity);
             }
-            let choice = match self.boot {
-                Some(boot) => {
+            // First by the volume id (usb-volid-1): one stick bearing it
+            // is chosen; else those bearing another volume's are out,
+            // and the rest go on to the disk's identity.
+            let mut keep = [true; STICKS];
+            let mut by_volume = None;
+            if let Some(boot_volume) = self.boot_volume {
+                let mut volumes = [None; STICKS];
+                for (n, stick) in self.sticks.iter().enumerate() {
+                    volumes[n] = stick.as_ref().filter(|s| self.names.of(s.device.slot).is_none()).map(|s| s.volume);
+                }
+                by_volume = disks::choose_by_volume(&volumes, &boot_volume, &mut keep);
+                for n in 0..STICKS {
+                    if !keep[n] {
+                        ids[n] = None;
+                    }
+                }
+            }
+            let choice = match (by_volume, self.boot) {
+                (Some(n), _) => Choice::Stick(n),
+                (None, Some(boot)) => {
                     let mut read = [None; STICKS];
                     for (n, stick) in self.sticks.iter().enumerate() {
-                        read[n] = stick.as_ref().filter(|s| self.names.of(s.device.slot).is_none()).map(|s| s.bears);
+                        read[n] = stick.as_ref().filter(|s| keep[n] && self.names.of(s.device.slot).is_none()).map(|s| s.bears);
                     }
                     match disks::choose_by_boot_disk(&read, &boot) {
                         Choice::Ambiguous => {
@@ -423,7 +477,7 @@ impl Driver {
                         choice => choice,
                     }
                 }
-                None => disks::choose(&ids, self.wanted.as_ref()),
+                (None, None) => disks::choose(&ids, self.wanted.as_ref()),
             };
             match choice {
                 Choice::Stick(n) => {
@@ -431,7 +485,13 @@ impl Driver {
                     self.ambiguous = false;
                     let stick = self.sticks[n].as_ref().expect("chosen among those in");
                     self.wanted = Some(stick.identity());
-                    let by = if stick.bears.is_some() && stick.bears == self.boot && !self.copies { " (it bears the boot disk's identity)" } else { "" };
+                    let by = if by_volume.is_some() {
+                        " (it bears the system's TaajFS volume id)"
+                    } else if stick.bears.is_some() && stick.bears == self.boot && !self.copies {
+                        " (it bears the boot disk's identity)"
+                    } else {
+                        ""
+                    };
                     println!("[usbstorage] port {}: the system's disk{by}", stick.place());
                 }
                 Choice::Ambiguous => {
@@ -469,6 +529,9 @@ impl Driver {
                 continue;
             }
             if self.system && self.disk.is_none() && self.boot.is_some() && stick.bears == self.boot {
+                continue;
+            }
+            if self.system && self.disk.is_none() && self.boot_volume.is_some() && stick.volume == self.boot_volume {
                 continue;
             }
             let place = stick.place();
@@ -584,15 +647,33 @@ impl block_service::Device for Driver {
     }
 }
 
-/// The boot disk's identity in the page init lends (K78).
-fn boot_disk(page: Handle) -> Option<BootDisk> {
-    let mapped = taaj::memory_map(page, false).ok()?;
+/// The boot disk's identity in the page init lends (K78), and its
+/// TaajFS volume id after it (usb-volid-1).
+fn boot_record(page: Handle) -> (Option<BootDisk>, Option<[u8; 16]>) {
+    let Ok(mapped) = taaj::memory_map(page, false) else { return (None, None) };
     // SAFETY: init's page, mapped read only just now, at least a page -
-    // more than BOOT_DISK_SIZE bytes; unmapped before this returns.
-    let bytes = unsafe { core::slice::from_raw_parts(mapped, abi::BOOT_DISK_SIZE) };
-    let disk = BootDisk::from_bytes(bytes);
+    // more than BOOT_RECORD_SIZE bytes; unmapped before this returns.
+    let bytes = unsafe { core::slice::from_raw_parts(mapped, abi::BOOT_RECORD_SIZE) };
+    let read = (BootDisk::from_bytes(bytes), usb::disks::volume::of_record(bytes));
     let _ = taaj::memory_unmap(mapped);
-    disk
+    read
+}
+
+/// A volume id as tfstool dump and the kernel's log say it:
+/// 8-4-4-4-12 hex digits.
+fn volume_text<'a>(id: &[u8; 16], text: &'a mut [u8; 36]) -> &'a str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut at = 0;
+    for (n, byte) in id.iter().enumerate() {
+        if matches!(n, 4 | 6 | 8 | 10) {
+            text[at] = b'-';
+            at += 1;
+        }
+        text[at] = HEX[usize::from(byte >> 4)];
+        text[at + 1] = HEX[usize::from(byte & 0xF)];
+        at += 2;
+    }
+    core::str::from_utf8(&text[..at]).unwrap_or("?")
 }
 
 /// As the kernel's log says it: an MBR signature as a number, a GUID's
@@ -632,10 +713,14 @@ fn main() -> i64 {
     let publisher = ViaInit(taaj::startup_handle(2));
     // The boot disk's identity (K78): a page init lends, read only; all
     // zero (none) when the loader knew none.
-    let boot = taaj::startup_handle(3).and_then(boot_disk);
+    let (boot, boot_volume) = taaj::startup_handle(3).map_or((None, None), boot_record);
     match &boot {
         Some(disk) => println!("[usbstorage] the boot disk: {}", Described(disk)),
         None => println!("[usbstorage] the boot disk: not known - the system's stick by what it is"),
+    }
+    if let Some(id) = &boot_volume {
+        let mut text = [0u8; 36];
+        println!("[usbstorage] the system's volume: TaajFS volume {}", volume_text(id, &mut text));
     }
     let mut disk_channels = [taaj::startup_handle(4), taaj::startup_handle(5)];
 
@@ -656,6 +741,7 @@ fn main() -> i64 {
         disk: None,
         system,
         boot,
+        boot_volume,
         copies: false,
         wanted: None,
         ambiguous: false,

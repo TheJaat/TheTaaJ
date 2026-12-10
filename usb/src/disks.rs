@@ -263,6 +263,80 @@ pub mod volume {
         (id != [0; 16]).then_some((id, le32(sector, 16)))
     }
 
+    /// TaajFS's MBR partition type, and its GPT type GUID as stored
+    /// (63269D6B-DB35-4854-9CD8-787AF848B87B; taajfs's partition.rs).
+    pub const MBR_TYPE: u8 = 0x7F;
+    pub const GPT_TYPE: [u8; 16] = [0x6b, 0x9d, 0x26, 0x63, 0x35, 0xdb, 0x54, 0x48, 0x9c, 0xd8, 0x78, 0x7a, 0xf8, 0x48, 0xb8, 0x7b];
+    /// The most GPT entries looked through.
+    pub const GPT_ENTRIES_MAX: u32 = 128;
+
+    fn le64(bytes: &[u8], at: usize) -> u64 {
+        u64::from(le32(bytes, at)) | u64::from(le32(bytes, at + 4)) << 32
+    }
+
+    /// Where on a disk its TaajFS volume starts, as the loaders find it
+    /// (bootdisk.h's `BootDiskFindVolume`): sector 0 when the disk is one
+    /// volume, an MBR's 0x7F entry, or a GPT's TaajFS entry - the
+    /// entries read through `read` (None: unreadable). A partition too
+    /// small for two slots is passed over. The GPT's CRCs are not
+    /// checked: a wrong start finds only slots whose CRC fails.
+    pub fn find(start: &[u8], read: &mut dyn FnMut(u64) -> Option<[u8; 512]>) -> Option<u64> {
+        let (sector0, sector1) = (start.get(..512)?, start.get(512..1024));
+        if le32(sector0, 0) == MAGIC {
+            return Some(0);
+        }
+        if sector0[510..512] != [0x55, 0xAA] {
+            return None;
+        }
+        let entries = || (0..4).map(|n| &sector0[446 + 16 * n..446 + 16 * (n + 1)]);
+        if !entries().any(|e| e[4] == 0xEE) {
+            return entries().find_map(|e| {
+                let (first, count) = (le32(e, 8), le32(e, 12));
+                (e[4] == MBR_TYPE && first > 0 && u64::from(count) > SLOT1_SECTOR).then_some(u64::from(first))
+            });
+        }
+        let header = sector1?;
+        if &header[..8] != b"EFI PART" {
+            return None;
+        }
+        let (at, count, size) = (le64(header, 72), le32(header, 80).min(GPT_ENTRIES_MAX), le32(header, 84) as usize);
+        if at < 2 || !matches!(size, 128 | 256 | 512) {
+            return None;
+        }
+        let per = 512 / size;
+        let mut sector = [0u8; 512];
+        for n in 0..count as usize {
+            if n % per == 0 {
+                sector = read(at + (n / per) as u64)?;
+            }
+            let e = &sector[(n % per) * size..(n % per + 1) * size];
+            let (first, last) = (le64(e, 32), le64(e, 40));
+            if e[..16] == GPT_TYPE && first > 0 && last > first + SLOT1_SECTOR {
+                return Some(first);
+            }
+        }
+        None
+    }
+
+    /// A disk's TaajFS volume id, from its first two sectors and what
+    /// `read` reads: its volume found, its slots read.
+    pub fn of_disk(start: &[u8], read: &mut dyn FnMut(u64) -> Option<[u8; 512]>) -> Option<[u8; 16]> {
+        let first = find(start, read)?;
+        let slot0 = read(first);
+        let slot1 = read(first + SLOT1_SECTOR);
+        id(slot0.as_ref().map(|s| &s[..]), slot1.as_ref().map(|s| &s[..]))
+    }
+
+    /// The volume id in the boot record init lends (`abi::BOOT_RECORD_SIZE`
+    /// bytes: the disk's 18, then a length byte and 16 bytes). None when
+    /// the record stops before it (a kernel of before), its length is not
+    /// 16, or it is all zero.
+    pub fn of_record(record: &[u8]) -> Option<[u8; 16]> {
+        let at = super::BOOT_DISK_SIZE;
+        let id: [u8; 16] = record.get(at + 1..at + 17)?.try_into().ok()?;
+        (record[at] == 16 && id != [0; 16]).then_some(id)
+    }
+
     /// The volume's id from its two slots' first sectors (None: not read).
     pub fn id(slot0: Option<&[u8]>, slot1: Option<&[u8]>) -> Option<[u8; 16]> {
         match (slot0.and_then(of_slot), slot1.and_then(of_slot)) {
@@ -281,6 +355,30 @@ pub mod volume {
 /// disk's: it. None: `Nothing` (it is not in, or not yet). Two (a copy
 /// made with dd bears the same): `Ambiguous` - then the caller falls
 /// back to `choose` among them, and says so.
+/// The first step (usb-volid-1): the system's stick by the TaajFS volume
+/// id the loader read. `volumes[n]` as `choose_by_boot_disk`'s `read`.
+/// One stick bearing it: it. Several (copies not yet given ids of their
+/// own by `tfstool clone-id`): `keep` only those, for the next steps to
+/// tell apart. None: every stick bearing *another* volume id is not
+/// kept - the system's volume is not on it, whatever its disk identity
+/// says - and those whose id could not be read go on to the disk
+/// identity. None is returned unless one stick is chosen.
+pub fn choose_by_volume(volumes: &[Option<Option<[u8; 16]>>], boot: &[u8; 16], keep: &mut [bool]) -> Option<usize> {
+    let bearing = |v: &Option<Option<[u8; 16]>>| *v == Some(Some(*boot));
+    let count = volumes.iter().filter(|v| bearing(v)).count();
+    if count == 1 {
+        return volumes.iter().position(bearing);
+    }
+    for (n, v) in volumes.iter().enumerate() {
+        if count > 1 {
+            keep[n] &= bearing(v);
+        } else if matches!(v, Some(Some(_))) {
+            keep[n] = false;
+        }
+    }
+    None
+}
+
 pub fn choose_by_boot_disk(read: &[Option<Option<BootDisk>>], boot: &BootDisk) -> Choice {
     let mut found = None;
     for (n, stick) in read.iter().enumerate() {

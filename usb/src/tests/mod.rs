@@ -730,3 +730,80 @@ fn a_slot_checked_by_zlib_is_read() {
     let id: [u8; 16] = core::array::from_fn(|i| 0xA0 + i as u8);
     assert_eq!(crate::disks::volume::id(Some(&slot), None), Some(id));
 }
+
+/// usb-volid-1: the volume found where the loaders find it, the record's
+/// id read only when it is there, and the choice by it.
+#[test]
+fn the_volume_is_found_on_a_stick_and_the_system_stick_chosen_by_its_id() {
+    use crate::disks::{self, volume};
+    // A stick: the ISO's entry, then TaajFS (0x7F) at 20.
+    let mut disk = std::vec![0u8; 64 * 512];
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+    disk[446 + 4] = 0x17;
+    disk[446 + 16 + 4] = 0x7F;
+    disk[446 + 16 + 8] = 20;
+    disk[446 + 16 + 12] = 40;
+    disk[20 * 512..21 * 512].copy_from_slice(&volume_slot(20, 4, 0x10, 0x30));
+    disk[28 * 512..29 * 512].copy_from_slice(&volume_slot(20, 5, 0x10, 0x60));
+    let image = disk.clone();
+    let mut read = |n: u64| -> Option<[u8; 512]> { image.get(n as usize * 512..(n as usize + 1) * 512).map(|s| s.try_into().unwrap()) };
+    let ids = |fill: u8| -> [u8; 16] { core::array::from_fn(|i| fill + i as u8) };
+    assert_eq!(volume::find(&disk[..1024], &mut read), Some(20));
+    assert_eq!(volume::of_disk(&disk[..1024], &mut read), Some(ids(0x60)));
+    // Too small a partition for two slots: passed over.
+    let mut small = disk.clone();
+    small[446 + 16 + 12] = 8;
+    assert_eq!(volume::find(&small[..1024], &mut read), None);
+    // A whole-disk volume.
+    let whole = volume_slot(20, 1, 0x10, 0x11);
+    let mut both = std::vec![0u8; 1024];
+    both[..512].copy_from_slice(&whole);
+    assert_eq!(volume::find(&both, &mut read), Some(0));
+    // A GPT: TaajFS's entry the sixth, on the entries' second sector.
+    let mut gpt = std::vec![0u8; 64 * 512];
+    gpt[510] = 0x55;
+    gpt[511] = 0xAA;
+    gpt[446 + 4] = 0xEE;
+    gpt[512..520].copy_from_slice(b"EFI PART");
+    gpt[512 + 72] = 2;
+    gpt[512 + 80] = 128;
+    gpt[512 + 84] = 128;
+    let e = 2 * 512 + 128 * 5;
+    gpt[e..e + 16].copy_from_slice(&volume::GPT_TYPE);
+    gpt[e + 32] = 40;
+    gpt[e + 40] = 63;
+    gpt[40 * 512..41 * 512].copy_from_slice(&volume_slot(20, 1, 0x10, 0x77));
+    let image = gpt.clone();
+    let mut read = |n: u64| -> Option<[u8; 512]> { image.get(n as usize * 512..(n as usize + 1) * 512).map(|s| s.try_into().unwrap()) };
+    assert_eq!(volume::of_disk(&gpt[..1024], &mut read), Some(ids(0x77)), "slot 1 unread (zeroes): slot 0's");
+    gpt[512 + 84] = 100;
+    assert_eq!(volume::find(&gpt[..1024], &mut read), None, "entries of 100 bytes");
+
+    // The record: the id after the disk's 18 bytes, only with its length.
+    let mut record = [0u8; 35];
+    record[18] = 16;
+    record[19..].copy_from_slice(&ids(0x60));
+    assert_eq!(volume::of_record(&record), Some(ids(0x60)));
+    assert_eq!(volume::of_record(&record[..18]), None, "a kernel of before: 18 bytes");
+    assert_eq!(volume::of_record(&record[..34]), None, "cut short");
+    record[18] = 4;
+    assert_eq!(volume::of_record(&record), None, "a length not 16");
+    record[18] = 16;
+    record[19..].fill(0);
+    assert_eq!(volume::of_record(&record), None, "zeroes");
+
+    // The choice.
+    let boot = ids(0x60);
+    let other = ids(0x10);
+    let mut keep = [true; 4];
+    assert_eq!(disks::choose_by_volume(&[Some(Some(other)), None, Some(Some(boot)), Some(None)], &boot, &mut keep), Some(2));
+    // Two bearing it: only they kept.
+    let mut keep = [true; 4];
+    assert_eq!(disks::choose_by_volume(&[Some(Some(boot)), Some(None), Some(Some(boot)), Some(Some(other))], &boot, &mut keep), None);
+    assert_eq!(keep, [true, false, true, false]);
+    // None bearing it: another volume's sticks out, the unread ones in.
+    let mut keep = [true; 4];
+    assert_eq!(disks::choose_by_volume(&[Some(Some(other)), Some(None), None, Some(Some(other))], &boot, &mut keep), None);
+    assert_eq!(keep, [false, true, true, false]);
+}
