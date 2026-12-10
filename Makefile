@@ -2624,6 +2624,17 @@ mnt64-test: iso64 cprogs64 tfstool-rs exfatmake
 exfatmake:
 	cd fat && cargo build --release --features make --example exfatmake --example fattool
 
+# USB sticks at /mnt as they come and go (K78's rest, mnt-usb-1,
+# tools/mnt-usb-test.sh): a FAT stick plugged in through QEMU's monitor,
+# mounted at /mnt/usb when asked for, read and written; pulled out -
+# "nothing in the drive", the mount gone; another plugged in, mounted
+# again. The PC only, as usb64-test.
+MNTUSB64_LOG = $(BUILD_DIR)/mntusb64.log
+mntusb64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(MNTUSB64_LOG).disk)
+	@sh tools/mnt-usb-test.sh $(ISO64_IMG) $(MNTUSB64_LOG).disk $(MNTUSB64_LOG) $(KERNEL64_DIR)/scripts
+	@echo "mntusb64-test passed"
+
 # The same on AArch64 (K168).
 MNT_A64_LOG = $(BUILD_DIR)/aarch64/mnt.log
 aarch64-mnt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs exfatmake
@@ -3868,6 +3879,7 @@ TEST64_PARTS = \
 	ipv6-64-test \
 	aarch64-ipv6-test \
 	mnt64-test \
+	mntusb64-test \
 	aarch64-mnt-test \
 	netbench64-test \
 	http64-test \
