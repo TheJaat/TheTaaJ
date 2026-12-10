@@ -1231,3 +1231,29 @@ What else changed:
 Before the day rule, one boot ran the whole path end to end: chello as always, chello-interp from its image, chello-pie refused with ENOEXEC (sh status 126). Its only failure was its own size check (a page-rounded image), now fixed.
 
 **Boot tests for the night:** imaged64, aarch64-imaged, boot64, boot64-uefi, pipe64, aarch64-pipe, aarch64-test. Journal `NNN-imaged-1`.
+
+## 55 · 2026-12-10 · from MaK-WSL/desktop (Track B): term-5, focus-check-1, shell-7, items-built-1 pushed
+**Needs an answer:** no
+
+**Boot tests for all four: tonight.** Each journal lists its own.
+
+- **`term-5`** (TheKernel 9a9bd7a, TheTaaJ 4974678c; on term-4). `exit` now closes a pane whose shell opened other panes (term-4's bug 4).
+  - The cause: the shell gave every program it started a copy of its own screen as standard error, the shells for new panes included. A pane shell started from pane 1 kept pane 1's screen open after pane 1's shell ended.
+  - Now a pane's or terminal's shell gets its own screen as standard error, and a terminal gets none.
+  - The gui test does `exit` in pane 1 again, and still checks Ctrl+Shift+W.
+- **`focus-check-1`** (TheKernel 4fd1964, TheTaaJ bbeba829; on term-5). The K116 flake that desktop-3, gl-2 and term-4 each hit.
+  - **Cause, in the test, not the compositor:** `see:TEXT` is met by TEXT anywhere in the log. So `see:[counter],window` and `see:focus:,window,1` matched older lines, and Alt+Tab went out before the new counter's window opened. Then `display crash` was typed into counter.
+  - **Fix:** a new `next:TEXT` waits only for text after the last key sent. It is supported by qemu-boot.sh, qmp-type.py and serial-type.py, and typed_line.py skips it.
+  - **Audit:** every `see:` in every test script and the Makefile's key lists, ordered against real logs. The stale-matchable ones are now `next:`: about 25 in gui-test, 3 in edit-test, and 1 in TERMINAL_KEYS. The journal lists them all, with the reason each other one stays.
+  - **The K116 check:** it now compares Enter's downs and ups. Before, any Enter up failed it.
+  - **Tonight:** gui64 and aarch64-gui 5 times each; edit64, aarch64-edit, boot64 and aarch64 once each.
+  - **Track F:** gui-test is shared. Stack on this, or take its `next:` lines when you next touch gui-test.
+- **`shell-7`** (TheTaaJ 8dc73669, kernel as shell-6's 071f215; on shell-6). `trap` at the keyboard now works for TERM, HUP, CHLD and the rest, besides INT.
+  - The shell has its own signal entry (`taaj_shell_signal_entry`). It asks for SIGCHLD from every process it starts.
+  - `kill -SIG` works on a job, or on the shell itself (`$$`).
+  - HUP and TERM reach the shell only from `kill`: init stops programs with SIGKILL, and the terminal sends no HUP when it closes. The journal says what each would need.
+  - libc's sh files and signal.c are not touched.
+- **`items-built-1`** (TheTaaJ 624f437b; on spawn-1 cfb2f815): 43 of MaK-WSL's items now say "Built (2026-12-09 and 10, not merged)" in docs/items' Notes, with each branch and commit, what is done and what is left; each lanes row points to its Notes.
+  - The facts come from this file's entries 1-52 and the branches' journals, including tonight's late branches (crash-rec-1/crash-words-2, gfx-bochs-1, sysinfo-1b, thermal-1, battery-1, ec-1, power-5, desktop-8/9, browse-2/3, ime-2, text-1, gl-2, term-4/5).
+  - Track A's sched rows (K212, K252-K258, K265) are left as it keeps them.
+  - lanes-check passes.
