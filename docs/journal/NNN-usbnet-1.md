@@ -97,7 +97,9 @@ Lengths are walked as `descriptor::configuration` walks them: a descriptor of le
 - `usb.service` is unchanged (bug 4). Mailbox 141 proposed one line there; it was not needed after all.
 - TheKernel: `usbnet` in both program tables (`programs.rs`).
 
-**A known limit: usb has every startup handle a program can be given.** It has all eight (`abi::SPAWN_HANDLES_MAX`): its controller, DMA, description, the hid and storage links, pings, the serial link, and power's policy (Track C, 7). The next class driver's channel must come the same way, in init's description message, unless someone proposes raising SPAWN_HANDLES_MAX (a kernel ABI change).
+**A known limit: usb has every startup handle a program can be given.** It has all eight (`abi::SPAWN_HANDLES_MAX`): its controller, DMA, description, the hid and storage links, pings, the serial link, and power's policy (Track C, 7). That is the limit on TheKernel's `main` as of 2026-12-10 (8). TheKernel `desktop-3` (K204, 1a88c67) raises it to 16, and the desktop and browse branches carry that, but `main` does not yet. So "at the limit" holds only until `desktop-3` is merged.
+  - Until then, the next class driver's channel must come the same way, in init's description message.
+  - After it, the usbnet link could be a plain startup handle (8). The description-message route stays for now: it works under either limit, and keeps this branch independent of `desktop-3`. Moving it is a small follow-up once both are on `main`.
 
 ## Bugs
 
@@ -164,7 +166,7 @@ Lengths are walked as `descriptor::configuration` walks them: a descriptor of le
 - Several adapters at once; usbnet serves the first.
 - An interrupt-like wake for usbnet: a way for `nic_service::serve` to wait on a channel as well as an interrupt, so frames do not wait up to a tick. That is `nic_service`'s owner's to decide.
 - ECM's multicast filter list (SET_ETHERNET_MULTICAST_FILTERS): all multicast is asked for, and net filters.
-- usb is at the 8-handle spawn limit (above).
+- usb is at the 8-handle spawn limit of `main` today (above); `desktop-3` raises it to 16.
 
 ## Testing note
 
