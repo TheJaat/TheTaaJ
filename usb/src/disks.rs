@@ -225,3 +225,47 @@ pub fn choose_by_boot_disk(read: &[Option<Option<BootDisk>>], boot: &BootDisk) -
     }
     found.map_or(Choice::Nothing, Choice::Stick)
 }
+
+/// What usbstorage tells init about a stick's names (K78): init alone
+/// registers names, so the driver asks it. On their own channel, which
+/// only usbstorage holds the sending end of:
+///
+///   [PUBLISH] [n]     + two handles: the sending ends of the stick's
+///                       channel that may write (`name(n)`) and the one
+///                       that only reads (`look_name(n)`)
+///   [WITHDRAW] [n]    the stick is gone: both names withdrawn
+///
+/// `n` is the name's number (0 for `usb.disk`): init registers only
+/// these names, so the driver can name nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publication {
+    Publish(usize),
+    Withdraw(usize),
+}
+
+const PUBLISH: u8 = 1;
+const WITHDRAW: u8 = 2;
+
+impl Publication {
+    pub fn encode(&self) -> [u8; 2] {
+        match *self {
+            Publication::Publish(n) => [PUBLISH, n as u8],
+            Publication::Withdraw(n) => [WITHDRAW, n as u8],
+        }
+    }
+
+    /// The message in `bytes` with `handles` handles: None if it is not
+    /// one - a number past the names, the wrong count of handles.
+    pub fn decode(bytes: &[u8], handles: usize) -> Option<Publication> {
+        let &[kind, n] = bytes else { return None };
+        let n = usize::from(n);
+        if n >= NAMES {
+            return None;
+        }
+        match (kind, handles) {
+            (PUBLISH, 2) => Some(Publication::Publish(n)),
+            (WITHDRAW, 0) => Some(Publication::Withdraw(n)),
+            _ => None,
+        }
+    }
+}

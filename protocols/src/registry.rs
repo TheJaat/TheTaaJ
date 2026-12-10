@@ -1,4 +1,4 @@
-//! The `registry` protocol, version 1. The service registry: who answers to which name, and who may ask. init tells it, on its admin channel, what each name is and each client's namespace; a client asks on its own channel, where only its names exist. Every request but Register and Namespace comes with a channel for the answer.
+//! The `registry` protocol, version 1. The service registry: who answers to which name, and who may ask. init tells it, on its admin channel, what each name is and each client's namespace; a client asks on its own channel, where only its names exist. Every request but Register, Namespace and Withdraw comes with a channel for the answer.
 //!
 //! Written by tools/idl from idl/registry.idl: change that, not this.
 
@@ -14,6 +14,7 @@ pub const OP_LOOKUP: u8 = 3;
 pub const OP_LIST: u8 = 4;
 pub const OP_CRASH: u8 = 5;
 pub const OP_NARROW: u8 = 6;
+pub const OP_WITHDRAW: u8 = 7;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -227,6 +228,35 @@ impl<'a> Narrow<'a> {
     }
 }
 
+/// init's: the name means nothing from now on - its service went (a USB stick pulled out). The registry drops its copy of the handle and closes nothing else: what clients were given stays theirs, and closes when the service closes its end. A lookup then finds nothing; the name may be registered again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Withdraw<'a> {
+    pub name: &'a str,
+}
+
+impl<'a> Withdraw<'a> {
+    pub const OP: u8 = 7;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Withdraw { name })
+    }
+}
+
 /// What Lookup and Narrow are answered: 0 OK, 1 NOT_FOUND, 2 BAD_REQUEST, with a handle if OK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer {
@@ -288,6 +318,7 @@ pub enum Request<'a> {
     List(List),
     Crash(Crash),
     Narrow(Narrow<'a>),
+    Withdraw(Withdraw<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -301,6 +332,7 @@ impl<'a> Request<'a> {
             List::OP => List::decode(message).map(Request::List),
             Crash::OP => Crash::decode(message).map(Request::Crash),
             Narrow::OP => Narrow::decode(message).map(Request::Narrow),
+            Withdraw::OP => Withdraw::decode(message).map(Request::Withdraw),
             _ => None,
         }
     }
@@ -344,6 +376,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Narrow::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Narrow(sent)));
+        let sent = Withdraw { name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Withdraw::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Withdraw(sent)));
         let sent = Answer { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

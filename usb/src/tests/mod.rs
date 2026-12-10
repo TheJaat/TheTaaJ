@@ -516,7 +516,7 @@ fn hub_depth_is_the_route_strings_tiers() {
 }
 
 mod disks {
-    use crate::disks::{choose, choose_by_boot_disk, look_name, name, BootDisk, Choice, Identity, Names, NAMES};
+    use crate::disks::{choose, choose_by_boot_disk, look_name, name, BootDisk, Choice, Identity, Names, Publication, NAMES};
 
     #[test]
     fn sticks_get_the_lowest_free_name_and_give_it_back_when_pulled_out() {
@@ -638,5 +638,26 @@ mod disks {
         // A copy made with dd: two bear it - ambiguous (the caller falls
         // back to the stick's identity).
         assert_eq!(choose_by_boot_disk(&[Some(Some(boot)), Some(Some(boot))], &boot), Choice::Ambiguous);
+    }
+
+    #[test]
+    fn what_usbstorage_tells_init_names_only_its_own() {
+        for message in [Publication::Publish(0), Publication::Publish(NAMES - 1), Publication::Withdraw(3)] {
+            let handles = if matches!(message, Publication::Publish(_)) { 2 } else { 0 };
+            assert_eq!(Publication::decode(&message.encode(), handles), Some(message));
+        }
+        // A number past the names: none - the driver names nothing else.
+        assert_eq!(Publication::decode(&[1, NAMES as u8], 2), None);
+        assert_eq!(Publication::decode(&[2, 200], 0), None);
+        // The wrong handles: a publication without its two channels, a
+        // withdrawal with any.
+        assert_eq!(Publication::decode(&[1, 0], 1), None);
+        assert_eq!(Publication::decode(&[1, 0], 3), None);
+        assert_eq!(Publication::decode(&[2, 0], 1), None);
+        // Not one at all.
+        assert_eq!(Publication::decode(&[], 0), None);
+        assert_eq!(Publication::decode(&[1], 2), None);
+        assert_eq!(Publication::decode(&[1, 0, 0], 2), None);
+        assert_eq!(Publication::decode(&[9, 0], 0), None);
     }
 }

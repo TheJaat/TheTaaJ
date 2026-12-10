@@ -23,9 +23,8 @@
 //! reads. Pulled out, what it was asked and had not answered is answered
 //! "nothing in the drive", its channels are closed (a client's later
 //! request fails at once) and its name withdrawn; put back, it is named
-//! again. How a name reaches clients is `Publisher`'s: until the
-//! registry can add and withdraw a name (asked of the services lane),
-//! it is said in the log and not published.
+//! again. How a name reaches clients is `Publisher`'s: init registers
+//! it, and withdraws it from the registry (`usb::disks::Publication`).
 //!
 //! A bug here costs this program a restart (init's) - the keyboard, on
 //! the same controller, types on. Started again, it says `Hello` and the
@@ -34,9 +33,11 @@
 //! Startup handles, from init:
 //!   0  the channel to usb (send and receive)
 //!   1  pings from init (abi::PING)
-//!   2  the disk's requests, which may write (receive only) - when a
+//!   2  to init, the sticks' names (send only): `usb::disks::Publication`
+//!   3  the boot disk's identity (a page, read only): `usb::disks::BootDisk`
+//!   4  the disk's requests, which may write (receive only) - when a
 //!      stick is the system's disk
-//!   3  the disk's requests that only read (receive only) - likewise
+//!   5  the disk's requests that only read (receive only) - likewise
 
 #![no_std]
 #![no_main]
@@ -204,23 +205,44 @@ impl Stick {
 
 /// How a stick's name reaches clients: its two request channels (the
 /// receiving ends, the one that may write first) once the name is
-/// registered, or why not; and the name withdrawn. The registry has no
-/// way yet for a driver's name to come and go (asked of the services
-/// lane, mailbox 98): `NotYet` says so, and the stick is named in the
-/// log only. When it has, a publisher asks init and nothing else here
-/// changes.
+/// registered, or why not; and the name withdrawn.
 trait Publisher {
     fn publish(&mut self, n: usize) -> Result<(Handle, Handle), &'static str>;
     fn withdraw(&mut self, n: usize);
 }
 
-struct NotYet;
+/// Names through init, which alone registers names: init is sent the
+/// clients' ends of the stick's two new channels, and registers them
+/// under `usb::disks::name(n)` and `look_name(n)`; the registry's
+/// Withdraw takes the names away (K78). Without its channel (a test
+/// starting this alone): named in the log only.
+struct ViaInit(Option<Handle>);
 
-impl Publisher for NotYet {
-    fn publish(&mut self, _n: usize) -> Result<(Handle, Handle), &'static str> {
-        Err("not published: the registry cannot add a driver's name yet")
+impl Publisher for ViaInit {
+    fn publish(&mut self, n: usize) -> Result<(Handle, Handle), &'static str> {
+        let init = self.0.ok_or("not published: no channel to init")?;
+        let (writes_client, writes) = taaj::channel_create().map_err(|_| "not published: no memory for its channels")?;
+        let (reads_client, reads) = match taaj::channel_create() {
+            Ok(ends) => ends,
+            Err(_) => {
+                let _ = (taaj::close(writes_client), taaj::close(writes));
+                return Err("not published: no memory for its channels");
+            }
+        };
+        if taaj::send(init, &disks::Publication::Publish(n).encode(), &[writes_client, reads_client]).is_err() {
+            for end in [writes_client, writes, reads_client, reads] {
+                let _ = taaj::close(end);
+            }
+            return Err("not published: init did not take it");
+        }
+        Ok((writes, reads))
     }
-    fn withdraw(&mut self, _n: usize) {}
+
+    fn withdraw(&mut self, n: usize) {
+        if let Some(init) = self.0 {
+            let _ = taaj::send(init, &disks::Publication::Withdraw(n).encode(), &[]);
+        }
+    }
 }
 
 /// A named stick's channels, while published: (may write, only reads).
@@ -245,7 +267,7 @@ struct Driver {
     ambiguous: bool,
     names: Names,
     served: [Channels; NAMES],
-    publisher: NotYet,
+    publisher: ViaInit,
     /// The stick `block_service::Device` answers for, during a request.
     target: Option<usize>,
 }
@@ -607,14 +629,15 @@ fn main() -> i64 {
     };
     let mut pings = taaj::startup_handle(1);
     // The disk's two channels, while they have clients.
+    let publisher = ViaInit(taaj::startup_handle(2));
     // The boot disk's identity (K78): a page init lends, read only; all
     // zero (none) when the loader knew none.
-    let boot = taaj::startup_handle(2).and_then(boot_disk);
+    let boot = taaj::startup_handle(3).and_then(boot_disk);
     match &boot {
         Some(disk) => println!("[usbstorage] the boot disk: {}", Described(disk)),
         None => println!("[usbstorage] the boot disk: not known - the system's stick by what it is"),
     }
-    let mut disk_channels = [taaj::startup_handle(3), taaj::startup_handle(4)];
+    let mut disk_channels = [taaj::startup_handle(4), taaj::startup_handle(5)];
 
     let mut out = [0u8; MESSAGE_MAX];
     // A number of this life's own: the Welcome that answers it ends
@@ -638,7 +661,7 @@ fn main() -> i64 {
         ambiguous: false,
         names: Names::new(),
         served: [[None; 2]; NAMES],
-        publisher: NotYet,
+        publisher,
         target: None,
     };
     // Until Welcome, what comes was meant for this program's last life.

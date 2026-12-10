@@ -18,7 +18,7 @@ The coordinator's conditions (2026-12-10):
 
 ## Part 2: which stick is the system's disk - by what it is, not by order
 
-The coordinator's decision (2026-12-10): two ways, in order - first this fallback, then the boot volume's id from BootInfo (part 4), which usbstorage prefers when the loaders pass it.
+The coordinator's decision (2026-12-10): two ways, in order - first this fallback, then the boot volume's id from BootInfo, which usbstorage prefers when the loaders pass it - built as `usb-disk-2` (the disk's MBR signature or GPT GUID: TaajFS has no volume id, and BootInfo's fields after crash-rec-2's), stacked on this branch.
 
 - `usb::storage`: `Storage::start` also asks INQUIRY's VPD page 0x80, the unit serial number (most sticks have one: the SCSI layer's copy of USB's iSerialNumber), spaces trimmed - `serial`, `serial_length`. A stick that refuses the page is not refused: it has none.
 - `usb::disks::Identity`: vendor, product, the serial number, the port and route. `same_stick`: the same make and serial number; for sticks without one, the same make in the same place.
@@ -41,7 +41,31 @@ TheKernel, `scripts/usb-test.sh`:
 - The sole stick (no other disk): `the system's disk`, and never also named `usb.disk`.
 - New boot, `hotstick`: a controller with nothing on it; a stick plugged in through QEMU's monitor (`device_add`) - named `usb.disk`; pulled out (`device_del`) - `pulled out - usb.disk withdrawn`; another plugged in - `usb.disk` again; the shell still answers, and nothing (usbstorage, fs, the kernel) stopped.
 
-## Open: how a name reaches the registry
+## Part 5: the registry's Withdraw, and mnt's namespace (written here at TheJat-WSL's yes)
+
+TheJat-WSL's answer (their mailbox 19, to mailbox 98, 2026-12-10):
+- (a) write `Admin::Withdraw { name }`, from init only, as Register is. The registry only drops its copy and closes nothing; a lookup then gets "not found"; the name can be registered again later. With its host test.
+- (b) mnt is theirs, but the namespace lines are written here: mnt will look each name up on demand and say "no stick".
+
+- `idl/registry.idl`: request `Withdraw` 7, `name: text`, no handle. `protocols/` (Rust, C header), `docs/protocols/registry.md` and `idl/abi.lock` were written out by `tools/idl generate`. `idl check` passes: an added request, no released layout changed. The C header compiles.
+- `registry/src/protocol.rs`: `WITHDRAW` and `Admin::Withdraw`, `[7][name]`, the name checked as Register's. The module comment says who sends it and what it does and does not close. The layout test holds it to the idl's bytes.
+- `registry/src/table.rs`: `Table::withdraw(name)` hands back the handle the table held, for the caller to close (its copy only), or None. Namespaces keep the name, so a lookup finds it "not registered", as for a service not yet started, and `list` leaves it out. Registering it again makes it findable.
+- `user/src/bin/registry.rs`: WITHDRAW comes on the admin channel with no handle. The registry closes its copy and logs `[registry] NAME withdrawn`. A WITHDRAW with a handle is not one: the handle is closed.
+- `user/services/mnt.service`: `uses usb.disk` ... `usb.disk.7` and their `.look` names (the message is 233 bytes; the registry takes 64 names a namespace).
+
+Host tests: `a_withdrawal_comes_back_as_it_went` (protocol) and `a_withdrawn_name_is_not_found_and_can_come_back` (table: the copy handed back, not found meanwhile, the namespace keeping the name, nothing else touched, twice is nothing, registered again and found).
+
+## Part 6: usbstorage names its sticks through init
+
+- `usb::disks::Publication`: what usbstorage tells init on a channel of its own, `[1][n]` with two handles (publish stick `n`: the clients' ends of the channel that may write and the one that only reads), `[2][n]` with none (withdraw). `n` is a name's number (below `NAMES`), so the driver can name only `usb.disk` ... `usb.disk.7` and their `.look`; a number past them, or the wrong count of handles, is not a message. Host test: `what_usbstorage_tells_init_names_only_its_own`.
+- `usbstorage`: `ViaInit` replaces `NotYet`. `publish(n)` makes the two channels, sends init their clients' ends and keeps the receiving ends; `withdraw(n)` tells init. The names channel is startup handle 2 (`grant usbstorage.names send`), so the system disk's two channels move to 3 and 4. The log says `[usbstorage] port N: served as usb.disk and usb.disk.look`.
+- `init`: a new pair `usbstorage.names`, and the receiving end watched with init's own (`WATCHED_OWN` 5; the build-time check still holds). `stick_names`: a publication registers both names with `SEND` for clients (as `install.disk` is), says `[init] usb.disk and usb.disk.look: usbstorage's`, and keeps the two channels in keeper under `usb.disk.published.N`. A withdrawal sends the registry `Withdraw` for both names and forgets them. Anything else: `[init] usbstorage asked for a name it may not have - dropped`, its handles closed.
+  - A registry started again is told the kept sticks' names after the files' names and before the namespaces, as for every name.
+  - A usbstorage started again: its last life's channels are closed, so init withdraws every kept stick name before starting it, and the new one names its sticks again.
+  - An init started again (K147) keeps all of this in keeper, as everything else.
+- `usb-test.sh`: the PC's two sticks must be `served as` their names, and init must register both. The hotstick boot must see the registry withdraw `usb.disk` and `usb.disk.look`. The old checks matched `port N: usb.disk and usb.disk.look`, which usbstorage never printed (it says `served as`); see Bugs.
+
+## How a name reaches the registry (was open; closed by parts 5 and 6)
 
 Only init registers names (registry's admin channel, `Admin::Register`), and there is no withdrawal; a client's namespace (mnt's: `install.disk`, `install.disk.2`, `install.disk.3`) is fixed when init makes it. So a stick that comes and goes needs init (a request from usbstorage, then a register or a withdrawal), the registry (a withdrawal), and mnt's namespace (`usb.disk*`). Those are not the devices lane's files. The coordinator (2026-12-10): init.rs is ours for the disk drivers; the registry and mnt's namespace are TheJat-WSL's - asked in mailbox 98 (a registry Withdraw, and mnt's namespace with names that come and go), with an offer to write them. Meanwhile part 3 sits behind `Publisher`.
 
@@ -56,18 +80,24 @@ Only init registers names (registry's admin channel, `Admin::Register`), and the
 
 (No night test on 2026-12-10: the coordinator. For the next one.)
 
-1. `make usb64-test` (usb-test.sh): the PC's two sticks named `usb.disk` and `usb.disk.2`, neither the system's disk; the sole stick the system's disk and not named; the new `hotstick` boot - named, pulled out and withdrawn, another named, nothing stopped.
+1. `make usb64-test` (usb-test.sh): the PC's two sticks served as `usb.disk` and `usb.disk.2` and registered by init (part 6), neither the system's disk; the sole stick the system's disk and not named; the new `hotstick` boot - named, pulled out and withdrawn (the registry says so for both names), another named, nothing stopped.
 2. `make stick64-test` (stick-test.sh): the stick as the system's disk, as before.
 
 ## Bugs
 
 None found in part 1.
 
+1. **usb-test.sh's naming checks could never have passed once names were published** (found in part 6, before any boot ran them).
+   - Evidence: the checks want `[usbstorage] port N: usb.disk and usb.disk.look`, but part 3's `publish` arm prints `port N: served as usb.disk and usb.disk.look`.
+   - Cause: only the `NotYet` arm (` - not published: ...`) could match, and that was the arm every boot took.
+   - Fix: the checks want `served as`, the only output now, and init's and the registry's lines with it.
+   - Proof: for the night (below); `bash -n` passes.
+
 ## Testing note
 
-Host tests and builds, done: `cargo test` in `usb`, 39 passed (new: the names table, including a stick pulled out and put back; the system stick by identity; the unit serial number read); `cargo check --release --bin usbstorage` for x86_64 and AArch64, clean; `bash -n` on `usb-test.sh`.
+Host tests and builds, done: `cargo test` in `registry` 25 passed (2 new: Withdraw), `protocols` 41, `servicefile` 11; `idl check`; `cargo test` in `usb`, 40 passed (part 6: 1 new); `cargo check --release --bins` for both CPUs (new: the names table, including a stick pulled out and put back; the system stick by identity; the unit serial number read); `cargo check --release --bin usbstorage` for x86_64 and AArch64, clean; `bash -n` on `usb-test.sh`.
 
 For the next night test, on this branch as pushed:
 
 1. `make usb64-test`: two sticks named, neither the system's; the sole stick the system's and not named; the `hotstick` boot - named, pulled out and withdrawn, named again, nothing stopped.
-2. `make stick64-test`: as before. Boot tests: none yet.
+2. `make stick64-test`: as before.

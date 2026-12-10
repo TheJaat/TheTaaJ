@@ -42,7 +42,7 @@ TheTaaJ:
   - With `SOURCE_DATE_EPOCH` set (a reproducible build), it comes from the image's bytes, so the library's promise holds: the same files make the same bytes.
   - Test `the_disk_signature_is_given_or_made_from_the_files`.
 - `user/src/bin/init.rs`: the kernel's new `bootdisk` message (kind, length, 16 bytes) is written into a page kept as `usbstorage.boot`. It is written each time init starts, since the kernel's messages come to every init, and is all zero when none came.
-- `user/services/usbstorage.service`: `grant usbstorage.boot read`, always the third handle, before the disk's two (now handles 3 and 4).
+- `user/services/usbstorage.service`: `grant usbstorage.boot read`, always before the disk's two. After usb-disk-1's part 6 was merged in, it is handle 3 (after `usbstorage.names`, handle 2), and the disk's channels are 4 and 5.
 - `usb/src/disks.rs`:
   - `BootDisk` (`from_bytes`, as init lends it; `of_disk`, read off a stick's first two sectors as the loaders read them);
   - `choose_by_boot_disk`: the one stick bearing it; none in, `Nothing`; two, `Ambiguous`;
@@ -69,6 +69,21 @@ TheKernel:
 None found in this part's own code by the host tests.
 
 Found while building it: the worktree's `make` was not the LLVM 18 wrapper's (it covers `~/projects/TheTaaJ*` only), so the stage 2 test program linked against LLVM 21's missing i386 runtime. Built with `~/opt/llvm-18.1.3/bin` first on `PATH`. A setup difference only, not a code bug.
+
+1. **usbstorage's list of startup handles was left as before.** The list in the module comment still said the disk's channels were 2 and 3. They had been 3 and 4 since this branch put the boot page at 2.
+   - Evidence: found while merging usb-disk-1's part 6, which adds another handle.
+   - Cause: the code was changed, and the comment that lists the handles was not.
+   - Fix: the list now gives all six handles as they are after the merge: usb, pings, init for names, the boot page, and the disk's two channels.
+   - Proof: read against `main()`'s `startup_handle` calls and `usbstorage.service`'s grant order.
+
+## Merged in: usb-disk-1's parts 5 and 6
+
+usb-disk-1 now names its sticks through init, using the registry's new `Withdraw` (see its journal). Merged into this branch:
+- `usbstorage.service`: `usbstorage.names` (handle 2) comes before `usbstorage.boot` (handle 3).
+- init's `named` table has 111 entries.
+- `usb-test.sh`: part 6's checks, with this branch's 16 MiB sticks.
+- `usb/src/tests/mod.rs`: both sides' tests.
+- Checked: `cargo test` in `usb`, 42 passed; `cargo check --release --bins` for x86_64 and AArch64, clean; `bash -n` on `usb-test.sh`.
 
 ## How I checked it
 
