@@ -146,6 +146,64 @@ pub fn read_zoom(text: &str) -> ZoomRead {
     }
 }
 
+/// The setting the panes' layout is kept in (term-15): the tabs, each
+/// pane's place in them, and the tab shown - so a terminal started
+/// again, not only one restarted after a crash, opens the panes it had
+/// (each with a new shell; their text is kept only through a crash).
+pub const LAYOUT_SETTING: &str = "terminal.layout";
+
+/// `tabs` (each `Node::encode`d, in hex) and `current` as LAYOUT_SETTING's
+/// value: `CURRENT:TAB,TAB,...`. None if it is longer than `most` bytes
+/// (a setting's VALUE_MAX): not kept then, rather than kept cut.
+pub fn layout_setting(tabs: &[Node], current: usize, most: usize) -> Option<alloc::string::String> {
+    use core::fmt::Write;
+    let mut text = alloc::format!("{current}:");
+    for (k, tab) in tabs.iter().enumerate() {
+        if k > 0 {
+            text.push(',');
+        }
+        let mut bytes = alloc::vec::Vec::new();
+        tab.encode(&mut bytes);
+        for byte in bytes {
+            let _ = write!(text, "{byte:02x}");
+        }
+    }
+    (text.len() <= most).then_some(text)
+}
+
+/// LAYOUT_SETTING's value read back (term-15): the tabs and the tab
+/// shown. Untrusted, as the zoom's: any text gives a layout or a reason,
+/// never a panic. A layout must name panes 0 to N-1 once each, N at
+/// most `panes_max`, in shapes `Node::decode` takes (shares and all
+/// checked there), with the tab shown one of them.
+pub fn read_layout(text: &str, panes_max: usize) -> Result<(alloc::vec::Vec<Node>, usize), &'static str> {
+    let (current, rest) = text.trim().split_once(':').ok_or("no `:` after the tab shown")?;
+    if current.is_empty() || current.len() > 3 || !current.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("the tab shown is not a number");
+    }
+    let current: usize = current.parse().map_err(|_| "the tab shown is not a number")?;
+    let mut tabs = alloc::vec::Vec::new();
+    for hex in rest.split(',') {
+        if tabs.len() >= panes_max {
+            return Err("more tabs than panes there can be");
+        }
+        if hex.is_empty() || hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("a tab is not hex");
+        }
+        let bytes: alloc::vec::Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0)).collect();
+        tabs.push(Node::decode(&bytes).ok_or("a tab's shape is not one this reads")?);
+    }
+    let mut all: alloc::vec::Vec<usize> = tabs.iter().flat_map(Node::panes).collect();
+    all.sort_unstable();
+    if all.is_empty() || all.len() > panes_max || all != (0..all.len()).collect::<alloc::vec::Vec<_>>() {
+        return Err("the panes are not 0 to N-1, once each");
+    }
+    if current >= tabs.len() {
+        return Err("the tab shown is not one of them");
+    }
+    Ok((tabs, current))
+}
+
 /// The bitmap font's size at `scale`, as a TrueType size: its capitals
 /// are 7 font pixels tall and DejaVu's 0.729 em (as `glyphs::Glyphs`).
 fn bitmap_em(scale: usize) -> u32 {
@@ -932,6 +990,41 @@ mod tests {
         assert_eq!(word_at(&line, 2), None, "a blank");
         assert_eq!(word_at(&line, 22), Some((20, 23)));
         assert_eq!(word_at(&line, 99), None);
+    }
+
+    #[test]
+    fn a_kept_layout_is_read_whatever_the_file_holds() {
+        // term-15: the layout setting written and read back, and any
+        // text refused with a reason - never a panic.
+        let split = |below, share, a, b| Node::Split { below, share, first: alloc::boxed::Box::new(a), second: alloc::boxed::Box::new(b) };
+        let tabs = alloc::vec![split(false, 30, Node::Pane(0), split(true, 50, Node::Pane(1), Node::Pane(2))), Node::Pane(3)];
+        let text = layout_setting(&tabs, 1, 256).unwrap();
+        assert!(text.starts_with("1:"), "{text}");
+        assert_eq!(read_layout(&text, 4), Ok((tabs.clone(), 1)));
+        assert_eq!(read_layout(&layout_setting(&[Node::Pane(0)], 0, 256).unwrap(), 4), Ok((alloc::vec![Node::Pane(0)], 0)));
+        // Too long for a setting: not kept.
+        assert_eq!(layout_setting(&tabs, 1, 8), None);
+        // Fewer panes allowed than it names.
+        assert!(read_layout(&text, 3).is_err());
+        let bad = [
+            "", ":", "0", "x:00", "-1:00", "1:00", "0:", "0:0", "0:zz", "0:00,", "0:00,00", "0:01",
+            "9999999999999999999999:00", "0:ffffffffffffffff", "0:\u{1b}[31m", "0:00\u{0}",
+        ];
+        for text in bad {
+            assert!(read_layout(text, 4).is_err(), "{text:?} was taken");
+        }
+        // Every byte string of a few bytes, as hex: taken or refused,
+        // never a panic, and what is taken names its panes once each.
+        for a in 0..=255u8 {
+            for b in [0u8, 1, 2, 3, 50, 98, 99, 100, 255] {
+                let text = alloc::format!("0:{a:02x}{b:02x}00010002");
+                if let Ok((tabs, _)) = read_layout(&text, 4) {
+                    let mut all: alloc::vec::Vec<usize> = tabs.iter().flat_map(Node::panes).collect();
+                    all.sort_unstable();
+                    assert_eq!(all, (0..all.len()).collect::<alloc::vec::Vec<_>>());
+                }
+            }
+        }
     }
 
     #[test]
