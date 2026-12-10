@@ -31,7 +31,7 @@ None found in the code; the host tests passed as written. One near-miss was caug
 
 ## Limits
 
-- **Needs Track B's term.rs arm** (above) before windows' text is said again.
+- **Needs Track B's term.rs arm** (above) before windows' text is said again. Built as `reader-queue-term-1`, stacked on this branch: **merge the two together**, this one first. Both merge-test clean with Track B's `voice-1` in code (the only conflicts are `docs/who-does-what.md` and the kernel's `gui-test.sh`, between this branch's base and voice-1's).
 - **The voice is the terminal's:** with no terminal window, nothing is said (as before).
 - **AArch64 sound** is still K127's last part.
 - **A notification that comes while a window's text plays** cuts it off. It is the display's, and urgent by this rule; the window's text is not said again.
