@@ -15,6 +15,8 @@
 //! others between ("fm" finds "fileman"). Ties keep the list's order, so
 //! the menu stays where the user expects it. Case is ignored.
 
+use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The most letters a search holds: more than any program's name.
@@ -109,10 +111,7 @@ impl Search {
     /// The programs that match, best first: their places in `names`.
     /// All of them, in order, when nothing is typed.
     pub fn results(&self, names: &[&str]) -> Vec<usize> {
-        let mut ranked: Vec<(u8, usize)> = names.iter().enumerate().filter_map(|(n, name)| rank(name.as_bytes(), self.query()).map(|r| (r, n))).collect();
-        // Stable: equal ranks keep the list's order.
-        ranked.sort_by_key(|&(r, _)| r);
-        ranked.into_iter().map(|(_, n)| n).collect()
+        ranked(names, self.query())
     }
 
     /// The chosen row, within `count` results (0 when there are none).
@@ -135,6 +134,91 @@ impl Search {
     /// Enter on the chosen row. None for a row that shows nothing.
     pub fn program(&self, names: &[&str], row: usize) -> Option<usize> {
         self.results(names).get(row).copied()
+    }
+}
+
+/// The places in `names` that match `query` (lowercase), best first by
+/// the menu's ranking; ties keep `names`' order. All, in order, for an
+/// empty query. For any list of names: the menu's programs, a search's
+/// files (matched by their own names, not their directories').
+pub fn ranked<S: AsRef<str>>(names: &[S], query: &[u8]) -> Vec<usize> {
+    let mut found: Vec<(u8, usize)> = names.iter().enumerate().filter_map(|(n, name)| rank(name.as_ref().as_bytes(), query).map(|r| (r, n))).collect();
+    // Stable: equal ranks keep the list's order.
+    found.sort_by_key(|&(r, _)| r);
+    found.into_iter().map(|(_, n)| n).collect()
+}
+
+/// How far a search of the files goes (`walk`): at most this many
+/// entries, this many directories down - so that a big disk costs a
+/// bounded time and memory, and says it stopped short.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Reach {
+    pub entries: usize,
+    pub depth: usize,
+}
+
+/// The search program's reach: a few thousand names is a disk of a
+/// person's own files on TheTaaJ today, listed in well under a second.
+pub const REACH: Reach = Reach { entries: 4000, depth: 8 };
+
+/// Directories listed but not gone into: the devices, the processes and
+/// what is mounted - not files a person looks for, and each listing of
+/// them asks a service of its own.
+pub const NOT_INTO: [&str; 3] = ["/dev", "/proc", "/mnt"];
+
+/// A path's last part: what a file is found by.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Every entry under `root`, breadth first - near ones first, so that a
+/// search cut short by `reach` has what is nearest - as (path, whether a
+/// directory), and whether all were reached. `list(dir, each)` lists one
+/// directory, calling `each(name, is_directory)`; false if it could not.
+pub fn walk(root: &str, reach: Reach, mut list: impl FnMut(&str, &mut dyn FnMut(&str, bool)) -> bool) -> (Vec<(String, bool)>, bool) {
+    let mut found = Vec::new();
+    let mut whole = true;
+    let mut queue = VecDeque::from([(String::from(root), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+        let mut here: Vec<(String, bool)> = Vec::new();
+        if !list(&dir, &mut |name, is_dir| here.push((String::from(name), is_dir))) {
+            continue;
+        }
+        for (name, is_dir) in here {
+            if found.len() == reach.entries {
+                return (found, false);
+            }
+            let path = if dir.ends_with('/') { alloc::format!("{dir}{name}") } else { alloc::format!("{dir}/{name}") };
+            if is_dir && !NOT_INTO.contains(&path.as_str()) {
+                if depth + 1 < reach.depth {
+                    queue.push_back((path.clone(), depth + 1));
+                } else {
+                    whole = false;
+                }
+            }
+            found.push((path, is_dir));
+        }
+    }
+    (found, whole)
+}
+
+/// The program that opens what was found: a directory in the file
+/// manager, a picture in `view`, a sound in `player`, a page in
+/// `browse`, anything else in `edit` (text).
+pub fn opener(path: &str, is_dir: bool) -> &'static str {
+    if is_dir {
+        return "fileman";
+    }
+    let name = file_name(path);
+    let extension = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => extension.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    match extension.as_str() {
+        "png" | "jpg" | "jpeg" => "view",
+        "wav" => "player",
+        "html" | "htm" => "browse",
+        _ => "edit",
     }
 }
 
@@ -235,6 +319,64 @@ mod tests {
         // One result or none: nothing to move.
         assert!(!typed("fm").step(1, 1));
         assert_eq!(typed("zz").selected(0), 0);
+    }
+
+    /// A small disk: / has bin, docs, dev; docs has a.txt, pics; pics
+    /// has cat.png; dev has kbd (never gone into).
+    fn disk(dir: &str, each: &mut dyn FnMut(&str, bool)) -> bool {
+        let entries: &[(&str, bool)] = match dir {
+            "/" => &[("bin", true), ("docs", true), ("dev", true), ("readme.txt", false)],
+            "/bin" => &[("edit", false)],
+            "/docs" => &[("a.txt", false), ("pics", true)],
+            "/docs/pics" => &[("cat.png", false)],
+            "/dev" => &[("kbd", false)],
+            _ => return false,
+        };
+        for &(name, is_dir) in entries {
+            each(name, is_dir);
+        }
+        true
+    }
+
+    #[test]
+    fn a_walk_finds_near_first_and_says_when_it_stopped() {
+        let (all, whole) = walk("/", REACH, disk);
+        let paths: Vec<&str> = all.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["/bin", "/docs", "/dev", "/readme.txt", "/bin/edit", "/docs/a.txt", "/docs/pics", "/docs/pics/cat.png"]);
+        assert!(whole);
+        assert!(!paths.contains(&"/dev/kbd"), "the devices are not gone into");
+        // Cut short by count, and by depth: said so.
+        let (some, whole) = walk("/", Reach { entries: 5, depth: 8 }, disk);
+        assert_eq!((some.len(), whole), (5, false));
+        let (shallow, whole) = walk("/", Reach { entries: 100, depth: 2 }, disk);
+        assert!(!whole);
+        assert!(shallow.iter().any(|(p, _)| p == "/docs/pics") && !shallow.iter().any(|(p, _)| p == "/docs/pics/cat.png"));
+    }
+
+    #[test]
+    fn files_are_found_by_their_own_names() {
+        let (all, _) = walk("/", REACH, disk);
+        let names: Vec<&str> = all.iter().map(|(p, _)| file_name(p)).collect();
+        // "pics" finds the directory, not cat.png inside it.
+        let found: Vec<&str> = ranked(&names, b"pics").into_iter().map(|n| all[n].0.as_str()).collect();
+        assert_eq!(found, ["/docs/pics"]);
+        let found: Vec<&str> = ranked(&names, b"cat").into_iter().map(|n| all[n].0.as_str()).collect();
+        assert_eq!(found, ["/docs/pics/cat.png"]);
+        // ".txt" is inside two names: both, nearest first.
+        let found: Vec<&str> = ranked(&names, b".txt").into_iter().map(|n| all[n].0.as_str()).collect();
+        assert_eq!(found, ["/readme.txt", "/docs/a.txt"]);
+    }
+
+    #[test]
+    fn what_opens_what_was_found() {
+        assert_eq!(opener("/docs", true), "fileman");
+        assert_eq!(opener("/docs/pics/cat.PNG", false), "view");
+        assert_eq!(opener("/p/x.jpeg", false), "view");
+        assert_eq!(opener("/music/a.wav", false), "player");
+        assert_eq!(opener("/www/index.html", false), "browse");
+        assert_eq!(opener("/notes.txt", false), "edit");
+        assert_eq!(opener("/.png", false), "edit", "a name that is only an extension is not a picture");
+        assert_eq!(opener("/Makefile", false), "edit");
     }
 
     #[test]

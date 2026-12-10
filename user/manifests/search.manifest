@@ -1,0 +1,7 @@
+# search (K233): finds files by name and the settings, in a window. It
+# lists the disk (only read), asks the window server for a setting, and
+# starts the program that opens what was found - through init, which
+# gives that program its own manifest's rights, not search's.
+uses windows
+uses files
+uses init

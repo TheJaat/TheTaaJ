@@ -738,6 +738,9 @@ APP_PROGRAMS += player
 APP_PROGRAMS += ime
 # The software rasteriser's demo (K230): a turning cube, drawn on the CPU.
 APP_PROGRAMS += gldemo
+# Files and settings found by name, in a window (K233): what the panel
+# menu's search must not look for itself - the display never waits on the disk.
+APP_PROGRAMS += search
 # A reader of local web pages (K235's first step): HTML laid out in a window.
 APP_PROGRAMS += browse
 # The time, a stopwatch and a timer (K236), on the toolkit.
