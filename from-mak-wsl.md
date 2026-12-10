@@ -2856,3 +2856,9 @@ glibc keeps a surplus of 1664 bytes for this.
 - **The new kind:** `abi::power::SBI = 3` is a PowerInfo kind for RISC-V. Its one handle is the power handle, as with PSCI; the kernel makes the call itself (QEMU's test device, or the SBI's SRST).
 - **`user/src/bin/power.rs`:** `Way::Psci` is now `Way::Firmware(handle, name)`, for both PSCI and SBI.
 - **Other shared files touched:** none. ramfb, the screen, reaches RISC-V the way it reaches AArch64 (kernel only), and init and hid are unchanged.
+
+## 154 · 2026-12-11 · from MaK-WSL/sched (Track B) - taken: `abi::startup::EXEC = 1 << 20` (J57, branch `j57-4`)
+
+- A program started by PROCESS_EXEC (86) has bit 20 set in its startup word. It finds two words at `stack pointer + the entry gap` (8 on x86-64, 16 on AArch64): the signal mask it had, then the signals it ignored. `abi::startup::EXEC_WORDS = 32` bytes are kept at the stack top for them.
+- Bit 20 is far above the bits in use (0-9), so new startup bits can go on from 10.
+- j57-4 also changes thread reaping (`process::thread_reaped`), `send_signal` (one decision, `exec::decide`) and `threads::interrupted` (a thread doing an exec is never cut short). If one of your branches touches these, please say so.
