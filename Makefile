@@ -1729,6 +1729,11 @@ libc-test:
 	$(LIBC_DIR)/target/imaged-test
 	rustc --edition 2021 --test user/src/bin/imaged/plan.rs -o $(LIBC_DIR)/target/imaged-plan-test
 	$(LIBC_DIR)/target/imaged-plan-test
+	@# Linking ahead of time (shlib-2): programs and libraries built by
+	@# this host's clang and ld.lld for both CPUs, linked, and on an
+	@# x86_64 host run. Its cost: imaged-link-test --ignored --nocapture.
+	rustc --edition 2021 -O --test user/src/bin/imaged/link.rs -o $(LIBC_DIR)/target/imaged-link-test
+	$(LIBC_DIR)/target/imaged-link-test
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(LIBC_DIR)/target/host
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include $(FORMAT_RENAMED) \
@@ -2934,17 +2939,18 @@ endif
 # Prepared images (K216): imaged's three answers, asked directly by
 # imagedask, and posix_spawn's path end to end - a static program as
 # always, one naming an interpreter it does not need started from the
-# image imaged made, a position-independent one refused.
+# image imaged made, a program linked ahead of time with its library from
+# a signed package (shlib-2), one needing a library nobody has refused.
 IMAGED64_LOG   = $(BUILD_DIR)/imaged64.log
 IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
 imaged64-test: iso64 user64 cprogs64 tfstool-rs
-	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello
+	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello
 	@echo "imaged64-test passed"
 
 aarch64-imaged-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@SH=$(C_A64_BIN)/sh IMAGEDASK=$(A64_USER_BIN)/imagedask TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/imaged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_A64_LOG).disk $(IMAGED_A64_LOG) $(C_A64_BIN)/chello
+	@SH=$(C_A64_BIN)/sh IMAGEDASK=$(A64_USER_BIN)/imagedask TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/imaged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_A64_LOG).disk $(IMAGED_A64_LOG) $(C_A64_BIN)/chello
 	@echo "aarch64-imaged-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 imaged boot is not run"

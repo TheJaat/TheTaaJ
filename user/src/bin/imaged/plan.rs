@@ -2,7 +2,7 @@
 //! deciding alone, with no system calls, tested on the host (`make
 //! libc-test`, beside libc's half in libc/src/imaged.rs).
 //!
-//! This first imaged links nothing. It knows three kinds of program:
+//! It knows three kinds of program:
 //!
 //! - a static one: NOT_DYNAMIC (libc never asks for one, but imaged reads
 //!   the file itself rather than trust that);
@@ -14,8 +14,8 @@
 //!   trivial image, and the path every image will take: prepared,
 //!   sealed, handed back, started by init;
 //! - anything else dynamic (libraries named, relocations, a
-//!   position-independent program): REFUSED, with why. Linking ahead of
-//!   time is shlib-2's.
+//!   position-independent program): linked ahead of time (link.rs,
+//!   shlib-2), if its float ABI is this system's; else REFUSED, with why.
 
 // The reading of a program's header is libc's, the same code, so the
 // two never disagree on what is dynamic.
@@ -38,6 +38,9 @@ pub enum Plan {
     /// The trivial image: the program, with the program header at this
     /// offset in the file (its PT_INTERP) made PT_NULL.
     Image { interp_at: usize },
+    /// Link it ahead of time with its libraries (link.rs): its float ABI
+    /// is this system's.
+    Link,
     /// Answer REFUSED, and why.
     Refused(&'static str),
 }
@@ -55,7 +58,7 @@ pub fn plan(file: &[u8]) -> Plan {
     let u32_at = |at: usize| u32::from_le_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]]);
     let u64_at = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap_or([0xFF; 8]));
     if u16_at(16) != ET_EXEC {
-        return Plan::Refused(float_abi_refusal(file).unwrap_or("a position-independent program: linking it ahead of time is not built yet (K216)"));
+        return float_abi_refusal(file).map_or(Plan::Link, Plan::Refused);
     }
     let first = u64_at(32) as usize;
     let (size, count) = (usize::from(u16_at(54)), usize::from(u16_at(56)));
@@ -65,9 +68,7 @@ pub fn plan(file: &[u8]) -> Plan {
             PT_INTERP if interp_at.is_none() => interp_at = Some(header),
             PT_INTERP => return Plan::Refused("two PT_INTERP headers"),
             PT_DYNAMIC if u64_at(header + 32) > 0 => {
-                return Plan::Refused(
-                    float_abi_refusal(file).unwrap_or("it needs shared libraries or relocations: linking ahead of time is not built yet (K216)"),
-                )
+                return float_abi_refusal(file).map_or(Plan::Link, Plan::Refused)
             }
             _ => {}
         }
@@ -76,7 +77,7 @@ pub fn plan(file: &[u8]) -> Plan {
         Some(interp_at) => Plan::Image { interp_at },
         // Dynamic, `dynamic` said, and no PT_INTERP: a non-empty
         // PT_DYNAMIC, refused above.
-        None => Plan::Refused("it needs shared libraries: linking ahead of time is not built yet (K216)"),
+        None => float_abi_refusal(file).map_or(Plan::Link, Plan::Refused),
     }
 }
 
@@ -150,6 +151,7 @@ mod tests {
 
     #[test]
     fn libraries_relocations_and_position_independence_are_refused() {
+        // With no note of their float ABI: refused, never linked.
         assert!(matches!(plan(&elf(ET_EXEC, &[(PT_INTERP, 20), (PT_DYNAMIC, 160)])), Plan::Refused(_)));
         assert!(matches!(plan(&elf(ET_EXEC, &[(PT_DYNAMIC, 160)])), Plan::Refused(_)));
         assert!(matches!(plan(&elf(3, &[(PT_INTERP, 20)])), Plan::Refused(_)));
@@ -186,9 +188,9 @@ mod tests {
         assert!(why.contains(if ours { "built soft float" } else { "built hard float" }), "{why}");
         let Plan::Refused(why) = plan(&needs) else { panic!() };
         assert!(why.contains("no note of its float ABI"), "{why}");
-        // Its own kind: only "not built yet", for now.
-        let Plan::Refused(why) = plan(&noted(needs, ours)) else { panic!() };
-        assert!(why.contains("not built yet"), "{why}");
+        // Its own kind: linked.
+        assert_eq!(plan(&noted(needs, ours)), Plan::Link);
+        assert_eq!(plan(&noted(elf(3, &[(PT_INTERP, 20)]), ours)), Plan::Link);
         // A trivial image is linked with nothing: no note needed.
         assert!(matches!(plan(&elf(ET_EXEC, &[(PT_INTERP, 20)])), Plan::Image { .. }));
     }
