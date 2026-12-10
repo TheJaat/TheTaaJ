@@ -92,4 +92,4 @@ K235's next step for `browse` (browse-2 read pages, their sheets and pictures fr
   - `browse64-test` (new);
   - `gui64-test` (the link to the web);
   - `boot64-test` and `aarch64-test` (always, `tools/touched-parts.py`).
-  - Results in Testing notes.
+  - Results: `browse64-test` passed after bug 1's fix, its HTTPS steps included; `gui64-test` passed. `boot64-test` and `aarch64-test` passed on text-1's top, which has this branch under it.

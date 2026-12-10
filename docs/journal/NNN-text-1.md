@@ -74,7 +74,15 @@ The rasteriser's cost, a glyph, the best of five runs of 200 x 6 sizes x 94 glyp
 | hinted, darkened (the default) | 1655 (+23%) |
 | and subpixel | 2447 (+83%) |
 
+Laying a glyph on the screen, a 13 px glyph's coverage (8 x 13) a million times, the best of five (`cd gfx && cargo run --release --example blend_cost`):
+
+| way | ns a glyph |
+|---|---|
+| `Format::mix` (before text-1) | 362 |
+| `Surface::coverage`, `mix_light` (now) | 540 (+49%) |
+
 - **The default costs a quarter more**, nearly all of it in the emboldening; hinting is nearly free.
+- **The blending's half more is paid at every draw,** but only for glyphs drawn by TrueType. Printable ASCII is still the bitmap font, in the terminal (`draw_line`) and the toolkit (`Glyphs::wanted`), so a screen of ASCII costs what it did.
 - **It is paid once per glyph:** glyphs are kept once drawn (`gui::glyphs`), so a screen of text costs it once a character and size.
 
 ## Bugs
@@ -97,6 +105,16 @@ The rasteriser's cost, a glyph, the best of five runs of 200 x 6 sizes x 94 glyp
    - **Fix:** blue zones: a flat edge within a quarter of a pixel of a reference height is put on it. Edges on whole pixels, give or take a float's error, no longer make a row of nothing.
    - **Proof:** the top row is firm (`the_x_height_on_a_pixel`).
 
+4. **boot64-test failed once: stale text after the last typed line (not this branch's).**
+   - **Evidence:**
+     - The first boot run on this branch said "the screen is not what the display painted": `check-screen.py` counted 4901 sampled pixels of text where a cleared screen has at most 700.
+     - The serial log ends at `line 300 of 300` and cat's exit; qemu-boot said "the last line typed did not run".
+     - The rerun on the same commits passed.
+     - TheJat-WSL saw the same failure once on their `trim-1` (passed on rerun), a branch based on main that does not touch text drawing.
+   - **Cause:** not text-1's. The test's last steps - the clear, and the one word after it - never reached the shell after the 300 lines, under load (other tracks' builds were running beside the lock's boots). The 300 lines and everything after them are printable ASCII, which the terminal draws with the bitmap font, not through the rasteriser or `Surface::coverage` (`draw_line`, `Glyphs::wanted`). Neither of this branch's costs (above) is on that path.
+   - **Fix:** none here. It is a pre-existing timing issue in boot64's last typed steps under load, seen on main-based branches too, and reported to the coordinator.
+   - **Proof:** the rerun passed (see Testing). The blending cost was measured to rule out a slowdown.
+
 ## Limits
 
 - **No horizontal hinting, no stem snapping:** FreeType's light mode does not snap stems either, but its autohinter aligns stems' edges up and down, which this does not. That is what is left of the difference.
@@ -113,4 +131,6 @@ The rasteriser's cost, a glyph, the best of five runs of 200 x 6 sizes x 94 glyp
   - `cd ttf && cargo test`: 16 in the library; `ime_words` 1; `text_quality` 5.
   - `cd gfx && cargo test`: 17, the sRGB tables and the blending among them.
   - `cd gui && cargo test`: 151, and toolkit_api 4: the toolkit's lock is unchanged.
-- Boots, under the lock: the screen and desktop tests, `tools/touched-parts.py`'s list. Results in Testing notes.
+- Boots, under the lock, on this branch's top (with browse-3 under it):
+  - pass: `screen64-test`, `gui64-test`, `edit64-test`, `aarch64-gui-test`, `aarch64-test`;
+  - `boot64-test`: once failed, then passed (bug 4).
