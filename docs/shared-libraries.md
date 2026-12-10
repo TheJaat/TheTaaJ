@@ -117,6 +117,18 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 - **The cost**, on the host, for a libc-sized library (2000 functions, 6000 relocations): under 1 ms. Journal NNN-shlib-2.
 - **Next:** `libc.so` (J90: libc built a second time, `-fPIC`), and the image cache keyed by contents.
 
+### 3d. libc.so and the images kept (shlib-2, 2026-12-10)
+
+- **`libc.so`** is built by `tools/build-libc-so.sh`: the same sources, `-fPIC`, linked `-shared -z now -Bsymbolic`, with SONAME `libc.so`.
+  - `libc_nonshared.a` goes into every program linked with it. It holds the float-ABI note, `__dso_handle`, where the program's constructors are, and the compiler's helpers.
+  - Because of `-Bsymbolic`, a program cannot override libc's own calls to itself (`malloc`).
+- **The images are kept** by content (`imaged/cache.rs`): the program's SHA-256 with `link::VERSION`, and each library's signed SHA-256.
+  - The library hashes come from packagefs (`TAAJ:sha256`, pkgfs-hash).
+  - There are at most 32 images and 32 MiB, least recently used out first, in memory only.
+- **What the numbers say** (journal NNN-shlib-2): linking takes about 0.2 ms, but the image holds all of libc.so (1.2 MB), and the kernel copies it at every start.
+  - The next step is the kernel mapping a sealed image's read-only pages instead of copying them (§4).
+  - Until then, static stays the default (§5).
+
 ### 5a. The float ABI (with hardfloat-1, 2026-12-10)
 
 ELF has no field for how floating-point values are passed. A soft-float program and a hard-float library link, and then pass each other garbage. So:

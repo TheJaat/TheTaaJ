@@ -35,7 +35,11 @@ extern crate alloc;
 mod plan;
 #[path = "imaged/link.rs"]
 mod link;
+#[path = "imaged/cache.rs"]
+mod cache;
 
+use cache::{Cache, Hash};
+use crypto::sha2::Sha256;
 use plan::Plan;
 use protocols::imaged::{Prepare, Prepared, Request, Version, VERSION};
 use alloc::string::String;
@@ -53,6 +57,17 @@ const REASON_MAX: usize = 256;
 /// queue, and every asker after it would wait behind it for good.
 const MESSAGE_MAX: usize = abi::MESSAGE_MAX as usize;
 const HANDLES_MAX: usize = abi::MESSAGE_HANDLES_MAX as usize;
+/// The images kept (cache.rs): at most this many, and this many bytes of
+/// them. libc.so's image of a small program is about 1.2 MiB: 32 MiB
+/// keep some 25 programs ready.
+const CACHE_IMAGES: usize = 32;
+const CACHE_BYTES: u64 = 32 << 20;
+/// The attribute of a file in /system that says its SHA-256, as its
+/// package was signed with it - if packagefs gives it (cache.rs). Then
+/// a library is not read to know whether a kept image still holds it.
+const SIGNED_HASH: &str = "TAAJ:sha256";
+/// The libraries kept, checked, for the next link (System::checked).
+const LIBRARY_BYTES: usize = 8 << 20;
 
 fn close(handles: &[Handle]) {
     for &handle in handles {
@@ -103,50 +118,170 @@ fn sealed(bytes: &[u8], change: impl FnOnce(&mut [u8])) -> Option<Handle> {
 }
 
 /// Prepare: the program in `file` judged, and `to` answered.
-/// The libraries `bytes` needs, and theirs, read from /system/lib: each
-/// once, in the order they were first named. Err(why) if one is not
-/// there, or cannot be read.
-fn libraries(path: &str, bytes: &[u8], packages: Option<&Files>) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let mut found: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut wanted = link::needed(path, bytes, true)?;
-    while let Some(name) = wanted.first().cloned() {
-        wanted.remove(0);
-        if found.iter().any(|(have, _)| *have == name) {
-            continue;
-        }
-        if found.len() >= link::LIBRARIES_MAX {
-            return Err(alloc::format!("more than {} libraries", link::LIBRARIES_MAX));
-        }
+/// A library read from /system/lib, and the hash its package was
+/// signed with, if packagefs says it - then its bytes were checked
+/// against it.
+struct Library {
+    name: String,
+    bytes: Vec<u8>,
+    signed: Option<Hash>,
+}
+
+fn sha256(parts: &[&[u8]]) -> Hash {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update(part);
+    }
+    hash.finish()
+}
+
+/// What imaged keeps from one request to the next.
+struct State {
+    system: System,
+    /// The images made, for the next start of the same program.
+    images: Cache<Handle>,
+}
+
+/// /system, where the libraries are; None if init gave none.
+struct System {
+    packages: Option<Files>,
+    /// Libraries read and checked against their signed hash, by it: a
+    /// new program linked with libc.so neither reads it again (1.1 MB
+    /// through the file protocol) nor hashes it again (3.2 ms on the
+    /// host). Oldest out first past LIBRARY_BYTES.
+    checked: Vec<(Hash, Vec<u8>)>,
+}
+
+impl System {
+    /// What /system says library `name`'s SHA-256 is: the hash its
+    /// package was signed with (packagefs's "TAAJ:sha256"). None if it
+    /// does not say - and then no image of it is kept: knowing the hash
+    /// otherwise means reading and hashing the library at every start,
+    /// which costs more than linking it again (the journal's numbers).
+    fn signed_hash(&self, name: &str) -> Option<Hash> {
+        let (_, value) = self.packages.as_ref()?.read_attribute(&alloc::format!("lib/{name}"), SIGNED_HASH).ok()?;
+        value.try_into().ok()
+    }
+
+    /// Library `name`, from /system/lib: if its package says its hash,
+    /// checked against it - or taken from those checked before.
+    fn read_library(&mut self, name: &str) -> Result<Library, String> {
         // A name, never a path: a library is looked for in /system/lib
         // only, whatever the program says.
         if name.contains('/') || name.is_empty() || name.starts_with('.') {
             return Err(alloc::format!("it names a library by a path ({name}): only names in /system/lib are linked"));
         }
-        let packages = packages.ok_or("imaged has no /system to find its libraries in")?;
-        let mut library = Vec::new();
-        if packages.read(&alloc::format!("lib/{name}"), |piece| library.extend_from_slice(piece)).is_err() {
+        let signed = self.signed_hash(name);
+        if let Some(hash) = signed {
+            if let Some((_, bytes)) = self.checked.iter().find(|(have, _)| *have == hash) {
+                return Ok(Library { name: String::from(name), bytes: bytes.clone(), signed });
+            }
+        }
+        let packages = self.packages.as_ref().ok_or("imaged has no /system to find its libraries in")?;
+        let mut bytes = Vec::new();
+        if packages.read(&alloc::format!("lib/{name}"), |piece| bytes.extend_from_slice(piece)).is_err() {
             return Err(alloc::format!("its library {name} is not in /system/lib"));
         }
-        wanted.extend(link::needed(&name, &library, false)?);
-        found.push((name, library));
+        if let Some(hash) = signed {
+            // The bytes read must be those signed: a package changed on
+            // the disk since packagefs checked it is not linked.
+            if sha256(&[&bytes]) != hash {
+                return Err(alloc::format!("its library {name} is not what its package was signed with"));
+            }
+            if bytes.len() <= LIBRARY_BYTES {
+                while self.checked.iter().map(|(_, b)| b.len()).sum::<usize>() + bytes.len() > LIBRARY_BYTES {
+                    self.checked.remove(0);
+                }
+                self.checked.push((hash, bytes.clone()));
+            }
+        }
+        Ok(Library { name: String::from(name), bytes, signed })
     }
-    Ok(found)
+
+    /// The libraries `bytes` needs, and theirs, read from /system/lib:
+    /// each once, in the order they were first named.
+    fn libraries(&mut self, path: &str, bytes: &[u8]) -> Result<Vec<Library>, String> {
+        let mut found: Vec<Library> = Vec::new();
+        let mut wanted = link::needed(path, bytes, true)?;
+        while let Some(name) = wanted.first().cloned() {
+            wanted.remove(0);
+            if found.iter().any(|have| have.name == name) {
+                continue;
+            }
+            if found.len() >= link::LIBRARIES_MAX {
+                return Err(alloc::format!("more than {} libraries", link::LIBRARIES_MAX));
+            }
+            let library = self.read_library(&name)?;
+            wanted.extend(link::needed(&library.name, &library.bytes, false)?);
+            found.push(library);
+        }
+        Ok(found)
+    }
 }
 
-/// The program linked with its libraries, sealed; or why not.
-fn linked_image(path: &str, bytes: &[u8], packages: Option<&Files>) -> Result<(Handle, link::Image), String> {
-    let found = libraries(path, bytes, packages)?;
-    let image = link::link(
-        path,
-        bytes,
-        |name| found.iter().find(|(have, _)| have == name).map(|(_, library)| &library[..]),
-        plan::float_abi_refusal,
-    )?;
-    let handle = sealed(&image.bytes, |_| {}).ok_or("no memory for the image now")?;
-    Ok((handle, image))
+impl State {
+    /// The image of the program in `bytes`: one kept from an earlier
+    /// start, if the program and every library it was linked with are
+    /// what they were; else linked now, sealed, and kept if every
+    /// library's package says its hash. A handle of the asker's own,
+    /// and what to say on the log.
+    fn image(&mut self, path: &str, bytes: &[u8]) -> Result<(Handle, String), String> {
+        let started = taaj::monotonic_ns();
+        // The program's key: hashed only when there is something kept to
+        // look for, or something to keep - never for nothing.
+        let key = || sha256(&[link::VERSION.as_bytes(), bytes]);
+        let mut program = None;
+        if self.images.held().0 > 0 {
+            let hash = key();
+            program = Some(hash);
+            let system = &self.system;
+            if let Some(&image) = self.images.find(&hash, |name| system.signed_hash(name)) {
+                let mine = taaj::duplicate(image, abi::rights::ALL).map_err(|_| String::from("no handle for the image now"))?;
+                let (count, held) = self.images.held();
+                return Ok((
+                    mine,
+                    alloc::format!(
+                        "[imaged] /{path} from its kept image, in {} us ({count} kept, {} KiB; {} taken, {} made)",
+                        (taaj::monotonic_ns() - started) / 1000,
+                        held >> 10,
+                        self.images.hits,
+                        self.images.misses
+                    ),
+                ));
+            }
+        }
+        let found = self.system.libraries(path, bytes)?;
+        let image = link::link(
+            path,
+            bytes,
+            |name| found.iter().find(|have| have.name == name).map(|have| &have.bytes[..]),
+            plan::float_abi_refusal,
+        )?;
+        // Kept only if every library's package says its hash (and then
+        // the bytes linked were checked against it, read_library).
+        let signed: Option<Vec<(String, Hash)>> = found.iter().map(|library| library.signed.map(|hash| (library.name.clone(), hash))).collect();
+        let handle = sealed(&image.bytes, |_| {}).ok_or("no memory for the image now")?;
+        let line = alloc::format!(
+            "[imaged] linked /{path} with {} ahead of time: {} bytes, {} relocations for the kernel, in {} us{}",
+            image.libraries.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "),
+            image.bytes.len(),
+            image.relocations,
+            (taaj::monotonic_ns() - started) / 1000,
+            if signed.is_some() { ", kept" } else { "" }
+        );
+        let Some(signed) = signed else { return Ok((handle, line)) };
+        // The asker gets a handle of its own; without one, the image
+        // goes to it and is not kept.
+        let Ok(mine) = taaj::duplicate(handle, abi::rights::ALL) else {
+            return Ok((handle, line));
+        };
+        let program = program.unwrap_or_else(key);
+        close(&self.images.insert(program, signed, image.bytes.len() as u64, handle));
+        Ok((mine, line))
+    }
 }
 
-fn prepare(request: &Prepare, file: Handle, to: Handle, counts: &mut [u64; 3], packages: Option<&Files>) {
+fn prepare(request: &Prepare, file: Handle, to: Handle, counts: &mut [u64; 3], state: &mut State) {
     if request.version != VERSION || request.flags != 0 {
         answer(to, plan::NOT_NOW, "a version or flags this imaged does not know", None);
         return;
@@ -178,18 +313,10 @@ fn prepare(request: &Prepare, file: Handle, to: Handle, counts: &mut [u64; 3], p
             None => answer(to, plan::NOT_NOW, "no memory for the image now", None),
         },
         Plan::Link => {
-            let started = taaj::monotonic_ns();
-            match linked_image(path, bytes, packages) {
-                Ok((handle, image)) => {
+            match state.image(path, bytes) {
+                Ok((handle, line)) => {
                     counts[1] += 1;
-                    let names: Vec<&str> = image.libraries.iter().map(|(name, _)| name.as_str()).collect();
-                    println!(
-                        "[imaged] linked /{path} with {} ahead of time: {} bytes, {} relocations for the kernel, in {} us",
-                        names.join(", "),
-                        image.bytes.len(),
-                        image.relocations,
-                        (taaj::monotonic_ns() - started) / 1000
-                    );
+                    println!("{line}");
                     answer(to, plan::IMAGE, "", Some(handle));
                 }
                 Err(why) => {
@@ -226,6 +353,7 @@ fn main() -> i64 {
         "[imaged] ready: static programs start as they are; dynamic ones are linked ahead of time with /system/lib's libraries{} (K216)",
         if packages.is_some() { "" } else { " - but there is no /system: they are refused" }
     );
+    let mut state = State { system: System { packages, checked: Vec::new() }, images: Cache::new(CACHE_IMAGES, CACHE_BYTES) };
     // Not dynamic, imaged, refused.
     let mut counts = [0u64; 3];
     let mut message = alloc::vec![0u8; MESSAGE_MAX];
@@ -239,7 +367,7 @@ fn main() -> i64 {
                 out[1..].copy_from_slice(&VERSION.to_le_bytes());
                 let _ = taaj::send(given[0], &out, &[]);
             }
-            Some(Request::Prepare(request)) if count == Prepare::HANDLES => prepare(&request, given[0], given[1], &mut counts, packages.as_ref()),
+            Some(Request::Prepare(request)) if count == Prepare::HANDLES => prepare(&request, given[0], given[1], &mut counts, &mut state),
             // Not a request of this protocol, or not its handles: what
             // came is let go of, and nothing answered.
             _ => {}

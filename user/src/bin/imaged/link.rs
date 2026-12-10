@@ -80,6 +80,10 @@ const DF_TEXTREL: u64 = 4;
 /// The most libraries one program may need, all told; and the most
 /// bytes of image: a hostile file must not make imaged work without end.
 pub const LIBRARIES_MAX: usize = 64;
+/// What this linker is, for the images imaged keeps (cache.rs): part of
+/// every image's key. Changed whenever an image this file makes would
+/// differ, so that an image kept by an older imaged is never taken.
+pub const VERSION: &str = "imaged-link 1";
 pub const IMAGE_MAX: u64 = 1 << 30;
 /// Libraries are placed this far apart, at least: AArch64's largest page
 /// (K205), so no two objects share a page of any size.
@@ -948,5 +952,57 @@ void _start(void) { for (;;) {} }
             times[times.len() - 1]
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A program and its libraries named by the caller, linked as imaged
+    /// would, and timed: for libc.so and the programs built with it.
+    ///   TAAJ_LINK_PROGRAM=build/c/dynchello TAAJ_LINK_LIBRARIES=build/c \
+    ///     libc/target/imaged-link-test link_these --ignored --nocapture
+    /// The libraries are looked for, by name, in TAAJ_LINK_LIBRARIES.
+    #[test]
+    #[ignore]
+    fn link_these() {
+        let Ok(path) = std::env::var("TAAJ_LINK_PROGRAM") else {
+            eprintln!("TAAJ_LINK_PROGRAM not set: nothing linked");
+            return;
+        };
+        let directory = PathBuf::from(std::env::var("TAAJ_LINK_LIBRARIES").unwrap_or_else(|_| ".".into()));
+        let program = std::fs::read(&path).unwrap();
+        // Read every library once, breadth first, as imaged does.
+        let mut found: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut wanted = needed(&path, &program, true).unwrap();
+        while !wanted.is_empty() {
+            let name = wanted.remove(0);
+            if found.iter().any(|(have, _)| *have == name) {
+                continue;
+            }
+            let library = std::fs::read(directory.join(&name)).unwrap_or_else(|_| panic!("no {name} in {}", directory.display()));
+            wanted.extend(needed(&name, &library, false).unwrap());
+            found.push((name, library));
+        }
+        let mut times = Vec::new();
+        let mut image = None;
+        for _ in 0..21 {
+            let started = std::time::Instant::now();
+            image = Some(
+                link(&path, &program, |name| found.iter().find(|(have, _)| have == name).map(|(_, l)| &l[..]), no_float_check)
+                    .unwrap_or_else(|why| panic!("{why}")),
+            );
+            times.push(started.elapsed().as_micros());
+        }
+        times.sort_unstable();
+        let image = image.unwrap();
+        eprintln!(
+            "linked {path} ({} bytes) with {}: {} bytes, {} relocations, median {} us, worst {} us",
+            program.len(),
+            image.libraries.iter().map(|(name, at)| format!("{name} at {at:#x}")).collect::<Vec<_>>().join(", "),
+            image.bytes.len(),
+            image.relocations,
+            times[times.len() / 2],
+            times[times.len() - 1]
+        );
+        if let Ok(out) = std::env::var("TAAJ_LINK_OUT") {
+            std::fs::write(out, &image.bytes).unwrap();
+        }
     }
 }

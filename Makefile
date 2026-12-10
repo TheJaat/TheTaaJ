@@ -1734,6 +1734,9 @@ libc-test:
 	@# x86_64 host run. Its cost: imaged-link-test --ignored --nocapture.
 	rustc --edition 2021 -O --test user/src/bin/imaged/link.rs -o $(LIBC_DIR)/target/imaged-link-test
 	$(LIBC_DIR)/target/imaged-link-test
+	@# The images imaged keeps (shlib-2): by content, bounded, oldest out.
+	rustc --edition 2021 --test user/src/bin/imaged/cache.rs -o $(LIBC_DIR)/target/imaged-cache-test
+	$(LIBC_DIR)/target/imaged-cache-test
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(LIBC_DIR)/target/host
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include $(FORMAT_RENAMED) \
@@ -2943,14 +2946,30 @@ endif
 # a signed package (shlib-2), one needing a library nobody has refused.
 IMAGED64_LOG   = $(BUILD_DIR)/imaged64.log
 IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
-imaged64-test: iso64 user64 cprogs64 tfstool-rs
-	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello
+
+# libc.so (K216, J90, shlib-2): the C library a second time,
+# position-independent, as a shared library, with libc_nonshared.a (what
+# a program linked with it has of its own) - and the C programs in
+# LIBC_SO_PROGRAMS linked with it, in build/c/dynamic. imaged links them
+# with /system/lib/libc.so ahead of time. tools/build-libc-so.sh says how.
+LIBC_SO_PROGRAMS = chello clib
+libc-shared64: libc64
+ifeq ($(HAVE_CC),yes)
+	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_AR=$(LLVM_AR) tools/build-libc-so.sh x86_64 $(C_BIN) "$(TAAJ_CFLAGS)" "$(LIBC_C_X86)" "$(LIBC_SO_PROGRAMS)" $(LIBC_RUST_PRIVATE)
+endif
+libc-shared-aarch64: cprogs-aarch64
+ifeq ($(HAVE_CC),yes)
+	@KERNEL_A64_TARGET=$(KERNEL_A64_TARGET) LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_AR=$(LLVM_AR) tools/build-libc-so.sh aarch64 $(C_A64_BIN) "$(TAAJ_A64_CFLAGS)" "$(LIBC_C_A64)" "$(LIBC_SO_PROGRAMS)" $(LIBC_RUST_PRIVATE)
+endif
+
+imaged64-test: iso64 user64 cprogs64 libc-shared64 tfstool-rs
+	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello
 	@echo "imaged64-test passed"
 
-aarch64-imaged-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+aarch64-imaged-test: kernel-aarch64 user-aarch64 cprogs-aarch64 libc-shared-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@SH=$(C_A64_BIN)/sh IMAGEDASK=$(A64_USER_BIN)/imagedask TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/imaged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_A64_LOG).disk $(IMAGED_A64_LOG) $(C_A64_BIN)/chello
+	@SH=$(C_A64_BIN)/sh IMAGEDASK=$(A64_USER_BIN)/imagedask TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) $(KERNEL64_DIR)/scripts/imaged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_A64_LOG).disk $(IMAGED_A64_LOG) $(C_A64_BIN)/chello
 	@echo "aarch64-imaged-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 imaged boot is not run"

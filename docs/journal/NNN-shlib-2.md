@@ -51,6 +51,33 @@ The coordinator asked for two things before shlib-2 links anything:
   - the image is sealed and handed back as before. imaged logs what it linked, the image's size, the relocations left for the kernel, and the time it took.
 - **libc.so (J90) is not built yet.** TheTaaJ's C code is built `-fno-pic` and its programs at a fixed address, so a shared libc needs a second, position-independent build of libc. That is the next step, with the program's start files. The linker does not wait for it: it takes any library built `-fPIC` and linked `-shared`, and the boot test brings its own.
 
+## What was done, part 3: libc.so, and the images kept (the coordinator: "libc.so ..., then the image cache")
+
+- **`libc.so`** (`tools/build-libc-so.sh`; `make libc-shared64`, `libc-shared-aarch64`): the same sources as libc.a, the same targets and float ABI, built a second time position-independent.
+  - The Rust half is built by cargo with `relocation-model=pic` (RUSTFLAGS wins over `libc/.cargo/config.toml`'s static), in a target directory of its own (`libc/target/pic`). LTO compiles core and alloc again with it.
+  - The C half is built with `-fPIC -fno-plt`.
+  - It is linked `-shared -z now -Bsymbolic -z undefs`. Its only undefined symbols are `main` and `__taaj_program_array`, both the program's. There are no text relocations, no constructors, and no TLS. It carries libc's float-ABI note: 1.13 MB on x86_64, 1.18 MB on AArch64.
+- **`libc_nonshared.a`** (`libc/c/dynamic_start.c`, plus the compiler's helpers): what every program linked with libc.so must have of its own.
+  - **The float-ABI note.** Its value is read from libc.so's own note when it is built, so the two cannot disagree.
+  - **`__dso_handle`**, hidden, as C++ needs it.
+  - **`__taaj_program_array`**, where the program's constructors and destructors are. In libc.so, `atexit.c` (built with `TAAJ_SHARED`) asks for them through it: the linker would otherwise give libc.so `__init_array_start` of its own, an empty array.
+  - **compiler_builtins** (memcpy, memset, `__divdc3`, ...): Rust makes them hidden, so libc.so cannot export them, and each program has its own copy, as with GCC's libgcc.a.
+- **C programs linked with libc.so** (`build/c/dynamic/`): `-fPIE -fno-plt`, `ld.lld -pie -z now` with `user.ld`, `libc_nonshared.a` and `libc.so`. For now that is chello and clib (`LIBC_SO_PROGRAMS`).
+  - chello is 13664 bytes against 122424 static; clib is 85600 against 574384.
+  - imaged links them with `/system/lib/libc.so`. libc.so's `_start` is the entry, since the program has none.
+- **The images kept** (`user/src/bin/imaged/cache.rs`, tested on the host). The key is content, never a path or a time:
+  - SHA-256 of imaged's linker version (`link::VERSION`) and the program's bytes;
+  - each library linked, by name and SHA-256, in link order.
+
+  A later start takes an image only if every one of its libraries still has that hash in /system/lib. A package updated or removed changes the hash, and the old image is not taken.
+  - At most 32 images and 32 MiB; past either, the least recently used are closed.
+  - In memory only.
+  - The asker gets a duplicate of the sealed image's handle; imaged keeps the original.
+- **The libraries' hashes come from the packages** (branch `pkgfs-hash`, merged here). packagefs gives every file in /system the attribute `TAAJ:sha256`: the hash its package was signed with. So imaged never reads or hashes a library to answer the cache. When it does read one, to link it, it checks the bytes against that hash once.
+  - The libraries it has checked are kept, up to 8 MiB, so the next program linked with libc.so neither reads it again nor hashes it again.
+  - A library whose package gives no hash is linked as before, and no image of it is kept. Without the hash, the question would cost more than linking again (the numbers below).
+  - `pkgfs-hash` changes TheJat-WSL's files (`fileserver/src/packages.rs`, `user/src/bin/packages.rs`), as an addition only, asked for in the mailbox.
+
 ## The numbers
 
 On the host (`imaged-link-test --ignored --nocapture`), with the host loaded by other tracks' boots (load average 4-7):
@@ -63,10 +90,37 @@ On the host (`imaged-link-test --ignored --nocapture`), with the host loaded by 
 | A BTreeMap made once | 3.2 - 4.9 |
 | Names left in the file (no copy), and a hash table of its own (FNV-1a, open addressing) | **0.85 - 0.98** |
 
+**libc.so, on the host** (`imaged-link-test link_these --ignored --nocapture` with TAAJ_LINK_PROGRAM, and TheTaaJ's own SHA-256, the crypto crate at opt-level "s"; load average about 4):
+
+| | x86_64 | AArch64 |
+|---|---|---|
+| chello linked with libc.so | 186 us, 727 relocations, 1176680 bytes | 255 us, 1018 relocations, 1236912 bytes |
+| clib linked with libc.so | 252 us, 983 relocations, 1252456 bytes | 199 us, 1268 relocations, 1320736 bytes |
+
+| SHA-256 of | Bytes | Median |
+|---|---|---|
+| chello (dynamic) | 13664 | 39 us |
+| clib (dynamic) | 85600 | 240 us |
+| libc.so (x86_64) | 1127888 | 3168 us |
+| libc.so (AArch64) | 1183752 | 3390 us |
+
+**What the numbers decided:**
+- **Linking is cheap; hashing libc.so is not.** Linking takes 0.2 ms, while SHA-256 of libc.so takes 3.2 ms, and reading it is 1.1 MB through the file protocol (some 70 messages of 16 KiB).
+  - A cache that read and hashed the libraries at each start to key its images would make every second start slower than linking again.
+  - Hence the signed hash from the packages, and the checked libraries kept by imaged.
+- **A second start, from the cache:** SHA-256 of the program (39 us for chello, 240 us for clib), one attribute request to packagefs per library, the lookup, and a handle duplicated. It replaces: reading libc.so, linking it (0.2 ms), and making and copying a 1.2 MB image.
+- **The first start of a program, libc.so already checked:** the program hashed, libc.so copied from imaged's own memory (no read, no hash), linked, and the image made.
+- **The very first link with a library** pays its check once: 3.2 ms for libc.so. That is the price of never linking bytes other than those signed.
+
 **Spawn time, static against a prepared image:**
-- **In the kernel, the same.** An image is a static PIE: the loader copies its segments and writes its RELATIVE relocations, as for a static program with that many relocations.
-- **What a dynamic program adds:** libc's question to imaged, and imaged's linking: under 1 ms on the host for a libc-sized library, measured on TheTaaJ at night (`imaged64-test`'s `timed` part prints libc's `spawn times:` for chello and dynhello, twice each).
-- **K212's condition:** all of it is in a user-space service; the kernel gained nothing. The next step for speed is a cache of images keyed by the program's and libraries' contents (§3a): a second start of the same program then costs only the asking.
+- **In the kernel, a prepared image is a static PIE.** The loader copies its segments and writes its RELATIVE relocations. But a dynamic program's image holds all of libc.so: 1.18 MB to copy for chello, against 122 KB for the static chello. **The image is copied at every start, so a dynamic chello starts slower than a static one, cache or not.** TheTaaJ's numbers come tonight: `imaged64-test`'s `timed` part prints libc's `spawn times:` for chello and dchello, twice each.
+- **The win that is left** is not copying at all. The kernel could map the sealed image's read-only pages (text and constants, about 1 MB of libc.so) into the new process, shared, instead of copying them. A sealed object can never change, so sharing its pages is safe. That is a kernel change to the loader (K212's step 4 and K216's §4), and the next item, not done here. Until it is, the system's own programs stay static (§5: static is the default until measurement says otherwise).
+- **K212's condition:** the linking, the cache and libc.so are all in user space (imaged, packagefs's attribute, the build); the kernel gained nothing.
+
+**A disk cache?** Not now.
+- What a disk cache would save is the first start after a boot: a link of about 0.2 ms, plus libc.so's 3.2 ms check, once per boot.
+- What it would cost: a file per image (1.2 MB each), written by imaged. That needs a key file or signature so it cannot be forged by whoever can write the disk, and invalidation when imaged's linker changes (`link::VERSION`).
+- It is worth it only once images are mapped rather than copied, and only if the first-start numbers on TheTaaJ say so.
 
 ## The rule for shared objects (docs/shared-libraries.md §5a)
 
@@ -91,8 +145,11 @@ Every shared object TheTaaJ ships is linked with `user.ld`'s rules and the same 
 
 ## Not done
 
-- `libc.so` itself (J90): libc built a second time, position-independent, with its start files.
-- The image cache, keyed by contents (§3a).
+- **Mapping a sealed image's read-only pages instead of copying them** (the kernel's loader): without it, a dynamic program starts slower than a static one.
+- **A disk cache of images:** not worth it yet (the numbers above).
+- **The system's packages ship no libc.so yet.** It is in imaged-test's own package. Adding it to the base package (pkgtool's `programs`) waits for the first point above.
+- **C++ with libc.so** (`libc++` as a shared library), and tcc and clang on TheTaaJ linking against it.
+- A program overriding a libc function (`malloc`): libc.so is `-Bsymbolic`, so libc's own calls stay its own. That is the usual rule for a libc built this way; it is said in §5.
 - Libraries' own constructors; TLS in more than one object; `dlopen` (shlib-3).
 - Programs linked by tcc on TheTaaJ have no note, and so would be refused for linking with libraries. They are static, and that is not asked of them.
 
@@ -111,8 +168,26 @@ Part 2, the same way:
 - `make user64 user-aarch64 iso64 kernel-aarch64`: built, with no warnings.
 - `imaged-test.sh`'s host half run alone, for both CPUs (everything before the boot): dynhello, libdyn.so, the signed package and the disk made.
 
+Part 3, the same way:
+- `make libc-test`: passed. It now also runs `imaged-cache-test`, 5 tests:
+  - an image is taken only while every library is what it was;
+  - each library is asked about;
+  - one program's images are kept apart by their libraries;
+  - the least recently used is put out first, by count and by bytes;
+  - an image bigger than the cache is not kept.
+- `cd fileserver && cargo test --release` (pkgfs-hash): 87 passed, among them `every_file_says_its_signed_hash`.
+- `make libc-shared64 libc-shared-aarch64`: libc.so, libc_nonshared.a, and the dynamic chello and clib built for both CPUs.
+  - `readelf`: libc.so has no TEXTREL and no INIT_ARRAY. Its only undefined symbols are main and `__taaj_program_array`. The note is the same as libc.a's.
+- `imaged-link-test link_these` on the host links chello and clib with libc.so for both CPUs (the table above).
+- `make user64 user-aarch64 iso64 kernel-aarch64`: built.
+- `imaged-test.sh`'s host half for both CPUs: the package holds libdyn.so and libc.so, and the disk holds dchello, clib, dclib, `welcome` and `docs/`.
+
 **Boot tests: for the night**, on this branch:
-- `imaged64-test`, `aarch64-imaged-test` (with dynhello: "dynhello: 42 from libdyn.so");
+- `imaged64-test`, `aarch64-imaged-test`. They check:
+  - dynhello says "dynhello: 42 from libdyn.so";
+  - dchello says hello and exits 0;
+  - dclib (libc.so) gives exactly clib's (libc.a) summary and failures, constructors and atexit among them;
+  - dchello's image is kept when first linked, then taken twice, never linked again;
 - `packages64-test` (imaged now `uses packages`);
 - `boot64-test`, `aarch64-test`;
 - `cxx64-test`, `aarch64-cxx-test`, `clang64-test` (the C++ and self-hosted links use the changed scripts);
@@ -127,4 +202,8 @@ Part 2, the same way:
   - `dynhello: 42 from libdyn.so`, `dyn 0`;
   - `posix_spawn: imaged refused /dynmissing: its library libmissing.so is not in /system/lib`.
   
-  The `imaged-test:` lines at the end are libc's spawn times.
+  - `[imaged] linked /dchello with libc.so ahead of time: ..., kept`, and `dchello 0`.
+  
+  After `== dclib ==` it has clib's own summary line.
+  
+  The `imaged-test:` lines at the end are libc's spawn times and imaged's `/dchello from its kept image` lines: the journal's numbers for TheTaaJ.
