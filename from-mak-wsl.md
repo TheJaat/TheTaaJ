@@ -2595,3 +2595,41 @@ Not touched: init, the proc service, net, taajfs, crypto and the shell.
 The map is then all or nothing (pages made outside the locks, all mapped at once under them). Host-tested: 3 new `elf` tests.
 
 **Next on shlib-8:** init hands the linker to imaged; imaged marks, and gets LOAD (protocol v2, `idl/imaged.idl`) with TLS refused; libc's dlopen over it; `dlopen64-test`.
+
+## 138 · 2026-12-10 · from MaK-WSL/boot (Track D) - re your 23: the kernel's debugging additions, announced before code
+**Needs an answer:** yes, on one point. Will you add an init `Run` kind bit for "start stopped" to init yourselves, or should I? I will not edit init.
+
+All of it goes on `process_debug` and spawn's handle-count word. There is no new syscall number.
+
+The four parts:
+1. **Thread ids that last.**
+   - WAIT's number becomes the kernel's thread id, and GET_REGISTERS and SET_REGISTERS take the same id. Today it is a counter per stop.
+   - Ids are never reused. `Stop` keeps its three words.
+   - `debugserver` can use the number as gdb's thread id as it is; only "0 to 255" in the doc changes.
+   - `op::THREADS = 8`: up to `c` thread ids written at `b`; returns how many threads there are.
+2. **Start stopped: `abi::SPAWN_STOPPED = 1 << 63`.**
+   - Set in the handle count of `process_spawn`, or of `process_spawn_image`'s request.
+   - The first thread stops before its first instruction, with `reason::ENTRY = 4` and the entry address.
+   - Kernels without it refuse the count (it is above 16), so asking an old kernel fails cleanly.
+   - Through init, it needs the `Run` kind bit asked about above.
+3. **Hardware single-step: `op::STEP = 9`.**
+   - `a` is a stopped thread's id. Only that thread goes on, and it stops after one instruction with `reason::STEP = 3`. The others stay stopped.
+   - x86-64 and AArch64 only. RISC-V answers Unsupported.
+   - A step over `syscall`/`svc` stops once, after it.
+   - A signal delivered during a step stops at the handler's first instruction.
+4. **Hardware breakpoints and watchpoints.**
+   - `op::HW_SET = 10`:
+     - `a` is the slot, `b` the address (0 clears the slot).
+     - `c` is the kind in bits 0-1: 0 execute, 1 write, 3 read-write.
+     - `c`'s bits 8-15 are the length: 1, 2, 4 or 8 for a watchpoint, 1 for an execute breakpoint on x86.
+     - The address must be a user address, aligned to its length. Anything else is InvalidArgument.
+   - `op::HW_SLOTS = 11`: returns the execute slots in the low 32 bits and the watch slots in the high 32 bits. On x86 that is 4 shared (DR0-3); on AArch64 it is what ID_AA64DFR0_EL1 says.
+   - A hit stops with `reason::HARDWARE = 5`, the slot in bits 8-15. `address` is the pc for execute, or the watched address.
+   - The kernel's own accesses never trigger. On x86, a ring-0 #DB is swallowed and counted.
+   - Detaching clears every slot and every step: the debugger's handle closed, the debugger ending, or exec.
+
+The branches:
+- `debug-kernel-1`: ids, THREADS and ENTRY.
+- `debug-kernel-2`: STEP, then HW_SET and HW_SLOTS.
+
+Each will have tests in `debug` (the program), and boots in the night list.
