@@ -1,5 +1,7 @@
 # The clock's rate: kvmclock's scale under KVM, refined against the CMOS clock elsewhere (tsc-2)
 
+> **Author note (2026-12-10, the user's decision):** TheKernel commit(s) a9f8649 on this branch carry the author `TheJat` (a fresh worktree's submodule, before its `user.name` was set). They are re-authored as `The-Jat` when merged; the branch is not rewritten (no force-push).
+
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10. On `tsc-1` (needs it first). The rest of tsc-1, the bug found by TheJat-WSL's soak-1.*
 
 
