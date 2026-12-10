@@ -272,6 +272,8 @@ The **gate** is a classic way to avoid **deadlock** when taking several locks: i
 
 The test has failed by then, and none of this changes its verdict.
 
+AArch64's typed boots (`cat-stall-2`) keep the same `$LOG.cpus` (PC, SP, PSTATE) and `$LOG.stall` (every register, the GIC, the interrupt counts), through a monitor socket `aarch64-boot.sh` now gives QEMU. `serial-type.py` says "the last line typed did not run" and exits with status 3, and only that exit makes `aarch64-boot.sh` capture. The exit changes no verdict: on every branch `aarch64-boot.sh` runs under `set -u` alone, and judges the boot by its log. There is no state dump on those boots: they have no keyboard to press SysRq on, and AArch64 has no NMI for QEMU's monitor to send.
+
 **Checking a boot.** After `boot64-test`'s typed session, `check-boot.sh` reads the log: the self-tests passed, each program's expected lines appeared, `ps` before and after shows no leak (chapter [18](18-observability-and-debugging.md), section 11), the screenshot has no more ink than expected, and `cprimes` counted primes as the host did.
 
 ### Why this way
