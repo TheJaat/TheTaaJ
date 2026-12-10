@@ -39,6 +39,7 @@
 1. **clong was given no files.** Evidence: the first boot said "FAILED: a long name made (errno 13)" for every check. Cause: a program run from a bare file gets no channels, and libc answers `EACCES`; the other C programs in the boot tests are typed `with files ...`. Fix: the test types `with files clong`. Proof: "clong: 67 checks, all passed".
 2. **My tests' arithmetic:** an over-long path in the host test was 4095 bytes, not 4096: 15 directories take 3839 bytes, not 3840.
 3. **Old tests of the old limits:** five of `fileserver`'s tests said 64 or 65 bytes was too long for TaajFS, or counted a 10-byte header. They now say 255 and 256, and 11.
+4. **pipes.c checked that `NAME_MAX` is 64.** Evidence: pipe64-test, "pipes: failed: NAME_MAX is 64". Its long names of 40 to 64 bytes are still right; its refusal was already of `NAME_MAX + 1`. Fix: it checks 255 (TheKernel, `kernel64/scripts/pipes.c`). Proof: pipe64-test, "119 checks ... passed".
 
 ## How I checked it
 
@@ -47,7 +48,10 @@
   - `a_request_of_version_1_is_refused_and_does_nothing`: every op from 1 to 64, and a stream's, answered `OldProtocol`; nothing written; `VERSION` answered 2.
 - `idl_tests::every_request_is_laid_out_as_idl_files_says` holds the hand-written encoder to the generated one for every request, with the new numbers and lengths.
 - `protocols` 41, `pkg` 22, `tools/idl` 5: all passed. `make idl-check`: passed.
-- Boot tests, one at a time under the lock. `touched-parts` names only `boot64-test`, `aarch64-test` and `longnames64-test`, though a protocol every program speaks changed. So I also ran 28 more: install, A/B updates, kill, crash, stall, `std`, swap, keyring, mounts, HTTP, the USB stick, GPT, pipes, the editor, the file benchmark, attributes, queries, live queries, the tools, watches, packages, conformance, basics, handles and trimdisk, the AArch64 twins where they exist. (Running when this was first committed: their results are in the commit after.)
+- Boot tests, one at a time under the lock. `touched-parts` names only `boot64-test`, `aarch64-test` and `longnames64-test`, though a protocol every program speaks changed. So I ran 31 parts in all, chosen as the ones that use files, libc, packages and the shell, without the toolchain builds (LLVM, tcc, C++):
+  - **Passed (28):** boot64, aarch64, install64, ab64, crash64, stall64, aarch64-stall, swap64, keyring64, mnt64, aarch64-mnt, http64, stick64, gpt64, pipe64 (after the fix in Bugs), edit64, fsbench64, attrs64, query64, live64, tools64, watch64, packages64, conformance64, basics64, handles64, trimdisk64, longnames64.
+  - **kill64 fails, and failed the same before this branch.** On all four PCs the third set of files ran out of room: "c8: the file system is full - given up after 20 tries". The test disk (`TEST_DISK_BLOCKS`, 3072) starts with 176 blocks free on this branch and 177 on trim-2, and kill64 run on a build of trim-2 fails the same way. It needs a bigger disk; see Not done.
+  - **std64 and aarch64-std not run:** they build the C++ library, which needs the host's LLVM (`make host-llvm`, an hour or two and many GB). The user asked for space to be spared, so I did not build it.
 
 ## Not done
 
@@ -57,6 +61,8 @@
   - a free map of two levels, about 10.6 TiB;
   - growing and shrinking (`tfstool grow`/`shrink`).
   - Still open: moving used blocks to shrink, and resizing on TheTaaJ itself.
+- **kill64's disk** (the test disk's 3072 blocks) is too full for its three sets of files and the crash reports. That was already so before this branch. A bigger `TEST_DISK_BLOCKS`, or a disk of its own, is a change to every test's disk, so it is not made here.
+- **std64 and aarch64-std,** not run for want of the host's LLVM build.
 - **Old programs on old disks.** One built before this protocol gets `EIO` (`OldProtocol`) from every request. No compatibility path is kept: every program is built from this tree.
 
 ## What I learned
