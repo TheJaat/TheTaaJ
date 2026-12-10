@@ -1480,7 +1480,18 @@ fn main() -> i64 {
         }
     };
 
+    // K259's boot chart (tools/boot-timeline.py): when each launch
+    // began, in ms since the system started - one clock read per launch,
+    // and one at the end; a launch's length is the gap to the next.
+    // Printed once, after the first starts; restarts add to it unseen.
+    let times = core::cell::RefCell::new(Buffer::<768>::new());
+    let _ = write!(times.borrow_mut(), "[init] start times, ms since boot:");
+    let stamp = |name: &str| {
+        let tenths = taaj::monotonic_ns() / 100_000;
+        let _ = write!(times.borrow_mut(), " {name}@{}.{}", tenths / 10, tenths % 10);
+    };
     let launch = |service: &Service| {
+        stamp(service.name);
         // The input devices, before their driver starts: it takes what
         // is waiting and no more. Whatever an earlier one left unread
         // is thrown away first - it would be the same devices twice.
@@ -1680,6 +1691,8 @@ fn main() -> i64 {
         let _ = write!(line, " {}", service.name);
     }
     println!("{}; supervising", core::str::from_utf8(line.as_bytes()).unwrap_or("?"));
+    stamp("end");
+    println!("{}", core::str::from_utf8(times.borrow().as_bytes()).unwrap_or("?"));
     if recovering {
         // As long as the line above: at 128 it lost the last names of a
         // machine with USB.

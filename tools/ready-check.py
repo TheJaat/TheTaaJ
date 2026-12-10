@@ -11,6 +11,7 @@ were lost to them, each found after its 25-minute test (entry 283):
   - every Cargo.lock in step with its Cargo.toml: a build that has to
     write one leaves the tree changed, and merge-item.py merges nothing
     (devices-audio: a new dependency of `devices`, libc/Cargo.lock);
+  - the tools' own host tests (`--self-test`): boot-timeline.py;
   - with --full, make unsafe-check: an `unsafe` block without its
     `// SAFETY:` comment (devices-audio's driver). It builds with
     clippy - minutes, not seconds - so run it under the test64 lock:
@@ -93,6 +94,20 @@ def locks():
                             + (f" ({said[0][:120]})" if said else ""))
 
 
+# The tools whose host part checks itself (`--self-test`), in a moment:
+# boot-timeline.py reads init's start times (K259) - a change to that
+# line in init, or to the tool, is caught here, not by a night's chart.
+SELF_TESTED = ["tools/boot-timeline.py"]
+
+
+def self_tests():
+    for tool in SELF_TESTED:
+        done = subprocess.run(["python3", "-I", tool, "--self-test"], cwd=ROOT, capture_output=True, text=True)
+        if done.returncode != 0:
+            said = (done.stdout + done.stderr).strip().splitlines()
+            problems.append(f"{tool} --self-test: " + " / ".join(said[-3:]))
+
+
 def unsafe():
     done = subprocess.run(["make", "--no-print-directory", "unsafe-check"], cwd=ROOT, capture_output=True, text=True)
     if done.returncode != 0:
@@ -104,6 +119,7 @@ entry()
 lanes()
 makefile_order()
 locks()
+self_tests()
 if FULL:
     unsafe()
 for problem in problems:

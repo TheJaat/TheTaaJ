@@ -11,6 +11,9 @@ line; stamped from outside, the gaps between lines show what is slow.
                                         [--disk IMAGE] [--append LINE]
                                         [--runs N] [--until TEXT]
                                         [--limit SECONDS] [--quiet]
+                                        [--chart] [--svg FILE] [--save FILE]
+           tools/boot-timeline.py --log FILE [--chart] [--svg FILE] [--quiet]
+           tools/boot-timeline.py --self-test
 
 IMAGE is the ISO on a PC (BIOS, or UEFI with --uefi), and the flat
 kernel Image on AArch64 (QEMU's -kernel, as aarch64-boot.sh boots it;
@@ -30,7 +33,26 @@ milestones (K259):
   shell       "[shell] ready"
 
 With --runs N it boots N times and prints each milestone's median, so
-one slow boot does not decide. Lines come from a file QEMU writes, read
+one slow boot does not decide.
+
+The boot as a chart (K259 step 1, as `systemd-analyze plot` draws one),
+from the first boot:
+  --chart       as text: a row each, its start and length - the firmware
+                and loader (to the kernel's first line), the kernel (to
+                "boot done"), each service init launched, then the
+                desktop, the services and the shell as moments
+  --svg FILE    the same chart as an SVG picture
+  --save FILE   the stamped lines, as printed, to chart again later
+  --log FILE    no boot: the lines saved by --save
+  --self-test   the parts that need no QEMU, on a made-up boot
+
+Each service's row comes from init's "[init] start times, ms since
+boot:" line: when it began launching each one, by the system's own
+clock, and when it was done ("end"). That clock starts with the kernel,
+so it is placed on QEMU's time at the kernel's first line; a launch's
+length is the gap to the next one's start. A launch is init's part -
+the process made, and the service's first answer where init waits for
+one - not all of the service's own start. Lines come from a file QEMU writes, read
 every 5 ms, so a stamp can be late by that much.
 """
 
@@ -154,9 +176,135 @@ def self_tests(stamped):
             for i, (at, text) in enumerate(stamped) if text.startswith("[selftest]")]
 
 
+INIT_TIMES = re.compile(r"\[init\] start times, ms since boot:(.*)")
+STAMPED = re.compile(r"^\s*(\d+\.\d+)  (.*)$")
+
+
+def read_saved(lines):
+    """Lines saved by --save (as printed: "  1.234  text")."""
+    stamped = []
+    for line in lines:
+        found = STAMPED.match(line.rstrip("\n"))
+        if found:
+            stamped.append((float(found.group(1)), found.group(2)))
+    return stamped
+
+
+def init_times(stamped):
+    """init's launches: [(name, start ms, end ms)] by the system's clock,
+    from its "start times" line; empty if it has none."""
+    for _, line in stamped:
+        found = INIT_TIMES.search(line)
+        if not found:
+            continue
+        marks = []
+        for word in found.group(1).split():
+            name, _, ms = word.rpartition("@")
+            try:
+                marks.append((name, float(ms)))
+            except ValueError:
+                pass  # a line cut short
+        return [(name, at, marks[i + 1][1]) for i, (name, at) in enumerate(marks[:-1]) if name != "end"]
+    return []
+
+
+def chart_rows(stamped):
+    """The chart: [(label, start s, length s)] on QEMU's time; a length
+    of 0 is a moment."""
+    found = milestones(stamped)
+    rows = []
+    kernel = found.get("kernel")
+    if kernel is not None:
+        rows.append(("firmware and loader", 0.0, kernel))
+        done = found.get("boot done")
+        if done is not None:
+            rows.append(("kernel", kernel, done - kernel))
+        for name, start, end in init_times(stamped):
+            rows.append(("init starts " + name, kernel + start / 1000, (end - start) / 1000))
+    for name in ("desktop", "services", "shell"):
+        if name in found:
+            rows.append((name, found[name], 0.0))
+    return rows
+
+
+def text_chart(rows, width=60):
+    """The rows as lines of text, each with a bar on a common scale."""
+    end = max((start + length for _, start, length in rows), default=0.0) or 1.0
+    lines = []
+    for label, start, length in rows:
+        bar = "|" if length == 0 else "#" * max(1, int(length / end * width))
+        lines.append("%-28.28s %7.3f %7.3f  %s%s" % (label, start, length, " " * int(start / end * width), bar))
+    return lines
+
+
+def svg_chart(rows):
+    """The rows as an SVG picture: a bar each, a red mark for a moment."""
+    end = max((start + length for _, start, length in rows), default=0.0) or 1.0
+    scale, left, row, top = 800 / end, 220, 22, 30
+    height = top + row * len(rows) + 20
+    out = ['<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" font-family="sans-serif" font-size="12">' % (left + 840, height),
+           '<rect width="100%" height="100%" fill="white"/>']
+    second = 0
+    while second <= end:
+        x = left + second * scale
+        out.append('<line x1="%.1f" y1="%d" x2="%.1f" y2="%d" stroke="#ddd"/>' % (x, top - 10, x, height - 10))
+        out.append('<text x="%.1f" y="%d">%d s</text>' % (x + 2, top - 14, second))
+        second += 1
+    for i, (label, start, length) in enumerate(rows):
+        y = top + i * row
+        out.append('<text x="4" y="%d">%s</text>' % (y + 14, label.replace("&", "&amp;").replace("<", "&lt;")))
+        x, wide = left + start * scale, max(1.0, length * scale)
+        if length == 0:
+            out.append('<line x1="%.1f" y1="%d" x2="%.1f" y2="%d" stroke="#c00" stroke-width="2"/>' % (x, y + 2, x, y + row - 4))
+        else:
+            out.append('<rect x="%.1f" y="%d" width="%.1f" height="%d" fill="#4a7ab5"/>' % (x, y + 3, wide, row - 8))
+        out.append('<text x="%.1f" y="%d" fill="#555">%.3f s</text>' % (x + wide + 4, y + 14, start + length))
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
+
+
+SAMPLE = """\
+  0.412  [stage2] started
+  0.950  Hello from TheTaaJ!
+  1.100  [selftest] timer: 10 interrupts in 100 ms (expected 100)
+  1.650  [kernel] boot done
+  1.700  [init] reading init.conf
+  1.900  [init] started: registry fs logd shell; supervising
+  1.901  [init] start times, ms since boot: registry@760.0 fs@790.5 logd@830.0 shell@850.0 end@950.0
+  2.300  [shell] ready - type a command (try help)
+"""
+
+
+def self_test():
+    """The parts that need no QEMU, on a made-up boot."""
+    stamped = read_saved(SAMPLE.splitlines())
+    assert len(stamped) == 8, stamped
+    assert init_times(stamped) == [("registry", 760.0, 790.5), ("fs", 790.5, 830.0), ("logd", 830.0, 850.0), ("shell", 850.0, 950.0)]
+    rows = chart_rows(stamped)
+    assert [r[0] for r in rows] == ["firmware and loader", "kernel", "init starts registry", "init starts fs",
+                                    "init starts logd", "init starts shell", "services", "shell"], rows
+    assert rows[0] == ("firmware and loader", 0.0, 0.95)
+    assert rows[1][1] == 0.95 and abs(rows[1][2] - 0.7) < 1e-9, rows[1]
+    # init's clock starts with the kernel: placed at the kernel's first line.
+    assert abs(rows[3][1] - (0.95 + 0.7905)) < 1e-9 and abs(rows[3][2] - 0.0395) < 1e-9, rows[3]
+    assert rows[-1] == ("shell", 2.3, 0.0)
+    # A line cut short (init's buffer is finite) loses only its last mark.
+    assert init_times([(1.0, "[init] start times, ms since boot: a@1.0 b@2.5 c@3")]) == [("a", 1.0, 2.5), ("b", 2.5, 3.0)]
+    assert init_times([(1.0, "[init] start times, ms since boot: a@1.0 b@2.")]) == [("a", 1.0, 2.0)]
+    assert init_times([(1.0, "no such line")]) == []
+    # A boot that never reached the kernel: no rows.
+    assert chart_rows([(5.0, "nothing")]) == []
+    lines = text_chart(rows)
+    assert len(lines) == len(rows) and "#" in lines[0] and lines[-1].rstrip().endswith("|")
+    picture = svg_chart(rows)
+    assert picture.startswith("<svg") and picture.count("<rect") == 1 + 6, picture
+    print("boot-timeline: self-test passed")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("image", help="the ISO (PC) or the flat kernel Image (AArch64)")
+    parser.add_argument("image", nargs="?", help="the ISO (PC) or the flat kernel Image (AArch64)")
     parser.add_argument("--arch", choices=["x86_64", "aarch64"], default="x86_64")
     parser.add_argument("--accel", default="kvm", help="the PC's: kvm or tcg (AArch64 is always emulated)")
     parser.add_argument("--uefi", action="store_true", help="the PC through OVMF, not the BIOS")
@@ -167,13 +315,32 @@ def main():
     parser.add_argument("--until", default="[shell] ready", help="the line that ends the boot")
     parser.add_argument("--limit", type=float, default=120.0)
     parser.add_argument("--quiet", action="store_true", help="only the milestones")
+    parser.add_argument("--chart", action="store_true", help="the first boot as a chart")
+    parser.add_argument("--svg", help="the chart as an SVG picture")
+    parser.add_argument("--save", help="the first boot's stamped lines, to chart again (--log)")
+    parser.add_argument("--log", help="no boot: lines saved by --save")
+    parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
+    if args.self_test:
+        return self_test()
+    if not args.image and not args.log:
+        parser.error("an IMAGE, --log FILE or --self-test")
     if args.arch == "aarch64":
         args.accel = "tcg"
+    if args.log:
+        args.runs = 1
 
     runs = []
     for run in range(args.runs):
-        stamped, done = boot(args)
+        if args.log:
+            with open(args.log) as saved:
+                stamped = read_saved(saved)
+            done = any(args.until in text for _, text in stamped)
+        else:
+            stamped, done = boot(args)
+        if not run and args.save:
+            with open(args.save, "w") as out:
+                out.writelines("%7.3f  %s\n" % (at, text) for at, text in stamped)
         if not stamped:
             print("boot-timeline: nothing on the serial port", file=sys.stderr)
             return 1
@@ -194,6 +361,16 @@ def main():
         print("\nwhen each program first spoke, after the kernel was done:")
         for at, name in services(stamped):
             print("  %7.3f  %s" % (at, name))
+
+    if args.chart or args.svg:
+        rows = chart_rows(runs[0][0])
+        if args.chart:
+            print("\nthe boot as a chart (start and length in s; init's launches by its own clock):")
+            for line in text_chart(rows):
+                print("  " + line)
+        if args.svg:
+            with open(args.svg, "w") as out:
+                out.write(svg_chart(rows))
 
     firmware = "UEFI" if args.uefi else ("BIOS" if args.arch == "x86_64" else "-kernel")
     print("\nmilestones (%s %s %s, %d CPUs; %s):" % (
