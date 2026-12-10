@@ -671,6 +671,11 @@ impl Editor {
             Key::Backspace => {
                 if self.selection().is_some() {
                     self.delete_selection();
+                } else if self.column > 0 && self.lines[self.row][..self.column].iter().all(|&c| c == ' ') {
+                    // In the indentation (edit-5): back to the stop before,
+                    // as Tab put it in.
+                    let gone = (self.column - 1) % TAB + 1;
+                    self.remove((self.row, self.column - gone), (self.row, self.column), false);
                 } else if self.column > 0 {
                     self.remove((self.row, self.column - 1), (self.row, self.column), false);
                 } else if self.row > 0 {
@@ -707,7 +712,13 @@ impl Editor {
             }
             Key::Up => self.up(),
             Key::Down => self.down(),
-            Key::Home => self.column = 0,
+            // Home (edit-5): to the first character after the line's
+            // indentation; there, to the line's start.
+            Key::Home => {
+                let line = &self.lines[self.row];
+                let first = line.iter().take_while(|&&c| c == ' ' || c == '\t').count();
+                self.column = if self.column == first { 0 } else { first };
+            }
             Key::End => self.column = self.lines[self.row].len(),
             // A page is the view less one line, so the line that was
             // last stays in sight as the first: the view and the
@@ -2481,6 +2492,54 @@ mod tests {
         assert_eq!(e.selection(), Some(((0, 0), (2, 0))));
         e.command(Key::Tab);
         assert_eq!(e.text(), "    a\n    b\nc");
+    }
+
+    #[test]
+    fn home_goes_to_the_text_then_the_start_and_backspace_takes_a_stop() {
+        // edit-5.
+        let mut e = editor("      word\nplain\n\t x");
+        e.command(Key::End);
+        e.command(Key::Home);
+        assert_eq!(e.cursor(), (0, 6), "first to the text");
+        e.command(Key::Home);
+        assert_eq!(e.cursor(), (0, 0), "then the start");
+        e.command(Key::Home);
+        assert_eq!(e.cursor(), (0, 6), "and back");
+        // Shift+Home selects to the text.
+        e.command(Key::End);
+        e.set_modifiers(crate::protocol::SHIFT);
+        e.command(Key::Home);
+        e.set_modifiers(0);
+        assert_eq!(e.selection(), Some(((0, 6), (0, 10))));
+        e.cancel();
+        // No indentation: Home is the start, as before; tabs count.
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.command(Key::Home);
+        assert_eq!(e.cursor(), (1, 0));
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.command(Key::Home);
+        assert_eq!(e.cursor(), (2, 2));
+        // Backspace in spaces: to the stop before - 6 to 4, 4 to 0.
+        let mut e = editor("      word");
+        e.command(Key::Home);
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "    word");
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "word");
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "    word", "one undo a stop");
+        // After text, or after a tab, one character.
+        let mut e = editor("  a  b");
+        e.command(Key::End);
+        e.command(Key::Left);
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "  a b");
+        let mut e = editor("\t  x");
+        e.command(Key::Home);
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "\t x");
     }
 
     #[test]

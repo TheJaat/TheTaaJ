@@ -144,10 +144,10 @@ Text is UTF-8 everywhere, in every language (K117): the terminal, the editor and
 |---|---|
 | characters, Enter, Tab | Typed at the cursor |
 | Backspace, Delete | Remove before, or under, the cursor |
-| arrows, Home, End, Page Up, Page Down | Move |
+| arrows, Home, End, Page Up, Page Down | Move; Home goes to the line's text after its indentation, and pressed again to the line's start |
 | Shift with a move, or a drag | Select; Ctrl+A selects everything, Escape drops the selection |
 | Ctrl+Shift+C, Ctrl+Shift+X, Ctrl+Shift+V | Copy, cut, paste (between windows too) |
-| Enter, Tab, Shift+Tab | A new line keeps the indentation of the one it was made from; Tab over several selected lines moves each a stop in (4 spaces; empty lines left), Shift+Tab moves the line or the selected lines a stop out - one Ctrl+Z each |
+| Enter, Tab, Shift+Tab | A new line keeps the indentation of the one it was made from; Tab over several selected lines moves each a stop in (4 spaces; empty lines left), Shift+Tab moves the line or the selected lines a stop out - one Ctrl+Z each. Backspace in a line's leading spaces takes out back to the stop before |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+F, then Ctrl+N | Find (asked in a dialog: type, then Enter or OK), find the next |
 | Ctrl+L | Go to a line (asked in a dialog) |
