@@ -317,7 +317,11 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     if let nvme::ApstOption::Unknown(word) = option {
         println!("[nvme] APST: \"nvme.apst={word}\" is not known (off or force) - ignored");
     }
-    let quirk = nvme::apst_quirk(info.vendor_id, info.device_id, disk.controller.vendor, disk.controller.model());
+    // The machine's names, forwarded by init (dmi-quirks-1): some
+    // quirks hold only on one machine.
+    let names = devices::DMI_KEYS.map(|(key, _)| devices::dmi_value(options, key));
+    let dmi = nvme::Dmi { sys_vendor: &names[0], product_name: &names[1], board_vendor: &names[2], board_name: &names[3] };
+    let quirk = nvme::apst_quirk(info.vendor_id, info.device_id, disk.controller.vendor, disk.controller.model(), &dmi);
     let no_deepest = match nvme::apst_plan(option, quirk) {
         nvme::ApstPlan::OffByOption => {
             println!("[nvme] APST: off (nvme.apst=off on the command line)");

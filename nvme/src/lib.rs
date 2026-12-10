@@ -292,11 +292,44 @@ pub enum ApstQuirk {
 }
 
 /// Which drive a quirk is for: its PCI IDs, or the vendor IDENTIFY says
-/// with its model, exactly (space padding aside).
+/// with its model, exactly (space padding aside); or (dmi-quirks-1) its
+/// PCI IDs on one machine, or any drive on one machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drive {
     Pci(u16, u16),
     Model(u16, &'static str),
+    PciOn(u16, u16, On),
+    AnyOn(On),
+}
+
+/// A machine, by the SMBIOS names Linux's `dmi_match` compares (exactly,
+/// as `strcmp`; trailing spaces aside, which TheTaaJ's SMBIOS reader
+/// trims): the system's maker and product (type 1), or the board's
+/// maker - if given - and name (type 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum On {
+    Product(&'static str, &'static str),
+    Board(Option<&'static str>, &'static str),
+}
+
+/// The machine's SMBIOS names, as init forwards them (dmi-quirks-1);
+/// "" where the firmware gave none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dmi<'a> {
+    pub sys_vendor: &'a str,
+    pub product_name: &'a str,
+    pub board_vendor: &'a str,
+    pub board_name: &'a str,
+}
+
+impl On {
+    pub fn matches(&self, dmi: &Dmi) -> bool {
+        let is = |given: &str, wanted: &str| !wanted.is_empty() && given.trim_end_matches(' ') == wanted;
+        match *self {
+            On::Product(vendor, product) => is(dmi.sys_vendor, vendor) && is(dmi.product_name, product),
+            On::Board(vendor, name) => vendor.is_none_or(|v| is(dmi.board_vendor, v)) && is(dmi.board_name, name),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,11 +344,23 @@ pub struct Quirk {
 /// `drivers/nvme/host/pci.c` (`nvme_id_table`, keyed by PCI IDs) and
 /// `drivers/nvme/host/core.c` (`core_quirks`, keyed by vendor and model),
 /// at torvalds/linux 15e8f9651c20 (2026-12-10); only their APST quirks.
-/// Linux's quirks that also need the machine's DMI names (Samsung
-/// 144d:a802 on two Dell laptops, 144d:a804 on two ASUS boards, any
-/// drive on a Lenovo N60z: `check_vendor_combination_bug`) are not here:
-/// TheTaaJ does not read SMBIOS yet - `nvme.apst=off` for those.
+/// And (dmi-quirks-1) the APST ones of pci.c's
+/// `check_vendor_combination_bug`, keyed by the machine's SMBIOS names
+/// too: Samsung 144d:a802 on two Dell laptops, 144d:a804 on two ASUS
+/// boards, any drive on a Lenovo N60z.
 pub const APST_QUIRKS: &[Quirk] = &[
+    // pci.c, check_vendor_combination_bug: "Several Samsung devices seem
+    // to drop off the PCIe bus randomly when APST is on and uses the
+    // deepest sleep state" (SM951, PM951, 950 PRO), on two Dell laptops.
+    Quirk { drive: Drive::PciOn(0x144d, 0xa802, On::Product("Dell Inc.", "XPS 15 9550")), quirk: ApstQuirk::NoDeepest, name: "Samsung SM951/PM951/950 PRO on a Dell XPS 15 9550" },
+    Quirk { drive: Drive::PciOn(0x144d, 0xa802, On::Product("Dell Inc.", "Precision 5510")), quirk: ApstQuirk::NoDeepest, name: "Samsung SM951/PM951/950 PRO on a Dell Precision 5510" },
+    // ... "Samsung SSD 960 EVO drops off the PCIe bus after system
+    // suspend" on two ASUS boards.
+    Quirk { drive: Drive::PciOn(0x144d, 0xa804, On::Board(Some("ASUSTeK COMPUTER INC."), "PRIME B350M-A")), quirk: ApstQuirk::NoApst, name: "Samsung 960 EVO on an ASUS PRIME B350M-A" },
+    Quirk { drive: Drive::PciOn(0x144d, 0xa804, On::Board(Some("ASUSTeK COMPUTER INC."), "PRIME Z370-A")), quirk: ApstQuirk::NoApst, name: "Samsung 960 EVO on an ASUS PRIME Z370-A" },
+    // ... "NVMe SSD drops off the PCIe bus after system idle for 10
+    // hours on a Lenovo N60z board" - any drive.
+    Quirk { drive: Drive::AnyOn(On::Board(None, "LXKT-ZXEG-N6")), quirk: ApstQuirk::NoApst, name: "drive on a Lenovo N60z (board LXKT-ZXEG-N6)" },
     // pci.c
     Quirk { drive: Drive::Pci(0x8086, 0xf1a5), quirk: ApstQuirk::NoDeepest, name: "Intel 600P/P3100" },
     Quirk { drive: Drive::Pci(0x126f, 0x1001), quirk: ApstQuirk::NoDeepest, name: "Silicon Motion generic (126f:1001)" },
@@ -335,14 +380,19 @@ pub const APST_QUIRKS: &[Quirk] = &[
     Quirk { drive: Drive::Model(0x144d, "Samsung Portable SSD X5"), quirk: ApstQuirk::NoDeepest, name: "Samsung Portable SSD X5" },
 ];
 
-/// The first quirk for this drive: its PCI IDs, and the vendor and model
-/// its IDENTIFY gave.
-pub fn apst_quirk(pci_vendor: u16, pci_device: u16, vendor: u16, model: &str) -> Option<&'static Quirk> {
+/// The quirk for this drive - its PCI IDs, the vendor and model its
+/// IDENTIFY gave, and the machine it is in - the strongest if several
+/// hold (no APST before no deepest state: Linux ORs them, and no APST
+/// wins).
+pub fn apst_quirk(pci_vendor: u16, pci_device: u16, vendor: u16, model: &str, dmi: &Dmi) -> Option<&'static Quirk> {
     let model = model.trim_end_matches(' ');
-    APST_QUIRKS.iter().find(|q| match q.drive {
+    let holds = |q: &&Quirk| match q.drive {
         Drive::Pci(v, d) => (v, d) == (pci_vendor, pci_device),
         Drive::Model(v, m) => v == vendor && m == model,
-    })
+        Drive::PciOn(v, d, on) => (v, d) == (pci_vendor, pci_device) && on.matches(dmi),
+        Drive::AnyOn(on) => on.matches(dmi),
+    };
+    APST_QUIRKS.iter().filter(holds).find(|q| q.quirk == ApstQuirk::NoApst).or_else(|| APST_QUIRKS.iter().find(holds))
 }
 
 /// `nvme.apst=` on the kernel's command line: `off` (Linux:

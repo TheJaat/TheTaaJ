@@ -1185,7 +1185,7 @@ fn the_deepest_state_can_be_left_out() {
 
 #[test]
 fn known_drives_are_found_by_pci_ids_or_by_model() {
-    let quirk = |pv, pd, v, m| apst_quirk(pv, pd, v, m).map(|q| (q.quirk, q.name));
+    let quirk = |pv, pd, v, m| apst_quirk(pv, pd, v, m, &Dmi::default()).map(|q| (q.quirk, q.name));
     assert_eq!(quirk(0x2646, 0x2263, 0x2646, "KINGSTON SA2000M8500G"), Some((ApstQuirk::NoDeepest, "Kingston A2000")));
     assert_eq!(quirk(0x8086, 0xf1a5, 0x8086, "INTEL SSDPEKKW256G7"), Some((ApstQuirk::NoDeepest, "Intel 600P/P3100")));
     // By model, the space padding aside; another model of the vendor is not.
@@ -1203,14 +1203,36 @@ fn known_drives_are_found_by_pci_ids_or_by_model() {
 }
 
 #[test]
+fn machine_keyed_quirks_need_the_machine() {
+    let dell = Dmi { sys_vendor: "Dell Inc.", product_name: "XPS 15 9550", ..Dmi::default() };
+    let asus = Dmi { board_vendor: "ASUSTeK COMPUTER INC.", board_name: "PRIME Z370-A", ..Dmi::default() };
+    let n60z = Dmi { board_vendor: "LENOVO", board_name: "LXKT-ZXEG-N6", ..Dmi::default() };
+    let quirk = |pv, pd, dmi: &Dmi| apst_quirk(pv, pd, pv, "x", dmi).map(|q| q.quirk);
+    assert_eq!(quirk(0x144d, 0xa802, &dell), Some(ApstQuirk::NoDeepest));
+    assert_eq!(quirk(0x144d, 0xa802, &Dmi { product_name: "Precision 5510", ..dell }), Some(ApstQuirk::NoDeepest));
+    assert_eq!(quirk(0x144d, 0xa802, &Dmi { product_name: "XPS 13 9350", ..dell }), None, "another Dell");
+    assert_eq!(quirk(0x144d, 0xa802, &Dmi::default()), None, "no SMBIOS: no machine quirk");
+    assert_eq!(quirk(0x144d, 0xa804, &asus), Some(ApstQuirk::NoApst));
+    assert_eq!(quirk(0x144d, 0xa804, &Dmi { board_vendor: "ASUS", ..asus }), None, "the maker is compared too");
+    assert_eq!(quirk(0x144d, 0xa804, &dell), None);
+    // Exactly, as strcmp - but trailing spaces from the firmware aside.
+    assert_eq!(quirk(0x144d, 0xa804, &Dmi { board_name: "PRIME Z370-A  ", ..asus }), Some(ApstQuirk::NoApst));
+    assert_eq!(quirk(0x144d, 0xa804, &Dmi { board_name: "PRIME Z370-A II", ..asus }), None);
+    // The N60z: any drive, and no APST beats an Intel 600P's no-deepest.
+    assert_eq!(quirk(0x1b36, 0x0010, &n60z), Some(ApstQuirk::NoApst));
+    assert_eq!(quirk(0x8086, 0xf1a5, &n60z), Some(ApstQuirk::NoApst));
+    assert_eq!(quirk(0x8086, 0xf1a5, &Dmi::default()), Some(ApstQuirk::NoDeepest));
+}
+
+#[test]
 fn the_switch_and_the_quirks_decide_together() {
     assert_eq!(apst_option(""), ApstOption::Default);
     assert_eq!(apst_option("nvme.apst=off"), ApstOption::Off);
     assert_eq!(apst_option("nvme.apst=force nvme.x=1"), ApstOption::Force);
     assert_eq!(apst_option("nvme.apst=off nvme.apst=force"), ApstOption::Force);
     assert_eq!(apst_option("nvme.apst=maybe"), ApstOption::Unknown("maybe"));
-    let no_apst = apst_quirk(0x1179, 0, 0x1179, "THNSF5256GPUK TOSHIBA").unwrap();
-    let no_deepest = apst_quirk(0x2646, 0x2263, 0, "").unwrap();
+    let no_apst = apst_quirk(0x1179, 0, 0x1179, "THNSF5256GPUK TOSHIBA", &Dmi::default()).unwrap();
+    let no_deepest = apst_quirk(0x2646, 0x2263, 0, "", &Dmi::default()).unwrap();
     assert_eq!(apst_plan(ApstOption::Default, None), ApstPlan::On { no_deepest: None, forced: None });
     assert_eq!(apst_plan(ApstOption::Off, None), ApstPlan::OffByOption);
     assert_eq!(apst_plan(ApstOption::Off, Some(no_deepest)), ApstPlan::OffByOption);
@@ -1232,7 +1254,7 @@ fn a_quirked_drive_is_given_the_table_without_its_deepest_state() {
     }
     let mut disk = start(&sim, false).unwrap();
     assert_eq!(disk.controller.vendor, 0x144d);
-    let quirk = apst_quirk(0x144d, 0xa808, disk.controller.vendor, disk.controller.model()).unwrap();
+    let quirk = apst_quirk(0x144d, 0xa808, disk.controller.vendor, disk.controller.model(), &Dmi::default()).unwrap();
     assert_eq!(quirk.quirk, ApstQuirk::NoDeepest);
     let table = disk.enable_apst(APST_LATENCY_MAX_US, true).unwrap().unwrap();
     assert_eq!(table[3], 0, "PS3 goes nowhere: PS4 is left out");

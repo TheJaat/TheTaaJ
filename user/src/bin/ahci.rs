@@ -245,18 +245,23 @@ fn lpm_option() -> ahci::lpm::Option<'static> {
 
 /// Link power management for a disk just started (ahci-alpm-1, K83),
 /// and the log line saying which applied.
-fn start_lpm(disk: &mut ahci::Disk<Registers>) {
+fn start_lpm(disk: &mut ahci::Disk<Registers>, hba_vendor: u16) {
     use ahci::lpm::{Off, Plan};
     let port = disk.port();
-    let plan = disk.lpm_plan(lpm_option());
+    let plan = disk.lpm_plan(lpm_option(), hba_vendor);
     match plan {
         Plan::Off(Off::ByOption) => println!("[ahci] port {port}: link power management off (ahci.lpm=off on the command line)"),
         Plan::Off(Off::External) => println!("[ahci] port {port}: link power management off - a hot-plug or external port"),
         Plan::Off(Off::HostHasNone) => println!("[ahci] port {port}: link power management: the controller has no partial or slumber state"),
         Plan::Off(Off::NothingToUse) => println!("[ahci] port {port}: link power management: neither HIPM nor DIPM can be used"),
         Plan::Off(Off::Quirk(q)) => println!(
-            "[ahci] port {port}: link power management off - \"{}\" is known to fail with it (Linux's quirk list); ahci.lpm=force turns it on",
-            q.model
+            "[ahci] port {port}: link power management off - \"{}\" is known to fail with it{} (Linux's quirk list); ahci.lpm=force turns it on",
+            q.model,
+            match q.when {
+                ahci::lpm::When::Always => "",
+                ahci::lpm::When::Sata1 => " as a SATA-1 disk",
+                ahci::lpm::When::AtiOrAmdHba => " behind an ATI or AMD controller",
+            }
         ),
         Plan::On { hipm, dipm, ipm, forced } => {
             if let Some(q) = forced {
@@ -306,7 +311,7 @@ fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interru
         }
     );
     let mut disk = disk;
-    start_lpm(&mut disk);
+    start_lpm(&mut disk, info.vendor_id);
     Ok(Sata { disk, interrupt, bell: false, flight: [(false, 0, 0); DEPTH_MAX] })
 }
 

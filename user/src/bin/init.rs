@@ -606,8 +606,9 @@ fn start_test_driver(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma
 }
 
 /// The drivers that read an `options` message (`devices::driver_options`:
-/// the command line's words for them) before their description
-/// (nvme-apst-1). Another driver would take it for its description.
+/// the command line's words for them, and the machine's SMBIOS names
+/// since dmi-quirks-1) before their description (nvme-apst-1). Another
+/// driver would take it for its description.
 const DRIVERS_WITH_OPTIONS: [&str; 2] = ["nvme", "ahci"];
 
 /// Starts a driver for a disk besides the system's (K12; several since
@@ -615,13 +616,13 @@ const DRIVERS_WITH_OPTIONS: [&str; 2] = ["nvme", "ahci"];
 /// own device, DMA memory and request channel. Its description is sent
 /// first, as for the system's. `number` is its place among them: 0 is
 /// "install.disk", 1 "install.disk.2", ... (`devices::target_name`).
-fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle, line: &str) {
+fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle, line: &str, machine: &str) {
     let (Ok((info_tx, info_rx)), Ok((look_in, look_out))) = (taaj::channel_create(), taaj::channel_create()) else { return };
     // Its options from the command line, as the system disk's driver
     // (nvme-apst-1).
     if DRIVERS_WITH_OPTIONS.contains(&name) {
         let mut options = [0u8; abi::MESSAGE_MAX as usize];
-        let n = devices::driver_options(line, name, &mut options);
+        let n = devices::driver_options(line, name, machine, &mut options);
         if n > 0 {
             let _ = taaj::send(info_tx, &options[..n], &[]);
         }
@@ -933,6 +934,19 @@ fn main() -> i64 {
     let _ = taaj::close(devices);
     // The command line's words (K132, K133).
     let line = core::str::from_utf8(&command_line[..command_line_len]).unwrap_or("");
+    // The machine's SMBIOS names (dmi-quirks-1, from Track D's
+    // machine_info): sent to the drivers that read options, which key
+    // some quirks by the machine as Linux's dmi_match does. None on a
+    // machine whose firmware gave none (QEMU's SeaBIOS gives the system's
+    // maker and product; AArch64's device tree, nothing).
+    let machine = match taaj::machine::Machine::read(system) {
+        Ok(m) => {
+            let pairs: alloc::vec::Vec<(&str, &str)> = devices::DMI_KEYS.iter().map(|(dmi, key)| (*dmi, m.get(key))).collect();
+            devices::machine_words(&pairs)
+        }
+        Err(_) => alloc::string::String::new(),
+    };
+    let machine = machine.as_str();
     let recovery = line.split(' ').any(|word| word == "recovery");
     let boot_slot = line.split(' ').find_map(|word| match word {
         "slot=a" => Some(b'a'),
@@ -988,7 +1002,7 @@ fn main() -> i64 {
         match *target {
             Some(_) if recovering => {}
             Some((name, info, [device, dma, _])) => {
-                start_target(launcher, number, name, &info, device, dma, target_in, line);
+                start_target(launcher, number, name, &info, device, dma, target_in, line, machine);
                 // The driver's copy is now the only reading end:
                 // `start_target` closed init's, and keeper keeps the
                 // sending end alone (as `close_end` would). A driver that
@@ -1650,7 +1664,7 @@ fn main() -> i64 {
             // them before the description.
             if DRIVERS_WITH_OPTIONS.contains(&disk_driver) {
                 let mut options = [0u8; abi::MESSAGE_MAX as usize];
-                let n = devices::driver_options(line, disk_driver, &mut options);
+                let n = devices::driver_options(line, disk_driver, machine, &mut options);
                 if n > 0 {
                     let _ = taaj::send(disk_info_tx, &options[..n], &[]);
                 }

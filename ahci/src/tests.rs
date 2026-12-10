@@ -1226,7 +1226,7 @@ fn the_lpm_quirks_match_as_linux_globs_do() {
     assert!(!lpm::glob("CT*0BX*00SSD1", "CT500MX500SSD1"));
     assert!(!lpm::glob("ADATA SU650", "ADATA SU650X"));
     assert!(lpm::glob("a?c", "abc") && !lpm::glob("a?c", "ac"));
-    let quirk = |model, firmware| lpm::quirk(&identify(&lpm_identify(model, firmware).try_into().unwrap()).unwrap()).map(|q| q.model);
+    let quirk = |model, firmware| lpm::quirk(&identify(&lpm_identify(model, firmware).try_into().unwrap()).unwrap(), 0x8086).map(|q| q.model);
     assert_eq!(quirk("ADATA SU680", "anything"), Some("ADATA SU680"));
     // Only with the firmware Linux names.
     assert_eq!(quirk("ADATA SU650", "XD0R3C0F"), Some("ADATA SU650"));
@@ -1235,9 +1235,33 @@ fn the_lpm_quirks_match_as_linux_globs_do() {
 }
 
 #[test]
+fn the_wd_sata1_and_ati_amd_quirks_hold_only_when_linux_says() {
+    let disk = |model, word76: u16| {
+        let mut data = lpm_identify(model, "x");
+        data[2 * 76..2 * 76 + 2].copy_from_slice(&word76.to_le_bytes());
+        identify(&data.try_into().unwrap()).unwrap()
+    };
+    // WD's SATA-1 disks (only 1.5 Gb/s: bits 3:1 = 001), not a later
+    // generation of the same model.
+    let sata1 = disk("WDC WD2500JD-75HBB0", 1 << 9 | 1 << 1);
+    assert_eq!(sata1.sata_capability & 0xE, 0x2);
+    assert_eq!(lpm::quirk(&sata1, 0x8086).map(|q| q.when), Some(lpm::When::Sata1));
+    assert_eq!(lpm::quirk(&disk("WDC WD2500JD-75HBB0", 1 << 9 | 1 << 2 | 1 << 1), 0x8086), None);
+    // Samsung's 860/870 and MZ7LH: only behind ATI's or AMD's HBA.
+    let evo = disk("Samsung SSD 860 EVO 500GB", 1 << 9 | 1 << 3 | 1 << 2 | 1 << 1);
+    assert_eq!(lpm::quirk(&evo, 0x8086), None);
+    for vendor in [lpm::VENDOR_AMD, lpm::VENDOR_ATI] {
+        assert_eq!(lpm::quirk(&evo, vendor).map(|q| q.model), Some("Samsung SSD 860*"));
+    }
+    assert!(lpm::quirk(&disk("SAMSUNG MZ7LH960HAJR-00005", 1 << 9), lpm::VENDOR_AMD).is_some());
+    let plan = lpm::plan(LAPTOP_CAP, 0, 0, &evo, lpm::VENDOR_AMD, lpm::Option::Default);
+    assert!(matches!(plan, lpm::Plan::Off(lpm::Off::Quirk(q)) if q.when == lpm::When::AtiOrAmdHba));
+}
+
+#[test]
 fn the_plan_is_linux_med_power_with_dipm() {
     let laptop = identify(&lpm_identify("Samsung SSD 860 EVO 500GB", "RVT04B6Q").try_into().unwrap()).unwrap();
-    let plan = |cap, cap2, cmd, identity: &Identity, option| lpm::plan(cap, cap2, cmd, identity, option);
+    let plan = |cap, cap2, cmd, identity: &Identity, option| lpm::plan(cap, cap2, cmd, identity, 0x8086, option);
     use lpm::{Off, Option as O, Plan};
     // Everything: HIPM, DIPM, partial and slumber allowed, DevSleep not.
     assert_eq!(plan(LAPTOP_CAP, 0, 0, &laptop, O::Default), Plan::On { hipm: true, dipm: true, ipm: port::SCTL_IPM_NO_DEVSLEEP, forced: None });
@@ -1260,7 +1284,7 @@ fn the_plan_is_linux_med_power_with_dipm() {
     assert_eq!(plan(LAPTOP_CAP, 0, 0, &plain, O::Default), Plan::Off(Off::NothingToUse));
     // A quirk, and forcing past it.
     let bad = identify(&lpm_identify("PNY CS900 1TB SSD", "x").try_into().unwrap()).unwrap();
-    let q = lpm::quirk(&bad).unwrap();
+    let q = lpm::quirk(&bad, 0x8086).unwrap();
     assert_eq!(plan(LAPTOP_CAP, 0, 0, &bad, O::Default), Plan::Off(Off::Quirk(q)));
     assert_eq!(plan(LAPTOP_CAP, 0, 0, &bad, O::Unknown("x")), Plan::Off(Off::Quirk(q)));
     assert_eq!(plan(LAPTOP_CAP, 0, 0, &bad, O::Force), Plan::On { hipm: true, dipm: true, ipm: port::SCTL_IPM_NO_DEVSLEEP, forced: Some(q) });
@@ -1275,7 +1299,7 @@ fn the_plan_is_linux_med_power_with_dipm() {
 fn lpm_is_set_up_in_linux_order() {
     let sim = laptop_machine("Samsung SSD 860 EVO 500GB", "RVT04B6Q");
     let mut disk = start(&sim, false).unwrap();
-    let plan = disk.lpm_plan(lpm::Option::Default);
+    let plan = disk.lpm_plan(lpm::Option::Default, 0x8086);
     disk.enable_lpm(plan).unwrap();
     assert!(disk.lpm_on());
     let s = sim.0.borrow();
@@ -1290,7 +1314,7 @@ fn lpm_is_set_up_in_linux_order() {
 fn a_link_error_keeps_the_link_awake_from_then_on() {
     let sim = laptop_machine("Samsung SSD 860 EVO 500GB", "RVT04B6Q");
     let mut disk = start(&sim, false).unwrap();
-    let plan = disk.lpm_plan(lpm::Option::Default);
+    let plan = disk.lpm_plan(lpm::Option::Default, 0x8086);
     disk.enable_lpm(plan).unwrap();
     // A disk's refusal is not a link error: LPM stays.
     sim.0.borrow_mut().fail_next = Some(0x04);
@@ -1318,7 +1342,7 @@ fn a_link_error_keeps_the_link_awake_from_then_on() {
 fn qemus_controller_gets_no_lpm() {
     let sim = machine(Some(0));
     let mut disk = start(&sim, false).unwrap();
-    assert_eq!(disk.lpm_plan(lpm::Option::Default), lpm::Plan::Off(lpm::Off::HostHasNone));
+    assert_eq!(disk.lpm_plan(lpm::Option::Default, 0x8086), lpm::Plan::Off(lpm::Off::HostHasNone));
     disk.enable_lpm(lpm::Plan::Off(lpm::Off::HostHasNone)).unwrap();
     assert!(sim.0.borrow().features.is_empty());
 }

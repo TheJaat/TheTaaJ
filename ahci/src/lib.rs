@@ -451,6 +451,10 @@ pub struct Identity {
     /// itself (DIPM, word 78 bit 3).
     pub hipm: bool,
     pub dipm: bool,
+    /// Word 76, SATA capabilities, as the disk gave it: bits 3:1 are
+    /// the speeds it supports (only 1.5 Gb/s, 0b001: a SATA-1 disk -
+    /// dmi-quirks-1's WD quirk).
+    pub sata_capability: u16,
     model: [u8; 40],
     model_length: usize,
     firmware: [u8; 8],
@@ -549,7 +553,7 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
     let filled = |w: u16| w != 0 && w != 0xFFFF;
     let hipm = filled(sata) && sata & (1 << 9) != 0;
     let dipm = filled(word(78)) && word(78) & (1 << 3) != 0;
-    Ok(Identity { sectors, lba48, queue_depth, hipm, dipm, model, model_length, firmware, firmware_length })
+    Ok(Identity { sectors, lba48, queue_depth, hipm, dipm, sata_capability: sata, model, model_length, firmware, firmware_length })
 }
 
 /// Link power management (ahci-alpm-1, K83): a SATA link idle long
@@ -586,43 +590,74 @@ pub mod lpm {
     }
 
     /// A disk Linux knows to fail with LPM (ATA_QUIRK_NOLPM): its model
-    /// and, if given, firmware, as globs (`*` any run, `?` one).
+    /// and, if given, firmware, as globs (`*` any run, `?` one); and
+    /// when the quirk holds.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Quirk {
         pub model: &'static str,
         pub firmware: core::option::Option<&'static str>,
+        pub when: When,
     }
 
-    /// Every ATA_QUIRK_NOLPM entry of `__ata_dev_quirks` in Linux's
-    /// drivers/ata/libata-core.c at torvalds/linux 15e8f9651c20. Not
-    /// here: ATA_QUIRK_WD_BROKEN_LPM (WD SATA-1 disks, which needs the
-    /// generation from word 76) and ATA_QUIRK_NO_LPM_ON_ATI_AND_AMD
-    /// (keyed by the HBA's maker): `ahci.lpm=off` for those.
+    /// When a quirk holds (dmi-quirks-1), as libata-core.c's
+    /// `ata_dev_config_lpm`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum When {
+        /// ATA_QUIRK_NOLPM: always.
+        Always,
+        /// ATA_QUIRK_WD_BROKEN_LPM: only a SATA-1 disk - IDENTIFY word
+        /// 76 bits 3:1 just 1.5 Gb/s (`(id[76] & 0xe) == 0x2`).
+        Sata1,
+        /// ATA_QUIRK_NO_LPM_ON_ATI_AND_AMD: only behind an ATI (0x1002)
+        /// or AMD (0x1022) HBA.
+        AtiOrAmdHba,
+    }
+
+    const fn always(model: &'static str, firmware: core::option::Option<&'static str>) -> Quirk {
+        Quirk { model, firmware, when: When::Always }
+    }
+
+    /// Every ATA_QUIRK_NOLPM, ATA_QUIRK_WD_BROKEN_LPM and
+    /// ATA_QUIRK_NO_LPM_ON_ATI_AND_AMD entry of `__ata_dev_quirks` in
+    /// Linux's drivers/ata/libata-core.c at torvalds/linux 15e8f9651c20
+    /// (the last two since dmi-quirks-1).
     pub const QUIRKS: &[Quirk] = &[
-        Quirk { model: "ADATA SU650", firmware: Some("XD0R3C0F") },
-        Quirk { model: "ADATA SU680", firmware: None },
-        Quirk { model: "ST1000DM010-2EP102", firmware: None },
-        Quirk { model: "ST2000DM008-2FR102", firmware: None },
-        Quirk { model: "ST1000LM024 HN-M101MBB", firmware: None },
-        Quirk { model: "PIONEER BD-RW   BDR-207M", firmware: None },
-        Quirk { model: "PIONEER BD-RW   BDR-205", firmware: None },
-        Quirk { model: "CT*0BX*00SSD1", firmware: None },
-        Quirk { model: "Crucial_CT512MX100*", firmware: None },
-        Quirk { model: "Crucial_CT480M500*", firmware: None },
-        Quirk { model: "Crucial_CT960M500*", firmware: None },
-        Quirk { model: "R3SL240G", firmware: None },
-        Quirk { model: "Apacer AS340*", firmware: None },
-        Quirk { model: "PNY CS900 1TB SSD", firmware: None },
-        Quirk { model: "MD619HXCLDE3TC", firmware: Some("TCVAID") },
-        Quirk { model: "MD619GXCLDE3TC", firmware: Some("TCV35D") },
-        Quirk { model: "SAMSUNG MZMPC128HBFU-000MV", firmware: Some("CXM14M1Q") },
-        Quirk { model: "SAMSUNG SSD PM830 mSATA *", firmware: Some("CXM13D1Q") },
-        Quirk { model: "SAMSUNG MZ7TD256HAFV-000L9", firmware: None },
-        Quirk { model: "SAMSUNG MZ7TE512HMHP-000L1", firmware: Some("EXT06L0Q") },
-        Quirk { model: "WDC WD100EFGX-68CPLN0", firmware: None },
-        Quirk { model: "WDC WD102KFBX-68M95N0", firmware: None },
-        Quirk { model: "WDC WD141KFGX-68FH9N0", firmware: None },
-        Quirk { model: "WD Green 2.5 480GB", firmware: None },
+        always("ADATA SU650", Some("XD0R3C0F")),
+        always("ADATA SU680", None),
+        always("ST1000DM010-2EP102", None),
+        always("ST2000DM008-2FR102", None),
+        always("ST1000LM024 HN-M101MBB", None),
+        always("PIONEER BD-RW   BDR-207M", None),
+        always("PIONEER BD-RW   BDR-205", None),
+        always("CT*0BX*00SSD1", None),
+        always("Crucial_CT512MX100*", None),
+        always("Crucial_CT480M500*", None),
+        always("Crucial_CT960M500*", None),
+        always("R3SL240G", None),
+        always("Apacer AS340*", None),
+        always("PNY CS900 1TB SSD", None),
+        always("MD619HXCLDE3TC", Some("TCVAID")),
+        always("MD619GXCLDE3TC", Some("TCV35D")),
+        always("SAMSUNG MZMPC128HBFU-000MV", Some("CXM14M1Q")),
+        always("SAMSUNG SSD PM830 mSATA *", Some("CXM13D1Q")),
+        always("SAMSUNG MZ7TD256HAFV-000L9", None),
+        always("SAMSUNG MZ7TE512HMHP-000L1", Some("EXT06L0Q")),
+        always("WDC WD100EFGX-68CPLN0", None),
+        always("WDC WD102KFBX-68M95N0", None),
+        always("WDC WD141KFGX-68FH9N0", None),
+        always("WD Green 2.5 480GB", None),
+        // ATA_QUIRK_WD_BROKEN_LPM: bugzilla.kernel.org 57211.
+        Quirk { model: "WDC WD800JD-*", firmware: None, when: When::Sata1 },
+        Quirk { model: "WDC WD1200JD-*", firmware: None, when: When::Sata1 },
+        Quirk { model: "WDC WD1600JD-*", firmware: None, when: When::Sata1 },
+        Quirk { model: "WDC WD2000JD-*", firmware: None, when: When::Sata1 },
+        Quirk { model: "WDC WD2500JD-*", firmware: None, when: When::Sata1 },
+        Quirk { model: "WDC WD3000JD-*", firmware: None, when: When::Sata1 },
+        Quirk { model: "WDC WD3200JD-*", firmware: None, when: When::Sata1 },
+        // ATA_QUIRK_NO_LPM_ON_ATI_AND_AMD.
+        Quirk { model: "Samsung SSD 860*", firmware: None, when: When::AtiOrAmdHba },
+        Quirk { model: "Samsung SSD 870*", firmware: None, when: When::AtiOrAmdHba },
+        Quirk { model: "SAMSUNG*MZ7LH*", firmware: None, when: When::AtiOrAmdHba },
     ];
 
     /// `*` and `?` globs, as Linux's glob_match for these entries.
@@ -648,10 +683,21 @@ pub mod lpm {
         p[i..].iter().all(|&c| c == b'*')
     }
 
-    pub fn quirk(identity: &Identity) -> core::option::Option<&'static Quirk> {
-        QUIRKS
-            .iter()
-            .find(|q| glob(q.model, identity.model()) && q.firmware.is_none_or(|f| glob(f, identity.firmware())))
+    pub const VENDOR_ATI: u16 = 0x1002;
+    pub const VENDOR_AMD: u16 = 0x1022;
+
+    /// The quirk that holds for `identity` behind an HBA of PCI vendor
+    /// `hba_vendor`, if any.
+    pub fn quirk(identity: &Identity, hba_vendor: u16) -> core::option::Option<&'static Quirk> {
+        QUIRKS.iter().find(|q| {
+            glob(q.model, identity.model())
+                && q.firmware.is_none_or(|f| glob(f, identity.firmware()))
+                && match q.when {
+                    When::Always => true,
+                    When::Sata1 => identity.sata_capability & 0xE == 0x2,
+                    When::AtiOrAmdHba => hba_vendor == VENDOR_ATI || hba_vendor == VENDOR_AMD,
+                }
+        })
     }
 
     /// Why the link stays awake.
@@ -678,9 +724,9 @@ pub mod lpm {
     }
 
     /// The plan for one port: the HBA's CAP and CAP2, the port's PxCMD,
-    /// the disk's IDENTIFY, and the option.
-    pub fn plan(cap: u32, cap2: u32, command: u32, identity: &Identity, option: Option) -> Plan {
-        let quirk = quirk(identity);
+    /// the disk's IDENTIFY, the HBA's PCI vendor, and the option.
+    pub fn plan(cap: u32, cap2: u32, command: u32, identity: &Identity, hba_vendor: u16, option: Option) -> Plan {
+        let quirk = quirk(identity, hba_vendor);
         if option == Option::Off {
             return Plan::Off(Off::ByOption);
         }
@@ -937,6 +983,7 @@ impl<H: Hba> Disk<H> {
             queue_depth: 0,
             hipm: false,
             dipm: false,
+            sata_capability: 0,
             model: [0; 40],
             model_length: 0,
             firmware: [0; 8],
@@ -1046,11 +1093,11 @@ impl<H: Hba> Disk<H> {
     }
 
     /// The link power plan for this disk's port (`lpm::plan`), from the
-    /// HBA's registers and the disk's IDENTIFY.
-    pub fn lpm_plan(&mut self, option: lpm::Option) -> lpm::Plan {
+    /// HBA's registers, the disk's IDENTIFY and the HBA's PCI vendor.
+    pub fn lpm_plan(&mut self, option: lpm::Option, hba_vendor: u16) -> lpm::Plan {
         let (cap, cap2) = (self.hba.read(hba::CAP), self.hba.read(hba::CAP2));
         let command = self.hba.read(port::register(self.port, port::CMD));
-        lpm::plan(cap, cap2, command, &self.identity, option)
+        lpm::plan(cap, cap2, command, &self.identity, hba_vendor, option)
     }
 
     /// Carries a plan out, in Linux's order: DIPM off on the disk, then
