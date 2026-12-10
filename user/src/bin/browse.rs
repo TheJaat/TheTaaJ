@@ -9,10 +9,21 @@
 //! next link (Shift+Tab is not read yet: the toolkit's key reader has no
 //! back-tab); Enter follows it; Backspace or Left goes back, Right
 //! forward again (browse-2: Alt is not read either). A click on a link
-//! follows it; the wheel scrolls. A link off the machine (`https:`)
-//! is not followed: fetching waits for K228's HTTP from the network
-//! service (`tlsget` fetches; a page's fetcher is that, behind a
-//! channel the browser is handed - docs/browser.md).
+//! follows it; the wheel scrolls.
+//!
+//! The web (browse-3): `browse http://HOST[:PORT]/PATH` (or `https://`),
+//! or a link to one from any page, is fetched over the network service's
+//! TCP (`common/fetch.rs`): one GET at a time, at most PAGE_MAX bytes a
+//! page and PICTURE_MAX a picture, ten seconds an exchange, up to five
+//! redirects; HTTPS by the `tls` crate, trusting the certificates in
+//! /etc/tls. A fetched page's links, sheets and pictures are joined with
+//! its address (`html::url`) and fetched the same way.
+//!
+//! Forms (browse-3): text fields and buttons are in Tab's order with
+//! the links. A text field chosen takes the letters typed (Backspace
+//! takes one off); Enter in it, or on a button, or a click on a button,
+//! sends its form by GET - its fields as the action's query. POST and
+//! the other kinds of field are for later (docs/browser.md).
 //!
 //! Style and pictures (browse-2): the page's linked style sheets (read
 //! from the site, as its links are) and its own `<style>`s and `style`
@@ -21,8 +32,8 @@
 //! a page, each at most PICTURE_MAX bytes, set at their size and drawn
 //! fitted to it. A picture that cannot be read shows its `alt` text.
 //!
-//! What a browser process may reach is what this one has: its window
-//! and a read-only view of the files. No scripts: NetSurf's engine,
+//! What a browser process may reach is what this one has: its window,
+//! a read-only view of the files, and TCP connections out (browse-3). No scripts: NetSurf's engine,
 //! ported, is the step after this one.
 
 #![no_std]
@@ -41,13 +52,52 @@ use gui::toolkit::{Theme, GLYPH_WIDTH, TEXT_SCALE};
 use alloc::collections::BTreeMap;
 use html::css::Sheet;
 use html::layout::{layout_with, line_height, Ink, BODY};
-use html::{resolve, Document, Item, Layout};
+use html::url::{form_query, Url};
+use html::{resolve, Document, FieldKind, Item, Layout, Target};
 use image::{Limits, Picture};
 use taaj::eprintln;
 use taaj::files::Files;
 use taaj::window::{Window, MESSAGE};
 
 taaj::program!(main);
+
+#[path = "common/fetch.rs"]
+mod fetch;
+use fetch::Fetcher;
+
+/// Where a page, sheet or picture is: a file of this machine's, or an
+/// address on the web.
+enum Place {
+    File(String),
+    Web(Url),
+}
+
+impl Place {
+    fn of(text: &str) -> Place {
+        match Url::parse(text) {
+            Some(url) => Place::Web(url),
+            None => Place::File(String::from(text)),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Place::File(path) => path.clone(),
+            Place::Web(url) => alloc::format!("{url}"),
+        }
+    }
+}
+
+/// What was read: where it ended (after redirects), its HTTP status
+/// (200 for a file), and its bytes.
+struct Got {
+    at: String,
+    status: u16,
+    bytes: Vec<u8>,
+}
+
+/// The longest text typed into a field.
+const FIELD_MAX: usize = 256;
 
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
@@ -99,6 +149,9 @@ struct Browser {
     /// Each `Item::Image` of the layout fitted to its size, by the
     /// item's index.
     fitted: BTreeMap<usize, Picture>,
+    fetcher: Fetcher,
+    /// Each form field's value as typed, by its index in the layout.
+    values: Vec<String>,
 }
 
 impl Browser {
@@ -120,26 +173,63 @@ impl Browser {
         Ok(bytes)
     }
 
-    fn read(files: &Files, path: &str) -> Result<String, &'static str> {
-        let bytes = Self::bytes(files, path, PAGE_MAX).map_err(|why| if why == "too big" { "more than a megabyte" } else { why })?;
-        // Not UTF-8: each byte as Latin-1, as browsers read a page with
-        // no charset that is not.
-        Ok(match String::from_utf8(bytes) {
+    /// Where `href` on this page goes: on a fetched page, joined with its
+    /// address; on a page of the disk, an address of its own (fetched),
+    /// or a file inside the site (`resolve`). None: a scheme it does not
+    /// fetch, or nothing.
+    fn locate(&self, href: &str) -> Option<Place> {
+        if let Some(base) = Url::parse(&self.page) {
+            return base.join(href).map(Place::Web);
+        }
+        if let Some(url) = Url::parse(href) {
+            return Some(Place::Web(url));
+        }
+        resolve(&self.root, &self.page, href).map(Place::File)
+    }
+
+    /// A page, sheet or picture, at most `most` bytes.
+    fn get(&self, place: &Place, most: usize) -> Result<Got, String> {
+        match place {
+            Place::File(path) => {
+                let bytes = Self::bytes(&self.files, path, most).map_err(|why| String::from(if why == "too big" { "larger than this reader takes" } else { why }))?;
+                Ok(Got { at: path.clone(), status: 200, bytes })
+            }
+            Place::Web(url) => {
+                let start = taaj::monotonic_ns();
+                let (at, answer) = self.fetcher.fetch(url.clone(), most, &mut |line| log!("{line}"))?;
+                log!("fetched {at}: {}, {} bytes{} in {} ms", answer.status, answer.body.len(), answer.media_type().map(|t| alloc::format!(" of {t}")).unwrap_or_default(), (taaj::monotonic_ns() - start) / 1_000_000);
+                Ok(Got { at: alloc::format!("{at}"), status: answer.status, bytes: answer.body })
+            }
+        }
+    }
+
+    /// Bytes as text: UTF-8, or else each byte as Latin-1, as browsers
+    /// read a page with no charset that is not.
+    fn text(bytes: Vec<u8>) -> String {
+        match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(error) => error.into_bytes().iter().map(|&b| b as char).collect(),
-        })
+        }
     }
 
     /// A page read, laid out, shown from its top.
     fn open(&mut self, path: &str) -> bool {
         let start = taaj::monotonic_ns();
-        let text = match Self::read(&self.files, path) {
-            Ok(text) => text,
+        // A page that answers with an error is still shown (its own
+        // words say what went wrong), as browsers show it.
+        let (path, text) = match self.get(&Place::of(path), PAGE_MAX) {
+            Ok(got) => {
+                if got.status >= 400 {
+                    log!("{}: the server answered {}", got.at, got.status);
+                }
+                (got.at, Self::text(got.bytes))
+            }
             Err(why) => {
                 log!("cannot read {path}: {why}");
                 return false;
             }
         };
+        let path = path.as_str();
         let read = taaj::monotonic_ns();
         self.document = Document::parse(&text);
         let parsed = taaj::monotonic_ns();
@@ -150,6 +240,7 @@ impl Browser {
         let laid = taaj::monotonic_ns();
         self.scroll = 0;
         self.chosen = None;
+        self.values = self.layout.fields.iter().map(|f| f.value.clone()).collect();
         let title = self.layout.title.clone().unwrap_or_else(|| String::from(path));
         self.window.set_title(title.as_bytes());
         self.draw();
@@ -177,13 +268,14 @@ impl Browser {
         self.sheet = Sheet::default();
         let mut linked = 0;
         for href in Sheet::linked(&self.document) {
-            let Some(path) = resolve(&self.root, &self.page, &href) else { continue };
-            match Self::read(&self.files, &path) {
-                Ok(text) => {
-                    self.sheet.add(&text);
+            let Some(place) = self.locate(&href) else { continue };
+            match self.get(&place, PAGE_MAX) {
+                Ok(got) if got.status < 300 => {
+                    self.sheet.add(&Self::text(got.bytes));
                     linked += 1;
                 }
-                Err(why) => log!("style sheet {path}: {why}"),
+                Ok(got) => log!("style sheet {}: the server answered {}", got.at, got.status),
+                Err(why) => log!("style sheet {}: {why}", place.name()),
             }
         }
         self.sheet.add_styles(&self.document);
@@ -197,9 +289,11 @@ impl Browser {
                 log!("more than {PICTURES_MAX} pictures: the rest show their alt text");
                 break;
             }
-            let Some(path) = resolve(&self.root, &self.page, &src) else { continue };
+            let Some(place) = self.locate(&src) else { continue };
+            let path = place.name();
             let limits = Limits { side: 4096, pixels: 4096 * 4096 };
-            match Self::bytes(&self.files, &path, PICTURE_MAX).and_then(|bytes| image::decode(&bytes, limits).map_err(|_| "not a picture it can read")) {
+            let got = self.get(&place, PICTURE_MAX).and_then(|got| if got.status < 300 { Ok(got.bytes) } else { Err(alloc::format!("the server answered {}", got.status)) });
+            match got.and_then(|bytes| image::decode(&bytes, limits).map_err(|_| String::from("not a picture it can read"))) {
                 Ok(picture) => {
                     log!("picture {path}: {}x{}", picture.width, picture.height);
                     self.pictures.insert(src, picture);
@@ -243,12 +337,12 @@ impl Browser {
         let format = self.window.format();
         let scroll = self.scroll;
         // The chosen link's boxes, under its text.
-        let chosen: Vec<(i32, i32, u32, u32)> = self.chosen.map(|n| self.layout.links[n].boxes.clone()).unwrap_or_default();
+        let chosen: Vec<(i32, i32, u32, u32)> = self.chosen.map(|n| self.boxes(n)).unwrap_or_default();
         // What shows: anything that reaches into the window.
         let items: Vec<(usize, Item, u32)> = self.layout.items.iter().enumerate().filter(|(_, item)| {
             let (top, tall) = match item {
                 Item::Text { y, .. } | Item::Rule { y, .. } => (*y, 64),
-                Item::Box { y, height, .. } | Item::Image { y, height, .. } => (*y, *height as i32),
+                Item::Box { y, height, .. } | Item::Image { y, height, .. } | Item::Field { y, height, .. } => (*y, *height as i32),
             };
             top - scroll + tall > 0 && top - scroll < height as i32
         }).map(|(n, item)| {
@@ -294,6 +388,33 @@ impl Browser {
                         taaj::app::draw_picture(&mut surface, &format, x, y - scroll, picture, panel);
                     }
                 }
+                Item::Field { x, y, width, height, field } => {
+                    // A text field: a sunken box and what is typed in it
+                    // (stars for a password), its end if it is too long; a
+                    // button: raised, its label.
+                    let y = y - scroll;
+                    let f = &self.layout.fields[field];
+                    let scale = TEXT_SCALE.min(BODY);
+                    let cell = (GLYPH_WIDTH + 1) * scale;
+                    let fits = (width.saturating_sub(8) / cell.max(1)) as usize;
+                    let (face, ink) = if f.kind == FieldKind::Submit { (format.pixel(0x50, 0x60, 0x78), self.theme.text) } else { (format.pixel(0x10, 0x14, 0x1c), self.theme.text) };
+                    surface.fill(Rect::new(x, y, width, height), format.pixel(0x80, 0x88, 0x98));
+                    surface.fill(Rect::new(x + 1, y + 1, width.saturating_sub(2), height.saturating_sub(2)), face);
+                    let shown: String = match f.kind {
+                        FieldKind::Password => self.values[field].chars().map(|_| '*').collect(),
+                        _ => self.values[field].clone(),
+                    };
+                    let skip = shown.chars().count().saturating_sub(fits);
+                    let shown: String = shown.chars().skip(skip).collect();
+                    let left = if f.kind == FieldKind::Submit { x + (width as i32 - (shown.chars().count() as u32 * cell) as i32) / 2 } else { x + 4 };
+                    let top = y + (height as i32 - (line_height(scale) as i32)) / 2 + scale as i32;
+                    if shown.is_ascii() {
+                        surface.text(left, top, shown.as_bytes(), scale, ink);
+                    } else {
+                        let cells = shown.chars().count();
+                        gui::widgets::text_line(&mut surface, left, top, &shown, cells, ink, &mut glyphs, &format);
+                    }
+                }
                 Item::Box { .. } => {}
             }
         }
@@ -310,27 +431,118 @@ impl Browser {
         }
     }
 
-    /// The next link chosen, scrolled to.
+    /// Where Tab's choice `n` (in `Layout::order`) is drawn.
+    fn boxes(&self, n: usize) -> Vec<(i32, i32, u32, u32)> {
+        match self.layout.order.get(n) {
+            Some(Target::Link(link)) => self.layout.links[*link].boxes.clone(),
+            Some(Target::Field(field)) => self.layout.fields[*field].boxes.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The text field chosen, if one is: it takes the keys typed.
+    fn editing(&self) -> Option<usize> {
+        match self.chosen.and_then(|n| self.layout.order.get(n)) {
+            Some(Target::Field(field)) if matches!(self.layout.fields[*field].kind, FieldKind::Text | FieldKind::Password) => Some(*field),
+            _ => None,
+        }
+    }
+
+    /// The next link or field chosen, scrolled to.
     fn next_link(&mut self) {
-        if self.layout.links.is_empty() {
+        if self.layout.order.is_empty() {
             return;
         }
-        let n = self.chosen.map_or(0, |n| (n + 1) % self.layout.links.len());
+        let n = self.chosen.map_or(0, |n| (n + 1) % self.layout.order.len());
         self.chosen = Some(n);
-        if let Some(&(_, y, _, h)) = self.layout.links[n].boxes.first() {
+        if let Some(&(_, y, _, h)) = self.boxes(n).first() {
             let height = self.window.height() as i32;
             if y < self.scroll || y + h as i32 > self.scroll + height {
                 self.scroll = (y - height / 3).max(0);
             }
         }
-        log!("link {}: {}", n + 1, self.layout.links[n].href);
+        match self.layout.order[n] {
+            Target::Link(link) => log!("link {}: {}", link + 1, self.layout.links[link].href),
+            Target::Field(field) => {
+                let f = &self.layout.fields[field];
+                log!("field {}: {:?} \"{}\"", field + 1, f.kind, f.name);
+            }
+        }
         self.draw();
+    }
+
+    /// Enter on Tab's choice: a link followed, a form sent.
+    fn activate(&mut self) {
+        match self.chosen.and_then(|n| self.layout.order.get(n)).copied() {
+            Some(Target::Link(link)) => self.follow(link),
+            Some(Target::Field(field)) => self.submit(field),
+            None => {}
+        }
+    }
+
+    /// A key into the chosen text field: true if it took it.
+    fn type_key(&mut self, key: Key) -> bool {
+        let Some(field) = self.editing() else { return false };
+        match key {
+            Key::Char(c) if !c.is_control() => {
+                if self.values[field].chars().count() < FIELD_MAX {
+                    self.values[field].push(c);
+                }
+            }
+            Key::Backspace => {
+                self.values[field].pop();
+            }
+            _ => return false,
+        }
+        self.draw();
+        true
+    }
+
+    /// The form of field `field` sent by GET (the HTML standard's form
+    /// submission, its common case): each named text, password and
+    /// hidden field of the form, and the button pressed if it has a
+    /// name, as the action's query.
+    fn submit(&mut self, field: usize) {
+        let Some(form) = self.layout.fields[field].form else {
+            log!("field {} is in no form: nothing to send", field + 1);
+            return;
+        };
+        if self.layout.forms[form].post {
+            log!("form {}: POST is not sent yet (only GET: docs/browser.md)", form + 1);
+            return;
+        }
+        let pairs: Vec<(&str, &str)> = self
+            .layout
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(n, f)| f.form == Some(form) && !f.name.is_empty() && (f.kind != FieldKind::Submit || *n == field))
+            .map(|(n, f)| (f.name.as_str(), self.values[n].as_str()))
+            .collect();
+        let query = form_query(&pairs);
+        let action = self.layout.forms[form].action.clone();
+        let to = match self.locate(&action) {
+            Some(Place::Web(url)) => alloc::format!("{}", url.with_query(&query)),
+            // A file takes no query: the page is opened as it is.
+            Some(Place::File(path)) => path,
+            None => {
+                log!("form {}: its action {action} is not one it can send to", form + 1);
+                return;
+            }
+        };
+        log!("form {} sent: {to}", form + 1);
+        let from = self.page.clone();
+        if self.open(&to) {
+            self.back.push(from);
+            self.forward.clear();
+        }
     }
 
     fn follow(&mut self, n: usize) {
         let href = self.layout.links[n].href.clone();
-        match resolve(&self.root, &self.page, &href) {
-            Some(path) => {
+        match self.locate(&href) {
+            Some(place) => {
+                let path = place.name();
                 let from = self.page.clone();
                 log!("following {href} to {path}");
                 if self.open(&path) {
@@ -338,7 +550,7 @@ impl Browser {
                     self.forward.clear();
                 }
             }
-            None => log!("{href} is off this machine: fetching waits for the network service's HTTP (K228)"),
+            None => log!("{href} is not a link it can follow (only http, https and the site's files)"),
         }
     }
 }
@@ -350,16 +562,21 @@ fn main() -> i64 {
         return 1;
     };
     let Some(first) = arguments.first() else {
-        eprintln!("usage: browse FILE.html");
+        eprintln!("usage: browse FILE.html | http://HOST/PATH");
         return 1;
     };
-    let path = files.resolve(first);
-    let mut path = if path.starts_with('/') { path } else { alloc::format!("/{path}") };
-    // A directory: its index.html, as a web server gives it.
-    if matches!(files.stat(&path), Ok((taaj::files::Kind::Directory, _))) {
-        path = alloc::format!("{}/index.html", path.trim_end_matches('/'));
-    }
-    let root = String::from(path.rsplit_once('/').map_or("", |(dir, _)| dir));
+    let (path, root) = if let Some(url) = Url::parse(first) {
+        (alloc::format!("{url}"), String::new())
+    } else {
+        let path = files.resolve(first);
+        let mut path = if path.starts_with('/') { path } else { alloc::format!("/{path}") };
+        // A directory: its index.html, as a web server gives it.
+        if matches!(files.stat(&path), Ok((taaj::files::Kind::Directory, _))) {
+            path = alloc::format!("{}/index.html", path.trim_end_matches('/'));
+        }
+        let root = String::from(path.rsplit_once('/').map_or("", |(dir, _)| dir));
+        (path, root)
+    };
     let window = match Window::open(b"browse", WIDTH, HEIGHT) {
         Ok(window) => window,
         Err(error) => {
@@ -370,6 +587,7 @@ fn main() -> i64 {
     let theme = Theme::new(window.format());
     let glyphs = taaj::fonts::toolkit_glyphs(&files, "browse");
     let files = files.moved_to("/");
+    let fetcher = Fetcher::new(&files);
     let empty = Document::parse("");
     let layout = html::layout(&empty, WIDTH, &measure);
     let mut browser = Browser {
@@ -388,8 +606,15 @@ fn main() -> i64 {
         sheet: Sheet::default(),
         pictures: BTreeMap::new(),
         fitted: BTreeMap::new(),
+        fetcher,
+        values: Vec::new(),
     };
-    log!("window {} open, {}x{}; the site's root is {}", browser.window.id(), WIDTH, HEIGHT, if browser.root.is_empty() { "/" } else { &browser.root });
+    if Url::parse(&path).is_some() {
+        let (names, trusted) = browser.fetcher.known();
+        log!("window {} open, {}x{}; from the web: {names} name(s) in /etc/hosts, {trusted} certificate(s) trusted", browser.window.id(), WIDTH, HEIGHT);
+    } else {
+        log!("window {} open, {}x{}; the site's root is {}", browser.window.id(), WIDTH, HEIGHT, if browser.root.is_empty() { "/" } else { &browser.root });
+    }
     if !browser.open(&path) {
         return 1;
     }
@@ -409,7 +634,15 @@ fn main() -> i64 {
                 let bytes: Vec<u8> = bytes.to_vec();
                 for byte in bytes {
                     let page = browser.window.height() as i32 - line;
-                    match keys.feed(byte) {
+                    let key = keys.feed(byte);
+                    // A text field chosen takes letters, spaces and
+                    // Backspace before anything else does.
+                    if let Some(key) = key {
+                        if browser.type_key(key) {
+                            continue;
+                        }
+                    }
+                    match key {
                         Some(Key::Down) => browser.scroll_by(line),
                         Some(Key::Up) => browser.scroll_by(-line),
                         Some(Key::PageDown | Key::Char(' ')) => browser.scroll_by(page),
@@ -417,11 +650,7 @@ fn main() -> i64 {
                         Some(Key::Home) => browser.scroll_by(-i32::MAX / 2),
                         Some(Key::End) => browser.scroll_by(i32::MAX / 2),
                         Some(Key::Tab) => browser.next_link(),
-                        Some(Key::Enter) => {
-                            if let Some(n) = browser.chosen {
-                                browser.follow(n);
-                            }
-                        }
+                        Some(Key::Enter) => browser.activate(),
                         Some(Key::Backspace | Key::Left) => {
                             if let Some(back) = browser.back.pop() {
                                 log!("back to {back}");
@@ -450,10 +679,17 @@ fn main() -> i64 {
             }
             Event::Pointer { x, y, buttons } if buttons & 1 != 0 => {
                 let at = y + browser.scroll;
-                let hit = browser.layout.links.iter().position(|link| link.boxes.iter().any(|&(bx, by, w, h)| x >= bx && x < bx + w as i32 && at >= by && at < by + h as i32));
+                let inside = |boxes: &[(i32, i32, u32, u32)]| boxes.iter().any(|&(bx, by, w, h)| x >= bx && x < bx + w as i32 && at >= by && at < by + h as i32);
+                let hit = (0..browser.layout.order.len()).find(|&n| inside(&browser.boxes(n)));
                 if let Some(n) = hit {
+                    // A link is followed, a button sends its form, a text
+                    // field is chosen to type in.
                     browser.chosen = Some(n);
-                    browser.follow(n);
+                    if browser.editing().is_some() {
+                        browser.draw();
+                    } else {
+                        browser.activate();
+                    }
                 }
             }
             Event::Wheel { clicks, .. } => browser.scroll_by(-i32::from(clicks) * 3 * line),

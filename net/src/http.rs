@@ -28,6 +28,8 @@
 //! site, and `response_head` writes the answer's head. The program that
 //! moves the bytes is `user/src/bin/httpd.rs`.
 
+pub mod client;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;

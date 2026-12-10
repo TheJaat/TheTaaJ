@@ -17,9 +17,10 @@ pub mod css;
 pub mod dom;
 pub mod layout;
 pub mod token;
+pub mod url;
 
 pub use dom::Document;
-pub use layout::{layout, layout_with, Item, Layout, Link};
+pub use layout::{layout, layout_with, Field, FieldKind, Form, Item, Layout, Link, Target};
 
 /// Where a link goes from a page: `href` against the page's path
 /// (`/www/about/index.html`), within a site whose root is `root`

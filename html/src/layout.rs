@@ -46,6 +46,49 @@ pub enum Item {
     /// A picture (`img`), `width` x `height` at its place; `src` as the
     /// page wrote it.
     Image { x: i32, y: i32, width: u32, height: u32, src: String, link: Option<usize> },
+    /// A form's field (browse-3): its box; what it shows is the
+    /// reader's (`Layout::fields[field]`, its value as typed).
+    Field { x: i32, y: i32, width: u32, height: u32, field: usize },
+}
+
+/// A form (browse-3): where its answers go, and how.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Form {
+    /// As the page wrote it; empty is the page itself.
+    pub action: String,
+    /// `method="post"`: a body to send, which this reader does not yet
+    /// do (GET only: docs/browser.md).
+    pub post: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    /// A line of text (`text`, `search`, `email`, `url`, `tel`, `number`).
+    Text,
+    /// Text shown as stars.
+    Password,
+    /// Sent, never shown.
+    Hidden,
+    /// A button that sends its form.
+    Submit,
+}
+
+/// An `<input>`: what it is, its name and first value, its form, and
+/// where it is drawn (for a click).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub kind: FieldKind,
+    pub name: String,
+    pub value: String,
+    pub form: Option<usize>,
+    pub boxes: Vec<(i32, i32, u32, u32)>,
+}
+
+/// What Tab goes to next, in the page's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Link(usize),
+    Field(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +101,11 @@ pub struct Link {
 pub struct Layout {
     pub items: Vec<Item>,
     pub links: Vec<Link>,
+    /// Its forms and their fields (browse-3), and the links and fields
+    /// in the page's order, for Tab.
+    pub forms: Vec<Form>,
+    pub fields: Vec<Field>,
+    pub order: Vec<Target>,
     /// The page's height, to scroll by.
     pub height: u32,
     pub title: Option<String>,
@@ -156,6 +204,11 @@ struct Flow<'m> {
     line: Line,
     items: Vec<Item>,
     links: Vec<Link>,
+    forms: Vec<Form>,
+    fields: Vec<Field>,
+    order: Vec<Target>,
+    /// The form being walked through, if any.
+    form: Option<usize>,
     words: usize,
 }
 
@@ -193,6 +246,10 @@ impl Flow<'_> {
                 if let Some(link) = *link {
                     self.links[link].boxes.push((*x, *y, *width, *own));
                 }
+            }
+            if let Item::Field { x, y, width, height: own, field } = &mut item {
+                *y = self.y + (height - *own) as i32;
+                self.fields[*field].boxes.push((*x, *y, *width, *own));
             }
             self.items.push(item);
         }
@@ -270,6 +327,21 @@ impl Flow<'_> {
         self.line.height = self.line.height.max(height);
         self.line.space = false;
     }
+
+    /// A form's field on the line, as a picture is placed: a box.
+    fn field(&mut self, field: usize, (width, height): (u32, u32), style: Style) {
+        let space = if self.line.space && !self.line.items.is_empty() { (self.measure)(" ", style.scale) as i32 } else { 0 };
+        if !self.line.items.is_empty() && self.line.x + space + width as i32 > style.right {
+            self.finish_line(style.left);
+        } else {
+            self.line.x += space;
+        }
+        self.line.items.push(Item::Field { x: self.line.x, y: 0, width, height, field });
+        self.line.x += width as i32;
+        self.line.height = self.line.height.max(height);
+        // A space after it, as after a word: fields side by side apart.
+        self.line.space = true;
+    }
 }
 
 /// The document laid out `width` pixels wide, with its own `<style>`s
@@ -283,12 +355,12 @@ pub fn layout(document: &Document, width: u32, measure: Measure) -> Layout {
 /// pictures at the sizes `pictures` gives (browse-2).
 pub fn layout_with(document: &Document, width: u32, measure: Measure, pictures: Pictures, sheet: &Sheet) -> Layout {
     let styles = sheet.compute(document);
-    let mut flow = Flow { measure, pictures, styles, y: MARGIN, margin: 0, line: Line { items: Vec::new(), x: MARGIN, height: 0, space: false }, items: Vec::new(), links: Vec::new(), words: 0 };
+    let mut flow = Flow { measure, pictures, styles, y: MARGIN, margin: 0, line: Line { items: Vec::new(), x: MARGIN, height: 0, space: false }, items: Vec::new(), links: Vec::new(), forms: Vec::new(), fields: Vec::new(), order: Vec::new(), form: None, words: 0 };
     let style = Style { scale: BODY, ink: Ink::Text, link: None, pre: false, left: MARGIN, right: width as i32 - MARGIN, color: None, bold: false };
     walk(document, document.body, style, &mut flow, &mut 0);
     flow.finish_line(MARGIN);
     let height = (flow.y + flow.margin as i32 + MARGIN) as u32;
-    Layout { items: flow.items, links: flow.links, height, title: document.title(), words: flow.words }
+    Layout { items: flow.items, links: flow.links, forms: flow.forms, fields: flow.fields, order: flow.order, height, title: document.title(), words: flow.words }
 }
 
 /// One node and what is in it. `number`: the place of the next list
@@ -318,8 +390,53 @@ fn walk(document: &Document, id: Id, style: Style, flow: &mut Flow, number: &mut
                     if let Some(href) = document.attribute(id, "href") {
                         flow.links.push(Link { href: String::from(href), boxes: Vec::new() });
                         inner.link = Some(flow.links.len() - 1);
+                        flow.order.push(Target::Link(flow.links.len() - 1));
                         inner.ink = Ink::Link;
                     }
+                }
+                "form" => {
+                    let action = String::from(document.attribute(id, "action").unwrap_or("").trim());
+                    let post = document.attribute(id, "method").is_some_and(|m| m.trim().eq_ignore_ascii_case("post"));
+                    flow.forms.push(Form { action, post });
+                    flow.form = Some(flow.forms.len() - 1);
+                }
+                "input" => {
+                    let kind = match document.attribute(id, "type").unwrap_or("text").trim().to_ascii_lowercase().as_str() {
+                        "text" | "search" | "email" | "url" | "tel" | "number" => FieldKind::Text,
+                        "password" => FieldKind::Password,
+                        "hidden" => FieldKind::Hidden,
+                        "submit" => FieldKind::Submit,
+                        // Check boxes, radio buttons, files, ...: not yet
+                        // (docs/browser.md), and not sent.
+                        _ => return,
+                    };
+                    let name = String::from(document.attribute(id, "name").unwrap_or(""));
+                    let given = document.attribute(id, "value").map(String::from);
+                    let value = given.clone().unwrap_or_default();
+                    flow.fields.push(Field { kind, name, value, form: flow.form, boxes: Vec::new() });
+                    let n = flow.fields.len() - 1;
+                    if kind == FieldKind::Hidden {
+                        return;
+                    }
+                    flow.order.push(Target::Field(n));
+                    // A text field as wide as its `size` in digits (20 if
+                    // not said, as browsers have it); a button its label's
+                    // width; both a line and a border tall.
+                    let cell = (flow.measure)("0", style.scale).max(1);
+                    let tall = line_height(style.scale) + 6;
+                    let width = if kind == FieldKind::Submit {
+                        let label = given.unwrap_or_else(|| String::from("Submit"));
+                        let width = (flow.measure)(&label, style.scale) + 2 * cell;
+                        flow.fields[n].value = label;
+                        width
+                    } else {
+                        let size = document.attribute(id, "size").and_then(|s| s.trim().parse::<u32>().ok()).filter(|&s| s > 0).unwrap_or(20).min(80);
+                        size * cell + 8
+                    };
+                    let room = (style.right - style.left).max(1) as u32;
+                    flow.field(n, (width.min(room), tall), style);
+                    flow.words += 1;
+                    return;
                 }
                 "code" | "kbd" | "samp" | "tt" | "var" => inner.ink = Ink::Code,
                 "pre" => {
@@ -460,6 +577,11 @@ fn walk(document: &Document, id: Id, style: Style, flow: &mut Flow, number: &mut
             let mut items = 0;
             for &child in &document.nodes[id].children {
                 walk(document, child, inner, flow, &mut items);
+            }
+            // A form's fields are the ones inside it: none after its end
+            // (forms do not nest in HTML).
+            if name == "form" {
+                flow.form = None;
             }
             if blockish {
                 if let Some((at, top, left, right)) = boxed {

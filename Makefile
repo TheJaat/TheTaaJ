@@ -2773,6 +2773,20 @@ gui64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
 
+# The browser on the web (browse-3): `browse` fetching pages, a sheet, a
+# picture and a form's answer from a server on this host (browse-host.py,
+# over QEMU's own network), following a redirect to a chunked page, and
+# refusing a body too big, an answer too slow and a redirect loop; then
+# a page over HTTPS from openssl s_server, its chain checked up to the
+# tls crate's test root (put in /etc/tls by the script, with taaj.test in
+# /etc/hosts). x86_64 only: the AArch64 machine's display and network
+# are tested on their own (aarch64-gui-test, aarch64-http-test).
+BROWSE64_LOG = $(BUILD_DIR)/browse64.log
+browse64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(BROWSE64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),browse)
+	@$(KERNEL64_DIR)/scripts/browse-test.sh $(ISO64_IMG) $(BROWSE64_LOG).disk $(BROWSE64_LOG) $(SITE_DIR)
+	@echo "browse64-test passed"
+
 aarch64-gui-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -3798,6 +3812,7 @@ TEST64_PARTS = \
 	aarch64-screen-test \
 	gui64-test \
 	aarch64-gui-test \
+	browse64-test \
 	deskbench64-test \
 	edit64-test \
 	aarch64-edit-test \
