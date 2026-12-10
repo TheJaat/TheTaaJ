@@ -205,6 +205,75 @@ impl BootDisk {
     }
 }
 
+/// The TaajFS volume id (usb-volid-1; TaajFS version 20, volid-1): 16
+/// bytes in the volume's own superblock, kept wherever the volume is
+/// copied or moved. Read as the loaders read it (TheBootloader's
+/// bootdisk.h, `BootDiskVolumeId`), from the first sector of each of the
+/// volume's two superblock slots - block 0, and block 1 eight sectors
+/// on:
+///
+/// ```text
+///  0  magic 0x5346414A          4  version >= 20
+///  8  block size 4096          16  generation
+/// 28  features: 0x10, an id    72  the id, 16 bytes
+/// 88  CRC-32 (zlib's) of bytes 0-87
+/// ```
+///
+/// A slot whose CRC does not hold is not trusted; of two that hold, the
+/// higher generation's. No dependency on `taajfs`: only what the format
+/// promises the loaders, which this must agree with byte for byte.
+pub mod volume {
+    pub const MAGIC: u32 = 0x5346_414A;
+    pub const VERSION: u32 = 20;
+    pub const BLOCK_SIZE: u32 = 4096;
+    pub const FEATURE: u32 = 0x10;
+    pub const ID_AT: usize = 72;
+    pub const CHECK_AT: usize = 88;
+    /// Slot 1's first sector, counted from the volume's first.
+    pub const SLOT1_SECTOR: u64 = BLOCK_SIZE as u64 / 512;
+
+    fn le32(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    }
+
+    /// zlib's CRC-32 (IEEE, reflected), a bit at a time: 88 bytes, twice.
+    pub fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    /// One slot's id and generation, if it has an id that holds.
+    pub fn of_slot(sector: &[u8]) -> Option<([u8; 16], u32)> {
+        if sector.len() < CHECK_AT + 4
+            || le32(sector, 0) != MAGIC
+            || le32(sector, 4) < VERSION
+            || le32(sector, 8) != BLOCK_SIZE
+            || le32(sector, 28) & FEATURE == 0
+            || crc32(&sector[..CHECK_AT]) != le32(sector, CHECK_AT)
+        {
+            return None;
+        }
+        let id: [u8; 16] = sector[ID_AT..ID_AT + 16].try_into().ok()?;
+        (id != [0; 16]).then_some((id, le32(sector, 16)))
+    }
+
+    /// The volume's id from its two slots' first sectors (None: not read).
+    pub fn id(slot0: Option<&[u8]>, slot1: Option<&[u8]>) -> Option<[u8; 16]> {
+        match (slot0.and_then(of_slot), slot1.and_then(of_slot)) {
+            (Some((a, g0)), Some((b, g1))) => Some(if g0 >= g1 { a } else { b }),
+            (Some((a, _)), None) => Some(a),
+            (None, Some((b, _))) => Some(b),
+            (None, None) => None,
+        }
+    }
+}
+
 /// The system's disk among sticks by what is written on them: `read[n]`
 /// is None for an empty place, `Some(None)` for a stick whose first
 /// sectors could not be read or bear no identity - never chosen by it -

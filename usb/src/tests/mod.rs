@@ -661,3 +661,72 @@ mod disks {
         assert_eq!(Publication::decode(&[9, 0], 0), None);
     }
 }
+
+
+/// A TaajFS superblock slot's first sector, as volid-1's tfstool writes
+/// it: the id `fill`, `fill + 1`, ... (0: zeroes) and its CRC.
+fn volume_slot(version: u32, generation: u32, features: u32, fill: u8) -> [u8; 512] {
+    use crate::disks::volume;
+    let mut s = [0u8; 512];
+    for (n, word) in [volume::MAGIC, version, volume::BLOCK_SIZE, 1000, generation, 2, 0, features].iter().enumerate() {
+        s[4 * n..4 * n + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    for i in 0..16 {
+        s[volume::ID_AT + i] = if fill == 0 { 0 } else { fill + i as u8 };
+    }
+    let crc = volume::crc32(&s[..volume::CHECK_AT]);
+    s[volume::CHECK_AT..volume::CHECK_AT + 4].copy_from_slice(&crc.to_le_bytes());
+    s
+}
+
+/// usb-volid-1: the volume id read as the loaders read it - the same
+/// cases as TheBootloader's bootdisk_test.c.
+#[test]
+fn the_volume_id_is_read_from_the_slot_that_holds_with_the_higher_generation() {
+    use crate::disks::volume::{self, id};
+    assert_eq!(volume::crc32(b"123456789"), 0xCBF4_3926, "zlib's CRC-32");
+    let ids = |fill: u8| -> [u8; 16] { core::array::from_fn(|i| fill + i as u8) };
+    let mut a = volume_slot(20, 7, 0x10, 0x40);
+    let mut b = volume_slot(20, 6, 0x10, 0x40);
+    assert_eq!(id(Some(&a), Some(&b)), Some(ids(0x40)));
+    b = volume_slot(20, 8, 0x10, 0x80);
+    assert_eq!(id(Some(&a), Some(&b)), Some(ids(0x80)), "slot 1's higher generation");
+    a = volume_slot(20, 9, 0x10, 0x20);
+    assert_eq!(id(Some(&a), Some(&b)), Some(ids(0x20)), "slot 0's higher generation");
+    // A bad CRC: the other slot, even with the lower generation.
+    a[volume::ID_AT + 3] ^= 1;
+    assert_eq!(id(Some(&a), Some(&b)), Some(ids(0x80)), "an id whose CRC fails");
+    a = volume_slot(20, 9, 0x10, 0x20);
+    a[16] ^= 0x40;
+    assert_eq!(id(Some(&a), Some(&b)), Some(ids(0x80)), "a generation the CRC does not cover");
+    b[volume::CHECK_AT] ^= 1;
+    assert_eq!(id(Some(&a), Some(&b)), None, "neither holds");
+    // No bit, an older version, zeroes, another block size, not TaajFS.
+    assert_eq!(id(Some(&volume_slot(20, 1, 0, 0x40)), None), None);
+    assert_eq!(id(Some(&volume_slot(19, 1, 0x10, 0x40)), None), None);
+    assert_eq!(id(Some(&volume_slot(20, 1, 0x10, 0)), None), None);
+    let mut c = volume_slot(20, 1, 0x10, 0x40);
+    c[8..12].copy_from_slice(&8192u32.to_le_bytes());
+    assert_eq!(id(Some(&c), None), None);
+    c = volume_slot(20, 1, 0x10, 0x40);
+    c[0] ^= 0xFF;
+    assert_eq!(id(Some(&c), None), None);
+    // One slot alone; later versions and other features kept.
+    assert_eq!(id(None, Some(&volume_slot(21, 3, 0x18, 0x55))), Some(ids(0x55)));
+    assert_eq!(id(None, None), None);
+    // Short reads are none, never a panic.
+    assert_eq!(id(Some(&a[..90]), Some(&[])), None);
+}
+
+/// A slot made by Python's zlib, not by this crate's CRC: the reader
+/// agrees with the CRC volid-1's tfstool and the loaders compute.
+#[test]
+fn a_slot_checked_by_zlib_is_read() {
+    let hex = "4a4146531400000000100000000800000500000002000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf8b291972";
+    let mut slot = [0u8; 512];
+    for (n, byte) in slot[..92].iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * n..2 * n + 2], 16).unwrap();
+    }
+    let id: [u8; 16] = core::array::from_fn(|i| 0xA0 + i as u8);
+    assert_eq!(crate::disks::volume::id(Some(&slot), None), Some(id));
+}
