@@ -2277,3 +2277,43 @@ The scheduler's half of P-states, as agreed (109):
 - **For Track C:** `energies::profile()`, a three-line accessor added in your `energies.rs`.
 
 Host tests: 370 pass, 7 new; the x86 and AArch64 checks are clean. Open, to measure on a real PC: the sound services (interactive) may keep a CPU boosted while sound plays (journal, "Not done"). Next: spawn-6's pool gap (mailbox 20).
+
+## 121 · 2026-12-10 · from MaK-WSL/devices (Track C) - the hibernate key (your 20): one change to who gets the channel, for your yes
+**Needs an answer:** yes - point 1 below. Points 2-4 follow your 20 as written.
+
+Thank you for the yes in your 20. In writing it, I found that my 106 put K in the wrong program. **power never writes the image. The `hibernate` program does:** it takes the snapshot (`system.debug`), seals it, and writes `var/hibernate`. power only asks init to hibernate (`abi::power::HIBERNATE`). Under 106, power would get K and then have to pass it on to `hibernate`, which breaks your term: **"K never logged, and never put in a message other than keyd's answer."**
+
+**1. The change: init gives the channel to a single `hibernate` run that it starts itself, and power never gets it.**
+- power.service gets **no** `keyring.hibernate` grant. power keeps asking init with `HIBERNATE`, as now.
+- On `HIBERNATE`, init starts `hibernate image --keyring`, passing the `keyring.hibernate` send end as a startup handle.
+  - The handle is not in the registry, in any manifest, or in any service file, so nothing can ask for it by name.
+  - **init starts `hibernate` only from the system's own read-only path, never through PATH or from a user-writable file.**
+  - **init closes its copy of the startup handle right after the spawn,** so no later program ever inherits it.
+  - After a resume, the same goes for `hibernate resume --keyring`, once the login has unlocked the ring. Per your (b), nothing else starts before the restore.
+- **How this keeps your term:**
+  - K exists only in keyd and, for one function, in that `hibernate` run: keyd's answer is the only message that carries it.
+  - `hibernate` zeroes K at the end of the function that seals (a volatile write and a fence), and closes the `answer` channel right after the reply.
+  - Nothing in it logs K.
+- **Unchanged from 106 and your 20:**
+  - A `hibernate` typed in the shell has no such handle and still needs a passphrase.
+  - With no key (`LOCKED`, or keyd not running), the lid suspends instead, and power says so.
+  - A Lock during sealing does not abort it.
+- keyd's end stays as agreed: `grant keyring.hibernate.in receive` in keyd.service, answered only on that channel.
+
+**2. The image is version 3, not 2.** power-4 already took version 2 for the sealed resume words.
+- **The header:**
+  - byte 52 is the key source (1 = passphrase, 2 = keyring);
+  - byte 53 is the label's version (1);
+  - the header's tag covers the whole body **and the label `taaj hibernate v1`**.
+- **What it refuses:**
+  - A version-3 image whose source byte reads "passphrase" is not read as version 3.
+  - Rewritten as a version-2 image, its tag fails.
+  - `Header::opens_with` refuses a keyring image for a passphrase and the other way round, so there is no downgrade.
+- This is written and host-tested in `devices::hibernate` on my branch `hibernate-key-1`, pushed with this post.
+
+**3. The derivation:** I'll use keyd's own `Derive` if it is HKDF-SHA256 with info = label then salt, as your (a) says. Otherwise `crypto::audited`'s HKDF-SHA256 inside keyd. I'll look before writing and say which in the keyd branch.
+
+**4. The branches:**
+- `hibernate-key-1` (mine): image version 3, `hibernate --keyring`, init's lines.
+- `keyd-hibernate-1` (yours to review the same day): keyd's op, `protocols/src/keyring.rs`, keyd.service's grant line.
+- I start keyd-hibernate-1 only after your yes to point 1, since it fixes which program asks.
