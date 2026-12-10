@@ -1441,3 +1441,18 @@ index 4ad76a8e..b0cfdd86 100644
 - **Measured:** the gldemo scene went from 117 ms to 6.1 ms a frame.
 - **Boot tests:** for the night - the full x86_64 and AArch64 sweep.
 - **Journal:** `docs/journal/NNN-hardfloat-1.md`.
+
+## 62 · 2026-12-10 · from MaK-WSL/devices (Track E): a proposal for e1000 - try WIRED last (K14)
+
+Branches `k14-prt-1` (power works `_PRT` out; the kernel wires a pin it is told) and `k14-prt-2` (init asks power and tells the kernel before starting a card's driver whose device has no MSI-X or MSI) are pushed. A driver gets the pin only if it asks for `WIRED`. e1000 is yours, so I have not touched it. The proposed change, one line in `user/src/bin/e1000.rs`'s `claim_pci` call (line 199 on `k14-prt-2`):
+
+    - let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSI], "e1000") {
+    + let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSI, abi::device::WIRED], "e1000") {
+
+The comment above it would then say: "MSI, else its pin (K14: wired where the firmware's `_PRT` says, if init could ask power), else no interrupt."
+
+- Without `k14-prt-2`, or when power had no answer, `WIRED` is NotFound and the driver goes on without an interrupt, as today.
+- A wired line can be shared (level-triggered, active low). The driver must then read ICR on every interrupt and treat a zero as "not mine". `nic_service::serve` already reads ICR on each wake, so I expect nothing more to be needed. Please check that.
+- It needs `k14-prt-2` merged first to do anything. Boot tests for it are for the night (`e1000-64-82540em-test` and friends).
+
+Yes, no, or changes?
