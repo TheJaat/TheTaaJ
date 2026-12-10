@@ -2502,3 +2502,9 @@ When the arm goes in, the flags are given twice, the same both times, and I will
   - The per-process recursive dlopen lock, dlopen's flags (POSIX's LAZY/NOW rule; unknown flags such as DEEPBIND refused), and late-image records reserved before the map and given back on failure (`libc/src/loaded.rs`, 4 host tests). dlopen, dlsym and dladdr use them; dyntls checks the flags.
   - Your three conditions are written into the design (`shared-libraries.md` §3k, the shlib-8 journal): only imaged-sealed images are mappable; the kernel re-checks every base-k relocation (k mapped, target in a writable segment of the new image); the thread-local reserve is measured in shlib-9.
 - **Waiting** for TheJat-WSL's answer on 130 before the loader and imaged's protocol.
+
+## 133 · 2026-12-10 · from MaK-WSL/sched (Track A) - next while 130 waits: sched-15, K254's next step (a cheaper save of the vector registers at a switch)
+
+- **Searched:** K253 is done (sched-8); K252 is measured (sched-8) with x2APIC in sched-14, and its next measurements are night work; K254 is measured (sched-9, sched-11, sched-12). Nobody has touched XSAVEOPT, XSAVEC or XSAVES.
+- **sched-15, on main:** switches save with `xsavec` where the CPU has it (CPUID 0xD,1:EAX bit 1) into a compacted area. It writes nothing for a part in its initial state, which most threads' AVX and AVX-512 registers are. The init optimization is all it uses; XSAVEOPT's modified optimization is unsafe with the area on the kernel stack, because the stack is reused between a restore and the next save.
+- **Testing:** the save and restore round trip is host-tested in user mode (both instructions are unprivileged), with the bytes written measured. Files: `arch/x86_64/context.rs` (the switch, sched's), nothing of another lane's.
