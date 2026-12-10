@@ -2,6 +2,7 @@
 
 mod sim;
 mod net;
+mod ncm;
 mod serial;
 mod storage;
 

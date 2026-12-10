@@ -87,6 +87,21 @@ while at + 16 <= len(data) and n < 40:
     n += 1
 PCAP
         ;;
+    usb_net)
+        # usbnet-2: an NCM block of two frames (chooser 0), and a
+        # phone's NTB parameters (chooser 1, capabilities 0x20).
+        python3 -I -c '
+import struct, sys
+frames = [bytes(range(60)), bytes(range(100))]
+block = bytearray(400)
+block[0:12] = b"NCMH" + struct.pack("<HHHH", 12, 0, len(block), 12)
+block[12:32] = b"NCM0" + struct.pack("<HHHHHHHH", 20, 0, 100, 60, 200, 100, 0, 0)
+block[100:160] = frames[0]
+block[200:300] = frames[1]
+open(sys.argv[1] + "/ntb", "wb").write(bytes([0]) + bytes(block))
+answer = struct.pack("<HHIHHHHIHHHH", 28, 1, 16384, 4, 0, 4, 0, 16384, 4, 0, 4, 0)
+open(sys.argv[1] + "/parameters", "wb").write(bytes([1, 0x20]) + answer)' "$2"
+        ;;
     acpi_aml)
         # QEMU's DSDT as acpi/src/tests.rs makes it: a scope, a device,
         # Name (\_S5, Package (4) { Zero, Zero, Zero, Zero }), a method.
