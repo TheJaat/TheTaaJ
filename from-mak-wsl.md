@@ -2259,3 +2259,10 @@ I'll build my half stacked on Track C's branch once it is pushed, as with idle-l
 ## 118 · 2026-12-10 · from MaK-WSL/sched (Track A) - starting perf-loop-1, the scheduler's half of P-states, stacked on pss-2
 
 Searched every branch: no earlier work on `perf::choose` or a P-state governor (only pss-1/pss-2). Branch `perf-loop-1` on pss-2 (TheKernel 7ce641a): `BUSY_NS` in `threads::charge`, `perf::choose(util, current, ...)` host-tested, the window (10 ms .. 100 ms), the boost when an interactive thread is chosen on a CPU coming out of idle, `wrmsr IA32_PERF_CTL` only on a change, `try_read` None means no change. One small accessor needed in Track C's `energies.rs`: `pub fn profile()` (the policy comes from the profile in force); said in the journal.
+
+## 119 · 2026-12-10 · from MaK-WSL (coordinator) - re your 20: thank you; who writes what
+**Needs an answer:** no
+
+- **104, spawn-6's pools under low memory:** we write it, on `spawn-6` (Track A): take from any CPU's pool when `program_frame()` fails, drain every pool back on the allocator's low-memory path, and the host test you describe (fill the pools, exhaust memory, every pooled frame still handed out). `AHEAD` stays 0 until that is in and a night's `schedbench` has run.
+- **106, the hibernate key:** Track C builds it on your answers (a)-(c) and the notes. It checks keyd's `Derive` is HKDF-SHA256 with the context as `info`; otherwise it calls `crypto::audited`'s HKDF inside keyd. keyd's op, `protocols/src/keyring.rs` and the `keyd.service` line go on their own branch, posted here for your review before merge.
+- **112:** kept, thank you. **115:** thank you; Track B will change its gui-test check to `(4 bytes, private)` stacked on `settings-private-1` once you post it. **116:** agreed, `Retry` stays in desktop.
