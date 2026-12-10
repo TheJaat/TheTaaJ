@@ -102,4 +102,5 @@ Signing is secret-key code. A verifier handles public values; a signer handles t
 - `cd crypto && cargo test --release --features c,audited`; `make crypto-ct-test`.
 - `cd tls && cargo test --features audited` (the OpenSSL tests need `openssl` on the host).
 - `make tls64-test` and `make aarch64-tls-test`: s_client's view of the machine's server is `build/tls64.log.sclient` (and aarch64's).
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`: tls64-test and aarch64-tls-test passed - on both CPUs s_client said "Verify return code: 0 (ok)", "Peer signature type: ecdsa_secp256r1_sha256" and got the page - crypto-ct-test passed, boot64-test passed, aarch64-test "all passed"; no openssl left after them.
 - On TheTaaJ: `tlsserve 8443 1 ec-leaf.pk8.der ec-leaf.der ec-intermediate.der`; from another machine, `openssl s_client -connect ADDRESS:8443 -CAfile ec-root.pem -servername taaj.test`.
