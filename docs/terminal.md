@@ -177,6 +177,7 @@ it did not open) is not part of it.
 | Ctrl+Shift+D | the pane with the keys split: a new one beside it, with a shell of its own |
 | Ctrl+Shift+E | the pane with the keys split: a new one below it (term-4) |
 | Ctrl+Page Up, Ctrl+Page Down | the tab before, the next (round at the ends) |
+| Ctrl+Shift+Left, Right, Up, Down | the keys to the pane that way in the tab shown (term-9): the nearest wholly on that side, the one sharing most of the edge if several are as near, the first if they share as much; at the window's edge they stay |
 | Ctrl+Shift+W | the pane with the keys closed (not the terminal's own first one) |
 | a click | in a pane: it gets the keys; on the tabs' bar: that tab |
 

@@ -454,9 +454,76 @@ pub fn word_at(line: &[char], column: usize) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// A way to move the keys between panes (term-9, K271: Ctrl+Shift and an
+/// arrow).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// The pane the keys go to from `from` in `direction` (term-9, K271): of
+/// `panes` (each pane and its part of the window, as `arrange` gives
+/// them), one wholly on that side of `from`'s part - the nearest, and of
+/// those the one sharing the most of `from`'s edge, then the first. None
+/// at the window's edge, so the keys stay where they are.
+pub fn neighbour(panes: &[(usize, gfx::Rect)], from: usize, direction: Direction) -> Option<usize> {
+    let &(_, here) = panes.iter().find(|&&(p, _)| p == from)?;
+    let (left, top) = (i64::from(here.x), i64::from(here.y));
+    let (right, bottom) = (left + i64::from(here.width), top + i64::from(here.height));
+    let overlap = |a0: i64, a1: i64, b0: i64, b1: i64| (a1.min(b1) - a0.max(b0)).max(0);
+    panes
+        .iter()
+        .filter(|&&(p, _)| p != from)
+        .filter_map(|&(p, there)| {
+            let (l, t) = (i64::from(there.x), i64::from(there.y));
+            let (r, b) = (l + i64::from(there.width), t + i64::from(there.height));
+            // How far away along the way, and how much of the edge across.
+            let (away, shared) = match direction {
+                Direction::Right if l >= right => (l - right, overlap(top, bottom, t, b)),
+                Direction::Left if r <= left => (left - r, overlap(top, bottom, t, b)),
+                Direction::Down if t >= bottom => (t - bottom, overlap(left, right, l, r)),
+                Direction::Up if b <= top => (top - b, overlap(left, right, l, r)),
+                _ => return None,
+            };
+            // A pane beside this one but no part of it across (a corner
+            // away) counts only after every one that shares an edge.
+            Some(((shared == 0, away, -shared), p))
+        })
+        .min_by_key(|&(key, _)| key)
+        .map(|(_, p)| p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keys_move_to_the_pane_that_way() {
+        let place = Place { content_width: 800, content_height: 600, cell_width: 10, cell_height: 20, pad: 4, ..place_on(1024, 768).unwrap() };
+        // 0 on the left; on the right 1 above 2; 2 split again: 2 | 3.
+        let mut tab = Node::Pane(0);
+        assert!(tab.split(0, 1, false));
+        assert!(tab.split(1, 2, true));
+        assert!(tab.split(2, 3, false));
+        let panes = arrange(&place, 1, &tab).panes;
+        use Direction::*;
+        assert_eq!(neighbour(&panes, 0, Right), Some(1), "the right side's panes share as much of the edge: the first, the top one");
+        assert_eq!(neighbour(&panes, 0, Left), None, "the window's edge");
+        assert_eq!(neighbour(&panes, 1, Left), Some(0));
+        assert_eq!(neighbour(&panes, 1, Down), Some(2), "both below share an edge as much: the first");
+        assert_eq!(neighbour(&panes, 2, Up), Some(1));
+        assert_eq!(neighbour(&panes, 3, Up), Some(1));
+        assert_eq!(neighbour(&panes, 2, Right), Some(3));
+        assert_eq!(neighbour(&panes, 3, Left), Some(2), "the nearest, not the far left half");
+        assert_eq!(neighbour(&panes, 2, Left), Some(0));
+        assert_eq!(neighbour(&panes, 3, Down), None);
+        assert_eq!(neighbour(&panes, 9, Up), None, "a pane not shown");
+        // One pane: nowhere to go.
+        assert_eq!(neighbour(&arrange(&place, 1, &Node::Pane(0)).panes, 0, Right), None);
+    }
 
     #[test]
     fn panes_split_again_either_way_and_close_up() {

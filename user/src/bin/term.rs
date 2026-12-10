@@ -276,6 +276,12 @@ const KEY_MINUS: u16 = 12;
 const KEY_EQUAL: u16 = 13;
 const KEY_KP_MINUS: u16 = 74;
 const KEY_KP_PLUS: u16 = 78;
+/// The arrows' codes (Linux's): with Ctrl+Shift, the keys to another
+/// pane (term-9).
+const KEY_UP: u16 = 103;
+const KEY_LEFT: u16 = 105;
+const KEY_RIGHT: u16 = 106;
+const KEY_DOWN: u16 = 108;
 /// The keypad in the application's form (DECKPAM, term-6): each key's
 /// code and the letter after `ESC O` that xterm sends for it. The codes
 /// the keyboard tells apart - its Enter and `/` come as the main keys'
@@ -1563,6 +1569,25 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                     close_pane(&mut panes, &mut tabs, &mut current, &mut focus, closing);
                                     relayout(&place, &mut panes, &tabs);
                                     repaint = true;
+                                }
+                                swallow = true;
+                            }
+                            // Ctrl+Shift and an arrow (term-9, K271): the
+                            // keys to the pane that way in the tab shown;
+                            // at its edge, they stay.
+                            Some(Event::KeyCode { code: code @ (KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN), down: true, modifiers: held }) if only(held, ctrl_shift) => {
+                                use gui::terminal::Direction;
+                                let direction = match code {
+                                    KEY_LEFT => Direction::Left,
+                                    KEY_RIGHT => Direction::Right,
+                                    KEY_UP => Direction::Up,
+                                    _ => Direction::Down,
+                                };
+                                let shown = gui::terminal::arrange(&place, tabs.len(), &tabs[current]).panes;
+                                if let Some(p) = gui::terminal::neighbour(&shown, focus, direction) {
+                                    focus = p;
+                                    repaint = true;
+                                    println!("[term] window {}: pane {p} has the keys ({direction:?})", window.id());
                                 }
                                 swallow = true;
                             }
