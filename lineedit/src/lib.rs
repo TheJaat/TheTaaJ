@@ -15,9 +15,12 @@
 //!
 //!   Left, Right, Ctrl+B, Ctrl+F       a character back, forward
 //!   Ctrl+Left, Ctrl+Right,            a word back (to its start),
-//!   Alt+B, Alt+F                      forward (to its end); a word is
-//!                                     letters and digits, as in bash -
-//!                                     /usr/bin/file.txt is four
+//!   Alt+B, Alt+F                      forward (to its end); words as
+//!                                     edit's (`script::words`): letters,
+//!                                     digits and '_', and a run of
+//!                                     punctuation a word of its own -
+//!                                     /usr/bin/file.txt is eight stops
+//!   Alt+Backspace; Ctrl+Delete, Alt+D the word before; after the cursor
 //!   Home, End, Ctrl+A, Ctrl+E         the start, the end of the line
 //!   Backspace; Delete, Ctrl+D         the character before; under the
 //!                                     cursor (Ctrl+D on an empty line:
@@ -147,6 +150,11 @@ enum Key {
     Right,
     /// Ctrl+Left or Alt+B (ESC [ 1 ; 5 D, ESC b).
     WordLeft,
+    /// Alt+Backspace (ESC DEL, ESC BS): the word before the cursor
+    /// deleted, by the words' rule (Ctrl+W goes back to a blank).
+    WordRubOut,
+    /// Ctrl+Delete or Alt+D (ESC [ 3 ; 5 ~, ESC d): the word after it.
+    WordDelete,
     /// Ctrl+Right or Alt+F (ESC [ 1 ; 5 C, ESC f).
     WordRight,
     Home,
@@ -209,6 +217,8 @@ impl Decoder {
                     // ESC and the letter.
                     b'b' => return Some(Key::WordLeft),
                     b'f' => return Some(Key::WordRight),
+                    b'd' => return Some(Key::WordDelete),
+                    0x7F | 0x08 => return Some(Key::WordRubOut),
                     // ESC alone (the Escape key) means nothing here; the
                     // byte after it is a key of its own.
                     _ => {}
@@ -258,6 +268,7 @@ impl Decoder {
                     (b'D', _) => Some(Key::Left),
                     (b'H', _) | (b'~', 1 | 7) => Some(Key::Home),
                     (b'F', _) | (b'~', 4 | 8) => Some(Key::End),
+                    (b'~', 3) if word => Some(Key::WordDelete),
                     (b'~', 3) => Some(Key::Delete),
                     // F-keys, Insert, Page Up and Down: nothing here. A
                     // byte that ends no sequence ends this one, unseen.
@@ -616,14 +627,6 @@ fn decode_prompt(template: &str, facts: &PromptFacts, fact: impl Fn(&mut String,
         }
     }
     out
-}
-
-/// Is `c` part of a word, for Ctrl+Left and Right, Alt+B and F: letters
-/// and digits, as bash's (readline's) - so a path or a name with dots
-/// is several words, and the cursor stops inside it. (Ctrl+W, which
-/// takes a word away, goes back to a blank, as bash's does.)
-fn in_word(c: char) -> bool {
-    c.is_alphanumeric()
 }
 
 /// Is `c` where a word ends, for Ctrl+W and Tab: blanks, and the
@@ -1121,25 +1124,18 @@ impl Editor {
                 }
                 _ => self.cursor = (self.cursor + 1).min(self.line.len()),
             },
-            Key::WordLeft => {
-                // Back over what is not a word, then over the word: to
-                // its start (readline's backward-word).
-                while self.cursor > 0 && !in_word(self.line[self.cursor - 1]) {
-                    self.cursor -= 1;
-                }
-                while self.cursor > 0 && in_word(self.line[self.cursor - 1]) {
-                    self.cursor -= 1;
-                }
+            // By words, as edit goes (lineedit-words, `script::words`):
+            // the same stops in both, clusters whole.
+            Key::WordLeft => self.cursor = script::words::before(&self.line, self.cursor),
+            Key::WordRight => self.cursor = script::words::after(&self.line, self.cursor),
+            Key::WordRubOut => {
+                let start = script::words::before(&self.line, self.cursor);
+                self.line.drain(start..self.cursor);
+                self.cursor = start;
             }
-            Key::WordRight => {
-                // Over what is not a word, then over the word: to its end
-                // (readline's forward-word).
-                while self.cursor < self.line.len() && !in_word(self.line[self.cursor]) {
-                    self.cursor += 1;
-                }
-                while self.cursor < self.line.len() && in_word(self.line[self.cursor]) {
-                    self.cursor += 1;
-                }
+            Key::WordDelete => {
+                let end = script::words::after(&self.line, self.cursor);
+                self.line.drain(self.cursor..end);
             }
             Key::Home | Key::Control(b'a') => self.cursor = 0,
             Key::End | Key::Control(b'e') => self.cursor = self.line.len(),

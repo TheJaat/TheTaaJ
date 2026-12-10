@@ -173,6 +173,8 @@ fn the_cursor_moves_and_text_goes_in_where_it_is() {
 
 #[test]
 fn ctrl_and_alt_with_the_arrows_move_by_words() {
+    // The words are edit's (lineedit-words, `script::words`): a run of
+    // punctuation is a word of its own, so a path stops at each part.
     let mut t = Typing::new(80);
     t.keys(b"cp /bin/old.txt  new");
     // Ctrl+Left: to the start of "new", then over the blanks to "txt".
@@ -180,37 +182,39 @@ fn ctrl_and_alt_with_the_arrows_move_by_words() {
     assert_eq!(t.shows().1, 17);
     t.keys(b"\x1b[1;5D");
     assert_eq!(t.shows().1, 12);
-    // Alt+B (ESC b), and Alt+Left (ESC [ 1 ; 3 D): "old", then "bin".
+    // Alt+B (ESC b), and Alt+Left (ESC [ 1 ; 3 D): ".", then "old".
     t.keys(b"\x1bb");
-    assert_eq!(t.shows().1, 8);
+    assert_eq!(t.shows().1, 11);
     t.keys(b"\x1b[1;3D");
+    assert_eq!(t.shows().1, 8);
+    // "/", then "bin".
+    t.keys(b"\x1b[1;5D\x1b[1;5D");
     assert_eq!(t.shows().1, 4);
     // Text goes in where the cursor is.
     t.keys(b"s");
     assert_eq!(t.line(), "cp /sbin/old.txt  new");
-    // Ctrl+Right: to the end of "sbin"; Alt+F (ESC f): of "old".
+    // Ctrl+Right: to the end of "sbin"; Alt+F (ESC f): of "/".
     t.keys(b"\x1b[1;5C");
     assert_eq!(t.shows(), ("taaj:/> cp /sbin/old.txt  new".to_string(), 8));
     t.keys(b"\x1bf");
-    assert_eq!(t.shows().1, 12);
+    assert_eq!(t.shows().1, 9);
     // Past the last word, and back before the first: the line's ends.
-    t.keys(b"\x1b[1;5C\x1b[1;5C\x1b[1;5C");
+    t.keys(b"\x1b[1;5C\x1b[1;5C\x1b[1;5C\x1b[1;5C");
     assert_eq!(t.shows().1, 21);
-    t.keys(b"\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D");
+    t.keys(b"\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D");
     assert_eq!(t.shows().1, 0);
     // Shift with an arrow is the arrow; plain Left is still one character.
     t.keys(b"\x1b[1;2C\x1b[C\x1b[D");
     assert_eq!(t.shows().1, 1);
-    // Ctrl+Delete (ESC [ 3 ; 5 ~) is Delete; ESC and another letter
-    // is that letter, as before.
-    t.keys(b"\x1b[3;5~\x1bx");
+    // ESC and another letter is that letter, as before.
+    t.keys(b"\x1b[3~\x1bx");
     assert_eq!(t.line(), "cx /sbin/old.txt  new");
     // A word sequence cut into pieces, as the serial port sends it:
-    // from after "cx" over the blank and "sbin".
+    // from after "cx" over the blank and the "/".
     t.keys(b"\x1b[1");
     t.keys(b";5");
     t.keys(b"C");
-    assert_eq!(t.shows().1, 8);
+    assert_eq!(t.shows().1, 4);
     t.keys(b"\n");
     assert_eq!(t.lines, ["cx /sbin/old.txt  new"]);
 }
@@ -1020,4 +1024,38 @@ fn history_lists_numbers_finds_and_clears() {
     assert_eq!(t.editor.to_save(""), "");
     t.keys(b"\x1b[A");
     assert_eq!(t.line(), "");
+}
+
+#[test]
+fn words_are_deleted_by_the_same_rule_as_edit() {
+    // lineedit-words: Alt+Backspace back a word, Ctrl+Delete and Alt+D
+    // forward one - the stops Ctrl+Left and Right make; Ctrl+W still
+    // back to a blank, as bash's.
+    let mut t = Typing::new(80);
+    t.keys(b"cat /etc/my_file.txt");
+    t.keys(b"\x1b\x7f");
+    assert_eq!(t.line(), "cat /etc/my_file.");
+    t.keys(b"\x1b\x08");
+    assert_eq!(t.line(), "cat /etc/my_file", "the '.' a word of its own; ESC BS as ESC DEL");
+    t.keys(b"\x1b\x7f");
+    assert_eq!(t.line(), "cat /etc/", "my_file one word");
+    t.keys(b"\x17");
+    assert_eq!(t.line(), "cat ", "Ctrl+W: back to the blank");
+    t.keys(b"x_y + z\x01");
+    t.keys(b"\x1b[3;5~");
+    assert_eq!(t.line(), " x_y + z");
+    t.keys(b"\x1bd");
+    assert_eq!(t.line(), " + z", "over the blank, then the word");
+    t.keys(b"\x1bd");
+    assert_eq!(t.line(), " z");
+    // An accent goes with its letter.
+    let mut t = Typing::new(80);
+    t.keys("echo cafe\u{301}".as_bytes());
+    t.keys(b"\x1b\x7f");
+    assert_eq!(t.line(), "echo ");
+    // At the ends: nothing to take.
+    t.keys(b"\x1bd");
+    assert_eq!(t.line(), "echo ");
+    t.keys(b"\x01\x1b\x7f");
+    assert_eq!(t.line(), "echo ");
 }

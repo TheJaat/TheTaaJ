@@ -22,6 +22,7 @@ extern crate alloc;
 pub mod arabic;
 pub mod bidi;
 pub mod cluster;
+pub mod words;
 mod tables;
 
 /// A character's class in the bidirectional algorithm (UAX #9, table 4).

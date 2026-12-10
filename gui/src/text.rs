@@ -63,6 +63,8 @@ enum State {
     Escape,
     /// After ESC [, with the number so far.
     Csi(u8),
+    /// After ESC [ NUMBER ;: the modifier's digits, passed over.
+    Modifier(u8),
 }
 
 /// Turns the bytes a keyboard driver sends (`input::terminal_bytes`)
@@ -97,17 +99,26 @@ impl Keys {
                     self.ground(byte)
                 }
             }
+            State::Modifier(number) => {
+                if byte.is_ascii_digit() {
+                    return None;
+                }
+                self.state = State::Csi(number);
+                self.feed(byte)
+            }
             State::Csi(number) => {
                 if byte.is_ascii_digit() {
                     self.state = State::Csi(number.saturating_mul(10).saturating_add(byte - b'0'));
                     return None;
                 }
                 if byte == b';' {
-                    // Modifiers (ESC [ 1 ; 5 D, Ctrl+Left, which the
-                    // keyboard sends since the shell moves by words with
-                    // it): the key is what counts here - Ctrl+Left is
-                    // Left. Ended at the ';', the rest was typed ("5D").
-                    self.state = State::Csi(0);
+                    // Modifiers (ESC [ 1 ; 5 D, Ctrl+Left; ESC [ 3 ; 5 ~,
+                    // Ctrl+Delete): the key is what counts here - the
+                    // editor has Control from `set_modifiers`. The key's
+                    // number is kept and the modifier's digits passed
+                    // over: lineedit-words found ESC [ 3 ; 5 ~ read as
+                    // 5 ~, Page Up.
+                    self.state = State::Modifier(number);
                     return None;
                 }
                 self.state = State::Ground;
@@ -675,12 +686,12 @@ impl Editor {
             }
             // A word back (edit-6), or the line joined at its start.
             Key::Backspace if self.control && self.selection().is_none() && self.column > 0 => {
-                let from = word_before(&self.lines[self.row], self.column);
+                let from = script::words::before(&self.lines[self.row], self.column);
                 self.remove((self.row, from), (self.row, self.column), false);
             }
             // A word forward (edit-6), or the next line joined at the end.
             Key::Delete if self.control && self.selection().is_none() && self.column < self.lines[self.row].len() => {
-                let to = word_after(&self.lines[self.row], self.column);
+                let to = script::words::after(&self.lines[self.row], self.column);
                 self.remove((self.row, self.column), (self.row, to), false);
             }
             // In the indentation (edit-6): a stop forward, as far as the
@@ -719,9 +730,9 @@ impl Editor {
             }
             // By words (edit-6): to the start of this word or the one
             // before; at a line's start, the end of the line above.
-            Key::Left if self.control && self.column > 0 => self.column = word_before(&self.lines[self.row], self.column),
+            Key::Left if self.control && self.column > 0 => self.column = script::words::before(&self.lines[self.row], self.column),
             // To the end of this word or the next.
-            Key::Right if self.control && self.column < self.lines[self.row].len() => self.column = word_after(&self.lines[self.row], self.column),
+            Key::Right if self.control && self.column < self.lines[self.row].len() => self.column = script::words::after(&self.lines[self.row], self.column),
             Key::Left => {
                 if self.column > 0 {
                     self.column = cluster_before(&self.lines[self.row], self.column);
@@ -1628,54 +1639,6 @@ fn cluster_before(line: &[char], at: usize) -> usize {
 }
 
 /// Where the cluster at place `at` ends.
-/// What a character is to the word keys (edit-6): a blank, a word's
-/// (a letter, a digit, '_'), or anything else - a run of punctuation is
-/// a word of its own, as in other editors.
-fn word_class(c: char) -> u8 {
-    if c.is_whitespace() {
-        0
-    } else if c.is_alphanumeric() || c == '_' {
-        1
-    } else {
-        2
-    }
-}
-
-/// Where Ctrl+Left goes from `at` (edit-6): back over blanks, then over
-/// the run of one class before them - cluster by cluster, a cluster
-/// being what its first character is, so an accent never parts from its
-/// letter.
-fn word_before(line: &[char], at: usize) -> usize {
-    let class_before = |at: usize| word_class(line[cluster_before(line, at)]);
-    let mut at = at;
-    while at > 0 && class_before(at) == 0 {
-        at = cluster_before(line, at);
-    }
-    if at > 0 {
-        let class = class_before(at);
-        while at > 0 && class_before(at) == class {
-            at = cluster_before(line, at);
-        }
-    }
-    at
-}
-
-/// Where Ctrl+Right goes from `at` (edit-6): over blanks, then to the
-/// end of the run of one class after them, cluster by cluster.
-fn word_after(line: &[char], at: usize) -> usize {
-    let mut at = at;
-    while at < line.len() && word_class(line[at]) == 0 {
-        at = cluster_after(line, at);
-    }
-    if at < line.len() {
-        let class = word_class(line[at]);
-        while at < line.len() && word_class(line[at]) == class {
-            at = cluster_after(line, at);
-        }
-    }
-    at
-}
-
 fn cluster_after(line: &[char], at: usize) -> usize {
     if plain(line) || at >= line.len() {
         return (at + 1).min(line.len());
@@ -1941,6 +1904,10 @@ mod tests {
         assert_eq!(keys(b"\x1b[2~x\x1bq"), [Key::Char('x'), Key::Char('q')]);
         // With Ctrl or Alt (ESC [ 1 ; m): the key alone, nothing typed.
         assert_eq!(keys(b"\x1b[1;5D\x1b[1;3C\x1b[1;7H"), [Key::Left, Key::Right, Key::Home]);
+        // lineedit-words: the key's number kept past the modifier -
+        // Ctrl+Delete is Delete, not Page Up; Ctrl+Backspace (ESC BS)
+        // is Backspace.
+        assert_eq!(keys(b"\x1b[3;5~\x1b[3;3~\x1b[5;5~\x1b\x08"), [Key::Delete, Key::Delete, Key::PageUp, Key::Backspace]);
     }
 
     #[test]

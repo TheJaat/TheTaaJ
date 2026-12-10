@@ -84,6 +84,8 @@ pub use abi::stream::LITERAL;
 const CTRL_C: u8 = 0x03;
 const CTRL_D: u8 = 0x04;
 const CTRL_U: u8 = 0x15;
+const CTRL_W: u8 = 0x17;
+const ESC: u8 = 0x1B;
 const BACKSPACE: u8 = 0x08;
 const DELETE: u8 = 0x7F;
 
@@ -267,6 +269,24 @@ impl Discipline {
                     }
                 }
             }
+            // A word back (lineedit-words): Ctrl+W, POSIX's WERASE, and
+            // Ctrl or Alt with Backspace (ESC BS) - back over blanks, then
+            // to the blank before the word. Before, both did nothing here.
+            [CTRL_W] | [ESC, BACKSPACE] => {
+                let mut seen_word = false;
+                while let Some(last) = self.last_char() {
+                    let blank = last == ' ' || last == '\t';
+                    if blank && seen_word {
+                        break;
+                    }
+                    seen_word |= !blank;
+                    if let Some(gone) = self.rub_out() {
+                        if echoing {
+                            self.echo_erase(gone, echo);
+                        }
+                    }
+                }
+            }
             [CTRL_D] if self.length == 0 => {
                 self.waited = false;
                 send(&[CTRL_D]);
@@ -364,6 +384,15 @@ impl Discipline {
     /// Takes the last character (however many bytes) off the line;
     /// false if there was none.
     /// The last character taken off the line: which it was.
+    /// The line's last character, if any (as `rub_out` would take it).
+    fn last_char(&self) -> Option<char> {
+        let mut start = self.length.checked_sub(1)?;
+        while start > 0 && self.line[start] & 0xC0 == 0x80 {
+            start -= 1;
+        }
+        Some(core::str::from_utf8(&self.line[start..self.length]).ok().and_then(|s| s.chars().next()).unwrap_or('?'))
+    }
+
     fn rub_out(&mut self) -> Option<char> {
         if self.length == 0 {
             return None;
@@ -552,6 +581,19 @@ mod tests {
         let (shown, sent) = typed(&[b"a", b"b", b"\x15", b"c", b"\n"]);
         assert_eq!(shown, b"ab\x08 \x08\x08 \x08c\n");
         assert_eq!(sent, vec![b"c\n".to_vec()]);
+    }
+
+    #[test]
+    fn ctrl_w_and_ctrl_backspace_rub_out_a_word() {
+        // lineedit-words: back over the blank, then the word - "é" whole.
+        let (shown, sent) = typed(&[b"a", b" ", "é".as_bytes(), b"b", b" ", b"\x17", b"c", b"\n"]);
+        assert_eq!(shown, "a éb \x08 \x08\x08 \x08\x08 \x08c\n".as_bytes());
+        assert_eq!(sent, vec![b"a c\n".to_vec()]);
+        let (_, sent) = typed(&[b"x", b"y", b" ", b"z", b"\x1b\x08", b"\x1b\x08", b"w", b"\n"]);
+        assert_eq!(sent, vec![b"w\n".to_vec()]);
+        // On an empty line: nothing.
+        let (shown, sent) = typed(&[b"\x17", b"\n"]);
+        assert_eq!((shown, sent), (b"\n".to_vec(), vec![b"\n".to_vec()]));
     }
 
     #[test]
