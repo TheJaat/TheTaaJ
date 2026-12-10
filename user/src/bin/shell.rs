@@ -134,6 +134,11 @@ const TYPED_AHEAD_MAX: usize = 256;
 /// How long a READ waits for room on the screen before it is kept to
 /// send again, in ticks (`Shell::ask_to_read`).
 const READ_PATIENCE: u64 = 20;
+/// How long the programs a shell started have to end on its SIGTERM,
+/// at its session's end (stop-2): less than init gives the shell itself
+/// (`STOP_GRACE` in init.rs, 3 s), so that the shell can still kill the
+/// rest and end before init kills it.
+const CHILD_GRACE: u64 = 2 * abi::TICKS_PER_SECOND;
 /// The most keys `stty raw N` reads.
 const RAW_KEYS_MAX: usize = 16;
 
@@ -1622,7 +1627,7 @@ impl Shell {
                     return;
                 }
                 Ok(None) if signals::CAUGHT.load(core::sync::atomic::Ordering::Acquire) != 0 => {
-                    println!("[shell] a signal while switching off: its trap runs");
+                    println!("[shell] a signal while switching off: its trap runs, or the session ends");
                     return;
                 }
                 Ok(None) => {}
@@ -2311,7 +2316,38 @@ impl Shell {
             Asking(usize),
         }
         let mut keys = Some(self.keys);
+        // When the foreground job was told of an untrapped SIGTERM
+        // (stop-2): once; CHILD_GRACE later, what is left of it is killed.
+        let mut foreground_termed: Option<u64> = None;
+        let mut foreground_killed = false;
         loop {
+            // At the prompt, a signal ends the wait (stop-2): an untrapped
+            // SIGTERM ends the shell, a trapped signal's trap runs - the
+            // shell's main loop does both. Waiting for a job, an untrapped
+            // SIGTERM goes on to the foreground job, and `wait` ends.
+            if until == Until::Key && (signals::ending() || signals::trap_pending()) {
+                return Err(Error::Interrupted);
+            }
+            if signals::ending() {
+                if until == Until::Jobs {
+                    return Ok(Attended::Ended(Vec::new()));
+                }
+                match foreground_termed {
+                    None => {
+                        foreground_termed = Some(taaj::ticks());
+                        let told = self.signal_jobs(&self.jobs.borrow(), true, abi::signal::SIGTERM);
+                        println!("[shell] SIGTERM: to the foreground job too ({told} programs)");
+                    }
+                    Some(at) if !foreground_killed && taaj::ticks() >= at + CHILD_GRACE => {
+                        foreground_killed = true;
+                        let killed = self.signal_jobs(&self.jobs.borrow(), true, abi::signal::SIGKILL);
+                        if killed > 0 {
+                            println!("[shell] SIGTERM: the foreground job still ran after {} s - killed ({killed} programs)", CHILD_GRACE / abi::TICKS_PER_SECOND);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
             // The list is borrowed for one turn of the loop. Nothing
             // called below looks at it: they are given the job.
             let mut jobs = self.jobs.borrow_mut();
@@ -2382,10 +2418,18 @@ impl Shell {
             // With input still to send, the wait is short: there is no
             // way to wait for room in a channel, so the shell looks
             // again a tick later. So with a READ still to send.
-            let ready = if feeding || self.read_unsent.get() {
-                taaj::object_wait_until(&handles, taaj::ticks() + 1)?
-            } else {
-                Some(taaj::object_wait(&handles)?)
+            // A signal's handler ends the wait (stop-2), so that the top
+            // of the loop sees it: with a plain wait, the kernel would
+            // wait on through it, and SIGTERM at the prompt would wait
+            // for a key.
+            // Ending (stop-2): woken at the foreground job's grace's end.
+            let deadline = match ((feeding || self.read_unsent.get()).then(|| taaj::ticks() + 1), foreground_termed.filter(|_| !foreground_killed).map(|at| at + CHILD_GRACE)) {
+                (Some(soon), Some(grace)) => Some(soon.min(grace)),
+                (soon, grace) => soon.or(grace),
+            };
+            let ready = match taaj::object_wait_or_signal(&handles, deadline) {
+                Err(Error::Interrupted) => None,
+                other => other?,
             };
             match ready.map(|index| sources[index]) {
                 None => {} // time to try the input again
@@ -2608,15 +2652,104 @@ impl Shell {
     /// process group, while the shell itself waits for it. How many were
     /// told.
     fn hang_up_jobs(&self, jobs: &[Job], only_foreground: bool) -> usize {
+        self.signal_jobs(jobs, only_foreground, abi::signal::SIGHUP)
+    }
+
+    /// `signal` to every program still running of the jobs (or of the
+    /// foreground job only): how many were told.
+    fn signal_jobs(&self, jobs: &[Job], only_foreground: bool, signal: u64) -> usize {
         let mut told = 0;
         for job in jobs.iter().filter(|job| !only_foreground || job.number == 0) {
             for (n, &process) in job.processes.iter().enumerate() {
-                if job.codes[n].is_none() && taaj::signal_send(process, abi::signal::SIGHUP).is_ok() {
+                if job.codes[n].is_none() && taaj::signal_send(process, signal).is_ok() {
                     told += 1;
                 }
             }
         }
         told
+    }
+
+    /// The session's end (stop-2): what this shell started - its jobs'
+    /// programs, its extra terminals and pane shells - asked to end with
+    /// SIGTERM, as init asked the shell. Each has CHILD_GRACE; the jobs'
+    /// output is still taken meanwhile, so that a program saying
+    /// something as it ends is not stuck on a full channel. Then SIGKILL
+    /// for the rest. A pane's or a terminal's shell does the same for
+    /// what it started, at the same time: the tree ends together.
+    ///
+    /// init holds no handle to these programs, and is given none: each
+    /// parent ends its own children, which it alone may signal.
+    fn end_children(&self) {
+        self.let_go_of_ended_terminals();
+        let started = taaj::ticks();
+        let deadline = started + CHILD_GRACE;
+        let mut told = self.signal_jobs(&self.jobs.borrow(), false, abi::signal::SIGTERM);
+        for &process in self.terminals.borrow().iter() {
+            if taaj::signal_send(process, abi::signal::SIGTERM).is_ok() {
+                told += 1;
+            }
+        }
+        // Each turn: what is still running, and the jobs' output.
+        loop {
+            let terminals: Vec<Handle> = self.terminals.borrow().clone();
+            let mut jobs = self.jobs.borrow_mut();
+            let (mut handles, mut what) = (Vec::new(), Vec::new());
+            for (at, job) in jobs.iter().enumerate() {
+                for (n, &process) in job.processes.iter().enumerate() {
+                    if job.codes[n].is_none() {
+                        handles.push(process);
+                        what.push((at, Some(n)));
+                    }
+                }
+                if let Some(output) = job.output {
+                    handles.push(output);
+                    what.push((at, None));
+                }
+            }
+            if what.iter().all(|&(_, n)| n.is_none()) && terminals.is_empty() {
+                break;
+            }
+            let first_terminal = handles.len();
+            handles.extend(&terminals);
+            match taaj::object_wait_until(&handles, deadline) {
+                Ok(Some(index)) if index >= first_terminal => {
+                    drop(jobs);
+                    self.let_go_of_ended_terminals();
+                }
+                Ok(Some(index)) => {
+                    let (at, program) = what[index];
+                    let job = &mut jobs[at];
+                    match program {
+                        Some(n) => job.codes[n] = Some(taaj::wait_any(&[job.processes[n]]).map_or(-1, |(_, code)| code)),
+                        None => {
+                            if let Some(channel) = job.output {
+                                if !self.take_output(channel, &job.sink, &mut job.failed) {
+                                    let _ = taaj::close(channel);
+                                    job.output = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        // The rest: SIGKILL. Not waited for - the shell ends next.
+        let mut killed = 0;
+        for job in self.jobs.borrow().iter() {
+            for (n, &process) in job.processes.iter().enumerate() {
+                if job.codes[n].is_none() && taaj::kill(process).is_ok() {
+                    killed += 1;
+                }
+            }
+        }
+        for &process in self.terminals.borrow().iter() {
+            if taaj::kill(process).is_ok() {
+                killed += 1;
+            }
+        }
+        let ms = (taaj::ticks() - started) * 1000 / abi::TICKS_PER_SECOND;
+        println!("[shell] the session ends: SIGTERM to {told} programs it started, {killed} still running after {ms} ms and killed (process {})", taaj::process_id());
     }
 
     fn signal_job(&self, target: &str, signal: u64) {
@@ -3006,8 +3139,18 @@ mod signals {
 
     /// Bit n: signal n came and its trap has not run yet.
     pub static CAUGHT: AtomicU64 = AtomicU64::new(0);
-    /// What the kernel was told: caught, ignored.
+    /// What `trap` chose: caught, ignored. The kernel is told these, and
+    /// ALWAYS.
     static TOLD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    /// Caught whatever `trap` says (stop-2): SIGTERM, which ends the
+    /// shell's session. Uncaught, the kernel would end the shell at once
+    /// and leave what it started running; caught, the shell first asks
+    /// its programs to end (`Shell::end_children`). Not caught when
+    /// `trap '' TERM` ignores it: that is the user's choice.
+    const ALWAYS: u64 = 1 << abi::signal::SIGTERM;
+    /// SIGTERM came, trapped or not (stop-2): whatever its trap does,
+    /// the shell's end is its session's.
+    static TERM_CAME: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
     #[cfg(target_arch = "x86_64")]
     core::arch::global_asm!(
@@ -3063,15 +3206,33 @@ mod signals {
             crate::sh::Disposition::Ignore => ignored |= bit,
             crate::sh::Disposition::Default => {}
         }
-        let entry = if caught != 0 { taaj_shell_signal_entry as *const () as usize as u64 } else { 0 };
-        if taaj::signal_setup(entry, caught, ignored, 0).is_err() {
+        let told = caught | (ALWAYS & !ignored);
+        let entry = if told != 0 { taaj_shell_signal_entry as *const () as usize as u64 } else { 0 };
+        if taaj::signal_setup(entry, told, ignored, 0).is_err() {
             return false;
         }
         TOLD[0].store(caught, Ordering::Relaxed);
         TOLD[1].store(ignored, Ordering::Relaxed);
         // One that came before it was caught no longer runs a trap.
-        CAUGHT.fetch_and(!bit | caught, Ordering::AcqRel);
+        CAUGHT.fetch_and(!bit | told, Ordering::AcqRel);
         true
+    }
+
+    /// At the shell's start (stop-2): SIGTERM caught (ALWAYS), before
+    /// any trap is set.
+    pub fn start() {
+        set(abi::signal::SIGTERM as i32, crate::sh::Disposition::Default);
+    }
+
+    /// Whether SIGTERM came with no trap for it (stop-2): the shell is to
+    /// end its programs and itself.
+    pub fn ending() -> bool {
+        CAUGHT.load(Ordering::Acquire) & ALWAYS & !TOLD[0].load(Ordering::Relaxed) != 0
+    }
+
+    /// Whether SIGTERM has come, trapped or not (stop-2).
+    pub fn term_came() -> bool {
+        TERM_CAME.load(Ordering::Relaxed) || ending()
     }
 
     /// Whether `trap` asked for `signal` to be caught (stop-1: a hang-up
@@ -3089,15 +3250,24 @@ mod signals {
         }
     }
 
-    /// The lowest signal that came, taken: one at a time.
+    /// The lowest signal that came with a trap, taken: one at a time.
+    /// An untrapped SIGTERM is left for `ending` (stop-2).
     pub fn take() -> Option<i32> {
-        let pending = CAUGHT.load(Ordering::Acquire);
+        let pending = CAUGHT.load(Ordering::Acquire) & !(ALWAYS & !TOLD[0].load(Ordering::Relaxed));
         if pending == 0 {
             return None;
         }
         let signal = pending.trailing_zeros();
         CAUGHT.fetch_and(!(1 << signal), Ordering::AcqRel);
+        if u64::from(signal) == abi::signal::SIGTERM {
+            TERM_CAME.store(true, Ordering::Relaxed);
+        }
         Some(signal as i32)
+    }
+
+    /// Whether a signal with a trap has come and its trap not run yet.
+    pub fn trap_pending() -> bool {
+        CAUGHT.load(Ordering::Acquire) & !(ALWAYS & !TOLD[0].load(Ordering::Relaxed)) != 0
     }
 
     /// A signal as `kill` takes it: TERM, SIGTERM, term, or 15.
@@ -3651,6 +3821,9 @@ fn main() -> i64 {
     // so `cd` alone goes to the root, as it always has here.
     let mut language = sh::Shell::new(Keyboard { shell: &shell }, &[], String::from("shell"), Vec::new());
     language.set_interactive(true);
+    // SIGTERM caught from the start (stop-2): the session's end, passed on
+    // to what the shell starts before the shell ends.
+    signals::start();
     // TERM (K269): what the terminal understands - the part of xterm's
     // 256-colour control sequences that `console::Grid` reads (the list:
     // docs/terminal.md). The shell's own variable, not exported: the
@@ -3707,6 +3880,30 @@ fn main() -> i64 {
                 // (what it writes may have nowhere to go).
                 language.finish();
                 return 0;
+            }
+            // A signal at the prompt (stop-2). A trapped one: its trap,
+            // now - which may exit; after SIGTERM, that ends the session.
+            Err(Error::Interrupted) => {
+                if signals::trap_pending() {
+                    language.run(":");
+                    if language.take_exit().is_some() && signals::term_came() {
+                        println!("[shell] SIGTERM's trap ran and exited");
+                        shell.end_children();
+                        shell.save_history();
+                        language.finish();
+                        return 0;
+                    }
+                }
+                // SIGTERM with no trap: the programs this shell started
+                // first, then the shell, with its EXIT trap.
+                if signals::ending() {
+                    println!("[shell] SIGTERM: the session ends");
+                    shell.end_children();
+                    shell.save_history();
+                    language.finish();
+                    return 128 + abi::signal::SIGTERM as i64;
+                }
+                continue;
             }
             Err(_) => return 1,
         };
@@ -3803,7 +4000,12 @@ fn run_typed(shell: &Shell, language: &mut sh::Shell<Keyboard>, mut text: String
     // `exit`: an extra terminal's shell ends; the first terminal's is
     // init's, which would only start it again.
     if language.take_exit().is_some() {
-        if shell.extra {
+        // After SIGTERM (stop-2), the first terminal's shell ends too: init
+        // is stopping it, and will not start it again.
+        if shell.extra || signals::term_came() {
+            if signals::term_came() {
+                shell.end_children();
+            }
             shell.save_history();
             // The shell's end: its EXIT trap (`trap CMD EXIT`, J120) runs
             // now, while the terminal is still there to show it.
