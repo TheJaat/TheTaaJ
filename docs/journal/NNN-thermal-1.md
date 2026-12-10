@@ -10,8 +10,8 @@ K243: a laptop that runs hot needs three things from the system. It must turn it
 
 - **The kernel hands over the SSDTs.** Thermal zones, batteries and most of a laptop's devices sit in SSDTs, not the DSDT.
   - `Acpi::find_all` lists every table with a given signature.
-  - The kernel copies each SSDT (up to `PowerInfo::SSDTS_MAX`, 8) into a memory object of its own, starting at the table's first byte, so `power` needs no addresses.
-  - It hands them over read only, right after the DSDT's handle. `PowerInfo` gains `ssdts` (SIZE 33), and `handles()` counts them.
+  - The kernel copies every SSDT (up to `PowerInfo::SSDTS_MAX`, 64) into **one** memory object, one table after another from its first byte. Each table's length is in its header, so `power` needs no addresses.
+  - It hands that object over read only, right after the DSDT's handle: one handle however many SSDTs there are (bug 5). `PowerInfo` gains `ssdts` (SIZE 33), and `handles()` counts the object once.
 - **init passes them on with READ,** like the DSDT (bug 1).
 - **`power` loads the AML** (`Firmware::load`): the DSDT first, then each SSDT, into one `aml::Interpreter`.
   - Its host (`NoMachine`) gives AML no ports or memory, so `_TMP` methods that read an embedded controller fail cleanly. See "What is still missing".
@@ -84,6 +84,8 @@ Its output is used in two places:
 
 3. **`power64-test` expected the kernel's old line.** *Evidence:* "the kernel did not hand on the PC's PM1a control, the DSDT and 0xCF9"; the log has `... DSDT 8706 bytes at 0x1ffe0040, 0 SSDTs, SCI on IRQ 9 ...`. *Cause:* the kernel's line now counts the SSDTs. *Fix:* both patterns in `power-test.sh` accept `N SSDTs, `. *Proof:* the rerun passed.
 4. **`top64-test` and `aarch64-top-test` expected `profile auto`'s old reason** ("no battery is read yet - K17"). *Cause:* the reason now comes from the kernel's flags, and with no adapter or battery reported it says "no AC adapter or battery found, so balanced". *Fix:* the pattern in `top-test.sh`. *Proof:* both reruns passed.
+
+5. **A handle per SSDT would have taken the power service away from every laptop.** *Evidence:* found while planning ec-1. A message carries at most `MESSAGE_HANDLES_MAX` (8) handles. A typical laptop's FADT has an SMI port and an SCI, so without SSDTs it already needs 6 (the DSDT, PM1a control, SMI, reset, PM1a events, the SCI's line). A laptop has 5 to 15 SSDTs, so the "power" message would need 11 to 21 handles. init refuses such a description (`count <= POWER_HANDLES`), so `power` would get nothing: no switching off, no power button. QEMU's machines, with one fake SSDT (7 handles), never showed it. *Cause:* the first design gave each SSDT a memory object and a handle of its own. *Fix:* one object holds all the SSDTs, one after another, and costs one handle (abi, the kernel's `power.rs`, init's rights, `power`'s reading). If even that one does not fit (a machine with PM1b control, an SMI port, the SCI and both event blocks: 8 without it), the kernel says so and leaves the SSDTs out, keeping sleep and the button. *Proof:* `thermal64-test`'s boot 1 now has three SSDTs, the warm one and two empty ones, which needed 9 handles before; it passes with 7. The abi test checks 40 SSDTs cost one handle.
 
 ## Testing note
 

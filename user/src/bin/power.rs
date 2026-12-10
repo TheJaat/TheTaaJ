@@ -203,7 +203,7 @@ fn start(described: Handle) -> Result<(Way, Option<Firmware>), &'static str> {
 fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmware>), &'static str> {
     // The ports: every handle after the DSDT's and the SSDTs' - but the
     // SCI's line, the last, if it came.
-    let first_port = 1 + usize::from(info.ssdts);
+    let first_port = 1 + usize::from(info.ssdts != 0);
     let (ports, sci) = match info.sci {
         0 => (&handles[first_port..], None),
         _ => (&handles[first_port..handles.len() - 1], handles.last().copied()),
@@ -235,26 +235,29 @@ fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmw
         }
         _ => Err("the DSDT could not be read"),
     };
-    // The SSDTs (thermal-1): each from its object's first byte, its
-    // length in its header.
-    for &ssdt in &handles[1..first_port] {
-        let size = taaj::memory_size(ssdt).unwrap_or(0) as usize;
-        let page = match taaj::memory_map(ssdt, false) {
-            Ok(page) => page,
-            Err(error) => {
-                println!("[power] ACPI: an SSDT could not be mapped ({error:?}): its names are not read");
-                continue;
+    // The SSDTs (thermal-1): all in one object, one after another from
+    // its first byte, each table's length in its header.
+    if info.ssdts != 0 {
+        let object = handles[1];
+        let size = taaj::memory_size(object).unwrap_or(0) as usize;
+        match taaj::memory_map(object, false) {
+            Err(error) => println!("[power] ACPI: the SSDTs could not be mapped ({error:?}): their names are not read"),
+            Ok(page) => {
+                // SAFETY: the object's `size` bytes, mapped read-only
+                // for as long as this program runs.
+                let all: &'static [u8] = unsafe { core::slice::from_raw_parts(page, size) };
+                let mut at = 0;
+                for _ in 0..info.ssdts {
+                    let length = all.get(at + 4..at + 8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+                    let Some(table) = all.get(at..at + length).filter(|_| length >= 36) else {
+                        println!("[power] ACPI: SSDT at {at} of the copy has a bad length ({length}): the rest are not read");
+                        break;
+                    };
+                    tables.push(table);
+                    at += length;
+                }
             }
-        };
-        // SAFETY: the object's `size` bytes, mapped read-only for as
-        // long as this program runs; the length read is checked
-        // against them before the slice is made.
-        let table: &'static [u8] = unsafe {
-            let header = core::slice::from_raw_parts(page, size.min(8));
-            let length = header.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
-            core::slice::from_raw_parts(page, length.min(size))
-        };
-        tables.push(table);
+        }
     }
     let firmware = Firmware::load(&tables);
     let button = sci.and_then(|line| arm_button(info, &controls).map(|events| (events, line)));
