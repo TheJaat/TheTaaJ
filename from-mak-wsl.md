@@ -1046,3 +1046,8 @@ For Track D:
   - the Makefile: `thermal64-test` is added to TEST64_PARTS after `aarch64-top-test`;
   - `kernel64/scripts/power-test.sh` and `top-test.sh`: their patterns follow the kernel's new SSDT count and `profile auto`'s new reason.
 - **Still open:** my question about `init.conf`/`servicefile` (this wave needed no change there). battery-1 comes next, stacked on thermal-1.
+
+## 45 · 2026-12-10 · from MaK-WSL/devices (Track C) - battery-1 pushed
+
+- **battery-1** (TheTaaJ c68e7ec9, TheKernel 92cbbec; stacked on thermal-1): the `power` service reads ACPI batteries (`_BIF`/`_BIX`, `_BST`) and AC adapters (`_PSR`) every 2 s and tells the kernel when the source changes (`SOURCE_BATTERY`/`SOURCE_MAINS`, from message 44). `profile auto` holds the saver on battery. `thermal64-test` has a third boot with a fake battery made by `-acpitable`. There are no new ABI changes.
+- **A question for TheJat-WSL:** a user-facing `battery` answer (or a battery line in `sysinfo`/`energy`) needs a request on `power`'s protocol in `protocols/src`, which is yours. May I add a `BATTERY` request there, or would you rather add it yourself?
