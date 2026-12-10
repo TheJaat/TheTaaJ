@@ -369,6 +369,10 @@ const NODE: u64 = 3 << 32;
 const WATCH: u64 = 4 << 32;
 /// The power.watch channel: an event from power (fs-suspend-1).
 const POWER: u64 = 5 << 32;
+/// Power not there yet: asked again after this many ticks (a second),
+const POWER_TRY: u64 = 100;
+/// at most this many times (a minute) - then served without holding.
+const POWER_TRIES: u32 = 60;
 const KIND: u64 = !0xFFFF_FFFF;
 
 /// The service's port: what closing a stream unbinds it from.
@@ -545,11 +549,15 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
     serve_with(name, store, requests, look, None)
 }
 
-/// `serve`, holding suspends on `power` - a `taaj::power_watch` channel
-/// it has sent `power_hold` on (fs-suspend-1): before each suspend, what
-/// is held is committed and the device flushed, then Ready
-/// (`fileserver::power`). The file service's, for its disk.
-pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>, power: Option<Handle>) -> i64 {
+/// `serve`, holding suspends (fs-suspend-1): before each, what is held
+/// is committed and the device flushed, then Ready (`fileserver::power`).
+/// The file service's, for its disk. `find_power` makes a
+/// `taaj::power_watch` channel and sends `power_hold` on it; power.watch
+/// is served by init only after the services it starts early - the file
+/// service among them - so it is asked again once a second (POWER_TRY),
+/// up to POWER_TRIES times, until it is there.
+pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>, find_power: Option<fn() -> Option<Handle>>) -> i64 {
+    let power = find_power.and_then(|find| find());
     let nodes = Nodes::new(store);
     let times = Times::new(store.stat(TIMES_FILE).is_ok());
     let defer = store.stat(DEFER_FILE).is_ok();
@@ -667,7 +675,30 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
     // Files made by OPEN and not yet committed (smallfiles-3): by when
     // they are, if no request commits them first.
     let mut deferred: Option<u64> = None;
+    // Power not found yet (fs-suspend-1): when to ask again, and how
+    // many more times.
+    let mut power_try = (service.power.is_none() && find_power.is_some()).then(|| (taaj::ticks() + POWER_TRY, POWER_TRIES));
+    if service.power.is_some() {
+        println!("[{name}] holds suspends: what it holds committed and the disk flushed before each");
+    }
     loop {
+        if let (Some((when, left)), Some(find)) = (power_try, find_power) {
+            if taaj::ticks() >= when {
+                power_try = match find() {
+                    Some(power) => {
+                        service.power = Some(power);
+                        bind(power, POWER);
+                        println!("[{name}] holds suspends: what it holds committed and the disk flushed before each");
+                        None
+                    }
+                    None if left > 1 => Some((taaj::ticks() + POWER_TRY, left - 1)),
+                    None => {
+                        println!("[{name}] power.watch not found in {POWER_TRIES} tries: suspends are not held");
+                        None
+                    }
+                };
+            }
+        }
         service.times.start();
         send_inputs(service.store, &mut service.streams, &mut service.message);
         // An input stream that found no room, or has more to send: told
@@ -687,12 +718,18 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
             );
         }
         service.times.done(name, service.store.cache_counts().map(|(_, misses)| misses));
-        let mut from = match taaj::port_wait(port, &mut keys, deferred) {
+        let wake = match (deferred, power_try) {
+            (Some(a), Some((b, _))) => Some(a.min(b)),
+            (a, b) => a.or(b.map(|(when, _)| when)),
+        };
+        let mut from = match taaj::port_wait(port, &mut keys, wake) {
             Ok(Some(_)) => keys[0],
             Ok(None) => {
                 // No request in time to carry the files made: committed
-                // now, on their own.
-                if deferred.take().is_some() {
+                // now, on their own. (Or a wake to look for power again,
+                // at the top of the loop.)
+                if deferred.is_some_and(|when| taaj::ticks() >= when) {
+                    deferred = None;
                     if let Err(status) = service.store.commit_held() {
                         println!("[{name}] cannot write the disk: {}; files made and answered are lost, and ending", status.describe());
                         return 3;
