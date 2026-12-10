@@ -148,3 +148,80 @@ pub fn choose(sticks: &[Option<Identity>], wanted: Option<&Identity>) -> Choice 
     }
     found.map_or(Choice::Nothing, Choice::Stick)
 }
+
+/// The disk the system booted from, as the loaders read it off the disk
+/// (TheBootloader's bootdisk.h) and the kernel hands it on: the MBR's
+/// disk signature, or GPT's disk GUID. The first way to find the
+/// system's stick: what is written on it, not what it is or where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootDisk {
+    pub kind: u8,
+    pub length: u8,
+    pub id: [u8; 16],
+}
+
+/// As the kernel's abi says them (`BOOT_DISK_*`; this crate has no
+/// dependencies - usbstorage checks they agree when it is built).
+pub const BOOT_DISK_SIZE: usize = 18;
+pub const BOOT_DISK_MBR: u8 = 1;
+pub const BOOT_DISK_GPT: u8 = 2;
+
+/// The MBR's disk signature: bytes 440-443 of sector 0.
+const MBR_SIGNATURE: usize = 440;
+/// GPT's disk GUID, in its header (sector 1).
+const GPT_GUID: usize = 512 + 56;
+
+impl BootDisk {
+    /// As init lends it (`BOOT_DISK_SIZE` bytes): None if the
+    /// loader knew none, or it makes no sense.
+    pub fn from_bytes(bytes: &[u8]) -> Option<BootDisk> {
+        let &[kind, length, ref id @ ..] = bytes.get(..BOOT_DISK_SIZE)? else { return None };
+        let fits = matches!((kind, length), (BOOT_DISK_MBR, 4) | (BOOT_DISK_GPT, 16));
+        let mut disk = BootDisk { kind, length, id: [0; 16] };
+        disk.id[..usize::from(length).min(16)].copy_from_slice(&id[..usize::from(length).min(16)]);
+        (fits && disk.id != [0; 16]).then_some(disk)
+    }
+
+    /// The identity written on a disk, from its first two 512-byte
+    /// sectors, read as the loaders read it: a protective MBR (an entry
+    /// of type 0xEE) and "EFI PART" in sector 1 - its GUID; else the
+    /// MBR's signature. None without 55 AA, or an identity of zeroes.
+    pub fn of_disk(start: &[u8]) -> Option<BootDisk> {
+        if start.len() < 1024 || start[510..512] != [0x55, 0xAA] {
+            return None;
+        }
+        let protective = (0..4).any(|entry| start[446 + 16 * entry + 4] == 0xEE);
+        let (kind, at, length) = if protective {
+            if &start[512..520] != b"EFI PART" {
+                return None;
+            }
+            (BOOT_DISK_GPT, GPT_GUID, 16)
+        } else {
+            (BOOT_DISK_MBR, MBR_SIGNATURE, 4)
+        };
+        let mut disk = BootDisk { kind, length: length as u8, id: [0; 16] };
+        disk.id[..length].copy_from_slice(&start[at..at + length]);
+        (disk.id != [0; 16]).then_some(disk)
+    }
+}
+
+/// The system's disk among sticks by what is written on them: `read[n]`
+/// is None for an empty place, `Some(None)` for a stick whose first
+/// sectors could not be read or bear no identity - never chosen by it -
+/// and `Some(Some(id))` for one that bears `id`. One bearing the boot
+/// disk's: it. None: `Nothing` (it is not in, or not yet). Two (a copy
+/// made with dd bears the same): `Ambiguous` - then the caller falls
+/// back to `choose` among them, and says so.
+pub fn choose_by_boot_disk(read: &[Option<Option<BootDisk>>], boot: &BootDisk) -> Choice {
+    let mut found = None;
+    for (n, stick) in read.iter().enumerate() {
+        if *stick != Some(Some(*boot)) {
+            continue;
+        }
+        if found.is_some() {
+            return Choice::Ambiguous;
+        }
+        found = Some(n);
+    }
+    found.map_or(Choice::Nothing, Choice::Stick)
+}

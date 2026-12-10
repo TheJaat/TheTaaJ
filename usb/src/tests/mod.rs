@@ -516,7 +516,7 @@ fn hub_depth_is_the_route_strings_tiers() {
 }
 
 mod disks {
-    use crate::disks::{choose, look_name, name, Choice, Identity, Names, NAMES};
+    use crate::disks::{choose, choose_by_boot_disk, look_name, name, BootDisk, Choice, Identity, Names, NAMES};
 
     #[test]
     fn sticks_get_the_lowest_free_name_and_give_it_back_when_pulled_out() {
@@ -580,5 +580,63 @@ mod disks {
         let mut other_make = a;
         other_make.vendor = 0x1234;
         assert!(!a.same_stick(&other_make));
+    }
+
+    /// A disk's first two sectors: an MBR with `signature`, or (GPT) a
+    /// protective one and a header with `guid`.
+    fn start(signature: u32, guid: Option<[u8; 16]>) -> std::vec::Vec<u8> {
+        let mut s = std::vec![0u8; 1024];
+        s[510] = 0x55;
+        s[511] = 0xAA;
+        s[440..444].copy_from_slice(&signature.to_le_bytes());
+        if let Some(guid) = guid {
+            s[446 + 4] = 0xEE;
+            s[512..520].copy_from_slice(b"EFI PART");
+            s[512 + 56..512 + 72].copy_from_slice(&guid);
+        }
+        s
+    }
+
+    #[test]
+    fn the_boot_disk_is_read_off_a_stick_as_the_loaders_read_it() {
+        let mbr = BootDisk::of_disk(&start(0x1234_5678, None)).expect("an MBR's signature");
+        assert_eq!((mbr.kind, mbr.length, &mbr.id[..5]), (crate::disks::BOOT_DISK_MBR, 4, &[0x78, 0x56, 0x34, 0x12, 0][..]));
+        let gpt = BootDisk::of_disk(&start(0x1234_5678, Some([7; 16]))).expect("a GPT disk's GUID");
+        assert_eq!((gpt.kind, gpt.length, gpt.id), (crate::disks::BOOT_DISK_GPT, 16, [7; 16]));
+        // None: zeroes, no 55 AA, a protective MBR without a header, too short.
+        assert_eq!(BootDisk::of_disk(&start(0, None)), None);
+        let mut no_mark = start(1, None);
+        no_mark[511] = 0;
+        assert_eq!(BootDisk::of_disk(&no_mark), None);
+        let mut no_header = start(1, Some([7; 16]));
+        no_header[512] = b'X';
+        assert_eq!(BootDisk::of_disk(&no_header), None, "a protective MBR is not taken by its signature");
+        assert_eq!(BootDisk::of_disk(&start(1, None)[..512]), None);
+        // As init lends it: kind, length, 16 bytes - and as read, equal.
+        let mut lent = [0u8; crate::disks::BOOT_DISK_SIZE];
+        lent[0] = crate::disks::BOOT_DISK_MBR;
+        lent[1] = 4;
+        lent[2..6].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert_eq!(BootDisk::from_bytes(&lent), Some(mbr));
+        assert_eq!(BootDisk::from_bytes(&[0; crate::disks::BOOT_DISK_SIZE]), None, "none known");
+        lent[1] = 16;
+        assert_eq!(BootDisk::from_bytes(&lent), None, "an MBR signature of 16 bytes makes no sense");
+        assert_eq!(BootDisk::from_bytes(&lent[..10]), None);
+    }
+
+    #[test]
+    fn the_system_stick_is_the_one_bearing_the_boot_disk() {
+        let boot = BootDisk::of_disk(&start(0xAAAA_0001, None)).unwrap();
+        let other = BootDisk::of_disk(&start(0xBBBB_0002, None)).unwrap();
+        // The one bearing it, wherever it is.
+        assert_eq!(choose_by_boot_disk(&[Some(Some(other)), None, Some(Some(boot))], &boot), Choice::Stick(2));
+        // Not in (or not yet): nothing - never another stick.
+        assert_eq!(choose_by_boot_disk(&[Some(Some(other))], &boot), Choice::Nothing);
+        // A stick whose first sectors could not be read is never it.
+        assert_eq!(choose_by_boot_disk(&[Some(None), Some(Some(other))], &boot), Choice::Nothing);
+        assert_eq!(choose_by_boot_disk(&[Some(None), Some(Some(boot))], &boot), Choice::Stick(1));
+        // A copy made with dd: two bear it - ambiguous (the caller falls
+        // back to the stick's identity).
+        assert_eq!(choose_by_boot_disk(&[Some(Some(boot)), Some(Some(boot))], &boot), Choice::Ambiguous);
     }
 }

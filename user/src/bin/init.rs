@@ -774,6 +774,10 @@ fn main() -> i64 {
     // "slot=b" names the kernel running, for `kernels` to mark it good.
     let mut command_line = [0u8; abi::COMMAND_LINE_MAX];
     let mut command_line_len = 0;
+    // The disk booted from, as written on it (K78, the kernel's
+    // "bootdisk": kind, length, 16 bytes): lent to usbstorage, which
+    // serves the stick bearing it as the system's disk.
+    let mut boot_disk = [0u8; abi::BOOT_DISK_SIZE];
     loop {
         // Room for the longest message: "cmdline" and a command line.
         let mut message = [0u8; 8 + abi::COMMAND_LINE_MAX];
@@ -788,6 +792,10 @@ fn main() -> i64 {
         if let (Some(rest), 1) = (message.strip_prefix(b"framebuffer"), count) {
             framebuffer = FramebufferInfo::from_bytes(rest);
             fb_memory = handles[0];
+            used = true;
+        } else if let (Some(disk), 0) = (message.strip_prefix(b"bootdisk"), count) {
+            let n = disk.len().min(boot_disk.len());
+            boot_disk[..n].copy_from_slice(&disk[..n]);
             used = true;
         } else if let (Some(line), 0) = (message.strip_prefix(b"cmdline"), count) {
             command_line_len = line.len().min(command_line.len());
@@ -1035,6 +1043,18 @@ fn main() -> i64 {
     // spare) a terminal keeps its text itself, and a new one starts
     // blank.
     let screen_text = keeper.memory("screen.text", abi::display::KEPT_SIZE).unwrap_or(0);
+    // The boot disk's identity, for usbstorage (K78): a page, read only
+    // to it, written here each time init starts (the kernel's messages
+    // come to every init) - all zero when the loader knew none.
+    let usbstorage_boot = keeper.memory("usbstorage.boot", taaj::page_size()).unwrap_or(0);
+    if usbstorage_boot != 0 {
+        if let Ok(page) = taaj::memory_map(usbstorage_boot, true) {
+            // SAFETY: the page was just mapped, writable, and is at least
+            // BOOT_DISK_SIZE bytes; nothing else here touches it.
+            unsafe { core::ptr::copy_nonoverlapping(boot_disk.as_ptr(), page, boot_disk.len()) };
+            let _ = taaj::memory_unmap(page);
+        }
+    }
     // The link between the display and the terminal (K115): the
     // terminal opens its window on it, and passes on to the display what
     // the shell asks of the screen that is the display's (`display
@@ -1176,7 +1196,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 109] = [
+    let named: [(&str, Handle); 110] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1270,6 +1290,7 @@ fn main() -> i64 {
         ("usbstorage.link", usbstorage_link),
         ("usbstorage.ping.rx", usbstorage_ping_rx),
         ("usbstorage.ping.tx", usbstorage_ping_tx),
+        ("usbstorage.boot", usbstorage_boot),
         // The terminal's text, for it (K44).
         ("term.text.rx", term_text_rx),
         ("tmp.in", tmp_in),

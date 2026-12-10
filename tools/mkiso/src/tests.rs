@@ -34,6 +34,7 @@ fn hybrid() -> Options {
         mbr: Some(mbr()),
         append: vec![(2, 0xEF, vec![0xEE; 3 << 20])],
         time: None,
+        disk_id: None,
     }
 }
 
@@ -120,6 +121,31 @@ fn the_hybrid_mbr_and_its_partitions() {
     assert_eq!(image[(start2 * 512) as usize], 0xEE);
     assert_eq!(image.len() as u64, (start2 + count2) * 512);
     assert_eq!(entry(2), &[0; 16]);
+    // A disk signature, never 0 (K78).
+    assert_ne!(u32le(sector, DISK_SIGNATURE), 0, "a hybrid image has a disk signature");
+}
+
+#[test]
+fn the_disk_signature_is_given_or_made_from_the_files() {
+    let a = make(&tree(), &hybrid()).unwrap();
+    let b = make(&tree(), &hybrid()).unwrap();
+    let made = u32le(&a, DISK_SIGNATURE);
+    assert_eq!(made, u32le(&b, DISK_SIGNATURE), "the same files, the same signature");
+    // Other files: another signature.
+    let other = make(&dir(&[("WELCOME", file(b"other"))]), &hybrid_without_boot_files()).unwrap();
+    assert_ne!(u32le(&other, DISK_SIGNATURE), made);
+    // Given: written, and nothing else changes.
+    let given = make(&tree(), &Options { disk_id: Some(0x1234_5678), ..hybrid() }).unwrap();
+    assert_eq!(u32le(&given, DISK_SIGNATURE), 0x1234_5678);
+    assert_eq!(&given[..DISK_SIGNATURE], &a[..DISK_SIGNATURE]);
+    assert_eq!(&given[DISK_SIGNATURE + 4..], &a[DISK_SIGNATURE + 4..]);
+    // 0 given is none given.
+    assert_eq!(make(&tree(), &Options { disk_id: Some(0), ..hybrid() }).unwrap(), a);
+    // Never 0, even when the hash is.
+    assert_eq!(signature_of(&[]).max(1), signature_of(&[]));
+    // A plain CD has no MBR, so none.
+    let plain = make(&tree(), &Options { mbr: None, append: Vec::new(), ..hybrid() }).unwrap();
+    assert_eq!(u32le(&plain, DISK_SIGNATURE), 0);
 }
 
 #[test]
