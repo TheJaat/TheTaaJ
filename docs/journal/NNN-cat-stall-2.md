@@ -30,6 +30,18 @@ The coordinator's condition: `serial-type.py`'s new non-zero exit must not chang
 
 `git merge-tree` of TheKernel's change with the branches that change `serial-type.py` or `aarch64-boot.sh`: focus-check-1, stop-1, stop-2, term-6, term-8, term-9, term-10 and term-11. Clean with all eight.
 
+## The output path read for a lost wake-up (2026-12-10, no change)
+
+Before the night's evidence comes, the PC's path from a program's output to COM1 was read for a race that could stop the serial line: `console.rs` (`write_later`, `kick`, `transmit_ready`, `write_queued`, `write_on_tick`, `ask_again`), `arch/x86_64/serial.rs` and `console_fill`, and `logtap.rs`, which `console.rs` calls with its lock held. Nothing that loses output for good was found:
+
+- **A transmit interrupt lost, or its edge missed** (ISA IRQ 4 is an edge): CPU 0's tick asks again - interrupt off and on, a new edge - whenever the queue has bytes, the FIFO is empty and no transmit interrupt came since the last tick. The idle loop asks the same before it halts. CPU 0 never stops ticking (K72). So the line can stand still only while CPU 0 takes no tick.
+- **The interrupt with the FIFO not empty** (a kernel message being written by polling): `transmit_ready` turns the interrupt off and on and writes nothing. The 16550 then interrupts when the FIFO empties.
+- **Output held behind another writer's unfinished line** (`logmerge`): let go by `write_on_tick`'s `log.tick`, followed by `kick`. Again CPU 0's tick.
+- **A flood** (`cat long` is one): what does not fit is dropped and counted. `transmit_ready`, once the queue is empty, writes the "bytes are missing" line by polling, with the console's lock held. It calls `logtap::piece`, which takes the ring's lock and nothing more (`Ring::put` takes no lock and wakes nobody). No lock is taken in the other order (`logtap::last_boot` prints only after letting the ring's lock go), so no deadlock.
+- **One CPU's interrupt against another's message:** `QUEUE` is an `IrqLock`, taken by the interrupt and by every writer. No CPU can take it twice; another CPU waits for it.
+
+What this leaves: a stall of the line needs CPU 0 without ticks (interrupts off for good, or a CPU stuck with a lock), or a stall outside the kernel's output path. In the second case the shell itself did not run, and the serial line only showed it. Which of the two is what `$LOG.stall` (`info registers -a`, every CPU's LAPIC, the kernel's state dump) is for, the next time it happens.
+
 ## Bugs
 
 None found. This adds evidence for K?-cat-stall (see `cat-stall-1`'s three hypotheses).
