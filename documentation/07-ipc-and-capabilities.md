@@ -319,7 +319,7 @@ If the driver were taken over by an attacker, that is all the attacker would get
 
 There is no way to ask the kernel "what rights does this handle have?" in one call. When keeper needed to know (chapter 08), it found out by trying: a copy with one right succeeds only if the handle has that right.
 
-`user/src/lib.rs:1346-1361`
+`user/src/lib.rs:1348-1363`
 ```rust
 /// The rights `handle` carries, found out (K147): a copy with one right
 /// can be made only if the handle has it, and DUPLICATE. Each test copy
@@ -2153,7 +2153,7 @@ Where it stops: a textbook's old edition is still on the shelf. A TheTaaJ servic
 
 **The system calls' version.** `abi::SYSCALLS_VERSION` is 1. Every program states it as it starts, in start code that Rust and C programs share:
 
-`user/src/lib.rs:1389-1400`
+`user/src/lib.rs:1391-1402`
 ```rust
 #[doc(hidden)]
 pub fn set_startup(count: u64, argument: u64) {

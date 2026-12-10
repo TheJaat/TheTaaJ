@@ -391,7 +391,7 @@ The layout of a volume (blocks of 4096 bytes):
 
 The superblock is plain data with explicit fields:
 
-`taajfs/src/format.rs:423-441`
+`taajfs/src/format.rs:461-479`
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,7 +457,7 @@ pub struct Superblock {
 
 **Committing.** Every change ends with a call to `commit` with the first block of a new root directory:
 
-`taajfs/src/volume.rs:1457-1521`
+`taajfs/src/volume.rs:1462-1526`
 
 ```rust
     fn commit_as(&mut self, new_root: Ptr, version: u32) -> Result<()> {
@@ -564,7 +564,7 @@ A stunt coordinator who tests a car crash not once but at every metre of the roa
 
 The test disk is a vector of blocks in memory with a write counter. When it reaches zero, every later write fails and changes nothing:
 
-`taajfs/src/device.rs:120-130`
+`taajfs/src/device.rs:127-137`
 
 ```rust
     fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
@@ -582,7 +582,7 @@ The test disk is a vector of blocks in memory with a write counter. When it reac
 
 The test tries every cut point:
 
-`taajfs/src/volume.rs:4308-4340`
+`taajfs/src/volume.rs:4313-4345`
 
 ```rust
         for writes_allowed in 0.. {
@@ -721,7 +721,7 @@ pub const VERSION_DIRECTORIES: u32 = 2;
 
 The fix commits the current tree, unchanged, **twice** as the new version, once into each slot, before the new kind of thing is written:
 
-`taajfs/src/volume.rs:1821-1844`
+`taajfs/src/volume.rs:1826-1849`
 
 ```rust
     fn raise_version(&mut self, version: u32) -> Result<()> {
@@ -767,7 +767,7 @@ Cut the power at each point (entry 026's table):
 
 **Version 4: change stamps (entry 078).** `make` decides what to rebuild by asking which file changed last. TheTaaJ had no clock that survives a power cut, so a stamp is the **generation of the commit** the inode goes into:
 
-`taajfs/src/volume.rs:1796-1799`
+`taajfs/src/volume.rs:1801-1804`
 
 ```rust
     /// The stamp the next commit gives what it changes: its generation.
@@ -780,7 +780,7 @@ Generations only grow, so a file written later has a higher stamp, across reboot
 
 **Version 6: file times (entry 101).** A stamp orders changes but is not a time of day. A timed inode adds the time of the change in **nanoseconds since 1970** (32-byte header, 1016 slots). Two clocks write to the same disk: the host's `tfstool` with the host's clock, and TheTaaJ with one that starts from the real-time clock's whole seconds. So the volume never stores a time that goes backwards:
 
-`taajfs/src/volume.rs:1758-1763`
+`taajfs/src/volume.rs:1763-1768`
 
 ```rust
     fn time_now(&mut self) -> u64 {
@@ -884,7 +884,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
 
 **Walking down** returns the first block of every directory on the way, not just the last, because a change needs all of them:
 
-`taajfs/src/volume.rs:2114-2125`
+`taajfs/src/volume.rs:2119-2130`
 
 ```rust
     fn descend_from(&mut self, root: Ptr, dirs: &[&str]) -> Result<Vec<Ptr>> {
@@ -905,7 +905,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
 
 **Path copying.** The bottom directory gets a new copy with one entry changed, then each parent gets a new copy pointing at its child's new first block, up to a new root:
 
-`taajfs/src/volume.rs:2294-2314`
+`taajfs/src/volume.rs:2299-2319`
 
 ```rust
     fn rewrite_path_from(&mut self, root: Ptr, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
@@ -992,7 +992,7 @@ That is exactly the danger, which is why the binder's version sticker (section 1
 
 A directory block has a 16-byte header and 102 slots of 40 bytes. A slot holds 28 bytes of name (NUL-terminated, so 27 usable), then the inode, size and type. Version 5 (entry 094) lets a name of 28 to 64 bytes continue in the **next slot of the same block**:
 
-`taajfs/src/format.rs:702-710`
+`taajfs/src/format.rs:740-748`
 
 ```rust
 /// One name in a directory. On disk, a slot of 40 bytes: 28 bytes of
@@ -1160,7 +1160,7 @@ The analogy breaks for "wrong parcel": a CRC catches accidents, not someone forg
 
 **Pointers carry checks.** At version 8 a pointer is 12 bytes: the block number (u64) and the CRC32 of the block. Every read through a pointer is verified:
 
-`taajfs/src/volume.rs:748-754`
+`taajfs/src/volume.rs:753-759`
 
 ```rust
     /// A block read through a pointer: checked against the CRC32 the
@@ -1245,7 +1245,7 @@ Entry 321 added an **inode table**: a hidden directory in the root, whose entrie
 - A write through any name is redirected to the table's entry, in the one place where paths are rewritten (`rewrite_path_from`), so every name sees it.
 - Removing a name lowers the count; at the last, the table's entry goes, and its blocks are freed at the commit.
 
-`taajfs/src/volume.rs:2233-2246`
+`taajfs/src/volume.rs:2238-2251`
 
 ```rust
     pub fn link(&mut self, from: &str, to: &str) -> Result<()> {
@@ -1316,7 +1316,7 @@ It stops short because a bank can see your face. A channel request carries no id
 
 The kernel knows nothing about files, so it cannot tell a "read" message from a "remove" message. Entry 022 weighed three options: the client says "I am read-only" (useless; a cheat leaves it out), the service keeps a table of clients (channels are anonymous on purpose), or **a different channel for each kind of access**. The third was chosen. `fs` listens on two request channels; requests on the second may only read.
 
-The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1070-1094`, shown in full:
+The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1075-1099`, shown in full:
 
 ```rust
 pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &Request, out: &mut [u8], hidden: Option<(&str, usize)>) -> Result<usize, Status> {
@@ -1520,7 +1520,7 @@ The analogy misses what makes a two-directory move hard: both catalogue cards mu
 
 **Rename in one commit.** A move between two directories changes two paths of the tree. Entry 029 rejected a clever "find the fork and patch both branches" in favour of two plain steps on an **uncommitted** tree: remove the entry from the old directory (producing a new root, written but not committed), then add it to the new directory *starting from that root*, then commit once. This is the end of `Volume::rename`:
 
-`taajfs/src/volume.rs:3384-3392`
+`taajfs/src/volume.rs:3389-3397`
 
 ```rust
                 // (What it replaces is taken out first here too: put
@@ -1538,7 +1538,7 @@ Why it is safe: the intermediate tree, where the file is in neither place, reall
 
 **What a move refuses**, checked before anything is written:
 
-`taajfs/src/volume.rs:3341-3351`
+`taajfs/src/volume.rs:3346-3356`
 
 ```rust
         if entry.kind == TYPE_DIR {
@@ -1654,7 +1654,7 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
 
 The service checks everything before touching the store, inside a closure called at once so that `?` can be used for every early refusal:
 
-`fileserver/src/lib.rs:907-920`
+`fileserver/src/lib.rs:912-925`
 
 ```rust
     let written = (|| {
@@ -1731,11 +1731,13 @@ The analogy stops at failure: if the lift breaks down, everyone in it is affecte
 
 The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds the store, serves the request that woke it and every request already waiting, up to 32, then commits once and only then sends the answers:
 
-`user/src/bin/common/serve.rs:633-685`
+`user/src/bin/common/serve.rs:707-791`
 
 ```rust
         // The group: this request, and every one already waiting.
         service.store.hold();
+        service.must_commit = false;
+        service.made = false;
         let mut stall = None;
         let mut end = None;
         let mut served = 0;
@@ -1758,7 +1760,13 @@ The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds t
             // held there is no commit to share: answered now, without the
             // look - a system call, 17 us under KVM (smallfiles-2). The
             // next ones are the next group's, served as soon.
-            if !service.store.holds_changes() {
+            // (Nor where this group has nothing of its own to commit:
+            // only reads - whatever the store says it may hold, /dev and
+            // memory saying yes - or only files made while they may wait
+            // (etc/fs-defer). A change, or a file made while they may
+            // not, looks - smallfiles-3.)
+            let commits = service.must_commit || (service.made && !service.defer);
+            if !commits || !service.store.holds_changes() {
                 break;
             }
             let more = taaj::port_wait(port, &mut keys, Some(taaj::ticks()));
@@ -1770,6 +1778,30 @@ The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds t
         }
         // (A group of more than one: the steps after it are counted to
         // its last request.)
+
+        // Only files made, empty, by OPEN (smallfiles-3): answered now,
+        // committed with the next change, at the next request on an open
+        // file, or when DEFER_TICKS have passed - POSIX promises no more
+        // of a file made until fsync, and Linux keeps no more without one.
+        // A crash before loses an empty file nobody wrote to.
+        // (Only where a file was made, now or before and still held: a
+        // store that holds nothing, or says it might - /dev, memory -
+        // answers as before.)
+        if service.defer && !service.must_commit && (service.made || deferred.is_some()) && service.store.holds_changes() && stall.is_none() && end.is_none() {
+            service.times.answered_early = true;
+            service.times.lap(COMMIT);
+            for answer in answers.drain(..) {
+                answer.send();
+            }
+            service.times.lap(SEND);
+            // The watches are told once it is on the disk; the MAP cache
+            // forgets what changed now.
+            service.maps.forget_changed(&service.nodes);
+            deferred.get_or_insert(taaj::ticks() + DEFER_TICKS);
+            service.times.lap(UPKEEP);
+            continue;
+        }
+        deferred = None;
 
         // On the disk, then answered.
         let committed = service.store.commit_held();
@@ -1789,11 +1821,11 @@ The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds t
         for answer in answers.drain(..) {
 ```
 
-`port_wait` with a deadline of "now" (`Some(taaj::ticks())`) asks "is anything else already waiting?" without sleeping. A program alone never waits for a group: its next request comes only after its answer, so its group is a group of one. The look is asked only while the group holds a change to commit (`holds_changes`, entry NNN, smallfiles-2): a group of reads has no commit to share, and the look is a system call that cost 17 µs under KVM, at every request. The steps of each request can be timed: with a file `etc/fs-times` on the store when the service starts, it says every 1000 requests where each kind of request's time went (`[fs] times, STAT x1000: receive N, outputs N, serve N, ...`).
+`port_wait` with a deadline of "now" (`Some(taaj::ticks())`) asks "is anything else already waiting?" without sleeping. A program alone never waits for a group: its next request comes only after its answer, so its group is a group of one. The look is asked only for a group that will commit something of its own (entries NNN, smallfiles-2 and -3): a group of reads has no commit to share, on any store - `/dev` and memory included - and the look is a system call that cost 17 µs under KVM, at every request. With a file `etc/fs-defer` on the store, an OPEN that only made an empty file is answered before its commit, and committed with the next change, the next request on an open file, or 10 to 20 ms later (smallfiles-3). It is off by default: measured, it made a 100-byte file a fifth faster to make, and every later request slower for a reason not yet found. libc's `fsync` asks its file's status, which commits whatever is held first. The steps of each request can be timed: with a file `etc/fs-times` on the store when the service starts, it says every 1000 requests where each kind of request's time went (`[fs] times, STAT x1000: receive N, outputs N, serve N, ...`).
 
 Inside TaajFS, `hold` makes `commit` record the new root as **pending** instead of writing a superblock; the next change builds on the pending tree, and `commit_held` publishes the last one:
 
-`taajfs/src/volume.rs:1400-1406`
+`taajfs/src/volume.rs:1405-1411`
 
 ```rust
     fn commit(&mut self, new_root: Ptr) -> Result<()> {
@@ -1880,7 +1912,7 @@ pub struct Node {
 
 Slots 0 and 1 are the root, open to change and open to read: the service's two request channels. So **every channel speaks one protocol**: a file's channel takes requests with no name; a directory's channel takes names inside that directory:
 
-`fileserver/src/nodes.rs:147-167`
+`fileserver/src/nodes.rs:163-183`
 
 ```rust
     pub fn resolve(&self, id: NodeId, name: &str) -> Result<(String, Access), Status> {
@@ -2603,7 +2635,7 @@ Entry 358 (`attrs-1`) added version 10:
 
 Setting one is one commit, like any change. The volume writes a new attribute block, a new copy of the inode, and the path above it. The file's stamp stays the same, so `make` does not rebuild because a tag was added.
 
-`taajfs/src/volume.rs:2729-2745`
+`taajfs/src/volume.rs:2734-2750`
 
 ```rust
     pub fn set_attribute(&mut self, path: &str, attribute: Attribute) -> Result<()> {
