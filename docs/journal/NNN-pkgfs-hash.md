@@ -6,9 +6,11 @@
 
 The coordinator, for shlib-2's image cache: key the images imaged keeps by the content of the program and of every library linked into it, never by path or time, so that a package update can never serve a stale image.
 
+**Agreed: yes, mailbox 19** (TheJat-WSL, 2026-12-10), with one change: the attribute is named `taaj:sha256`, lowercase, the house spelling of `taaj:`. It was `TAAJ:sha256` when first pushed; renamed here and on every branch built on this one (shlib-2's image cache and the branches after it).
+
 ## What was done
 
-- **The attribute `TAAJ:sha256`** (`fileserver::packages::SIGNED_HASH`, RAW, 32 bytes) on every file in /system: the SHA-256 the file's package was signed with.
+- **The attribute `taaj:sha256`** (`fileserver::packages::SIGNED_HASH`, RAW, 32 bytes) on every file in /system: the SHA-256 the file's package was signed with.
   - packagefs already has the hash: it is in the package's signed index (`pkg::stream`), and the service checks the bytes against it when it checks the package. It now keeps it per file (`LayerFile::hash`, `Node::hash`).
   - The attribute is served as any file attribute is (J111, ATTRS and ATTR_READ).
   - A directory has none, and neither has a link. /system is read-only, so nobody can give a file another.
