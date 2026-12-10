@@ -244,7 +244,13 @@ HAVE_CC     := $(shell command -v clang >/dev/null && command -v ld.lld >/dev/nu
 LIBC_DIR     = libc
 # The library is made in two halves: the Rust half by cargo, and the
 # half written in C (libc/c: printf) by Clang, added to a copy of it.
-LIBC_RUST_A  = $(LIBC_DIR)/target/x86_64-unknown-none/release/libc.a
+# Both halves hard float (hardfloat-1): the Rust half's target is
+# targets/x86_64-unknown-none-hardfloat.json (user/.cargo/config.toml
+# says why), built from source with the pinned rustc, which needs
+# RUSTC_BOOTSTRAP=1 (USER_CARGO).
+USER_TARGET  = x86_64-unknown-none-hardfloat
+USER_CARGO   = RUSTC_BOOTSTRAP=1 cargo
+LIBC_RUST_A  = $(LIBC_DIR)/target/$(USER_TARGET)/release/libc.a
 C_BIN        = $(BUILD_DIR)/c
 # cwords is standard C and nothing else, so the same file is also
 # compiled for this machine, with this machine's compiler and library.
@@ -679,7 +685,7 @@ TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(E
 # text and for a file of 50 messages - more than a channel holds, so
 # both ends have to wait for each other - which must arrive exact;
 # and what must not run, or must not write.
-USER_BIN     = user/target/x86_64-unknown-none/release
+USER_BIN     = user/target/$(USER_TARGET)/release
 TFSTOOL_RS   = tools/tfstool-rs/target/release/tfstool
 # TheTaaJ's own ISO writer (J24), for every image (and the scripts that
 # make their own): an absolute path, as the scripts run elsewhere.
@@ -967,7 +973,7 @@ OVMF         = /usr/share/ovmf/OVMF.fd
 # User programs come first: the kernel embeds them (kernel/kernel64/src/programs.rs).
 user64:
 	@echo "Building the user programs..."
-	cd user && cargo build --release
+	cd user && $(USER_CARGO) build --release
 
 # libc.a is built again only when something it is made of is newer than
 # its last build (FILE.stamp): the Rust half (cargo decides that), the C
@@ -986,7 +992,7 @@ replace-if-changed = if cmp -s $(1).new $(1); then rm -f $(1).new; else mv -f $(
 # and copy build/c/name to the disk with tfstool put.
 libc64:
 	@echo "Building the C library..."
-	cd $(LIBC_DIR) && cargo build --release
+	cd $(LIBC_DIR) && $(USER_CARGO) build --release
 ifeq ($(HAVE_CC),yes)
 	@if $(call libc-stale,$(LIBC_A),$(LIBC_RUST_A)); then \
 	    mkdir -p $(C_BIN)/lib/libm $(C_BIN)/lib/musl && \
@@ -1985,6 +1991,10 @@ gdb64-test: build-bootloader user64 mkiso
 # board's firmware would. The image is made from the ELF file by
 # llvm-objcopy (the PC's objcopy does not know AArch64 files).
 KERNEL_A64_TARGET = aarch64-unknown-none-softfloat
+# The programs and libc: hard float (hardfloat-1); the kernel soft, as on
+# the PC - it never touches the FP registers, so it need not save them
+# on entry, only on a switch.
+USER_A64_TARGET   = aarch64-unknown-none
 KERNEL_A64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_A64_TARGET)/release/kernel64
 KERNEL_A64_IMAGE  = $(BUILD_DIR)/aarch64/Image
 # llvm-objcopy, or the newest llvm-objcopy-NN: some systems install it
@@ -2000,7 +2010,7 @@ HAVE_A64     := $(shell command -v qemu-system-aarch64 >/dev/null && [ -n "$(LLV
 USER_A64_BINS := $(filter-out kbd port gs,$(patsubst user/src/bin/%.rs,%,$(wildcard user/src/bin/*.rs)))
 
 user-aarch64:
-	cd user && cargo build --release --target $(KERNEL_A64_TARGET) $(addprefix --bin ,$(USER_A64_BINS))
+	cd user && $(USER_CARGO) build --release --target $(USER_A64_TARGET) $(addprefix --bin ,$(USER_A64_BINS))
 
 # The C library and four C programs, for AArch64: the same sources and
 # the same two halves as libc64 and cprogs64, with the other CPU's
@@ -2009,7 +2019,7 @@ user-aarch64:
 # underneath it. Until AArch64 has a disk the programs are built into
 # its kernel (the c-programs feature) and run by a self-test.
 C_A64_BIN      = $(BUILD_DIR)/c-aarch64
-LIBC_A64_RUST  = $(LIBC_DIR)/target/$(KERNEL_A64_TARGET)/release/libc.a
+LIBC_A64_RUST  = $(LIBC_DIR)/target/$(USER_A64_TARGET)/release/libc.a
 C_A64_PROGRAMS = $(C_PROGRAMS)
 # As TAAJ_CFLAGS. There is no red zone to switch off on this CPU; the
 # floating-point and vector registers are saved per thread here too.
@@ -2025,7 +2035,7 @@ TAAJ_A64_SEGMENTS = --defsym=TAAJ_SEGMENT_SPACING=0x10000
 TAAJ_A64_LDFLAGS = $(TAAJ_LDFLAGS) -z max-page-size=4096 $(TAAJ_A64_SEGMENTS)
 cprogs-aarch64:
 ifeq ($(HAVE_CC),yes)
-	cd $(LIBC_DIR) && cargo build --release --target $(KERNEL_A64_TARGET)
+	cd $(LIBC_DIR) && $(USER_CARGO) build --release --target $(USER_A64_TARGET)
 	@if $(call libc-stale,$(C_A64_BIN)/libc.a,$(LIBC_A64_RUST)); then \
 	    mkdir -p $(C_A64_BIN)/lib/libm/ld128 $(C_A64_BIN)/lib/musl && \
 	    for part in $(LIBC_C_A64); do \
@@ -2064,7 +2074,7 @@ kernel-aarch64: user-aarch64 cprogs-aarch64
 
 # The disk the AArch64 boot test attaches: as the PC's, with the
 # programs compiled for the other CPU.
-A64_USER_BIN  = user/target/$(KERNEL_A64_TARGET)/release
+A64_USER_BIN  = user/target/$(USER_A64_TARGET)/release
 A64_TEST_DISK = $(BUILD_DIR)/aarch64/keys.disk
 aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -3127,7 +3137,7 @@ aarch64-bigmem-test: kernel-aarch64 user-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@clang $(TAAJ_A64_CFLAGS) -c $(BIGMEM_C) -o $(C_A64_BIN)/bigmem.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/bigmem.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/bigmem
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/bigmem-test.sh aarch64 $(KERNEL_A64_IMAGE) $(BIGMEM_A64_LOG).disk $(BIGMEM_A64_LOG) $(C_A64_BIN)/bigmem user/target/$(KERNEL_A64_TARGET)/release/bigobj
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/bigmem-test.sh aarch64 $(KERNEL_A64_IMAGE) $(BIGMEM_A64_LOG).disk $(BIGMEM_A64_LOG) $(C_A64_BIN)/bigmem $(A64_USER_BIN)/bigobj
 	@echo "aarch64-bigmem-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 bigmem boot is not run"
@@ -3143,13 +3153,13 @@ endif
 FUZZ64_LOG    = $(BUILD_DIR)/fuzz64.log
 FUZZ_A64_LOG  = $(BUILD_DIR)/aarch64/fuzz.log
 fuzz64-test: iso64 user64 tfstool-rs
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fuzz-test.sh x86_64 $(ISO64_IMG) $(FUZZ64_LOG).disk $(FUZZ64_LOG) user/target/x86_64-unknown-none/release/fuzz
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fuzz-test.sh x86_64 $(ISO64_IMG) $(FUZZ64_LOG).disk $(FUZZ64_LOG) $(USER_BIN)/fuzz
 	@echo "fuzz64-test passed"
 
 aarch64-fuzz-test: kernel-aarch64 user-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fuzz-test.sh aarch64 $(KERNEL_A64_IMAGE) $(FUZZ_A64_LOG).disk $(FUZZ_A64_LOG) user/target/$(KERNEL_A64_TARGET)/release/fuzz
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fuzz-test.sh aarch64 $(KERNEL_A64_IMAGE) $(FUZZ_A64_LOG).disk $(FUZZ_A64_LOG) $(A64_USER_BIN)/fuzz
 	@echo "aarch64-fuzz-test passed"
 else
 	@echo "NOTE: aarch64-fuzz-test skipped - it needs qemu-system-aarch64"
@@ -3350,7 +3360,7 @@ aarch64-times-test: kernel-aarch64 user-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@clang $(TAAJ_A64_CFLAGS) -c $(TIMES_C) -o $(C_A64_BIN)/times.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/times.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/times
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/times-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TIMES_A64_LOG).disk $(TIMES_A64_LOG) $(C_A64_BIN)/times user/target/$(KERNEL_A64_TARGET)/release/ls
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/times-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TIMES_A64_LOG).disk $(TIMES_A64_LOG) $(C_A64_BIN)/times $(A64_USER_BIN)/ls
 	@echo "aarch64-times-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 times boot is not run"
