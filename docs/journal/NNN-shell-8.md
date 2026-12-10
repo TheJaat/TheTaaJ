@@ -47,3 +47,20 @@ None found.
 ## For the coordinator
 
 - K266 is done: every part is built.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `lineedit`'s host tests: 28 pass. The new `a_prompt_s_variables_expanded_once` checks the word with the host's own POSIX `sh`, as an independent judge of the quoting:
+  - a directory holding `$(echo ran)`, `` `echo ran` ``, `\$X` and `"` is printed as it is;
+  - the template's `$X`, `${Y-none}`, `$(echo cmd)` and `$((1+2))` are expanded, and `\$`, `\?` and `"q"` come out right;
+  - `X` holding `$(echo ran)` is shown, not run;
+  - colours and escapes are as before;
+  - with nothing to expand, the result is the same as `expand_prompt`'s.
+- `shell` builds for x86_64 and AArch64.
+- **Boot tests: for the night:** `boot64-test` and `aarch64-test`. `LANGUAGE_KEYS` now types:
+  - `PS1='[$x:$((2+3))]> '`, which must log the prompt `[inner:5]> ` (`x` is the language test's `$(echo inner)`);
+  - `x='$(echo no)'`, which must log `[$(echo no):5]> `, not run;
+  - `unset PS1`.
+  These are two new `EXPECT_LANGUAGE` patterns.
