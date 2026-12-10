@@ -463,6 +463,8 @@ impl Driver {
     /// The undriven ports idle long enough: their links put into U3.
     fn suspend_due(&mut self) {
         let now = taaj::ticks();
+        // At most 8 a pass (no allocation here); any more are due still
+        // and taken at the next pass, a moment later.
         let mut due = [0u8; 8];
         let mut n = 0;
         for port in self.idle.due(now, self.suspend_after) {

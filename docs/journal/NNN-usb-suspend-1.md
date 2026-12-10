@@ -33,7 +33,9 @@ Here the split is the coordinator's: **the policy is in `power`, the mechanism i
 - **`init`:** the `usb.power.tx` pair, named `usb.power.rx` and `usb.power.tx`, kept by keeper.
 - **`usb.service`:** `grant usb.power.rx receive`, the eighth handle. That line waits for TheJat-WSL's yes in the mailbox, as service files may count as theirs.
 
-**Nothing is suspended on this branch alone.** Power's side (`power-usb-1`, on the power stack) sends the policy, and until it comes the bus suspends nothing.
+**Nothing is suspended on this branch alone: selective suspend stays off until `power-usb-1` is merged too.** That branch, on the power stack, has `power.service`'s `grant usb.power.tx send` and power's sending, and until a policy comes the bus suspends nothing.
+
+`suspend_due` takes at most 8 due ports a pass, with no allocation in the loop. Any more stay due and are taken at the next pass, a moment later. Track E checked this branch and found nothing to change.
 
 **Why only unclaimed devices:**
 - **No resume path is needed:**
