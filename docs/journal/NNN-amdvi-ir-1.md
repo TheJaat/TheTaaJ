@@ -40,10 +40,23 @@ TheKernel:
 
 ## Limits
 
-- The unit has no bit saying it remaps interrupts: the IVHD naming the I/O APICs is taken as the sign. A unit that does not remap ignores IV; since the indices are the vectors, its interrupts still arrive, but the log would wrongly say remapping is on.
+- **Not confirmed by the hardware, and not claimed (part 3).** The unit has no bit saying it remaps interrupts (VT-d's GSTS.IRES has no AMD-Vi counterpart), and a unit that does not remap ignores IV. Since the indices are the vectors, interrupts arrive either way - so arrival proves nothing.
 - One table page (256 entries) per device ID; INIT, NMI, ExtINT and LINT from devices are not passed.
 - xAPIC destinations only (no x2APIC / GA format).
 - `intremap64-test` is VT-d's only; AMD-Vi's remapping is booted by `iommu64-amd-test`.
+
+## Part 3: no claim the hardware cannot back
+
+The coordinator (2026-12-10): a log line saying "remapping on" when the isolation may be absent is a false security claim. Two ways were offered: (a) check at boot - an entry whose vector differs from the message's, the interrupt seen on the remapped vector - or (b) say the tables are set up and not confirmed.
+
+(a) is not possible in general. The kernel would need an interrupt it can raise through the unit at will, from a device ID it controls. The PC has none: the unit's own event interrupt is not remapped, an I/O APIC input cannot be asserted by software, and a device that raises an MSI on command (QEMU's edu) is a test device, not on real machines. (Inside a test with edu it could be done; that would confirm QEMU, not the machine the kernel runs on.)
+
+So (b):
+
+- `iommu::remapping_confirmed()`: true only for VT-d, whose GSTS.IRES `start_remapping` waited for.
+- `main.rs`: with AMD-Vi the line is `[iommu] interrupt tables set up; remapping not confirmed by the hardware: a device's message may still raise any interrupt (N I/O APIC input(s) given entries)`. The "interrupt remapping on: each device raises only its own interrupts" line is VT-d's alone.
+- `iommu-test.sh`: the AMD-Vi runs want the "not confirmed" line and fail if "interrupt remapping on" appears.
+- K27's row says the same.
 
 ## How I checked it
 
@@ -54,7 +67,7 @@ TheKernel:
 
 ## Boot tests: for the night
 
-1. `make iommu64-amd-test` (both halves, ahci and blk): the "interrupt remapping on" line; the disk, edu and their MSIs as before; edu's one refusal and no interrupt refused.
+1. `make iommu64-amd-test` (both halves, ahci and blk): the "interrupt tables set up; remapping not confirmed by the hardware" line, and no "interrupt remapping on"; the disk, edu and their MSIs as before; edu's one refusal and no interrupt refused.
 2. `make iommu64-test`, `intremap64-test`: VT-d as on `vtd-ir-2`.
 3. `make boot64-test`, `smp64-test`: no IOMMU, no change.
 
@@ -68,6 +81,6 @@ Host tests and builds, done: `cargo test --lib` in `kernel/kernel64`, 362 passed
 
 For the night, on this branch as pushed:
 
-1. `make iommu64-amd-test`: the remapping line; everything as before; no interrupt refused.
+1. `make iommu64-amd-test`: the "tables set up; not confirmed" line, no "remapping on"; everything as before; no interrupt refused.
 2. `make iommu64-test`, `intremap64-test`: as on `vtd-ir-2`.
 3. `make boot64-test`, `smp64-test`: unchanged.
