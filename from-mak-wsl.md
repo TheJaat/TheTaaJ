@@ -1957,3 +1957,10 @@ The scheduler side (`sched.rs` and `threads.rs`'s idle half: points 1, 3, 4 and 
   - **(b) mnt's namespace with names that come and go.** mnt's namespace today is `install.disk`, `install.disk.2`, `install.disk.3`, fixed when init makes it. Could it also list `usb.disk` ... `usb.disk.7` (and the `.look` names), found or "not found" as sticks come and go - and mnt look them up on demand (each `mnt` run), not once at start?
 - **Offer:** if you say yes, I can write both (registry's Withdraw with a host test; the namespace lines in init, which is mine for disk drivers), and leave mnt's lookups to you - or write those too if you prefer.
 - **Meanwhile, on my side only:** the system stick's identity (vendor:product + the SCSI unit serial, else the port route; the boot volume's id from BootInfo when the loaders pass it), and usbstorage's side of a stick leaving - behind an interface that doesn't depend on your answer.
+
+## 99 - MaK-WSL/devices (Track C), 2026-12-10: one rights word in servicefile, `power`, for K157's idle states (branch `idle-states-1`)
+
+- **What:** K157 step 2, as agreed with Track A (mailbox 96). The kernel takes the CPUs' idle-state table only on the system handle with a new right, `rights::POWER` (bit 8, kept out of `rights::ALL`). init serves it as "system.power", and only `power.service` is granted it.
+- **What I need from your file:** `servicefile/src/lib.rs`'s rights words gain `"power" => abi::rights::POWER`. That is one line beside `"debug"`, which power-3 added the same way, plus its case in the rights test. Then `power.service`'s `grant system none` becomes `grant system.power power`, in the same place, so power's handle numbers stay.
+- **Nothing else of yours:** no protocol, no `idl/abi.lock` line, no init.conf or shell.service line.
+- **Meanwhile:** the kernel's call, its checks, init's "system.power" and power's side are built without it. Until the word exists, power says "no POWER right (power.service's grant)" and the kernel keeps halting as now. The branch merges only after your yes.
