@@ -1737,6 +1737,9 @@ libc-test:
 	@# The images imaged keeps (shlib-2): by content, bounded, oldest out.
 	rustc --edition 2021 --test user/src/bin/imaged/cache.rs -o $(LIBC_DIR)/target/imaged-cache-test
 	$(LIBC_DIR)/target/imaged-cache-test
+	@# Which pages of an image are a library's own, shared (spawn-5).
+	rustc --edition 2021 -O --test user/src/bin/imaged/share.rs -o $(LIBC_DIR)/target/imaged-share-test
+	$(LIBC_DIR)/target/imaged-share-test
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(LIBC_DIR)/target/host
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include $(FORMAT_RENAMED) \

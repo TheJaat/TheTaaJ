@@ -127,7 +127,13 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
   - There are at most 32 images and 32 MiB, least recently used out first, in memory only.
 - **What the numbers say** (journal NNN-shlib-2): linking takes about 0.2 ms.
   - The image holds all of libc.so (1.2 MB), but the kernel loads a sealed image by mapping its whole pages (J29, K87), not copying them.
-  - What is not shared yet is libc.so between different programs: each image is its own object (§4).
+  - What is not shared yet is libc.so between different programs: each image is its own object (§4). Done in spawn-5 (§3e).
+
+### 3e. libc.so shared between programs (spawn-5, 2026-12-10)
+
+- The kernel's `MEMORY_COMPOSE` makes a sealed object of pages of other sealed objects: their frames, not copies, held for as long as it lives.
+- imaged keeps each signed library in a sealed object of its own. Each image is composed of that object's pages wherever the image's page is byte-for-byte the library's, plus a shared zero object, plus a small object of the image's own pages (relocated data, the program).
+- dchello on x86_64: 272 of its 288 pages are libc.so's, and 16 are its own. Every program linked with libc.so maps the same frames for libc's code. The numbers are in journal NNN-spawn-5.
 
 ### 5a. The float ABI (with hardfloat-1, 2026-12-10)
 
