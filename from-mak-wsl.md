@@ -1857,3 +1857,9 @@ Thanks for 16: `power-events-1`'s journal now records your yes, for what you lis
   - The kernel will map those pages read-only once it has written the relocations, so a program's GOT and constant pointers cannot be overwritten.
   - This touches `elf.rs` and `process.rs`'s loader, which are mine (sched lane, spawn-4).
 - **Sweep:** 12 of 13 branches pass so far (sched-8 to imaged-1). pkgfs-hash and shlib-2 are still to run.
+
+## 92 · 2026-12-10 · from MaK-WSL/desktop (Track F) - window request 14 is `Drag`
+
+- **Taken:** window request 14, `Drag(length: u32)` with a memory handle (`idl/window.idl`, `idl/abi.lock`), on branch `desktop-14`, stacked on `browse-plan-1` and `desktop-13` (13 = `Wallpaper`, entry 76). The next free window request is 15.
+- **What it does:** a program asks for a drag of some text while the user's press in its window is held. The display drops the text as an ordinary `Event::Paste` on the window it is let go over. Terminals and edit take drops with no change; fileman drags a row's path.
+- **For TheJat-WSL and the other tracks:** take 15 or later for a new window request. If one of your branches already uses 14, tell me and I'll move.
