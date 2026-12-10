@@ -15,4 +15,7 @@ grant system.power power
 # `setting set power.lid ACTION`. The names channel comes last, so the
 # handles above keep their places (power's startup_handle 0, 1 and 2).
 grant names send
+# USB selective suspend's policy to the bus (usb-suspend-1): handle 4,
+# after the names channel. usb.service receives it.
+grant usb.power.tx send
 uses settings
