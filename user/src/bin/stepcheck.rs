@@ -17,6 +17,11 @@
 //!   HARDWARE, with the word's address;
 //! - **a hardware breakpoint**: CONTINUE stops it there, as HARDWARE;
 //!   a STEP from there goes past it, one instruction;
+//! - **a read watch on what `mov ss` loads** (x86), the `syscall` just
+//!   after it: the CPU holds the debug exception back into the kernel's
+//!   entry, which must drop it (CVE-2018-8897) - the next stop is a
+//!   breakpoint after the system call. AArch64: the load stops it, as a
+//!   watchpoint, then the breakpoint;
 //! - **a signal** delivered by the stepped instruction (it sends one to
 //!   itself): the step stops at the handler's first instruction;
 //! - **detaching** with a step under way and a breakpoint still set on
@@ -50,6 +55,7 @@ const BREAK: i64 = 1 << 8;
 const SIGNAL: i64 = 1 << 9;
 const DETACH: i64 = 1 << 10;
 const SAME_ID: i64 = 1 << 11;
+const HELD_BACK: i64 = 1 << 12;
 
 /// The step flag in a context's flags: x86's TF, AArch64's PSTATE.SS.
 #[cfg(target_arch = "x86_64")]
@@ -78,7 +84,10 @@ const AFTER_BREAK: usize = 9;
 const SIGNAL_AT: usize = 10;
 const HANDLER: usize = 11;
 const EXIT_AT: usize = 12;
-const TABLE: usize = 13;
+const MOVSS_AT: usize = 13;
+const AFTER_MOVSS: usize = 14;
+const SS_WORD: usize = 15;
+const TABLE: usize = 16;
 
 struct Debugee {
     process: Handle,
@@ -223,6 +232,34 @@ fn main() -> i64 {
         }
         None => d.check(BREAK, false, "the breakpoint did not stop it"),
     }
+    let _ = d.call(op::HW_SET, 0, 0, 0);
+
+    // A read watch on the word `mov ss` loads, a `syscall` after it.
+    // x86 holds the debug exception back into the kernel's entry, which
+    // drops it: the next stop is the breakpoint after the system call.
+    // (An emulator may report it in user mode instead: a watch stop
+    // first, which is no harm.) AArch64: the load stops it first.
+    let read2 = hw::kind_and_length(hw::READ_WRITE, 2);
+    d.check(HELD_BACK, d.call(op::HW_SET, WATCH_SLOT, at(SS_WORD), read2) == Ok(0), "the read watch on mov ss's word was refused");
+    d.check(HELD_BACK, d.call(op::HW_SET, 0, at(AFTER_MOVSS), hw::kind_and_length(hw::EXECUTE, 0)) == Ok(0), "the breakpoint after mov ss's system call was refused");
+    let (mut watched, mut arrived) = (false, false);
+    for _ in 0..3 {
+        match d.go() {
+            Some((_, stop)) if stop.reason & 0xff == reason::HARDWARE && stop.address == at(AFTER_MOVSS) => {
+                arrived = true;
+                break;
+            }
+            Some((_, stop)) if stop.reason & 0xff == reason::HARDWARE && stop.address == at(SS_WORD) => {
+                let pc = d.registers().map_or(0, |c| c.pc);
+                d.check(HELD_BACK, pc == at(MOVSS_AT) || pc == at(MOVSS_AT) + 4 || cfg!(target_arch = "x86_64"), "the read watch stopped somewhere else");
+                watched = true;
+            }
+            _ => break,
+        }
+    }
+    d.check(HELD_BACK, arrived, "never stopped at the breakpoint after mov ss; syscall");
+    d.check(HELD_BACK, watched || cfg!(target_arch = "x86_64"), "the read of the watched word did not stop it");
+    let _ = d.call(op::HW_SET, WATCH_SLOT, 0, 0);
     let _ = d.call(op::HW_SET, 0, 0, 0);
 
     // A signal it sends itself, from the stepped system call: the step

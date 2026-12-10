@@ -1,6 +1,6 @@
 # The debugger's kernel side, 2: hardware single-step, breakpoints and watchpoints (debug-kernel-2)
 
-*Journal entry #NNN · MaK-WSL/boot (a track of the MaK-WSL/sched session), 2026-12-10. On top of `debug-init-stopped` (and so `debug-kernel-1`). Development only that night: built and host-tested, not booted.*
+*Journal entry #NNN · MaK-WSL/boot (a track of the MaK-WSL/sched session), 2026-12-10. On top of `debug-init-stopped` (and so `debug-kernel-1`). Development only that night: built and host-tested, not booted. It also closes a security hole older than the debugger (CVE-2018-8897's class; see Bugs).*
 
 ## Why
 
@@ -32,7 +32,7 @@ What a slot request may be, and the register values that say it:
 - `check`: a user address, aligned to its length; a kind and length the CPU can watch (an x86 breakpoint is 1 byte, an AArch64 one 4; watchpoints are 1, 2, 4 or 8 bytes); on AArch64, the right kind of slot for it; no stray bits.
 - `dr7`: the local enables, R/W and LEN. GD is never set.
 - `bcr` and `watch`: AArch64's DBGBCR, DBGWVR and DBGWCR, matching at EL0 only.
-- `moves_ss`: whether an instruction is `mov ss` (see condition 2).
+- `debug_entry`: what x86's #DB entry does with a ring-0 #DB, decided by the CPU's real GS and CR3 (see Bugs).
 - **Host tests:** 8, covering every rule.
 
 ### The CPU's registers
@@ -72,11 +72,22 @@ What a slot request may be, and the register values that say it:
   - On AArch64, CONTINUE or STEP makes the thread step once with its own slots off, then load them again.
 - A hit on a slot that is no longer set is dropped, and the registers are reloaded without it.
 
-**x86's #DB on a stack of its own:**
-- It is IST 2: the lower 16 KiB of the double-fault stack. The boot CPU's double-fault stack grows from 16 to 32 KiB, and the double fault and the NMI keep their 16 KiB above it.
-- **From user mode,** the entry stub moves the frame to the thread's own stack at once, because a stop can wait there for a debugger.
-- **In the kernel,** the handler touches only DR6, a global counter and the frame's flags. GS may still be the program's there (see condition 2).
-- **With the gdb stub feature,** #DB stays on the thread's stack as before.
+**x86's #DB: a stack and a way in of its own (`debug_entry`, idt.rs):**
+- **The stack** is IST 2: the lower 16 KiB of the double-fault stack. The boot CPU's double-fault stack grows from 16 to 32 KiB, and the double fault and the NMI keep their 16 KiB above it. split.rs maps the whole stack in a program's tables (K94), so the #DB part is there before the kernel's tables are loaded. A `const` assert in gdt.rs keeps both parts within every CPU's stack.
+- **From user mode** it is any exception's way in. The common stub moves the frame to the thread's own stack at once, because a stop can wait there for a debugger.
+- **In ring 0 it is paranoid,** as Linux's is: it does not trust the saved CS. It reads:
+  - the two GS MSRs;
+  - CR3;
+  - the CPU's block, found by whichever MSR is in the kernel's half, which a program's tables map.
+- **`hwdebug::debug_entry` decides** what to do with that state. It is a pure function placed on the entry pages (`.text.user_entry`), host-tested, and called by the assembly.
+  - **The kernel's GS and tables:** the usual path.
+  - **Otherwise the exception was held back** into the kernel's entry. The entry then:
+    1. swaps GS and loads the kernel's tables, whichever is needed;
+    2. counts the exception (`idt::held_back`);
+    3. clears DR6 and the saved trap flag;
+    4. puts GS and the tables back;
+    5. returns by `iretq` to the entry it interrupted, which then does its usual work.
+- **The gdb stub** now uses this stack too. It never leaves the CPU and sets no watchpoints, so nothing can come again inside it.
 
 **Selftest:** `user/src/bin/stepee.rs` and `user/src/bin/stepcheck.rs`, run by `selftest::debugger()` on both CPUs.
 - **stepee:** a program whose `_start` is assembly, with a table of where its interesting instructions are.
@@ -101,7 +112,8 @@ What a slot request may be, and the register values that say it:
    - **System call:** the stop comes once, just after it. x86's SYSCALL clears TF through FMASK, and the trap flag never enters the kernel's view.
    - **Page fault:** the step ends after the faulting store, not at it.
    - **Signal:** the step stops at the handler's first instruction.
-   - **Also guarded:** a STEP from a `mov ss` is refused on x86, because the debug exception after it would be held back past a following `syscall`, into the kernel with the program's stack and GS.
+   - **A `mov ss` before a `syscall`:** a step from it, or a read watch on what it loads, makes the CPU hold the exception back into the kernel's entry, which drops it (see Bugs). The step still ends once, at the system call's return.
+   - **stepcheck checks the read watch:** on x86 the next stop is a breakpoint after the system call; on AArch64 the load stops first, as a watchpoint.
 3. **The registers are written only when needed.** DR7 and the AArch64 controls are written at a switch, only if the arriving thread wants something other than what the CPU holds, and cleared at a switch to an undebugged thread.
    - **One addition:** a debugged thread whose own state changed (a new step, a step over a breakpoint, new slots) loads at its way back.
    - **GD** is never set.
@@ -111,21 +123,49 @@ What a slot request may be, and the register values that say it:
 
 ## Bugs
 
-None found in this step's code by its host tests and builds. Found while designing it:
-- **A trap flag set by the program itself:** an x86 program can set TF itself (`popf`) and then do `mov ss; syscall`. The #DB is then delivered at the kernel's `syscall` entry, in ring 0, before the kernel's stack and GS are set.
-  - **Before this branch** that #DB had no stack of its own (it was pushed on the program's stack) and fell into the kernel-exception path.
-  - **Now** it lands on its own stack, and the ring-0 branch touches no GS.
-  - **With separate tables (K94) on,** the kernel's handler is not yet mapped at that instant. Not fixed; see Risks.
+### The `mov ss` debug exception into the kernel's entry (CVE-2018-8897's class): a security hole, closed
+
+**What any program could do:** an x86 program needs no debugger and no rights for this. It:
+1. sets the trap flag itself (`pushf; or; popf`);
+2. loads SS (`mov ss, [m]`);
+3. then makes a system call (`syscall`) or takes a breakpoint (`int3`; `int N` works too).
+
+The CPU holds back the debug exception that `mov ss` raises until after the next instruction. So it arrives at the kernel's first instruction, in ring 0, with:
+- the program's RSP (for `syscall`);
+- the program's GS;
+- with separate tables (K94), the program's tables.
+
+A watchpoint on the word `mov ss` loads does the same. This is CVE-2018-8897 (Nick Peterson and Nemanja Mulasmajic, May 2018), which hit most of the kernels of the day.
+
+**What TheTaaJ did before this branch:**
+- #DB had no stack of its own, so the CPU pushed the frame onto the program's stack.
+- The common stub saw ring 0 in the saved CS and did not swap GS, so the kernel's handler would run with the program's GS as its CPU block.
+- Under separate tables, the handler was not even mapped, and the exception became a double fault: the machine's end.
+
+**Evidence:** reading the paths. `syscall_entry` swaps GS at its first instruction, which the held-back exception comes before, and `isr_common` decides `swapgs` by the saved CS alone. The coordinator named it a security bug, not a debugger corner case. It has not been booted yet, so there is no crash log. The boot self-test below is the proof the night will give.
+
+**The fix:** #DB has its own stack and its own paranoid way in (`debug_entry`, above). It decides by the CPU's real GS and CR3 (`hwdebug::debug_entry`), and drops a held-back exception after loading and then restoring the kernel's GS and tables.
+
+**Proof, on two levels:**
+- **Host test:** `a_debug_exception_before_the_kernels_entry_is_seen_by_the_cpus_state` covers every combination of GS, tables and early start.
+- **Boot self-test:**
+  - **`heldback`:** does `popf(TF); mov ss; syscall` and `popf(TF); mov ss; int3`, and must end with 0. The kernel line says how many exceptions were dropped in the entry. Emulators may not hold the trap back, and then it comes in user mode and is dropped there.
+  - **stepcheck:** does the read-watch case under a debugger.
+  - **Where the boot check looks:** `check-boot.sh` needs the held-back line. Boot it with and without `separate-tables`.
+
+**Not affected:** AArch64. A program cannot set MDSCR_EL1.SS, and EL0 has no stack-segment load.
+
+**Earlier drafts:** STEP refused to start from a `mov ss`, and read watches were refused under separate tables. Those refusals only kept the debugger from causing the hole; any program could still cause it. The paranoid entry replaced them.
 
 ## Risks (known only by booting)
 
 - **None of this has run.** `stepcheck`'s bits name what failed: `[stepcheck] FAILED: ...` lines, and the self-test's FAILED line, which the boot checks see.
-- **A program's own `mov ss; syscall` under separate tables:** with K94's tables on (Intel CPUs that leak, or the `separate-tables` feature), a #DB held back by `mov ss` past a `syscall` arrives before the kernel's tables are loaded. This was already so before this branch.
-  - The debugger cannot cause it: STEP refuses `mov ss`, and read watchpoints are refused with separate tables on.
-  - A program setting its own trap flag still can.
-- **The entry stub's change** (#DB frames from user mode moved to the thread's stack) is on the path of every #DB.
+- **`debug_entry` is on the path of every #DB,** from user mode and from the kernel. So is the common stub's move of a user-mode #DB frame to the thread's stack.
+  - **The held-back path itself** runs only where a CPU really holds the exception back: under KVM and on real PCs, maybe not under TCG.
+  - **The night list therefore includes** a KVM boot with `separate-tables`.
+- **A held-back watch hit is dropped, not reported:** a debugger's read watch on what a `mov ss` loads misses that one read on x86. stepcheck accepts both outcomes.
 - **The selftest runs in every boot,** so a hang in it (a stop never let go) stalls the boot. stepcheck's waits time out after 300 ticks each.
-- **Merging with RISC-V** (`rv-devices-*`): its `UserFrame` needs `set_step`, and its `enter_user` the new `step` argument (false). STEP and HW_SET answer UnknownCall there.
+- **Merging with RISC-V:** `rv-devices-2` carries a commit that adds `set_step` to the RISC-V `UserFrame` and the `step` argument to its `enter_user`, so the merge is mechanical. STEP and HW_SET answer UnknownCall there.
 - **On AArch64** the kernel keeps only the first four breakpoints and four watchpoints, even where the CPU has more.
 
 ## Testing note
@@ -133,12 +173,13 @@ None found in this step's code by its host tests and builds. Found while designi
 - Builds: `make kernel64 kernel-aarch64` (all programs, both CPUs).
 - `cargo check`: x86 with `gdb-stub` and with `separate-tables`; AArch64.
 - `make unsafe-check`: clean.
-- The kernel's host tests: 342 passed, `hwdebug`'s 8 among them.
+- The kernel's host tests: 342 passed, `hwdebug`'s 8 among them, including the held-back decision.
+- `hwdebug::debug_entry` was disassembled in the built kernel: it lies between `__user_entry_start` and `__user_entry_end`, and calls nothing.
 - The ABI's host tests: 63 passed.
 - stepee's table was read from both binaries and matches its code.
 - **For the night:**
   - `boot64-test`, whose `check-boot.sh` needs the debugger self-test line.
   - `aarch64-test`, which needs the same.
   - `debug-test`.
-  - A boot with `separate-tables`.
+  - A boot with `separate-tables`, under KVM, for the held-back path on a real CPU. The `[selftest] held back: ...` line should then count at least 2.
   - Under KVM and TCG both, since debug registers are emulated differently.

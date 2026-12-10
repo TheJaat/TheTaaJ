@@ -17,6 +17,11 @@
 //!  10 signal      the `signal_send(SELF, SIGUSR1)`'s system call
 //!  11 handler     the signal's handler: straight back (signal_return)
 //!  12 exit        the exit, with 0
+//!  13 movss       x86: `mov ss` from `ss_word`, then a yield's
+//!                 `syscall`; AArch64: a load of it, then the `svc`
+//!  14 after it    (after the system call)
+//!  15 ss_word     the word (data): a read watch on it is held back by
+//!                 x86 past the `syscall` (CVE-2018-8897)
 //!
 //! Run by itself it just does all that and exits with 0.
 
@@ -49,8 +54,15 @@ _start:
     .quad   18f - .
     .quad   19f - .
     .quad   20f - .
+    .quad   21f - .
+    .quad   22f - .
+    .quad   stepee_ss - .
 1:
 2:  nop
+    // The stack segment, for `mov ss` at 21 (stored now, before any
+    // watch is set on it).
+    mov     ax, ss
+    mov     word ptr [rip + stepee_ss], ax
     // signal_setup(handler, caught = SIGUSR1, ignored = 0, on_stack = 0)
     lea     rdi, [rip + 19f]
     mov     esi, 1 << 10
@@ -69,6 +81,10 @@ _start:
 15: nop
 16: nop
 17: nop
+    mov     eax, 2                  // yield
+21: mov     ss, word ptr [rip + stepee_ss]
+    syscall
+22: nop
     mov     rdi, -1                 // signal::SELF
     mov     esi, 10                 // SIGUSR1
     mov     eax, 36                 // signal_send
@@ -87,6 +103,9 @@ _start:
     .balign 8
     .global stepee_watched
 stepee_watched:
+    .quad   0
+    .global stepee_ss
+stepee_ss:
     .quad   0
 "#
 );
@@ -113,6 +132,9 @@ _start:
     .quad   18f - .
     .quad   19f - .
     .quad   20f - .
+    .quad   21f - .
+    .quad   22f - .
+    .quad   stepee_ss - .
 1:
 2:  nop
     // signal_setup(handler, caught = SIGUSR1, ignored = 0, on_stack = 0)
@@ -137,6 +159,12 @@ _start:
 15: nop
 16: nop
 17: nop
+    adrp    x13, stepee_ss
+    add     x13, x13, :lo12:stepee_ss
+    mov     x8, #2                  // yield
+21: ldrh    w14, [x13]
+    svc     #0
+22: nop
     mov     x0, #-1                 // signal::SELF
     mov     x1, #10                 // SIGUSR1
     mov     x8, #36                 // signal_send
@@ -155,6 +183,9 @@ _start:
     .balign 8
     .global stepee_watched
 stepee_watched:
+    .quad   0
+    .global stepee_ss
+stepee_ss:
     .quad   0
 "#
 );
