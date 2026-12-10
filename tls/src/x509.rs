@@ -1,8 +1,16 @@
-//! Certificates (RFC 5280), as far as TLS needs them here: those with
-//! Ed25519 keys and Ed25519 signatures (RFC 8410), read from DER, and a
-//! chain of them checked up to a trust anchor - each signature, each
-//! validity, each issuer a CA allowed to be one, and the name the client
-//! asked for among the leaf's subject alternative names.
+//! Certificates (RFC 5280), as far as TLS needs them here, read from DER,
+//! and a chain of them checked up to a trust anchor - each signature,
+//! each validity, each issuer a CA allowed to be one, and the name the
+//! client asked for among the leaf's subject alternative names.
+//!
+//! The keys and signatures of the public web (tls-2):
+//!   - keys: Ed25519 (RFC 8410), ECDSA on P-256 and P-384 (RFC 5480,
+//!     uncompressed points only), RSA of 2048 to 4096 bits (RFC 8017);
+//!   - signatures: Ed25519, ECDSA with SHA-256, -384 or -512 (RFC 5758),
+//!     RSA PKCS #1 v1.5 with SHA-256, -384 or -512 (RFC 4055); RSA-PSS
+//!     only in TLS's CertificateVerify, not in certificates.
+//! SHA-1 and MD5 signatures, RSA under 2048 bits and other curves are
+//! refused (UnsupportedCertificate).
 //!
 //! What is not understood is refused, not passed over: another key or
 //! signature algorithm (UnsupportedCertificate), an extension marked
@@ -11,12 +19,30 @@
 //! than one byte (BadCertificate).
 
 use alloc::vec::Vec;
+use crypto::rsa::Digest;
 use crypto::Suite;
 
 use crate::Alert;
 
 /// Ed25519's object identifier, 1.3.101.112.
 const ED25519: &[u8] = &[0x2B, 0x65, 0x70];
+/// rsaEncryption, 1.2.840.113549.1.1.1, and sha256-, sha384- and
+/// sha512WithRSAEncryption (1.1.11, 12, 13).
+const RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+const RSA_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
+const RSA_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C];
+const RSA_SHA512: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D];
+/// id-ecPublicKey, 1.2.840.10045.2.1; the curves prime256v1
+/// (1.2.840.10045.3.1.7) and secp384r1 (1.3.132.0.34); ecdsa-with-SHA256,
+/// -384, -512 (1.2.840.10045.4.3.2, 3, 4).
+const EC: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+const P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+const P384: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
+const ECDSA_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+const ECDSA_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
+const ECDSA_SHA512: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04];
+/// DER's NULL: RSA's AlgorithmIdentifiers have it as their parameters.
+const NULL: &[u8] = &[0x05, 0x00];
 const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
 const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
 const KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x0F];
@@ -115,15 +141,133 @@ impl<'a> Der<'a> {
     }
 }
 
-/// An AlgorithmIdentifier that must be Ed25519's: the OID and no
-/// parameters (RFC 8410, 3).
-fn ed25519_algorithm(contents: &[u8]) -> Result<(), Alert> {
+/// A signature's algorithm: who checks it, over which hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Algorithm {
+    Ed25519,
+    /// ECDSA; the curve is the key's.
+    Ecdsa(Digest),
+    /// RSA PKCS #1 v1.5 (certificates).
+    RsaPkcs1(Digest),
+    /// RSA-PSS with MGF1 over the same hash and a salt as long (TLS 1.3's
+    /// `rsa_pss_rsae_*`, in CertificateVerify only).
+    RsaPss(Digest),
+}
+
+/// A public key from a certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublicKey {
+    Ed25519([u8; 32]),
+    /// x || y.
+    P256([u8; 64]),
+    P384([u8; 96]),
+    /// The modulus and exponent, big-endian, without sign bytes.
+    Rsa { modulus: Vec<u8>, exponent: Vec<u8> },
+}
+
+/// Whether `signature` by `key` over `message` checks with `algorithm`.
+/// A key and an algorithm that do not go together do not check.
+pub fn verify<S: Suite>(key: &PublicKey, algorithm: Algorithm, message: &[u8], signature: &[u8]) -> bool {
+    let hashed = |digest: Digest| digest.hash(message);
+    match (key, algorithm) {
+        (PublicKey::Ed25519(key), Algorithm::Ed25519) => signature.try_into().is_ok_and(|signature| S::ed25519_verify(key, message, signature).is_ok()),
+        (PublicKey::P256(key), Algorithm::Ecdsa(digest)) => S::ecdsa_p256_verify(key, &hashed(digest)[..digest.length()], signature).is_ok(),
+        (PublicKey::P384(key), Algorithm::Ecdsa(digest)) => S::ecdsa_p384_verify(key, &hashed(digest)[..digest.length()], signature).is_ok(),
+        (PublicKey::Rsa { modulus, exponent }, Algorithm::RsaPkcs1(digest)) => S::rsa_pkcs1_verify(modulus, exponent, digest, &hashed(digest)[..digest.length()], signature).is_ok(),
+        (PublicKey::Rsa { modulus, exponent }, Algorithm::RsaPss(digest)) => S::rsa_pss_verify(modulus, exponent, digest, &hashed(digest)[..digest.length()], signature).is_ok(),
+        _ => false,
+    }
+}
+
+/// A certificate's signatureAlgorithm: Ed25519 with no parameters (RFC
+/// 8410, 3), ECDSA with none (RFC 5758, 3.2), RSA PKCS #1 v1.5 with NULL
+/// (RFC 4055, 5). Anything else - SHA-1, MD5, PSS in a certificate - is
+/// UnsupportedCertificate.
+fn signature_algorithm(contents: &[u8]) -> Result<Algorithm, Alert> {
     let mut der = Der::new(contents);
     let (oid, _) = der.expect(OID)?;
-    if oid != ED25519 || !der.is_empty() {
-        return Err(Alert::UnsupportedCertificate);
+    let parameters = der.bytes;
+    let (algorithm, null) = match oid {
+        ED25519 => (Algorithm::Ed25519, false),
+        ECDSA_SHA256 => (Algorithm::Ecdsa(Digest::Sha256), false),
+        ECDSA_SHA384 => (Algorithm::Ecdsa(Digest::Sha384), false),
+        ECDSA_SHA512 => (Algorithm::Ecdsa(Digest::Sha512), false),
+        RSA_SHA256 => (Algorithm::RsaPkcs1(Digest::Sha256), true),
+        RSA_SHA384 => (Algorithm::RsaPkcs1(Digest::Sha384), true),
+        RSA_SHA512 => (Algorithm::RsaPkcs1(Digest::Sha512), true),
+        _ => return Err(Alert::UnsupportedCertificate),
+    };
+    let expected: &[u8] = if null { NULL } else { &[] };
+    if parameters != expected {
+        return Err(Alert::BadCertificate);
     }
-    Ok(())
+    Ok(algorithm)
+}
+
+/// A DER INTEGER that must be positive: its value's bytes, without the
+/// sign byte (and refused if that byte was not needed).
+fn positive(contents: &[u8]) -> Result<&[u8], Alert> {
+    match contents {
+        [] => Err(Alert::BadCertificate),
+        [first, ..] if first & 0x80 != 0 => Err(Alert::BadCertificate),
+        [0, second, ..] if second & 0x80 == 0 => Err(Alert::BadCertificate),
+        [0, rest @ ..] if !rest.is_empty() => Ok(rest),
+        _ => Ok(contents),
+    }
+}
+
+/// A SubjectPublicKeyInfo's key, from its algorithm and its BIT STRING.
+fn public_key(algorithm: &[u8], bits: &[u8]) -> Result<PublicKey, Alert> {
+    let mut der = Der::new(algorithm);
+    let (oid, _) = der.expect(OID)?;
+    let key = whole_bits(bits)?;
+    let bad = Alert::BadCertificate;
+    match oid {
+        ED25519 => {
+            der.end()?;
+            Ok(PublicKey::Ed25519(key.try_into().map_err(|_| bad)?))
+        }
+        RSA => {
+            if der.bytes != NULL {
+                return Err(bad);
+            }
+            // RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+            let mut outer = Der::new(key);
+            let (sequence, _) = outer.expect(SEQUENCE)?;
+            outer.end()?;
+            let mut integers = Der::new(sequence);
+            let modulus = positive(integers.expect(INTEGER)?.0)?;
+            let exponent = positive(integers.expect(INTEGER)?.0)?;
+            integers.end()?;
+            // 2048 to 4096 bits, odd, a small odd exponent: else refused.
+            crypto::rsa::PublicKey::check(modulus, exponent).map_err(|_| Alert::UnsupportedCertificate)?;
+            Ok(PublicKey::Rsa { modulus: modulus.to_vec(), exponent: exponent.to_vec() })
+        }
+        EC => {
+            let (curve, _) = der.expect(OID)?;
+            der.end()?;
+            // Uncompressed points only (RFC 5480, 2.2: compressed ones are
+            // allowed, and nobody sends them).
+            let (&form, point) = key.split_first().ok_or(bad)?;
+            if form != 0x04 {
+                return Err(Alert::UnsupportedCertificate);
+            }
+            match curve {
+                P256 => {
+                    let point: [u8; 64] = point.try_into().map_err(|_| bad)?;
+                    crypto::p256::EcPoint::from_bytes(&point).ok_or(bad)?;
+                    Ok(PublicKey::P256(point))
+                }
+                P384 => {
+                    let point: [u8; 96] = point.try_into().map_err(|_| bad)?;
+                    crypto::p384::EcPoint384::from_bytes(&point).ok_or(bad)?;
+                    Ok(PublicKey::P384(point))
+                }
+                _ => Err(Alert::UnsupportedCertificate),
+            }
+        }
+        _ => Err(Alert::UnsupportedCertificate),
+    }
 }
 
 /// A BIT STRING of whole bytes: its bytes.
@@ -181,12 +325,13 @@ fn time(tag: u8, contents: &[u8]) -> Result<i64, Alert> {
 pub struct Certificate<'a> {
     /// The part that is signed, whole.
     pub signed: &'a [u8],
-    pub signature: [u8; 64],
+    pub algorithm: Algorithm,
+    pub signature: &'a [u8],
     pub issuer: &'a [u8],
     pub subject: &'a [u8],
     pub not_before: i64,
     pub not_after: i64,
-    pub key: [u8; 32],
+    pub key: PublicKey,
     /// From basicConstraints: whether it may sign certificates, and how
     /// many intermediates may follow it.
     pub ca: bool,
@@ -208,9 +353,9 @@ impl<'a> Certificate<'a> {
         let mut parts = Der::new(certificate);
         let (tbs, signed) = parts.expect(SEQUENCE)?;
         let (algorithm, _) = parts.expect(SEQUENCE)?;
-        ed25519_algorithm(algorithm)?;
+        let signature_algorithm = signature_algorithm(algorithm)?;
         let (bits, _) = parts.expect(BIT_STRING)?;
-        let signature: [u8; 64] = whole_bits(bits)?.try_into().map_err(|_| Alert::BadCertificate)?;
+        let signature = whole_bits(bits)?;
         parts.end()?;
 
         let mut tbs = Der::new(tbs);
@@ -246,15 +391,15 @@ impl<'a> Certificate<'a> {
         let (key_info, _) = tbs.expect(SEQUENCE)?;
         let mut key_info = Der::new(key_info);
         let (key_algorithm, _) = key_info.expect(SEQUENCE)?;
-        ed25519_algorithm(key_algorithm)?;
         let (key_bits, _) = key_info.expect(BIT_STRING)?;
-        let key: [u8; 32] = whole_bits(key_bits)?.try_into().map_err(|_| Alert::BadCertificate)?;
+        let key = public_key(key_algorithm, key_bits)?;
         key_info.end()?;
         // The unique identifiers of versions 2 and 3: not used.
         tbs.optional(0x81)?;
         tbs.optional(0x82)?;
         let mut certificate = Certificate {
             signed,
+            algorithm: signature_algorithm,
             signature,
             issuer,
             subject,
@@ -385,9 +530,9 @@ impl<'a> Certificate<'a> {
         self.not_before <= now && now <= self.not_after
     }
 
-    /// Whether `signer`'s key made this one's signature.
-    fn signed_by<S: Suite>(&self, key: &[u8; 32]) -> bool {
-        S::ed25519_verify(key, self.signed, &self.signature).is_ok()
+    /// Whether `key` made this one's signature.
+    fn signed_by<S: Suite>(&self, key: &PublicKey) -> bool {
+        verify::<S>(key, self.algorithm, self.signed, self.signature)
     }
 
     /// Whether `name` - a DNS name, or an IPv4 address written as one -
@@ -430,7 +575,7 @@ fn ipv4(text: &str) -> Option<[u8; 4]> {
     parts.next().is_none().then_some(address)
 }
 
-/// The certificates a client trusts (each DER, Ed25519): a server's chain
+/// The certificates a client trusts (each DER): a server's chain
 /// must end at one of them - or be one of them, a certificate pinned.
 pub struct Anchors {
     roots: Vec<Vec<u8>>,
@@ -448,7 +593,7 @@ impl Anchors {
     /// Checks a server's chain (DER, the leaf first) for `name` at `now`
     /// (seconds since 1970): the leaf's key, to check its CertificateVerify
     /// with.
-    pub fn check<S: Suite>(&self, chain: &[&[u8]], name: &str, now: i64) -> Result<[u8; 32], Alert> {
+    pub fn check<S: Suite>(&self, chain: &[&[u8]], name: &str, now: i64) -> Result<PublicKey, Alert> {
         let (leaf_der, others) = chain.split_first().ok_or(Alert::BadCertificate)?;
         let leaf = Certificate::parse(leaf_der)?;
         if !leaf.current(now) {

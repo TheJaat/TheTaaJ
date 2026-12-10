@@ -19,14 +19,9 @@
 //! crypto-ct-test` counts them.
 
 use crate::ct;
+use crate::montgomery::{self, add_carry, add_mod, mask, mont_mul, reduce_bytes, reduce_once, select, sub_borrow, sub_mod, Field};
 
-/// A modulus for Montgomery arithmetic: its limbs (lowest first),
-/// -m^-1 mod 2^64, and R^2 mod m (R = 2^256).
-struct Modulus {
-    m: [u64; 4],
-    inv: u64,
-    r2: [u64; 4],
-}
+type Modulus = montgomery::Modulus<4>;
 
 /// The field's prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1.
 const P: Modulus = Modulus {
@@ -55,131 +50,15 @@ const GY: [u8; 32] = [
     0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
 ];
 
-/// All ones if `bit` is 1, zero if 0.
-fn mask(bit: u64) -> u64 {
-    0u64.wrapping_sub(bit & 1)
-}
-
-fn select(mask: u64, a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
-    core::array::from_fn(|i| (a[i] & mask) | (b[i] & !mask))
-}
-
-/// a - b, and the borrow out (0 or 1).
-fn sub_borrow(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
-    let mut out = [0u64; 4];
-    let mut borrow = 0u64;
-    for i in 0..4 {
-        let (d, b1) = a[i].overflowing_sub(b[i]);
-        let (d, b2) = d.overflowing_sub(borrow);
-        out[i] = d;
-        borrow = (b1 | b2) as u64;
-    }
-    (out, borrow)
-}
-
-/// a + b, and the carry out.
-fn add_carry(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
-    let mut out = [0u64; 4];
-    let mut carry = 0u64;
-    for i in 0..4 {
-        let (s, c1) = a[i].overflowing_add(b[i]);
-        let (s, c2) = s.overflowing_add(carry);
-        out[i] = s;
-        carry = (c1 | c2) as u64;
-    }
-    (out, carry)
-}
-
-/// `value + high * 2^256` minus m if that is at least m; for values
-/// below 2m.
-fn reduce_once(value: &[u64; 4], high: u64, m: &Modulus) -> [u64; 4] {
-    let (less, borrow) = sub_borrow(value, &m.m);
-    // At least m when there was a high bit, or no borrow.
-    select(mask(high | (borrow ^ 1)), &less, value)
-}
-
-fn add_mod(a: &[u64; 4], b: &[u64; 4], m: &Modulus) -> [u64; 4] {
-    let (sum, carry) = add_carry(a, b);
-    reduce_once(&sum, carry, m)
-}
-
-fn sub_mod(a: &[u64; 4], b: &[u64; 4], m: &Modulus) -> [u64; 4] {
-    let (difference, borrow) = sub_borrow(a, b);
-    let modulus = select(mask(borrow), &m.m, &[0; 4]);
-    add_carry(&difference, &modulus).0
-}
-
-/// a * b / R mod m (CIOS Montgomery multiplication).
-fn mont_mul(a: &[u64; 4], b: &[u64; 4], m: &Modulus) -> [u64; 4] {
-    let mut t = [0u64; 6];
-    for &ai in a.iter() {
-        let mut carry = 0u64;
-        for j in 0..4 {
-            let v = t[j] as u128 + ai as u128 * b[j] as u128 + carry as u128;
-            t[j] = v as u64;
-            carry = (v >> 64) as u64;
-        }
-        let v = t[4] as u128 + carry as u128;
-        t[4] = v as u64;
-        t[5] = (v >> 64) as u64;
-        let k = t[0].wrapping_mul(m.inv);
-        let v = t[0] as u128 + k as u128 * m.m[0] as u128;
-        let mut carry = (v >> 64) as u64;
-        for j in 1..4 {
-            let v = t[j] as u128 + k as u128 * m.m[j] as u128 + carry as u128;
-            t[j - 1] = v as u64;
-            carry = (v >> 64) as u64;
-        }
-        let v = t[4] as u128 + carry as u128;
-        t[3] = v as u64;
-        t[4] = t[5] + (v >> 64) as u64;
-        t[5] = 0;
-    }
-    reduce_once(&[t[0], t[1], t[2], t[3]], t[4], m)
-}
-
 /// Limbs from 32 big-endian bytes.
 fn from_be(bytes: &[u8; 32]) -> [u64; 4] {
-    core::array::from_fn(|i| u64::from_be_bytes(bytes[24 - 8 * i..32 - 8 * i].try_into().unwrap_or([0; 8])))
+    montgomery::from_be(bytes)
 }
 
 fn to_be(limbs: &[u64; 4]) -> [u8; 32] {
     let mut out = [0u8; 32];
-    for i in 0..4 {
-        out[24 - 8 * i..32 - 8 * i].copy_from_slice(&limbs[i].to_be_bytes());
-    }
+    montgomery::to_be(limbs, &mut out);
     out
-}
-
-/// Whether a < m (public values only: it returns a bool).
-fn below(a: &[u64; 4], m: &Modulus) -> bool {
-    sub_borrow(a, &m.m).1 == 1
-}
-
-/// Big-endian bytes of any length reduced mod m: hashes reduced to field
-/// or scalar elements. Each 32-byte piece from the top is folded in as
-/// value * 2^256 + piece.
-fn reduce_bytes(bytes: &[u8], m: &Modulus) -> [u64; 4] {
-    let mut value = [0u64; 4];
-    let first = bytes.len() % 32;
-    let mut pieces = bytes[first..].chunks(32);
-    if first != 0 {
-        let mut head = [0u8; 32];
-        head[32 - first..].copy_from_slice(&bytes[..first]);
-        value = reduce_once(&from_be(&head), 0, m);
-    } else if let Some(piece) = pieces.next() {
-        let mut head = [0u8; 32];
-        head.copy_from_slice(piece);
-        value = reduce_once(&from_be(&head), 0, m);
-    }
-    for piece in pieces {
-        let mut low = [0u8; 32];
-        low.copy_from_slice(piece);
-        // value * R mod m is mont_mul(value, R^2).
-        let shifted = mont_mul(&value, &m.r2, m);
-        value = add_mod(&shifted, &reduce_once(&from_be(&low), 0, m), m);
-    }
-    value
 }
 
 /// A field element, in Montgomery form.
@@ -192,7 +71,7 @@ impl Fp {
     /// From 32 big-endian bytes; None if not below p.
     pub fn from_bytes(bytes: &[u8; 32]) -> Option<Fp> {
         let limbs = from_be(bytes);
-        below(&limbs, &P).then(|| Fp(mont_mul(&limbs, &P.r2, &P)))
+        montgomery::below(&limbs, &P).then(|| Fp(mont_mul(&limbs, &P.r2, &P)))
     }
 
     /// From 32 big-endian bytes, in constant time: the value reduced, and
@@ -288,6 +167,18 @@ impl Fp {
 
 }
 
+impl Field for Fp {
+    fn add(self, other: Fp) -> Fp {
+        Fp::add(self, other)
+    }
+    fn sub(self, other: Fp) -> Fp {
+        Fp::sub(self, other)
+    }
+    fn mul(self, other: Fp) -> Fp {
+        Fp::mul(self, other)
+    }
+}
+
 /// x^3 - 3x + b.
 fn curve_rhs(x: Fp) -> Fp {
     let three_x = x.add(x).add(x);
@@ -302,7 +193,7 @@ impl Scalar {
     /// From 32 big-endian bytes; None unless below n.
     pub fn from_bytes(bytes: &[u8; 32]) -> Option<Scalar> {
         let limbs = from_be(bytes);
-        below(&limbs, &N).then_some(Scalar(limbs))
+        montgomery::below(&limbs, &N).then_some(Scalar(limbs))
     }
 
     /// Big-endian bytes of any length, reduced mod n.
@@ -323,6 +214,26 @@ impl Scalar {
     pub fn mul(self, other: Scalar) -> Scalar {
         let montgomery = mont_mul(&self.0, &other.0, &N);
         Scalar(mont_mul(&montgomery, &N.r2, &N))
+    }
+
+    /// 1/self mod n (0 for 0): self^(n-2), every multiplication done.
+    /// (ECDSA's verification inverts a public s; it is constant time all
+    /// the same.)
+    pub fn invert(self) -> Scalar {
+        const EXPONENT: [u64; 4] = [0xf3b9cac2fc63254f, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000];
+        let base = mont_mul(&self.0, &N.r2, &N);
+        let mut result = mont_mul(&[1, 0, 0, 0], &N.r2, &N);
+        for i in (0..256).rev() {
+            result = mont_mul(&result, &result, &N);
+            let product = mont_mul(&result, &base, &N);
+            result = select(mask(EXPONENT[i / 64] >> (i % 64)), &product, &result);
+        }
+        Scalar(mont_mul(&result, &[1, 0, 0, 0], &N))
+    }
+
+    /// Whether this is zero.
+    pub fn is_zero(self) -> bool {
+        self.0 == [0; 4]
     }
 
     /// Whether 1 < self (public scalars: a bool).
@@ -417,52 +328,8 @@ impl EcPoint {
 
     /// Complete addition (Renes, Costello, Batina 2016, algorithm 4, a = -3).
     pub fn add(&self, other: &EcPoint) -> EcPoint {
-        let (x1, y1, z1) = (self.x, self.y, self.z);
-        let (x2, y2, z2) = (other.x, other.y, other.z);
-        let mut t0 = x1.mul(x2);
-        let mut t1 = y1.mul(y2);
-        let mut t2 = z1.mul(z2);
-        let mut t3 = x1.add(y1);
-        let mut t4 = x2.add(y2);
-        t3 = t3.mul(t4);
-        t4 = t0.add(t1);
-        t3 = t3.sub(t4);
-        t4 = y1.add(z1);
-        let mut x3 = y2.add(z2);
-        t4 = t4.mul(x3);
-        x3 = t1.add(t2);
-        t4 = t4.sub(x3);
-        x3 = x1.add(z1);
-        let mut y3 = x2.add(z2);
-        x3 = x3.mul(y3);
-        y3 = t0.add(t2);
-        y3 = x3.sub(y3);
-        let mut z3 = B.mul(t2);
-        x3 = y3.sub(z3);
-        z3 = x3.add(x3);
-        x3 = x3.add(z3);
-        z3 = t1.sub(x3);
-        x3 = t1.add(x3);
-        y3 = B.mul(y3);
-        t1 = t2.add(t2);
-        t2 = t1.add(t2);
-        y3 = y3.sub(t2);
-        y3 = y3.sub(t0);
-        t1 = y3.add(y3);
-        y3 = t1.add(y3);
-        t1 = t0.add(t0);
-        t0 = t1.add(t0);
-        t0 = t0.sub(t2);
-        t1 = t4.mul(y3);
-        t2 = t0.mul(y3);
-        y3 = x3.mul(z3);
-        y3 = y3.add(t2);
-        x3 = t3.mul(x3);
-        x3 = x3.sub(t1);
-        z3 = t4.mul(z3);
-        t1 = t3.mul(t0);
-        z3 = z3.add(t1);
-        EcPoint { x: x3, y: y3, z: z3 }
+        let (x, y, z) = montgomery::complete_add((self.x, self.y, self.z), (other.x, other.y, other.z), B);
+        EcPoint { x, y, z }
     }
 
     fn swap(mask: u64, a: &mut EcPoint, b: &mut EcPoint) {
@@ -643,6 +510,11 @@ mod tests {
         let n_minus_2: [u8; 32] = hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f").try_into().unwrap();
         assert_eq!(Scalar::from_hash_nonzero(&n_minus_2).to_bytes(), n_minus_1);
         assert_eq!(Scalar::from_hash_nonzero(&[0xff; 32]).to_bytes().to_vec(), hex("00000000ffffffff00000000000000004319055258e8617b0c46353d039cdab0"));
+        // Inverses: x / x = 1, and 0 has none (0).
+        let x = scalar("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        assert_eq!(x.mul(x.invert()).to_bytes(), one.to_bytes());
+        assert_eq!(a.invert().to_bytes(), a.to_bytes(), "-1 is its own inverse");
+        assert!(Scalar([0; 4]).invert().is_zero());
         // Multiplying by scalars agrees with multiplying points.
         let g = EcPoint::generator();
         let (x, y) = (scalar("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), a);

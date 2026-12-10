@@ -10,16 +10,18 @@
 //!   - **key exchange**: X25519, the one group it offers and accepts;
 //!   - **cipher suites**: TLS_AES_128_GCM_SHA256 and
 //!     TLS_CHACHA20_POLY1305_SHA256, in that order;
-//!   - **certificates**: Ed25519 (RFC 8410) - the server's key, and every
-//!     signature up its chain to a trust anchor (`x509`);
+//!   - **certificates**: the server's chain checked up to a trust anchor
+//!     (`x509`), with Ed25519, ECDSA (P-256, P-384) and RSA (2048 to
+//!     4096 bits) keys; the server's CertificateVerify by Ed25519,
+//!     ECDSA or RSA-PSS (tls-2). As a server, it signs with Ed25519;
 //!   - after the handshake: application data, KeyUpdate both ways (and
 //!     one sent before 2^24 records under a key), NewSessionTicket taken
 //!     and passed over, close_notify.
 //!
 //! What it does not: pre-shared keys, resumption and 0-RTT; answering a
 //! HelloRetryRequest; client certificates (asked for, it sends none, as
-//! the standard allows); certificates with RSA or ECDSA keys; record
-//! padding. Each, met, ends the connection with an alert that says so.
+//! the standard allows); a server with an RSA or ECDSA key of its own;
+//! record padding. Each, met, ends the connection with an alert that says so.
 //!
 //! The cryptography is a `crypto::Suite`'s: ours or the audited
 //! libraries', by naming one (`Connection<crypto::Audited>`).
@@ -37,10 +39,11 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use codec::{Reader, Writer};
+use crypto::rsa::Digest;
 use crypto::Suite;
 use keys::{Cipher, Protection, HASH};
 
-pub use x509::Anchors;
+pub use x509::{Anchors, PublicKey};
 
 // Record content types (5.1).
 pub const CHANGE_CIPHER_SPEC: u8 = 20;
@@ -71,6 +74,32 @@ const TLS13: u16 = 0x0304;
 const LEGACY_VERSION: u16 = 0x0303;
 const X25519: u16 = 0x001D;
 const ED25519: u16 = 0x0807;
+// The other signature schemes (4.2.3): ECDSA on a curve with its hash,
+// RSA-PSS with an rsaEncryption key, and PKCS #1 v1.5 - for certificates
+// only, never a CertificateVerify.
+const ECDSA_P256_SHA256: u16 = 0x0403;
+const ECDSA_P384_SHA384: u16 = 0x0503;
+const RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+const RSA_PSS_RSAE_SHA384: u16 = 0x0805;
+const RSA_PSS_RSAE_SHA512: u16 = 0x0806;
+const RSA_PKCS1_SHA256: u16 = 0x0401;
+const RSA_PKCS1_SHA384: u16 = 0x0501;
+const RSA_PKCS1_SHA512: u16 = 0x0601;
+/// What a client offers in signature_algorithms. Without
+/// signature_algorithms_cert, the list is also what certificates may be
+/// signed with (4.2.3), so PKCS #1 v1.5 is in it: the public web's RSA
+/// chains are.
+const SIGNATURE_SCHEMES: [u16; 9] = [
+    ED25519,
+    ECDSA_P256_SHA256,
+    ECDSA_P384_SHA384,
+    RSA_PSS_RSAE_SHA256,
+    RSA_PSS_RSAE_SHA384,
+    RSA_PSS_RSAE_SHA512,
+    RSA_PKCS1_SHA256,
+    RSA_PKCS1_SHA384,
+    RSA_PKCS1_SHA512,
+];
 
 /// A ServerHello whose random is this is a HelloRetryRequest (4.1.3).
 const RETRY_RANDOM: [u8; 32] = [
@@ -123,7 +152,7 @@ impl Alert {
             Alert::RecordOverflow => "a record too long",
             Alert::HandshakeFailure => "nothing both sides can speak",
             Alert::BadCertificate => "a certificate that is not good, or not for this name",
-            Alert::UnsupportedCertificate => "a certificate of a kind not understood (only Ed25519 here)",
+            Alert::UnsupportedCertificate => "a certificate of a kind not understood (Ed25519, ECDSA P-256 and P-384, RSA 2048 to 4096 bits here)",
             Alert::CertificateExpired => "a certificate not valid now",
             Alert::CertificateUnknown => "a certificate not accepted",
             Alert::IllegalParameter => "a value not allowed there",
@@ -206,7 +235,7 @@ struct ClientSide {
     secret: [u8; 32],
     session_id: Vec<u8>,
     /// The server's key, once its chain is checked.
-    key: Option<[u8; 32]>,
+    key: Option<x509::PublicKey>,
     /// The context of a CertificateRequest, if the server sent one.
     requested: Option<Vec<u8>>,
     /// The extensions its ClientHello offered: the only ones a server
@@ -357,7 +386,7 @@ impl<S: Suite> Connection<S> {
     /// a certificate whose key is `seed`'s.
     pub fn server(config: ServerConfig) -> Option<Connection<S>> {
         let leaf = x509::Certificate::parse(config.chain.first()?).ok()?;
-        if leaf.key != S::ed25519_public(&config.seed) || config.chain.iter().any(|der| der.is_empty() || der.len() >= 1 << 24) {
+        if leaf.key != x509::PublicKey::Ed25519(S::ed25519_public(&config.seed)) || config.chain.iter().any(|der| der.is_empty() || der.len() >= 1 << 24) {
             return None;
         }
         let mut random = config.random;
@@ -779,7 +808,13 @@ impl<S: Suite> Connection<S> {
             w.u16(SUPPORTED_GROUPS);
             w.vector(2, |w| w.vector(2, |w| w.u16(X25519)));
             w.u16(SIGNATURE_ALGORITHMS);
-            w.vector(2, |w| w.vector(2, |w| w.u16(ED25519)));
+            w.vector(2, |w| {
+                w.vector(2, |w| {
+                    for scheme in SIGNATURE_SCHEMES {
+                        w.u16(scheme);
+                    }
+                })
+            });
             w.u16(SUPPORTED_VERSIONS);
             w.vector(2, |w| w.vector(1, |w| w.u16(TLS13)));
             w.u16(KEY_SHARE);
@@ -875,7 +910,7 @@ impl<S: Suite> Connection<S> {
         let key = match &client.trust {
             Trust::Anchors(anchors) => anchors.check::<S>(&chain, &client.name, client.now)?,
             #[cfg(test)]
-            Trust::Anyone => [0; 32],
+            Trust::Anyone => x509::PublicKey::Ed25519([0; 32]),
         };
         client.key = Some(key);
         self.transcript.extend_from_slice(whole);
@@ -892,12 +927,22 @@ impl<S: Suite> Connection<S> {
         let Side::Client(client) = &self.side else { return Err(Alert::InternalError) };
         match &client.trust {
             Trust::Anchors(_) => {
-                if scheme != ED25519 {
-                    return Err(Alert::IllegalParameter);
+                let key = client.key.as_ref().ok_or(Alert::InternalError)?;
+                // The scheme must be one we offered, for CertificateVerify,
+                // and of the leaf's key - an ECDSA scheme names its curve.
+                use x509::{Algorithm, PublicKey};
+                let algorithm = match (scheme, key) {
+                    (ED25519, PublicKey::Ed25519(_)) => Algorithm::Ed25519,
+                    (ECDSA_P256_SHA256, PublicKey::P256(_)) => Algorithm::Ecdsa(Digest::Sha256),
+                    (ECDSA_P384_SHA384, PublicKey::P384(_)) => Algorithm::Ecdsa(Digest::Sha384),
+                    (RSA_PSS_RSAE_SHA256, PublicKey::Rsa { .. }) => Algorithm::RsaPss(Digest::Sha256),
+                    (RSA_PSS_RSAE_SHA384, PublicKey::Rsa { .. }) => Algorithm::RsaPss(Digest::Sha384),
+                    (RSA_PSS_RSAE_SHA512, PublicKey::Rsa { .. }) => Algorithm::RsaPss(Digest::Sha512),
+                    _ => return Err(Alert::IllegalParameter),
+                };
+                if !x509::verify::<S>(key, algorithm, &content, signature) {
+                    return Err(Alert::DecryptError);
                 }
-                let key = client.key.ok_or(Alert::InternalError)?;
-                let signature: &[u8; 64] = signature.try_into().map_err(|_| Alert::DecryptError)?;
-                S::ed25519_verify(&key, &content, signature).map_err(|_| Alert::DecryptError)?;
             }
             #[cfg(test)]
             Trust::Anyone => {}
