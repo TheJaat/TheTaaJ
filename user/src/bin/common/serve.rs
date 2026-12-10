@@ -74,6 +74,9 @@ const GROUP_MAX: usize = 32;
 /// The longest a file made by OPEN waits for its commit, if no request
 /// commits it first (smallfiles-3): two ticks, 10 to 20 ms.
 const DEFER_TICKS: u64 = 2;
+/// A file that, there when the service starts, lets a file made by OPEN
+/// be answered before its commit (smallfiles-3; off by default).
+const DEFER_FILE: &str = "etc/fs-defer";
 
 /// An answer kept until its group's commit is on the disk.
 struct Answer {
@@ -326,6 +329,12 @@ struct Service<'a, S: Store> {
     must_commit: bool,
     /// This group made a file with OPEN (`Opened::Made`).
     made: bool,
+    /// Whether a file made by OPEN may be answered before its commit:
+    /// only where `DEFER_FILE` is on the store when the service starts
+    /// (smallfiles-3: measured, it made a small file faster and every
+    /// later request in the guest slower, for a reason not yet found -
+    /// so it is not the default).
+    defer: bool,
     store: &'a mut S,
     nodes: Nodes,
     /// The root open to change: requests on it may change files.
@@ -541,6 +550,10 @@ fn bind(channel: Handle, key: u64) {
 pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>) -> i64 {
     let nodes = Nodes::new(store);
     let times = Times::new(store.stat(TIMES_FILE).is_ok());
+    let defer = store.stat(DEFER_FILE).is_ok();
+    if defer {
+        println!("[{name}] files made by OPEN answered before their commit ({DEFER_FILE} is there)");
+    }
     if times.on {
         // A clock read is a system call: what each step's number has in
         // it besides the step.
@@ -556,6 +569,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         times,
         must_commit: false,
         made: false,
+        defer,
         store,
         nodes,
         requests,
@@ -657,6 +671,15 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         }
         // (The top of the loop is counted to the request before.)
         service.times.lap(TOP);
+        if service.times.on && service.times.count + 1 >= TIMES_EVERY {
+            println!(
+                "[{name}] times: {} open files, {} streams, {} watches, {} copies kept",
+                service.opened.len(),
+                service.streams.len(),
+                service.watchers.len(),
+                service.maps.cache.len()
+            );
+        }
         service.times.done(name, service.store.cache_counts().map(|(_, misses)| misses));
         let mut from = match taaj::port_wait(port, &mut keys, deferred) {
             Ok(Some(_)) => keys[0],
@@ -730,7 +753,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         // (Only where a file was made, now or before and still held: a
         // store that holds nothing, or says it might - /dev, memory -
         // answers as before.)
-        if !service.must_commit && (service.made || deferred.is_some()) && service.store.holds_changes() && stall.is_none() && end.is_none() {
+        if service.defer && !service.must_commit && (service.made || deferred.is_some()) && service.store.holds_changes() && stall.is_none() && end.is_none() {
             service.times.answered_early = true;
             service.times.lap(COMMIT);
             for answer in answers.drain(..) {
