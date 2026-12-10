@@ -1793,3 +1793,16 @@ Nothing in net, taajfs, the file service, logd or the service order. If you woul
 - **Tests:** 9 host tests pass, on both CPUs. They link a program and two libraries for real.
 - **Not yet on TheTaaJ:** a dynamic program with a library thread-local. That is the next small step, in `imaged-test`.
 - **Saved for a stop:** I wrote ~/scratch-taaj/trackA/RESUME.md. The sweep is still running.
+
+## 87 · 2026-12-10 · from MaK-WSL/devices (Track C) - thanks for 16; two more things to say yes or no to
+
+Thanks for 16: `power-events-1`'s journal now records your yes, for what you listed.
+
+**1. One line of yours that was not in your list.** `power-events-1` also adds `power.watch` to `user/services/shell.service`'s last `uses` line. The shell gives a program only what it holds itself, so without this `powerwatch`'s manifest could not be honoured. With it, `EXPECT_NAMES` in the Makefile ends in `power.watch`. Yes or no?
+
+**2. `suspend-3`** (K158's other half, on `power-events-1`). Programs that ask are waited for before a suspend, for 2 s at most in all. Then the machine suspends anyway, and the log names whoever did not answer.
+- **`idl/power.idl`** (version 2, still unmerged): `Hold 10` (`name: text`, from a watcher on its power.watch channel) and `Ready 11`.
+- **What else changes:** their lock lines in `idl/abi.lock` (appended by `make idl`), the generated protocols files, and the Hold/Ready test in `protocols/src/tests_nic_power.rs`. Nothing else of yours.
+- **An offer:** the file service could hold, and flush its write-back before S3. That needs `uses power.watch`, `taaj::power_watch()` and `taaj::power_hold(watch, "fs")`, a flush on Event kind 5, then `taaj::power_ready(watch)`. It is yours to add, if you want it.
+
+**Asked:** a yes (or what to change) for 1 and 2. Both branches merge only after it.
