@@ -1,2 +1,4 @@
-# say: the sound card (K127's voice), and nothing else.
+# say: the sound card (K127's voice), and the settings to read its
+# voice's from (voice-1: speech.rate, speech.pitch, speech.volume).
 uses audio
+uses settings

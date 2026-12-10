@@ -40,7 +40,15 @@ fn main() -> i64 {
         eprintln!("say: at most {TEXT_MAX} bytes at once");
         return 2;
     }
-    let samples = speech::speak(&text, &speech::Voice::default(), RATE);
+    // The voice's settings (voice-1), as the screen reader has them:
+    // clamped, a refused one said; none without the settings service.
+    let mut voice = speech::Voice::default();
+    if let Some(settings) = taaj::services().and_then(|services| services.lookup("settings").ok()) {
+        for line in taaj::speaker::voice_settings(settings) {
+            taaj::speaker::take(&mut voice, &line);
+        }
+    }
+    let samples = speech::speak(&text, &voice, RATE);
     let ms = samples.len() as u64 * 1000 / u64::from(RATE);
     let played = Audio::find().and_then(|card| {
         card.start(RATE, 1)?;
