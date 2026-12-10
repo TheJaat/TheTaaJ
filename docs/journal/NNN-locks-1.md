@@ -21,8 +21,14 @@ TheTaaJ kept no locks between programs. `flock` and fcntl's F_SETLK failed with 
   - GET answers the first lock in the way.
 
   The two families never see each other, as on Linux.
-- **The owner is the opened file's channel**: every descriptor sharing it, including a dup or one handed to a child.
-- **Let go when that channel closes**: its last descriptor closed, the program ended, or it crashed. A request on the root's channels, which everybody shares, is refused.
+- **Owners:**
+  - **An flock's owner is the opened file's channel**: every descriptor sharing it, including a dup or one handed to a child, as Linux's flock.
+  - **An fcntl lock's owner is the process**, as POSIX says. The service sees channels, not processes, so libc sends a key of its own with each LOCK: 64 random bits, made once per program.
+    - Locks with the same key are one owner's, whichever descriptor took them.
+    - The close of any channel a key locked through lets go of every lock that key holds on that file (POSIX's rule).
+    - A child makes its own key, so it inherits no locks.
+    - A LOCK without a key is owned by its channel, as Linux's open file description locks are.
+- **Let go when the channel closes**: its last descriptor closed, the program ended, or it crashed. A request on the root's channels, which everybody shares, is refused.
 - **Waiting** (flock without LOCK_NB, F_SETLKW): the service keeps the waiter's reply channel and answers when the lock can be had. Each time a lock is let go, the waiters are looked at in the order they came.
 - **Deadlock** (EDEADLK): before a request waits, the owners in its way are followed (what each waits for, and what is in the way of that). If that leads back to the one asking, it is refused. Cycles of any length within one file service are found, across files and across both families. A cycle through two services (a lock on /tmp and one on the disk) is not.
 - **New statuses**: WouldBlock (26, EAGAIN) and Deadlock (27, EDEADLK).
@@ -41,7 +47,7 @@ TheTaaJ kept no locks between programs. `flock` and fcntl's F_SETLK failed with 
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
 | Where locks live | The file service, in memory: one table for every store | In TaajFS: then FAT, /tmp and /dev would have none; and a lock is not something to keep across a crash (Unix keeps none) |
-| fcntl's owner | The open file's channel (Linux's F_OFD_SETLK semantics) | The process, as POSIX says: the service sees channels, not processes. A process number from the client cannot be trusted, and is not unique here (pids are each parent's own numbers). The difference: two descriptors a program opened apart do not share fcntl locks, and closing one does not drop the other's - Linux's own fix for POSIX's worst trap |
+| fcntl's owner | The process, named by a key libc makes (64 random bits) and sends with each lock | The open file's channel, which I built first: SQLite counts on POSIX's rule that one process's locks never fight, and cargo's two connections to its cache database then said "database is locked" (Bugs, 2). A process number: not unique here (each parent's own numbers), and the service cannot check one. A key is not proof either - a program that learned another's could use it - but these locks are advisory: only programs that ask are held to them |
 | The same file | The same path (`nodes` keeps open nodes' paths right through renames) | An inode number: the store would have to say one for every store; a hard link's two names are two files to their locks (Not done) |
 | Waking | Every waiter that can now have its lock, in the order they came | Strictly first-come (a reader behind a waiting writer waits too): fairer to writers, slower for readers; Linux does not promise it either |
 | Deadlock | Followed through every wait in the service, either family | Only two-party cycles: as cheap, and less |
@@ -50,7 +56,10 @@ TheTaaJ kept no locks between programs. `flock` and fcntl's F_SETLK failed with 
 ## Bugs
 
 1. **My range test's own mistake.** I asserted that another owner could not take the hole an unlock cut, when it could: the hole was free. The test now asks F_GETLK there, which says so.
-2. **The x.py relink of rustc was refused by the session's permission check**: it would have written this tree's libc.a into another worktree's rustc build (TheTaaJ-night). Nothing was changed there. See Not done.
+2. **SQLite's "database is locked" stayed**, with locks owned by channels. Evidence: cargo64-test's warning was still there after cargo had locks. Cause: SQLite's unix VFS keeps POSIX's rule, that one process's locks never conflict, and orders its own connections in the process itself. Two connections to one database, two channels, fought. Fix: fcntl locks owned by a process key, as above. Proof: the warning is gone (testing note).
+3. **clib's deadlock check raced** under TCG: the child could take both bytes and end before the parent asked, so neither was refused. The parent now holds its byte before starting the child, and the check takes whichever side is refused.
+4. **cargo was not linked again with the new C library** (cargo-1's `build-cargo.sh`). Evidence: with a log of every lock request in the file service, cargo64-test showed none at all, and the program was older than `libc.a`. Cause: the script removed `target/.../cargo` when `libc.a` was newer, but that is a hard link to the program in cargo's build directory (`build/cargo/HASH/out/cargo`), which cargo then only linked to again. Fix: every link of it is removed. Proof: the program is linked again, and the next cargo64-test showed 27 lock requests, all granted.
+5. **The x.py relink of rustc was refused by the session's permission check**: it would have written this tree's libc.a into another worktree's rustc build (TheTaaJ-night). Nothing was changed there. See Not done.
 
 ## How I checked it
 
@@ -74,7 +83,7 @@ TheTaaJ kept no locks between programs. `flock` and fcntl's F_SETLK failed with 
   - the other is refused, then waits, and has the lock 200 ms later, when the parent lets go;
   - a deadlock across the two processes: EDEADLK;
   - a child that ends holding a lock lets it go.
-- **cargo64-test**: cargo, rebuilt with this C library, has SQLite's locks. See the testing note for what it showed.
+- **cargo64-test**: cargo, linked with this C library, takes 27 locks in the test (its own flocks and SQLite's), all granted, and "database is locked" is gone.
 
 ## Not done
 
@@ -84,6 +93,7 @@ TheTaaJ kept no locks between programs. `flock` and fcntl's F_SETLK failed with 
   - Once rustc is built against this C library, the hunk in `ports/cargo/cargo-taaj.patch` that turns incremental builds off on TheTaaJ (`workspace/profiles.rs`) comes out. It is left in until then, so that cargo64-test passes.
 - **Rust std's `File::lock`**: std 1.100's `sys/fs/unix.rs` uses flock only on a list of systems that does not name TheTaaJ, so it says Unsupported. It needs `target_os = "taaj"` in std's patch (ports/rust), and std rebuilt with rustc.
 - **Hard links**: two names of one file are two files to their locks.
+- **POSIX's close rule, in full**: the close of a descriptor the program never locked or asked through does not let go of its locks. The service does not know that channel is the same program's.
 - **Locks across a service restart** (K146's hold): they are let go, as if every holder had closed.
 - **F_SETLKW and EINTR**: a signal does not cut a wait short. It waits for its answer.
 
@@ -91,4 +101,4 @@ TheTaaJ kept no locks between programs. `flock` and fcntl's F_SETLK failed with 
 
 - `cd fileserver && cargo test`: "93 passed".
 - `make tcc64-test`: clib's checks, the two-program ones among them.
-- `make cargo64-test CARGO_LLD=<lld for TheTaaJ>`.
+- `make cargo64-test CARGO_LLD=<lld for TheTaaJ>`: "cargo64-test passed", with no "database is locked" in its log.
