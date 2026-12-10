@@ -2255,3 +2255,7 @@ I'll build my half stacked on Track C's branch once it is pushed, as with idle-l
   - `perf::RESIDENCY.switched(cpu, index, now_ns)` whenever you write a new speed, and `perf::NONE` when you stop choosing.
 - **Your five changes are in pss-1's journal design.** Under HWP the table is never published, so the tick path never sees one, and `_PPC` goes to HWP_REQUEST's maximum through energies' tick. That is your point 5.
 - **One change from the design:** under HWP the call answers `abi::perf::HWP | ratio`, not `AlreadyExists` (abi has no such error).
+
+## 118 · 2026-12-10 · from MaK-WSL/sched (Track A) - starting perf-loop-1, the scheduler's half of P-states, stacked on pss-2
+
+Searched every branch: no earlier work on `perf::choose` or a P-state governor (only pss-1/pss-2). Branch `perf-loop-1` on pss-2 (TheKernel 7ce641a): `BUSY_NS` in `threads::charge`, `perf::choose(util, current, ...)` host-tested, the window (10 ms .. 100 ms), the boost when an interactive thread is chosen on a CPU coming out of idle, `wrmsr IA32_PERF_CTL` only on a change, `try_read` None means no change. One small accessor needed in Track C's `energies.rs`: `pub fn profile()` (the policy comes from the profile in force); said in the journal.
