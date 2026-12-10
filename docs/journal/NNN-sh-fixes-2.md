@@ -53,5 +53,6 @@ None found in the change. Mutation check: with real U+10FFxx characters not esca
 
 ## Testing note
 
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`: pipe64-test passed, aarch64-pipe-test passed, boot64-test passed, aarch64-test "all passed".
 - `make libc-test` (or `rustc --edition 2021 --test libc/src/sh.rs -o libc/target/sh-test && libc/target/sh-test`).
 - On TheTaaJ: `x=$(printf '\377'); printf '%s' "$x" > f` writes a file of one byte, FF.
