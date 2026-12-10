@@ -91,7 +91,7 @@ current background colour, as xterm's `bce`.
 | 30-37, 90-97; 40-47, 100-107 | The 16 colours, text and background |
 | 39, 49 | The terminal's own text, background colour |
 | 38;5;n, 48;5;n | One of xterm's 256 |
-| 38;2;r;g;b, 48;2;r;g;b | 24-bit colour, kept to 4 bits a channel (4096 colours) |
+| 38;2;r;g;b, 48;2;r;g;b | 24-bit colour, exact (term-7): up to 4096 different ones at once in a terminal's screen and history; one of xterm's 256 takes none of them. Past that, the history's colours that are not on the screen become the nearest of the 256, and what is on the screen stays exact |
 | 2, 5, 8, 9 and the rest | Not drawn |
 
 Bold, italic and underline are drawn from the 5x8 bitmap font (bold

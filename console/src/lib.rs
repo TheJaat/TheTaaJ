@@ -149,9 +149,29 @@ pub const INVERSE: u32 = 1 << 29;
 const STYLES: u32 = BOLD | ITALIC | UNDERLINE | INVERSE;
 const COLOUR_MASK: u32 = 0x1FFF;
 const BACKGROUND_SHIFT: u32 = 13;
-/// A colour given in 24 bits: this bit, and the colour at 4 bits a
-/// channel below it.
+/// A colour given in 24 bits (term-7): this bit, and below it the slot
+/// of `Grid::direct` that holds the colour. A look stays one u32 - the
+/// grid's memory and its history's do not grow - and a colour costs a
+/// slot only while some cell, the pen or a saved cursor names it.
 const DIRECT: u32 = 0x1000;
+/// The 24-bit colours a grid holds at once (term-7): 12 bits of a look's
+/// colour. A screen with a different colour in every cell, both its
+/// colours, is 320 x 120 x 2 - more than this; past it, a new colour is
+/// the nearest of the 256 (as before term-7, but at 8 bits a channel
+/// for every colour that does fit).
+pub const DIRECT_COLOURS: usize = 4096;
+/// A slot in use: this bit and the colour, 0xRRGGBB. 0: free.
+const DIRECT_IN_USE: u32 = 1 << 24;
+/// Slots looked at for a colour, from its hash: the colour itself, or a
+/// free slot. Bounded, so that a full table costs a few dozen reads a
+/// colour, not 4096.
+const DIRECT_PROBES: usize = 32;
+/// The grid's layout (term-7): the first word of a grid, so that a
+/// terminal finding one in init's kept memory knows whether it was
+/// written by a terminal that lays a grid out as it does. "TG" and 2:
+/// before term-7, looks had no slots (layout 1, with no such word -
+/// a cell's character was first).
+pub const LAYOUT: u32 = 0x5447_0002;
 
 /// One of a cell's two colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -161,28 +181,35 @@ pub enum Colour {
     /// One of xterm's 256: 0-15 the named ones, 16-231 a 6x6x6 cube,
     /// 232-255 greys (`palette`).
     Index(u8),
-    /// Red, green, blue - given in 24 bits (SGR 38;2), kept to 4 bits a
-    /// channel (`Attr`'s bits are the grid's memory: see the journal).
+    /// Red, green, blue - given in 24 bits (SGR 38;2), kept whole
+    /// (term-7: in `Grid::direct`, a look names its slot).
     Rgb(u8, u8, u8),
 }
 
 impl Colour {
+    /// A colour's 13 bits, for one that needs no slot (a 24-bit one is
+    /// `Grid::encode`'s).
     fn encode(self) -> u32 {
         match self {
             Colour::Default => 0,
             Colour::Index(i) => u32::from(i) + 1,
-            Colour::Rgb(r, g, b) => DIRECT | u32::from(r >> 4) << 8 | u32::from(g >> 4) << 4 | u32::from(b >> 4),
+            Colour::Rgb(..) => 0,
         }
     }
 
     /// Any 13 bits are a colour: the ones no encoding gives, the default.
-    fn decode(v: u32) -> Colour {
+    /// A slot's colour is read from `direct` - any word is a colour
+    /// there too: a free slot, the default.
+    fn decode(v: u32, direct: &[u32; DIRECT_COLOURS]) -> Colour {
         let v = v & COLOUR_MASK;
         match v {
             1..=256 => Colour::Index((v - 1) as u8),
             v if v & DIRECT != 0 => {
-                let channel = |shift: u32| ((v >> shift) & 0xF) as u8 * 17;
-                Colour::Rgb(channel(8), channel(4), channel(0))
+                let word = direct[(v & !DIRECT) as usize % DIRECT_COLOURS];
+                if word & DIRECT_IN_USE == 0 {
+                    return Colour::Default;
+                }
+                Colour::Rgb((word >> 16) as u8, (word >> 8) as u8, word as u8)
             }
             _ => Colour::Default,
         }
@@ -196,6 +223,18 @@ impl Colour {
             Colour::Rgb(r, g, b) => (r, g, b),
         }
     }
+}
+
+/// The one of the 256 nearest to a colour (term-7): of the cube's and the
+/// greys' (16 to 255), by the squares of the channels' differences -
+/// for a 24-bit colour when every slot is taken.
+fn nearest(r: u8, g: u8, b: u8) -> u8 {
+    let distance = |i: u8| {
+        let (pr, pg, pb) = palette(i);
+        let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+        d(r, pr) + d(g, pg) + d(b, pb)
+    };
+    (16..=255u8).min_by_key(|&i| distance(i)).unwrap_or(16)
 }
 
 /// xterm's 256 colours: its 16 named ones, the 6x6x6 cube, 24 greys.
@@ -233,11 +272,13 @@ pub fn palette(i: u8) -> (u8, u8, u8) {
 }
 
 impl Attr {
-    pub fn foreground(self) -> Colour {
-        Colour::decode(self.0)
+    /// Its colours' 13 bits each (a slot, for a 24-bit one: read with
+    /// `Grid::foreground` and `Grid::background`).
+    fn foreground_bits(self) -> u32 {
+        self.0 & COLOUR_MASK
     }
-    pub fn background(self) -> Colour {
-        Colour::decode(self.0 >> BACKGROUND_SHIFT)
+    fn background_bits(self) -> u32 {
+        (self.0 >> BACKGROUND_SHIFT) & COLOUR_MASK
     }
     pub fn bold(self) -> bool {
         self.0 & BOLD != 0
@@ -251,11 +292,11 @@ impl Attr {
     pub fn inverse(self) -> bool {
         self.0 & INVERSE != 0
     }
-    fn with_foreground(self, colour: Colour) -> Attr {
-        Attr(self.0 & !COLOUR_MASK | colour.encode())
+    fn with_foreground(self, bits: u32) -> Attr {
+        Attr(self.0 & !COLOUR_MASK | bits & COLOUR_MASK)
     }
-    fn with_background(self, colour: Colour) -> Attr {
-        Attr(self.0 & !(COLOUR_MASK << BACKGROUND_SHIFT) | colour.encode() << BACKGROUND_SHIFT)
+    fn with_background(self, bits: u32) -> Attr {
+        Attr(self.0 & !(COLOUR_MASK << BACKGROUND_SHIFT) | (bits & COLOUR_MASK) << BACKGROUND_SHIFT)
     }
 }
 
@@ -385,6 +426,28 @@ impl History {
             self.words[(start + 2 + 2 * k) % HISTORY_WORDS] = attr;
         }
         self.end = ((start + need) % HISTORY_WORDS) as u32;
+    }
+
+    /// Every look of every line changed by `change` (term-7).
+    fn map_attrs(&mut self, mut change: impl FnMut(u32) -> u32) {
+        for back in 1..=self.len() {
+            let start = self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_WORDS;
+            let n = (self.words[start] as usize).min(MAX_COLUMNS);
+            for column in 0..n {
+                let at = (start + 2 + 2 * column) % HISTORY_WORDS;
+                self.words[at] = change(self.words[at]);
+            }
+        }
+    }
+
+    /// How many cells the line `back` lines up holds (0 for a line there
+    /// is not).
+    fn line_len(&self, back: usize) -> usize {
+        if back == 0 || back > self.len() {
+            return 0;
+        }
+        let start = self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_WORDS;
+        (self.words[start] as usize).min(MAX_COLUMNS)
     }
 
     /// A cell of the line `back` lines up (1 the newest), as stored: a
@@ -518,6 +581,9 @@ impl Mouse {
 
 #[repr(C)]
 pub struct Grid {
+    /// LAYOUT, once `reset` has made this a grid (term-7): checked by
+    /// `adopt` before anything else is believed.
+    layout: u32,
     /// Each cell a character (K43), as its number: a plain integer, so
     /// whatever bytes a grid found in memory holds are a value - whether
     /// a character is `at`'s question.
@@ -567,6 +633,17 @@ pub struct Grid {
     /// Answers to reports, not yet taken by the terminal (term-6).
     replies: [u8; REPLIES_MAX],
     replied: u32,
+    /// The 24-bit colours in use (term-7): each 0 (free) or
+    /// DIRECT_IN_USE and 0xRRGGBB. Looks name them by slot.
+    direct: [u32; DIRECT_COLOURS],
+    /// New slots taken since the last `collect_colours`: a full table is
+    /// gone through again only after this many, so that a program
+    /// asking for colour after colour does not make every one a search
+    /// of the whole grid.
+    direct_taken: u32,
+    /// Bumped each time slots are freed (term-7): a slot may then name
+    /// another colour, so what the terminal drew with it is stale.
+    direct_generation: u32,
 }
 
 impl Grid {
@@ -588,6 +665,7 @@ impl Grid {
     /// history is over a megabyte).
     pub const fn zeroed() -> Grid {
         Grid {
+            layout: 0,
             cells: [[0; MAX_COLUMNS]; MAX_ROWS],
             attrs: [[0; MAX_COLUMNS]; MAX_ROWS],
             columns: 0,
@@ -615,6 +693,9 @@ impl Grid {
             history: History { words: [0; HISTORY_WORDS], starts: [0; HISTORY_LINES], first: 0, count: 0, end: 0 },
             replies: [0; REPLIES_MAX],
             replied: 0,
+            direct: [0; DIRECT_COLOURS],
+            direct_taken: 0,
+            direct_generation: 0,
         }
     }
 
@@ -637,6 +718,10 @@ impl Grid {
         self.next_entry = 0;
         (self.pen, self.top, self.bottom, self.modes, self.saved) = (0, 0, (rows - 1) as u32, 0, [0; 3]);
         self.replied = 0;
+        self.direct = [0; DIRECT_COLOURS];
+        self.direct_taken = 0;
+        self.direct_generation = self.direct_generation.wrapping_add(1);
+        self.layout = LAYOUT;
         (self.escape, self.count, self.private, self.intermediate) = (GROUND, 0, 0, 0);
         self.main_cursor = [0; 3];
         self.history.clear();
@@ -661,7 +746,8 @@ impl Grid {
     /// cursor out of the grid is the whole screen or its corner, a
     /// history that cannot be read is emptied.
     pub fn adopt(&mut self, columns: usize, rows: usize) -> bool {
-        let sound = self.columns == columns
+        let sound = self.layout == LAYOUT
+            && self.columns == columns
             && self.rows == rows
             && (1..=MAX_COLUMNS).contains(&columns)
             && (1..=MAX_ROWS).contains(&rows)
@@ -837,6 +923,125 @@ impl Grid {
     /// A cell's look (K269).
     pub fn attr(&self, column: usize, row: usize) -> Attr {
         Attr(self.attrs[row][column])
+    }
+
+    /// The layout word a grid found in memory holds (term-7): LAYOUT if
+    /// a terminal like this one wrote it.
+    pub fn layout(&self) -> u32 {
+        self.layout
+    }
+
+    /// A look's text colour (term-7: a 24-bit one read from its slot).
+    pub fn foreground(&self, attr: Attr) -> Colour {
+        Colour::decode(attr.foreground_bits(), &self.direct)
+    }
+
+    /// A look's background colour.
+    pub fn background(&self, attr: Attr) -> Colour {
+        Colour::decode(attr.background_bits(), &self.direct)
+    }
+
+    /// Changes each time slots of 24-bit colours are freed (term-7): a
+    /// look the terminal drew may since name another colour, so what it
+    /// keeps of what it drew is to be forgotten.
+    pub fn colours_generation(&self) -> u32 {
+        self.direct_generation
+    }
+
+    /// The 13 bits of `colour` in a look (term-7). A 24-bit one that is
+    /// exactly one of the 256 (16 to 255: the cube and the greys, not the
+    /// named ones a theme might one day change) takes no slot; any other
+    /// its slot - found, or a free one taken, slots no look names freed
+    /// if none is. With none to be had, the nearest of the 256.
+    fn encode(&mut self, colour: Colour) -> u32 {
+        let Colour::Rgb(r, g, b) = colour else { return colour.encode() };
+        if let Some(i) = (16..=255u8).find(|&i| palette(i) == (r, g, b)) {
+            return Colour::Index(i).encode();
+        }
+        let word = DIRECT_IN_USE | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
+        // Fibonacci hashing: neighbouring colours (a gradient) spread out.
+        let home = (word.wrapping_mul(0x9E37_79B9) >> 20) as usize % DIRECT_COLOURS;
+        for attempt in 0..2 {
+            let mut free = None;
+            for k in 0..DIRECT_PROBES {
+                let slot = (home + k) % DIRECT_COLOURS;
+                match self.direct[slot] {
+                    w if w == word => return DIRECT | slot as u32,
+                    0 if free.is_none() => free = Some(slot),
+                    _ => {}
+                }
+            }
+            if let Some(slot) = free {
+                self.direct[slot] = word;
+                self.direct_taken = self.direct_taken.saturating_add(1);
+                return DIRECT | slot as u32;
+            }
+            if attempt == 0 && self.direct_taken as usize >= DIRECT_COLOURS / 16 {
+                self.collect_colours();
+            } else {
+                break;
+            }
+        }
+        Colour::Index(nearest(r, g, b)).encode()
+    }
+
+    /// Frees every slot no look names (term-7): the screen's cells -
+    /// every row, those a smaller window hides too - the main screen's
+    /// while the alternate one is shown, the history's lines, the pen
+    /// and the saved cursors' pens. If that leaves few free - a long
+    /// gradient in the history - the history gives its colours up: its
+    /// looks that name a slot the screen does not take the nearest of
+    /// the 256, and those slots are freed. What is on the screen keeps
+    /// its colours exactly; what scrolled away keeps them close.
+    fn collect_colours(&mut self) {
+        fn mark(used: &mut [bool; DIRECT_COLOURS], attr: u32) {
+            for bits in [attr & COLOUR_MASK, (attr >> BACKGROUND_SHIFT) & COLOUR_MASK] {
+                if bits & DIRECT != 0 {
+                    used[(bits & !DIRECT) as usize % DIRECT_COLOURS] = true;
+                }
+            }
+        }
+        let mut screen = [false; DIRECT_COLOURS];
+        let main: &[[u32; MAX_COLUMNS]] = if self.alternate() { &self.main_attrs[..] } else { &[] };
+        for &attr in self.attrs.iter().chain(main.iter()).flatten() {
+            mark(&mut screen, attr);
+        }
+        for attr in [self.pen, self.saved[2], self.main_cursor[2]] {
+            mark(&mut screen, attr);
+        }
+        let mut used = screen;
+        for back in 1..=self.history.len() {
+            for column in 0..self.history.line_len(back) {
+                mark(&mut used, self.history.cell(back, column).1);
+            }
+        }
+        if used.iter().filter(|&&u| !u).count() < DIRECT_COLOURS / 8 {
+            let direct = &self.direct;
+            self.history.map_attrs(|attr| {
+                let mut attr = Attr(attr);
+                let (fg, bg) = (attr.foreground_bits(), attr.background_bits());
+                let given_up = |bits: u32| bits & DIRECT != 0 && !screen[(bits & !DIRECT) as usize % DIRECT_COLOURS];
+                let nearer = |bits: u32| match Colour::decode(bits, direct) {
+                    Colour::Rgb(r, g, b) => Colour::Index(nearest(r, g, b)).encode(),
+                    _ => 0,
+                };
+                if given_up(fg) {
+                    attr = attr.with_foreground(nearer(fg));
+                }
+                if given_up(bg) {
+                    attr = attr.with_background(nearer(bg));
+                }
+                attr.0
+            });
+            used = screen;
+        }
+        for (slot, used) in self.direct.iter_mut().zip(used) {
+            if !used {
+                *slot = 0;
+            }
+        }
+        self.direct_taken = 0;
+        self.direct_generation = self.direct_generation.wrapping_add(1);
     }
 
     /// A cell: its character and marks, or a wide character's second half.
@@ -1449,12 +1654,12 @@ impl Grid {
                 23 => pen.0 &= !ITALIC,
                 24 => pen.0 &= !UNDERLINE,
                 27 => pen.0 &= !INVERSE,
-                30..=37 => pen = pen.with_foreground(Colour::Index((p - 30) as u8)),
-                90..=97 => pen = pen.with_foreground(Colour::Index((p - 90 + 8) as u8)),
-                39 => pen = pen.with_foreground(Colour::Default),
-                40..=47 => pen = pen.with_background(Colour::Index((p - 40) as u8)),
-                100..=107 => pen = pen.with_background(Colour::Index((p - 100 + 8) as u8)),
-                49 => pen = pen.with_background(Colour::Default),
+                30..=37 => pen = pen.with_foreground(Colour::Index((p - 30) as u8).encode()),
+                90..=97 => pen = pen.with_foreground(Colour::Index((p - 90 + 8) as u8).encode()),
+                39 => pen = pen.with_foreground(Colour::Default.encode()),
+                40..=47 => pen = pen.with_background(Colour::Index((p - 40) as u8).encode()),
+                100..=107 => pen = pen.with_background(Colour::Index((p - 100 + 8) as u8).encode()),
+                49 => pen = pen.with_background(Colour::Default.encode()),
                 // 256 colours (5;n) and 24-bit ones (2;r;g;b); numbers
                 // missing or too big make no colour, and are used up.
                 38 | 48 => {
@@ -1477,7 +1682,11 @@ impl Grid {
                         }
                     };
                     if let Some(colour) = colour {
-                        pen = if p == 38 { pen.with_foreground(colour) } else { pen.with_background(colour) };
+                        // The pen as it is so far: its other colour is in
+                        // use, should slots be freed to make room.
+                        self.pen = pen.0;
+                        let bits = self.encode(colour);
+                        pen = if p == 38 { pen.with_foreground(bits) } else { pen.with_background(bits) };
                     }
                 }
                 // Dim, blinking, hidden, crossed out, fonts: not drawn.
@@ -1981,6 +2190,64 @@ mod tests {
     }
 
     #[test]
+    fn twenty_four_bit_colours_of_term_7() {
+        let mut g = Grid::new(80, 24);
+        let rgb = |g: &Grid, column: usize, row: usize| (g.foreground(g.attr(column, row)), g.background(g.attr(column, row)));
+        // Exact, both colours; the same colour twice takes one slot.
+        write(&mut g, "\x1b[38;2;12;34;56;48;2;200;100;7mab");
+        assert_eq!(rgb(&g, 0, 0), (Colour::Rgb(12, 34, 56), Colour::Rgb(200, 100, 7)));
+        assert_eq!(g.attr(0, 0), g.attr(1, 0));
+        assert_eq!(g.direct.iter().filter(|&&w| w != 0).count(), 2);
+        // One of the 256 (the cube's 95,135,175 is 16 + 36 + 12 + 3) takes
+        // no slot.
+        write(&mut g, "\x1b[0;38;2;95;135;175mc");
+        assert_eq!(rgb(&g, 2, 0).0, Colour::Index(67));
+        assert_eq!(g.direct.iter().filter(|&&w| w != 0).count(), 2);
+        // A gradient over many screens: every colour exact while it is in
+        // sight - slots of colours scrolled away and gone from the history
+        // are freed and taken again.
+        let mut g = Grid::new(80, 24);
+        for n in 0..40_000u32 {
+            let (r, gr, b) = ((n >> 8) as u8, n as u8, (n * 7) as u8);
+            write(&mut g, &format!("\x1b[38;2;{r};{gr};{b}mx"));
+            let (column, row) = g.cursor();
+            let (column, row) = if column == 0 { (79, row.saturating_sub(1)) } else { (column - 1, row) };
+            let colour = g.foreground(g.attr(column, row));
+            let exact = colour == Colour::Rgb(r, gr, b);
+            let cube = matches!(colour, Colour::Index(16..=255));
+            assert!(exact || cube, "colour {n}: {colour:?}");
+        }
+        // The screen keeps its colours exactly: the history gave its up
+        // (the nearest of the 256) when the slots ran short.
+        for row in 0..24 {
+            for column in 0..80 {
+                assert!(matches!(g.foreground(g.attr(column, row)), Colour::Rgb(..)), "cell {column},{row} not exact");
+            }
+        }
+        let oldest = g.history.len();
+        assert!(oldest >= 400);
+        assert!(matches!(g.foreground(Attr(g.history.cell(oldest, 0).1)), Colour::Index(16..=255)), "the oldest history line kept close");
+        assert!(matches!(g.foreground(Attr(g.history.cell(1, 79).1)), Colour::Rgb(..)), "the newest kept exactly");
+        // A reset grid has no slots; a grid of another layout is not
+        // adopted.
+        g.reset(80, 24);
+        assert!(g.direct.iter().all(|&w| w == 0));
+        assert!(g.adopt(80, 24));
+        g.layout = 1;
+        assert!(!g.adopt(80, 24), "another layout is not taken for this one");
+        // The slots change, and the terminal is told to draw again.
+        let mut g = Grid::new(10, 2);
+        let before = g.colours_generation();
+        for n in 0..(DIRECT_COLOURS as u32 + 10) {
+            write(&mut g, &format!("\x1b[2J\x1b[3J\x1b[38;2;{};{};{}mx", n >> 8, n & 255, 1));
+        }
+        assert_ne!(g.colours_generation(), before);
+        // Any word in a slot is a colour.
+        g.direct = [u32::MAX; DIRECT_COLOURS];
+        let _ = (g.foreground(Attr(DIRECT | 5)), g.background(Attr(u32::MAX)));
+    }
+
+    #[test]
     fn a_search_finds_text_in_the_history_and_on_the_screen() {
         let mut g = grid(10, 3);
         // Five lines on a screen of three: two go into the history.
@@ -2329,7 +2596,7 @@ mod tests {
         let mut g = grid(10, 4);
         write(&mut g, "\x1b[2;3H\x1b[31m\x1b7\x1b[H\x1b[0mx\x1b8y");
         assert_eq!((g.cursor(), g.at(2, 1)), ((3, 1), 'y'));
-        assert_eq!(g.attr(2, 1).foreground(), Colour::Index(1), "the pen too");
+        assert_eq!(g.foreground(g.attr(2, 1)), Colour::Index(1), "the pen too");
         assert_eq!(g.attr(0, 0), Attr(0));
         write(&mut g, "\x1b[4;5H\x1b[s\x1b[H\x1b[u");
         assert_eq!(g.cursor(), (4, 3));
@@ -2348,7 +2615,7 @@ mod tests {
         assert_eq!(g.history_len(), 0, "and none kept from it");
         assert_eq!((screen(&g), g.cursor()), (vec!["one".to_string(), "two".into(), String::new()], (3, 1)));
         assert!(!g.alternate());
-        assert_eq!(Attr(g.pen).foreground(), Colour::Index(1));
+        assert_eq!(g.foreground(Attr(g.pen)), Colour::Index(1));
         // Leaving twice, or entering twice, changes nothing more.
         write(&mut g, "\x1b[?1049l\x1b[?1049h\x1b[?1049hx\x1b[?1049l");
         assert_eq!(screen(&g), ["one", "two", ""]);
@@ -2389,16 +2656,17 @@ mod tests {
         assert_eq!(g.attr(1, 0), Attr(0), "each style off again");
         // The 16 colours, the 256, 24 bits (kept to 4 bits a channel).
         write(&mut g, "\x1b[31;42mc\x1b[91;104md\x1b[38;5;196;48;5;232me\x1b[38;2;255;128;0;48;2;1;2;3mf\x1b[39;49mg");
-        let colours = |column: usize| (g.attr(column, 0).foreground(), g.attr(column, 0).background());
+        let colours = |column: usize| (g.foreground(g.attr(column, 0)), g.background(g.attr(column, 0)));
         assert_eq!(colours(2), (Colour::Index(1), Colour::Index(2)));
         assert_eq!(colours(3), (Colour::Index(9), Colour::Index(12)));
         assert_eq!(colours(4), (Colour::Index(196), Colour::Index(232)));
-        assert_eq!(colours(5), (Colour::Rgb(255, 136, 0), Colour::Rgb(0, 0, 0)));
+        // 24-bit colours whole (term-7), not 4 bits a channel.
+        assert_eq!(colours(5), (Colour::Rgb(255, 128, 0), Colour::Rgb(1, 2, 3)));
         assert_eq!(colours(6), (Colour::Default, Colour::Default));
         // Numbers missing or out of range make no colour, and are used
         // up: what follows them is not read as a style.
         write(&mut g, "\x1b[0;38;5;300;1mh\x1b[0;38;2;1mi\x1b[0;48;9;4mj\x1b[0;38m");
-        assert_eq!((g.attr(7, 0).foreground(), g.attr(7, 0).bold()), (Colour::Default, true));
+        assert_eq!((g.foreground(g.attr(7, 0)), g.attr(7, 0).bold()), (Colour::Default, true));
         assert_eq!(g.attr(8, 0), Attr(0));
         assert_eq!(g.attr(9, 0), Attr(0), "an unknown kind of colour ends the SGR");
         // ESC [ m alone resets.
@@ -2406,7 +2674,7 @@ mod tests {
         assert_eq!(g.attr(10, 0), Attr(0));
         // Erasing uses the background colour (bce), not the style.
         write(&mut g, "\x1b[44;1m\x1b[2K");
-        assert_eq!(g.attr(0, 0).background(), Colour::Index(4));
+        assert_eq!(g.background(g.attr(0, 0)), Colour::Index(4));
         assert!(!g.attr(0, 0).bold());
         // The palette's corners.
         assert_eq!((palette(1), palette(16), palette(231), palette(232), palette(255)), ((205, 0, 0), (0, 0, 0), (255, 255, 255), (8, 8, 8), (238, 238, 238)));
@@ -2426,7 +2694,7 @@ mod tests {
             write(&mut g, piece);
         }
         assert_eq!(row_text(&g, 0), "xredy");
-        assert_eq!(g.attr(1, 0).foreground(), Colour::Index(1));
+        assert_eq!(g.foreground(g.attr(1, 0)), Colour::Index(1));
         // Cancelled by CAN; a control code inside is still done.
         let mut g = grid(30, 2);
         write(&mut g, "a\x1b[3\x18b\x1b[\r3Cc");
@@ -2513,6 +2781,7 @@ mod tests {
                 *b = random(&mut seed) as u8;
             }
             (g.columns, g.rows, g.column, g.row, g.continuation, g.next_entry, g.last) = (13, 7, 0, 0, 0, 0, (NOWHERE, NOWHERE));
+            g.layout = LAYOUT;
             assert!(g.adopt(13, 7));
             sound(&g);
             write(&mut g, "\x1b[2Jafter\n");
@@ -2533,7 +2802,7 @@ mod tests {
         assert_eq!(view(&g, 1), ["two", "three", "four"]);
         assert_eq!(view(&g, 2), ["green", "two", "three"]);
         assert_eq!(view(&g, 99), view(&g, 2), "no further than there is");
-        assert_eq!(g.shown(2, 0, 0).1.foreground(), Colour::Index(2), "the looks kept too");
+        assert_eq!(g.foreground(g.shown(2, 0, 0).1), Colour::Index(2), "the looks kept too");
         assert_eq!(g.shown(2, 5, 0).1, Attr(0));
         assert!(g.shown_row_is_plain(2, 0));
         // Marks are not kept; a wide character is.

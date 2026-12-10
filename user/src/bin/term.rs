@@ -94,11 +94,14 @@ struct Shown {
     /// of what it showed - its characters and marks, its selection, the
     /// cursor on it; 0 for a row drawn a cell at a time.
     rows: [u64; MAX_ROWS],
+    /// The grid's `colours_generation` when this was drawn (term-7): a
+    /// look naming a 24-bit colour's slot may since name another.
+    generation: u32,
 }
 
 /// All zeros, so that it takes no room in the program's file: `paint`
 /// forgets it (the cursor nowhere) before anything is drawn.
-static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], attrs: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[false; MAX_COLUMNS]; MAX_ROWS], cursor: (0, 0), rows: [0; MAX_ROWS] };
+static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], attrs: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[false; MAX_COLUMNS]; MAX_ROWS], cursor: (0, 0), rows: [0; MAX_ROWS], generation: 0 };
 
 impl Shown {
     /// Row `row` as if never drawn: the next sync draws it whole (it had
@@ -228,16 +231,18 @@ impl Colours {
     /// A cell's ink and paper (K269): its colours - or the terminal's own,
     /// for the default and in high contrast - swapped if it is inverse,
     /// and swapped again if it is selected.
-    fn of(&self, attr: Attr, selected: bool) -> (u32, u32) {
+    /// `grid` reads a 24-bit colour from its slot (term-7); with none,
+    /// the terminal's own colours.
+    fn of(&self, grid: Option<&Grid>, attr: Attr, selected: bool) -> (u32, u32) {
         let (ink, paper) = if self.contrast {
             (self.text, self.background)
         } else {
             let pixel = |(r, g, b): (u8, u8, u8)| self.format.pixel(r, g, b);
-            let ink = match attr.foreground() {
+            let ink = match grid.map_or(console::Colour::Default, |grid| grid.foreground(attr)) {
                 console::Colour::Default => self.text,
                 colour => pixel(colour.rgb(self.palette.text)),
             };
-            let paper = match attr.background() {
+            let paper = match grid.map_or(console::Colour::Default, |grid| grid.background(attr)) {
                 console::Colour::Default => self.background,
                 colour => pixel(colour.rgb(self.palette.background)),
             };
@@ -407,9 +412,9 @@ fn cell_at(place: &Place, grid: &Grid, x: i32, y: i32) -> (usize, usize) {
 /// Redraws one cell in its colours and style (K269), with the cursor's
 /// underline if it is there - and inverted if it is `selected`.
 #[allow(clippy::too_many_arguments)]
-fn cell(surface: &mut Surface, place: &Place, colours: &Colours, column: usize, row: usize, c: char, attr: Attr, cursor: bool, selected: bool) {
+fn cell(surface: &mut Surface, place: &Place, colours: &Colours, grid: Option<&Grid>, column: usize, row: usize, c: char, attr: Attr, cursor: bool, selected: bool) {
     let (x0, y0) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
-    let (ink, paper) = colours.of(attr, selected);
+    let (ink, paper) = colours.of(grid, attr, selected);
     surface.fill(Rect::new(x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), paper);
     // Beyond ASCII (K43) - and everything, in the TrueType face (K272):
     // a TrueType glyph, bold and italic made from it; the bitmap font's
@@ -502,6 +507,12 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
     // The cursor where the program left it - not drawn if it hid it, nor
     // while the view is up in the history (K270): there it is below.
     let cursor = if grid.cursor_shown() && view.back == 0 { grid.cursor() } else { (usize::MAX, usize::MAX) };
+    // 24-bit colours' slots freed and maybe taken again (term-7): a look
+    // that is the same number may be another colour - all drawn again.
+    if shown.generation != grid.colours_generation() {
+        shown.forget();
+        shown.generation = grid.colours_generation();
+    }
     let mut changed = Rect::default();
     for row in 0..rows {
         // Beyond ASCII (K117): the row drawn whole, if it is not as it
@@ -531,7 +542,7 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
             // did (K120).
             let selected = selection.contains(column, row);
             if shown.cells[row][column] != c as u32 || shown.attrs[row][column] != attr.0 || (here == cursor) != (here == shown.cursor) || shown.selected[row][column] != selected {
-                cell(surface, place, colours, column, row, c, attr, here == cursor, selected);
+                cell(surface, place, colours, Some(grid), column, row, c, attr, here == cursor, selected);
                 shown.cells[row][column] = c as u32;
                 shown.attrs[row][column] = attr.0;
                 shown.selected[row][column] = selected;
@@ -609,7 +620,7 @@ fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, 
     let line = gui::glyphs::line(&chars);
     let selected = |item: &gui::glyphs::Item| (0..item.cells).any(|k| selection.contains(cells[item.start] + k, row));
     // A cluster's look: its first cell's (K269).
-    let look = |item: &gui::glyphs::Item| colours.of(grid.shown(view.back, cells[item.start], row).1, selected(item));
+    let look = |item: &gui::glyphs::Item| colours.of(Some(grid), grid.shown(view.back, cells[item.start], row).1, selected(item));
     for item in &line.items {
         let (_, paper) = look(item);
         if paper != colours.background {
@@ -617,7 +628,7 @@ fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, 
         }
     }
     for column in line.cells..columns {
-        let (_, paper) = colours.of(grid.shown(view.back, column, row).1, selection.contains(column, row));
+        let (_, paper) = colours.of(Some(grid), grid.shown(view.back, column, row).1, selection.contains(column, row));
         if paper != colours.background {
             surface.fill(Rect::new(x_of(column) as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), paper);
         }
@@ -645,7 +656,7 @@ fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, 
         let on = (at < columns).then(|| line.items.iter().find(|i| i.cell == at)).flatten();
         let ink = match on {
             Some(item) => look(item).0,
-            None => colours.of(grid.shown(view.back, at.min(columns - 1), row).1, selection.contains(at, row)).0,
+            None => colours.of(Some(grid), grid.shown(view.back, at.min(columns - 1), row).1, selection.contains(at, row)).0,
         };
         match place.face {
             Face::Bitmap => bitmap(surface, place, x_of(at.min(columns - 1)), y0, b' ', Attr(0), true, ink),
@@ -705,7 +716,7 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pan
             for (k, c) in name.chars().take(TAB_CELLS).enumerate() {
                 let column = n * TAB_CELLS + k;
                 if column < place.columns {
-                    cell(&mut surface, place, colours, column, 0, c, Attr(look), false, false);
+                    cell(&mut surface, place, colours, None, column, 0, c, Attr(look), false, false);
                 }
             }
         }
@@ -875,7 +886,15 @@ fn main() -> i64 {
     // panes (K271), its first grid then smaller than the window - and
     // then made the window's, as a resize keeps text.
     let (kept_columns, kept_rows) = grid.size();
-    let found = kept.is_some() && grid.adopt(kept_columns, kept_rows);
+    // Written by a terminal that laid a grid out otherwise (term-7: the
+    // layout word, first in the grid): not read as this one's - a blank
+    // screen, said - and the panes' text after it, whose place depends
+    // on the grid's size, not read either.
+    let foreign = restarted && grid.layout() != console::LAYOUT;
+    if foreign {
+        println!("[term] the kept text is in a layout this terminal does not know ({:#x}, not {:#x}): starting with a blank screen", grid.layout(), console::LAYOUT);
+    }
+    let found = kept.is_some() && !foreign && grid.adopt(kept_columns, kept_rows);
     if found {
         grid.resize(place.columns, place.rows);
     } else {
@@ -892,6 +911,12 @@ fn main() -> i64 {
     // fit, and init made it KEPT_SIZE); this slice is past the grid's
     // bytes, so it and `grid` never overlap; this thread's alone.
     let store = kept.map(|base| unsafe { core::slice::from_raw_parts_mut(base.cast::<u8>().add(KEPT_GRID), abi::display::KEPT_SIZE as usize - KEPT_GRID) });
+    let store = store.map(|store| {
+        if foreign {
+            store[..KEPT_MAGIC.len()].fill(0);
+        }
+        store
+    });
     run(Some(link), shell_keys, text, place, grid, restarted, store.map(|store| Kept { store }))
 }
 
@@ -905,9 +930,10 @@ const KEPT_GRID: usize = (core::mem::size_of::<Grid>() + 63) & !63;
 const KEPT_HEADER: usize = 256;
 const KEPT_SLOTS: usize = PANES_MAX - 1;
 const _: () = assert!(abi::display::KEPT_SIZE as usize - KEPT_GRID >= KEPT_HEADER + KEPT_SLOTS * 64 * 1024);
-/// Says the header and the slots are whole: cleared while they are
+/// Says the header and the slots are whole (and, "2", written after
+/// term-7's bigger grid: before, they began 16 KiB nearer): cleared while they are
 /// written, so a crash in the middle leaves nothing to trust, not half.
-const KEPT_MAGIC: &[u8; 4] = b"TPN1";
+const KEPT_MAGIC: &[u8; 4] = b"TPN2";
 /// How often, at most, the other panes' text is written there: their
 /// lines are copied out whole, so not after every piece of output - a
 /// crash loses at most this much of their newest text (the first
@@ -2142,7 +2168,7 @@ fn bar(surface: &mut Surface, place: &Place, colours: &Colours, search: &Search)
     for column in 0..place.columns {
         let c = text.get(column).copied().unwrap_or(' ');
         // The cursor at the query's end.
-        cell(surface, place, colours, column, row, c, Attr(console::INVERSE), column == 6 + search.query.len(), false);
+        cell(surface, place, colours, None, column, row, c, Attr(console::INVERSE), column == 6 + search.query.len(), false);
     }
     Rect::new(place.pad as i32, (place.pad + row * place.cell_height) as i32, (place.columns * place.cell_width) as u32, place.cell_height as u32)
 }

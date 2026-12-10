@@ -486,7 +486,7 @@ fn row_of(g: &console::Grid, row: usize) -> String {
 }
 
 fn colour(g: &console::Grid, column: usize, row: usize) -> console::Colour {
-    g.attr(column, row).foreground()
+    g.foreground(g.attr(column, row))
 }
 
 /// An editor with colours on, at a prompt shown on `g`.
