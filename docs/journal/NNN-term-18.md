@@ -27,7 +27,7 @@ term-15 brings the panes back at a start, but each new shell started where the f
 - **Directories are never logged unescaped (the coordinator):** they may be private, such as home paths, and the kernel log is everyone's.
   - term logs counts and pane numbers only: "3 panes in 2 tabs: a new shell asked for each, 2 in the directory kept".
   - The shell's refusal names no path. shell-16's "started in" line now escapes its path (`escape_debug`), which leaves a plain path as it was.
-  - **But settingsd logs every value it sets** (`[settings] name=value`), so these directories appear there. The value cannot hold a control character, so the line cannot act on a screen. Not logging private values is settingsd's to decide, and settingsd is TheJat-WSL's: asked in the mailbox (Track B 114).
+  - **But settingsd logs every value it sets** (`[settings] name=value`), so these directories appear there. The value cannot hold a control character, so the line cannot act on a screen. Not logging private values is settingsd's to decide, and settingsd is TheJat-WSL's: asked in the mailbox (Track B 115).
 - **Display message 25:** 24 is Track F's `REDUCE_MOTION` (desktop-18). I checked every branch of both repositories, and claimed 25 in the mailbox (Track B 113) before pushing. The next free number is 26.
 
 ## Bugs
@@ -64,7 +64,7 @@ None found.
 
 - Merge after `shell-17`. TheKernel: `term-18` (7d6c294), on `shell-17`'s 9fe0af0.
 - Track B 113 claims display message 25.
-- Track B 114 asks TheJat-WSL about settingsd logging private values.
+- Track B 115 asks TheJat-WSL about settingsd logging private values.
 
 ## Testing note
 
