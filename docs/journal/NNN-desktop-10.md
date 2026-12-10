@@ -42,5 +42,8 @@ None found in the code changed. The four host tests that expected a frame's bare
   - `make unsafe-check`: passed.
 - **For the night:**
   - `gui64-test`, `aarch64-gui-test` and the other tests that take a picture of the screen: `screen-test`, `deskbench-test`, `edit-test`, `languages-test`.
-  - **What may need a look:** `gui-test` checks two desktop pixels by colour ("the desktop where counter was" at 320,228; "where the terminal was" at 100,90). A shadow changes one only if a window's frame ends within 8 pixels of it.
+  - **`gui-test`'s two desktop pixels**, checked by exact colour (320,228 "where counter was" and 100,90 "where the terminal was"), are now guarded rather than left to chance (TheKernel `f5ae4d9`).
+    - **Why they are clear:** a shadow falls only right of and below its frame. At the picture the only window is the terminal, last moved to (519, 330), so both points lie left of every frame and shadow.
+    - **The guard:** before the colours are checked, the test reads the log up to the display's crash and requires that every other window has closed, and that the terminal's last place keeps both points left of or above it. Otherwise it fails saying so, not with a colour that is wrong for another reason.
+    - **Proof:** the guard passes on two earlier `gui64` logs (TheTaaJ-night, TheTaaJ-sched). It refuses each log changed in one way: with window 5 never closed, and with the terminal moved to (90, 80).
   - The pointer check is safe: the arrow is drawn last, in exact colours, and shadows only darken, so they make no stray white.
