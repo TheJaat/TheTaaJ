@@ -48,7 +48,7 @@ None found yet; the boot tests are the check (below).
 ## How I checked it
 
 - `cargo build --release` of the shell for x86_64 and for AArch64 (`aarch64-unknown-none-softfloat`): the entry assembles for both.
-- **boot64-test and aarch64-test**, new lines in `SH1_KEYS` and `EXPECT_SH1`:
+- **Boot tests: for the night** (the user's rule, 2026-12-10: develop by day, test at night): **boot64-test and aarch64-test**, with new lines in `SH1_KEYS` and `EXPECT_SH1`:
   - `trap 'echo got term' TERM; kill -TERM $$; true` prints `got term`;
   - `trap 'echo got hup' HUP; kill -s HUP $$; true` prints `got hup`;
   - `trap 'echo got chld' CHLD; hello &`, then `wait; true`, prints `got chld`;
