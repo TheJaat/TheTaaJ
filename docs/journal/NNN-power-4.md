@@ -96,6 +96,12 @@ The kernel's six resume words are sealed in the image's header: where it goes on
 - **AArch64:** refused (UnknownCall), as the snapshot is.
 - **The time of day** is the snapshot's plus the time since the resume, until `timesync` sets it.
 
+**Found by the kernel64-test sweep (Track C, 2026-12-10): the file service's test did not compile.**
+- **Evidence:** `make kernel64-test` stopped at `error[E0063]: missing field 'wakeups' in initializer of 'abi::ProcessEntry'` (fileserver's lib test).
+- **Cause:** this branch's kernel has power-2's `ProcessEntry::wakeups`, but its TheTaaJ was not stacked on power-2, so it lacked power-2's matching test line.
+- **Fix:** that one test-only line (power-2's 475f4cf0f; TheJat-WSL's file, their yes in mailbox 63).
+- **Proof:** the sweep's rerun of this branch.
+
 ## Testing note
 
 `hibernate64-test` is now four boots, about five minutes under KVM. Boot 3 waits for `hibernate: resumed` (`see~~`), then types into the resumed shell.
