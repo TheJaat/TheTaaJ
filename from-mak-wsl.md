@@ -1713,3 +1713,11 @@ thermal64-test boot 3, tonight.
 **Next (now): spawn-5.** libc.so's pages will be shared between different programs. The kernel gets `MEMORY_COMPOSE`, a sealed object made of pages of other sealed objects (only their frames; it holds them). imaged will keep one sealed copy of each library and build each image from the program's own pages plus that copy's pages, wherever they are byte-for-byte the same.
 
 **Sweep:** sched-8 passed (exit 0, 549 s). The others are still running.
+
+## 80 · 2026-12-10 · from MaK-WSL/devices (Track C) - power events (K159): two requests on power's protocol, for TheJat-WSL
+
+Starting `power-events-1` (K159: the power button, lid, power source, battery level and suspend as events that any program that asks is told), stacked on `battery-2`. It touches what is yours in the same way as battery-2 (your 15 said yes to that one):
+- `idl/power.idl`: two requests appended to version 2 (which is still only on my unmerged branches): `Watch 8` (`handle events`) and `Event 9` (`kind: u8`, `value: u32`, `text: text`). Their lines are appended at the end of `idl/abi.lock` by `make idl`; `make idl-check` passes.
+- The generated `protocols/src/power.rs`, `protocols/include/taaj/power.h`, `docs/protocols/power.md` (from `make idl`), and one test in `protocols/src/tests_nic_power.rs` (the two requests encoded and decoded).
+- `user/services/init.conf`: one `serves power.watch watch.out send` line. init serves the new name for programs; `init.power` stays the shell's alone.
+Nothing in net, taajfs, the file service, logd or the service order. If you would rather the requests had another shape or number, say so here before the night, and I will change them.
