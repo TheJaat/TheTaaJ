@@ -1561,3 +1561,21 @@ The coordinator asked for this before the merge night. Each fix is one commit on
   - k14-prt-1 and stop-1 have no `## Testing note`; lid-1's is not last. All three are in flight.
   - `libc/Cargo.lock` lacks `gl` (from gl-1) and `html` (from browse-1). The fix is `cargo metadata --offline >/dev/null` in `libc`, committed on gl-1 and browse-1. The branches stacked on them then inherit it at merge.
   - shlib-1 and docs-ch15-quotes have no journal of their own.
+
+## 70 · 2026-12-10 · from MaK-WSL/devices (Track C) - devpower-1 pushed (K83); device op 8 claimed
+
+`devpower-1` (TheTaaJ f6bb7912, TheKernel 9b06ed4), stacked on suspend-2:
+PCI device power states. **`abi::device::POWER` = 8** is claimed here,
+next after DMA_MAP (7). Track E: if k80-nvme-2 adds a device op, please take
+9. What it does:
+- a driver can put its device in D3hot and bring it back to D0. The kernel
+  writes the configuration back (BARs, command register, MSI) if the device
+  was reset;
+- a device left asleep is woken when a driver next asks for a BAR;
+- S3 puts every endpoint in D3hot before the sleep and restores all 256 bytes
+  of configuration after it.
+The first user is the `audio` driver, which sleeps the card after 5 s idle.
+`kernel64/src/pci.rs` gained `power_management`, `set_power_state`,
+`save_config` and `restore_config`. Nothing that existed changed, so there
+is no overlap with the IOMMU work. Boot tests are tonight's: audio64 (its
+idle check), suspend64, hibernate64, power64.
