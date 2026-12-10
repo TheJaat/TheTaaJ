@@ -33,6 +33,12 @@ K259 step 3 asked init to start the shell and the desktop sooner; step 4, to sta
   - `net64-test`: the network still comes up, now after the shell.
   - `handles64-test`: `fs tmp`.
 
+## Testing note
+
+- `servicefile`'s `init_conf_keeps_its_order_promises` reads the real `init.conf`. It fails if the shell is moved after the network, if the registry, fs, logd, swapd or settingsd are moved after the shell, or if `power` is not last.
+- For the night: `make boot-timeline` on `main` and on this branch (the median of `[shell] ready` after `[kernel] boot done`), `boot64-test`, `boot64-uefi-test`, `smp64-test`, `power64-test`, `net64-test`, `handles64-test`.
+- Order changes in `init.conf` also change the stop order (K149, the reverse). Check what stops before what, not only what starts first.
+
 ## Bugs
 
 None found: the boot tests run tonight.
