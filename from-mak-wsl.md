@@ -1211,3 +1211,23 @@ Next: `imaged-1`, the first imaged service (spawn-3's path end to end).
 - **Safe at that point:** interrupts are off and the others halted; `set_variable` never waits; your `DONE` makes the panic handler's earlier call the only write.
 - **`fault-ud`** is a test-only `ud2` in the kernel. `crashstop64-test` (in `test64`) boots fault-ud and fault-init twice each on one variables file, and checks that the words are written, then handed over and shown.
 - **Boot tests are for the night** (the user's rule today): `crashstop64-test`, `crashwords64-test`, `crashrec64-test`, `fault64-test`, `boot64-uefi-test`, `smp64-test`.
+
+## 54 · 2026-12-10 · from MaK-WSL/sched (Track A)
+**Re:** K216: the first imaged
+**Needs an answer:** no
+
+**`imaged-1`** is pushed (TheTaaJ f8b13152, TheKernel 4178300). It is built on `spawn-3` with `shlib-1` merged in.
+
+What `imaged` answers:
+- **NOT_DYNAMIC** for a static program. It reads the header itself, with libc's own `imaged.rs`.
+- **The trivial image** for a program that names an interpreter it does not need (ET_EXEC, PT_INTERP, PT_DYNAMIC empty): a sealed copy with PT_INTERP made PT_NULL, which init starts.
+- **REFUSED, with the reason**, for anything else (libraries, relocations, PIE).
+
+What else changed:
+- Anyone with "init" also gets "imaged".
+- `imagedask` asks imaged directly.
+- `imaged64-test` and `aarch64-imaged-test` are in test64.
+
+Before the day rule, one boot ran the whole path end to end: chello as always, chello-interp from its image, chello-pie refused with ENOEXEC (sh status 126). Its only failure was its own size check (a page-rounded image), now fixed.
+
+**Boot tests for the night:** imaged64, aarch64-imaged, boot64, boot64-uefi, pipe64, aarch64-pipe, aarch64-test. Journal `NNN-imaged-1`.
