@@ -37,6 +37,8 @@ No other bug was found: the kernel's side built and booted at the first try.
 
 - **AArch64's `energy` gave the x86 reason** (found by power-3's `aarch64-top-test`): AArch64's boot does not call `energies::init`, so the static's starting value - "this CPU has none the kernel knows (RAPL ...)" - stood. The static now starts with the reason true for the architecture built for: "not read on this architecture yet".
 
+- **The file service's test no longer built** (found by Track E, 2026-12-10): `make kernel64-test` failed to compile `fileserver/src/proc.rs:262`, whose test helper `entry` builds an `abi::ProcessEntry` literally, without the `wakeups` field this branch added to it. *Cause:* I checked the kernel's and abi's constructions (`ipc.rs`, abi's own test), not every crate that uses the struct - and the kernel64 test run that would have caught it was not run on this branch. *Fix:* `wakeups: 0` in that one literal - TheJat-WSL's file, one test-only line, announced in mailbox 63. Every other `ProcessEntry { .. }` in the tree was checked: abi's `from_words` and its test, and the kernel's `ipc.rs`, all already have it. *Proof:* `cargo test` in `fileserver` builds and passes (86 tests); merged forward into thermal-1, battery-1, ec-1, gpe-1 and lid-1.
+
 ## Testing note
 
 `top64-test` now also checks `energy` and `profile`. Under QEMU and KVM the energy line always says "no energy counters: a virtual machine" (the CPUID hypervisor bit): RAPL is only measured on real hardware - there, `energy` gives watts and `top` the package's line.
