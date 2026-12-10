@@ -265,6 +265,10 @@ pub mod ata {
     /// The queued reads and writes (NCQ, K9): 48-bit sector numbers, the
     /// sector count in the features register and the slot's tag in the
     /// count register's bits 7:3.
+    /// READ LOG EXT (ahci-ncq-log-1): a log page from the disk - NCQ's
+    /// error log (log 10h) says which queued command failed.
+    pub const READ_LOG_EXT: u8 = 0x2F;
+    pub const LOG_NCQ_ERROR: u8 = 0x10;
     pub const READ_FPDMA_QUEUED: u8 = 0x60;
     pub const WRITE_FPDMA_QUEUED: u8 = 0x61;
 
@@ -287,6 +291,10 @@ pub mod layout {
     /// What the disk sent back (256-byte aligned).
     pub const RECEIVED_FIS: usize = 0x400;
     pub const RECEIVED_FIS_SIZE: usize = 0x100;
+    /// Where READ LOG EXT's page goes (ahci-ncq-log-1): 512 bytes in the
+    /// room between the received FISes and the first command table -
+    /// not a slot's buffer, which a command to send again still needs.
+    pub const LOG: usize = 0x500;
     /// Slot 0's command table (128-byte aligned): the FIS at 0, the PRD
     /// list at 0x80, one entry. Slot n's is TABLE_SIZE further on per n.
     pub const COMMAND_TABLE: usize = 0x800;
@@ -849,9 +857,11 @@ pub enum Failure {
     /// No answer within COMMAND_WAIT.
     TimedOut,
     /// Queued with one that failed: NCQ's error aborts every command
-    /// the disk has not finished, and which one was at fault takes a
-    /// READ LOG EXT to learn - not done; each is failed, and the caller
-    /// may send it again.
+    /// the disk has not finished. Which one was at fault is read from
+    /// the disk's NCQ error log (READ LOG EXT, ahci-ncq-log-1) and the
+    /// others are sent again, RESEND_MAX times at most; this is what
+    /// they get when the log cannot be read or trusted, or a command
+    /// was sent again RESEND_MAX times already.
     Aborted,
 }
 
@@ -872,7 +882,11 @@ pub struct Disk<H: Hba> {
     deadline: [u64; layout::SLOTS_MAX],
     /// The slots whose command failed, not yet reported by `poll`: why.
     failing: u32,
-    failure: Failure,
+    failures: [Failure; layout::SLOTS_MAX],
+    /// Each slot's command, to send again after another one's NCQ error
+    /// (ahci-ncq-log-1): (write, sector, count), and how often it was.
+    issued: [(bool, u64, u32); layout::SLOTS_MAX],
+    resent: [u8; layout::SLOTS_MAX],
     /// What `start` found, for a log line.
     pub version: (u32, u32, u32),
     pub ports: u32,
@@ -1000,7 +1014,9 @@ impl<H: Hba> Disk<H> {
             in_flight: 0,
             deadline: [0; layout::SLOTS_MAX],
             failing: 0,
-            failure: Failure::TimedOut,
+            failures: [Failure::TimedOut; layout::SLOTS_MAX],
+            issued: [(false, 0, 0); layout::SLOTS_MAX],
+            resent: [0; layout::SLOTS_MAX],
             version: hba::version(0),
             ports: hba::ports(cap),
             lpm: None,
@@ -1185,6 +1201,14 @@ impl<H: Hba> Disk<H> {
         assert!(n < self.depth && self.in_flight & 1 << n == 0, "slot {n} is not free");
         assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
         self.settle_lpm();
+        self.issued[n] = (write, sector, count);
+        self.resent[n] = 0;
+        self.queue(n);
+    }
+
+    /// Sends slot `n`'s command as `issued` says.
+    fn queue(&mut self, n: usize) {
+        let (write, sector, count) = self.issued[n];
         let bytes = count * SECTOR as u32;
         if self.queued {
             self.send(n, &queued_fis(write, sector, count, n as u8), bytes, write);
@@ -1206,12 +1230,7 @@ impl<H: Hba> Disk<H> {
         let ended = |bits: u32| (bits != 0).then(|| bits.trailing_zeros() as usize);
         if let Some(n) = ended(self.failing) {
             self.failing &= !(1 << n);
-            let failure = self.failure;
-            // The others were aborted by this one's failure.
-            if let Failure::Disk { .. } = failure {
-                self.failure = Failure::Aborted;
-            }
-            return Some((n, Err(failure)));
+            return Some((n, Err(self.failures[n])));
         }
         let at = |offset| port::register(self.port, offset);
         let busy = self.hba.read(at(port::SACT)) | self.hba.read(at(port::CI));
@@ -1249,8 +1268,14 @@ impl<H: Hba> Disk<H> {
             Failure::TimedOut
         };
         self.in_flight &= !going;
+        // As before ahci-ncq-log-1, and whenever the log is not used: the
+        // first fails with why, every other is Aborted.
+        let mut first = true;
+        for n in (0..self.depth).filter(|n| going & 1 << n != 0) {
+            self.failures[n] = if first || !matches!(failure, Failure::Disk { .. }) { failure } else { Failure::Aborted };
+            first = false;
+        }
         self.failing = going;
-        self.failure = failure;
         // A link error (ahci-alpm-1): a command that never ended, or the
         // HBA's interface or bus errors - not the disk refusing one. With
         // link power management on, it may be the cause (some disks drop
@@ -1262,12 +1287,67 @@ impl<H: Hba> Disk<H> {
             self.lpm_dropped = true;
         }
         self.recover();
+        // A queued command the disk refused (ahci-ncq-log-1): the disk
+        // aborted every other it held. Its NCQ error log says which one
+        // failed; that one fails, the others are sent again. Without a
+        // log that can be trusted, every one fails, as above - never a
+        // guess.
+        if self.queued && !link_error && status & port::IS_TFES != 0 {
+            if let Some((tag, log_status, log_error)) = self.ncq_error_log(going) {
+                self.failing = 1 << tag;
+                self.failures[tag] = Failure::Disk { status: log_status, error: log_error, interrupt_status: status };
+                for n in (0..self.depth).filter(|&n| going & 1 << n != 0 && n != tag) {
+                    if self.resent[n] >= RESEND_MAX {
+                        // Sent again too often: a disk that keeps failing
+                        // must not keep this one going round.
+                        self.failing |= 1 << n;
+                        self.failures[n] = Failure::Aborted;
+                    } else {
+                        self.resent[n] += 1;
+                        self.queue(n);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The disk's NCQ error log (log 10h, ATA8-ACS 4.x): the failed
+    /// queued command's tag, status and error - read into `layout::LOG`
+    /// with READ LOG EXT, in one of the failed slots (each is sent again
+    /// from `issued`, its table rebuilt). None, after the port is made
+    /// ready again, if the read fails or times out, the page's checksum
+    /// is wrong, it names no queued command (NQ), or a tag that was not
+    /// in flight (`going`).
+    fn ncq_error_log(&mut self, going: u32) -> Option<(usize, u8, u8)> {
+        let n = going.trailing_zeros() as usize;
+        let port = self.port;
+        let at = |offset| port::register(port, offset);
+        let fis = command_fis(ata::READ_LOG_EXT, u64::from(ata::LOG_NCQ_ERROR), 1, true);
+        self.send_into(n, &fis, SECTOR as u32, false, layout::LOG);
+        let ended = wait_for(&mut self.hba, COMMAND_WAIT, |hba| hba.read(at(port::CI)) & 1 << n == 0 || hba.read(at(port::IS)) & port::IS_ERRORS != 0);
+        let refused = self.hba.read(at(port::IS)) & port::IS_ERRORS != 0;
+        self.in_flight &= !(1 << n);
+        let status = self.hba.read(at(port::IS));
+        self.hba.write(at(port::IS), status);
+        if !ended || refused {
+            self.recover();
+            return None;
+        }
+        fence(Ordering::SeqCst); // the page is read after this, not before
+        let mut page = [0u8; SECTOR];
+        self.dma.read_bytes(layout::LOG, &mut page);
+        ncq_log(&page, going)
     }
 
     /// Puts a command in slot `n` and issues it: the FIS, a PRD entry
     /// for slot n's buffer if data moves, the header; then PxSACT's bit
     /// for a queued command, and PxCI's.
     fn send(&mut self, n: usize, fis: &[u8; 20], bytes: u32, write: bool) {
+        self.send_into(n, fis, bytes, write, layout::data(n));
+    }
+
+    /// `send`, the data at `data` in the DMA memory.
+    fn send_into(&mut self, n: usize, fis: &[u8; 20], bytes: u32, write: bool, data: usize) {
         let at = |offset| port::register(self.port, offset);
         let table = self.dma.physical(layout::table(n));
         self.dma.zero(layout::table(n), 0x80);
@@ -1275,7 +1355,7 @@ impl<H: Hba> Disk<H> {
         // A command that moves no data (FLUSH CACHE) has no PRD entry.
         let prds = u16::from(bytes > 0);
         if bytes > 0 {
-            self.dma.write_words(layout::prdt(n), &prd(self.dma.physical(layout::data(n)), bytes));
+            self.dma.write_words(layout::prdt(n), &prd(self.dma.physical(data), bytes));
         }
         self.dma.write_words(layout::COMMAND_LIST + 32 * n, &command_header(write, prds, table));
         // Everything above is in memory before the HBA is told: on a CPU
@@ -1332,6 +1412,25 @@ impl<H: Hba> Disk<H> {
         let command = self.hba.read(at(port::CMD));
         self.hba.write(at(port::CMD), command | port::CMD_ST);
     }
+}
+
+/// How often a queued command is sent again after other commands' NCQ
+/// errors before it fails itself (ahci-ncq-log-1).
+pub const RESEND_MAX: u8 = 3;
+
+/// NCQ's error log page (log 10h): the failed command's tag, status and
+/// error - if the page's bytes sum to 0 (its checksum, byte 511), it
+/// names a queued command (bit 7 of byte 0, NQ, clear) and that tag was
+/// in flight (`going`). Else None: not trusted.
+pub fn ncq_log(page: &[u8; SECTOR], going: u32) -> Option<(usize, u8, u8)> {
+    if page.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) != 0 {
+        return None;
+    }
+    if page[0] & 0x80 != 0 {
+        return None;
+    }
+    let tag = usize::from(page[0] & 0x1F);
+    (going & 1 << tag != 0).then_some((tag, page[2], page[3]))
 }
 
 /// Polls `done` until it holds or `limit` ticks pass. Whether it held.

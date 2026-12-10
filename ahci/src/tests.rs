@@ -123,6 +123,25 @@ struct State {
     most_queued: u32,
     /// SET FEATURES received (ahci-alpm-1): (features, count).
     features: Vec<(u8, u8)>,
+    /// NCQ's error log (ahci-ncq-log-1): the last failed queued
+    /// command's tag and error byte, as log 10h gives them.
+    ncq_error: Option<(usize, u8)>,
+    /// READ LOG EXT is refused (ABRT), as by a disk without the log.
+    log_refused: bool,
+    /// The next log page read, as given instead of the true one.
+    log_page: Option<[u8; SECTOR]>,
+}
+
+/// An NCQ error log page (log 10h): the tag (or NQ), status and error,
+/// and the checksum that makes its bytes sum to 0.
+fn ncq_log_page(tag: Option<usize>, error: u8) -> [u8; SECTOR] {
+    let mut page = [0u8; SECTOR];
+    page[0] = tag.map_or(0x80, |tag| tag as u8);
+    page[2] = 0x41;
+    page[3] = error;
+    let sum = page.iter().fold(0u8, |sum, b| sum.wrapping_add(*b));
+    page[SECTOR - 1] = 0u8.wrapping_sub(sum);
+    page
 }
 
 /// A queued command the disk has taken and not finished.
@@ -237,6 +256,20 @@ impl State {
                 assert!(!write && bytes == 0, "STANDBY IMMEDIATE moves no data");
                 None
             }
+            ata::READ_LOG_EXT if self.log_refused => Some(0x04),
+            ata::READ_LOG_EXT => {
+                assert!(!write && bytes == SECTOR, "one page of the log");
+                assert_eq!(fis[4], ata::LOG_NCQ_ERROR, "the NCQ error log");
+                assert_eq!((fis[12], fis[13]), (1, 0), "one page");
+                let page = self.log_page.take().unwrap_or_else(|| {
+                    let (tag, error) = self.ncq_error.map_or((None, 0), |(tag, error)| (Some(tag), error));
+                    ncq_log_page(tag, error)
+                });
+                // Reading the log clears the disk's error.
+                self.ncq_error = None;
+                self.at(buffer, SECTOR).copy_from_slice(&page);
+                None
+            }
             ata::SET_FEATURES => {
                 assert!(!write && bytes == 0, "SET FEATURES moves no data");
                 self.features.push((fis[3], fis[12]));
@@ -346,6 +379,7 @@ impl State {
             // The disk aborts everything else it holds: nothing more
             // finishes until the port is restarted.
             self.held.clear();
+            self.ncq_error = Some((q.slot, error));
             self.ports[n][reg(port::TFD)] = 0x41 | u32::from(error) << 8;
             self.raise(n, port::IS_TFES | port::IS_SDBS);
             return;
@@ -1023,9 +1057,12 @@ fn queued_writes_from_several_slots_land_and_a_flush_follows() {
 
 #[test]
 fn an_error_fails_what_the_disk_had_not_finished_and_the_port_recovers() {
+    // A disk without NCQ's error log: every command it had not finished
+    // fails, as before ahci-ncq-log-1.
     let sim = ncq_machine(4);
     let mut disk = start(&sim, true).unwrap();
     sim.0.borrow_mut().hold_queued = true;
+    sim.0.borrow_mut().log_refused = true;
     for slot in 0..4 {
         disk.begin(slot, false, 10 * slot as u64, 1);
     }
@@ -1345,4 +1382,92 @@ fn qemus_controller_gets_no_lpm() {
     assert_eq!(disk.lpm_plan(lpm::Option::Default, 0x8086), lpm::Plan::Off(lpm::Off::HostHasNone));
     disk.enable_lpm(lpm::Plan::Off(lpm::Off::HostHasNone)).unwrap();
     assert!(sim.0.borrow().features.is_empty());
+}
+
+/// Four queued reads of one sector each, slot n at sector 10 n: slot 3
+/// finishes, then slot 2 fails (UNC) and the disk aborts 1 and 0.
+fn four_reads_and_slot_2_fails(sim: &Sim, disk: &mut Disk<Sim>) {
+    sim.0.borrow_mut().hold_queued = true;
+    for slot in 0..4 {
+        disk.begin(slot, false, 10 * slot as u64, 1);
+    }
+    assert!(sim.finish_one(), "slot 3 finishes");
+    sim.0.borrow_mut().fail_next = Some(0x40); // UNC
+    sim.finish_held();
+}
+
+#[test]
+fn the_ncq_error_log_fails_only_the_command_at_fault_and_the_others_are_sent_again() {
+    let sim = ncq_machine(4);
+    let mut disk = start(&sim, true).unwrap();
+    four_reads_and_slot_2_fails(&sim, &mut disk);
+    // Slot 2 fails, with the log's status and error; 3 finished before.
+    let mut first = ended(&sim, &mut disk, 2);
+    first.sort_by_key(|&(slot, _)| slot);
+    assert!(matches!(first[0], (2, Err(Failure::Disk { status: 0x41, error: 0x40, .. }))), "{:?}", first[0]);
+    assert_eq!(first[1], (3, Ok(())));
+    // 0 and 1 were sent again, and now finish with the right data.
+    assert_eq!(sim.0.borrow().held.len(), 2, "slots 0 and 1 sent again");
+    sim.finish_held();
+    assert!(ended_ok(&sim, &mut disk, 2));
+    for slot in [0, 1] {
+        let expected = sim.0.borrow().disk[10 * slot * SECTOR..(10 * slot + 1) * SECTOR].to_vec();
+        assert_eq!(slot_data(&mut disk, slot, SECTOR), &expected[..]);
+    }
+    assert_eq!(disk.poll(), None);
+    assert!(sim.0.borrow().done.iter().any(|&(command, _, _)| command == ata::READ_LOG_EXT), "the log was read");
+}
+
+#[test]
+fn a_log_that_cannot_be_trusted_fails_every_command_as_before() {
+    // A tag that was not in flight, no queued command (NQ), a wrong
+    // checksum: never a guess - all three fail, one with the disk's
+    // error, two aborted, and nothing is sent again.
+    let mut wrong_sum = ncq_log_page(Some(2), 0x40);
+    wrong_sum[SECTOR - 1] ^= 1;
+    for page in [ncq_log_page(Some(5), 0x40), ncq_log_page(None, 0), wrong_sum] {
+        let sim = ncq_machine(8);
+        let mut disk = start(&sim, true).unwrap();
+        sim.0.borrow_mut().log_page = Some(page);
+        four_reads_and_slot_2_fails(&sim, &mut disk);
+        let mut ended = ended(&sim, &mut disk, 4);
+        ended.sort_by_key(|&(slot, _)| slot);
+        assert_eq!(ended[3], (3, Ok(())));
+        let failures: Vec<Failure> = ended[..3].iter().map(|&(_, result)| result.unwrap_err()).collect();
+        assert_eq!(failures.iter().filter(|f| matches!(f, Failure::Disk { error: 0x40, .. })).count(), 1);
+        assert_eq!(failures.iter().filter(|f| **f == Failure::Aborted).count(), 2);
+        assert!(sim.0.borrow().held.is_empty(), "nothing sent again");
+        assert_eq!(disk.poll(), None);
+        // The port works on.
+        sim.0.borrow_mut().hold_queued = false;
+        disk.begin(0, false, 0, 1);
+        assert!(ended_ok(&sim, &mut disk, 1));
+    }
+}
+
+#[test]
+fn a_command_sent_again_resend_max_times_fails_itself() {
+    // Slot 1 fails every time and is begun again by its caller; slot 0,
+    // aborted with it each time, is sent again RESEND_MAX times, then
+    // fails: a disk that keeps failing cannot keep it going round.
+    let sim = ncq_machine(4);
+    let mut disk = start(&sim, true).unwrap();
+    sim.0.borrow_mut().hold_queued = true;
+    disk.begin(0, false, 0, 1);
+    for round in 0..=RESEND_MAX {
+        disk.begin(1, false, 10, 1);
+        sim.0.borrow_mut().fail_next = Some(0x40);
+        assert!(sim.finish_one(), "slot 1, the last taken, fails");
+        let mut ended = ended(&sim, &mut disk, if round < RESEND_MAX { 1 } else { 2 });
+        ended.sort_by_key(|&(slot, _)| slot);
+        if round < RESEND_MAX {
+            assert!(matches!(ended[0], (1, Err(Failure::Disk { error: 0x40, .. }))), "round {round}");
+            assert_eq!(sim.0.borrow().held.len(), 1, "slot 0 sent again in round {round}");
+        } else {
+            assert_eq!(ended[0], (0, Err(Failure::Aborted)), "sent again {RESEND_MAX} times: failed");
+            assert!(matches!(ended[1], (1, Err(Failure::Disk { error: 0x40, .. }))));
+            assert!(sim.0.borrow().held.is_empty());
+        }
+    }
+    assert_eq!(disk.poll(), None);
 }
