@@ -1190,12 +1190,37 @@ pub extern "C" fn __taaj_flock(fd: c_int, operation: c_int) -> c_int {
     }
 }
 
+/// This program's key for fcntl's locks (fileserver's `locks`): 64 random
+/// bits, made the first time it is asked for. With it the file service
+/// holds a lock as this process's, whichever descriptor took it, as
+/// POSIX says - it cannot tell processes apart itself. A program this
+/// one starts makes its own, so it does not share this one's locks.
+fn process_key() -> u64 {
+    use core::sync::atomic::AtomicU64;
+    static KEY: AtomicU64 = AtomicU64::new(0);
+    let known = KEY.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let mut bytes = [0u8; 8];
+    let mut key = 0;
+    while key == 0 {
+        let _ = taaj::random(&mut bytes);
+        key = u64::from_le_bytes(bytes);
+    }
+    match KEY.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => key,
+        Err(first) => first,
+    }
+}
+
 /// fcntl's F_GETLK, F_SETLK and F_SETLKW: record locks on a range of the
-/// file, kept by the file service (locks-1). Owned by the open file -
-/// every descriptor that shares it - as Linux's open file description
-/// locks are, not by the process: the service cannot tell processes
-/// apart (fileserver's `locks`). So F_GETLK says l_pid -1, as Linux does
-/// for those.
+/// file, kept by the file service (locks-1). Owned by this process - its
+/// key goes with each - as POSIX says: one descriptor's lock is not in
+/// another's way, and closing any descriptor of the file lets go of
+/// every lock the process holds on it. F_GETLK says l_pid -1: the
+/// service knows the holder's key, not its process number (which is only
+/// its parent's number for it here).
 fn record_lock(fd: c_int, command: c_int, lock: *mut Flock) -> c_int {
     use taaj::files::lock as wire;
     if lock.is_null() {
@@ -1236,7 +1261,7 @@ fn record_lock(fd: c_int, command: c_int, lock: *mut Flock) -> c_int {
             F_SETLK => wire::SET,
             _ => wire::SET_WAIT,
         };
-        taaj::files::lock_on(channel, wire_command, kind, start as u64, count as u64)
+        taaj::files::lock_on(channel, wire_command, kind, start as u64, count as u64, Some(process_key()))
     });
     match answer {
         Ok(None) if command == F_GETLK => {

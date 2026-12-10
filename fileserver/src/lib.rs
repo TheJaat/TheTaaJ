@@ -287,12 +287,13 @@ pub mod protocol {
         pub const UNLOCK: u64 = 8;
     }
     /// LOCK, on an open file's own channel: fcntl's record locks - a
-    /// range of bytes, to read or to write - held by that channel
-    /// (`locks`: the service cannot tell processes apart, so the open
-    /// file is the owner, as Linux's open file description locks).
-    /// `number` is the command, `data` the lock: [type u8: READ, WRITE,
-    /// UNLOCK] [start u64 LE] [length u64 LE, 0: to the end, however far
-    /// it grows]. GET answers Ok and the first lock in its way, the same
+    /// range of bytes, to read or to write. `number` is the command,
+    /// `data` the lock: [type u8: READ, WRITE, UNLOCK] [start u64 LE]
+    /// [length u64 LE, 0: to the end, however far it grows], and then,
+    /// optionally, [key u64 LE]: the process's own (`locks`), which then
+    /// owns the lock whichever of its channels took it, as POSIX says.
+    /// Without one the channel owns it, as Linux's open file description
+    /// locks. GET answers Ok and the first lock in its way, the same
     /// three fields (type UNLOCK if there is none); SET and SET_WAIT as
     /// FLOCK does without and with waiting.
     pub const LOCK: u8 = 106;
@@ -305,6 +306,8 @@ pub mod protocol {
         pub const UNLOCK: u8 = 2;
         /// The data's length.
         pub const DATA: usize = 1 + 8 + 8;
+        /// With the process's key after it.
+        pub const DATA_OWNED: usize = DATA + 8;
     }
 
     /// ATTR_WRITE's data: the name, then the value; its length, or None

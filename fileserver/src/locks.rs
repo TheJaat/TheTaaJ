@@ -11,14 +11,24 @@
 //!     neighbouring ranges of the same kind are merged; an unlock may cut
 //!     a hole.
 //!
-//! **The owner** of a lock is the channel of an open file or directory
+//! **The owner** of an flock is the channel of an open file or directory
 //! (`nodes::NodeId`): every descriptor that shares it - a dup, one a
-//! child was handed. The service cannot tell processes apart - it sees
-//! channels - so fcntl's locks are owned so too, as Linux's open file
-//! description locks (F_OFD_SETLK) are, and not by the process, as
-//! POSIX's: two descriptors a program opened apart do not share locks,
-//! and closing one does not let go of the other's. A lock asked for on
-//! the root's channels, which everybody shares, is refused (BadRequest).
+//! child was handed - as Linux's flock is owned by the open file.
+//!
+//! **An fcntl lock's owner** is the process, as POSIX says - but the
+//! service sees channels, not processes. So the client says which
+//! process it is: libc sends a key of its own, 64 random bits made once
+//! per program, with each LOCK (`lock::DATA_OWNED`). Locks with the same
+//! key are one owner's whichever descriptor took them - SQLite's two
+//! connections to one database in one program never fight - and the
+//! close of any channel a key used on a file lets go of every lock that
+//! key holds on it: POSIX's rule. A program gets a key of its own, so a
+//! child does not inherit its parent's locks. A key is not proof - a
+//! program could send another's, if it knew it - but these locks are
+//! advisory: only programs that ask are held to them. A LOCK without a
+//! key (`lock::DATA`) is owned by its channel, as Linux's open file
+//! description locks are. A lock asked for on the root's channels,
+//! which everybody shares, is refused (BadRequest).
 //!
 //! **The same file** is the same path (`nodes` keeps every open node's
 //! path right through renames and removals). A file with two names -
@@ -51,10 +61,35 @@ enum Family {
     Record,
 }
 
+/// Who holds a lock: the channel it was taken through, and for fcntl's
+/// the process's key, if it sent one. Two owners are one when both have
+/// a key and it is the same; otherwise when the channel is.
+#[derive(Debug, Clone, Copy)]
+struct Owner {
+    node: NodeId,
+    key: Option<u64>,
+}
+
+impl PartialEq for Owner {
+    fn eq(&self, other: &Owner) -> bool {
+        match (self.key, other.key) {
+            (Some(mine), Some(theirs)) => mine == theirs,
+            (None, None) => self.node == other.node,
+            _ => false,
+        }
+    }
+}
+
+impl Owner {
+    fn channel(node: NodeId) -> Owner {
+        Owner { node, key: None }
+    }
+}
+
 /// One lock: who holds it (or wants it), on what bytes, of what kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Lock {
-    owner: NodeId,
+    owner: Owner,
     family: Family,
     write: bool,
     start: u64,
@@ -88,11 +123,14 @@ pub struct Locks {
     held: Vec<Lock>,
     waiting: Vec<Waiter>,
     next: u64,
+    /// The keys each channel took fcntl locks with: its close lets go of
+    /// what they hold on its file.
+    keys: Vec<(NodeId, u64)>,
 }
 
 impl Locks {
     pub const fn new() -> Locks {
-        Locks { held: Vec::new(), waiting: Vec::new(), next: 0 }
+        Locks { held: Vec::new(), waiting: Vec::new(), next: 0, keys: Vec::new() }
     }
 
     /// Whether `message` is a request for this module.
@@ -139,17 +177,19 @@ impl Locks {
                     return Err(Status::BadRequest);
                 }
                 if kind == flock::UNLOCK {
-                    self.held.retain(|held| !(held.owner == node && held.family == Family::Flock));
+                    self.held.retain(|held| !(held.owner == Owner::channel(node) && held.family == Family::Flock));
                     woken.extend(self.wake(nodes));
                     return ok(reply);
                 }
-                let want = Lock { owner: node, family: Family::Flock, write: kind == flock::EXCLUSIVE, start: 0, end: u64::MAX };
+                let want = Lock { owner: Owner::channel(node), family: Family::Flock, write: kind == flock::EXCLUSIVE, start: 0, end: u64::MAX };
                 Ok(self.acquire(nodes, want, flags & flock::NOWAIT != 0, reply))
             }
             LOCK => {
-                if request.data.len() != lock::DATA {
-                    return Err(Status::BadRequest);
-                }
+                let key = match request.data.len() {
+                    lock::DATA => None,
+                    lock::DATA_OWNED => Some(u64::from_le_bytes(request.data[lock::DATA..].try_into().unwrap_or([0; 8]))),
+                    _ => return Err(Status::BadRequest),
+                };
                 let kind = request.data[0];
                 let number = |at: usize| u64::from_le_bytes(request.data[at..at + 8].try_into().unwrap_or([0; 8]));
                 let (start, length) = (number(1), number(9));
@@ -160,7 +200,13 @@ impl Locks {
                 if kind > lock::UNLOCK {
                     return Err(Status::BadRequest);
                 }
-                let want = Lock { owner: node, family: Family::Record, write: kind == lock::WRITE, start, end };
+                let owner = Owner { node, key };
+                if let Some(key) = key {
+                    if !self.keys.contains(&(node, key)) {
+                        self.keys.push((node, key));
+                    }
+                }
+                let want = Lock { owner, family: Family::Record, write: kind == lock::WRITE, start, end };
                 // A write lock needs the file open to write, as POSIX
                 // says (EBADF); flock's do not.
                 if want.write && request.number != lock::GET && nodes.get(node).is_some_and(|open| open.access == crate::Access::ReadOnly) {
@@ -184,7 +230,7 @@ impl Locks {
                         Ok(Outcome::Answer(18))
                     }
                     lock::SET | lock::SET_WAIT if kind == lock::UNLOCK => {
-                        self.cut(node, Family::Record, start, end);
+                        self.cut(owner, Family::Record, start, end);
                         woken.extend(self.wake(nodes));
                         ok(reply)
                     }
@@ -224,15 +270,15 @@ impl Locks {
                 && held.family == want.family
                 && (held.write || want.write)
                 && held.overlaps(want)
-                && same_file(nodes, held.owner, want.owner)
+                && same_file(nodes, held.owner.node, want.owner.node)
         })
     }
 
     /// Whether `want`, waiting, would wait for ever: an owner in its way
     /// waits - perhaps through others - for its own owner.
     fn deadlocks(&self, nodes: &Nodes, want: &Lock) -> bool {
-        let mut seen: Vec<NodeId> = Vec::new();
-        let mut next: Vec<NodeId> = self.conflicts(nodes, want).map(|held| held.owner).collect();
+        let mut seen: Vec<Owner> = Vec::new();
+        let mut next: Vec<Owner> = self.conflicts(nodes, want).map(|held| held.owner).collect();
         while let Some(owner) = next.pop() {
             if owner == want.owner {
                 return true;
@@ -264,7 +310,7 @@ impl Locks {
 
     /// The owner's locks of `family` no longer cover start..end: each
     /// that did is cut back, or split in two.
-    fn cut(&mut self, owner: NodeId, family: Family, start: u64, end: u64) {
+    fn cut(&mut self, owner: Owner, family: Family, start: u64, end: u64) {
         let gap = Lock { owner, family, write: false, start, end };
         let mut kept = Vec::with_capacity(self.held.len() + 1);
         for held in self.held.drain(..) {
@@ -283,7 +329,7 @@ impl Locks {
     }
 
     /// The owner's record locks that touch, of the same kind, made one.
-    fn merge(&mut self, owner: NodeId) {
+    fn merge(&mut self, owner: Owner) {
         let (mut mine, others): (Vec<Lock>, Vec<Lock>) =
             self.held.drain(..).partition(|held| held.owner == owner && held.family == Family::Record);
         mine.sort_by_key(|held| held.start);
@@ -322,10 +368,20 @@ impl Locks {
     /// reply channels to be closed). Before the node leaves `nodes`.
     pub fn release(&mut self, nodes: &Nodes, node: NodeId) -> (Vec<u64>, Vec<u64>) {
         let had = self.held.len();
-        self.held.retain(|held| held.owner != node);
+        // What it held through this channel, and - POSIX's rule - every
+        // fcntl lock of each key it used, on its file.
+        let keys: Vec<u64> = self.keys.iter().filter(|(on, _)| *on == node).map(|&(_, key)| key).collect();
+        self.held.retain(|held| {
+            let through = held.owner.node == node && held.owner.key.is_none();
+            let keyed = held.family == Family::Record
+                && held.owner.key.is_some_and(|key| keys.contains(&key))
+                && same_file(nodes, held.owner.node, node);
+            !(through || keyed)
+        });
+        self.keys.retain(|(on, _)| *on != node);
         let mut ended = Vec::new();
         self.waiting.retain(|waiter| {
-            let mine = waiter.want.owner == node;
+            let mine = waiter.want.owner.node == node;
             if mine {
                 ended.push(waiter.token);
             }
@@ -513,6 +569,38 @@ mod tests {
         let Outcome::Wait(_) = flock(&mut locks, &nodes, p, flock::EXCLUSIVE).0 else { panic!() };
         assert_eq!(flock(&mut locks, &nodes, q, flock::EXCLUSIVE).1, Some(Status::Deadlock));
         let _ = token;
+    }
+
+    fn keyed(locks: &mut Locks, nodes: &Nodes, node: NodeId, command: u64, kind: u8, start: u64, length: u64, key: u64) -> (Outcome, Option<Status>) {
+        let mut data = [0u8; lock::DATA_OWNED];
+        data[..lock::DATA].copy_from_slice(&range(kind, start, length));
+        data[lock::DATA..].copy_from_slice(&key.to_le_bytes());
+        let (outcome, bytes, _) = ask(locks, nodes, node, LOCK, command, &data);
+        (outcome, bytes.first().map(|&b| Status::from_u8(b)))
+    }
+
+    #[test]
+    fn a_process_key_owns_its_locks_on_every_channel_and_any_close_lets_go() {
+        let (mut store, mut nodes) = setup();
+        let (a1, a2, b1) = (open(&mut nodes, &mut store, "a"), open(&mut nodes, &mut store, "a"), open(&mut nodes, &mut store, "a"));
+        let mut locks = Locks::new();
+        const ME: u64 = 0x1111;
+        const THEY: u64 = 0x2222;
+        // One program's two channels: one owner (SQLite's two connections).
+        assert_eq!(keyed(&mut locks, &nodes, a1, lock::SET, lock::WRITE, 0, 10, ME).1, OK);
+        assert_eq!(keyed(&mut locks, &nodes, a2, lock::SET, lock::WRITE, 5, 10, ME).1, OK, "its own lock is not in its way");
+        assert_eq!(keyed(&mut locks, &nodes, b1, lock::SET, lock::READ, 12, 1, THEY).1, Some(Status::WouldBlock), "merged: 0..15");
+        // Another program's channel - or a channel with no key - is another owner.
+        assert_eq!(set(&mut locks, &nodes, a2, lock::SET, lock::READ, 0, 1).1, Some(Status::WouldBlock), "a2 without the key is its channel");
+        // a2 closes: every lock ME holds on the file goes, a1's too (POSIX).
+        let (woken, _) = locks.release(&nodes, a2);
+        assert!(woken.is_empty());
+        nodes.close(&mut store, a2);
+        assert_eq!(keyed(&mut locks, &nodes, b1, lock::SET, lock::WRITE, 0, 0, THEY).1, OK, "nothing of ME's left");
+        // An unkeyed lock on a1 stays with a1 alone.
+        assert_eq!(keyed(&mut locks, &nodes, b1, lock::SET, lock::UNLOCK, 0, 0, THEY).1, OK);
+        assert_eq!(set(&mut locks, &nodes, a1, lock::SET, lock::WRITE, 0, 1).1, OK);
+        assert_eq!(keyed(&mut locks, &nodes, b1, lock::SET, lock::WRITE, 0, 1, THEY).1, Some(Status::WouldBlock));
     }
 
     #[test]

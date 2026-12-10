@@ -1656,8 +1656,11 @@ static int record(int fd, int command, short type, long start, long length, stru
     return result;
 }
 
-/* The child of locks_between_programs: told what to do in argv[2], it
- * says how it went on its standard output, a byte at a time. */
+/* The child of the lock checks: told what to do in argv[2] (and, for
+ * probe and try, the range in argv[3] and argv[4]), it says how it went
+ * on its standard output. */
+static long probe_start, probe_length;
+
 static int lock_child(const char *what)
 {
     int fd = open(LOCKED_FILE, O_RDWR);
@@ -1681,6 +1684,29 @@ static int lock_child(const char *what)
             write(1, "d", 1);
         return 0;
     }
+    if (strcmp(what, "probe") == 0 || strcmp(what, "try") == 0) {
+        /* F_GETLK (probe) or F_SETLK (try) of a write lock over
+         * PROBE_START, PROBE_LENGTH bytes: what it found, as a line. */
+        struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = probe_start, .l_len = probe_length};
+        char line[64];
+        if (strcmp(what, "try") == 0) {
+            int got = fcntl(fd, F_SETLK, &lock);
+            snprintf(line, sizeof line, "%s\n", got == 0 ? "locked" : errno == EAGAIN ? "EAGAIN" : "error");
+        } else if (fcntl(fd, F_GETLK, &lock) != 0) {
+            snprintf(line, sizeof line, "error\n");
+        } else {
+            snprintf(line, sizeof line, "%c %ld %ld %d\n", lock.l_type == F_UNLCK ? 'U' : lock.l_type == F_WRLCK ? 'W' : 'R',
+                     lock.l_start, lock.l_len, lock.l_pid);
+        }
+        write(1, line, strlen(line));
+        return 0;
+    }
+    if (strcmp(what, "lockf-test") == 0) {
+        lseek(fd, 0, SEEK_SET);
+        errno = 0;
+        write(1, lockf(fd, F_TEST, 0) == -1 && errno == EACCES ? "e" : "o", 1);
+        return 0;
+    }
     if (strcmp(what, "hold") == 0) {
         /* Holds bytes 0..9, says so, and ends without letting go. */
         if (record(fd, F_SETLK, F_WRLCK, 0, 10, NULL) == 0)
@@ -1692,20 +1718,30 @@ static int lock_child(const char *what)
 
 /* Starts clib itself (its own file: /proc/self/exe) with `what`, its
  * output into a pipe; -1 if this program may not start programs. */
+static pid_t start_lock_child_range(const char *what, long start, long length, int *output);
+
 static pid_t start_lock_child(const char *what, int *output)
 {
+    return start_lock_child_range(what, 0, 0, output);
+}
+
+static pid_t start_lock_child_range(const char *what, long start, long length, int *output)
+{
+    char from[24], count[24];
+    snprintf(from, sizeof from, "%ld", start);
+    snprintf(count, sizeof count, "%ld", length);
     char self[PATH_MAX];
-    ssize_t length = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (length <= 0)
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (named <= 0)
         return -1;
-    self[length] = '\0';
+    self[named] = '\0';
     int ends[2];
     if (pipe(ends) != 0)
         return -1;
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
-    char *argv[] = {self, "lock-child", (char *)what, NULL};
+    char *argv[] = {self, "lock-child", (char *)what, from, count, NULL};
     pid_t child = -1;
     int error = posix_spawn(&child, self, &actions, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&actions);
@@ -1716,6 +1752,27 @@ static pid_t start_lock_child(const char *what, int *output)
     }
     *output = ends[0];
     return child;
+}
+
+/* Runs a child with `what` over start, length; its line, or "" if it
+ * could not be started. */
+static const char *ask_child(const char *what, long start, long length)
+{
+    static char line[64];
+    line[0] = '\0';
+    int output;
+    pid_t child = start_lock_child_range(what, start, length, &output);
+    if (child <= 0)
+        return line;
+    size_t have = 0;
+    ssize_t n;
+    while (have < sizeof line - 1 && (n = read(output, line + have, sizeof line - 1 - have)) > 0)
+        have += (size_t)n;
+    line[have] = '\0';
+    int status;
+    waitpid(child, &status, 0);
+    close(output);
+    return line;
 }
 
 static long milliseconds_now(void)
@@ -1748,34 +1805,20 @@ static void locks(void)
     errno = 0;
     check(flock(-1, LOCK_SH) == -1 && errno == EBADF, "flock of no descriptor: EBADF");
 
-    /* fcntl's record locks, and F_GETLK saying who is in the way. */
+    /* fcntl's record locks are the process's (POSIX): two descriptors of
+     * one program are one owner, never in each other's way. What another
+     * program sees, a child says (lock_child's "probe" and "try"). */
     fd = open(LOCKED_FILE, O_RDWR);
     struct flock got;
     check(record(fd, F_SETLK, F_WRLCK, 0, 10, NULL) == 0, "F_SETLK: bytes 0..9 to write");
-    check(record(other, F_GETLK, F_RDLCK, 5, 1, &got) == 0 && got.l_type == F_WRLCK && got.l_start == 0 && got.l_len == 10
-              && got.l_pid == -1, "F_GETLK: the lock in the way, held by no process (an open file's)");
-    check(record(other, F_GETLK, F_RDLCK, 10, 5, &got) == 0 && got.l_type == F_UNLCK, "F_GETLK: nothing in the way after it");
-    errno = 0;
-    check(record(other, F_SETLK, F_RDLCK, 9, 2, NULL) == -1 && errno == EAGAIN, "F_SETLK: EAGAIN where one overlaps");
-    check(record(other, F_SETLK, F_RDLCK, 10, 0, NULL) == 0, "F_SETLK: reading from 10 to the end");
-    check(record(fd, F_SETLK, F_UNLCK, 3, 4, NULL) == 0 && record(other, F_SETLK, F_WRLCK, 3, 4, NULL) == 0,
-          "F_SETLK: an unlocked hole is free");
-    check(record(other, F_GETLK, F_WRLCK, 0, 0, &got) == 0 && got.l_type == F_WRLCK && got.l_start == 0 && got.l_len == 3,
-          "F_GETLK: what is left of the first lock, split");
-    /* SEEK_CUR and a negative length: the bytes before the offset. */
-    lseek(fd, 12, SEEK_SET);
-    struct flock before = {.l_type = F_WRLCK, .l_whence = SEEK_CUR, .l_start = 0, .l_len = -2};
-    errno = 0;
-    check(fcntl(fd, F_SETLK, &before) == -1 && errno == EAGAIN, "F_SETLK: 10..11, from SEEK_CUR back, is the other's");
-    lseek(other, 0, SEEK_SET);
-    errno = 0;
-    check(lockf(other, F_TEST, 3) == -1 && errno == EACCES, "lockf F_TEST: another's lock there");
-    check(lockf(other, F_TLOCK, 0) == -1 && errno == EAGAIN, "lockf F_TLOCK: refused");
-    close(fd);
-    check(lockf(other, F_TLOCK, 0) == 0 && lockf(other, F_ULOCK, 0) == 0, "lockf: the whole file, once the other closed");
+    check(record(other, F_SETLK, F_RDLCK, 5, 2, NULL) == 0, "F_SETLK through another descriptor: the same owner");
+    check(record(other, F_GETLK, F_WRLCK, 0, 0, &got) == 0 && got.l_type == F_UNLCK, "F_GETLK: a program's own locks are never in its way");
+    check(lockf(other, F_TLOCK, 0) == 0 && lockf(other, F_ULOCK, 0) == 0, "lockf F_TLOCK and F_ULOCK: the whole file, the program's own");
     errno = 0;
     check(record(other, F_SETLK, 7, 0, 1, NULL) == -1 && errno == EINVAL, "F_SETLK of no type: EINVAL");
     check(record(other, F_GETLK, F_UNLCK, 0, 1, NULL) == -1 && errno == EINVAL, "F_GETLK of F_UNLCK: EINVAL");
+    record(other, F_SETLK, F_UNLCK, 0, 0, NULL);
+    close(fd);
 
     /* Between two programs. */
     int output;
@@ -1795,6 +1838,28 @@ static void locks(void)
         waitpid(child, &status, 0);
         close(output);
         check(flock(other, LOCK_EX | LOCK_NB) == 0 && flock(other, LOCK_UN) == 0, "and let go when it ended");
+
+        /* Record locks, as another program sees them. */
+        int fd2 = open(LOCKED_FILE, O_RDWR);
+        check(record(fd2, F_SETLK, F_WRLCK, 0, 10, NULL) == 0, "the parent writes 0..9");
+        check(strcmp(ask_child("probe", 5, 1), "W 0 10 -1\n") == 0, "F_GETLK from another program: the whole lock, l_pid -1");
+        check(strncmp(ask_child("probe", 10, 5), "U ", 2) == 0, "F_GETLK: nothing in the way after it");
+        check(strcmp(ask_child("try", 9, 2), "EAGAIN\n") == 0, "F_SETLK from another program: EAGAIN where one overlaps");
+        check(record(fd2, F_SETLK, F_UNLCK, 3, 4, NULL) == 0 && strcmp(ask_child("try", 3, 4), "locked\n") == 0,
+              "an unlocked hole is free to another program");
+        check(strcmp(ask_child("probe", 0, 0), "W 0 3 -1\n") == 0, "F_GETLK: what is left of the first lock, split");
+        /* SEEK_CUR and a negative length: 5..6, from 7 back. */
+        lseek(fd2, 7, SEEK_SET);
+        struct flock before = {.l_type = F_RDLCK, .l_whence = SEEK_CUR, .l_start = 0, .l_len = -2};
+        check(fcntl(fd2, F_SETLK, &before) == 0 && strcmp(ask_child("probe", 5, 2), "R 5 2 -1\n") == 0,
+              "F_SETLK from SEEK_CUR with a negative length: the bytes before");
+        check(strcmp(ask_child("lockf-test", 0, 0), "e") == 0, "lockf F_TEST from another program: EACCES");
+        /* POSIX: a close of any descriptor the program locked through lets
+         * go of all its locks on the file. */
+        check(record(other, F_GETLK, F_WRLCK, 0, 1, &got) == 0, "the other descriptor asks too");
+        close(other);
+        check(strncmp(ask_child("probe", 0, 0), "U ", 2) == 0, "closing another descriptor of the file let go of every lock");
+        other = fd2;
 
         /* Byte 0 the parent's before the child starts: else the child
          * could take both and end before the parent asks at all. */
@@ -1930,8 +1995,13 @@ int main(int argc, char **argv)
         printf("clib: wrote past an array on the stack, and nobody saw\n");
         return 0;
     }
-    if (argc > 2 && strcmp(argv[1], "lock-child") == 0)
+    if (argc > 2 && strcmp(argv[1], "lock-child") == 0) {
+        if (argc > 4) {
+            probe_start = atol(argv[3]);
+            probe_length = atol(argv[4]);
+        }
         return lock_child(argv[2]);
+    }
     if (argc > 1 && strcmp(argv[1], "assert") == 0) {
         int number = 1;
         assert(number == 2);

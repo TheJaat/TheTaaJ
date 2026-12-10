@@ -409,7 +409,7 @@ Handles, in order: answer.
 
 ## Lock (request 106)
 
-fcntl's record locks on this channel's open file, held by the channel: `number` 0 GET, 1 SET, 2 SET_WAIT; `data` the lock, a type (u8: 0 read, 1 write, 2 unlock), its start and length (u64 LE each, length 0 to the end). GET: an Answer of the first lock in the way, the same three fields (type 2 if none). SET and SET_WAIT: as Flock.
+fcntl's record locks on this channel's open file, held by the channel: `number` 0 GET, 1 SET, 2 SET_WAIT; `data` the lock, a type (u8: 0 read, 1 write, 2 unlock), its start and length (u64 LE each, length 0 to the end), and optionally the process's key (u64 LE): then the key owns it, on any of its channels, and a close of one lets go of all it holds on the file (POSIX's); else the channel does. GET: an Answer of the first lock in the way, the same three fields (type 2 if none). SET and SET_WAIT: as Flock.
 
 | Byte | Field | Type |
 |---|---|---|

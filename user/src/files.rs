@@ -878,16 +878,25 @@ pub fn flock_on(channel: Handle, flags: u64) -> Result<(), FileError> {
     exchange(channel, patience, Request::new(protocol::FLOCK, "", flags), &[], &mut reply).map(|_| ())
 }
 
-/// File::lock on an open file's channel, as `flock_on`.
-pub fn lock_on(channel: Handle, command: u64, kind: u8, start: u64, length: u64) -> Result<Option<(u8, u64, u64)>, FileError> {
-    let mut data = [0u8; protocol::lock::DATA];
-    data[0] = kind;
-    data[1..9].copy_from_slice(&start.to_le_bytes());
-    data[9..17].copy_from_slice(&length.to_le_bytes());
+/// File::lock on an open file's channel, as `flock_on` - with `key`,
+/// the process's own (protocol::LOCK): then the process owns the lock,
+/// whichever of its channels took it, as POSIX's fcntl locks are owned.
+pub fn lock_on(channel: Handle, command: u64, kind: u8, start: u64, length: u64, key: Option<u64>) -> Result<Option<(u8, u64, u64)>, FileError> {
+    let mut whole = [0u8; protocol::lock::DATA_OWNED];
+    whole[0] = kind;
+    whole[1..9].copy_from_slice(&start.to_le_bytes());
+    whole[9..17].copy_from_slice(&length.to_le_bytes());
+    let data = match key {
+        Some(key) => {
+            whole[protocol::lock::DATA..].copy_from_slice(&key.to_le_bytes());
+            &whole[..]
+        }
+        None => &whole[..protocol::lock::DATA],
+    };
     let mut reply = [0u8; MESSAGE_MAX];
     let waits = command == protocol::lock::SET_WAIT && kind != protocol::lock::UNLOCK;
     let patience = if waits { u64::MAX } else { crate::ANSWER_WAIT };
-    let n = exchange(channel, patience, Request { op: protocol::LOCK, name: "", number: command, data: &data }, &[], &mut reply)?;
+    let n = exchange(channel, patience, Request { op: protocol::LOCK, name: "", number: command, data }, &[], &mut reply)?;
     if command != protocol::lock::GET {
         return Ok(None);
     }
@@ -987,7 +996,7 @@ impl File {
     /// lock in the way - its kind, start and length - or None. SET_WAIT
     /// waits as long as it takes.
     pub fn lock(&self, command: u64, kind: u8, start: u64, length: u64) -> Result<Option<(u8, u64, u64)>, FileError> {
-        lock_on(self.channel, command, kind, start, length)
+        lock_on(self.channel, command, kind, start, length, None)
     }
 
     /// Up to `out.len()` bytes from `offset` (at most protocol::READ_MAX
