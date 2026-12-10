@@ -101,6 +101,7 @@ An earlier run with only the first two fixes (one walk, and no look when nothing
   - only changes are held for a commit: nothing for a stat, a read, a `stat_all` or a refused remove, and something for every kind of change.
 - **`taajfs`: 182 host tests, 1 new.** The cache's index evicts what the scan of every entry did. Over 5000 random steps (reads of one block and of runs, writes, flushes) through a cache of 5 over 24 blocks, each step is checked against a model of the old eviction: the blocks kept, the bytes read back, and the index against the entries.
 - **The before/after:** the runs above, `smallfiles64-test` with `QUICK=1`, alternating.
+- **Writers still share commits:** `fsbench64-test` passed. On the PC (KVM, one CPU), four writers at once made a small file in 1274 µs each, against 1817 µs for one writer alone (entry 322 had 1487 for four at once).
 - **The book:** `doc-check` finds no problem in the files this branch changed (51 problems in the tree, against 57 on its base: every one left is in files it does not touch).
 - **Boot tests** from `touched-parts.py`, under `/tmp/taaj-test64.lock`, one at a time: see the Testing note.
 
