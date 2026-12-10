@@ -350,7 +350,7 @@ impl Region {
     /// Whether the disk takes discards: its granularity and the most
     /// sectors one request names, asked of the driver the first time
     /// only. A disk that cannot be asked takes none.
-    pub fn discards(&mut self) -> Option<(u32, u32)> {
+    pub fn discard_info(&mut self) -> Option<(u32, u32)> {
         *self.discard.get_or_insert_with(|| self.disk.discard_info().ok().flatten())
     }
 
@@ -421,8 +421,21 @@ impl taajfs::BlockDevice for Region {
     /// Each request is answered before the next is sent, and before this
     /// returns: so no write to those sectors - the volume's, later - is
     /// sent before the discard's answer, as the protocol asks.
+    /// (fstools-1: TRIM is refused, not counted, on a disk that takes
+    /// none.)
+    fn discards(&mut self) -> bool {
+        self.discard_info().is_some()
+    }
+
+    /// The disk's, or the partition's, size as found when the volume was
+    /// mounted (fstools-1: what `growfs` grows to). A disk grown while
+    /// the system runs is seen at the next mount.
+    fn blocks(&mut self) -> Option<u32> {
+        Some(u32::try_from(self.sectors / BLOCK_SECTORS).unwrap_or(u32::MAX))
+    }
+
     fn discard(&mut self, first: u32, count: u32) -> Result<(), taajfs::DeviceError> {
-        let Some((granularity, max)) = self.discards() else { return Ok(()) };
+        let Some((granularity, max)) = self.discard_info() else { return Ok(()) };
         let end = u64::from(first) + u64::from(count);
         if end * BLOCK_SECTORS > self.sectors {
             return Err(taajfs::DeviceError::new("discard past the end of the disk"));

@@ -230,6 +230,14 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         }
         self.device.discard(first, count)
     }
+
+    fn discards(&mut self) -> bool {
+        self.device.discards()
+    }
+
+    fn blocks(&mut self) -> Option<u32> {
+        self.device.blocks()
+    }
 }
 
 #[cfg(test)]

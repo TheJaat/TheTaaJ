@@ -689,6 +689,48 @@ impl Files {
         protocol::scrub_counts(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
     }
 
+    /// Every free block of the volume `path` is on told to its disk
+    /// (fstools-1: `fstrim`), but those a tree a crash could come back to
+    /// reaches. Waits until it is done, up to `patience` ticks: how many.
+    pub fn trim(&self, path: &str, patience: u64) -> Result<u64, FileError> {
+        let (channel, sent, _) = self.route(path);
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = exchange(channel, patience, Request::new(protocol::TRIM, &sent, 0), &[], &mut reply)?;
+        protocol::number(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
+    /// The quotas of the volume `path` is on (fstools-1): `owner`'s, or
+    /// every owner's - each owner with its limits in blocks and files and
+    /// the blocks and files it uses.
+    pub fn quotas(&self, path: &str, owner: Option<u32>) -> Result<Vec<(u32, [u64; 4])>, FileError> {
+        let number = owner.map_or(protocol::ALL_OWNERS, u64::from);
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call_with(protocol::QUOTA_GET, path, number, &[], &mut reply)?;
+        Ok(protocol::quota_records(&reply[1..=n]).collect())
+    }
+
+    /// An owner's limits on the volume `path` is on (fstools-1): in blocks
+    /// and in files, 0 for none.
+    pub fn set_quota(&self, path: &str, owner: u32, blocks: u64, files: u64) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let data = [blocks.to_le_bytes(), files.to_le_bytes()].concat();
+        self.call_with(protocol::QUOTA_SET, path, u64::from(owner), &data, &mut reply).map(|_| ())
+    }
+
+    /// The volume `path` is on made bigger (fstools-1: `growfs`): to
+    /// `blocks`, or to what its disk holds. The old count and the new.
+    pub fn grow(&self, path: &str, blocks: Option<u32>, patience: u64) -> Result<(u64, u64), FileError> {
+        let (channel, sent, _) = self.route(path);
+        let mut reply = [0u8; MESSAGE_MAX];
+        let number = blocks.map_or(0, u64::from);
+        let n = exchange(channel, patience, Request::new(protocol::RESIZE, &sent, number), &[], &mut reply)?;
+        let payload = &reply[1..=n];
+        match (protocol::number(payload), payload.get(8..).and_then(protocol::number)) {
+            (Some(old), Some(new)) => Ok((old, new)),
+            _ => Err(FileError::Refused(Status::BadRequest)),
+        }
+    }
+
     /// What the symbolic link at `path` points to.
     pub fn read_link(&self, path: &str) -> Result<String, FileError> {
         let mut reply = [0u8; MESSAGE_MAX];

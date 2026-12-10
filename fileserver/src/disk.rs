@@ -29,6 +29,8 @@ pub struct DiskStore<D: BlockDevice> {
     volume: Volume<D>,
     /// A scrub under way (J116).
     scrub: Option<taajfs::Scrub>,
+    /// A whole-volume trim under way (fstools-1).
+    trim: Option<taajfs::Trim>,
 }
 
 /// What a TaajFS error means to a client.
@@ -107,7 +109,7 @@ impl<D: BlockDevice> DiskStore<D> {
         let _ = volume.allow_times();
         let _ = volume.allow_free_map();
         let _ = volume.allow_checksums();
-        Ok(DiskStore { volume, scrub: None })
+        Ok(DiskStore { volume, scrub: None, trim: None })
     }
 
     /// Where the times of files written from now on come from:
@@ -379,6 +381,66 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         }
         let counts = scrub.counts();
         Ok(Some([counts.pairs, counts.mended, counts.lost, counts.unknown]))
+    }
+
+    /// One trim at a time; none on a disk that takes no discards (its
+    /// count would be of blocks nothing was told of).
+    fn trim_start(&mut self) -> Result<(), Status> {
+        if self.trim.is_some() {
+            return Err(Status::Busy);
+        }
+        if !self.volume.takes_discards() {
+            return Err(Status::NotSupported);
+        }
+        self.trim = Some(self.volume.trim_start().map_err(status)?);
+        Ok(())
+    }
+
+    /// The trim's next step; it is over, done or not, if the step fails.
+    fn trim_step(&mut self, budget: u32) -> Result<Option<u64>, Status> {
+        let Some(mut trim) = self.trim.take() else {
+            return Err(Status::BadRequest);
+        };
+        if !self.volume.trim_step(&mut trim, budget).map_err(status)? {
+            self.trim = Some(trim);
+            return Ok(None);
+        }
+        Ok(Some(u64::from(trim.told())))
+    }
+
+    fn quotas(&mut self, owner: Option<u32>) -> Result<alloc::vec::Vec<(u32, [u64; 4])>, Status> {
+        let quotas = self.volume.quotas().ok_or(Status::NotSupported)?;
+        let said = |q: &taajfs::format::Quota| [q.block_limit, q.file_limit, q.blocks, q.files];
+        Ok(match owner {
+            Some(owner) => alloc::vec![(owner, quotas.get(&owner).map_or([0; 4], said))],
+            None => quotas.iter().map(|(&owner, q)| (owner, said(q))).collect(),
+        })
+    }
+
+    fn set_quota(&mut self, owner: u32, blocks: u64, files: u64) -> Result<(), Status> {
+        self.volume.set_quota(owner, blocks, files).map_err(status)
+    }
+
+    /// Bigger only, and not past what the device holds; not while a scrub
+    /// or a trim runs, whose places the new size would move (a volume
+    /// with copies has them dropped and made again, `Volume::resize`).
+    fn grow(&mut self, blocks: Option<u32>) -> Result<(u32, u32), Status> {
+        if self.scrub.is_some() || self.trim.is_some() {
+            return Err(Status::Busy);
+        }
+        let old = self.volume.superblock().total_blocks;
+        let room = self.volume.device_blocks();
+        let new = match (blocks, room) {
+            (Some(blocks), Some(room)) if blocks > room => return Err(Status::TooBig),
+            (Some(blocks), _) => blocks,
+            (None, Some(room)) => room,
+            (None, None) => return Err(Status::NotSupported),
+        };
+        if new < old {
+            return Err(Status::BadRequest);
+        }
+        self.volume.resize(new).map_err(status)?;
+        Ok((old, new))
     }
 }
 

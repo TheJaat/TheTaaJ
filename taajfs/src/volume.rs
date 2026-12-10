@@ -735,6 +735,21 @@ fn slot_count(inode: &Inode) -> usize {
     if inode.is_big() { inode.block_count as usize } else { inode.blocks.len() }
 }
 
+/// A whole-volume trim under way (`Volume::trim_start`).
+pub struct Trim {
+    next: u32,
+    generation: u32,
+    older: Option<Bitmap>,
+    told: u32,
+}
+
+impl Trim {
+    /// How many blocks have been told so far.
+    pub fn told(&self) -> u32 {
+        self.told
+    }
+}
+
 fn freed_between(before: &Bitmap, after: &Bitmap) -> Vec<u32> {
     let mut freed = Vec::new();
     for (i, (&old, &new)) in before.bytes.iter().zip(after.bytes.iter()).enumerate() {
@@ -2577,16 +2592,55 @@ impl<D: BlockDevice> Volume<D> {
     /// before the last commit, which `check::repair` falls back to (see
     /// `commit_as`). How many were told.
     pub fn trim(&mut self) -> Result<u32> {
-        self.commit_held_first()?;
-        let held: alloc::collections::BTreeSet<u32> = self.freed.iter().copied().collect();
-        let older = self.older_tree();
-        let total = self.sb.total_blocks;
-        let keep = |n: &u32| !held.contains(n) && older.as_ref().is_none_or(|reached| reached.get(*n as usize) != Some(true));
-        Ok(self.discard_free((FIRST_DATA..total).filter(keep)))
+        let mut trim = self.trim_start()?;
+        while !self.trim_step(&mut trim, u32::MAX)? {}
+        Ok(trim.told)
     }
 
-    /// The blocks the other slot's tree reaches, if that slot holds an
-    /// older tree that can be walked whole. (One that cannot is no
+    /// A whole-volume trim begun (fstools-1: the file service's TRIM, in
+    /// steps between other requests): the other slot's tree walked once.
+    pub fn trim_start(&mut self) -> Result<Trim> {
+        self.commit_held_first()?;
+        Ok(Trim { next: FIRST_DATA, generation: self.sb.generation, older: self.older_tree(), told: 0 })
+    }
+
+    /// Up to `budget` more of the volume's blocks looked at, and the free
+    /// ones told: whether the whole volume has been. A commit since the
+    /// last step changed which tree the other slot holds - the one before
+    /// it, now the fallback - so that tree is walked again first: the
+    /// blocks it reaches were free, and told, a step ago only if no tree
+    /// a crash could come back to needed them. (Changes held, not yet
+    /// committed, change nothing here: their blocks are marked used.)
+    pub fn trim_step(&mut self, trim: &mut Trim, budget: u32) -> Result<bool> {
+        if self.sb.generation != trim.generation {
+            trim.older = self.older_tree();
+            trim.generation = self.sb.generation;
+        }
+        let total = self.sb.total_blocks;
+        let end = trim.next.saturating_add(budget).min(total);
+        let held: alloc::collections::BTreeSet<u32> = self.freed.iter().copied().collect();
+        let older = trim.older.take();
+        let keep = |n: &u32| !held.contains(n) && older.as_ref().is_none_or(|reached| reached.get(*n as usize) != Some(true));
+        trim.told += self.discard_free((trim.next.min(end)..end).filter(keep));
+        trim.older = older;
+        trim.next = end;
+        Ok(end >= total)
+    }
+
+    /// Whether the device takes discards (fstools-1): a trim of one that
+    /// does not would count blocks nothing was told of.
+    pub fn takes_discards(&mut self) -> bool {
+        self.device.discards()
+    }
+
+    /// How many blocks the device holds now, if it can say (fstools-1:
+    /// what a volume may grow to).
+    pub fn device_blocks(&mut self) -> Option<u32> {
+        self.device.blocks()
+    }
+
+    /// The blocks the other slot's tree reaches, and its free map's, if
+    /// that slot holds an older tree that can be walked whole. (One that cannot is no
     /// fallback any more: nothing of it is kept.)
     fn older_tree(&mut self) -> Option<Bitmap> {
         let other = if self.slot == SUPER_A { SUPER_B } else { SUPER_A };
@@ -2599,7 +2653,15 @@ impl<D: BlockDevice> Volume<D> {
         if sb.generation >= self.sb.generation {
             return None;
         }
-        self.walked((sb.root_dir, sb.root_check)).ok().map(|(reached, _)| reached)
+        let (mut reached, _) = self.walked((sb.root_dir, sb.root_check)).ok()?;
+        // Its free map too, copies and all: a mount of that slot reads
+        // it (fstools-1's test found the trim telling its blocks).
+        if let Ok(map) = crate::check::read_map(&mut self.device, &sb) {
+            for number in map.blocks {
+                reached.set(number as usize, true);
+            }
+        }
+        Some(reached)
     }
 
     fn commit_now(&mut self, new_root: Ptr, version: u32) -> Result<()> {
@@ -11616,6 +11678,12 @@ mod tests {
             self.discarded += u64::from(count);
             self.inner.discard(first, count)
         }
+        fn discards(&mut self) -> bool {
+            true
+        }
+        fn blocks(&mut self) -> Option<u32> {
+            self.inner.blocks()
+        }
     }
 
     #[test]
@@ -11674,5 +11742,76 @@ mod tests {
         assert!(device.discarded > 500, "only {} blocks discarded", device.discarded);
         let report = crate::check::check(&mut device.inner).unwrap();
         assert!(report.is_clean(), "{:?}", report.problems);
+    }
+
+    // ---- the whole-volume trim in steps (fstools-1) -------------------------
+
+    #[test]
+    fn a_trim_in_steps_with_commits_between_tells_no_block_a_tree_needs() {
+        let device = Watched { inner: MemDevice::new(4096), unflushed: 0, discarded: 0 };
+        let mut device = device;
+        format(&mut device, 4096).unwrap();
+        let mut v = Volume::mount(crate::Cache::new(device, 64)).unwrap();
+        v.allow_checksums().unwrap();
+        assert!(v.takes_discards());
+        assert_eq!(v.device_blocks(), Some(4096));
+        for n in 0..12 {
+            v.put(&format!("f{n}"), &bytes((n + 1) * BLOCK_SIZE, n as u8)).unwrap();
+        }
+        for n in 0..6 {
+            v.delete(&format!("f{n}")).unwrap();
+        }
+        // Steps of 200 blocks, a change between each: the fallback tree
+        // moves under the trim (Watched checks every discard against both
+        // slots' trees).
+        let mut trim = v.trim_start().unwrap();
+        let mut steps = 0;
+        while !v.trim_step(&mut trim, 200).unwrap() {
+            steps += 1;
+            match steps % 3 {
+                0 => v.put(&format!("g{steps}"), &bytes(5 * BLOCK_SIZE, steps as u8)).unwrap(),
+                1 => {
+                    let _ = v.delete(&format!("g{}", steps - 1));
+                }
+                _ => v.delete(&format!("f{}", 6 + steps % 6)).or(Ok::<(), Error>(())).unwrap(),
+            }
+        }
+        assert!(steps >= 19, "{steps} steps");
+        assert!(trim.told() > 3000, "{} told", trim.told());
+        // The rest of the files, whole.
+        for n in 6..12 {
+            if let Ok(file) = v.lookup(&format!("f{n}")) {
+                assert_eq!(v.read_all(&file).unwrap(), bytes((n + 1) * BLOCK_SIZE, n as u8));
+            }
+        }
+        let mut device = v.into_device().into_device();
+        let report = crate::check::check(&mut device.inner).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        // A device that takes no discards says so.
+        let mut no = Volume::mount(NoDiscards(mounted_blocks())).unwrap();
+        assert!(!no.takes_discards());
+        assert_eq!(no.device_blocks(), None);
+    }
+
+    /// A device that takes no discards and cannot say its size: the
+    /// trait's defaults.
+    struct NoDiscards(MemDevice);
+
+    impl BlockDevice for NoDiscards {
+        fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+            self.0.read_block(number, buffer)
+        }
+        fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+            self.0.write_block(number, buffer)
+        }
+        fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+            self.0.flush()
+        }
+    }
+
+    fn mounted_blocks() -> MemDevice {
+        let mut device = MemDevice::new(256);
+        format(&mut device, 256).unwrap();
+        device
     }
 }

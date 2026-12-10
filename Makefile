@@ -728,6 +728,8 @@ DISK_PROGRAMS += attr
 DISK_PROGRAMS += query index
 # The scrub (J116): a volume's metadata read with its copies, mended.
 DISK_PROGRAMS += scrub
+# TRIM, quotas and growth on TheTaaJ (fstools-1): fstrim, quota, growfs.
+DISK_PROGRAMS += fstrim quota growfs
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found

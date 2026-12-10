@@ -36,4 +36,4 @@ pub mod volume;
 
 pub use cache::Cache;
 pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, MemDevice};
-pub use volume::{format as format_volume, format8 as format_volume8, Error, FileInfo, Scrub, ScrubCounts, Volume};
+pub use volume::{format as format_volume, format8 as format_volume8, Error, FileInfo, Scrub, ScrubCounts, Trim, Volume};

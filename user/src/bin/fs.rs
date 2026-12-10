@@ -124,7 +124,7 @@ fn mount(disk: Handle) -> Option<DiskStore<Cache<DiskDevice>>> {
     };
     // Whether the disk takes discards (J117): asked once, here.
     let mut region = Region::new(disk, window, start, sectors);
-    let discards = region.discards();
+    let discards = region.discard_info();
     match DiskStore::mount(Cache::new(region, CACHE_BLOCKS)) {
         Ok(mut store) if u64::from(store.total_blocks()) * SECTORS_PER_BLOCK <= sectors => {
             // A file's time is the machine's (TaajFS version 6): the
