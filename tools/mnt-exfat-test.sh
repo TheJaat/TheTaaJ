@@ -28,10 +28,10 @@
 #        mv /mnt/dir/note.txt /mnt/made/note.txt     moved across directories
 #        mv /mnt/alongername.text /mnt/renamed.text  renamed in place
 #        rm /mnt/straight.txt                  removed
-#        cat /mnt/p*                           a name of 255 bytes (J118)
-#        cp /mnt/p* /mnt/made                  one made
-#        mv /mnt/made/p* /mnt/made/qqq...      renamed (100 q's)
-#        rm /mnt/k*                            one removed
+#        cat /mnt/ppp...                       a name of 100 bytes (J118)
+#        cp /mnt/ppp... /mnt/made              one made
+#        mv /mnt/made/ppp... /mnt/made/qqq...  renamed (100 q's)
+#        rm /mnt/kkk...                        one removed
 #        ls /mnt/made
 #
 #      Then here: fsck.exfat finds the volume clean (if it is installed;
@@ -64,18 +64,20 @@ keys() {
     python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
 }
 
-# Names past 64 bytes (J118): 255 p's to read and copy, 255 k's to remove,
-# 100 q's to rename the copy to - the shell's wildcards type the long ones.
+# Names past 64 bytes (J118): 100 p's to read and copy, 100 k's to remove,
+# 100 q's to rename the copy to - typed whole (the shell's wildcards do
+# not reach into a mount; 255 letters would outlast the boot: 255 is the
+# host tests' and longnames64-test's).
 Q100=$(printf 'q%.0s' $(seq 100))
-P255=$(printf 'p%.0s' $(seq 255))
-K255=$(printf 'k%.0s' $(seq 255))
+P100=$(printf 'p%.0s' $(seq 100))
+K100=$(printf 'k%.0s' $(seq 100))
 
 WRITTEN_KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'wc /mnt/big.txt') ret ~ \
 $(keys 'write /mnt/made.txt written by taaj') ret ~ $(keys 'mkdir /mnt/made') ret ~ \
 $(keys 'cp /mnt/hello.txt /mnt/made/copy.txt') ret ~ $(keys 'cp /mnt/big.txt /mnt/made/big.txt') ret ~ \
 $(keys 'mv /mnt/dir/note.txt /mnt/made/note.txt') ret ~ $(keys 'mv /mnt/alongername.text /mnt/renamed.text') ret ~ \
-$(keys 'rm /mnt/straight.txt') ret ~ $(keys 'cat /mnt/p*') ret ~ $(keys 'cp /mnt/p* /mnt/made') ret ~ \
-$(keys "mv /mnt/made/p* /mnt/made/$Q100") ret ~ $(keys 'rm /mnt/k*') ret ~ $(keys 'ls /mnt/made') ret ~"
+$(keys 'rm /mnt/straight.txt') ret ~ $(keys "cat /mnt/$P100") ret ~ $(keys "cp /mnt/$P100 /mnt/made") ret ~ \
+$(keys "mv /mnt/made/$P100 /mnt/made/$Q100") ret ~ $(keys "rm /mnt/$K100") ret ~ $(keys 'ls /mnt/made') ret ~"
 
 DIRTY_KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'write /mnt/made.txt by taaj') ret ~ \
 $(keys 'rm /mnt/hello.txt') ret ~"
@@ -100,10 +102,10 @@ boot() {
     echo "Booting $ARCH with $what on a second disk (log: $log)..."
     if [ "$ARCH" = aarch64 ]; then
         KEYS="$typed" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$file,format=raw,if=none,id=m0 -device $device,drive=m0" \
-            "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 90
+            "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 200
     else
         DISK="$DISK" SMP=1 KEYS="$typed" QEMU_ARGS="-drive file=$file,format=raw,if=none,id=m0 -device $device,drive=m0" \
-            "$HERE/qemu-boot.sh" "$IMAGE" "$log" 60
+            "$HERE/qemu-boot.sh" "$IMAGE" "$log" 150
     fi
 }
 
@@ -143,11 +145,11 @@ fi
 read_back made/big.txt | cmp -s - "$LOG.big" || fail "$what: the copy of big.txt is not big.txt"
 [ "$(read_back made/note.txt)" = "a note in a directory" ] || fail "$what: the moved note is not in made/"
 [ "$(read_back renamed.text)" = "a name longer than eight and three" ] || fail "$what: the renamed file is not there"
-said '^kept for the host' "cat /mnt/p* did not read the file of a 255-byte name"
+said '^kept for the host' "cat did not read the file of a 100-byte name"
 [ "$(read_back "made/$Q100")" = "kept for the host" ] || fail "$what: the long name copied and renamed (100 q's) is not there as written"
-[ "$(read_back "$P255")" = "kept for the host" ] || fail "$what: the 255-byte name is not there any more"
+[ "$(read_back "$P100")" = "kept for the host" ] || fail "$what: the 100-byte name is not there any more"
 tree=$("$FATTOOL" "$image" exfat tree) || fail "$what: the reader cannot walk the written volume"
-for gone in alongername.text straight.txt dir/note.txt "$K255" "made/$P255"; do
+for gone in alongername.text straight.txt dir/note.txt "$K100" "made/$P100"; do
     if echo "$tree" | grep -q " $gone\( \|$\)"; then fail "$what: $gone is still there"; fi
 done
 echo "mnt-exfat: whole: written by the machine, $([ -n "$FSCK" ] && echo 'clean by fsck.exfat, ')read back as written"

@@ -25,7 +25,7 @@
 #   cat /mnt/link                        a link, followed
 #   cat /mnt/hardlink                    the same file's other name
 #   wc /mnt/packed/text.txt              decompressed
-#   cat /mnt/p*                          a name of 255 bytes (J118)
+#   cat /mnt/ppp...                      a name of 100 bytes (J118)
 #   write /mnt/made.txt by taaj          refused: read only
 #
 # Then here: the disk is byte for byte as it was.
@@ -56,7 +56,7 @@ keys() {
 
 KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/HELLO.TXT') ret ~ $(keys 'wc /mnt/big.txt') ret ~ \
 $(keys 'cat /mnt/many/n1999') ret ~ $(keys 'cat /mnt/deep/a/b/c/bottom') ret ~ $(keys 'cat /mnt/link') ret ~ \
-$(keys 'cat /mnt/hardlink') ret ~ $(keys 'wc /mnt/packed/text.txt') ret ~ $(keys 'cat /mnt/p*') ret ~ \
+$(keys 'cat /mnt/hardlink') ret ~ $(keys 'wc /mnt/packed/text.txt') ret ~ $(keys "cat /mnt/$(printf 'p%.0s' $(seq 100))") ret ~ \
 $(keys 'write /mnt/made.txt by taaj') ret ~"
 
 VOLUME=$LOG.volume.img
@@ -82,7 +82,7 @@ ntfs-3g "$VOLUME" "$M" || fail "ntfs-3g could not mount the volume"
     python3 -c 'import os,sys; os.setxattr(sys.argv[1], "system.ntfs_attrib_be", (0x800).to_bytes(4, "big"))' "$M/packed"
     seq -f 'a line of text that compresses well, number %g' 1 2000 > "$M/packed/text.txt"
     ln -s hello.txt "$M/link"
-    printf 'kept for the host\n' > "$M/$(printf 'p%.0s' $(seq 255))"
+    printf 'kept for the host\n' > "$M/$(printf 'p%.0s' $(seq 100))"
 ) || { fusermount -u "$M"; fail "ntfs-3g could not fill the volume"; }
 fusermount -u "$M" || fail "fusermount -u"
 rmdir "$M"
@@ -103,10 +103,10 @@ log=$LOG.boot
 echo "Booting $ARCH with NTFS in a partition of type 0x07 on a second disk (log: $log)..."
 if [ "$ARCH" = aarch64 ]; then
     KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$file,format=raw,if=none,id=m0 -device $DEVICE,drive=m0" \
-        "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 90
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 150
 else
     DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-drive file=$file,format=raw,if=none,id=m0 -device $DEVICE,drive=m0" \
-        "$HERE/qemu-boot.sh" "$IMAGE" "$log" 60
+        "$HERE/qemu-boot.sh" "$IMAGE" "$log" 100
 fi
 
 said() {
@@ -120,7 +120,7 @@ said '^name 1999 of the many' "cat did not find many/n1999 through the index"
 said '^the bottom of a deep tree' "cat did not read the deep file"
 [ "$(grep -ac '^hello from the host' "$log")" -ge 3 ] || fail "ntfs: HELLO.TXT, the link and the hard link did not all read hello.txt"
 said "/mnt/packed/text\\.txt: $LINES lines, $WORDS words, $BYTES bytes" "wc did not count the compressed file right"
-said '^kept for the host' "cat /mnt/p* did not read the file of a 255-byte name"
+said '^kept for the host' "cat did not read the file of a 100-byte name"
 said 'made\.txt: the files are read-only here' "write was not refused as read-only"
 cmp -s "$file" "$file.before" || fail "ntfs: the disk was changed"
 rm -f "$file" "$file.before" "$LOG.mkntfs"
