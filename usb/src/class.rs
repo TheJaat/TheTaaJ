@@ -48,7 +48,7 @@ pub const REPORT_MAX: usize = crate::device::REPORT_MAX;
 
 /// The longest message, in bytes: `NetOut`'s, a frame and its header
 /// (well under a channel's abi::MESSAGE_MAX).
-pub const MESSAGE_MAX: usize = NET_OUT_HEADER + crate::net::FRAME_MAX;
+pub const MESSAGE_MAX: usize = NET_OUT_HEADER + crate::net::NTB_OUT_MAX;
 const NET_OUT_HEADER: usize = 8;
 const NET_IN_HEADER: usize = 5;
 
@@ -74,8 +74,10 @@ pub enum What {
     /// checked by the bus; its bulk OUT's DCI and packet size (frames
     /// that fill their last packet are ended by a zero-length one), its
     /// bulk IN's and its notification endpoint's DCIs (0: none), and its
-    /// control interface (what its notifications must name).
-    Network { out_dci: u8, out_packet: u16, in_dci: u8, notify_dci: u8, control: u8, address: [u8; 6] },
+    /// control interface (what its notifications must name). An NCM
+    /// adapter's blocks as agreed (usbnet-2); None: ECM, a frame a
+    /// transfer.
+    Network { out_dci: u8, out_packet: u16, in_dci: u8, notify_dci: u8, control: u8, address: [u8; 6], ntb: Option<crate::net::NtbLayout> },
 }
 
 /// A device, as the bus hands it over.
@@ -110,8 +112,9 @@ pub enum Message {
     /// usbnet's: a piece of a frame from the adapter in `slot`, or (`lost`)
     /// a failed transfer.
     NetIn { slot: u8, lost: bool, length: u16, data: [u8; crate::net::PIECE] },
-    /// usbnet's: a frame to send out of the adapter in `slot`.
-    NetOut { seq: u32, slot: u8, length: u16, data: [u8; crate::net::FRAME_MAX] },
+    /// usbnet's: a frame (ECM) or a block of frames (NCM, usbnet-2) to
+    /// send out of the adapter in `slot`.
+    NetOut { seq: u32, slot: u8, length: u16, data: [u8; crate::net::NTB_OUT_MAX] },
 }
 
 /// The most bytes one `SerialOut` carries: what fits beside its header.
@@ -185,7 +188,7 @@ impl Message {
                         put.u16(packet);
                         put.u16(length);
                     }
-                    What::Network { out_dci, out_packet, in_dci, notify_dci, control, address } => {
+                    What::Network { out_dci, out_packet, in_dci, notify_dci, control, address, ntb } => {
                         put.u8(NETWORK);
                         put.u8(out_dci);
                         put.u16(out_packet);
@@ -193,6 +196,16 @@ impl Message {
                         put.u8(notify_dci);
                         put.u8(control);
                         put.bytes(&address);
+                        // NCM's layout: a 1, then its five numbers.
+                        match ntb {
+                            None => put.u8(0),
+                            Some(l) => {
+                                put.u8(1);
+                                for v in [l.in_max, l.out_max, l.divisor, l.remainder, l.alignment] {
+                                    put.u16(v);
+                                }
+                            }
+                        }
                     }
                     What::Stick(p) => {
                         put.u8(STICK);
@@ -253,7 +266,7 @@ impl Message {
                 put.u8(NET_OUT);
                 put.u32(seq);
                 put.u8(slot);
-                let n = usize::from(length).min(crate::net::FRAME_MAX);
+                let n = usize::from(length).min(crate::net::NTB_OUT_MAX);
                 put.u16(n as u16);
                 put.bytes(&data[..n]);
             }
@@ -310,6 +323,22 @@ impl Message {
                         notify_dci: *b.get(17)?,
                         control: *b.get(18)?,
                         address: b.get(19..25)?.try_into().ok()?,
+                        // A layout this driver would not have agreed is
+                        // not one: the message is refused.
+                        ntb: match *b.get(25)? {
+                            0 => None,
+                            1 => Some(
+                                crate::net::NtbLayout {
+                                    in_max: u16_at(b, 26)?,
+                                    out_max: u16_at(b, 28)?,
+                                    divisor: u16_at(b, 30)?,
+                                    remainder: u16_at(b, 32)?,
+                                    alignment: u16_at(b, 34)?,
+                                }
+                                .checked()?,
+                            ),
+                            _ => return None,
+                        },
                     },
                     STICK => What::Stick(Pipes {
                         slot,
@@ -370,10 +399,10 @@ impl Message {
             NET_OUT => {
                 let (seq, slot, length) = (u32_at(b, 1)?, *b.get(5)?, u16_at(b, 6)?);
                 let n = usize::from(length);
-                if n > crate::net::FRAME_MAX || b.len() != NET_OUT_HEADER + n {
+                if n > crate::net::NTB_OUT_MAX || b.len() != NET_OUT_HEADER + n {
                     return None;
                 }
-                let mut data = [0u8; crate::net::FRAME_MAX];
+                let mut data = [0u8; crate::net::NTB_OUT_MAX];
                 data[..n].copy_from_slice(&b[NET_OUT_HEADER..]);
                 Message::NetOut { seq, slot, length, data }
             }
@@ -486,7 +515,16 @@ mod tests {
                 d
             } },
             Message::SerialOut { seq: 15, slot: 1, length: SERIAL_OUT_MAX as u8, data: [b'x'; SERIAL_OUT_MAX] },
-            Message::Attached(device(What::Network { out_dci: 4, out_packet: 512, in_dci: 3, notify_dci: 5, control: 0, address: [0x52, 0x54, 0, 0x12, 0x34, 0x57] })),
+            Message::Attached(device(What::Network { out_dci: 4, out_packet: 512, in_dci: 3, notify_dci: 5, control: 0, address: [0x52, 0x54, 0, 0x12, 0x34, 0x57], ntb: None })),
+            Message::Attached(device(What::Network {
+                out_dci: 4,
+                out_packet: 512,
+                in_dci: 3,
+                notify_dci: 5,
+                control: 0,
+                address: [0x52, 0x54, 0, 0x12, 0x34, 0x57],
+                ntb: Some(crate::net::NtbLayout { in_max: 8192, out_max: 2048, divisor: 4, remainder: 2, alignment: 8 }),
+            })),
             Message::NetIn { slot: 7, lost: false, length: 3, data: {
                 let mut d = [0u8; crate::net::PIECE];
                 d[..3].copy_from_slice(b"abc");
@@ -494,8 +532,8 @@ mod tests {
             } },
             Message::NetIn { slot: 7, lost: false, length: crate::net::PIECE as u16, data: [7; crate::net::PIECE] },
             Message::NetIn { slot: 7, lost: true, length: 0, data: [0; crate::net::PIECE] },
-            Message::NetOut { seq: 16, slot: 7, length: crate::net::FRAME_MAX as u16, data: [9; crate::net::FRAME_MAX] },
-            Message::NetOut { seq: 17, slot: 7, length: 0, data: [0; crate::net::FRAME_MAX] },
+            Message::NetOut { seq: 16, slot: 7, length: crate::net::NTB_OUT_MAX as u16, data: [9; crate::net::NTB_OUT_MAX] },
+            Message::NetOut { seq: 17, slot: 7, length: 0, data: [0; crate::net::NTB_OUT_MAX] },
         ] {
             round(m);
         }
@@ -532,10 +570,25 @@ mod tests {
         assert_eq!(Message::decode(&[NET_IN, 7, 2, 0, 0]), None);
         assert_eq!(Message::decode(&[NET_IN, 7, 0, 2, 0, 1]), None);
         let mut b = std::vec![NET_OUT, 1, 0, 0, 0, 7];
-        b.extend_from_slice(&(crate::net::FRAME_MAX as u16 + 1).to_le_bytes());
-        b.resize(NET_OUT_HEADER + crate::net::FRAME_MAX + 1, 0);
+        b.extend_from_slice(&(crate::net::NTB_OUT_MAX as u16 + 1).to_le_bytes());
+        b.resize(NET_OUT_HEADER + crate::net::NTB_OUT_MAX + 1, 0);
         assert_eq!(Message::decode(&b), None);
         assert_eq!(Message::decode(&[NET_OUT, 1, 0, 0, 0, 7, 3, 0, 1, 2]), None);
+        // usbnet-2: an NCM layout the bus would not have agreed (a
+        // remainder past its divisor), or a flag neither 0 nor 1.
+        let ncm = What::Network { out_dci: 4, out_packet: 512, in_dci: 3, notify_dci: 5, control: 0, address: [2, 0, 0, 0, 0, 1], ntb: None };
+        let mut out = [0u8; MESSAGE_MAX];
+        let n = Message::Attached(Device { slot: 7, port: 13, route: 0, speed: 3, vendor: 1, product: 2, what: ncm }).encode(&mut out);
+        let mut b = out[..n].to_vec();
+        b[25] = 2;
+        assert_eq!(Message::decode(&b), None);
+        b[25] = 1;
+        for v in [8192u16, 2048, 4, 4, 4] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(Message::decode(&b), None);
+        b[32] = 3;
+        assert!(Message::decode(&b).is_some());
     }
 
     #[test]

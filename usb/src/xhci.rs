@@ -1288,17 +1288,18 @@ impl<B: Bus> Controller<B> {
         Ok((out_dci, in_dci, notify_dci))
     }
 
-    /// Sends one Ethernet frame out of a network adapter's bulk OUT
-    /// endpoint `dci` (usbnet-1), from the endpoint's own buffer, a piece
-    /// at a time (each a whole number of packets but the last) - then a
-    /// zero-length packet if the frame filled its last packet, which is
-    /// how the adapter knows it has ended (`net::zero_length_after`).
-    pub fn bulk_out_frame(&mut self, slot: u8, dci: u8, frame: &[u8], packet: u16) -> Result<usize, Failure> {
+    /// Sends one Ethernet frame (ECM), or one block of frames (NCM), out
+    /// of a network adapter's bulk OUT endpoint `dci` (usbnet-1), from the
+    /// endpoint's own buffer, a piece at a time (each a whole number of
+    /// packets but the last) - then a zero-length packet if `zero_length`
+    /// (`device::Network::zero_length_after`: when it filled its last
+    /// packet, which is how the adapter knows it has ended).
+    pub fn bulk_out_frame(&mut self, slot: u8, dci: u8, frame: &[u8], zero_length: bool) -> Result<usize, Failure> {
         let mut sent = 0;
         for piece in frame.chunks(layout::ENDPOINT_SPAN) {
             sent += self.bulk_out_bytes(slot, dci, piece)?;
         }
-        if crate::net::zero_length_after(frame.len(), packet) {
+        if zero_length {
             self.bulk_out_bytes(slot, dci, &[])?;
         }
         Ok(sent)

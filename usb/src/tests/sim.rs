@@ -78,6 +78,9 @@ pub struct Device {
     pub settings: HashMap<u8, u16>,
     /// A network adapter (usbnet-1).
     pub network: Option<Network>,
+    /// The data of the last control request that had some going out
+    /// (NCM's SET_NTB_INPUT_SIZE; usbnet-2).
+    pub out_data: Vec<u8>,
 }
 
 /// A simulated CDC-ECM adapter's wire: frames waiting to come in, and
@@ -99,6 +102,18 @@ pub struct Network {
     pub zero_length_packets: u32,
     /// The packet filter the host set (SET_ETHERNET_PACKET_FILTER).
     pub filter: Option<u16>,
+    /// An NCM adapter (usbnet-2): its answer to GET_NTB_PARAMETERS, what
+    /// the host set (the block format, the largest block in), and
+    /// whether it refuses SET_NTB_INPUT_SIZE. A block of exactly the
+    /// largest size either way ends by its size: no zero-length packet.
+    pub ntb_parameters: Option<Vec<u8>>,
+    pub ntb_format: Option<u16>,
+    pub input_size: Option<Vec<u8>>,
+    pub refuses_input_size: bool,
+    pub in_max: Option<usize>,
+    pub out_max: Option<usize>,
+    /// How much of the first incoming frame or block has gone.
+    pub sending: usize,
 }
 
 /// One port of a simulated hub.
@@ -684,6 +699,9 @@ impl State {
                 assert_eq!(length, u32::from(setup.length), "the data stage's length");
             }
             assert_eq!(status_control & trb::IN != 0, !(wants_in && data.is_some()), "the status stage goes the other way");
+            if let Some((_, buffer, length, _)) = data.filter(|_| !wants_in) {
+                self.devices[device].out_data = self.at(buffer, length as usize).to_vec();
+            }
             let answer = self.answer(device, setup);
             let Some(answer) = answer else {
                 // Refused: a stall, and the endpoint halts.
@@ -738,6 +756,26 @@ impl State {
             (0x21, 0x43) if d.network.is_some() => {
                 d.network.as_mut().unwrap().filter = Some(setup.value);
                 Some(Vec::new())
+            }
+            // NCM's (usbnet-2): asked only while the data interface is
+            // off (NCM10 6.2).
+            (0xA1 | 0x21, 0x80 | 0x84 | 0x86) if d.network.as_ref().is_some_and(|n| n.ntb_parameters.is_some()) => {
+                assert!(d.settings.values().all(|&v| v == 0), "an NTB request with the data interface on");
+                let out = std::mem::take(&mut d.out_data);
+                let n = d.network.as_mut().unwrap();
+                match setup.request {
+                    0x80 => n.ntb_parameters.clone(),
+                    0x84 => {
+                        n.ntb_format = Some(setup.value);
+                        Some(Vec::new())
+                    }
+                    _ if n.refuses_input_size => None,
+                    _ => {
+                        n.in_max = Some(u32::from_le_bytes(out[..4].try_into().unwrap()) as usize);
+                        n.input_size = Some(out);
+                        Some(Vec::new())
+                    }
+                }
             }
             (0x81, 6) if setup.value >> 8 == 0x22 && !d.report_descriptor.is_empty() => Some(d.report_descriptor.clone()),
             (0x00, 9) => {
@@ -911,7 +949,7 @@ impl State {
                     n.zero_length_packets += 1;
                 }
                 n.current.extend_from_slice(&bytes);
-                if length % n.packet != 0 || length == 0 {
+                if length % n.packet != 0 || length == 0 || n.out_max == Some(n.current.len()) {
                     let frame = std::mem::take(&mut n.current);
                     n.sent.push(frame);
                 }
@@ -929,13 +967,16 @@ impl State {
             let packet = n.packet;
             let frame = n.incoming.front_mut().unwrap();
             let give = frame.len().min(length);
+            // How long the frame (or block) was, for the largest's rule.
+            let sent_whole = n.sending + give;
             let bytes: Vec<u8> = frame.drain(..give).collect();
             let ended = frame.is_empty();
+            n.sending = if ended { 0 } else { sent_whole };
             if ended {
                 n.incoming.pop_front();
                 // Ended exactly on the transfer's edge, its last packet
                 // full: the host cannot tell, so a zero-length one follows.
-                n.zero_owed = give == length && give % packet == 0;
+                n.zero_owed = give == length && give % packet == 0 && n.in_max != Some(sent_whole);
             }
             self.at(buffer, bytes.len()).copy_from_slice(&bytes);
             let remaining = (length - give) as u32;
@@ -1565,6 +1606,69 @@ pub mod make {
             ..super::Device::default()
         };
         d.strings.insert(7, string("525400123457"));
+        d
+    }
+
+    /// An NCM configuration, as Linux's NCM gadget (a phone tethering) has
+    /// it: the control interface 0 (CDC, NCM's subclass 0x0D) with header,
+    /// union, Ethernet (address string 7, frames of 1514) and NCM
+    /// (capabilities `capabilities`) descriptors and an interrupt endpoint;
+    /// the data interface 1 (CDC Data, protocol NTB 0x01), setting 0 empty,
+    /// setting 1 with bulk 0x82 IN and 0x02 OUT of 512 bytes.
+    pub fn ncm_config(value: u8, capabilities: u8) -> Vec<u8> {
+        let mut c = std::vec![9, 2, 0, 0, 2, value, 0, 0xC0, 50];
+        c.extend_from_slice(&[9, 4, 0, 0, 1, 0x02, 0x0D, 0, 0]);
+        c.extend_from_slice(&[5, 0x24, 0x00, 0x10, 0x01]);
+        c.extend_from_slice(&[5, 0x24, 0x06, 0, 1]);
+        c.extend_from_slice(&[13, 0x24, 0x0F, 7, 0, 0, 0, 0, 0xEA, 0x05, 0, 0, 0]);
+        c.extend_from_slice(&[6, 0x24, 0x1A, 0x00, 0x01, capabilities]);
+        c.extend_from_slice(&[7, 5, 0x81, 3, 16, 0, 9]);
+        c.extend_from_slice(&[9, 4, 1, 0, 0, 0x0A, 0, 1, 0]);
+        c.extend_from_slice(&[9, 4, 1, 1, 2, 0x0A, 0, 1, 0]);
+        c.extend_from_slice(&[7, 5, 0x82, 2, 0, 2, 0]);
+        c.extend_from_slice(&[7, 5, 0x02, 2, 0, 2, 0]);
+        let total = (c.len() as u16).to_le_bytes();
+        c[2] = total[0];
+        c[3] = total[1];
+        c
+    }
+
+    /// GET_NTB_PARAMETERS' answer: 16-bit (and `formats`' other bits), the
+    /// largest blocks, the OUT alignments.
+    pub fn ntb_answer(formats: u16, in_max: u32, out_max: u32, divisor: u16, remainder: u16, alignment: u16) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&28u16.to_le_bytes());
+        b.extend_from_slice(&formats.to_le_bytes());
+        b.extend_from_slice(&in_max.to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes()); // IN divisor
+        b.extend_from_slice(&0u16.to_le_bytes()); // IN remainder
+        b.extend_from_slice(&4u16.to_le_bytes()); // IN alignment
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&out_max.to_le_bytes());
+        b.extend_from_slice(&divisor.to_le_bytes());
+        b.extend_from_slice(&remainder.to_le_bytes());
+        b.extend_from_slice(&alignment.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes()); // most datagrams: no limit
+        b
+    }
+
+    /// A phone tethering over NCM (usbnet-2): ECM's configuration first
+    /// (value 1) and NCM's second (value 2), as a device offering both
+    /// may - NCM is the one taken; the address 02:11:22:33:44:55; NTB
+    /// parameters `answer`. Bulk packets of 512 (high speed).
+    pub fn ncm_phone(answer: Vec<u8>) -> super::Device {
+        let mut descriptor = device(64, 0x18D1, 0x4EEC);
+        descriptor[4] = 0x02;
+        descriptor[17] = 2;
+        let mut d = super::Device {
+            speed: 3,
+            descriptor,
+            config: ecm_config(1, 512),
+            configs: std::vec![ncm_config(2, 0x20)],
+            network: Some(super::Network { in_address: 0x82, out_address: 0x02, packet: 512, ntb_parameters: Some(answer), ..Default::default() }),
+            ..super::Device::default()
+        };
+        d.strings.insert(7, string("021122334455"));
         d
     }
 

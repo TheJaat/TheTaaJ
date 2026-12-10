@@ -77,6 +77,18 @@ pub const fn set_interface(interface: u8, setting: u8) -> Setup {
     Setup { request_type: 0x01, request: SET_INTERFACE, value: setting as u16, index: interface as u16, length: 0 }
 }
 
+/// A class request asking `interface` for `length` bytes (NCM's NTB
+/// parameters; usbnet-2).
+pub const fn class_from_interface(request: u8, interface: u8, length: u16) -> Setup {
+    Setup { request_type: 0xA1, request, value: 0, index: interface as u16, length }
+}
+
+/// A class request giving `interface` `length` bytes (NCM's NTB input
+/// size; usbnet-2).
+pub const fn class_to_interface_data(request: u8, interface: u8, length: u16) -> Setup {
+    Setup { request_type: 0x21, request, value: 0, index: interface as u16, length }
+}
+
 /// A class request with no data, to `interface` (ECM's packet filter).
 pub const fn class_to_interface(request: u8, value: u16, interface: u8) -> Setup {
     Setup { request_type: 0x21, request, value, index: interface as u16, length: 0 }

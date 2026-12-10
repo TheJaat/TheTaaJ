@@ -99,11 +99,30 @@ pub struct Attached {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Network {
     pub ecm: crate::net::Ecm,
+    /// An NCM adapter's blocks, as agreed (usbnet-2); None for ECM.
+    pub ntb: Option<crate::net::NtbLayout>,
     pub out_dci: u8,
     pub in_dci: u8,
     /// Its notification endpoint's DCI; 0 if it has none.
     pub notify_dci: u8,
     pub address: [u8; 6],
+}
+
+impl Network {
+    /// The most bytes one send takes: a frame (ECM) or a block (NCM).
+    pub fn out_max(&self) -> usize {
+        self.ntb.map_or(crate::net::FRAME_MAX, |ntb| usize::from(ntb.out_max))
+    }
+
+    /// Whether a send of `length` bytes is followed by a zero-length
+    /// packet (ECM120 3.3.1; NCM10 3.8.2: not a block of the largest size).
+    pub fn zero_length_after(&self, length: usize) -> bool {
+        let packet = self.ecm.bulk_out.1;
+        match self.ntb {
+            None => crate::net::zero_length_after(length, packet),
+            Some(ntb) => crate::net::ntb_zero_length_after(length, packet, ntb.out_max),
+        }
+    }
 }
 
 impl Attached {
@@ -185,13 +204,17 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
     let config = descriptor::configuration(controller.control_data(n)).ok_or("the configuration descriptor is not one")?;
     // A network adapter (usbnet-1): in this configuration, or - an
     // adapter with several, RNDIS's first, as QEMU's usb-net and many
-    // phones have - in another.
+    // phones have - in another. NCM is taken before ECM where a device
+    // offers both (usbnet-2): it moves more frames a transfer.
     let mut ecm = crate::net::ecm(controller.control_data(n));
     for index in 1..device.configurations.min(NETWORK_CONFIGURATIONS) {
-        if ecm.is_some() {
+        if network_rank(&ecm) == 3 {
             break;
         }
-        ecm = other_configuration(controller, slot, index).and_then(|n| crate::net::ecm(controller.control_data(n)));
+        let other = other_configuration(controller, slot, index).and_then(|n| crate::net::ecm(controller.control_data(n)));
+        if network_rank(&other) > network_rank(&ecm) {
+            ecm = other;
+        }
     }
 
     let mut attached = Attached {
@@ -349,6 +372,17 @@ fn set_up_serial<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration
     Ok((pipes, found.flavour, inward.1 & 0x7FF))
 }
 
+/// Which of two adapters found is taken: a usable NCM one, then a usable
+/// ECM one, then one refused (so the log says why), then none.
+fn network_rank(found: &Option<Result<crate::net::Ecm, crate::net::Refusal>>) -> u8 {
+    match found {
+        Some(Ok(e)) if matches!(e.protocol, crate::net::Protocol::Ncm { .. }) => 3,
+        Some(Ok(_)) => 2,
+        Some(Err(_)) => 1,
+        None => 0,
+    }
+}
+
 /// The most configurations looked through for a network adapter.
 const NETWORK_CONFIGURATIONS: u8 = 4;
 
@@ -367,6 +401,13 @@ fn other_configuration<B: Bus>(controller: &mut Controller<B>, slot: u8, index: 
 /// adapter that refuses keeps its own, which ECM says passes at least
 /// what is sent to it and broadcasts), and the bulk IN and notification
 /// endpoints asked for their first piece.
+///
+/// An NCM adapter (usbnet-2) is asked for its NTB parameters first,
+/// while its data interface is still off (NCM10 6.2): checked
+/// (`net::ntb_parameters`), then 16-bit blocks asked for if it offers
+/// 32-bit ones too, and the largest block this driver takes set if its
+/// own is larger. One that will not is not driven: it could send blocks
+/// larger than the buffer.
 fn set_up_network<B: Bus>(controller: &mut Controller<B>, slot: u8, ecm: crate::net::Ecm) -> Result<Network, &'static str> {
     const ADDRESS_STRING: u16 = 2 + 12 * 2;
     let n = controller
@@ -377,6 +418,10 @@ fn set_up_network<B: Bus>(controller: &mut Controller<B>, slot: u8, ecm: crate::
         .control(slot, descriptor::set_configuration(ecm.configuration), &[])
         .map_err(|_| "the device would not take its configuration")?;
     let (out_dci, in_dci, notify_dci) = controller.configure_bulk_and_notify(slot, ecm.bulk_out, ecm.bulk_in, ecm.notify)?;
+    let ntb = match ecm.protocol {
+        crate::net::Protocol::Ecm => None,
+        crate::net::Protocol::Ncm { capabilities } => Some(set_up_ntb(controller, slot, ecm.control, capabilities)?),
+    };
     controller
         .control(slot, descriptor::set_interface(ecm.data, ecm.alternate), &[])
         .map_err(|_| "the adapter would not turn its data interface on")?;
@@ -385,7 +430,27 @@ fn set_up_network<B: Bus>(controller: &mut Controller<B>, slot: u8, ecm: crate::
     if let Some((_, packet, _)) = ecm.notify {
         controller.queue_in(slot, notify_dci, usize::from(packet & 0x7FF).min(REPORT_MAX))?;
     }
-    Ok(Network { ecm, out_dci, in_dci, notify_dci, address })
+    Ok(Network { ecm, ntb, out_dci, in_dci, notify_dci, address })
+}
+
+/// An NCM adapter's blocks agreed (usbnet-2): see `set_up_network`.
+fn set_up_ntb<B: Bus>(controller: &mut Controller<B>, slot: u8, control: u8, capabilities: u8) -> Result<crate::net::NtbLayout, &'static str> {
+    use crate::net;
+    let n = controller
+        .control(slot, descriptor::class_from_interface(net::GET_NTB_PARAMETERS, control, net::NTB_PARAMETERS_LENGTH), &[])
+        .map_err(|_| "the adapter would not give its NTB parameters")?;
+    let setup = net::ntb_parameters(controller.control_data(n), capabilities).map_err(net::Refusal::describe)?;
+    if setup.set_format {
+        controller
+            .control(slot, descriptor::class_to_interface(net::SET_NTB_FORMAT, 0, control), &[])
+            .map_err(|_| "the adapter would not take 16-bit NTBs")?;
+    }
+    if let Some((data, length)) = setup.input_size {
+        controller
+            .control(slot, descriptor::class_to_interface_data(net::SET_NTB_INPUT_SIZE, control, length), &data[..usize::from(length)])
+            .map_err(|_| "the adapter would not take this driver's largest NTB")?;
+    }
+    Ok(setup.layout)
 }
 
 /// A hub (K2, journal entry 260): configured, the controller told it is

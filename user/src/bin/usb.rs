@@ -17,7 +17,8 @@
 //!   - serial adapters (FTDI, CDC-ACM) to `usbserial`, configured and set
 //!     to 115200 8N1 here: what it writes comes as `SerialOut`, sent from
 //!     this program's own memory - nothing shared, nothing read back;
-//!   - network adapters (CDC-ECM) to `usbnet` (usbnet-1), configured and
+//!   - network adapters (CDC-ECM, and CDC-NCM: usbnet-2) to `usbnet`
+//!     (usbnet-1), configured and
 //!     their address checked here: each piece of a frame their bulk IN
 //!     brings is passed on (`NetIn`) and the next asked for; their
 //!     notifications too (as `Report`s); a frame to send comes whole
@@ -252,6 +253,7 @@ impl Driver {
                         notify_dci: n.notify_dci,
                         control: n.ecm.control,
                         address: n.address,
+                        ntb: n.ntb,
                     };
                     self.tell(ClassOf::Net, Message::Attached(device(what)), &[]);
                 }
@@ -348,13 +350,15 @@ impl Driver {
                 };
                 (seq, result)
             }
-            // A frame, out of usbnet's own adapter only (usbnet-1). A
-            // failed one leaves the endpoint usable for the next.
+            // A frame (ECM) or a block (NCM, usbnet-2), out of usbnet's
+            // own adapter only (usbnet-1), no longer than the adapter
+            // takes. A failed one leaves the endpoint usable for the next.
             (ClassOf::Net, Message::NetOut { seq, slot, length, data }) => {
                 let result = match self.network(slot) {
+                    Some(network) if usize::from(length) > network.out_max() => Err(refused(slot, "a network adapter's send longer than it takes")),
                     Some(network) => {
                         let n = usize::from(length).min(data.len());
-                        let sent = self.controller.bulk_out_frame(slot, network.out_dci, &data[..n], network.ecm.bulk_out.1);
+                        let sent = self.controller.bulk_out_frame(slot, network.out_dci, &data[..n], network.zero_length_after(n));
                         if sent.is_err() && self.controller.endpoint_halted(slot, network.out_dci) {
                             self.controller.recover_endpoint(slot, network.out_dci);
                         }

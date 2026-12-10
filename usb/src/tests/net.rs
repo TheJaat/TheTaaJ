@@ -125,7 +125,7 @@ fn frames_go_out_whole_with_a_zero_length_packet_when_needed() {
         let frames = [frame(60, 1), frame(FRAME_MAX, 2), frame(PIECE, 3), frame(usize::from(packet), 4), frame(128, 5)];
         let mut zeros = 0;
         for f in &frames {
-            assert_eq!(controller.bulk_out_frame(attached.slot, network.out_dci, f, packet), Ok(f.len()));
+            assert_eq!(controller.bulk_out_frame(attached.slot, network.out_dci, f, network.zero_length_after(f.len())), Ok(f.len()));
             zeros += u32::from(zero_length_after(f.len(), packet));
         }
         let s = sim.0.borrow();

@@ -4,51 +4,13 @@
 //! of it fuzzed.
 
 use super::net::Random;
+use super::sim::make::{ncm_config, ntb_answer};
+use super::sim::{make, Sim};
+use super::start;
+use crate::device;
 use crate::net::*;
+use crate::xhci::{self, Controller, Event};
 use std::vec::Vec;
-
-/// An NCM configuration, as Linux's NCM gadget (a phone tethering) has
-/// it: the control interface 0 (CDC, NCM's subclass 0x0D) with header,
-/// union, Ethernet (address string 7, frames of 1514) and NCM
-/// (capabilities `capabilities`) descriptors and an interrupt endpoint;
-/// the data interface 1 (CDC Data, protocol NTB 0x01), setting 0 empty,
-/// setting 1 with bulk 0x82 IN and 0x02 OUT of 512 bytes.
-pub fn ncm_config(value: u8, capabilities: u8) -> Vec<u8> {
-    let mut c = std::vec![9, 2, 0, 0, 2, value, 0, 0xC0, 50];
-    c.extend_from_slice(&[9, 4, 0, 0, 1, 0x02, 0x0D, 0, 0]);
-    c.extend_from_slice(&[5, 0x24, 0x00, 0x10, 0x01]);
-    c.extend_from_slice(&[5, 0x24, 0x06, 0, 1]);
-    c.extend_from_slice(&[13, 0x24, 0x0F, 7, 0, 0, 0, 0, 0xEA, 0x05, 0, 0, 0]);
-    c.extend_from_slice(&[6, 0x24, 0x1A, 0x00, 0x01, capabilities]);
-    c.extend_from_slice(&[7, 5, 0x81, 3, 16, 0, 9]);
-    c.extend_from_slice(&[9, 4, 1, 0, 0, 0x0A, 0, 1, 0]);
-    c.extend_from_slice(&[9, 4, 1, 1, 2, 0x0A, 0, 1, 0]);
-    c.extend_from_slice(&[7, 5, 0x82, 2, 0, 2, 0]);
-    c.extend_from_slice(&[7, 5, 0x02, 2, 0, 2, 0]);
-    let total = (c.len() as u16).to_le_bytes();
-    c[2] = total[0];
-    c[3] = total[1];
-    c
-}
-
-/// GET_NTB_PARAMETERS' answer: 16-bit (and `formats`' other bits), the
-/// largest blocks, the OUT alignments.
-pub fn ntb_answer(formats: u16, in_max: u32, out_max: u32, divisor: u16, remainder: u16, alignment: u16) -> Vec<u8> {
-    let mut b = Vec::new();
-    b.extend_from_slice(&28u16.to_le_bytes());
-    b.extend_from_slice(&formats.to_le_bytes());
-    b.extend_from_slice(&in_max.to_le_bytes());
-    b.extend_from_slice(&4u16.to_le_bytes()); // IN divisor
-    b.extend_from_slice(&0u16.to_le_bytes()); // IN remainder
-    b.extend_from_slice(&4u16.to_le_bytes()); // IN alignment
-    b.extend_from_slice(&0u16.to_le_bytes());
-    b.extend_from_slice(&out_max.to_le_bytes());
-    b.extend_from_slice(&divisor.to_le_bytes());
-    b.extend_from_slice(&remainder.to_le_bytes());
-    b.extend_from_slice(&alignment.to_le_bytes());
-    b.extend_from_slice(&0u16.to_le_bytes()); // most datagrams: no limit
-    b
-}
 
 fn frame(length: usize, seed: u8) -> Vec<u8> {
     (0..length).map(|n| (n as u8).wrapping_mul(29).wrapping_add(seed)).collect()
@@ -104,6 +66,156 @@ fn good() -> (Vec<u8>, [Vec<u8>; 3]) {
     b.frame(200, &frames[1]);
     b.frame(500, &frames[2]);
     (b.bytes, frames)
+}
+
+/// The blocks that came in, gathered and checked as usbnet does - each
+/// piece's endpoint asked again, as usb does: each block's frames, or
+/// why it was dropped.
+fn received(controller: &mut Controller<Sim>, network: &device::Network, slot: u8, gatherer: &mut Gatherer) -> Vec<Result<Vec<Vec<u8>>, &'static str>> {
+    let mut out = Vec::new();
+    while let Some(event) = controller.next_event() {
+        let Event::Transfer { slot: from, endpoint, code, remaining, .. } = event else { continue };
+        assert_eq!(from, slot);
+        if endpoint != network.in_dci {
+            continue;
+        }
+        let made = if code == xhci::code::SUCCESS || code == xhci::code::SHORT_PACKET {
+            let moved = PIECE - (remaining as usize).min(PIECE);
+            let data = controller.endpoint_data(slot, endpoint, moved).to_vec();
+            gatherer.piece(&data)
+        } else {
+            gatherer.lost()
+        };
+        match made {
+            Gathered::Block(block) => out.push(match ntb16(block) {
+                Ok(ntb) => Ok((0..ntb.len()).map(|n| ntb.frame(block, n).unwrap().to_vec()).collect()),
+                Err(_) => Err("malformed"),
+            }),
+            Gathered::Dropped(_) => out.push(Err("dropped")),
+            Gathered::More => {}
+        }
+        controller.queue_in(slot, endpoint, PIECE).unwrap();
+    }
+    out
+}
+
+/// A phone offering ECM and NCM: NCM's configuration is taken; its NTB
+/// parameters asked for while its data interface is off; 16-bit blocks
+/// asked for (it offers 32-bit too); its largest IN block (16 KiB) cut
+/// to this driver's, in SET_NTB_INPUT_SIZE's 8-byte form (its NCM
+/// descriptor says so); then the data interface on, the filter set.
+#[test]
+fn a_phone_is_set_up_with_ncm_over_ecm_and_its_blocks_agreed() {
+    let sim = Sim::new(2, 2);
+    let n = sim.plug(1, make::ncm_phone(ntb_answer(3, 16384, 16384, 4, 0, 4)));
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).expect("it attaches");
+    let network = attached.network.unwrap_or_else(|| panic!("{:?}", attached.storage_problem));
+    assert_eq!(network.ecm.protocol, Protocol::Ncm { capabilities: 0x20 });
+    assert_eq!(network.address, [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    assert_eq!(network.ntb, Some(NtbLayout { in_max: NTB_IN_MAX as u16, out_max: NTB_OUT_MAX as u16, divisor: 4, remainder: 0, alignment: 4 }));
+    let s = sim.0.borrow();
+    let d = &s.devices[n];
+    assert_eq!(d.configured, Some(2), "NCM's configuration, not ECM's");
+    let wire = d.network.as_ref().unwrap();
+    assert_eq!(wire.ntb_format, Some(0), "16-bit blocks");
+    let mut size = (NTB_IN_MAX as u32).to_le_bytes().to_vec();
+    size.extend_from_slice(&[0; 4]);
+    assert_eq!(wire.input_size.as_deref(), Some(&size[..]));
+    assert_eq!(d.settings.get(&1), Some(&1));
+    assert_eq!(wire.filter, Some(FILTER));
+}
+
+/// One whose NTB parameters are refused, or that will not take this
+/// driver's largest block, is not driven - and its data interface never
+/// turned on.
+#[test]
+fn an_ncm_adapter_whose_blocks_cannot_be_agreed_is_not_driven() {
+    for (answer, refuses, why) in [
+        (ntb_answer(2, 16384, 16384, 4, 0, 4), false, "16-bit"),
+        (ntb_answer(1, 1024, 16384, 4, 0, 4), false, "2048"),
+        (ntb_answer(1, 16384, 1024, 4, 0, 4), false, "full frame"),
+        (ntb_answer(1, 16384, 16384, 4, 0, 4)[..20].to_vec(), false, "cut short"),
+        (ntb_answer(1, 16384, 16384, 4, 0, 4), true, "largest NTB"),
+    ] {
+        let sim = Sim::new(2, 2);
+        let mut phone = make::ncm_phone(answer);
+        phone.network.as_mut().unwrap().refuses_input_size = refuses;
+        let n = sim.plug(1, phone);
+        let mut controller = start(&sim).unwrap();
+        let attached = device::attach(&mut controller, 1).expect("it attaches");
+        assert!(attached.network.is_none());
+        let problem = attached.storage_problem.unwrap();
+        assert!(problem.contains(why), "{problem} - not {why}");
+        assert!(sim.0.borrow().devices[n].settings.values().all(|&v| v == 0), "its data interface was turned on");
+    }
+}
+
+/// Blocks in: one of two frames, one of exactly the largest set (no
+/// short packet after it), a malformed one, then a good one - each
+/// gathered whole, the bad one dropped and the next not harmed.
+#[test]
+fn blocks_come_in_and_a_bad_one_is_dropped_whole() {
+    let sim = Sim::new(2, 2);
+    let n = sim.plug(1, make::ncm_phone(ntb_answer(1, 16384, 16384, 4, 0, 4)));
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).unwrap();
+    let network = attached.network.unwrap();
+    let ntb = network.ntb.unwrap();
+    let mut gatherer = Gatherer::new(ntb.in_max);
+
+    let (two, frames) = good();
+    let mut largest = Block::new(NTB_IN_MAX, 12);
+    largest.table(12, 0, &[(64, 1514), (NTB_IN_MAX as u16 - 100, 100)]);
+    let big = [frame(1514, 9), frame(100, 8)];
+    largest.frame(64, &big[0]);
+    largest.frame(NTB_IN_MAX - 100, &big[1]);
+    let mut bad = two.clone();
+    bad[20] = 4; // the first frame inside the header
+    for block in [&two, &largest.bytes, &bad, &two] {
+        sim.frame(n, block);
+    }
+    let got = received(&mut controller, &network, attached.slot, &mut gatherer);
+    assert_eq!(got, std::vec![Ok(frames.to_vec()), Ok(big.to_vec()), Err("malformed"), Ok(frames.to_vec())]);
+}
+
+/// Blocks out: one frame each, laid out as agreed, read back by the
+/// device whole - a zero-length packet after one that fills its last
+/// packet.
+#[test]
+fn blocks_go_out_laid_out_as_agreed() {
+    // Divisor 8, remainder 2, alignment 16: the table at 16, the frame
+    // at 34.
+    let sim = Sim::new(2, 2);
+    let n = sim.plug(1, make::ncm_phone(ntb_answer(1, 16384, 34 + 1514, 8, 2, 16)));
+    sim.0.borrow_mut().devices[n].network.as_mut().unwrap().out_max = Some(34 + 1514);
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).unwrap();
+    let network = attached.network.unwrap();
+    let layout = network.ntb.unwrap();
+    assert_eq!(network.out_max(), 34 + 1514);
+    let mut zeros = 0;
+    let mut sent = Vec::new();
+    for (sequence, length) in [60usize, 1024 - 34, FRAME_MAX, 100].into_iter().enumerate() {
+        let f = frame(length, sequence as u8);
+        let mut out = [0u8; NTB_OUT_MAX];
+        let n = ntb16_out(&f, &layout, sequence as u16, &mut out).unwrap();
+        assert_eq!(controller.bulk_out_frame(attached.slot, network.out_dci, &out[..n], network.zero_length_after(n)), Ok(n));
+        zeros += u32::from(network.zero_length_after(n));
+        sent.push(out[..n].to_vec());
+    }
+    // The block of 1024 fills two packets: a zero-length one after it.
+    // (None after a block of the largest size: the unit test of
+    // ntb_zero_length_after; no full frame lays out to a multiple of 512.)
+    assert_eq!(zeros, 1);
+    let s = sim.0.borrow();
+    let wire = s.devices[n].network.as_ref().unwrap();
+    assert_eq!(wire.sent, sent);
+    for (block, length) in wire.sent.iter().zip([60, 1024 - 34, FRAME_MAX, 100]) {
+        let ntb = ntb16(block).unwrap();
+        assert_eq!(ntb.frame(block, 0).unwrap().len(), length);
+        assert_eq!(u16::from_le_bytes([block[10], block[11]]), 16);
+    }
 }
 
 #[test]

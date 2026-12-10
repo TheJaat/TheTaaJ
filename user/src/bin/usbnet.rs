@@ -1,4 +1,5 @@
-//! usbnet - USB network adapters (CDC-ECM): the class driver (usbnet-1).
+//! usbnet - USB network adapters (CDC-ECM, usbnet-1; CDC-NCM, usbnet-2):
+//! the class driver.
 //!
 //! usb, the bus driver, finds an adapter, checks its address and sets it
 //! up as it attaches it, then hands it here (`usb::class`). This program
@@ -13,6 +14,15 @@
 //! its notifications are read only when well-formed and for its own
 //! control interface. Its address was checked by usb before it was
 //! configured; an adapter with a bad one never gets here.
+//!
+//! An NCM adapter (phones tethering, newer adapters) sends its frames
+//! packed into blocks (NTBs), and takes them so: each block is gathered
+//! with a bound (the largest agreed, at most `usb::net::NTB_IN_MAX`), then
+//! checked whole - every table and frame offset and length in it - before
+//! any frame of it is passed on (`usb::net::ntb16`); a block with anything
+//! wrong is dropped whole and counted, and the first such one said in the
+//! log with why. Each frame sent goes in a block of its own, laid out as
+//! the adapter asked when usb set it up.
 //!
 //! Frames are copied through messages both ways: no memory is shared
 //! with usb, and usb sends a frame out of this program's adapter only.
@@ -39,11 +49,14 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::boxed::Box;
 use abi::nic;
 use taaj::nic_service::{self, Address};
 use taaj::{println, Handle};
 use usb::class::{Message, Place, What, MESSAGE_MAX};
-use usb::net::{Assembled, Assembler, Notice, Thrown};
+use usb::net::{Assembled, Assembler, Gathered, Gatherer, Malformed, Notice, NtbLayout, Thrown};
 
 taaj::program!(main);
 
@@ -60,6 +73,8 @@ struct Adapter {
     place: Place,
     control: u8,
     notify_dci: u8,
+    /// NCM's blocks, as agreed; None: ECM.
+    ntb: Option<NtbLayout>,
 }
 
 /// What was dropped of what the adapter sent, by why.
@@ -68,6 +83,10 @@ struct Dropped {
     too_long: u64,
     too_short: u64,
     broken: u64,
+    /// NCM: blocks dropped whole, and blocks missed (gaps in their
+    /// sequence numbers - counted, not a reason to drop anything).
+    malformed: u64,
+    missed: u64,
 }
 
 struct Usb {
@@ -78,6 +97,12 @@ struct Usb {
     adapter: Option<Adapter>,
     link_up: bool,
     assembler: Assembler,
+    /// NCM's: blocks gathered (made at the adapter's adoption, its
+    /// largest block agreed), the next sequence number expected and the
+    /// next to send.
+    gatherer: Option<Box<Gatherer>>,
+    expected: Option<u16>,
+    ntb_sequence: u16,
     seq: u32,
     in_flight: u32,
     send_failures: u64,
@@ -119,6 +144,43 @@ impl Usb {
         let current = self.adapter.map(|a| a.slot);
         let ours = |slot| current == Some(slot);
         match message {
+            Message::NetIn { slot, lost, length, data } if ours(slot) && self.gatherer.is_some() => {
+                let data = &data[..usize::from(length).min(data.len())];
+                let gatherer = self.gatherer.as_mut().expect("checked");
+                let made = if lost { gatherer.lost() } else { gatherer.piece(data) };
+                match made {
+                    Gathered::Block(block) => match usb::net::ntb16(block) {
+                        Ok(ntb) => {
+                            if self.expected.is_some_and(|e| e != ntb.sequence) {
+                                self.dropped.missed += 1;
+                            }
+                            self.expected = Some(ntb.sequence.wrapping_add(1));
+                            for n in 0..ntb.len() {
+                                if let Some(frame) = ntb.frame(block, n) {
+                                    pass(Some(frame), false);
+                                }
+                            }
+                        }
+                        Err(why) => {
+                            self.dropped.malformed += 1;
+                            if self.dropped.malformed == 1 {
+                                let place = self.adapter.map_or(Place(0, 0), |a| a.place);
+                                println!("[usbnet] port {place}: a malformed block dropped whole ({}) - more are only counted", malformed(why));
+                            }
+                            pass(None, false);
+                        }
+                    },
+                    Gathered::Dropped(why) => {
+                        match why {
+                            Thrown::TooLong => self.dropped.too_long += 1,
+                            Thrown::TooShort => self.dropped.too_short += 1,
+                            Thrown::Broken => self.dropped.broken += 1,
+                        }
+                        pass(None, false);
+                    }
+                    Gathered::More => {}
+                }
+            }
             Message::NetIn { slot, lost, length, data } if ours(slot) => {
                 let made = if lost { self.assembler.lost() } else { self.assembler.piece(&data[..usize::from(length).min(data.len())]) };
                 match made {
@@ -160,12 +222,19 @@ impl Usb {
                 let adapter = self.adapter.take().expect("ours");
                 self.link_up = false;
                 self.in_flight = 0;
-                let _ = self.assembler.lost();
+                self.forget_pieces();
                 let d = &self.dropped;
-                println!(
-                    "[usbnet] port {}: pulled out ({} too long, {} too short, {} broken frames dropped; {} sends failed)",
-                    adapter.place, d.too_long, d.too_short, d.broken, self.send_failures
-                );
+                if adapter.ntb.is_some() {
+                    println!(
+                        "[usbnet] port {}: pulled out ({} malformed, {} too long, {} broken blocks dropped; {} missed; {} sends failed)",
+                        adapter.place, d.malformed, d.too_long, d.broken, d.missed, self.send_failures
+                    );
+                } else {
+                    println!(
+                        "[usbnet] port {}: pulled out ({} too long, {} too short, {} broken frames dropped; {} sends failed)",
+                        adapter.place, d.too_long, d.too_short, d.broken, self.send_failures
+                    );
+                }
             }
             Message::Attached(device) => {
                 let What::Network { address, .. } = device.what else { return };
@@ -189,16 +258,29 @@ impl Usb {
                 }
                 self.link_up = false;
                 self.in_flight = 0;
-                let _ = self.assembler.lost();
+                self.forget_pieces();
             }
             _ => {}
         }
     }
 
+    /// What was half put together is lost: the next piece starts anew.
+    fn forget_pieces(&mut self) {
+        let _ = self.assembler.lost();
+        if let Some(gatherer) = self.gatherer.as_mut() {
+            let _ = gatherer.lost();
+        }
+        self.expected = None;
+    }
+
     fn adopt(&mut self, device: &usb::class::Device) {
-        let What::Network { control, notify_dci, address, .. } = device.what else { return };
+        let What::Network { control, notify_dci, address, ntb, .. } = device.what else { return };
         self.address = address;
-        self.adapter = Some(Adapter { slot: device.slot, place: Place(device.port, device.route), control, notify_dci });
+        self.adapter = Some(Adapter { slot: device.slot, place: Place(device.port, device.route), control, notify_dci, ntb });
+        // A gatherer of its largest block (made again: the same adapter
+        // back may have agreed another), or none for ECM.
+        self.gatherer = ntb.map(|l| Box::new(Gatherer::new(l.in_max)));
+        self.expected = None;
         // ECM says nothing of the link until it changes; an adapter
         // without a notification endpoint never does. Up until told.
         self.link_up = true;
@@ -235,10 +317,21 @@ impl nic_service::Card for Usb {
         if frame.len() > nic::FRAME_MAX || self.in_flight >= IN_FLIGHT_MAX {
             return false;
         }
-        let mut data = [0u8; usb::net::FRAME_MAX];
-        data[..frame.len()].copy_from_slice(frame);
+        let mut data = [0u8; usb::net::NTB_OUT_MAX];
+        let length = match adapter.ntb {
+            // NCM: the frame in a block of its own, as the adapter asked.
+            Some(layout) => {
+                let Some(n) = usb::net::ntb16_out(frame, &layout, self.ntb_sequence, &mut data) else { return false };
+                self.ntb_sequence = self.ntb_sequence.wrapping_add(1);
+                n
+            }
+            None => {
+                data[..frame.len()].copy_from_slice(frame);
+                frame.len()
+            }
+        };
         self.seq = self.seq.wrapping_add(1).max(1);
-        let sent = self.tell(Message::NetOut { seq: self.seq, slot: adapter.slot, length: frame.len() as u16, data });
+        let sent = self.tell(Message::NetOut { seq: self.seq, slot: adapter.slot, length: length as u16, data });
         if sent {
             self.in_flight += 1;
         }
@@ -257,6 +350,24 @@ impl nic_service::Card for Usb {
     fn interrupt_seen(&mut self) {}
 }
 
+/// Why a block was dropped, for the log.
+fn malformed(why: Malformed) -> &'static str {
+    match why {
+        Malformed::Short => "shorter than it says",
+        Malformed::Header => "not a 16-bit block header",
+        Malformed::BlockLength => "its length is under its header's",
+        Malformed::TableIndex => "a table where none can be",
+        Malformed::TableSignature => "a table that is not NCM0",
+        Malformed::TableLength => "a table of a wrong length",
+        Malformed::Tables => "tables repeated, overlapping or too many",
+        Malformed::NoEnd => "a table with no end",
+        Malformed::HalfEntry => "an entry half zero",
+        Malformed::FrameOutside => "a frame outside the block or in its header or a table",
+        Malformed::FrameLength => "a frame of a length Ethernet has not",
+        Malformed::TooManyFrames => "more frames than taken from one block",
+    }
+}
+
 fn main() -> i64 {
     let (Some(link), pings, Some(requests)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
         println!("[usbnet] started without its channels");
@@ -269,6 +380,9 @@ fn main() -> i64 {
         adapter: None,
         link_up: false,
         assembler: Assembler::new(),
+        gatherer: None,
+        expected: None,
+        ntb_sequence: 0,
         seq: 0,
         in_flight: 0,
         send_failures: 0,
@@ -294,8 +408,9 @@ fn main() -> i64 {
                 continue;
             }
             if let Message::Attached(device) = message {
-                if let What::Network { address, .. } = device.what {
-                    println!("[usbnet] port {}: CDC-ECM adapter ({:04x}:{:04x}), address {} - served as nic.usb", Place(device.port, device.route), device.vendor, device.product, Address(address));
+                if let What::Network { address, ntb, .. } = device.what {
+                    let kind = if ntb.is_some() { "CDC-NCM" } else { "CDC-ECM" };
+                    println!("[usbnet] port {}: {kind} adapter ({:04x}:{:04x}), address {} - served as nic.usb", Place(device.port, device.route), device.vendor, device.product, Address(address));
                     usb.adopt(&device);
                 }
             }
