@@ -1,0 +1,65 @@
+//! sysinfo: what this system is and what it runs on (K227) - the
+//! release and the build, the CPU, the machine and its firmware, memory,
+//! uptime and the disk controllers. A program on the disk, given the
+//! system's handle to look with (as `top` is).
+//!
+//! The commits and the date are baked in when it is built (the
+//! Makefile's TAAJ_COMMIT, TAAJ_KERNEL_COMMIT, TAAJ_BUILD_DATE): only
+//! this program and the settings window read them, so a new commit
+//! relinks those two and nothing else.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use taaj::machine::{class_name, Machine};
+use taaj::{eprintln, println};
+
+taaj::program!(main);
+
+const MIB: u64 = 1024 * 1024;
+
+fn main() -> i64 {
+    let Some(system) = taaj::services().and_then(|services| services.lookup("system").ok()) else {
+        eprintln!("sysinfo: this program was not given the system's handle");
+        return 1;
+    };
+    let machine = match Machine::read(system) {
+        Ok(machine) => machine,
+        Err(error) => {
+            eprintln!("sysinfo: the kernel did not say what the machine is: {:?}", error);
+            return 1;
+        }
+    };
+    let info = taaj::system_info(system).ok();
+    let build = taaj::build!();
+    println!("TheTaaJ {} ({}), built {}", taaj::machine::RELEASE, machine.get("arch"), build.date);
+    println!("  commits      TheTaaJ {}, TheKernel {}", build.commit, build.kernel_commit);
+    println!("  booted by    {}", machine.loader());
+    println!("Machine        {}", machine.product());
+    if let Some(board) = machine.board() {
+        println!("  board        {}", board);
+    }
+    println!("  firmware     {}", machine.firmware());
+    println!("CPU            {}", machine.cpu());
+    println!("  cores        {}", machine.cores());
+    println!("  caches       {}", machine.caches());
+    if let Some(info) = info {
+        let page = taaj::page_size();
+        let (total, free) = (info.frames_total * page / MIB, info.frames_free * page / MIB);
+        println!("Memory         {} MiB, {} MiB used, {} MiB free", total, total - free, free);
+        let seconds = info.ticks / info.ticks_per_second.max(1);
+        println!("Uptime         {}", taaj::machine::duration(seconds));
+        println!("  running      {} processes, {} threads", info.processes, info.threads);
+    }
+    let disks: alloc::vec::Vec<_> = machine.pci().into_iter().filter(|f| f.class == 0x01).collect();
+    if disks.is_empty() {
+        println!("Disks          no disk controller on PCI");
+    }
+    for (n, f) in disks.iter().enumerate() {
+        let driver = f.driver.map_or(alloc::string::String::from("no driver running"), |(name, _)| alloc::format!("driven by {name}"));
+        println!("{}{} at {}, {}", if n == 0 { "Disks          " } else { "               " }, class_name(f.class, f.subclass, f.interface), f.address, driver);
+    }
+    0
+}

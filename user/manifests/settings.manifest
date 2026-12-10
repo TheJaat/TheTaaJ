@@ -1,3 +1,5 @@
 # settings: it opens windows (notify, K126, shows a notification, which
-# needs no window of its own).
+# needs no window of its own); and its About page (K227) looks at the
+# system with the system's handle, as top does.
 uses windows
+uses system

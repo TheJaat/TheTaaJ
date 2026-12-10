@@ -27,6 +27,7 @@ pub mod speaker;
 pub mod start;
 pub mod swap;
 pub mod keyring;
+pub mod machine;
 pub mod sync;
 pub mod pool;
 pub mod thread;
