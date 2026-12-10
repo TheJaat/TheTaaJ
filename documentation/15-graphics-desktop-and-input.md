@@ -1416,6 +1416,7 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | Searching files (search-1) | A program of its own, listing the disk once at its start and narrowing in memory | In the display: it would wait on the disk while it draws. Asking the file service at each key: a listing of the whole disk for every letter. An index kept up to date by the file service: a service's change for a first step; the walk is bounded instead |
 | A wallpaper (desktop-13) | A program decodes the picture and gives its pixels in a sealed memory object, which the display maps and draws from | The display reading the file: it never waits on the disk. A copy in the display: 9 MB of its own memory for a screen's picture. Stretched to the desk: faces made wide or tall. Fitted with bars: the gradient showing round it |
 | Drag and drop (desktop-14) | Started by the program while the user's press in its window is held; dropped by the display as a paste to the window under the pointer, found in its copy of the desktop | Started by the display on any press: it can't tell a drag of a file from a text selection or a scroll, only the program can. A new event for drops: every program that takes a paste (terminals, edit, fields) takes a drop at once. The window manager finding the target: one more message each way for something the display can see, as it does for the wheel |
+| Snapping by keys (desktop-15) | Super with the arrows, decided by the window manager as a drag's snap is | Ctrl+Alt with the arrows: those switch virtual desktops (desktop-4). A key of the display's own: Super is what other desktops use, and keyboards have it |
 
 ### See it work
 
@@ -2012,6 +2013,12 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 - **Let go elsewhere** (the desk, a frame, the same window) **or Escape:** nothing is dropped, and the log says why.
 - **fileman** drags a row's file as its full path. Let go over a terminal, the path is typed at the prompt; over `edit`, it goes in at the cursor.
 - **The screen reader** says "dragging ..." and "dropped on ...", or "nothing dropped".
+
+**The Super key** (desktop-15, K233). Either Super (Windows) key is the display's own with the arrows.
+- **Super+Left / Super+Right:** the window with the focus snapped to the left or right half below the panel, as a drag let go at that edge snaps it. **Super+Up:** all the room below the panel (`Snap::Full`). **Super+Down:** a snapped or maximised window put back where it was before, and any other put away. The display passes them to the window manager (`Shortcut::Snap`, `Shortcut::Unsnap`), which decides them as it decides drags. Not while a window is moved or resized by keys.
+- **Super alone**, pressed and let go with no key between, opens the panel's menu, as Ctrl+Escape does. The release still goes to the window that heard the press.
+- **For programs:** `SUPER` (8) joins SHIFT, CONTROL and ALT in a key's modifiers. The arrows with Super never reach a window.
+- **Where the code comes from:** USB keyboards gave Super as 125 and 126 already. The PS/2 decoder now reads E0 5B, E0 5C and the menu key's E0 5D as 125, 126 and 127 (`input::evdev`), as `Key::Unknown`, so a terminal is sent no bytes for them. Virtio keyboards go through the same table.
 
 ### Why this way
 

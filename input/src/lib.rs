@@ -245,6 +245,9 @@ impl Decoder {
                 0x52 => Key::Insert,
                 0x53 => Key::Delete,
                 0x35 => Key::Char('/'), // keypad /
+                // The left and right Super keys and the menu key (K233):
+                // nothing for a terminal, their codes for the display.
+                0x5B..=0x5D => Key::Unknown(code),
                 // 0x2A/0x37 are halves of Print Screen's "fake shift"
                 // sequence; ignore them rather than report Shift.
                 _ => return None,

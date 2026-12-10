@@ -130,7 +130,7 @@ pub const DESKS: u8 = 4;
 pub const SNAP_EDGE: i32 = 8;
 
 /// Where a window snaps to (K233): a half or a quarter of the room
-/// below the panel.
+/// below the panel, or all of it (Super+Up).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Snap {
     Left,
@@ -139,6 +139,18 @@ pub enum Snap {
     TopRight,
     BottomLeft,
     BottomRight,
+    Full,
+}
+
+impl Snap {
+    /// Its number on the window manager's channel.
+    pub fn index(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_index(n: u8) -> Option<Snap> {
+        [Snap::Left, Snap::Right, Snap::TopLeft, Snap::TopRight, Snap::BottomLeft, Snap::BottomRight, Snap::Full].get(usize::from(n)).copied()
+    }
 }
 
 /// The left button: the one that raises, drags and closes.
@@ -1109,7 +1121,13 @@ impl Desktop {
         let top = self.panel_foot();
         let room_height = self.screen.height.saturating_sub(top);
         let half_width = self.screen.width / 2;
+        if snap == Snap::Full {
+            let content_width = self.screen.width.saturating_sub(2 * BORDER).max(MIN_WIDTH);
+            let content_height = room_height.saturating_sub(TITLE_HEIGHT + 2 * BORDER).max(MIN_HEIGHT);
+            return (self.screen.x, top as i32, content_width, content_height);
+        }
         let (column, height, row) = match snap {
+            Snap::Full => unreachable!("above"),
             Snap::Left => (0, room_height, 0),
             Snap::Right => (1, room_height, 0),
             Snap::TopLeft => (0, room_height / 2, 0),

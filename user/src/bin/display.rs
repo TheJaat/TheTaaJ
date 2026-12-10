@@ -648,6 +648,9 @@ struct Server {
     /// start a drag (K233) - the user's own press, never a program's.
     pressed: Option<Id>,
     drag: Option<Dragged>,
+    /// Super is down and no other key has been since (K233): let go, it
+    /// opens the menu.
+    super_alone: bool,
     /// The window asked for its selection (Ctrl+Shift+C) and not yet
     /// answered: only it may fill the clipboard, and only once - text
     /// moves on the user's keys, never at a program's wish.
@@ -890,12 +893,27 @@ impl Server {
             42 | 54 => gui::protocol::SHIFT,   // left and right Shift
             29 | 97 => gui::protocol::CONTROL, // left and right Control
             56 | 100 => gui::protocol::ALT,    // left and right Alt
+            125 | 126 => gui::protocol::SUPER, // left and right Super (K233)
             _ => 0,
         };
         if down {
             self.modifiers |= bit;
         } else {
             self.modifiers &= !bit;
+        }
+        // Super pressed and let go with no key between (K233): the panel's
+        // menu, as Ctrl+Escape opens it - other desktops' Start key.
+        if bit == gui::protocol::SUPER {
+            if down && !repeat {
+                self.super_alone = true;
+            } else if !down && core::mem::take(&mut self.super_alone) && !self.trusted.active() {
+                // The release still goes on to the window that heard the
+                // press, so that it doesn't think Super is held.
+                println!("[display] Super alone: the menu");
+                self.tell_wm(WmReport::Shortcut(Shortcut::Menu));
+            }
+        } else if down {
+            self.super_alone = false;
         }
         // The system's keys (K125, K127), before any window is told.
         if self.system_key(code, down, repeat, bytes.as_ref().map(|bytes| bytes.as_bytes())) {
@@ -1000,6 +1018,23 @@ impl Server {
                 self.trusted_said(outcome);
             }
             return true;
+        }
+        // Super and an arrow (K233): the window with the focus snapped to
+        // the left or right half, maximised (Up), or put back or away
+        // (Down) - the window manager decides, as for a drag to an edge.
+        if pressed && self.modifiers & (CONTROL | ALT | gui::protocol::SUPER) == gui::protocol::SUPER {
+            let shortcut = match code {
+                KEY_LEFT => Some(("Left", Shortcut::Snap(gui::desktop::Snap::Left))),
+                KEY_RIGHT => Some(("Right", Shortcut::Snap(gui::desktop::Snap::Right))),
+                KEY_UP => Some(("Up", Shortcut::Snap(gui::desktop::Snap::Full))),
+                KEY_DOWN => Some(("Down", Shortcut::Unsnap)),
+                _ => None,
+            };
+            if let Some((name, shortcut)) = shortcut {
+                println!("[display] Super+{name}");
+                self.tell_wm(WmReport::Shortcut(shortcut));
+                return true;
+            }
         }
         // Escape while dragging (K233): the drag's, not the focused
         // window's - nothing is dropped when the press is let go.
@@ -2749,6 +2784,7 @@ fn main() -> i64 {
         clipboard: None,
         pressed: None,
         drag: None,
+        super_alone: false,
         copy_asked: None,
         damage: Damage::default(),
         key_times: KeyTimes::new(),

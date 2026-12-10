@@ -305,7 +305,7 @@ static inline size_t window_close_encode(unsigned char *out, size_t room, uint8_
     return at;
 }
 
-/* Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT). Handles: none. Its length, or 0 if it does not fit. */
+/* Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT, 8 SUPER). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t window_key_code_encode(unsigned char *out, size_t room, uint8_t kind, uint16_t code, uint8_t down, uint8_t modifiers)
 {
     size_t at = 0;

@@ -242,7 +242,7 @@ Server to program: kind 6 (CLOSE), its close box was clicked.
 
 ## KeyCode (a reply)
 
-Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT).
+Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT, 8 SUPER).
 
 | Byte | Field | Type |
 |---|---|---|

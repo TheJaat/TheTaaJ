@@ -34,6 +34,9 @@ pub fn scancode(code: u16, pressed: bool) -> Option<([u8; 2], usize)> {
         109 => 0x51, // KEY_PAGEDOWN
         110 => 0x52, // KEY_INSERT
         111 => 0x53, // KEY_DELETE
+        125 => 0x5B, // KEY_LEFTMETA: the left Super (Windows) key
+        126 => 0x5C, // KEY_RIGHTMETA
+        127 => 0x5D, // KEY_COMPOSE: the menu key
         _ => return None,
     };
     Some(([0xE0, extended | release], 2))
@@ -61,6 +64,11 @@ pub fn from_scancode(extended: bool, code: u8) -> Option<u16> {
         0x51 => 109,
         0x52 => 110,
         0x53 => 111,
+        // The Super keys and the menu key (K233): the display snaps
+        // windows with Super and the arrows.
+        0x5B => 125,
+        0x5C => 126,
+        0x5D => 127,
         _ => return None,
     })
 }
@@ -148,6 +156,10 @@ mod tests {
             (87, Key::Function(11)),
             (88, Key::Function(12)),
             (98, Key::Char('/')),
+            // Super and the menu key: no character, a code of their own.
+            (125, Key::Unknown(0x5B)),
+            (126, Key::Unknown(0x5C)),
+            (127, Key::Unknown(0x5D)),
         ] {
             assert_eq!(decode(&mut decoder, code, true), Some(KeyEvent { key, pressed: true }), "code {code}");
             assert_eq!(decode(&mut decoder, code, false), Some(KeyEvent { key, pressed: false }), "code {code}");
@@ -157,5 +169,10 @@ mod tests {
         assert!(decoder.control_held());
         decode(&mut decoder, 97, false);
         assert!(!decoder.control_held());
+        // The Super keys' codes are evdev's, as USB keyboards give them.
+        decode(&mut decoder, 125, true);
+        assert_eq!(decoder.code(), 125);
+        decode(&mut decoder, 126, false);
+        assert_eq!(decoder.code(), 126);
     }
 }

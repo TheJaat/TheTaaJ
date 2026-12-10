@@ -170,6 +170,9 @@ pub const CLIPBOARD_MAX: u32 = 64 * 1024;
 pub const SHIFT: u8 = 1;
 pub const CONTROL: u8 = 2;
 pub const ALT: u8 = 4;
+/// Either Super (Windows) key (K233): the display's own with the arrows,
+/// and alone it opens the panel's menu; passed on held with other keys.
+pub const SUPER: u8 = 8;
 
 /// What the server tells a program about its window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
