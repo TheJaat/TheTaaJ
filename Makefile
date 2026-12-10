@@ -432,8 +432,13 @@ LANGUAGE_KEYS = x equal shift-4 shift-9 e c h o spc i n n e r shift-0 semicolon 
                 e c h o spc w e l c shift-8 ret \
                 i f spc c a t spc n o f i l e 2 semicolon spc t h e n spc e c h o spc y e s semicolon spc e l s e spc e c h o spc shift-apostrophe n o spc f i l e shift-apostrophe semicolon spc f i ret \
                 w h i l e spc shift-semicolon semicolon spc d o spc shift-semicolon semicolon spc d o n e ret ~ ctrl-c ~ \
-                e c h o spc a f t e r spc s t o p ret
-EXPECT_LANGUAGE = ^got inner\s*$$;^loop a\s*$$;^loop b\s*$$;^unknown command: nosuch3;^status 127\s*$$;^welcome\s*$$;^cat: nofile2: no such file;^no file\s*$$;^stopped \(Ctrl\+C\);^after stop\s*$$
+                e c h o spc a f t e r spc s t o p ret \
+                shift-p shift-s 1 equal apostrophe bracket_left shift-4 x shift-semicolon shift-4 shift-9 shift-9 2 shift-equal 3 shift-0 shift-0 bracket_right shift-dot spc apostrophe ret \
+                x equal apostrophe shift-4 shift-9 e c h o spc n o shift-0 apostrophe ret \
+                u n s e t spc shift-p shift-s 1 ret
+# shell-8: PS1's $VARIABLES and $((...)) expanded at each prompt - once:
+# X holding "$(echo no)" is shown as it is, not run.
+EXPECT_LANGUAGE = \[shell\] the prompt, expanded: "\[inner:5\]> ";\[shell\] the prompt, expanded: "\[\$$\(echo no\):5\]> ";^got inner\s*$$;^loop a\s*$$;^loop b\s*$$;^unknown command: nosuch3;^status 127\s*$$;^welcome\s*$$;^cat: nofile2: no such file;^no file\s*$$;^stopped \(Ctrl\+C\);^after stop\s*$$
 # J83: the line edited at the prompt. Each check's output is its own, as
 # the expectations are looked for anywhere in the log: the line before,
 # taken back with Up and changed ("histtwo"); a letter put in where the

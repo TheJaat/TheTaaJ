@@ -526,6 +526,38 @@ fn a_prompt_s_colours_take_no_room() {
     assert_eq!(g.cursor(), (8, 0), "edited in place: the row was not given up");
 }
 
+/// What a POSIX shell (the host's `sh`) makes of a prompt's word, with
+/// `X` set to `x`: as TheTaaJ's shell expands it (shell-8).
+fn expanded_by_sh(word: &str, x: &str) -> String {
+    let script = alloc::format!("printf %s {word}");
+    let out = std::process::Command::new("sh").arg("-c").arg(&script).env("X", x).output().expect("the host's sh");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn a_prompt_s_variables_expanded_once() {
+    let facts = PromptFacts { directory: "/home/$(echo ran)/`echo ran`/\\$X\"", user: "user", host: "taaj", time: 0, status: 7 };
+    // The escapes' text is quoted: a directory with $(...), `...`, $X, a
+    // backslash and a quote in its name is shown as it is - never run.
+    let word = prompt_word("\\w> ", &facts);
+    assert_eq!(expanded_by_sh(&word, "x"), "/home/$(echo ran)/`echo ran`/\\$X\"> ");
+    // The template's own are expanded: a variable, a default, a
+    // command, arithmetic - and \$ is a plain "$".
+    let word = prompt_word("$X ${Y-none} $(echo cmd) $((1+2)) \\$ \\? \"q\"", &facts);
+    assert_eq!(expanded_by_sh(&word, "x"), "x none cmd 3 $ 7 \"q\"");
+    // Once: what a variable gives is not expanded again.
+    let word = prompt_word("[$X]", &facts);
+    assert_eq!(expanded_by_sh(&word, "$(echo ran)"), "[$(echo ran)]");
+    // Escapes as before; colours too.
+    let word = prompt_word("\\[\\e[32m\\]\\u\\[\\e[0m\\]", &facts);
+    assert_eq!(expanded_by_sh(&word, ""), "\x1b[32muser\x1b[0m");
+    // With nothing to expand, the same text as expand_prompt gives.
+    for template in ["\\u@\\h:\\w\\$ ", "end\\", "\\q", "a\\nb"] {
+        let plain = PromptFacts { directory: "/docs", ..facts };
+        assert_eq!(expanded_by_sh(&prompt_word(template, &plain), ""), expand_prompt(template, &plain), "{template:?}");
+    }
+}
+
 #[test]
 fn a_prompt_s_escapes() {
     let facts = PromptFacts { directory: "/docs/notes", user: "user", host: "taaj", time: 86_400 * 3 + 13 * 3600 + 5 * 60 + 9, status: 2 };

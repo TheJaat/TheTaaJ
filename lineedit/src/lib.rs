@@ -424,36 +424,68 @@ pub struct PromptFacts<'a> {
 ///
 /// Anything else after a backslash is kept as it is, backslash and all.
 pub fn expand_prompt(template: &str, facts: &PromptFacts) -> String {
+    decode_prompt(template, facts, |out, text| out.push_str(text), |out, c| out.push(c))
+}
+
+/// PS1 made one word of the shell's language, double-quoted, for the
+/// shell to expand (shell-8, K266: `$VARIABLES`, `${...}`, `$(...)` and
+/// `$((...))` in a prompt, as bash's promptvars). As bash: the escapes
+/// first, what they give quoted - a directory named `$(rm x)` in `\w`
+/// is shown as it is, never run - and then the expansion, once: what a
+/// variable or a command gives is not expanded again. The template's
+/// own `"` is quoted too, so the word ends where it should.
+pub fn prompt_word(template: &str, facts: &PromptFacts) -> String {
+    let quote = |out: &mut String, text: &str| {
+        for c in text.chars() {
+            if matches!(c, '\\' | '$' | '`' | '"') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    };
+    let decoded = decode_prompt(template, facts, quote, |out, c| {
+        if c == '"' {
+            out.push('\\');
+        }
+        out.push(c)
+    });
+    alloc::format!("\"{decoded}\"")
+}
+
+/// The escapes of a prompt decoded (`expand_prompt`): what each gives to
+/// `fact`, the template's own characters to `own`.
+fn decode_prompt(template: &str, facts: &PromptFacts, fact: impl Fn(&mut String, &str), own: impl Fn(&mut String, char)) -> String {
     let mut out = String::new();
     let mut chars = template.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
-            out.push(c);
+            own(&mut out, c);
             continue;
         }
         match chars.next() {
-            Some('w') => out.push_str(facts.directory),
-            Some('W') => out.push_str(match facts.directory.trim_end_matches('/').rsplit('/').next() {
+            Some('w') => fact(&mut out, facts.directory),
+            Some('W') => fact(&mut out, match facts.directory.trim_end_matches('/').rsplit('/').next() {
                 Some(name) if !name.is_empty() => name,
                 _ => "/",
             }),
-            Some('u') => out.push_str(facts.user),
-            Some('h') => out.push_str(facts.host),
+            Some('u') => fact(&mut out, facts.user),
+            Some('h') => fact(&mut out, facts.host),
             Some('t') => {
                 let second = facts.time % 86_400;
-                out.push_str(&alloc::format!("{:02}:{:02}:{:02}", second / 3600, second / 60 % 60, second % 60));
+                fact(&mut out, &alloc::format!("{:02}:{:02}:{:02}", second / 3600, second / 60 % 60, second % 60));
             }
-            Some('$') => out.push('$'),
-            Some('?') => out.push_str(&alloc::format!("{}", facts.status)),
-            Some('e') => out.push('\x1b'),
-            Some('n') => out.push('\n'),
-            Some('\\') => out.push('\\'),
+            Some('$') => fact(&mut out, "$"),
+            Some('?') => fact(&mut out, &alloc::format!("{}", facts.status)),
+            Some('e') => fact(&mut out, "\x1b"),
+            Some('n') => fact(&mut out, "\n"),
+            Some('\\') => fact(&mut out, "\\"),
             Some('[' | ']') => {}
             Some(other) => {
-                out.push('\\');
-                out.push(other);
+                let mut kept = [0u8; 8];
+                fact(&mut out, "\\");
+                fact(&mut out, other.encode_utf8(&mut kept));
             }
-            None => out.push('\\'),
+            None => fact(&mut out, "\\"),
         }
     }
     out

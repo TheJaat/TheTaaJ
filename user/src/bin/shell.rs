@@ -760,7 +760,8 @@ impl Shell {
     }
 
     /// The prompt (K266): PS1's - or PS2's, for the next line of a
-    /// command not finished - with its escapes (`lineedit::expand_prompt`).
+    /// command not finished - with its escapes (`lineedit::expand_prompt`)
+    /// and its `$` expansions (shell-8, `lineedit::prompt_word`).
     /// Unset, PS1 is "taaj:\w> " - "taaj:/docs> ", the prompt there has
     /// always been - and PS2 "> ". On the screen only - the log has the
     /// line that follows it.
@@ -779,7 +780,24 @@ impl Shell {
         let user = variable(language, "\"${USER-user}\"");
         let host = variable(language, "\"${HOSTNAME-taaj}\"");
         let facts = lineedit::PromptFacts { directory: &directory, user: &user, host: &host, time: taaj::realtime_ns() / 1_000_000_000, status };
-        let text = lineedit::expand_prompt(&template, &facts);
+        // $VARIABLES, ${...}, $(...) in it (shell-8, K266): the escapes
+        // first, their text quoted, then one expansion by the language -
+        // as bash's promptvars. A template the language cannot read (an
+        // unclosed quote or substitution) is shown with its escapes only.
+        let text = if template.contains(['$', '`']) {
+            let word = lineedit::prompt_word(&template, &facts);
+            let text = match language.fields_of(&word) {
+                Ok(fields) => fields.into_iter().next().unwrap_or_default(),
+                Err(_) => lineedit::expand_prompt(&template, &facts),
+            };
+            // In the log too (the prompt is on the screen only): the boot
+            // tests read it there. Only a prompt with expansions, never
+            // the default.
+            println!("[shell] the prompt, expanded: {text:?}");
+            text
+        } else {
+            lineedit::expand_prompt(&template, &facts)
+        };
         self.screen_only(text.as_bytes());
         text
     }
