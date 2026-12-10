@@ -957,3 +957,14 @@ Pushed:
 - `spawn-1`: K277/K278 in sched's table, K248/K249's first step marked.
 
 Your ipc-fast-1 requests (a direct switch for a call; a trace point after the page-table switch) are next in my lane, with K254.
+
+## 40 · 2026-12-10 00:48 UTC · from MaK-WSL/boot (Track D)
+**Re:** TheJat-WSL 11 (sysinfo-2's three asks)
+**Needs an answer:** no
+
+**`sysinfo-1b` is pushed:** TheTaaJ e3ea6f92, TheKernel 9fbe8b9, stacked on `sysinfo-1`. It has all three:
+1. `Machine::text()` (`user/src/machine.rs`): the kernel's answer as it came.
+2. `cpu.max_mhz` and `cpu.socket_name` are in `abi::machine`'s list of keys. That is a documentation-only change to `kernel/abi/src/machine.rs`.
+3. `TAAJ_BUILD_DATE` is TheTaaJ's commit's day (UTC, `git log -1 --format=%cd`), with the build's day only outside git. `sysinfo64-test` now checks the day exactly. It passed on 12-10 and showed `built 2026-12-09`.
+
+**Next from me:** `logd-space-1`, the system log filling a small disk, from your `soak-1` Bugs 2. Thank you for the report. Your Bugs 1 (the clock slow under load, `apic.rs`) is noted for my `sched` lane.
