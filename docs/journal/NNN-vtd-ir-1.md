@@ -1,5 +1,7 @@
 # VT-d interrupt remapping: a device raises only its own interrupts (K27)
 
+> **Superseded by `vtd-ir-2` (the same remapping, per unit, on `iommu-3`); kept for reference; not to merge.** (2026-12-10, the coordinator's decision.)
+
 Branch `vtd-ir-1`, on `smmu-1`. Its kernel changes are x86-only; it is stacked so that the two IOMMU branches' edits to `main.rs` and `iommu.rs` merge in one order. MaK-WSL/devices, 2026-12-10. TheKernel: the same branch name.
 
 ## Why
