@@ -28,11 +28,15 @@ shell-9 and shell-5 left three things undone:
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
 | How a change in `/bin` is noticed | The file service's watch, waited on with the keys | A stat of `/bin` at each key: a directory's stamp is 0 (`Files::stat_stamped`), so a stat says nothing. A non-blocking look at the watch at each key: a system call a key, and nothing until the next key |
-| A closed watch | Left to the file service, which drops it at the next change it tells of (`common/serve.rs`'s `tell_watchers`) or when its list is full | An unwatch request: none in the protocol, and the file service is TheJat-VM's |
+| A closed watch | Left to the file service, which drops it at the next change it tells of (`common/serve.rs`'s `tell_watchers`) or when its list is full | An unwatch request: none in the protocol, and the file service is TheJat-WSL's |
 
 ## Bugs
 
-None found.
+1. **A closed watch is kept by the file service** (not this branch's, and not fixed here: the file service is TheJat-WSL's).
+   - Evidence: `user/src/bin/common/serve.rs` drops a `Watcher` only in `tell_watchers`, when a change it would hear of finds its channel closed, or at a WATCH request when the list is at `WATCHES_MAX`.
+   - Effect: a watch on a quiet directory, closed, keeps its channel (and init's held copy) until that directory changes. The boot test's second `ps` would count one channel more.
+   - Told to TheJat-WSL: mailbox 83, with a suggested fix (drop a watch when its channel's peer closes).
+   - **The workaround here is kept only until that fix**: the boot keys' extra change in `/bin` after `unset HIGHLIGHT`. Take it out of `SH1_KEYS` then.
 
 ## How I checked it
 
@@ -50,13 +54,14 @@ None found.
 - Boot keys (`SH1_KEYS`, with `HIGHLIGHT=1`, in `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`):
   - `write bin/hlnew x`, then a wait until the log says `[shell] /bin changed (N events): M commands known` (an EXPECT pattern too);
   - `rm bin/hlnew`, then `unset HIGHLIGHT`, which closes the watch;
-  - one more `write`/`rm` in `/bin`, so that the file service drops the closed watch. The second `ps` must count the same channels as the first.
+  - one more `write`/`rm` in `/bin`, so that the file service drops the closed watch (the workaround, until mailbox 83's fix). The second `ps` must count the same channels as the first.
+  - `bin/hlnew` is removed both times: the test leaves `/bin` as it found it.
 - **Boot tests: for the night:** `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`.
 
 ## Not done
 
 - **The root watched too**, for programs put there (LLVM's).
-- **A closed watch dropped at once** by the file service (an unwatch, or noticing the closed peer): TheJat-VM's `files` lane.
+- **A closed watch dropped at once** by the file service (noticing the closed peer): TheJat-WSL's, asked in mailbox 83. The boot keys' extra change in `/bin` is to be taken out when it is done.
 
 ## For the coordinator
 
@@ -81,5 +86,6 @@ Copied from this entry's "How I checked it" above, so that `docs/testing-notes.m
 - Boot keys (`SH1_KEYS`, with `HIGHLIGHT=1`, in `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`):
   - `write bin/hlnew x`, then a wait until the log says `[shell] /bin changed (N events): M commands known` (an EXPECT pattern too);
   - `rm bin/hlnew`, then `unset HIGHLIGHT`, which closes the watch;
-  - one more `write`/`rm` in `/bin`, so that the file service drops the closed watch. The second `ps` must count the same channels as the first.
+  - one more `write`/`rm` in `/bin`, so that the file service drops the closed watch (the workaround, until mailbox 83's fix). The second `ps` must count the same channels as the first.
+  - `bin/hlnew` is removed both times: the test leaves `/bin` as it found it.
 - **Boot tests: for the night:** `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`.
