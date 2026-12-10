@@ -32,7 +32,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::protocol::{FileMeta, Kind, Status};
-use crate::{names, Store};
+use crate::{names, Attribute, Store};
+
+/// The attribute every file in /system has (K216): the SHA-256 its
+/// package was signed with, 32 bytes, RAW. imaged keeps the images it
+/// links under the hashes of the libraries in them, and asks this rather
+/// than read and hash a library at every start; the bytes it reads it
+/// checks against it, once, when it links.
+pub const SIGNED_HASH: &str = "TAAJ:sha256";
 
 /// A file of a layer: what it is, its mode, its path from the root of
 /// the tree, and where its bytes are in its package - a link's bytes
@@ -44,6 +51,8 @@ pub struct LayerFile {
     pub path: String,
     pub offset: u64,
     pub size: u64,
+    /// The SHA-256 its package was signed with; for a directory, zero.
+    pub hash: [u8; 32],
 }
 
 /// One package's files.
@@ -79,6 +88,7 @@ struct Node {
     layer: usize,
     offset: u64,
     size: u64,
+    hash: [u8; 32],
 }
 
 /// The tree, read-only.
@@ -109,16 +119,16 @@ impl<S: Source> PackageStore<S> {
             source,
             stamp,
         };
-        store.nodes.insert(String::new(), Node { kind: Kind::Directory, mode: 0o755, layer: 0, offset: 0, size: 0 });
+        store.nodes.insert(String::new(), Node { kind: Kind::Directory, mode: 0o755, layer: 0, offset: 0, size: 0, hash: [0; 32] });
         store.children.insert(String::new(), Vec::new());
         for (at, layer) in layers.iter().enumerate() {
             for file in &layer.files {
                 let path: Vec<&str> = names(&file.path).collect();
                 // The directories above it, made if no layer has yet.
                 for depth in 1..path.len() {
-                    store.add(&path[..depth].join("/"), Node { kind: Kind::Directory, mode: 0o755, layer: at, offset: 0, size: 0 })?;
+                    store.add(&path[..depth].join("/"), Node { kind: Kind::Directory, mode: 0o755, layer: at, offset: 0, size: 0, hash: [0; 32] })?;
                 }
-                let node = Node { kind: file.kind, mode: file.mode, layer: at, offset: file.offset, size: file.size };
+                let node = Node { kind: file.kind, mode: file.mode, layer: at, offset: file.offset, size: file.size, hash: file.hash };
                 store.add(&path.join("/"), node)?;
             }
         }
@@ -217,6 +227,17 @@ impl<S: Source> Store for PackageStore<S> {
     fn stat(&mut self, path: &str) -> Result<(Kind, u64), Status> {
         let node = self.find(path)?;
         Ok((node.kind, node.size))
+    }
+
+    /// A file's signed hash (SIGNED_HASH); a directory has none, and a
+    /// link has its target's hash only through its target.
+    fn attributes(&mut self, path: &str) -> Result<Vec<Attribute>, Status> {
+        let node = self.find(path)?;
+        Ok(if node.kind == Kind::File {
+            alloc::vec![Attribute::new(SIGNED_HASH, taajfs::format::attribute_type::RAW, &node.hash)]
+        } else {
+            Vec::new()
+        })
     }
 
     fn read_only(&self) -> bool {
@@ -325,7 +346,12 @@ mod tests {
     }
 
     fn file(kind: Kind, mode: u16, path: &str, offset: u64, size: u64) -> LayerFile {
-        LayerFile { kind, mode, path: String::from(path), offset, size }
+        // Each file's hash, made of its path: what a test can check.
+        let mut hash = [0u8; 32];
+        for (at, byte) in path.bytes().enumerate() {
+            hash[at % 32] ^= byte;
+        }
+        LayerFile { kind, mode, path: String::from(path), offset, size, hash }
     }
 
     /// Two packages: ls (bin/ls, a link bin/dir to it, its manual) and
@@ -391,6 +417,24 @@ mod tests {
         // The root, bin, share, share/man, lib, include, and five files.
         assert_eq!(store.count(), 11);
         assert_eq!(store.packages(), ["ls", "libc"]);
+    }
+
+    #[test]
+    fn every_file_says_its_signed_hash() {
+        let (layers, memory) = two();
+        let mut store = PackageStore::new(&layers, memory, 7).unwrap();
+        let hash = file(Kind::File, 0, "lib/libc.a", 0, 0).hash;
+        assert_eq!(
+            store.attributes("lib/libc.a"),
+            Ok(alloc::vec![Attribute::new(SIGNED_HASH, taajfs::format::attribute_type::RAW, &hash)])
+        );
+        assert_eq!(store.attributes("/bin/ls").unwrap()[0].value, file(Kind::File, 0, "bin/ls", 0, 0).hash);
+        // A directory and a link have none; nothing, NotFound.
+        assert_eq!(store.attributes("lib"), Ok(Vec::new()));
+        assert_eq!(store.attributes("bin/dir"), Ok(Vec::new()));
+        assert_eq!(store.attributes("nothing"), Err(Status::NotFound));
+        // Nobody can give a file in /system another.
+        assert!(store.set_attribute("lib/libc.a", Attribute::new(SIGNED_HASH, 0, &[0; 32])).is_err());
     }
 
     #[test]
