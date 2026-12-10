@@ -927,6 +927,18 @@ pub fn energy_info(system: Handle, profile: u64) -> Result<[u64; abi::energy::WO
     Ok(words)
 }
 
+/// A consistent copy of memory (K245): a new memory object, in
+/// kernel64::hibernate's layout - for `hibernate`.
+pub fn hibernate_snapshot(system: Handle) -> Result<Handle, Error> {
+    abi::decode(syscall(call::HIBERNATE_SNAPSHOT, system, 0, 0))
+}
+
+/// HIBERNATE_RESTORE (power-4): memory replaced by the image in
+/// `memory`; returns only if the kernel refused it.
+pub fn hibernate_restore(system: Handle, memory: Handle) -> Result<u64, Error> {
+    abi::decode(syscall(call::HIBERNATE_RESTORE, system, memory, 0))
+}
+
 /// Fills `out` with processes; returns how many exist (maybe more).
 pub fn process_list(system: Handle, out: &mut [abi::ProcessEntry]) -> Result<usize, Error> {
     const W: usize = abi::ProcessEntry::WORDS;

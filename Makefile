@@ -592,7 +592,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^syntax error: the end where a command should be;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\] running  forever sleep > flog;^\[3\] running  forever yield;^\[3\] stopped  forever yield;^\[2\] stopped  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin packages\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin packages\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;^dev stopped\s*$$;\[init\] started dev, when asked;^dev started\s*$$;^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -710,6 +710,8 @@ DISK_PROGRAMS += notify calc settings view fileman
 DISK_PROGRAMS += beep play record
 # The CPU's temperature (K243), on a line of its own.
 DISK_PROGRAMS += temp energy
+# Hibernation's first step (K245): an image of memory, on test disks.
+DISK_PROGRAMS += hibernate
 # The voice (K127): text spoken, by the screen reader's synthesizer.
 DISK_PROGRAMS += say
 # The installer (K12), on a line of its own too, and the kernels' A and
@@ -1331,6 +1333,16 @@ log64-test: iso64 cprogs64 tfstool-rs
 
 # `top` (K141): the processes' CPU, memory, threads and handles,
 # refreshed (scripts/top-test.sh).
+# Hibernation's first step (K245): an image of memory written, sealed,
+# and checked on the next boot (scripts/hibernate-test.sh), on a test
+# disk big enough for it (256 MiB of blocks).
+HIBERNATE64_LOG = $(BUILD_DIR)/hibernate64.log
+.PHONY: hibernate64-test
+hibernate64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(HIBERNATE64_LOG).disk,65536)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/hibernate-test.sh $(ISO64_IMG) $(HIBERNATE64_LOG).disk $(HIBERNATE64_LOG)
+	@echo "hibernate64-test passed"
+
 TOP64_LOG = $(BUILD_DIR)/top64.log
 top64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(TOP64_LOG).disk)
@@ -3697,6 +3709,7 @@ TEST64_PARTS = \
 	log64-test \
 	aarch64-log-test \
 	top64-test \
+	hibernate64-test \
 	aarch64-top-test \
 	thermal64-test \
 	trace64-test \

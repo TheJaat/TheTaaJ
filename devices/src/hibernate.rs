@@ -1,0 +1,339 @@
+//! Hibernation's image on the disk (K245): its layout and its checks -
+//! no machine and no cipher in it (the sealing is passed in), tested on
+//! the host. `hibernate` writes it from the kernel's snapshot
+//! (HIBERNATE_SNAPSHOT) and checks it on the next boot.
+//!
+//! The file, `var/hibernate`:
+//!   - a header of `HEADER` bytes: "TAAJHIBR", the version, the
+//!     Argon2id salt and its cost, how many pages, the machine's frames,
+//!     and a tag over all of it (sealed with nothing to encrypt, the
+//!     header as associated data);
+//!   - in the same page, sealed (version 2, power-4): the kernel's six
+//!     resume words - where it goes on from, its page tables, its
+//!     text's hash, the clock (kernel64::hibernate's `Resume`). They
+//!     say where the kernel is in memory, which the disk should not;
+//!   - one record a page: its frame's number (8 bytes), the page sealed
+//!     (ChaCha20-Poly1305: encrypted, `PAGE` bytes), its tag (16).
+//!
+//! The key is the user's passphrase through Argon2id with a fresh salt
+//! each image: nothing that opens it is on the disk (as K183's swap,
+//! whose key is never stored - but a hibernated machine's must be found
+//! again after the power was off, so it is asked for). Each record's
+//! nonce is its place (never used twice with one key: one salt, one
+//! image), and its associated data the magic, its place, its frame and
+//! the count - a record moved, swapped, taken from another image or cut
+//! off fails its check.
+
+/// The page size images are made with (x86: the only snapshots).
+pub const PAGE: usize = 4096;
+pub const MAGIC: [u8; 8] = *b"TAAJHIBR";
+pub const VERSION: u32 = 2;
+/// The kernel's resume words in the header (kernel64::hibernate's
+/// header words 6 to 11).
+pub const RESUME_WORDS: usize = 6;
+/// Where they are, sealed, and their tag after them.
+const RESUME_AT: usize = HEADER_USED + TAG;
+const RESUME_BYTES: usize = RESUME_WORDS * 8;
+/// The header's bytes on the disk: one page, its first `HEADER_USED`
+/// meaningful.
+pub const HEADER: usize = PAGE;
+const HEADER_USED: usize = 64;
+pub const TAG: usize = 16;
+/// A record's bytes.
+pub const RECORD: usize = 8 + PAGE + TAG;
+
+/// What the header says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub salt: [u8; 16],
+    /// Argon2id's memory (KiB) and passes.
+    pub memory_kib: u32,
+    pub passes: u32,
+    pub count: u64,
+    pub frames: u64,
+}
+
+/// What seals and opens (ChaCha20-Poly1305, keyed, in the program;
+/// something simpler in the tests).
+pub trait Sealer {
+    fn seal(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; TAG];
+    fn open(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; TAG]) -> bool;
+}
+
+/// Record `index`'s nonce; the header's is all ones.
+pub fn nonce(index: u64) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[..8].copy_from_slice(&index.to_le_bytes());
+    n
+}
+
+const HEADER_NONCE: [u8; 12] = [0xff; 12];
+/// The resume words' nonce: neither a record's (whose last four bytes
+/// are 0) nor the header's.
+const RESUME_NONCE: [u8; 12] = [0xfe; 12];
+
+/// A record's associated data: the image's salt (one per image - a
+/// record of another image made with the same passphrase does not
+/// open in this one), its place, its frame, the count.
+pub fn aad(salt: &[u8; 16], index: u64, frame: u64, count: u64) -> [u8; 48] {
+    let mut a = [0u8; 48];
+    a[..8].copy_from_slice(&MAGIC);
+    a[8..24].copy_from_slice(salt);
+    a[24..32].copy_from_slice(&index.to_le_bytes());
+    a[32..40].copy_from_slice(&frame.to_le_bytes());
+    a[40..].copy_from_slice(&count.to_le_bytes());
+    a
+}
+
+impl Header {
+    fn body(&self) -> [u8; HEADER_USED] {
+        let mut b = [0u8; HEADER_USED];
+        b[..8].copy_from_slice(&MAGIC);
+        b[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        b[12..28].copy_from_slice(&self.salt);
+        b[28..32].copy_from_slice(&self.memory_kib.to_le_bytes());
+        b[32..36].copy_from_slice(&self.passes.to_le_bytes());
+        b[36..44].copy_from_slice(&self.count.to_le_bytes());
+        b[44..52].copy_from_slice(&self.frames.to_le_bytes());
+        b
+    }
+
+    /// The header's bytes, its tag in them (the sealer's key already
+    /// made from the salt in it).
+    pub fn encode(&self, sealer: &impl Sealer) -> [u8; HEADER] {
+        self.encode_resume(sealer, &[0; RESUME_WORDS])
+    }
+
+    /// `encode`, with the kernel's resume words sealed in it.
+    pub fn encode_resume(&self, sealer: &impl Sealer, resume: &[u64; RESUME_WORDS]) -> [u8; HEADER] {
+        let mut out = [0u8; HEADER];
+        let body = self.body();
+        out[..HEADER_USED].copy_from_slice(&body);
+        let tag = sealer.seal(&HEADER_NONCE, &body, &mut []);
+        out[HEADER_USED..HEADER_USED + TAG].copy_from_slice(&tag);
+        let mut words = [0u8; RESUME_BYTES];
+        for (bytes, word) in words.chunks_exact_mut(8).zip(resume) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        let tag = sealer.seal(&RESUME_NONCE, &body, &mut words);
+        out[RESUME_AT..RESUME_AT + RESUME_BYTES].copy_from_slice(&words);
+        out[RESUME_AT + RESUME_BYTES..RESUME_AT + RESUME_BYTES + TAG].copy_from_slice(&tag);
+        out
+    }
+
+    /// The kernel's resume words, opened: None if their seal fails (a
+    /// wrong key, or changed).
+    pub fn resume(&self, bytes: &[u8], sealer: &impl Sealer) -> Option<[u64; RESUME_WORDS]> {
+        let mut words: [u8; RESUME_BYTES] = bytes.get(RESUME_AT..RESUME_AT + RESUME_BYTES)?.try_into().ok()?;
+        let tag: [u8; TAG] = bytes.get(RESUME_AT + RESUME_BYTES..RESUME_AT + RESUME_BYTES + TAG)?.try_into().ok()?;
+        if !sealer.open(&RESUME_NONCE, &self.body(), &mut words, &tag) {
+            return None;
+        }
+        let mut out = [0u64; RESUME_WORDS];
+        for (word, bytes) in out.iter_mut().zip(words.chunks_exact(8)) {
+            *word = u64::from_le_bytes(bytes.try_into().unwrap());
+        }
+        Some(out)
+    }
+
+    /// What the header says, before its tag can be checked (the salt
+    /// and cost are needed to make the key): None if it is not one.
+    pub fn peek(bytes: &[u8]) -> Option<Header> {
+        let b = bytes.get(..HEADER_USED)?;
+        let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let long = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        if b[..8] != MAGIC || word(8) != VERSION {
+            return None;
+        }
+        Some(Header { salt: b[12..28].try_into().unwrap(), memory_kib: word(28), passes: word(32), count: long(36), frames: long(44) })
+    }
+
+    /// Its tag checked with the key made from it: a wrong passphrase,
+    /// or a header changed, says no here.
+    pub fn verify(&self, bytes: &[u8], sealer: &impl Sealer) -> bool {
+        let Some(tag) = bytes.get(HEADER_USED..HEADER_USED + TAG) else { return false };
+        sealer.open(&HEADER_NONCE, &self.body(), &mut [], tag.try_into().unwrap())
+    }
+
+    /// The file's whole length.
+    pub fn file_bytes(&self) -> u64 {
+        HEADER as u64 + self.count * RECORD as u64
+    }
+}
+
+/// Record `index` (frame `frame`, the page in `page`, encrypted in
+/// place) into `out`.
+pub fn seal_record(header: &Header, index: u64, frame: u64, page: &[u8], sealer: &impl Sealer, out: &mut [u8; RECORD]) {
+    out[..8].copy_from_slice(&frame.to_le_bytes());
+    out[8..8 + PAGE].copy_from_slice(page);
+    let tag = sealer.seal(&nonce(index), &aad(&header.salt, index, frame, header.count), &mut out[8..8 + PAGE]);
+    out[8 + PAGE..].copy_from_slice(&tag);
+}
+
+/// Why a record fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bad {
+    /// Its seal does not open: changed, moved, or another image's.
+    Seal,
+    /// Its frame is not past the one before (the snapshot's are in
+    /// order) or not in the machine.
+    Frame,
+}
+
+/// Record `index` opened: its frame, its page decrypted in `record`.
+pub fn open_record(index: u64, header: &Header, record: &mut [u8; RECORD], sealer: &impl Sealer, last_frame: Option<u64>) -> Result<u64, Bad> {
+    let frame = u64::from_le_bytes(record[..8].try_into().unwrap());
+    let tag: [u8; TAG] = record[8 + PAGE..].try_into().unwrap();
+    if !sealer.open(&nonce(index), &aad(&header.salt, index, frame, header.count), &mut record[8..8 + PAGE], &tag) {
+        return Err(Bad::Seal);
+    }
+    if frame >= header.frames || last_frame.is_some_and(|last| frame <= last) {
+        return Err(Bad::Frame);
+    }
+    Ok(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+
+    /// A stand-in cipher: XOR with a keystream of the key and nonce, and
+    /// a tag that is a keyed sum over everything. Not secure - the
+    /// program's is ChaCha20-Poly1305 - but it fails as a real one does.
+    struct Toy(u8);
+
+    impl Toy {
+        fn tag(&self, nonce: &[u8; 12], aad: &[u8], data: &[u8]) -> [u8; TAG] {
+            let mut t = [self.0; TAG];
+            for (i, b) in nonce.iter().chain(aad).chain(data).enumerate() {
+                t[i % TAG] = t[i % TAG].wrapping_mul(31).wrapping_add(*b ^ self.0);
+            }
+            t
+        }
+        fn stream(&self, nonce: &[u8; 12], data: &mut [u8]) {
+            for (i, b) in data.iter_mut().enumerate() {
+                *b ^= self.0 ^ nonce[i % 12] ^ (i as u8);
+            }
+        }
+    }
+
+    impl Sealer for Toy {
+        fn seal(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
+            self.stream(nonce, data);
+            self.tag(nonce, aad, data)
+        }
+        fn open(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; TAG]) -> bool {
+            if self.tag(nonce, aad, data) != *tag {
+                return false;
+            }
+            self.stream(nonce, data);
+            true
+        }
+    }
+
+    fn image(key: u8, frames: &[u64]) -> (Header, Vec<u8>) {
+        image_salted(key, [7; 16], frames)
+    }
+
+    fn image_salted(key: u8, salt: [u8; 16], frames: &[u64]) -> (Header, Vec<u8>) {
+        let header = Header { salt, memory_kib: 8192, passes: 1, count: frames.len() as u64, frames: 1 << 16 };
+        let mut file = header.encode(&Toy(key)).to_vec();
+        for (i, &f) in frames.iter().enumerate() {
+            let page = [f as u8; PAGE];
+            let mut r = [0u8; RECORD];
+            seal_record(&header, i as u64, f, &page, &Toy(key), &mut r);
+            assert_ne!(&r[8..8 + PAGE], &page[..], "encrypted");
+            file.extend_from_slice(&r);
+        }
+        (header, file)
+    }
+
+    fn check(file: &[u8], key: u8) -> Result<u64, &'static str> {
+        let header = Header::peek(file).ok_or("no header")?;
+        if !header.verify(file, &Toy(key)) {
+            return Err("header");
+        }
+        if file.len() as u64 != header.file_bytes() {
+            return Err("length");
+        }
+        let mut last = None;
+        for i in 0..header.count {
+            let at = HEADER + i as usize * RECORD;
+            let mut r: [u8; RECORD] = file[at..at + RECORD].try_into().unwrap();
+            let frame = open_record(i, &header, &mut r, &Toy(key), last).map_err(|_| "record")?;
+            if r[8..8 + PAGE].iter().any(|&b| b != frame as u8) {
+                return Err("contents");
+            }
+            last = Some(frame);
+        }
+        Ok(header.count)
+    }
+
+    #[test]
+    fn an_image_is_read_back_whole() {
+        let (header, file) = image(9, &[256, 257, 300, 4000]);
+        assert_eq!(file.len() as u64, header.file_bytes());
+        assert_eq!(Header::peek(&file), Some(header));
+        assert_eq!(check(&file, 9), Ok(4));
+        assert_eq!(check(&image(9, &[]).1, 9), Ok(0));
+    }
+
+    #[test]
+    fn a_wrong_key_a_change_a_move_or_a_cut_is_found() {
+        let (_, file) = image(9, &[256, 257, 300, 4000]);
+        assert_eq!(check(&file, 10), Err("header"), "another passphrase");
+        let mut changed = file.clone();
+        changed[HEADER + RECORD + 100] ^= 1;
+        assert_eq!(check(&changed, 9), Err("record"));
+        let mut header_changed = file.clone();
+        header_changed[40] ^= 1; // the count
+        assert_eq!(check(&header_changed, 9), Err("header"));
+        // Two records swapped: each in the other's place.
+        let mut swapped = file.clone();
+        let (a, b) = (HEADER, HEADER + RECORD);
+        let first = swapped[a..a + RECORD].to_vec();
+        swapped.copy_within(b..b + RECORD, a);
+        swapped[b..b + RECORD].copy_from_slice(&first);
+        assert_eq!(check(&swapped, 9), Err("record"));
+        assert_eq!(check(&file[..file.len() - RECORD], 9), Err("length"), "cut short");
+        // A record from another image, at the same place, sealed with
+        // the same key (the toy's key does not come from the salt, as
+        // the real one does - so only the salt in the record's
+        // associated data tells them apart).
+        let (_, other) = image_salted(9, [8; 16], &[256, 258, 300, 4000]);
+        let mut mixed = file.clone();
+        mixed[HEADER + RECORD..HEADER + 2 * RECORD].copy_from_slice(&other[HEADER + RECORD..HEADER + 2 * RECORD]);
+        assert_eq!(check(&mixed, 9), Err("record"));
+        assert_eq!(Header::peek(b"not an image at all, not at all, no, not one bit, nor a header"), None);
+    }
+
+    #[test]
+    fn the_resume_words_are_sealed_in_the_header() {
+        let (header, _) = image(7, &[300, 301]);
+        let words = [1, 2, 3, u64::MAX, 5, 6];
+        let bytes = header.encode_resume(&Toy(7), &words);
+        assert_eq!(header.resume(&bytes, &Toy(7)), Some(words));
+        assert_eq!(header.resume(&bytes, &Toy(8)), None, "another key");
+        // Not in the clear on the disk.
+        assert!(!bytes.windows(8).any(|w| w == u64::MAX.to_le_bytes()));
+        let mut changed = bytes;
+        changed[RESUME_AT + 3] ^= 1;
+        assert_eq!(header.resume(&changed, &Toy(7)), None, "a word changed");
+        // The header's own tag still checks: the words do not touch it.
+        assert!(header.verify(&bytes, &Toy(7)));
+        assert_ne!(RESUME_NONCE, nonce(u64::MAX));
+    }
+
+    #[test]
+    fn frames_must_be_in_order_and_in_the_machine() {
+        let header = Header { salt: [0; 16], memory_kib: 8, passes: 1, count: 2, frames: 1000 };
+        let mut r = [0u8; RECORD];
+        seal_record(&header, 1, 500, &[0; PAGE], &Toy(1), &mut r);
+        assert_eq!(open_record(1, &header, &mut r.clone(), &Toy(1), Some(500)), Err(Bad::Frame));
+        assert_eq!(open_record(1, &header, &mut r.clone(), &Toy(1), Some(499)), Ok(500));
+        seal_record(&header, 1, 1000, &[0; PAGE], &Toy(1), &mut r);
+        assert_eq!(open_record(1, &header, &mut r, &Toy(1), None), Err(Bad::Frame));
+    }
+}

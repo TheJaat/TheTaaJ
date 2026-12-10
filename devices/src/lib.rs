@@ -23,6 +23,7 @@
 // The ACPI modules (thermal-1) keep strings and lists of the firmware's.
 extern crate alloc;
 
+pub mod hibernate;
 pub mod power;
 pub mod acpi_battery;
 pub mod acpi_ec;
