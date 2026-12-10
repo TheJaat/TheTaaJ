@@ -106,3 +106,4 @@ smallfiles-1 measured what a small file costs: its inode and a data block, both 
 - `cd taajfs && cargo test`: "277 passed". `cd fileserver && cargo test`: "103 passed".
 - boot64, aarch64, query64, scrub64, kill64: each "passed".
 - And the boot tests that read their disks back on the host: attrs64, live64, times64, pipe64, packages64, fsbench64, trimdisk64, fstools64, longnames64: each "passed".
+- After the raise moved to the first small write, run again one at a time under the lock: boot64, aarch64, query64 and those nine, each "passed". boot64's disk after the boot: version 19, 48 files `(inline)`, raised by the small files the boot writes.
