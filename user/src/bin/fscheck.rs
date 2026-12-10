@@ -17,7 +17,7 @@ extern crate alloc;
 
 use core::fmt::Write;
 
-use fileserver::protocol::{Status, MESSAGE_MAX, NAME_MAX, READ_MAX};
+use fileserver::protocol::{Status, COMPONENT_MAX, MESSAGE_MAX, NAME_MAX, READ_MAX};
 use taaj::files::{FileError, Files, Kind};
 use taaj::{println, Buffer, Error};
 
@@ -91,14 +91,14 @@ fn main() -> i64 {
     // 4. A listing longer than one reply.
     let mut many_bytes = 0;
     for n in 0..100 {
-        let mut name = Buffer::<NAME_MAX>::new();
+        let mut name = Buffer::<COMPONENT_MAX>::new();
         let _ = write!(name, "a-file-with-a-rather-long-name-number-{n:03}");
         let name = core::str::from_utf8(name.as_bytes()).unwrap_or("");
         check!(files.write(name, name.as_bytes()).is_ok(), "write many files");
         many_bytes += name.len() as u64;
     }
     let (mut count, mut previous_ok, mut sizes) = (0, true, 0);
-    let mut last = Buffer::<NAME_MAX>::new();
+    let mut last = Buffer::<COMPONENT_MAX>::new();
     let listed = files.list("", |name, _, size| {
         // Name order, and every name once.
         previous_ok &= name.as_bytes() > last.as_bytes();
@@ -336,7 +336,7 @@ fn main() -> i64 {
     check!(files.remove("many") == Ok(()), "removed");
 
     // 14. Clean up: an empty file system.
-    let mut names = [[0u8; NAME_MAX]; 4];
+    let mut names = [[0u8; COMPONENT_MAX]; 4];
     let mut lengths = [0usize; 4];
     loop {
         let mut n = 0;

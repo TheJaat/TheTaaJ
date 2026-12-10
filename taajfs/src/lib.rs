@@ -7,6 +7,9 @@
 //!   volume  - mount, read, and copy-on-write changes
 //!   check   - the whole volume checked block by block, and repaired
 //!             (E1: fsck); its walk is what `tfstool dump` prints
+//!   query   - the query language of J112: parsed, matched and planned
+//!   btree   - an index as a B+tree of its file's blocks (version 12)
+//!   names   - the names map as such a tree, by directory (version 13)
 //!   partition - where the volume is on a disk: from sector 0, or in an
 //!             MBR partition of type 0x7F (a USB stick to boot from)
 //!
@@ -20,13 +23,17 @@
 
 extern crate alloc;
 
+pub mod btree;
 pub mod cache;
 pub mod check;
 pub mod device;
 pub mod format;
+pub mod lz4;
+pub mod names;
 pub mod partition;
+pub mod query;
 pub mod volume;
 
 pub use cache::Cache;
-pub use device::{BlockDevice, CachingDisk, DeviceError, MemDevice};
+pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, MemDevice};
 pub use volume::{format as format_volume, format8 as format_volume8, Error, FileInfo, Volume};

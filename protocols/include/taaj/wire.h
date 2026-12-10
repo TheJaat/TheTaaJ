@@ -36,6 +36,10 @@ static inline int taaj_put_bytes8(unsigned char *out, size_t room, size_t *at, c
     return length <= 255 && taaj_put_u8(out, room, at, (uint8_t)length) && taaj_put(out, room, at, bytes, length);
 }
 static inline int taaj_put_text8(unsigned char *out, size_t room, size_t *at, const void *bytes, size_t length) { return taaj_put_bytes8(out, room, at, bytes, length); }
+static inline int taaj_put_text16(unsigned char *out, size_t room, size_t *at, const void *bytes, size_t length)
+{
+    return length <= 65535 && taaj_put_u16(out, room, at, (uint16_t)length) && taaj_put(out, room, at, bytes, length);
+}
 static inline int taaj_put_bytes(unsigned char *out, size_t room, size_t *at, const void *bytes, size_t length) { return taaj_put(out, room, at, bytes, length); }
 static inline int taaj_put_text(unsigned char *out, size_t room, size_t *at, const void *bytes, size_t length) { return taaj_put(out, room, at, bytes, length); }
 static inline int taaj_put_words(unsigned char *out, size_t room, size_t *at, const void *bytes, size_t length) { return taaj_put(out, room, at, bytes, length); }

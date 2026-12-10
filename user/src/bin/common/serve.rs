@@ -10,6 +10,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use fileserver::live::Live;
 use fileserver::mapcache::MapCache;
 use fileserver::nodes::{NodeId, ROOT, ROOT_READ_ONLY};
 use fileserver::protocol::{self, Request, Status, MESSAGE_MAX};
@@ -133,6 +134,17 @@ struct Watcher {
     key: u64,
     /// An event found the channel full: OVERFLOWED goes first, as soon
     /// as there is room.
+    overflowed: bool,
+}
+
+/// A live query a client asked for (J113): the end of its channel the
+/// service keeps, the query and what it finds now.
+struct Liver {
+    channel: Handle,
+    live: Live,
+    /// Its name in the hold (K146): "live.KEY".
+    key: u64,
+    /// As a watch's: OVERFLOWED goes first, once there is room.
     overflowed: bool,
 }
 
@@ -327,6 +339,8 @@ struct Service<'a, S: Store> {
     /// The watches (J69): each its channel, what it watches, and
     /// whether events were lost on it since the last that went.
     watchers: Vec<Watcher>,
+    /// The live queries (J113).
+    lives: Vec<Liver>,
     /// The requests this service died serving (K148), if init keeps a
     /// record for it.
     crashes: Option<servicefile::crashes::Crashes<'static>>,
@@ -392,6 +406,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         streams: Vec::new(),
         opened: Vec::new(),
         watchers: Vec::new(),
+        lives: Vec::new(),
         crashes: None,
         hold: taaj::hold::Hold::find(),
         maps: Maps::new(),
@@ -467,8 +482,31 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
                 }
             }
         }
-        if nodes_back + watches_back + lost > 0 {
-            println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches; {lost} gone");
+        // Live queries (J113): asked again. What changed while the
+        // service was not there is not told; what changes now is.
+        let mut lives_back = 0;
+        for name in hold.list("live.") {
+            let taken = hold.take(&name);
+            hold.forget(&name);
+            let Some((bytes, handles)) = taken else { continue };
+            let live = Live::parts(&bytes).and_then(|(dir, text)| Live::new(service.store, dir, text).ok());
+            match (live, &handles[..]) {
+                (Some(live), &[channel]) => {
+                    let key = next_id();
+                    hold.keep(&alloc::format!("live.{key}"), &bytes, &[channel]);
+                    service.lives.push(Liver { channel, live, key, overflowed: false });
+                    lives_back += 1;
+                }
+                _ => {
+                    for handle in handles {
+                        let _ = taaj::close(handle);
+                    }
+                    lost += 1;
+                }
+            }
+        }
+        if nodes_back + watches_back + lives_back + lost > 0 {
+            println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches, {lives_back} live queries; {lost} gone");
         }
     }
     let mut answers: Vec<Answer> = Vec::new();
@@ -539,6 +577,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         let changes = service.nodes.take_changes();
         service.maps.seen = 0;
         tell_watchers(&mut service.watchers, &changes, service.hold.as_ref());
+        tell_lives(&mut service.lives, service.store, &changes, service.hold.as_ref());
         if let Some(code) = end {
             return code;
         }
@@ -559,7 +598,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
 fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
     // Changes are noted only while someone watches (J69), or copies are
     // kept that they could make stale (J79).
-    service.nodes.watching = !service.watchers.is_empty() || !service.maps.cache.is_empty();
+    service.nodes.watching = !service.watchers.is_empty() || !service.lives.is_empty() || !service.maps.cache.is_empty();
     match key & KIND {
         STREAM => {
             if let Some(index) = service.streams.iter().position(|open| open.id == key & !KIND) {
@@ -697,6 +736,53 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                     hold.keep(&alloc::format!("watch.{key}"), &bytes, &[handles[1]]);
                 }
                 service.watchers.push(Watcher { channel: handles[1], path, directory, key, overflowed: false })
+            }
+            None => {
+                let _ = taaj::close(handles[1]);
+            }
+        }
+        return Served::Answer(answer(handles[0], &reply[..length]));
+    }
+    // A live query (J113): its channel kept, what it finds sent at once,
+    // and what changes after each commit.
+    if count == 2 && message[0] == protocol::LIVE {
+        if service.lives.len() >= protocol::WATCHES_MAX {
+            service.lives.retain(|liver| {
+                let gone = closed(liver.channel);
+                if gone {
+                    if let Some(hold) = service.hold.as_ref() {
+                        hold.forget(&alloc::format!("live.{}", liver.key));
+                    }
+                    let _ = taaj::close(liver.channel);
+                }
+                !gone
+            });
+        }
+        let (length, live) = if service.lives.len() >= protocol::WATCHES_MAX {
+            reply[0] = Status::Busy as u8;
+            (1, None)
+        } else {
+            nodes.live(store, node, &message[..n], reply)
+        };
+        match live {
+            Some(live) => {
+                let key = next_id();
+                if let Some(hold) = service.hold.as_ref() {
+                    hold.keep(&alloc::format!("live.{key}"), &live.to_bytes(), &[handles[1]]);
+                }
+                let mut liver = Liver { channel: handles[1], live, key, overflowed: false };
+                let mut open = true;
+                for event in liver.live.first() {
+                    open &= send_on(liver.channel, &mut liver.overflowed, &event);
+                }
+                if open {
+                    service.lives.push(liver);
+                } else {
+                    if let Some(hold) = service.hold.as_ref() {
+                        hold.forget(&alloc::format!("live.{key}"));
+                    }
+                    let _ = taaj::close(liver.channel);
+                }
             }
             None => {
                 let _ = taaj::close(handles[1]);
@@ -967,19 +1053,50 @@ fn tell_watchers(watchers: &mut Vec<Watcher>, changes: &[Change], hold: Option<&
 
 /// Sends one event on a watch's channel; false if its client has gone.
 fn send_event(watcher: &mut Watcher, event: &[u8]) -> bool {
-    if watcher.overflowed {
-        match taaj::send(watcher.channel, &[protocol::event::OVERFLOWED], &[]) {
-            Ok(()) => watcher.overflowed = false,
+    send_on(watcher.channel, &mut watcher.overflowed, event)
+}
+
+/// Sends one event on `channel`, OVERFLOWED first if one was lost
+/// (`overflowed`); false if its client has gone.
+fn send_on(channel: Handle, overflowed: &mut bool, event: &[u8]) -> bool {
+    if *overflowed {
+        match taaj::send(channel, &[protocol::event::OVERFLOWED], &[]) {
+            Ok(()) => *overflowed = false,
             Err(Error::QueueFull) => return true,
             Err(_) => return false,
         }
     }
-    match taaj::send(watcher.channel, event, &[]) {
+    match taaj::send(channel, event, &[]) {
         Ok(()) => true,
         Err(Error::QueueFull) => {
-            watcher.overflowed = true;
+            *overflowed = true;
             true
         }
         Err(_) => false,
     }
+}
+
+/// Every live query told what `changes` changed in what it finds
+/// (J113). One that cannot be answered any more hears ENDED and ends;
+/// one whose client has gone ends.
+fn tell_lives<S: Store>(lives: &mut Vec<Liver>, store: &mut S, changes: &[Change], hold: Option<&taaj::hold::Hold>) {
+    if changes.is_empty() {
+        return;
+    }
+    lives.retain_mut(|liver| {
+        let keep = match liver.live.update(store, changes) {
+            Ok(events) => events.iter().all(|event| send_on(liver.channel, &mut liver.overflowed, event)),
+            Err(_) => {
+                let _ = send_on(liver.channel, &mut liver.overflowed, &[protocol::event::ENDED]);
+                false
+            }
+        };
+        if !keep {
+            if let Some(hold) = hold {
+                hold.forget(&alloc::format!("live.{}", liver.key));
+            }
+            let _ = taaj::close(liver.channel);
+        }
+        keep
+    });
 }

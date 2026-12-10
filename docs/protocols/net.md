@@ -4,7 +4,7 @@
 
 The network service (abi::net, user/src/bin/net.rs): what a program asks of the machine's network stack, on "net" or "net.admin". Each request comes with a channel for the answer first among its handles. An address is its four bytes in order, written here as a u32 (u32::from_le_bytes of them). Messages without a byte of their own here travel on a socket's, a listener's or a connection's channel, not the request channel. The service does not serve Version yet.
 
-Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
+Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
 ## Version (request 0)
 

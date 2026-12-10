@@ -4,7 +4,7 @@
 
 Switching off and resetting, asked of init (K28, abi::power, the off_in handling in user/src/bin/init.rs) on "init.power", which the shell keeps for its own poweroff and reboot. A request is a whole text, with no byte of its own, so it is written here as a message without one; no handles. init stops the services, then asks the power service. init does not serve Version yet.
 
-Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
+Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
 ## Version (request 0)
 

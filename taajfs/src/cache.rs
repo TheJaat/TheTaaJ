@@ -37,6 +37,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use crate::device::{BlockDevice, DeviceError};
 use crate::format::Block;
@@ -202,6 +203,17 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
         self.remember(number, buffer, true)
     }
+
+    /// The blocks forgotten here too - what the device has there is no
+    /// longer known - then the device told.
+    fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+        let end = first.saturating_add(count);
+        let gone: Vec<u32> = self.blocks.range(first..end).map(|(&number, _)| number).collect();
+        for number in gone {
+            self.blocks.remove(&number);
+        }
+        self.device.discard(first, count)
+    }
 }
 
 #[cfg(test)]
@@ -257,6 +269,25 @@ mod tests {
 
     fn filled(byte: u8) -> Block {
         [byte; BLOCK_SIZE]
+    }
+
+    #[test]
+    fn a_discarded_block_is_forgotten_here_and_told_to_the_device() {
+        let mut cache = Cache::new(MemDevice::new(8), 8);
+        for n in 0..8 {
+            cache.write_block(n, &filled(n as u8 + 1)).unwrap();
+        }
+        cache.flush().unwrap();
+        let mut block = empty_block();
+        cache.read_block(3, &mut block).unwrap();
+        cache.discard(2, 3).unwrap();
+        // 2, 3 and 4 read as the device has them now, not as kept here.
+        for n in 2..5 {
+            cache.read_block(n, &mut block).unwrap();
+            assert_eq!(block, filled(crate::device::DISCARDED), "block {n}");
+        }
+        cache.read_block(5, &mut block).unwrap();
+        assert_eq!(block, filled(6));
     }
 
     #[test]

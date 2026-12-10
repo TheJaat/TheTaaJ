@@ -29,7 +29,7 @@ pub const XATTR_REPLACE: c_int = 2;
 /// What an attribute request's refusal is, as errno: as `reason`, but
 /// TooBig is the file's attributes full (ENOSPC, as ext4 says), and the
 /// two statuses only attributes have.
-fn refused(error: FileError) -> c_int {
+pub(crate) fn refused(error: FileError) -> c_int {
     match error {
         FileError::Refused(Status::NoAttribute) => ENODATA,
         FileError::Refused(Status::NotSupported) => ENOTSUP,
@@ -42,7 +42,7 @@ fn refused(error: FileError) -> c_int {
 
 /// Where the attributes are asked for: a path in the namespace (or from
 /// a directory descriptor), or an open file.
-enum Target {
+pub(crate) enum Target {
     Path { files: alloc::sync::Arc<Files>, name: alloc::string::String },
     Open(crate::descriptors::SharedFile),
 }
@@ -53,7 +53,7 @@ impl Target {
     ///
     /// # Safety
     /// `path` must be null or a string ending in a zero byte.
-    unsafe fn path(path: *const c_char, link: bool) -> Result<Option<Target>, c_int> {
+    pub(crate) unsafe fn path(path: *const c_char, link: bool) -> Result<Option<Target>, c_int> {
         // SAFETY: the caller's promise.
         let name = unsafe { text(path) }?;
         let place = with(|state| crate::at::place(state, AT_FDCWD, name))?;
@@ -63,7 +63,7 @@ impl Target {
         Ok(Some(Target::Path { files: place.files.clone(), name: place.name.clone() }))
     }
 
-    fn fd(fd: c_int) -> Result<Target, c_int> {
+    pub(crate) fn fd(fd: c_int) -> Result<Target, c_int> {
         with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
             Some(Open::File(file)) => Ok(Target::Open(file.clone())),
             Some(_) => Err(ENOTSUP),
@@ -75,7 +75,7 @@ impl Target {
         f(&file.lock().file)
     }
 
-    fn names(&self) -> Result<Vec<alloc::string::String>, FileError> {
+    pub(crate) fn names(&self) -> Result<Vec<alloc::string::String>, FileError> {
         let infos = match self {
             Target::Path { files, name } => files.attributes(name)?,
             Target::Open(file) => Target::on_file(file, |file| file.attributes())?,
@@ -83,21 +83,21 @@ impl Target {
         Ok(infos.into_iter().map(|info| info.name).collect())
     }
 
-    fn read(&self, attribute: &str) -> Result<(u32, Vec<u8>), FileError> {
+    pub(crate) fn read(&self, attribute: &str) -> Result<(u32, Vec<u8>), FileError> {
         match self {
             Target::Path { files, name } => files.read_attribute(name, attribute),
             Target::Open(file) => Target::on_file(file, |file| file.read_attribute(attribute)),
         }
     }
 
-    fn write(&self, attribute: &str, kind: u32, value: &[u8]) -> Result<(), FileError> {
+    pub(crate) fn write(&self, attribute: &str, kind: u32, value: &[u8]) -> Result<(), FileError> {
         match self {
             Target::Path { files, name } => files.write_attribute(name, attribute, kind, value),
             Target::Open(file) => Target::on_file(file, |file| file.write_attribute(attribute, kind, value)),
         }
     }
 
-    fn remove(&self, attribute: &str) -> Result<(), FileError> {
+    pub(crate) fn remove(&self, attribute: &str) -> Result<(), FileError> {
         match self {
             Target::Path { files, name } => files.remove_attribute(name, attribute),
             Target::Open(file) => Target::on_file(file, |file| file.remove_attribute(attribute)),
@@ -109,7 +109,7 @@ impl Target {
 ///
 /// # Safety
 /// `name` must be null or a string ending in a zero byte.
-unsafe fn attribute_name<'a>(name: *const c_char) -> Result<&'a str, c_int> {
+pub(crate) unsafe fn attribute_name<'a>(name: *const c_char) -> Result<&'a str, c_int> {
     if name.is_null() {
         return Err(crate::errno::EFAULT);
     }

@@ -15,7 +15,20 @@
 //!   tfstool touch <image> <name>              an empty file, or a newer stamp for one that is there
 //!   tfstool attrs <image> <name>              its attributes: name, type, size, value (J111)
 //!   tfstool setattr <image> <name> <attribute> <text>   a string attribute (version 10)
+//!   tfstool indexes <image>                   the attributes indexed, and their types (J112)
+//!   tfstool mkindex <image> <attribute> <type>  an index made (version 13; 14 for name, size, modified)
+//!   tfstool query <image> <dir> <query>       the files under <dir> that match
 //!   tfstool write <image> <name> <offset> <file>
+//!   tfstool copies <image>                    a copy of every metadata block from now on (version 16, J116)
+//!   tfstool grow <image> <blocks>             the volume made <blocks> long, the new blocks free (J118)
+//!   tfstool trim <image>                      every free block's space given back to the host (J117)
+//!   tfstool compress <image> <name>           the file compressed: its clusters LZ4 where that saves a block (J117)
+//!   tfstool quota <image> [<owner> <blocks> <files>]  each owner's limits and use; or one's limits set, 0 none (J117)
+//!   tfstool shrink <image> <blocks>           the same, smaller: only over free blocks
+//!   tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15, J114)
+//!   tfstool snapshot <image> list                 the snapshots' names
+//!   tfstool snapshot <image> ls <snapshot> [dir]  a directory as the snapshot keeps it
+//!   tfstool snapshot <image> get <snapshot> <name>  a file as the snapshot keeps it, to stdout
 //!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
 //!   tfstool bios  <disk> <mbr> <stage1> <stage2>  that GPT disk made to boot by BIOS too: the loader's boot code in the gap before its first partition (K134)
 //!
@@ -47,7 +60,21 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool touch <image> <name>
        tfstool attrs <image> <name>       its attributes (J111)
        tfstool setattr <image> <name> <attribute> <text>   a string attribute (version 10)
+       tfstool indexes <image>            the attributes indexed (J112)
+       tfstool mkindex <image> <attribute> <type>   an index made (version 13; 14 for name, size, modified)
+       tfstool query <image> <dir> <query>   the files under <dir> that match
        tfstool write <image> <name> <offset> <file>
+       tfstool copies <image>              a copy of every metadata block (version 16)
+       tfstool grow <image> <blocks>       the volume made bigger (17 past 32 GiB)
+       tfstool trim <image>                every free block's space given back (a hole in the image)
+       tfstool compress <image> <name>     the file compressed, now and as it is written
+       tfstool quota <image> [<owner> <blocks> <files>]
+                                           each owner's limits and use; or one owner's limits set (0: none)
+       tfstool shrink <image> <blocks>     the volume made smaller, over free blocks
+       tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15)
+       tfstool snapshot <image> list
+       tfstool snapshot <image> ls <snapshot> [dir]
+       tfstool snapshot <image> get <snapshot> <name>
        tfstool gpt   <disk> <image> [esp]
        tfstool bios  <disk> <mbr> <stage1> <stage2>";
 
@@ -100,6 +127,63 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
 
         ["ls", image] => ls(image, ""),
         ["ls", image, directory] => ls(image, directory),
+
+        ["snapshot", image, rest @ ..] => snapshot(image, rest),
+
+        ["grow" | "shrink", image, blocks] => {
+            let blocks = blocks.parse::<u32>().map_err(|_| format!("{}: '{blocks}' is not a block count", args[0]))?;
+            resize(image, blocks, args[0] == "grow")
+        }
+
+        ["trim", image] => {
+            let mut v = open(image)?;
+            let free = v.free_blocks();
+            let told = v.trim().map_err(|e| format!("trim: {e}"))?;
+            println!("trim: {told} of {free} free blocks given back to the host");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        ["compress", image, name] => {
+            let mut v = open(image)?;
+            let saved = v.compress_file(name).map_err(|e| format!("compress: {e}"))?;
+            println!("compress: {name}: {saved} blocks saved");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        ["quota", image] => {
+            let v = open(image)?;
+            match v.quotas() {
+                None => println!("quota: none kept"),
+                Some(quotas) => {
+                    let limit = |n: u64| if n == 0 { "-".to_string() } else { n.to_string() };
+                    println!("{:>10} {:>12} {:>12} {:>10} {:>10}", "owner", "blocks", "limit", "files", "limit");
+                    for (owner, q) in quotas {
+                        let over = if q.over() { "  over" } else { "" };
+                        println!("{owner:>10} {:>12} {:>12} {:>10} {:>10}{over}", q.blocks, limit(q.block_limit), q.files, limit(q.file_limit));
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        ["quota", image, owner, blocks, files] => {
+            let number = |what: &str, text: &str| text.parse::<u64>().map_err(|_| format!("quota: {what} {text:?} is not a number"));
+            let owner = u32::try_from(number("owner", owner)?).map_err(|_| "quota: no such owner".to_string())?;
+            let (blocks, files) = (number("blocks", blocks)?, number("files", files)?);
+            let mut v = open(image)?;
+            v.set_quota(owner, blocks, files).map_err(|e| format!("quota: {e}"))?;
+            let q = v.quotas().and_then(|q| q.get(&owner).copied()).unwrap_or_default();
+            println!("quota: owner {owner} uses {} blocks and {} files; limits {blocks} and {files} (0: none)", q.blocks, q.files);
+            Ok(ExitCode::SUCCESS)
+        }
+
+        ["copies", image] => {
+            let mut v = open(image)?;
+            let free = v.free_blocks();
+            v.allow_copies().map_err(|e| format!("copies: {e}"))?;
+            println!("copies: version {}; every metadata block has its copy ({} blocks taken)", v.superblock().version, free - v.free_blocks());
+            Ok(ExitCode::SUCCESS)
+        }
 
         ["mkdir", image, name] => {
             open(image)?
@@ -176,6 +260,28 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
+        // Indexes and queries (J112): the volume becomes version 13 at
+        // its first index, 14 at its first of a file's own name, size or
+        // time. A type is named as `attr set -t` names it.
+        ["indexes", image] => {
+            for (name, kind) in open(image)?.indexes().map_err(|e| format!("indexes: {e}"))? {
+                println!("{name}  {}", tfstool::format::attribute_type::name_of(kind));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ["mkindex", image, attribute, kind] => {
+            let kind = tfstool::format::attribute_type::named(kind).ok_or_else(|| format!("mkindex: {kind}: not a type (string, int32, int64, double, bool, time)"))?;
+            open(image)?.make_index(attribute, kind).map_err(|e| format!("mkindex: {attribute}: {e}"))?;
+            println!("mkindex: ok");
+            Ok(ExitCode::SUCCESS)
+        }
+        ["query", image, dir, query] => {
+            for path in open(image)?.query(dir, query).map_err(|e| format!("query: {e}"))? {
+                println!("{path}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
         ["touch", image, name] => {
             // As Unix's touch: a file that is there is marked changed (a
             // new stamp, on a volume that keeps them); one that is not is
@@ -222,6 +328,55 @@ fn fsck(image: &str, repair: bool, upgrade: bool) -> Result<ExitCode, String> {
 
 /// What is in one directory. Without directories in it, the output is
 /// what it always was - and what the C tool prints.
+/// The snapshots of a volume (J114): taken, deleted, rolled back to,
+/// listed, and read inside.
+fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
+    let mut v = open(image)?;
+    match args {
+        ["take", name] => {
+            v.snapshot(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            println!("snapshot: {name} taken");
+        }
+        ["delete", name] => {
+            v.delete_snapshot(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            println!("snapshot: {name} deleted, {} blocks free", v.free_blocks());
+        }
+        ["rollback", name] => {
+            v.roll_back(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            println!("snapshot: the volume is {name} again");
+        }
+        ["list"] => {
+            let mut names = v.snapshots().map_err(|e| format!("snapshot: {e}"))?;
+            names.sort();
+            for name in &names {
+                println!("  {name}");
+            }
+            println!("  {} snapshots", names.len());
+        }
+        ["ls", name, directory @ ..] if directory.len() <= 1 => {
+            let directory = directory.first().copied().unwrap_or("");
+            let mut entries = v.snapshot_list(name, directory).map_err(|e| format!("snapshot: {name}: {directory}: {e}"))?;
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            for entry in &entries {
+                match entry.kind {
+                    TYPE_DIR => println!("  {:<24} {:>8}", format!("{}/", entry.name), "dir"),
+                    TYPE_SYMLINK => println!("  {:<24} {:>8}", entry.name, "link"),
+                    _ => println!("  {:<24} {:>8}", entry.name, entry.size),
+                }
+            }
+        }
+        ["get", name, path] => {
+            let file = v.snapshot_lookup(name, path).map_err(|e| format!("snapshot: {name}: {path}: {e}"))?;
+            let mut data = vec![0; file.size as usize];
+            let read = v.snapshot_read_at(&file, 0, &mut data).map_err(|e| format!("snapshot: {name}: {path}: {e}"))?;
+            data.truncate(read);
+            io::stdout().lock().write_all(&data).map_err(|e| format!("snapshot: {e}"))?;
+        }
+        _ => return Err(USAGE.to_string()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn ls(image: &str, directory: &str) -> Result<ExitCode, String> {
     let mut v = open(image)?;
     let entries = v.list_in(directory).map_err(|e| format!("ls: {directory}: {e}"))?;
@@ -358,6 +513,48 @@ fn mkfs(image: &str, blocks: u32) -> Result<ExitCode, String> {
         .map_err(|e| format!("mkfs: {e}"))?;
 
     println!("mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `grow` and `shrink` (J118): the volume in a whole image (not one in
+/// a partition, whose table would need changing too) made `blocks`
+/// long, after a check: a volume with copies has them dropped and made
+/// again, and a block whose copy alone was good then would be lost.
+fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
+    let command = if grow { "grow" } else { "shrink" };
+    let file = OpenOptions::new().read(true).write(true).open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
+    let (mut device, partition) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
+    if partition.is_some() {
+        return Err(format!("{command}: {image} holds the volume in a partition; only a whole image is resized"));
+    }
+    let report = taajfs::check::check(&mut device).map_err(|e| format!("{command}: {e}"))?;
+    if !report.is_clean() {
+        return Err(format!("{command}: the volume has problems: `tfstool fsck {image} --repair` first"));
+    }
+    let mut v = Volume::mount(device).map_err(|e| format!("mount: {e}"))?;
+    let old = v.superblock().total_blocks;
+    if grow != (blocks > old) {
+        return Err(format!("{command}: the volume is {old} blocks; {blocks} is not {}", if grow { "more" } else { "fewer" }));
+    }
+    let length = |blocks: u32| u64::from(blocks) * BLOCK_SIZE as u64;
+    let set_length = |blocks: u32| {
+        File::options().write(true).open(image).and_then(|f| f.set_len(length(blocks))).map_err(|e| format!("{command}: {e}"))
+    };
+    // The image first, when growing (sparse: no disk space until used);
+    // after, when shrinking - and back, if the volume could not change.
+    if grow {
+        set_length(blocks)?;
+    }
+    if let Err(error) = v.resize(blocks) {
+        if grow && v.superblock().total_blocks == old {
+            set_length(old)?;
+        }
+        return Err(format!("{command}: {error}"));
+    }
+    if !grow {
+        set_length(blocks)?;
+    }
+    println!("{command}: {old} -> {blocks} blocks; version {}; {} free", v.superblock().version, v.free_blocks());
     Ok(ExitCode::SUCCESS)
 }
 

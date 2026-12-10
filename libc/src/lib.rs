@@ -128,6 +128,7 @@ pub mod system;
 pub mod terminal;
 pub mod threads;
 pub mod timers;
+pub mod fsquery;
 pub mod xattr;
 
 use alloc::string::String;
