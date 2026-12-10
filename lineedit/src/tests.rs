@@ -904,3 +904,47 @@ fn colours_are_off_unless_asked_for() {
     e.feed(b"l\x1b[Cx\n", &mut out);
     assert!(!out.contains(&0x1b), "no escape sequences: {out:?}");
 }
+
+#[test]
+fn a_bracketed_paste_is_put_in_the_line_and_not_run() {
+    // term-16: copied text with line ends, pasted at the prompt - between
+    // ESC [ 200 ~ and ESC [ 201 ~ - is text in the line, run only at
+    // Enter, all of it, as the language reads a script.
+    let mut t = Typing::new(80);
+    t.keys(b"echo \x1b[200~one\r\ntwo\tthree\n\x1b[201~");
+    assert!(t.lines.is_empty(), "nothing run before Enter: {:?}", t.lines);
+    assert_eq!(t.line(), "echo one\ntwo\tthree\n");
+    // Shown on its row: the line ends and the tab as marks a cell wide.
+    assert_eq!(t.shows(), ("taaj:/> echo one\u{21B5}two\u{21E5}three\u{21B5}".to_string(), 19));
+    // Editable as any text, and Enter runs it.
+    t.keys(b"\x7f\n");
+    assert_eq!(t.lines, vec!["echo one\ntwo\tthree".to_string()]);
+    // Kept for Up in this session, not for the history file (a line each).
+    assert_eq!(t.editor.history().last().map(String::as_str), Some("echo one\ntwo\tthree"));
+    assert!(!t.editor.history_text().is_empty());
+    assert!(!t.editor.to_save("").contains("two"));
+    // After the paste, Enter and Tab are keys again.
+    t.keys(b"ls\n");
+    assert_eq!(t.lines.last().map(String::as_str), Some("ls"));
+}
+
+#[test]
+fn a_paste_cannot_act_as_keys() {
+    // term-16: inside the brackets, control codes and escapes do
+    // nothing - no Ctrl+U emptying the line, no arrows, no Enter - and
+    // only ESC [ 201 ~ ends it.
+    let mut t = Typing::new(80);
+    t.keys(b"keep \x1b[200~a\x15b\x1b[Dc\x1bbd\x03e\x1b[201~");
+    assert_eq!(t.line(), "keep abcde");
+    assert!(t.lines.is_empty());
+    // A paste whose end never came (a dropped key) ends with the line:
+    // the next line's Enter is Enter.
+    t.keys(b"\x1b[200~x");
+    t.editor.cancel();
+    t.editor.begin(PROMPT, 80);
+    t.keys(b"y\n");
+    assert_eq!(t.lines, vec!["y".to_string()]);
+    // An end with no start is nothing.
+    t.keys(b"\x1b[201~z\n");
+    assert_eq!(t.lines.last().map(String::as_str), Some("z"));
+}

@@ -952,21 +952,29 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pan
 /// they go in. A shell whose queue is full is waited for, a second at
 /// most for each piece, as a program waits for its screen: a long paste
 /// is more than the held keys could keep.
-fn paste(memory: Handle, length: u32, shell_keys: Handle, discipline: &mut Discipline, echo: &mut impl FnMut(&[u8])) {
+///
+/// `bracketed` (term-16): between ESC [ 200 ~ and ESC [ 201 ~, sent as
+/// keys through the discipline (`Discipline::paste_bracketed`).
+fn paste(memory: Handle, length: u32, shell_keys: Handle, discipline: &mut Discipline, bracketed: bool, echo: &mut impl FnMut(&[u8])) {
     let size = taaj::memory_size(memory).unwrap_or(0);
     let length = (length as usize).min(size as usize);
     if let Ok(base) = taaj::memory_map(memory, false) {
         // SAFETY: a mapping of at least `length` bytes (its size, checked).
         let text = unsafe { core::slice::from_raw_parts(base.cast_const(), length) };
-        discipline.paste(text, echo, &mut |piece: &[u8]| {
+        let mut send = |piece: &[u8]| {
             let started = taaj::ticks();
             while let Err(Error::QueueFull) = taaj::send(shell_keys, piece, &[]) {
-                if taaj::ticks() - started > 100 {
+                if taaj::ticks() - started > abi::TICKS_PER_SECOND {
                     break;
                 }
                 taaj::yield_now();
             }
-        });
+        };
+        if bracketed {
+            discipline.paste_bracketed(text, echo, &mut send);
+        } else {
+            discipline.paste(text, echo, &mut send);
+        }
         let _ = taaj::memory_unmap(base);
         println!("[term] pasted {length} bytes");
     }
@@ -2233,13 +2241,28 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                     keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
                                     // Bracketed (2004, term-6) if the program
                                     // asked: it then knows typed from pasted.
-                                    let bracketed = grid.bracketed_paste();
-                                    if bracketed {
-                                        sent(taaj::send(shell_keys, b"\x1b[200~", &[]));
+                                    // Asked by DECSET 2004 on the screen, or
+                                    // by MODE_PASTE (term-16: the shell's
+                                    // line editor, which writes no escape a
+                                    // serial console would show). A paste
+                                    // cannot end its own brackets: the
+                                    // discipline drops its ESCs.
+                                    let canonical = discipline.mode() & input::discipline::CANONICAL != 0;
+                                    let bracketed = grid.bracketed_paste() || discipline.pastes_bracketed();
+                                    // Read line by line here: the marks go
+                                    // round the discipline, as term-6 sent
+                                    // them. Read key by key: through it
+                                    // (`paste_bracketed`), so the end mark
+                                    // never overtakes keys kept for the
+                                    // reader's next READ (term-16).
+                                    if bracketed && canonical {
+                                        sent(taaj::send(shell_keys, input::discipline::PASTE_START, &[]));
                                     }
-                                    paste(*memory, length, shell_keys, discipline, &mut |shown: &[u8]| show(grid, &mut wrote, &mut spoken, shown));
+                                    paste(*memory, length, shell_keys, discipline, bracketed && !canonical, &mut |shown: &[u8]| show(grid, &mut wrote, &mut spoken, shown));
+                                    if bracketed && canonical {
+                                        sent(taaj::send(shell_keys, input::discipline::PASTE_END, &[]));
+                                    }
                                     if bracketed {
-                                        sent(taaj::send(shell_keys, b"\x1b[201~", &[]));
                                         println!("[term] window {}: the paste bracketed", window.id());
                                     }
                                     handles = rest;

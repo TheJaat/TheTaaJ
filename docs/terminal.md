@@ -64,7 +64,7 @@ the sequence is ignored. `:` is read as `;`.
 | `CSI ? 1 h`, `l` | DECCKM | The cursor keys (and Home, End) in the application's form, `ESC O A`, or the normal one, `ESC [ A` (term-6) |
 | `CSI ? 1003 h`, `l` | | Any-motion tracking (term-6): every move of the pointer over the pane reported, a button held or not - a move with none as button 3 and 32, xterm's `35`. One tracking mode with 1000 and 1002. The terminal asks the desktop for the moves with no button held only while some pane's program has 1003 on (term-8) |
 | `CSI ? 1004 h`, `l` | | Focus reports (term-6): `CSI I` when the window gets the keys, `CSI O` when it loses them, to the pane that has the keys |
-| `CSI ? 2004 h`, `l` | | Bracketed paste (term-6): a Ctrl+Shift+V paste comes between `CSI 200 ~` and `CSI 201 ~` |
+| `CSI ? 2004 h`, `l` | | Bracketed paste (term-6): a Ctrl+Shift+V paste, or a drop, comes between `CSI 200 ~` and `CSI 201 ~`. A program can ask the same with the mode (`abi::display::MODE_PASTE`, term-16), writing nothing to the screen: the shell's line editor does. Outside the canonical mode the marks go through the line discipline with the paste, so the end never overtakes it, and always arrives. A paste cannot end itself early: its escapes are dropped |
 | `CSI 5 n` | DSR | Answered `CSI 0 n`: "in working order" (term-6) |
 | `CSI 6 n` | DSR, CPR | Answered `CSI r ; c R`: the cursor's row and column, from 1 (term-6) |
 | `CSI c`, `CSI 0 c` | DA | Answered `CSI ? 1 ; 2 c`: a VT100 with advanced video, what programs test for (term-6) |
@@ -219,6 +219,16 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
   window) draws the terminal's own colours dark on pale (`gui::terminal::
   LIGHT`), `display theme dark` back. High contrast, when on, wins over
   both. A program's own colours are drawn as they are in either theme.
+
+## Pasting at the shell's prompt (term-16)
+
+Text pasted (Ctrl+Shift+V) or dropped on the terminal while the shell
+waits for a line goes **into the line, not run**: its line ends and
+tabs show as `↵` and `⇥`, it can be edited, and Enter runs all of it,
+as the language reads a script. Before, each line end was an Enter, so
+copied text holding a newline ran its lines one by one. A line of
+several is kept for Up in the session, not in `.sh_history` (a line
+each there).
 
 ## The mouse (K273)
 

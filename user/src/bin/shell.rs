@@ -813,7 +813,12 @@ impl Shell {
     /// `more`: the next line of a command not finished (PS2).
     fn begin_line(&self, language: &mut sh::Shell<Keyboard>, more: bool) {
         let prompt = self.prompt(language, more);
-        self.set_mode(abi::display::MODE_SIGNALS);
+        // Every key, unshown - and a paste between ESC [ 200 ~ and
+        // ESC [ 201 ~ (term-16), so the editor puts its line ends in the
+        // line instead of running each: asked by the mode, not by DECSET
+        // 2004 on the screen, which a serial console would show as text.
+        // run_typed puts MODE_DEFAULT back before anything runs.
+        self.set_mode(abi::display::MODE_SIGNALS | abi::display::MODE_PASTE);
         let columns = self.columns();
         // The colours (K268), if a .shrc asked for them: HIGHLIGHT for
         // the command typed, SUGGEST for the history's suggestion - each

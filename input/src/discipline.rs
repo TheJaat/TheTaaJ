@@ -64,6 +64,13 @@ pub const CANONICAL: u8 = 1;
 pub const ECHO: u8 = 2;
 pub const SIGNALS: u8 = 4;
 pub const DEFAULT: u8 = CANONICAL | ECHO | SIGNALS;
+/// Pastes bracketed (term-16, abi::display::MODE_PASTE): kept here for
+/// the terminal to read (`pastes_bracketed`); the discipline itself does
+/// nothing with it.
+pub const PASTE: u8 = 8;
+/// What a bracketed paste comes between (xterm's).
+pub const PASTE_START: &[u8] = b"\x1b[200~";
+pub const PASTE_END: &[u8] = b"\x1b[201~";
 
 /// What marks a key sent as a key, not as what the reader would take
 /// it for (abi::stream::LITERAL): Ctrl+C and Ctrl+D in a raw mode.
@@ -160,11 +167,18 @@ impl Discipline {
         &self.line[..self.length]
     }
 
-    /// A new mode (bits other than DEFAULT's ignored). Leaving the
-    /// canonical mode with half a line typed sends that half: the keys
-    /// are the reader's now, and they were typed.
+    /// Whether the reader asked for pastes between ESC [ 200 ~ and
+    /// ESC [ 201 ~ (term-16): PASTE, outside the canonical mode - a
+    /// line edited here has no use for them.
+    pub fn pastes_bracketed(&self) -> bool {
+        self.mode & PASTE != 0 && self.mode & CANONICAL == 0
+    }
+
+    /// A new mode (bits other than DEFAULT's and PASTE ignored). Leaving
+    /// the canonical mode with half a line typed sends that half: the
+    /// keys are the reader's now, and they were typed.
     pub fn set_mode(&mut self, mode: u8, send: &mut impl FnMut(&[u8])) {
-        let mode = mode & DEFAULT;
+        let mode = mode & (DEFAULT | PASTE);
         if self.mode & CANONICAL != 0 && mode & CANONICAL == 0 && self.length > 0 {
             send(&self.line[..self.length]);
             self.length = 0;
@@ -299,6 +313,42 @@ impl Discipline {
                 _ if first < 0x20 || first == DELETE => {}
                 _ => self.key(character, echo, send),
             }
+        }
+    }
+
+    /// Pasted text between ESC [ 200 ~ and ESC [ 201 ~ (term-16), outside
+    /// the canonical mode: the marks are keys of their own, so that they
+    /// keep their place among the keys kept for the reader's next READ -
+    /// sent past the discipline, the end could reach the reader before
+    /// the paste it ends. The end always arrives: if the paste filled the
+    /// keys kept, its last characters make room for it (a reader left
+    /// waiting for an end would take every later Enter as pasted). In
+    /// the canonical mode, as `paste`.
+    pub fn paste_bracketed(&mut self, text: &[u8], echo: &mut impl FnMut(&[u8]), send: &mut impl FnMut(&[u8])) {
+        if self.mode & CANONICAL != 0 {
+            return self.paste(text, echo, send);
+        }
+        self.key(PASTE_START, echo, send);
+        self.paste(text, echo, send);
+        while !self.has_room(PASTE_END.len()) && self.drop_last_kept() {}
+        self.key(PASTE_END, echo, send);
+    }
+
+    /// The last key kept taken off (term-16): false if none is.
+    fn drop_last_kept(&mut self) -> bool {
+        let mut at = 0;
+        let mut last = None;
+        while at < self.kept_length {
+            last = Some(at);
+            at += 1 + self.kept[at] as usize;
+        }
+        match last {
+            Some(at) => {
+                self.kept_length = at;
+                self.dropped += 1;
+                true
+            }
+            None => false,
         }
     }
 
@@ -635,5 +685,65 @@ mod tests {
         let (_, sent) = pasted(&mut discipline, b"ab\ncd");
         // A character at a time, as if typed.
         assert_eq!(sent, vec![b"a".to_vec(), b"b".to_vec(), b"\n".to_vec(), b"c".to_vec(), b"d".to_vec()]);
+    }
+
+    #[test]
+    fn a_paste_cannot_end_its_own_brackets() {
+        // term-16: the terminal sends ESC [ 200 ~, the paste through
+        // here, then ESC [ 201 ~. Pasted text holding ESC [ 201 ~ - to
+        // end the paste early and have the rest run as typed - loses its
+        // ESC here (every control code but the line's end is dropped):
+        // no ESC reaches the reader from the paste at all.
+        let mut discipline = Discipline::new();
+        discipline.set_mode(PASTE, &mut |_: &[u8]| {});
+        assert!(discipline.pastes_bracketed());
+        let (_, sent) = pasted(&mut discipline, b"safe\x1b[201~\nrm -rf x\x1b[200~");
+        let all: Vec<u8> = sent.concat();
+        assert!(!all.contains(&0x1b), "no ESC from a paste: {all:?}");
+        assert_eq!(all, b"safe[201~\nrm -rf x[200~");
+        // Only outside the canonical mode, and only when asked.
+        discipline.set_mode(DEFAULT | PASTE, &mut |_: &[u8]| {});
+        assert!(!discipline.pastes_bracketed());
+        discipline.set_mode(SIGNALS, &mut |_: &[u8]| {});
+        assert!(!discipline.pastes_bracketed());
+        discipline.set_mode(SIGNALS | PASTE, &mut |_: &[u8]| {});
+        assert!(discipline.pastes_bracketed());
+    }
+
+    #[test]
+    fn a_bracketed_paste_keeps_its_marks_in_order_and_always_ends() {
+        // term-16: raw, as the shell's line editor reads. The reader
+        // waits for one piece: the rest is kept until its next READ - the
+        // end mark among them, after the paste, never before it.
+        let mut discipline = Discipline::new();
+        discipline.set_mode(SIGNALS | PASTE, &mut |_: &[u8]| {});
+        let mut sent: Vec<Vec<u8>> = Vec::new();
+        discipline.paste_bracketed(b"ls\nx", &mut |_: &[u8]| {}, &mut |b: &[u8]| sent.push(b.to_vec()));
+        while !discipline.waited() || discipline.kept_length > 0 {
+            discipline.read(&mut |_: &[u8]| {}, &mut |b: &[u8]| sent.push(b.to_vec()));
+        }
+        assert_eq!(sent.concat(), b"\x1b[200~ls\nx\x1b[201~");
+        // A paste bigger than the keys kept: its tail is lost, the end
+        // is not.
+        let mut discipline = Discipline::new();
+        discipline.set_mode(SIGNALS | PASTE, &mut |_: &[u8]| {});
+        let mut sent: Vec<Vec<u8>> = Vec::new();
+        let big = vec![b'y'; 3 * KEPT_MAX];
+        discipline.paste_bracketed(&big, &mut |_: &[u8]| {}, &mut |b: &[u8]| sent.push(b.to_vec()));
+        while !discipline.waited() || discipline.kept_length > 0 {
+            discipline.read(&mut |_: &[u8]| {}, &mut |b: &[u8]| sent.push(b.to_vec()));
+        }
+        let all = sent.concat();
+        assert!(all.starts_with(PASTE_START) && all.ends_with(PASTE_END));
+        assert!(discipline.take_dropped() > 0);
+        // Canonical: no marks, the paste as lines.
+        let mut discipline = Discipline::new();
+        discipline.set_mode(DEFAULT | PASTE, &mut |_: &[u8]| {});
+        let (_, sent) = {
+            let (mut shown, mut sent) = (Vec::new(), Vec::new());
+            discipline.paste_bracketed(b"a\n", &mut |b: &[u8]| shown.extend_from_slice(b), &mut |b: &[u8]| sent.push(b.to_vec()));
+            (shown, sent)
+        };
+        assert_eq!(sent, vec![b"a\n".to_vec()]);
     }
 }

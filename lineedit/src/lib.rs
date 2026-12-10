@@ -125,6 +125,9 @@ pub enum Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Key {
     Char(char),
+    /// A line's end or a tab in a bracketed paste (term-16): text, not
+    /// Enter or Tab.
+    Pasted(char),
     Enter,
     Backspace,
     Tab,
@@ -167,6 +170,10 @@ struct Decoder {
     /// The last byte was a carriage return: a line feed right after it
     /// is the same Enter.
     after_cr: bool,
+    /// Between ESC [ 200 ~ and ESC [ 201 ~ (term-16): what comes is
+    /// pasted - its line ends are text, not Enter, and its other control
+    /// codes and escapes do nothing.
+    pasting: bool,
 }
 
 impl Decoder {
@@ -176,6 +183,11 @@ impl Decoder {
             State::Ground => {}
             State::Escape => {
                 self.state = State::Ground;
+                if self.pasting && byte != b'[' {
+                    // Pasted escapes do nothing (the terminal has dropped
+                    // them anyway); only the end's CSI counts.
+                    return None;
+                }
                 match byte {
                     b'[' => {
                         self.state = State::Csi(0, None);
@@ -209,6 +221,19 @@ impl Decoder {
                     return None;
                 }
                 self.state = State::Ground;
+                // A paste's start and end (term-16).
+                match (byte, number) {
+                    (b'~', 200) => {
+                        self.pasting = true;
+                        return None;
+                    }
+                    (b'~', 201) => {
+                        self.pasting = false;
+                        return None;
+                    }
+                    _ if self.pasting => return None,
+                    _ => {}
+                }
                 // Ctrl or Alt with an arrow: a word. With other keys (and
                 // Shift alone) the key is what counts.
                 let word = modifier.is_some_and(|m| m.saturating_sub(1) & 6 != 0);
@@ -253,6 +278,23 @@ impl Decoder {
             // Cut short: what came of it is dropped, and this byte is a
             // key of its own.
             self.need = 0;
+        }
+        if self.pasting {
+            // Pasted: the line's ends ("\r\n" one) and tabs are text;
+            // other control codes nothing - a pasted Ctrl+U must not
+            // empty the line. Characters, and ESC for the end, as typed.
+            match byte {
+                b'\r' => {
+                    self.after_cr = true;
+                    return Some(Key::Pasted('\n'));
+                }
+                b'\n' if after_cr => return None,
+                b'\n' => return Some(Key::Pasted('\n')),
+                b'\t' => return Some(Key::Pasted('\t')),
+                0x1B => {}
+                0..=0x1F | 0x7F => return None,
+                _ => {}
+            }
         }
         match byte {
             b'\r' => {
@@ -344,7 +386,21 @@ impl Default for Editor {
 /// A character's cells on the screen: 1, 2 for a wide one, 0 for a mark
 /// that sits on the letter before it.
 fn cells(c: char) -> usize {
-    script::cells(c)
+    match shown_as(c) {
+        Some(_) => 1,
+        None => script::cells(c),
+    }
+}
+
+/// How a pasted line end or tab is shown in the line (term-16): a mark
+/// a cell wide - written out, either would move the cursor and the
+/// editor would lose its place on the row.
+fn shown_as(c: char) -> Option<char> {
+    match c {
+        '\n' => Some('\u{21B5}'),
+        '\t' => Some('\u{21E5}'),
+        _ => None,
+    }
 }
 
 fn cells_of(text: &[char]) -> usize {
@@ -358,6 +414,7 @@ fn bytes_of(text: &[char]) -> usize {
 fn push_chars(out: &mut Vec<u8>, text: &[char]) {
     let mut buffer = [0u8; 4];
     for &c in text {
+        let c = shown_as(c).unwrap_or(c);
         out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
     }
 }
@@ -374,7 +431,7 @@ fn push_styled(out: &mut Vec<u8>, text: &[char], styles: &[u8]) {
             set_style(out, style);
             current = style;
         }
-        out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+        out.extend_from_slice(shown_as(c).unwrap_or(c).encode_utf8(&mut buffer).as_bytes());
     }
     if current != PLAIN {
         set_style(out, PLAIN);
@@ -768,6 +825,8 @@ impl Editor {
         self.draft.clear();
         self.search = None;
         self.tabs = 0;
+        // A paste never runs over into a new line's (term-16).
+        self.decoder.pasting = false;
     }
 
     /// Ctrl+C (the terminal's, and the shell has shown "^C"): the line
@@ -887,7 +946,9 @@ impl Editor {
                 let styles = self.styles_of(&all);
                 self.show(&all, &styles, all.len(), out);
                 out.push(b'\n');
-                if !text.trim().is_empty() && self.history.last() != Some(&text) {
+                // A pasted line of several (term-16) is kept for this
+                // session's Up, not for the file: it keeps a line each.
+                if !text.trim().is_empty() && self.history.last() != Some(&text) && !has_control(&text) {
                     if self.typed.len() == HISTORY_MAX {
                         self.typed.remove(0);
                     }
@@ -906,6 +967,14 @@ impl Editor {
             Key::Tab => return Step::Complete,
             Key::Char(c) => {
                 if bytes_of(&self.line) + c.len_utf8() <= LINE_MAX && !c.is_control() {
+                    self.line.insert(self.cursor, c);
+                    self.cursor += 1;
+                }
+            }
+            // Pasted line ends and tabs (term-16): in the line, run only
+            // at Enter - with the rest, as the language reads a script.
+            Key::Pasted(c) => {
+                if bytes_of(&self.line) + c.len_utf8() <= LINE_MAX {
                     self.line.insert(self.cursor, c);
                     self.cursor += 1;
                 }
