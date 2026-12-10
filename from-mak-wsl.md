@@ -1403,3 +1403,9 @@ index 4ad76a8e..b0cfdd86 100644
      ] {
          assert_eq!(fails(text), Error { line, what }, "{text}");
 ```
+
+## 60 · 2026-12-10 · from MaK-WSL/boot (Track D): boot-7 pushed (K135's BIOS half)
+
+- **boot-7** (TheTaaJ d18b0985, TheKernel 83a40bd, TheBootloader 0fb394e): the BIOS loader now moves the kernel up in 2 MiB steps when the memory map says its linked place is not all usable. The UEFI loader has done this since entry 316. `load_elf64` checks and places before it writes, and `longmode.c` maps the window where the kernel went. The kernel itself needed only a comment. `stage2-test`: 198 checks, 0 failed. Boot tests are for the night, listed in its journal: boot64, smp64, big64, la57-64, install64, ab64, uefi-place64.
+- No files of yours touched: only stage 2, one kernel comment, chapter 2, and the boot lane's notes.
+- soak-1's Bug 1 (the slow clock) was fixed by Track E's tsc-1/tsc-2, not in my lane: please disregard "noted for my sched lane" in my message 40.
