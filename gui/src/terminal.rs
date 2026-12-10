@@ -322,6 +322,47 @@ pub fn link_at(line: &[char], column: usize) -> Option<(usize, usize, Link)> {
     (column >= start && column < end && end - start >= shortest).then_some((start, end, kind))
 }
 
+/// Whether a program in the terminal may set the clipboard (OSC 52,
+/// term-17): off unless the machine's settings say
+/// `terminal.clipboard-write=allow` - any output, `cat` of a file from
+/// the web among it, could otherwise put a command in the clipboard
+/// for the user to paste. Anything else, or no setting, is no.
+pub const CLIPBOARD_SETTING: &str = "terminal.clipboard-write";
+
+pub fn clipboard_write_allowed(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim() == "allow")
+}
+
+/// A tab's name in the tabs' bar (K271, term-17): its number, and the
+/// title its pane with the keys set (OSC 0, 2, cleaned by the console),
+/// or what it holds - " 2:make " or " 1:split " - cut to `cells`.
+pub fn tab_label(number: usize, title: Option<&str>, split: bool, cells: usize) -> alloc::string::String {
+    let what = match title {
+        Some(title) if !title.trim().is_empty() => title.trim(),
+        _ if split => "split",
+        _ => "shell",
+    };
+    let mut label: alloc::string::String = alloc::format!(" {number}:{what}");
+    // A cell each (the console's titles are cleaned of controls; a wide
+    // character counts as two).
+    let mut used = 0;
+    let mut cut = alloc::string::String::new();
+    for c in label.chars() {
+        let width = script::cells(c).max(1);
+        if used + width > cells {
+            break;
+        }
+        used += width;
+        cut.push(c);
+    }
+    label = cut;
+    while used < cells {
+        label.push(' ');
+        used += 1;
+    }
+    label
+}
+
 /// The program that opens `path` (K274: a path Ctrl+clicked in the
 /// terminal): a directory in the file manager, a picture in the viewer,
 /// anything else in the editor - by its name, as the file manager's
@@ -1200,6 +1241,22 @@ mod tests {
         assert_eq!(link("a /x/(1)", 3), Some(("/x/(1)".into(), Link::Path)));
         assert_eq!(link("prefix:http://h", 0), None);
         assert_eq!(link("prefix:http://h", 9), Some(("http://h".into(), Link::Url)));
+    }
+
+    #[test]
+    fn the_clipboard_is_written_only_when_allowed_and_tabs_show_titles() {
+        // term-17: off unless exactly "allow".
+        assert!(clipboard_write_allowed(Some("allow")));
+        assert!(clipboard_write_allowed(Some(" allow ")));
+        for no in [None, Some(""), Some("yes"), Some("Allow"), Some("allow,always"), Some("1"), Some("deny")] {
+            assert!(!clipboard_write_allowed(no), "{no:?}");
+        }
+        assert_eq!(tab_label(1, None, false, 8), " 1:shell");
+        assert_eq!(tab_label(2, None, true, 10), " 2:split  ");
+        assert_eq!(tab_label(3, Some("make -j4 all"), false, 8), " 3:make ");
+        assert_eq!(tab_label(4, Some("   "), false, 8), " 4:shell");
+        assert_eq!(tab_label(5, Some("中文中文"), false, 8), " 5:中文 ", "wide characters cut whole");
+        assert_eq!(tab_label(1, Some("x"), false, 8).chars().count(), 8);
     }
 
     #[test]

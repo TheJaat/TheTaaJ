@@ -920,7 +920,11 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pan
         // Each tab's number and how many shells it holds; the one shown
         // inverted, the pane with the keys' tab underlined.
         for (n, tab) in tabs.iter().enumerate() {
-            let name = alloc::format!(" {}:{} ", n + 1, if tab.panes().len() > 1 { "split" } else { "shell" });
+            // Named by the title of its pane with the keys, or its first
+            // (term-17); else what it holds.
+            let held = tab.panes();
+            let named = if held.contains(&focus) { focus } else { held[0] };
+            let name = gui::terminal::tab_label(n + 1, panes[named].title.as_deref(), held.len() > 1, TAB_CELLS);
             let look = if n == current { console::INVERSE } else { 0 } | if tab.contains(focus) { console::UNDERLINE } else { 0 };
             for (k, c) in name.chars().take(TAB_CELLS).enumerate() {
                 let column = n * TAB_CELLS + k;
@@ -1370,6 +1374,9 @@ struct Pane {
     /// Its cells, and where it is in the window (its pixels).
     place: Place,
     rect: Rect,
+    /// The title its program set (term-17, OSC 0 or 2: cleaned by the
+    /// console), shown as its tab's name.
+    title: Option<alloc::string::String>,
 }
 
 impl Pane {
@@ -1464,6 +1471,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         link: None,
         place,
         rect: Rect::new(0, 0, place.content_width, place.content_height),
+        title: None,
     });
     // The tabs (K271), each the panes in it, left to right; the one
     // shown, and the pane with the keys.
@@ -1651,7 +1659,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                 };
                 let (handles, message) = (&handles[..given], &message[..n]);
                 let mut taken_handles = false;
-                let Pane { grid, keys, discipline, shell_keys, view, selection, place: pane_place, .. } = &mut panes[p];
+                let Pane { grid, keys, discipline, shell_keys, view, selection, place: pane_place, title, .. } = &mut panes[p];
                 let shell_keys = *shell_keys;
                 // The screen reader hears the pane with the keys.
                 let mut no_voice = None;
@@ -1677,6 +1685,17 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                         if n > 0 {
                             Pane::send_keys(keys, shell_keys, &replies[..n]);
                             println!("[term] window {}: pane {p} answered a report ({n} bytes)", window.id());
+                        }
+                        // A title its program set (term-17): its tab's
+                        // name, drawn when there is a tabs' bar.
+                        if let Some(set) = grid.take_title() {
+                            println!("[term] window {}: pane {p}'s title: {set:?}", window.id());
+                            *title = (!set.is_empty()).then(|| alloc::string::String::from(set));
+                            repaint |= tabs.len() > 1;
+                        }
+                        // The clipboard, if its program asked (OSC 52).
+                        if let Some(request) = grid.take_clipboard() {
+                            clipboard_request(&window, p, request);
                         }
                         wrote = wrote.saturating_add(bytes.iter().filter(|&&b| (0x20..0x7F).contains(&b)).count() as u32);
                         if let Some(spoken) = voice.as_mut() {
@@ -2468,6 +2487,39 @@ fn report(mouse: console::Mouse, what: Report, (column, row): (usize, usize), ke
     }
 }
 
+/// What a pane's program asked of the clipboard (term-17, OSC 52). Set
+/// only if the machine's settings say `terminal.clipboard-write=allow`
+/// (asked each time: rare, and a change is heard at once) - else any
+/// output, a file from the web among it, could put a command there for
+/// the user to paste. When it is set, the user is told by a notice on
+/// the screen, not only the log: the tabs' bar is not there with one
+/// tab, so the desktop's notification. What it holds is never told.
+fn clipboard_request(window: &Window, p: usize, request: console::ClipboardRequest) {
+    use console::ClipboardRequest;
+    let id = window.id();
+    match request {
+        ClipboardRequest::Set(bytes) => {
+            // SAFETY: SETTINGS is touched by the main thread only.
+            let settings = unsafe { *(&raw const SETTINGS) };
+            let value = settings.and_then(|settings| setting(settings, gui::terminal::CLIPBOARD_SETTING).ok().flatten());
+            if !gui::terminal::clipboard_write_allowed(value.as_deref()) {
+                println!("[term] window {id}: pane {p}'s program asked to set the clipboard ({} bytes): refused - {}=allow lets programs", bytes.len(), gui::terminal::CLIPBOARD_SETTING);
+                return;
+            }
+            match window.copy(bytes) {
+                Ok(()) => {
+                    println!("[term] window {id}: pane {p}'s program set the clipboard: {} bytes", bytes.len());
+                    let _ = taaj::window::notify(&alloc::format!("A program in the terminal set the clipboard ({} bytes)", bytes.len()));
+                }
+                Err(error) => println!("[term] window {id}: the clipboard was not set: {error:?}"),
+            }
+        }
+        ClipboardRequest::Query => println!("[term] window {id}: pane {p}'s program asked what the clipboard holds: never answered"),
+        ClipboardRequest::TooLong => println!("[term] window {id}: pane {p}'s program asked to set the clipboard with more than {} bytes: refused", console::OSC_CLIPBOARD_MAX),
+        ClipboardRequest::Bad => println!("[term] window {id}: pane {p}'s program asked to set the clipboard with what is not base64: refused"),
+    }
+}
+
 /// The selection's text to the clipboard (K120; on its own when a drag or
 /// a double click ends, K273). False if nothing is selected.
 fn copy_selection(window: &Window, grid: &Grid, view: View, selection: &Selection, how: &str) -> bool {
@@ -2506,6 +2558,7 @@ fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, want: Want, text: Handl
         link: None,
         place: *place,
         rect: Rect::default(),
+        title: None,
     });
     match want {
         Want::Split { pane, below } if tabs.iter_mut().any(|tab| tab.split(pane, at, below)) => {}

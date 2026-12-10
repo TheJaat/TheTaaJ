@@ -171,7 +171,10 @@ const DIRECT_PROBES: usize = 32;
 /// written by a terminal that lays a grid out as it does. "TG" and 2:
 /// before term-7, looks had no slots (layout 1, with no such word -
 /// a cell's character was first).
-pub const LAYOUT: u32 = 0x5447_0002;
+///
+/// 3 (term-17): the OSC string, the title and the clipboard's request
+/// at the grid's end.
+pub const LAYOUT: u32 = 0x5447_0003;
 
 /// One of a cell's two colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -339,6 +342,20 @@ const STRING_ESCAPE: u32 = 5;
 /// ESC and one of "()*+-./#% ": a character set or the like - the next
 /// byte is its name, swallowed.
 const DESIGNATE: u32 = 6;
+/// Inside "ESC ]" (term-17): an OSC string, kept (`osc`) to BEL or ST -
+/// a title (0, 2) or a clipboard to set (52) - and acted on at its end.
+const OSC: u32 = 7;
+/// ESC inside an OSC string: "\" ends it (ST); anything else drops it.
+const OSC_ESCAPE: u32 = 8;
+
+/// The most of an OSC string kept (term-17): enough for 9 KiB of
+/// clipboard in base64. Longer: a title is cut, a clipboard refused.
+pub const OSC_MAX: usize = 12 * 1024 + 16;
+/// The most a program may put in the clipboard (OSC 52), decoded.
+pub const OSC_CLIPBOARD_MAX: usize = 9 * 1024;
+/// A title's most: characters, and their bytes.
+pub const TITLE_CHARS: usize = 64;
+pub const TITLE_BYTES: usize = 4 * TITLE_CHARS;
 
 // The modes (`Grid::modes`).
 /// The alternate screen is shown (1049): the main one is kept aside.
@@ -644,6 +661,99 @@ pub struct Grid {
     /// Bumped each time slots are freed (term-7): a slot may then name
     /// another colour, so what the terminal drew with it is stale.
     direct_generation: u32,
+    /// The OSC string being read (term-17), and whether it was longer
+    /// than OSC_MAX.
+    osc: [u8; OSC_MAX],
+    osc_length: u32,
+    osc_overflow: u32,
+    /// The title a program set (OSC 0 or 2), cleaned (`clean_title`),
+    /// and whether it is new since `take_title`.
+    title: [u8; TITLE_BYTES],
+    title_length: u32,
+    title_new: u32,
+    /// What a program asked of the clipboard (OSC 52) since
+    /// `take_clipboard`: CLIP_* and, for CLIP_SET, the bytes.
+    clip: [u8; OSC_CLIPBOARD_MAX],
+    clip_length: u32,
+    clip_state: u32,
+}
+
+const CLIP_NONE: u32 = 0;
+const CLIP_SET: u32 = 1;
+const CLIP_QUERY: u32 = 2;
+const CLIP_TOO_LONG: u32 = 3;
+const CLIP_BAD: u32 = 4;
+
+/// What a program asked of the clipboard (OSC 52, term-17).
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClipboardRequest<'a> {
+    /// To hold these bytes.
+    Set(&'a [u8]),
+    /// What it holds ("?"): never answered - a program in the terminal
+    /// does not read what the user copied elsewhere.
+    Query,
+    /// More than OSC_CLIPBOARD_MAX.
+    TooLong,
+    /// Not base64.
+    Bad,
+}
+
+/// A title as a program wrote it (OSC 0, 2), made safe to show (term-17):
+/// not UTF-8 replaced, control characters (C0, DEL, C1) left out, and the
+/// bidi controls - embeddings, overrides, isolates, marks - too, so that
+/// a title cannot turn itself round to look like another; at most
+/// TITLE_CHARS characters. Into `out`; its length.
+pub fn clean_title(raw: &[u8], out: &mut [u8; TITLE_BYTES]) -> usize {
+    let bidi = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}');
+    let (mut length, mut count) = (0, 0);
+    let mut put = |c: char, length: &mut usize, count: &mut usize| {
+        if *count < TITLE_CHARS && *length + c.len_utf8() <= TITLE_BYTES {
+            c.encode_utf8(&mut out[*length..]);
+            *length += c.len_utf8();
+            *count += 1;
+        }
+    };
+    for chunk in raw.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if !c.is_control() && !bidi(c) {
+                put(c, &mut length, &mut count);
+            }
+        }
+        if !chunk.invalid().is_empty() {
+            put('\u{FFFD}', &mut length, &mut count);
+        }
+    }
+    length
+}
+
+/// Base64 (RFC 4648's alphabet, '=' at the end only) into `out`: the
+/// length, or None if it is not that or does not fit.
+pub fn decode_base64(text: &[u8], out: &mut [u8]) -> Option<usize> {
+    let value = |b: u8| match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let body = text.strip_suffix(b"==").or_else(|| text.strip_suffix(b"=")).unwrap_or(text);
+    // Padded, the whole is in fours (unpadded is taken too).
+    if text.len() > body.len() && text.len() % 4 != 0 {
+        return None;
+    }
+    let (mut bits, mut have, mut n) = (0u32, 0u32, 0usize);
+    for &b in body {
+        bits = (bits << 6) | u32::from(value(b)?);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            *out.get_mut(n)? = (bits >> have) as u8;
+            n += 1;
+        }
+    }
+    // Leftover bits must be zero padding, fewer than a byte.
+    (have < 6 && bits & ((1 << have) - 1) == 0).then_some(n)
 }
 
 impl Grid {
@@ -696,6 +806,15 @@ impl Grid {
             direct: [0; DIRECT_COLOURS],
             direct_taken: 0,
             direct_generation: 0,
+            osc: [0; OSC_MAX],
+            osc_length: 0,
+            osc_overflow: 0,
+            title: [0; TITLE_BYTES],
+            title_length: 0,
+            title_new: 0,
+            clip: [0; OSC_CLIPBOARD_MAX],
+            clip_length: 0,
+            clip_state: CLIP_NONE,
         }
     }
 
@@ -723,6 +842,7 @@ impl Grid {
         self.direct_generation = self.direct_generation.wrapping_add(1);
         self.layout = LAYOUT;
         (self.escape, self.count, self.private, self.intermediate) = (GROUND, 0, 0, 0);
+        (self.osc_length, self.osc_overflow, self.title_length, self.title_new, self.clip_length, self.clip_state) = (0, 0, 0, 0, 0, CLIP_NONE);
         self.main_cursor = [0; 3];
         self.history.clear();
     }
@@ -790,6 +910,9 @@ impl Grid {
             // the new shell's to read.
             self.replied = 0;
             (self.escape, self.count, self.private, self.intermediate) = (GROUND, 0, 0, 0);
+            // Nor a clipboard request (term-17): the new shell's program
+            // did not make it.
+            (self.osc_length, self.osc_overflow, self.title_new, self.clip_state) = (0, 0, 0, CLIP_NONE);
             if self.top >= self.bottom || self.bottom as usize >= rows {
                 (self.top, self.bottom) = (0, (rows - 1) as u32);
             }
@@ -892,6 +1015,68 @@ impl Grid {
         out[..n].copy_from_slice(&self.replies[..n]);
         self.replied = 0;
         n
+    }
+
+    /// An OSC string ended (term-17): a title (0, 2) kept, cleaned; a
+    /// clipboard request (52) kept for the terminal, which decides; the
+    /// rest (an icon's name, colours) nothing.
+    fn osc_done(&mut self) {
+        let length = (self.osc_length as usize).min(OSC_MAX);
+        let overflow = self.osc_overflow != 0;
+        let string = &self.osc[..length];
+        let Some(at) = string.iter().position(|&b| b == b';') else { return };
+        let (kind, rest) = (&string[..at], &string[at + 1..]);
+        match kind {
+            b"0" | b"2" => {
+                self.title_length = clean_title(rest, &mut self.title) as u32;
+                self.title_new = 1;
+            }
+            b"52" => {
+                // "Pc;Pd": which clipboards (any: there is one), the data.
+                let Some(at) = rest.iter().position(|&b| b == b';') else { return };
+                let data = &rest[at + 1..];
+                self.clip_length = 0;
+                self.clip_state = if data == b"?" {
+                    CLIP_QUERY
+                } else if overflow {
+                    CLIP_TOO_LONG
+                } else {
+                    match decode_base64(data, &mut self.clip) {
+                        Some(n) => {
+                            self.clip_length = n as u32;
+                            CLIP_SET
+                        }
+                        None if data.len() / 4 * 3 > OSC_CLIPBOARD_MAX => CLIP_TOO_LONG,
+                        None => CLIP_BAD,
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// The title a program set (term-17, OSC 0 or 2), if it set one since
+    /// the last call: cleaned, never empty of meaning - an empty one is
+    /// "no title" (Some("")).
+    pub fn take_title(&mut self) -> Option<&str> {
+        if self.title_new == 0 {
+            return None;
+        }
+        self.title_new = 0;
+        core::str::from_utf8(&self.title[..(self.title_length as usize).min(TITLE_BYTES)]).ok()
+    }
+
+    /// What a program asked of the clipboard (term-17, OSC 52) since the
+    /// last call - the last request, if several.
+    pub fn take_clipboard(&mut self) -> Option<ClipboardRequest<'_>> {
+        let state = core::mem::replace(&mut self.clip_state, CLIP_NONE);
+        match state {
+            CLIP_SET => Some(ClipboardRequest::Set(&self.clip[..(self.clip_length as usize).min(OSC_CLIPBOARD_MAX)])),
+            CLIP_QUERY => Some(ClipboardRequest::Query),
+            CLIP_TOO_LONG => Some(ClipboardRequest::TooLong),
+            CLIP_BAD => Some(ClipboardRequest::Bad),
+            _ => None,
+        }
     }
 
     /// An answer kept for `take_replies`; dropped whole if there is no room.
@@ -1314,7 +1499,8 @@ impl Grid {
                         self.escape = CSI;
                         (self.params, self.count, self.private, self.intermediate) = ([0; PARAMS], 0, 0, 0);
                     }
-                    b']' | b'P' | b'X' | b'^' | b'_' => self.escape = STRING,
+                    b']' => (self.escape, self.osc_length, self.osc_overflow) = (OSC, 0, 0),
+                    b'P' | b'X' | b'^' | b'_' => self.escape = STRING,
                     b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#' | b'%' | b' ' => self.escape = DESIGNATE,
                     b'7' => self.save_cursor(),
                     b'8' => self.restore_cursor(),
@@ -1392,6 +1578,35 @@ impl Grid {
                 0x1B => self.escape = STRING_ESCAPE,
                 _ => {}
             },
+            OSC => match byte {
+                0x07 => {
+                    self.escape = GROUND;
+                    self.osc_done();
+                }
+                // Cancelled: nothing done.
+                0x18 | 0x1A => self.escape = GROUND,
+                0x1B => self.escape = OSC_ESCAPE,
+                // Other control codes in it are nothing.
+                0..=0x1F | 0x7F => {}
+                _ => {
+                    let at = self.osc_length as usize;
+                    if at < OSC_MAX {
+                        self.osc[at] = byte;
+                        self.osc_length += 1;
+                    } else {
+                        self.osc_overflow = 1;
+                    }
+                }
+            },
+            OSC_ESCAPE => {
+                self.escape = GROUND;
+                if byte == b'\\' {
+                    self.osc_done();
+                } else {
+                    self.escape = ESCAPE;
+                    self.escape_byte(byte, damage);
+                }
+            }
             STRING_ESCAPE => {
                 self.escape = GROUND;
                 if byte != b'\\' {
@@ -2759,7 +2974,7 @@ mod tests {
         assert!(column <= columns && row < rows, "cursor ({column}, {row}) in {columns}x{rows}");
         assert!(g.top < g.bottom || g.top == 0, "region {}..{}", g.top, g.bottom);
         assert!((g.bottom as usize) < rows);
-        assert!(g.escape <= DESIGNATE);
+        assert!(g.escape <= OSC_ESCAPE);
         for back in [0, 1, g.history_len() + 3] {
             for r in 0..rows {
                 let _ = g.shown_row_is_plain(back, r);
@@ -2891,5 +3106,74 @@ mod tests {
         write(&mut g, "kept\nb\nc");
         assert!(g.adopt(20, 2));
         assert_eq!((g.history_len(), g.shown_at(1, 0, 0)), (1, 'k'));
+    }
+
+    #[test]
+    fn titles_are_kept_cleaned_and_never_shown() {
+        // term-17: OSC 0 and 2, ended by BEL or ST, split anywhere.
+        let mut g = Grid::new(20, 3);
+        write(&mut g, "a\x1b]0;my build\x07b");
+        assert_eq!(g.take_title(), Some("my build"));
+        assert_eq!(g.take_title(), None, "once");
+        for (k, byte) in "\x1b]2;two parts\x1b\\".bytes().enumerate() {
+            g.write(byte, &mut |_| {});
+            if k == 3 {
+                assert_eq!(g.take_title(), None);
+            }
+        }
+        assert_eq!(g.take_title(), Some("two parts"));
+        // Nothing of it on the screen: "a" and "b" only.
+        assert_eq!(row_text(&g, 0).trim_end(), "ab");
+        // Controls and bidi controls out - a title cannot turn itself
+        // round ("\u{202E}gpj.exe" would show as "exe.jpg").
+        write(&mut g, "\x1b]0;x\u{202E}gpj.exe\u{2066}\u{2069}\u{200F}\u{85}\x08y\x07");
+        assert_eq!(g.take_title(), Some("xgpj.exey"));
+        let mut out = [0u8; TITLE_BYTES];
+        let n = clean_title(b"ok\xff\xfe!", &mut out);
+        assert_eq!(core::str::from_utf8(&out[..n]), Ok("ok\u{FFFD}\u{FFFD}!"), "each byte that is not UTF-8");
+        let n = clean_title("\u{202A}\u{202B}\u{202C}\u{202D}\u{2067}\u{2068}\u{200E}\u{61C}z".as_bytes(), &mut out);
+        assert_eq!(&out[..n], b"z");
+        // At most TITLE_CHARS; a string too long for the grid is cut.
+        let long = std::format!("\x1b]2;{}\x07", "\u{4E2D}".repeat(5000));
+        write(&mut g, &long);
+        assert_eq!(g.take_title().map(|t| t.chars().count()), Some(TITLE_CHARS));
+        // Cancelled (CAN), or another kind: nothing.
+        write(&mut g, "\x1b]0;no\x18\x1b]1;icon\x07\x1b]4;1;rgb:00/00/00\x07");
+        assert_eq!(g.take_title(), None);
+        // An ESC that is not ST drops the string and starts its sequence.
+        write(&mut g, "\x1b]0;lost\x1b[2J");
+        assert_eq!(g.take_title(), None);
+    }
+
+    #[test]
+    fn a_clipboard_request_is_kept_for_the_terminal_to_decide() {
+        // term-17: OSC 52, base64. The grid only reads it; the terminal
+        // decides (a setting, off unless allowed).
+        let mut g = Grid::new(20, 3);
+        write(&mut g, "\x1b]52;c;aGVsbG8gd29ybGQ=\x07");
+        assert_eq!(g.take_clipboard(), Some(ClipboardRequest::Set(b"hello world")));
+        assert_eq!(g.take_clipboard(), None);
+        write(&mut g, "\x1b]52;;bmV3bGluZQpybSAtcmYgfg==\x1b\\");
+        assert_eq!(g.take_clipboard(), Some(ClipboardRequest::Set(b"newline\nrm -rf ~")), "the bytes as they are: pasting is bracketed");
+        write(&mut g, "\x1b]52;c;?\x07");
+        assert_eq!(g.take_clipboard(), Some(ClipboardRequest::Query));
+        for bad in ["@@@@", "aGVsbG9", "aGVsbG8=x", "a===", "aGV=bG8=", "YQ=", "Y"] {
+            write(&mut g, &std::format!("\x1b]52;c;{bad}\x07"));
+            assert_eq!(g.take_clipboard(), Some(ClipboardRequest::Bad), "{bad:?}");
+        }
+        // Unpadded is taken.
+        write(&mut g, "\x1b]52;c;YWI\x07");
+        assert_eq!(g.take_clipboard(), Some(ClipboardRequest::Set(b"ab")));
+        // Too long: refused whole, never cut.
+        let big = std::format!("\x1b]52;c;{}\x07", "QUFB".repeat(OSC_MAX));
+        write(&mut g, &big);
+        assert_eq!(g.take_clipboard(), Some(ClipboardRequest::TooLong));
+        let just = std::format!("\x1b]52;c;{}\x07", "QUFB".repeat(OSC_CLIPBOARD_MAX / 3 + 1));
+        write(&mut g, &just);
+        assert_eq!(g.take_clipboard(), Some(ClipboardRequest::TooLong));
+        // A request left from a crashed program is not the new shell's.
+        write(&mut g, "\x1b]52;c;YQ==\x07");
+        g.reset(20, 3);
+        assert_eq!(g.take_clipboard(), None);
     }
 }
