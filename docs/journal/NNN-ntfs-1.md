@@ -57,7 +57,7 @@ J119 asks for other systems' disks: FAT, exFAT and ext4 were read; NTFS is Windo
 
 - `src/tests.rs`: run lists with signed places, outside the volume, empty runs; update sequences, whole and torn; LZNT1 literals and an overlapping reference, references before the start and past the room, a reference cut in half; times; errors.
 - `tests/volumes.rs` makes volumes with `mkntfs` and fills them through `ntfs-3g` (FUSE, no root), with ntfs-3g's own attributes and reparse data written through it (from Python's `os.setxattr`; no `setfattr` is installed):
-  - small, big, empty and sparse files, a name past ASCII, a tree 21 deep, 3000 names in one directory;
+  - small, big, empty and sparse files, a name past ASCII, a tree 21 deep, 3000 names in one directory (an index of three levels: ntfs-3g gives 3000 such names 187 index blocks, 11 of them inner ones that lead to others - counted from the raw blocks, not by the crate);
   - a hard link;
   - ntfs-3g links relative and absolute; Windows symbolic links relative and absolute; a junction;
   - 60 named streams on one file, so its attributes need an attribute list (checked with `ntfsinfo`);
@@ -129,7 +129,10 @@ J119 asks for other systems' disks: FAT, exFAT and ext4 were read; NTFS is Windo
 - `make ntfscheck`: `ntfs-check: 6099 checks, ntfs-3g's volumes read back as the tree put on them (clusters of 4 KiB, 512 bytes and 64 KiB), free clusters as ntfsinfo counts them`.
 - `python3 tools/coverage.py ntfs`: 90.9%, floor 90.
 - `cd fileserver && cargo test`: 101 passed, 2 of them new.
-- @@BOOTS@@
+- `make mnt64-test`: passed on its first run. After the FAT, exFAT and ext4 boots: `mnt-ntfs: read through a partition of type 0x07 - names in any case, an index of several levels, a link, a hard link, a compressed file - every change refused, the disk unchanged`. (It said "two levels" then; the index has three, so the words were mended, and nothing else.)
+- `make aarch64-mnt-test`: passed, the same line on AArch64.
+- `make boot64-test`, `make aarch64-test`: passed. touched-parts chose these, the two mnt tests, `ntfscheck` and `coverage` (ntfs 90.9%, fileserver 90.2%).
+- `tools/lanes-check.py`: OK. `tools/ready-check.py` finds only the stacked journals: this entry, ext4-1's and the three exfat ones, and lanes-1's and spawn-1's from the base.
 
 ## Not done
 
@@ -146,4 +149,4 @@ J119 asks for other systems' disks: FAT, exFAT and ext4 were read; NTFS is Windo
 
 - `cd ntfs && cargo test`: "4 passed" and "3 passed"; without ntfs-3g or FUSE the volume tests say so and pass.
 - `make ntfscheck`: ends with `ntfs-check: 6099 checks, ntfs-3g's volumes read back as the tree put on them`.
-- `make mnt64-test`: after the FAT, exFAT and ext4 boots, `mnt-ntfs: read through a partition of type 0x07 - names in any case, an index of two levels, a link, a hard link, a compressed file - every change refused, the disk unchanged`, then `mnt64-test passed`. `make aarch64-mnt-test`: the same on AArch64.
+- `make mnt64-test`: after the FAT, exFAT and ext4 boots, `mnt-ntfs: read through a partition of type 0x07 - names in any case, an index of several levels, a link, a hard link, a compressed file - every change refused, the disk unchanged`, then `mnt64-test passed`. `make aarch64-mnt-test`: the same on AArch64.

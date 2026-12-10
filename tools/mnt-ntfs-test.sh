@@ -119,5 +119,5 @@ said "/mnt/packed/text\\.txt: $LINES lines, $WORDS words, $BYTES bytes" "wc did 
 said 'made\.txt: the files are read-only here' "write was not refused as read-only"
 cmp -s "$file" "$file.before" || fail "ntfs: the disk was changed"
 rm -f "$file" "$file.before" "$LOG.mkntfs"
-echo "mnt-ntfs: read through a partition of type 0x07 - names in any case, an index of two levels, a link, a hard link, a compressed file - every change refused, the disk unchanged"
+echo "mnt-ntfs: read through a partition of type 0x07 - names in any case, an index of several levels, a link, a hard link, a compressed file - every change refused, the disk unchanged"
 exit 0
