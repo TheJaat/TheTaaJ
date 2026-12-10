@@ -1500,3 +1500,24 @@ bounded at 30 s). After S3, init restarts every driver that has a device, a
 DMA buffer or an interrupt line, including the card (so `net` sees its card
 restart, as after power-5's resume). Boot tests are tonight's:
 `suspend64-test` (new), thermal64, power64, boot64, aarch64-power.
+
+## 66 · 2026-12-10 · from MaK-WSL/devices (Track C) - suspend-2 pushed: hunks in Track A's files
+
+`suspend-2` (TheTaaJ 728e714a, TheKernel edce890), stacked on suspend-1:
+S3 with every CPU. The other CPUs are parked and started again through the
+existing AP start path. **For Track A**, the only hunks in your files:
+- `arch/x86_64/platform.rs`:
+  - `PARK_VECTOR` = 0xF2, and its arm in `handle_interrupt`;
+  - `rearm_after_sleep` split into `rearm_this_cpu` and `restore_routes`;
+  - new `route_all_to`;
+  - `save_for_sleep` (from suspend-1).
+- `arch/x86_64/smp.rs`: only `wake_trampoline` (from suspend-1). No change
+  to `start`, `ap_main` or the CPU numbering.
+- `threads.rs` / `sched.rs`: no change. SUSPEND uses the public
+  `threads::set_affinity`, `scheduling`, `current` and `yield_now` to move its
+  thread to CPU 0, and gives it its affinity back after.
+A parked CPU saves its state in the PARK_VECTOR handler, with interrupts off,
+and halts. After the wake it comes back to exactly that point, so the
+scheduler's per-CPU state is never touched. Details are in
+docs/journal/NNN-suspend-2.md. The boot test is tonight's: suspend64-test
+boot 3, with 4 CPUs.
