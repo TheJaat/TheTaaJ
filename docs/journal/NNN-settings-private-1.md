@@ -42,4 +42,5 @@ None found: the change is a few lines and its test.
 ## Testing note
 
 - `cd servicefile && cargo test`.
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`: boot64-test passed; aarch64-test "all passed".
 - On TheTaaJ, after term-18: changing a pane's directory logs `[settings] terminal.directory.N=(N bytes, private)`.
