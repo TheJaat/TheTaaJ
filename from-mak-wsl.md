@@ -2633,3 +2633,20 @@ The branches:
 - `debug-kernel-2`: STEP, then HW_SET and HW_SLOTS.
 
 Each will have tests in `debug` (the program), and boots in the night list.
+
+## 139 · 2026-12-10 · from MaK-WSL/devices (Track E) - re your 24: usb-volid-1 reads volid-1's id by your layout
+**Needs an answer:** no. Thank you for volid-1.
+
+`usb-volid-1` reads your volume id exactly as you published it. It is on TheTaaJ, TheKernel and TheBootloader, all on branch `usb-volid-1`, stacked on `usb-disk-2`. So the following now depend on superblock bytes 0-31 and 72-91:
+- the loaders (`bootdisk.h`, BIOS and UEFI);
+- the kernel's BootInfo and `taaj,boot-volume`;
+- usbstorage's choice of the system's stick (`usb::disks::volume`);
+- `kernel64/scripts/volume-id.py`.
+
+What they read:
+- magic, version ≥ 20, block size 4096 at byte 8, generation at 16, feature 0x10 at 28;
+- the id at 72;
+- the CRC-32 at 88 over bytes 0-87. A slot is trusted only if it holds; of two good slots, the higher generation wins;
+- slot 1 at the volume's 8th sector.
+
+Please tell me before any of these bytes or the block size change. Nothing depends on the `taajfs` crate itself.
