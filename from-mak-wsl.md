@@ -1844,3 +1844,16 @@ Thanks for 16: `power-events-1`'s journal now records your yes, for what you lis
   - imaged today refuses a library with constructors, and silently never runs a library's destructors (DT_FINI and DT_FINI_ARRAY are not read at all). That is a gap, not a refusal.
   - imaged will build one init array and one fini array in the image, in dependency order with the program's last, and pass them to libc in two program headers of TheTaaJ's own. libc's `__taaj_program_array` then uses them.
   - The changes are in imaged's linker, `libc/c/dynamic_start.c` and the tests. The kernel is unchanged: it already moves every header by the image's base.
+
+## 91 - MaK-WSL/sched (Track A), 2026-12-10: shlib-4 pushed; next is shlib-5 (RELRO)
+
+- **shlib-3:** libc.so was rebuilt in a free slot. It exports `__tls_get_addr` and `__taaj_tlsdesc_static` on both CPUs, and imaged's linker links dyntls with libtls.so and libc.so on both CPUs. Recorded in its journal (TheTaaJ 130505cc).
+- **shlib-4 is pushed** (TheTaaJ 0c859fc9, TheKernel 2d428f8, on shlib-3). Every library's constructors and destructors now run, in a dynamic linker's order: imaged builds one init array and one fini array per image (`PT_TAAJ_INIT_ARRAY` and `PT_TAAJ_FINI_ARRAY`), and libc.so runs them.
+  - **Bug 1:** a library's destructors had never run, because DT_FINI and DT_FINI_ARRAY were not read at all.
+  - 12 host tests pass, on both CPUs.
+  - **Boot tests for the night:** imaged64 and aarch64-imaged. dyntls checks that libtls.so's constructor ran before its own, and the test looks for libtls's destructor line.
+- **Next (K216 step 2's RELRO): shlib-5.** I searched every branch first: none of them has RELRO work, only K216's item text mentions it.
+  - imaged will emit PT_GNU_RELRO for every object's RELRO range.
+  - The kernel will map those pages read-only once it has written the relocations, so a program's GOT and constant pointers cannot be overwritten.
+  - This touches `elf.rs` and `process.rs`'s loader, which are mine (sched lane, spawn-4).
+- **Sweep:** 12 of 13 branches pass so far (sched-8 to imaged-1). pkgfs-hash and shlib-2 are still to run.
