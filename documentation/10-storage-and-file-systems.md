@@ -2198,7 +2198,7 @@ The analogy is close; real books just lack the checksum.
 
 `taajfs::partition::find_volume` (entry 236) looks for an MBR partition of type 0x7F first (the USB stick's layout, entry 145), and otherwise for a GPT partition of TaajFS's own type GUID, `63269D6B-DB35-4854-9CD8-787AF848B87B`, a random version-4 GUID made for it:
 
-`taajfs/src/partition.rs:168-186`
+`taajfs/src/partition.rs:181-199`
 
 ```rust
 pub fn find_partition_of(disk_sectors: u64, mbr_types: &[u8], gpt_types: &[[u8; 16]], read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
@@ -2379,7 +2379,21 @@ The tests cut a run of changes off after each of its writes. `make fatcheck` hol
 
 `make mnt64-test` now writes on `/mnt`. It runs `write`, `mkdir`, `cp` of 78,000 bytes, a `mv` across directories, a rename and an `rm`. Then, on the host, fsck.exfat must find the volume clean, its dirty flag clear, and every file as written. A second boot gives `mnt` a dirty volume, which it must serve read only.
 
-ext4 and NTFS, read only, are J119's next steps.
+### Since entry NNN: ext4, read
+
+Linux's disks, and many of its sticks, are ext4 (or ext2 and ext3, which it grew from). A crate of its own, `ext4`, reads them, for the same `mnt` (J119):
+- the **superblock**, and the features it says; an incompatible one it does not know is refused by name;
+- **group descriptors** and **inodes**, each checked against its checksum (CRC32C with metadata_csum, CRC16 for older descriptors), a failing one named with its block;
+- a file's blocks, from an **extent tree** of any depth or ext2's **direct and indirect** blocks, holes and unwritten extents reading as zeros; small files kept **inline** in the inode;
+- **directories**: linear, inline, or **hashed** (htree). A name in a hashed one is found through its index, by the volume's own hash (half-MD4, TEA or the legacy one), as Linux does;
+- **symbolic links**, fast (in the inode) and slow (in a block). The file service follows them itself, as it does on its own disk;
+- modes, owners, groups, link counts and times to the nanosecond, which FAT never had.
+
+A volume whose journal needs recovery is refused: what its blocks hold is not what was last written, and replaying a journal is writing. A volume that was not unmounted cleanly but has nothing to replay is read, and `mnt` says so.
+
+The tests make volumes with Linux's own `mkfs.ext4 -d` (no root needed) in seven shapes: ext4 as mkfs makes it, without checksums or 64bit, with inline data, with meta_bg and TEA's hash, with the legacy hash, ext3, and ext2. They read each back against the tree it was made from, and flip random bytes in small ones, which must give errors, never a panic. `make ext4check` runs them and `tools/ext4-check.sh`. `make mnt64-test` then boots a volume in a Linux partition (MBR type 0x83) and reads it at `/mnt`.
+
+NTFS, read only, is J119's next step.
 
 ### Read more
 
@@ -2388,6 +2402,7 @@ ext4 and NTFS, read only, are J119's next steps.
 - Entry NNN, exfat-1: exFAT, read only ([the journal's list](../docs/journal/README.md))
 - Entry NNN, exfat-2: exFAT at /mnt, read only ([the journal's list](../docs/journal/README.md))
 - Entry NNN, exfat-3: exFAT written ([the journal's list](../docs/journal/README.md))
+- Entry NNN, ext4-1: ext4, read only ([the journal's list](../docs/journal/README.md))
 
 ---
 

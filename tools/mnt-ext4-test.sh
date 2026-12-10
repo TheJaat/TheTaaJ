@@ -14,8 +14,8 @@
 # The volume: ext4 as mkfs.ext4 makes it (64bit, metadata_csum, extents,
 # a journal), 4 KiB blocks, with hello.txt, big.txt (3000 lines),
 # deep/a/b/c/bottom, many/ (3000 names, given a hash index by e2fsck -D),
-# a fast link (link -> hello.txt) and a slow one (longlink, to a file in a
-# directory whose name is too long for the inode to hold the target). Typed at the shell:
+# a fast link (link -> hello.txt) and a slow one (longlink, a target of 63
+# bytes, too long for the inode to hold). Typed at the shell:
 #
 #   ls /mnt
 #   cat /mnt/hello.txt
@@ -65,10 +65,12 @@ while [ $i -lt 3000 ]; do
     i=$((i + 1))
 done
 ln -s hello.txt "$TREE/link"
-LONG="a directory whose name is long enough that a link to it needs a block"
-mkdir "$TREE/$LONG"
-printf 'the far end of a slow link\n' > "$TREE/$LONG/far"
-ln -s "$LONG/far" "$TREE/longlink"
+# (A target of 60 bytes or more does not fit in the inode; each name in
+# it within the file protocol's 64 bytes.)
+LONG="first directory of a long target/second directory of it"
+mkdir -p "$TREE/$LONG"
+printf 'the far end of a slow link\n' > "$TREE/$LONG/farther"
+ln -s "$LONG/farther" "$TREE/longlink"
 
 VOLUME=$LOG.volume.img
 rm -f "$VOLUME"
