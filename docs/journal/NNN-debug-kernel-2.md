@@ -165,7 +165,11 @@ A watchpoint on the word `mov ss` loads does the same. This is CVE-2018-8897 (Ni
   - **The night list therefore includes** a KVM boot with `separate-tables`.
 - **A held-back watch hit is dropped, not reported:** a debugger's read watch on what a `mov ss` loads misses that one read on x86. stepcheck accepts both outcomes.
 - **The selftest runs in every boot,** so a hang in it (a stop never let go) stalls the boot. stepcheck's waits time out after 300 ticks each.
-- **Merging with RISC-V:** `rv-devices-2` carries a commit that adds `set_step` to the RISC-V `UserFrame` and the `step` argument to its `enter_user`, so the merge is mechanical. STEP and HW_SET answer UnknownCall there.
+- **Merging with RISC-V:** the prepared merge is `rv-devices-2-debug` (`rv-devices-2` with this branch merged in). It adds a no-op `set_step` to RISC-V's `UserFrame` and the `step` argument to its `enter_user`. STEP and HW_SET answer UnknownCall there.
+- **Merging with Track B's `j57-4`** (TheKernel 350f565): when the two meet in `debug.rs`, its rule must hold for this branch's STEP, HW_SET, `after_return` and `checkpoint` changes:
+  - `checkpoint` neither stops a thread nor keeps it stopped while the process must stop (a kill or an exec);
+  - `debug::call` is refused with `Interrupted` while the target is not Running, or while an exec is stopping its threads;
+  - for STEP, the same refusal, and a step under way while a kill or exec comes must not hold the thread.
 - **On AArch64** the kernel keeps only the first four breakpoints and four watchpoints, even where the CPU has more.
 
 ## Testing note
