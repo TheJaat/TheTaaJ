@@ -132,7 +132,10 @@ J119 asks for other systems' disks. After exFAT, the most common one TheTaaJ mee
 - `python3 tools/coverage.py ext4`: 87.9% of lines, floor 87.
 - `cd fileserver && cargo test`: 99 passed, 3 of them new (Ext4Store).
 - `cd taajfs && cargo test partition`: 15 passed, 1 new (find_linux).
-- @@BOOTS@@
+- `make mnt64-test`: passed (on its second run: Bug 4). After the FAT and exFAT boots, `mnt-ext4: read through a Linux partition - a hashed directory, a deep tree, fast and slow links - every change refused, the disk unchanged`.
+- `make aarch64-mnt-test`: passed, the same line on AArch64.
+- `make boot64-test`, `make aarch64-test`: passed. touched-parts chose these, the two mnt tests, `ext4check` and `coverage` (fileserver 90.6%, taajfs 95.2%, ext4 87.9%).
+- `tools/lanes-check.py`: OK. `tools/ready-check.py`: the Cargo.lock files of `fuzz` and `libc`, which reach the file service, needed `ext4` added (committed). Now it finds only the stacked journals: this entry, the three exfat ones, and lanes-1's and spawn-1's from the base.
 
 ## Not done
 
