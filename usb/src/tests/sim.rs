@@ -960,6 +960,8 @@ pub struct Disk {
     pub sector_size: u32,
     pub write_protected: bool,
     pub no_medium: bool,
+    /// Its unit serial number (VPD page 0x80); None: it refuses the page.
+    pub serial: Option<&'static [u8]>,
     /// It has a write cache, and knows SYNCHRONIZE CACHE; how many times
     /// it was told to empty it. Without one it calls the command invalid.
     pub cache: bool,
@@ -1001,7 +1003,7 @@ enum Phase {
 
 impl Disk {
     pub fn new(count: u64) -> Disk {
-        Disk { count, sector_size: 512, unit_attention: 1, ..Disk::default() }
+        Disk { count, sector_size: 512, unit_attention: 1, serial: Some(b"  TAAJ0001 "), ..Disk::default() }
     }
 
     fn csw(tag: u32, residue: usize, status: u8) -> Vec<u8> {
@@ -1038,6 +1040,14 @@ impl Disk {
         let mut write: Option<(u64, u64)> = None;
         let mut status = 0;
         match cdb[0] {
+            0x12 if cdb[1] & 1 != 0 => match (cdb[2], self.serial) {
+                (0x80, Some(serial)) => {
+                    let mut a = std::vec![0x00, 0x80, 0, serial.len() as u8];
+                    a.extend_from_slice(serial);
+                    data_in = Some((a, 0));
+                }
+                _ => status = self.fail(0x5, 0x24), // invalid field in the CDB
+            },
             0x12 => {
                 let mut a = std::vec![0x00, 0x80, 0x04, 0x02, 31, 0, 0, 0];
                 a.extend_from_slice(b"TaajSim Simulated stick 1.00");

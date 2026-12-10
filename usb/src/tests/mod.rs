@@ -516,7 +516,7 @@ fn hub_depth_is_the_route_strings_tiers() {
 }
 
 mod disks {
-    use crate::disks::{look_name, name, Names, NAMES};
+    use crate::disks::{choose, look_name, name, Choice, Identity, Names, NAMES};
 
     #[test]
     fn sticks_get_the_lowest_free_name_and_give_it_back_when_pulled_out() {
@@ -546,5 +546,39 @@ mod disks {
         assert_eq!(freed, (0..NAMES).collect::<std::vec::Vec<_>>());
         assert_eq!(names, Names::new());
         assert_eq!(name(NAMES - 1), "usb.disk.7");
+    }
+
+    fn stick(serial: &[u8], port: u8) -> Identity {
+        let mut id = Identity { vendor: 0x46F4, product: 0x0001, serial: [0; 32], serial_length: serial.len() as u8, port, route: 0 };
+        id.serial[..serial.len()].copy_from_slice(serial);
+        id
+    }
+
+    #[test]
+    fn the_system_stick_is_found_by_what_it_is_never_by_order() {
+        let a = stick(b"A1", 1);
+        let b = stick(b"B2", 2);
+        // One stick and nothing known: it.
+        assert_eq!(choose(&[None, Some(a)], None), Choice::Stick(1));
+        // Two and nothing to tell them by: neither - not the first found.
+        assert_eq!(choose(&[Some(a), Some(b)], None), Choice::Ambiguous);
+        // The one wanted, wherever it is found and whatever its order.
+        assert_eq!(choose(&[Some(b), Some(a)], Some(&a)), Choice::Stick(1));
+        assert_eq!(choose(&[Some(a), Some(b)], Some(&a)), Choice::Stick(0));
+        // Put back in another port: still it, by its serial number.
+        assert_eq!(choose(&[Some(b), Some(stick(b"A1", 5))], Some(&a)), Choice::Stick(1));
+        // Gone: nothing - not the other stick.
+        assert_eq!(choose(&[Some(b)], Some(&a)), Choice::Nothing);
+        assert_eq!(choose(&[], None), Choice::Nothing);
+        // Two of one make with one serial number: neither.
+        assert_eq!(choose(&[Some(a), Some(stick(b"A1", 3))], Some(&a)), Choice::Ambiguous);
+        // No serial number: told apart by the place.
+        let (p1, p2) = (stick(b"", 1), stick(b"", 2));
+        assert_eq!(choose(&[Some(p2), Some(p1)], Some(&p1)), Choice::Stick(1));
+        assert!(!p1.same_stick(&p2));
+        assert!(!p1.same_stick(&stick(b"X", 1)), "a serial number and none are not the same stick");
+        let mut other_make = a;
+        other_make.vendor = 0x1234;
+        assert!(!a.same_stick(&other_make));
     }
 }

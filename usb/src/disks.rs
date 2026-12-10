@@ -82,12 +82,69 @@ impl Names {
     }
 }
 
-/// What a request to a named stick is answered, by where the stick is.
+/// What tells one stick from another, for finding the system's disk
+/// again (after usbstorage or usb starts again, or the stick is put
+/// back) - never the order sticks are found in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
-    /// In, and answering.
-    In,
-    /// Pulled out: every request still to be answered gets "nothing in
-    /// the drive", then the channels are closed.
-    Gone,
+pub struct Identity {
+    pub vendor: u16,
+    pub product: u16,
+    /// The unit serial number (SCSI VPD 0x80), if it has one.
+    pub serial: [u8; crate::storage::SERIAL_MAX],
+    pub serial_length: u8,
+    /// Where it is: its root port and route - what tells sticks apart
+    /// when they have no serial number.
+    pub port: u8,
+    pub route: u32,
+}
+
+impl Identity {
+    pub fn has_serial(&self) -> bool {
+        self.serial_length > 0
+    }
+
+    /// The same stick: the same make and serial number - or, for sticks
+    /// without one, the same make in the same place.
+    pub fn same_stick(&self, other: &Identity) -> bool {
+        if (self.vendor, self.product) != (other.vendor, other.product) || self.has_serial() != other.has_serial() {
+            return false;
+        }
+        if self.has_serial() {
+            self.serial[..usize::from(self.serial_length)] == other.serial[..usize::from(other.serial_length)]
+        } else {
+            (self.port, self.route) == (other.port, other.route)
+        }
+    }
+}
+
+/// Which stick is the system's disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// This one (its index among those given).
+    Stick(usize),
+    /// None: no stick is it (or none is in).
+    Nothing,
+    /// None: more than one could be, and choosing one would be by order
+    /// - which could make the wrong stick the system's disk.
+    Ambiguous,
+}
+
+/// The system's disk among `sticks` (None: an empty place). `wanted`:
+/// the stick that was it before (this boot), if one was. A stick
+/// matching `wanted`, if exactly one does; with no `wanted`, the only
+/// stick, if there is only one. Two that match, or several and nothing
+/// to tell them by: none, said as ambiguous.
+pub fn choose(sticks: &[Option<Identity>], wanted: Option<&Identity>) -> Choice {
+    let mut found = None;
+    for (n, stick) in sticks.iter().enumerate() {
+        let Some(stick) = stick else { continue };
+        if wanted.is_some_and(|w| !w.same_stick(stick)) {
+            continue;
+        }
+        if found.is_some() {
+            return Choice::Ambiguous;
+        }
+        found = Some(n);
+    }
+    found.map_or(Choice::Nothing, Choice::Stick)
 }

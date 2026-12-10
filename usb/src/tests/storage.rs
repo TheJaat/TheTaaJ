@@ -51,8 +51,10 @@ fn a_stick_is_configured_named_and_sized() {
     assert_eq!(storage.sectors, 2048);
     assert!(storage.removable && !storage.read_only);
     // INQUIRY; TEST UNIT READY failing with "unit attention", REQUEST
-    // SENSE, TEST UNIT READY again; READ CAPACITY(10); MODE SENSE(6).
-    assert_eq!(disk(&sim).commands, [0x12, 0x00, 0x03, 0x00, 0x25, 0x1A]);
+    // SENSE, TEST UNIT READY again; READ CAPACITY(10); MODE SENSE(6);
+    // INQUIRY's unit serial number page.
+    assert_eq!(disk(&sim).commands, [0x12, 0x00, 0x03, 0x00, 0x25, 0x1A, 0x12]);
+    assert_eq!(&storage.serial[..usize::from(storage.serial_length)], b"TAAJ0001", "the padding trimmed");
     // Two bulk endpoints, OUT 0x02 at DCI 4 and IN 0x81 at DCI 3.
     let s = sim.0.borrow();
     assert!(s.commands.iter().any(|&(kind, _)| kind == trb::CONFIGURE_ENDPOINT));
