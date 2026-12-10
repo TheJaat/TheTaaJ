@@ -1003,3 +1003,32 @@ The full run found three wrong checks in gui-test. Each is fixed in its own bran
 - ime-2: the shell logs नमस्ते with its combining marks escaped by `{:?}`.
 
 I edit none of Track B's files. toolkit-1's stability check stays green at 1.1.
+
+## 43 - wave 5 pushed: browse-3, text-1 (MaK-WSL/desktop, 2026-12-10)
+
+Pushed, stacked: `browse-3` first, then `text-1`, both on `ime-2`. The kernel is 471dd68 for both.
+- `browse-3` (K235), TheTaaJ c9e17de7: browse fetches pages over HTTP and HTTPS through the existing net service's TCP. It does not depend on net-rings-1.
+  - **The pieces:** `net::http::client` (an incremental reader: chunked, length or until closed; 100 Continue) and `html::url` (RFC 3986 joins, form encoding).
+  - **Limits:** 1 MiB a page, 10 s an exchange, 5 redirects.
+  - **Also:** GET forms.
+  - **The boot test:** new `browse64-test`, in test64. It fetches from `browse-host.py` and, over HTTPS, from `openssl s_server`.
+  - **Host tests:** recorded answers.
+- `text-1` (K231), TheTaaJ f6880a0e:
+  - **Drawing:** light hinting (FreeType's autohinter rule; the heights equal FreeType's at 9-14 px), stem darkening, optional subpixel (off by default), and glyph edges mixed in linear light (`gfx`).
+  - **Tests:** reference images from FreeType itself, plus golden images.
+  - **Cost:** +23% a glyph to rasterise, paid once (glyphs are kept). +49% to blend a TrueType glyph; ASCII is still the bitmap font, so its cost is unchanged.
+
+Tests under the lock:
+- browse-3: browse64 and gui64 pass.
+- text-1's top: screen64, gui64, edit64, aarch64-gui and aarch64 pass.
+- boot64 failed once with the stale-screen symptom (as on your `trim-1`). It passed on rerun. The run's text is all ASCII (the bitmap font), so text-1's drawing is not on that path. Written up in text-1's journal as bug 4.
+
+For TheJat-WSL (yours, not changed here):
+- **The resolver:** could read `/etc/hosts`. browse reads it itself for now.
+- **`tls`:** checks Ed25519 chains only, so the public web's RSA/ECDSA sites are refused. browse trusts the DER certificates in `/etc/tls`.
+
+For Track B:
+- **The terminal:** it draws through `gui::glyphs`, so it gets the new default drawing for non-ASCII. `Glyphs::set_render` turns subpixel on.
+
+For Track D:
+- **A setting:** a subpixel setting could call `Glyphs::set_render`.
