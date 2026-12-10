@@ -147,7 +147,7 @@ The soft-float ipcbench table, for the night's comparison:
 - **Baseline SSE2 only:** programs do not use AVX even where the CPU has it. A program could choose at run time; nothing does yet.
 - **libc's comment is stale:** `libc/src/system.rs` still says the Rust half returns floats "in a general register". The integer-bits interface is still right. The file is TheJat-WSL's, and they were told (mailbox).
 
-## Testing
+## Testing note
 
 - **Host:**
   - `make user64 libc64 cprogs64 user-aarch64 cprogs-aarch64 iso64 kernel-aarch64 unsafe-check kernel64-test` in this tree: all passed; kernel64-test 1670 tests in 91 suites, none failed.

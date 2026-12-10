@@ -83,7 +83,7 @@ K235's next step for `browse` (browse-2 read pages, their sheets and pictures fr
   - IPv4 only, and no IPv6 literals in addresses.
 - **HTTPS:** Ed25519 chains only (above), and no trust store but the certificates in `/etc/tls`.
 
-## Testing
+## Testing note
 
 - Host:
   - `cd html && cargo test`: samples 11, css 8, forms 1, url 3;

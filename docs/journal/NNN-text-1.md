@@ -125,7 +125,7 @@ Laying a glyph on the screen, a 13 px glyph's coverage (8 x 13) a million times,
 - **The terminal's own drawing is Track B's:** it draws through `gui::glyphs`, so it has the new default; it is not changed here.
 - **Darkening is the same for every weight:** a bold font's strokes are darkened as a regular's.
 
-## Testing
+## Testing note
 
 - Host:
   - `cd ttf && cargo test`: 16 in the library; `ime_words` 1; `text_quality` 5.
