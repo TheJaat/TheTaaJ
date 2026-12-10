@@ -153,6 +153,16 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 
 - Every image imaged links carries a table of its objects (`PT_TAAJ_OBJECTS`): each object's name, base and own program headers. libc.so's `dl_iterate_phdr` reports the program and each library from it, as a dynamic linker does, so an unwinder finds a library's code and its PT_GNU_EH_FRAME. Journal NNN-shlib-6.
 
+### 3j. dlsym, dladdr and dlopen of what the image holds (shlib-7, 2026-12-10)
+
+- libc reads each object's own dynamic symbol table in place, through its headers in `PT_TAAJ_OBJECTS`: `.dynsym`, `.dynstr` and the GNU or System V hash table, as a dynamic linker does (`libc/src/symbols.rs`).
+- **`dlsym`:** RTLD_DEFAULT and dlopen(NULL)'s handle search every object in the image's order (the program, then its libraries breadth first). A library's handle searches it, then what it needs.
+  - An IFUNC's resolver is called.
+  - Thread-locals and RTLD_NEXT fail, saying so.
+- **`dladdr`:** an address's object, and its symbol or the nearest below it.
+- **`dlopen`:** gives a handle for an object the image holds, by its name or the last part of it. Nothing else can be loaded yet: loading a library into a running program is step 5's second half, and its design comes first.
+- A program linked whole keeps no symbols, so there `dlsym` finds nothing, as before. Journal NNN-shlib-7.
+
 ### 5a. The float ABI (with hardfloat-1, 2026-12-10)
 
 ELF has no field for how floating-point values are passed. A soft-float program and a hard-float library link, and then pass each other garbage. So:
