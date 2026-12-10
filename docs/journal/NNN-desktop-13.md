@@ -1,6 +1,6 @@
 # desktop-13: a wallpaper (K231)
 
-*Journal entry #NNN · MaK-WSL/desktop (Track F, 2026-12-10): K231's wallpaper. Stacked on `search-1`. Written while the machine's memory went to the kernel64-test sweeps, and built and host-tested after them. Boot tests: for the night (the user's rule since 2026-12-04: develop in the day, test at night).*
+*Journal entry #NNN · MaK-WSL/desktop (Track F, 2026-12-10): K231's wallpaper. Stacked on `search-1`. Boot tests: for the night (the user's rule since 2026-12-04: develop in the day, test at night).*
 
 ## What was missing
 
@@ -26,7 +26,7 @@ K231 (the looks) left a wallpaper for later (desktop-4's journal). The desk show
 
 ## Bugs
 
-None found yet. The code was written while builds were held for the sweeps' memory; the host tests and builds come after them (see the Testing note).
+None found. The code was written while builds were held for the sweeps' memory, and then built and host-tested at the first try (see the Testing note).
 
 ## Limits
 
@@ -39,9 +39,11 @@ None found yet. The code was written while builds were held for the sweeps' memo
 ## Testing note
 
 - **Host:**
-  - `cd gui && cargo test`: `gui::wallpaper`'s 4 tests (the same proportions show all of it; a wider picture loses its sides and a taller one its top and foot; nothing to show; each desk pixel reads inside what is shown), and the protocol's round trips with `Wallpaper` (1920 x 1080, and 0 x 0), with one side 0 or past SIZE_MAX refused both ways.
-  - `make idl`, `make idl-check`, and `cd protocols && cargo test` (`window_requests_are_gui_s`, 18 cases).
-  - `make user64` and `make unsafe-check`: run after the sweep.
+  - `cd gui && cargo test`: 167 + 4 passed, including `gui::wallpaper`'s 4 tests (the same proportions show all of it; a wider picture loses its sides and a taller one its top and foot; nothing to show; each desk pixel reads inside what is shown), and the protocol's round trips with `Wallpaper` (1920 x 1080, and 0 x 0), with one side 0 or past SIZE_MAX refused both ways.
+  - `make idl` (the generated `protocols/src/window.rs`, `window.h` and `docs/protocols/window.md`), `make idl-check`: passed.
+  - `cd protocols && cargo test`: 41 passed, `window_requests_are_gui_s` with its 18 cases among them.
+  - `make user64` and `make unsafe-check` (which builds the AArch64 programs too): passed. The display's new `unsafe` read has its SAFETY comment.
+  - `tools/lanes-check.py` passed; `tools/ready-check.py` gave only "want exactly one journal", as every stacked branch does.
 - **For the night:** gui-test's very last step, x86_64 only (the picture, `/www/look/tile.png`, is the web site's, which only that disk has):
   - Alt+Tab to the terminal (by number, round from calc), `view /www/look/tile.png`, then `w`, then `W` (view's key that takes the wallpaper away, added for this: `search` is not on the test disk).
   - Two screendumps of each state, since the frame may follow its log line. The best pair counts.
