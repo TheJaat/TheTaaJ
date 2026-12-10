@@ -31,6 +31,7 @@
 extern crate alloc;
 
 pub mod codec;
+pub mod keyfile;
 pub mod keys;
 pub mod x509;
 
@@ -203,11 +204,38 @@ pub struct ClientConfig {
 }
 
 pub struct ServerConfig {
-    /// Its certificates, DER, the leaf first, whose key is `seed`'s.
+    /// Its certificates, DER, the leaf first, whose public key is `key`'s.
     pub chain: Vec<Vec<u8>>,
-    /// The leaf's Ed25519 private key (RFC 8032's 32-byte seed).
-    pub seed: [u8; 32],
+    /// The leaf's private key.
+    pub key: ServerKey,
     pub random: [u8; SERVER_RANDOM],
+}
+
+/// A server's private key: what its CertificateVerify is signed with.
+#[derive(Clone)]
+pub enum ServerKey {
+    /// RFC 8032's 32-byte seed; signs with `ed25519`.
+    Ed25519([u8; 32]),
+    /// A P-256 scalar (1 to n - 1, big-endian); signs with
+    /// `ecdsa_secp256r1_sha256` (tls-3) - the certificates most clients
+    /// expect. `keyfile` reads one from PKCS #8 or SEC 1.
+    EcdsaP256([u8; 32]),
+}
+
+impl ServerKey {
+    /// The signature scheme it signs with.
+    fn scheme(&self) -> u16 {
+        match self {
+            ServerKey::Ed25519(_) => ED25519,
+            ServerKey::EcdsaP256(_) => ECDSA_P256_SHA256,
+        }
+    }
+
+    fn wipe(&mut self) {
+        match self {
+            ServerKey::Ed25519(key) | ServerKey::EcdsaP256(key) => keys::wipe(key),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,7 +279,7 @@ const NOT_ENCRYPTED: [u16; 8] = [SIGNATURE_ALGORITHMS, SUPPORTED_VERSIONS, KEY_S
 
 struct ServerSide {
     chain: Vec<Vec<u8>>,
-    seed: [u8; 32],
+    key: ServerKey,
     random: [u8; 32],
     secret: [u8; 32],
     /// The client's application traffic secret, once the server's
@@ -269,7 +297,7 @@ impl Drop for Side {
         match self {
             Side::Client(client) => keys::wipe(&mut client.secret),
             Side::Server(server) => {
-                keys::wipe(&mut server.seed);
+                server.key.wipe();
                 keys::wipe(&mut server.secret);
                 keys::wipe(&mut server.client_traffic);
             }
@@ -384,20 +412,28 @@ impl<S: Suite> Connection<S> {
 
     /// A server, waiting for a ClientHello. None if the chain's leaf is not
     /// a certificate whose key is `seed`'s.
-    pub fn server(config: ServerConfig) -> Option<Connection<S>> {
+    pub fn server(mut config: ServerConfig) -> Option<Connection<S>> {
         let leaf = x509::Certificate::parse(config.chain.first()?).ok()?;
-        if leaf.key != x509::PublicKey::Ed25519(S::ed25519_public(&config.seed)) || config.chain.iter().any(|der| der.is_empty() || der.len() >= 1 << 24) {
+        // The leaf's key must be the private key's: a server that signed
+        // with another would be refused by every client.
+        let public = match &config.key {
+            ServerKey::Ed25519(seed) => Some(x509::PublicKey::Ed25519(S::ed25519_public(seed))),
+            ServerKey::EcdsaP256(scalar) => crypto::ecdsa::public_p256(scalar).ok().map(x509::PublicKey::P256),
+        };
+        if public.as_ref() != Some(&leaf.key) || config.chain.iter().any(|der| der.is_empty() || der.len() >= 1 << 24) {
+            config.key.wipe();
             return None;
         }
         let mut random = config.random;
         let side = ServerSide {
             chain: config.chain,
-            seed: config.seed,
+            key: config.key.clone(),
             random: random[..32].try_into().ok()?,
             secret: random[32..].try_into().ok()?,
             client_traffic: [0; HASH],
         };
         keys::wipe(&mut random);
+        config.key.wipe();
         Some(Connection::new(Side::Server(side), State::WaitClientHello))
     }
 
@@ -1037,7 +1073,9 @@ impl<S: Suite> Connection<S> {
             }
             Ok(values)
         };
-        if !list16(find(SIGNATURE_ALGORITHMS))?.contains(&ED25519) {
+        // The scheme of the server's key must be one the client takes.
+        let Side::Server(server) = &self.side else { return Err(Alert::InternalError) };
+        if !list16(find(SIGNATURE_ALGORITHMS))?.contains(&server.key.scheme()) {
             return Err(Alert::HandshakeFailure);
         }
         if !list16(find(SUPPORTED_GROUPS))?.contains(&X25519) {
@@ -1110,9 +1148,16 @@ impl<S: Suite> Connection<S> {
         self.transcript.extend_from_slice(&certificate);
         flight.extend_from_slice(&certificate);
         let content = verify_content(b"TLS 1.3, server CertificateVerify", &self.transcript_hash());
-        let signature = S::ed25519_sign(&server.seed, &content);
+        let signature = match &server.key {
+            ServerKey::Ed25519(seed) => S::ed25519_sign(seed, &content).to_vec(),
+            ServerKey::EcdsaP256(scalar) => {
+                let hashed = crypto::sha2::sha256(&content);
+                let raw = S::ecdsa_p256_sign(scalar, &hashed, Digest::Sha256).map_err(|_| Alert::InternalError)?;
+                crypto::ecdsa::encode_der(&raw)
+            }
+        };
         let mut w = Writer::new();
-        w.u16(ED25519);
+        w.u16(server.key.scheme());
         w.vector(2, |w| w.bytes(&signature));
         let verify = message(CERTIFICATE_VERIFY, &w.bytes);
         self.transcript.extend_from_slice(&verify);
