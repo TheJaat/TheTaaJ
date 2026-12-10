@@ -57,3 +57,15 @@ The merged shell, term and init build for x86_64.
 
 - No work item names TERM or HUP. It is shell-7's gap: J120's `trap` (TheJat-WSL's item) now gets real signals at the keyboard, and K45's job control gets the hang-up. Rows to touch: none of MaK-WSL's.
 - **Track D:** the init.rs hunks are `stop_service` (two lines), the new `end_gently` after it, and `shut_down` (a deadline, and its kill and wait replaced by `end_gently`). They are self-contained, and away from the start order.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- The proposed `stop after` parser was written and host-tested in `servicefile` (its 11 tests pass, with new cases: 0, 10 and the default read, 31 and `soon` refused), then taken out of this branch: the diff is in the mailbox proposal.
+- `cargo build --release` of `shell`, `term` and `init`, for x86_64 and AArch64: clean.
+- **Boot tests: for the night** (the user's rule):
+  - **`power64-test`:** pc-off sets `trap 'write termsaved on-term; exit' TERM`, then `poweroff`. It checks `[init] shell ended on SIGTERM, in N ms`, and that `termsaved` holds `on-term` on the disk afterwards (`tfstool get`). Its other checks (the disk shut down before blk is stopped, the services stopped in order) see whether the graces changed anything.
+  - **`gui64-test` and `aarch64-gui-test`:** in tab 2's last pane, `trap 'notify hup in the pane' HUP` and `forever`, then Ctrl+Shift+W. They check `the terminal is gone: SIGHUP to the foreground job (1 programs)`, `a hang-up: HUP's trap ran`, and the notification `hup in the pane`.
+  - **`boot64-test` and `aarch64-test`:** `service stop dev` (EXPECT_SERVICE) now goes through SIGTERM; dev does not catch it and ends at once.
+  - **`kill64-test`, `stall64-test`, `nvme64-test`, `ahci64-test`, `usb64-test`, `net64-test`:** their watchdog restarts (`ended with code -1001`) must be unchanged.
