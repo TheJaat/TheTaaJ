@@ -304,6 +304,12 @@ struct Shell {
     redirection: RefCell<Redirection>,
     /// Everything the shell has running: see `Job`.
     jobs: RefCell<Vec<Job>>,
+    /// The group of processes the line being run starts its programs in
+    /// (K100, sched-20): one per job, made beside the shell in its
+    /// session's group, so a job of many busy programs gets one share,
+    /// as one program would. None between lines, or if it could not be
+    /// made (the programs then start in a group each, as init gives).
+    job_group: Cell<Option<Handle>>,
     /// Whether the line being run has failed: a program that ended with
     /// a code other than 0 (or was killed), a command that is not
     /// there, a directory `cd` could not go to. Cleared as each line
@@ -1980,7 +1986,7 @@ impl Shell {
                 }
             },
         };
-        let mut handles = [0u64; 5];
+        let mut handles = [0u64; 6];
         let mut count = 0;
         // SCREEN brings no handle: it says what the output is.
         let mut flags = if on_screen && stdout.is_some() { abi::startup::SCREEN as u8 } else { 0 };
@@ -2008,6 +2014,15 @@ impl Shell {
                 flags |= flag as u8;
             }
         }
+        // The job's group (K100, abi::init::GROUP): a copy for each
+        // program, after the flags' handles. Without one, init gives the
+        // program a group of its own.
+        let mut group_kind = 0;
+        if let Some(copy) = self.job_group.get().and_then(|group| taaj::duplicate(group, taaj::rights::DUPLICATE | taaj::rights::TRANSFER).ok()) {
+            handles[count] = copy;
+            count += 1;
+            group_kind = abi::init::GROUP;
+        }
         let handles = &handles[..count];
         // A copy: the borrow of the directory must not last while the
         // program runs.
@@ -2019,7 +2034,7 @@ impl Shell {
         let request = abi::init::Run {
             // The programs it runs may write the kernel's log too (K111):
             // the window programs say what they do there.
-            kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN }) | abi::init::LOG,
+            kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN }) | abi::init::LOG | group_kind,
             flags,
             name,
             directory: &directory,
@@ -2754,6 +2769,15 @@ impl Shell {
         }
         self.failed.set(false);
         self.status.set(0);
+        // The job's group (K100): made for the outermost line only - a
+        // subshell's or a function's commands are the same job.
+        let job_group = match self.job_group.get() {
+            None => taaj::sched_group_create(None).ok(),
+            Some(_) => None,
+        };
+        if job_group.is_some() {
+            self.job_group.set(job_group);
+        }
         match line.as_slice() {
             // A subshell, `( ... )`: the language, here.
             [only] if let Some(copy) = &only.here => {
@@ -2763,6 +2787,12 @@ impl Shell {
             }
             [only] => self.run_words(&only.words),
             several => self.run_pipeline(several),
+        }
+        // Its programs hold the group now; the shell lets go of its own
+        // handle (a background job's group lives as long as they do).
+        if let Some(group) = job_group {
+            self.job_group.set(None);
+            let _ = taaj::close(group);
         }
         let status = self.outcome();
         match self.restore(saved) {
@@ -3139,6 +3169,7 @@ fn main() -> i64 {
         redirection: RefCell::new(Redirection::default()),
         jobs: RefCell::new(Vec::new()),
         failed: Cell::new(false),
+        job_group: Cell::new(None),
         status: Cell::new(0),
         timings: RefCell::new(Vec::new()),
         copies: Cell::new(0),

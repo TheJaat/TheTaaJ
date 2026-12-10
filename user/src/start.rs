@@ -90,9 +90,19 @@ pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, Str
         flags |= abi::startup::STDIN;
         handles.push(input);
     }
+    // Its group of processes (K100, abi::init::GROUP): a new one beside
+    // this program, in this program's group - so a program started here
+    // shares its starter's share (a service's helper the service's, a
+    // job's the job's), though init starts it. Without one, init would
+    // put it among the sessions.
+    let mut group = 0;
+    if let Ok(made) = crate::sched_group_create(None) {
+        handles.push(made);
+        group = abi::init::GROUP;
+    }
     let request = abi::init::Run {
         // The kernel's log (K111): passed on only if this program may.
-        kind: abi::init::IMAGE | abi::init::REPLY | if crate::may_log() && !given.no_log { abi::init::LOG } else { 0 },
+        kind: abi::init::IMAGE | abi::init::REPLY | group | if crate::may_log() && !given.no_log { abi::init::LOG } else { 0 },
         flags: flags as u8,
         name,
         directory: "",
