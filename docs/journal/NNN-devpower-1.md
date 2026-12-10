@@ -60,16 +60,16 @@ Leaving D3hot takes 10 ms, and resets the function unless its No_Soft_Reset bit 
 
 1. **The audio test would have failed on my own message** (found while writing the check). The first wording, "the card cannot be put to sleep", matched audio-test's `would not|cannot|did not|not all` check for driver failures. A card without power management is not a failure, so the line now reads "has no power state to go to".
 
-## Testing note
-
-**Boot tests: for the night:**
-
-1. `make audio64-test`. It now waits for the driver's idle line first. Then it checks one of two outcomes: the card went to D3hot and the first beep woke it (both changes logged by the kernel), or it has no power management. Everything after that plays as before, byte for byte. Whether QEMU's `intel-hda` has the capability is one of the things the log will show.
-2. `make suspend64-test` (S3 now puts the endpoints in D3hot), `make hibernate64-test`, `make power64-test`.
-
 ## What is still missing
 
 - **ACPI's `_PS0`/`_PS3`** for devices that the firmware powers. It needs each PCI function matched to its namespace device (`_ADR`).
 - **D3cold** (power removed through `_PR3`).
 - **Wake events:** PME and `_PRW` on real hardware.
 - **Other drivers' idle power:** the network cards, USB controllers and disks, each in its own driver, one at a time.
+
+## Testing note
+
+**Boot tests: for the night:**
+
+1. `make audio64-test`. It now waits for the driver's idle line first. Then it checks one of two outcomes: the card went to D3hot and the first beep woke it (both changes logged by the kernel), or it has no power management. Everything after that plays as before, byte for byte. Whether QEMU's `intel-hda` has the capability is one of the things the log will show.
+2. `make suspend64-test` (S3 now puts the endpoints in D3hot), `make hibernate64-test`, `make power64-test`.
