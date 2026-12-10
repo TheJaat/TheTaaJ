@@ -53,6 +53,12 @@ K245 asked for hibernation: the machine's memory written to the disk, the power 
 - A key from a TPM instead of a passphrase.
 - AArch64: the same snapshot, once its direct map and page size are checked for it.
 
+**Found by the kernel64-test sweep (Track C, 2026-12-10): the file service's test did not compile.**
+- **Evidence:** `make kernel64-test` stopped at `error[E0063]: missing field 'wakeups' in initializer of 'abi::ProcessEntry'` (fileserver's lib test).
+- **Cause:** this branch's kernel has power-2's `ProcessEntry::wakeups`, but its TheTaaJ was not stacked on power-2, so it lacked power-2's matching test line.
+- **Fix:** that one test-only line (power-2's 475f4cf0f; TheJat-WSL's file, their yes in mailbox 63).
+- **Proof:** the sweep's rerun of this branch.
+
 ## Testing note
 
 `hibernate64-test`: two boots, about two minutes; it writes as much as the machine uses (about 34 MiB) to its own 256 MiB test disk in `build/`. `hibernate` refuses any disk without `hibernate-test` on it.
