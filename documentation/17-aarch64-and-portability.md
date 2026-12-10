@@ -864,10 +864,10 @@ On every `make run-aarch64` boot with a controller, the test script requires:
 [timer] the CPU's own: counts at 62500000 Hz, interrupt 27, 100 ticks a second
 [selftest] timer: 10 interrupts in 99 ms (expected 100)
 [selftest] interrupts: 5 taken with a known value in each of 28 registers, none changed
-[selftest] interrupts masked for 35 ms: no tick arrived; unmasked: 3 counted at once
+[selftest] interrupts masked for 35 ms: no tick arrived; unmasked: 4 counted at once, 36 ms after masking
 ```
 
-(the script accepts 90 to 299 ms and 3 to 9 counted). `make run-aarch64 RUN_A64="-M virt,gic-version=3"` prints `GIC version 3` instead.
+(the script accepts 90 to 299 ms and 3 to 9 counted quietly; after a host stall, owed interrupts come together, so 70 to 89 ms, or more ticks - never more than the periods that passed, which the kernel measures and prints - pass with a note "host stall suspected": `timer_selftests` in `aarch64-test.sh`). `make run-aarch64 RUN_A64="-M virt,gic-version=3"` prints `GIC version 3` instead.
 
 Host tests: `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu gic` (15 tests in `gic.rs`, among them `the_next_deadline_does_not_drift_and_does_not_pile_up` and `an_acknowledgement_is_an_interrupt_or_nothing`, plus device-tree tests with "gic" in their names).
 

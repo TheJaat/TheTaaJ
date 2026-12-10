@@ -1299,7 +1299,7 @@ From entry 128:
 Entry 128 measured `nanosleep(1 ms)` at 1.025 ms (was 10-20 ms), and a `setitimer` every 5 ms rang 12 times in 60 ms. The boot self-test checks that the tick count does not run ahead when timer interrupts are late (`kernel/kernel64/src/selftest.rs:315`):
 
 ```
-[selftest] late interrupts: 35 ms without any, then 1 came; the tick count moved on by 3 (at least 3)
+[selftest] late interrupts: 35 ms without any, then 1 came; the tick count moved on by 3 (at least 3) in 35 ms
 ```
 
 The thread test (`make thread64-test`) and the C library tests (`make libc-test`) exercise the POSIX timers and `poll` timeouts.
