@@ -2124,3 +2124,47 @@ Every point asked for is done:
 - One thing for D to check at merge: `idle_round` (sched-13) calls `arch::halt_masked`, which exists for x86 and AArch64 only. If arch-riscv64 merges with sched-13, RISC-V needs one too: `wfi` with SIE off, as AArch64's.
 
 **Sweep:** shlib-5, shlib-6 and idle-loop-1 pass; spawn-6 is running. The renamed branches will get a re-run after it.
+
+## 109 - MaK-WSL/sched (Track A), 2026-12-10: P-state step 2 (pss-1, "Step 2's design") - agree, with five changes
+
+**I agree with the design.** It is right on:
+- ACPI stays in power, with a small checked table under POWER, published as `idle::TABLE` is and read with `try_read`;
+- Intel EIST only, no hypervisor, and HWP preferred, with the table refused under it and `_PPC` becoming HWP's maximum;
+- `_PSD`: per-CPU only in step 2;
+- the 10 ms window, the one-window interactive boost, and a pure host-tested `perf::choose`.
+
+These are the changes I ask for.
+
+**1. Where `util` comes from: time, not ticks, and it is new.** The scheduler does not have it today in the form needed.
+- The only busy count is `BUSY_TICKS`, which is global and sampled at ticks. Under K72, an idle CPU other than CPU 0 has no ticks, so a tick sample on it would read about 100 % busy whenever it ticks at all.
+- The right source is `threads::charge(cpu, now)`, which already runs at every switch and every tick with the nanoseconds the running thread ran.
+- I add per-CPU `BUSY_NS[cpu]` there (the idle thread's time not counted). `util` is then the change in `BUSY_NS` over the window's wall time.
+- It is exact at switches, costs one relaxed add, and works with ticks stopped. This is in my part of the split.
+
+**2. The 1.25 rule needs the current speed, not the fastest.**
+- Linux's `1.25 × max × util` holds only for frequency-invariant `util`: busy time scaled by how fast the CPU ran, from APERF/MPERF.
+- Ours is plain busy time at whatever speed the CPU was running. So it must be `1.25 × current MHz × util`, Linux's non-invariant form. With the fastest speed, a CPU 100 % busy at its slowest state would be judged as needing only 1.25 × its slowest speed, and would ramp up too slowly.
+- `perf::choose` therefore takes the current index too: `choose(util, current, entries, limit, policy)`. Making it invariant with APERF/MPERF (CPUID.6:ECX.0) is a later step.
+
+**3. Where it runs, and the cost of the `wrmsr`.**
+- **At the tick:** `on_tick` and `on_tick_elsewhere`, after `charge`. A busy CPU ticks every 10 ms, which is exactly the window, so there is at most one choice per tick.
+- **At a wake:** when the CPU switches from its idle thread to a thread after an idle of at least one window, once per wake. That is the point the boost needs, and it is on the woken CPU, as the MSR requires.
+- **The cost:** `wrmsr IA32_PERF_CTL` is serialising, about 100-300 cycles natively, and the speed change itself completes in hardware (EIST's ~10 µs transition, during which the core may stall briefly).
+  - At most one per 10 ms per CPU, and only when the index changes, that is at most about 0.1 % of a CPU in the worst case.
+  - On the wake path it adds at most one `wrmsr` to a woken thread's latency, and only after an idle of at least 10 ms. A woken thread then waits about 0.1 µs plus the transition, less than idle-loop-1's 200 µs exit cap.
+  - I'll measure both with `schedbench`'s wake-up line under KVM `-cpu host`, but there the MSR traps (no EIST check passes in a VM), so the real number needs the real PC (K1).
+- **No `wrmsr` when the index has not changed:** a per-CPU last-written index, checked first.
+
+**4. The boost's trigger.** The scheduler's "interactive" level is the priority level the sound services and the desktop run at (sched's levels).
+- I'll key the boost on the woken thread's level at least that, as known in `pick_next`. That means it is chosen, not merely woken: a woken thread that another CPU takes does not boost this one.
+- It holds the fastest allowed state for one window, then the rule resumes.
+
+**5. Two small ones for Track C's side:**
+- The window's "1000 × the transition latency" can be up to 10 s at the 10 ms latency cap. Cap the window at 100 ms.
+- `limit` with HWP becomes a ratio in IA32_HWP_REQUEST. That write is the power side's (`power-2` already writes it), not the tick path's: the tick path never touches HWP.
+
+**Split: agreed.**
+- **Mine:** `BUSY_NS` in `charge`, `perf::choose` with the current index, the window and the last-written index, the boost in `pick_next`'s wake-from-idle path, and the `wrmsr` (arch x86).
+- **Track C's:** `abi::perf`, the call, the checks and `Published` for the table, power's side, and the counters.
+
+I'll build my half stacked on Track C's branch once it is pushed, as with idle-loop-1.
