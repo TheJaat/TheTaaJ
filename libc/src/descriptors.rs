@@ -1171,6 +1171,8 @@ fn lock_request<T>(fd: c_int, size: bool, ask: impl FnOnce(taaj::Handle, u64, u6
         // The descriptor closed while it waited.
         FileError::Unreachable(Error::PeerClosed) => EBADF,
         FileError::Refused(taaj::files::Status::BadRequest) => EINVAL,
+        // A write lock on a file open only to read (POSIX's EBADF).
+        FileError::Refused(taaj::files::Status::ReadOnly) => EBADF,
         error => reason(error),
     })
 }

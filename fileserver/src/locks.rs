@@ -161,6 +161,11 @@ impl Locks {
                     return Err(Status::BadRequest);
                 }
                 let want = Lock { owner: node, family: Family::Record, write: kind == lock::WRITE, start, end };
+                // A write lock needs the file open to write, as POSIX
+                // says (EBADF); flock's do not.
+                if want.write && request.number != lock::GET && nodes.get(node).is_some_and(|open| open.access == crate::Access::ReadOnly) {
+                    return Err(Status::ReadOnly);
+                }
                 match request.number {
                     lock::GET if kind == lock::UNLOCK => Err(Status::BadRequest),
                     lock::GET => {
@@ -526,5 +531,13 @@ mod tests {
         assert_eq!(set(&mut locks, &nodes, x, lock::SET, 7, 0, 1).1, Some(Status::BadRequest));
         assert_eq!(set(&mut locks, &nodes, x, lock::SET, lock::WRITE, u64::MAX, 2).1, Some(Status::BadRequest), "a range past u64");
         assert_eq!(flock(&mut locks, &nodes, x, flock::SHARED | flock::EXCLUSIVE).1, Some(Status::BadRequest));
+        // Open only to read: a read lock, not a write lock; flock's either.
+        let mut message = [0u8; MESSAGE_MAX];
+        let length = Request::new(protocol::OPEN, "b", protocol::open::READ).encode(&mut message).unwrap();
+        let (_, reader) = nodes.open(&mut store, ROOT, &message[..length], &mut reply);
+        let reader = reader.expect("opened");
+        assert_eq!(set(&mut locks, &nodes, reader, lock::SET, lock::READ, 0, 1).1, OK);
+        assert_eq!(set(&mut locks, &nodes, reader, lock::SET, lock::WRITE, 0, 1).1, Some(Status::ReadOnly));
+        assert_eq!(flock(&mut locks, &nodes, reader, flock::EXCLUSIVE).1, OK);
     }
 }

@@ -1406,8 +1406,11 @@ static void for_llvm(void)
     /* dup2 and fcntl. */
     char c = 0;
     check(fd >= 0 && dup2(fd, 20) == 20 && read(20, &c, 1) == 1 && c == 'H', "dup2, and reading the copy");
-    check(fcntl(20, F_GETFL) == O_RDONLY && fcntl(20, F_SETLK, &(struct flock){0}) == -1 && errno == ENOLCK,
-          "fcntl: the flags, and no locks");
+    errno = 0;
+    check(fcntl(20, F_GETFL) == O_RDONLY && fcntl(20, F_SETLK, &(struct flock){.l_type = F_RDLCK}) == 0
+              && fcntl(20, F_SETLK, &(struct flock){.l_type = F_WRLCK}) == -1 && errno == EBADF
+              && fcntl(20, F_SETLK, &(struct flock){.l_type = F_UNLCK}) == 0,
+          "fcntl: the flags; a read lock on a file open to read, not a write lock (EBADF)");
     close(20);
 
     /* A file mapped: a copy of its bytes. */
@@ -1674,6 +1677,8 @@ static int lock_child(const char *what)
             write(1, "h", 1);
         if (record(fd, F_SETLKW, F_WRLCK, 0, 1, NULL) == 0)
             write(1, "w", 1);
+        else if (errno == EDEADLK)
+            write(1, "d", 1);
         return 0;
     }
     if (strcmp(what, "hold") == 0) {
@@ -1795,15 +1800,21 @@ static void locks(void)
         check(record(other, F_SETLK, F_WRLCK, 0, 1, NULL) == 0, "deadlock: the parent holds byte 0");
         said = 0;
         check(read(output, &said, 1) == 1 && said == 'h', "deadlock: the child holds byte 1");
-        nanosleep(&wait, NULL); /* the child waits for byte 0 meanwhile */
+        nanosleep(&wait, NULL); /* the child asks for byte 0 meanwhile */
+        /* Each now waits for the other: whichever asked second is
+         * refused (EDEADLK) - the parent, if the child already waits;
+         * else the child, which then ends, and the parent has byte 1. */
         errno = 0;
-        check(record(other, F_SETLKW, F_WRLCK, 1, 1, NULL) == -1 && errno == EDEADLK,
-              "deadlock: waiting for the child's byte, which waits for this one: EDEADLK");
-        check(record(other, F_SETLK, F_UNLCK, 0, 1, NULL) == 0, "the parent lets byte 0 go");
+        int mine = record(other, F_SETLKW, F_WRLCK, 1, 1, NULL);
+        int refused_here = mine == -1 && errno == EDEADLK;
+        if (refused_here)
+            record(other, F_SETLK, F_UNLCK, 0, 1, NULL);
         said = 0;
-        check(read(output, &said, 1) == 1 && said == 'w', "deadlock: and the child has it");
+        check(read(output, &said, 1) == 1 && ((refused_here && said == 'w') || (mine == 0 && said == 'd')),
+              "deadlock: of two programs each waiting for the other, one is refused (EDEADLK) and the other has its lock");
         waitpid(child, &status, 0);
         close(output);
+        check(record(other, F_SETLK, F_UNLCK, 0, 0, NULL) == 0, "the parent lets go of everything");
 
         child = start_lock_child("hold", &output);
         said = 0;
