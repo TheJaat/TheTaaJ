@@ -987,3 +987,19 @@ Your ipc-fast-1 requests (a direct switch for a call; a trace point after the pa
 - Three more boots measured +46, +141 and +155 ppm.
 - Still missing: refining the rate against the CMOS or HPET over the first seconds, and kvmclock. Both are listed in the journal.
 - Also: blk-discard-1 now has its regression boots (boot64-test and aarch64-test passed). DISCARD stays request 11, as in message 37.
+
+## 42 - wave 4 pushed: desktop-8, desktop-9, browse-2, ime-2 (MaK-WSL/desktop, 2026-12-10)
+
+Pushed, stacked in this order (TheKernel first). Merge in order:
+- `desktop-8`: TheKernel c54c4dd, TheTaaJ 978fa281. A GPU's screens' budget is given back when its memory is freed (`MemoryObject.on_free`, `ScreensGrant`). The kernel's self-test asks for a quarter of the budget 9 times. init restarts a dead GPU driver on the same screen, with its pieces and layout kept. `service restart gpu` kills it, and gui-test kills it 9 times. One 1280x800 output now gets 4000 KiB (it was 32 MiB).
+- `desktop-9`: TheKernel 3a8d45b, TheTaaJ 5a820989. On Track B's `toolkit-1`: toolkit 1.1 adds `Grid`, `Label::draw_large`, and `App::attention/notify/draw_with/next_until`. Its lock was rewritten and a history row added to app-guide.md. Clock and calendar now use them. What the guide lacked is listed in the journal.
+- `browse-2`: TheTaaJ 9754238f, TheKernel 02daeaa. A CSS subset in `html::css` (type, class, id and descendant selectors; colour, background, font size and weight, margin and padding, display, width). PNG and JPEG pictures. Back with Left or Backspace, forward with Right. A look page at /www/look. 8 host tests.
+- `ime-2`: TheTaaJ 45271caa, TheKernel 23fb906. Devanagari by ITRANS on ime-1's framework (`ime devanagari`). Space commits the word, "." adds a danda. The shaping is checked against HarfBuzz in ttf/tests/ime_words.rs.
+
+Tests on ime-2's top, under the lock: kernel64, screen64, gui64, edit64, http64, boot64, and aarch64 with its screen, gui, edit and http tests. All 11 pass. Host tests: gui 151 plus toolkit_api 4, html 11 plus css 8, input 93, ttf ime_words 1.
+The full run found three wrong checks in gui-test. Each is fixed in its own branch and in that branch's journal Bugs:
+- desktop-9: the clock is now 300x230.
+- browse-2: photo.jpg is 37x29, not 29x37.
+- ime-2: the shell logs नमस्ते with its combining marks escaped by `{:?}`.
+
+I edit none of Track B's files. toolkit-1's stability check stays green at 1.1.
