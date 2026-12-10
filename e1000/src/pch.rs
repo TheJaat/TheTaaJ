@@ -188,6 +188,17 @@ pub enum Refusal {
     /// writing the bit and a new checksum into the NVM. Never written
     /// here: refused, and reported.
     ChecksumNeverMade(u16),
+    /// The ME blocks the PHY's reset, where Linux needs one to reach it
+    /// ("Required LANPHYPC toggle blocked by ME", "ME blocked access to
+    /// PHY after reset").
+    PhyBlocked,
+    /// The PHY does not answer, after SMBus forced and LANPHYPC toggled.
+    PhyUnreachable,
+    /// The ME did not finish undoing ULP in 2.5 s (only noted: Linux
+    /// warns and goes on).
+    Ulp,
+    /// The NVM's PHY configuration names a page this driver cannot reach.
+    PhyPage(u32),
 }
 
 impl core::fmt::Display for Refusal {
@@ -199,6 +210,10 @@ impl core::fmt::Display for Refusal {
             Refusal::FlashError => write!(f, "reading its NVM from the flash failed - not driven"),
             Refusal::NoValidBank => write!(f, "NVM rule \"no bank\": neither bank's signature word (0x13) says valid - not driven"),
             Refusal::Checksum(sum) => write!(f, "NVM rule \"checksum\": words 0-0x3f add up to {sum:#06x}, not {NVM_SUM:#06x} - not driven, the NVM left as it is"),
+            Refusal::PhyBlocked => write!(f, "the Management Engine blocks the PHY's reset - not forced, not driven"),
+            Refusal::PhyUnreachable => write!(f, "its PHY does not answer, after SMBus mode and a LANPHYPC power cycle - not driven"),
+            Refusal::Ulp => write!(f, "the Management Engine did not take the PHY out of ULP in 2.5 s"),
+            Refusal::PhyPage(page) => write!(f, "its NVM configures PHY page {page}, which this driver cannot reach - not driven"),
             Refusal::ChecksumNeverMade(sum) => write!(f, "NVM rule \"valid bit\": NVM_COMPAT says the checksum was never made, and words 0-0x3f add up to {sum:#06x}, not {NVM_SUM:#06x}; Linux would write the NVM to fix that, this driver never does - not driven, please report it"),
         }
     }
@@ -519,6 +534,524 @@ impl Phy {
     /// `e1000_write_phy_reg_hv_locked`.
     pub fn write<B: Bus>(&mut self, flag: &mut SwFlag<'_, B>, offset: u32, data: u16) -> Result<(), PhyError> {
         self.hv(flag, offset, Some(data)).map(|_| ())
+    }
+}
+
+/// The MAC's registers step 2 uses besides those above (Linux's
+/// `regs.h`, `defines.h`, `ich8lan.h`).
+pub mod mac {
+    pub const CTRL: usize = 0x00000;
+    pub const CTRL_LANPHYPC_OVERRIDE: u32 = 1 << 16;
+    pub const CTRL_LANPHYPC_VALUE: u32 = 1 << 17;
+    pub const CTRL_PHY_RST: u32 = 1 << 31;
+    pub const STATUS: usize = 0x00008;
+    pub const STATUS_LAN_INIT_DONE: u32 = 0x0200;
+    pub const STATUS_PHYRA: u32 = 0x0400;
+    pub const CTRL_EXT: usize = 0x00018;
+    pub const CTRL_EXT_LPCD: u32 = 0x0004;
+    pub const CTRL_EXT_FORCE_SMBUS: u32 = 0x0800;
+    pub const FEXTNVM: usize = 0x00028;
+    pub const FEXTNVM_SW_CONFIG_ICH8M: u32 = 1 << 27;
+    pub const FEXTNVM3: usize = 0x0003C;
+    pub const FEXTNVM3_PHY_CFG_COUNTER_MASK: u32 = 0x0C00_0000;
+    pub const FEXTNVM3_PHY_CFG_COUNTER_50MSEC: u32 = 0x0800_0000;
+    pub const FEXTNVM7: usize = 0x000E4;
+    pub const FEXTNVM7_DISABLE_SMB_PERST: u32 = 0x0020;
+    pub const LEDCTL: usize = 0x00E00;
+    pub const EXTCNF_CTRL_GATE_PHY_CFG: u32 = 0x0080;
+    pub const EXTCNF_CTRL_EXT_CNF_POINTER_MASK: u32 = 0x0FFF_0000;
+    pub const EXTCNF_SIZE: usize = 0x00F08;
+    pub const EXTCNF_SIZE_EXT_PCIE_LENGTH_MASK: u32 = 0x00FF_0000;
+    pub const PHY_CTRL: usize = 0x00F10;
+    pub const PHY_CTRL_D0A_LPLU: u32 = 0x0002;
+    pub const PHY_CTRL_GBE_DISABLE: u32 = 0x0040;
+    pub const H2ME: usize = 0x05B50;
+    pub const H2ME_ULP: u32 = 0x0800;
+    pub const H2ME_ENFORCE_SETTINGS: u32 = 0x1000;
+    /// FWSM: the PHY may be reset (else the ME blocks it), the ME's
+    /// firmware is there, its ULP configuration is not finished.
+    pub const FWSM_RSPCIPHY: u32 = 0x0040;
+    pub const FWSM_ULP_CFG_DONE: u32 = 0x0400;
+    pub const FWSM_FW_VALID: u32 = 0x8000;
+    /// STRAP's SMBus address (bits 23:17) and frequency (13:12).
+    pub const STRAP_SMBUS_ADDRESS_MASK: u32 = 0x00FE_0000;
+    pub const STRAP_SMBUS_ADDRESS_SHIFT: u32 = 17;
+    pub const STRAP_SMT_FREQ_MASK: u32 = 0x3000;
+    pub const STRAP_SMT_FREQ_SHIFT: u32 = 12;
+}
+
+/// The PHY's registers step 2 uses (Linux's `ich8lan.h`, `phy.h`).
+pub mod phy_reg {
+    use super::mdi::reg;
+    pub const PHYSID1: u32 = 2;
+    pub const PHYSID2: u32 = 3;
+    pub const REVISION_MASK: u32 = 0xFFFF_FFF0;
+    pub const CV_SMB_CTRL: u32 = reg(769, 23);
+    pub const CV_SMB_CTRL_FORCE_SMBUS: u16 = 0x0001;
+    pub const BM_PORT_GEN_CFG: u32 = reg(769, 17);
+    pub const BM_WUC_HOST_WU_BIT: u16 = 1 << 4;
+    pub const HV_PM_CTRL: u32 = reg(770, 17);
+    pub const HV_PM_CTRL_K1_ENABLE: u16 = 0x4000;
+    pub const I218_ULP_CONFIG1: u32 = reg(779, 16);
+    pub const ULP_START: u16 = 0x0001;
+    /// What `e1000_disable_ulp_lpt_lp` clears: IND, STICKY_ULP,
+    /// RESET_TO_SMBUS, WOL_HOST, INBAND_EXIT, EN_ULP_LANPHYPC,
+    /// DIS_CLR_STICKY_ON_PERST, DISABLE_SMB_PERST.
+    pub const ULP_CLEARED: u16 = 0x0004 | 0x0010 | 0x0100 | 0x0040 | 0x0020 | 0x0400 | 0x0800 | 0x1000;
+    pub const HV_LED_CONFIG: u32 = reg(768, 30);
+    pub const HV_SMB_ADDR: u32 = reg(768, 26);
+    pub const HV_SMB_ADDR_MASK: u16 = 0x007F;
+    pub const HV_SMB_ADDR_PEC_EN: u16 = 0x0200;
+    pub const HV_SMB_ADDR_VALID: u16 = 0x0080;
+    pub const HV_SMB_ADDR_FREQ_MASK: u16 = 0x1100;
+    pub const HV_SMB_ADDR_FREQ_LOW_SHIFT: u32 = 8;
+    pub const HV_SMB_ADDR_FREQ_HIGH_SHIFT: u32 = 12;
+    pub const HV_OEM_BITS: u32 = reg(768, 25);
+    pub const HV_OEM_BITS_LPLU: u16 = 0x0004;
+    pub const HV_OEM_BITS_GBE_DIS: u16 = 0x0040;
+    pub const HV_OEM_BITS_RESTART_AN: u16 = 0x0400;
+}
+
+/// Waits `ms` milliseconds, at least a pause: the Bus's pauses are
+/// ticks, longer than Linux's shortest delays - the order is the same.
+fn delay<B: Bus>(bus: &mut B, ms: u64) {
+    for _ in 0..ms.div_ceil(10).max(1) {
+        bus.pause();
+    }
+}
+
+/// Linux's `e1e_flush`: a read of STATUS, so the writes before it have
+/// reached the card.
+fn flush<B: Bus>(bus: &mut B) {
+    let _ = bus.read(mac::STATUS);
+}
+
+/// One NVM word, from the valid bank, read only (`e1000_read_nvm_spt`
+/// for one word): the extended configuration region lies past the
+/// checksummed 64. Up to E1000_ICH8_SHADOW_RAM_WORDS.
+pub fn nvm_word<B: Bus>(bus: &mut B, offset: u32) -> Result<u16, Refusal> {
+    if offset >= 2048 {
+        return Err(Refusal::FlashError);
+    }
+    let size = bank_words(bus);
+    let at = valid_bank(bus, size)? * size + offset;
+    let dword = read_flash_dword(bus, at & !1)?;
+    Ok(if at % 2 == 0 { dword as u16 } else { (dword >> 16) as u16 })
+}
+
+/// What the PHY's start found that Linux only warns about.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Notes {
+    /// `e1000_disable_ulp_lpt_lp` failed ("Failed to disable ULP"): the
+    /// start went on, as Linux's does.
+    pub ulp_failed: bool,
+    /// The ME took more than a second to finish its ULP configuration
+    /// ("This is a firmware bug").
+    pub ulp_slow: bool,
+    /// The ME blocked the PHY's reset ("Reset blocked by ME"): not reset.
+    pub reset_blocked: bool,
+    /// The PHY's id (PHYSID1 << 16 | PHYSID2's top bits).
+    pub phy_id: u32,
+}
+
+/// Linux's `e1000_check_reset_block_ich8lan`: whether the ME blocks the
+/// PHY's reset, after up to 30 waits of 10 ms for it to allow it.
+pub fn reset_blocked<B: Bus>(bus: &mut B) -> bool {
+    let mut tries = 0;
+    loop {
+        let blocked = bus.read(reg::FWSM) & mac::FWSM_RSPCIPHY == 0;
+        if !blocked {
+            return false;
+        }
+        if tries >= 30 {
+            return true;
+        }
+        tries += 1;
+        delay(bus, 10);
+    }
+}
+
+/// Linux's `e1000_gate_hw_phy_config_ich8lan`.
+fn gate_phy_config<B: Bus>(bus: &mut B, gate: bool) {
+    let extcnf = bus.read(reg::EXTCNF_CTRL);
+    let extcnf = if gate { extcnf | mac::EXTCNF_CTRL_GATE_PHY_CFG } else { extcnf & !mac::EXTCNF_CTRL_GATE_PHY_CFG };
+    bus.write(reg::EXTCNF_CTRL, extcnf);
+}
+
+/// Linux's `e1000_toggle_lanphypc_pch_lpt`: the PHY power-cycled through
+/// its LANPHYPC pin, into a known state.
+pub fn toggle_lanphypc<B: Bus>(bus: &mut B) {
+    // The PHY's configuration counter: 50 ms.
+    let fextnvm3 = bus.read(mac::FEXTNVM3) & !mac::FEXTNVM3_PHY_CFG_COUNTER_MASK;
+    bus.write(mac::FEXTNVM3, fextnvm3 | mac::FEXTNVM3_PHY_CFG_COUNTER_50MSEC);
+    // The value bit toggled.
+    let mut ctrl = bus.read(mac::CTRL);
+    ctrl |= mac::CTRL_LANPHYPC_OVERRIDE;
+    ctrl &= !mac::CTRL_LANPHYPC_VALUE;
+    bus.write(mac::CTRL, ctrl);
+    flush(bus);
+    delay(bus, 1);
+    ctrl &= !mac::CTRL_LANPHYPC_OVERRIDE;
+    bus.write(mac::CTRL, ctrl);
+    flush(bus);
+    // From the LPT on: up to 21 waits of 5 ms for the power cycle to be
+    // done, then 30 ms.
+    let mut count = 20;
+    loop {
+        delay(bus, 5);
+        if bus.read(mac::CTRL_EXT) & mac::CTRL_EXT_LPCD != 0 || count == 0 {
+            break;
+        }
+        count -= 1;
+    }
+    delay(bus, 30);
+}
+
+impl Phy {
+    /// Linux's `e1000_phy_is_accessible_pchlan`, the flag held: the PHY's
+    /// id read (twice at most); then, the ME absent, SMBus unforced in
+    /// the PHY and the MAC.
+    pub fn accessible<B: Bus>(&mut self, flag: &mut SwFlag<'_, B>, notes: &mut Notes) -> bool {
+        let mut id = 0u32;
+        for _ in 0..2 {
+            let Ok(high) = self.read(flag, phy_reg::PHYSID1) else { continue };
+            if high == 0xFFFF {
+                continue;
+            }
+            id = u32::from(high) << 16;
+            match self.read(flag, phy_reg::PHYSID2) {
+                Ok(word) if word != 0xFFFF => {
+                    id |= u32::from(word) & phy_reg::REVISION_MASK;
+                    break;
+                }
+                _ => id = 0,
+            }
+        }
+        if notes.phy_id != 0 {
+            if notes.phy_id != id {
+                return false;
+            }
+        } else if id != 0 {
+            notes.phy_id = id;
+        } else {
+            // The LPT and later have no slow-MDIO retry: not accessible.
+            return false;
+        }
+        if flag.bus().read(reg::FWSM) & mac::FWSM_FW_VALID == 0 {
+            // e1000e_disable_phy_retry: switching the interface always
+            // answers with an MDI error.
+            self.retry_enabled = false;
+            if let Ok(smb) = self.read(flag, phy_reg::CV_SMB_CTRL) {
+                let _ = self.write(flag, phy_reg::CV_SMB_CTRL, smb & !phy_reg::CV_SMB_CTRL_FORCE_SMBUS);
+            }
+            // e1000e_enable_phy_retry.
+            self.retry_enabled = true;
+            let ctrl_ext = flag.bus().read(mac::CTRL_EXT);
+            flag.bus().write(mac::CTRL_EXT, ctrl_ext & !mac::CTRL_EXT_FORCE_SMBUS);
+        }
+        true
+    }
+}
+
+/// The PHY's start (`e1000_init_phy_workarounds_pchlan`), and the
+/// resets and configuration it calls, in Linux v6.12's order.
+pub struct Start<'a, B: Bus> {
+    pub bus: &'a mut B,
+    pub phy: Phy,
+    pub notes: Notes,
+    /// Linux's `phy.type == e1000_phy_i217`: known once the PHY's id is
+    /// (after this start); before it, unknown.
+    pub i217: bool,
+}
+
+impl<B: Bus> Start<'_, B> {
+    /// Linux's `e1000_init_phy_workarounds_pchlan`, for the LPT and later
+    /// (every I219).
+    pub fn phy_workarounds(&mut self) -> Result<(), Refusal> {
+        // Gate automatic PHY configuration by hardware.
+        gate_phy_config(self.bus, true);
+        // The ULP state is not known: forcibly disabled. A failure is
+        // warned about, and the start goes on.
+        if self.disable_ulp(true).is_err() {
+            self.notes.ulp_failed = true;
+        }
+        let mut blocked = false;
+        let mut unreachable = false;
+        {
+            let mut flag = acquire(self.bus)?;
+            // No guarantee the PHY is reachable yet: no retries.
+            self.phy.retry_enabled = false;
+            if !self.phy.accessible(&mut flag, &mut self.notes) {
+                // Before toggling LANPHYPC, the MAC forced to SMBus, and
+                // 50 ms for its retries to end.
+                let ctrl_ext = flag.bus().read(mac::CTRL_EXT);
+                flag.bus().write(mac::CTRL_EXT, ctrl_ext | mac::CTRL_EXT_FORCE_SMBUS);
+                delay(flag.bus(), 50);
+                if !self.phy.accessible(&mut flag, &mut self.notes) {
+                    if reset_blocked(flag.bus()) {
+                        // "Required LANPHYPC toggle blocked by ME".
+                        blocked = true;
+                    } else {
+                        toggle_lanphypc(flag.bus());
+                        if !self.phy.accessible(&mut flag, &mut self.notes) {
+                            // The toggle brings the PHY out of SMBus: the
+                            // MAC too.
+                            let ctrl_ext = flag.bus().read(mac::CTRL_EXT);
+                            flag.bus().write(mac::CTRL_EXT, ctrl_ext & !mac::CTRL_EXT_FORCE_SMBUS);
+                            if !self.phy.accessible(&mut flag, &mut self.notes) {
+                                unreachable = true;
+                            }
+                        }
+                    }
+                }
+            }
+            self.phy.retry_enabled = true;
+        }
+        if blocked {
+            return Err(Refusal::PhyBlocked);
+        }
+        if unreachable {
+            return Err(Refusal::PhyUnreachable);
+        }
+        if reset_blocked(self.bus) {
+            // "Reset blocked by ME": not reset, and not an error.
+            self.notes.reset_blocked = true;
+            return Ok(());
+        }
+        // The PHY reset before any use of it (the generic reset: its type
+        // is not known yet).
+        self.phy_reset_generic()?;
+        if reset_blocked(self.bus) {
+            // "ME blocked access to PHY after reset".
+            return Err(Refusal::PhyBlocked);
+        }
+        Ok(())
+    }
+
+    /// Linux's `e1000_disable_ulp_lpt_lp`: the PHY out of Ultra Low Power.
+    pub fn disable_ulp(&mut self, force: bool) -> Result<(), Refusal> {
+        if self.bus.read(reg::FWSM) & mac::FWSM_FW_VALID != 0 {
+            // The ME's: it is asked to undo ULP, and waited for.
+            if force {
+                let h2me = self.bus.read(mac::H2ME);
+                self.bus.write(mac::H2ME, (h2me & !mac::H2ME_ULP) | mac::H2ME_ENFORCE_SETTINGS);
+            }
+            // Up to 2.5 s for ULP_CFG_DONE to clear; over 1 s is the
+            // firmware's bug, said.
+            let mut i = 0;
+            while self.bus.read(reg::FWSM) & mac::FWSM_ULP_CFG_DONE != 0 {
+                if i == 250 {
+                    return Err(Refusal::Ulp);
+                }
+                i += 1;
+                if i > 100 {
+                    self.notes.ulp_slow = true;
+                }
+                delay(self.bus, 10);
+            }
+            let h2me = self.bus.read(mac::H2ME);
+            if force {
+                self.bus.write(mac::H2ME, h2me & !mac::H2ME_ENFORCE_SETTINGS);
+            } else {
+                self.bus.write(mac::H2ME, h2me & !mac::H2ME_ULP);
+            }
+            return Ok(());
+        }
+        let result = {
+            let mut flag = acquire(self.bus)?;
+            if force {
+                toggle_lanphypc(flag.bus());
+            }
+            self.phy.retry_enabled = false;
+            Self::ulp_off_in_phy(&mut self.phy, &mut flag)
+        };
+        if force {
+            // e1000_phy_hw_reset: its result not looked at, as in Linux.
+            let _ = self.phy_reset();
+            delay(self.bus, 50);
+        }
+        result
+    }
+
+    /// `e1000_disable_ulp_lpt_lp`'s part with the flag held: SMBus
+    /// unforced in the PHY and the MAC, K1 back on, ULP's configuration
+    /// cleared and committed, SMBus release on PERST# allowed again.
+    fn ulp_off_in_phy(phy: &mut Phy, flag: &mut SwFlag<'_, B>) -> Result<(), Refusal> {
+        let smb = match phy.read(flag, phy_reg::CV_SMB_CTRL) {
+            Ok(smb) => smb,
+            Err(_) => {
+                // The MAC may be in PCIe mode: SMBus forced for a moment.
+                let ctrl_ext = flag.bus().read(mac::CTRL_EXT);
+                flag.bus().write(mac::CTRL_EXT, ctrl_ext | mac::CTRL_EXT_FORCE_SMBUS);
+                delay(flag.bus(), 50);
+                phy.read(flag, phy_reg::CV_SMB_CTRL).map_err(|_| Refusal::PhyUnreachable)?
+            }
+        };
+        let _ = phy.write(flag, phy_reg::CV_SMB_CTRL, smb & !phy_reg::CV_SMB_CTRL_FORCE_SMBUS);
+        phy.retry_enabled = true;
+        let ctrl_ext = flag.bus().read(mac::CTRL_EXT);
+        flag.bus().write(mac::CTRL_EXT, ctrl_ext & !mac::CTRL_EXT_FORCE_SMBUS);
+        let pm = phy.read(flag, phy_reg::HV_PM_CTRL).map_err(|_| Refusal::PhyUnreachable)?;
+        let _ = phy.write(flag, phy_reg::HV_PM_CTRL, pm | phy_reg::HV_PM_CTRL_K1_ENABLE);
+        let ulp = phy.read(flag, phy_reg::I218_ULP_CONFIG1).map_err(|_| Refusal::PhyUnreachable)? & !phy_reg::ULP_CLEARED;
+        let _ = phy.write(flag, phy_reg::I218_ULP_CONFIG1, ulp);
+        let _ = phy.write(flag, phy_reg::I218_ULP_CONFIG1, ulp | phy_reg::ULP_START);
+        let fextnvm7 = flag.bus().read(mac::FEXTNVM7);
+        flag.bus().write(mac::FEXTNVM7, fextnvm7 & !mac::FEXTNVM7_DISABLE_SMB_PERST);
+        Ok(())
+    }
+
+    /// Linux's `e1000_phy_hw_reset_ich8lan` (the 82579's gating is not an
+    /// I219's): the generic reset, then the work after it.
+    pub fn phy_reset(&mut self) -> Result<(), Refusal> {
+        self.phy_reset_generic()?;
+        self.post_phy_reset()
+    }
+
+    /// Linux's `e1000e_phy_hw_reset_generic`: unless the ME blocks it,
+    /// PHY_RST pulsed with the flag held, then `e1000_get_cfg_done_ich8lan`.
+    pub fn phy_reset_generic(&mut self) -> Result<(), Refusal> {
+        if reset_blocked(self.bus) {
+            return Ok(());
+        }
+        {
+            let mut flag = acquire(self.bus)?;
+            let bus = flag.bus();
+            let ctrl = bus.read(mac::CTRL);
+            bus.write(mac::CTRL, ctrl | mac::CTRL_PHY_RST);
+            flush(bus);
+            // reset_delay_us: 100.
+            delay(bus, 1);
+            bus.write(mac::CTRL, ctrl);
+            flush(bus);
+            delay(bus, 1);
+        }
+        self.cfg_done()
+    }
+
+    /// Linux's `e1000_get_cfg_done_ich8lan`: 10 ms
+    /// (`e1000e_get_cfg_done_generic`), LAN_INIT_DONE waited for and
+    /// cleared (`e1000_lan_init_done_ich8lan`, at most 1500 waits of
+    /// 100-200 us), PHYRA cleared, and a valid NVM bank there.
+    fn cfg_done(&mut self) -> Result<(), Refusal> {
+        delay(self.bus, 10);
+        wait(self.bus, 30, |bus| bus.read(mac::STATUS) & mac::STATUS_LAN_INIT_DONE != 0);
+        let status = self.bus.read(mac::STATUS);
+        self.bus.write(mac::STATUS, status & !mac::STATUS_LAN_INIT_DONE);
+        let status = self.bus.read(mac::STATUS);
+        if status & mac::STATUS_PHYRA != 0 {
+            self.bus.write(mac::STATUS, status & !mac::STATUS_PHYRA);
+        }
+        let size = bank_words(self.bus);
+        valid_bank(self.bus, size).map(|_| ())
+    }
+
+    /// Linux's `e1000_post_phy_reset_ich8lan`, the LPT and later: unless
+    /// the ME blocks it, 10 ms, the host wake-up bit cleared, the LCD
+    /// configured from the NVM, and the OEM bits.
+    fn post_phy_reset(&mut self) -> Result<(), Refusal> {
+        if reset_blocked(self.bus) {
+            return Ok(());
+        }
+        delay(self.bus, 10);
+        // e1e_rphy and e1e_wphy: each with the flag taken and given back;
+        // their results not looked at, as in Linux.
+        let port = match acquire(self.bus) {
+            Ok(mut flag) => self.phy.read(&mut flag, phy_reg::BM_PORT_GEN_CFG).ok(),
+            Err(_) => None,
+        };
+        if let Some(port) = port {
+            if let Ok(mut flag) = acquire(self.bus) {
+                let _ = self.phy.write(&mut flag, phy_reg::BM_PORT_GEN_CFG, port & !phy_reg::BM_WUC_HOST_WU_BIT);
+            }
+        }
+        self.sw_lcd_config()?;
+        self.oem_bits_config(true)
+    }
+
+    /// Linux's `e1000_sw_lcd_config_ich8lan`, the PCH's way: if the NVM
+    /// says software configures the PHY (FEXTNVM's SW_CONFIG_ICH8M), the
+    /// SMBus address and LEDs, then each (register, value) pair of the
+    /// NVM's extended configuration region written to the PHY. The NVM
+    /// only read.
+    fn sw_lcd_config(&mut self) -> Result<(), Refusal> {
+        let mut flag = acquire(self.bus)?;
+        if flag.bus().read(mac::FEXTNVM) & mac::FEXTNVM_SW_CONFIG_ICH8M == 0 {
+            return Ok(());
+        }
+        let extcnf = flag.bus().read(reg::EXTCNF_CTRL);
+        let size = (flag.bus().read(mac::EXTCNF_SIZE) & mac::EXTCNF_SIZE_EXT_PCIE_LENGTH_MASK) >> 16;
+        if size == 0 {
+            return Ok(());
+        }
+        let base = (extcnf & mac::EXTCNF_CTRL_EXT_CNF_POINTER_MASK) >> 16;
+        // After the PCH's first: software sets the SMBus address and LEDs.
+        Self::write_smbus_addr(&mut self.phy, self.i217, &mut flag).map_err(|_| Refusal::PhyUnreachable)?;
+        let leds = flag.bus().read(mac::LEDCTL) as u16;
+        self.phy.write(&mut flag, phy_reg::HV_LED_CONFIG, leds).map_err(|_| Refusal::PhyUnreachable)?;
+        // The region's address is in dwords.
+        let words = base << 1;
+        let mut page = 0u32;
+        for i in 0..size {
+            let data = nvm_word(flag.bus(), words + i * 2)?;
+            let register = u32::from(nvm_word(flag.bus(), words + i * 2 + 1)?);
+            if register == mdi::PAGE_SELECT {
+                page = u32::from(data);
+                continue;
+            }
+            let offset = (register & mdi::MAX_REG) | page;
+            self.phy.write(&mut flag, offset, data).map_err(|error| match error {
+                PhyError::Page(page) => Refusal::PhyPage(page),
+                PhyError::Mdi => Refusal::PhyUnreachable,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Linux's `e1000_write_smbus_addr`: STRAP's SMBus address into the
+    /// PHY, PEC and valid set; and on an I217-type PHY (known only after
+    /// the start), its frequency.
+    fn write_smbus_addr(phy: &mut Phy, i217: bool, flag: &mut SwFlag<'_, B>) -> Result<(), PhyError> {
+        let strap = flag.bus().read(reg::STRAP);
+        let freq = (strap & mac::STRAP_SMT_FREQ_MASK) >> mac::STRAP_SMT_FREQ_SHIFT;
+        let address = (strap & mac::STRAP_SMBUS_ADDRESS_MASK) >> mac::STRAP_SMBUS_ADDRESS_SHIFT;
+        let mut data = phy.read(flag, phy_reg::HV_SMB_ADDR)?;
+        data &= !phy_reg::HV_SMB_ADDR_MASK;
+        data |= address as u16;
+        data |= phy_reg::HV_SMB_ADDR_PEC_EN | phy_reg::HV_SMB_ADDR_VALID;
+        if i217 && freq != 0 {
+            let freq = freq - 1;
+            data &= !phy_reg::HV_SMB_ADDR_FREQ_MASK;
+            data |= ((freq & 1) << phy_reg::HV_SMB_ADDR_FREQ_LOW_SHIFT) as u16;
+            data |= ((freq & 2) << (phy_reg::HV_SMB_ADDR_FREQ_HIGH_SHIFT - 1)) as u16;
+        }
+        phy.write(flag, phy_reg::HV_SMB_ADDR, data)
+    }
+
+    /// Linux's `e1000_oem_bits_config_ich8lan`: PHY_CTRL's gigabit-off
+    /// and low-power-link bits copied to the PHY's OEM bits, and
+    /// auto-negotiation restarted unless the ME blocks the PHY.
+    pub fn oem_bits_config(&mut self, d0: bool) -> Result<(), Refusal> {
+        let mut flag = acquire(self.bus)?;
+        if flag.bus().read(mac::FEXTNVM) & mac::FEXTNVM_SW_CONFIG_ICH8M == 0 {
+            return Ok(());
+        }
+        let control = flag.bus().read(mac::PHY_CTRL);
+        let mut oem = self.phy.read(&mut flag, phy_reg::HV_OEM_BITS).map_err(|_| Refusal::PhyUnreachable)?;
+        oem &= !(phy_reg::HV_OEM_BITS_GBE_DIS | phy_reg::HV_OEM_BITS_LPLU);
+        if d0 {
+            if control & mac::PHY_CTRL_GBE_DISABLE != 0 {
+                oem |= phy_reg::HV_OEM_BITS_GBE_DIS;
+            }
+            if control & mac::PHY_CTRL_D0A_LPLU != 0 {
+                oem |= phy_reg::HV_OEM_BITS_LPLU;
+            }
+        }
+        // (D3's bits: for suspend, not used yet.)
+        if !reset_blocked(flag.bus()) {
+            oem |= phy_reg::HV_OEM_BITS_RESTART_AN;
+        }
+        self.phy.write(&mut flag, phy_reg::HV_OEM_BITS, oem).map_err(|_| Refusal::PhyUnreachable)
     }
 }
 
