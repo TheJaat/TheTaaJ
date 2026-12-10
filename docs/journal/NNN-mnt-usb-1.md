@@ -76,7 +76,8 @@ The other disk (`install.disk*`) is still looked up once, at start: it is there 
    - Fix: a mount point whose stick was found gone answers NoMedium until a listing has shown it gone, or a stick is there again.
    - Proof: `a_stick_is_found_when_asked_for_and_gone_when_pulled_out` asks twice; mntusb64-test's `cat`.
 2. **Every `ls /mnt` cost twelve registry log lines** ("mnt asked for usb.disk.2: nothing is registered under that name"), on the first run: a listing looked at all seven slots, the writing name and then the `.look` one. Fix: a listing looks at an empty slot at most once a second; a path into the slot still looks at once. (The registry's logging is MaK-WSL's; see Not done.)
-3. **In the test: the log's lines end in a carriage return**, so a check anchored at `$` missed `at /mnt/usb`. Fix: `.?$`, as the other mnt tests.
+3. **mntusb64-test ran a mnt older than its source** (its third run, with Bug 1's fix written, failed as the second had). `iso64` does not build the user programs, so mnt was the one last built by hand, before the fix. Fix: the target depends on `user64`, as `longnames64-test` does. Proof: the fourth run, with mnt built from the tree, passed.
+4. **In the test: the log's lines end in a carriage return**, so a check anchored at `$` missed `at /mnt/usb`. Fix: `.?$`, as the other mnt tests.
 
 ## How I checked it
 
