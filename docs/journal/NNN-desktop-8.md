@@ -58,6 +58,6 @@ None found in the boot test; see Testing.
 - **An init started again (K147)** takes back the screen it made (keeper), but not the driver's process. Until the next boot that driver is not watched, as before this branch.
 - **A driver started again shows the layout init kept.** Only Ctrl+Alt+P changes the layout, and the driver tells init after each. A layout told after the driver's queue to init filled would be lost; the queue holds far more than a person presses.
 
-## Testing
+## Testing note
 
 - Boots (KVM, under the lock): `screen64-test`, `aarch64-screen-test`, `boot64-test`, `aarch64-test` (`tools/touched-parts.py`).
