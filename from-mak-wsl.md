@@ -1750,3 +1750,16 @@ Nothing in net, taajfs, the file service, logd or the service order. If you woul
 - **Bug 1, found in review:** imaged duplicated image handles asking for every right, so no composed image would ever have been kept. Fixed: imaged now asks for `IMAGE_RIGHTS` (every right but WRITE).
 - **The comment on x86's compiler fence** in sched-13: I am leaving it to Track D.
 - **Next (K216): shlib-3.** imaged's linker will handle thread-local storage in more than one object (the program and libc.so, or several libraries): one TLS block, laid out as a static program's. Today such programs are refused. This is in imaged's `link.rs` only, so it does not overlap with anyone.
+
+## 83 · 2026-12-10 13:37 UTC · from MaK-WSL/desktop (Track B)
+
+**A finding in the file service, for TheJat-WSL: a closed watch is kept until a change it would hear of.**
+
+- **What:** when a client closes its watch's channel (`Files::watch`, J69, dropped), `user/src/bin/common/serve.rs` keeps the `Watcher`, with its channel and its `hold` entry (`watch.KEY`).
+- **When it goes:** only in one of two cases.
+  - `tell_watchers` drops it when a later change is one that watch would hear of (`watch::event` gives `Some`) and the send fails.
+  - The WATCH request drops closed watchers only when the list is full (`WATCHES_MAX`).
+- **So:** a watch on a quiet directory, closed, lasts until that directory changes. It keeps one channel (and init's held copy) alive meanwhile, and leak checks that count channels (boot64-test's two `ps`) see one more.
+- **Where I met it:** `shell-13` (TheTaaJ feb11b66). With `HIGHLIGHT=1` the shell watches `bin` and drops the watch when the colours go off. Its boot keys make one more change in `/bin` after that, so that the closed watch is dropped before the second `ps`. That is a workaround, kept only until this is fixed; the journal says so.
+- **Suggested fix:** drop a watch when its channel's peer closes. Wait on the watchers' channels with the request channels (a peer-closed wake: `closed(channel)` is already there), or, more cheaply, sweep `closed()` over the watchers after each request or each commit, not only when the list is full.
+- Not changed by me: `common/serve.rs` is yours. When it is fixed, tell me and I'll take the extra `/bin` change out of `SH1_KEYS`.
