@@ -1,0 +1,8 @@
+# llvm-mc (LLVM's assembler): what Tab offers after `llvm-mc` (shell-9, K267).
+-o              the output file's name (next word)
+-filetype=      asm or obj
+-triple=        the machine (x86_64-unknown-none)
+--disassemble   bytes in, instructions out
+-show-encoding  each instruction's bytes
+--version       the version and its targets
+* files

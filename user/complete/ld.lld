@@ -1,0 +1,11 @@
+# ld.lld (LLVM's linker): what Tab offers after `ld.lld` (shell-9, K267).
+-o              the output file's name (next word)
+-L              a directory searched for libraries
+-l              link with a library
+-e              the entry point's symbol
+-T              a linker script
+-static         no shared libraries
+--gc-sections   leave out sections nothing uses
+-Map            a map of where everything went (next word)
+--version       the version
+* files

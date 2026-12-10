@@ -324,6 +324,39 @@ fn tab_fills_in_one_word_and_what_several_start_with() {
 }
 
 #[test]
+fn tab_lists_options_with_what_they_do() {
+    // shell-9: a list with notes is a word a row, the notes in a column
+    // after the longest word, cut at the screen's edge (no wrap).
+    let mut t = Typing::new(40);
+    t.keys(b"tcc -");
+    let words: Vec<String> = ["-c", "-o", "--version"].iter().map(|w| w.to_string()).collect();
+    let notes = [("-c".to_string(), "compile only, no link".to_string()), ("-o".to_string(), "the output file, named after it - a long note cut here".to_string()), ("--x".to_string(), "\x1b[31mnot listed".to_string())];
+    let mut out = Vec::new();
+    t.editor.tabs = 2;
+    assert!(t.editor.complete_noted(&words, &notes, &mut out));
+    t.screen.write(&out);
+    let row = t.screen.row;
+    assert_eq!(t.screen.text(row - 3), "-c         compile only, no link");
+    assert_eq!(t.screen.text(row - 2), "-o         the output file, named after");
+    assert_eq!(t.screen.text(row - 1), "--version", "no note: the word alone");
+    assert!(t.screen.rows.iter().all(|r| r.len() <= 40));
+    assert_eq!(t.shows(), ("taaj:/> tcc -".to_string(), 5));
+    // No notes among them: rows of words, as before.
+    let mut out = Vec::new();
+    t.editor.tabs = 2;
+    assert!(t.editor.complete_noted(&words, &[], &mut out));
+    t.screen.write(&out);
+    assert_eq!(t.screen.text(t.screen.row - 1), "-c  -o  --version");
+    // A control character in a note (a description file's) never
+    // reaches the screen.
+    let mut out = Vec::new();
+    t.editor.tabs = 2;
+    let words: Vec<String> = ["-a", "-b"].iter().map(|w| w.to_string()).collect();
+    t.editor.complete_noted(&words, &[("-a".to_string(), "red \x1b[31mtext".to_string())], &mut out);
+    assert!(!out.contains(&0x1b), "{out:?}");
+}
+
+#[test]
 fn the_word_for_tab_and_whether_it_names_a_command() {
     let word = |typed: &[u8]| {
         let mut editor = Editor::new();

@@ -3957,16 +3957,19 @@ fn main() -> i64 {
                             let (word, _) = shell.editor.borrow().word();
                             let before = shell.editor.borrow().before_cursor();
                             let context = lineedit::complete::context(&before);
-                            let words = lineedit::complete::candidates(&context, &word, &mut Completing { shell: &shell, language: &mut language });
+                            // With what each option does, where its
+                            // description says (shell-9).
+                            let (words, notes) = lineedit::complete::candidates_noted(&context, &word, &mut Completing { shell: &shell, language: &mut language });
                             let mut out = Vec::new();
-                            let listed = shell.editor.borrow_mut().complete(&words, &mut out);
+                            let listed = shell.editor.borrow_mut().complete_noted(&words, &notes, &mut out);
                             shell.screen_only(&out);
                             // The list is on the screen only, as what is
                             // typed is; for the record, what it said.
                             if listed {
                                 let shown: Vec<&str> = words.iter().take(10).map(String::as_str).collect();
                                 let more = if words.len() > 10 { " ..." } else { "" };
-                                println!("[shell] Tab listed {} names: {}{more}", words.len(), shown.join(" "));
+                                let noted = if notes.is_empty() { String::new() } else { alloc::format!(", {} with what they do", notes.len()) };
+                                println!("[shell] Tab listed {} names{noted}: {}{more}", words.len(), shown.join(" "));
                             }
                         }
                         lineedit::Step::Line(text) => {

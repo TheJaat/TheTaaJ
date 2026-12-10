@@ -1,0 +1,10 @@
+# llc (LLVM's code generator): what Tab offers after `llc` (shell-9, K267).
+-o              the output file's name (next word)
+-O0             no optimisation
+-O2             optimise (the default)
+-filetype=      asm or obj
+-mtriple=       the machine to compile for (x86_64-unknown-none)
+-march=         the architecture (x86-64, aarch64)
+-mcpu=          the processor
+--version       the version and its targets
+* files

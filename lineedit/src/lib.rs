@@ -1062,6 +1062,14 @@ impl Editor {
     /// at a second Tab with nothing to add, they are listed under the
     /// line and the line shown again - true then.
     pub fn complete(&mut self, words: &[String], out: &mut Vec<u8>) -> bool {
+        self.complete_noted(words, &[], out)
+    }
+
+    /// `complete`, with what some of the words do (shell-9: options'
+    /// descriptions): a list with any of these in it is one word a row,
+    /// its note after it, cut to the screen's width, as fish and zsh
+    /// show options; without, the words in rows as before.
+    pub fn complete_noted(&mut self, words: &[String], notes: &[(String, String)], out: &mut Vec<u8>) -> bool {
         let (word, _) = self.word();
         let typed = word.chars().count();
         let words: Vec<Vec<char>> = words.iter().filter(|w| w.starts_with(word.as_str())).map(|w| w.chars().collect()).collect();
@@ -1097,7 +1105,45 @@ impl Editor {
         self.show(&all, &styles, all.len(), out);
         out.push(b'\n');
         let mut row = 0;
+        let note_of = |word: &[char]| {
+            let word: String = word.iter().collect();
+            notes.iter().find(|(w, _)| *w == word).map(|(_, note)| note.as_str())
+        };
+        // The notes' column: after the longest word, but never past a
+        // third of the screen (a long word's note starts on its own).
+        let noted = words.iter().take(LIST_MAX).any(|w| note_of(w).is_some());
+        let column = words.iter().take(LIST_MAX).map(|w| cells_of(w)).max().unwrap_or(0).min(self.columns / 3) + 2;
         for (n, word) in words.iter().enumerate() {
+            if noted {
+                if n == LIST_MAX {
+                    let more = alloc::format!("(and {} more)\n", words.len() - LIST_MAX);
+                    out.extend_from_slice(more.as_bytes());
+                    break;
+                }
+                push_chars(out, word);
+                if let Some(note) = note_of(word) {
+                    let at = cells_of(word);
+                    let pad = if at + 2 <= column { column - at } else { 2 };
+                    out.extend(core::iter::repeat_n(b' ', pad));
+                    // Cut to what is left of the row: the list must not
+                    // wrap, or the prompt's place is lost.
+                    let room = self.columns.saturating_sub(at + pad + 1);
+                    let note: Vec<char> = note.chars().filter(|c| !c.is_control()).collect();
+                    let mut used = 0;
+                    let mut shown = Vec::new();
+                    for c in note {
+                        let w = cells_of(&[c]);
+                        if used + w > room {
+                            break;
+                        }
+                        used += w;
+                        shown.push(c);
+                    }
+                    push_chars(out, &shown);
+                }
+                out.push(b'\n');
+                continue;
+            }
             if n == LIST_MAX {
                 let more = alloc::format!("(and {} more)", words.len() - LIST_MAX);
                 out.extend_from_slice(more.as_bytes());

@@ -7,11 +7,13 @@
 //! comment):
 //!
 //! ```text
-//! -l            what the option does (shown by nothing yet; kept for help)
+//! -l            what the option does (shown in Tab's list, shell-9)
 //! --color
 //! 1 list status stop start restart
 //! 2 services
 //! * files
+//! add 1 files   (shell-9: after the subcommand `add`, its first argument)
+//! add -f        force
 //! ```
 //!
 //! - a line starting with `-` is an **option**, offered when the word
@@ -20,7 +22,15 @@
 //!   counted) is: one of the **kinds** `files`, `dirs`, `commands`,
 //!   `services`, `variables`, `none` - or, if it is anything else, the
 //!   words themselves;
-//! - `* ...` says it for every argument no `N` line names.
+//! - `* ...` says it for every argument no `N` line names;
+//! - `WORD RULE` (shell-9) is a rule for a **subcommand**: when the first
+//!   argument is `WORD`, RULE (an option, `N ...` or `* ...`) says what
+//!   comes after it, counted from the subcommand (`pkg add FILE`: `add 1
+//!   files`). A subcommand's options are offered with the program's. One
+//!   level only: `git remote add` is described as `remote 1 add ...`.
+//!
+//! The text after an option is its **description**, shown beside it when
+//! Tab lists options (shell-9), as fish and zsh do.
 //!
 //! An argument nothing says anything about is a file, as before K267.
 //!
@@ -60,10 +70,18 @@ pub enum Kind {
 pub struct Spec {
     /// Its options, as written (`-l`, `--color`).
     pub options: Vec<String>,
+    /// What an option does, for those whose line says (shell-9).
+    pub notes: Vec<(String, String)>,
     /// What argument N is (from 1), and what any other is.
     positions: Vec<(usize, Kind)>,
     rest: Option<Kind>,
+    /// Subcommands' own rules (shell-9): each subcommand's word and what
+    /// comes after it.
+    subs: Vec<(String, Spec)>,
 }
+
+/// The most subcommands a description has: more is not a description.
+pub const SUBS_MAX: usize = 64;
 
 /// The most lines of a description read: more is not a description.
 pub const SPEC_LINES_MAX: usize = 256;
@@ -76,38 +94,80 @@ impl Spec {
         let mut spec = Spec::default();
         for line in text.lines().take(SPEC_LINES_MAX) {
             let line = line.split('#').next().unwrap_or("").trim();
-            let mut words = line.split_whitespace();
-            let Some(first) = words.next() else { continue };
-            if first.starts_with('-') && first.len() > 1 {
-                spec.options.push(String::from(first));
-                continue;
-            }
-            let rest: Vec<&str> = words.collect();
-            if rest.is_empty() {
-                continue;
-            }
-            let kind = match rest.as_slice() {
-                ["files"] => Kind::Files,
-                ["dirs"] => Kind::Dirs,
-                ["commands"] => Kind::Commands,
-                ["services"] => Kind::Services,
-                ["variables"] => Kind::Variables,
-                ["none"] => Kind::Nothing,
-                words => Kind::Words(words.iter().map(|w| String::from(*w)).collect()),
-            };
-            match first {
-                "*" => spec.rest = Some(kind),
-                n => {
-                    if let Ok(n) = n.parse::<usize>() {
-                        if n > 0 {
-                            spec.positions.retain(|(m, _)| *m != n);
-                            spec.positions.push((n, kind));
+            let Some(first) = line.split_whitespace().next() else { continue };
+            // A subcommand's rule (shell-9): a plain word, then a rule.
+            let rule = |w: &str| w == "*" || w.parse::<usize>().is_ok() || (w.starts_with('-') && w.len() > 1);
+            if !rule(first) {
+                let after = line[first.len()..].trim_start();
+                if after.split_whitespace().next().is_some_and(rule) {
+                    let at = match spec.subs.iter().position(|(word, _)| word == first) {
+                        Some(at) => at,
+                        None if spec.subs.len() < SUBS_MAX => {
+                            spec.subs.push((String::from(first), Spec::default()));
+                            spec.subs.len() - 1
                         }
+                        None => continue,
+                    };
+                    spec.subs[at].1.rule(after);
+                }
+                continue;
+            }
+            spec.rule(line);
+        }
+        spec
+    }
+
+    /// One rule (a line, its comment taken off), read into this spec: an
+    /// option and what it does, or what an argument is. A line it cannot
+    /// read says nothing.
+    fn rule(&mut self, line: &str) {
+        let mut words = line.split_whitespace();
+        let Some(first) = words.next() else { return };
+        if first.starts_with('-') && first.len() > 1 {
+            if !self.options.iter().any(|o| o == first) {
+                self.options.push(String::from(first));
+            }
+            let note = line[first.len()..].trim();
+            if !note.is_empty() {
+                self.notes.retain(|(o, _)| o != first);
+                self.notes.push((String::from(first), String::from(note)));
+            }
+            return;
+        }
+        let rest: Vec<&str> = words.collect();
+        if rest.is_empty() {
+            return;
+        }
+        let kind = match rest.as_slice() {
+            ["files"] => Kind::Files,
+            ["dirs"] => Kind::Dirs,
+            ["commands"] => Kind::Commands,
+            ["services"] => Kind::Services,
+            ["variables"] => Kind::Variables,
+            ["none"] => Kind::Nothing,
+            words => Kind::Words(words.iter().map(|w| String::from(*w)).collect()),
+        };
+        match first {
+            "*" => self.rest = Some(kind),
+            n => {
+                if let Ok(n) = n.parse::<usize>() {
+                    if n > 0 {
+                        self.positions.retain(|(m, _)| *m != n);
+                        self.positions.push((n, kind));
                     }
                 }
             }
         }
-        spec
+    }
+
+    /// The rules after subcommand `word` (shell-9), if it has any.
+    pub fn sub(&self, word: &str) -> Option<&Spec> {
+        self.subs.iter().find(|(w, _)| w == word).map(|(_, spec)| spec)
+    }
+
+    /// What option `option` does, if its line says.
+    pub fn note(&self, option: &str) -> Option<&str> {
+        self.notes.iter().find(|(o, _)| o == option).map(|(_, note)| note.as_str())
     }
 
     /// What argument `n` (from 1) is.
@@ -121,28 +181,28 @@ impl Spec {
 pub const BUILT_IN: &[(&str, &str)] = &[
     ("service", "1 list status stop start restart\n2 services\n"),
     ("services", "* none\n"),
-    ("ls", "-l\n--color\n* files\n"),
+    ("ls", "-l  long: size and kind of each\n--color  colour by kind\n* files\n"),
     ("cd", "1 dirs\n* none\n"),
     ("mkdir", "* dirs\n"),
-    ("rm", "-r\n-f\n* files\n"),
-    ("cp", "-r\n* files\n"),
+    ("rm", "-r  directories and all in them\n-f  no error for a file not there\n* files\n"),
+    ("cp", "-r  directories and all in them\n* files\n"),
     ("mv", "* files\n"),
-    ("ln", "-s\n* files\n"),
-    ("wc", "-l\n-w\n-c\n* files\n"),
-    ("pkg", "1 list add remove\n* files\n"),
+    ("ln", "-s  a symbolic link\n* files\n"),
+    ("wc", "-l  lines\n-w  words\n-c  bytes\n* files\n"),
+    ("pkg", "1 list add remove\nlist * none\nadd * files\nremove * none\n"),
     ("display", "1 stall deaf bench keys layout accel contrast zoom reader crash\n2 on off terminal wm\n* none\n"),
     ("stty", "1 size raw\n* none\n"),
     ("help", "1 commands\n* none\n"),
     ("which", "* commands\n"),
     ("type", "* commands\n"),
-    ("command", "-v\n-V\n1 commands\n* files\n"),
+    ("command", "-v  where it is found\n-V  what it is, in words\n1 commands\n* files\n"),
     ("time", "1 commands\n* files\n"),
-    ("unset", "-v\n-f\n* variables\n"),
-    ("export", "-p\n* variables\n"),
-    ("readonly", "-p\n* variables\n"),
-    ("set", "-o\n+o\n-e\n-u\n-x\n1 errexit nounset pipefail xtrace\n* none\n"),
-    ("trap", "-p\n2 EXIT INT TERM HUP QUIT\n* none\n"),
-    ("kill", "-l\n-s\n1 none\n* none\n"),
+    ("unset", "-v  variables\n-f  functions\n* variables\n"),
+    ("export", "-p  list them\n* variables\n"),
+    ("readonly", "-p  list them\n* variables\n"),
+    ("set", "-o  an option on, by name\n+o  an option off, by name\n-e  end at a failing command\n-u  an unset variable is an error\n-x  show each command run\n1 errexit nounset pipefail xtrace\n* none\n"),
+    ("trap", "-p  list them\n2 EXIT INT TERM HUP QUIT\n* none\n"),
+    ("kill", "-l  the names of the signals\n-s  the signal, by name\n1 none\n* none\n"),
     ("terminal", "* none\n"),
     ("edit", "* files\n"),
     ("view", "* files\n"),
@@ -164,8 +224,9 @@ pub enum Context {
     Variable,
     /// One of `program`'s words after its name: an option if the word
     /// starts with '-', else argument number `position` (from 1, the
-    /// options before it not counted).
-    Argument { program: String, position: usize },
+    /// options before it not counted). `first`: the first argument, when
+    /// this is a later one - a subcommand, perhaps (shell-9).
+    Argument { program: String, position: usize, first: Option<String> },
     /// A redirection's file, after `<` or `>`: whatever the program.
     File,
 }
@@ -195,6 +256,7 @@ pub fn context(before: &str) -> Context {
     // Options are not counted, nor redirections and their files.
     let mut position = 1;
     let mut file_next = false;
+    let mut first = None;
     for w in words {
         let redirection = w.contains(['<', '>']) && w.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&').starts_with(['<', '>']);
         if core::mem::take(&mut file_next) || w.starts_with('-') {
@@ -205,9 +267,12 @@ pub fn context(before: &str) -> Context {
             file_next = w.trim_end_matches(['<', '>', '&']).chars().all(|c| c.is_ascii_digit());
             continue;
         }
+        if position == 1 {
+            first = Some(String::from(w));
+        }
         position += 1;
     }
-    Context::Argument { program: String::from(program), position }
+    Context::Argument { program: String::from(program), position, first }
 }
 
 /// Where the words come from: the shell (its files, services, commands,
@@ -230,6 +295,13 @@ pub trait Sources {
 /// What Tab could put in place of `word`, the word the cursor ends, in
 /// `context`: each starting with `word`, sorted, once each.
 pub fn candidates(context: &Context, word: &str, sources: &mut impl Sources) -> Vec<String> {
+    candidates_noted(context, word, sources).0
+}
+
+/// `candidates`, and what each option among them does where its
+/// description says (shell-9): for Tab's list.
+pub fn candidates_noted(context: &Context, word: &str, sources: &mut impl Sources) -> (Vec<String>, Vec<(String, String)>) {
+    let mut notes = Vec::new();
     let mut words: Vec<String> = match context {
         Context::Command => sources.commands(word),
         Context::File => sources.files(word, false),
@@ -238,12 +310,29 @@ pub fn candidates(context: &Context, word: &str, sources: &mut impl Sources) -> 
             let prefix = if braced { "${" } else { "$" };
             sources.variables().into_iter().map(|name| if braced { alloc::format!("{prefix}{name}}}") } else { alloc::format!("{prefix}{name}") }).collect()
         }
-        Context::Argument { program, position } => {
+        Context::Argument { program, position, first } => {
             let spec = sources.spec(program).unwrap_or_default();
-            if word.starts_with('-') && !spec.options.is_empty() {
-                spec.options.clone()
+            // After a subcommand (shell-9): its rules, counted from it,
+            // and its options as well as the program's.
+            let sub = first.as_deref().and_then(|first| spec.sub(first));
+            let (rules, position) = match sub {
+                Some(sub) => (sub, position - 1),
+                None => (&spec, *position),
+            };
+            let options: Vec<&Spec> = sub.into_iter().chain(core::iter::once(&spec)).collect();
+            if word.starts_with('-') && options.iter().any(|s| !s.options.is_empty()) {
+                let mut all = Vec::new();
+                for s in &options {
+                    all.extend(s.options.iter().cloned());
+                    for (option, note) in &s.notes {
+                        if option.starts_with(word) && !notes.iter().any(|(o, _): &(String, String)| o == option) {
+                            notes.push((option.clone(), note.clone()));
+                        }
+                    }
+                }
+                all
             } else {
-                match spec.argument(*position) {
+                match rules.argument(position) {
                     Kind::Files => sources.files(word, false),
                     Kind::Dirs => sources.files(word, true),
                     Kind::Commands => sources.commands(word),
@@ -258,7 +347,8 @@ pub fn candidates(context: &Context, word: &str, sources: &mut impl Sources) -> 
     words.retain(|w| w.starts_with(word));
     words.sort();
     words.dedup();
-    words
+    notes.sort();
+    (words, notes)
 }
 
 #[cfg(test)]
@@ -302,15 +392,15 @@ mod tests {
         assert_eq!(context("ls"), Context::Command);
         assert_eq!(context("echo a | w"), Context::Command);
         assert_eq!(context("A=1 l"), Context::Command, "an assignment is not the name");
-        assert_eq!(context("ls "), Context::Argument { program: "ls".into(), position: 1 });
-        assert_eq!(context("ls -l /b"), Context::Argument { program: "ls".into(), position: 1 }, "options are not counted");
-        assert_eq!(context("service start n"), Context::Argument { program: "service".into(), position: 2 });
+        assert_eq!(context("ls "), Context::Argument { program: "ls".into(), position: 1, first: None });
+        assert_eq!(context("ls -l /b"), Context::Argument { program: "ls".into(), position: 1, first: None }, "options are not counted");
+        assert_eq!(context("service start n"), Context::Argument { program: "service".into(), position: 2, first: Some("start".into()) });
         assert_eq!(context("echo $HO"), Context::Variable);
         assert_eq!(context("echo ${HO"), Context::Variable);
         assert_eq!(context("cat < no"), Context::File);
         assert_eq!(context("ls >n"), Context::File);
-        assert_eq!(context("cat < notes.txt "), Context::Argument { program: "cat".into(), position: 1 }, "a redirection and its file are not counted");
-        assert_eq!(context("service 2>err list n"), Context::Argument { program: "service".into(), position: 2 });
+        assert_eq!(context("cat < notes.txt "), Context::Argument { program: "cat".into(), position: 1, first: None }, "a redirection and its file are not counted");
+        assert_eq!(context("service 2>err list n"), Context::Argument { program: "service".into(), position: 2, first: Some("list".into()) });
     }
 
     #[test]
@@ -330,6 +420,73 @@ mod tests {
         assert_eq!(offered("mine red b"), ["bin/", "boot/"]);
         assert_eq!(offered("mine red bin/ x"), Vec::<String>::new());
         assert_eq!(offered("mine --f"), ["--fast"]);
+    }
+
+    #[test]
+    fn subcommands_have_their_own_arguments_and_options_say_what_they_do() {
+        let text = "-v  say more\n--quiet\n1 add remove list\nadd 1 files\nadd -f  add again over the old\nremove 1 services\nremove * none\nlist * none\n";
+        let spec = Spec::parse(text);
+        assert_eq!(spec.note("-v"), Some("say more"));
+        assert_eq!(spec.note("--quiet"), None);
+        assert_eq!(spec.sub("add").map(|s| s.argument(1)), Some(Kind::Files));
+        assert_eq!(spec.sub("remove").map(|s| s.argument(1)), Some(Kind::Services));
+        assert_eq!(spec.sub("list").map(|s| s.argument(1)), Some(Kind::Nothing));
+        assert_eq!(spec.sub("none"), None);
+        struct Pkg;
+        impl Sources for Pkg {
+            fn files(&mut self, word: &str, _: bool) -> Vec<String> { Lists.files(word, false) }
+            fn commands(&mut self, word: &str) -> Vec<String> { Lists.commands(word) }
+            fn services(&mut self) -> Vec<String> { Lists.services() }
+            fn variables(&mut self) -> Vec<String> { Lists.variables() }
+            fn spec(&mut self, _: &str) -> Option<Spec> {
+                Some(Spec::parse("-v  say more\n--quiet\n1 add remove list\nadd 1 files\nadd -f  add again over the old\nremove 1 services\nremove * none\nlist * none\n"))
+            }
+        }
+        let offer = |line: &str| {
+            let word = line.rsplit(' ').next().unwrap_or("");
+            candidates_noted(&context(line), word, &mut Pkg)
+        };
+        assert_eq!(offer("pkg ").0, ["add", "list", "remove"]);
+        assert_eq!(offer("pkg add n").0, ["net.conf", "notes.txt"], "add's first: files");
+        assert_eq!(offer("pkg remove ne").0, ["net", "net.admin"], "remove's first: services");
+        assert_eq!(offer("pkg remove net x").0, Vec::<String>::new());
+        assert_eq!(offer("pkg list ").0, Vec::<String>::new());
+        assert_eq!(offer("pkg other n").0, ["net.conf", "notes.txt"], "no rules for it: the program's, files");
+        // Options: the subcommand's and the program's, with their notes.
+        let (words, notes) = offer("pkg add -");
+        assert_eq!(words, ["--quiet", "-f", "-v"]);
+        assert_eq!(notes, [("-f".to_string(), "add again over the old".to_string()), ("-v".to_string(), "say more".to_string())]);
+        assert_eq!(offer("pkg remove -").0, ["--quiet", "-v"], "add's -f is add's");
+        assert_eq!(offer("pkg -v").1, [("-v".to_string(), "say more".to_string())]);
+        // Before K267's subcommands a line like these said nothing; still
+        // nothing (no rule after the word).
+        assert_eq!(Spec::parse("nonsense\nfoo bar\n"), Spec::default());
+        // At most SUBS_MAX subcommands.
+        let many: String = (0..100).map(|n| alloc::format!("s{n} * none\n")).collect();
+        assert!(Spec::parse(&many).sub("s63").is_some() && Spec::parse(&many).sub("s64").is_none());
+    }
+
+    #[test]
+    fn the_ported_programs_descriptions_read() {
+        // user/complete: put in /etc/complete on the disks with TCC or
+        // LLVM (shell-9). Every line says something, every option what
+        // it does, and the rest are files.
+        let files = [
+            ("tcc", include_str!("../../user/complete/tcc")),
+            ("clang", include_str!("../../user/complete/clang")),
+            ("ld.lld", include_str!("../../user/complete/ld.lld")),
+            ("llc", include_str!("../../user/complete/llc")),
+            ("llvm-mc", include_str!("../../user/complete/llvm-mc")),
+        ];
+        for (name, text) in files {
+            let spec = Spec::parse(text);
+            let rules = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).count();
+            assert_eq!(spec.options.len() + 1, rules, "{name}: a line not read");
+            for option in &spec.options {
+                assert!(spec.note(option).is_some(), "{name}: {option} says nothing");
+            }
+            assert_eq!(spec.argument(1), Kind::Files, "{name}");
+        }
     }
 
     #[test]
