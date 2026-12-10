@@ -218,6 +218,14 @@ fn the_power_description_is_abis_power_info() {
             pm1b_event: 0x0A00,
             pm1_event_length: 4,
             sci: 9,
+            gpe0_block: 0x1880,
+            gpe0_length: 32,
+            gpe1_block: 0,
+            gpe1_length: 0,
+            gpe1_base: 0,
+            ec_data: 0x62,
+            ec_command: 0x66,
+            ssdts: 2,
         },
         abi::PowerInfo { kind: abi::power::PSCI, reset_from_fadt: true, ..abi::PowerInfo::default() },
     ];
@@ -238,6 +246,14 @@ fn the_power_description_is_abis_power_info() {
             pm1b_event: info.pm1b_event,
             pm1_event_length: info.pm1_event_length,
             sci: info.sci,
+            gpe0_block: info.gpe0_block,
+            gpe0_length: info.gpe0_length,
+            gpe1_block: info.gpe1_block,
+            gpe1_length: info.gpe1_length,
+            gpe1_base: info.gpe1_base,
+            ec_data: info.ec_data,
+            ec_command: info.ec_command,
+            ssdts: info.ssdts,
         };
         let n = description.encode(&mut out).unwrap();
         assert_eq!(n, abi::PowerInfo::SIZE);

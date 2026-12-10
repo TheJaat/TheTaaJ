@@ -1,11 +1,11 @@
-//! The `power` protocol, version 1. Switching the machine off and resetting it (abi::power): between init and the power service, which only init can reach. init sends Off or Reset on the request channel; power sends Button there when the power button is pressed. On a second channel init sends a Description of how this machine is switched off. (init's own "power off" and "reboot" requests, and the kernel's "power" message to init, are init's protocol, not this one.) The power service does not serve Version yet.
+//! The `power` protocol, version 2. Switching the machine off and resetting it (abi::power): between init and the power service, which only init can reach. init sends Off or Reset on the request channel; power sends Button there when the power button is pressed. On a second channel init sends a Description of how this machine is switched off. (init's own "power off" and "reboot" requests, and the kernel's "power" message to init, are init's protocol, not this one.) The power service does not serve Version yet. Version 2 (thermal-1, ec-1, gpe-1): Description grew with PowerInfo - the SSDTs, the EC's ports, the GPE blocks.
 //!
 //! Written by tools/idl from idl/power.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "power";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_OFF: u8 = 1;
@@ -142,7 +142,7 @@ impl<'a> Failed<'a> {
     }
 }
 
-/// How the machine is switched off (abi::PowerInfo, 32 bytes), sent by init on power's second startup channel - not an answer. `kind` is 1 for ACPI, 2 for PSCI; `reset_from_fadt` is 1 or 0. Its handles depend on the fields, so none are listed here: for PSCI, the power handle; for ACPI, the DSDT's memory, then I/O ports for PM1a control, PM1b control if `pm1b_control` is not 0, the SMI command port if `smi_command` is not 0, and the reset port; then, if `sci` is not 0, PM1a's event ports, PM1b's if `pm1b_event` is not 0, and the SCI's interrupt line last.
+/// How the machine is switched off (abi::PowerInfo, 44 bytes), sent by init on power's second startup channel - not an answer. `kind` is 1 for ACPI, 2 for PSCI; `reset_from_fadt` is 1 or 0. Its handles depend on the fields, so none are listed here: for PSCI, the power handle; for ACPI, the DSDT's memory, then I/O ports for PM1a control, PM1b control if `pm1b_control` is not 0, the SMI command port if `smi_command` is not 0, and the reset port; then, if `sci` is not 0, PM1a's event ports, PM1b's if `pm1b_event` is not 0, and the SCI's interrupt line last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Description {
     pub kind: u8,
@@ -160,6 +160,14 @@ pub struct Description {
     pub pm1b_event: u16,
     pub pm1_event_length: u8,
     pub sci: u16,
+    pub ssdts: u8,
+    pub ec_data: u16,
+    pub ec_command: u16,
+    pub gpe0_block: u16,
+    pub gpe0_length: u8,
+    pub gpe1_block: u16,
+    pub gpe1_length: u8,
+    pub gpe1_base: u8,
 }
 
 impl Description {
@@ -183,6 +191,14 @@ impl Description {
         put_u16(out, &mut at, self.pm1b_event)?;
         put_u8(out, &mut at, self.pm1_event_length)?;
         put_u16(out, &mut at, self.sci)?;
+        put_u8(out, &mut at, self.ssdts)?;
+        put_u16(out, &mut at, self.ec_data)?;
+        put_u16(out, &mut at, self.ec_command)?;
+        put_u16(out, &mut at, self.gpe0_block)?;
+        put_u8(out, &mut at, self.gpe0_length)?;
+        put_u16(out, &mut at, self.gpe1_block)?;
+        put_u8(out, &mut at, self.gpe1_length)?;
+        put_u8(out, &mut at, self.gpe1_base)?;
         Some(at)
     }
 
@@ -204,7 +220,15 @@ impl Description {
         let pm1b_event = get_u16(message, &mut at)?;
         let pm1_event_length = get_u8(message, &mut at)?;
         let sci = get_u16(message, &mut at)?;
-        (at == message.len()).then_some(Description { kind, dsdt, dsdt_length, pm1a_control, pm1b_control, pm1_control_length, smi_command, acpi_enable, reset_port, reset_value, reset_from_fadt, pm1a_event, pm1b_event, pm1_event_length, sci })
+        let ssdts = get_u8(message, &mut at)?;
+        let ec_data = get_u16(message, &mut at)?;
+        let ec_command = get_u16(message, &mut at)?;
+        let gpe0_block = get_u16(message, &mut at)?;
+        let gpe0_length = get_u8(message, &mut at)?;
+        let gpe1_block = get_u16(message, &mut at)?;
+        let gpe1_length = get_u8(message, &mut at)?;
+        let gpe1_base = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Description { kind, dsdt, dsdt_length, pm1a_control, pm1b_control, pm1_control_length, smi_command, acpi_enable, reset_port, reset_value, reset_from_fadt, pm1a_event, pm1b_event, pm1_event_length, sci, ssdts, ec_data, ec_command, gpe0_block, gpe0_length, gpe1_block, gpe1_length, gpe1_base })
     }
 }
 
@@ -260,7 +284,7 @@ mod written_tests {
         let sent = Failed { why: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Failed::decode(&out[..n]), Some(sent));
-        let sent = Description { kind: 7, dsdt: 0x1234_5678_9abc_def0, dsdt_length: 0x1234_5678, pm1a_control: 0x1234, pm1b_control: 0x1234, pm1_control_length: 7, smi_command: 0x1234, acpi_enable: 7, reset_port: 0x1234, reset_value: 7, reset_from_fadt: 7, pm1a_event: 0x1234, pm1b_event: 0x1234, pm1_event_length: 7, sci: 0x1234 };
+        let sent = Description { kind: 7, dsdt: 0x1234_5678_9abc_def0, dsdt_length: 0x1234_5678, pm1a_control: 0x1234, pm1b_control: 0x1234, pm1_control_length: 7, smi_command: 0x1234, acpi_enable: 7, reset_port: 0x1234, reset_value: 7, reset_from_fadt: 7, pm1a_event: 0x1234, pm1b_event: 0x1234, pm1_event_length: 7, sci: 0x1234, ssdts: 7, ec_data: 0x1234, ec_command: 0x1234, gpe0_block: 0x1234, gpe0_length: 7, gpe1_block: 0x1234, gpe1_length: 7, gpe1_base: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Description::decode(&out[..n]), Some(sent));
         assert_eq!(Description::decode(&out[..n + 1]), None);
