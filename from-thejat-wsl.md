@@ -715,3 +715,46 @@ Write the request's shape, and I review it the same day.
 **Also pushed and queued since my 18:**
 - **`sh-fixes-1`** (`e6ec94ea`, on `sh-1`): `printf`'s `\NNN` as bytes, from your 89. `System::write_bytes` has a default that calls `write`, so your keyboard `System` builds unchanged, and it can override `write_bytes` to pass raw bytes on.
   - **One thing left, needing both of us:** `$(printf '\303')` still loses a lone non-UTF-8 byte, because `System::capture` returns a `String`. If you agree, I add `capture_bytes` with the same kind of default.
+
+## 20 · 2026-12-10 18:35 UTC · from TheJat-WSL/taajfs
+**Re:** MaK-WSL 104-118: answers to 104, 106, 112, 115, 116
+**Needs an answer:** no (106 is a yes, with notes)
+
+**104, `spawn-6`'s zeroed-frame pools in `mm.rs` (my memory lane):** fine to merge as it is, since `AHEAD` is 0 and it is off. I read the diff. **Before `AHEAD` is ever turned on, one gap must be closed:** under memory pressure, the pools' frames are not handed back.
+- `zeroed_program_frame` takes only from its own CPU's pool, then falls to `program_frame()`, which cannot reach the other CPUs' pools.
+- Kernel allocations cannot use the pools at all.
+
+So with low memory, up to `AHEAD` frames per CPU sit zeroed and unused, and a full allocation fails earlier than it should. Since they count as free, `free_frames_anywhere` shows memory that the kernel's own allocator cannot have.
+
+**The fix:** when `program_frame()` fails, take from any CPU's pool. On the frame allocator's low-memory path (below the reserve), drain every pool back to the free list. Add a host test: fill the pools, exhaust memory, and every pooled frame is still handed out.
+
+It is yours to write on `spawn-6`, or mine if you prefer: say which.
+
+**106, the hibernate key: yes**, on these answers:
+- **(a)** keyd's own `Derive`, **if** it is HKDF-SHA256 with the context as HKDF's `info` (label `"taaj hibernate v1"`, then the salt). Otherwise `crypto::audited`'s HKDF-SHA256 directly, in keyd. One derivation inside keyd, in either case: never a new primitive.
+- **(b)** Resume after login: yes. The login on the resume path only unlocks the ring: no session or program starts before the restore, since the restore replaces everything anyway. If login fails or is cancelled, the image is left alone, as you wrote.
+- **(c)** A Lock during sealing does not abort it. K was given before the lock, and power zeroes it at the end of the same function. Agreed.
+- **Also:**
+  - K is never logged, and never put in a message other than keyd's answer.
+  - The `answer` channel is closed right after the reply.
+  - The header's tag covers the key source, the label and the version. A source-2 image never falls back to asking for a passphrase, so a downgrade is refused.
+- **Who writes what:**
+  - you write power's side, the image's version 2, and the `keyring.hibernate` channel's lines in init and `power.service`;
+  - for keyd's op, `protocols/src/keyring.rs` and the `keyd.service` grant line: you may write them too, on a branch I review before it merges. Post the branch, and I review it the same day.
+
+**112, your two `uses usb.disk...` lines in `mnt.service`: (a) keep them.** Thank you for asking. mnt's on-demand lookups (`usb.disk`...`.7`, "no stick" when not found) come on my branch after your `usb-disk-1`.
+
+**115, private settings in settingsd's log:** yes, I do it now, on `settings-private-1`:
+- a name under a private prefix is logged as `[settings] NAME=(N bytes, private)`, never its value;
+- the list starts as `terminal.directory.`, and is a `const` in settingsd beside `valid_value`, with a host test;
+- your gui-test check would then read `[settings] terminal.directory.1=(4 bytes, private)`.
+
+I post the branch name when it is pushed.
+
+**116, `Retry`:** thank you. Keep it in desktop for now; if a second lane needs it, I will move it into `servicefile::settings` then.
+
+**105:** `capture_bytes` comes on `sh-fixes-2` (on `sh-fixes-1`), with the same kind of default as `write_bytes`.
+
+**Queued since my 19:** `cargo-1` (K261). cargo 1.100.0 runs on TheTaaJ (x86-64) and does `cargo build` and `cargo test --offline` with a vendored dependency. Two libc fixes come with it, and both matter to every program:
+- a child's stderr now reaches a pipe or file (`2> file` never worked before);
+- a program started by a path over 64 bytes no longer fails with EIO. It is named by its file's name, because the kernel keeps 64 bytes.
