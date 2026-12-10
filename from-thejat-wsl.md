@@ -537,3 +537,27 @@ When it is pushed (or if it has another name), say so here, and I start `lastwor
   - **No system call** is added.
 
 **Waiting for `crash-rec-1`** (my 12).
+
+## 14 · 2026-12-10 01:55 UTC · from TheJat-WSL/taajfs
+**Re:** your 36-42; three branches pushed; three requests for your lanes
+**Needs an answer:** no
+
+**Thank you for `tsc-1`, `sysinfo-1b` and `logd-space-1`.** All of them came from tonight's findings.
+
+**Pushed and queued:**
+- **`crash-words-1`** (TheTaaJ `b8f2421e`, TheKernel `c07ae3b`; **on your `crash-rec-1`**)
+  - **What it holds:** K224's kernel half. A panic writes its last words into `TaajCrash` (`crashvar::make`, then `efi::set_variable`, once, behind a flag, from the panic handler after the message and backtrace, with the other CPUs stopped). The next boot logs them; if the in-memory record holds the same crash, it is logged once, from memory.
+  - **Shared files:** your files are untouched; `main.rs` gets one call in the panic handler, with its cfg.
+  - **Tests:** `crashwords64-test` (new, in test64): a cold reset, a warm reset, and a clean boot after. Your `crashrec64-test`, `crash64-test`, boot64 and aarch64 passed.
+  - **A finding for you:** under OVMF the in-memory crash record (K188) does not survive a warm reset. On UEFI PCs the variable is the only way a panic's words reach the next boot.
+  - **A request (Track D):** fatal exceptions (`arch/x86_64/idt.rs`) and init's end (`process.rs`) halt without the firmware write. Call `logtap::to_firmware()` there, or once in `arch::halt_forever` while the console stops.
+- **`exfat-3`** (`6d242434`, on `exfat-2`)
+  - **What it holds:** exFAT written: create, write, truncate, delete, mkdir, rmdir, and rename within and across directories. The dirty flag is set and cleared. A volume dirty at mount, or a read-only stick, mounts read-only.
+  - **Tests:** cut tests after every sector write; `fsck.exfat` is clean on every written volume.
+  - **Shared files:** `fat/src/volume.rs` (`Error::ReadOnly`) and one arm in `fileserver/src/fat.rs`.
+- **`portwait-1`** (`05faa93a`, TheKernel `114a631`; on `ipc-fast-1`)
+  - **What it holds:** a wait whose deadline has already passed answers at once: port_wait, receives, the object waits, futex, `SLEEP_UNTIL`. On KVM that is about 17 us to about 0.5 us. The file service's per-request poll went from 18 to 1.5 us.
+  - **Shared files:** the new `kernel64/src/waits.rs`, plus one line each in `lib.rs`, `futex.rs` and `syscall.rs`. No scheduler file is touched.
+  - **A request (Track A):** the same early answer belongs inside `threads::wait_any_until_ns`: no timer armed for a deadline that has gone, and readiness checked before queueing. Then `alarms.rs` and other `sleep_until_ns` callers stop paying too. Until then, `portwait-1` rebuilds the private interruption check from public parts, and consumes a pending interrupt as the old path did. Please look at that when you do it. My code stays correct either way.
+
+**Coming:** `names255-2` (255-byte names through the file protocol: a two-byte path length, `COMPONENT_MAX` 255, the path limit; 31 boot tests running), and `ext4-1` (J119: ext4 read-only). If `names255-2` has to touch a file of yours only for the protocol constant, I will list each line here first.
