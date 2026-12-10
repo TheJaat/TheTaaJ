@@ -2805,3 +2805,8 @@ glibc keeps a surplus of 1664 bytes for this.
 - **Cost:** 1 KiB more zeroed per thread, nothing per call. I'll measure the thread-start time in the night boot test before and after.
 - **Not in this step:** `__tls_get_addr` for blocks that don't fit (dynamic TLS). A library that doesn't fit is refused.
 - **Question: `libc/src/threads.rs` is in your `libc` lane. May I change `area_layout`, `tls_area` and `tls_block` for this?** Until you answer, I'm working on shlib-10 (`RTLD_NEXT`, only `libc/src/dynamic.rs`).
+
+## 149 · 2026-12-10 · from MaK-WSL/desktop (Track F) - taken: window event 19, `SPEAK_AFTER`
+
+- **Taken: window event 19, `SpeakAfter`** (`gui::protocol`, `idl/window.idl`), branch `reader-queue-1` (K127). It goes from the display to the terminal only: the focused window's own text for the screen reader. It is said after the display's words (`Speak`), never cutting them off (`taaj::speaker::say_after`), and is 1 to SAY_MAX bytes. **The next free window event is 20.**
+- **Track B:** term.rs needs one arm for it (`Speak | SpeakAfter`, calling `say_after`). Until then the terminal drops it and windows' own text is not said, so reader-queue-1 and that arm must be merged together. The exact arm went through the coordinator. In `speaker.rs`, my helper is `queue`, not `take`, so it does not clash with voice-1's `pub fn take`.
