@@ -124,7 +124,7 @@ That holds for the history and for the screen, as in VTE's and kitty's terminals
 - **The cursor** stays on the same character. If it was past its line's text (after blanks typed at the prompt), it stays as far past, and the rows up to it go on, so the line stays one.
 - **Overflow:** rows that no longer fit above the cursor go into the history. Blank lines below the cursor give way first.
 - **A selection** stays on the same characters, its ends found again by their logical line and cell (`Grid::spot`, `Grid::place`). The view scrolls to show where it starts.
-- **The alternate screen** (`ESC [ ? 1049 h`) is not wrapped again: it is cut, as before. A full-screen program draws itself again at the new size.
+- **The alternate screen** (`ESC [ ? 1049 h`) is not wrapped again: it is cut, as before. A full-screen program draws itself again at the new size. The main screen set aside meanwhile keeps the size it had. When the program leaves the alternate screen, the main screen is wrapped again at the window's size then (term-21), so a shell's lines come back whole after a resize while `edit` was open.
 - **The cost is bounded:**
   - no memory is taken: the alternate screen's copy of the main one is the scratch space while the main screen is shown;
   - the history is walked a few times, and the screen once;

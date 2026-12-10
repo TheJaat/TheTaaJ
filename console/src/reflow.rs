@@ -720,6 +720,34 @@ mod tests {
     }
 
     #[test]
+    fn the_main_screen_is_wrapped_again_when_it_comes_back() {
+        // term-21: resized while a full-screen program has the alternate
+        // screen, the main one is wrapped again when the program ends.
+        let mut g = grid(20, 5);
+        write(&mut g, "first line\r\nabcdefghijklmnopqrstuvwxyz0123\r\n$ ");
+        let before = logical_lines(&g);
+        write(&mut g, "\x1b[?1049h\x1b[Hfull screen");
+        g.resize(8, 4);
+        write(&mut g, "\x1b[Hredrawn");
+        g.resize(11, 6);
+        write(&mut g, "\x1b[?1049l");
+        assert_eq!(g.size(), (11, 6));
+        assert_eq!(logical_lines(&g), before, "every line whole, at 11 columns");
+        assert_eq!((g.at(0, 1), g.at(0, 2), g.at(0, 3)), ('a', 'l', 'w'), "the long line wrapped at 11");
+        // The cursor after the prompt, as it was.
+        let (column, row) = g.cursor();
+        assert_eq!((g.at(0, row), column), ('$', 2));
+        write(&mut g, "ls");
+        assert_eq!(logical_lines(&g).last().map(String::as_str), Some("$ ls"));
+        // Widened again while aside: joined.
+        write(&mut g, "\x1b[?1049h");
+        g.resize(40, 6);
+        write(&mut g, "\x1b[?1049l");
+        assert_eq!(g.at(0, 1), 'a');
+        assert_eq!(g.at(29, 1), '3', "the long line on one row at 40");
+    }
+
+    #[test]
     fn the_alternate_screen_is_cut_not_wrapped_and_erasing_ends_a_wrap() {
         let mut g = grid(10, 3);
         write(&mut g, "0123456789abc");

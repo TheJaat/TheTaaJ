@@ -176,8 +176,10 @@ const DIRECT_PROBES: usize = 32;
 /// a cell's character was first).
 ///
 /// 3 (term-17): the OSC string, the title and the clipboard's request
-/// at the grid's end.
-pub const LAYOUT: u32 = 0x5447_0004;
+/// at the grid's end. 4 (term-19): the rows' wrap marks, and the
+/// history's flag for a line that goes on. 5 (term-21): the main
+/// screen's size while the alternate one is shown.
+pub const LAYOUT: u32 = 0x5447_0005;
 
 /// One of a cell's two colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -665,6 +667,11 @@ pub struct Grid {
     main_cells: [[u32; MAX_COLUMNS]; MAX_ROWS],
     main_attrs: [[u32; MAX_COLUMNS]; MAX_ROWS],
     main_cursor: [u32; 3],
+    /// The main screen's columns and rows when it was set aside (term-21):
+    /// a resize while the alternate screen is shown leaves the main one
+    /// as it was, laid out at this size, and wraps it again when it comes
+    /// back. 0 while it is not aside.
+    main_size: [u32; 2],
     history: History,
     /// Answers to reports, not yet taken by the terminal (term-6).
     replies: [u8; REPLIES_MAX],
@@ -821,6 +828,7 @@ impl Grid {
             main_cells: [[0; MAX_COLUMNS]; MAX_ROWS],
             main_attrs: [[0; MAX_COLUMNS]; MAX_ROWS],
             main_cursor: [0; 3],
+            main_size: [0; 2],
             history: History { words: [0; HISTORY_WORDS], starts: [0; HISTORY_LINES], first: 0, count: 0, end: 0 },
             replies: [0; REPLIES_MAX],
             replied: 0,
@@ -865,6 +873,7 @@ impl Grid {
         (self.escape, self.count, self.private, self.intermediate) = (GROUND, 0, 0, 0);
         (self.osc_length, self.osc_overflow, self.title_length, self.title_new, self.clip_length, self.clip_state) = (0, 0, 0, 0, 0, CLIP_NONE);
         self.main_cursor = [0; 3];
+        self.main_size = [0; 2];
         (self.wrapped, self.main_wrapped) = ([0; MAX_ROWS], [0; MAX_ROWS]);
         self.history.clear();
     }
@@ -945,8 +954,13 @@ impl Grid {
             if !self.history.sound() {
                 self.history.clear();
             }
-            for wrapped in self.wrapped.iter_mut().chain(self.main_wrapped.iter_mut()) {
+            for wrapped in self.wrapped.iter_mut() {
                 *wrapped = (*wrapped).min(columns as u32 + 1);
+            }
+            // The main screen aside keeps its own size (term-21): its
+            // marks are held to the widest row there can be.
+            for wrapped in self.main_wrapped.iter_mut() {
+                *wrapped = (*wrapped).min(MAX_COLUMNS as u32 + 1);
             }
         }
         sound
@@ -1879,6 +1893,7 @@ impl Grid {
         self.main_cells.copy_from_slice(&self.cells);
         self.main_attrs.copy_from_slice(&self.attrs);
         self.main_cursor = [self.column.min(self.columns - 1) as u32, self.row as u32, self.pen];
+        self.main_size = [self.columns as u32, self.rows as u32];
         (self.main_wrapped, self.wrapped) = (self.wrapped, [0; MAX_ROWS]);
         self.modes |= ALTERNATE;
         for row in 0..MAX_ROWS {
@@ -1897,12 +1912,26 @@ impl Grid {
         self.cells.copy_from_slice(&self.main_cells);
         self.attrs.copy_from_slice(&self.main_attrs);
         self.wrapped = self.main_wrapped;
+        // Back at the size it was set aside at (term-21) - every row of
+        // it was kept - and then made this one, as any resize of the main
+        // screen is: its text wrapped again at the new width (`reflow`),
+        // which was not done while it was aside (its space was the
+        // scratch's).
+        let now = (self.columns, self.rows);
+        let [columns, rows] = self.main_size.map(|n| n as usize);
+        if (1..=MAX_COLUMNS).contains(&columns) && (1..=MAX_ROWS).contains(&rows) {
+            (self.columns, self.rows) = (columns, rows);
+        }
+        self.main_size = [0; 2];
         let [column, row, pen] = self.main_cursor;
         self.column = (column as usize).min(self.columns - 1);
         self.row = (row as usize).min(self.rows - 1);
         self.pen = pen;
         (self.top, self.bottom) = (0, (self.rows - 1) as u32);
         self.last = (NOWHERE, NOWHERE);
+        if (self.columns, self.rows) != now {
+            self.resize(now.0, now.1);
+        }
     }
 
     fn save_cursor(&mut self) {
