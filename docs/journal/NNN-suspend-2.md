@@ -59,6 +59,13 @@ Each other CPU stops in a known place with its state saved, and comes back to ex
 1. **The IOAPIC lock would have been taken twice** (found while writing it). The first `route_all_to` called `save_for_sleep()` while holding `IO_APICS`'s lock, and that function takes the same lock: the boot CPU would have deadlocked with interrupts off. *Fix:* the entries are read through the lock already held (`io.entries()`). *Proof:* by reading the code. Tonight's boot 3 exercises it.
 2. **A timed-out park would have left CPUs halted for good** (found while writing it). The first draft could not tell which CPUs had stopped, so it either sent INIT to all of them (which resets a running CPU mid-thread) or left them all halted. *Fix:* `PARKED_SET`. Each CPU marks itself before it halts, and only the marked CPUs are started again.
 
+## What is still missing
+
+- **Interrupts arriving while the others are parked.** An MSI aimed at a parked CPU in that short window stays pending in its APIC, which INIT then clears. The devices are quiet by then, and their drivers are restarted after the wake anyway.
+- **SPEC_CTRL and the other per-CPU MSRs** that the kernel may set are not saved for parked CPUs. Only the hibernation set and PAT are saved.
+- **s2idle** is not needed on the machines tested: S3 now works with every CPU.
+- **Decision 2** (the passphrase for hibernate on lid close) still waits for the user. It is logged, as in suspend-1.
+
 ## Testing note
 
 **Boot tests: for the night:**
@@ -72,10 +79,3 @@ Each other CPU stops in a known place with its state saved, and comes back to ex
      - a file is written and read;
      - `ping 10.0.2.2` answers.
 2. Also `make hibernate64-test`, because `hibernate_save`'s registers changed; plus `make smp64-test`, `make thread64-test` and `make power64-test`.
-
-## What is still missing
-
-- **Interrupts arriving while the others are parked.** An MSI aimed at a parked CPU in that short window stays pending in its APIC, which INIT then clears. The devices are quiet by then, and their drivers are restarted after the wake anyway.
-- **SPEC_CTRL and the other per-CPU MSRs** that the kernel may set are not saved for parked CPUs. Only the hibernation set and PAT are saved.
-- **s2idle** is not needed on the machines tested: S3 now works with every CPU.
-- **Decision 2** (the passphrase for hibernate on lid close) still waits for the user. It is logged, as in suspend-1.
