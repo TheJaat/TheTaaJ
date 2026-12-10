@@ -138,7 +138,7 @@ Text is UTF-8 everywhere, in every language (K117): the terminal, the editor and
 
 `terminal` opens another terminal, in a window of its own, with a shell of its own: run a program in one while you work in the other. Click a terminal to type in it. `exit`, or its close box, ends it.
 
-**`edit FILE`** - a text editor in a window, 76 by 23 characters under a menu bar (File, Edit, Search: F10 or a click opens it, the arrows move in it and between its menus, Enter chooses, Escape closes):
+**`edit FILE`** (or `edit +LINE[:COLUMN] FILE`, or `edit FILE:LINE[:COLUMN]` as compilers and grep write a place: opened there) - a text editor in a window, 76 by 23 characters under a menu bar (File, Edit, Search: F10 or a click opens it, the arrows move in it and between its menus, Enter chooses, Escape closes):
 
 | Key | What it does |
 |---|---|

@@ -322,6 +322,64 @@ pub fn link_at(line: &[char], column: usize) -> Option<(usize, usize, Link)> {
     (column >= start && column < end && end - start >= shortest).then_some((start, end, kind))
 }
 
+/// The program that opens `path` (K274: a path Ctrl+clicked in the
+/// terminal): a directory in the file manager, a picture in the viewer,
+/// anything else in the editor - by its name, as the file manager's
+/// icons are chosen (`fileman::icon_of`). The one place the choice is
+/// made, until the desktop has a table of kinds and programs.
+pub fn opener(path: &str, directory: bool) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if directory {
+        "fileman"
+    } else if [".png", ".jpg", ".jpeg"].iter().any(|end| lower.ends_with(end)) {
+        "view"
+    } else {
+        "edit"
+    }
+}
+
+/// Why a clicked path is not opened (edit-3).
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotOpened<E> {
+    /// A control character in it: the text is a program's output, and a
+    /// line break or an escape in a name is a trick, never a file.
+    Control,
+    /// Neither it nor, with a place after it, the name before: what
+    /// looking it up said.
+    Missing(E),
+}
+
+/// What opens a path Ctrl+clicked in the terminal (K274, edit-3): the
+/// program, and its arguments one by one - started as they are, never
+/// made into a command line for the shell's language to read, since
+/// the path is a program's output and may hold `;`, `$(...)` or quotes.
+/// `kind` looks a path up: whether it is a directory, or why it is not
+/// there. A path that is not there but ends in a place (`/a.c:12:5`,
+/// as compilers write) opens the file before it at that place:
+/// `edit +12:5 /a.c` - only in the editor; a directory or a picture so
+/// named opens without it.
+pub fn open_link<E>(path: &str, kind: impl Fn(&str) -> Result<bool, E>) -> Result<(&'static str, alloc::vec::Vec<alloc::string::String>), NotOpened<E>> {
+    use alloc::string::ToString;
+    if path.chars().any(char::is_control) {
+        return Err(NotOpened::Control);
+    }
+    let missing = match kind(path) {
+        Ok(directory) => return Ok((opener(path, directory), alloc::vec![path.to_string()])),
+        Err(why) => why,
+    };
+    let Some((base, line, column)) = crate::text::split_place(path) else { return Err(NotOpened::Missing(missing)) };
+    let Ok(directory) = kind(base) else { return Err(NotOpened::Missing(missing)) };
+    let program = opener(base, directory);
+    if program != "edit" {
+        return Ok((program, alloc::vec![base.to_string()]));
+    }
+    let place = match column {
+        Some(column) => alloc::format!("+{line}:{column}"),
+        None => alloc::format!("+{line}"),
+    };
+    Ok((program, alloc::vec![place, base.to_string()]))
+}
+
 /// The terminal's own colours (red, green, blue), for the text and the
 /// background a program leaves as they are: in the dark theme a pale
 /// grey-blue - the colour the boot tests count the text by - on a dark
@@ -1131,6 +1189,37 @@ mod tests {
         assert_eq!(link("a /x/(1)", 3), Some(("/x/(1)".into(), Link::Path)));
         assert_eq!(link("prefix:http://h", 0), None);
         assert_eq!(link("prefix:http://h", 9), Some(("http://h".into(), Link::Url)));
+    }
+
+    #[test]
+    fn a_clicked_path_opens_with_its_place_as_separate_arguments() {
+        // edit-3. The files: /src/a.rs, /pics/x.png, /pics (a directory),
+        // and one whose own name ends in ":3".
+        let kind = |path: &str| match path {
+            "/src/a.rs" | "/pics/x.png" | "/odd:3" | "/x;rm -rf $(echo y)" => Ok(false),
+            "/pics" => Ok(true),
+            _ => Err("not found"),
+        };
+        let args = |v: &[&str]| v.iter().map(|s| String::from(*s)).collect::<Vec<_>>();
+        assert_eq!(open_link("/src/a.rs", kind), Ok(("edit", args(&["/src/a.rs"]))));
+        assert_eq!(open_link("/src/a.rs:12:5", kind), Ok(("edit", args(&["+12:5", "/src/a.rs"]))));
+        assert_eq!(open_link("/src/a.rs:12", kind), Ok(("edit", args(&["+12", "/src/a.rs"]))));
+        assert_eq!(open_link("/odd:3", kind), Ok(("edit", args(&["/odd:3"]))), "a file so named is itself");
+        assert_eq!(open_link("/pics/x.png:4", kind), Ok(("view", args(&["/pics/x.png"]))));
+        assert_eq!(open_link("/pics:4", kind), Ok(("fileman", args(&["/pics"]))));
+        assert_eq!(open_link("/nowhere:4", kind), Err(NotOpened::Missing("not found")));
+        // What a program wrote, whatever it holds, is one argument: the
+        // shell's language never reads it, so `;` and `$(...)` are
+        // letters of a name.
+        assert_eq!(open_link("/x;rm -rf $(echo y)", kind), Ok(("edit", args(&["/x;rm -rf $(echo y)"]))));
+        assert_eq!(open_link("/x;rm -rf $(echo y):2", kind), Ok(("edit", args(&["+2", "/x;rm -rf $(echo y)"]))));
+        assert_eq!(open_link("/a;b", kind), Err(NotOpened::Missing("not found")));
+        // A control character: refused before anything is looked up.
+        for bad in ["/src/a.rs\n:12", "/src/a.rs\nrm x", "/a\x1b[2J", "/a\r", "/a\u{85}"] {
+            assert_eq!(open_link(bad, |_| -> Result<bool, &str> { panic!("looked up") }), Err(NotOpened::Control), "{bad:?}");
+        }
+        // And link_at keeps the place, not the colon a sentence puts after.
+        assert_eq!(link("error at /src/a.rs:12:5: no", 10), Some(("/src/a.rs:12:5".into(), Link::Path)));
     }
 
     #[test]

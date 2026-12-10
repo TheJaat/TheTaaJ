@@ -810,18 +810,32 @@ impl Editor {
             }),
             Prompt::GoTo => match answer.trim().parse::<usize>() {
                 Ok(line) if line >= 1 => {
-                    let before = (self.row, self.top, self.left);
-                    self.anchor = None;
-                    self.row = (line - 1).min(self.lines.len() - 1);
-                    self.column = 0;
-                    self.wanted = 0;
-                    self.follow(before);
-                    self.damage = Damage::All;
-                    self.action = Some("went to a line");
+                    self.go_to_place(line, None);
                 }
                 _ => self.set_message("no such line"),
             },
         }
+    }
+
+    /// The cursor to `line` and `column` (edit-3), both counted from 1 - not `go_to`, the pages' move:
+    /// as near as the text allows - past the last line, the last; past a
+    /// line's end, its end; 0 as 1 - and at a cluster's start, never
+    /// between a letter and its marks. Where it went (from 1).
+    pub fn go_to_place(&mut self, line: usize, column: Option<usize>) -> (usize, usize) {
+        let before = (self.row, self.top, self.left);
+        self.anchor = None;
+        self.row = line.saturating_sub(1).min(self.lines.len() - 1);
+        let text = &self.lines[self.row];
+        let mut at = column.unwrap_or(1).saturating_sub(1).min(text.len());
+        while at > 0 && at < text.len() && script::extends(text[at]) {
+            at -= 1;
+        }
+        self.column = at;
+        self.wanted = at;
+        self.follow(before);
+        self.damage = Damage::All;
+        self.action = Some("went to a line");
+        (self.row + 1, self.column + 1)
     }
 
     fn ask(&mut self, prompt: Prompt, question: &str) {
@@ -1581,6 +1595,38 @@ pub fn glyph(c: char) -> u8 {
 }
 
 
+/// A number of a place (edit-3): digits only, at most 19 of them -
+/// more is past any text, so it is the most there is.
+fn place_number(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(text.parse::<usize>().unwrap_or(usize::MAX))
+}
+
+/// A file's name with a place after it (edit-3), as compilers and grep
+/// write them: `NAME:LINE` or `NAME:LINE:COLUMN`. None if there are no
+/// numbers at its end, or nothing before them. The name is not looked
+/// at: whether it, or the whole, is a file is the caller's to find.
+pub fn split_place(name: &str) -> Option<(&str, usize, Option<usize>)> {
+    let (rest, last) = name.rsplit_once(':')?;
+    let last = place_number(last)?;
+    let (base, line, column) = match rest.rsplit_once(':') {
+        Some((base, line)) if place_number(line).is_some() => (base, place_number(line)?, Some(last)),
+        _ => (rest, last, None),
+    };
+    (!base.is_empty()).then_some((base, line, column))
+}
+
+/// `+LINE` or `+LINE:COLUMN` (edit-3): `edit +12 FILE`, as vi takes it.
+pub fn place_argument(argument: &str) -> Option<(usize, Option<usize>)> {
+    let place = argument.strip_prefix('+')?;
+    match place.split_once(':') {
+        Some((line, column)) => Some((place_number(line)?, Some(place_number(column)?))),
+        None => Some((place_number(place)?, None)),
+    }
+}
+
 /// Whether `text` is `what` (edit-2's smart case, as `matches_at`).
 fn same(text: &[char], what: &[char]) -> bool {
     if text.len() != what.len() {
@@ -2235,6 +2281,33 @@ mod tests {
         assert_eq!(e.take_action(), Some("not found"));
         type_bytes(&mut e, b"\x06word\n");
         assert_eq!(e.selection(), Some(((0, 3), (0, 7))));
+    }
+
+    #[test]
+    fn places_after_names_and_going_to_them() {
+        // edit-3: what compilers and grep write, and vi's +LINE.
+        assert_eq!(split_place("/src/main.rs:12:5"), Some(("/src/main.rs", 12, Some(5))));
+        assert_eq!(split_place("notes:7"), Some(("notes", 7, None)));
+        assert_eq!(split_place("a:b:3"), Some(("a:b", 3, None)));
+        assert_eq!(split_place("a:x:3:4"), Some(("a:x", 3, Some(4))));
+        for none in ["notes", "notes:", ":12", "a:1x", "a:-1", "a:+1", "a: 1", "a:\u{661}"] {
+            assert_eq!(split_place(none), None, "{none:?}");
+        }
+        assert_eq!(split_place("a:99999999999999999999999"), Some(("a", usize::MAX, None)));
+        assert_eq!(place_argument("+12"), Some((12, None)));
+        assert_eq!(place_argument("+12:5"), Some((12, Some(5))));
+        for none in ["12", "+", "+x", "+1:", "+:2", "+1:2:3", "-12"] {
+            assert_eq!(place_argument(none), None, "{none:?}");
+        }
+        // Going there: clamped, never a panic; at a cluster's start.
+        let mut e = editor("one\ntwo\ncafe\u{301}s");
+        assert_eq!(e.go_to_place(2, Some(2)), (2, 2));
+        assert_eq!(e.cursor(), (1, 1));
+        assert_eq!(e.go_to_place(usize::MAX, Some(usize::MAX)), (3, 7), "the last line's end");
+        assert_eq!(e.go_to_place(0, Some(0)), (1, 1));
+        assert_eq!(e.go_to_place(3, Some(5)), (3, 4), "on the accent: back to its e");
+        assert_eq!(e.go_to_place(3, None), (3, 1));
+        assert_eq!(e.take_action(), Some("went to a line"));
     }
 
     #[test]

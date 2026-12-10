@@ -163,7 +163,12 @@ New output moves the view back to the bottom, as any output does.
 - **a path** - '/' at the start of a word - is opened by the shell
   (`abi::stream::OPEN`): a directory in `fileman`, a `.png` or `.jpg`
   in `view`, any other file in `edit`, each in the background. A path
-  that is not there is said on the screen.
+  that is not there is said on the screen. A place after it, as
+  compilers and grep write one (`/src/a.c:12:5`), opens the editor
+  there (edit-3) - unless a file has that whole name. The program is
+  started with the path as an argument of its own, never as a line the
+  shell's language reads (`gui::terminal::open_link`), and a path with
+  a control character in it is refused.
 - **an address** (`http://`, `https://`, `ftp://`, `file://`) is copied
   to the clipboard: TheTaaJ has no browser yet (K235). The log says
   so.

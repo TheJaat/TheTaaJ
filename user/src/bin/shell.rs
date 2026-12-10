@@ -2600,7 +2600,8 @@ impl Shell {
                     // The panel's menu (K119), through the terminal: the
                     // program's command line, as if typed - run at the
                     // prompt, or after the program running now.
-                    // A path Ctrl+clicked in the terminal (K274) the same.
+                    // A path Ctrl+clicked in the terminal (K274): its
+                    // program started at once (no line: edit-3).
                     // And a new tab's or pane's shell (K271), started at once.
                     Ok((n, _)) if is_marked(&input[..n]) => {
                         let Some(line) = self.marked_line(&input[..n]) else { continue };
@@ -3764,7 +3765,7 @@ impl Shell {
                 Ok((n, _)) => {
                     // The panel's menu (K119): a command line, as attend
                     // makes it.
-                    // A path Ctrl+clicked (K274) the same.
+                    // A path Ctrl+clicked (K274): started at once.
                     let piece = match self.marked_line(&input[..n]) {
                         Some(line) => line.into_bytes(),
                         None if is_marked(&input[..n]) => continue,
@@ -3782,9 +3783,10 @@ impl Shell {
     }
 
     /// The command line a marked piece of keys stands for: the panel's
-    /// LAUNCH (K119) - the program, in the background but `terminal` - or
-    /// the terminal's OPEN (K274), a path Ctrl+clicked. None for keys
-    /// that are neither, and for a path there is nothing at (said here).
+    /// LAUNCH (K119) - the program, in the background but `terminal`.
+    /// None for keys that are not one - and for the terminal's OPEN
+    /// (K274), a path Ctrl+clicked, whose program is started here at
+    /// once, never as a line (edit-3: `open_clicked`).
     fn marked_line(&self, piece: &[u8]) -> Option<String> {
         // A new pane's shell (K271): no line - started here, now, even
         // while a program has the keys.
@@ -3798,19 +3800,44 @@ impl Shell {
             return Some(line);
         }
         let path = abi::stream::opened(piece)?;
-        let files = self.look.as_ref().or(self.files.as_ref())?;
-        let kind = match files.stat(path) {
-            Ok((kind, _)) => kind,
-            Err(error) => {
+        self.open_clicked(path);
+        None
+    }
+
+    /// A path Ctrl+clicked in the terminal (K274): its program started at
+    /// once, in the background, with the path - and its place, edit-3's
+    /// `+LINE:COLUMN` - as arguments of their own. Never a command line:
+    /// the path is a program's output, and the language would read a
+    /// `;` or a `$(...)` in it (`gui::terminal::open_link` decides).
+    fn open_clicked(&self, path: &str) {
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return };
+        let (program, arguments) = match gui::terminal::open_link(path, |p| files.stat(p).map(|(kind, _)| kind == Kind::Directory)) {
+            Ok(found) => found,
+            Err(gui::terminal::NotOpened::Control) => {
+                println!("[shell] the terminal asked to open a path with a control character in it: refused");
+                say!(self, "open: a path with a control character in it is not opened\n");
+                return;
+            }
+            Err(gui::terminal::NotOpened::Missing(error)) => {
                 say!(self, "open {path}: {}\n", error.describe());
-                return None;
+                return;
             }
         };
-        let program = opener(path, kind == Kind::Directory);
-        // Quoted: `opened` lets no quote through, so none can end it.
-        let line = alloc::format!("{program} '{path}' &\n");
-        println!("[shell] the terminal asked to open {path}: \"{}\"", line.trim_end());
-        Some(line)
+        let image = match self.program_image(program) {
+            Ok(Some(image)) => image,
+            Ok(None) => return say!(self, "open {path}: there is no {program}\n"),
+            Err(why) => return say!(self, "open {path}: {program} {why}\n"),
+        };
+        let Some(process) = self.start(program, &arguments, Some(image), Grant::Usual, Output::Screen, Stdin { channel: None, keyboard: false }) else {
+            return;
+        };
+        println!("[shell] the terminal asked to open {path}: {program} started, its arguments {arguments:?}");
+        // A job, as `&` makes one: `jobs` lists it, its end is said.
+        let text = core::iter::once(program).chain(arguments.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+        let mut jobs = self.jobs.borrow_mut();
+        let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
+        tell!(self, "[{number}] {text}\n");
+        jobs.push(Job { number, text, names: alloc::vec![String::from(program)], processes: alloc::vec![process], codes: alloc::vec![None], output: None, sink: None, feed: None, failed: None });
     }
 
     /// The two clocks `time` reads: the ticks since boot, and the work
@@ -4194,22 +4221,6 @@ fn run_line(shell: &Shell, language: &mut sh::Shell<Keyboard>, text: &str) {
     // this one's.
     shell.interrupt.set(false);
     language.run(text);
-}
-
-/// The program that opens `path` (K274: a path Ctrl+clicked in the
-/// terminal): a directory in the file manager, a picture in the viewer,
-/// anything else in the editor - by its name, as the file manager's
-/// icons are chosen (`fileman::icon_of`). The one place the choice is
-/// made, until the desktop has a table of kinds and programs.
-fn opener(path: &str, directory: bool) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    if directory {
-        "fileman"
-    } else if [".png", ".jpg", ".jpeg"].iter().any(|end| lower.ends_with(end)) {
-        "view"
-    } else {
-        "edit"
-    }
 }
 
 /// Whether a piece of keys is a terminal's mark, not typing: the panel's
