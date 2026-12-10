@@ -150,6 +150,7 @@ Text is UTF-8 everywhere, in every language (K117): the terminal, the editor and
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+F, then Ctrl+N | Find (asked in a dialog: type, then Enter or OK), find the next |
 | Ctrl+L | Go to a line (asked in a dialog) |
+| Ctrl+R | Replace: what, then with what (each asked in a dialog); then at each match, Replace (Enter), Stop (Escape) or All - all of them at once, one Ctrl+Z. A match is within a line, and whole letters: "e" is not found in an é written as e and its accent |
 | Ctrl+W | Long lines wrapped onto the rows below, or cut at the window's edge |
 | Ctrl+S | Save |
 | Ctrl+Q | Quit (twice, if there are unsaved changes) |

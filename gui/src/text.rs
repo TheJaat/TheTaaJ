@@ -225,6 +225,24 @@ struct Change {
 pub enum Prompt {
     Find,
     GoTo,
+    /// Ctrl+R (edit-1): what to replace...
+    Replace,
+    /// ...and with what (empty: taken out).
+    ReplaceWith,
+    /// A match selected: replace it (Enter), all of them (`a`), or stop
+    /// (Escape) - `confirm`.
+    Confirm,
+}
+
+/// What to do with the match selected while replacing (edit-1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Replace {
+    /// This one, then on to the next.
+    This,
+    /// Every one in the text, from its start - one undo.
+    All,
+    /// No more.
+    Stop,
 }
 
 /// How many changes are kept to undo; the oldest go first.
@@ -274,6 +292,9 @@ pub struct Editor {
     answer: String,
     /// What was last searched for, for Ctrl+N.
     found: Vec<char>,
+    /// What Ctrl+R replaces, and with what (edit-1).
+    replacing: Vec<char>,
+    replacement: Vec<char>,
     /// What the last key did, said once (`take_action`): for the program
     /// to put in its log, where a test reads it.
     action: Option<&'static str>,
@@ -315,6 +336,8 @@ impl Editor {
             prompt: None,
             answer: String::new(),
             found: Vec::new(),
+            replacing: Vec::new(),
+            replacement: Vec::new(),
             action: None,
         }
     }
@@ -718,6 +741,7 @@ impl Editor {
             }
             Key::Control(b'f') => self.ask(Prompt::Find, "find: "),
             Key::Control(b'l') => self.ask(Prompt::GoTo, "go to line: "),
+            Key::Control(b'r') => self.ask(Prompt::Replace, "replace: "),
             Key::Control(b'n') => {
                 let what = self.found.clone();
                 self.find(&what);
@@ -763,6 +787,27 @@ impl Editor {
                 let what = self.found.clone();
                 self.find(&what);
             }
+            Prompt::Replace => {
+                // Nothing to look for would match everywhere, and
+                // forever: refused.
+                if answer.is_empty() {
+                    self.set_message("nothing to replace");
+                    self.action = Some("nothing to replace");
+                    return;
+                }
+                self.replacing = answer.chars().collect();
+                self.ask(Prompt::ReplaceWith, "with: ");
+            }
+            Prompt::ReplaceWith => {
+                self.replacement = answer.chars().collect();
+                self.found = self.replacing.clone();
+                self.next_to_replace();
+            }
+            Prompt::Confirm => self.confirm(match answer {
+                "all" => Replace::All,
+                "stop" => Replace::Stop,
+                _ => Replace::This,
+            }),
             Prompt::GoTo => match answer.trim().parse::<usize>() {
                 Ok(line) if line >= 1 => {
                     let before = (self.row, self.top, self.left);
@@ -789,9 +834,21 @@ impl Editor {
         let question = match prompt {
             Prompt::Find => "find: ",
             Prompt::GoTo => "go to line: ",
+            Prompt::Replace => "replace: ",
+            Prompt::ReplaceWith => "with: ",
+            Prompt::Confirm => {
+                // Not typed: a key each.
+                match key {
+                    Key::Enter => self.confirm(Replace::This),
+                    Key::Char('a' | 'A') => self.confirm(Replace::All),
+                    Key::Control(b'g') => self.confirm(Replace::Stop),
+                    _ => {}
+                }
+                return;
+            }
         };
         match key {
-            Key::Char(c) if prompt == Prompt::Find || c.is_ascii_digit() => self.answer.push(c),
+            Key::Char(c) if prompt != Prompt::GoTo || c.is_ascii_digit() => self.answer.push(c),
             Key::Backspace => {
                 self.answer.pop();
             }
@@ -813,6 +870,113 @@ impl Editor {
         let answer = core::mem::take(&mut self.answer);
         self.message.push_str(&answer);
         self.answer = answer;
+    }
+
+    /// The match selected while replacing (edit-1, `Prompt::Confirm`):
+    /// replaced and on to the next, every one replaced, or no more.
+    pub fn confirm(&mut self, choice: Replace) {
+        self.prompt = None;
+        self.message.clear();
+        match choice {
+            Replace::Stop => {
+                self.anchor = None;
+                self.damage = Damage::All;
+                self.action = Some("replacing stopped");
+            }
+            Replace::This => {
+                if self.selected_text().is_some_and(|t| t.chars().eq(self.replacing.iter().copied())) {
+                    let before = (self.row, self.top, self.left);
+                    let joined = self.delete_selection();
+                    if !self.replacement.is_empty() {
+                        let replacement = self.replacement.clone();
+                        self.put(&replacement, joined);
+                    }
+                    self.typing = false;
+                    self.wanted = self.column;
+                    self.follow(before);
+                }
+                // On from after what was put in: a replacement that holds
+                // what is replaced is never looked in.
+                self.next_to_replace();
+            }
+            Replace::All => {
+                let count = self.replace_all();
+                self.action = Some("replaced all");
+                self.set_message(&alloc::format!("replaced {count}"));
+            }
+        }
+    }
+
+    /// The next match of what is replaced, selected and asked about; or
+    /// none left, said.
+    fn next_to_replace(&mut self) {
+        let what = self.replacing.clone();
+        self.anchor = None;
+        self.find(&what);
+        if self.action == Some("found") {
+            self.prompt = Some(Prompt::Confirm);
+            self.set_message("replace? enter: this one, a: all, escape: stop");
+        } else {
+            self.action = Some("nothing more to replace");
+        }
+    }
+
+    /// Every match in the text replaced, from its start, left to right:
+    /// each looked for after the last one put in, so a replacement that
+    /// holds what is replaced ("a" with "aa") is not replaced again, and
+    /// it ends. Within a line - a match never spans a line's end - and
+    /// whole clusters only (`matches_at`). One undo for them all. How
+    /// many.
+    fn replace_all(&mut self) -> usize {
+        let what = self.replacing.clone();
+        if what.is_empty() {
+            return 0;
+        }
+        let mut count = 0;
+        let mut lines: Vec<Vec<char>> = Vec::with_capacity(self.lines.len());
+        for line in &self.lines {
+            let mut out = Vec::with_capacity(line.len());
+            let mut at = 0;
+            while at < line.len() {
+                if matches_at(line, at, &what) {
+                    out.extend_from_slice(&self.replacement);
+                    at += what.len();
+                    count += 1;
+                } else {
+                    out.push(line[at]);
+                    at += 1;
+                }
+            }
+            lines.push(out);
+        }
+        if count == 0 {
+            self.set_message("nothing to replace");
+            return 0;
+        }
+        // As two changes undone as one: the whole text out, the new in.
+        let before = (self.row, self.top, self.left);
+        let (row, column) = (self.row, self.column);
+        let last = self.lines.len() - 1;
+        let end = (last, self.lines[last].len());
+        self.anchor = None;
+        self.remove((0, 0), end, false);
+        let mut text: Vec<char> = Vec::new();
+        for (n, line) in lines.iter().enumerate() {
+            if n > 0 {
+                text.push('\n');
+            }
+            text.extend_from_slice(line);
+        }
+        (self.row, self.column) = (0, 0);
+        self.put(&text, true);
+        // The cursor where it was, as near as the new text allows.
+        self.row = row.min(self.lines.len() - 1);
+        self.column = column.min(self.lines[self.row].len());
+        self.typing = false;
+        self.wanted = self.column;
+        self.follow(before);
+        self.damage = Damage::All;
+        count
     }
 
     /// The next place `what` is, after the cursor (after the selection,
@@ -842,7 +1006,7 @@ impl Editor {
                     None => continue,
                 }
             }
-            if let Some(at) = (lowest..=highest).find(|&at| text[at..at + what.len()] == *what) {
+            if let Some(at) = (lowest..=highest).find(|&at| matches_at(text, at, what)) {
                 let before = (self.row, self.top, self.left);
                 self.anchor = Some((line, at));
                 self.row = line;
@@ -1415,6 +1579,21 @@ pub fn glyph(c: char) -> u8 {
     }
 }
 
+
+/// Whether `what` is in `line` at `at` (edit-1): the same characters,
+/// and whole clusters - not a letter whose accent follows as a mark of
+/// its own ("e" is not found in "e\u{301}", é written in two), nor from
+/// the middle of one unless what is looked for begins with a mark.
+fn matches_at(line: &[char], at: usize, what: &[char]) -> bool {
+    let end = at + what.len();
+    if what.is_empty() || end > line.len() || line[at..end] != *what {
+        return false;
+    }
+    let ends_whole = line.get(end).is_none_or(|&c| !script::extends(c));
+    let starts_whole = at == 0 || !script::extends(line[at]) || script::extends(what[0]);
+    ends_whole && starts_whole
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1873,6 +2052,113 @@ mod tests {
         e.set_modifiers(crate::protocol::SHIFT);
         e.click(2, 1);
         assert_eq!(e.selection(), Some(((0, 0), (1, 2))));
+    }
+
+    /// Ctrl+R, `what`, Enter, `with`, Enter.
+    fn ask_replace(e: &mut Editor, what: &str, with: &str) {
+        type_bytes(e, b"\x12");
+        assert_eq!(e.asking(), Some(Prompt::Replace));
+        type_bytes(e, what.as_bytes());
+        type_bytes(e, b"\n");
+        if what.is_empty() {
+            return;
+        }
+        assert_eq!(e.asking(), Some(Prompt::ReplaceWith));
+        type_bytes(e, with.as_bytes());
+        type_bytes(e, b"\n");
+    }
+
+    #[test]
+    fn replace_asks_at_each_match_and_all_replaces_the_rest() {
+        // edit-1: Ctrl+R, what, with; Enter replaces the match selected
+        // and goes on, `a` replaces every one, Escape stops.
+        let mut e = editor("cat dog\nbird cat\ncat");
+        ask_replace(&mut e, "cat", "cow");
+        assert_eq!(e.asking(), Some(Prompt::Confirm));
+        assert_eq!(e.selection(), Some(((0, 0), (0, 3))));
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.text(), "cow dog\nbird cat\ncat");
+        assert_eq!(e.selection(), Some(((1, 5), (1, 8))), "on to the next");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "cow dog\nbird cow\ncow");
+        assert_eq!(e.message(), "replaced 2");
+        assert_eq!(e.asking(), None);
+        // Undo: all of them at once, then the first.
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "cow dog\nbird cat\ncat");
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "cat dog\nbird cat\ncat");
+        // Stopped: nothing more changes.
+        ask_replace(&mut e, "dog", "");
+        e.cancel();
+        assert_eq!(e.asking(), None);
+        assert_eq!(e.text(), "cat dog\nbird cat\ncat");
+        // With nothing: taken out.
+        ask_replace(&mut e, " dog", "");
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.text(), "cat\nbird cat\ncat");
+        assert_eq!(e.take_action(), Some("nothing more to replace"));
+    }
+
+    #[test]
+    fn a_replacement_holding_what_it_replaces_ends() {
+        // edit-1: "a" with "aa" - all, and one at a time from the start
+        // round again - never replaces its own replacement, never loops.
+        let mut e = editor("a b a\naa");
+        ask_replace(&mut e, "a", "aa");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "aa b aa\naaaa");
+        assert_eq!(e.message(), "replaced 4");
+        let mut e = editor("xa");
+        ask_replace(&mut e, "a", "aa");
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.text(), "xaa");
+        // The next is looked for after what was put in: round to the
+        // start, the only "a"s are the replacement's - the user's to
+        // stop, one Enter at a time, never a loop of its own.
+        let mut steps = 0;
+        while e.asking() == Some(Prompt::Confirm) && steps < 10 {
+            e.confirm(Replace::Stop);
+            steps += 1;
+        }
+        assert!(steps <= 1);
+        // Empty: refused, nothing asked after it.
+        let mut e = editor("abc");
+        ask_replace(&mut e, "", "x");
+        assert_eq!(e.asking(), None);
+        assert_eq!(e.message(), "nothing to replace");
+        assert_eq!(e.text(), "abc");
+    }
+
+    #[test]
+    fn replace_matches_within_lines_and_whole_clusters() {
+        // edit-1: a match never spans a line's end; multi-byte letters
+        // as any; and not a letter whose accent is a mark after it.
+        let mut e = editor("ab\nab");
+        ask_replace(&mut e, "ba", "X");
+        assert_eq!(e.asking(), None, "\"b\" then \"a\" across a line's end is no match");
+        assert_eq!(e.text(), "ab\nab");
+        let mut e = editor("日本語 日本\nñandú");
+        ask_replace(&mut e, "日本", "にほん");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "にほん語 にほん\nñandú");
+        ask_replace(&mut e, "ú", "u");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "にほん語 にほん\nñandu");
+        // é in two (e and U+0301): "e" is not found inside it; a plain
+        // e is.
+        let mut e = editor("cafe\u{301} fe");
+        ask_replace(&mut e, "e", "E");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "cafe\u{301} fE", "the accented e left whole");
+        // The cluster looked for whole is found.
+        ask_replace(&mut e, "e\u{301}", "é");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "café fE");
+        // Find follows the same rule.
+        let mut e = editor("e\u{301} e");
+        type_bytes(&mut e, b"\x06e\n");
+        assert_eq!(e.selection(), Some(((0, 3), (0, 4))));
     }
 
     #[test]

@@ -13,6 +13,8 @@
 //!   Ctrl+Z, Ctrl+Y              undo, redo
 //!   Ctrl+F, then Ctrl+N         find, find the next (asked in a dialog)
 //!   Ctrl+L                      go to a line (asked in a dialog)
+//!   Ctrl+R                      replace (edit-1): what, with what, then
+//!                               each match - Replace, Stop, or All
 //!   F10, or a click on a title  the menu bar: File, Edit, Search (K118)
 //!   Ctrl+W                      wrap long lines, or cut them
 //!   Escape                      drop the question, or the selection
@@ -43,7 +45,7 @@ use core::fmt::Write;
 use gfx::Rect;
 use gui::protocol::{Event, TITLE_MAX};
 use gui::glyphs::Glyphs;
-use gui::text::{Damage, Editor, Keys, Outcome, Prompt, FILE_MAX};
+use gui::text::{Damage, Editor, Keys, Outcome, Prompt, Replace, FILE_MAX};
 use gui::widgets::{text_laid_out, text_line, BarOutcome, Dialog, MenuBar};
 use gui::toolkit::{Looks, Theme};
 use taaj::files::{FileError, Files, Kind, Status};
@@ -76,7 +78,7 @@ const ANSWER_MAX: usize = 200;
 const MENUS: &[(&str, &[&str])] = &[
     ("File", &["Save        ctrl+s", "Quit        ctrl+q"]),
     ("Edit", &["Undo        ctrl+z", "Redo        ctrl+y", "Cut   ctrl+shift+x", "Copy  ctrl+shift+c", "Select all  ctrl+a", "Wrap lines  ctrl+w"]),
-    ("Search", &["Find        ctrl+f", "Find next   ctrl+n", "Go to line  ctrl+l"]),
+    ("Search", &["Find        ctrl+f", "Find next   ctrl+n", "Go to line  ctrl+l", "Replace     ctrl+r"]),
 ];
 
 /// What a menu's entry does: the key's byte it stands for - or the copy
@@ -100,6 +102,7 @@ fn command(menu: usize, entry: usize) -> Option<Command> {
         (2, 0) => control(b'f'),
         (2, 1) => control(b'n'),
         (2, 2) => control(b'l'),
+        (2, 3) => control(b'r'),
         _ => None,
     }
 }
@@ -305,11 +308,19 @@ impl Edit {
         if self.dialog.is_some() {
             return;
         }
+        let area = Rect::new(0, BAR as i32, WIDTH, HEIGHT - BAR);
         let (message, kind) = match prompt {
             Prompt::Find => ("Find:", "find"),
             Prompt::GoTo => ("Go to line:", "go to a line"),
+            Prompt::Replace => ("Replace:", "replace"),
+            Prompt::ReplaceWith => ("With:", "replace with"),
+            Prompt::Confirm => {
+                // The match is selected in the text: buttons, no field.
+                self.dialog = Some(Dialog::new(area, 480, "Replace this one?", &["Replace", "Stop", "All"]));
+                log!("asked in a dialog: replace this one");
+                return;
+            }
         };
-        let area = Rect::new(0, BAR as i32, WIDTH, HEIGHT - BAR);
         self.dialog = Some(Dialog::asking(area, 480, message, "", ANSWER_MAX, &["OK", "Cancel"]));
         log!("asked in a dialog: {kind}");
     }
@@ -318,6 +329,22 @@ impl Edit {
     /// the editor the text; the other drops the question.
     fn answered(&mut self, button: usize) {
         let Some(dialog) = self.dialog.take() else { return };
+        if self.editor.asking() == Some(Prompt::Confirm) {
+            // Replace, Stop, All. Escape answers button 1, so Stop is
+            // second: Escape must never replace everything.
+            let choice = match button {
+                0 => Replace::This,
+                2 => Replace::All,
+                _ => Replace::Stop,
+            };
+            log!("replace: {choice:?}");
+            self.editor.confirm(choice);
+            if choice == Replace::All {
+                log!("{}", self.editor.message());
+            }
+            self.whole = true;
+            return;
+        }
         match (button, dialog.answer()) {
             (0, Some(text)) => {
                 log!("the dialog answered: {text}");
