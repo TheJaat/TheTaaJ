@@ -834,6 +834,16 @@ fn stop_ticks_while_idle() {
 
 CPU 0 keeps ticking because it keeps the system's time. When the idle CPU is woken (by a reschedule interrupt or its timer), `schedule_as` starts with `arch::timer_resume_ticks()`: the chosen thread needs its slice counted. Entry 252 also fixed a race that sometimes mixed the shell's greeting with boot output.
 
+#### The CPU's speed: P-states (perf-loop-1, K157)
+
+A CPU that is not busy can run slower and save power; one that is busy should run fast. The speeds a PC's CPU has are in ACPI (`_PSS`), so the power service reads them, and the kernel takes only a small checked table (`kernel64::perf`, Track C's `pss-2`). The scheduler chooses an entry from it for each CPU (`perf::governor`):
+
+- **The load is time.** `threads::charge` adds the nanoseconds each CPU spent on threads other than its idle thread. A tick sample would not do: under tickless idle, an idle CPU ticks only when it is busy.
+- **The rule** is Linux's schedutil: 1.25 × the speed the CPU ran at × its busy share, then the slowest entry at least that fast. The power profile chooses the policy: performance is always the fastest allowed, saver never goes past the middle entry, and balanced uses the rule.
+- **Once per window** (10 ms to 100 ms), at the tick or when the CPU leaves its idle thread. IA32_PERF_CTL is written only when the entry changes.
+- **The boost.** When an interactive thread (`abi::sched::INTERACTIVE`) is chosen on a CPU coming out of idle, that CPU goes to the fastest allowed entry for one window, so typing never waits for the rule to climb.
+- The table is read with `try_read`, never waiting on its writer. With no table (QEMU, KVM, HWP, AArch64), nothing changes.
+
 ### Why this way
 
 From entries 047, 181 and 252:
@@ -849,6 +859,7 @@ From entries 047, 181 and 252:
 | Vector | 0xF0, high priority class (047) | A low vector: it would wait behind device interrupts |
 | Idle polling | Not kept (181) | 50/100/200 us of polling: no measurable gain under nested KVM |
 | Idle CPUs' tick | Stopped, except on CPU 0 (252) | 100 interrupts a second each for nothing |
+| The CPU's speed | By busy time per window, 1.25 × the current speed × the busy share; a boost for an interactive thread out of idle (perf-loop-1) | Tick samples: an idle CPU without ticks would read busy. 1.25 × the fastest speed: the load is not scaled by speed, so a CPU busy at its slowest would climb too slowly |
 
 ### See it work
 

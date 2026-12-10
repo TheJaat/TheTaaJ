@@ -377,7 +377,7 @@ struct Service {
 /// watchdog's 2 s (K?-blk-stall, journal entry 250). It is init's
 /// decision, not the kernel's: the kernel only keeps the priorities it
 /// is given.
-const INTERACTIVE_PRIORITY: i64 = -5;
+const INTERACTIVE_PRIORITY: i64 = abi::sched::INTERACTIVE;
 const WATCHED_PRIORITY: i64 = -3;
 
 /// Gives a service the priority its file asks for. init may: its
