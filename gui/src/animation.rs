@@ -240,9 +240,78 @@ impl Animations {
 /// A frame every tick at most: 10 ms, 100 a second.
 pub const FRAME: u64 = 10_000_000;
 
+/// Reduce motion as the machine's settings keep it (K150's settingsd),
+/// so that a user who needs it never sees an animation after a restart
+/// or a boot: `on` or `off`.
+pub const REDUCE_MOTION_SETTING: &str = "desktop.reduce-motion";
+
+/// The setting's value for `on`.
+pub fn reduce_motion_value(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+/// Why a kept value was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// Not `on` or `off`.
+    NotOnOrOff,
+}
+
+/// The kept value, read untrusted: the file is anyone's who may change
+/// settings, or a disk's after a crash. `on` or `off`, spaces round it
+/// allowed (a file edited by hand); anything else refused - and the
+/// display then keeps animations off, since a broken value must not
+/// show motion to someone who asked for none.
+pub fn read_reduce_motion(value: &str) -> Result<bool, Refused> {
+    match value.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(Refused::NotOnOrOff),
+    }
+}
+
+/// A watched change's text, `name=value` (`abi::settings::CHANGED`): the
+/// value read, if it is reduce motion's - None for another setting
+/// (a watch is by prefix: `desktop.reduce-motion-x` is not this one).
+pub fn changed_reduce_motion(text: &str) -> Option<Result<bool, Refused>> {
+    let (name, value) = text.split_once('=')?;
+    (name == REDUCE_MOTION_SETTING).then(|| read_reduce_motion(value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_reduce_motion_is_read_whatever_the_file_holds() {
+        assert_eq!(read_reduce_motion("on"), Ok(true));
+        assert_eq!(read_reduce_motion("off"), Ok(false));
+        assert_eq!(read_reduce_motion(" on \r\n"), Ok(true), "a hand-edited line");
+        for bad in ["", " ", "ON", "On", "yes", "1", "true", "o n", "on off", "onn", "\u{1b}[2Jon", "on\0", "\u{feff}on", "-on", "offf", "ön"] {
+            assert_eq!(read_reduce_motion(bad), Err(Refused::NotOnOrOff), "{bad:?}");
+        }
+        for on in [true, false] {
+            assert_eq!(read_reduce_motion(reduce_motion_value(on)), Ok(on));
+        }
+        // A watched change: only this name, exactly.
+        assert_eq!(changed_reduce_motion("desktop.reduce-motion=on"), Some(Ok(true)));
+        assert_eq!(changed_reduce_motion("desktop.reduce-motion=maybe"), Some(Err(Refused::NotOnOrOff)));
+        assert_eq!(changed_reduce_motion("desktop.reduce-motion-x=on"), None);
+        assert_eq!(changed_reduce_motion("desktop.reduce-motion"), None, "no value at all");
+        assert_eq!(changed_reduce_motion("desktop.reduce-motion=on=off"), Some(Err(Refused::NotOnOrOff)));
+        assert_eq!(changed_reduce_motion("=on"), None);
+        assert!(servicefile_name_ok(REDUCE_MOTION_SETTING));
+    }
+
+    /// settingsd's rule for a name (servicefile::settings::valid_name),
+    /// written out: the gui crate does not depend on servicefile.
+    fn servicefile_name_ok(name: &str) -> bool {
+        !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    }
 
     #[test]
     fn the_curve_starts_at_nothing_ends_at_all_and_never_goes_back() {

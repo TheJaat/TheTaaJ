@@ -25,6 +25,12 @@ The coordinator set three rules (2026-12-10):
   - **Measured on the machine itself:** the time from the frame's moment to the screen's flush is counted. When the last animation ends the display logs `[display] animations ended: N frames, S skipped, longest X us, mean Y us`.
   - A window that closes ends its animation, its outline drawn over.
 - **Reduce motion (rule 1):** display message 24, `abi::display::REDUCE_MOTION` (TheKernel), `idl/display.idl`'s `ReduceMotion`, 1 or 0. It is taken from the shell's link and from a window's `Request::Setting`. `search` has "reduce motion on" and "reduce motion off". With it or high contrast on, no animation starts, and turning either on ends those running and draws the screen again. 24 was free on every branch of TheTaaJ and TheKernel (22 is PANE, 23 MONITORS); taken in the mailbox, entry 107.
+- **Reduce motion kept across a restart and a boot** (the coordinator's next ask): it is the machine's setting `desktop.reduce-motion` (K150's settingsd, `/etc/settings`), `on` or `off`.
+  - **Read untrusted** (`gui::animation::read_reduce_motion`, host-tested): `on` or `off`, with spaces or a line end round it allowed for a hand-edited file. Anything else is refused and logged escaped (`{:?}`, the file's text, not ours), and **motion stays off**: a broken value must not show animations to someone who asked for none. No setting at all means animations.
+  - **Never waited for:** settingsd starts after the display (init.conf), and the display must not stall. As it starts it looks up "settings.change" in its names (startup handle 10, `grant names send` and `uses settings.change` in `display.service`), sends a Watch and then a Get, and takes both answers in its loop's wait, as any channel. The watch goes first, so a change between the two is not missed.
+  - **Held off until known:** from the moment the Get is sent until settingsd answers, no animation starts. So a user who needs reduce motion sees none after a restart or a boot, even for a window opened before settingsd has read its file. With no names, or no settingsd to name, nothing can be kept, and animations are on as the display starts.
+  - **Watched,** as term-13 reads its zoom but also as it changes: a change by anyone who may change settings (the shell's `setting set`, a settings window) takes effect at once, read untrusted the same way. A watched change of another setting with the same prefix (`desktop.reduce-motion-x`) is not taken for it.
+  - **Written** when the user changes it (`search`'s words, or display message 24 from the shell's link): `desktop.reduce-motion=on|off` sent to settingsd, not waited for. A first read still on its way is dropped then: it says what was kept before the user's choice.
 - **Not animated:** windows put back after a display restart (K204) - they were there already - and the input method's window.
 
 ## The cost per frame (rule 3)
@@ -55,13 +61,15 @@ A minimise's outline (an 800 x 600 frame into a button): 0.01 ms median, 0.4 to 
 
 - **The window doesn't grow or move** as it opens: only its content fades. Drawing it scaled would need a scaled copy at any size (`gfx` scales by whole numbers only), and each frame would cost more.
 - **Closing isn't animated:** the window's pixels go with its program.
-- **Reduce motion isn't kept across a boot:** that is the settings' store (another lane's). The settings window (`settings.rs`) is another lane's too, so the setting is in `search` only.
+- **The settings window** (`settings.rs`) is another lane's, so the switch is in `search` (and the shell's `setting set desktop.reduce-motion on`).
+- **settingsd started again** forgets its watchers: the display then keeps what it was last told, and sees later changes only when it starts again. That is settingsd's for every watcher.
 - **A frame drawn outside the loop** (a monitor change, the magnifier) uses the last frame's moment: a fading window may show one frame late.
 
 ## Testing note
 
 - **Host:**
-  - `cd gui && cargo test`: 180 + 4 passed, with `gui::animation`'s 6:
+  - `cd gui && cargo test`: 181 + 4 passed, with `gui::animation`'s 7:
+    - a kept reduce motion read whatever the file holds: `on`, `off`, a hand-edited line; 16 bad values refused (empty, case, `yes`, `1`, an escape sequence, a NUL, a byte-order mark, non-ASCII...); every value written reads back; a watched change taken only for exactly this name; the name valid for settingsd;
     - the curve: 0 to ONE, never going back;
     - an outline from the frame to the button, its bands inside it;
     - what is drawn depends only on the time (a frame 120 ms in is 120 ms's, whatever came before);
@@ -69,6 +77,7 @@ A minimise's outline (an 800 x 600 frame into a button): 0.01 ms median, 0.4 to 
     - skipped frames counted;
     - a second animation replaces the first, and never more than 8.
   - `cd protocols && cargo test`: 41 passed. `cd kernel/abi && cargo test`: 62 passed.
+  - `display.service` parsed by `servicefile::service` (a scratch program): `names` is its 11th grant, startup handle 10, as the display reads it; `uses settings.change`.
   - `make idl` and `make idl-check`, `make user64`, `make unsafe-check` (x86_64 and AArch64 programs): passed.
   - `tools/lanes-check.py` passed; `tools/ready-check.py` gave only "want exactly one journal", as every stacked branch does.
-- **For a night test:** gui-test's minimise step could require `[display] animations ended: ... frames` after it, and then, after "reduce motion on" through `search`, that a minimise logs none. A screendump 50 ms after opening a window over the wallpaper would show its content part mixed. Not added tonight (development only).
+- **For a night test:** gui-test's minimise step could require `[display] animations ended: ... frames` after it, and then, after "reduce motion on" through `search`, that a minimise logs none. After `setting set desktop.reduce-motion on` and a display crash (K204), the display should log `asked settingsd`, then `reduce motion on`, and a minimise no animation. A screendump 50 ms after opening a window over the wallpaper would show its content part mixed. Not added tonight (development only).

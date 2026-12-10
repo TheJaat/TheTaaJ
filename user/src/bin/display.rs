@@ -22,6 +22,8 @@
 //!   9  its crash record (K148), a page - only for `Hold::find`
 //!  10  its hold (K146, K204): each program's window left with init,
 //!      taken back by a display started again (`restore_windows`)
+//!  11  its names (`taaj::startup_handle(10)`): settingsd's
+//!      "settings.change", where reduce motion is kept (K231)
 //!
 //! What is on the screen, bottom to top: the desktop (the amber band
 //! with the system's name, and the navy-to-teal gradient), then the
@@ -660,7 +662,19 @@ struct Server {
     animations: Animations,
     animated_at: u64,
     /// Reduce motion (`abi::display::REDUCE_MOTION`): no animations.
+    /// Kept in the machine's settings (`desktop.reduce-motion`), and held
+    /// on from the start until settingsd says otherwise: a user who
+    /// needs it never sees an animation after a restart or a boot.
     reduce_motion: bool,
+    /// settingsd's "settings.change" (K150), if the display has names:
+    /// where reduce motion is kept, read and watched.
+    kept_settings: Option<Handle>,
+    /// The answer to the first read of the setting, while it is awaited
+    /// (in the loop's wait, never waited for alone: the display does not
+    /// stall on settingsd, which starts after it); and the watch's
+    /// changes, as the setting changes.
+    setting_answer: Option<Handle>,
+    setting_changes: Option<Handle>,
     /// Super is down and no other key has been since (K233): let go, it
     /// opens the menu.
     super_alone: bool,
@@ -1349,13 +1363,118 @@ impl Server {
         }
     }
 
-    /// Reduce motion on or off (`abi::display::REDUCE_MOTION`).
-    fn set_reduce_motion(&mut self, on: bool) {
+    /// Reduce motion on or off (`abi::display::REDUCE_MOTION`), and
+    /// kept in the machine's settings when the user changed it (`keep`),
+    /// not when the settings said it.
+    fn set_reduce_motion(&mut self, on: bool, keep: bool) {
         self.reduce_motion = on;
         if on {
             self.stop_animations();
         }
         println!("[display] reduce motion {}", if on { "on: no animations" } else { "off" });
+        if keep {
+            // The user's choice wins over a first read still on its way,
+            // which says what was kept before it.
+            if let Some(answer) = self.setting_answer.take() {
+                let _ = taaj::close(answer);
+            }
+            if let Some(settings) = self.kept_settings {
+                let text = format!("{}={}", animation::REDUCE_MOTION_SETTING, animation::reduce_motion_value(on));
+                let mut message = [0u8; 1 + 2 + 64 + 1 + 8];
+                // Not waited for: the answer's end is let go, settingsd's
+                // reply to it simply lost; its log says it was kept.
+                if let (Some(n), Ok((ours, theirs))) = (protocols::settings::Set { text: &text }.encode(&mut message), taaj::channel_create()) {
+                    if taaj::send(settings, &message[..n], &[theirs]).is_err() {
+                        let _ = taaj::close(theirs);
+                        println!("[display] reduce motion: settingsd did not take it - not kept");
+                    }
+                    let _ = taaj::close(ours);
+                }
+            }
+        }
+    }
+
+    /// Asks settingsd for reduce motion as kept, and to be told when it
+    /// changes - the answers come in the loop. Until the first, motion is
+    /// held off. With no names, or no settingsd to name, nothing is kept:
+    /// animations as the display starts.
+    fn ask_reduce_motion(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] reduce motion: no settings to keep it in");
+            return;
+        };
+        self.kept_settings = Some(settings);
+        let mut message = [0u8; 1 + 2 + 64];
+        let name = animation::REDUCE_MOTION_SETTING;
+        // The watch first: a change made between the read and the watch
+        // is not missed.
+        if let (Some(n), Ok((ours, theirs)), Ok((changes, events))) = (protocols::settings::Watch { prefix: name }.encode(&mut message), taaj::channel_create(), taaj::channel_create()) {
+            if taaj::send(settings, &message[..n], &[theirs, events]).is_ok() {
+                self.setting_changes = Some(changes);
+            } else {
+                let _ = taaj::close(theirs);
+                let _ = taaj::close(events);
+                let _ = taaj::close(changes);
+            }
+            let _ = taaj::close(ours);
+        }
+        if let (Some(n), Ok((ours, theirs))) = (protocols::settings::Get { name }.encode(&mut message), taaj::channel_create()) {
+            if taaj::send(settings, &message[..n], &[theirs]).is_ok() {
+                self.setting_answer = Some(ours);
+                self.reduce_motion = true;
+                println!("[display] reduce motion: asked settingsd ({name}); no animations until it answers");
+            } else {
+                let _ = taaj::close(theirs);
+                let _ = taaj::close(ours);
+            }
+        }
+    }
+
+    /// settingsd's answer to the read: the value, read untrusted; none
+    /// kept, animations; anything else, motion stays off.
+    fn setting_answered(&mut self) {
+        let Some(answer) = self.setting_answer.take() else { return };
+        let mut reply = [0u8; 1 + abi::settings::VALUE_MAX];
+        let got = taaj::receive(answer, &mut reply, &mut []);
+        let _ = taaj::close(answer);
+        let name = animation::REDUCE_MOTION_SETTING;
+        match got {
+            Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => {
+                let text = core::str::from_utf8(&reply[1..n]).unwrap_or("\u{fffd}");
+                match animation::read_reduce_motion(text) {
+                    Ok(on) => self.set_reduce_motion(on, false),
+                    Err(_) => println!("[display] reduce motion: {name}={text:?} refused (not on or off): no animations"),
+                }
+            }
+            Ok((n, _)) if n >= 1 && reply[0] == abi::settings::NO_SUCH => self.set_reduce_motion(false, false),
+            _ => println!("[display] reduce motion: settingsd's answer was not one: no animations"),
+        }
+    }
+
+    /// A watched change of the setting (by anyone who may change
+    /// settings, or this display): read untrusted, as the first read.
+    fn setting_changed(&mut self) {
+        let Some(changes) = self.setting_changes else { return };
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        match taaj::receive(changes, &mut message, &mut []) {
+            Ok((n, _)) => {
+                let Some(text) = protocols::settings::Changed::decode(&message[..n]).map(|changed| changed.text) else { return };
+                match animation::changed_reduce_motion(text) {
+                    Some(Ok(on)) if on != self.reduce_motion => self.set_reduce_motion(on, false),
+                    Some(Ok(_)) | None => {}
+                    Some(Err(_)) => {
+                        println!("[display] reduce motion: {text:?} refused (not on or off): no animations");
+                        self.set_reduce_motion(true, false);
+                    }
+                }
+            }
+            // settingsd ended: what it said last stays.
+            Err(_) => {
+                let _ = taaj::close(changes);
+                self.setting_changes = None;
+            }
+        }
     }
 
     /// The next tick something is due (`tick`): a notification's end, or
@@ -2955,6 +3074,9 @@ fn main() -> i64 {
         animations: Animations::default(),
         animated_at: 0,
         reduce_motion: false,
+        kept_settings: None,
+        setting_answer: None,
+        setting_changes: None,
         super_alone: false,
         copy_asked: None,
         damage: Damage::default(),
@@ -2992,6 +3114,10 @@ fn main() -> i64 {
     // The windows the display before this one kept (K204).
     server.restore_windows();
     server.restore_wallpaper();
+    // Reduce motion as kept (K231): asked of settingsd, the answer taken
+    // in the loop. Startup handle 10, the display's names (its service
+    // file's last grant).
+    server.ask_reduce_motion(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
     if layout.monitors().len() > 1 {
         print!("[display] {} monitors:", layout.monitors().len());
@@ -3030,9 +3156,11 @@ fn main() -> i64 {
         Link,
         Decisions,
         Pings,
+        SettingAnswer,
+        SettingChanges,
         Client(usize),
     }
-    const FIXED: usize = 6;
+    const FIXED: usize = 8;
     loop {
         // First, between batches, whoever asks if this loop is turning.
         if let Some(channel) = pings {
@@ -3057,6 +3185,12 @@ fn main() -> i64 {
         }
         if let Some(channel) = pings {
             wait_on(channel, From::Pings);
+        }
+        if let Some(channel) = server.setting_answer {
+            wait_on(channel, From::SettingAnswer);
+        }
+        if let Some(channel) = server.setting_changes {
+            wait_on(channel, From::SettingChanges);
         }
         for (slot, client) in server.clients.iter().enumerate() {
             if let Some(client) = client {
@@ -3155,6 +3289,9 @@ fn main() -> i64 {
                 }
                 // A ping: answered at the top of the loop.
                 From::Pings => break,
+                // Reduce motion, as kept or as changed (K231).
+                From::SettingAnswer => server.setting_answered(),
+                From::SettingChanges => server.setting_changed(),
                 From::Client(slot) => {
                     if !server.request(slot) {
                         server.close(slot);
@@ -3369,7 +3506,7 @@ impl Server {
             [abi::display::BENCH] => batch.bench = true,
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1),
-            [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1),
+            [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), mouse),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
