@@ -20,6 +20,7 @@ Compilers, grep and test output write `file:line:column`. Going there meant open
   - `gui::terminal::link_at` already kept `:12:5`; a colon after it, as in `a.c:12:5: error`, is a sentence's and dropped.
   - `gui::terminal::open_link` decides: **the program, and its arguments one by one** (`edit`, `+12:5`, `/path`). The choice of program (`opener`) moved there from the shell, unchanged.
   - **The shell starts the program directly** (`Shell::open_clicked`: `program_image`, `start`, a job as `&` makes one). Before, it made the line `edit '/path' &` and queued it as typed, so the shell's language read it. That was safe only because abi's `opened` lets no quote through. Now the clicked text, a program's output, is never parsed: a `;` or `$(...)` in it is just letters of a name.
+  - **A path not starting with '/' is refused** (`NotOpened::NotAbsolute`, the coordinator's check), so it can never be read as an option (`-x:3`) or a place (`+3`). Every argument before the path is made by open_link (`+` and digits). link_at already finds only paths starting with '/', and OPEN takes no other: this is the third wall.
   - **A path with a control character is refused** before anything is looked up ("a path with a control character in it is not opened"). abi's `opened` already refuses them; this is the second wall.
   - One change follows: the program starts at the click, even while another program runs in the foreground. Before, it waited for the prompt, as typed text does.
 
@@ -39,6 +40,7 @@ Compilers, grep and test output write `file:line:column`. Going there meant open
     - **`/x;rm -rf $(echo y)`, alone and with `:2`: one argument, exactly that text**;
     - `/a;b` missing;
     - **five control characters (a newline, before or after the place, ESC, CR, U+0085): refused, with a lookup that panics if called**;
+    - **nine paths not starting with '/' (`-x:3`, `-x`, `--help`, `+3`, `+3:1`, `./a.c:3`, `a.c:3`, empty, `~/a`): refused, not looked up**; every argument before the path is `+` and digits; link_at finds no path in `-x:3` or `./a.c:3`;
     - link_at keeps `/src/a.rs:12:5` in `error at /src/a.rs:12:5: no`.
 - `edit` and `shell` build for x86_64 and AArch64.
 - Boot check added to `edit-test.sh` (TheKernel): after `cat utf8`, `edit +2:3 utf8` must log `opened at line 2, column 3`, and `edit utf8:9` must log `opened at line 3, column 1` (clamped). edit now ends cleanly six times, not four.
@@ -67,6 +69,7 @@ Copied from this entry's "How I checked it" above, so that `docs/testing-notes.m
     - **`/x;rm -rf $(echo y)`, alone and with `:2`: one argument, exactly that text**;
     - `/a;b` missing;
     - **five control characters (a newline, before or after the place, ESC, CR, U+0085): refused, with a lookup that panics if called**;
+    - **nine paths not starting with '/' (`-x:3`, `-x`, `--help`, `+3`, `+3:1`, `./a.c:3`, `a.c:3`, empty, `~/a`): refused, not looked up**; every argument before the path is `+` and digits; link_at finds no path in `-x:3` or `./a.c:3`;
     - link_at keeps `/src/a.rs:12:5` in `error at /src/a.rs:12:5: no`.
 - `edit` and `shell` build for x86_64 and AArch64.
 - Boot check added to `edit-test.sh` (TheKernel): after `cat utf8`, `edit +2:3 utf8` must log `opened at line 2, column 3`, and `edit utf8:9` must log `opened at line 3, column 1` (clamped). edit now ends cleanly six times, not four.

@@ -3818,6 +3818,10 @@ impl Shell {
                 say!(self, "open: a path with a control character in it is not opened\n");
                 return;
             }
+            Err(gui::terminal::NotOpened::NotAbsolute) => {
+                println!("[shell] the terminal asked to open a path not starting with '/': refused");
+                return;
+            }
             Err(gui::terminal::NotOpened::Missing(error)) => {
                 say!(self, "open {path}: {}\n", error.describe());
                 return;

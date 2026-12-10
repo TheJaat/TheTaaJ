@@ -344,6 +344,11 @@ pub enum NotOpened<E> {
     /// A control character in it: the text is a program's output, and a
     /// line break or an escape in a name is a trick, never a file.
     Control,
+    /// Not starting with '/': a word a program would read as an option
+    /// (`-x:3`, `+3`) or a name relative to somewhere else - never
+    /// opened. (`link_at` finds only paths starting with '/', and the
+    /// shell's OPEN takes no other: this is the third wall.)
+    NotAbsolute,
     /// Neither it nor, with a place after it, the name before: what
     /// looking it up said.
     Missing(E),
@@ -362,6 +367,12 @@ pub fn open_link<E>(path: &str, kind: impl Fn(&str) -> Result<bool, E>) -> Resul
     use alloc::string::ToString;
     if path.chars().any(char::is_control) {
         return Err(NotOpened::Control);
+    }
+    // The path is the program's last argument, and every argument
+    // before it is made here (edit-3): starting with '/', it can be
+    // nothing but a name - not `-x`, not edit's `+LINE`.
+    if !path.starts_with('/') {
+        return Err(NotOpened::NotAbsolute);
     }
     let missing = match kind(path) {
         Ok(directory) => return Ok((opener(path, directory), alloc::vec![path.to_string()])),
@@ -1218,6 +1229,20 @@ mod tests {
         for bad in ["/src/a.rs\n:12", "/src/a.rs\nrm x", "/a\x1b[2J", "/a\r", "/a\u{85}"] {
             assert_eq!(open_link(bad, |_| -> Result<bool, &str> { panic!("looked up") }), Err(NotOpened::Control), "{bad:?}");
         }
+        // Not starting with '/': never opened, never an option or a
+        // place for the program - not even looked up.
+        for bad in ["-x:3", "-x", "--help", "+3", "+3:1", "./a.c:3", "a.c:3", "", "~/a"] {
+            assert_eq!(open_link(bad, |_| -> Result<bool, &str> { panic!("looked up") }), Err(NotOpened::NotAbsolute), "{bad:?}");
+        }
+        // Every argument made: the place (made here, '+' and digits),
+        // then the path, starting with '/'.
+        if let Ok((_, arguments)) = open_link("/src/a.rs:12:5", kind) {
+            assert!(arguments.last().is_some_and(|path| path.starts_with('/')));
+            assert!(arguments[..arguments.len() - 1].iter().all(|a| a.starts_with('+') && a[1..].bytes().all(|b| b.is_ascii_digit() || b == b':')));
+        }
+        // link_at finds no path that does not start with '/'.
+        assert_eq!(link("see -x:3 here", 5), None);
+        assert_eq!(link("see ./a.c:3 here", 6), None);
         // And link_at keeps the place, not the colon a sentence puts after.
         assert_eq!(link("error at /src/a.rs:12:5: no", 10), Some(("/src/a.rs:12:5".into(), Link::Path)));
     }
