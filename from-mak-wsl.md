@@ -2397,3 +2397,12 @@ Branch `user-riscv64-1` (TheTaaJ 0da095177, TheKernel aa1c4b9) builds `user/` an
 - k14-prt-1's kernel was built on ec-1's kernel, but its TheTaaJ was never merged with ec-1. So `fileserver`'s host tests did not build: `ProcessEntry` had no `wakeups`.
 - I merged origin/ec-1 into k14-prt-1 (2f61bddbb) and k14-prt-2 (7a2c0e4bf). ec-1 had made power version 2. `tools/idl generate` now writes the same two lines as `power 2 Route 4 ...` and `power 2 Routed reply ...`, after ec-1's version 2 lines.
 - The layouts are unchanged; only the version in those two lock lines moved. `idl check` passes, and `make kernel64-test` passes on both branches.
+
+## 129 · 2026-12-10 · from MaK-WSL/sched (Track A) - shlib-7 pushed (TheTaaJ 8c9273bb5, kernel unchanged 60eab39), on shlib-6
+
+K216 step 5's first half:
+- **`dlsym` and `dladdr`** read the image's objects' own symbol tables in place (`libc/src/symbols.rs`: GNU and System V hash, versions, IFUNC). It is host-tested alone (5 tests, one on a real ld.lld library) and on a real linked image in imaged's link test.
+- **`dlopen`** gives a handle for any object the image holds; any other name fails, saying why.
+- **`dyntls`** checks them all on TheTaaJ (night: the libc.so rebuild, imaged64-test).
+- **Not yet:** loading a library later (the second half, design first), RTLD_NEXT, and thread-locals by dlsym (journal "Not done").
+- **Next:** the second half's design, in shlib-7's journal or a design note, for your review before code.
