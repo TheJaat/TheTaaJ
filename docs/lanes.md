@@ -163,6 +163,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K6 | 2 | Realtek |
 | K79 | 2 | MSI-X queues (K68 done, entry 129): several vectors per device, each on a CPU of its own, and NVMe with four queues, on `devices-irq-dma` (entry 317). Left: the network cards' rings |
 | K22 | 2 | A transmit-interrupt serial writer: the tick's part on branch `devices-interrupts`; the PC's COM1 written by its own interrupt on `devices-irq-dma` (entry 317). Left: AArch64 (the line is the `serial` driver's) |
+| K?-vconsole | user | virtio-console for the kernel's output: designed in its item, waits for the user's decision (2026-12-10) |
 | K13 | 2 | The AML interpreter |
 | K14 | 2 | `_PRT` |
 | K16 | 2 | A clean shutdown's driver half (`services`' K149, done in `services-1`, has the rest) |
