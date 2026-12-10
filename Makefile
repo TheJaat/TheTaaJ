@@ -7,7 +7,7 @@ KERNEL_DIR = kernel
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -2167,6 +2167,29 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run (sudo apt install qemu-system-arm llvm)"
 endif
 
+# RISC-V 64 (K169, Era 28): the kernel as far as the port has come -
+# traps, memory, the PLIC and the timer, threads, on one hart; no
+# programs yet. Built on every machine (so a change that breaks the
+# RISC-V build shows at once), booted where QEMU for RISC-V is installed
+# (qemu-system-misc's qemu-system-riscv64, with OpenSBI as its firmware).
+KERNEL_RV64_TARGET = riscv64imac-unknown-none-elf
+KERNEL_RV64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_RV64_TARGET)/release/kernel64
+KERNEL_RV64_IMAGE  = $(BUILD_DIR)/riscv64/Image
+HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n "$(LLVM_OBJCOPY)" ] && echo yes)
+
+kernel-riscv64:
+	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_RV64_TARGET)
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_RV64_ELF)
+	@mkdir -p $(BUILD_DIR)/riscv64
+	$(LLVM_OBJCOPY) -O binary $(KERNEL_RV64_ELF) $(KERNEL_RV64_IMAGE).new && mv -f $(KERNEL_RV64_IMAGE).new $(KERNEL_RV64_IMAGE)
+
+riscv64-test: kernel-riscv64
+ifeq ($(HAVE_RV64),yes)
+	$(KERNEL64_DIR)/scripts/riscv64-test.sh $(KERNEL_RV64_IMAGE) $(LLVM_OBJCOPY)
+else
+	@echo "qemu-system-riscv64 not found: the RISC-V kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
+endif
+
 # The whole system on AArch64, used: the disk the PC's boot test gets
 # (with the programs compiled for this CPU), the keys the PC's test
 # types (as the bytes a terminal sends for them), and the PC's own
@@ -3789,6 +3812,7 @@ TEST64_PARTS = \
 	aarch64-uefi-test \
 	aarch64-menu-test \
 	aarch64-secureboot-test \
+	riscv64-test \
 	net64-test \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
