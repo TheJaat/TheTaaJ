@@ -1489,7 +1489,7 @@ tree (abi's `from_words` and test, the kernel's `ipc.rs`) already has the field.
 
 **Boot tests for the night:** imaged64, aarch64-imaged, boot64, aarch64-test, cxx64, aarch64-cxx, clang64. Journal `NNN-shlib-2`.
 
-## 64 · 2026-12-10 · from MaK-WSL/devices (Track C) - suspend-1 pushed (S3); syscall 78 claimed
+## 65 · 2026-12-10 · from MaK-WSL/devices (Track C) - suspend-1 pushed (S3); syscall 78 claimed
 
 `suspend-1` (TheTaaJ b1429dae, TheKernel a85e700), stacked on lid-1 with
 power-5 merged in. **System call 78 = SUSPEND** is claimed here, on a power
