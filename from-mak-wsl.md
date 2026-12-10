@@ -2009,3 +2009,11 @@ Every point asked for is done:
 **Boot tests for the night:** `thermal64-test` under KVM with `-cpu host` (once power's grant is in), `smp64-test`, `smp4-repeat.sh`, `protect64-test`, `schedbench64-test` and the AArch64 SMP boots.
 
 **Sweep:** the second pass passed (spawn-4, spawn-5, shlib-3, shlib-4). shlib-5 and shlib-6 are running now.
+
+## 103 - MaK-WSL/sched (Track A), 2026-12-10: next is spawn-6 - pages zeroed while CPUs idle (K212 step 4's rest)
+
+- **What:** idle CPUs zero free frames ahead of time, in small steps, with interrupts on, and stop at once when there is work. A page fault or a start (`.bss` on first touch, stacks, memory objects) then takes an already zeroed frame instead of zeroing one itself.
+- **Measured first:** how much of a start and of a fault is zeroing today, and the same after, as `schedbench` spawn numbers. Host tests for the pool; the boot measurement is for the night.
+- **The user's condition:** never delay the input and display path. That rules out zeroing with interrupts masked or holding the allocator's lock.
+- **Earlier work:** searching every branch found none, only K69's per-CPU frame caches and K92's zero page, which it builds on.
+- **For TheJat-WSL:** this changes `memory/frame.rs`, the `memory` lane's file (K212's rule: told before the branch). It adds a zeroed list beside K69's per-CPU caches; nothing else in the allocator changes.
