@@ -1416,8 +1416,9 @@ impl Shell {
     /// The power profile (K246): shown, or set - the CPU's side by the
     /// kernel (ENERGY_INFO), the screen's blank time by the display
     /// (as `display blank`). `auto`: the saver on battery, else
-    /// balanced (devices::power::automatic) - no battery is read yet
-    /// (K17), so it is balanced, and says so.
+    /// balanced - the kernel works it out (energy::effective) from the
+    /// source `power` reports; with no AC adapter or battery found it
+    /// is balanced, and says so.
     fn profile(&self, name: &str) {
         use devices::power;
         let Some(system) = self.system else {
@@ -1426,7 +1427,9 @@ impl Shell {
         };
         let chosen = match name {
             "" => None,
-            "auto" => Some(power::automatic(None)),
+            // The kernel follows the power source from now on (the saver
+            // on battery), as the `power` service reads it (battery-1).
+            "auto" => Some(&power::AUTO),
             other => match power::by_name(other) {
                 Some(p) => Some(p),
                 None => {
@@ -1443,13 +1446,29 @@ impl Shell {
             }
         };
         let Some(now) = power::by_number(words[6]) else { return };
-        if let Some(p) = chosen {
+        // The screen as the profile in force says (under auto, the one
+        // the power source chose).
+        if chosen.is_some() {
             if let Some(screen) = self.screen {
-                let _ = taaj::send(screen, &[abi::display::BLANK, p.blank_minutes], &[]);
+                let _ = taaj::send(screen, &[abi::display::BLANK, now.blank_minutes], &[]);
             }
         }
         let cpu = if words[7] != 0 { "the CPU's speed preference set" } else { "no CPU speed control here (no HWP; K157 for others)" };
-        let why = if name == "auto" { " (auto: no battery is read yet - K17 - so balanced)" } else { "" };
+        let flags = words[8];
+        let why = {
+            use abi::energy::{FLAG_AUTO, FLAG_ON_BATTERY, FLAG_SLOWED, FLAG_SOURCE_KNOWN};
+            if flags & FLAG_SLOWED != 0 {
+                " (held at the saver: a thermal zone asks for passive cooling)"
+            } else if flags & FLAG_AUTO == 0 {
+                ""
+            } else if flags & FLAG_SOURCE_KNOWN == 0 {
+                " (auto: no AC adapter or battery found, so balanced)"
+            } else if flags & FLAG_ON_BATTERY != 0 {
+                " (auto: on battery)"
+            } else {
+                " (auto: on mains)"
+            }
+        };
         say!(self, "profile: {}{why} - {}; {cpu}\n", now.name, now.about);
     }
 

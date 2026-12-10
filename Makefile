@@ -1338,6 +1338,15 @@ top64-test: iso64 cprogs64 tfstool-rs
 	@echo "top64-test passed"
 
 
+# ACPI thermal zones (K243, thermal-1): fake ones given to QEMU in an
+# SSDT (tools/fake-ssdt.py, -acpitable) - a warm zone's fan and passive
+# cooling, a critical one's clean switch-off through init.
+THERMAL64_LOG = $(BUILD_DIR)/thermal64.log
+thermal64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(THERMAL64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/thermal-test.sh $(ISO64_IMG) $(THERMAL64_LOG).disk $(THERMAL64_LOG) $(CURDIR)/tools/fake-ssdt.py
+	@echo "thermal64-test passed"
+
 # Tracing (K139): `trace` records the kernel's events on every CPU for a
 # span, and shows them (scripts/trace-test.sh).
 TRACE64_LOG = $(BUILD_DIR)/trace64.log
@@ -3689,6 +3698,7 @@ TEST64_PARTS = \
 	aarch64-log-test \
 	top64-test \
 	aarch64-top-test \
+	thermal64-test \
 	trace64-test \
 	aarch64-trace-test \
 	profile64-test \

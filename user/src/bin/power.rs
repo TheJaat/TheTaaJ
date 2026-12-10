@@ -33,7 +33,10 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
+use devices::acpi_thermal;
 use taaj::{println, Handle};
+
+extern crate alloc;
 
 taaj::program!(main);
 
@@ -79,7 +82,110 @@ impl acpi::Ports for Ports {
 }
 
 /// Reads the description and its handles, and gets ready.
-fn start(described: Handle) -> Result<Way, &'static str> {
+/// The firmware's AML (thermal-1), loaded from the DSDT and SSDTs, and
+/// what is watched in it: the thermal zones, each with its policy.
+struct Firmware {
+    aml: aml::Interpreter,
+    zones: alloc::vec::Vec<(alloc::string::String, acpi_thermal::Policy)>,
+    looked: bool,
+}
+
+/// The machine as the interpreter sees it: nothing yet. A region's read
+/// or write is refused, so a method that needs the hardware fails (and
+/// says so) - the thermal zones of firmware that computes them from the
+/// embedded controller or the chipset's registers need a host with
+/// those handles (a next step: K243's journal). Tables that give values
+/// - and the tests' - work.
+struct NoMachine;
+
+impl aml::Host for NoMachine {
+    fn read(&mut self, space: u8, _: u64, _: u8) -> Result<u64, aml::Error> {
+        Err(aml::Error::Host(space))
+    }
+    fn write(&mut self, space: u8, _: u64, _: u8, _: u64) -> Result<(), aml::Error> {
+        Err(aml::Error::Host(space))
+    }
+}
+
+/// How often the thermal zones are read: every 2 s.
+const LOOK_TICKS: u64 = 200;
+
+impl Firmware {
+    /// The tables (the DSDT first) loaded; None if none loads.
+    fn load(tables: &[&[u8]]) -> Option<Firmware> {
+        let mut aml = aml::Interpreter::new();
+        let mut loaded = 0;
+        for (i, table) in tables.iter().enumerate() {
+            match aml.load(table, &mut NoMachine) {
+                Ok(()) => {
+                    println!("[power] ACPI: {} loaded ({} bytes)", core::str::from_utf8(table.get(..4).unwrap_or(b"????")).unwrap_or("?"), table.len());
+                    loaded += 1;
+                }
+                // Its objects are kept: what loaded is used.
+                Err(error) => {
+                    println!("[power] ACPI: table {i} ({}) loaded in part: {error:?}", core::str::from_utf8(table.get(..4).unwrap_or(b"????")).unwrap_or("?"));
+                    loaded += 1;
+                }
+            }
+        }
+        if loaded == 0 {
+            return None;
+        }
+        let zones = acpi_thermal::zones(&aml).into_iter().map(|z| (z, acpi_thermal::Policy::default())).collect();
+        Some(Firmware { aml, zones, looked: false })
+    }
+
+    /// Each zone read, and what it calls for done: fans through their
+    /// power resources, passive cooling through the kernel's profile
+    /// (the saver held), and at `_CRT` init told to switch off - as the
+    /// power button does, so the system stops cleanly.
+    fn look(&mut self, requests: Handle, system: Option<Handle>) {
+        use acpi_thermal::{celsius, Action};
+        let first = !self.looked;
+        self.looked = true;
+        for (path, policy) in self.zones.iter_mut() {
+            let zone = acpi_thermal::read(&mut self.aml, path, &mut NoMachine);
+            let Some(t) = zone.temperature else {
+                if first {
+                    println!("[power] thermal: {path}: its temperature cannot be read (_TMP)");
+                }
+                continue;
+            };
+            if first {
+                let trip = |name: &str, v: Option<u64>| v.map(|v| alloc::format!(", {name} {} °C", celsius(v))).unwrap_or_default();
+                let mut active = alloc::string::String::new();
+                for (x, (trip, fans)) in zone.active.iter().enumerate() {
+                    active.push_str(&alloc::format!(", active {x} {} °C ({})", celsius(*trip), fans.join(" ")));
+                }
+                println!("[power] thermal: {path} at {} °C{}{}{}{active}", celsius(t), trip("critical", zone.critical), trip("hot", zone.hot), trip("passive", zone.passive));
+            }
+            for action in policy.step(&zone) {
+                match action {
+                    Action::SwitchOff => {
+                        println!("[power] thermal: {path} at {} °C, at or over its critical {} °C - switching off, through init", celsius(t), zone.critical.map(celsius).unwrap_or_default());
+                        let _ = taaj::send(requests, &[power::BUTTON], &[]);
+                    }
+                    Action::Slow(on) => {
+                        let what = if on { abi::energy::THERMAL_SLOW } else { abi::energy::THERMAL_NORMAL };
+                        let done = system.is_some_and(|s| taaj::energy_info(s, what).is_ok());
+                        println!(
+                            "[power] thermal: {path} at {} °C - passive cooling {}{}",
+                            celsius(t),
+                            if on { "on: the CPU held at the saver profile" } else { "off: the profile as chosen again" },
+                            if done { "" } else { " (not done: no system handle)" }
+                        );
+                    }
+                    Action::Fan(device, on) => match acpi_thermal::set_fan(&mut self.aml, &device, on, &mut NoMachine) {
+                        Ok(ran) => println!("[power] thermal: {path} at {} °C - fan {device} {} ({ran})", celsius(t), if on { "on" } else { "off" }),
+                        Err(error) => println!("[power] thermal: fan {device} could not be switched {} ({error:?})", if on { "on" } else { "off" }),
+                    },
+                }
+            }
+        }
+    }
+}
+
+fn start(described: Handle) -> Result<(Way, Option<Firmware>), &'static str> {
     let mut message = [0u8; 64];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let (n, count) = taaj::receive(described, &mut message, &mut handles).map_err(|_| "no description from init")?;
@@ -88,18 +194,19 @@ fn start(described: Handle) -> Result<Way, &'static str> {
         return Err("a description without its handles");
     }
     match info.kind {
-        power::PSCI => Ok(Way::Psci(handles[0])),
+        power::PSCI => Ok((Way::Psci(handles[0]), None)),
         power::ACPI => acpi_start(&info, &handles[..count]),
         _ => Err("a kind of power control this program does not know"),
     }
 }
 
-fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<Way, &'static str> {
-    // The ports: every handle after the DSDT's - but the SCI's line,
-    // the last, if it came.
+fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmware>), &'static str> {
+    // The ports: every handle after the DSDT's and the SSDTs' - but the
+    // SCI's line, the last, if it came.
+    let first_port = 1 + usize::from(info.ssdts);
     let (ports, sci) = match info.sci {
-        0 => (&handles[1..], None),
-        _ => (&handles[1..handles.len() - 1], handles.last().copied()),
+        0 => (&handles[first_port..], None),
+        _ => (&handles[first_port..handles.len() - 1], handles.last().copied()),
     };
     for &ports in ports {
         taaj::ioports_enable(ports).map_err(|_| "the kernel would not enable the ports")?;
@@ -116,17 +223,42 @@ fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<Way, &'static str>
     let offset = (info.dsdt % taaj::page_size()) as usize;
     let length = info.dsdt_length as usize;
     let fits = taaj::memory_size(handles[0]).is_ok_and(|size| (offset + length) as u64 <= size);
+    let mut tables: alloc::vec::Vec<&[u8]> = alloc::vec::Vec::new();
     let types = match (fits, taaj::memory_map(handles[0], false)) {
         (true, Ok(page)) => {
             // SAFETY: inside the mapping (checked above), which nothing
-            // writes: the firmware's table, read-only.
-            let table = unsafe { core::slice::from_raw_parts(page.add(offset), length) };
+            // writes: the firmware's table, read-only, mapped for as
+            // long as this program runs.
+            let table: &'static [u8] = unsafe { core::slice::from_raw_parts(page.add(offset), length) };
+            tables.push(table);
             acpi::sleep_type(table, 5)
         }
         _ => Err("the DSDT could not be read"),
     };
+    // The SSDTs (thermal-1): each from its object's first byte, its
+    // length in its header.
+    for &ssdt in &handles[1..first_port] {
+        let size = taaj::memory_size(ssdt).unwrap_or(0) as usize;
+        let page = match taaj::memory_map(ssdt, false) {
+            Ok(page) => page,
+            Err(error) => {
+                println!("[power] ACPI: an SSDT could not be mapped ({error:?}): its names are not read");
+                continue;
+            }
+        };
+        // SAFETY: the object's `size` bytes, mapped read-only for as
+        // long as this program runs; the length read is checked
+        // against them before the slice is made.
+        let table: &'static [u8] = unsafe {
+            let header = core::slice::from_raw_parts(page, size.min(8));
+            let length = header.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+            core::slice::from_raw_parts(page, length.min(size))
+        };
+        tables.push(table);
+    }
+    let firmware = Firmware::load(&tables);
     let button = sci.and_then(|line| arm_button(info, &controls).map(|events| (events, line)));
-    Ok(Way::Acpi(controls, types, button))
+    Ok((Way::Acpi(controls, types, button), firmware))
 }
 
 /// K15: ACPI mode, so that the button raises the SCI and does not go
@@ -197,8 +329,11 @@ fn main() -> i64 {
         println!("[power] started without its handles");
         return 1;
     };
-    let way = match start(described) {
-        Ok(way) => way,
+    // The system's handle (thermal-1): the profile held at the saver
+    // for passive cooling - and the power source (battery-1).
+    let system = taaj::startup_handle(2);
+    let (way, mut firmware) = match start(described) {
+        Ok(started) => started,
         Err(why) => {
             println!("[power] {why} - cannot switch off or reset");
             return 2;
@@ -235,14 +370,29 @@ fn main() -> i64 {
         Way::Acpi(_, _, Some((events, line))) => Some((*events, *line)),
         _ => None,
     };
+    if let Some(f) = firmware.as_ref() {
+        println!("[power] ACPI: the firmware's AML loaded ({} names); {} thermal zones", f.aml.names().count(), f.zones.len());
+    }
     // Told init of a press: once is enough - it is switching off.
     let mut told = false;
     let mut message = [0u8; 8];
+    let mut next_look = taaj::ticks();
     loop {
+        // The thermal zones, every LOOK_TICKS (thermal-1), between
+        // requests and presses.
+        let watching = firmware.as_ref().is_some_and(|f| !f.zones.is_empty());
+        if watching && taaj::ticks() >= next_look {
+            if let Some(f) = firmware.as_mut() {
+                f.look(requests, system);
+            }
+            next_look = taaj::ticks() + LOOK_TICKS;
+        }
+        let deadline = if watching { next_look } else { u64::MAX };
         if let Some((events, line)) = button {
             // The SCI as well as requests: whichever comes.
-            match taaj::object_wait(&[requests, line]) {
-                Ok(1) => {
+            match taaj::object_wait_until(&[requests, line], deadline) {
+                Ok(None) => continue,
+                Ok(Some(1)) => {
                     let _ = taaj::interrupt_wait(line); // taken: it fired
                     if pressed(&events) && !told {
                         println!("[power] the power button was pressed - telling init");
@@ -250,7 +400,7 @@ fn main() -> i64 {
                     }
                     continue;
                 }
-                Ok(_) => {}
+                Ok(Some(_)) => {}
                 // The line cannot be waited on: said, and on without the
                 // button - switching off and resetting still work. (It
                 // used to end here, silently, and be restarted for ever.)
@@ -260,6 +410,9 @@ fn main() -> i64 {
                     continue;
                 }
             }
+        }
+        if button.is_none() && watching && matches!(taaj::object_wait_until(&[requests], deadline), Ok(None)) {
+            continue;
         }
         let Ok((n, _)) = taaj::receive(requests, &mut message, &mut []) else {
             return 0; // init has gone: nobody can ask any more

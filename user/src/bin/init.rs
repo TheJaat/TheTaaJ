@@ -1593,9 +1593,11 @@ fn main() -> i64 {
                 // The DSDT to read; the SCI's line (K15), the last when
                 // there is one, to wait on - which needs RECEIVE: with
                 // none, power's wait failed and it ended at once
-                // (power64-test's pc-button). Ports need no rights.
+                // (power64-test's pc-button). Ports need no rights. The
+                // SSDTs, right after the DSDT, are read like it: without
+                // READ, power's map of them was refused (thermal-1).
                 let line = info.kind == abi::power::ACPI && info.sci != 0 && n == count - 1;
-                let rights = if info.kind == abi::power::ACPI && n == 0 {
+                let rights = if info.kind == abi::power::ACPI && n <= usize::from(info.ssdts) {
                     READ
                 } else if line {
                     RECEIVE

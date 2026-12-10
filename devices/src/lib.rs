@@ -20,7 +20,11 @@
 
 #![no_std]
 
+// The ACPI modules (thermal-1) keep strings and lists of the firmware's.
+extern crate alloc;
+
 pub mod power;
+pub mod acpi_thermal;
 
 /// What a driver is to the rest of the system: the service it stands
 /// in for. init wires each kind to its clients (fs to the disk, net to

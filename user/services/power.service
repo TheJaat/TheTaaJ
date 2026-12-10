@@ -4,3 +4,6 @@ when power
 grant power.asked receive send
 grant power.info.rx receive
 stop never
+# The system handle (thermal-1): passive cooling holds the CPU at the
+# saver profile through ENERGY_INFO; battery-1 tells it the power source.
+grant system none
