@@ -2486,6 +2486,8 @@ A secretary taking dictation in shorthand: what you say is not written into the 
 
 The state machine is `input::ime` (host-tested): pinyin's letters composed, candidates in pages of nine, space or a digit to choose, Enter for the letters themselves, Backspace and Escape to take back. An input method is a program with a window, `ime` (ime-1, K234): it tells the display it is the input method (`Request::InputMethod`), and the display puts its window away. **Ctrl+Space** turns it on: the display remembers the window with the focus, shows the input method's window by it, and sends it the keys meant for that window; what the method commits comes back as `Request::Commit` and is given to the remembered window as keys. Keys that are not the method's are committed back unchanged. A window may say where its caret is (`Request::Caret`) to have the method's window put under it.
 
+The second method (ime-2) is Devanagari typed in Latin letters as ITRANS spells them: `ime devanagari &`, then "namaste" becomes नमस्ते as it is typed, and space commits it. It has no dictionary, only rules: a consonant after a consonant is joined by a virama, so the font's conjuncts form, and a vowel after a consonant is its sign. What it commits shapes to the very glyphs HarfBuzz gives for the disk's Noto Sans Devanagari (a host test against the shaping reference).
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |
@@ -2686,6 +2688,7 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - **ramfb**: QEMU's simplest screen: RAM shown as pixels.
 - **Rasterising**: turning a glyph's outline into pixels at a size.
 - **Cascade (CSS)**: how the rules that match an element are ordered: the more specific selector wins (ids, then classes, then types), then the later; an element's own `style` over all.
+- **Transliteration**: writing a language's letters with another script's; an input method that transliterates turns the Latin letters typed into the script (ITRANS for Devanagari).
 - **Grid (widget)**: cells of text in rows and columns, one selected; the arrows move between them.
 - **Stopwatch and timer**: a stopwatch counts up while it runs, adding up its runs; a timer counts down from a length and is done once, when nothing is left.
 - **Scanout**: one of a GPU's display outputs, showing a rectangle of a resource.

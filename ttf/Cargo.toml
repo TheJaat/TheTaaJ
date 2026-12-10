@@ -7,3 +7,8 @@ publish = false
 
 [dependencies]
 script = { path = "../script" }
+
+[dev-dependencies]
+# The Devanagari input method's words, shaped (ime-2): its output must
+# shape as HarfBuzz shapes the same words (tests/ime_words.rs).
+input = { path = "../input" }

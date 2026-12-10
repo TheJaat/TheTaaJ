@@ -27,6 +27,21 @@
 //! A candidate standing for only the first syllables commits those, and
 //! the rest stay to be composed ("nihao": 你 takes "ni", "hao" stays).
 //! With nothing composed every key goes to the window as it always does.
+//!
+//! The second method (ime-2) is Devanagari by transliteration - Hindi,
+//! Marathi, Sanskrit, Nepali written with the Latin letters of their
+//! sounds, as ITRANS spells them ("namaste" for नमस्ते, "hindI" for
+//! हिन्दी). It has no dictionary: the letters are turned into Devanagari
+//! by rules (`devanagari`) as they are typed, and the composition shows
+//! both. A consonant after a consonant joins it with a virama (्), so the
+//! font's conjuncts form; a vowel after a consonant is its vowel sign; a
+//! consonant at the end keeps its inherent "a", as Hindi is written.
+//! Capitals are their own letters (T ट, t त; A आ). Its keys:
+//!   letters  add to the composition
+//!   space    commit the Devanagari, and a space
+//!   .        commit the Devanagari, and a danda (।)
+//!   Enter    commit the letters as they are
+//!   Backspace, Escape  as pinyin's
 
 use crate::Key;
 
@@ -36,24 +51,32 @@ pub const LETTERS_MAX: usize = 24;
 pub const PAGE: usize = 9;
 /// The most candidates one composition has.
 pub const CANDIDATES_MAX: usize = 32;
-/// The most bytes one commit is.
-pub const COMMIT_MAX: usize = 64;
+/// The most bytes one commit is: the longest composition in Devanagari
+/// (three bytes a character, a virama between consonants) and a space.
+pub const COMMIT_MAX: usize = 6 * LETTERS_MAX + 4;
 
 /// The input methods there are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Pinyin,
+    /// Devanagari, transliterated (ime-2).
+    Devanagari,
 }
 
 impl Method {
     pub fn name(self) -> &'static str {
         match self {
             Method::Pinyin => "pinyin",
+            Method::Devanagari => "devanagari",
         }
     }
 
     pub fn from_name(name: &[u8]) -> Option<Method> {
-        (name == b"pinyin").then_some(Method::Pinyin)
+        match name {
+            b"pinyin" => Some(Method::Pinyin),
+            b"devanagari" | b"hindi" => Some(Method::Devanagari),
+            _ => None,
+        }
     }
 }
 
@@ -87,11 +110,14 @@ pub struct Ime {
     page: usize,
     committed: [u8; COMMIT_MAX],
     committed_len: usize,
+    /// Devanagari: the composition transliterated, kept up to date.
+    preview: [u8; COMMIT_MAX],
+    preview_len: usize,
 }
 
 impl Ime {
     pub fn new(method: Method) -> Ime {
-        Ime { method, letters: [0; LETTERS_MAX], count: 0, page: 0, committed: [0; COMMIT_MAX], committed_len: 0 }
+        Ime { method, letters: [0; LETTERS_MAX], count: 0, page: 0, committed: [0; COMMIT_MAX], committed_len: 0, preview: [0; COMMIT_MAX], preview_len: 0 }
     }
 
     pub fn method(&self) -> Method {
@@ -105,6 +131,12 @@ impl Ime {
 
     pub fn composing(&self) -> bool {
         self.count > 0
+    }
+
+    /// Devanagari: what the composition stands for (empty for pinyin,
+    /// whose candidates are `shown`).
+    pub fn preview(&self) -> &str {
+        core::str::from_utf8(&self.preview[..self.preview_len]).unwrap_or("")
     }
 
     /// What the last `Commit` sends, as UTF-8.
@@ -151,6 +183,13 @@ impl Ime {
 
     /// One key, while the method is on.
     pub fn key(&mut self, key: Key) -> Outcome {
+        if self.method == Method::Devanagari {
+            let outcome = self.devanagari_key(key);
+            let letters = self.letters;
+            let composed = core::str::from_utf8(&letters[..self.count]).unwrap_or("");
+            self.preview_len = devanagari(composed, &mut self.preview);
+            return outcome;
+        }
         match key {
             Key::Char(c) if c.is_ascii_lowercase() => {
                 if self.count == LETTERS_MAX {
@@ -199,6 +238,48 @@ impl Ime {
         }
     }
 
+    fn devanagari_key(&mut self, key: Key) -> Outcome {
+        match key {
+            Key::Char(c) if c.is_ascii_alphabetic() => {
+                if self.count < LETTERS_MAX {
+                    self.letters[self.count] = c as u8;
+                    self.count += 1;
+                }
+                Outcome::Shown
+            }
+            _ if self.count == 0 => Outcome::Pass,
+            Key::Char(' ') => self.commit_devanagari(" "),
+            Key::Char('.') => self.commit_devanagari("\u{0964}"),
+            Key::Enter => {
+                let (letters, count) = (self.letters, self.count);
+                self.commit(&letters[..count], count)
+            }
+            Key::Backspace => {
+                self.count -= 1;
+                if self.count == 0 {
+                    Outcome::Closed
+                } else {
+                    Outcome::Shown
+                }
+            }
+            Key::Escape => {
+                self.count = 0;
+                Outcome::Closed
+            }
+            _ => Outcome::Shown,
+        }
+    }
+
+    /// The whole composition in Devanagari, then `after`.
+    fn commit_devanagari(&mut self, after: &str) -> Outcome {
+        let mut text = [0u8; COMMIT_MAX];
+        let n = devanagari(self.composition(), &mut text);
+        let m = after.len().min(COMMIT_MAX - n);
+        text[n..n + m].copy_from_slice(&after.as_bytes()[..m]);
+        let count = self.count;
+        self.commit(&text[..n + m], count)
+    }
+
     /// Candidate `n` (of all) committed: none there, nothing happens -
     /// but space with no candidates commits the letters.
     fn choose(&mut self, n: usize) -> Outcome {
@@ -228,6 +309,133 @@ impl Ime {
 }
 
 const EMPTY: Candidate = Candidate { text: "", letters: 0 };
+
+/// What a run of Latin letters is in Devanagari, by ITRANS's spelling
+/// (ime-2), written to `out` as UTF-8; how many bytes. The longest
+/// spelling at each place wins ("kh" before "k", "aa" before "a").
+pub fn devanagari(latin: &str, out: &mut [u8]) -> usize {
+    const VIRAMA: &str = "\u{094D}";
+    let mut n = 0;
+    let mut put = |text: &str, n: &mut usize| {
+        if *n + text.len() <= out.len() {
+            out[*n..*n + text.len()].copy_from_slice(text.as_bytes());
+            *n += text.len();
+        }
+    };
+    let mut after_consonant = false;
+    let mut rest = latin;
+    while !rest.is_empty() {
+        let found = (1..=3).rev().filter(|&len| len <= rest.len() && rest.is_char_boundary(len)).find_map(|len| {
+            let spelled = &rest[..len];
+            if let Some(&(_, own, sign)) = VOWELS.iter().find(|(s, _, _)| *s == spelled) {
+                return Some((len, Sound::Vowel(own, sign)));
+            }
+            if let Some(&(_, letter)) = CONSONANTS.iter().find(|(s, _)| *s == spelled) {
+                return Some((len, Sound::Consonant(letter)));
+            }
+            MARKS.iter().find(|(s, _)| *s == spelled).map(|&(_, mark)| (len, Sound::Mark(mark)))
+        });
+        let Some((len, sound)) = found else {
+            // Not a spelling: kept as it is.
+            let c = rest.chars().next().unwrap_or(' ');
+            let mut buffer = [0u8; 4];
+            put(c.encode_utf8(&mut buffer), &mut n);
+            after_consonant = false;
+            rest = &rest[c.len_utf8()..];
+            continue;
+        };
+        match sound {
+            Sound::Vowel(own, sign) => put(if after_consonant { sign } else { own }, &mut n),
+            Sound::Consonant(letter) => {
+                if after_consonant {
+                    put(VIRAMA, &mut n);
+                }
+                put(letter, &mut n);
+            }
+            Sound::Mark(mark) => put(mark, &mut n),
+        }
+        after_consonant = matches!(sound, Sound::Consonant(_));
+        rest = &rest[len..];
+    }
+    n
+}
+
+#[derive(Clone, Copy)]
+enum Sound {
+    /// Its own letter, and its sign after a consonant ("" for the
+    /// inherent a).
+    Vowel(&'static str, &'static str),
+    Consonant(&'static str),
+    /// Anusvara, visarga: after whatever came.
+    Mark(&'static str),
+}
+
+/// ITRANS's vowels: the spelling, the letter, the sign.
+const VOWELS: &[(&str, &str, &str)] = &[
+    ("a", "अ", ""),
+    ("aa", "आ", "ा"),
+    ("A", "आ", "ा"),
+    ("i", "इ", "ि"),
+    ("ii", "ई", "ी"),
+    ("I", "ई", "ी"),
+    ("ee", "ई", "ी"),
+    ("u", "उ", "ु"),
+    ("uu", "ऊ", "ू"),
+    ("U", "ऊ", "ू"),
+    ("oo", "ऊ", "ू"),
+    ("RRi", "ऋ", "ृ"),
+    ("e", "ए", "े"),
+    ("ai", "ऐ", "ै"),
+    ("o", "ओ", "ो"),
+    ("au", "औ", "ौ"),
+];
+
+/// ITRANS's consonants (a few common alternatives too: "c", "w", "x").
+const CONSONANTS: &[(&str, &str)] = &[
+    ("k", "क"),
+    ("kh", "ख"),
+    ("g", "ग"),
+    ("gh", "घ"),
+    ("ch", "च"),
+    ("c", "च"),
+    ("chh", "छ"),
+    ("Ch", "छ"),
+    ("j", "ज"),
+    ("jh", "झ"),
+    ("T", "ट"),
+    ("Th", "ठ"),
+    ("D", "ड"),
+    ("Dh", "ढ"),
+    ("N", "ण"),
+    ("t", "त"),
+    ("th", "थ"),
+    ("d", "द"),
+    ("dh", "ध"),
+    ("n", "न"),
+    ("p", "प"),
+    ("ph", "फ"),
+    ("f", "फ़"),
+    ("b", "ब"),
+    ("bh", "भ"),
+    ("m", "म"),
+    ("y", "य"),
+    ("r", "र"),
+    ("l", "ल"),
+    ("v", "व"),
+    ("w", "व"),
+    ("sh", "श"),
+    ("Sh", "ष"),
+    ("shh", "ष"),
+    ("s", "स"),
+    ("h", "ह"),
+    ("z", "ज़"),
+    ("x", "क्ष"),
+    ("ksh", "क्ष"),
+    ("GY", "ज्ञ"),
+];
+
+/// Anusvara and visarga.
+const MARKS: &[(&str, &str)] = &[("M", "ं"), ("H", "ः")];
 
 /// Common syllables and their commonest characters, commonest first.
 const SYLLABLES: &[(&str, &str)] = &[
@@ -521,5 +729,63 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), SYLLABLES.len(), "each syllable once");
+    }
+
+    fn deva(latin: &str) -> std::string::String {
+        let mut out = [0u8; COMMIT_MAX];
+        let n = devanagari(latin, &mut out);
+        std::string::String::from_utf8(out[..n].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn devanagari_by_itrans_spelling() {
+        assert_eq!(deva("namaste"), "नमस्ते");
+        assert_eq!(deva("hindI"), "हिन्दी");
+        assert_eq!(deva("bhaarat"), "भारत");
+        assert_eq!(deva("dhanyavaad"), "धन्यवाद");
+        assert_eq!(deva("aap"), "आप", "a vowel at the start is its own letter");
+        assert_eq!(deva("kRRiShNa"), "कृष्ण");
+        assert_eq!(deva("saMskRRitam"), "संस्कृतम", "the anusvara; a final consonant keeps its a");
+        assert_eq!(deva("duHkha"), "दुःख");
+        assert_eq!(deva("TaTa"), "टट", "capitals are their own letters: T is retroflex");
+        assert_eq!(deva("kShatriya"), "क्षत्रिय");
+        assert_eq!(deva("GYaan"), "ज्ञान");
+        assert_eq!(deva("auraiu"), "औरैउ");
+        assert_eq!(deva("q"), "q", "not a spelling: kept");
+    }
+
+    #[test]
+    fn the_devanagari_method_commits_with_a_space_or_a_danda() {
+        let mut ime = Ime::new(Method::Devanagari);
+        assert_eq!(Method::from_name(b"hindi"), Some(Method::Devanagari));
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Pass, "nothing composed: the window's");
+        for c in "namaste".chars() {
+            assert_eq!(ime.key(Key::Char(c)), Outcome::Shown);
+        }
+        assert_eq!((ime.composition(), ime.preview()), ("namaste", "नमस्ते"));
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "नमस्ते ");
+        assert_eq!(ime.preview(), "");
+        for c in "bhaarat".chars() {
+            ime.key(Key::Char(c));
+        }
+        ime.key(Key::Backspace);
+        assert_eq!(ime.preview(), "भार", "\"bhaara\": its last a inherent");
+        ime.key(Key::Char('t'));
+        assert_eq!(ime.key(Key::Char('.')), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "भारत।");
+        for c in "abc".chars() {
+            ime.key(Key::Char(c));
+        }
+        assert_eq!(ime.key(Key::Enter), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), b"abc", "Enter: the letters as they are");
+        ime.key(Key::Char('k'));
+        assert_eq!(ime.key(Key::Escape), Outcome::Closed);
+        // The longest composition fits a commit.
+        for _ in 0..LETTERS_MAX + 3 {
+            ime.key(Key::Char('k'));
+        }
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert!(ime.committed().ends_with(b" "));
     }
 }

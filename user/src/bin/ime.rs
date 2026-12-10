@@ -1,5 +1,7 @@
 //! ime (K234): an input method - Chinese typed as pinyin, its letters
-//! turned into characters. `ime pinyin &` starts it: its window tells the
+//! turned into characters; or (ime-2) Devanagari typed as ITRANS spells
+//! it, `ime devanagari &` (or `ime hindi`), the letters turned into
+//! Devanagari as they are typed. `ime pinyin &` starts it: its window tells the
 //! display it is the input method (`Request::InputMethod`), and is put
 //! away until Ctrl+Space turns it on. While on, the keys meant for the
 //! window with the focus come here; the letters are composed, shown in
@@ -58,7 +60,7 @@ fn method_key(bytes: &[u8]) -> Option<Key> {
     }
 }
 
-struct Pinyin {
+struct Composer {
     window: Window,
     theme: Theme,
     looks: Looks,
@@ -66,7 +68,7 @@ struct Pinyin {
     glyphs: Option<gui::glyphs::Glyphs>,
 }
 
-impl Pinyin {
+impl Composer {
     /// The composition on the first line, the page of candidates on the
     /// second, numbered as the keys that choose them.
     fn draw(&mut self) {
@@ -80,10 +82,15 @@ impl Pinyin {
             let _ = write!(line, "{}.{} ", n + 1, candidate.text);
         }
         let composition = self.ime.composition();
+        // Devanagari has no candidates: what the letters stand for, and
+        // what each key commits (shaped by the toolkit's text, K117).
+        if self.ime.method() == Method::Devanagari && !composition.is_empty() {
+            let _ = write!(line, "space: {}   Enter: {composition}", self.ime.preview());
+        }
         let mut surface = self.window.surface();
         surface.fill(bounds, theme.panel);
         let cells = (WIDTH / ((gui::toolkit::GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
-        let first = if composition.is_empty() { "pinyin" } else { composition };
+        let first = if composition.is_empty() { self.ime.method().name() } else { composition };
         gui::widgets::text_line(&mut surface, 8, 8, first, cells, theme.text, &mut self.glyphs, &format);
         gui::widgets::text_line(&mut surface, 8, 36, &line, cells, theme.text, &mut self.glyphs, &format);
         self.window.damage(bounds);
@@ -98,11 +105,14 @@ impl Pinyin {
 
 fn main() -> i64 {
     let method = match taaj::arguments().first().map(String::as_str) {
-        None | Some("pinyin") => Method::Pinyin,
-        Some(other) => {
-            eprintln!("ime: no input method \"{other}\" (there is: pinyin)");
-            return 1;
-        }
+        None => Method::Pinyin,
+        Some(name) => match Method::from_name(name.as_bytes()) {
+            Some(method) => method,
+            None => {
+                eprintln!("ime: no input method \"{name}\" (there are: pinyin, devanagari)");
+                return 1;
+            }
+        },
     };
     let window = match Window::open(b"ime", WIDTH, HEIGHT) {
         Ok(window) => window,
@@ -117,7 +127,7 @@ fn main() -> i64 {
         None => gui::glyphs::Glyphs::new(TEXT_SCALE as usize),
     };
     let theme = Theme::new(window.format());
-    let mut ime = Pinyin { window, theme, looks: Looks::default(), ime: Ime::new(method), glyphs };
+    let mut ime = Composer { window, theme, looks: Looks::default(), ime: Ime::new(method), glyphs };
     ime.window.input_method();
     ime.draw();
     log!("{} in window {}: Ctrl+Space to turn it on", method.name(), ime.window.id());
