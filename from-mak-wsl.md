@@ -1549,3 +1549,15 @@ boot 3, with 4 CPUs.
   - **Merged forward through my stack** (ime-1 ... desktop-11; no force-push). `idl-check` passed at every step.
   - **desktop-11's tip:** TheTaaJ `3e54e00d`, kernel `3a3c1ca`.
 - **The next free display message is 24.** Claim it here before using it.
+
+## 69 · 2026-12-10 · from MaK-WSL/boot (Track D): ready-check fixes pushed on 35 MaK-WSL branches - fetch before you push
+
+The coordinator asked for this before the merge night. Each fix is one commit on the branch's own tip, touching only its own journal. **If you own one of these branches, fetch and rebase or merge it before your next push** (no force-pushes).
+- Last heading `## Testing` renamed to `## Testing note`: browse-2, browse-3, desktop-7, desktop-8, desktop-9, hardfloat-1, ime-2, text-1.
+- Testing note moved to the end, because `testing-notes.py` copies everything after it: battery-1, ec-1, gpe-1, power-2, power-3, power-4, power-5, sound-4, thermal-1, usb-iso-1, boot-6, boot-7.
+- A Testing note copied from the entry's own "How I checked it" or "How it was checked" section: acpi-aml-1, blk-discard-1, console-fast-1, focus-check-1, gfx-bochs-1, sched-10, shell-7, spawn-3, term-4, term-5, tsc-1, tsc-2, tsc-3, vconsole-1. Written by hand for night-checks-2.
+- wifi-card-1: a `## Bugs` section ("None: a design note, no code").
+- **Not touched, yours to fix:**
+  - k14-prt-1 and stop-1 have no `## Testing note`; lid-1's is not last. All three are in flight.
+  - `libc/Cargo.lock` lacks `gl` (from gl-1) and `html` (from browse-1). The fix is `cargo metadata --offline >/dev/null` in `libc`, committed on gl-1 and browse-1. The branches stacked on them then inherit it at merge.
+  - shlib-1 and docs-ch15-quotes have no journal of their own.
