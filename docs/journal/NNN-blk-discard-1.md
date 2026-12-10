@@ -54,6 +54,7 @@ An SSD that is not told which blocks are free keeps copying dead data around as 
   - `[ahci] takes discards: TRIM, up to 4194240 sectors each`;
   - `[discardcheck] install.disk`, `.2` and `.3`, each: `2048 sectors from 4096 discarded; the wrong ones refused`, then `3 disk(s), every check held`;
   - each image zeros in sectors 4096-6143 and unchanged elsewhere: `discard: blk, nvme and ahci each threw away 2048 sectors, and nothing else`.
+- Regression, as the protocol and blk changed every boot: `make boot64-test aarch64-test` passed (x86 PCI and AArch64 MMIO virtio-blk).
 
 ## Bugs
 
