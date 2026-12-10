@@ -69,6 +69,10 @@ extern crate alloc;
 pub mod complete;
 pub mod syntax;
 
+/// The shell's syntax check (shell-12, 14): for a line, where it first
+/// goes wrong (a byte) and why, or None.
+pub type Checker = alloc::boxed::Box<dyn Fn(&str) -> Option<(usize, String)>>;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -324,9 +328,9 @@ pub struct Editor {
     /// errors): the shell's, which knows the language - given the line,
     /// the byte where the first word it refuses starts. None from it for
     /// a line that is right or only unfinished.
-    checker: Option<alloc::boxed::Box<dyn Fn(&str) -> Option<usize>>>,
+    checker: Option<Checker>,
     /// The last line `checker` was asked about, and its answer.
-    checked: core::cell::RefCell<Option<(String, Option<usize>)>>,
+    checked: core::cell::RefCell<Option<(String, Option<(usize, String)>)>>,
     suggest: bool,
     commands: Vec<String>,
 }
@@ -730,8 +734,10 @@ impl Editor {
 
     /// The syntax checked as the line is typed (shell-12), with
     /// highlighting on: `checker` gives the byte of the line where the
-    /// first wrong word starts. That word is shown on red.
-    pub fn set_checker(&mut self, checker: Option<alloc::boxed::Box<dyn Fn(&str) -> Option<usize>>>) {
+    /// first wrong word starts, and why (shell-14). That word is shown on
+    /// red, and the reason greyed after the line while the cursor is at
+    /// its end and there is no suggestion.
+    pub fn set_checker(&mut self, checker: Option<Checker>) {
         self.checker = checker;
     }
 
@@ -993,7 +999,18 @@ impl Editor {
     fn show_line(&mut self, out: &mut Vec<u8>) {
         let mut text = self.line.clone();
         let mut styles = self.styles_of(&text);
-        if let Some(rest) = self.suggestion() {
+        // After the line, greyed: the history's suggestion, or else why
+        // the line is wrong (shell-14) - only with the cursor at the end,
+        // and only as much as fits. Right takes a suggestion, never this.
+        let hint = || -> Option<Vec<char>> {
+            if !self.highlight || self.search.is_some() || self.cursor != self.line.len() {
+                return None;
+            }
+            let line: String = self.line.iter().collect();
+            let (_, why) = self.error_of(&line)?;
+            Some("  ".chars().chain(why.chars().filter(|c| !c.is_control())).collect())
+        };
+        if let Some(rest) = self.suggestion().or_else(hint) {
             for c in rest {
                 text.push(c);
                 if !self.fits(&text) {
@@ -1084,33 +1101,34 @@ impl Editor {
         }
         // A syntax error (shell-12): the word where it is, on red, over
         // whatever colour it had.
-        if let Some(check) = &self.checker {
-            let text: String = line.iter().collect();
-            // The last line asked about kept: a redraw of the same line,
-            // or the cursor moving, parses nothing (shell-12's bound).
-            let found = {
-                let mut checked = self.checked.borrow_mut();
-                match &*checked {
-                    Some((was, found)) if *was == text => *found,
-                    _ => {
-                        let found = if text.len() > syntax::CHECK_MAX { None } else { check(&text) };
-                        *checked = Some((text.clone(), found));
-                        found
-                    }
-                }
-            };
-            if let Some(at) = found.filter(|&at| at <= text.len() && text.is_char_boundary(at)) {
-                let start = text[..at].chars().count().min(line.len().saturating_sub(1));
-                let mut end = start + 1;
-                while end < line.len() && !separates(line[end]) && !separates(line[start]) {
-                    end += 1;
-                }
-                if start < line.len() {
-                    styles[start..end].fill(ERROR);
-                }
+        let text: String = line.iter().collect();
+        if let Some(at) = self.error_of(&text).map(|(at, _)| at).filter(|&at| at <= text.len() && text.is_char_boundary(at)) {
+            let start = text[..at].chars().count().min(line.len().saturating_sub(1));
+            let mut end = start + 1;
+            while end < line.len() && !separates(line[end]) && !separates(line[start]) {
+                end += 1;
+            }
+            if start < line.len() {
+                styles[start..end].fill(ERROR);
             }
         }
         styles
+    }
+
+    /// Where `text` goes wrong and why, from the checker (shell-12, 14):
+    /// the last line asked about kept, so a redraw of the same line, or
+    /// the cursor moving, parses nothing; nothing past CHECK_MAX bytes.
+    fn error_of(&self, text: &str) -> Option<(usize, String)> {
+        let check = self.checker.as_ref()?;
+        let mut checked = self.checked.borrow_mut();
+        match &*checked {
+            Some((was, found)) if was == text => found.clone(),
+            _ => {
+                let found = if text.len() > syntax::CHECK_MAX { None } else { check(text) };
+                *checked = Some((String::from(text), found.clone()));
+                found
+            }
+        }
     }
 
     /// `known`, for a name as the language sees it: a keyword only when

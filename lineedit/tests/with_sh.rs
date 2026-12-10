@@ -72,7 +72,7 @@ fn what_the_boot_test_looks_for() {
     // second | is sent on red.
     let mut e = lineedit::Editor::new();
     e.set_colours(true, false, vec!["echo".to_string()]);
-    e.set_checker(Some(Box::new(|text: &str| first_error(text, verdict))));
+    e.set_checker(Some(Box::new(|text: &str| first_error(text, verdict).map(|at| (at, String::new())))));
     e.begin("> ", 80);
     let mut out = Vec::new();
     for k in b"echo a | | x" {
@@ -80,4 +80,13 @@ fn what_the_boot_test_looks_for() {
     }
     let text = String::from_utf8_lossy(&out);
     assert!(text.contains("\x1b[41m|"), "{text:?}");
+}
+
+#[test]
+fn the_reason_is_sh_s_own() {
+    // shell-14: the shell greys sh-1's message after a wrong line - the
+    // one Enter would print. What the boot test looks for.
+    let why = sh::parse("echo a | | x").err().map(|refused| refused.describe());
+    println!("{why:?}");
+    assert_eq!(why.as_deref(), Some("syntax error: '|' where a command should be"));
 }

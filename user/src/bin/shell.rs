@@ -842,13 +842,17 @@ impl Shell {
         // line after `if true` is right. sh::parse only reads text - no
         // expansion, no command run, no file or variable touched.
         let before = self.continued.borrow().clone();
-        editor.set_checker(highlight.then(|| -> alloc::boxed::Box<dyn Fn(&str) -> Option<usize>> {
+        // With where it goes wrong, why: sh-1's own message, as Enter
+        // would say it (shell-14), greyed after the line.
+        editor.set_checker(highlight.then(|| -> lineedit::Checker {
             alloc::boxed::Box::new(move |text: &str| {
-                if before.is_empty() {
-                    return lineedit::syntax::first_error(text, syntax_verdict);
-                }
-                let whole = alloc::format!("{before}\n{text}");
-                lineedit::syntax::first_error(&whole, syntax_verdict).and_then(|at| at.checked_sub(before.len() + 1))
+                let whole = if before.is_empty() { String::from(text) } else { alloc::format!("{before}\n{text}") };
+                let at = lineedit::syntax::first_error(&whole, syntax_verdict)?.checked_sub(if before.is_empty() { 0 } else { before.len() + 1 })?;
+                let why = match sh::parse(&whole) {
+                    Err(refused) => refused.describe(),
+                    Ok(_) => return None,
+                };
+                Some((at, why))
             })
         }));
         editor.begin(&prompt, columns);

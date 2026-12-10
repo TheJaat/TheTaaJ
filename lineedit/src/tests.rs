@@ -748,10 +748,10 @@ fn a_syntax_error_is_shown_on_red_and_checked_once_a_line() {
     let mut e = coloured(&mut g, "> ", &["ls", "wc"], "");
     e.set_checker(Some(alloc::boxed::Box::new(move |text: &str| {
         counter.set(counter.get() + 1);
-        text.find(" | |").map(|at| at + 3)
+        text.find(" | |").map(|at| (at + 3, "syntax error: '|' where a command should be".to_string()))
     })));
     type_on(&mut e, &mut g, b"ls | | wc");
-    assert_eq!(row_of(&g, 0), "> ls | | wc");
+    assert!(row_of(&g, 0).starts_with("> ls | | wc  syntax error"), "the reason after it (shell-14)");
     let red = console::Colour::Index(1);
     assert_eq!(g.background(g.attr(7, 0)), red, "the second |");
     assert_ne!(g.background(g.attr(5, 0)), red, "the first is right");
@@ -796,6 +796,36 @@ fn a_program_put_in_bin_while_typing_turns_its_name_green() {
     let mut out = Vec::new();
     e.set_commands(many, &mut out);
     assert!(out.is_empty());
+}
+
+#[test]
+fn why_the_line_is_wrong_is_greyed_after_it() {
+    // shell-14: the checker's reason, after the line while the cursor is
+    // at its end - not taken by Right, gone when the cursor moves back or
+    // the line is mended, never past the row.
+    let mut g = grid(60);
+    let mut e = coloured(&mut g, "> ", &["ls", "wc"], "");
+    e.set_checker(Some(alloc::boxed::Box::new(|text: &str| text.find(" | |").map(|at| (at + 3, "syntax error: '|' where a command should be".to_string())))));
+    type_on(&mut e, &mut g, b"ls | |");
+    assert_eq!(row_of(&g, 0), "> ls | |  syntax error: '|' where a command should be");
+    assert_eq!(colour(&g, 12, 0), console::Colour::Index(8), "grey");
+    assert_eq!(g.cursor(), (8, 0), "the cursor at the line's end");
+    // Right takes nothing.
+    type_on(&mut e, &mut g, b"\x1b[C");
+    assert_eq!(e.line.iter().collect::<String>(), "ls | |");
+    // The cursor moved back: gone.
+    type_on(&mut e, &mut g, b"\x1b[D");
+    assert_eq!(row_of(&g, 0), "> ls | |");
+    // At the end again, and mended: gone.
+    type_on(&mut e, &mut g, b"\x05\x7fwc");
+    assert_eq!(row_of(&g, 0), "> ls | wc");
+    // Cut to the row.
+    let mut g = grid(20);
+    let mut e = coloured(&mut g, "> ", &["ls"], "");
+    e.set_checker(Some(alloc::boxed::Box::new(|text: &str| text.find(" | |").map(|at| (at + 3, "syntax error: a long reason".to_string())))));
+    type_on(&mut e, &mut g, b"ls | |");
+    assert_eq!(row_of(&g, 0).chars().count() <= 20, true);
+    assert_eq!(g.cursor(), (8, 0));
 }
 
 #[test]
