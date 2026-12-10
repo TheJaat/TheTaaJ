@@ -113,6 +113,12 @@ impl<D: BlockDevice> DiskStore<D> {
         self.volume.set_clock(clock);
     }
 
+    /// Whether the blocks commits free are told to the device (J117):
+    /// for a disk that takes discards.
+    pub fn set_discard(&mut self, on: bool) {
+        self.volume.set_discard(on);
+    }
+
     pub fn free_blocks(&self) -> u32 {
         self.volume.free_blocks()
     }

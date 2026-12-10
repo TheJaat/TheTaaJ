@@ -321,6 +321,10 @@ pub struct Region {
     /// IN_FLIGHT at most.
     spare: alloc::vec::Vec<Window>,
     depth: Option<usize>,
+    /// Whether the disk takes DISCARD (J117): its granularity and the
+    /// most sectors a request names, asked once (`discards`); None
+    /// within, from the first time it says UNSUPPORTED on.
+    discard: Option<Option<(u32, u32)>>,
 }
 
 /// The most requests a Region keeps in flight at once.
@@ -340,7 +344,14 @@ fn device_error(what: &'static str) -> impl Fn(DiskError) -> taajfs::DeviceError
 
 impl Region {
     pub fn new(disk: Disk, window: Window, start: u64, sectors: u64) -> Region {
-        Region { disk, window, start, sectors, spare: alloc::vec::Vec::new(), depth: None }
+        Region { disk, window, start, sectors, spare: alloc::vec::Vec::new(), depth: None, discard: None }
+    }
+
+    /// Whether the disk takes discards: its granularity and the most
+    /// sectors one request names, asked of the driver the first time
+    /// only. A disk that cannot be asked takes none.
+    pub fn discards(&mut self) -> Option<(u32, u32)> {
+        *self.discard.get_or_insert_with(|| self.disk.discard_info().ok().flatten())
     }
 
     /// The window numbered `n`: 0 the first, then the spares.
@@ -400,6 +411,35 @@ impl Region {
 }
 
 impl taajfs::BlockDevice for Region {
+    /// Blocks no tree of the volume needs (J117), told to the disk:
+    /// rounded inward to its granularity and split at its most, sectors
+    /// of the disk's own (`taajfs::discard_pieces`). Nothing, for a disk
+    /// that takes no discards; a disk that answers UNSUPPORTED is asked
+    /// for none again, and the volume is not told - discarding is a
+    /// saving, never something a change needs.
+    ///
+    /// Each request is answered before the next is sent, and before this
+    /// returns: so no write to those sectors - the volume's, later - is
+    /// sent before the discard's answer, as the protocol asks.
+    fn discard(&mut self, first: u32, count: u32) -> Result<(), taajfs::DeviceError> {
+        let Some((granularity, max)) = self.discards() else { return Ok(()) };
+        let end = u64::from(first) + u64::from(count);
+        if end * BLOCK_SECTORS > self.sectors {
+            return Err(taajfs::DeviceError::new("discard past the end of the disk"));
+        }
+        for (at, sectors) in taajfs::discard_pieces(self.start, BLOCK_SECTORS, first, count, granularity, max) {
+            match self.disk.discard(at, sectors) {
+                Ok(()) => {}
+                Err(DiskError::Refused(block::UNSUPPORTED)) => {
+                    self.discard = Some(None);
+                    return Ok(());
+                }
+                Err(error) => return Err(device_error("disk discard")(error)),
+            }
+        }
+        Ok(())
+    }
+
     fn read_block(&mut self, number: u32, buffer: &mut taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
         let first = self.first_sector(number)?;
         self.disk.read_many(&mut self.window, first, BLOCK_SECTORS as u32).map_err(device_error("disk read"))?;
