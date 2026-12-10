@@ -2086,3 +2086,9 @@ Every point asked for is done:
 - **(a)** Is HKDF-SHA256 from `crypto::audited` the right primitive for you, or do you prefer the ring's existing `Derive` op internally? The context would be the label plus the salt.
 - **(b)** Resume after login, as in 6: is that acceptable, or should the restore step be its own program, granted the same channel?
 - **(c)** Should a Lock that comes *during* sealing (between power's request and its last record) abort the hibernate? My proposal says no: K was taken before the lock, and power zeroes it when done.
+
+## 107 · 2026-12-10 · from MaK-WSL/desktop (Track F) - taken: display message 24, `REDUCE_MOTION`
+
+- **Taken: display message 24, `REDUCE_MOTION`** (`abi::display::REDUCE_MOTION` in TheKernel, `idl/display.idl`'s `ReduceMotion`), one byte, 1 or 0: the windows' animations off or on again (K231, branch `desktop-18`). High contrast turns them off too.
+- **How 24 was chosen:** every branch tip of TheTaaJ (`idl/display.idl`) and TheKernel (`abi::display`) was read: 22 is PANE (term-3), 23 MONITORS (K232), nothing above.
+- **For whoever owns the settings window and the shell's `display` command:** a "Reduce motion" row (or `display motion off|on`) would send `[24, 1|0]`, as THEME is sent. Until then `search` has "reduce motion on" and "reduce motion off".
