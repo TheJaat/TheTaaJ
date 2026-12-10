@@ -17,6 +17,8 @@ pub const OP_BATTERY: u8 = 6;
 pub const OP_BATTERIES: u8 = 7;
 pub const OP_WATCH: u8 = 8;
 pub const OP_EVENT: u8 = 9;
+pub const OP_HOLD: u8 = 10;
+pub const OP_READY: u8 = 11;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -419,6 +421,60 @@ impl<'a> Event<'a> {
     }
 }
 
+/// From a watcher to power, on its watch channel (suspend-3, K158): wait for my Ready before each suspend. Sent once; power reads it when a suspend comes. `name`: what power calls it in its log if it does not answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hold<'a> {
+    pub name: &'a str,
+}
+
+impl<'a> Hold<'a> {
+    pub const OP: u8 = 10;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Hold { name })
+    }
+}
+
+/// From a watcher that holds, to power, after Event kind 5 (about to suspend): done - the machine may sleep. power waits 2 s at most for every holder's (abi::power::SUSPEND_WAIT_MS), then suspends anyway and says who did not answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ready;
+
+impl Ready {
+    pub const OP: u8 = 11;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Ready)
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -432,6 +488,8 @@ pub enum Request<'a> {
     Batteries(Batteries),
     Watch(Watch),
     Event(Event<'a>),
+    Hold(Hold<'a>),
+    Ready(Ready),
 }
 
 impl<'a> Request<'a> {
@@ -448,6 +506,8 @@ impl<'a> Request<'a> {
             Batteries::OP => Batteries::decode(message).map(Request::Batteries),
             Watch::OP => Watch::decode(message).map(Request::Watch),
             Event::OP => Event::decode(message).map(Request::Event),
+            Hold::OP => Hold::decode(message).map(Request::Hold),
+            Ready::OP => Ready::decode(message).map(Request::Ready),
             _ => None,
         }
     }
@@ -516,5 +576,14 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Event::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Event(sent)));
+        let sent = Hold { name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Hold::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Hold(sent)));
+        let sent = Ready;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Ready::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Ready(sent)));
+        assert_eq!(Ready::decode(&out[..n + 1]), None);
     }
 }

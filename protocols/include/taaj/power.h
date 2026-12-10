@@ -16,6 +16,8 @@
 #define POWER_OP_BATTERIES 7
 #define POWER_OP_WATCH 8
 #define POWER_OP_EVENT 9
+#define POWER_OP_HOLD 10
+#define POWER_OP_READY 11
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t power_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -185,6 +187,26 @@ static inline size_t power_event_encode(unsigned char *out, size_t room, uint8_t
     if (!taaj_put_u32(out, room, &at, value))
         return 0;
     if (!taaj_put_text(out, room, &at, text, text_length))
+        return 0;
+    return at;
+}
+
+/* From a watcher to power, on its watch channel (suspend-3, K158): wait for my Ready before each suspend. Sent once; power reads it when a suspend comes. `name`: what power calls it in its log if it does not answer. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_hold_encode(unsigned char *out, size_t room, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 10))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* From a watcher that holds, to power, after Event kind 5 (about to suspend): done - the machine may sleep. power waits 2 s at most for every holder's (abi::power::SUSPEND_WAIT_MS), then suspends anyway and says who did not answer. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_ready_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 11))
         return 0;
     return at;
 }

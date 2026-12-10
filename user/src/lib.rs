@@ -1218,6 +1218,26 @@ pub fn power_watch() -> Option<Handle> {
     Some(ours)
 }
 
+/// On a `power_watch` channel (suspend-3, K158): wait for my
+/// `power_ready` before each suspend. `name` is what power's log calls
+/// this program if it does not answer in time (2 s in all: then the
+/// machine suspends anyway).
+pub fn power_hold(watch: Handle, name: &str) -> Result<(), Error> {
+    let mut out = [0u8; 64];
+    let mut end = name.len().min(60);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let name = &name[..end];
+    let n = protocols::power::Hold { name }.encode(&mut out).ok_or(Error::InvalidArgument)?;
+    send(watch, &out[..n], &[])
+}
+
+/// After an EVENT_SUSPENDING, on a watch that holds: done, sleep now.
+pub fn power_ready(watch: Handle) -> Result<(), Error> {
+    send(watch, &[abi::power::READY], &[])
+}
+
 /// The size of a memory object, in bytes.
 pub fn memory_size(memory: Handle) -> Result<u64, Error> {
     abi::decode(syscall(call::MEMORY_SIZE, memory, 0, 0))

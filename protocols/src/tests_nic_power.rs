@@ -204,6 +204,13 @@ fn the_power_messages_are_abis() {
     // The text is the rest of the message: only a message cut before it
     // is not an Event.
     assert_eq!(power::Event::decode(&out[..5]), None, "cut short");
+    // suspend-3 (K158): a watcher's HOLD, with its name, and its READY.
+    assert_eq!((power::Hold::OP, power::Ready::OP), (abi::power::HOLD, abi::power::READY));
+    let n = power::Hold { name: "desktop" }.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], b"\x0adesktop");
+    assert_eq!(power::Hold::decode(&out[..n]), Some(power::Hold { name: "desktop" }));
+    let n = power::Ready.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], &[abi::power::READY]);
     let n = power::Off.encode(&mut out).unwrap();
     assert_eq!(&out[..n], &[abi::power::OFF]);
     let n = power::Reset.encode(&mut out).unwrap();
