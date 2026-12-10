@@ -46,6 +46,7 @@ pub mod class;
 pub mod descriptor;
 pub mod device;
 pub mod net;
+pub mod rndis;
 pub mod serial;
 pub mod storage;
 pub mod uvc;

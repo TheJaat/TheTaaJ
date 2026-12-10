@@ -114,6 +114,70 @@ pub struct Network {
     pub out_max: Option<usize>,
     /// How much of the first incoming frame or block has gone.
     pub sending: usize,
+    /// An RNDIS adapter (usbnet-3).
+    pub rndis: Option<Rndis>,
+}
+
+/// A simulated RNDIS device's control side (usbnet-3), as QEMU's
+/// hw/usb/dev-network.c answers: each message sent with
+/// SEND_ENCAPSULATED_COMMAND queues its completion, fetched with
+/// GET_ENCAPSULATED_RESPONSE - one zero byte when there is none.
+#[derive(Clone, Default)]
+pub struct Rndis {
+    pub address: [u8; 6],
+    /// Messages waiting to be fetched.
+    pub responses: std::collections::VecDeque<Vec<u8>>,
+    /// Fetches answered "none yet" before each completion is there.
+    pub not_ready: u32,
+    pub not_ready_left: u32,
+    /// An indication (media connected) queued before each completion.
+    pub chatter: bool,
+    /// Its answers, if not the usual ones: INITIALIZE's, QUERY's; SET's
+    /// status.
+    pub init_reply: Option<Vec<u8>>,
+    pub query_reply: Option<Vec<u8>>,
+    pub set_status: u32,
+    /// What the host sent: each message's type, in order; the filter
+    /// set; the keepalives answered (their request IDs).
+    pub messages: Vec<u32>,
+    pub filter: Option<u32>,
+    pub keepalive_answers: Vec<u32>,
+}
+
+/// RNDIS messages as a device writes them (usbnet-3's tests).
+pub mod rndis_wire {
+    use std::vec::Vec;
+
+    pub fn words(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// INITIALIZE's completion: status, version, medium, packets a
+    /// transfer, largest transfer, alignment.
+    pub fn init_cmplt(request: u32, status: u32, major: u32, medium: u32, packets: u32, transfer: u32, alignment: u32) -> Vec<u8> {
+        words(&[0x8000_0002, 52, request, status, major, 0, 1, medium, packets, transfer, alignment, 0, 0])
+    }
+
+    /// QUERY's completion of an address: status, the information's
+    /// length and offset (from byte 8), then the bytes.
+    pub fn query_cmplt(request: u32, status: u32, length: u32, offset: u32, info: &[u8]) -> Vec<u8> {
+        let mut m = words(&[0x8000_0004, 0, request, status, length, offset]);
+        m.extend_from_slice(info);
+        let total = (m.len() as u32).to_le_bytes();
+        m[4..8].copy_from_slice(&total);
+        m
+    }
+
+    pub fn indicate(status: u32) -> Vec<u8> {
+        words(&[0x7, 20, status, 0, 0])
+    }
+
+    /// A PACKET message of `frame`: header, then the frame.
+    pub fn packet(frame: &[u8]) -> Vec<u8> {
+        let mut m = words(&[1, 44 + frame.len() as u32, 36, frame.len() as u32, 0, 0, 0, 0, 0, 0, 0]);
+        m.extend_from_slice(frame);
+        m
+    }
 }
 
 /// One port of a simulated hub.
@@ -756,6 +820,49 @@ impl State {
             (0x21, 0x43) if d.network.is_some() => {
                 d.network.as_mut().unwrap().filter = Some(setup.value);
                 Some(Vec::new())
+            }
+            // RNDIS's (usbnet-3): a message sent, its completion queued;
+            // a fetch, the first waiting.
+            (0x21, 0x00) if d.network.as_ref().is_some_and(|n| n.rndis.is_some()) => {
+                let m = std::mem::take(&mut d.out_data);
+                let r = d.network.as_mut().unwrap().rndis.as_mut().unwrap();
+                let word = |at: usize| u32::from_le_bytes(m[at..at + 4].try_into().unwrap());
+                assert_eq!(word(4) as usize, m.len(), "an RNDIS message's length is what was sent");
+                let (kind, request) = (word(0), word(8));
+                r.messages.push(kind);
+                if r.chatter {
+                    r.responses.push_back(rndis_wire::indicate(0x4001_000B));
+                }
+                r.not_ready_left = r.not_ready;
+                let reply = match kind {
+                    0x2 => Some(r.init_reply.clone().unwrap_or_else(|| rndis_wire::init_cmplt(request, 0, 1, 0, 1, 1580, 0))),
+                    0x4 => {
+                        assert_eq!(word(12), 0x0101_0101, "only the permanent address is asked for");
+                        Some(r.query_reply.clone().unwrap_or_else(|| rndis_wire::query_cmplt(request, 0, 6, 16, &r.address)))
+                    }
+                    0x5 => {
+                        assert_eq!((word(12), word(16), word(20)), (0x0001_010E, 4, 20), "only the packet filter is set");
+                        r.filter = Some(word(28));
+                        Some(rndis_wire::words(&[0x8000_0005, 16, request, r.set_status]))
+                    }
+                    0x8000_0008 => {
+                        r.keepalive_answers.push(request);
+                        None
+                    }
+                    other => panic!("the host sent RNDIS message {other:#x}"),
+                };
+                if let Some(reply) = reply {
+                    r.responses.push_back(reply);
+                }
+                Some(Vec::new())
+            }
+            (0xA1, 0x01) if d.network.as_ref().is_some_and(|n| n.rndis.is_some()) => {
+                let r = d.network.as_mut().unwrap().rndis.as_mut().unwrap();
+                if r.not_ready_left > 0 {
+                    r.not_ready_left -= 1;
+                    return Some(std::vec![0]);
+                }
+                Some(r.responses.pop_front().unwrap_or_else(|| std::vec![0]))
             }
             // NCM's (usbnet-2): asked only while the data interface is
             // off (NCM10 6.2).
@@ -1596,13 +1703,18 @@ pub mod make {
         let mut descriptor = device(64, 0x0525, 0xA4A2);
         descriptor[4] = 0x02;
         descriptor[17] = 2;
-        let rndis = config(2, &[(0xE0, 1, 3, Some((0x81, 8))), (0x0A, 0, 0, None)]);
         let mut d = super::Device {
             speed,
             descriptor,
-            config: rndis,
+            config: rndis_config(2, packet, (0x02, 0x02, 0xFF)),
             configs: std::vec![ecm_config(1, packet)],
-            network: Some(super::Network { in_address: 0x82, out_address: 0x02, packet: usize::from(packet), ..Default::default() }),
+            network: Some(super::Network {
+                in_address: 0x82,
+                out_address: 0x02,
+                packet: usize::from(packet),
+                rndis: Some(super::Rndis { address: [0x52, 0x54, 0, 0x12, 0x34, 0x57], ..Default::default() }),
+                ..Default::default()
+            }),
             ..super::Device::default()
         };
         d.strings.insert(7, string("525400123457"));
@@ -1650,6 +1762,51 @@ pub mod make {
         b.extend_from_slice(&alignment.to_le_bytes());
         b.extend_from_slice(&0u16.to_le_bytes()); // most datagrams: no limit
         b
+    }
+
+    /// An RNDIS configuration, as QEMU's usb-net has its first (value 2):
+    /// the control interface 0 of class `control` (QEMU's: CDC, ACM's
+    /// subclass, the vendor protocol) with CDC's header, call management,
+    /// ACM and union descriptors and an interrupt endpoint 0x81 of 8
+    /// bytes; the data interface 1, one setting, bulk 0x82 IN and 0x02
+    /// OUT of `packet` bytes (usbnet-3).
+    pub fn rndis_config(value: u8, packet: u16, control: (u8, u8, u8)) -> Vec<u8> {
+        let p = packet.to_le_bytes();
+        let mut c = std::vec![9, 2, 0, 0, 2, value, 0, 0xC0, 50];
+        c.extend_from_slice(&[9, 4, 0, 0, 1, control.0, control.1, control.2, 0]);
+        c.extend_from_slice(&[5, 0x24, 0x00, 0x10, 0x01]);
+        c.extend_from_slice(&[5, 0x24, 0x01, 0x00, 0x01]);
+        c.extend_from_slice(&[4, 0x24, 0x02, 0x00]);
+        c.extend_from_slice(&[5, 0x24, 0x06, 0, 1]);
+        c.extend_from_slice(&[7, 5, 0x81, 3, 8, 0, 8]);
+        c.extend_from_slice(&[9, 4, 1, 0, 2, 0x0A, 0, 0, 0]);
+        c.extend_from_slice(&[7, 5, 0x82, 2, p[0], p[1], 0]);
+        c.extend_from_slice(&[7, 5, 0x02, 2, p[0], p[1], 0]);
+        let total = (c.len() as u16).to_le_bytes();
+        c[2] = total[0];
+        c[3] = total[1];
+        c
+    }
+
+    /// An older phone tethering over RNDIS only (usbnet-3): the wireless
+    /// controller class's RNDIS interface, bulk packets of 512 (high
+    /// speed), the address 02:aa:bb:cc:dd:ee.
+    pub fn rndis_phone() -> super::Device {
+        let mut descriptor = device(64, 0x18D1, 0x4EE3);
+        descriptor[4] = 0xE0;
+        super::Device {
+            speed: 3,
+            descriptor,
+            config: rndis_config(1, 512, (0xE0, 0x01, 0x03)),
+            network: Some(super::Network {
+                in_address: 0x82,
+                out_address: 0x02,
+                packet: 512,
+                rndis: Some(super::Rndis { address: [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE], ..Default::default() }),
+                ..Default::default()
+            }),
+            ..super::Device::default()
+        }
     }
 
     /// A phone tethering over NCM (usbnet-2): ECM's configuration first

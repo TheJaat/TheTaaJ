@@ -39,6 +39,10 @@
 //!     `Report`s (usbnet-1).
 //!   - `NetOut` (usbnet -> bus): one whole frame to send, answered with
 //!     `Done`. The bus sends it out of the adapter in `slot` only.
+//!   - `NetDropped` (bus -> usbnet; usbnet-3): the adapter in `slot` did
+//!     what it must not (an RNDIS device halted or reset itself) and is
+//!     let go: usbnet starts again, its state for it gone with it. A
+//!     `Detached` follows.
 
 use crate::storage::Pipes;
 use crate::xhci::Failure;
@@ -74,10 +78,10 @@ pub enum What {
     /// checked by the bus; its bulk OUT's DCI and packet size (frames
     /// that fill their last packet are ended by a zero-length one), its
     /// bulk IN's and its notification endpoint's DCIs (0: none), and its
-    /// control interface (what its notifications must name). An NCM
-    /// adapter's blocks as agreed (usbnet-2); None: ECM, a frame a
-    /// transfer.
-    Network { out_dci: u8, out_packet: u16, in_dci: u8, notify_dci: u8, control: u8, address: [u8; 6], ntb: Option<crate::net::NtbLayout> },
+    /// control interface (what its notifications must name). How its
+    /// frames go: ECM's, NCM's blocks as agreed (usbnet-2), RNDIS's
+    /// packets (usbnet-3).
+    Network { out_dci: u8, out_packet: u16, in_dci: u8, notify_dci: u8, control: u8, address: [u8; 6], framing: crate::net::Framing },
 }
 
 /// A device, as the bus hands it over.
@@ -115,6 +119,8 @@ pub enum Message {
     /// usbnet's: a frame (ECM) or a block of frames (NCM, usbnet-2) to
     /// send out of the adapter in `slot`.
     NetOut { seq: u32, slot: u8, length: u16, data: [u8; crate::net::NTB_OUT_MAX] },
+    /// usbnet's: its adapter in `slot` is dropped (usbnet-3).
+    NetDropped { slot: u8 },
 }
 
 /// The most bytes one `SerialOut` carries: what fits beside its header.
@@ -134,6 +140,7 @@ const DONE: u8 = 9;
 const SERIAL_OUT: u8 = 10;
 const NET_IN: u8 = 11;
 const NET_OUT: u8 = 12;
+const NET_DROPPED: u8 = 13;
 
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
@@ -188,7 +195,7 @@ impl Message {
                         put.u16(packet);
                         put.u16(length);
                     }
-                    What::Network { out_dci, out_packet, in_dci, notify_dci, control, address, ntb } => {
+                    What::Network { out_dci, out_packet, in_dci, notify_dci, control, address, framing } => {
                         put.u8(NETWORK);
                         put.u8(out_dci);
                         put.u16(out_packet);
@@ -196,15 +203,17 @@ impl Message {
                         put.u8(notify_dci);
                         put.u8(control);
                         put.bytes(&address);
-                        // NCM's layout: a 1, then its five numbers.
-                        match ntb {
-                            None => put.u8(0),
-                            Some(l) => {
+                        // ECM 0; NCM 1, then its layout's five numbers;
+                        // RNDIS 2.
+                        match framing {
+                            crate::net::Framing::Ecm => put.u8(0),
+                            crate::net::Framing::Ncm(l) => {
                                 put.u8(1);
                                 for v in [l.in_max, l.out_max, l.divisor, l.remainder, l.alignment] {
                                     put.u16(v);
                                 }
                             }
+                            crate::net::Framing::Rndis => put.u8(2),
                         }
                     }
                     What::Stick(p) => {
@@ -228,6 +237,10 @@ impl Message {
             }
             Message::Detached { slot } => {
                 put.u8(DETACHED);
+                put.u8(slot);
+            }
+            Message::NetDropped { slot } => {
+                put.u8(NET_DROPPED);
                 put.u8(slot);
             }
             Message::Report { slot, dci, length, data } => {
@@ -325,9 +338,10 @@ impl Message {
                         address: b.get(19..25)?.try_into().ok()?,
                         // A layout this driver would not have agreed is
                         // not one: the message is refused.
-                        ntb: match *b.get(25)? {
-                            0 => None,
-                            1 => Some(
+                        framing: match *b.get(25)? {
+                            0 => crate::net::Framing::Ecm,
+                            2 => crate::net::Framing::Rndis,
+                            1 => crate::net::Framing::Ncm(
                                 crate::net::NtbLayout {
                                     in_max: u16_at(b, 26)?,
                                     out_max: u16_at(b, 28)?,
@@ -365,6 +379,7 @@ impl Message {
                 Message::Attached(Device { slot, port, route, speed, vendor, product, what })
             }
             DETACHED => Message::Detached { slot: *b.get(1)? },
+            NET_DROPPED => Message::NetDropped { slot: *b.get(1)? },
             REPORT => {
                 let (slot, dci, length) = (*b.get(1)?, *b.get(2)?, *b.get(3)?);
                 let n = usize::from(length);
@@ -501,6 +516,7 @@ mod tests {
             Message::Attached(device(What::Serial { pipes, flavour: crate::serial::Flavour::Ftdi, packet: 64 })),
             Message::Attached(device(What::Serial { pipes, flavour: crate::serial::Flavour::CdcAcm, packet: 512 })),
             Message::Detached { slot: 7 },
+            Message::NetDropped { slot: 7 },
             Message::Report { slot: 7, dci: 3, length: 8, data },
             Message::Report { slot: 1, dci: 3, length: 0, data: [0; REPORT_MAX] },
             Message::Bulk { seq: 0x0102_0304, slot: 7, dci: 4, at: 0x1000, length: 0x2_0000 },
@@ -515,7 +531,8 @@ mod tests {
                 d
             } },
             Message::SerialOut { seq: 15, slot: 1, length: SERIAL_OUT_MAX as u8, data: [b'x'; SERIAL_OUT_MAX] },
-            Message::Attached(device(What::Network { out_dci: 4, out_packet: 512, in_dci: 3, notify_dci: 5, control: 0, address: [0x52, 0x54, 0, 0x12, 0x34, 0x57], ntb: None })),
+            Message::Attached(device(What::Network { out_dci: 4, out_packet: 512, in_dci: 3, notify_dci: 5, control: 0, address: [0x52, 0x54, 0, 0x12, 0x34, 0x57], framing: crate::net::Framing::Ecm })),
+            Message::Attached(device(What::Network { out_dci: 4, out_packet: 64, in_dci: 5, notify_dci: 3, control: 0, address: [0x52, 0x54, 0, 0x12, 0x34, 0x58], framing: crate::net::Framing::Rndis })),
             Message::Attached(device(What::Network {
                 out_dci: 4,
                 out_packet: 512,
@@ -523,7 +540,7 @@ mod tests {
                 notify_dci: 5,
                 control: 0,
                 address: [0x52, 0x54, 0, 0x12, 0x34, 0x57],
-                ntb: Some(crate::net::NtbLayout { in_max: 8192, out_max: 2048, divisor: 4, remainder: 2, alignment: 8 }),
+                framing: crate::net::Framing::Ncm(crate::net::NtbLayout { in_max: 8192, out_max: 2048, divisor: 4, remainder: 2, alignment: 8 }),
             })),
             Message::NetIn { slot: 7, lost: false, length: 3, data: {
                 let mut d = [0u8; crate::net::PIECE];
@@ -575,12 +592,13 @@ mod tests {
         assert_eq!(Message::decode(&b), None);
         assert_eq!(Message::decode(&[NET_OUT, 1, 0, 0, 0, 7, 3, 0, 1, 2]), None);
         // usbnet-2: an NCM layout the bus would not have agreed (a
-        // remainder past its divisor), or a flag neither 0 nor 1.
-        let ncm = What::Network { out_dci: 4, out_packet: 512, in_dci: 3, notify_dci: 5, control: 0, address: [2, 0, 0, 0, 0, 1], ntb: None };
+        // remainder past its divisor), or a framing that is none of the
+        // three (usbnet-3: 2 is RNDIS).
+        let ncm = What::Network { out_dci: 4, out_packet: 512, in_dci: 3, notify_dci: 5, control: 0, address: [2, 0, 0, 0, 0, 1], framing: crate::net::Framing::Ecm };
         let mut out = [0u8; MESSAGE_MAX];
         let n = Message::Attached(Device { slot: 7, port: 13, route: 0, speed: 3, vendor: 1, product: 2, what: ncm }).encode(&mut out);
         let mut b = out[..n].to_vec();
-        b[25] = 2;
+        b[25] = 3;
         assert_eq!(Message::decode(&b), None);
         b[25] = 1;
         for v in [8192u16, 2048, 4, 4, 4] {

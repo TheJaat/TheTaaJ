@@ -1,5 +1,5 @@
-//! usbnet - USB network adapters (CDC-ECM, usbnet-1; CDC-NCM, usbnet-2):
-//! the class driver.
+//! usbnet - USB network adapters (CDC-ECM, usbnet-1; CDC-NCM, usbnet-2;
+//! RNDIS, usbnet-3): the class driver.
 //!
 //! usb, the bus driver, finds an adapter, checks its address and sets it
 //! up as it attaches it, then hands it here (`usb::class`). This program
@@ -23,6 +23,15 @@
 //! wrong is dropped whole and counted, and the first such one said in the
 //! log with why. Each frame sent goes in a block of its own, laid out as
 //! the adapter asked when usb set it up.
+//!
+//! An RNDIS adapter (the last choice: usb takes ECM or NCM where a device
+//! offers them) sends PACKET messages, one or more a transfer: each
+//! transfer gathered as NCM's blocks are, then every message's header
+//! checked before a frame is passed on (`usb::rndis::packets`: out-of-band
+//! data and per-packet information refused); a bad transfer dropped whole.
+//! Each frame sent is one PACKET message, never filling its last bulk
+//! packet. usb fetches its control messages; one that halted or reset
+//! itself is dropped (`NetDropped`), and this program starts again.
 //!
 //! Frames are copied through messages both ways: no memory is shared
 //! with usb, and usb sends a frame out of this program's adapter only.
@@ -56,7 +65,7 @@ use abi::nic;
 use taaj::nic_service::{self, Address};
 use taaj::{println, Handle};
 use usb::class::{Message, Place, What, MESSAGE_MAX};
-use usb::net::{Assembled, Assembler, Gathered, Gatherer, Malformed, Notice, NtbLayout, Thrown};
+use usb::net::{Assembled, Assembler, Framing, Gathered, Gatherer, Malformed, Notice, Thrown};
 
 taaj::program!(main);
 
@@ -73,8 +82,10 @@ struct Adapter {
     place: Place,
     control: u8,
     notify_dci: u8,
-    /// NCM's blocks, as agreed; None: ECM.
-    ntb: Option<NtbLayout>,
+    /// How its frames go; and its bulk OUT packet size (RNDIS's
+    /// messages are kept off a packet's edge).
+    framing: Framing,
+    out_packet: u16,
 }
 
 /// What was dropped of what the adapter sent, by why.
@@ -83,8 +94,9 @@ struct Dropped {
     too_long: u64,
     too_short: u64,
     broken: u64,
-    /// NCM: blocks dropped whole, and blocks missed (gaps in their
-    /// sequence numbers - counted, not a reason to drop anything).
+    /// NCM's blocks or RNDIS's transfers dropped whole, and NCM's blocks
+    /// missed (gaps in their sequence numbers - counted, not a reason to
+    /// drop anything).
     malformed: u64,
     missed: u64,
 }
@@ -97,9 +109,9 @@ struct Usb {
     adapter: Option<Adapter>,
     link_up: bool,
     assembler: Assembler,
-    /// NCM's: blocks gathered (made at the adapter's adoption, its
-    /// largest block agreed), the next sequence number expected and the
-    /// next to send.
+    /// NCM's blocks or RNDIS's transfers gathered (made at the adapter's
+    /// adoption, of the largest agreed); NCM's next sequence number
+    /// expected and next to send.
     gatherer: Option<Box<Gatherer>>,
     expected: Option<u16>,
     ntb_sequence: u16,
@@ -148,7 +160,25 @@ impl Usb {
                 let data = &data[..usize::from(length).min(data.len())];
                 let gatherer = self.gatherer.as_mut().expect("checked");
                 let made = if lost { gatherer.lost() } else { gatherer.piece(data) };
+                let rndis = self.adapter.is_some_and(|a| a.framing == Framing::Rndis);
                 match made {
+                    Gathered::Block(transfer) if rndis => match usb::rndis::packets(transfer) {
+                        Ok(packets) => {
+                            for n in 0..packets.len() {
+                                if let Some(frame) = packets.frame(transfer, n) {
+                                    pass(Some(frame), false);
+                                }
+                            }
+                        }
+                        Err(why) => {
+                            self.dropped.malformed += 1;
+                            if self.dropped.malformed == 1 {
+                                let place = self.adapter.map_or(Place(0, 0), |a| a.place);
+                                println!("[usbnet] port {place}: a malformed transfer dropped whole ({}) - more are only counted", rndis_malformed(why));
+                            }
+                            pass(None, false);
+                        }
+                    },
                     Gathered::Block(block) => match usb::net::ntb16(block) {
                         Ok(ntb) => {
                             if self.expected.is_some_and(|e| e != ntb.sequence) {
@@ -224,7 +254,7 @@ impl Usb {
                 self.in_flight = 0;
                 self.forget_pieces();
                 let d = &self.dropped;
-                if adapter.ntb.is_some() {
+                if adapter.framing != Framing::Ecm {
                     println!(
                         "[usbnet] port {}: pulled out ({} malformed, {} too long, {} broken blocks dropped; {} missed; {} sends failed)",
                         adapter.place, d.malformed, d.too_long, d.broken, d.missed, self.send_failures
@@ -250,6 +280,13 @@ impl Usb {
                     taaj::exit(0);
                 }
             }
+            // Dropped by usb (an RNDIS adapter halted or reset itself):
+            // this program starts again, nothing of it kept.
+            Message::NetDropped { slot } if ours(slot) => {
+                let place = self.adapter.map_or(Place(0, 0), |a| a.place);
+                println!("[usbnet] port {place}: the adapter was dropped by usb - starting again");
+                taaj::exit(0);
+            }
             // usb started again: everything handed over is gone, and is
             // handed over again (`Attached`) if it is still there.
             Message::Welcome { .. } => {
@@ -274,12 +311,16 @@ impl Usb {
     }
 
     fn adopt(&mut self, device: &usb::class::Device) {
-        let What::Network { control, notify_dci, address, ntb, .. } = device.what else { return };
+        let What::Network { control, notify_dci, address, framing, out_packet, .. } = device.what else { return };
         self.address = address;
-        self.adapter = Some(Adapter { slot: device.slot, place: Place(device.port, device.route), control, notify_dci, ntb });
-        // A gatherer of its largest block (made again: the same adapter
-        // back may have agreed another), or none for ECM.
-        self.gatherer = ntb.map(|l| Box::new(Gatherer::new(l.in_max)));
+        self.adapter = Some(Adapter { slot: device.slot, place: Place(device.port, device.route), control, notify_dci, framing, out_packet });
+        // A gatherer of its largest block or transfer (made again: the
+        // same adapter back may have agreed another), or none for ECM.
+        self.gatherer = match framing {
+            Framing::Ecm => None,
+            Framing::Ncm(l) => Some(Box::new(Gatherer::new(l.in_max))),
+            Framing::Rndis => Some(Box::new(Gatherer::new(usb::rndis::IN_MAX as u16))),
+        };
         self.expected = None;
         // ECM says nothing of the link until it changes; an adapter
         // without a notification endpoint never does. Up until told.
@@ -318,14 +359,19 @@ impl nic_service::Card for Usb {
             return false;
         }
         let mut data = [0u8; usb::net::NTB_OUT_MAX];
-        let length = match adapter.ntb {
+        let length = match adapter.framing {
             // NCM: the frame in a block of its own, as the adapter asked.
-            Some(layout) => {
+            Framing::Ncm(layout) => {
                 let Some(n) = usb::net::ntb16_out(frame, &layout, self.ntb_sequence, &mut data) else { return false };
                 self.ntb_sequence = self.ntb_sequence.wrapping_add(1);
                 n
             }
-            None => {
+            // RNDIS: one PACKET message.
+            Framing::Rndis => {
+                let Some(n) = usb::rndis::packet_out(frame, adapter.out_packet, &mut data) else { return false };
+                n
+            }
+            Framing::Ecm => {
                 data[..frame.len()].copy_from_slice(frame);
                 frame.len()
             }
@@ -365,6 +411,20 @@ fn malformed(why: Malformed) -> &'static str {
         Malformed::FrameOutside => "a frame outside the block or in its header or a table",
         Malformed::FrameLength => "a frame of a length Ethernet has not",
         Malformed::TooManyFrames => "more frames than taken from one block",
+    }
+}
+
+/// Why an RNDIS transfer was dropped, for the log.
+fn rndis_malformed(why: usb::rndis::Malformed) -> &'static str {
+    use usb::rndis::Malformed as M;
+    match why {
+        M::Length => "a message length that does not fit",
+        M::NotPacket => "a message that is not a packet",
+        M::Outside => "a frame outside its message",
+        M::FrameLength => "a frame of a length Ethernet has not",
+        M::Extra => "out-of-band data or per-packet information",
+        M::Trailing => "bytes after its last message",
+        M::TooMany => "more packets than taken from one transfer",
     }
 }
 
@@ -408,8 +468,12 @@ fn main() -> i64 {
                 continue;
             }
             if let Message::Attached(device) = message {
-                if let What::Network { address, ntb, .. } = device.what {
-                    let kind = if ntb.is_some() { "CDC-NCM" } else { "CDC-ECM" };
+                if let What::Network { address, framing, .. } = device.what {
+                    let kind = match framing {
+                        Framing::Ecm => "CDC-ECM",
+                        Framing::Ncm(_) => "CDC-NCM",
+                        Framing::Rndis => "RNDIS",
+                    };
                     println!("[usbnet] port {}: {kind} adapter ({:04x}:{:04x}), address {} - served as nic.usb", Place(device.port, device.route), device.vendor, device.product, Address(address));
                     usb.adopt(&device);
                 }

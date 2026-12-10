@@ -113,7 +113,7 @@ fn a_phone_is_set_up_with_ncm_over_ecm_and_its_blocks_agreed() {
     let network = attached.network.unwrap_or_else(|| panic!("{:?}", attached.storage_problem));
     assert_eq!(network.ecm.protocol, Protocol::Ncm { capabilities: 0x20 });
     assert_eq!(network.address, [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
-    assert_eq!(network.ntb, Some(NtbLayout { in_max: NTB_IN_MAX as u16, out_max: NTB_OUT_MAX as u16, divisor: 4, remainder: 0, alignment: 4 }));
+    assert_eq!(network.framing, Framing::Ncm(NtbLayout { in_max: NTB_IN_MAX as u16, out_max: NTB_OUT_MAX as u16, divisor: 4, remainder: 0, alignment: 4 }));
     let s = sim.0.borrow();
     let d = &s.devices[n];
     assert_eq!(d.configured, Some(2), "NCM's configuration, not ECM's");
@@ -161,7 +161,7 @@ fn blocks_come_in_and_a_bad_one_is_dropped_whole() {
     let mut controller = start(&sim).unwrap();
     let attached = device::attach(&mut controller, 1).unwrap();
     let network = attached.network.unwrap();
-    let ntb = network.ntb.unwrap();
+    let Framing::Ncm(ntb) = network.framing else { panic!("not NCM") };
     let mut gatherer = Gatherer::new(ntb.in_max);
 
     let (two, frames) = good();
@@ -192,7 +192,7 @@ fn blocks_go_out_laid_out_as_agreed() {
     let mut controller = start(&sim).unwrap();
     let attached = device::attach(&mut controller, 1).unwrap();
     let network = attached.network.unwrap();
-    let layout = network.ntb.unwrap();
+    let Framing::Ncm(layout) = network.framing else { panic!("not NCM") };
     assert_eq!(network.out_max(), 34 + 1514);
     let mut zeros = 0;
     let mut sent = Vec::new();

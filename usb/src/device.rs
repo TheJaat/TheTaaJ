@@ -98,9 +98,12 @@ pub struct Attached {
 /// A network adapter, set up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Network {
+    /// Its slot (usbnet-3: RNDIS's messages are fetched by it).
+    pub slot: u8,
     pub ecm: crate::net::Ecm,
-    /// An NCM adapter's blocks, as agreed (usbnet-2); None for ECM.
-    pub ntb: Option<crate::net::NtbLayout>,
+    /// How its frames go: ECM's, NCM's blocks as agreed (usbnet-2), or
+    /// RNDIS's packets (usbnet-3).
+    pub framing: crate::net::Framing,
     pub out_dci: u8,
     pub in_dci: u8,
     /// Its notification endpoint's DCI; 0 if it has none.
@@ -111,16 +114,22 @@ pub struct Network {
 impl Network {
     /// The most bytes one send takes: a frame (ECM) or a block (NCM).
     pub fn out_max(&self) -> usize {
-        self.ntb.map_or(crate::net::FRAME_MAX, |ntb| usize::from(ntb.out_max))
+        match self.framing {
+            crate::net::Framing::Ecm => crate::net::FRAME_MAX,
+            crate::net::Framing::Ncm(ntb) => usize::from(ntb.out_max),
+            crate::net::Framing::Rndis => crate::rndis::OUT_MAX,
+        }
     }
 
     /// Whether a send of `length` bytes is followed by a zero-length
     /// packet (ECM120 3.3.1; NCM10 3.8.2: not a block of the largest size).
     pub fn zero_length_after(&self, length: usize) -> bool {
         let packet = self.ecm.bulk_out.1;
-        match self.ntb {
-            None => crate::net::zero_length_after(length, packet),
-            Some(ntb) => crate::net::ntb_zero_length_after(length, packet, ntb.out_max),
+        match self.framing {
+            // RNDIS's messages never fill their last packet (packet_out
+            // pads them inside), so this is false for them.
+            crate::net::Framing::Ecm | crate::net::Framing::Rndis => crate::net::zero_length_after(length, packet),
+            crate::net::Framing::Ncm(ntb) => crate::net::ntb_zero_length_after(length, packet, ntb.out_max),
         }
     }
 }
@@ -205,10 +214,11 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
     // A network adapter (usbnet-1): in this configuration, or - an
     // adapter with several, RNDIS's first, as QEMU's usb-net and many
     // phones have - in another. NCM is taken before ECM where a device
-    // offers both (usbnet-2): it moves more frames a transfer.
+    // offers both (usbnet-2): it moves more frames a transfer; RNDIS
+    // only where neither is offered (usbnet-3: `crate::rndis`).
     let mut ecm = crate::net::ecm(controller.control_data(n));
     for index in 1..device.configurations.min(NETWORK_CONFIGURATIONS) {
-        if network_rank(&ecm) == 3 {
+        if network_rank(&ecm) == 4 {
             break;
         }
         let other = other_configuration(controller, slot, index).and_then(|n| crate::net::ecm(controller.control_data(n)));
@@ -373,11 +383,16 @@ fn set_up_serial<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration
 }
 
 /// Which of two adapters found is taken: a usable NCM one, then a usable
-/// ECM one, then one refused (so the log says why), then none.
+/// ECM one, then a usable RNDIS one, then one refused (so the log says
+/// why), then none.
 fn network_rank(found: &Option<Result<crate::net::Ecm, crate::net::Refusal>>) -> u8 {
+    use crate::net::Protocol;
     match found {
-        Some(Ok(e)) if matches!(e.protocol, crate::net::Protocol::Ncm { .. }) => 3,
-        Some(Ok(_)) => 2,
+        Some(Ok(e)) => match e.protocol {
+            Protocol::Ncm { .. } => 4,
+            Protocol::Ecm => 3,
+            Protocol::Rndis => 2,
+        },
         Some(Err(_)) => 1,
         None => 0,
     }
@@ -409,6 +424,9 @@ fn other_configuration<B: Bus>(controller: &mut Controller<B>, slot: u8, index: 
 /// own is larger. One that will not is not driven: it could send blocks
 /// larger than the buffer.
 fn set_up_network<B: Bus>(controller: &mut Controller<B>, slot: u8, ecm: crate::net::Ecm) -> Result<Network, &'static str> {
+    if ecm.protocol == crate::net::Protocol::Rndis {
+        return set_up_rndis(controller, slot, ecm);
+    }
     const ADDRESS_STRING: u16 = 2 + 12 * 2;
     let n = controller
         .control(slot, descriptor::get_string(ecm.address_string, ADDRESS_STRING), &[])
@@ -418,9 +436,9 @@ fn set_up_network<B: Bus>(controller: &mut Controller<B>, slot: u8, ecm: crate::
         .control(slot, descriptor::set_configuration(ecm.configuration), &[])
         .map_err(|_| "the device would not take its configuration")?;
     let (out_dci, in_dci, notify_dci) = controller.configure_bulk_and_notify(slot, ecm.bulk_out, ecm.bulk_in, ecm.notify)?;
-    let ntb = match ecm.protocol {
-        crate::net::Protocol::Ecm => None,
-        crate::net::Protocol::Ncm { capabilities } => Some(set_up_ntb(controller, slot, ecm.control, capabilities)?),
+    let framing = match ecm.protocol {
+        crate::net::Protocol::Ncm { capabilities } => crate::net::Framing::Ncm(set_up_ntb(controller, slot, ecm.control, capabilities)?),
+        crate::net::Protocol::Ecm | crate::net::Protocol::Rndis => crate::net::Framing::Ecm,
     };
     controller
         .control(slot, descriptor::set_interface(ecm.data, ecm.alternate), &[])
@@ -430,7 +448,110 @@ fn set_up_network<B: Bus>(controller: &mut Controller<B>, slot: u8, ecm: crate::
     if let Some((_, packet, _)) = ecm.notify {
         controller.queue_in(slot, notify_dci, usize::from(packet & 0x7FF).min(REPORT_MAX))?;
     }
-    Ok(Network { ecm, ntb, out_dci, in_dci, notify_dci, address })
+    Ok(Network { slot, ecm, framing, out_dci, in_dci, notify_dci, address })
+}
+
+/// An RNDIS adapter (usbnet-3): configured, its endpoints set up (its
+/// data interface has one setting: nothing to turn on), then initialized,
+/// its address asked for and checked, its packet filter set - each
+/// message's answer checked (`crate::rndis`: an allow-list), and a
+/// device that will not, or whose answers are not ones taken, not driven.
+fn set_up_rndis<B: Bus>(controller: &mut Controller<B>, slot: u8, ecm: crate::net::Ecm) -> Result<Network, &'static str> {
+    use crate::rndis;
+    controller
+        .control(slot, descriptor::set_configuration(ecm.configuration), &[])
+        .map_err(|_| "the device would not take its configuration")?;
+    let (out_dci, in_dci, notify_dci) = controller.configure_bulk_and_notify(slot, ecm.bulk_out, ecm.bulk_in, ecm.notify)?;
+    let n = rndis_call(controller, slot, ecm.control, &rndis::initialize(1), rndis::initialize_answer, 1)?;
+    let _limits = rndis::initialized(controller.control_data(n)).map_err(crate::net::Refusal::describe)?;
+    let n = rndis_call(controller, slot, ecm.control, &rndis::query_address(2), rndis::query_answer, 2)?;
+    let address = rndis::queried_address(controller.control_data(n))?;
+    // Without its filter an RNDIS device passes nothing (QEMU's does
+    // not): one that refuses is not driven.
+    let n = rndis_call(controller, slot, ecm.control, &rndis::set_filter(3), rndis::set_answer, 3)?;
+    rndis::set_done(controller.control_data(n))?;
+    controller.queue_in(slot, in_dci, crate::net::PIECE)?;
+    if let Some((_, packet, _)) = ecm.notify {
+        controller.queue_in(slot, notify_dci, usize::from(packet & 0x7FF).min(REPORT_MAX))?;
+    }
+    Ok(Network { slot, ecm, framing: crate::net::Framing::Rndis, out_dci, in_dci, notify_dci, address })
+}
+
+/// What an RNDIS adapter's waiting messages said (`rndis_responses`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RndisNews {
+    /// The link's last state said, if any was.
+    pub link: Option<bool>,
+    /// Why it must be dropped, if it must.
+    pub drop: Option<&'static str>,
+}
+
+/// The most messages fetched for one RESPONSE_AVAILABLE: a device that
+/// keeps saying it has more is not let keep the bus busy.
+const RNDIS_FETCHES: usize = 4;
+
+/// An RNDIS adapter said, on its interrupt endpoint, that a message is
+/// waiting (usbnet-3): the messages fetched (until it has none, at most
+/// RNDIS_FETCHES), its keepalives answered, and what they said - only
+/// what `rndis::said` takes. A device that halts or resets itself is to
+/// be dropped; so is one that will not take a keepalive's answer.
+pub fn rndis_responses<B: Bus>(controller: &mut Controller<B>, network: &Network) -> RndisNews {
+    use crate::rndis::{self, Said};
+    let (slot, control) = (network.slot, network.ecm.control);
+    let mut news = RndisNews::default();
+    for _ in 0..RNDIS_FETCHES {
+        let Ok(n) = controller.control(slot, descriptor::class_from_interface(rndis::GET_ENCAPSULATED_RESPONSE, control, rndis::RESPONSE_MAX), &[]) else {
+            news.drop = Some("it would not give its message");
+            return news;
+        };
+        match rndis::said(controller.control_data(n)) {
+            Said::Nothing if n < 8 => return news,
+            Said::Nothing => {}
+            Said::Link(up) => news.link = Some(up),
+            Said::KeepAlive(request) => {
+                let answer = rndis::keepalive_answer(request);
+                let setup = descriptor::class_to_interface_data(rndis::SEND_ENCAPSULATED_COMMAND, control, answer.len() as u16);
+                if controller.control(slot, setup, &answer).is_err() {
+                    news.drop = Some("it would not take a keepalive's answer");
+                    return news;
+                }
+            }
+            Said::Drop(why) => {
+                news.drop = Some(why);
+                return news;
+            }
+        }
+    }
+    news
+}
+
+/// One RNDIS message sent, and its completion fetched (asked for again,
+/// a little apart, while the device has none yet - or another message):
+/// the completion's length, in the control data. A device that halts
+/// or resets itself meanwhile is not driven.
+fn rndis_call<B: Bus>(
+    controller: &mut Controller<B>,
+    slot: u8,
+    control: u8,
+    message: &[u8],
+    sort: for<'a> fn(&'a [u8], u32) -> crate::rndis::Answer<'a>,
+    request: u32,
+) -> Result<usize, &'static str> {
+    use crate::rndis::{self, Answer};
+    controller
+        .control(slot, descriptor::class_to_interface_data(rndis::SEND_ENCAPSULATED_COMMAND, control, message.len() as u16), message)
+        .map_err(|_| "the adapter would not take an RNDIS message")?;
+    for _ in 0..rndis::RESPONSE_TRIES {
+        let n = controller
+            .control(slot, descriptor::class_from_interface(rndis::GET_ENCAPSULATED_RESPONSE, control, rndis::RESPONSE_MAX), &[])
+            .map_err(|_| "the adapter would not answer an RNDIS message")?;
+        match sort(controller.control_data(n), request) {
+            Answer::Completion(m) => return Ok(m.len()),
+            Answer::Halted => return Err("it halted itself while being set up"),
+            Answer::Again => controller.pause_for(rndis::RESPONSE_PAUSE),
+        }
+    }
+    Err("the adapter did not answer an RNDIS message")
 }
 
 /// An NCM adapter's blocks agreed (usbnet-2): see `set_up_network`.

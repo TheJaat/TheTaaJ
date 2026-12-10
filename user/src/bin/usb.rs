@@ -17,8 +17,8 @@
 //!   - serial adapters (FTDI, CDC-ACM) to `usbserial`, configured and set
 //!     to 115200 8N1 here: what it writes comes as `SerialOut`, sent from
 //!     this program's own memory - nothing shared, nothing read back;
-//!   - network adapters (CDC-ECM, and CDC-NCM: usbnet-2) to `usbnet`
-//!     (usbnet-1), configured and
+//!   - network adapters (CDC-ECM; CDC-NCM, usbnet-2; RNDIS, usbnet-3) to
+//!     `usbnet` (usbnet-1), configured and
 //!     their address checked here: each piece of a frame their bulk IN
 //!     brings is passed on (`NetIn`) and the next asked for; their
 //!     notifications too (as `Report`s); a frame to send comes whole
@@ -253,7 +253,7 @@ impl Driver {
                         notify_dci: n.notify_dci,
                         control: n.ecm.control,
                         address: n.address,
-                        ntb: n.ntb,
+                        framing: n.framing,
                     };
                     self.tell(ClassOf::Net, Message::Attached(device(what)), &[]);
                 }
@@ -719,6 +719,35 @@ impl Driver {
         if code == xhci::code::SUCCESS || code == xhci::code::SHORT_PACKET {
             in_use.errors = 0;
             let got = self.controller.endpoint_data(slot, dci, asked.saturating_sub(remaining as usize));
+            // RNDIS (usbnet-3): its interrupt endpoint only says a message
+            // is waiting. usb fetches it (only usb may use the control
+            // endpoint), answers keepalives, and passes the link on as
+            // ECM's notification - or drops an adapter that halted or
+            // reset itself.
+            if notify && network.framing == usb::net::Framing::Rndis {
+                if usb::rndis::response_available(got) {
+                    let news = device::rndis_responses(&mut self.controller, &network);
+                    if let Some(why) = news.drop {
+                        let attached = in_use_attached(&self.devices, slot);
+                        if let Some(attached) = attached {
+                            println!("[usb] port {}: the RNDIS adapter: {why} - dropped (not driven until plugged in again)", Place(attached.port, attached.route));
+                            self.tell(ClassOf::Net, Message::NetDropped { slot }, &[]);
+                            self.let_go(&attached);
+                        }
+                        return;
+                    }
+                    if let Some(up) = news.link {
+                        let notice = usb::net::connection_notice(network.ecm.control, up);
+                        let mut data = [0u8; class::REPORT_MAX];
+                        data[..notice.len()].copy_from_slice(&notice);
+                        self.tell(ClassOf::Net, Message::Report { slot, dci, length: notice.len() as u8, data }, &[]);
+                    }
+                }
+                if self.controller.queue_in(slot, dci, asked).is_err() {
+                    println!("[usb] slot {slot}: endpoint {dci} cannot be asked again");
+                }
+                return;
+            }
             let message = if notify {
                 let mut data = [0u8; class::REPORT_MAX];
                 let n = got.len().min(class::REPORT_MAX);
@@ -1063,4 +1092,9 @@ fn main() -> i64 {
             Err(_) => return 3,
         }
     }
+}
+
+/// The device in `slot`, as attached, if it is in use.
+fn in_use_attached(devices: &[Option<InUse>], slot: u8) -> Option<Attached> {
+    devices.get(usize::from(slot).wrapping_sub(1))?.as_ref().map(|d| d.attached)
 }

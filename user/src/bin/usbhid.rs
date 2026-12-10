@@ -194,7 +194,8 @@ impl Driver {
             | Message::Done { .. }
             | Message::SerialOut { .. }
             | Message::NetIn { .. }
-            | Message::NetOut { .. } => {}
+            | Message::NetOut { .. }
+            | Message::NetDropped { .. } => {}
         }
     }
 

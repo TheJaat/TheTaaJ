@@ -3,6 +3,7 @@
 mod sim;
 mod net;
 mod ncm;
+mod rndis;
 mod serial;
 mod storage;
 

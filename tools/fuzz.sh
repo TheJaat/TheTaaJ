@@ -100,7 +100,13 @@ block[100:160] = frames[0]
 block[200:300] = frames[1]
 open(sys.argv[1] + "/ntb", "wb").write(bytes([0]) + bytes(block))
 answer = struct.pack("<HHIHHHHIHHHH", 28, 1, 16384, 4, 0, 4, 0, 16384, 4, 0, 4, 0)
-open(sys.argv[1] + "/parameters", "wb").write(bytes([1, 0x20]) + answer)' "$2"
+open(sys.argv[1] + "/parameters", "wb").write(bytes([1, 0x20]) + answer)
+# usbnet-3: an RNDIS initialize answer as QEMU gives it (chooser 5), two packets
+# (chooser 6).
+init = struct.pack("<13I", 0x80000002, 52, 1, 0, 1, 0, 1, 0, 1, 1580, 0, 0, 0)
+open(sys.argv[1] + "/rndis-init", "wb").write(bytes([5]) + init)
+pkts = b"".join(struct.pack("<11I", 1, 44 + len(f), 36, len(f), 0, 0, 0, 0, 0, 0, 0) + f for f in frames)
+open(sys.argv[1] + "/rndis-packets", "wb").write(bytes([6]) + pkts)' "$2"
         ;;
     acpi_aml)
         # QEMU's DSDT as acpi/src/tests.rs makes it: a scope, a device,

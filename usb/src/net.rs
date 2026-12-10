@@ -93,10 +93,27 @@ pub enum Protocol {
     Ecm,
     /// Frames packed into NTBs; its NCM descriptor's bmNetworkCapabilities.
     Ncm { capabilities: u8 },
+    /// Microsoft's RNDIS (usbnet-3): the last choice, after ECM and NCM.
+    /// Its address comes from a query, not a string; `crate::rndis`.
+    Rndis,
 }
 
-/// An ECM or NCM adapter found in a configuration (both have the same
-/// interfaces and the same Ethernet descriptor).
+/// How an adapter's frames go over its bulk endpoints, as agreed when it
+/// was set up: what the class driver needs to read and send them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    /// A frame a transfer (ECM).
+    Ecm,
+    /// NCM's blocks, laid out as agreed (usbnet-2).
+    Ncm(NtbLayout),
+    /// RNDIS's packet messages (usbnet-3).
+    Rndis,
+}
+
+/// An ECM, NCM or RNDIS adapter found in a configuration (all three have
+/// a control interface and a data interface; ECM's and NCM's the same
+/// Ethernet descriptor; RNDIS's address is asked for, so its
+/// `address_string` is 0 and its data endpoints are in setting 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ecm {
     pub protocol: Protocol,
@@ -134,6 +151,8 @@ pub enum Refusal {
     NoNcmDescriptor,
     /// An NCM adapter's NTB parameters, not ones this driver takes: why.
     Ntb(&'static str),
+    /// An RNDIS adapter's answers, not ones this driver takes: why.
+    Rndis(&'static str),
 }
 
 impl Refusal {
@@ -144,7 +163,7 @@ impl Refusal {
             Refusal::NoBulkEndpoints => "its data interface has no setting with bulk IN and OUT",
             Refusal::SegmentTooSmall(_) => "it says its frames are shorter than Ethernet's",
             Refusal::NoNcmDescriptor => "it says it is NCM but has no NCM descriptor",
-            Refusal::Ntb(why) => why,
+            Refusal::Ntb(why) | Refusal::Rndis(why) => why,
         }
     }
 }
@@ -181,6 +200,7 @@ pub fn ecm(bytes: &[u8]) -> Option<Result<Ecm, Refusal>> {
 
     let mut control: Option<u8> = None; // the first ECM or NCM control interface
     let mut ncm = false;
+    let mut rndis = false;
     let mut ncm_descriptor: Option<u8> = None;
     let mut in_control = false;
     let mut notify = None;
@@ -199,12 +219,14 @@ pub fn ecm(bytes: &[u8]) -> Option<Result<Ecm, Refusal>> {
         let d = &bytes[at..at + length];
         match d[1] {
             INTERFACE if length >= 9 => {
-                let (number, alternate, class, subclass) = (d[2], d[3], d[5], d[6]);
+                let (number, alternate, class, subclass, protocol) = (d[2], d[3], d[5], d[6], d[7]);
                 in_control = false;
                 current = None;
-                if class == CLASS_CDC && matches!(subclass, SUBCLASS_ECM | SUBCLASS_NCM) && alternate == 0 && control.is_none() {
+                let is_rndis = crate::rndis::CONTROL.contains(&(class, subclass, protocol));
+                if (class == CLASS_CDC && matches!(subclass, SUBCLASS_ECM | SUBCLASS_NCM) || is_rndis) && alternate == 0 && control.is_none() {
                     control = Some(number);
-                    ncm = subclass == SUBCLASS_NCM;
+                    ncm = class == CLASS_CDC && subclass == SUBCLASS_NCM;
+                    rndis = is_rndis;
                     in_control = true;
                 } else if count < SETTINGS {
                     settings[count] = Some(Setting { number, alternate, data_class: class == CLASS_CDC_DATA, bulk_in: None, bulk_out: None });
@@ -247,11 +269,18 @@ pub fn ecm(bytes: &[u8]) -> Option<Result<Ecm, Refusal>> {
     let Some((master, data)) = union.filter(|&(master, data)| master == control && data != control) else {
         return Some(Err(Refusal::NoUnion));
     };
-    let Some((address_string, max_segment)) = ethernet.filter(|&(string, _)| string != 0) else {
+    // RNDIS has no Ethernet descriptor: its address is asked for.
+    let ethernet = if rndis { Some((0, FRAME_MAX as u16)) } else { ethernet.filter(|&(string, _)| string != 0) };
+    let Some((address_string, max_segment)) = ethernet else {
         return Some(Err(Refusal::NoEthernetDescriptor));
     };
     let _ = master;
-    let found = settings.iter().flatten().find(|s| s.number == data && s.data_class && s.alternate != 0 && s.bulk_in.is_some() && s.bulk_out.is_some());
+    // ECM's and NCM's endpoints are in a setting of their own (0 has
+    // none); RNDIS's in setting 0, the only one.
+    let found = settings
+        .iter()
+        .flatten()
+        .find(|s| s.number == data && s.data_class && (s.alternate != 0) != rndis && s.bulk_in.is_some() && s.bulk_out.is_some());
     let Some(setting) = found else {
         return Some(Err(Refusal::NoBulkEndpoints));
     };
@@ -259,6 +288,7 @@ pub fn ecm(bytes: &[u8]) -> Option<Result<Ecm, Refusal>> {
         return Some(Err(Refusal::SegmentTooSmall(max_segment)));
     }
     let protocol = match (ncm, ncm_descriptor) {
+        _ if rndis => Protocol::Rndis,
         (false, _) => Protocol::Ecm,
         (true, Some(capabilities)) => Protocol::Ncm { capabilities },
         (true, None) => return Some(Err(Refusal::NoNcmDescriptor)),
@@ -320,6 +350,12 @@ pub fn address(bytes: &[u8]) -> Result<[u8; 6], BadAddress> {
         };
         address[n / 2] |= digit << if n % 2 == 0 { 4 } else { 0 };
     }
+    address_check(address)
+}
+
+/// An adapter's address, however it came (ECM's string, RNDIS's query):
+/// not multicast, not all zeros.
+pub fn address_check(address: [u8; 6]) -> Result<[u8; 6], BadAddress> {
     if address[0] & 1 != 0 {
         return Err(BadAddress::Multicast);
     }
@@ -360,6 +396,14 @@ pub fn notification(bytes: &[u8], control: u8) -> Option<Notice> {
         }
         _ => None,
     }
+}
+
+/// ECM's NETWORK_CONNECTION notification, for the control interface
+/// `control`: how usb tells usbnet an RNDIS adapter's link changed
+/// (usbnet-3) - one form of link news for the class driver, the one
+/// `notification` reads.
+pub fn connection_notice(control: u8, up: bool) -> [u8; NOTIFICATION_HEADER] {
+    [NOTIFICATION_TYPE, NETWORK_CONNECTION, u8::from(up), 0, control, 0, 0, 0]
 }
 
 /// Whether a frame of `length` bytes, sent in bulk packets of `packet`

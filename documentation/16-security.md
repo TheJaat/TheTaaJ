@@ -858,7 +858,7 @@ A new lock tested by a locksmith tries the picks they know. A fuzzer is a thousa
 
 The verdict is simple: the kernel must survive. A panic (the machine stops) or a hang (the shell no longer answers) fails the test. Calls that end the child itself (`exit`, returning from a signal to a made-up context) are drawn only 1 time in 4,096, so their argument checks are fuzzed too without every child dying at once. The first runs found bugs only in the fuzzer, never in the kernel: about half a million calls from 200 programs on two CPUs. The journal is careful: "That is a result, not a guarantee".
 
-**The parser fuzzers** (entry 162) run on the host with LLVM's own libFuzzer and rustc's stable coverage flags, no outside crates. Each program in `fuzz/src/bin/` is one target; the current list is `acpi_aml`, `acpi_tables`, `devicetree`, `elf`, `fileserver`, `hid_report`, `http`, `jpeg`, `net_wire`, `png`, `taajfs`, `usb_descriptors` and `usb_net` (an ECM or NCM adapter: its descriptors, address, notifications, NTB parameters and blocks; usbnet-2). A crash found becomes a host test beside the parser's others. Chapter 19 has the details.
+**The parser fuzzers** (entry 162) run on the host with LLVM's own libFuzzer and rustc's stable coverage flags, no outside crates. Each program in `fuzz/src/bin/` is one target; the current list is `acpi_aml`, `acpi_tables`, `devicetree`, `elf`, `fileserver`, `hid_report`, `http`, `jpeg`, `net_wire`, `png`, `taajfs`, `usb_descriptors` and `usb_net` (an ECM, NCM or RNDIS adapter: its descriptors, address, notifications, NTB parameters and blocks, RNDIS's answers and packets; usbnet-2, usbnet-3). A crash found becomes a host test beside the parser's others. Chapter 19 has the details.
 
 ### Why this way
 
