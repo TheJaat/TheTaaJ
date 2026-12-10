@@ -40,7 +40,7 @@ None in the code that was there. This item was left not done by term-18.
 ## For the coordinator
 
 - Merge after `term-19`. TheKernel: `term-20` (abi and gui-test), on term-19's kernel.
-- `term-18-private`'s gui-test change is on the same script, a few lines away, and may need a hand merge.
+- `term-18-private`'s gui-test change is on the same script: `git merge-tree` of the two kernels is clean.
 
 ## Testing note
 
