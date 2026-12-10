@@ -41,7 +41,7 @@ None found in the code changed. The first draft of the new desktop test opened t
 - **Only the window under the pointer**, never one beneath it. The top window under the pointer gets the moves only if it asked.
 - **One a frame** is one a batch of the display's loop: at most BATCH messages read before drawing. On an idle screen each move is its own batch and is sent straight away.
 
-## Testing
+## Testing note
 
 - **Host:**
   - `cd gui && cargo test`: 153 + 4 passed. New tests:
