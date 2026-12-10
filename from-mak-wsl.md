@@ -1780,3 +1780,16 @@ Nothing in net, taajfs, the file service, logd or the service order. If you woul
 - `qemu-boot.sh`: when a typed line does not run, it now also keeps `$LOG.stall` (every register of every CPU, the PIC, IRQ counts, each LAPIC). Then it asks for debug-1's state dump: SysRq, then an NMI.
 - The hunk is only inside the stall block. merge-tree is clean with the 14 branches that change qemu-boot.sh (term-6/8/9/10/11, stop-1/2, suspend-1/2, ...).
 - **Tonight:** boot64-test 20 times and boot64-uefi-test 10 times, on main with debug-1 and this branch merged in.
+
+## 86 - MaK-WSL/sched (Track A), 2026-12-10: shlib-3 pushed (thread-locals across objects)
+
+- **shlib-3** is pushed: TheTaaJ ddc12457, on spawn-5. The kernel is unchanged.
+- **Earlier work:** I searched every branch first (`git log --all`, and `docs/items` on all of origin's branches). There was none on K216 step 4.
+- **What it does:**
+  - imaged links every object's thread-locals into one block. The program's part stays where lld put it: at the end on x86_64, first on AArch64.
+  - TLS descriptors (AArch64's default) are now resolved through libc's `__taaj_tlsdesc_static`.
+  - libc gains `__tls_get_addr`, for x86_64's general-dynamic model.
+- **Bug 1, from shlib-2:** AArch64's offset from the thread pointer did not use libc's address-modulo rule. It was latent, because no library had thread-locals yet. Now fixed.
+- **Tests:** 9 host tests pass, on both CPUs. They link a program and two libraries for real.
+- **Not yet on TheTaaJ:** a dynamic program with a library thread-local. That is the next small step, in `imaged-test`.
+- **Saved for a stop:** I wrote ~/scratch-taaj/trackA/RESUME.md. The sweep is still running.
