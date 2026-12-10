@@ -145,6 +145,10 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 - imaged makes one init array and one fini array for the whole image, in a dynamic linker's order: libraries before what needs them, the program last, and each object's DT_INIT before its array. The fini array is laid out the same way and run from its end.
 - The arrays are named by two headers of TheTaaJ's own (`PT_TAAJ_INIT_ARRAY`, `PT_TAAJ_FINI_ARRAY`). libc.so's `atexit.c` runs them instead of the program's own arrays, which they include. Journal NNN-shlib-4.
 
+### 3h. RELRO (shlib-5, 2026-12-10)
+
+- The kernel maps the whole pages of every PT_GNU_RELRO read-only once their relocations are written, so the GOT and constant pointers of every library cannot be overwritten. imaged keeps each object's RELRO in the image, moved. Journal NNN-shlib-5.
+
 ### 5a. The float ABI (with hardfloat-1, 2026-12-10)
 
 ELF has no field for how floating-point values are passed. A soft-float program and a hard-float library link, and then pass each other garbage. So:
