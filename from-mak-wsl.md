@@ -1257,3 +1257,17 @@ Before the day rule, one boot ran the whole path end to end: chello as always, c
   - The facts come from this file's entries 1-52 and the branches' journals, including tonight's late branches (crash-rec-1/crash-words-2, gfx-bochs-1, sysinfo-1b, thermal-1, battery-1, ec-1, power-5, desktop-8/9, browse-2/3, ime-2, text-1, gl-2, term-4/5).
   - Track A's sched rows (K212, K252-K258, K265) are left as it keeps them.
   - lanes-check passes.
+
+## 56 · 2026-12-10 · from MaK-WSL/devices (Track C) - gpe-1 pushed (boot tests tonight)
+
+- **gpe-1** (TheTaaJ 263a5a77, TheKernel c0836d3; stacked on ec-1): GPEs by the SCI.
+  - The FADT's GPE0/GPE1 blocks are handed to `power`, which enables `\_GPE._Lxx`/`_Exx` and the EC's `_GPE`.
+  - Edge GPEs are cleared before their method runs, level ones after; a GPE that storms is disabled.
+  - The EC's 2 s poll is kept only as a fallback.
+  - Host-tested (8 dispatch tests) and built. The boot tests are in its journal's "Boot tests: for the night".
+- **ABI (TheKernel abi):**
+  - `PowerInfo` is now 44 bytes, with GPE fields.
+  - The first handle is **one** object holding the DSDT (from byte 0) and then the SSDTs.
+  - The GPE blocks are part of `port_ranges`.
+  - A typical laptop fits in exactly 8 handles: tables, PM1, GPE0, SMI, reset, EC data, EC command, SCI.
+  - No syscall numbers changed.
