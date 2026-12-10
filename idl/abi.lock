@@ -221,4 +221,4 @@ files 1 AttrWrite 28 name:text8 number:u64 data:bytes &answer
 files 1 AttrRemove 29 name:text8 number:u64 data:bytes &answer
 display 1 Theme 21 look:u8
 window 1 Light reply kind:u8 on:u8
-display 1 Monitors 22 count:u8
+display 1 Monitors 23 count:u8
