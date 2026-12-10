@@ -1,0 +1,123 @@
+#!/bin/sh
+# mnt-ntfs-test.sh - /mnt on NTFS (TheTaaJ J119): an NTFS volume made on
+# this host by mkntfs and filled through ntfs-3g (FUSE, no root needed),
+# in a partition of type 0x07 - the type exFAT shares, so mnt must tell
+# them apart by the boot sector - at 1 MiB of a second disk, read by the
+# machine's programs, and not written. The step after mnt-ext4-test.sh,
+# in mnt64-test and aarch64-mnt-test.
+#
+#   usage: mnt-ntfs-test.sh ARCH IMAGE DISK LOG SCRIPTS
+#
+# ARCH, IMAGE, DISK and LOG as mnt-test.sh's; SCRIPTS kernel64/scripts,
+# for qemu-boot.sh and aarch64-boot.sh. Without ntfs-3g or FUSE it says
+# so and boots nothing.
+#
+# The volume holds hello.txt (and a hard link to it), big.txt (3000
+# lines), deep/a/b/c/bottom, many/ (2000 names: an index of more than
+# one level), packed/text.txt (compressed), and a link (link ->
+# hello.txt, ntfs-3g's own kind). Typed at the shell:
+#
+#   ls /mnt
+#   cat /mnt/HELLO.TXT                   a name in other letters
+#   wc /mnt/big.txt
+#   cat /mnt/many/n1999                  through the index
+#   cat /mnt/deep/a/b/c/bottom
+#   cat /mnt/link                        a link, followed
+#   cat /mnt/hardlink                    the same file's other name
+#   wc /mnt/packed/text.txt              decompressed
+#   write /mnt/made.txt by taaj          refused: read only
+#
+# Then here: the disk is byte for byte as it was.
+
+set -u
+ARCH=$1
+IMAGE=$2
+DISK=$3
+LOG=$4
+HERE=$5
+
+fail() {
+    echo "FAIL: $1 (log: $LOG)"
+    exit 1
+}
+
+PATH=$PATH:/usr/sbin:/sbin
+for tool in mkntfs ntfs-3g fusermount sfdisk python3; do
+    command -v $tool > /dev/null || { echo "mnt-ntfs: $tool is not installed (sudo apt install ntfs-3g fdisk): not checked"; exit 0; }
+done
+[ -e /dev/fuse ] || { echo "mnt-ntfs: no /dev/fuse here, so ntfs-3g cannot fill a volume: not checked"; exit 0; }
+
+keys() {
+    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g' -e 's/\./dot/g' -e 's/\//slash/g' \
+        -e 's/H/shift-h/g; s/E/shift-e/g; s/L/shift-l/g; s/O/shift-o/g; s/T/shift-t/g; s/X/shift-x/g'
+}
+
+KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/HELLO.TXT') ret ~ $(keys 'wc /mnt/big.txt') ret ~ \
+$(keys 'cat /mnt/many/n1999') ret ~ $(keys 'cat /mnt/deep/a/b/c/bottom') ret ~ $(keys 'cat /mnt/link') ret ~ \
+$(keys 'cat /mnt/hardlink') ret ~ $(keys 'wc /mnt/packed/text.txt') ret ~ $(keys 'write /mnt/made.txt by taaj') ret ~"
+
+VOLUME=$LOG.volume.img
+M=$LOG.m
+fusermount -u "$M" 2>/dev/null
+rm -rf "$VOLUME" "$M"
+mkdir -p "$M"
+truncate -s 24M "$VOLUME"
+mkntfs -F -Q -q -L taajntfs "$VOLUME" > "$LOG.mkntfs" 2>&1 || { cat "$LOG.mkntfs"; fail "mkntfs could not make the volume"; }
+ntfs-3g "$VOLUME" "$M" || fail "ntfs-3g could not mount the volume"
+(
+    set -e
+    printf 'hello from the host\n' > "$M/hello.txt"
+    ln "$M/hello.txt" "$M/hardlink"
+    seq -f 'line %04g of the big file' 0 2999 > "$M/big.txt"
+    mkdir -p "$M/deep/a/b/c" "$M/many" "$M/packed"
+    printf 'the bottom of a deep tree\n' > "$M/deep/a/b/c/bottom"
+    i=0
+    while [ $i -lt 2000 ]; do
+        printf 'name %s of the many\n' $i > "$M/many/n$i"
+        i=$((i + 1))
+    done
+    python3 -c 'import os,sys; os.setxattr(sys.argv[1], "system.ntfs_attrib_be", (0x800).to_bytes(4, "big"))' "$M/packed"
+    seq -f 'a line of text that compresses well, number %g' 1 2000 > "$M/packed/text.txt"
+    ln -s hello.txt "$M/link"
+) || { fusermount -u "$M"; fail "ntfs-3g could not fill the volume"; }
+fusermount -u "$M" || fail "fusermount -u"
+rmdir "$M"
+LINES=$(seq -f 'a line of text that compresses well, number %g' 1 2000 | wc -l)
+WORDS=$(seq -f 'a line of text that compresses well, number %g' 1 2000 | wc -w)
+BYTES=$(seq -f 'a line of text that compresses well, number %g' 1 2000 | wc -c)
+
+file=$LOG.parted.img
+rm -f "$file"
+dd if=/dev/zero of="$file" bs=1M count=26 2>/dev/null
+printf 'label: dos\nstart=2048, size=%s, type=7\n' $(($(wc -c < "$VOLUME") / 512)) | sfdisk -q "$file" || fail "sfdisk could not make the partition table"
+dd if="$VOLUME" of="$file" bs=512 seek=2048 conv=notrunc 2>/dev/null
+rm -f "$VOLUME"
+cp "$file" "$file.before"
+
+if [ "$ARCH" = aarch64 ]; then DEVICE=virtio-blk-pci; else DEVICE="nvme,serial=taajntfs"; fi
+log=$LOG.boot
+echo "Booting $ARCH with NTFS in a partition of type 0x07 on a second disk (log: $log)..."
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$file,format=raw,if=none,id=m0 -device $DEVICE,drive=m0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 90
+else
+    DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-drive file=$file,format=raw,if=none,id=m0 -device $DEVICE,drive=m0" \
+        "$HERE/qemu-boot.sh" "$IMAGE" "$log" 60
+fi
+
+said() {
+    grep -aEq "$1" "$log" || fail "ntfs: $2"
+}
+said "\[mnt\] ready: install\.disk's NTFS at sectors 2048 to [0-9]+, [0-9]+ of [0-9]+ KiB free, at /mnt, read only" "mnt did not mount the NTFS partition"
+said ' hello\.txt.?$' "ls /mnt did not list hello.txt"
+said ' many/?.?$' "ls /mnt did not list many"
+said '/mnt/big\.txt: 3000 lines, 18000 words, 78000 bytes' "wc did not count big.txt"
+said '^name 1999 of the many' "cat did not find many/n1999 through the index"
+said '^the bottom of a deep tree' "cat did not read the deep file"
+[ "$(grep -ac '^hello from the host' "$log")" -ge 3 ] || fail "ntfs: HELLO.TXT, the link and the hard link did not all read hello.txt"
+said "/mnt/packed/text\\.txt: $LINES lines, $WORDS words, $BYTES bytes" "wc did not count the compressed file right"
+said 'made\.txt: the files are read-only here' "write was not refused as read-only"
+cmp -s "$file" "$file.before" || fail "ntfs: the disk was changed"
+rm -f "$file" "$file.before" "$LOG.mkntfs"
+echo "mnt-ntfs: read through a partition of type 0x07 - names in any case, an index of two levels, a link, a hard link, a compressed file - every change refused, the disk unchanged"
+exit 0
