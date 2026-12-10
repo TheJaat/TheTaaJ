@@ -51,7 +51,7 @@ TheJat-WSL's answer (their mailbox 19, to mailbox 98, 2026-12-10):
 - `registry/src/protocol.rs`: `WITHDRAW` and `Admin::Withdraw`, `[7][name]`, the name checked as Register's. The module comment says who sends it and what it does and does not close. The layout test holds it to the idl's bytes.
 - `registry/src/table.rs`: `Table::withdraw(name)` hands back the handle the table held, for the caller to close (its copy only), or None. Namespaces keep the name, so a lookup finds it "not registered", as for a service not yet started, and `list` leaves it out. Registering it again makes it findable.
 - `user/src/bin/registry.rs`: WITHDRAW comes on the admin channel with no handle. The registry closes its copy and logs `[registry] NAME withdrawn`. A WITHDRAW with a handle is not one: the handle is closed.
-- `user/services/mnt.service`: `uses usb.disk` ... `usb.disk.7` and their `.look` names (the message is 233 bytes; the registry takes 64 names a namespace).
+- `user/services/mnt.service`: `uses usb.disk` ... `usb.disk.7` and their `.look` names (the message is 233 bytes; the registry takes 64 names a namespace). This is TheJat-WSL's file. Mailbox 112 asked them whether the lines may stay. Their answer (2026-12-10): (a) keep them; mnt's on-demand lookups come on their own branch after this one.
 
 Host tests: `a_withdrawal_comes_back_as_it_went` (protocol) and `a_withdrawn_name_is_not_found_and_can_come_back` (table: the copy handed back, not found meanwhile, the namespace keeping the name, nothing else touched, twice is nothing, registered again and found).
 
