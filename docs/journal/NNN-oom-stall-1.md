@@ -74,7 +74,10 @@ Then main against this branch, `aarch64-conformance-test` alone under the test64
 
 ## What is still missing
 
-- **The tables lock held across a large *touched* range:** `munmap` of 1.5 GiB that was all touched still walks 393,216 pages in one hold. That is bounded by memory the program pays for, but it can be long under emulation. Next: give up the lock every few thousand pages. It is safe: the mapping is already gone from `mappings`, so a fault in the range finds nothing.
+- **A large *touched* range is still walked in one hold.** `munmap` of 1.5 GiB that was all touched still walks 393,216 pages with interrupts off. That is bounded by memory the program pays for, but it can be long under emulation. Giving up the tables lock part-way through is not enough:
+  - the process's `mappings` is an `IrqLock` too, held across the whole call, so interrupts stay off anyway;
+  - letting it go early is not safe. Once `unmap_memory` has removed the mapping, another thread may get the same addresses from a new `mmap` and fault pages in, which the rest of the walk would then take and free.
+  - It needs the address range held back until the walk is done, or `mappings` made a lock that sleeps rather than spins with interrupts off. That is a design change, for its own item (K?-long-unmap), not this fix.
 - **init's watchdog counts the host's time** (entry 285): a machine the host does not run cannot answer.
 
 ## Testing note
