@@ -257,34 +257,6 @@ fn the_manifests_the_shell_is_built_with_are_right() {
 }
 
 #[test]
-fn a_lost_settingsd_is_looked_for_again_doubling_from_2_s_to_60() {
-    use crate::settings::Retry;
-    let mut retry = Retry::new(200, 6000);
-    assert_eq!(retry.at(), None);
-    assert!(!retry.due(1_000_000), "nothing lost: nothing due");
-    // Lost at 1000: looked for at 1200, then 400, 800... later.
-    let mut now = 1000;
-    let mut gaps = std::vec::Vec::new();
-    for _ in 0..8 {
-        let at = retry.lost(now);
-        gaps.push(at - now);
-        assert!(!retry.due(at - 1));
-        assert!(retry.due(at));
-        assert!(!retry.due(at), "due once");
-        now = at;
-    }
-    assert_eq!(gaps, [200, 400, 800, 1600, 3200, 6000, 6000, 6000]);
-    // Back: the next loss waits the first gap again.
-    retry.back();
-    assert_eq!((retry.at(), retry.lost(now) - now), (None, 200));
-    retry.back();
-    assert_eq!(retry.at(), None);
-    // Never wrapping at the end of time.
-    let mut late = Retry::new(200, 6000);
-    assert_eq!(late.lost(u64::MAX - 5), u64::MAX);
-}
-
-#[test]
 fn settings_are_named_set_listed_and_kept_as_text() {
     use crate::settings::{split, valid_name, valid_value, Settings};
     let mut settings = Settings::parse("time.zone=UTC\nkeyboard.layout=us\nbad line\n=x\nok.but=\u{7}\n");

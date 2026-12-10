@@ -33,7 +33,8 @@ The coordinator set three rules (2026-12-10):
   - **Written** when the user changes it (`search`'s words, or display message 24 from the shell's link): `desktop.reduce-motion=on|off` sent to settingsd, not waited for. A first read still on its way is dropped then: it says what was kept before the user's choice.
 - **settingsd started again** (the coordinator's next ask, as Track C's power-setting-2 does it): a watch is settingsd's own and goes with it. The display sees it go when the watch's channel closes, and logs `settingsd went - looking again in 2 s`. After 2 s (init has to start it), and then each gap doubled while it is not back, at most 60 s, it watches again and reads the value back, since a change may have come meanwhile. Until then what it was told last stays. An answer starts the gaps over at 2 s.
 - **One helper for every program that watches a setting**, not a copy in each (the coordinator's wish):
-  - `servicefile::settings::Retry` holds the rule: the gaps, due once, back to the first on an answer. It is host-tested, as settingsd's other code in `servicefile` is.
+  - `taaj::settings::Retry` (`user/src/settings_retry.rs`) holds the rule: the gaps, due once, back to the first on an answer. It is a file of its own that uses nothing, so gui's `tests/settings_retry.rs` takes it as a module and tests it on the host (the user crate is built for TheTaaJ only).
+  - **Not in `servicefile`:** a first version put `Retry` there, but `servicefile` is TheJat-WSL's, and in mailbox 18 they said they would make a settings helper there themselves if needed. So this branch touches no file of theirs; `Retry` is offered to them for `servicefile` later (mailbox).
   - `taaj::settings::Watched` (`user/src/settings.rs`) does the rest: Watch then Get, never waiting (`waits` gives its channels for the program's own wait), `event` turns what came into `Value`, `Changed` or `Gone`, `retry` looks again when due, `set` keeps a value without waiting.
   - The display is its first user. power (`power.rs`, Track C's, on `power-setting-2`) and term (`term.rs`, Track B's, on `term-13`) are not in this branch's base and not this lane's files. Each can move onto it after these branches merge, which would remove their own copies of the same rule. Offered to both through the coordinator.
 - **Not animated:** windows put back after a display restart (K204) - they were there already - and the input method's window.
@@ -87,7 +88,7 @@ A minimise's outline (an 800 x 600 frame into a button): 0.01 ms median, 0.4 to 
     - skipped frames counted;
     - a second animation replaces the first, and never more than 8.
   - `cd protocols && cargo test`: 41 passed. `cd kernel/abi && cargo test`: 62 passed.
-  - `cd servicefile && cargo test`: 12 passed, with `a_lost_settingsd_is_looked_for_again_doubling_from_2_s_to_60` (gaps 2, 4, 8, 16, 32, 60, 60, 60 s; due once each; back to 2 s after an answer; no wrap at the end of time).
+  - `cd gui && cargo test --test settings_retry`: 1 passed, `a_lost_settingsd_is_looked_for_again_doubling_from_2_s_to_60` (gaps 2, 4, 8, 16, 32, 60, 60, 60 s; due once each; back to 2 s after an answer; no wrap at the end of time).
   - `display.service` parsed by `servicefile::service` (a scratch program): `names` is its 11th grant, startup handle 10, as the display reads it; `uses settings.change`.
   - `make idl` and `make idl-check`, `make user64`, `make unsafe-check` (x86_64 and AArch64 programs): passed.
   - `tools/lanes-check.py` passed; `tools/ready-check.py` gave only "want exactly one journal", as every stacked branch does.

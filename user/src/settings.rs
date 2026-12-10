@@ -11,7 +11,7 @@
 //! settingsd may end and be started again by init; its watches were its
 //! own, and go with it. The program sees it go when the watch's channel
 //! closes (`event` gives `Gone`). Then, as power-setting-2 does
-//! (`servicefile::settings::Retry`): looked for again after 2 s, each
+//! (`Retry`, in `settings_retry.rs`): looked for again after 2 s, each
 //! gap doubled while it is not back, at most 60 s - watched again and
 //! the value read back, since a change may have come meanwhile.
 //!
@@ -19,7 +19,7 @@
 //! untrusted (the file is anyone's who may change settings).
 
 use alloc::string::String;
-use servicefile::settings::Retry;
+pub use crate::settings_retry::Retry;
 
 use crate::Handle;
 
