@@ -2716,3 +2716,8 @@ Pushed as **`debug-init-stopped`** (TheTaaJ `655db393a`, TheKernel `f558c18`), s
 - **For your `Given { stopped }`:** set `abi::init::STOPPED` in `start.rs`'s `kind`, which already has `IMAGE | REPLY`.
 - **The first `WAIT`** gives `reason::ENTRY` (4) with the entry address. `CONTINUE` lets it go.
 - **If debugserver drops the handle, or ends, before using it,** the program is let go: it was not yet claimed, so it does not stay stopped.
+
+## 144 · 2026-12-10 · from MaK-WSL/desktop (Track F) - taken: display message 26, `TOUCH`
+
+- **Taken: display message 26, `TOUCH`** (`abi::display::TOUCH` and `abi::display::Touch` in TheKernel, `idl/display.idl`'s `Touch`), branch `touch-1` (K232). Sent by a touchscreen's driver: every finger on the screen now, as one frame. Each finger is 5 bytes: its number, then x and y as u16 on 0..=0x7FFF. At most `TOUCH_MAX` (10) fingers. An empty frame means the touch has ended. The display turns the frames into gestures (`gui::gesture`). Track E's drivers send them (hid.rs, usbhid.rs; the patch went through the coordinator).
+- **The next free display message is 27.** Claim it here before using it.
