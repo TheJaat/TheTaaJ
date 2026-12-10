@@ -87,12 +87,12 @@ Its output is used in two places:
 
 5. **A handle per SSDT would have taken the power service away from every laptop.** *Evidence:* found while planning ec-1. A message carries at most `MESSAGE_HANDLES_MAX` (8) handles. A typical laptop's FADT has an SMI port and an SCI, so without SSDTs it already needs 6 (the DSDT, PM1a control, SMI, reset, PM1a events, the SCI's line). A laptop has 5 to 15 SSDTs, so the "power" message would need 11 to 21 handles. init refuses such a description (`count <= POWER_HANDLES`), so `power` would get nothing: no switching off, no power button. QEMU's machines, with one fake SSDT (7 handles), never showed it. *Cause:* the first design gave each SSDT a memory object and a handle of its own. *Fix:* one object holds all the SSDTs, one after another, and costs one handle (abi, the kernel's `power.rs`, init's rights, `power`'s reading). If even that one does not fit (a machine with PM1b control, an SMI port, the SCI and both event blocks: 8 without it), the kernel says so and leaves the SSDTs out, keeping sleep and the button. *Proof:* `thermal64-test`'s boot 1 now has three SSDTs, the warm one and two empty ones, which needed 9 handles before; it passes with 7. The abi test checks 40 SSDTs cost one handle.
 
-## Testing note
-
-`thermal64-test` (new, in `TEST64_PARTS` after `aarch64-top-test`): two short BIOS boots with a fake SSDT through `-acpitable`. It needs `python3` on the host (already needed by other tools). The ENERGY_INFO answer grew to 9 words, so `sysinfo`, `top` and `profile` were rechecked (see above).
-
 ## What is still missing
 
 - **Real `_TMP` methods** usually read an embedded controller (EC) or SMBus through an OperationRegion. `power`'s AML host gives no ports or memory yet, so on such a laptop the zone's temperature cannot be read, and `power` says so once. The EC driver (a next item) is what makes real laptops work. The fake SSDT's `_TMP` returns a Name's value.
 - **`_SCP`** (choosing active or passive cooling) and **`_TC1`/`_TC2`/`_TSP`** (the passive formula) are not used. Passive cooling is all-or-nothing: the saver profile.
 - **Notify(TZ, 0x80)** from the firmware (the SCI) is not handled. Zones are polled every 2 s, and the zone's `_TZP` is ignored.
+
+## Testing note
+
+`thermal64-test` (new, in `TEST64_PARTS` after `aarch64-top-test`): two short BIOS boots with a fake SSDT through `-acpitable`. It needs `python3` on the host (already needed by other tools). The ENERGY_INFO answer grew to 9 words, so `sysinfo`, `top` and `profile` were rechecked (see above).
