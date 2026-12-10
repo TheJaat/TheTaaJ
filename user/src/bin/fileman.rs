@@ -117,6 +117,13 @@ impl FileMan {
                 let row = self.form.list(LIST).and_then(List::selected);
                 if let Some((name, _, _)) = row.and_then(|at| self.entries.get(at)).filter(|(name, _, _)| name != "..") {
                     let path = self.full(name);
+                    // A name with a control character in it is not dragged
+                    // (`gui::drag::safe`): dropped on a terminal, a newline
+                    // in it would run what follows.
+                    if !gui::drag::safe(path.as_bytes()) {
+                        log!("{} not dragged: a control character in its name", path.escape_debug());
+                        return event;
+                    }
                     match self.app.window.drag(path.as_bytes()) {
                         Ok(()) => {
                             log!("dragging {path}");

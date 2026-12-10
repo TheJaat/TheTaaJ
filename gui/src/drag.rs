@@ -11,11 +11,35 @@
 use alloc::vec::Vec;
 use gfx::Rect;
 
+use crate::protocol::Event;
+
 /// How far, in pixels either way, a held press moves before it is a drag.
 pub const THRESHOLD: i32 = 8;
 
 /// The most characters of the dragged text the label shows.
 pub const LABEL_CHARS: usize = 28;
+
+/// Whether `text` may be dragged: UTF-8 with no control character in
+/// it - no C0 code (a newline, a tab, an escape), no DELETE, no C1 code
+/// (U+0080 to U+009F). A drop is a paste, and a terminal's line
+/// discipline turns a pasted newline into Enter: a file named
+/// "a\nrm -r ~" dropped on a shell must not run its second line, nor an
+/// escape in a name move a terminal's cursor. Refused whole, never
+/// cleaned: what would arrive would not be the name the user dragged.
+pub fn safe(text: &[u8]) -> bool {
+    match core::str::from_utf8(text) {
+        Ok(text) => !text.chars().any(char::is_control),
+        Err(_) => false,
+    }
+}
+
+/// What a drop sends the window it is let go over: the same event as
+/// Ctrl+Shift+V's paste, so that a program takes both one way - a
+/// terminal through its line discipline's paste, and its bracketed
+/// paste once it has one.
+pub fn as_paste(length: u32) -> Event<'static> {
+    Event::Paste(length)
+}
 
 /// Whether a press at `from`, held, has become a drag at `to`.
 pub fn far_enough(from: (i32, i32), to: (i32, i32)) -> bool {
@@ -55,6 +79,34 @@ pub fn label_rect(pointer: (i32, i32), chars: usize, cell: u32, height: u32, scr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_with_a_control_character_is_never_dragged() {
+        assert!(safe(b"/docs/a.txt"));
+        assert!(safe("/docs/caf\u{e9} na\u{ef}ve.txt".as_bytes()));
+        assert!(safe(b"/a b/c.txt"), "spaces are fine: a name may have them");
+        // A newline would be an Enter in a shell: its second line run.
+        assert!(!safe(b"/tmp/a\nrm -r ~"));
+        assert!(!safe(b"/tmp/a\r"));
+        // An escape would be a terminal's control sequence.
+        assert!(!safe(b"/tmp/\x1b[2J"));
+        assert!(!safe(b"/tmp/a\tb"));
+        assert!(!safe(b"/tmp/a\x7f"));
+        assert!(!safe(b"/tmp/\x03"));
+        // C1 codes, as UTF-8 (U+009B is a one-character CSI).
+        assert!(!safe("/tmp/\u{9b}2J".as_bytes()));
+        // Not UTF-8: refused, not guessed at.
+        assert!(!safe(b"/tmp/\xff"));
+        assert!(!safe(b"/tmp/\xc2"));
+    }
+
+    #[test]
+    fn a_drop_is_the_same_message_as_a_paste() {
+        let (mut drop, mut paste) = ([0u8; 16], [0u8; 16]);
+        let n = as_paste(17).encode(&mut drop).unwrap();
+        let m = Event::Paste(17).encode(&mut paste).unwrap();
+        assert_eq!(&drop[..n], &paste[..m]);
+    }
 
     #[test]
     fn a_shaky_click_stays_a_click() {
