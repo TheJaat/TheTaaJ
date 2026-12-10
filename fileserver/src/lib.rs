@@ -378,8 +378,13 @@ pub mod protocol {
 
     /// SPACE's payload: the block size (u32), the blocks, the free
     /// blocks and those a program may use (u64 each), the longest name
-    /// (u32) and flags (u32, `SPACE_READ_ONLY`), all LE.
+    /// (u32) and flags (u32, `SPACE_READ_ONLY`), all LE - then, from
+    /// volid-1, the volume's id (VOLUME_ID_BYTES, zeros for none). A
+    /// client of before reads the first SPACE_BYTES, as `decode` takes
+    /// what is longer.
     pub const SPACE_BYTES: usize = 4 + 8 * 3 + 4 + 4;
+    /// The volume id after SPACE's first SPACE_BYTES (volid-1).
+    pub const VOLUME_ID_BYTES: usize = 16;
     /// The volume cannot be changed through this channel.
     pub const SPACE_READ_ONLY: u32 = 1;
 
@@ -399,18 +404,21 @@ pub mod protocol {
         pub name_max: u32,
         /// SPACE_READ_ONLY.
         pub flags: u32,
+        /// The volume's id (volid-1: TaajFS's, version 20), if it has one.
+        pub volume_id: Option<[u8; VOLUME_ID_BYTES]>,
     }
 
     impl Space {
         /// SPACE's payload.
-        pub fn encode(&self) -> [u8; SPACE_BYTES] {
-            let mut out = [0; SPACE_BYTES];
+        pub fn encode(&self) -> [u8; SPACE_BYTES + VOLUME_ID_BYTES] {
+            let mut out = [0; SPACE_BYTES + VOLUME_ID_BYTES];
             out[0..4].copy_from_slice(&self.block_size.to_le_bytes());
             out[4..12].copy_from_slice(&self.blocks.to_le_bytes());
             out[12..20].copy_from_slice(&self.free.to_le_bytes());
             out[20..28].copy_from_slice(&self.available.to_le_bytes());
             out[28..32].copy_from_slice(&self.name_max.to_le_bytes());
             out[32..36].copy_from_slice(&self.flags.to_le_bytes());
+            out[SPACE_BYTES..].copy_from_slice(&self.volume_id.unwrap_or_default());
             out
         }
 
@@ -420,7 +428,12 @@ pub mod protocol {
             let bytes = payload.get(..SPACE_BYTES)?;
             let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
             let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-            Some(Space { block_size: u32_at(0), blocks: u64_at(4), free: u64_at(12), available: u64_at(20), name_max: u32_at(28), flags: u32_at(32) })
+            // The id, from a service that says one (zeros: none).
+            let volume_id = payload
+                .get(SPACE_BYTES..SPACE_BYTES + VOLUME_ID_BYTES)
+                .map(|id| <[u8; VOLUME_ID_BYTES]>::try_from(id).expect("16 bytes"))
+                .filter(|id| *id != [0; VOLUME_ID_BYTES]);
+            Some(Space { block_size: u32_at(0), blocks: u64_at(4), free: u64_at(12), available: u64_at(20), name_max: u32_at(28), flags: u32_at(32), volume_id })
         }
     }
 
@@ -1585,8 +1598,9 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             if access == Access::ReadOnly || store.read_only() {
                 space.flags |= protocol::SPACE_READ_ONLY;
             }
-            out.get_mut(..protocol::SPACE_BYTES).ok_or(Status::TooBig)?.copy_from_slice(&space.encode());
-            Ok(protocol::SPACE_BYTES)
+            let bytes = space.encode();
+            out.get_mut(..bytes.len()).ok_or(Status::TooBig)?.copy_from_slice(&bytes);
+            Ok(bytes.len())
         }
         protocol::INDEXES => {
             store.stat(name)?;
@@ -1999,7 +2013,7 @@ mod tests {
         let (status, payload) = ask(&mut store, Access::ReadWrite, protocol::SPACE, "", &[]);
         assert_eq!((status, payload.len()), (Status::NotSupported, 0));
         assert_eq!(protocol::Space::decode(&[0; protocol::SPACE_BYTES - 1]), None, "too short");
-        let space = protocol::Space { block_size: 512, blocks: 9, free: 8, available: 7, name_max: 255, flags: 1 };
+        let space = protocol::Space { block_size: 512, blocks: 9, free: 8, available: 7, name_max: 255, flags: 1, volume_id: None };
         let bytes = space.encode();
         assert_eq!(protocol::Space::decode(&bytes), Some(space));
         let mut longer = bytes.to_vec();
@@ -2372,5 +2386,49 @@ mod tests {
         assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "small", b"yes").0, Status::Ok);
         let volume = taajfs::Volume::mount(store.into_device()).unwrap();
         assert_eq!(volume.superblock().version, 19);
+    }
+
+    // ---- the volume id (volid-1) ----------------------------------------------
+
+    fn test_id() -> [u8; 16] {
+        *b"from the service"
+    }
+
+    #[test]
+    fn a_volume_gets_its_id_at_its_first_change_and_space_says_it() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut volume = taajfs::Volume::mount(device).unwrap();
+        volume.put("notes", b"before any id").unwrap();
+        // (Of 18: the mount raises a volume below 8 to it, as it always
+        // has - this is about what is written past that.)
+        volume.set_quota(0, 0, 0).unwrap();
+        let device = volume.into_device();
+        let before = device.blocks.clone();
+        let mut store = DiskStore::mount(device).unwrap();
+        store.set_volume_id_source(test_id);
+        // Read every way, SPACE asked, a read-only write refused: no id,
+        // nothing written.
+        assert_eq!(ask(&mut store, Access::ReadOnly, protocol::READ, "notes", &[]).1, b"before any id");
+        assert_eq!(ask(&mut store, Access::ReadWrite, STAT, "notes", &[]).0, Status::Ok);
+        let (status, payload) = ask(&mut store, Access::ReadOnly, protocol::SPACE, "", &[]);
+        assert_eq!(status, Status::Ok);
+        assert_eq!(protocol::Space::decode(&payload).unwrap().volume_id, None);
+        assert_eq!(ask(&mut store, Access::ReadOnly, WRITE, "new", b"no").0, Status::ReadOnly);
+        let device = store.into_device();
+        assert!(device.blocks == before, "nothing written before a change");
+        // The first change: the id, said by SPACE, and after a remount.
+        let mut store = DiskStore::mount(device).unwrap();
+        store.set_volume_id_source(test_id);
+        assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "new", b"yes").0, Status::Ok);
+        let payload = ask(&mut store, Access::ReadOnly, protocol::SPACE, "", &[]).1;
+        assert_eq!(payload.len(), protocol::SPACE_BYTES + protocol::VOLUME_ID_BYTES);
+        assert_eq!(protocol::Space::decode(&payload).unwrap().volume_id, Some(test_id()));
+        let mut store = DiskStore::mount(store.into_device()).unwrap();
+        let payload = ask(&mut store, Access::ReadOnly, protocol::SPACE, "", &[]).1;
+        assert_eq!(protocol::Space::decode(&payload).unwrap().volume_id, Some(test_id()));
+        // A client of before reads SPACE's first bytes as they were.
+        let old = protocol::Space::decode(&payload[..protocol::SPACE_BYTES]).unwrap();
+        assert_eq!((old.blocks, old.volume_id), (512, None));
     }
 }

@@ -1430,6 +1430,11 @@ mod tests {
             v.put("in", b"kept in its inode").unwrap();
             v.truncate("c", 1000).unwrap();
         }
+        if version >= 20 {
+            // A volume id.
+            v.set_volume_id(*b"every version...").unwrap();
+            v.put("id", b"written with an id").unwrap();
+        }
         v
     }
 
@@ -1505,7 +1510,7 @@ mod tests {
     #[test]
     fn volumes_of_every_version_check_clean() {
         let mut files = BTreeMap::new();
-        for version in [1, 4, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] {
+        for version in [1, 4, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] {
             let v = populated(version);
             let used = v.superblock().total_blocks - v.free_blocks();
             let mut device = v.into_device();
@@ -1520,6 +1525,7 @@ mod tests {
         assert_eq!(files[&17], (files[&16].0 + 1, files[&16].1));
         assert_eq!(files[&18], (files[&17].0 + 1, files[&17].1));
         assert_eq!(files[&19], (files[&18].0 + 1, files[&18].1));
+        assert_eq!(files[&20], (files[&19].0 + 1, files[&19].1));
         // Made as version 8 straight away, its map past the index's bits.
         let total = (INLINE8_BITS + 500) as u32;
         let mut device = MemDevice::new(total);

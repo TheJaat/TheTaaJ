@@ -42,7 +42,8 @@ same "$WORK/small" "$WORK/out1" "Rust reads a small file the C tool wrote"
 same "$WORK/multi" "$WORK/out2" "Rust reads a multi-block file the C tool wrote"
 
 # 2. Rust writes, C reads.
-RS mkfs "$WORK/r.img" 1024
+# (The C tool knows no volume id, volid-1: the Rust tool makes none here.)
+RS mkfs "$WORK/r.img" 1024 --no-volume-id
 RS put  "$WORK/r.img" small.txt "$WORK/small"
 RS put  "$WORK/r.img" multi.bin "$WORK/multi"
 RS put  "$WORK/r.img" empty     "$WORK/empty"
@@ -74,7 +75,7 @@ C  mkfs  "$WORK/c2.img" 1024
 C  put   "$WORK/c2.img" small.txt "$WORK/small"
 C  put   "$WORK/c2.img" multi.bin "$WORK/multi"
 C  rm    "$WORK/c2.img" small.txt
-RS mkfs  "$WORK/r2.img" 1024
+RS mkfs  "$WORK/r2.img" 1024 --no-volume-id
 RS touch "$WORK/r2.img" small.txt
 RS write "$WORK/r2.img" small.txt 0 "$WORK/small"
 RS touch "$WORK/r2.img" multi.bin
@@ -93,7 +94,7 @@ done
 #    working with the C tool until the first directory is made on it;
 #    from then on the C tool must refuse it - at every step, including
 #    the ones in between - because it would take a directory for a file.
-RS mkfs  "$WORK/d.img" 1024
+RS mkfs  "$WORK/d.img" 1024 --no-volume-id
 RS put   "$WORK/d.img" small.txt "$WORK/small"
 C  put   "$WORK/d.img" multi.bin "$WORK/multi"
 RS mkdir "$WORK/d.img" docs
@@ -117,7 +118,7 @@ echo "ok    the volume with directories dumps clean"
 #    on a volume with no directories it writes only what the C tool
 #    already understands - a directory block with another name in it.
 #    So the C tool must read the result, and both dumps must agree.
-RS mkfs "$WORK/m.img" 1024
+RS mkfs "$WORK/m.img" 1024 --no-volume-id
 C  put  "$WORK/m.img" first.txt "$WORK/small"
 C  put  "$WORK/m.img" multi.bin "$WORK/multi"
 RS mv   "$WORK/m.img" multi.bin moved.bin
