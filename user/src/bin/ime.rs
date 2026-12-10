@@ -1,7 +1,9 @@
 //! ime (K234): an input method - Chinese typed as pinyin, its letters
 //! turned into characters; or (ime-2) Devanagari typed as ITRANS spells
 //! it, `ime devanagari &` (or `ime hindi`), the letters turned into
-//! Devanagari as they are typed. `ime pinyin &` starts it: its window tells the
+//! Devanagari as they are typed; or (ime-3) Korean on the two-set
+//! layout, `ime hangul &` (or `ime korean`), each key a jamo, the
+//! syllables committed as they are finished. `ime pinyin &` starts it: its window tells the
 //! display it is the input method (`Request::InputMethod`), and is put
 //! away until Ctrl+Space turns it on. While on, the keys meant for the
 //! window with the focus come here; the letters are composed, shown in
@@ -87,10 +89,22 @@ impl Composer {
         if self.ime.method() == Method::Devanagari && !composition.is_empty() {
             let _ = write!(line, "space: {}   Enter: {composition}", self.ime.preview());
         }
+        // Hangul (ime-3): the syllable being typed is the composition,
+        // shown as Hangul, not as the keys that made it.
+        let hangul = self.ime.method() == Method::Hangul;
+        if hangul && !composition.is_empty() {
+            let _ = write!(line, "space or Enter: {}", self.ime.preview());
+        }
         let mut surface = self.window.surface();
         surface.fill(bounds, theme.panel);
         let cells = (WIDTH / ((gui::toolkit::GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
-        let first = if composition.is_empty() { self.ime.method().name() } else { composition };
+        let first = if composition.is_empty() {
+            self.ime.method().name()
+        } else if hangul {
+            self.ime.preview()
+        } else {
+            composition
+        };
         gui::widgets::text_line(&mut surface, 8, 8, first, cells, theme.text, &mut self.glyphs, &format);
         gui::widgets::text_line(&mut surface, 8, 36, &line, cells, theme.text, &mut self.glyphs, &format);
         self.window.damage(bounds);
@@ -109,7 +123,7 @@ fn main() -> i64 {
         Some(name) => match Method::from_name(name.as_bytes()) {
             Some(method) => method,
             None => {
-                eprintln!("ime: no input method \"{name}\" (there are: pinyin, devanagari)");
+                eprintln!("ime: no input method \"{name}\" (there are: pinyin, devanagari, hangul)");
                 return 1;
             }
         },

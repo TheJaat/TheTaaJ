@@ -42,6 +42,18 @@
 //!   .        commit the Devanagari, and a danda (।)
 //!   Enter    commit the letters as they are
 //!   Backspace, Escape  as pinyin's
+//!
+//! The third (ime-3) is Korean on the two-set layout (`crate::hangul`):
+//! each key a jamo, put together into syllable blocks as they are typed.
+//! Only the syllable being typed is composed: one that is finished (the
+//! next key began another, and nothing can change it now) is committed
+//! at once, as Korean input methods do, so text appears as it is typed.
+//! Its keys:
+//!   letters  a jamo (Shift: ㅃ ㅉ ㄸ ㄲ ㅆ ㅒ ㅖ)
+//!   space    commit the syllable, and a space
+//!   Enter    commit the syllable (Enter again goes to the window)
+//!   a digit or a sign  commit the syllable, and it
+//!   Backspace  take back the last jamo; Escape  forget the syllable
 
 use crate::Key;
 
@@ -61,6 +73,8 @@ pub enum Method {
     Pinyin,
     /// Devanagari, transliterated (ime-2).
     Devanagari,
+    /// Korean, on the two-set layout (ime-3).
+    Hangul,
 }
 
 impl Method {
@@ -68,6 +82,7 @@ impl Method {
         match self {
             Method::Pinyin => "pinyin",
             Method::Devanagari => "devanagari",
+            Method::Hangul => "hangul",
         }
     }
 
@@ -75,6 +90,7 @@ impl Method {
         match name {
             b"pinyin" => Some(Method::Pinyin),
             b"devanagari" | b"hindi" => Some(Method::Devanagari),
+            b"hangul" | b"korean" => Some(Method::Hangul),
             _ => None,
         }
     }
@@ -133,8 +149,8 @@ impl Ime {
         self.count > 0
     }
 
-    /// Devanagari: what the composition stands for (empty for pinyin,
-    /// whose candidates are `shown`).
+    /// Devanagari and Hangul: what the composition stands for (empty for
+    /// pinyin, whose candidates are `shown`).
     pub fn preview(&self) -> &str {
         core::str::from_utf8(&self.preview[..self.preview_len]).unwrap_or("")
     }
@@ -188,6 +204,12 @@ impl Ime {
             let letters = self.letters;
             let composed = core::str::from_utf8(&letters[..self.count]).unwrap_or("");
             self.preview_len = devanagari(composed, &mut self.preview);
+            return outcome;
+        }
+        if self.method == Method::Hangul {
+            let outcome = self.hangul_key(key);
+            let letters = self.letters;
+            self.preview_len = crate::hangul::hangul(&letters[..self.count], &mut self.preview);
             return outcome;
         }
         match key {
@@ -268,6 +290,61 @@ impl Ime {
             }
             _ => Outcome::Shown,
         }
+    }
+
+    fn hangul_key(&mut self, key: Key) -> Outcome {
+        match key {
+            Key::Char(c) if c.is_ascii_alphabetic() => {
+                if self.count == LETTERS_MAX {
+                    return Outcome::Shown;
+                }
+                self.letters[self.count] = c as u8;
+                self.count += 1;
+                // The syllables before the last are finished: committed
+                // now, their keys taken; the last stays composed.
+                let mut all = [crate::hangul::Syllable::new(0); crate::hangul::SYLLABLES_MAX];
+                let n = crate::hangul::syllables(&self.letters[..self.count], &mut all);
+                match n.checked_sub(1).map(|last| all[last].start) {
+                    Some(start) if start > 0 => {
+                        let mut text = [0u8; COMMIT_MAX];
+                        let length = crate::hangul::hangul(&self.letters[..start], &mut text);
+                        self.commit(&text[..length], start)
+                    }
+                    _ => Outcome::Shown,
+                }
+            }
+            _ if self.count == 0 => Outcome::Pass,
+            Key::Char(' ') => self.commit_hangul(" "),
+            Key::Enter => self.commit_hangul(""),
+            Key::Backspace => {
+                self.count -= 1;
+                if self.count == 0 {
+                    Outcome::Closed
+                } else {
+                    Outcome::Shown
+                }
+            }
+            Key::Escape => {
+                self.count = 0;
+                Outcome::Closed
+            }
+            // A digit or a sign: the syllable, then it - as typed.
+            Key::Char(c) if !c.is_control() => {
+                let mut sign = [0u8; 4];
+                self.commit_hangul(c.encode_utf8(&mut sign))
+            }
+            _ => Outcome::Shown,
+        }
+    }
+
+    /// The composition in Hangul, then `after`.
+    fn commit_hangul(&mut self, after: &str) -> Outcome {
+        let mut text = [0u8; COMMIT_MAX];
+        let n = crate::hangul::hangul(&self.letters[..self.count], &mut text);
+        let m = after.len().min(COMMIT_MAX - n);
+        text[n..n + m].copy_from_slice(&after.as_bytes()[..m]);
+        let count = self.count;
+        self.commit(&text[..n + m], count)
     }
 
     /// The whole composition in Devanagari, then `after`.
@@ -752,6 +829,66 @@ mod tests {
         assert_eq!(deva("GYaan"), "ज्ञान");
         assert_eq!(deva("auraiu"), "औरैउ");
         assert_eq!(deva("q"), "q", "not a spelling: kept");
+    }
+
+    /// Every key of `text`, the text committed along the way gathered.
+    fn hangul_typed(ime: &mut Ime, text: &str) -> std::string::String {
+        let mut out = std::string::String::new();
+        for c in text.chars() {
+            if let Outcome::Commit { .. } = ime.key(Key::Char(c)) {
+                out.push_str(core::str::from_utf8(ime.committed()).unwrap());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn hangul_commits_each_syllable_as_it_is_finished() {
+        let mut ime = Ime::new(Method::Hangul);
+        assert_eq!(Method::from_name(b"korean"), Some(Method::Hangul));
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Pass, "nothing composed: the window's");
+        // 안녕: 안 is finished, and committed, when the second ㄴ can't
+        // join it - a vowel after that ㄴ takes only it.
+        assert_eq!(ime.key(Key::Char('d')), Outcome::Shown);
+        assert_eq!(ime.preview(), "ㅇ");
+        assert_eq!(hangul_typed(&mut ime, "ks"), "");
+        assert_eq!(ime.preview(), "안", "its ㄴ may still move on");
+        assert_eq!(ime.key(Key::Char('s')), Outcome::Commit { composing: true });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "안");
+        assert_eq!((ime.composition(), ime.preview()), ("s", "ㄴ"));
+        assert_eq!(ime.key(Key::Char('u')), Outcome::Shown);
+        assert_eq!((ime.composition(), ime.preview()), ("su", "녀"));
+        // 가 then ㅂ then ㅏ: the final moved on, 가 committed then.
+        assert_eq!(hangul_typed(&mut ime, " rkq"), "녀 ");
+        assert_eq!(ime.key(Key::Char('k')), Outcome::Commit { composing: true });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "가");
+        assert_eq!(ime.preview(), "바");
+        assert_eq!(ime.key(Key::Escape), Outcome::Closed);
+        hangul_typed(&mut ime, "sud");
+        assert_eq!(ime.preview(), "녕");
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "녕 ");
+        // A whole sentence, as typed: what reaches the window.
+        let mut text = hangul_typed(&mut ime, "gksrnrdj dbslzhem.");
+        assert_eq!(text, "한국어 유니코드.");
+        // Enter commits the syllable only; Enter again is the window's.
+        text = hangul_typed(&mut ime, "rk");
+        assert_eq!(text, "");
+        assert_eq!(ime.key(Key::Enter), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "가");
+        assert_eq!(ime.key(Key::Enter), Outcome::Pass);
+        // Backspace takes back a jamo, not the syllable.
+        hangul_typed(&mut ime, "rkq");
+        assert_eq!(ime.preview(), "갑");
+        assert_eq!(ime.key(Key::Backspace), Outcome::Shown);
+        assert_eq!(ime.preview(), "가");
+        assert_eq!(ime.key(Key::Escape), Outcome::Closed);
+        assert_eq!(ime.preview(), "");
+        // A long run of keys that never finish a syllable is bounded.
+        for _ in 0..LETTERS_MAX + 3 {
+            ime.key(Key::Char('k'));
+        }
+        assert!(ime.composition().len() <= LETTERS_MAX);
     }
 
     #[test]

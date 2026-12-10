@@ -23,6 +23,7 @@
 
 pub mod discipline;
 pub mod evdev;
+pub mod hangul;
 pub mod held;
 pub mod ime;
 pub mod keyboard;

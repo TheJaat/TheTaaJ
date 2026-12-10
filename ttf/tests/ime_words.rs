@@ -52,3 +52,32 @@ fn the_methods_words_shape_as_harfbuzz_shapes_them() {
     let mut out = [0u8; COMMIT_MAX];
     assert!(devanagari(&"kSh".repeat(8), &mut out) <= COMMIT_MAX);
 }
+
+/// Korean typed on the two-set layout (ime-3): every syllable a common
+/// sentence commits is in the disk's CJK font (KS X 1001's 2350, cut by
+/// tools/make-fonts.py), as are the lone jamo shown while one is typed.
+#[test]
+fn the_hangul_methods_words_are_in_the_disks_font() {
+    let data = std::fs::read(format!("{}/../fonts/disk/NotoSansCJK-Regular.ttf", env!("CARGO_MANIFEST_DIR"))).expect("the disk's fonts");
+    let font = Font::parse(&data).unwrap();
+    let mut ime = Ime::new(Method::Hangul);
+    let mut text = String::new();
+    // What reaches the window: each commit, and each key passed on
+    // (a space after "." has nothing composed before it).
+    for c in "dkssudgktpdy. gksrnrdjfh Tmqslek! rkatkgkqslek ".chars() {
+        match ime.key(Key::Char(c)) {
+            Outcome::Commit { .. } => text.push_str(std::str::from_utf8(ime.committed()).unwrap()),
+            Outcome::Pass => text.push(c),
+            _ => {}
+        }
+    }
+    assert_eq!(text, "안녕하세요. 한국어로 씁니다! 감사합니다 ");
+    for c in text.chars().filter(|c| !c.is_ascii()) {
+        assert!(font.glyph(c).is_some_and(|g| g != 0), "{c} is not in the font");
+    }
+    // Every lone jamo the layout types, shown while a syllable is typed.
+    for key in (b'a'..=b'z').chain(*b"QWERTOP") {
+        let jamo = input::hangul::jamo(key).unwrap();
+        assert!(font.glyph(jamo).is_some_and(|g| g != 0), "{jamo} is not in the font");
+    }
+}
