@@ -1,0 +1,45 @@
+# desktop-13: a wallpaper (K231)
+
+*Journal entry #NNN · MaK-WSL/desktop (Track F, 2026-12-10): K231's wallpaper. Stacked on `search-1`. Written while the machine's memory went to the kernel64-test sweeps, and built and host-tested after them. Boot tests: for the night (the user's rule since 2026-12-04: develop in the day, test at night).*
+
+## What was missing
+
+K231 (the looks) left a wallpaper for later (desktop-4's journal). The desk showed only the theme's gradient. The obvious way, the display reading a picture file, is the wrong one: the display must never wait on the disk while it draws, and it has no file service channel.
+
+## What changed
+
+- **Window request 13, `Wallpaper { width: u32, height: u32 }`, with a memory handle** (`idl/window.idl`, `idl/abi.lock`, `gui::protocol`; the generated `protocols` crate, its C header and `docs/protocols/window.md` by `make idl`). The pixels are in the screen's format, as a window's are. Both sides are 1 to SIZE_MAX, or both 0, which means no wallpaper. Announced in the mailbox (76): the next free window request is 14.
+- **`Window::wallpaper(Some((width, height, pixels)) | None)`** (`user/src/window.rs`):
+  - The pixels go into a new memory object, which is then **sealed** (J58), so they can't change under the display. The display gets a read-only copy of the handle.
+  - The program may end afterwards: the object lives while the display holds it.
+- **The display** (`user/src/bin/display.rs`):
+  - **It maps the object read-only and draws from it in place,** so no copy is kept in its own memory. It checks the object holds width x height pixels before using it. A new wallpaper drops the old one: `Wall`'s drop unmaps and closes it. A picture that can't be used leaves the old one, and is logged.
+  - **`Backdrop::draw`** shows the picture from the panel's band down. Each picture column is worked out once per drawn area, not once per pixel.
+  - **High contrast wins:** the plain black desk stays.
+  - **Its log lines:** `[display] wallpaper WxH, from window N`, `[display] wallpaper: none, from window N`, and the refusals.
+  - **Its width:** `Backdrop` now keeps the desk's width, and a change of monitors (MONITORS) updates it.
+- **`gui::wallpaper`** (new, host-tested):
+  - `cover(picture, desk)`: the middle of the picture with the desk's proportions. A wider picture loses its sides, a taller one its top and foot.
+  - `source(at, length, shown)`: the nearest picture pixel for a desk pixel, never past the shown part.
+- **`view`'s `w` key:** the picture it shows becomes the wallpaper, first made no bigger than 1920 x 1200 (`WALL_MOST`). A 24-megapixel photo then costs a 9 MB object, not 96 MB. Transparent parts go over black.
+- **`search`'s "wallpaper none":** found among the settings, it sends `wallpaper(None)`, and the gradient comes back.
+
+## Bugs
+
+None found yet. The code was written while builds were held for the sweeps' memory; the host tests and builds come after them (see the Testing note).
+
+## Limits
+
+- **Not kept across a display restart.** The hold (K204) keeps windows, not the wallpaper. A display started again shows the gradient until a program gives the picture again.
+- **Not kept across a boot.** There is no setting saved on the disk yet for it. That would be the settings' store, another lane's.
+- **One picture over all monitors.** With two monitors it covers the whole desk, across both. A picture per monitor would need the request to name one.
+- **Nearest pixel, not smoothed, when the desk is bigger than the picture.** A picture smaller than the screen looks blocky; `view` sends up to 1920 x 1200, so on today's screens it is made smaller (with `fitted`'s averaging), not bigger.
+- **Any window may set it.** It can't cover a window, the band or the system's screens, so it can't pose as them. A per-program right would come with K125's channel per program.
+
+## Testing note
+
+- **Host:**
+  - `cd gui && cargo test`: `gui::wallpaper`'s 4 tests (the same proportions show all of it; a wider picture loses its sides and a taller one its top and foot; nothing to show; each desk pixel reads inside what is shown), and the protocol's round trips with `Wallpaper` (1920 x 1080, and 0 x 0), with one side 0 or past SIZE_MAX refused both ways.
+  - `make idl`, `make idl-check`, and `cd protocols && cargo test` (`window_requests_are_gui_s`, 18 cases).
+  - `make user64` and `make unsafe-check`: run after the sweep.
+- **For the night:** no boot step yet. `view` is on gui-test's disk, but a wallpaper changes every later desktop pixel check (`end.ppm`'s). Its place is the last step, after desktop-12's: `view` on a picture, `w`, then `[display] wallpaper`, waited for with `next:` once focus-check-1 is in.

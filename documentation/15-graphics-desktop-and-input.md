@@ -1414,6 +1414,7 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | Notifications' fonts | The built-in ones only (entry 243) | The disk's fonts: the display would have to wait for the file service while it draws |
 | Searching the menu (desktop-12) | In the display: the rows show what was found, and a row goes back to its program there | In the window manager: it would need the program names and the typed letters, and the display already has both. Rows changing size or number: the manager decides clicks by row, so the rows stay as they are |
 | Searching files (search-1) | A program of its own, listing the disk once at its start and narrowing in memory | In the display: it would wait on the disk while it draws. Asking the file service at each key: a listing of the whole disk for every letter. An index kept up to date by the file service: a service's change for a first step; the walk is bounded instead |
+| A wallpaper (desktop-13) | A program decodes the picture and gives its pixels in a sealed memory object, which the display maps and draws from | The display reading the file: it never waits on the disk. A copy in the display: 9 MB of its own memory for a screen's picture. Stretched to the desk: faces made wide or tall. Fitted with bars: the gradient showing round it |
 
 ### See it work
 
@@ -1994,6 +1995,14 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
   - a file opens in the program for it (`gui::launcher::opener`): a directory in `fileman`, a PNG or JPEG in `view`, a WAV in `player`, an HTML page in `browse`, anything else in `edit`. It is started through init (`taaj::start`), with that program's own manifest, and search closes.
 - **Rights** (`user/manifests/search.manifest`): windows, files, and init to start the opener. It is given no `tmp`, `dev` or `mnt`.
 - **The screen reader** says the count and the first found ("3 found, /docs/a.txt"), or "nothing found for zz", and the setting chosen.
+
+**A wallpaper** (desktop-13, K231). A picture under the windows, from the panel's band down to the desk's foot.
+- **Given by a program, not read by the display:** the display never reads the disk. A program sends the picture's pixels with `Window::wallpaper`: window request 13, `Wallpaper { width, height }`, with a memory object. `view`'s `w` key gives the picture it shows, made no bigger than 1920 x 1200 first.
+- **Sealed and mapped, not copied:** `Window::wallpaper` seals the memory object (J58), so its pixels can't change, and hands the display a read-only copy of the handle. The display maps it and draws from it in place, costing it no memory of its own, and the giving program may end. A new wallpaper unmaps and closes the old one.
+- **Cover, not stretch:** the picture is made as big as the desk needs with its proportions kept. The middle is shown, and what is beyond the desk's sides is cut (`gui::wallpaper::cover`, host-tested), as other desktops' "fill" does. Each pixel is read from the nearest picture pixel as the desk is drawn.
+- **High contrast wins:** with it on, the desk stays plain black.
+- **Taking it away:** 0 x 0 (`Window::wallpaper(None)`), which `search`'s "wallpaper none" sends. The theme's gradient comes back.
+- **Any window may set it.** It is drawn under every window and the band. The system's own screen (Ctrl+Alt+Delete, K125) and the lock draw their own backgrounds over everything, so a wallpaper can't pose as them.
 
 ### Why this way
 
