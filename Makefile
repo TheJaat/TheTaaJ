@@ -2845,7 +2845,7 @@ gui64-test: iso64 cprogs64 tfstool-rs
 	@# them (desktop-5's journal entry, bug 1).
 	$(call make-test-disk,$(GUI64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),ime gldemo browse clock calendar)
 	$(call put-site,$(GUI64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
 
 # The browser on the web (browse-3): `browse` fetching pages, a sheet, a

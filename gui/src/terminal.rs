@@ -1004,6 +1004,11 @@ mod tests {
         assert_eq!(read_layout(&layout_setting(&[Node::Pane(0)], 0, 256).unwrap(), 4), Ok((alloc::vec![Node::Pane(0)], 0)));
         // Two tabs, the second shown: what gui-test looks for.
         assert_eq!(layout_setting(&[Node::Pane(0), Node::Pane(1)], 1, 256).as_deref(), Some("1:5000,5001"));
+        // What gui-test's third boot puts on the disk: two tabs, the
+        // second panes 1 and 2 side by side, shown.
+        let (tabs, current) = read_layout("1:5000,4250015002", 4).unwrap();
+        assert_eq!((tabs.len(), current, tabs.iter().map(|t| t.panes().len()).sum::<usize>()), (2, 1, 3));
+        assert_eq!(layout_setting(&tabs, current, 256).as_deref(), Some("1:5000,4250015002"), "and written back as it was read");
         // Too long for a setting: not kept.
         assert_eq!(layout_setting(&tabs, 1, 8), None);
         // Fewer panes allowed than it names.
