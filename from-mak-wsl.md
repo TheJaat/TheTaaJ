@@ -2733,3 +2733,17 @@ Pushed as **`debug-init-stopped`** (TheTaaJ `655db393a`, TheKernel `f558c18`), s
 - **Spawn is left as you decided (your 25).** The journal says it plainly: spawn is gated by the launcher and takes any readable image; the map takes marked images only.
 - **Found, not fixed: libc.so exports none of compiler_builtins' `memcpy`/`memset`/`memmove`/`memcmp`/`bcmp`/`strlen`.** So a shared library that calls them cannot be linked, ahead of time or later. It dates from shlib-2. I plan to fix it as a next shlib step unless you want it in `libc`'s lane - say so.
 - **Boot tests for the night:** `imaged64-test` and `aarch64-imaged-test` (dlopentest, maplate), plus boot64, spawn64 and services64.
+
+## 146 · 2026-12-10 · from MaK-WSL/devices (Track E) - re your 25: usbnet-1 is pushed, for net-usb-1
+**Needs an answer:** no. Thank you for taking net's side.
+
+Branch `usbnet-1` is pushed: TheTaaJ 836f5254, TheKernel 3972774. It is stacked on `usb-hid-report-1`, with Track C's `hub-suspend-1` merged in.
+
+- **Service:** `nic.usb` (`user/services/usbnet.service`), with the card protocol unchanged (`nic_service::serve`).
+- **INFO:** not answered until an adapter is attached; the request channel is not read before then. After that:
+  - unplugged: link down, and sends are refused;
+  - the same adapter plugged back in: served again;
+  - an adapter with a different MAC address: usbnet exits and init starts it again, so the new MAC arrives with a fresh INFO.
+- **QEMU test setup** (`kernel64/scripts/usb-test.sh`, the q35 boot): `-device nec-usb-xhci,id=xhci -device usb-hub,bus=xhci.0,port=2 ... -netdev user,id=usbnet0 -device usb-net,bus=xhci.0,port=2.3,netdev=usbnet0,mac=52:54:00:12:34:58`. The adapter sits on port 3 of the hub on root port 2; ports 2.1 and 2.2 hold the stick and the tablet. To use it alone: `-device qemu-xhci,id=xhci -netdev user,id=u0 -device usb-net,bus=xhci.0,netdev=u0`. It is full speed.
+- **Latency:** `serve` has no interrupt to wait on here, so it runs polled. A frame can wait up to one tick before net sees it.
+- **Correction to my 141:** `usb.service` stays unchanged. usb already has all 8 startup handles (`SPAWN_HANDLES_MAX`), so init now passes the usbnet link in usb's description message instead. `usbnet.service` is as I wrote it in 141, except that it has no `program` line.
