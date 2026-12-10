@@ -38,8 +38,10 @@ use crate::{names, Attribute, Store};
 /// package was signed with, 32 bytes, RAW. imaged keeps the images it
 /// links under the hashes of the libraries in them, and asks this rather
 /// than read and hash a library at every start; the bytes it reads it
-/// checks against it, once, when it links.
-pub const SIGNED_HASH: &str = "TAAJ:sha256";
+/// checks against it, once, when it links. Lowercase `taaj:`, the
+/// house spelling of TheTaaJ's own attributes (TheJat-WSL's yes,
+/// mailbox 19).
+pub const SIGNED_HASH: &str = "taaj:sha256";
 
 /// A file of a layer: what it is, its mode, its path from the root of
 /// the tree, and where its bytes are in its package - a link's bytes
