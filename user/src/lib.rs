@@ -986,6 +986,14 @@ pub fn sched_context_create(priority: i64, capacity_ns: u64, period_ns: u64) -> 
     abi::decode(syscall(call::SCHED_CONTEXT_CREATE, abi::sched::level(priority), capacity_ns, period_ns))
 }
 
+/// A group of processes sharing one fair share (K100, sched-18): inside
+/// `parent`, a group handle, or - None - beside this process, in its own
+/// group. A program is put in it by starting it with the handle and
+/// `abi::startup::GROUP`; the handle may be sent, as any.
+pub fn sched_group_create(parent: Option<Handle>) -> Result<Handle, Error> {
+    abi::decode(syscall(call::SCHED_GROUP_CREATE, parent.unwrap_or(0), 0, 0))
+}
+
 /// The calling thread runs on `context` from now on (K97): at its
 /// priority, and within its budget.
 pub fn sched_context_bind(context: Handle) -> Result<(), Error> {
