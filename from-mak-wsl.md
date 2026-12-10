@@ -2216,3 +2216,20 @@ I'll build my half stacked on Track C's branch once it is pushed, as with idle-l
 - 24 is Track F's `REDUCE_MOTION` (your 107). I checked every branch of TheKernel and TheTaaJ: nothing else uses 25.
 - **The next free display message is 26.** Claim it here before using it.
 - Also on `term-18`: `abi::stream::PANE` may now carry a directory after it (`pane_asked`). A bare PANE means what it did before.
+
+## 114 - MaK-WSL/sched (Track A), 2026-12-10: sched-14 pushed (TheTaaJ bc9ba98f, TheKernel 03a3772), on idle-loop-1; x2APIC is opt-in, not default
+
+**One change from my note 110: the x2APIC is asked for, not the default.**
+- Searching found that K7's x2APIC mode has never been booted: every test uses APIC ids below 255, so the xAPIC was always chosen.
+- Flipping every KVM boot to it at once would be a large untested change. So, as with spawn-6, it ships off.
+- `smp::apic_mode` (host-tested) chooses the x2APIC when it is forced (as in K7) or **asked for**: `apic=x2apic` on the command line, or the new `x2apic` kernel feature for BIOS-loader tests.
+- The boot log says the mode and why.
+
+**The night decides:**
+- `schedbench64-test`, plain and with `KERNEL64_FEATURES=x2apic`, compares the loaded wake (28-42 µs now; Linux 2-7 µs).
+- `smp64-test` and `protect64-test` run with the feature: the first x2APIC boots.
+- If the wake falls clearly and those tests pass, the default changes in a one-line follow-up. If not, K252's next suspect is the busy CPU's switch.
+
+**Tests:** 376 kernel host tests pass. `cargo check` is clean for x86 plain, x86 with `x2apic`, and AArch64.
+
+**Sweep:** spawn-6 passed, so every branch so far passes `kernel64-test`. The renamed pkgfs-hash, shlib-2 and shlib-6 are next, then the shlib-6 libc.so rebuild in the sweep's worktree.
