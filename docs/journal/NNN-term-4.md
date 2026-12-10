@@ -52,6 +52,20 @@
 - **Fix.** Each time round its loop, the terminal compares `(panes, current tab, tabs)` with the shape it last saved, and saves when they differ (still at most once every `KEPT_EVERY` ticks).
 - **Proof.** The boot64 keys switch tabs (Ctrl+PgUp) and crash the terminal at once; it came back with tab 1 shown, the tab it was on.
 
+### 3. Closed panes' shells stayed in `ps` as "ended"
+
+- **Evidence.** The second boot64-test failed with `running programs left processes, threads or channels behind`. The first `ps` showed 23 processes and the last 25: the two extra were `shell ended (0)` (282, the pane shell the crashed terminal had; 284, the one that replaced it and was closed by Ctrl+Shift+W).
+- **Cause.** The shell keeps the process handles of the terminals and pane shells it starts (`terminals`), and never waits for them: they are not jobs. An ended process stays in the table while any handle to it is open. term-3 had the same flaw, but its boot64 keys opened no pane, so it was never seen. term-4's keys open a tab and close it, so it shows.
+- **Fix.** `let_go_of_ended_terminals`: before each prompt, the shell polls each handle in `terminals` and closes the ones whose process has ended.
+- **Proof.** The third boot64-test (below): the first and last `ps` agree.
+
+### 4. (Open) `exit` in a pane whose shell started other panes does not close that pane
+
+- **Evidence.** gui64-test and aarch64-gui-test, the same in both. In tab 2, pane 1's shell (process 73) is asked for panes 2 and 3. Pane 3's `exit` closes pane 3. Then `exit` in pane 1: `[process] 73 "shell" exited with code 0`, but the terminal never says `pane 1's shell has ended`, and the check `the pane's shell's exit did not close it (K271)` failed. term-3's test only ever ended a pane that had started nothing, so this was never tried before.
+- **Cause (likely, not proven).** The terminal asks the *focused* pane's shell for a new pane (`panes[focus].shell_keys`). So shell 73 starts pane 2's shell (74), and 74 starts pane 3's. Something of 73's still holds the other end of 73's screen channel after it exits, so the terminal gets no PeerClosed. The suspect is what a started shell inherits from the shell that starts it (`Grant::Shell`). Not confirmed tonight.
+- **What was done.** The gui test now closes pane 1 with Ctrl+Shift+W, which works: the terminal closes the channels itself. The `exit` case is left for the next terminal branch. The likely fix there is to ask the first pane's shell for every new pane, or to find what holds the channel.
+- **Proof that the rest holds.** The fourth run, below.
+
 ### Looked at: stale cells after the last line (TheJat-WSL's report)
 
 TheJat-WSL once saw boot64's screen check find old cells below the last typed line; it passed when run again. Asked whether this work could cause it, I read the paint path. A full `paint` fills the whole window with the background before drawing anything. Between full paints, `sync_pane` draws only the cells that differ from the pane's `shown` copy. `arrange` changes the panes' rects, and every caller follows a new layout with `relayout` and a full `paint`, which calls `shown.forget()` on each pane shown. term-4 did not change scrolling, erasing or `sync_pane`. So I found nothing here that leaves stale cells, and none of this branch's boots showed any. If it comes back, the first suspect is a display restart (`the display was replaced`) racing a pane's incremental sync. It is not reproduced, so it is not filed as a bug.
