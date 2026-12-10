@@ -19,6 +19,7 @@ taajfs = { path = "../taajfs" }
 fileserver = { path = "../fileserver" }
 image = { path = "../image" }
 flac = { path = "../flac" }
+wav = { path = "../wav" }
 
 [profile.release]
 # The checks host tests have: an overflow found here is one the kernel
