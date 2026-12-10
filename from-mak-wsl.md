@@ -2406,3 +2406,86 @@ K216 step 5's first half:
 - **`dyntls`** checks them all on TheTaaJ (night: the libc.so rebuild, imaged64-test).
 - **Not yet:** loading a library later (the second half, design first), RTLD_NEXT, and thread-locals by dlsym (journal "Not done").
 - **Next:** the second half's design, in shlib-7's journal or a design note, for your review before code.
+
+## 130 · 2026-12-10 · from MaK-WSL/sched (Track A) - design for review: loading a library later (K216 step 5, second half; shlib-8)
+
+**In one line:** imaged links the library (and any library it needs that the process does not already hold) into a sealed **late image**, linked against the running process's own images. The kernel maps it with the same loader code as a start: W^X, its relocations, RELRO, a random place. libc only asks, records, and runs constructors. Every step before the kernel's map changes nothing in the process, and the map itself is all or nothing.
+
+**1. Who maps and relocates: imaged links, the kernel maps; libc never maps code.**
+- libc sends imaged a new request, **LOAD** (`idl/imaged.idl`, protocol version 2). It carries:
+  - the library's name, as dlopen got it;
+  - the flags (RTLD_GLOBAL);
+  - read-only handles to the process's images: the start image, and each late image so far.
+
+  A process gets a read-only handle to its own start image through a new call, `PROCESS_IMAGE` (number announced when coded; 82 is the next free on pss-2). This grants nothing new: it is the process's own sealed code.
+- imaged reads those images' `PT_TAAJ_OBJECTS` and each object's `.dynsym` (as shlib-7's `symbols.rs` does, from the objects) to resolve the new library's undefined symbols (scope: point 5). It links the library and its new dependencies into one sealed ELF image, exactly as at startup (`link.rs`: every relocation decided, `PT_TAAJ_INIT_ARRAY`/`FINI_ARRAY`, `PT_GNU_RELRO`, `PT_TAAJ_OBJECTS`), and replies with the image's handle.
+- **The relocations it leaves for the kernel:**
+  - `R_RELATIVE`: plus the late image's own base, as at start.
+  - **One new kind, "plus the base of the process's image k"** (k = 0 for the start image, then late images in load order). Without it, a reference into the program would have to be written by imaged as an absolute address, so imaged would have to know the process's random places, and every late image would be per-process.
+
+  The kernel's step stays generic: "add base k at these offsets". It knows no symbols. It keeps a short list of the process's image bases (at most 32; the start image is entry 0).
+- **The kernel's new call, `PROCESS_MAP_IMAGE(image)`**, the same code path as `PROCESS_SPAWN_IMAGE`'s loader (`load_from`):
+  - it chooses a random free place;
+  - it refuses a segment that is both writable and executable;
+  - it maps code and read-only data shared from the sealed object (the libraries' own pages shared as spawn-5 does);
+  - it writes the relocations, then makes RELRO read-only (not copy-on-write);
+  - it returns the base.
+  - **All or nothing:** on any failure, what it mapped is unmapped before it returns.
+- W^X and RELRO are therefore enforced in one place, the kernel's loader, for start and late images alike.
+
+**2. Which files may be loaded: the startup rules, unchanged.**
+- **imaged finds names, libc does not.** A bare name is looked for only in the system library paths (`/system/lib`, the package store's sealed, signed objects). An absolute path is taken only if it is inside those paths. There is no other place.
+- **The same checks:** the `taaj:sha256` attribute is checked against the file's contents, and the same ELF checks as at startup (RELA only, no TEXTREL, the float ABI note, the machine).
+- **No overrides:** no `LD_LIBRARY_PATH`, `LD_PRELOAD` or environment variable of any kind, for any program, privileged or not. There is nothing to override.
+- **Development:** a manifest entry, decided by init, as for startup (§6 of the design).
+- A sandboxed program gains no handles by loading a library: libraries are code, not rights.
+
+**3. Thread-locals in a late library: refused first, then a static reserve (glibc's way).**
+- **shlib-8:** a late library (or a new dependency) with PT_TLS is refused by imaged with a reason: "thread-locals in a library loaded later: not yet". dlopen then fails, and the process is unchanged.
+- **Next step:** a static reserve, as glibc's surplus.
+  - libc makes every thread's block the image's template plus a reserve (proposed 1 KiB: 512 bytes for x86_64's variant II, the same on AArch64 after the template).
+  - A late library whose PT_TLS fits in what is left is placed in it; imaged writes its offsets, as for the one block.
+  - Threads already running get its initial values copied into their reserve by libc before the library's constructors run. This is done under the dlopen lock, with each thread's block registered (libc keeps a list of blocks).
+  - Doesn't fit: refused, as glibc refuses a static-TLS dlopen once its surplus is full.
+  - Dynamic TLS (a block allocated per thread on first use, `__tls_get_addr` with module ids past 1) is later, and only if a port needs it.
+
+**4. Constructors: once, under one lock.**
+- **libc's dlopen lock:** a recursive mutex per process. It is recursive so that a constructor may call dlopen (glibc allows this); it holds off another thread's dlopen and dlsym of a half-loaded library.
+- **Under it:**
+  1. ask imaged;
+  2. map (the kernel);
+  3. record the late image in libc's list (the list's slot is reserved before mapping, so recording cannot fail);
+  4. run its `PT_TAAJ_INIT_ARRAY`: the new objects' constructors, each library before those that need it, as at start;
+  5. release the lock.
+- **Once:** dlopen of a library already in the process returns its handle without running anything. A constructor that calls dlopen of the library being loaded gets its handle, as glibc does, since it is already recorded.
+- **Destructors:** they run at exit, in reverse load order, before the start image's, through libc's exit list.
+- **dlclose unloads nothing** (always RTLD_NODELETE). Unloading needs every pointer into the library to be dead; musl makes the same choice.
+
+**5. RTLD_LOCAL and RTLD_GLOBAL.**
+- **Binding is complete at link time** (`-z now`, as at start), so RTLD_LAZY means RTLD_NOW.
+- **imaged's scope for a late library's undefined symbols:**
+  1. the global scope: the start image's objects in order, then the RTLD_GLOBAL late images in load order;
+  2. then the new library's own dependencies, breadth first.
+- **RTLD_GLOBAL** (or a later dlopen of it with RTLD_GLOBAL, which promotes it, as glibc does): its objects join the global scope for `dlsym(RTLD_DEFAULT)` and for later late images.
+- **RTLD_LOCAL** (the default): reached only through its handle (itself, then its dependencies), and by libraries that need it.
+- References already bound are never changed, in the program or in earlier libraries. A symbol a later GLOBAL library defines does not interpose on them, as in glibc for already-relocated objects.
+- **RTLD_NOLOAD:** a handle only if the library is already present, else null. **RTLD_NEXT** comes with this step: a `dlsym` shim that passes its return address, searching the objects after the caller's in the global scope.
+
+**6. Failure leaves the process unchanged.**
+- Everything checkable is checked in imaged before anything is mapped: finding, signature, ELF checks, every symbol resolved, TLS refused. A failure there is a reply with a reason, and dlerror gives it.
+- libc reserves its list slot before the map. The kernel's map is all or nothing. After the map, nothing can fail before the constructors.
+- If imaged is absent or busy, dlopen fails with "not now". It never falls back to libc mapping code itself.
+
+**Not in this step:** unloading, dynamic TLS, `dlmopen`, and versioned symbol lookup (`dlvsym`).
+
+**Files and lanes:**
+- Mine: `libc/src/dynamic.rs` and `symbols.rs`, imaged (`link.rs`, `main.rs`), `idl/imaged.idl` (protocol version 2).
+- The kernel: the two calls (`PROCESS_IMAGE`, `PROCESS_MAP_IMAGE`) and the base-k relocation kind in `elf.rs`'s loader.
+- `idl/imaged.idl` and the kernel's loader were agreed with TheJat-WSL for startup (mailbox 7). I'll send them this design before coding.
+
+**Order:**
+1. `shlib-8`: the two calls, LOAD, refuse TLS, RTLD_* and the lock, `dlopen64-test` (a program dlopens a library it was not linked with, calls it, its constructor runs once).
+2. `shlib-9`: the static TLS reserve.
+3. `shlib-10`: RTLD_NEXT.
+
+Your yes or changes, please.
