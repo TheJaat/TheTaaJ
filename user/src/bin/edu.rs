@@ -136,6 +136,41 @@ fn checks(edu: &Edu, info: &PciDeviceInfo, dma: *mut u8, device: Handle) -> Resu
         return Err("the device wrote a page no longer mapped for it");
     }
     println!("[edu] after the mapping closed, the device's write did not land");
+
+    // 4. Read only (abi::device::DMA_READ_ONLY): a page held with READ
+    // alone. The device reads it; its write there is refused by the
+    // IOMMU - and reported - and the page is untouched.
+    let reads = taaj::memory_create(4096).map_err(|_| "no memory")?;
+    let theirs = taaj::memory_map(reads, true).map_err(|_| "the page would not map")?;
+    bytes(theirs, 0).copy_from_slice(&pattern(3));
+    bytes(theirs, 0x300).fill(0xC3);
+    let read_right = taaj::duplicate(reads, taaj::rights::READ).map_err(|_| "no read-only handle")?;
+    if taaj::device::dma_map(device, read_right, 32).is_ok() {
+        return Err("a page held with READ only was mapped for the device to write");
+    }
+    let (mapping, at) = match taaj::device::dma_map_read_only(device, read_right, 32) {
+        Ok(mapped) => mapped,
+        Err(error) => {
+            println!("[edu] dma_map_read_only refused: {error:?}");
+            return Err("the page could not be mapped for the device to read");
+        }
+    };
+    bytes(dma, 0xA00).fill(0);
+    if !edu.copy(at, BUFFER + 0x200, false) || !edu.copy(BUFFER + 0x200, physical + 0xA00, true) {
+        return Err("a copy from the read-only page never ended");
+    }
+    if bytes(dma, 0xA00) != pattern(3) {
+        return Err("the device did not read the read-only page");
+    }
+    println!("[edu] a page mapped for the device to read only, at {at:#x}: read");
+    if !edu.copy(BUFFER, at + 0x300, true) {
+        return Err("a copy into the read-only page never ended");
+    }
+    if bytes(theirs, 0x300).iter().any(|&b| b != 0xC3) {
+        return Err("the device wrote a page mapped for it to read only");
+    }
+    println!("[edu] the device's write to its read-only page did not land");
+    let _ = taaj::close(mapping);
     Ok(())
 }
 

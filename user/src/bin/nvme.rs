@@ -183,8 +183,11 @@ impl Queued for Nvme {
         if self.lend_to == 0 || !self.disk.one_command(sector, count) {
             return None;
         }
-        // 64-bit addresses: NVMe takes any.
-        let (mapping, address) = match taaj::device::dma_map(self.lend_to, lent, 0) {
+        // 64-bit addresses: NVMe takes any. A write's data the
+        // controller only reads: mapped so (DMA_READ_ONLY), which a
+        // client's READ-only loan allows, and the IOMMU enforces.
+        let mapped = if write { taaj::device::dma_map_read_only(self.lend_to, lent, 0) } else { taaj::device::dma_map(self.lend_to, lent, 0) };
+        let (mapping, address) = match mapped {
             Ok(mapped) => mapped,
             // No IOMMU, the first time: never asked again. (Later, the
             // device's addresses full for now: this one copied.)
@@ -193,12 +196,13 @@ impl Queued for Nvme {
                 self.lend_to = 0;
                 return None;
             }
-            // This memory object only - lent without WRITE (every
-            // WRITE_MANY's), a pager's, a sealed one - or no room: copied.
+            // This memory object only - a read's lent without WRITE, a
+            // pager's, a sealed one for a read - or no room; or a kernel
+            // without DMA_READ_ONLY (InvalidArgument): copied.
             Err(_) => return None,
         };
         if !self.lent_before {
-            println!("[nvme] clients' memory mapped for the controller (IOMMU): reads land in it with no copy");
+            println!("[nvme] clients' memory mapped for the controller (IOMMU): reads and writes with no copy");
             self.lent_before = true;
         }
         let what = if write { "write" } else { "read" };

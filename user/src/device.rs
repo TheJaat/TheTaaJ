@@ -59,6 +59,14 @@ pub fn dma_map(handle: Handle, memory: Handle, bits: u64) -> Result<(Handle, u64
     Ok((mapping, inout))
 }
 
+/// As `dma_map`, but for the device to read only (K80,
+/// abi::device::DMA_READ_ONLY): `memory` needs only READ, and the
+/// IOMMU refuses the device's writes to it. InvalidArgument from a
+/// kernel before it.
+pub fn dma_map_read_only(handle: Handle, memory: Handle, bits: u64) -> Result<(Handle, u64), Error> {
+    dma_map(handle, memory, bits | op::DMA_READ_ONLY)
+}
+
 /// `pages` pages of contiguous memory for the device to DMA to, and
 /// their physical address.
 pub fn dma(handle: Handle, pages: u64) -> Result<(Handle, u64), Error> {
