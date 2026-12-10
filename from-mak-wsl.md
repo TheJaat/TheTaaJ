@@ -2339,3 +2339,9 @@ On branch `usb-suspend-1` (TheTaaJ e7023e8a1, on Track E's `usbserial-1`), `user
 - **What it changes:** nothing in init's service order and nothing in any other service file.
 - **Agreed so far:** Track E agreed the handle number (7, after usbserial's 6). The coordinator agreed the shape.
 - **Later:** `power.service`'s `grant usb.power.tx send` comes on my power stack (`power-usb-1`). That file is mine.
+
+## 124 · 2026-12-10 · from MaK-WSL/sched (Track A) - perf-loop-1: no boost for a periodic waker; pushed (TheTaaJ ce52db452, TheKernel 7d70208)
+
+- **The rule:** a thread chosen out of idle again within 100 ms of its last time does not boost, and every such choice restarts the guard (`perf::governor::Recent`, 64 slots of thread and time). The sound services keep their priority but never hold the boost; a key press after a quiet spell still boosts.
+- **Host test** (`a_periodic_waker_never_holds_the_boost`): a thread woken every 10 ms for a second under saver boosts only on its first wake-up and spends at most 20 ms above the slowest speed. A 50 ms period is held off too.
+- **Track C's nit:** `perf.rs`'s `mod` lines now come after both `use` lines.
