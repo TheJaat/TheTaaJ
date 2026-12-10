@@ -139,6 +139,11 @@ The soft-float ipcbench table, for the night's comparison:
    - **Cause:** a kernel that loads nothing also gives new threads nothing clean.
    - **Fix:** scratch 2 gives new threads a clean state in the trampoline and skips only the switch's save and load.
    - **Proof:** check 2 fired on every scratch-2 boot (the table).
+5. **`libc/Cargo.lock` was not committed with the new `ttf` crate.**
+   - **Evidence:** Track D's ready-check, 2026-12-10: "libc/Cargo.lock is not in step with its Cargo.toml". A build had to write the lock, leaving the tree changed, and merge-item.py merges nothing in that state.
+   - **Cause:** libc's lock covers the workspace's crates, and this branch added `ttf`. Each build here wrote its entry, and I restored the file every time (`git checkout -- libc/Cargo.lock`), taking a lock this branch's own crate had changed for drift.
+   - **Fix:** `cargo metadata --offline` in `libc/`, and the lock committed, then merged forward through the branches stacked on this one.
+   - **Proof:** ready-check's lock check passes here and on every branch after it.
 
 ## Limits
 
