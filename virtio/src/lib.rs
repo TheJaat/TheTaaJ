@@ -444,10 +444,53 @@ pub struct Buffer {
     pub device_writes: bool,
 }
 
+/// The largest queue this driver keeps: every driver's queue area is
+/// at most 32 KiB (`Layout::legacy(1024).total`), so none is bigger.
+pub const QUEUE_MAX: usize = 1024;
+
+/// What the driver knows of its descriptors, in its own memory: the
+/// device cannot write it (virtio-used-1). Linux keeps the same
+/// (`desc_state`, `desc_extra`). The descriptor table in the queue's
+/// memory is written for the device and never read back: the device
+/// may have changed it.
+struct Shadow {
+    /// The free list's and each chain's links.
+    next: [u16; QUEUE_MAX],
+    /// Each descriptor's buffer: physical address and length; and
+    /// whether the device writes it (a bit each).
+    physical: [u64; QUEUE_MAX],
+    length: [u32; QUEUE_MAX],
+    writes: [u64; QUEUE_MAX / 64],
+    /// Per chain, by its head: how many descriptors; and whether it is
+    /// with the device (a bit each).
+    count: [u16; QUEUE_MAX],
+    in_flight: [u64; QUEUE_MAX / 64],
+}
+
+fn bit(bits: &[u64], n: u16) -> bool {
+    bits[usize::from(n) / 64] & 1 << (n % 64) != 0
+}
+
+fn set_bit(bits: &mut [u64], n: u16, on: bool) {
+    let word = &mut bits[usize::from(n) / 64];
+    if on {
+        *word |= 1 << (n % 64);
+    } else {
+        *word &= !(1 << (n % 64));
+    }
+}
+
 /// The driver's side of one virtqueue.
 ///
-/// Free descriptors form a list threaded through their own `next`
-/// fields, so the queue needs no memory beyond the ring itself.
+/// Free descriptors form a list in the driver's own `Shadow` (since
+/// virtio-used-1: they were threaded through the descriptors' `next`
+/// fields, which the device can write).
+///
+/// What the device gives back is untrusted: a used entry's id must be
+/// the head of a chain that is with the device, or it is skipped; its
+/// length is at most what the chain lets the device write, or it is cut
+/// to that; a used index more than the ring's size ahead breaks the
+/// queue (nothing more is taken from it). Each is counted (`lies`).
 pub struct Queue {
     base: *mut u8,
     layout: Layout,
@@ -466,6 +509,11 @@ pub struct Queue {
     /// physical address of `base`, and what makes a stretch of memory
     /// agree with them - (physical, length, before the device reads).
     sync: Option<(u64, fn(u64, u32, bool))>,
+    shadow: Shadow,
+    /// What the device gave back that was not so (see above).
+    lies: u32,
+    /// The used index ran more than a ring ahead: nothing is taken.
+    broken: bool,
 }
 
 // SAFETY: the pointer is to memory the queue owns; it can move between
@@ -498,12 +546,29 @@ impl Queue {
     /// # Safety
     /// As for `new`.
     unsafe fn in_order(base: *mut u8, layout: Layout, little_endian: bool) -> Queue {
+        assert!(usize::from(layout.size) <= QUEUE_MAX && layout.size > 0, "a queue of {} descriptors: at most QUEUE_MAX", layout.size);
         base.write_bytes(0, layout.total);
-        let mut queue = Queue { base, layout, free_head: 0, free_count: layout.size, next_available: 0, last_used: 0, little_endian, sync: None };
-        for n in 0..layout.size {
-            queue.write16(n as usize * DESC_SIZE + 14, n.wrapping_add(1)); // next: the one after
-        }
-        queue
+        let shadow = Shadow {
+            next: core::array::from_fn(|n| (n as u16).wrapping_add(1)), // the free list: each the one after
+            physical: [0; QUEUE_MAX],
+            length: [0; QUEUE_MAX],
+            writes: [0; QUEUE_MAX / 64],
+            count: [0; QUEUE_MAX],
+            in_flight: [0; QUEUE_MAX / 64],
+        };
+        Queue { base, layout, free_head: 0, free_count: layout.size, next_available: 0, last_used: 0, little_endian, sync: None, shadow, lies: 0, broken: false }
+    }
+
+    /// How many times the device gave back what it was not given, or
+    /// said it wrote more than it could (`Queue`'s comment).
+    pub fn lies(&self) -> u32 {
+        self.lies
+    }
+
+    /// Whether the device moved its used index more than a ring ahead:
+    /// the queue is not used again.
+    pub fn broken(&self) -> bool {
+        self.broken
     }
 
     pub fn size(&self) -> u16 {
@@ -595,15 +660,21 @@ impl Queue {
         let head = self.free_head;
         let mut index = head;
         for (n, buffer) in buffers.iter().enumerate() {
-            let next_free = self.read16(index as usize * DESC_SIZE + 14);
+            let next_free = self.shadow.next[usize::from(index)];
             let last = n + 1 == buffers.len();
             self.write_descriptor(index, buffer, (!last).then_some(next_free));
+            let i = usize::from(index);
+            self.shadow.physical[i] = buffer.physical;
+            self.shadow.length[i] = buffer.length;
+            set_bit(&mut self.shadow.writes, index, buffer.device_writes);
             if last {
                 self.free_head = next_free;
             }
             index = next_free;
         }
         self.free_count -= buffers.len() as u16;
+        self.shadow.count[usize::from(head)] = buffers.len() as u16;
+        set_bit(&mut self.shadow.in_flight, head, true);
 
         // Into the available ring - and only then make it visible by
         // moving the index: the device may look the moment it moves.
@@ -629,43 +700,73 @@ impl Queue {
 
     /// A request the device has finished: (its id, bytes it wrote). Its
     /// descriptors are free again.
+    ///
+    /// Only two things here come from the device, and both are checked
+    /// (virtio-used-1): the id - the head of a chain that is with the
+    /// device, or the entry is skipped - and the length - at most what
+    /// the chain lets it write, or cut to that. Freeing walks the
+    /// driver's own record of the chain, never the descriptor table. A
+    /// used index more than a ring ahead of what was taken breaks the
+    /// queue: None from then on.
     pub fn take_used(&mut self) -> Option<(u16, u32)> {
-        // What the device wrote, read from memory rather than from a
-        // line the CPU still held (K164).
-        self.sync_rings(self.layout.used, 4 + 8 * self.layout.size as usize, false);
-        if self.read16(self.layout.used + 2) == self.last_used {
-            return None;
-        }
-        fence(Ordering::SeqCst); // read the entry only after seeing the index
-        let entry = self.layout.used + 4 + 8 * (self.last_used % self.layout.size) as usize;
-        let (id, length) = (self.read32(entry) as u16, self.read32(entry + 4));
-        self.last_used = self.last_used.wrapping_add(1);
-
-        // Back onto the free list: walk to the chain's end, link it in -
-        // and, for a device that does not see the caches (K164), forget
-        // what the CPU held of each buffer it wrote.
-        let mut tail = id;
-        let mut count = 1;
         loop {
-            let at = tail as usize * DESC_SIZE;
-            let flags = self.read16(at + 12);
-            if let (Some((_, sync)), true) = (self.sync, flags & DESC_WRITE != 0) {
-                // SAFETY: as for write16.
-                let (physical, length) = unsafe { ((self.base.add(at) as *const u64).read_volatile(), (self.base.add(at + 8) as *const u32).read_volatile()) };
-                let (physical, length) = if self.little_endian { (u64::from_le(physical), u32::from_le(length)) } else { (physical, length) };
-                sync(physical, length, false);
+            if self.broken {
+                return None;
             }
-            if flags & DESC_NEXT == 0 {
-                break;
+            // What the device wrote, read from memory rather than from a
+            // line the CPU still held (K164).
+            self.sync_rings(self.layout.used, 4 + 8 * self.layout.size as usize, false);
+            let index = self.read16(self.layout.used + 2);
+            if index == self.last_used {
+                return None;
             }
-            tail = self.read16(at + 14);
-            count += 1;
+            if index.wrapping_sub(self.last_used) > self.layout.size {
+                self.broken = true;
+                self.lies = self.lies.saturating_add(1);
+                return None;
+            }
+            fence(Ordering::SeqCst); // read the entry only after seeing the index
+            let entry = self.layout.used + 4 + 8 * (self.last_used % self.layout.size) as usize;
+            let (id, length) = (self.read32(entry), self.read32(entry + 4));
+            self.last_used = self.last_used.wrapping_add(1);
+            // An id outside the ring, or not a chain's head with the
+            // device (never given, or given back already): skipped.
+            let Ok(id) = u16::try_from(id) else {
+                self.lies = self.lies.saturating_add(1);
+                continue;
+            };
+            if id >= self.layout.size || !bit(&self.shadow.in_flight, id) {
+                self.lies = self.lies.saturating_add(1);
+                continue;
+            }
+            set_bit(&mut self.shadow.in_flight, id, false);
+            // Back onto the free list, by the driver's own links - and,
+            // for a device that does not see the caches (K164), what the
+            // CPU held of each buffer it wrote forgotten. What the chain
+            // lets the device write: the most it can have written.
+            let count = self.shadow.count[usize::from(id)];
+            let mut tail = id;
+            let mut writable: u32 = 0;
+            for n in 0..count {
+                let i = usize::from(tail);
+                if bit(&self.shadow.writes, tail) {
+                    writable = writable.saturating_add(self.shadow.length[i]);
+                    if let Some((_, sync)) = self.sync {
+                        sync(self.shadow.physical[i], self.shadow.length[i], false);
+                    }
+                }
+                if n + 1 < count {
+                    tail = self.shadow.next[i];
+                }
+            }
+            self.shadow.next[usize::from(tail)] = self.free_head;
+            self.free_head = id;
+            self.free_count += count;
+            if length > writable {
+                self.lies = self.lies.saturating_add(1);
+            }
+            return Some((id, length.min(writable)));
         }
-        let free_head = self.free_head;
-        self.write16(tail as usize * DESC_SIZE + 14, free_head);
-        self.free_head = id;
-        self.free_count += count;
-        Some((id, length))
     }
 }
 
@@ -874,6 +975,202 @@ mod tests {
         let queue = unsafe { Queue::new(memory.0, layout) };
         let disk = Disk { base: memory.0, layout, seen: 0, sectors: vec![[0; 512]; 64] };
         (memory, queue, disk)
+    }
+
+
+    /// A device that lies: it writes the used ring as it pleases.
+    fn give_back(memory: &Memory, layout: Layout, id: u32, length: u32) {
+        let used = memory.0 as u64 + layout.used as u64;
+        // SAFETY: the test's queue memory.
+        unsafe {
+            let index: u16 = rd(used + 2);
+            let entry = used + 4 + 8 * (index % layout.size) as u64;
+            wr(entry, id.to_le());
+            wr(entry + 4, length.to_le());
+            wr(used + 2, index.wrapping_add(1));
+        }
+    }
+
+    /// Two chains with the device: a read (header, 512 written, status)
+    /// and a write (header, 512 read, status).
+    fn two_requests(queue: &mut Queue, read: &mut Request, write: &mut Request) -> (u16, u16) {
+        (queue.submit(&buffers(read, true)).unwrap(), queue.submit(&buffers(write, false)).unwrap())
+    }
+
+    fn request() -> Request {
+        Request { header: [0; 16], data: [0; 512], status: 0 }
+    }
+
+    #[test]
+    fn an_id_outside_the_ring_or_not_with_the_device_is_skipped_and_counted() {
+        let (memory, mut queue, _) = setup(8);
+        let layout = Layout::legacy(8);
+        let (mut r, mut w) = (request(), request());
+        let (a, b) = two_requests(&mut queue, &mut r, &mut w);
+        assert_eq!(queue.free(), 2);
+        // Out of the ring: 8, 0xFFFF, and an id with high bits that a
+        // cast to u16 would have made 'a'.
+        for id in [8, 0xFFFF, 0x0001_0000 | u32::from(a)] {
+            give_back(&memory, layout, id, 1);
+        }
+        // In the ring, but never a chain's head: a's second descriptor.
+        give_back(&memory, layout, u32::from(a) + 1, 1);
+        // Free and never given.
+        give_back(&memory, layout, 7, 1);
+        give_back(&memory, layout, u32::from(b), 1);
+        assert_eq!(queue.take_used(), Some((b, 1)), "the lies skipped, the true one taken");
+        assert_eq!(queue.lies(), 5);
+        assert_eq!(queue.take_used(), None);
+        assert_eq!(queue.free(), 5, "b's three back, nothing else");
+        // The same id twice: the second skipped; the free count never
+        // passes the size.
+        give_back(&memory, layout, u32::from(a), 513);
+        give_back(&memory, layout, u32::from(a), 513);
+        assert_eq!(queue.take_used(), Some((a, 513)));
+        assert_eq!(queue.take_used(), None);
+        assert_eq!((queue.free(), queue.lies()), (8, 6));
+    }
+
+    #[test]
+    fn a_length_over_what_the_chain_lets_the_device_write_is_cut_to_it() {
+        let (memory, mut queue, _) = setup(8);
+        let layout = Layout::legacy(8);
+        let (mut r, mut w) = (request(), request());
+        let (a, b) = two_requests(&mut queue, &mut r, &mut w);
+        // The read lets it write 512 and 1; the write only the status.
+        give_back(&memory, layout, u32::from(a), 1_000_000);
+        give_back(&memory, layout, u32::from(b), 2);
+        assert_eq!(queue.take_used(), Some((a, 513)));
+        assert_eq!(queue.take_used(), Some((b, 1)));
+        assert_eq!(queue.lies(), 2);
+        // A chain the device may not write at all: 0, whatever it says.
+        let mut header = [0u8; 16];
+        let id = queue.submit(&[Buffer { physical: header.as_mut_ptr() as u64, length: 16, device_writes: false }]).unwrap();
+        give_back(&memory, layout, u32::from(id), 16);
+        assert_eq!(queue.take_used(), Some((id, 0)));
+        assert_eq!(queue.lies(), 3);
+    }
+
+    #[test]
+    fn a_device_that_rewrites_the_descriptor_table_cannot_change_what_is_freed() {
+        let (memory, mut queue, mut disk) = setup(8);
+        let layout = Layout::legacy(8);
+        for round in 0..50u8 {
+            let mut r = Request { header: block::header(block::READ, 1, false), data: [0; 512], status: 0xFF };
+            let id = queue.submit(&buffers(&mut r, true)).unwrap();
+            assert_eq!(disk.run(), 1);
+            // Then the device scribbles over every descriptor: links to
+            // itself, out of the ring, flags all set.
+            for n in 0..8u64 {
+                let d = memory.0 as u64 + 16 * n;
+                // SAFETY: the test's queue memory, the descriptor table.
+                unsafe {
+                    wr(d, u64::MAX);
+                    wr(d + 8, u32::MAX);
+                    wr(d + 12, 0xFFFFu16);
+                    wr(d + 14, (round as u16).wrapping_mul(977));
+                }
+            }
+            assert_eq!(queue.take_used(), Some((id, 513)));
+            assert_eq!(queue.free(), 8);
+        }
+        assert_eq!(queue.lies(), 0);
+        let _ = layout;
+    }
+
+    #[test]
+    fn a_used_index_more_than_a_ring_ahead_breaks_the_queue() {
+        let (memory, mut queue, _) = setup(8);
+        let layout = Layout::legacy(8);
+        let mut r = request();
+        let id = queue.submit(&buffers(&mut r, true)).unwrap();
+        let used = memory.0 as u64 + layout.used as u64;
+        // SAFETY: the test's queue memory: the used index.
+        unsafe { wr(used + 2, 9u16) };
+        assert_eq!(queue.take_used(), None);
+        assert!(queue.broken());
+        assert_eq!(queue.lies(), 1);
+        // Even a true entry is not taken now.
+        give_back(&memory, layout, u32::from(id), 1);
+        assert_eq!(queue.take_used(), None);
+    }
+
+    /// The used ring written at random, with requests given between:
+    /// whatever it says, every id taken was a chain with the device,
+    /// taken once, its length at most what it could write; the free
+    /// count never passes the size; nothing panics. A queue that breaks
+    /// (its used index run a ring ahead) is set up afresh, and the run
+    /// goes on.
+    #[test]
+    fn random_used_rings_never_free_what_is_not_with_the_device() {
+        let mut x: u64 = 0xDEAD_BEEF_1234_5678;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for size in [2u16, 8, 64] {
+            let layout = Layout::legacy(size);
+            let mut requests: Vec<Request> = (0..size).map(|_| request()).collect();
+            let (mut taken, mut lies, mut breaks) = (0, 0, 0);
+            let mut steps = 0;
+            while steps < 40_000 {
+                let memory = Memory::new(layout.total);
+                // SAFETY: fresh, aligned, big enough.
+                let mut queue = unsafe { Queue::new(memory.0, layout) };
+                // The chains with the device: head -> (the most it may
+                // write, its descriptors).
+                let mut with_device: std::collections::HashMap<u16, (u32, usize)> = std::collections::HashMap::new();
+                while steps < 40_000 && !queue.broken() {
+                    steps += 1;
+                    match next() % 4 {
+                        0 => {
+                            let n = (next() % u64::from(size)) as usize;
+                            let chain = buffers(&mut requests[n], next() % 2 == 0);
+                            let count = (next() % 3 + 1) as usize;
+                            if let Some(head) = queue.submit(&chain[..count]) {
+                                let writable: u32 = chain[..count].iter().filter(|b| b.device_writes).map(|b| b.length).sum();
+                                assert!(with_device.insert(head, (writable, count)).is_none(), "a head given twice");
+                            }
+                        }
+                        1 => {
+                            // An entry: often a true head, often not.
+                            let id = if next() % 2 == 0 && !with_device.is_empty() {
+                                let heads: Vec<u16> = with_device.keys().copied().collect();
+                                u32::from(heads[(next() % heads.len() as u64) as usize])
+                            } else {
+                                next() as u32 % (u32::from(size) * 3)
+                            };
+                            give_back(&memory, layout, id, (next() % 2000) as u32);
+                        }
+                        2 if next() % 8 == 0 => {
+                            // The used index moved by the device itself.
+                            let used = memory.0 as u64 + layout.used as u64;
+                            // SAFETY: the test's queue memory.
+                            unsafe {
+                                let index: u16 = rd(used + 2);
+                                wr(used + 2, index.wrapping_add((next() % u64::from(size + 2)) as u16));
+                            }
+                        }
+                        _ => {
+                            while let Some((id, length)) = queue.take_used() {
+                                let (writable, _) = with_device.remove(&id).expect("an id that was not with the device");
+                                assert!(length <= writable);
+                                taken += 1;
+                            }
+                        }
+                    }
+                    assert!(queue.free() <= size);
+                    // Every descriptor not free is in a chain with the device.
+                    assert_eq!(usize::from(size - queue.free()), with_device.values().map(|c| c.1).sum::<usize>());
+                }
+                lies += queue.lies();
+                breaks += usize::from(queue.broken());
+            }
+            assert!(taken > 1000, "the fuzz must reach the true entries: {taken}");
+            assert!(lies > 1000 && breaks > 0, "and the lies");
+        }
     }
 
     #[test]
