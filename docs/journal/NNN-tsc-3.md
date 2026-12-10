@@ -1,5 +1,7 @@
 # The PIT's windows that a stopped vCPU spoilt, seen and set aside (tsc-3)
 
+> **Author note (2026-12-10, the user's decision):** TheKernel commit(s) a9f8649, 29709f0 on this branch carry the author `TheJat` (a fresh worktree's submodule, before its `user.name` was set). They are re-authored as `The-Jat` when merged; the branch is not rewritten (no force-push).
+
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10. On `tsc-2` (and `tsc-1` under it). The finding came from tsc-2's own boots.*
 
 
