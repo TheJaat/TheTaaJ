@@ -10,7 +10,11 @@
 //!   kernel keeps what the ELF file said), at load bias 0, its
 //!   thread-local block. That is what an unwinder (Rust's backtraces,
 //!   C++'s libunwind) and Rust's std use it for: finding
-//!   PT_GNU_EH_FRAME and PT_TLS.
+//!   PT_GNU_EH_FRAME and PT_TLS. A program imaged linked with its
+//!   libraries (shlib-6) is several objects in one image: then it calls
+//!   back once for each - the program first, then each library - with
+//!   that object's own headers, as in its file, and its load bias, as a
+//!   dynamic linker does (imaged's PT_TAAJ_OBJECTS table).
 //! - **getauxval** answers what Linux's auxiliary vector would have:
 //!   the headers, the page size, 16 random bytes; 0 and ENOENT for the
 //!   rest. The kernel passes no auxiliary vector; libc makes these up
@@ -72,9 +76,21 @@ pub struct DlPhdrInfo {
 type Callback = unsafe extern "C" fn(*mut DlPhdrInfo, usize, *mut c_void) -> c_int;
 
 const PT_TLS: u32 = 7;
+/// imaged's table of the image's objects (imaged/link.rs, shlib-6).
+const PT_TAAJ_OBJECTS: u32 = 0x6000_7a03;
+
+/// One program header's word at byte `field`.
+///
+/// # Safety
+/// `phdr` holds at least `n + 1` headers.
+unsafe fn field(phdr: *const u8, n: usize, field: usize) -> u64 {
+    // SAFETY: the caller's promise.
+    unsafe { phdr.add(n * PHENT + field).cast::<u64>().read_unaligned() }
+}
 
 /// `dl_iterate_phdr(callback, data)`: calls `callback` for each loaded
-/// object - here, only the program - with its headers; stops early if
+/// object - the program, and each library imaged linked with it - with
+/// its headers; stops early if
 /// it returns non-zero, and returns what it last returned.
 ///
 /// # Safety
@@ -83,6 +99,42 @@ const PT_TLS: u32 = 7;
 pub unsafe extern "C" fn dl_iterate_phdr(callback: Option<Callback>, data: *mut c_void) -> c_int {
     let Some(callback) = callback else { return 0 };
     let (phdr, count) = headers();
+    // SAFETY: `count` headers of PHENT bytes each at `phdr`.
+    let kind = |n: usize| unsafe { phdr.add(n * PHENT).cast::<u32>().read_unaligned() };
+    if let Some(n) = (0..count).find(|&n| kind(n) == PT_TAAJ_OBJECTS) {
+        // SAFETY: imaged's table, mapped read-only for the program's
+        // life, at the header's (moved) address: its first word is
+        // where it was linked, the second how many objects follow.
+        unsafe {
+            let table = field(phdr, n, 16) as *const u8;
+            let bias = (table as usize).wrapping_sub(table.cast::<usize>().read());
+            let objects = table.add(8).cast::<u64>().read() as usize;
+            let mut answer = 0;
+            for o in 0..objects {
+                let entry = table.add(16 + 32 * o).cast::<u64>();
+                // The image's one thread-local block is module 1, the
+                // program's: the libraries' parts are in it (shlib-3).
+                let first = o == 0;
+                let has_tls = first && (0..count).any(|n| kind(n) == PT_TLS);
+                let mut info = DlPhdrInfo {
+                    dlpi_addr: bias.wrapping_add(entry.add(3).read() as usize),
+                    // The program's name is "", as glibc gives it.
+                    dlpi_name: if first { c"".as_ptr() } else { table.add(entry.read() as usize).cast() },
+                    dlpi_phdr: table.add(entry.add(1).read() as usize).cast(),
+                    dlpi_phnum: entry.add(2).read() as u16,
+                    dlpi_adds: 1,
+                    dlpi_subs: 0,
+                    dlpi_tls_modid: usize::from(has_tls),
+                    dlpi_tls_data: if has_tls { crate::threads::tls_block().cast() } else { ptr::null_mut() },
+                };
+                answer = callback(&mut info, core::mem::size_of::<DlPhdrInfo>(), data);
+                if answer != 0 {
+                    break;
+                }
+            }
+            return answer;
+        }
+    }
     // SAFETY: `count` headers of PHENT bytes each at `phdr`.
     let has_tls = (0..count).any(|n| unsafe { phdr.add(n * PHENT).cast::<u32>().read_unaligned() } == PT_TLS);
     let mut info = DlPhdrInfo {

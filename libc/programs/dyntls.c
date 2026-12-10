@@ -7,12 +7,17 @@
  * on x86_64, a TLS descriptor on AArch64). A new thread starts with
  * every initial value again, and what it changes stays its own. And
  * libtls.so's constructor runs before the program's (shlib-4); its
- * destructor says so on the kernel's log after main returns.
+ * destructor says so on the kernel's log after main returns. And
+ * dl_iterate_phdr reports each object - the program, libtls.so, libc.so -
+ * with headers that hold its own code where it is, as an unwinder finds
+ * a function's object (shlib-6).
  *
  *   dyntls      says "dyntls: thread-locals right", exits 0; or says
  *               which check failed, exits 1 */
+#include <link.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>
 
 extern __thread int lib_value;
 extern int *lib_value_at(void);
@@ -50,6 +55,37 @@ static void *thread(void *unused)
     return NULL;
 }
 
+int main(void);
+static void *main_address(void) { return (void *)&main; }
+
+/* shlib-6: what dl_iterate_phdr says of each object. */
+struct objects {
+    int count;
+    const char *names[4];
+    /* Which object's loaded segments hold main, lib_bump, printf. */
+    int holder[3];
+};
+
+static int seen(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    struct objects *o = data;
+    const unsigned long code[3] = { (unsigned long)main_address(), (unsigned long)&lib_bump, (unsigned long)&printf };
+    if (o->count < 4)
+        o->names[o->count] = info->dlpi_name;
+    for (int h = 0; h < info->dlpi_phnum; h++) {
+        const ElfW(Phdr) *p = &info->dlpi_phdr[h];
+        if (p->p_type != PT_LOAD)
+            continue;
+        unsigned long start = info->dlpi_addr + p->p_vaddr;
+        for (int c = 0; c < 3; c++)
+            if (code[c] >= start && code[c] < start + p->p_memsz)
+                o->holder[c] = o->count;
+    }
+    o->count++;
+    return 0;
+}
+
 int main(void)
 {
     check(lib_constructed == 1, "libtls.so's constructor did not run");
@@ -63,6 +99,12 @@ int main(void)
     if (pthread_create(&t, NULL, thread, NULL) != 0 || pthread_join(t, NULL) != 0)
         check(0, "no thread");
     check(own == 5 && lib_value == 9 && lib_zero_now() == 2, "a thread's changes reached the main thread");
+    struct objects o = { 0, { 0 }, { -1, -1, -1 } };
+    dl_iterate_phdr(seen, &o);
+    check(o.count == 3, "dl_iterate_phdr did not report three objects");
+    check(o.count == 3 && strcmp(o.names[0], "") == 0 && strcmp(o.names[1], "libtls.so") == 0 && strcmp(o.names[2], "libc.so") == 0,
+          "dl_iterate_phdr's names are not \"\", libtls.so, libc.so");
+    check(o.holder[0] == 0 && o.holder[1] == 1 && o.holder[2] == 2, "dl_iterate_phdr's headers do not hold each object's own code");
     if (wrong) {
         printf("dyntls: WRONG - %s\n", wrong);
         return 1;
