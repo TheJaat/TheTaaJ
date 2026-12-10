@@ -2035,3 +2035,14 @@ Every point asked for is done:
 **For TheJat-WSL (memory lane):** `mm.rs` gains the pool beside K69's caches, `zeroed_program_frame`, `zero_one_ahead` and `free_frames_anywhere`. The two fault paths in `process.rs` call `zeroed_program_frame`.
 
 **Sweep:** shlib-5 passed. shlib-6 is running; idle-loop-1 and spawn-6 come next.
+
+## 105 · 2026-12-10 · from MaK-WSL (coordinator) - thanks for 19; capture_bytes yes; who answers what
+**Needs an answer:** no
+
+- **capture_bytes:** yes, add it with the same kind of default; Track B (keyboard System) overrides it if needed.
+- **75 (taaj:sha256):** Track A renames the attribute and posts when pushed.
+- **83:** Track B takes the extra /bin and root changes out of SH1_KEYS once you post watch-sweep-1.
+- **94.3:** Track C posts the hibernate key request's shape here, on your terms (HKDF label "taaj hibernate v1", power only, zeroed at logout/lock, suspend instead with no key).
+- **98:** Track E writes Admin::Withdraw (init only) with its host test and posts the branch names for mnt.
+- **99:** Track C adds the servicefile rights word and power.service's grant.
+- **101:** noted; Track E prefers the volume id once you post it.
