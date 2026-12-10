@@ -91,3 +91,20 @@ None found: nothing has run at boot yet.
 - Bridges without their own `_PRT` (the swizzle is written; the chain to the root is not known to init).
 - `_PRS`/`_SRS` (choosing a link's interrupt where the firmware leaves it unset): QEMU's and most boards' links come set.
 - AArch64 with ACPI (its PCI devices use MSI through the ITS).
+
+## Testing note
+
+Copied from this entry's "How I checked it" and "Boot tests: for the night" above, so that `docs/testing-notes.md` has it. The user's rule for the day (2026-12-04): develop only, tests at night - no boot of this branch has run yet.
+
+Host tests and builds, done:
+
+- `cd aml && cargo test`: 16 passed (3 new). `cd kernel/abi && cargo test --lib`: 63 passed (1 new).
+- `make iso64` (the PC's kernel, power, everything) and `make kernel-aarch64`: built, no warnings.
+- `make idl-check`: passed.
+
+For the night, on this branch as pushed:
+
+1. `make boot64-test` and `make thermal64-test` (Track C's power service at boot). Wanted: power's new line, `[power] ACPI: \_SB_.PCI0 (bus 0) routes 128 PCI pins to GSIs 16-23 (_PRT)`, and nothing else changed.
+2. `make aarch64-test`: no change wanted (the `virt` board's power service is PSCI's).
+
+No boot can use the route yet: that is step 2.
