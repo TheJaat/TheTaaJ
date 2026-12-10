@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use fileserver::mapcache::MapCache;
 use fileserver::nodes::{NodeId, ROOT, ROOT_READ_ONLY};
 use fileserver::protocol::{self, Request, Status, MESSAGE_MAX};
-use fileserver::watch::{self, Change, What};
+use fileserver::watch::{Change, Sent, WatchChannels, Watcher, Watchers, What};
 use fileserver::{Nodes, Opened, Store, Stream};
 use taaj::{println, Error, Handle};
 
@@ -127,19 +127,6 @@ enum Served {
     End,
     /// Waiting or receiving failed: the service ends with this code.
     Fail(i64),
-}
-
-/// A watch a client asked for (J69): the end of its channel the service
-/// keeps, and what it watches.
-struct Watcher {
-    channel: Handle,
-    path: String,
-    directory: bool,
-    /// Its name in the hold (K146): "watch.KEY".
-    key: u64,
-    /// An event found the channel full: OVERFLOWED goes first, as soon
-    /// as there is room.
-    overflowed: bool,
 }
 
 /// The sealed copies of files this service keeps for MAP (J79), and
@@ -347,7 +334,7 @@ struct Service<'a, S: Store> {
     opened: Vec<(Handle, NodeId, u64)>,
     /// The watches (J69): each its channel, what it watches, and
     /// whether events were lost on it since the last that went.
-    watchers: Vec<Watcher>,
+    watchers: Watchers,
     /// The requests this service died serving (K148), if init keeps a
     /// record for it.
     crashes: Option<servicefile::crashes::Crashes<'static>>,
@@ -375,6 +362,8 @@ const STREAM: u64 = 1 << 32;
 const ROOM: u64 = 2 << 32;
 /// An open file's or directory's channel.
 const NODE: u64 = 3 << 32;
+/// A watch's channel: its client closed it, or sent on it (watch-sweep-1).
+const WATCH: u64 = 4 << 32;
 const KIND: u64 = !0xFFFF_FFFF;
 
 /// The service's port: what closing a stream unbinds it from.
@@ -576,7 +565,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         look,
         streams: Vec::new(),
         opened: Vec::new(),
-        watchers: Vec::new(),
+        watchers: Watchers::new(),
         crashes: None,
         hold: taaj::hold::Hold::find(),
         maps: Maps::new(),
@@ -641,7 +630,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
                     let key = next_id();
                     hold.keep(&alloc::format!("watch.{key}"), &bytes, &[channel]);
                     let path = String::from(core::str::from_utf8(path).unwrap_or(""));
-                    service.watchers.push(Watcher { channel, path, directory: directory == 1, key, overflowed: false });
+                    service.watchers.add(Watcher { channel, path, directory: directory == 1, key, overflowed: false }, &mut Channels { hold: service.hold.as_ref() });
                     watches_back += 1;
                 }
                 _ => {
@@ -693,7 +682,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
                     }
                     let changes = service.nodes.take_changes();
                     service.maps.seen = 0;
-                    tell_watchers(&mut service.watchers, &changes, service.hold.as_ref());
+                    service.watchers.tell(&changes, &mut Channels { hold: service.hold.as_ref() });
                 }
                 continue;
             }
@@ -799,7 +788,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         service.maps.give_back_if_short();
         let changes = service.nodes.take_changes();
         service.maps.seen = 0;
-        tell_watchers(&mut service.watchers, &changes, service.hold.as_ref());
+        service.watchers.tell(&changes, &mut Channels { hold: service.hold.as_ref() });
         service.times.lap(UPKEEP);
         if let Some(code) = end {
             return code;
@@ -836,6 +825,12 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         }
         // Room on an input stream: the loop's send_inputs sends.
         ROOM => return Served::Nothing,
+        // A watch's channel: its client gone, the watch goes now - not
+        // at the next change it would hear of (watch-sweep-1).
+        WATCH => {
+            service.watchers.woken(key & !KIND, &mut Channels { hold: service.hold.as_ref() });
+            return Served::Nothing;
+        }
         _ => {}
     }
     let (channel, from) = match key {
@@ -961,19 +956,10 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // the kernel copies it first (ipc::spawn).
     // A watch: its channel kept, events sent on it after each commit.
     if count == 2 && message[0] == protocol::WATCH {
+        // (A watch closed goes when its close wakes the service; a
+        // sweep, should one be missed, before refusing for want of room.)
         if service.watchers.len() >= protocol::WATCHES_MAX {
-            let mut index = 0;
-            while index < service.watchers.len() {
-                if closed(service.watchers[index].channel) {
-                    let gone = service.watchers.remove(index);
-                    if let Some(hold) = service.hold.as_ref() {
-                        hold.forget(&alloc::format!("watch.{}", gone.key));
-                    }
-                    let _ = taaj::close(gone.channel);
-                } else {
-                    index += 1;
-                }
-            }
+            service.watchers.sweep(&mut Channels { hold: service.hold.as_ref() });
         }
         let (length, watching) = if service.watchers.len() >= protocol::WATCHES_MAX {
             reply[0] = Status::Busy as u8;
@@ -989,7 +975,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                     bytes.extend_from_slice(path.as_bytes());
                     hold.keep(&alloc::format!("watch.{key}"), &bytes, &[handles[1]]);
                 }
-                service.watchers.push(Watcher { channel: handles[1], path, directory, key, overflowed: false })
+                service.watchers.add(Watcher { channel: handles[1], path, directory, key, overflowed: false }, &mut Channels { hold: service.hold.as_ref() })
             }
             None => {
                 let _ = taaj::close(handles[1]);
@@ -1239,46 +1225,35 @@ fn closed(channel: Handle) -> bool {
     false
 }
 
-/// Every watch told of `changes`, in order (J69). A channel that is full
-/// loses the event, and the watch hears OVERFLOWED first once there is
-/// room; a channel whose client has gone ends its watch.
-fn tell_watchers(watchers: &mut Vec<Watcher>, changes: &[Change], hold: Option<&taaj::hold::Hold>) {
-    for change in changes {
-        let mut index = 0;
-        while index < watchers.len() {
-            let watcher = &mut watchers[index];
-            let keep = match watch::event(&watcher.path, watcher.directory, change) {
-                Some(event) => send_event(watcher, &event),
-                None => true,
-            };
-            if keep {
-                index += 1;
-            } else {
-                let gone = watchers.remove(index);
-                if let Some(hold) = hold {
-                    hold.forget(&alloc::format!("watch.{}", gone.key));
-                }
-                let _ = taaj::close(gone.channel);
-            }
-        }
-    }
+/// The watches' channels, as `fileserver::watch::Watchers` needs them:
+/// this service's port (each watch's channel wakes it, under WATCH and
+/// the watch's key), the hold (K146), and the system calls.
+struct Channels<'a> {
+    hold: Option<&'a taaj::hold::Hold>,
 }
 
-/// Sends one event on a watch's channel; false if its client has gone.
-fn send_event(watcher: &mut Watcher, event: &[u8]) -> bool {
-    if watcher.overflowed {
-        match taaj::send(watcher.channel, &[protocol::event::OVERFLOWED], &[]) {
-            Ok(()) => watcher.overflowed = false,
-            Err(Error::QueueFull) => return true,
-            Err(_) => return false,
+impl WatchChannels for Channels<'_> {
+    fn closed(&mut self, channel: u64) -> bool {
+        closed(channel)
+    }
+
+    fn send(&mut self, channel: u64, event: &[u8]) -> Sent {
+        match taaj::send(channel, event, &[]) {
+            Ok(()) => Sent::Done,
+            Err(Error::QueueFull) => Sent::Full,
+            Err(_) => Sent::Gone,
         }
     }
-    match taaj::send(watcher.channel, event, &[]) {
-        Ok(()) => true,
-        Err(Error::QueueFull) => {
-            watcher.overflowed = true;
-            true
+
+    fn bind(&mut self, channel: u64, key: u64) {
+        bind(channel, WATCH | key);
+    }
+
+    fn let_go(&mut self, channel: u64, key: u64) {
+        let _ = taaj::port_unbind(port(), WATCH | key);
+        if let Some(hold) = self.hold {
+            hold.forget(&alloc::format!("watch.{key}"));
         }
-        Err(_) => false,
+        let _ = taaj::close(channel);
     }
 }
