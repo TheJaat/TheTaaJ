@@ -31,6 +31,11 @@ The coordinator set three rules (2026-12-10):
   - **Held off until known:** from the moment the Get is sent until settingsd answers, no animation starts. So a user who needs reduce motion sees none after a restart or a boot, even for a window opened before settingsd has read its file. With no names, or no settingsd to name, nothing can be kept, and animations are on as the display starts.
   - **Watched,** as term-13 reads its zoom but also as it changes: a change by anyone who may change settings (the shell's `setting set`, a settings window) takes effect at once, read untrusted the same way. A watched change of another setting with the same prefix (`desktop.reduce-motion-x`) is not taken for it.
   - **Written** when the user changes it (`search`'s words, or display message 24 from the shell's link): `desktop.reduce-motion=on|off` sent to settingsd, not waited for. A first read still on its way is dropped then: it says what was kept before the user's choice.
+- **settingsd started again** (the coordinator's next ask, as Track C's power-setting-2 does it): a watch is settingsd's own and goes with it. The display sees it go when the watch's channel closes, and logs `settingsd went - looking again in 2 s`. After 2 s (init has to start it), and then each gap doubled while it is not back, at most 60 s, it watches again and reads the value back, since a change may have come meanwhile. Until then what it was told last stays. An answer starts the gaps over at 2 s.
+- **One helper for every program that watches a setting**, not a copy in each (the coordinator's wish):
+  - `servicefile::settings::Retry` holds the rule: the gaps, due once, back to the first on an answer. It is host-tested, as settingsd's other code in `servicefile` is.
+  - `taaj::settings::Watched` (`user/src/settings.rs`) does the rest: Watch then Get, never waiting (`waits` gives its channels for the program's own wait), `event` turns what came into `Value`, `Changed` or `Gone`, `retry` looks again when due, `set` keeps a value without waiting.
+  - The display is its first user. power (`power.rs`, Track C's, on `power-setting-2`) and term (`term.rs`, Track B's, on `term-13`) are not in this branch's base and not this lane's files. Each can move onto it after these branches merge, which would remove their own copies of the same rule. Offered to both through the coordinator.
 - **Not animated:** windows put back after a display restart (K204) - they were there already - and the input method's window.
 
 ## The cost per frame (rule 3)
@@ -68,7 +73,6 @@ A minimise's outline (an 800 x 600 frame into a button): 0.01 ms median, 0.4 to 
 - **The window doesn't grow or move** as it opens: only its content fades. Drawing it scaled would need a scaled copy at any size (`gfx` scales by whole numbers only), and each frame would cost more.
 - **Closing isn't animated:** the window's pixels go with its program.
 - **The settings window** (`settings.rs`) is another lane's, so the switch is in `search` (and the shell's `setting set desktop.reduce-motion on`).
-- **settingsd started again** forgets its watchers: the display then keeps what it was last told, and sees later changes only when it starts again. That is settingsd's for every watcher.
 - **A frame drawn outside the loop** (a monitor change, the magnifier) uses the last frame's moment: a fading window may show one frame late.
 
 ## Testing note
@@ -83,7 +87,8 @@ A minimise's outline (an 800 x 600 frame into a button): 0.01 ms median, 0.4 to 
     - skipped frames counted;
     - a second animation replaces the first, and never more than 8.
   - `cd protocols && cargo test`: 41 passed. `cd kernel/abi && cargo test`: 62 passed.
+  - `cd servicefile && cargo test`: 12 passed, with `a_lost_settingsd_is_looked_for_again_doubling_from_2_s_to_60` (gaps 2, 4, 8, 16, 32, 60, 60, 60 s; due once each; back to 2 s after an answer; no wrap at the end of time).
   - `display.service` parsed by `servicefile::service` (a scratch program): `names` is its 11th grant, startup handle 10, as the display reads it; `uses settings.change`.
   - `make idl` and `make idl-check`, `make user64`, `make unsafe-check` (x86_64 and AArch64 programs): passed.
   - `tools/lanes-check.py` passed; `tools/ready-check.py` gave only "want exactly one journal", as every stacked branch does.
-- **For a night test:** gui-test's minimise step could require `[display] animations ended: ... frames` after it, and then, after "reduce motion on" through `search`, that a minimise logs none. After `setting set desktop.reduce-motion on` and a display crash (K204), the display should log `asked settingsd`, then `reduce motion on`, and a minimise no animation. A screendump 50 ms after opening a window over the wallpaper would show its content part mixed. Not added tonight (development only).
+- **For a night test:** gui-test's minimise step could require `[display] animations ended: ... frames` after it, and then, after "reduce motion on" through `search`, that a minimise logs none. After `setting set desktop.reduce-motion on` and a display crash (K204), the display should log `asked settingsd`, then `reduce motion on`, and a minimise no animation. Then `service restart settingsd` (or killing it) should log `settingsd went - looking again in 2 s` and, 2 s later, `asked again`; a `setting set desktop.reduce-motion off` after that must still reach the display. A screendump 50 ms after opening a window over the wallpaper would show its content part mixed. Not added tonight (development only).

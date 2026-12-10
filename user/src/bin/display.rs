@@ -666,15 +666,11 @@ struct Server {
     /// on from the start until settingsd says otherwise: a user who
     /// needs it never sees an animation after a restart or a boot.
     reduce_motion: bool,
-    /// settingsd's "settings.change" (K150), if the display has names:
-    /// where reduce motion is kept, read and watched.
-    kept_settings: Option<Handle>,
-    /// The answer to the first read of the setting, while it is awaited
-    /// (in the loop's wait, never waited for alone: the display does not
-    /// stall on settingsd, which starts after it); and the watch's
-    /// changes, as the setting changes.
-    setting_answer: Option<Handle>,
-    setting_changes: Option<Handle>,
+    /// Reduce motion in settingsd (K150), if the display has names: read
+    /// and watched, the answers in the loop's wait - never waited for
+    /// alone, settingsd starting after the display - and watched again
+    /// when settingsd is started again (`taaj::settings::Watched`).
+    reduce_setting: Option<taaj::settings::Watched>,
     /// Super is down and no other key has been since (K233): let go, it
     /// opens the menu.
     super_alone: bool,
@@ -1373,22 +1369,13 @@ impl Server {
         }
         println!("[display] reduce motion {}", if on { "on: no animations" } else { "off" });
         if keep {
-            // The user's choice wins over a first read still on its way,
-            // which says what was kept before it.
-            if let Some(answer) = self.setting_answer.take() {
-                let _ = taaj::close(answer);
-            }
-            if let Some(settings) = self.kept_settings {
+            if let Some(watched) = self.reduce_setting.as_mut() {
+                // The user's choice wins over a read still on its way,
+                // which says what was kept before it.
+                watched.forget_read();
                 let text = format!("{}={}", animation::REDUCE_MOTION_SETTING, animation::reduce_motion_value(on));
-                let mut message = [0u8; 1 + 2 + 64 + 1 + 8];
-                // Not waited for: the answer's end is let go, settingsd's
-                // reply to it simply lost; its log says it was kept.
-                if let (Some(n), Ok((ours, theirs))) = (protocols::settings::Set { text: &text }.encode(&mut message), taaj::channel_create()) {
-                    if taaj::send(settings, &message[..n], &[theirs]).is_err() {
-                        let _ = taaj::close(theirs);
-                        println!("[display] reduce motion: settingsd did not take it - not kept");
-                    }
-                    let _ = taaj::close(ours);
+                if !watched.set(&text) {
+                    println!("[display] reduce motion: settingsd did not take it - not kept");
                 }
             }
         }
@@ -1404,76 +1391,56 @@ impl Server {
             println!("[display] reduce motion: no settings to keep it in");
             return;
         };
-        self.kept_settings = Some(settings);
-        let mut message = [0u8; 1 + 2 + 64];
         let name = animation::REDUCE_MOTION_SETTING;
-        // The watch first: a change made between the read and the watch
-        // is not missed.
-        if let (Some(n), Ok((ours, theirs)), Ok((changes, events))) = (protocols::settings::Watch { prefix: name }.encode(&mut message), taaj::channel_create(), taaj::channel_create()) {
-            if taaj::send(settings, &message[..n], &[theirs, events]).is_ok() {
-                self.setting_changes = Some(changes);
-            } else {
-                let _ = taaj::close(theirs);
-                let _ = taaj::close(events);
-                let _ = taaj::close(changes);
-            }
-            let _ = taaj::close(ours);
+        // Watched by its own name: the watch is by prefix, and the
+        // longer names it also gives are told apart on reading.
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            self.reduce_motion = true;
+            println!("[display] reduce motion: asked settingsd ({name}); no animations until it answers");
         }
-        if let (Some(n), Ok((ours, theirs))) = (protocols::settings::Get { name }.encode(&mut message), taaj::channel_create()) {
-            if taaj::send(settings, &message[..n], &[theirs]).is_ok() {
-                self.setting_answer = Some(ours);
-                self.reduce_motion = true;
-                println!("[display] reduce motion: asked settingsd ({name}); no animations until it answers");
-            } else {
-                let _ = taaj::close(theirs);
-                let _ = taaj::close(ours);
+        self.reduce_setting = Some(watched);
+    }
+
+    /// Something from settingsd on `channel`: the read's answer, read
+    /// untrusted (none kept: animations; not on or off: motion stays
+    /// off), a watched change read the same way, or settingsd gone.
+    fn setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.reduce_setting.as_mut() else { return };
+        let name = animation::REDUCE_MOTION_SETTING;
+        match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => match animation::read_reduce_motion(&text) {
+                Ok(on) => self.set_reduce_motion(on, false),
+                Err(_) => {
+                    println!("[display] reduce motion: {name}={text:?} refused (not on or off): no animations");
+                    self.set_reduce_motion(true, false);
+                }
+            },
+            taaj::settings::Event::Value(None) => self.set_reduce_motion(false, false),
+            taaj::settings::Event::Changed(text) => match animation::changed_reduce_motion(&text) {
+                Some(Ok(on)) if on != self.reduce_motion => self.set_reduce_motion(on, false),
+                Some(Ok(_)) | None => {}
+                Some(Err(_)) => {
+                    println!("[display] reduce motion: {text:?} refused (not on or off): no animations");
+                    self.set_reduce_motion(true, false);
+                }
+            },
+            // Watched again later, the value read back: what it said
+            // last stays meanwhile.
+            taaj::settings::Event::Gone => {
+                let gap = watched.retry_at().map_or(0, |at| at.saturating_sub(taaj::ticks()));
+                println!("[display] reduce motion: settingsd went - looking again in {} s", gap / abi::TICKS_PER_SECOND);
             }
+            taaj::settings::Event::Nothing => {}
         }
     }
 
-    /// settingsd's answer to the read: the value, read untrusted; none
-    /// kept, animations; anything else, motion stays off.
-    fn setting_answered(&mut self) {
-        let Some(answer) = self.setting_answer.take() else { return };
-        let mut reply = [0u8; 1 + abi::settings::VALUE_MAX];
-        let got = taaj::receive(answer, &mut reply, &mut []);
-        let _ = taaj::close(answer);
-        let name = animation::REDUCE_MOTION_SETTING;
-        match got {
-            Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => {
-                let text = core::str::from_utf8(&reply[1..n]).unwrap_or("\u{fffd}");
-                match animation::read_reduce_motion(text) {
-                    Ok(on) => self.set_reduce_motion(on, false),
-                    Err(_) => println!("[display] reduce motion: {name}={text:?} refused (not on or off): no animations"),
-                }
-            }
-            Ok((n, _)) if n >= 1 && reply[0] == abi::settings::NO_SUCH => self.set_reduce_motion(false, false),
-            _ => println!("[display] reduce motion: settingsd's answer was not one: no animations"),
-        }
-    }
-
-    /// A watched change of the setting (by anyone who may change
-    /// settings, or this display): read untrusted, as the first read.
-    fn setting_changed(&mut self) {
-        let Some(changes) = self.setting_changes else { return };
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        match taaj::receive(changes, &mut message, &mut []) {
-            Ok((n, _)) => {
-                let Some(text) = protocols::settings::Changed::decode(&message[..n]).map(|changed| changed.text) else { return };
-                match animation::changed_reduce_motion(text) {
-                    Some(Ok(on)) if on != self.reduce_motion => self.set_reduce_motion(on, false),
-                    Some(Ok(_)) | None => {}
-                    Some(Err(_)) => {
-                        println!("[display] reduce motion: {text:?} refused (not on or off): no animations");
-                        self.set_reduce_motion(true, false);
-                    }
-                }
-            }
-            // settingsd ended: what it said last stays.
-            Err(_) => {
-                let _ = taaj::close(changes);
-                self.setting_changes = None;
-            }
+    /// settingsd looked for again, when due: watched again, and the value
+    /// read back (its answer an event).
+    fn setting_retry(&mut self, now: u64) {
+        let Some(watched) = self.reduce_setting.as_mut() else { return };
+        if watched.retry(now) {
+            println!("[display] reduce motion: settingsd asked again ({} watched, read back)", animation::REDUCE_MOTION_SETTING);
         }
     }
 
@@ -3074,9 +3041,7 @@ fn main() -> i64 {
         animations: Animations::default(),
         animated_at: 0,
         reduce_motion: false,
-        kept_settings: None,
-        setting_answer: None,
-        setting_changes: None,
+        reduce_setting: None,
         super_alone: false,
         copy_asked: None,
         damage: Damage::default(),
@@ -3156,8 +3121,7 @@ fn main() -> i64 {
         Link,
         Decisions,
         Pings,
-        SettingAnswer,
-        SettingChanges,
+        Setting,
         Client(usize),
     }
     const FIXED: usize = 8;
@@ -3186,11 +3150,10 @@ fn main() -> i64 {
         if let Some(channel) = pings {
             wait_on(channel, From::Pings);
         }
-        if let Some(channel) = server.setting_answer {
-            wait_on(channel, From::SettingAnswer);
-        }
-        if let Some(channel) = server.setting_changes {
-            wait_on(channel, From::SettingChanges);
+        if let Some(watched) = &server.reduce_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::Setting);
+            }
         }
         for (slot, client) in server.clients.iter().enumerate() {
             if let Some(client) = client {
@@ -3217,6 +3180,8 @@ fn main() -> i64 {
         let due = server.next_due();
         // While an animation runs, the next tick: a frame each, at most.
         let due = if server.animations.is_empty() { due } else { due.min(taaj::ticks() + 1) };
+        // And settingsd looked for again, if it went.
+        let due = server.reduce_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let next = Some(next.map_or(due, |at| at.min(due)));
         // Until something comes - or a held key's next repeat (K116).
         match next {
@@ -3226,6 +3191,7 @@ fn main() -> i64 {
                 }
                 server.repeat(taaj::ticks());
                 server.tick(taaj::ticks());
+                server.setting_retry(taaj::ticks());
             }
             None => {
                 if taaj::object_wait(waited).is_err() {
@@ -3290,8 +3256,7 @@ fn main() -> i64 {
                 // A ping: answered at the top of the loop.
                 From::Pings => break,
                 // Reduce motion, as kept or as changed (K231).
-                From::SettingAnswer => server.setting_answered(),
-                From::SettingChanges => server.setting_changed(),
+                From::Setting => server.setting_event(waited[ready]),
                 From::Client(slot) => {
                     if !server.request(slot) {
                         server.close(slot);
