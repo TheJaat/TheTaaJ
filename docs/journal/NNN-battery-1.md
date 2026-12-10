@@ -70,13 +70,13 @@ The battery boot is part of `thermal64-test`, not a test of its own: it is one m
 
 None found in this step.
 
-## Testing note
-
-`thermal64-test` has a third boot (about 30 s more), on a fake battery.
-
 ## What is still missing
 
 - **Real batteries usually compute `_BST` from the embedded controller,** as real thermal zones do. `power`'s AML host gives no ports or memory yet, so on such a laptop the battery is found but not read. The EC driver is the next step for both.
 - **Notify(BAT0, 0x80/0x81) and Notify(ADP0, 0x80)** (the SCI) are not handled: the battery is polled every 2 s, so a plug or unplug is seen within 2 s.
 - **No user-facing battery command** (`battery`, or a line in `sysinfo` or `energy`) yet: the state is in power's log. It needs a request on `power`'s protocol (TheJat-WSL's `protocols/src`), so I will ask in the mailbox first.
 - **A critically low battery** (`_BST` bit 2, or under `_BIF`'s low warning) should hibernate or switch off. That is not done yet; `hibernate` (power-4/5) is there for it.
+
+## Testing note
+
+`thermal64-test` has a third boot (about 30 s more), on a fake battery.
