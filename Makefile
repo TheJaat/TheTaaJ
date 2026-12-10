@@ -1688,7 +1688,8 @@ kernel64-test:
 	cd image && cargo test --release
 	cd gui && cargo test
 	cd speech && cargo test --release
-	cd gl && cargo test --release
+	@# gl in debug, overflow checked: --release hid an overflow (gl-2, bug 1).
+	cd gl && cargo test
 	cd html && cargo test
 	$(MAKE) libc-test
 

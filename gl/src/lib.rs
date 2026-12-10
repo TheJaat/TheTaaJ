@@ -22,11 +22,15 @@
 
 extern crate alloc;
 
+pub mod es2;
 pub mod math;
+pub mod program;
+pub mod scene;
 
 use alloc::vec;
 use alloc::vec::Vec;
 use math::{ceil, dot, floor, Mat4};
+pub use program::{Attributes, Program, Samplers, Varyings, ATTRIBUTES_MAX, VARYINGS_MAX};
 
 /// What is drawn: triangles, as GL_TRIANGLES, GL_TRIANGLE_STRIP and
 /// GL_TRIANGLE_FAN.
@@ -76,6 +80,47 @@ pub enum Blend {
     Premultiplied,
     /// GL_ONE, GL_ONE: added (light, fire).
     Add,
+    /// Any glBlendFunc pair (gl-2): the source's factor, the
+    /// destination's. The target keeps no alpha, so the destination's
+    /// alpha is 1, as a window's opaque pixels are.
+    Factors(Factor, Factor),
+}
+
+/// glBlendFunc's factors, GL ES 2's whole list but the constant colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Factor {
+    Zero,
+    One,
+    SrcColour,
+    OneMinusSrcColour,
+    DstColour,
+    OneMinusDstColour,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    DstAlpha,
+    OneMinusDstAlpha,
+    /// min(source alpha, 1 - destination alpha): with no destination
+    /// alpha, 0 - as GL gives on a target without alpha bits.
+    SrcAlphaSaturate,
+}
+
+impl Factor {
+    /// The factor for channel `i` (0..3 the colour), of source `s` and
+    /// destination `d`, with alphas `sa` and 1.
+    fn of(self, s: f32, d: f32, sa: f32) -> f32 {
+        match self {
+            Factor::Zero => 0.0,
+            Factor::One => 1.0,
+            Factor::SrcColour => s,
+            Factor::OneMinusSrcColour => 1.0 - s,
+            Factor::DstColour => d,
+            Factor::OneMinusDstColour => 1.0 - d,
+            Factor::SrcAlpha => sa,
+            Factor::OneMinusSrcAlpha => 1.0 - sa,
+            Factor::DstAlpha => 1.0,
+            Factor::OneMinusDstAlpha | Factor::SrcAlphaSaturate => 0.0,
+        }
+    }
 }
 
 /// Which faces are not drawn (glCullFace), counter-clockwise ones being
@@ -240,6 +285,8 @@ pub struct Stats {
     /// and were written.
     pub fragments: u64,
     pub written: u64,
+    /// Left by the fragment shader (`discard`, gl-2).
+    pub discarded: u64,
 }
 
 /// GL's state, and what it draws into.
@@ -260,18 +307,17 @@ pub struct Context {
 #[derive(Clone, Copy, Debug)]
 struct Varying {
     clip: [f32; 4],
-    colour: [f32; 4],
-    uv: [f32; 2],
+    v: Varyings,
 }
 
 impl Varying {
-    fn mix(&self, other: &Varying, t: f32) -> Varying {
+    fn mix(&self, other: &Varying, t: f32, n: usize) -> Varying {
         let m = |a: f32, b: f32| a + (b - a) * t;
-        Varying {
-            clip: [m(self.clip[0], other.clip[0]), m(self.clip[1], other.clip[1]), m(self.clip[2], other.clip[2]), m(self.clip[3], other.clip[3])],
-            colour: [m(self.colour[0], other.colour[0]), m(self.colour[1], other.colour[1]), m(self.colour[2], other.colour[2]), m(self.colour[3], other.colour[3])],
-            uv: [m(self.uv[0], other.uv[0]), m(self.uv[1], other.uv[1])],
+        let mut v = [0.0; VARYINGS_MAX];
+        for (k, out) in v.iter_mut().enumerate().take(n) {
+            *out = m(self.v[k], other.v[k]);
         }
+        Varying { clip: [m(self.clip[0], other.clip[0]), m(self.clip[1], other.clip[1]), m(self.clip[2], other.clip[2]), m(self.clip[3], other.clip[3])], v }
     }
 }
 
@@ -283,8 +329,7 @@ struct Screen {
     y: f32,
     z: f32,
     w: f32,
-    colour: [f32; 4],
-    uv: [f32; 2],
+    v: Varyings,
 }
 
 /// The most corners a triangle has after being cut by two planes.
@@ -305,6 +350,67 @@ fn channel(c: f32) -> u32 {
     (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u32
 }
 
+
+/// gl-1's fixed shaders, as a program: what `Context::draw` draws with.
+/// Its attributes are `Vertex`'s (position, colour, uv, normal); its
+/// varyings the colour (lit, for `Lit`) and the uv.
+struct Fixed<'u> {
+    shader: Shader,
+    uniforms: &'u Uniforms<'u>,
+}
+
+impl Program for Fixed<'_> {
+    fn attributes(&self) -> &[&'static str] {
+        &["position", "colour", "uv", "normal"]
+    }
+
+    fn uniforms(&self) -> &[(&'static str, usize)] {
+        &[]
+    }
+
+    fn set_uniform(&mut self, _: usize, _: &[f32]) {}
+
+    fn varyings(&self) -> usize {
+        6
+    }
+
+    fn vertex(&self, a: &Attributes, out: &mut Varyings) -> [f32; 4] {
+        let uniforms = self.uniforms;
+        let clip = uniforms.matrix.transform([a[0][0], a[0][1], a[0][2], 1.0]);
+        let mut colour = a[1];
+        if self.shader == Shader::Lit {
+            let normal = uniforms.model.turn([a[3][0], a[3][1], a[3][2]]);
+            let light = math::normalise(uniforms.light);
+            let lit = uniforms.ambient + (1.0 - uniforms.ambient) * dot(normal, light).max(0.0);
+            for c in &mut colour[..3] {
+                *c *= lit;
+            }
+        }
+        out[..4].copy_from_slice(&colour);
+        out[4] = a[2][0];
+        out[5] = a[2][1];
+        clip
+    }
+
+    fn fragment(&self, v: &Varyings, samplers: &Samplers) -> Option<[f32; 4]> {
+        let colour = [v[0], v[1], v[2], v[3]];
+        // No texture bound: white, as gl-1 drew it.
+        let texture = || if samplers.units.first().copied().flatten().is_some() { samplers.sample(0, v[4], v[5]) } else { [1.0; 4] };
+        let mut out = match self.shader {
+            Shader::Colour => colour,
+            Shader::Texture => texture(),
+            Shader::TextureColour | Shader::Lit => {
+                let t = texture();
+                [t[0] * colour[0], t[1] * colour[1], t[2] * colour[2], t[3] * colour[3]]
+            }
+        };
+        for (o, tint) in out.iter_mut().zip(self.uniforms.tint) {
+            *o *= tint;
+        }
+        Some(out)
+    }
+}
+
 impl Context {
     pub fn new(width: u32, height: u32) -> Context {
         Context { target: Target::new(width, height), depth_test: Depth::Less, depth_write: true, blend: Blend::Off, cull: Cull::None, viewport: (0, 0, width, height), scissor: None, stats: Stats::default() }
@@ -312,13 +418,22 @@ impl Context {
 
     /// glClear of colour and depth (inside the scissor, as GL's is).
     pub fn clear(&mut self, colour: [f32; 4], depth: f32) {
-        let pixel = (channel(colour[0]) << 16) | (channel(colour[1]) << 8) | channel(colour[2]);
+        self.clear_only(Some(colour), Some(depth));
+    }
+
+    /// glClear with GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT or both.
+    pub fn clear_only(&mut self, colour: Option<[f32; 4]>, depth: Option<f32>) {
+        let pixel = colour.map(|colour| (channel(colour[0]) << 16) | (channel(colour[1]) << 8) | channel(colour[2]));
         let (x0, y0, x1, y1) = self.bounds();
         let width = self.target.width as usize;
         for y in y0..y1 {
             let row = y as usize * width;
-            self.target.colour[row + x0 as usize..row + x1 as usize].fill(pixel);
-            self.target.depth[row + x0 as usize..row + x1 as usize].fill(depth);
+            if let Some(pixel) = pixel {
+                self.target.colour[row + x0 as usize..row + x1 as usize].fill(pixel);
+            }
+            if let Some(depth) = depth {
+                self.target.depth[row + x0 as usize..row + x1 as usize].fill(depth);
+            }
         }
     }
 
@@ -340,12 +455,38 @@ impl Context {
     /// `vertices` drawn with `shader`. An index past the vertices ends
     /// the draw there (GL's robust access: never a read outside).
     pub fn draw(&mut self, shader: Shader, uniforms: &Uniforms, primitive: Primitive, vertices: &[Vertex], indices: Option<&[u16]>) {
-        let count = indices.map_or(vertices.len(), <[u16]>::len);
-        let at = |n: usize| -> Option<&Vertex> {
-            match indices {
-                Some(indices) => vertices.get(usize::from(indices[n])),
-                None => vertices.get(n),
-            }
+        let fixed = Fixed { shader, uniforms };
+        let units = [uniforms.texture.filter(|_| shader != Shader::Colour)];
+        let samplers = Samplers { units: &units };
+        self.draw_program(&fixed, &samplers, primitive, vertices.len(), indices, |n, a| {
+            let v = &vertices[n];
+            a[0] = [v.position[0], v.position[1], v.position[2], 1.0];
+            a[1] = v.colour;
+            a[2] = [v.uv[0], v.uv[1], 0.0, 1.0];
+            a[3] = [v.normal[0], v.normal[1], v.normal[2], 0.0];
+        });
+    }
+
+    /// The triangles of `vertices` vertices (by index, if `indices`)
+    /// drawn with `program` (gl-2): `fetch(n, attributes)` gives vertex
+    /// n's attributes. An index past the vertices ends the draw there.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_program<P: Program + ?Sized>(&mut self, program: &P, samplers: &Samplers, primitive: Primitive, vertices: usize, indices: Option<&[u16]>, fetch: impl Fn(usize, &mut Attributes)) {
+        let count = indices.map_or(vertices, <[u16]>::len);
+        let n_varyings = program.varyings().min(VARYINGS_MAX);
+        let index = |n: usize| -> Option<usize> {
+            let i = match indices {
+                Some(indices) => usize::from(indices[n]),
+                None => n,
+            };
+            (i < vertices).then_some(i)
+        };
+        let shade = |i: usize| -> Varying {
+            let mut a = [[0.0, 0.0, 0.0, 1.0]; ATTRIBUTES_MAX];
+            fetch(i, &mut a);
+            let mut v = [0.0; VARYINGS_MAX];
+            let clip = program.vertex(&a, &mut v);
+            Varying { clip, v }
         };
         let triangles = match primitive {
             Primitive::Triangles => count / 3,
@@ -360,35 +501,20 @@ impl Context {
                 Primitive::Strip => [n, n + 1, n + 2],
                 Primitive::Fan => [0, n + 1, n + 2],
             };
-            let (Some(a), Some(b), Some(c)) = (at(corners[0]), at(corners[1]), at(corners[2])) else { return };
-            let triangle = [self.vertex(shader, uniforms, a), self.vertex(shader, uniforms, b), self.vertex(shader, uniforms, c)];
+            let (Some(a), Some(b), Some(c)) = (index(corners[0]), index(corners[1]), index(corners[2])) else { return };
+            let triangle = [shade(a), shade(b), shade(c)];
             self.stats.triangles += 1;
-            self.triangle(shader, uniforms, triangle);
+            self.triangle(program, samplers, n_varyings, triangle);
         }
-    }
-
-    /// The vertex stage.
-    fn vertex(&self, shader: Shader, uniforms: &Uniforms, v: &Vertex) -> Varying {
-        let clip = uniforms.matrix.transform([v.position[0], v.position[1], v.position[2], 1.0]);
-        let mut colour = v.colour;
-        if shader == Shader::Lit {
-            let normal = uniforms.model.turn(v.normal);
-            let light = math::normalise(uniforms.light);
-            let lit = uniforms.ambient + (1.0 - uniforms.ambient) * dot(normal, light).max(0.0);
-            for c in &mut colour[..3] {
-                *c *= lit;
-            }
-        }
-        Varying { clip, colour, uv: v.uv }
     }
 
     /// A triangle cut to the near and far planes (-w <= z <= w), then
     /// each piece rasterised. Left, right, top and bottom are not cut:
     /// the rasteriser keeps to the bounds, as a guard band does.
-    fn triangle(&mut self, shader: Shader, uniforms: &Uniforms, triangle: [Varying; 3]) {
+    fn triangle<P: Program + ?Sized>(&mut self, program: &P, samplers: &Samplers, n: usize, triangle: [Varying; 3]) {
         let inside = |v: &Varying, plane: f32| plane * v.clip[2] <= v.clip[3];
         if triangle.iter().all(|v| inside(v, 1.0) && inside(v, -1.0) && v.clip[3] > 0.0) {
-            return self.raster(shader, uniforms, &triangle);
+            return self.raster(program, samplers, n, &triangle);
         }
         let mut polygon = [triangle[0]; CLIPPED_MAX];
         polygon[..3].copy_from_slice(&triangle);
@@ -396,22 +522,22 @@ impl Context {
         // z >= -w (near), then z <= w (far): each cut adds a corner at most.
         for plane in [-1.0f32, 1.0] {
             let mut out = [triangle[0]; CLIPPED_MAX];
-            let mut n = 0;
+            let mut k = 0;
             let distance = |v: &Varying| v.clip[3] - plane * v.clip[2];
             for i in 0..count {
                 let (a, b) = (&polygon[i], &polygon[(i + 1) % count]);
                 let (da, db) = (distance(a), distance(b));
-                if da >= 0.0 && n < CLIPPED_MAX {
-                    out[n] = *a;
-                    n += 1;
+                if da >= 0.0 && k < CLIPPED_MAX {
+                    out[k] = *a;
+                    k += 1;
                 }
-                if (da >= 0.0) != (db >= 0.0) && n < CLIPPED_MAX {
-                    out[n] = a.mix(b, da / (da - db));
-                    n += 1;
+                if (da >= 0.0) != (db >= 0.0) && k < CLIPPED_MAX {
+                    out[k] = a.mix(b, da / (da - db), n);
+                    k += 1;
                 }
             }
             polygon = out;
-            count = n;
+            count = k;
             if count < 3 {
                 self.stats.outside += 1;
                 return;
@@ -423,26 +549,29 @@ impl Context {
             if [polygon[0], polygon[i], polygon[i + 1]].iter().any(|v| v.clip[3] <= 0.0) {
                 continue;
             }
-            self.raster(shader, uniforms, &[polygon[0], polygon[i], polygon[i + 1]]);
+            self.raster(program, samplers, n, &[polygon[0], polygon[i], polygon[i + 1]]);
         }
     }
 
     /// The divide by w and the viewport.
-    fn screen(&self, v: &Varying) -> Screen {
+    fn screen(&self, v: &Varying, n: usize) -> Screen {
         let w = 1.0 / v.clip[3];
         let (vx, vy, vw, vh) = self.viewport;
+        let mut out = [0.0; VARYINGS_MAX];
+        for (o, value) in out.iter_mut().zip(&v.v).take(n) {
+            *o = value * w;
+        }
         Screen {
             x: vx as f32 + (v.clip[0] * w + 1.0) * 0.5 * vw as f32,
             y: vy as f32 + (1.0 - v.clip[1] * w) * 0.5 * vh as f32,
             z: (v.clip[2] * w + 1.0) * 0.5,
             w,
-            colour: [v.colour[0] * w, v.colour[1] * w, v.colour[2] * w, v.colour[3] * w],
-            uv: [v.uv[0] * w, v.uv[1] * w],
+            v: out,
         }
     }
 
-    fn raster(&mut self, shader: Shader, uniforms: &Uniforms, triangle: &[Varying; 3]) {
-        let [a, mut b, mut c] = [self.screen(&triangle[0]), self.screen(&triangle[1]), self.screen(&triangle[2])];
+    fn raster<P: Program + ?Sized>(&mut self, program: &P, samplers: &Samplers, n: usize, triangle: &[Varying; 3]) {
+        let [a, mut b, mut c] = [self.screen(&triangle[0], n), self.screen(&triangle[1], n), self.screen(&triangle[2], n)];
         // Twice the area; on the screen y grows down, so a triangle
         // counter-clockwise in GL's y-up space has a negative one here.
         let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
@@ -460,6 +589,9 @@ impl Context {
             core::mem::swap(&mut b, &mut c);
         }
         let area = area.abs();
+        // Multiplied by, not divided by, once a pixel (gl-2: a division
+        // costs what a dozen multiplications do).
+        let per_area = 1.0 / area;
         let (x0, y0, x1, y1) = self.bounds();
         let left = floor(a.x.min(b.x).min(c.x)).max(x0);
         let right = ceil(a.x.max(b.x).max(c.x)).min(x1);
@@ -484,7 +616,6 @@ impl Context {
         let edges = [edge(&b, &c), edge(&c, &a), edge(&a, &b)];
         let corners = [a, b, c];
         let width = self.target.width as usize;
-        let texture = uniforms.texture.filter(|_| shader != Shader::Colour);
         for y in top..bottom {
             let py = y as f32 + 0.5;
             for x in left..right {
@@ -497,7 +628,7 @@ impl Context {
                         covered = false;
                         break;
                     }
-                    weights[k] = e / area;
+                    weights[k] = e * per_area;
                 }
                 if !covered {
                     continue;
@@ -505,26 +636,23 @@ impl Context {
                 self.stats.fragments += 1;
                 let at = y as usize * width + x as usize;
                 let z = weights[0] * corners[0].z + weights[1] * corners[1].z + weights[2] * corners[2].z;
+                // The depth test before the fragment shader (early z): a
+                // hidden fragment is never shaded.
                 if !passes(self.depth_test, z, self.target.depth[at]) {
                     continue;
                 }
                 // Perspective-correct: each varying/w and 1/w blended
                 // across the screen, then divided.
-                let w = weights[0] * corners[0].w + weights[1] * corners[1].w + weights[2] * corners[2].w;
-                let blend = |f: &dyn Fn(&Screen) -> f32| (weights[0] * f(&corners[0]) + weights[1] * f(&corners[1]) + weights[2] * f(&corners[2])) / w;
-                let colour = [blend(&|s| s.colour[0]), blend(&|s| s.colour[1]), blend(&|s| s.colour[2]), blend(&|s| s.colour[3])];
-                let mut out = match shader {
-                    Shader::Colour => colour,
-                    Shader::Texture => texture.map_or([1.0; 4], |t| t.sample(blend(&|s| s.uv[0]), blend(&|s| s.uv[1]))),
-                    Shader::TextureColour | Shader::Lit => {
-                        let t = texture.map_or([1.0; 4], |t| t.sample(blend(&|s| s.uv[0]), blend(&|s| s.uv[1])));
-                        [t[0] * colour[0], t[1] * colour[1], t[2] * colour[2], t[3] * colour[3]]
-                    }
-                };
-                for (o, tint) in out.iter_mut().zip(uniforms.tint) {
-                    *o *= tint;
+                let w = 1.0 / (weights[0] * corners[0].w + weights[1] * corners[1].w + weights[2] * corners[2].w);
+                let (w0, w1, w2) = (weights[0] * w, weights[1] * w, weights[2] * w);
+                let mut v = [0.0; VARYINGS_MAX];
+                for (k, out) in v.iter_mut().enumerate().take(n) {
+                    *out = w0 * corners[0].v[k] + w1 * corners[1].v[k] + w2 * corners[2].v[k];
                 }
-                self.write(at, out, z);
+                match program.fragment(&v, samplers) {
+                    Some(colour) => self.write(at, colour, z),
+                    None => self.stats.discarded += 1,
+                }
             }
         }
     }
@@ -539,6 +667,7 @@ impl Context {
             Blend::Alpha => colour[i] * alpha + old[i] * (1.0 - alpha),
             Blend::Premultiplied => colour[i] + old[i] * (1.0 - alpha),
             Blend::Add => colour[i] + old[i],
+            Blend::Factors(source, destination) => colour[i] * source.of(colour[i], old[i], alpha) + old[i] * destination.of(colour[i], old[i], alpha),
         };
         self.target.colour[at] = (channel(mix(0)) << 16) | (channel(mix(1)) << 8) | channel(mix(2));
         if self.depth_write {

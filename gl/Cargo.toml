@@ -6,3 +6,6 @@ description = "A software rasteriser with an OpenGL ES 2-like subset (K230): tri
 publish = false
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(gl1)"] }

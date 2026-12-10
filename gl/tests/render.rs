@@ -239,7 +239,11 @@ fn the_arithmetic_is_the_hosts() {
         assert!((math::cos(x) - x.cos()).abs() < 2e-6, "cos {x}");
         let y = i as f32 * 0.731 + 1e-3;
         assert!((math::sqrt(y) - y.sqrt()).abs() <= y.sqrt() * 2e-7, "sqrt {y}");
+        // gl-2's: relative error, over lengths squared from 1e-4 to 1e4.
+        let z = 1e-4 * 1.0093f32.powi(i);
+        assert!((math::inverse_sqrt(z) * z.sqrt() - 1.0).abs() < 1e-6, "inverse_sqrt {z}");
     }
+    assert_eq!((math::inverse_sqrt(0.0), math::inverse_sqrt(-1.0), math::inverse_sqrt(f32::NAN)), (0.0, 0.0, 0.0));
     assert_eq!(math::sqrt(0.0), 0.0);
     assert!(math::sqrt(-1.0).is_nan());
     assert_eq!((math::floor(-0.5), math::floor(0.5), math::ceil(0.5), math::ceil(-0.5)), (-1, 0, 1, 0));

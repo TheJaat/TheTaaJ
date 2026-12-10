@@ -19,6 +19,21 @@ pub fn sqrt(x: f32) -> f32 {
     y
 }
 
+/// 1 / sqrt(x), for making a vector one long once a pixel (gl-2): a
+/// first guess from the bits, then three Newton steps - no division,
+/// where `sqrt` has four. Within 1e-6 of 1/sqrt for the lengths a
+/// shader has (the host tests check it); 0 for 0 and below.
+pub fn inverse_sqrt(x: f32) -> f32 {
+    if !(x > 0.0) || x == f32::INFINITY {
+        return 0.0;
+    }
+    let mut y = f32::from_bits(0x5F37_59DF - (x.to_bits() >> 1));
+    for _ in 0..3 {
+        y *= 1.5 - 0.5 * x * y * y;
+    }
+    y
+}
+
 const PI: f32 = core::f32::consts::PI;
 
 /// The sine, the angle brought into [-pi/4, pi/4] and a polynomial.
@@ -63,10 +78,13 @@ fn round(x: f64) -> f64 {
 }
 
 /// Rounds towards minus infinity, as an i32 (pixel coordinates).
+// Saturating (gl-2): `x as i32` is i32::MAX for anything larger, and
+// one more overflowed - a debug build panicked on a vertex at 1e30
+// (render.rs's far_off_and_broken_coordinates_do_not_panic).
 pub fn floor(x: f32) -> i32 {
     let t = x as i32;
     if (t as f32) > x {
-        t - 1
+        t.saturating_sub(1)
     } else {
         t
     }
@@ -75,7 +93,7 @@ pub fn floor(x: f32) -> i32 {
 pub fn ceil(x: f32) -> i32 {
     let t = x as i32;
     if (t as f32) < x {
-        t + 1
+        t.saturating_add(1)
     } else {
         t
     }

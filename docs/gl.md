@@ -38,6 +38,28 @@ largest part of a GL implementation, and it is Mesa's. The fixed set
 draws what TheTaaJ's own programs need (3-D views, textured quads for a
 compositor's effects, sprites), with no compiler in the process.
 
+## Programs and GL ES 2's API (gl-2)
+
+- **`gl::program::Program`:** a vertex and a fragment shader written in
+  Rust (the fragment may `discard`), with their attributes' and
+  uniforms' names. `Context::draw_program` is the one pipeline; gl-1's
+  fixed shaders are a program too.
+- **`gl::es2::Gl`:** GL ES 2's calls one method each - buffers, attribute
+  arrays, textures and units, programs, uniforms by location, the enable
+  bits, glBlendFunc's factors, the viewport and scissor from the bottom
+  left, `glGetError` - so code written to GL ES 2 moves here call for
+  call, its shader sources swapped for a `Program`.
+- **`gldemo scene`** (`gl::scene`): per-pixel lighting, a texture, a
+  cut-out (discard) and a blended glass cube, through `es2` only.
+
+**Why Rust programs, not an interpreter of a GLSL subset:** the
+fragment shader runs once a pixel, and on a CPU it is most of a frame.
+Compiled with the program, it is inlined into the rasteriser's loop; an
+interpreter would decode it again for every pixel, ten to fifty times
+slower. No shader parser sits in the process, and nothing is thrown
+away: real GLSL comes with Mesa, next. Not a subset that is neither
+GLSL nor fast.
+
 ## The paths after it, in order
 
 ### 1. Mesa's llvmpipe: real OpenGL for ported programs
@@ -101,5 +123,8 @@ Vulkan).
 
 - `gldemo`: microseconds a frame for the cube at 320x240 (in
   `gui64-test`'s output; K230's journal entry has KVM's and TCG's).
+- `gldemo scene` (gl-2): the scene's milliseconds a frame (gui64-test's
+  output); on the host, `cargo run --release --example frame_cost
+  scene` (gl-2's journal entry: 5.3 ms at 320x240, 70 ns a fragment).
 - Next, when llvmpipe runs: the same scene in both, and glmark2's
   scores against Linux's llvmpipe on the same machine.

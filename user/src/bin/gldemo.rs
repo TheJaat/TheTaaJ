@@ -1,9 +1,13 @@
-//! gldemo (K230): the software rasteriser (`gl`) drawing a lit,
-//! textured cube that turns, into a window. `gldemo` runs until its
-//! window is closed; `gldemo FRAMES` draws that many and ends, saying
-//! how long a frame took - the numbers in K230's journal entry. All of
-//! it on the CPU: the same calls a GL ES 2 program makes, over
-//! `gl::Context`; the GPU's path is docs/gl.md.
+//! gldemo (K230): the software rasteriser (`gl`) drawing into a window.
+//! `gldemo` is a lit, textured cube that turns, over `gl::Context`'s
+//! fixed shaders; `gldemo scene` (gl-2) is `gl::scene`: a floor, three
+//! cubes lit per pixel, a cut-out grate and a glass cube, drawn only
+//! through GL ES 2's API (`gl::es2`) with a program of its own. Each
+//! runs until its window is closed, or `gldemo [scene] FRAMES` draws
+//! that many and ends, saying how long a frame took - the numbers in
+//! K230's journal entries. All of it on the CPU; the GPU's path is
+//! docs/gl.md. One program for both, not two: the second would carry
+//! the same `gl` again on every disk (APP_PROGRAMS).
 
 #![no_std]
 #![no_main]
@@ -16,7 +20,8 @@ use core::fmt::Write;
 
 use gfx::{Image, Rect};
 use gl::math::Mat4;
-use gl::{checkerboard, cube, Context, Cull, Filter, Primitive, Shader, Uniforms};
+use gl::scene::Scene;
+use gl::{checkerboard, cube, Context, Cull, Filter, Primitive, Shader, Uniforms, Vertex};
 use gui::protocol::Event;
 use taaj::eprintln;
 use taaj::window::{Window, MESSAGE};
@@ -38,8 +43,57 @@ macro_rules! log {
     }};
 }
 
+/// The cube of gl-1, drawn by `Context::draw`.
+struct Cube {
+    context: Context,
+    texture: gl::Texture,
+    vertices: alloc::vec::Vec<Vertex>,
+    projection: Mat4,
+}
+
+impl Cube {
+    fn new() -> Cube {
+        let mut context = Context::new(WIDTH, HEIGHT);
+        context.cull = Cull::Back;
+        let mut texture = checkerboard(32, 4, 0xFFFFFFFF, 0xFFB8B8B8);
+        texture.filter = Filter::Linear;
+        Cube { context, texture, vertices: cube(), projection: Mat4::perspective(0.9, WIDTH as f32 / HEIGHT as f32, 1.0, 20.0) }
+    }
+
+    fn frame(&mut self, frame: u64) {
+        let angle = frame as f32 * 0.03;
+        let model = Mat4::rotate_y(angle) * Mat4::rotate_x(angle * 0.7);
+        let uniforms = Uniforms { matrix: self.projection * Mat4::translate(0.0, 0.0, -5.0) * model, model, texture: Some(&self.texture), light: [0.4, 0.7, 1.0], ambient: 0.3, ..Uniforms::default() };
+        self.context.clear([0.06, 0.09, 0.16, 1.0], 1.0);
+        self.context.draw(Shader::Lit, &uniforms, Primitive::Triangles, &self.vertices, None);
+    }
+}
+
+enum Demo {
+    Cube(Cube),
+    Scene(Scene),
+}
+
+impl Demo {
+    fn frame(&mut self, frame: u64) {
+        match self {
+            Demo::Cube(cube) => cube.frame(frame),
+            Demo::Scene(scene) => scene.frame(frame),
+        }
+    }
+
+    fn context(&mut self) -> &mut Context {
+        match self {
+            Demo::Cube(cube) => &mut cube.context,
+            Demo::Scene(scene) => &mut scene.gl.context,
+        }
+    }
+}
+
 fn main() -> i64 {
-    let frames: Option<u64> = taaj::arguments().first().and_then(|n| n.parse().ok());
+    let arguments = taaj::arguments();
+    let scene = arguments.first().is_some_and(|a| a.as_str() == "scene");
+    let frames: Option<u64> = arguments.get(usize::from(scene)).and_then(|n| n.parse().ok());
     let mut window = match Window::open(b"gldemo", WIDTH, HEIGHT) {
         Ok(window) => window,
         Err(error) => {
@@ -48,23 +102,19 @@ fn main() -> i64 {
         }
     };
     let format = window.format();
-    let mut context = Context::new(WIDTH, HEIGHT);
-    context.cull = Cull::Back;
-    let mut texture = checkerboard(32, 4, 0xFFFFFFFF, 0xFFB8B8B8);
-    texture.filter = Filter::Linear;
-    let vertices = cube();
-    let projection = Mat4::perspective(0.9, WIDTH as f32 / HEIGHT as f32, 1.0, 20.0);
+    let (mut demo, what, name) = if scene {
+        (Demo::Scene(Scene::new(WIDTH, HEIGHT)), "a lit scene through GL ES 2's API", "scene: ")
+    } else {
+        (Demo::Cube(Cube::new()), "a lit, textured cube", "")
+    };
     let mut pixels = vec![0u32; (WIDTH * HEIGHT) as usize];
     let mut buffer = [0u8; MESSAGE];
-    log!("window {} open, {}x{}: a lit, textured cube, drawn on the CPU", window.id(), WIDTH, HEIGHT);
+    log!("window {} open, {}x{}: {what}, drawn on the CPU", window.id(), WIDTH, HEIGHT);
     let (mut frame, mut spent, mut started) = (0u64, 0u64, taaj::monotonic_ns());
     loop {
         let start = taaj::monotonic_ns();
-        let angle = frame as f32 * 0.03;
-        let model = Mat4::rotate_y(angle) * Mat4::rotate_x(angle * 0.7);
-        let uniforms = Uniforms { matrix: projection * Mat4::translate(0.0, 0.0, -5.0) * model, model, texture: Some(&texture), light: [0.4, 0.7, 1.0], ambient: 0.3, ..Uniforms::default() };
-        context.clear([0.06, 0.09, 0.16, 1.0], 1.0);
-        context.draw(Shader::Lit, &uniforms, Primitive::Triangles, &vertices, None);
+        demo.frame(frame);
+        let context = demo.context();
         context.target.copy_to(&mut pixels, WIDTH as usize, |r, g, b| format.pixel(r, g, b));
         let whole = Rect::new(0, 0, WIDTH, HEIGHT);
         if let Some(image) = Image::new(&pixels, WIDTH, HEIGHT, WIDTH as usize) {
@@ -78,12 +128,13 @@ fn main() -> i64 {
             let wall = taaj::monotonic_ns() - started;
             let stats = context.stats;
             log!(
-                "{frame} frames, {WIDTH}x{HEIGHT}: {} us a frame drawn, {} frames a second shown; {} triangles, {} culled, {} pixels written",
+                "{name}{frame} frames, {WIDTH}x{HEIGHT}: {} us a frame drawn, {} frames a second shown; {} triangles, {} culled, {} pixels written, {} discarded",
                 spent / 1000 / n,
                 n * 1_000_000_000 / wall.max(1),
                 stats.triangles,
                 stats.culled,
-                stats.written
+                stats.written,
+                stats.discarded
             );
             (spent, started) = (0, taaj::monotonic_ns());
             context.stats = Default::default();
