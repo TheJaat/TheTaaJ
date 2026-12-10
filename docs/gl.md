@@ -126,8 +126,7 @@ Vulkan).
 - `gldemo scene` (gl-2): the scene's milliseconds a frame (gui64-test's
   output); on the host, `cargo run --release --example frame_cost
   scene` (gl-2's journal entry: 5.3 ms at 320x240, 70 ns a fragment;
-  123 ms in TheTaaJ, whose programs are built soft float - the first
-  thing to change for speed, now that the kernel saves the FPU's
-  registers on a switch).
+  in TheTaaJ 123 ms while programs were soft float, **6.1 ms** since
+  hardfloat-1 built them hard float - the host's speed).
 - Next, when llvmpipe runs: the same scene in both, and glmark2's
   scores against Linux's llvmpipe on the same machine.
