@@ -15,6 +15,15 @@
 //!   - one record a page: its frame's number (8 bytes), the page sealed
 //!     (ChaCha20-Poly1305: encrypted, `PAGE` bytes), its tag (16).
 //!
+//! Version 3 (hibernate-key-1): the key from the keyring instead -
+//! keyd's HKDF-SHA256 of the ring's master key, the salt and the label
+//! LABEL (agreed with TheJat-WSL, mailbox 106 and their 20). The header
+//! says which (`Source`, byte 52) and the label's version (byte 53), and
+//! its tag covers both and the label itself: a keyring image changed to
+//! say "passphrase" fails its check, and one is never opened with a
+//! passphrase (`Header::opens_with`). Version 2 (a passphrase) still
+//! reads as before.
+//!
 //! The key is the user's passphrase through Argon2id with a fresh salt
 //! each image: nothing that opens it is on the disk (as K183's swap,
 //! whose key is never stored - but a hibernated machine's must be found
@@ -28,6 +37,30 @@
 pub const PAGE: usize = 4096;
 pub const MAGIC: [u8; 8] = *b"TAAJHIBR";
 pub const VERSION: u32 = 2;
+/// A keyring image's version (hibernate-key-1).
+pub const VERSION_KEYRING: u32 = 3;
+/// keyd's HKDF label for the hibernate key: HKDF's info is this, then
+/// the image's salt.
+pub const LABEL: &[u8] = b"taaj hibernate v1";
+pub const LABEL_VERSION: u8 = 1;
+
+/// Where the image's key comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Argon2id of a passphrase (version 2).
+    Passphrase,
+    /// keyd's HKDF of the ring's master key (version 3).
+    Keyring,
+}
+
+impl Source {
+    fn byte(self) -> u8 {
+        match self {
+            Source::Passphrase => 1,
+            Source::Keyring => 2,
+        }
+    }
+}
 /// The kernel's resume words in the header (kernel64::hibernate's
 /// header words 6 to 11).
 pub const RESUME_WORDS: usize = 6;
@@ -51,6 +84,9 @@ pub struct Header {
     pub passes: u32,
     pub count: u64,
     pub frames: u64,
+    /// Where its key comes from (hibernate-key-1): Keyring has no
+    /// Argon2id cost (`memory_kib`, `passes` 0).
+    pub source: Source,
 }
 
 /// What seals and opens (ChaCha20-Poly1305, keyed, in the program;
@@ -89,13 +125,38 @@ impl Header {
     fn body(&self) -> [u8; HEADER_USED] {
         let mut b = [0u8; HEADER_USED];
         b[..8].copy_from_slice(&MAGIC);
-        b[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        let version = if self.source == Source::Keyring { VERSION_KEYRING } else { VERSION };
+        b[8..12].copy_from_slice(&version.to_le_bytes());
         b[12..28].copy_from_slice(&self.salt);
         b[28..32].copy_from_slice(&self.memory_kib.to_le_bytes());
         b[32..36].copy_from_slice(&self.passes.to_le_bytes());
         b[36..44].copy_from_slice(&self.count.to_le_bytes());
         b[44..52].copy_from_slice(&self.frames.to_le_bytes());
+        if self.source == Source::Keyring {
+            b[52] = Source::Keyring.byte();
+            b[53] = LABEL_VERSION;
+        }
         b
+    }
+
+    /// What the header's tag and the resume words' cover: the body, and
+    /// for a keyring image the label too.
+    fn covered(&self) -> ([u8; HEADER_USED + LABEL.len()], usize) {
+        let mut a = [0u8; HEADER_USED + LABEL.len()];
+        a[..HEADER_USED].copy_from_slice(&self.body());
+        if self.source == Source::Keyring {
+            a[HEADER_USED..].copy_from_slice(LABEL);
+            (a, a.len())
+        } else {
+            (a, HEADER_USED)
+        }
+    }
+
+    /// Whether a key from `source` may open this image: only its own.
+    /// A keyring image is never opened with a passphrase (no downgrade),
+    /// nor a passphrase image with the keyring.
+    pub fn opens_with(&self, source: Source) -> bool {
+        self.source == source
     }
 
     /// The header's bytes, its tag in them (the sealer's key already
@@ -107,15 +168,16 @@ impl Header {
     /// `encode`, with the kernel's resume words sealed in it.
     pub fn encode_resume(&self, sealer: &impl Sealer, resume: &[u64; RESUME_WORDS]) -> [u8; HEADER] {
         let mut out = [0u8; HEADER];
-        let body = self.body();
-        out[..HEADER_USED].copy_from_slice(&body);
-        let tag = sealer.seal(&HEADER_NONCE, &body, &mut []);
+        let (covered, n) = self.covered();
+        let body = &covered[..n];
+        out[..HEADER_USED].copy_from_slice(&covered[..HEADER_USED]);
+        let tag = sealer.seal(&HEADER_NONCE, body, &mut []);
         out[HEADER_USED..HEADER_USED + TAG].copy_from_slice(&tag);
         let mut words = [0u8; RESUME_BYTES];
         for (bytes, word) in words.chunks_exact_mut(8).zip(resume) {
             bytes.copy_from_slice(&word.to_le_bytes());
         }
-        let tag = sealer.seal(&RESUME_NONCE, &body, &mut words);
+        let tag = sealer.seal(&RESUME_NONCE, body, &mut words);
         out[RESUME_AT..RESUME_AT + RESUME_BYTES].copy_from_slice(&words);
         out[RESUME_AT + RESUME_BYTES..RESUME_AT + RESUME_BYTES + TAG].copy_from_slice(&tag);
         out
@@ -126,7 +188,8 @@ impl Header {
     pub fn resume(&self, bytes: &[u8], sealer: &impl Sealer) -> Option<[u64; RESUME_WORDS]> {
         let mut words: [u8; RESUME_BYTES] = bytes.get(RESUME_AT..RESUME_AT + RESUME_BYTES)?.try_into().ok()?;
         let tag: [u8; TAG] = bytes.get(RESUME_AT + RESUME_BYTES..RESUME_AT + RESUME_BYTES + TAG)?.try_into().ok()?;
-        if !sealer.open(&RESUME_NONCE, &self.body(), &mut words, &tag) {
+        let (covered, n) = self.covered();
+        if !sealer.open(&RESUME_NONCE, &covered[..n], &mut words, &tag) {
             return None;
         }
         let mut out = [0u64; RESUME_WORDS];
@@ -142,17 +205,23 @@ impl Header {
         let b = bytes.get(..HEADER_USED)?;
         let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let long = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
-        if b[..8] != MAGIC || word(8) != VERSION {
+        let source = match (word(8), b[52], b[53]) {
+            (VERSION, _, _) => Source::Passphrase,
+            (VERSION_KEYRING, 2, LABEL_VERSION) => Source::Keyring,
+            _ => return None,
+        };
+        if b[..8] != MAGIC {
             return None;
         }
-        Some(Header { salt: b[12..28].try_into().unwrap(), memory_kib: word(28), passes: word(32), count: long(36), frames: long(44) })
+        Some(Header { salt: b[12..28].try_into().unwrap(), memory_kib: word(28), passes: word(32), count: long(36), frames: long(44), source })
     }
 
     /// Its tag checked with the key made from it: a wrong passphrase,
     /// or a header changed, says no here.
     pub fn verify(&self, bytes: &[u8], sealer: &impl Sealer) -> bool {
         let Some(tag) = bytes.get(HEADER_USED..HEADER_USED + TAG) else { return false };
-        sealer.open(&HEADER_NONCE, &self.body(), &mut [], tag.try_into().unwrap())
+        let (covered, n) = self.covered();
+        sealer.open(&HEADER_NONCE, &covered[..n], &mut [], tag.try_into().unwrap())
     }
 
     /// The file's whole length.
@@ -238,7 +307,7 @@ mod tests {
     }
 
     fn image_salted(key: u8, salt: [u8; 16], frames: &[u64]) -> (Header, Vec<u8>) {
-        let header = Header { salt, memory_kib: 8192, passes: 1, count: frames.len() as u64, frames: 1 << 16 };
+        let header = Header { salt, memory_kib: 8192, passes: 1, count: frames.len() as u64, frames: 1 << 16, source: Source::Passphrase };
         let mut file = header.encode(&Toy(key)).to_vec();
         for (i, &f) in frames.iter().enumerate() {
             let page = [f as u8; PAGE];
@@ -310,6 +379,36 @@ mod tests {
     }
 
     #[test]
+    fn a_keyring_image_says_so_and_is_never_opened_with_a_passphrase() {
+        let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::Keyring };
+        let words = [9, 8, 7, 6, 5, 4];
+        let bytes = header.encode_resume(&Toy(5), &words);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), VERSION_KEYRING);
+        assert_eq!((bytes[52], bytes[53]), (2, LABEL_VERSION));
+        let read = Header::peek(&bytes).unwrap();
+        assert_eq!(read, header);
+        assert!(read.verify(&bytes, &Toy(5)) && read.resume(&bytes, &Toy(5)) == Some(words));
+        assert!(read.opens_with(Source::Keyring) && !read.opens_with(Source::Passphrase), "no downgrade");
+        // The source byte changed to "passphrase": not read as version 3,
+        // and as a whole changed header (version 2 too), its tag fails.
+        let mut down = bytes;
+        down[52] = 1;
+        assert_eq!(Header::peek(&down), None);
+        down[8] = 2;
+        let as_v2 = Header::peek(&down).unwrap();
+        assert_eq!(as_v2.source, Source::Passphrase);
+        assert!(!as_v2.verify(&down, &Toy(5)), "the tag covered the source and the label");
+        // An unknown label version is not an image this reads.
+        let mut later = bytes;
+        later[53] = 2;
+        assert_eq!(Header::peek(&later), None);
+        // The label is covered: the same body sealed without it differs.
+        let passphrase = Header { source: Source::Passphrase, ..header };
+        assert_ne!(passphrase.encode(&Toy(5))[HEADER_USED..HEADER_USED + TAG], bytes[HEADER_USED..HEADER_USED + TAG]);
+        assert!(passphrase.opens_with(Source::Passphrase) && !passphrase.opens_with(Source::Keyring));
+    }
+
+    #[test]
     fn the_resume_words_are_sealed_in_the_header() {
         let (header, _) = image(7, &[300, 301]);
         let words = [1, 2, 3, u64::MAX, 5, 6];
@@ -328,7 +427,7 @@ mod tests {
 
     #[test]
     fn frames_must_be_in_order_and_in_the_machine() {
-        let header = Header { salt: [0; 16], memory_kib: 8, passes: 1, count: 2, frames: 1000 };
+        let header = Header { salt: [0; 16], memory_kib: 8, passes: 1, count: 2, frames: 1000, source: Source::Passphrase };
         let mut r = [0u8; RECORD];
         seal_record(&header, 1, 500, &[0; PAGE], &Toy(1), &mut r);
         assert_eq!(open_record(1, &header, &mut r.clone(), &Toy(1), Some(500)), Err(Bad::Frame));

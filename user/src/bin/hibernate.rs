@@ -133,7 +133,7 @@ fn image(files: &taaj::files::Files, passphrase: &str) -> i64 {
         eprintln!("hibernate: no random numbers for the salt");
         return 1;
     }
-    let header = Header { salt, memory_kib: MEMORY_KIB, passes: PASSES, count, frames };
+    let header = Header { salt, memory_kib: MEMORY_KIB, passes: PASSES, count, frames, source: hibernate::Source::Passphrase };
     let mut resume = [0u64; hibernate::RESUME_WORDS];
     resume.copy_from_slice(&words[6..6 + hibernate::RESUME_WORDS]);
     let Some(key) = key(passphrase, &header) else {
@@ -188,6 +188,12 @@ fn open(files: &taaj::files::Files, passphrase: &str) -> Result<(Header, Key, al
         println!("hibernate: no image in /{FILE}");
         return Err(1);
     };
+    // A keyring image (version 3, hibernate-key-1) is never opened with
+    // a passphrase: no downgrade.
+    if !header.opens_with(hibernate::Source::Passphrase) {
+        println!("hibernate: /{FILE} is sealed with the keyring's key, not a passphrase - it opens only after login");
+        return Err(1);
+    }
     let Some(key) = key(passphrase, &header) else { return Err(1) };
     if !header.verify(&first, &key) {
         println!("hibernate: /{FILE}: the passphrase is not the image's, or its header was changed");
