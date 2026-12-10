@@ -6,7 +6,7 @@
 
 From term-19's "Not done", the next most visible leftover (the coordinator's order: my journals' leftovers, most user-visible first).
 
-term-19 wraps the text again when the window's width changes, but not while a full-screen program (`edit`, a pager) has the alternate screen. The main screen set aside was left as it was. When the program ended, it came back cut at the new width, its long lines' ends hidden: what term-19 fixed for every other resize.
+term-19 wraps the text again when the window's width changes, but not while a full-screen program has the alternate screen. No program of TheTaaJ's own uses it yet (`edit` is a window of its own), but ported ones will (`vi`, `less`: J48). The main screen set aside was left as it was. When the program ended, it came back cut at the new width, its long lines' ends hidden: what term-19 fixed for every other resize.
 
 ## What it is
 
@@ -30,7 +30,7 @@ None in the code that was there. This item was left not done by term-19.
   - set aside again and widened to 40: joined again.
   - The test fails if `leave_alternate` only takes the new size (checked).
 - `term` built for x86_64 and AArch64, with no warnings.
-- Boot tests: for the night (`gui-test`, `edit64-test`: edit uses the alternate screen).
+- **No boot test exercises it:** no program on the test disks uses the alternate screen. The host test is the proof. Boot tests: for the night (`gui-test`, unchanged behaviour otherwise).
 
 ## Not done
 
@@ -50,4 +50,4 @@ Nothing of this item.
   - set aside again and widened to 40: joined again.
   - The test fails if `leave_alternate` only takes the new size (checked).
 - `term` built for x86_64 and AArch64, with no warnings.
-- Boot tests: for the night (`gui-test`, `edit64-test`: edit uses the alternate screen).
+- **No boot test exercises it:** no program on the test disks uses the alternate screen. The host test is the proof. Boot tests: for the night (`gui-test`, unchanged behaviour otherwise).
