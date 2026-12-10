@@ -30,7 +30,7 @@ Signing is secret-key code. A verifier handles public values; a signer handles t
   - It reads PKCS #8 (RFC 5208 and 5958) holding an EC key (RFC 5915) or Ed25519 (RFC 8410), or SEC 1's ECPrivateKey alone.
   - Strictly: x509's DER rules, P-256 only, the scalar 32 bytes in 1 to n - 1, a public key if given equal to d G, nothing after.
   - Errors: `Malformed`, `Unsupported`, `BadKey`.
-- **`tlsserve PORT COUNT KEY CERTIFICATE...`** (on every disk; its manifest: the ordinary `net`, the files to read): a page over TLS 1.3 from the machine, with the audited suite, as `tlsget` uses for real secrets.
+- **`tlsserve PORT COUNT KEY CERTIFICATE...`** (on the TLS tests' disks; its manifest: the ordinary `net`, the files to read): a page over TLS 1.3 from the machine, with the audited suite, as `tlsget` uses for real secrets.
 - **The test files** (`make-certs.sh keys`): the existing test keys as DER, made from their PEM files - PKCS #8 for the ECDSA, Ed25519 and RSA leaves and SEC 1 with and without the public key.
 - **tls64-test and aarch64-tls-test**: the machine runs `tlsserve` with the ECDSA chain. The host's `openssl s_client`, through a forwarded port and trusting only the ECDSA root, checks the chain, the name and the CertificateVerify, and gets the page. Then tls-2's `tlsget` checks as before.
 
@@ -60,6 +60,13 @@ Signing is secret-key code. A verifier handles public values; a signer handles t
 - **Evidence.** The first files called `*.key.der` were 121 bytes, the same for both "formats"; `openssl asn1parse` showed both were ECPrivateKey.
 - **Cause.** OpenSSL writes an EC key's DER in its traditional (SEC 1) form unless asked for PKCS #8.
 - **Fix.** `openssl pkcs8 -topk8 -nocrypt` for the PKCS #8 files, named `*.pk8.der`; SEC 1 named `*.sec1.der`. `make-certs.sh keys` makes them.
+
+### 3. tlsserve on every test disk left one under the minimum free space
+
+- **Evidence.** tls64-test's first run stopped before booting: "FAIL: disk-room: build/tls64.log.disk has 173 blocks free of 3072 (692 KiB) after its files".
+- **Cause.** `tlsserve` (241 KB) was in `DISK_PROGRAMS`, so it went on every test disk. The 12 MiB ones were left under `TEST_DISK_MIN_FREE` (192 blocks), and every test using one would have stopped the same way.
+- **Fix.** `tlsserve` is put only on the two TLS tests' disks, which are now the boot tests' size (16 MiB, `BOOT_TEST_DISK_BLOCKS`). Every other disk is as before.
+- **Proof.** The tests in the testing note, rerun.
 
 ## How I checked it
 
