@@ -44,7 +44,7 @@ pub use dev::DevStore;
 pub use disk::DiskStore;
 pub use fat::FatStore;
 pub use proc::ProcStore;
-pub use nodes::{NodeId, Nodes};
+pub use nodes::{NodeId, Nodes, Opened};
 pub use packages::PackageStore;
 pub use ram::RamStore;
 

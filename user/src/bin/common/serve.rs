@@ -14,7 +14,7 @@ use fileserver::mapcache::MapCache;
 use fileserver::nodes::{NodeId, ROOT, ROOT_READ_ONLY};
 use fileserver::protocol::{self, Request, Status, MESSAGE_MAX};
 use fileserver::watch::{self, Change, What};
-use fileserver::{Nodes, Store, Stream};
+use fileserver::{Nodes, Opened, Store, Stream};
 use taaj::{println, Error, Handle};
 
 /// A READ_INTO: the file's bytes, straight into the memory object the
@@ -71,6 +71,9 @@ const STREAM_TURN: usize = 64;
 /// its group to be served - at most this many - and then for one commit
 /// instead of its own.
 const GROUP_MAX: usize = 32;
+/// The longest a file made by OPEN waits for its commit, if no request
+/// commits it first (smallfiles-3): two ticks, 10 to 20 ms.
+const DEFER_TICKS: u64 = 2;
 
 /// An answer kept until its group's commit is on the disk.
 struct Answer {
@@ -316,6 +319,11 @@ struct Service<'a, S: Store> {
     name: &'a str,
     /// Where each request's time goes, if asked (smallfiles-2).
     times: Times,
+    /// Whether this group's changes must be on the disk before its
+    /// answers go (smallfiles-3): every change but an OPEN that only made
+    /// an empty file - and every request on an open file's channel, which
+    /// is how `fsync` asks for what is held to be committed.
+    must_commit: bool,
     store: &'a mut S,
     nodes: Nodes,
     /// The root open to change: requests on it may change files.
@@ -521,6 +529,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
     let mut service = Service {
         name,
         times,
+        must_commit: false,
         store,
         nodes,
         requests,
@@ -609,6 +618,9 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
     }
     let mut answers: Vec<Answer> = Vec::new();
     let mut keys = [0u64; 1];
+    // Files made by OPEN and not yet committed (smallfiles-3): by when
+    // they are, if no request commits them first.
+    let mut deferred: Option<u64> = None;
     loop {
         service.times.start();
         send_inputs(service.store, &mut service.streams, &mut service.message);
@@ -620,9 +632,22 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         // (The top of the loop is counted to the request before.)
         service.times.lap(TOP);
         service.times.done(name);
-        let mut from = match taaj::port_wait(port, &mut keys, None) {
+        let mut from = match taaj::port_wait(port, &mut keys, deferred) {
             Ok(Some(_)) => keys[0],
-            Ok(None) => continue,
+            Ok(None) => {
+                // No request in time to carry the files made: committed
+                // now, on their own.
+                if deferred.take().is_some() {
+                    if let Err(status) = service.store.commit_held() {
+                        println!("[{name}] cannot write the disk: {}; files made and answered are lost, and ending", status.describe());
+                        return 3;
+                    }
+                    let changes = service.nodes.take_changes();
+                    service.maps.seen = 0;
+                    tell_watchers(&mut service.watchers, &changes, service.hold.as_ref());
+                }
+                continue;
+            }
             Err(error) => {
                 println!("[{name}] cannot wait: {error:?}");
                 return 2;
@@ -632,6 +657,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
 
         // The group: this request, and every one already waiting.
         service.store.hold();
+        service.must_commit = false;
         let mut stall = None;
         let mut end = None;
         let mut served = 0;
@@ -654,7 +680,9 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
             // held there is no commit to share: answered now, without the
             // look - a system call, 17 us under KVM (smallfiles-2). The
             // next ones are the next group's, served as soon.
-            if !service.store.holds_changes() {
+            // (Nor while only files made are held: they are not
+            // committed now - smallfiles-3.)
+            if !service.must_commit || !service.store.holds_changes() {
                 break;
             }
             let more = taaj::port_wait(port, &mut keys, Some(taaj::ticks()));
@@ -666,6 +694,26 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         }
         // (A group of more than one: the steps after it are counted to
         // its last request.)
+
+        // Only files made, empty, by OPEN (smallfiles-3): answered now,
+        // committed with the next change, at the next request on an open
+        // file, or when DEFER_TICKS have passed - POSIX promises no more
+        // of a file made until fsync, and Linux keeps no more without one.
+        // A crash before loses an empty file nobody wrote to.
+        if !service.must_commit && service.store.holds_changes() && stall.is_none() && end.is_none() {
+            service.times.lap(COMMIT);
+            for answer in answers.drain(..) {
+                answer.send();
+            }
+            service.times.lap(SEND);
+            // The watches are told once it is on the disk; the MAP cache
+            // forgets what changed now.
+            service.maps.forget_changed(&service.nodes);
+            deferred.get_or_insert(taaj::ticks() + DEFER_TICKS);
+            service.times.lap(UPKEEP);
+            continue;
+        }
+        deferred = None;
 
         // On the disk, then answered.
         let committed = service.store.commit_held();
@@ -720,6 +768,7 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
     service.nodes.watching = !service.watchers.is_empty() || !service.maps.cache.is_empty();
     match key & KIND {
         STREAM => {
+            service.must_commit = true;
             if let Some(index) = service.streams.iter().position(|open| open.id == key & !KIND) {
                 if take_from(service.store, &mut service.nodes, &mut service.streams, index, &mut service.message) {
                     bind(service.streams[index].channel, key);
@@ -742,6 +791,11 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
             None => return Served::Nothing,
         },
     };
+    // A request on an open file's channel - a write, `fsync`'s STAT, or
+    // its last handle closed: what is held goes to the disk first.
+    if from >= 2 {
+        service.must_commit = true;
+    }
     let served = serve_request(service, channel, from);
     service.times.lap(SERVE);
     // Served, and the service lived: no request in the record (K148).
@@ -787,6 +841,19 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         Err(_) => CLOSED,
     };
     times.lap(RECEIVE);
+    // A request on a root that may change something is committed before
+    // it is answered; one that only reads is not, and an OPEN is judged
+    // by what it did (below).
+    if let Ok((n, _)) = received {
+        let reads = n > 0
+            && matches!(
+                message[0],
+                protocol::STAT | protocol::READ | protocol::LIST | protocol::READLINK | protocol::ATTRS | protocol::ATTR_READ | protocol::ACCESS | protocol::MAP | protocol::READ_INTO | protocol::WATCH | protocol::OPEN
+            );
+        if !reads {
+            service.must_commit = true;
+        }
+    }
     let (n, count) = match received {
         Ok(received) => received,
         // The service lives as long as its first channel has a sender;
@@ -874,6 +941,10 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     }
     if count == 2 && message[0] == protocol::OPEN {
         let (length, opened) = nodes.open(store, node, &message[..n], reply);
+        // A file emptied is a change to what was there: committed first.
+        if nodes.last_opened == Opened::Emptied {
+            service.must_commit = true;
+        }
         match opened {
             Some(opened) => {
                 let id = next_id();

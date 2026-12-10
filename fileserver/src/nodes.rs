@@ -111,6 +111,22 @@ pub struct Nodes {
     /// the store, while nobody watches.
     pub watching: bool,
     changes: Vec<Change>,
+    /// What the last OPEN changed in the store (smallfiles-3): the
+    /// service may answer an OPEN that only made an empty file before
+    /// that is committed - not one that emptied a file.
+    pub last_opened: Opened,
+}
+
+/// What an OPEN changed in the store (`Nodes::last_opened`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    /// Nothing changed in the store: what was opened was there and is
+    /// as it was, or the OPEN was refused before it changed anything.
+    Unchanged,
+    /// An empty file made, where there was nothing (CREATE).
+    Made,
+    /// A file emptied (TRUNCATE).
+    Emptied,
 }
 
 impl Nodes {
@@ -118,7 +134,7 @@ impl Nodes {
     /// whatever a service that stopped left in REMOVED, removed.
     pub fn new(store: &mut impl Store) -> Nodes {
         let root = |access| Some(Node { path: String::new(), kind: Kind::Directory, access, may_touch: access == Access::ReadWrite, removed: false, gone: false });
-        let nodes = Nodes { slots: alloc::vec![root(Access::ReadWrite), root(Access::ReadOnly)], next_removed: 0, watching: false, changes: Vec::new() };
+        let nodes = Nodes { slots: alloc::vec![root(Access::ReadWrite), root(Access::ReadOnly)], next_removed: 0, watching: false, changes: Vec::new(), last_opened: Opened::Unchanged };
         let mut left: Vec<String> = Vec::new();
         let _ = store.list(REMOVED, 0, &mut |name, _, _| {
             left.push(format!("{REMOVED}/{name}"));
@@ -308,6 +324,7 @@ impl Nodes {
     }
 
     fn opened(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], out: &mut [u8]) -> Result<(usize, NodeId), Status> {
+        self.last_opened = Opened::Unchanged;
         let request = Request::decode(message).filter(|request| request.op == protocol::OPEN).ok_or(Status::BadRequest)?;
         let flags = request.number;
         if flags & !open::ALL != 0 {
@@ -333,6 +350,7 @@ impl Nodes {
             Ok((Kind::File, _)) if flags & open::DIRECTORY != 0 => return Err(Status::NotDirectory),
             Ok((Kind::File, _)) if writes && flags & open::TRUNCATE != 0 => {
                 store.truncate(&path, 0)?;
+                self.last_opened = Opened::Emptied;
                 if self.watching {
                     self.changes.push(Change::new(What::Changed, &path));
                 }
@@ -342,6 +360,7 @@ impl Nodes {
             Err(Status::NotFound) if flags & open::CREATE != 0 && flags & open::DIRECTORY == 0 => {
                 // Adding nothing to a file that is not there makes it.
                 store.write(&path, protocol::APPEND, &[])?;
+                self.last_opened = Opened::Made;
                 if self.watching {
                     self.changes.push(Change::new(What::Made, &path));
                 }
@@ -1130,5 +1149,129 @@ mod tests {
         );
         assert!(nodes.take_changes().is_empty(), "taken");
     }
-}
 
+    // smallfiles-3: the file service answers an OPEN that only made an
+    // empty file before committing it, and commits it with the next
+    // change, the next request on an open file, or soon after. These
+    // drive the same steps through Nodes on a TaajFS store: `hold`, the
+    // requests, then `commit_held` - or a power cut instead (the store
+    // mounted again from its device: what was not committed is gone).
+
+    /// The store after a power cut: mounted again from what its device
+    /// holds - checked clean first.
+    fn after_power_cut(store: DiskStore<MemDevice>) -> DiskStore<MemDevice> {
+        let mut device = store.into_device();
+        let report = taajfs::check::check(&mut device).expect("a volume");
+        assert!(report.is_clean(), "nothing corrupt: {:?}", report.problems);
+        DiskStore::mount(device).unwrap()
+    }
+
+    const MAKE: u64 = open::WRITE | open::CREATE;
+
+    #[test]
+    fn an_open_says_what_it_changed() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        open_node(&mut nodes, &mut store, ROOT, "new", MAKE).unwrap();
+        assert_eq!(nodes.last_opened, Opened::Made, "made where there was nothing");
+        open_node(&mut nodes, &mut store, ROOT, "new", MAKE).unwrap();
+        assert_eq!(nodes.last_opened, Opened::Unchanged, "there already: as it was");
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "full", b"bytes"), Status::Ok);
+        open_node(&mut nodes, &mut store, ROOT, "full", MAKE | open::TRUNCATE).unwrap();
+        assert_eq!(nodes.last_opened, Opened::Emptied, "a file emptied is not a file made");
+        open_node(&mut nodes, &mut store, ROOT, "fresh", MAKE | open::TRUNCATE).unwrap();
+        assert_eq!(nodes.last_opened, Opened::Made, "nothing there to empty: made");
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "new", MAKE | open::EXCLUSIVE), Err(Status::Exists));
+        assert_eq!(nodes.last_opened, Opened::Unchanged, "refused: nothing changed");
+        open_node(&mut nodes, &mut store, ROOT, "", open::DIRECTORY).unwrap();
+        assert_eq!(nodes.last_opened, Opened::Unchanged);
+    }
+
+    #[test]
+    fn a_file_made_and_not_yet_committed_is_there_for_everyone() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        store.hold();
+        let made = open_node(&mut nodes, &mut store, ROOT, "a", MAKE).unwrap();
+        assert!(store.holds_changes(), "held, not committed");
+        // Looked up, by name and through the file.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::STAT, "a", protocol::STAT_FOLLOW, &[]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, made, protocol::STAT, "", 0, &[]).0, Status::Ok);
+        assert!(listed(&mut nodes, &mut store, ROOT, "").contains(&String::from("a")));
+        // A second client making the same name: there already.
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "a", MAKE | open::EXCLUSIVE), Err(Status::Exists));
+        let second = open_node(&mut nodes, &mut store, ROOT, "a", MAKE).unwrap();
+        assert_eq!(nodes.last_opened, Opened::Unchanged, "the same file, not a second one");
+        // Written by the second, read by the first: one file.
+        assert_eq!(write(&mut nodes, &mut store, second, "", b"one file"), Status::Ok);
+        assert_eq!(read(&mut nodes, &mut store, made, ""), Ok(b"one file".to_vec()));
+        store.commit_held().unwrap();
+        let mut store = after_power_cut(store);
+        let mut data = [0u8; 16];
+        assert_eq!(store.read("a", 0, &mut data), Ok(8), "made and written: one commit, all of it");
+    }
+
+    #[test]
+    fn a_file_made_then_renamed_or_removed_before_its_commit() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        store.hold();
+        let renamed = open_node(&mut nodes, &mut store, ROOT, "first", MAKE).unwrap();
+        let removed = open_node(&mut nodes, &mut store, ROOT, "gone", MAKE).unwrap();
+        // A rename and a removal are changes: in the real service their
+        // group commits, and the files made go with it.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::RENAME, "first", 0, b"second").0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "gone", 0, &[]).0, Status::Ok);
+        // The open files follow: the renamed one by its new name; the
+        // removed one still reads, as on Unix.
+        assert_eq!(write(&mut nodes, &mut store, renamed, "", b"moved"), Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, removed, "", b"unnamed"), Status::Ok);
+        assert_eq!(read(&mut nodes, &mut store, removed, ""), Ok(b"unnamed".to_vec()));
+        store.commit_held().unwrap();
+        let mut store = after_power_cut(store);
+        let mut data = [0u8; 16];
+        assert_eq!(store.read("second", 0, &mut data), Ok(5));
+        assert_eq!(store.stat("first"), Err(Status::NotFound));
+        assert_eq!(store.stat("gone"), Err(Status::NotFound));
+    }
+
+    #[test]
+    fn a_power_cut_loses_only_what_was_never_promised() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "kept", b"before"), Status::Ok);
+        // 1. Made and answered, never written, the power cut before the
+        //    commit: the empty file may be gone - and is. POSIX promises
+        //    nothing of it before fsync; nothing else is touched.
+        store.hold();
+        open_node(&mut nodes, &mut store, ROOT, "empty", MAKE).unwrap();
+        let mut store = after_power_cut(store);
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(store.stat("empty"), Err(Status::NotFound), "never promised: gone");
+        let mut data = [0u8; 16];
+        assert_eq!(store.read("kept", 0, &mut data), Ok(6), "what was committed is there");
+        // 2. Made, then written: the write's answer comes after the
+        //    commit, which carries the file made - both there.
+        store.hold();
+        let file = open_node(&mut nodes, &mut store, ROOT, "written", MAKE).unwrap();
+        assert_eq!(write(&mut nodes, &mut store, file, "", b"promised"), Status::Ok);
+        store.commit_held().unwrap();
+        // 3. fsync's request on the file (a STAT on its channel) commits
+        //    a file made and not written.
+        store.hold();
+        let synced = open_node(&mut nodes, &mut store, ROOT, "synced", MAKE).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, synced, protocol::STAT, "", 0, &[]).0, Status::Ok);
+        store.commit_held().unwrap();
+        // 4. Made and written, the power cut before that commit: the
+        //    write was never answered - the file may be gone; nothing
+        //    is half there.
+        store.hold();
+        let lost = open_node(&mut nodes, &mut store, ROOT, "unanswered", MAKE).unwrap();
+        assert_eq!(write(&mut nodes, &mut store, lost, "", b"not yet"), Status::Ok);
+        let mut store = after_power_cut(store);
+        assert_eq!(store.read("written", 0, &mut data), Ok(8), "answered after its commit: there");
+        assert_eq!(store.stat("synced"), Ok((Kind::File, 0)), "fsynced: there, empty");
+        assert_eq!(store.stat("unanswered"), Err(Status::NotFound), "never answered: gone, whole");
+        assert_eq!(store.read("kept", 0, &mut data), Ok(6));
+    }
+}
