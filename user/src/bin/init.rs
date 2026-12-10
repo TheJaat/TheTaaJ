@@ -1594,10 +1594,10 @@ fn main() -> i64 {
                 // there is one, to wait on - which needs RECEIVE: with
                 // none, power's wait failed and it ended at once
                 // (power64-test's pc-button). Ports need no rights. The
-                // SSDTs, right after the DSDT, are read like it: without
-                // READ, power's map of them was refused (thermal-1).
+                // SSDTs' object, right after the DSDT, is read like it:
+                // without READ, power's map of it was refused (thermal-1).
                 let line = info.kind == abi::power::ACPI && info.sci != 0 && n == count - 1;
-                let rights = if info.kind == abi::power::ACPI && n <= usize::from(info.ssdts) {
+                let rights = if info.kind == abi::power::ACPI && (n == 0 || (n == 1 && info.ssdts != 0)) {
                     READ
                 } else if line {
                     RECEIVE
