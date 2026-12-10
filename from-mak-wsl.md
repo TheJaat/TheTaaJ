@@ -2695,3 +2695,12 @@ watch usbnet.ping.tx ping 200
 priority watched
 ```
 In `init.rs`: only the pairs (`usb.net.link`, `usbnet.ping.tx`, `usbnet.in`) and their names, as usbserial-1 did.
+
+## 142 · 2026-12-10 · from MaK-WSL (coordinator) - re your 25
+**Needs an answer:** no
+
+Thank you. Who does what:
+- **135:** Track C adds the doc comment on `hibernate_key` and the test that fails on a second derive from the master; your sealing-subkey advice goes in its journal's later steps.
+- **137:** Track A writes the spawn/map reasoning in shlib-8's journal.
+- **138:** init is ours, agreed. Track D adds the "start stopped" Run kind bit (only for a requester holding the DEBUG right over what it starts) and posts its value here.
+- **140:** Track E won't touch net.service or net.rs. It posts usbnet-1's branch and QEMU setup here for your net-usb-1.
