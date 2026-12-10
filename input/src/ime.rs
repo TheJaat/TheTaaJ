@@ -165,6 +165,11 @@ pub fn key_of(bytes: &[u8]) -> Option<Key> {
         [0x1b, b'[', b'3', b'~'] => Key::Delete,
         [0x1b, b'[', b'5', b'~'] => Key::PageUp,
         [0x1b, b'[', b'6', b'~'] => Key::PageDown,
+        // F1-F12, as `terminal_bytes` sends them (`FUNCTION_KEYS`).
+        [0x1b, b'[', _, _, b'~'] => match crate::FUNCTION_KEYS.iter().position(|keys| *keys == bytes) {
+            Some(n) => Key::Function(n as u8 + 1),
+            None => Key::Unknown(b'['),
+        },
         [c] if c.is_ascii_control() => Key::Unknown(*c),
         [0x1b, next, ..] => Key::Unknown(*next),
         _ => match core::str::from_utf8(bytes).ok().map(|text| (text.chars().next(), text.chars().count())) {
@@ -469,8 +474,11 @@ impl Ime {
             // Space or Enter: the kana (a dictionary would offer kanji
             // here - a later step).
             Key::Char(' ') | Key::Enter => self.commit_kana(false, ""),
-            // Ctrl+K: the composition in katakana.
-            Key::Unknown(0x0b) => self.commit_kana(true, ""),
+            // Ctrl+K or F7 (Windows' IME key for it): the composition in
+            // katakana. Only while composing - with nothing typed both
+            // passed above, so Ctrl+K still reaches the shell (kill to the
+            // end of the line) and F7 the window.
+            Key::Unknown(0x0b) | Key::Function(7) => self.commit_kana(true, ""),
             Key::Backspace => {
                 self.count -= 1;
                 if self.count == 0 {
@@ -864,6 +872,7 @@ const PHRASES: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{terminal_bytes, KeyEvent};
 
     fn typed(ime: &mut Ime, text: &str) -> Outcome {
         let mut last = Outcome::Pass;
@@ -1020,7 +1029,6 @@ mod tests {
 
     #[test]
     fn a_windows_key_bytes_are_read_as_the_key_they_are() {
-        use crate::{terminal_bytes, KeyEvent};
         // Every key the display sends bytes for comes back as itself.
         let keys = [Key::Enter, Key::Backspace, Key::Tab, Key::Escape, Key::Up, Key::Down, Key::Right, Key::Left, Key::Home, Key::End, Key::Insert, Key::Delete, Key::PageUp, Key::PageDown, Key::Char('a'), Key::Char(' '), Key::Char('~'), Key::Char('ü'), Key::Char('€')];
         for key in keys {
@@ -1041,6 +1049,12 @@ mod tests {
                 assert!(key_of(bytes.as_bytes()).is_some_and(is_command), "{key:?} {control}");
             }
         }
+        for n in 1..=12 {
+            let bytes = terminal_bytes(KeyEvent { key: Key::Function(n), pressed: true }, false, false).unwrap();
+            assert_eq!(key_of(bytes.as_bytes()), Some(Key::Function(n)));
+        }
+        // A sequence of that shape that is no key here: no text either.
+        assert_eq!(key_of(b"\x1b[16~"), Some(Key::Unknown(b'[')));
         let alt_b = terminal_bytes(KeyEvent { key: Key::Char('b'), pressed: true }, false, true).unwrap();
         assert_eq!(key_of(alt_b.as_bytes()), Some(Key::Unknown(b'b')));
         let ctrl_k = terminal_bytes(KeyEvent { key: Key::Char('k'), pressed: true }, true, false).unwrap();
@@ -1107,6 +1121,17 @@ mod tests {
         typed(&mut ime, "ko-hi-");
         assert_eq!(ime.key(Key::Unknown(0x0b)), Outcome::Commit { composing: false });
         assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "コーヒー");
+        // F7, the Windows IME's key, the same - and both, with nothing
+        // composed, are the window's: Ctrl+K kills to the end of the line
+        // in the shell.
+        typed(&mut ime, "tesuto");
+        assert_eq!(ime.key(Key::Function(7)), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "テスト");
+        assert_eq!(ime.key(Key::Function(7)), Outcome::Pass);
+        assert_eq!(ime.key(Key::Unknown(0x0b)), Outcome::Pass);
+        // As the window's bytes: F7 is ESC [ 18 ~, and is F7.
+        let f7 = terminal_bytes(KeyEvent { key: Key::Function(7), pressed: true }, false, false).unwrap();
+        assert_eq!(key_of(f7.as_bytes()), Some(Key::Function(7)));
         // Japanese punctuation, after the kana and alone.
         typed(&mut ime, "desu");
         assert_eq!(ime.key(Key::Char('.')), Outcome::Commit { composing: false });

@@ -5,7 +5,7 @@
 //! layout, `ime hangul &` (or `ime korean`), each key a jamo, the
 //! syllables committed as they are finished; or (ime-4) Japanese kana
 //! typed in romaji, `ime kana &` (or `ime japanese`), committed in
-//! hiragana, or katakana with Ctrl+K. `ime pinyin &` starts it: its window tells the
+//! hiragana, or katakana with F7 or Ctrl+K. `ime pinyin &` starts it: its window tells the
 //! display it is the input method (`Request::InputMethod`), and is put
 //! away until Ctrl+Space turns it on. While on, the keys meant for the
 //! window with the focus come here; the letters are composed, shown in
@@ -87,7 +87,7 @@ impl Composer {
         // Kana (ime-4): the kana as typed above, and what commits them.
         let kana = self.ime.method() == Method::Kana;
         if kana && !composition.is_empty() {
-            let _ = write!(line, "space or Enter: {}   Ctrl+K: katakana", self.ime.preview());
+            let _ = write!(line, "space or Enter: {}   F7 or Ctrl+K: katakana", self.ime.preview());
         }
         let mut surface = self.window.surface();
         surface.fill(bounds, theme.panel);
