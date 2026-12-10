@@ -231,7 +231,8 @@ impl ServerKey {
         }
     }
 
-    fn wipe(&mut self) {
+    /// Overwrites the key with zeros.
+    pub fn wipe(&mut self) {
         match self {
             ServerKey::Ed25519(key) | ServerKey::EcdsaP256(key) => keys::wipe(key),
         }
