@@ -53,4 +53,4 @@ So files are found by a program of its own, as GNOME's Files search and Windows'
     - files found by their own names: "pics" finds the directory, not what is in it, and ".txt" finds both, nearest first;
     - what opens what: a directory, PNG and JPEG (any case), WAV, HTML, a text, `/.png`, and `Makefile`.
   - `make user64`: `search` builds.
-- **For the night:** no boot step yet. Its natural place is the last of gui-test, after desktop-12's Enter-to-start step: `search readme`, Enter, and `[search] opened ... with edit`. It opens one more window, so it must come after every check that counts windows by number.
+- **For the night:** no boot step. `search` is a big program (about 0.5 MB), so it is in `APP_PROGRAMS` (desktop-5's rule), on the full disk but on no test disk: the test disks' free space stays as it was. A boot step belongs on a test that puts it on its disk. If one does, its place is after every check that counts windows by number, since it opens a window: `search readme`, Enter, then `[search] opened ... with edit`, waited for with `next:` (focus-check-1's).
