@@ -668,6 +668,18 @@ impl Files {
         self.call_with(protocol::RMINDEX, path, 0, name.as_bytes(), &mut reply).map(|_| ())
     }
 
+    /// A scrub of the volume `path` is on (J116): each metadata block
+    /// read with its copy, and the bad one of a pair written again from
+    /// the good one. Waits until it is done, up to `patience` ticks (a
+    /// big volume takes longer than a request's usual wait): pairs read,
+    /// mended, lost, unknown. NotSupported where there are no copies.
+    pub fn scrub(&self, path: &str, patience: u64) -> Result<[u64; 4], FileError> {
+        let (channel, sent, _) = self.route(path);
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = exchange(channel, patience, Request::new(protocol::SCRUB, &sent, 0), &[], &mut reply)?;
+        protocol::scrub_counts(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
     /// What the symbolic link at `path` points to.
     pub fn read_link(&self, path: &str) -> Result<String, FileError> {
         let mut reply = [0u8; MESSAGE_MAX];

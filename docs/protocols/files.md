@@ -459,6 +459,19 @@ A live query (J113): the files under the directory `name` that match the query i
 
 Handles, in order: answer, events.
 
+## Scrub (request 100)
+
+A scrub of the volume `name` is on (J116): each metadata block read with its copy, and the bad one of a pair written again from the good one - in steps, between other requests. Answered when it is done: an Answer whose payload is four u64s - pairs read, mended, lost (neither good), unknown (no check to tell). A volume without copies: NotSupported; a channel for reading: ReadOnly; a scrub already running: Busy. (99 is left for Space, df-1's request 35 under version 1.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 100 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says.

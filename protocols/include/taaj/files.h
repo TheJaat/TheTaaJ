@@ -41,6 +41,7 @@
 #define FILES_OP_MKINDEX 96
 #define FILES_OP_RMINDEX 97
 #define FILES_OP_LIVE 98
+#define FILES_OP_SCRUB 100
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -553,6 +554,21 @@ static inline size_t files_live_encode(unsigned char *out, size_t room, const vo
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 98))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A scrub of the volume `name` is on (J116): each metadata block read with its copy, and the bad one of a pair written again from the good one - in steps, between other requests. Answered when it is done: an Answer whose payload is four u64s - pairs read, mended, lost (neither good), unknown (no check to tell). A volume without copies: NotSupported; a channel for reading: ReadOnly; a scrub already running: Busy. (99 is left for Space, df-1's request 35 under version 1.) Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_scrub_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 100))
         return 0;
     if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;

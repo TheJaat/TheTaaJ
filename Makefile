@@ -723,6 +723,8 @@ DISK_PROGRAMS += keyring keycheck
 DISK_PROGRAMS += attr
 # Indexes and queries (J112): files found by their attributes.
 DISK_PROGRAMS += query index
+# The scrub (J116): a volume's metadata read with its copies, mended.
+DISK_PROGRAMS += scrub
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
