@@ -357,12 +357,15 @@ const KEY_LEFT: u16 = 105;
 const KEY_RIGHT: u16 = 106;
 const KEY_DOWN: u16 = 108;
 /// The keypad in the application's form (DECKPAM, term-6): each key's
-/// code and the letter after `ESC O` that xterm sends for it. The codes
-/// the keyboard tells apart - its Enter and `/` come as the main keys'
-/// codes, so they are sent as those.
-const KEYPAD_APPLICATION: [(u16, u8); 14] = [
+/// code and the letter after `ESC O` that xterm sends for it. The
+/// keypad's Enter (96) and `/` (98) have codes of their own (the input
+/// crate's `evdev::from_scancode`, after set 1's 0xE0): sent as `ESC O M`
+/// and `ESC O o` since term-12 (term-6 had thought they came as the main
+/// keys' codes).
+const KEYPAD_APPLICATION: [(u16, u8); 16] = [
     (82, b'p'), (79, b'q'), (80, b'r'), (81, b's'), (75, b't'), (76, b'u'), (77, b'v'),
     (71, b'w'), (72, b'x'), (73, b'y'), (83, b'n'), (KEY_KP_PLUS, b'k'), (KEY_KP_MINUS, b'm'), (55, b'j'),
+    (96, b'M'), (98, b'o'),
 ];
 /// Ctrl+Shift+F: find (K274).
 const KEY_F: u16 = 33;

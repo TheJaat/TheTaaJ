@@ -408,6 +408,32 @@ pub fn terminal_bytes(event: KeyEvent, control: bool, alt: bool) -> Option<Termi
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_keypads_enter_and_slash_have_codes_of_their_own() {
+        // term-12: the terminal sends them in the keypad's application form
+        // (ESC O M, ESC O o) by these codes; term-6 had thought they came
+        // as the main Enter's and slash's.
+        let mut d = Decoder::new();
+        assert!(d.feed(0xE0).is_none());
+        assert!(d.feed(0x1C).is_some());
+        assert_eq!(d.code(), 96, "the keypad's Enter");
+        d.feed(0x1C);
+        assert_eq!(d.code(), 28, "the main Enter");
+        d.feed(0xE0);
+        d.feed(0x35);
+        assert_eq!(d.code(), 98, "the keypad's slash");
+        d.feed(0x35);
+        assert_eq!(d.code(), 53, "the main slash");
+        // And a virtio keyboard's keypad Enter, through its set-1 bytes.
+        let (bytes, n) = evdev::scancode(96, true).unwrap();
+        let mut d = Decoder::new();
+        for b in &bytes[..n] {
+            d.feed(*b);
+        }
+        assert_eq!(d.code(), 96);
+    }
+
     use super::*;
 
     fn press(d: &mut Decoder, codes: &[u8]) -> Vec<KeyEvent> {
