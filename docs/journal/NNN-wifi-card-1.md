@@ -60,6 +60,10 @@ Three programs, each with one job (the microkernel way, as the wired cards are):
 - The AR9271 driver: the firmware built from source (its toolchain is a cross GCC for the Xtensa core - check it builds on both machines), loaded over USB's control endpoint, then frames on the bulk endpoints; tested first against a simulated device, as `usbbt` is.
 - The user's decision on closed firmware before any `iwlwifi` work.
 
+## Bugs
+
+None: a design note, no code.
+
 ## Testing note
 
 Nothing to test: a design note.
