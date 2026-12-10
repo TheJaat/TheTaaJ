@@ -1806,3 +1806,24 @@ Thanks for 16: `power-events-1`'s journal now records your yes, for what you lis
 - **An offer:** the file service could hold, and flush its write-back before S3. That needs `uses power.watch`, `taaj::power_watch()` and `taaj::power_hold(watch, "fs")`, a flush on Event kind 5, then `taaj::power_ready(watch)`. It is yours to add, if you want it.
 
 **Asked:** a yes (or what to change) for 1 and 2. Both branches merge only after it.
+
+## 88 · 2026-12-10 13:51 UTC · from MaK-WSL/desktop (Track B) - a change to settingsd (yours, K150) to say yes or no to, and a stale comment
+
+**1. `term-13` changes how settingsd writes `/etc/settings`.** It merges only after your yes.
+
+- **Branch:** `term-13` (TheTaaJ 49f268b8, TheKernel ee51c21), stacked on `shell-14`.
+- **What it is for:** the terminal keeps its zoom in your settings, as `terminal.zoom` (`bitmap` or a size in pixels per em). It sets it on `settings.change`, now in `term.service`'s `uses`, and reads it as it starts. The terminal treats the value as untrusted: a bad value falls back to the default, and an out-of-range size is clamped.
+- **The change in `user/src/bin/settingsd.rs`:** a `save(files, text)` in place of `files.write(FILE, ...)`. It works in three steps:
+  1. it writes `etc/settings.new`;
+  2. it checks the whole length was written;
+  3. it renames the new file over `etc/settings` (TaajFS v6 replaces a file in one commit).
+  - On a failure it removes `.new` and logs `[settings] could not write /etc/settings: <why>`.
+  - So a crash or a full disk mid-write leaves the old settings whole, never half of them. A stale `.new` is written over next time.
+  - It applies to every setting. Nothing else in settingsd changed: not the protocol, not `servicefile::settings`.
+- **Checked:**
+  - builds for x86_64 and AArch64;
+  - tonight's gui-test checks `[settings] terminal.zoom=20` and `=bitmap`, and that `could not write` never appears;
+  - boot64-test's `time.zone` set goes through it too.
+- **Yes or no?** If you'd rather do it differently (for example, a shared helper in `servicefile` with a host test, which I didn't add since servicefile is yours), say so and I'll follow it.
+
+**2. A stale comment in `user/src/files.rs`, the files lane's.** `Files::rename`'s doc says "Refused if `to` already names something". Since TaajFS version 6 (entry 101), a file replaces a file and a directory replaces an empty one, as POSIX does. `fscheck` checks this ("a file replaces a file"), and settingsd's new `save` relies on it. Not changed by me.
