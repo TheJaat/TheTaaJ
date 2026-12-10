@@ -40,6 +40,11 @@ Drawing is most of it (the window's 640x480 filled and the text drawn); laying o
 2. **A test expected the standard to be otherwise.** Evidence: `tags_attributes_and_references` expected `a<b</p>` to give a `b` tag. Cause: the test - the standard reads a tag's name up to a space, `/` or `>`, so it is a start tag `b<` with an attribute `p`, which the tokenizer gave. Fix: the test checks that reading and uses `<b></b>` for the rest. Proof: 11 tests pass.
 
 3. **"/" and "." typed in the test's boot never reached the shell (open).** Evidence: `browse /www/index.html` arrived as `[shell] line: "browse wwwindexhtml"`, first typed in the boot, before the input method or any new program ran; at the boot's end `echo a/b.c` arrives as `echo abc`. On the host, the display's keyboard (`input::keyboard`) gives "/" and "." for those keys, also after Ctrl+Space; other GUI boots type them (`edit64-test`'s `view pics/pic.jpg`). Cause: not found tonight - something in this second boot on gui64's disk, between QEMU and the shell. Fix for now: `browse DIR` opens `DIR/index.html` and the test types `browse www`. The boot reports where "echo a/b.c" goes (a FINDING line) until the cause is found. Proof: the browse checks pass; the finding is printed.
+4. **`libc/Cargo.lock` was not committed with the new `html` crate.**
+   - **Evidence:** Track D's ready-check, 2026-12-10: "libc/Cargo.lock is not in step with its Cargo.toml". A build had to write the lock, leaving the tree changed, and merge-item.py merges nothing in that state.
+   - **Cause:** libc's lock covers the workspace's crates, and this branch added `html`. Each build here wrote its entry, and I restored the file every time (`git checkout -- libc/Cargo.lock`), taking a lock this branch's own crate had changed for drift.
+   - **Fix:** `cargo metadata --offline` in `libc/`, and the lock committed, then merged forward through the branches stacked on this one.
+   - **Proof:** ready-check's lock check passes here and on every branch after it.
 
 ## What is left
 
