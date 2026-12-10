@@ -54,6 +54,10 @@ stop never
     assert_eq!(read.watches[0], Watch { handle: "disk.look.out", ping: Ping::BlockInfo, patience: 200, only: None });
     assert_eq!(read.watches[1].ping, Ping::Ping);
     assert_eq!((read.priority, read.restarts, read.restart_window, read.stays), (Priority::Watched, 3, 10, true));
+    // stop-1: the grace before SIGKILL, said or not.
+    assert_eq!(read.stop_grace, STOP_GRACE_DEFAULT);
+    assert_eq!(service("x", "stop after 0\n").unwrap().stop_grace, 0);
+    assert_eq!(service("x", "stop after 10\n").unwrap().stop_grace, 10);
     assert_eq!(read.finish[0], FinishStep { finish: Finish::ShutDown("disk.out"), only: None });
     assert_eq!(read.finish[1].finish, Finish::BetweenRequests("files.look.out"));
 
@@ -100,7 +104,9 @@ fn what_is_wrong_is_said_with_its_line() {
         ("restart 0 in 30", 1, "restarts: 1 to 8"),
         ("restart 9 in 30", 1, "restarts: 1 to 8"),
         ("finish politely a", 1, "finish between-requests HANDLE, or finish shut-down HANDLE"),
-        ("stop soon", 1, "stop never"),
+        ("stop soon", 1, "stop never, or stop after SECONDS"),
+        ("stop after 31", 1, "stop after: 0 to 30 seconds"),
+        ("stop after soon", 1, "not a number"),
         ("uses disk", 0, "uses names, but is not granted its names channel"),
     ] {
         assert_eq!(fails(text), Error { line, what }, "{text}");
