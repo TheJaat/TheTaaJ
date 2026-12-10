@@ -125,6 +125,26 @@ pub const MIN_HEIGHT: u32 = 32;
 
 /// Virtual desktops (K233): how many.
 pub const DESKS: u8 = 4;
+
+/// How translucent a window may be (K231), in steps of OPACITY_STEP from
+/// opaque (255): 15 steps at most, so the least is 135 of 255 - a little
+/// over half. Never less: a window the user can hardly see, laid over
+/// another program's, could take the clicks and keys meant for that one
+/// (what web pages call clickjacking). Steps, not every value, so that
+/// four bits of `Kept` hold it exactly across a display's restart.
+pub const OPACITY_STEP: u8 = 8;
+pub const OPACITY_STEPS: u8 = 15;
+
+/// The opacity a window gets when its program asks for `asked` (255
+/// opaque): the nearest step, and never below the least.
+pub fn opacity(asked: u8) -> u8 {
+    255 - OPACITY_STEP * opacity_steps(asked)
+}
+
+/// How many steps below opaque `asked` is, rounded, at most OPACITY_STEPS.
+fn opacity_steps(asked: u8) -> u8 {
+    ((255 - asked).saturating_add(OPACITY_STEP / 2) / OPACITY_STEP).min(OPACITY_STEPS)
+}
 /// How near the screen's left or right edge (or the panel's foot) the
 /// pointer must be, when a drag ends, to snap the window (K233).
 pub const SNAP_EDGE: i32 = 8;
@@ -183,6 +203,12 @@ pub struct Window {
     /// program's hover. Off unless asked for, so that ordinary windows
     /// are not sent a message for every pixel the pointer crosses.
     pub motion: bool,
+    /// How much of what is behind its content shows through (K231): 255
+    /// none, as every window starts; less, as its program asked
+    /// (`Request::Opacity`), one of `opacity`'s steps. Only the content:
+    /// the title bar and border stay solid, so that whose window it is
+    /// is always plain.
+    pub opacity: u8,
     title: [u8; TITLE_MAX],
     title_length: usize,
 }
@@ -220,6 +246,9 @@ pub struct Kept<'a> {
     /// display that kept no desk reading 0 there, the first. One past
     /// DESKS is read as the first.
     pub desk: u8,
+    /// Its opacity (K231): byte 13's top four bits, the steps below
+    /// opaque - a display that kept none reading 0 there, opaque.
+    pub opacity: u8,
     pub title: &'a [u8],
 }
 
@@ -238,6 +267,7 @@ impl<'a> Kept<'a> {
             minimised: data[13] & 1 != 0,
             motion: data[13] & 2 != 0,
             desk: Some((data[13] >> 2) & 3).filter(|&desk| desk < DESKS).unwrap_or(0),
+            opacity: 255 - OPACITY_STEP * (data[13] >> 4).min(OPACITY_STEPS),
             title: &data[14..],
         })
     }
@@ -253,7 +283,7 @@ impl Window {
         data.extend_from_slice(&frame.x.to_le_bytes());
         data.extend_from_slice(&frame.y.to_le_bytes());
         data.push(u8::from(self.closable));
-        data.push(u8::from(self.minimised) | u8::from(self.motion) << 1 | (self.desk & 3) << 2);
+        data.push(u8::from(self.minimised) | u8::from(self.motion) << 1 | (self.desk & 3) << 2 | opacity_steps(self.opacity) << 4);
         data.extend_from_slice(self.title());
         data
     }
@@ -646,6 +676,7 @@ impl Desktop {
             desk: self.desk,
             away: false,
             motion: false,
+            opacity: 255,
             title: [0; TITLE_MAX],
             title_length: 0,
         };
@@ -945,6 +976,20 @@ impl Desktop {
 
     /// Whether window `id` is sent every move of the pointer over it
     /// (`Window::motion`), as its program asked.
+    /// Sets a window's opacity (K231) to the step nearest `asked`
+    /// (`opacity`); whether it changed - what is behind it to be drawn
+    /// again.
+    pub fn set_opacity(&mut self, id: Id, asked: u8) -> bool {
+        let opacity = opacity(asked);
+        match self.index(id).and_then(|index| self.windows[index].as_mut()) {
+            Some(window) if window.opacity != opacity => {
+                window.opacity = opacity;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn set_motion(&mut self, id: Id, on: bool) {
         if let Some(index) = self.index(id) {
             if let Some(window) = self.windows[index].as_mut() {
@@ -1385,13 +1430,28 @@ mod tests {
     }
 
     #[test]
+    fn opacity_comes_in_steps_and_never_below_the_least() {
+        assert_eq!(opacity(255), 255);
+        assert_eq!(opacity(252), 255, "rounded to the nearest step");
+        assert_eq!(opacity(251), 247);
+        assert_eq!(opacity(200), 199);
+        assert_eq!(opacity(135), 135);
+        assert_eq!(opacity(0), 255 - OPACITY_STEP * OPACITY_STEPS, "never all but gone");
+        for asked in 0..=255u8 {
+            let got = opacity(asked);
+            assert!(got >= 135 && (255 - got) % OPACITY_STEP == 0);
+            assert_eq!(opacity(got), got);
+        }
+    }
+
+    #[test]
     fn a_kept_window_reads_back_as_it_was() {
         let mut d = desktop();
         let (id, _) = d.open(b"counter", 240, 120, true, Some((-30, 400))).unwrap();
         d.minimise(id);
         let data = d.window(id).unwrap().kept();
         let kept = Kept::read(&data).unwrap();
-        assert_eq!(kept, Kept { width: 240, height: 120, x: -30, y: 400, closable: true, minimised: true, motion: false, desk: 0, title: b"counter" });
+        assert_eq!(kept, Kept { width: 240, height: 120, x: -30, y: 400, closable: true, minimised: true, motion: false, desk: 0, opacity: 255, title: b"counter" });
         // Asking for every move is kept too, beside minimised.
         d.set_motion(id, true);
         let data = d.window(id).unwrap().kept();
@@ -1405,6 +1465,12 @@ mod tests {
         let mut old = moved.clone();
         old[13] &= 3;
         assert_eq!(Kept::read(&old).map(|kept| kept.desk), Some(0));
+        // Its opacity (K231) in the top four bits, exactly, the rest kept.
+        assert!(d.set_opacity(id, 200));
+        assert!(!d.set_opacity(id, 199), "the same step: nothing to draw");
+        let clear = d.window(id).unwrap().kept();
+        assert_eq!(Kept::read(&clear).map(|kept| (kept.minimised, kept.desk, kept.opacity)), Some((true, 3, d.window(id).unwrap().opacity)));
+        assert!(d.set_opacity(id, 255));
         let data = d.window(id).unwrap().kept();
         // Put back where it was, on another desktop, under its number.
         let mut again = desktop();

@@ -157,6 +157,15 @@ Program to server, while the user's press in its window is held: a drag (K233) o
 
 Handles, in order: memory.
 
+## Opacity (request 15)
+
+Program to server: how opaque the window's content is (K231), 255 solid (as every window starts); less, what is behind shows through. The server takes the nearest step of 8 below 255, never below 135; the title bar and border stay solid.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 15 |
+| 1 | opacity | u8 |
+
 ## Open (a reply)
 
 Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.

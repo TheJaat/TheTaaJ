@@ -21,6 +21,7 @@
 #define WINDOW_OP_MOTION 12
 #define WINDOW_OP_WALLPAPER 13
 #define WINDOW_OP_DRAG 14
+#define WINDOW_OP_OPACITY 15
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -195,6 +196,17 @@ static inline size_t window_drag_encode(unsigned char *out, size_t room, uint32_
     if (!taaj_put_u8(out, room, &at, 14))
         return 0;
     if (!taaj_put_u32(out, room, &at, length))
+        return 0;
+    return at;
+}
+
+/* Program to server: how opaque the window's content is (K231), 255 solid (as every window starts); less, what is behind shows through. The server takes the nearest step of 8 below 255, never below 135; the title bar and border stay solid. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_opacity_encode(unsigned char *out, size_t room, uint8_t opacity)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 15))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, opacity))
         return 0;
     return at;
 }

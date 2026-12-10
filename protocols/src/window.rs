@@ -22,6 +22,7 @@ pub const OP_CARET: u8 = 11;
 pub const OP_MOTION: u8 = 12;
 pub const OP_WALLPAPER: u8 = 13;
 pub const OP_DRAG: u8 = 14;
+pub const OP_OPACITY: u8 = 15;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -481,6 +482,35 @@ impl Drag {
         }
         let length = get_u32(message, &mut at)?;
         (at == message.len()).then_some(Drag { length })
+    }
+}
+
+/// Program to server: how opaque the window's content is (K231), 255 solid (as every window starts); less, what is behind shows through. The server takes the nearest step of 8 below 255, never below 135; the title bar and border stay solid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Opacity {
+    pub opacity: u8,
+}
+
+impl Opacity {
+    pub const OP: u8 = 15;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.opacity)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let opacity = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Opacity { opacity })
     }
 }
 
@@ -1082,6 +1112,7 @@ pub enum Request<'a> {
     Motion(Motion),
     Wallpaper(Wallpaper),
     Drag(Drag),
+    Opacity(Opacity),
 }
 
 impl<'a> Request<'a> {
@@ -1103,6 +1134,7 @@ impl<'a> Request<'a> {
             Motion::OP => Motion::decode(message).map(Request::Motion),
             Wallpaper::OP => Wallpaper::decode(message).map(Request::Wallpaper),
             Drag::OP => Drag::decode(message).map(Request::Drag),
+            Opacity::OP => Opacity::decode(message).map(Request::Opacity),
             _ => None,
         }
     }
@@ -1187,6 +1219,11 @@ mod written_tests {
         assert_eq!(Drag::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Drag(sent)));
         assert_eq!(Drag::decode(&out[..n + 1]), None);
+        let sent = Opacity { opacity: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Opacity::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Opacity(sent)));
+        assert_eq!(Opacity::decode(&out[..n + 1]), None);
         let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Open::decode(&out[..n]), Some(sent));

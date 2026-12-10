@@ -405,6 +405,7 @@ const CARET: u8 = 11;
 const MOTION: u8 = 12;
 const WALLPAPER: u8 = 13;
 const DRAG: u8 = 14;
+const OPACITY: u8 = 15;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -482,6 +483,13 @@ pub enum Request<'a> {
     /// this window is held. Let go over another window's content, that
     /// window gets the text as `Event::Paste`.
     Drag(u32),
+    /// How opaque the window's content is to be (K231): 255 solid, as
+    /// every window starts; less, the windows and desk behind show
+    /// through. The server takes the nearest of its steps
+    /// (`desktop::opacity`), never below a little over half; the title
+    /// bar and border stay solid. Any value is a request - none is
+    /// refused.
+    Opacity(u8),
 }
 
 /// A wallpaper's sides as `Request::Wallpaper` takes them: both 0 (none),
@@ -576,6 +584,10 @@ impl<'a> Request<'a> {
                 writer.byte(DRAG)?;
                 writer.bytes(&length.to_le_bytes())?;
             }
+            Request::Opacity(opacity) => {
+                writer.byte(OPACITY)?;
+                writer.byte(opacity)?;
+            }
         }
         Some(writer.length)
     }
@@ -614,6 +626,7 @@ impl<'a> Request<'a> {
                 let length = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
                 (1..=CLIPBOARD_MAX).contains(&length).then_some(Request::Drag(length))
             }
+            (OPACITY, 1) => Some(Request::Opacity(rest[0])),
             _ => None,
         }
     }
@@ -776,7 +789,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX)] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
@@ -795,6 +808,9 @@ mod tests {
         assert_eq!(Request::Drag(CLIPBOARD_MAX + 1).encode(&mut out), None);
         assert_eq!(Request::decode(&[DRAG, 0, 0, 0, 0]), None);
         assert_eq!(Request::decode(&[DRAG, 9, 0, 0]), None);
+        // An opacity is one byte.
+        assert_eq!(Request::decode(&[OPACITY]), None);
+        assert_eq!(Request::decode(&[OPACITY, 1, 2]), None);
         assert_eq!(Request::Damage(Rect::new(-1, 0, 5, 5)).encode(&mut out), None);
         assert_eq!(Request::Damage(Rect::new(0, 0, SIZE_MAX + 1, 5)).encode(&mut out), None);
         assert_eq!(Request::Damage(Rect::new(0, 0, u32::MAX, 5)).encode(&mut out), None);

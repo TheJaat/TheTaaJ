@@ -1858,6 +1858,17 @@ impl Server {
                 self.keep_window(id);
                 self.tell_wm(WmReport::Motion { id, on });
             }
+            // How opaque its content is (K231): the nearest step, kept
+            // across a restart, and the window drawn again over what is
+            // behind it.
+            Some(Request::Opacity(asked)) => {
+                if self.desktop.set_opacity(id, asked) {
+                    self.keep_window(id);
+                    if let Some(window) = self.desktop.window(id) {
+                        self.damage.add(window.content);
+                    }
+                }
+            }
             Some(Request::Attention) => {
                 if self.desktop.focus() != Some(id) {
                     if let Some(client) = self.clients[slot].as_mut() {
@@ -2141,7 +2152,7 @@ impl Server {
                     let _ = taaj::close(handle);
                 }
             };
-            let (Some(id), Some(gui::desktop::Kept { width, height, x, y, closable, minimised, motion, desk, title }), &[channel, memory]) =
+            let (Some(id), Some(gui::desktop::Kept { width, height, x, y, closable, minimised, motion, desk, opacity, title }), &[channel, memory]) =
                 (name.strip_prefix("window.").and_then(|n| n.parse::<Id>().ok()), gui::desktop::Kept::read(&data), handles.as_slice())
             else {
                 give_up(hold, &handles);
@@ -2173,6 +2184,7 @@ impl Server {
                 self.desktop.send_to_desk(id, desk);
             }
             self.desktop.set_motion(id, motion);
+            self.desktop.set_opacity(id, opacity);
             let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None };
             // Paint again: a program draws everything when its colours
             // change (`taaj::app`'s Theme), and a new display has high
@@ -2512,8 +2524,9 @@ impl Server {
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
             match top {
-                // (Not where its grip is drawn over the content, K40.)
-                Some(window) if window.content.clip(&area) == area && window.grip().is_none_or(|grip| grip.clip(&area).is_empty()) => {
+                // (Not where its grip is drawn over the content, K40; not
+                // when what is behind it shows through, K231.)
+                Some(window) if window.content.clip(&area) == area && window.grip().is_none_or(|grip| grip.clip(&area).is_empty()) && (window.opacity == 255 || *contrast) => {
                     if let Some(image) = content_of(window.id) {
                         region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y);
                     }
@@ -2540,8 +2553,12 @@ impl Server {
                             draw_shadow(&mut region, window.frame(), format, -area.x, -area.y);
                         }
                         draw_frame(&mut region, window, focus == Some(window.id), theme, -area.x, -area.y);
+                        // Translucent (K231): mixed over what is drawn
+                        // below it by now - solid in high contrast, where
+                        // nothing may be faint.
                         if let Some(image) = content_of(window.id) {
-                            region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y);
+                            let opacity = if *contrast { 255 } else { window.opacity };
+                            region.blend(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y, opacity, format);
                         }
                         draw_grip(&mut region, window, theme, -area.x, -area.y);
                     }

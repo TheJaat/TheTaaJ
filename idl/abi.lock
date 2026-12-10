@@ -229,3 +229,4 @@ window 1 InputMethodOn reply kind:u8 on:u8
 window 1 Motion 12 on:u8
 window 1 Wallpaper 13 width:u32 height:u32 &memory
 window 1 Drag 14 length:u32 &memory
+window 1 Opacity 15 opacity:u8

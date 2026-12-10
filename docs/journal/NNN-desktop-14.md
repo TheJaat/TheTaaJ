@@ -41,7 +41,7 @@ K233 (working with windows) left drag and drop (desktop-4's journal). Its note t
      The text is refused whole, not cleaned: what would arrive would not be the name the user dragged.
    - **The same path as a paste:** the drop and Ctrl+Shift+V's paste now both build their message with `gui::drag::as_paste`. A program takes them one way: through `term`'s line discipline today, and through its bracketed paste once it has one (Track B's).
    - **Proof:** `text_with_a_control_character_is_never_dragged` (names with spaces and accents taken; newline, carriage return, escape, tab, DELETE, Ctrl+C, U+009B and bytes that aren't UTF-8 refused) and `a_drop_is_the_same_message_as_a_paste` (the same bytes) pass, among `gui`'s 172.
-   - **Left for Track B:** Ctrl+Shift+V's paste has the same newline-is-Enter path for text that was copied, not dragged. Bracketed paste (mode 2004) in `term` and the shell would mark both as pasted.
+   - **Left for Track B:** Ctrl+Shift+V's paste has the same newline-is-Enter path for text that was copied, not dragged. Bracketed paste (mode 2004) in `term` and the shell would mark both as pasted. **Done in `term-16`** (Track B, 2026-12-10): pastes and drops at the shell prompt are bracketed and inserted as text - newlines shown, Enter needed - and an ESC inside pasted text is dropped.
 
 ## Limits
 

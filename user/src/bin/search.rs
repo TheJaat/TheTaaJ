@@ -218,6 +218,10 @@ impl Search {
     }
 }
 
+/// The search window's opacity (K231), of 255: the display's step of 247
+/// nearest it.
+const SEE_THROUGH: u8 = 247;
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let Some(files) = taaj::file_service() else {
@@ -232,6 +236,10 @@ fn main() -> i64 {
         }
     };
     app.glyphs = taaj::fonts::toolkit_glyphs(&files, "search");
+    // A little of the desk shows through (K231): the search is a
+    // passing look, over whatever is open - but only a little, its list
+    // read over any picture behind it.
+    app.window.opacity(SEE_THROUGH);
     let parts = column(inset(app.bounds(), 12), &[Size::Fixed(28), Size::Fill(1), Size::Fixed(20)], 8);
     let widgets = Vec::from([
         Widget::Field(TextField::new(parts[0], 60)),

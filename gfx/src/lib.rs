@@ -320,6 +320,37 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// `copy` with the source laid over what is here at `alpha` of 255
+    /// (K231: a translucent window's content over the windows and desk
+    /// behind it), each pixel mixed as `Format::mix` mixes - in the
+    /// format's own bits, not in linear light: what is mixed is whole
+    /// pictures, where the eye expects the plain average of the two
+    /// (every compositor does this), not text's thin edges. 255 is
+    /// `copy`, 0 leaves this surface as it was.
+    pub fn blend(&mut self, source: &Image, from: Rect, x: i32, y: i32, alpha: u8, format: &Format) {
+        match alpha {
+            255 => return self.copy(source, from, x, y),
+            0 => return,
+            _ => {}
+        }
+        // Cut exactly as `copy` cuts.
+        let (dx, dy) = (i64::from(x) - i64::from(from.x), i64::from(y) - i64::from(from.y));
+        let from = from.clip(&source.bounds());
+        let Some(landed) = shift(from, dx, dy) else { return };
+        let to = landed.clip(&self.bounds());
+        if to.is_empty() {
+            return;
+        }
+        let (sx, sy) = ((i64::from(to.x) - dx) as usize, (i64::from(to.y) - dy) as usize);
+        for row in 0..to.height as usize {
+            let start = (sy + row) * source.stride + sx;
+            let line = &source.pixels[start..start + to.width as usize];
+            for (under, &over) in self.row(to.x, to.y + row as i32, to.width).iter_mut().zip(line) {
+                *under = format.mix(*under, over, alpha);
+            }
+        }
+    }
+
     /// `from`, a rectangle of `source`, enlarged `scale` times (K124):
     /// each of its pixels becomes a `scale` x `scale` square of this
     /// surface, (x, y) of the source landing at (x * scale, y * scale).
@@ -566,6 +597,34 @@ mod tests {
         assert_eq!(rgb565.pixel(0x80, 0x40, 0x08), 0b1000_0010_0000_0001);
         let none = Format { red_size: 0, ..Format::XRGB8888 };
         assert_eq!(none.pixel(0xFF, 0, 0), 0);
+    }
+
+    #[test]
+    fn a_blend_mixes_by_alpha_and_cuts_as_a_copy_does() {
+        let format = Format::XRGB8888;
+        let white = [0x00FF_FFFFu32; 4];
+        let source = Image::new(&white, 2, 2, 2).unwrap();
+        let mut pixels = [0u32; 9];
+        let mut surface = Surface::new(&mut pixels, 3, 3, 3).unwrap();
+        // Half way: 0x80 of each channel, over black.
+        surface.blend(&source, source.bounds(), 0, 0, 128, &format);
+        assert_eq!(surface.get(0, 0), Some(0x0080_8080));
+        assert_eq!(surface.get(1, 1), Some(0x0080_8080));
+        assert_eq!(surface.get(2, 2), Some(0), "outside the source: untouched");
+        // 0: nothing changes; 255: a copy.
+        surface.blend(&source, source.bounds(), 1, 1, 0, &format);
+        assert_eq!(surface.get(2, 2), Some(0));
+        surface.blend(&source, source.bounds(), 1, 1, 255, &format);
+        assert_eq!(surface.get(2, 2), Some(0x00FF_FFFF));
+        // Off the edges: only what lands is mixed, nothing panics.
+        let mut pixels = [0u32; 9];
+        let mut surface = Surface::new(&mut pixels, 3, 3, 3).unwrap();
+        surface.blend(&source, source.bounds(), -1, 2, 128, &format);
+        assert_eq!(surface.get(0, 2), Some(0x0080_8080));
+        assert_eq!(surface.get(1, 2), Some(0));
+        surface.blend(&source, source.bounds(), i32::MAX, i32::MIN, 128, &format);
+        surface.blend(&source, Rect::new(-5, -5, 1, 1), 0, 0, 128, &format);
+        assert_eq!(surface.get(0, 0), Some(0));
     }
 
     #[test]

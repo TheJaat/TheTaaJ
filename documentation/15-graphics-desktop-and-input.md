@@ -1417,6 +1417,7 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | A wallpaper (desktop-13) | A program decodes the picture and gives its pixels in a sealed memory object, which the display maps and draws from | The display reading the file: it never waits on the disk. A copy in the display: 9 MB of its own memory for a screen's picture. Stretched to the desk: faces made wide or tall. Fitted with bars: the gradient showing round it |
 | Drag and drop (desktop-14) | Started by the program while the user's press in its window is held; dropped by the display as a paste to the window under the pointer, found in its copy of the desktop | Started by the display on any press: it can't tell a drag of a file from a text selection or a scroll, only the program can. A new event for drops: every program that takes a paste (terminals, edit, fields) takes a drop at once. The window manager finding the target: one more message each way for something the display can see, as it does for the wheel |
 | Snapping by keys (desktop-15) | Super with the arrows, decided by the window manager as a drag's snap is | Ctrl+Alt with the arrows: those switch virtual desktops (desktop-4). A key of the display's own: Super is what other desktops use, and keyboards have it |
+| Translucent windows (desktop-17) | The program asks for its window's opacity; the display mixes only the content over what is behind, in 16 steps, never below 135 of 255, the title bar and border solid | Any opacity: a window nearly invisible, laid over another program's, could take the clicks and keys meant for that one. The frame translucent too: whose window it is must stay plain. Per-pixel alpha from the program: its pixels have no alpha today, and every program would have to fill it |
 
 ### See it work
 
@@ -1973,6 +1974,14 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 - **Damage covers it.** The desktop damages `Window::outer()`, the frame and its shadow, wherever it damaged the frame: opening, moving, closing, minimising, raising. So a window dragged away leaves no shadow behind, and one raised casts its shadow over the window it now lies above.
 - **The composing shortcut** finds the top window by the same rectangle. A window whose shadow alone reaches a damaged rectangle never lets a lower window's content be copied there as if nothing lay over it.
 - **The shadow is not part of the frame:** it takes no clicks, and cascading, snapping and maximising place frames as before.
+
+**Translucent windows** (desktop-17, K231). A window's content may let the windows and the desk behind it show through.
+- **Asked for by the program:** `Window::opacity(n)` (window request 15, `Opacity(n)`), 255 solid, as every window starts. `search` asks for 247, so a little of the desk shows behind it.
+- **In steps:** the display takes the nearest of 16 steps of 8 below 255 (`gui::desktop::opacity`), from 255 down to 135. Steps, so that the four spare bits of a kept window's byte 13 hold it exactly, and a display started again (K204) shows it as it was.
+- **Never below 135, a little over half:** a window the user can hardly see, laid over another program's, could take the clicks and keys meant for that one. Any value is taken, and the low ones are raised to 135.
+- **Only the content:** the title bar and the border stay solid, so whose window it is stays plain; its shadow is drawn as before.
+- **How it is drawn:** while composing, bottom to top, the content is mixed over what is drawn below it by then (`gfx::Surface::blend`, each channel in the screen's own bits, as `Format::mix` mixes). Everything under a damaged rectangle is drawn again each time, so nothing is mixed twice. The composing shortcut, which copies only the top window's content when it covers the whole rectangle, is not taken for a translucent window.
+- **High contrast wins:** with it on, every window is solid.
 
 **Moves with no button held** (desktop-11). Until now a window heard of the pointer only from a press in it until all buttons were up: the grab. A terminal whose program asks for xterm's any-motion mode (1003), or a drawing program's hover, needs the moves in between too.
 - **Opting in:** a window asks with `Request::Motion(true)` (`taaj::window::Window::motion`). Every window starts with it off, so ordinary windows are not sent a message for every pixel the pointer crosses.
