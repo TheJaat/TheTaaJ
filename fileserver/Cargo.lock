@@ -7,6 +7,10 @@ name = "abi"
 version = "0.1.0"
 
 [[package]]
+name = "ext4"
+version = "0.1.0"
+
+[[package]]
 name = "fat"
 version = "0.1.0"
 
@@ -15,6 +19,7 @@ name = "fileserver"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "ext4",
  "fat",
  "protocols",
  "taajfs",

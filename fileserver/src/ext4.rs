@@ -1,0 +1,397 @@
+//! Files on an ext4 volume - or ext2's, or ext3's - read only (TheTaaJ
+//! J119): Linux's disks and sticks, through the same protocol as every
+//! other file service, on the `ext4` crate.
+//!
+//! Nothing here changes: the store says it is read-only, so every
+//! channel to it is (an open to write is refused at once, EROFS), and a
+//! change asked for all the same is refused with ReadOnly - or with what
+//! another store would say first: NotFound, Exists, IsDirectory.
+//!
+//! Unlike FAT, ext4 keeps what POSIX has: modes, owners and groups, times
+//! to the nanosecond, hard links (a file's link count), and symbolic
+//! links - which the file service follows itself (`find_link`, J77), as
+//! it does on its own disk's. Names are bytes, compared exactly; one
+//! that is not UTF-8 is listed with U+FFFD in it, and cannot be opened by
+//! that name. Devices, pipes and sockets are listed as empty files.
+//!
+//! A file's stamp (protocol::STAT) is its time changed, to 2^-16 of a
+//! second: seconds shifted up 16 bits, the nanoseconds' top bits below.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use ext4::{Device, Entry, Error, Ext4, Kind as Ext4Kind};
+
+use crate::protocol::{FileMeta, Kind, Status};
+use crate::{valid_directory, valid_path, Store};
+
+pub struct Ext4Store<D: Device> {
+    volume: Ext4<D>,
+}
+
+fn status(error: Error) -> Status {
+    match error {
+        Error::NotFound => Status::NotFound,
+        Error::NotDirectory => Status::NotDirectory,
+        Error::IsDirectory => Status::IsDirectory,
+        Error::NotLink => Status::BadRequest,
+        Error::Name => Status::BadName,
+        Error::Device(_) | Error::NotExt4(_) | Error::Unsupported(_) | Error::NeedsRecovery | Error::Corrupt(_) | Error::Checksum(..) => {
+            Status::DiskError
+        }
+    }
+}
+
+fn kind(kind: Ext4Kind) -> Kind {
+    match kind {
+        Ext4Kind::Directory => Kind::Directory,
+        Ext4Kind::Symlink => Kind::Symlink,
+        Ext4Kind::File | Ext4Kind::Special => Kind::File,
+    }
+}
+
+impl<D: Device> Ext4Store<D> {
+    /// Mounts the ext4 volume on `device`; the error says why not.
+    pub fn mount(device: D) -> Result<Ext4Store<D>, Error> {
+        Ok(Ext4Store { volume: Ext4::mount(device)? })
+    }
+
+    pub fn label(&self) -> &str {
+        self.volume.label()
+    }
+
+    /// Whether it was cleanly unmounted (if not, but its journal needs
+    /// nothing replayed, it is read all the same).
+    pub fn clean(&self) -> bool {
+        self.volume.clean()
+    }
+
+    /// Whether Linux found errors in it that e2fsck has not mended.
+    pub fn has_errors(&self) -> bool {
+        self.volume.has_errors()
+    }
+
+    pub fn free_bytes(&self) -> u64 {
+        self.volume.free_blocks() * self.volume.block_size()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.volume.blocks() * self.volume.block_size()
+    }
+
+    pub fn into_device(self) -> D {
+        self.volume.into_device()
+    }
+
+    fn inode(&mut self, path: &str) -> Result<u32, Status> {
+        if !valid_directory(path) {
+            return Err(Status::BadName);
+        }
+        self.volume.lookup(path).map_err(status)
+    }
+
+    fn stat_of(&mut self, path: &str) -> Result<ext4::Stat, Status> {
+        let inode = self.inode(path)?;
+        self.volume.stat(inode).map_err(status)
+    }
+
+    /// A change asked for at `path`: refused, saying why as the other
+    /// stores would.
+    fn refuse(&mut self, path: &str) -> Status {
+        if !valid_path(path) {
+            return Status::BadName;
+        }
+        match self.stat_of(path) {
+            Ok(stat) if stat.kind == Ext4Kind::Directory => Status::IsDirectory,
+            Ok(_) | Err(Status::NotFound) => Status::ReadOnly,
+            Err(status) => status,
+        }
+    }
+
+    /// `path` must name something; if it does, it cannot be changed.
+    fn refuse_existing(&mut self, path: &str) -> Status {
+        match self.stat_of(path) {
+            Ok(_) => Status::ReadOnly,
+            Err(status) => status,
+        }
+    }
+}
+
+impl<D: Device> Store for Ext4Store<D> {
+    fn list(&mut self, directory: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
+        let inode = self.inode(directory)?;
+        let mut entries: Vec<Entry> = self.volume.list(inode).map_err(status)?;
+        entries.sort_by(|a, b| a.bytes.cmp(&b.bytes));
+        for entry in entries.iter().skip(from) {
+            let size = match entry.kind {
+                Ext4Kind::Directory | Ext4Kind::Special => 0,
+                _ => self.volume.stat(entry.inode).map_err(status)?.size,
+            };
+            if !each(&entry.name, kind(entry.kind), size) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn stat(&mut self, path: &str) -> Result<(Kind, u64), Status> {
+        let stat = self.stat_of(path)?;
+        Ok(match stat.kind {
+            Ext4Kind::Directory => (Kind::Directory, 0),
+            Ext4Kind::Special => (Kind::File, 0),
+            other => (kind(other), stat.size),
+        })
+    }
+
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn stamp(&mut self, path: &str) -> Result<u64, Status> {
+        let stat = self.stat_of(path)?;
+        if stat.kind == Ext4Kind::Directory {
+            return Ok(0);
+        }
+        let t = stat.modified;
+        Ok(((t.seconds.max(0) as u64) << 16) | u64::from(t.nanoseconds >> 14))
+    }
+
+    fn time(&mut self, path: &str) -> Result<u64, Status> {
+        Ok(self.stat_of(path)?.modified.as_nanoseconds())
+    }
+
+    fn metadata(&mut self, path: &str) -> Result<FileMeta, Status> {
+        let stat = self.stat_of(path)?;
+        Ok(FileMeta {
+            owner: stat.owner,
+            group: stat.group,
+            mode: u32::from(stat.mode & 0o7777),
+            changed: stat.changed.as_nanoseconds(),
+            accessed: stat.accessed.as_nanoseconds(),
+            links: u32::from(stat.links),
+        })
+    }
+
+    fn set_mode(&mut self, path: &str, _mode: u16) -> Result<(), Status> {
+        Err(self.refuse_existing(path))
+    }
+
+    fn set_owner(&mut self, path: &str, _owner: u32, _group: u32) -> Result<(), Status> {
+        Err(self.refuse_existing(path))
+    }
+
+    fn set_times(&mut self, path: &str, _accessed: Option<u64>, _modified: Option<u64>) -> Result<(), Status> {
+        Err(self.refuse_existing(path))
+    }
+
+    fn read_link(&mut self, path: &str) -> Result<Vec<u8>, Status> {
+        let inode = self.inode(path)?;
+        self.volume.read_link(inode).map_err(status)
+    }
+
+    fn find_link(&mut self, path: &str, last: bool) -> Option<(usize, Vec<u8>)> {
+        let names: Vec<&str> = path.split('/').filter(|n| !n.is_empty()).collect();
+        let mut prefix = String::new();
+        for (n, name) in names.iter().enumerate() {
+            if n + 1 == names.len() && !last {
+                return None;
+            }
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(name);
+            let inode = self.volume.lookup(&prefix).ok()?;
+            match self.volume.stat(inode).ok()?.kind {
+                Ext4Kind::Symlink => return self.volume.read_link(inode).ok().map(|target| (prefix.len(), target)),
+                Ext4Kind::Directory => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn touch(&mut self, name: &str) -> Result<(), Status> {
+        Err(self.refuse_existing(name))
+    }
+
+    fn make_directory(&mut self, path: &str) -> Result<(), Status> {
+        if !valid_path(path) {
+            return Err(Status::BadName);
+        }
+        Err(match self.stat_of(path) {
+            Ok(_) => Status::Exists,
+            Err(Status::NotFound) => Status::ReadOnly,
+            Err(status) => status,
+        })
+    }
+
+    fn read(&mut self, name: &str, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+        if !valid_path(name) {
+            return Err(Status::BadName);
+        }
+        let inode = self.inode(name)?;
+        // A link is followed by the file service, not read as a file.
+        if self.volume.stat(inode).map_err(status)?.kind == Ext4Kind::Symlink {
+            return Err(Status::Link);
+        }
+        self.volume.read(inode, offset, out).map_err(status)
+    }
+
+    fn write(&mut self, name: &str, _offset: u64, _data: &[u8]) -> Result<u64, Status> {
+        Err(self.refuse(name))
+    }
+
+    fn truncate(&mut self, name: &str, _length: u64) -> Result<(), Status> {
+        Err(self.refuse(name))
+    }
+
+    fn remove(&mut self, name: &str) -> Result<(), Status> {
+        if !valid_path(name) {
+            return Err(Status::BadName);
+        }
+        Err(self.refuse_existing(name))
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
+        if !valid_path(from) || !valid_path(to) {
+            return Err(Status::BadName);
+        }
+        Err(self.refuse_existing(from))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{self, Request, MESSAGE_MAX};
+    use crate::{serve, Access};
+    use ext4::MemDevice;
+    use std::path::Path;
+    use std::process::Command;
+
+    /// A volume mkfs.ext4 makes from a small tree; None (and said) if
+    /// e2fsprogs is not here.
+    fn volume() -> Option<Ext4Store<MemDevice>> {
+        let mkfs = ["/usr/sbin/mkfs.ext4", "/sbin/mkfs.ext4"].into_iter().find(|p| Path::new(p).exists());
+        let Some(mkfs) = mkfs else {
+            std::eprintln!("mkfs.ext4 is not installed: not tested");
+            return None;
+        };
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(alloc::format!("target/ext4-store-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let tree = dir.join("tree");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(tree.join("docs/deeper")).unwrap();
+        std::fs::write(tree.join("hello.txt"), b"hello from the host\n").unwrap();
+        std::fs::write(tree.join("docs/deeper/note"), b"a note\n").unwrap();
+        std::fs::write(tree.join("big"), alloc::vec![7u8; 50_000]).unwrap();
+        std::os::unix::fs::symlink("hello.txt", tree.join("link")).unwrap();
+        std::os::unix::fs::symlink("docs/deeper", tree.join("dirlink")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tree.join("hello.txt"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        let image = dir.join("v.img");
+        let ok = Command::new(mkfs).args(["-q", "-F", "-L", "store", "-d"]).arg(&tree).arg(&image).arg("4M").status().unwrap().success();
+        assert!(ok, "mkfs.ext4");
+        let bytes = std::fs::read(&image).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        Some(Ext4Store::mount(MemDevice(bytes)).unwrap())
+    }
+
+    fn names(s: &mut Ext4Store<MemDevice>, directory: &str) -> Vec<(String, Kind, u64)> {
+        let mut out = Vec::new();
+        s.list(directory, 0, &mut |name, kind, size| {
+            out.push((String::from(name), kind, size));
+            true
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn files_links_and_what_posix_keeps_are_read() {
+        let Some(mut s) = volume() else { return };
+        assert_eq!(s.label(), "store");
+        assert!(s.clean() && !s.has_errors());
+        assert!(s.read_only());
+        assert!(s.free_bytes() > 0 && s.free_bytes() < s.total_bytes());
+        let root = names(&mut s, "");
+        let listed: Vec<&str> = root.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(listed, ["big", "dirlink", "docs", "hello.txt", "link", "lost+found"]);
+        assert!(root.contains(&(String::from("link"), Kind::Symlink, 9)));
+        assert!(root.contains(&(String::from("big"), Kind::File, 50_000)));
+        assert!(root.contains(&(String::from("docs"), Kind::Directory, 0)));
+        let mut out = [0u8; 64];
+        let n = s.read("hello.txt", 0, &mut out).unwrap();
+        assert_eq!(&out[..n], b"hello from the host\n");
+        assert_eq!(s.read("big", 49_990, &mut out), Ok(10));
+        assert_eq!(s.stat("docs/deeper/note"), Ok((Kind::File, 7)));
+        // Links: what they say, and where the file service is to follow.
+        assert_eq!(s.read_link("link"), Ok(b"hello.txt".to_vec()));
+        assert_eq!(s.read_link("hello.txt"), Err(Status::BadRequest));
+        assert_eq!(s.read("link", 0, &mut out), Err(Status::Link), "a link is the service's to follow");
+        assert_eq!(s.stat("dirlink/note"), Err(Status::NotDirectory));
+        assert_eq!(s.find_link("dirlink/note", false), Some((7, b"docs/deeper".to_vec())));
+        assert_eq!(s.find_link("link", true), Some((4, b"hello.txt".to_vec())));
+        assert_eq!(s.find_link("link", false), None);
+        assert_eq!(s.find_link("hello.txt/x", true), None);
+        assert_eq!(s.find_link("missing/x", true), None);
+        // Modes, owners, times, links.
+        let meta = s.metadata("hello.txt").unwrap();
+        assert_eq!(meta.mode, 0o640);
+        assert_eq!(meta.links, 1);
+        assert!(meta.changed > 0);
+        assert_eq!(s.metadata("docs").unwrap().links, 3, "a directory: its parent's entry, its own '.', its child's '..'");
+        let time = s.time("hello.txt").unwrap();
+        assert!(time > 1_600_000_000 * 1_000_000_000);
+        assert_eq!(s.stamp("hello.txt").unwrap() >> 16, time / 1_000_000_000);
+        assert_eq!(s.stamp("docs"), Ok(0));
+        // What is not there, or cannot be.
+        assert_eq!(s.stat("missing"), Err(Status::NotFound));
+        assert_eq!(s.read("docs", 0, &mut out), Err(Status::IsDirectory));
+        assert_eq!(s.read("..", 0, &mut out), Err(Status::BadName));
+        assert_eq!(s.list("hello.txt", 0, &mut |_, _, _| true), Err(Status::NotDirectory));
+        let mut seen = 0;
+        s.list("", 2, &mut |_, _, _| {
+            seen += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn every_change_is_refused() {
+        let Some(mut s) = volume() else { return };
+        assert_eq!(s.write("hello.txt", 0, b"x"), Err(Status::ReadOnly));
+        assert_eq!(s.write("new", 0, b"x"), Err(Status::ReadOnly));
+        assert_eq!(s.write("docs", 0, b"x"), Err(Status::IsDirectory));
+        assert_eq!(s.write("..", 0, b"x"), Err(Status::BadName));
+        assert_eq!(s.truncate("hello.txt", 0), Err(Status::ReadOnly));
+        assert_eq!(s.make_directory("docs"), Err(Status::Exists));
+        assert_eq!(s.make_directory("made"), Err(Status::ReadOnly));
+        assert_eq!(s.make_directory(""), Err(Status::BadName));
+        assert_eq!(s.remove("hello.txt"), Err(Status::ReadOnly));
+        assert_eq!(s.remove("missing"), Err(Status::NotFound));
+        assert_eq!(s.remove(""), Err(Status::BadName));
+        assert_eq!(s.rename("hello.txt", "x"), Err(Status::ReadOnly));
+        assert_eq!(s.rename("hello.txt", ".."), Err(Status::BadName));
+        assert_eq!(s.touch("hello.txt"), Err(Status::ReadOnly));
+        assert_eq!(s.set_mode("hello.txt", 0o600), Err(Status::ReadOnly));
+        assert_eq!(s.set_owner("hello.txt", 1, 1), Err(Status::ReadOnly));
+        assert_eq!(s.set_times("missing", None, None), Err(Status::NotFound));
+        // (Nothing can be written: ext4::Device has no write.)
+    }
+
+    #[test]
+    fn the_protocol_works_over_ext4() {
+        let Some(mut s) = volume() else { return };
+        let mut message = [0u8; MESSAGE_MAX];
+        let mut reply = [0u8; MESSAGE_MAX];
+        let request = Request { op: protocol::READ, name: "hello.txt", number: 0, data: &[] };
+        let n = request.encode(&mut message).unwrap();
+        let length = serve(&mut s, Access::ReadOnly, &message[..n], &mut reply);
+        assert_eq!(Status::from_u8(reply[0]), Status::Ok, "{:?}", &reply[..length]);
+        assert!(reply[..length].windows(19).any(|w| w == b"hello from the host"));
+        assert_eq!(status(Error::Checksum("an inode", 9)), Status::DiskError);
+        assert_eq!(status(Error::NeedsRecovery), Status::DiskError);
+    }
+}

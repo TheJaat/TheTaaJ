@@ -2,13 +2,14 @@
 name = "fileserver"
 version = "0.1.0"
 edition = "2021"
-description = "The file service: its protocol, and files in memory, on a TaajFS disk or on a FAT volume"
+description = "The file service: its protocol, and files in memory, on a TaajFS disk, or on a FAT, exFAT or ext4 volume"
 publish = false
 
 [dependencies]
 abi = { path = "../kernel/abi" }
 taajfs = { path = "../taajfs" }
 fat = { path = "../fat" }
+ext4 = { path = "../ext4" }
 
 [dev-dependencies]
 # Its protocol as idl/files.idl says it (K152).
