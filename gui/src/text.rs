@@ -648,14 +648,25 @@ impl Editor {
         }
         match key {
             Key::Char(c) => self.type_char(c, typing),
+            // Shift+Tab (edit-4): the line, or the selected lines, a stop
+            // back.
+            Key::Tab if self.shift => self.outdent(),
+            // Tab over several lines selected (edit-4): each a stop in.
+            Key::Tab if self.selection().is_some_and(|(from, to)| from.0 != to.0) => self.indent(),
             Key::Tab => {
                 let joined = self.delete_selection();
                 let spaces = vec![' '; TAB - cells(&self.lines[self.row], 0, self.column) % TAB];
                 self.put(&spaces, joined);
             }
+            // Enter keeps the line's indentation (edit-4): the blanks it
+            // starts with, as far as the cursor.
             Key::Enter => {
                 let joined = self.delete_selection();
-                self.put(&['\n'], joined);
+                let line = &self.lines[self.row];
+                let blanks = line.iter().take(self.column).take_while(|&&c| c == ' ' || c == '\t').count();
+                let mut text = vec!['\n'];
+                text.extend_from_slice(&line[..blanks]);
+                self.put(&text, joined);
             }
             Key::Backspace => {
                 if self.selection().is_some() {
@@ -1065,6 +1076,80 @@ impl Editor {
         let before = (self.row, self.column);
         self.insert_at(before, text);
         self.record(Change { inserted: true, at: before, text: text.to_vec(), before, after: (self.row, self.column), with_previous });
+    }
+
+    /// The lines Tab and Shift+Tab work on (edit-4): the selection's -
+    /// not the last if the selection ends at its start - or the cursor's.
+    fn indented_lines(&self) -> core::ops::RangeInclusive<usize> {
+        match self.selection() {
+            Some((from, to)) if to.0 > from.0 && to.1 == 0 => from.0..=to.0 - 1,
+            Some((from, to)) => from.0..=to.0,
+            None => self.row..=self.row,
+        }
+    }
+
+    /// Each line selected a stop in (edit-4): TAB spaces at its start,
+    /// empty lines left as they are. One undo for them all; the
+    /// selection moved with its text.
+    fn indent(&mut self) {
+        let lines = self.indented_lines();
+        let (cursor, anchor) = ((self.row, self.column), self.anchor);
+        let mut count = 0;
+        for line in lines.clone() {
+            if self.lines[line].is_empty() {
+                continue;
+            }
+            let spaces = [' '; TAB];
+            self.insert_at((line, 0), &spaces);
+            self.record(Change { inserted: true, at: (line, 0), text: spaces.to_vec(), before: cursor, after: cursor, with_previous: count > 0 });
+            count += 1;
+        }
+        let moved = |(row, column): Place, this: &Self| if lines.contains(&row) && !this.lines[row].is_empty() { (row, column + TAB) } else { (row, column) };
+        (self.row, self.column) = moved(cursor, self);
+        self.anchor = anchor.map(|a| moved(a, self));
+        self.redone_at(count);
+        self.action = Some("indented");
+        self.damage = Damage::All;
+    }
+
+    /// The last `changes` recorded (edit-4's lines) end with the cursor
+    /// where it is now: a redo puts it there, as the change did.
+    fn redone_at(&mut self, changes: usize) {
+        let now = (self.row, self.column);
+        let from = self.undo.len().saturating_sub(changes);
+        for change in &mut self.undo[from..] {
+            change.after = now;
+        }
+    }
+
+    /// Each line selected, or the cursor's, a stop out (edit-4): a tab
+    /// at its start taken out, or up to TAB spaces. One undo.
+    fn outdent(&mut self) {
+        let lines = self.indented_lines();
+        let (cursor, anchor) = ((self.row, self.column), self.anchor);
+        let mut taken: Vec<(usize, usize)> = Vec::new();
+        for line in lines {
+            let text = &self.lines[line];
+            let n = if text.first() == Some(&'\t') { 1 } else { text.iter().take(TAB).take_while(|&&c| c == ' ').count() };
+            if n == 0 {
+                continue;
+            }
+            let gone = self.delete_range((line, 0), (line, n));
+            self.record(Change { inserted: false, at: (line, 0), text: gone, before: cursor, after: cursor, with_previous: !taken.is_empty() });
+            taken.push((line, n));
+        }
+        if taken.is_empty() {
+            return;
+        }
+        let moved = |(row, column): Place| match taken.iter().find(|(line, _)| *line == row) {
+            Some((_, n)) => (row, column.saturating_sub(*n)),
+            None => (row, column),
+        };
+        (self.row, self.column) = moved(cursor);
+        self.anchor = anchor.map(moved);
+        self.redone_at(taken.len());
+        self.action = Some("outdented");
+        self.damage = Damage::All;
     }
 
     /// Takes out `from` to `to`, the cursor left at `from`.
@@ -2308,6 +2393,94 @@ mod tests {
         assert_eq!(e.go_to_place(3, Some(5)), (3, 4), "on the accent: back to its e");
         assert_eq!(e.go_to_place(3, None), (3, 1));
         assert_eq!(e.take_action(), Some("went to a line"));
+    }
+
+    #[test]
+    fn enter_keeps_the_indentation() {
+        // edit-4: the blanks the line starts with, as far as the cursor.
+        let mut e = editor("    if x {\n\tfoo");
+        e.command(Key::End);
+        e.command(Key::Enter);
+        assert_eq!(e.text(), "    if x {\n    \n\tfoo");
+        assert_eq!(e.cursor(), (1, 4));
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.command(Key::Enter);
+        assert_eq!(e.text(), "    if x {\n    \n\tfoo\n\t", "a tab kept as a tab");
+        // In the indentation: only what is before the cursor.
+        let mut e = editor("      x");
+        e.command(Key::Right);
+        e.command(Key::Right);
+        e.command(Key::Enter);
+        assert_eq!(e.text(), "  \n      x");
+        // No indentation: a plain new line; one undo takes it all back.
+        let mut e = editor("ab");
+        e.command(Key::End);
+        e.command(Key::Enter);
+        assert_eq!(e.text(), "ab\n");
+        let mut e = editor("  ab");
+        e.command(Key::End);
+        e.command(Key::Enter);
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "  ab");
+    }
+
+    #[test]
+    fn tab_and_shift_tab_move_lines_a_stop() {
+        // edit-4: several lines selected, Tab: each a stop in, empty
+        // ones left; Shift+Tab: a stop out - a tab, or up to TAB spaces.
+        let mut e = editor("a\n\nb\nc");
+        e.set_modifiers(crate::protocol::SHIFT);
+        e.command(Key::Down);
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.set_modifiers(0);
+        e.command(Key::Tab);
+        assert_eq!(e.text(), "    a\n\n    b\nc");
+        assert_eq!(e.selection(), Some(((0, 4), (2, 5))), "the selection moved with its text");
+        assert_eq!(e.take_action(), Some("indented"));
+        // One undo, one redo.
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "a\n\nb\nc");
+        e.command(Key::Control(b'y'));
+        assert_eq!(e.text(), "    a\n\n    b\nc");
+        assert_eq!(e.cursor(), (2, 5));
+        // Shift+Tab, mixed: a tab, two spaces, six spaces (four go).
+        let mut e = editor("\tx\n  y\n      z\nw");
+        e.set_modifiers(crate::protocol::SHIFT);
+        e.command(Key::Down);
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.command(Key::Tab);
+        assert_eq!(e.text(), "x\ny\n  z\nw");
+        assert_eq!(e.take_action(), Some("outdented"));
+        e.set_modifiers(0);
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "\tx\n  y\n      z\nw");
+        // Without a selection, Shift+Tab is the cursor's line; nothing
+        // to take, nothing recorded.
+        let mut e = editor("    q\nr");
+        e.command(Key::End);
+        e.set_modifiers(crate::protocol::SHIFT);
+        e.command(Key::Tab);
+        assert_eq!(e.text(), "q\nr");
+        assert_eq!(e.cursor(), (0, 1));
+        let undoable = e.undo.len();
+        e.cancel();
+        e.command(Key::Down);
+        e.set_modifiers(crate::protocol::SHIFT);
+        e.cancel();
+        e.command(Key::Tab);
+        assert_eq!(e.undo.len(), undoable, "r has nothing to take out");
+        // A selection ending at a line's start leaves that line be.
+        let mut e = editor("a\nb\nc");
+        e.set_modifiers(crate::protocol::SHIFT);
+        e.command(Key::Down);
+        e.command(Key::Down);
+        e.set_modifiers(0);
+        assert_eq!(e.selection(), Some(((0, 0), (2, 0))));
+        e.command(Key::Tab);
+        assert_eq!(e.text(), "    a\n    b\nc");
     }
 
     #[test]

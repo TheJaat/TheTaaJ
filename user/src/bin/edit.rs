@@ -7,6 +7,9 @@
 //! line under them, and takes keys while the window has the focus:
 //!
 //!   characters, Enter, Tab      typed in at the cursor
+//!                               (Enter keeps the indentation; Tab over
+//!                               lines selected, Shift+Tab: a stop in,
+//!                               out - edit-4)
 //!   Backspace, Delete           remove before / under the cursor
 //!   arrows, Home, End           move
 //!   Page Up, Page Down          move a page, the view with the cursor
