@@ -20,7 +20,12 @@ smallfiles-1 measured what a small file costs: its inode and a data block, both 
   - A file moves back in when a cut makes it small.
   - `Volume::write_inline`, `file_blocks_out` and `file_head` do the work.
   - Hidden files (indexes, the names map, quotas) are written by their own code and stay in blocks.
-- **The raise** (`Volume::allow_inline`): version 19 and the feature bit in both slots, two commits with the tree unchanged, before any inline inode is written. The file service asks at every mount (`DiskStore::mount`); it is done once.
+- **The raise, at first use** (`Volume::allow_inline`): version 19 and the feature bit in both slots, two commits with the tree unchanged, before any inline inode is written.
+  - It happens inside the first write that would keep a file in its inode (`inline_first_use`), before that write's change, where `set_inline_raise` allows. A power cut leaves the volume as it was, or raised with the write not made.
+  - The file service allows it at mount (`DiskStore::mount`), which writes nothing. The host's tool does not, as it never raises a version on its own.
+  - Until the raise, files on a volume below 19 are written to blocks exactly as before.
+  - A volume only mounted, or read, or behind a read-only channel (which never reaches the store with a write) keeps its version byte for byte. A stick shared with an older build, or an install medium, is not rewritten by being looked at.
+  - A file small before the raise stays in its block until it is next written.
 - **Old code:** code of version 18 would read an inline file as all holes, because its block count is 0 and its size is not. It never sees one: a volume of 19 is not valid to it.
 - **What follows the inode:**
   - Reads come from the inode, and `Volume::file_layout` gives no data blocks.
@@ -42,7 +47,7 @@ smallfiles-1 measured what a small file costs: its inode and a data block, both 
 | How many bytes | All 4016 after the header | A small fixed number (ext4 keeps 60 in the inode, more in an extended attribute): TaajFS's inode is a whole block, mostly empty |
 | When a file moves in | Every change that leaves it small, a cut too | Never back: a file once big would keep a data block for a few bytes for good |
 | Its mark | A depth no other inode has | A bit in the type: every reader of the type would mask it; a new magic: every inode reader would learn it |
-| Turning it on | At the file service's mount | tfstool's mkfs only: every volume TheTaaJ has would go without it |
+| Turning it on | At the first write of a small file, where the file service allows it | At the file service's mount (this branch's first version): a disk only mounted or plugged in would be rewritten, against the house rule that a feature raises the version at first use; tfstool's mkfs only: every volume TheTaaJ has would go without it |
 | Quotas | The inode alone | Its length in blocks, as for a file in blocks: a block charged that is not used |
 | Compression | Inline first | Compressed and inline: a cluster needs two blocks to save one, so a file of 4016 bytes never would be |
 | Hidden files | Left in blocks | Inline too: their own code writes them block by block, and few are small |
@@ -50,8 +55,9 @@ smallfiles-1 measured what a small file costs: its inode and a data block, both 
 ## Bugs
 
 1. **A test of mine assumed a data block** (fileserver's quota test, from fstools-1). Evidence: "1 blocks, 1 files" where it asked for at least 2. A file of 3000 bytes is now its inode alone, which is the point. The test now asks for at least 1.
-2. **query-test asked for exactly version 14.** Evidence: query64-test, "index make size did not make the disk version 14". Cause: the file service now raises every volume to 19 at mount, so a disk is 19 by the time `index make size` runs. Fix: query-test.sh (TheKernel) accepts 14 or later, as pipe-test and times-test already did for theirs. That check now no longer shows that `mkindex` raised the version: any disk TheTaaJ has mounted is 19. The other boot tests ask for "or later".
-3. **No bug of the code was found by its tests, so I checked that they can fail.** I let files of twice INLINE_MAX be "inline": the move-in-and-out test and the random test both failed at once, on the inode's "overfilled" assertion.
+2. **query-test asked for exactly version 14.** Evidence: query64-test, "index make size did not make the disk version 14". Cause: the boot writes small files (logs, crash reports) before `index make size` runs, so the disk is 19 by then. Fix: query-test.sh (TheKernel) accepts 14 or later, as pipe-test and times-test already did for theirs. That check now no longer shows that `mkindex` raised the version: a disk TheTaaJ has written a small file to is 19. The other boot tests ask for "or later".
+3. **The first version raised every volume at mount.** The coordinator's review: the house rule is that a feature raises the version at its first use (a long name, copies or quotas asked for), and a disk merely mounted must not be rewritten. Fix: the raise is the first small write's (`set_inline_raise`, `inline_first_use`). Proof: `the_raise_to_19_waits_for_the_first_small_file_and_only_where_allowed` (taajfs) and `a_volume_of_18_mounted_and_read_stays_18_until_a_small_file_is_written` (fileserver): mounted and read, the device's blocks are byte for byte as they were; a read-only channel's write changes nothing; the first small file raises it.
+4. **No bug of the code was found by its tests, so I checked that they can fail.** I let files of twice INLINE_MAX be "inline": the move-in-and-out test and the random test both failed at once, on the inode's "overfilled" assertion.
 
 ## How I checked it
 
@@ -99,4 +105,4 @@ smallfiles-1 measured what a small file costs: its inode and a data block, both 
 
 - `cd taajfs && cargo test`: "277 passed". `cd fileserver && cargo test`: "103 passed".
 - boot64, aarch64, query64, scrub64, kill64: each "passed".
-- And, as every disk TheTaaJ mounts now becomes 19, the boot tests that read their disks back on the host: attrs64, live64, times64, pipe64, packages64, fsbench64, trimdisk64, fstools64, longnames64: each "passed".
+- And the boot tests that read their disks back on the host: attrs64, live64, times64, pipe64, packages64, fsbench64, trimdisk64, fstools64, longnames64: each "passed".

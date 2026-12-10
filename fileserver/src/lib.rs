@@ -2343,4 +2343,34 @@ mod tests {
         let n = Request::new(STAT, "", 0).encode(&mut message).unwrap();
         assert!(serve_admin(&mut store, Access::ReadWrite, true, &message[..n], &mut [0u8; MESSAGE_MAX]).is_none());
     }
+
+    // ---- the raise to 19 at the first small write (inline-1) ----------------
+
+    #[test]
+    fn a_volume_of_18_mounted_and_read_stays_18_until_a_small_file_is_written() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut volume = taajfs::Volume::mount(device).unwrap();
+        volume.put("notes", b"written at 18").unwrap();
+        volume.set_quota(0, 0, 0).unwrap();
+        assert_eq!(volume.superblock().version, 18);
+        let device = volume.into_device();
+        let before = device.blocks.clone();
+        // Mounted by the file service, read every way: not written.
+        let mut store = DiskStore::mount(device).unwrap();
+        assert_eq!(ask(&mut store, Access::ReadOnly, protocol::READ, "notes", &[]).1, b"written at 18");
+        assert_eq!(ask(&mut store, Access::ReadWrite, protocol::READ, "notes", &[]).1, b"written at 18");
+        assert_eq!(ask(&mut store, Access::ReadWrite, STAT, "notes", &[]).0, Status::Ok);
+        assert_eq!(ask(&mut store, Access::ReadWrite, protocol::LIST, "", &[]).0, Status::Ok);
+        // A read-only channel's write is refused before the store: still
+        // nothing written.
+        assert_eq!(ask(&mut store, Access::ReadOnly, WRITE, "small", b"no").0, Status::ReadOnly);
+        let device = store.into_device();
+        assert!(device.blocks == before, "a mount, reads and a refused write wrote nothing");
+        let mut store = DiskStore::mount(device).unwrap();
+        // The first small file raises it.
+        assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "small", b"yes").0, Status::Ok);
+        let volume = taajfs::Volume::mount(store.into_device()).unwrap();
+        assert_eq!(volume.superblock().version, 19);
+    }
 }

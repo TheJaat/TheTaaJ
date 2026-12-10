@@ -902,6 +902,10 @@ pub struct Volume<D: BlockDevice> {
     compression: bool,
     /// Whether small files are kept in their inodes (version 19).
     inline: bool,
+    /// Whether the first write that would keep a file in its inode may
+    /// raise the volume to 19 for it (`set_inline_raise`): the file
+    /// service's, not the host's tool's.
+    inline_raise: bool,
     /// While true, changes are counted against the quotas but no limit
     /// refuses them: a roll back.
     over_quota_allowed: bool,
@@ -1016,6 +1020,7 @@ impl<D: BlockDevice> Volume<D> {
             over_quota_allowed: false,
             compression: false,
             inline: false,
+            inline_raise: false,
             copies: false,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
@@ -2350,8 +2355,8 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Small files kept in their inodes (inline-1): the volume raised to
     /// 19 and the feature bit in both slots - two commits, the tree
-    /// unchanged - before any inline inode is written. The file service
-    /// asks at every mount; it is done once.
+    /// unchanged - before any inline inode is written. Done once; asked
+    /// for, or by the first small write where `set_inline_raise` allows.
     pub fn allow_inline(&mut self) -> Result<()> {
         if self.inline {
             return Ok(());
@@ -2371,6 +2376,27 @@ impl<D: BlockDevice> Volume<D> {
     /// that allows it, every file of at most INLINE_MAX.
     fn inlined(&self, size: u64) -> bool {
         self.inline && size <= INLINE_MAX as u64
+    }
+
+    /// Whether the first write that would keep a file in its inode may
+    /// raise a volume below 19 for it (the file service: yes; the host's
+    /// tool, which never raises a version on its own: no). Nothing is
+    /// written now: a volume only mounted, or only read, keeps its
+    /// version byte for byte.
+    pub fn set_inline_raise(&mut self, on: bool) {
+        self.inline_raise = on;
+    }
+
+    /// Before a change that leaves a file of `size` bytes: the volume
+    /// raised to 19, if that file would be kept in its inode and the
+    /// volume may be raised for it (`set_inline_raise`). Its own commits,
+    /// before the change's (`raise_version`'s way: a power cut leaves the
+    /// volume as it was or raised, and the change not made).
+    fn inline_first_use(&mut self, size: u64) -> Result<()> {
+        if !self.inline && self.inline_raise && size <= INLINE_MAX as u64 {
+            self.allow_inline()?;
+        }
+        Ok(())
     }
 
     /// A version-19 inode holding the file's bytes, `data` (at most
@@ -5502,6 +5528,7 @@ impl<D: BlockDevice> Volume<D> {
         if end.div_ceil(BLOCK_SIZE as u64) > self.direct_slots() as u64 {
             self.allow_big_files()?;
         }
+        self.inline_first_use(file.size.max(end))?;
 
         self.change(|v| {
             let inode = v.read_inode((file.inode, file.check))?;
@@ -5625,6 +5652,7 @@ impl<D: BlockDevice> Volume<D> {
             Some(inode) => self.wants_compression(inode)?,
             None => false,
         };
+        self.inline_first_use(end)?;
 
         self.change(|v| {
             // Small enough for its inode (version 19).
@@ -5685,6 +5713,7 @@ impl<D: BlockDevice> Volume<D> {
         // Made shorter, it gives room back: it may use what a full
         // volume keeps for that.
         let spending = if length < file.size { Spending::Removal } else { Spending::Change };
+        self.inline_first_use(length)?;
         self.spending(spending, |v| v.change(|v| {
             let inode = v.read_inode((file.inode, file.check))?;
             // Small enough for its inode (version 19): what it keeps,
@@ -12127,8 +12156,9 @@ mod tests {
         for writes_allowed in 0.. {
             let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
             let mut v = Volume::mount(device).unwrap();
-            let done = v.allow_inline().is_ok()
-                && v.truncate("f", 100).is_ok()
+            // Raised by the first small write, as the file service's.
+            v.set_inline_raise(true);
+            let done = v.truncate("f", 100).is_ok()
                 && v.put("g", &small).is_ok()
                 && v.write_at("g", 5000, b"out").is_ok()
                 && v.truncate("g", 50).is_ok();
@@ -12178,5 +12208,45 @@ mod tests {
         let mut sb = *v.superblock();
         sb.version = VERSION_QUOTAS;
         assert!(!sb.is_valid(), "18 knows no inline files");
+    }
+
+    #[test]
+    fn the_raise_to_19_waits_for_the_first_small_file_and_only_where_allowed() {
+        let mut v = checked();
+        v.put("big", &bytes(9000, 1)).unwrap();
+        v.put("small", &bytes(100, 2)).unwrap();
+        let version = v.superblock().version;
+        let device = v.into_device();
+        // Mounted and read, raise allowed: nothing written.
+        let before = device.blocks.clone();
+        let mut v = Volume::mount(device).unwrap();
+        v.set_inline_raise(true);
+        assert_eq!(read(&mut v, "small"), bytes(100, 2));
+        assert_eq!(read(&mut v, "big"), bytes(9000, 1));
+        names(&mut v, "");
+        v.metadata("small").unwrap();
+        assert!(v.device.blocks == before, "a mount and reads wrote nothing");
+        // A big write: to blocks, as before; the version as it was.
+        v.put("big2", &bytes(6000, 3)).unwrap();
+        assert_eq!(v.superblock().version, version);
+        assert_eq!(inline_of(&mut v, "big2"), (false, 2));
+        // The first small one raises it, and is kept in its inode.
+        v.put("tiny", b"first small file").unwrap();
+        assert_eq!(v.superblock().version, VERSION_INLINE);
+        assert_eq!(inline_of(&mut v, "tiny"), (true, 0));
+        // The file small before the raise is left in its block until it
+        // is written again.
+        assert_eq!(inline_of(&mut v, "small"), (false, 1));
+        v.write_at("small", 0, b"x").unwrap();
+        assert_eq!(inline_of(&mut v, "small"), (true, 0));
+        clean(v);
+        // Not allowed (the host's tool): small files go to blocks, and the
+        // volume keeps its version.
+        let mut v = checked();
+        let version = v.superblock().version;
+        v.put("tiny", b"in a block").unwrap();
+        v.truncate("tiny", 5).unwrap();
+        assert_eq!(v.superblock().version, version);
+        assert_eq!(inline_of(&mut v, "tiny"), (false, 1));
     }
 }
