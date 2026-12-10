@@ -22,7 +22,7 @@ K231 (the looks) left a wallpaper for later (desktop-4's journal). The desk show
   - `cover(picture, desk)`: the middle of the picture with the desk's proportions. A wider picture loses its sides, a taller one its top and foot.
   - `source(at, length, shown)`: the nearest picture pixel for a desk pixel, never past the shown part.
 - **`view`'s `w` key:** the picture it shows becomes the wallpaper, first made no bigger than 1920 x 1200 (`WALL_MOST`). A 24-megapixel photo then costs a 9 MB object, not 96 MB. Transparent parts go over black.
-- **`search`'s "wallpaper none":** found among the settings, it sends `wallpaper(None)`, and the gradient comes back.
+- **Taking it away:** `view`'s `W`, or `search`'s "wallpaper none" (found among the settings), sends `wallpaper(None)`, and the gradient comes back.
 
 ## Bugs
 
@@ -42,4 +42,9 @@ None found yet. The code was written while builds were held for the sweeps' memo
   - `cd gui && cargo test`: `gui::wallpaper`'s 4 tests (the same proportions show all of it; a wider picture loses its sides and a taller one its top and foot; nothing to show; each desk pixel reads inside what is shown), and the protocol's round trips with `Wallpaper` (1920 x 1080, and 0 x 0), with one side 0 or past SIZE_MAX refused both ways.
   - `make idl`, `make idl-check`, and `cd protocols && cargo test` (`window_requests_are_gui_s`, 18 cases).
   - `make user64` and `make unsafe-check`: run after the sweep.
-- **For the night:** no boot step yet. `view` is on gui-test's disk, but a wallpaper changes every later desktop pixel check (`end.ppm`'s). Its place is the last step, after desktop-12's: `view` on a picture, `w`, then `[display] wallpaper`, waited for with `next:` once focus-check-1 is in.
+- **For the night:** gui-test's very last step, x86_64 only (the picture, `/www/look/tile.png`, is the web site's, which only that disk has):
+  - Alt+Tab to the terminal (by number, round from calc), `view /www/look/tile.png`, then `w`, then `W` (view's key that takes the wallpaper away, added for this: `search` is not on the test disk).
+  - Two screendumps of each state, since the frame may follow its log line. The best pair counts.
+  - **Required:** `[display] wallpaper 64x32, from window N` and `[display] wallpaper: none, from window N`; at least 100000 desk pixels below the band changed by the wallpaper; at most 30000 still changed after it is taken away (a window drawn late changes at most view's 200x120).
+  - The waits are for lines only this step makes (view runs nowhere before it). Once `focus-check-1` is merged they become `next:`.
+  - The check itself was tried on the host on made-up 1024x768 pictures: a wallpaper drawn and then taken away passes; one never drawn, and one never taken away, each fail.

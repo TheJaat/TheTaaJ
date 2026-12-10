@@ -2001,7 +2001,7 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 - **Sealed and mapped, not copied:** `Window::wallpaper` seals the memory object (J58), so its pixels can't change, and hands the display a read-only copy of the handle. The display maps it and draws from it in place, costing it no memory of its own, and the giving program may end. A new wallpaper unmaps and closes the old one.
 - **Cover, not stretch:** the picture is made as big as the desk needs with its proportions kept. The middle is shown, and what is beyond the desk's sides is cut (`gui::wallpaper::cover`, host-tested), as other desktops' "fill" does. Each pixel is read from the nearest picture pixel as the desk is drawn.
 - **High contrast wins:** with it on, the desk stays plain black.
-- **Taking it away:** 0 x 0 (`Window::wallpaper(None)`), which `search`'s "wallpaper none" sends. The theme's gradient comes back.
+- **Taking it away:** 0 x 0 (`Window::wallpaper(None)`), which `view`'s `W` and `search`'s "wallpaper none" send. The theme's gradient comes back.
 - **Any window may set it.** It is drawn under every window and the band. The system's own screen (Ctrl+Alt+Delete, K125) and the lock draw their own backgrounds over everything, so a wallpaper can't pose as them.
 
 ### Why this way

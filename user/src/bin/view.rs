@@ -2,7 +2,7 @@
 //! K122), made as small as fits the screen, its proportions kept; `+`
 //! shows it at its own size, the arrows move round it, `-` fits it again.
 //! `w` makes it the desktop's picture (K231), made no bigger than
-//! `WALL_MOST` first. Given the files to read, not to change.
+//! `WALL_MOST` first; `W` takes the desktop's picture away. Given the files to read, not to change.
 
 #![no_std]
 #![no_main]
@@ -139,6 +139,13 @@ fn main() -> i64 {
                     Err(error) => log!("{name}: not the wallpaper: {error:?}"),
                 }
                 app.say("the wallpaper");
+            }
+            AppEvent::Key(Key::Char('W')) => {
+                match app.window.wallpaper(None) {
+                    Ok(()) => log!("the wallpaper taken away"),
+                    Err(error) => log!("the wallpaper not taken away: {error:?}"),
+                }
+                app.say("no wallpaper");
             }
             AppEvent::Close | AppEvent::Escape | AppEvent::Key(Key::Char('q')) => {
                 log!("closed");
