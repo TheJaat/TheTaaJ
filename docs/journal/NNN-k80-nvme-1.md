@@ -2,6 +2,9 @@
 
 Branch `k80-nvme-1`, on `main`. MaK-WSL/devices, 2026-12-10. TheKernel: the same branch name (only `iommu-test.sh`).
 
+
+> **Author name, to fix at merge (2026-12-10):** this branch's TheKernel commit(s) eef0ad7 carry the author `TheJat`, not `The-Jat` (rule 3). The worktree's fresh submodule clone had no local `user.name`, so it used the global one. The email is the usual one. Not force-pushed: whether to re-author them at merge or to rewrite the branch is the user's decision. All six such commits: 98d4cab, 71087c2 (console-fast-1), a9f8649 (tsc-2), 29709f0 (tsc-3), 42bc319 (k14-prt-1), eef0ad7 (k80-nvme-1).
+
 ## Why
 
 K80's first part (`devices-irq-dma`, entry 317) gave drivers `DMA_MAP`: a program's own memory object, mapped for its device through the IOMMU, one run in the device's addresses, until the handle closes. The disk drivers still copied every READ_MANY and WRITE_MANY through the slot's buffer in their DMA memory: up to 128 KiB copied per request, on top of the transfer. This is the first driver to use DMA_MAP: nvme.
