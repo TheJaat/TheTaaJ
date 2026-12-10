@@ -1508,6 +1508,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // other (`gui::toolkit::Looks`).
     let mut looks = Looks::default();
     let mut colours = Colours::new(format, looks);
+    grid.set_default_colours(colours.palette.text, colours.palette.background);
     // SAFETY: the only reference to SHOWN, taken once; one thread.
     let shown = unsafe { (&raw mut SHOWN).as_mut() }.expect("a static is never null");
     // The first pane: the terminal's own shell. The line being typed,
@@ -2533,6 +2534,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         // size last asked - the window made exactly that - the text
         // wrapped again (term-19), and all of it drawn again. `stty size`
         // says the new size.
+        // Every pane's grid told the terminal's own colours (term-22), for
+        // programs that ask (OSC 10, 11): as they are now - the theme and
+        // high contrast change them - and for panes made since.
+        for pane in panes.iter_mut() {
+            pane.grid.set_default_colours(colours.palette.text, colours.palette.background);
+        }
         if let Some((width, height)) = resize_asked {
             let fit = |room: u32, cell: usize, most: usize| ((room as usize).saturating_sub(2 * place.pad) / cell).clamp(1, most);
             let (columns, rows) = (fit(width, place.cell_width, MAX_COLUMNS), fit(height, place.cell_height, MAX_ROWS));

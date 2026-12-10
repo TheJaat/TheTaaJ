@@ -178,8 +178,9 @@ const DIRECT_PROBES: usize = 32;
 /// 3 (term-17): the OSC string, the title and the clipboard's request
 /// at the grid's end. 4 (term-19): the rows' wrap marks, and the
 /// history's flag for a line that goes on. 5 (term-21): the main
-/// screen's size while the alternate one is shown.
-pub const LAYOUT: u32 = 0x5447_0005;
+/// screen's size while the alternate one is shown. 6 (term-22): the
+/// terminal's own colours, for OSC 10 and 11's answers.
+pub const LAYOUT: u32 = 0x5447_0006;
 
 /// One of a cell's two colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -497,6 +498,26 @@ impl History {
 
 /// `ESC [ row ; column R`, the answer to CSI 6 n (term-6), into `out`: its
 /// length.
+/// `value` in decimal digits, written at the end of `buffer`: the
+/// digits' slice (term-22's colour answers).
+fn decimal(mut value: u64, buffer: &mut [u8; 20]) -> &[u8] {
+    let mut at = buffer.len();
+    loop {
+        at -= 1;
+        buffer[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buffer[at..];
+        }
+    }
+}
+
+/// Set in `Grid::defaults`' words once the terminal has said its colours.
+const COLOUR_KNOWN: u32 = 1 << 24;
+/// The most palette entries one OSC 4 is answered for: each answer is
+/// about 30 bytes of the replies' room.
+const COLOUR_QUERIES: usize = 4;
+
 fn report_position(out: &mut [u8; 16], row: usize, column: usize) -> usize {
     let mut n = 0;
     let mut put = |byte: u8| {
@@ -672,6 +693,11 @@ pub struct Grid {
     /// as it was, laid out at this size, and wraps it again when it comes
     /// back. 0 while it is not aside.
     main_size: [u32; 2],
+    /// The terminal's own text and background colours (term-22): what
+    /// OSC 10 and 11 asked with "?" are told, as 0xRRGGBB with KNOWN
+    /// set; 0 while the terminal has not said (the kernel's console):
+    /// then they are not answered.
+    defaults: [u32; 2],
     history: History,
     /// Answers to reports, not yet taken by the terminal (term-6).
     replies: [u8; REPLIES_MAX],
@@ -829,6 +855,7 @@ impl Grid {
             main_attrs: [[0; MAX_COLUMNS]; MAX_ROWS],
             main_cursor: [0; 3],
             main_size: [0; 2],
+            defaults: [0; 2],
             history: History { words: [0; HISTORY_WORDS], starts: [0; HISTORY_LINES], first: 0, count: 0, end: 0 },
             replies: [0; REPLIES_MAX],
             replied: 0,
@@ -1087,6 +1114,38 @@ impl Grid {
                 self.title_length = clean_title(rest, &mut self.title) as u32;
                 self.title_new = 1;
             }
+            // Colours asked (term-22): 10 the text's, 11 the background's,
+            // 4 a palette entry's - each answered only for "?", in the
+            // fixed form `reply_colour` makes. Setting them is not done:
+            // the terminal's colours are the user's (themes, contrast).
+            b"10" | b"11" => {
+                let at = if kind == b"10" { 0 } else { 1 };
+                let colour = self.defaults[at];
+                if rest == b"?" && colour & COLOUR_KNOWN != 0 {
+                    let rgb = ((colour >> 16) as u8, (colour >> 8) as u8, colour as u8);
+                    self.reply_colour(10 + at as u32, None, rgb);
+                }
+            }
+            b"4" => {
+                // "index;spec" pairs, any number of them.
+                // The indices asked, at most COLOUR_QUERIES of them -
+                // gathered first: the answers are written to the grid.
+                let mut asked = [0u8; COLOUR_QUERIES];
+                let mut count = 0;
+                let mut parts = rest.split(|&b| b == b';');
+                while let (Some(index), Some(spec)) = (parts.next(), parts.next()) {
+                    let index = core::str::from_utf8(index).ok().filter(|t| !t.is_empty() && t.len() <= 3 && t.bytes().all(|b| b.is_ascii_digit())).and_then(|t| t.parse::<u8>().ok());
+                    if let (Some(index), b"?") = (index, spec) {
+                        if count < COLOUR_QUERIES {
+                            asked[count] = index;
+                            count += 1;
+                        }
+                    }
+                }
+                for &index in &asked[..count] {
+                    self.reply_colour(4, Some(index), palette(index));
+                }
+            }
             b"52" => {
                 // "Pc;Pd": which clipboards (any: there is one), the data.
                 let Some(at) = rest.iter().position(|&b| b == b';') else { return };
@@ -1133,6 +1192,45 @@ impl Grid {
             CLIP_BAD => Some(ClipboardRequest::Bad),
             _ => None,
         }
+    }
+
+    /// The terminal's own text and background colours (term-22), for
+    /// programs that ask (OSC 10 and 11 with "?": whether the screen is
+    /// dark or light, as `vim` and `delta` ask).
+    pub fn set_default_colours(&mut self, text: (u8, u8, u8), background: (u8, u8, u8)) {
+        let packed = |(r, g, b): (u8, u8, u8)| COLOUR_KNOWN | (r as u32) << 16 | (g as u32) << 8 | b as u32;
+        self.defaults = [packed(text), packed(background)];
+    }
+
+    /// A colour's answer (term-22): `ESC ] kind ; [index ;] rgb:RRRR/GGGG/BBBB
+    /// ESC \`, made here from numbers alone - never from what the program
+    /// sent, so no query can make the terminal type text of its choice
+    /// back to the shell (the classic reply-injection hole).
+    fn reply_colour(&mut self, kind: u32, index: Option<u8>, (r, g, b): (u8, u8, u8)) {
+        let mut out = [0u8; 48];
+        let mut at = 0;
+        let mut put = |bytes: &[u8], out: &mut [u8; 48]| {
+            out[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        };
+        put(b"\x1b]", &mut out);
+        put(decimal(kind as u64, &mut [0; 20]), &mut out);
+        if let Some(index) = index {
+            put(b";", &mut out);
+            put(decimal(index as u64, &mut [0; 20]), &mut out);
+        }
+        put(b";rgb:", &mut out);
+        for (n, channel) in [r, g, b].into_iter().enumerate() {
+            if n > 0 {
+                put(b"/", &mut out);
+            }
+            // xterm's form: each channel in four hex digits, the byte twice.
+            let hex = |v: u8| b"0123456789abcdef"[v as usize];
+            put(&[hex(channel >> 4), hex(channel & 15), hex(channel >> 4), hex(channel & 15)], &mut out);
+        }
+        put(b"\x1b\\", &mut out);
+        let length = at;
+        self.reply(&out[..length]);
     }
 
     /// An answer kept for `take_replies`; dropped whole if there is no room.
@@ -2440,6 +2538,49 @@ mod tests {
         let mut damage = Vec::new();
         g.write_all(s.as_bytes(), &mut |d| damage.push(d));
         damage
+    }
+
+    fn replies(g: &mut Grid) -> Vec<u8> {
+        let mut out = [0u8; REPLIES_MAX];
+        let n = g.take_replies(&mut out);
+        out[..n].to_vec()
+    }
+
+    #[test]
+    fn colours_asked_are_told_in_a_fixed_form_only() {
+        let mut g = grid(20, 5);
+        // The terminal has not said its colours: not answered.
+        write(&mut g, "\x1b]11;?\x07");
+        assert!(replies(&mut g).is_empty());
+        g.set_default_colours((0xE0, 0xE8, 0xF0), (0x10, 0x18, 0x30));
+        write(&mut g, "\x1b]11;?\x07\x1b]10;?\x1b\\");
+        assert_eq!(replies(&mut g), b"\x1b]11;rgb:1010/1818/3030\x1b\\\x1b]10;rgb:e0e0/e8e8/f0f0\x1b\\");
+        // A palette entry; its number written, not echoed ("001" is 1).
+        write(&mut g, "\x1b]4;001;?;9;?\x07");
+        assert_eq!(replies(&mut g), b"\x1b]4;1;rgb:cdcd/0000/0000\x1b\\\x1b]4;9;rgb:ffff/0000/0000\x1b\\");
+        // Setting is not done, nor answered; nor anything but a bare "?".
+        for asked in [
+            "\x1b]10;rgb:ff/00/00\x07",
+            "\x1b]11;?;\x1b[31mrm -rf /\r\x07",
+            "\x1b]11;?rm -rf /\r\x07",
+            "\x1b]4;1;?x\x07",
+            "\x1b]4;1x;?\x07",
+            "\x1b]4;256;?\x07",
+            "\x1b]4;;?\x07",
+            "\x1b]12;?\x07",
+        ] {
+            write(&mut g, asked);
+            assert!(replies(&mut g).is_empty(), "{asked:?} was answered");
+        }
+        // Whatever is asked, an answer holds only the fixed form's bytes.
+        write(&mut g, "\x1b]4;1;?;2;?;3;?;4;?;5;?;6;?\x07\x1b]11;?\x07");
+        let answered = replies(&mut g);
+        assert!(!answered.is_empty());
+        assert!(answered.iter().all(|&b| b == 0x1b || b"]0123456789;rgb:/abcdef\\".contains(&b)), "{answered:?}");
+        // The text and background as the terminal says them now.
+        g.set_default_colours((0x20, 0x28, 0x38), (0xF4, 0xF6, 0xFA));
+        write(&mut g, "\x1b]11;?\x07");
+        assert_eq!(replies(&mut g), b"\x1b]11;rgb:f4f4/f6f6/fafa\x1b\\");
     }
 
     #[test]
