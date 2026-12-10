@@ -7,7 +7,7 @@ KERNEL_DIR = kernel
 # whatever it has, so that nothing it finds first changes.
 export PATH := $(PATH):/usr/sbin:/sbin
 
-.PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck ext4check exfatmake \
+.PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck ext4check ntfscheck exfatmake \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
@@ -174,6 +174,15 @@ ext4check:
 	cd ext4 && cargo test
 	cd ext4 && cargo build --release --example ext4tool
 	sh tools/ext4-check.sh ext4/target/release/examples/ext4tool
+
+# The ntfs crate (J119): its tests, which make volumes with mkntfs and
+# fill them through ntfs-3g (FUSE), then tools/ntfs-check.sh - a tree
+# copied onto volumes of three cluster sizes, read back by ntfstool. Both
+# need ntfs-3g and FUSE, and say so without them.
+ntfscheck:
+	cd ntfs && cargo test
+	cd ntfs && cargo build --release --example ntfstool
+	sh tools/ntfs-check.sh ntfs/target/release/examples/ntfstool
 
 TFS_IMG = $(BUILD_DIR)/tfs.img
 
@@ -3738,6 +3747,7 @@ TEST64_PARTS = \
 	kernel64-test \
 	fatcheck \
 	ext4check \
+	ntfscheck \
 	coverage \
 	$(BIGENDIAN_PARTS) \
 	unsafe-check \
