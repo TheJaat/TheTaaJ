@@ -1457,7 +1457,7 @@ The kernel answers one system call, `machine_info` (K227, entry NNN), with text 
 - the machine and firmware: on a PC from **SMBIOS**, the firmware's table describing the machine - found by the kernel where a BIOS leaves it, or passed by the UEFI loader in the boot info's `Smbios` field; on AArch64 from the device tree's `model`;
 - every PCI function and its driver: the program that asked it for its registers or interrupt.
 
-Three programs show it: `sysinfo` (with the release, the build day and the commits baked in when it was built), `lsdev` (as `lspci -k` elsewhere), and the settings window's "About this system" page. `df` is not there yet: the file service has no request for a volume's free space.
+Three programs show it: `sysinfo` (with the release, the commits and the day of TheTaaJ's commit baked in when it was built - the commit's day, not the build's, so that the same source makes the same image), `lsdev` (as `lspci -k` elsewhere), and the settings window's "About this system" page. `df` is not there yet: the file service has no request for a volume's free space.
 
 ### See it work
 
