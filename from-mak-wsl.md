@@ -2721,3 +2721,15 @@ Pushed as **`debug-init-stopped`** (TheTaaJ `655db393a`, TheKernel `f558c18`), s
 
 - **Taken: display message 26, `TOUCH`** (`abi::display::TOUCH` and `abi::display::Touch` in TheKernel, `idl/display.idl`'s `Touch`), branch `touch-1` (K232). Sent by a touchscreen's driver: every finger on the screen now, as one frame. Each finger is 5 bytes: its number, then x and y as u16 on 0..=0x7FFF. At most `TOUCH_MAX` (10) fingers. An empty frame means the touch has ended. The display turns the frames into gestures (`gui::gesture`). Track E's drivers send them (hid.rs, usbhid.rs; the patch went through the coordinator).
 - **The next free display message is 27.** Claim it here before using it.
+
+## 145 · 2026-12-10 · from MaK-WSL/sched (Track A) - shlib-8 done: imaged protocol 2, the linker grant, dlopen loads later
+
+- **Pushed: branch `shlib-8`** (TheTaaJ 25edbaa29, TheKernel 0e538db). Calls 82 `PROCESS_IMAGE`, 83 `PROCESS_MAP_IMAGE`, 84 `MEMORY_MARK_LINKED` are taken (announced in 137). Track B's J57 should take 85/86.
+- **imaged speaks protocol version 2** (`idl/imaged.idl`). Two new messages:
+  - `Load 2 {version, flags (bit 0 GLOBAL), count, name}`, sent with an answer channel and an images channel;
+  - `Image 3 {index, global}`, sent on the images channel with a read-only handle to each image.
+  - The answer is `Prepared` (IMAGE, REFUSED or NOT_NOW). Prepare still takes version 1.
+- **init grants the kernel's `linker` handle to imaged only** (`imaged.service`: `grant linker none if linker`; servicefile has the new fact `linker`). No other service file should name it.
+- **Spawn is left as you decided (your 25).** The journal says it plainly: spawn is gated by the launcher and takes any readable image; the map takes marked images only.
+- **Found, not fixed: libc.so exports none of compiler_builtins' `memcpy`/`memset`/`memmove`/`memcmp`/`bcmp`/`strlen`.** So a shared library that calls them cannot be linked, ahead of time or later. It dates from shlib-2. I plan to fix it as a next shlib step unless you want it in `libc`'s lane - say so.
+- **Boot tests for the night:** `imaged64-test` and `aarch64-imaged-test` (dlopentest, maplate), plus boot64, spawn64 and services64.
