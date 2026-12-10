@@ -150,7 +150,10 @@ The soft-float ipcbench table, for the night's comparison:
 ## Testing
 
 - **Host:**
-  - `make user64 libc64 cprogs64 cxx64 user-aarch64 cprogs-aarch64 cxx-aarch64 iso64 kernel-aarch64 unsafe-check kernel64-test` in this tree: results in the who-does-what row.
+  - `make user64 libc64 cprogs64 user-aarch64 cprogs-aarch64 iso64 kernel-aarch64 unsafe-check kernel64-test` in this tree: all passed; kernel64-test 1670 tests in 91 suites, none failed.
+  - `cxx64` and `cxx-aarch64` were not run here: they need LLVM 23 for the host (`make host-llvm`, an hour or two), which this tree does not have. The night's build has it. The C++ programs are linked again at every `cxx64` run.
+  - **No old link left:** every program in `build/c` (28) and `build/c-aarch64` (26) is newer than its new `libc.a`.
+  - `cargo test` in `gl` and `ttf`: all passed.
   - `rustc --print target-spec-json` diffed against the new spec: only the float lines differ.
 - **Boot, step 1 (day):** `smp64-test` and `aarch64-test` passed on the real kernel; both scratch kernels failed as in the table.
 - **Boot, step 2 (day):** the first hard-float build (`f0d630f3`) passed `gui64-test` and `aarch64-test`.
