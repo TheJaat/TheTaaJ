@@ -66,6 +66,7 @@ impl Gpu {
         unsafe { self.notify.write_volatile(0) };
         let started = taaj::ticks();
         while self.queue.take_used().is_none() {
+            taaj::device::check_queue("gpu", "control", &self.queue);
             if taaj::ticks() - started > 300 {
                 return None; // three seconds: the device is not answering
             }
