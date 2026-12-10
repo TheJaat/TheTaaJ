@@ -118,8 +118,54 @@ impl Spoken {
     }
 }
 
+/// What a terminal's voice does with a window event (K127,
+/// reader-queue-1): the display's words (`Speak`) said at once, cutting
+/// off what was being said, or a hush when empty; a window's own text
+/// (`SpeakAfter`) said after them, never over them. None for any other
+/// event, and for `SpeakAfter` that is empty or not UTF-8 - only the
+/// display's words hush.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Voice<'a> {
+    Say(&'a str),
+    After(&'a str),
+    Hush,
+}
+
+impl<'a> Voice<'a> {
+    pub fn of(event: &crate::protocol::Event<'a>) -> Option<Voice<'a>> {
+        use crate::protocol::Event;
+        match *event {
+            Event::Speak(text) => Some(match core::str::from_utf8(text) {
+                Ok(text) if !text.is_empty() => Voice::Say(text),
+                _ => Voice::Hush,
+            }),
+            Event::SpeakAfter(text) => core::str::from_utf8(text).ok().filter(|t| !t.is_empty()).map(Voice::After),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_window_s_text_is_said_after_the_display_s_words() {
+        use crate::protocol::Event;
+        assert_eq!(Voice::of(&Event::Speak(b"menu")), Some(Voice::Say("menu")));
+        assert_eq!(Voice::of(&Event::Speak(b"")), Some(Voice::Hush));
+        assert_eq!(Voice::of(&Event::Speak(b"\xff")), Some(Voice::Hush));
+        assert_eq!(Voice::of(&Event::SpeakAfter(b"saved")), Some(Voice::After("saved")));
+        // A window's text never hushes the display's words.
+        assert_eq!(Voice::of(&Event::SpeakAfter(b"")), None);
+        assert_eq!(Voice::of(&Event::SpeakAfter(b"\xff")), None);
+        assert_eq!(Voice::of(&Event::Copy), None);
+        // Through the window protocol and back: both are window events.
+        for event in [Event::Speak(b"menu"), Event::SpeakAfter(b"saved")] {
+            let mut buffer = [0u8; 64];
+            let n = event.encode(&mut buffer).expect("fits");
+            assert_eq!(Voice::of(&Event::decode(&buffer[..n]).expect("decodes")), Voice::of(&event));
+        }
+    }
+
     use super::*;
 
     #[test]

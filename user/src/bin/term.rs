@@ -898,7 +898,14 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             // What the screen reader says (K127), from the
                             // display: said by the voice's thread, which
                             // never makes this loop wait. Empty: stop.
-                            Some(Event::Speak(text)) => {
+                            // What the display says (`Speak`), and a
+                            // window's own text (`SpeakAfter`, K127,
+                            // reader-queue-1): said once the display's
+                            // words are said, never over them
+                            // (`taaj::speaker::say_after`). Before this arm,
+                            // `SpeakAfter` fell to `_` and windows' text
+                            // went unsaid.
+                            Some(event @ (Event::Speak(_) | Event::SpeakAfter(_))) => {
                                 if speaker.is_none() {
                                     // SAFETY: as in `main`: the main thread's
                                     // alone, and no reference to it is kept.
@@ -908,9 +915,11 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                     }
                                 }
                                 if let Some(speaker) = &speaker {
-                                    match core::str::from_utf8(text) {
-                                        Ok(text) if !text.is_empty() => speaker.say(text),
-                                        _ => speaker.hush(),
+                                    match gui::spoken::Voice::of(&event) {
+                                        Some(gui::spoken::Voice::Say(text)) => speaker.say(text),
+                                        Some(gui::spoken::Voice::After(text)) => speaker.say_after(text),
+                                        Some(gui::spoken::Voice::Hush) => speaker.hush(),
+                                        None => {}
                                     }
                                 }
                             }
