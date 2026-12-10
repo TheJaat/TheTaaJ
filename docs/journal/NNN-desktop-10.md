@@ -34,7 +34,7 @@ None found in the code changed. The four host tests that expected a frame's bare
 - **The light theme's shadow is the same black at the same strength.** On a pale desktop it reads darker. Measured by eye only: there are no boots today.
 - **A maximised window's shadow** falls off the screen, so nothing is drawn.
 
-## Testing
+## Testing note
 
 - **Host:**
   - `cd gui && cargo test`: 151 + 4 passed, including the updated damage tests: opening damages `outer()` (100, 50, 210 x 132 for a 200 x 100 window); a drag damages the old and the new place with their shadows; a click damages the raised window's `outer()`; closing damages the closed one's frame and shadow.
