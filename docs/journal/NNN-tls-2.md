@@ -92,6 +92,18 @@ From the bottom up:
 - **Fix.** The block must be EM's length or one byte longer (with a zero top byte); otherwise the signature is Forged. Then the indexing follows.
 - **Proof.** All PSS cases pass for both suites.
 
+### 3. The test's servers kept the shared test lock after the test ended (2 h 27 min), blocking all boot tests
+
+- **Evidence.** The coordinator (2026-12-10): the three `openssl s_server`s that the first tls64-test started (RSA, ec-leaf, ec384-leaf) were still running 2 h 27 min after it passed, holding `/tmp/taaj-test64.lock`. Every boot test on the machine waited, mine included, until they were killed by hand.
+- **Cause.** Two faults in `tls-test.sh`.
+  - **The servers were never stopped.** `server` was called as `port=$(server ...)`, in a subshell, so `servers="$servers $!"` changed the subshell's copy; the script's own list stayed empty, and its `kill $servers` killed nothing.
+  - **They kept the lock.** `flock` runs the test with the lock's descriptor open, and a child inherits every open descriptor. So the servers held the lock for as long as they lived.
+- **Fix.**
+  - Each server is started from the script's own shell, its port chosen first, so its pid is recorded.
+  - It is started through a small `python3` wrapper that closes every descriptor above 2 (`os.closerange`), whatever number `flock` gave the lock, and then becomes `s_server` (`execvp`, the same pid).
+  - A trap on EXIT, INT and TERM stops every server, however the script ends.
+- **Proof.** A server started this way under `flock` on a lock file of its own had only stdin, stdout, stderr and its socket open, and was gone when its shell ended, with no one holding the lock. After `make tls64-test` and `make aarch64-tls-test`, `pgrep -f "s_server.*tls/tests/certs"` finds nothing, and `lslocks` shows nothing of mine on `taaj-test64` (testing note).
+
 ## How I checked it
 
 - **`crypto`, `cargo test --release --features c,audited`**: all pass for ours and for the audited suite.
