@@ -375,5 +375,152 @@ pub fn read_nvm<B: Bus>(bus: &mut B) -> Result<[u16; NVM_WORDS], Refusal> {
     Ok(words)
 }
 
+/// The PHY's registers, reached through the MAC's MDIC register (Linux's
+/// `phy.c`, `ich8lan.c`; step 2's first part).
+pub mod mdi {
+    /// MDI control: data (15:0), register (20:16), PHY address (25:21),
+    /// write or read (26, 27), ready (28), error (30).
+    pub const MDIC: usize = 0x00020;
+    pub const REG_SHIFT: u32 = 16;
+    pub const REG_MASK: u32 = 0x001F_0000;
+    pub const PHY_SHIFT: u32 = 21;
+    pub const OP_WRITE: u32 = 0x0400_0000;
+    pub const OP_READ: u32 = 0x0800_0000;
+    pub const READY: u32 = 0x1000_0000;
+    pub const ERROR: u32 = 0x4000_0000;
+    /// The five bits a register number has on the bus; above 15 a
+    /// register is on the page last selected (MAX_PHY_MULTI_PAGE_REG).
+    pub const MAX_REG: u32 = 0x1F;
+    pub const MAX_MULTI_PAGE_REG: u32 = 0xF;
+    /// The page select register, written with page << 5 (IGP's), on
+    /// PHY address 1.
+    pub const PAGE_SELECT: u32 = 0x1F;
+    pub const PAGE_SHIFT: u32 = 5;
+    /// Pages from here on are the PHY's own (HV_INTC_FC_PAGE_START), on
+    /// address 1; page 0's registers are on address 2. Pages between,
+    /// and page 800 (the wake-up registers, BM_WUC_PAGE), need ways of
+    /// their own that this driver does not use: refused.
+    pub const FC_PAGE_START: u32 = 768;
+    pub const WUC_PAGE: u32 = 800;
+
+    /// Linux's PHY_REG(page, reg).
+    pub const fn reg(page: u32, reg: u32) -> u32 {
+        (page << PAGE_SHIFT) | (reg & MAX_REG)
+    }
+    /// BM_PHY_REG_PAGE and BM_PHY_REG_NUM.
+    pub const fn page_of(offset: u32) -> u32 {
+        (offset >> PAGE_SHIFT) & 0xFFFF
+    }
+    pub const fn number_of(offset: u32) -> u32 {
+        (offset & MAX_REG) | ((offset >> (21 - PAGE_SHIFT)) & !MAX_REG)
+    }
+}
+
+/// How long one MDI transaction may take, in ticks: Linux polls
+/// E1000_GEN_POLL_TIMEOUT * 3 times 50 us, about 96 ms.
+pub const MDI_WAIT: u64 = 10;
+
+/// Why the PHY could not be reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhyError {
+    /// The transaction did not end, ended with an error, or answered for
+    /// another register - on every try.
+    Mdi,
+    /// A page this driver has no way to reach (1-767, or 800).
+    Page(u32),
+}
+
+/// The PHY's register access, as Linux keeps it in `hw->phy`: its
+/// address, and whether failed transactions are tried again.
+pub struct Phy {
+    pub addr: u32,
+    /// `phy->retry_count`: 2 on the MTP, else 0 (`e1000_init_phy_params_
+    /// pchlan`).
+    pub retry_count: u32,
+    /// `e1000e_enable_phy_retry`, `..._disable_phy_retry`.
+    pub retry_enabled: bool,
+}
+
+impl Phy {
+    pub fn new(pch: Pch) -> Phy {
+        let mtp = pch == Pch::Mtp;
+        Phy { addr: 1, retry_count: if mtp { 2 } else { 0 }, retry_enabled: mtp }
+    }
+
+    /// Linux's `e1000e_read_phy_reg_mdic` and `..._write_phy_reg_mdic`:
+    /// one transaction, on the address set, tried again if retries are
+    /// on. The register's number must fit five bits.
+    fn mdic<B: Bus>(&mut self, bus: &mut B, register: u32, write: Option<u16>) -> Result<u16, PhyError> {
+        let register = register & mdi::MAX_REG;
+        let retries = if self.retry_enabled { self.retry_count } else { 0 };
+        for attempt in 0..=retries {
+            let op = match write {
+                Some(data) => u32::from(data) | mdi::OP_WRITE,
+                None => mdi::OP_READ,
+            };
+            bus.write(mdi::MDIC, op | (register << mdi::REG_SHIFT) | (self.addr << mdi::PHY_SHIFT));
+            let mut mdic = 0;
+            wait(bus, MDI_WAIT, |bus| {
+                mdic = bus.read(mdi::MDIC);
+                mdic & mdi::READY != 0
+            });
+            let good = mdic & mdi::READY != 0 && mdic & mdi::ERROR == 0 && (mdic & mdi::REG_MASK) >> mdi::REG_SHIFT == register;
+            if good {
+                return Ok(mdic as u16);
+            }
+            if attempt != retries {
+                // mdelay(10) between tries.
+                bus.pause();
+            }
+        }
+        Err(PhyError::Mdi)
+    }
+
+    /// The PHY address of a page (`e1000_get_phy_addr_for_hv_page`).
+    fn addr_for(page: u32) -> u32 {
+        if page >= mdi::FC_PAGE_START {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Linux's `__e1000_read_phy_reg_hv` and `__e1000_write_phy_reg_hv`,
+    /// locked (the caller holds the flag) and the page not yet set: the
+    /// page selected first if the register is above 15. The 82578's
+    /// IEEE power-down workaround is not here: that PHY is the PCH's
+    /// first (2009), never beside an I219.
+    fn hv<B: Bus>(&mut self, flag: &mut SwFlag<'_, B>, offset: u32, write: Option<u16>) -> Result<u16, PhyError> {
+        let mut page = mdi::page_of(offset);
+        let register = mdi::number_of(offset);
+        let addr = Self::addr_for(page);
+        self.addr = addr;
+        if page == mdi::WUC_PAGE || (page > 0 && page < mdi::FC_PAGE_START) {
+            return Err(PhyError::Page(page));
+        }
+        if page == mdi::FC_PAGE_START {
+            page = 0;
+        }
+        if register > mdi::MAX_MULTI_PAGE_REG {
+            // e1000_set_page_igp: on address 1, then back.
+            self.addr = 1;
+            let selected = self.mdic(flag.bus(), mdi::PAGE_SELECT, Some((page << mdi::PAGE_SHIFT) as u16));
+            self.addr = addr;
+            selected?;
+        }
+        self.mdic(flag.bus(), mdi::MAX_REG & register, write)
+    }
+
+    /// `e1000_read_phy_reg_hv_locked`.
+    pub fn read<B: Bus>(&mut self, flag: &mut SwFlag<'_, B>, offset: u32) -> Result<u16, PhyError> {
+        self.hv(flag, offset, None)
+    }
+
+    /// `e1000_write_phy_reg_hv_locked`.
+    pub fn write<B: Bus>(&mut self, flag: &mut SwFlag<'_, B>, offset: u32, data: u16) -> Result<(), PhyError> {
+        self.hv(flag, offset, Some(data)).map(|_| ())
+    }
+}
+
 #[cfg(test)]
 mod tests;

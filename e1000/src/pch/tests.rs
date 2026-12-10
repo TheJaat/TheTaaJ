@@ -250,3 +250,118 @@ fn a_flash_that_fails_is_tried_again_then_refused_never_waited_for_forever() {
     pch.descriptor_invalid = true;
     assert_eq!(read_nvm(&mut pch), Err(Refusal::FlashDescriptor));
 }
+
+/// A PHY behind the MDIC register: its registers by (address, page,
+/// number), the page last selected, and faults.
+#[derive(Default)]
+struct Mdi {
+    pch: Pch,
+    phy: HashMap<(u32, u32, u32), u16>,
+    page: u32,
+    /// Transactions that end with the error bit, before one works.
+    failing: u32,
+    /// Transactions never end.
+    silent: bool,
+    transactions: Vec<(u32, u32, Option<u16>)>,
+}
+
+impl Bus for Mdi {
+    fn read(&mut self, register: usize) -> u32 {
+        self.pch.read(register)
+    }
+    fn write(&mut self, register: usize, value: u32) {
+        if register != mdi::MDIC {
+            return self.pch.write(register, value);
+        }
+        let number = (value & mdi::REG_MASK) >> mdi::REG_SHIFT;
+        let addr = (value >> mdi::PHY_SHIFT) & 0x1F;
+        let write = (value & mdi::OP_WRITE != 0).then_some(value as u16);
+        self.transactions.push((addr, number, write));
+        if self.silent {
+            self.pch.registers.insert(register, value & !mdi::READY);
+            return;
+        }
+        if self.failing > 0 {
+            self.failing -= 1;
+            self.pch.registers.insert(register, value | mdi::READY | mdi::ERROR);
+            return;
+        }
+        let page = if number > mdi::MAX_MULTI_PAGE_REG { self.page } else { 0 };
+        let data = match write {
+            Some(data) if addr == 1 && number == mdi::PAGE_SELECT => {
+                self.page = u32::from(data) >> mdi::PAGE_SHIFT;
+                data
+            }
+            Some(data) => {
+                self.phy.insert((addr, page, number), data);
+                data
+            }
+            None => *self.phy.get(&(addr, page, number)).unwrap_or(&0xFFFF),
+        };
+        self.pch.registers.insert(register, (value & 0xFFFF_0000 & !mdi::OP_WRITE & !mdi::OP_READ) | mdi::READY | u32::from(data));
+    }
+    fn pause(&mut self) {
+        self.pch.pause();
+    }
+    fn ticks(&mut self) -> u64 {
+        self.pch.ticks()
+    }
+}
+
+/// CV_SMB_CTRL, I218_ULP_CONFIG1, HV_PM_CTRL: registers step 2 uses.
+const CV_SMB_CTRL: u32 = mdi::reg(769, 23);
+const ULP_CONFIG1: u32 = mdi::reg(779, 16);
+
+#[test]
+fn phy_registers_are_reached_on_their_page_and_address() {
+    assert_eq!((mdi::page_of(CV_SMB_CTRL), mdi::number_of(CV_SMB_CTRL)), (769, 23));
+    let mut sim = Mdi::default();
+    sim.phy.insert((1, 769 << 0, 23), 0x0001);
+    let mut phy = Phy::new(super::Pch::Spt);
+    {
+        let mut flag = acquire(&mut sim).unwrap();
+        assert_eq!(phy.read(&mut flag, CV_SMB_CTRL), Ok(0x0001));
+        phy.write(&mut flag, ULP_CONFIG1, 0x1234).unwrap();
+        // Page 0's registers are on address 2; low ones need no page.
+        assert_eq!(phy.read(&mut flag, mdi::reg(0, 2)), Ok(0xFFFF), "nothing there: all ones, as an absent PHY reads");
+        // The pages this driver cannot reach are refused, not tried.
+        assert_eq!(phy.read(&mut flag, mdi::reg(800, 1)), Err(PhyError::Page(800)));
+        assert_eq!(phy.read(&mut flag, mdi::reg(770 - 10, 17)), Err(PhyError::Page(760)));
+    }
+    assert_eq!(sim.phy.get(&(1, 779, 16)), Some(&0x1234));
+    // The page was selected (address 1, page << 5) before each high register.
+    assert_eq!(sim.transactions[0], (1, mdi::PAGE_SELECT, Some((769 << 5) as u16)));
+    assert_eq!(sim.transactions[1], (1, 23, None));
+    assert_eq!(sim.transactions[2], (1, mdi::PAGE_SELECT, Some((779 << 5) as u16)));
+    assert_eq!(sim.transactions[4], (2, 2, None));
+}
+
+#[test]
+fn failed_transactions_are_tried_again_only_where_linux_does() {
+    // The SPT: no retries.
+    let mut sim = Mdi { failing: 1, ..Mdi::default() };
+    let mut phy = Phy::new(super::Pch::Spt);
+    let mut flag = acquire(&mut sim).unwrap();
+    assert_eq!(phy.read(&mut flag, mdi::reg(0, 2)), Err(PhyError::Mdi));
+    drop(flag);
+    // The MTP: two more tries - and none when retries are off.
+    let mut sim = Mdi { failing: 2, ..Mdi::default() };
+    let mut phy = Phy::new(super::Pch::Mtp);
+    {
+        let mut flag = acquire(&mut sim).unwrap();
+        assert_eq!(phy.read(&mut flag, mdi::reg(0, 2)), Ok(0xFFFF));
+    }
+    assert_eq!(sim.transactions.len(), 3);
+    let mut sim = Mdi { failing: 1, ..Mdi::default() };
+    phy.retry_enabled = false;
+    let mut flag = acquire(&mut sim).unwrap();
+    assert_eq!(phy.read(&mut flag, mdi::reg(0, 2)), Err(PhyError::Mdi));
+    drop(flag);
+    // A PHY that never answers: bounded.
+    let mut sim = Mdi { silent: true, ..Mdi::default() };
+    let mut phy = Phy::new(super::Pch::Mtp);
+    let mut flag = acquire(&mut sim).unwrap();
+    assert_eq!(phy.read(&mut flag, mdi::reg(0, 2)), Err(PhyError::Mdi));
+    drop(flag);
+    assert!(sim.pch.time <= 3 * (MDI_WAIT + 1) + 2, "{} ticks", sim.pch.time);
+}
