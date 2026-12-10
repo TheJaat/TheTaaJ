@@ -190,9 +190,50 @@ fn a_keyboard_and_mouse_in_one_device_are_both_used() {
 
 #[test]
 fn a_bluetooth_radio_is_configured_and_its_event_endpoint_asked() {
-    // Wireless / RF / Bluetooth on interface 0, events on 0x81 (16
-    // bytes, as most radios' are); a second interface (the audio's,
-    // isochronous) has no interrupt endpoint and is not touched.
+    // Wireless / RF / Bluetooth on interface 0: events on 0x81 (16 bytes,
+    // as most radios' are), ACL on bulk 0x82 IN and 0x02 OUT (bt-3); the
+    // second interface (the audio's) is not touched.
+    let sim = Sim::new(2, 2);
+    let d = sim.plug(1, make::radio());
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).unwrap();
+    let radio = attached.radio.expect("a radio");
+    assert_eq!((radio.interface, radio.dci, radio.packet), (0, 3, 16));
+    assert_eq!((radio.acl_in_dci, radio.acl_out_dci, radio.acl_out_packet), (5, 4, 64));
+    assert_eq!(attached.class, descriptor::CLASS_WIRELESS);
+    assert!(attached.functions.iter().all(Option::is_none) && attached.storage.is_none());
+    assert_eq!(sim.0.borrow().devices[d].configured, Some(1));
+    // An event (Command Complete for Reset), in one packet, comes through.
+    sim.report(d, 0x81, &[0x0E, 4, 1, 0x03, 0x0C, 0]);
+    let event = events(&mut controller).into_iter().find(|e| matches!(e, Event::Transfer { endpoint: 3, .. })).expect("a transfer event");
+    let Event::Transfer { remaining, .. } = event else { unreachable!() };
+    assert_eq!(controller.endpoint_data(attached.slot, 3, 16 - remaining as usize), [0x0E, 4, 1, 0x03, 0x0C, 0]);
+}
+
+#[test]
+fn a_radios_acl_data_comes_in_and_goes_out_on_its_bulk_endpoints() {
+    // bt-3: an ACL packet from the radio (handle 0x0040, a start, 5
+    // bytes) arrives in the piece the bus asked for; one to it goes out
+    // of the bulk OUT whole.
+    let sim = Sim::new(2, 2);
+    let d = sim.plug(1, make::radio());
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).unwrap();
+    let radio = attached.radio.expect("a radio");
+    let acl = [0x40, 0x20, 5, 0, 1, 0, 1, 0, 0xAA];
+    sim.frame(d, &acl);
+    let event = events(&mut controller).into_iter().find(|e| matches!(e, Event::Transfer { endpoint: 5, .. })).expect("the ACL piece");
+    let Event::Transfer { remaining, .. } = event else { unreachable!() };
+    assert_eq!(controller.endpoint_data(attached.slot, radio.acl_in_dci, crate::class::ACL_PIECE - remaining as usize), acl);
+    let out = [0x40, 0x00, 4, 0, 0, 0, 1, 0];
+    assert_eq!(controller.bulk_out_frame(attached.slot, radio.acl_out_dci, &out, false), Ok(out.len()));
+    assert_eq!(sim.0.borrow().devices[d].network.as_ref().unwrap().sent, [out.to_vec()]);
+}
+
+#[test]
+fn a_radio_without_acl_endpoints_is_not_driven() {
+    // Only an event endpoint (as bt-2's simulated radio had): refused,
+    // said why, and not configured.
     let sim = Sim::new(2, 2);
     let radio = sim::Device {
         speed: 2,
@@ -203,17 +244,9 @@ fn a_bluetooth_radio_is_configured_and_its_event_endpoint_asked() {
     let d = sim.plug(1, radio);
     let mut controller = start(&sim).unwrap();
     let attached = device::attach(&mut controller, 1).unwrap();
-    let radio = attached.radio.expect("a radio");
-    assert_eq!((radio.interface, radio.dci, radio.packet), (0, 3, 16));
-    assert_eq!(attached.class, descriptor::CLASS_WIRELESS);
-    assert!(attached.functions.iter().all(Option::is_none) && attached.storage.is_none());
-    assert_eq!(sim.0.borrow().devices[d].configured, Some(1));
-    // An event (Command Complete for Reset), in one packet, comes through.
-    sim.report(d, 0x81, &[0x0E, 4, 1, 0x03, 0x0C, 0]);
-    let event = events(&mut controller).into_iter().find(|e| matches!(e, Event::Transfer { .. })).expect("a transfer event");
-    let Event::Transfer { remaining, endpoint, .. } = event else { unreachable!() };
-    assert_eq!(endpoint, 3);
-    assert_eq!(controller.endpoint_data(attached.slot, 3, 16 - remaining as usize), [0x0E, 4, 1, 0x03, 0x0C, 0]);
+    assert_eq!(attached.radio, None);
+    assert_eq!(attached.storage_problem, Some("the radio has no ACL endpoints"));
+    assert_eq!(sim.0.borrow().devices[d].configured, None);
 }
 
 #[test]

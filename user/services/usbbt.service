@@ -1,8 +1,11 @@
-# USB Bluetooth radios (K219): handed over by usb, the bus driver, with
-# their event endpoint's packets; HCI commands sent through it. Starts a
-# radio and looks for devices; pairing is not yet.
+# USB Bluetooth radios' transport (K219; a transport only since bt-3):
+# handed the radios by usb, the bus driver; puts their events and ACL
+# packets together, checked, and passes them whole to btd, the host, and
+# btd's commands and ACL packets to usb. Reads nothing a remote device
+# says; holds no key.
 when usb
 grant usbbt.link send receive
 grant usbbt.ping.rx receive
+grant usbbt.hci send receive
 watch usbbt.ping.tx ping 200
 priority watched

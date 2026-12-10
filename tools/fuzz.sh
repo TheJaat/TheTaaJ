@@ -119,6 +119,21 @@ body += bytes([0x14, 0x08]) + b"_PTS" + bytes([0x01, 0xA3])
 table = b"DSDT" + struct.pack("<I", 36 + len(body)) + bytes(28) + body
 open(sys.argv[1], "wb").write(table)' "$2/qemu-dsdt"
         ;;
+    bt_link)
+        # bt-3: a link message carrying an event (chooser 0); an ACL
+        # packet of 1028 bytes over two transfers, then a short one
+        # (chooser 1); Command Complete in 16-byte packets (chooser 2).
+        python3 -I -c '
+import struct, sys
+event = bytes([0x0E, 4, 1, 0x03, 0x0C, 0])
+open(sys.argv[1] + "/event", "wb").write(bytes([0, 4, 7, 4]) + struct.pack("<H", len(event)) + event)
+acl = struct.pack("<HH", 0x2040, 1024) + bytes(range(256)) * 4
+small = struct.pack("<HH", 0x2041, 3) + bytes([1, 2, 3])
+tail = acl[1024:] + small
+pieces = bytes([0x80]) + acl[:1024] + bytes([len(tail)]) + tail
+open(sys.argv[1] + "/acl", "wb").write(bytes([1]) + pieces)
+open(sys.argv[1] + "/events", "wb").write(bytes([2]) + bytes([0x0E, 4, 1, 0x03, 0x0C, 0]) + bytes(10))' "$2"
+        ;;
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;

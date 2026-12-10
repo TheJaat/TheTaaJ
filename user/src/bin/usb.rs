@@ -269,7 +269,14 @@ impl Driver {
             }
             ClassOf::Bluetooth => {
                 if let Some(radio) = attached.radio {
-                    let what = What::Radio { interface: radio.interface, dci: radio.dci, packet: radio.packet };
+                    let what = What::Radio {
+                        interface: radio.interface,
+                        dci: radio.dci,
+                        packet: radio.packet,
+                        acl_in_dci: radio.acl_in_dci,
+                        acl_out_dci: radio.acl_out_dci,
+                        acl_out_packet: radio.acl_out_packet,
+                    };
                     self.tell(ClassOf::Bluetooth, Message::Attached(device(what)), &[]);
                 }
             }
@@ -393,9 +400,29 @@ impl Driver {
             (ClassOf::Bluetooth, Message::Command { seq, slot, length, data }) => {
                 let result = match self.radio(slot) {
                     Some(radio) => {
-                        let n = usize::from(length).min(class::REPORT_MAX);
+                        let n = usize::from(length).min(class::HCI_COMMAND_MAX);
                         let setup = xhci::Setup { request_type: 0x20, request: 0, value: 0, index: u16::from(radio.interface), length: n as u16 };
                         self.controller.control(slot, setup, &data[..n]).map(|_| n as u32)
+                    }
+                    None => Err(refused(slot, "a radio that is not its own")),
+                };
+                (seq, result)
+            }
+            // An ACL packet (bt-3), out of usbbt's own radio only, as long
+            // as the message said (bounded by its decoding). No zero-length
+            // packet after one that fills its last packet: the packet's
+            // header says how long it is, and Linux's btusb sends none
+            // either. A failed one leaves the endpoint usable for the next.
+            (ClassOf::Bluetooth, Message::AclOut { seq, slot, length, data }) => {
+                let result = match self.radio(slot) {
+                    Some(_) if length < 4 => Err(refused(slot, "a radio's ACL packet shorter than its header")),
+                    Some(radio) => {
+                        let n = usize::from(length).min(data.len());
+                        let sent = self.controller.bulk_out_frame(slot, radio.acl_out_dci, &data[..n], false);
+                        if sent.is_err() && self.controller.endpoint_halted(slot, radio.acl_out_dci) {
+                            self.controller.recover_endpoint(slot, radio.acl_out_dci);
+                        }
+                        sent.map(|n| n as u32)
                     }
                     None => Err(refused(slot, "a radio that is not its own")),
                 };
@@ -726,6 +753,10 @@ impl Driver {
             }
             return;
         }
+        if let Some(radio) = in_use.attached.radio.filter(|r| r.acl_in_dci == dci) {
+            self.radio_said(slot, radio, code, remaining);
+            return;
+        }
         // A keyboard's or mouse's report, to usbhid; a radio's event
         // packet, to usbbt (K219).
         let (class, packet) = match (in_use.attached.function(dci), in_use.attached.radio) {
@@ -750,6 +781,38 @@ impl Driver {
                 self.let_go(&attached);
                 return;
             }
+            self.controller.recover_endpoint(slot, dci);
+        }
+        if self.controller.queue_in(slot, dci, asked).is_err() {
+            println!("[usb] slot {slot}: endpoint {dci} cannot be asked again");
+        }
+    }
+
+    /// What a radio's ACL bulk IN brought (bt-3): passed on to usbbt as it
+    /// came, a piece of the stream of ACL packets, and the next asked for.
+    /// usbbt puts the packets together by their headers and checks them;
+    /// here only the length is bounded. A failed piece is said, so the
+    /// packet it was in is dropped; a radio that only fails is let go.
+    fn radio_said(&mut self, slot: u8, radio: device::Radio, code: u8, remaining: u32) {
+        let dci = radio.acl_in_dci;
+        let asked = class::ACL_PIECE;
+        let Some(in_use) = self.devices.get_mut(usize::from(slot) - 1).and_then(Option::as_mut) else { return };
+        if code == xhci::code::SUCCESS || code == xhci::code::SHORT_PACKET {
+            in_use.errors = 0;
+            let got = self.controller.endpoint_data(slot, dci, asked.saturating_sub(remaining as usize));
+            let mut data = [0u8; class::ACL_PIECE];
+            let n = got.len().min(class::ACL_PIECE);
+            data[..n].copy_from_slice(&got[..n]);
+            self.tell(ClassOf::Bluetooth, Message::AclIn { slot, lost: false, length: n as u16, data }, &[]);
+        } else {
+            in_use.errors += 1;
+            if in_use.errors > 10 {
+                let attached = in_use.attached;
+                println!("[usb] port {}: endpoint {dci} fails every time (code {code}) - let go", Place(attached.port, attached.route));
+                self.let_go(&attached);
+                return;
+            }
+            self.tell(ClassOf::Bluetooth, Message::AclIn { slot, lost: true, length: 0, data: [0; class::ACL_PIECE] }, &[]);
             self.controller.recover_endpoint(slot, dci);
         }
         if self.controller.queue_in(slot, dci, asked).is_err() {

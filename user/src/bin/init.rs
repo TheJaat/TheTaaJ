@@ -31,7 +31,7 @@
 //! tablets, if there are any) and usb (an xHCI controller and its
 //! hubs, if there is one), with its class drivers usbhid (the USB
 //! keyboards and mice) and usbstorage (the sticks) - K78 - and usbbt
-//! (Bluetooth radios, K219).
+//! (Bluetooth radios' transport, K219) with btd, the Bluetooth host.
 //!
 //! The terminal is a window on the screen when the machine has a screen
 //! and a keyboard. A PC always does; an AArch64 machine does when QEMU
@@ -1168,6 +1168,10 @@ fn main() -> i64 {
     // usbnet's, goes in usb's description message.
     let Ok((usb_bt_link, usbbt_link)) = keeper.pair("usb.bt.link") else { return 2 };
     let Ok((usbbt_ping_tx, usbbt_ping_rx)) = keeper.pair("usbbt.ping.tx") else { return 2 };
+    // And between usbbt, the transport, and btd, the Bluetooth host
+    // (bt-3): whole HCI packets both ways.
+    let Ok((usbbt_hci, btd_hci)) = keeper.pair("bt.hci.link") else { return 2 };
+    let Ok((btd_ping_tx, btd_ping_rx)) = keeper.pair("btd.ping.tx") else { return 2 };
     let Ok((usbnet_ping_tx, usbnet_ping_rx)) = keeper.pair("usbnet.ping.tx") else { return 2 };
     let Ok((usbnet_in, usbnet_out)) = keeper.pair("usbnet.in") else { return 2 };
     // power's selective suspend policy to usb, the bus (usb-suspend-1):
@@ -1192,7 +1196,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 123] = [
+    let named: [(&str, Handle); 127] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1290,6 +1294,10 @@ fn main() -> i64 {
         ("usbbt.link", usbbt_link),
         ("usbbt.ping.rx", usbbt_ping_rx),
         ("usbbt.ping.tx", usbbt_ping_tx),
+        ("usbbt.hci", usbbt_hci),
+        ("btd.hci", btd_hci),
+        ("btd.ping.rx", btd_ping_rx),
+        ("btd.ping.tx", btd_ping_tx),
         ("usbnet.out", usbnet_out),
         ("usbserial.link", usbserial_link),
         ("usbserial.ping.rx", usbserial_ping_rx),

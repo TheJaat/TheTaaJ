@@ -1845,6 +1845,31 @@ pub mod make {
         d
     }
 
+/// A USB Bluetooth radio (bt-3), as the specification lays one out:
+    /// interface 0 wireless / RF / Bluetooth with its event endpoint
+    /// (interrupt IN 0x81, 16 bytes) and its ACL endpoints (bulk IN 0x82
+    /// and OUT 0x02, 64 bytes); interface 1 the audio's (isochronous,
+    /// none of its endpoints described here: not used). Its bulk side is
+    /// the simulator's network model - a stream of transfers each way.
+    pub fn radio() -> super::Device {
+        let mut c = std::vec![9, 2, 0, 0, 2, 1, 0, 0xE0, 50];
+        c.extend_from_slice(&[9, 4, 0, 0, 3, 0xE0, 1, 1, 0]);
+        c.extend_from_slice(&[7, 5, 0x81, 3, 16, 0, 1]);
+        c.extend_from_slice(&[7, 5, 0x82, 2, 64, 0, 0]);
+        c.extend_from_slice(&[7, 5, 0x02, 2, 64, 0, 0]);
+        c.extend_from_slice(&[9, 4, 1, 0, 0, 0xE0, 1, 1, 0]);
+        let total = (c.len() as u16).to_le_bytes();
+        c[2] = total[0];
+        c[3] = total[1];
+        super::Device {
+            speed: 2,
+            descriptor: device(64, 0x8087, 0x0a2b),
+            config: c,
+            network: Some(super::Network { in_address: 0x82, out_address: 0x02, packet: 64, ..Default::default() }),
+            ..super::Device::default()
+        }
+    }
+
     pub fn mouse(speed: u8, packet0: u8) -> super::Device {
         super::Device {
             speed,

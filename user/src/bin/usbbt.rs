@@ -1,276 +1,314 @@
-//! usbbt - the class driver for USB Bluetooth radios (K219).
+//! usbbt - the transport for USB Bluetooth radios (K219; a transport
+//! only since bt-3).
 //!
 //! `usb`, the bus driver, enumerates what is plugged in; a device whose
 //! interface is wireless / RF / Bluetooth (E0/01/01) it configures and
-//! hands here (`usb::class`), with every packet its event endpoint sends.
-//! This program speaks HCI to it through that: each command a `Command`
-//! message, which `usb` sends as the class request to the radio's
-//! interface and answers with `Done`. What it does is in the `bluetooth`
-//! crate - starting the controller, looking for devices - tested there
-//! against a simulated radio and a simulated pipe; this program is the
-//! pipe's real end.
+//! hands here (`usb::class`): the packets of its event endpoint come as
+//! `Report`s, the pieces of its ACL bulk IN as `AclIn`. This program puts
+//! each event and each ACL packet together and checks it
+//! (`bluetooth::usb`: lengths by the packets' own headers, a header that
+//! lies dropped with its transfer), and passes it whole to `btd`, the
+//! Bluetooth host, over the link (`bluetooth::link`). What `btd` sends -
+//! commands, ACL packets - goes to `usb` as `Command` and `AclOut`, for
+//! that radio only; one `usb` could not send is said back
+//! (`Undelivered`).
 //!
-//! Today it starts the radio and says what it is, then looks for devices
-//! for about five seconds (classic inquiry and LE scanning) and says what
-//! it found. Pairing and HID over Bluetooth are not yet.
-//!
-//! A bug here costs this program a restart, not the bus: started again
-//! it says `Hello`, and `usb` hands it every radio once more.
+//! Nothing here reads what a remote device says, holds a key or decides
+//! anything: that is `btd`'s (K219's design: the transport small and
+//! restartable, every parser of the air in a program with no hardware).
+//! Restarted, it says `Hello` both ways: `usb` hands it every radio
+//! again, and `btd` forgets the radios and hears of each again.
 //!
 //! Startup handles, from init:
 //!   0  the channel to usb (send and receive)
 //!   1  pings from init (abi::PING)
+//!   2  the link to btd (send and receive) - without it radios are not
+//!      driven
 
 #![no_std]
 #![no_main]
 
-use bluetooth::usb::{Hci, Pipe, PACKET_MAX};
-use bluetooth::{discover, Controller, Found};
+use bluetooth::link::{self, Kind};
+use bluetooth::usb::{Dropped, Radio as Stream};
 use taaj::{println, Error, Handle};
-use usb::class::{Message, Place, What, MESSAGE_MAX, REPORT_MAX};
+use usb::class::{self, Message, Place, What, MESSAGE_MAX};
 
 taaj::program!(main);
 
-/// Event packets kept while a command's `Done` is waited for.
-const KEPT: usize = 32;
+// The bus asks for what this program puts together: the two must agree.
+const _: () = assert!(class::ACL_PIECE == bluetooth::usb::ACL_PIECE);
+const _: () = assert!(class::ACL_OUT_MAX == link::ACL_MAX);
+const _: () = assert!(class::HCI_COMMAND_MAX == bluetooth::COMMAND_MAX);
 
-/// The radio, as this program reaches it through `usb`.
+/// Radios driven at once.
+const RADIOS: usize = 8;
+
+/// Requests to `usb` whose `Done` is still to come, remembered so a
+/// failure can be said to `btd`. Past this many the oldest is forgotten
+/// (its failure, if it fails, is then not said: btd's command times out).
+const PENDING: usize = 32;
+
 struct Radio {
-    link: Handle,
-    pings: Option<Handle>,
     slot: u8,
-    dci: u8,
-    seq: u32,
-    /// Packets that came while waiting for a `Done`: a ring.
-    kept: [([u8; PACKET_MAX], usize); KEPT],
-    first: usize,
-    count: usize,
-    /// The radio was unplugged, or `usb` started again.
-    gone: bool,
+    events_dci: u8,
+    place: Place,
+    vendor: u16,
+    product: u16,
+    stream: Stream,
 }
 
-impl Radio {
-    /// The next message from `usb`, waiting until `until` (a tick).
-    fn receive(&mut self, until: u64) -> Option<Message> {
-        if !matches!(taaj::object_wait_until(&[self.link], until), Ok(Some(_))) {
-            return None;
-        }
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        match taaj::receive(self.link, &mut message, &mut handles) {
-            Ok((n, given)) => {
-                for &handle in &handles[..given] {
-                    let _ = taaj::close(handle);
-                }
-                let m = Message::decode(&message[..n])?;
-                match m {
-                    Message::Detached { slot } if slot == self.slot => self.gone = true,
-                    Message::Welcome { .. } => self.gone = true,
-                    _ => {}
-                }
-                Some(m)
-            }
-            Err(Error::PeerClosed) => {
-                self.gone = true;
-                None
-            }
-            Err(_) => None,
-        }
-    }
-
-    /// Keeps a packet from the radio's event endpoint; the oldest is lost
-    /// when the ring is full.
-    fn keep(&mut self, data: &[u8]) {
-        let at = (self.first + self.count) % KEPT;
-        let n = data.len().min(PACKET_MAX);
-        self.kept[at].0[..n].copy_from_slice(&data[..n]);
-        self.kept[at].1 = n;
-        if self.count == KEPT {
-            self.first = (self.first + 1) % KEPT;
-        } else {
-            self.count += 1;
-        }
-    }
+/// The link to btd, and how many messages it would not take (its
+/// channel full): those are dropped, and said now and then.
+struct Btd {
+    link: Handle,
+    unsent: u32,
 }
 
-impl Pipe for Radio {
-    fn command(&mut self, bytes: &[u8]) -> bool {
-        if self.gone || bytes.len() > REPORT_MAX {
-            return false;
-        }
-        self.seq = self.seq.wrapping_add(1);
-        let seq = self.seq;
-        let mut data = [0u8; REPORT_MAX];
-        data[..bytes.len()].copy_from_slice(bytes);
-        let mut out = [0u8; MESSAGE_MAX];
-        let n = Message::Command { seq, slot: self.slot, length: bytes.len() as u8, data }.encode(&mut out);
+impl Btd {
+    fn send(&mut self, message: &link::Message) {
+        let mut out = [0u8; link::MESSAGE_MAX];
+        let n = message.encode(&mut out);
         if taaj::send(self.link, &out[..n], &[]).is_err() {
-            return false;
-        }
-        // usb does the control transfer at once; a second is plenty.
-        let until = taaj::ticks() + 100;
-        while !self.gone && taaj::ticks() < until {
-            match self.receive(until) {
-                Some(Message::Done { seq: done, result }) if done == seq => return result.is_ok(),
-                Some(Message::Report { slot, dci, length, data }) if slot == self.slot && dci == self.dci => {
-                    self.keep(&data[..usize::from(length)]);
-                }
-                _ => {}
+            self.unsent += 1;
+            if self.unsent.is_power_of_two() {
+                println!("[usbbt] btd is not taking packets: {} dropped so far", self.unsent);
             }
         }
-        false
+    }
+}
+
+struct Transport {
+    usb: Handle,
+    btd: Btd,
+    radios: [Option<Radio>; RADIOS],
+    seq: u32,
+    pending: [Option<(u32, u8, Kind)>; PENDING],
+    next_pending: usize,
+}
+
+impl Transport {
+    fn radio(&mut self, slot: u8) -> Option<&mut Radio> {
+        self.radios.iter_mut().flatten().find(|r| r.slot == slot)
     }
 
-    fn packet(&mut self, into: &mut [u8; PACKET_MAX]) -> Option<usize> {
-        if self.count == 0 {
-            // Whatever has come, without waiting.
-            while let Some(m) = self.receive(taaj::ticks()) {
-                if let Message::Report { slot, dci, length, data } = m {
-                    if slot == self.slot && dci == self.dci {
-                        self.keep(&data[..usize::from(length)]);
-                        break;
+    fn to_usb(&mut self, message: Message, radio: u8, kind: Kind) {
+        let mut out = [0u8; MESSAGE_MAX];
+        let n = message.encode(&mut out);
+        if taaj::send(self.usb, &out[..n], &[]).is_err() {
+            self.btd.send(&link::Message::Undelivered { radio, kind });
+            return;
+        }
+        let seq = match message {
+            Message::Command { seq, .. } | Message::AclOut { seq, .. } => seq,
+            _ => return,
+        };
+        self.pending[self.next_pending] = Some((seq, radio, kind));
+        self.next_pending = (self.next_pending + 1) % PENDING;
+    }
+
+    fn announce(&mut self, at: usize) {
+        if let Some(r) = &self.radios[at] {
+            let message = link::Message::Radio { radio: r.slot, vendor: r.vendor, product: r.product, port: r.place.0, route: r.place.1 };
+            self.btd.send(&message);
+        }
+    }
+
+    fn forget(&mut self, slot: u8) {
+        if let Some(at) = self.radios.iter().position(|r| r.as_ref().is_some_and(|r| r.slot == slot)) {
+            self.radios[at] = None;
+            self.btd.send(&link::Message::Gone { radio: slot });
+        }
+    }
+
+    /// A message from `usb`.
+    fn from_usb(&mut self, m: Message) {
+        match m {
+            // usb started again (nonce 0) or answered this life's Hello:
+            // whatever was handed before is gone; it hands everything again.
+            Message::Welcome { .. } => {
+                for at in 0..RADIOS {
+                    if let Some(slot) = self.radios[at].as_ref().map(|r| r.slot) {
+                        self.forget(slot);
                     }
                 }
             }
-        }
-        if self.count == 0 {
-            return None;
-        }
-        let (packet, n) = self.kept[self.first];
-        into[..n].copy_from_slice(&packet[..n]);
-        self.first = (self.first + 1) % KEPT;
-        self.count -= 1;
-        Some(n)
-    }
-
-    /// A tick, answering init's pings meanwhile: a radio's start and a
-    /// search take seconds.
-    fn pause(&mut self) {
-        if let Some(channel) = self.pings {
-            if !taaj::answer_pings(channel) {
-                self.pings = None;
+            Message::Attached(device) => {
+                let What::Radio { dci, .. } = device.what else { return };
+                let place = Place(device.port, device.route);
+                self.forget(device.slot);
+                let Some(at) = self.radios.iter().position(Option::is_none) else {
+                    println!("[usbbt] port {place}: a Bluetooth radio - not driven: {RADIOS} radios already");
+                    return;
+                };
+                self.radios[at] = Some(Radio { slot: device.slot, events_dci: dci, place, vendor: device.vendor, product: device.product, stream: Stream::new() });
+                println!("[usbbt] port {place}: Bluetooth radio {:04x}:{:04x} - to btd", device.vendor, device.product);
+                self.announce(at);
             }
-        }
-        let waiting = self.pings.map_or([self.link, self.link], |p| [self.link, p]);
-        let _ = taaj::object_wait_until(&waiting, taaj::ticks() + 1);
-    }
-
-    fn ticks(&mut self) -> u64 {
-        taaj::ticks()
-    }
-}
-
-/// Starts a radio, says what it is, looks for devices and says what it
-/// found. Returns the pings' channel (it may have been found closed).
-fn drive(link: Handle, pings: Option<Handle>, slot: u8, dci: u8, place: Place) -> Option<Handle> {
-    let radio = Radio { link, pings, slot, dci, seq: 0, kept: [([0; PACKET_MAX], 0); KEPT], first: 0, count: 0, gone: false };
-    let mut controller = match Controller::start(Hci::new(radio)) {
-        Ok(controller) => controller,
-        Err(why) => {
-            println!("[usbbt] port {place}: the radio would not start: {why}");
-            return pings;
-        }
-    };
-    let info = controller.info;
-    println!(
-        "[usbbt] port {place}: Bluetooth radio {}, HCI version {} (revision {:#06x}), maker {:#06x}, {}ACL {} x {} bytes",
-        info.address,
-        info.hci_version,
-        info.hci_revision,
-        info.manufacturer,
-        if info.le { "LE, " } else { "" },
-        info.acl_packets,
-        info.acl_length
-    );
-    let mut found: [Option<Found>; 16] = [None; 16];
-    // Four inquiry units: 5.12 s.
-    match discover(&mut controller, 4, &mut found) {
-        Ok(count) => {
-            println!("[usbbt] port {place}: {count} devices found");
-            for device in found.iter().flatten() {
-                println!(
-                    "[usbbt]   {} {} \"{}\"{}{}",
-                    device.address,
-                    if device.le { "LE" } else { "classic" },
-                    core::str::from_utf8(device.name()).unwrap_or("?"),
-                    match device.rssi {
-                        Some(rssi) => Rssi(rssi),
-                        None => Rssi(i8::MIN),
-                    },
-                    if device.is_input() { ", a keyboard or mouse" } else { "" }
-                );
+            Message::Detached { slot } => self.forget(slot),
+            Message::Report { slot, dci, length, data } => {
+                let Some(radio) = self.radio(slot).filter(|r| r.events_dci == dci) else { return };
+                let n = usize::from(length).min(data.len());
+                let event = radio.stream.event_packet(&data[..n]).and_then(|whole| link::Message::packet(slot, Kind::Event, whole));
+                if let Some(event) = event {
+                    self.btd.send(&event);
+                }
             }
+            Message::AclIn { slot, lost, length, data } => {
+                let Transport { radios, btd, .. } = self;
+                let Some(radio) = radios.iter_mut().flatten().find(|r| r.slot == slot) else { return };
+                let n = usize::from(length).min(data.len());
+                // Each whole packet straight on: well-formed, as the stream
+                // gives only those (Message::packet checks it again).
+                let dropped = radio.stream.acl.push(&data[..n], lost, |p| {
+                    if let Some(message) = link::Message::packet(slot, Kind::Acl, p) {
+                        btd.send(&message);
+                    }
+                });
+                if let Some(why) = dropped {
+                    let acl = &radio.stream.acl;
+                    let (total, what) = match why {
+                        Dropped::Lost => (acl.lost, "a transfer failed"),
+                        Dropped::TooLong => (acl.too_long, "a packet's header claimed more than 1024 bytes"),
+                        Dropped::Unfinished => (acl.unfinished, "a transfer ended in the middle of a packet"),
+                    };
+                    // Said the first time, then at 2, 4, 8, ... - a radio
+                    // that only sends nonsense does not fill the log.
+                    if total.is_power_of_two() {
+                        println!("[usbbt] port {}: ACL data dropped: {what} ({total} so far)", radio.place);
+                    }
+                }
+            }
+            Message::Done { seq, result } => {
+                let Some(at) = self.pending.iter().position(|p| p.is_some_and(|(s, _, _)| s == seq)) else { return };
+                if let Some((_, radio, kind)) = self.pending[at].take() {
+                    if result.is_err() {
+                        self.btd.send(&link::Message::Undelivered { radio, kind });
+                    }
+                }
+            }
+            _ => {}
         }
-        Err(why) => println!("[usbbt] port {place}: looking for devices failed: {why}"),
     }
-    controller.transport().pipe.pings
-}
 
-/// ", -60 dBm", or nothing.
-struct Rssi(i8);
-
-impl core::fmt::Display for Rssi {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        if self.0 == i8::MIN {
-            return Ok(());
+    /// A message from `btd`.
+    fn from_btd(&mut self, m: link::Message) {
+        match m {
+            link::Message::Hello { .. } => {
+                for at in 0..RADIOS {
+                    self.announce(at);
+                }
+            }
+            link::Message::Packet { radio, kind, length, data } => {
+                // Well-formed (decode checked it), so no longer than its
+                // kind allows - what the class messages hold.
+                let n = usize::from(length);
+                if self.radio(radio).is_none() {
+                    self.btd.send(&link::Message::Undelivered { radio, kind });
+                    return;
+                }
+                self.seq = self.seq.wrapping_add(1);
+                let seq = self.seq;
+                let message = match kind {
+                    Kind::Command => {
+                        let mut bytes = [0u8; class::HCI_COMMAND_MAX];
+                        bytes[..n].copy_from_slice(&data[..n]);
+                        Message::Command { seq, slot: radio, length, data: bytes }
+                    }
+                    Kind::Acl => {
+                        let mut bytes = [0u8; class::ACL_OUT_MAX];
+                        bytes[..n].copy_from_slice(&data[..n]);
+                        Message::AclOut { seq, slot: radio, length, data: bytes }
+                    }
+                    // A radio's own kind: the host sends none.
+                    Kind::Event => return,
+                };
+                self.to_usb(message, radio, kind);
+            }
+            _ => {}
         }
-        write!(f, ", {} dBm", self.0)
     }
 }
 
 fn main() -> i64 {
-    let Some(link) = taaj::startup_handle(0) else {
+    let Some(usb_link) = taaj::startup_handle(0) else {
         println!("[usbbt] started without its channel");
         return 1;
     };
     let mut pings = taaj::startup_handle(1);
-    let mut out = [0u8; MESSAGE_MAX];
+    let Some(btd) = taaj::startup_handle(2) else {
+        // An init from before bt-3: nothing to hand radios to. Pings are
+        // still answered, so init does not restart this for nothing.
+        println!("[usbbt] no link to btd: radios are not driven");
+        while let Some(channel) = pings {
+            if taaj::object_wait(&[channel]).is_err() || !taaj::answer_pings(channel) {
+                pings = None;
+            }
+        }
+        return 0;
+    };
+    let mut transport = Transport {
+        usb: usb_link,
+        btd: Btd { link: btd, unsent: 0 },
+        radios: [const { None }; RADIOS],
+        seq: 0,
+        pending: [None; PENDING],
+        next_pending: 0,
+    };
     // A number of this life's own: the Welcome that answers it ends what
     // was meant for the last one.
     let nonce = (taaj::ticks() as u32) | 1;
+    let mut out = [0u8; MESSAGE_MAX];
     let n = Message::Hello { nonce }.encode(&mut out);
-    if taaj::send(link, &out[..n], &[]).is_err() {
+    if taaj::send(usb_link, &out[..n], &[]).is_err() {
         println!("[usbbt] usb is not there");
         return 2;
     }
+    transport.btd.send(&link::Message::Hello { nonce });
     let mut welcomed = false;
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     loop {
-        let mut waiting = [link, 0];
+        let mut waiting = [usb_link, btd, 0];
         let length = match pings {
             Some(channel) => {
-                waiting[1] = channel;
-                2
+                waiting[2] = channel;
+                3
             }
-            None => 1,
+            None => 2,
         };
-        match taaj::object_wait(&waiting[..length]) {
-            Ok(0) => match taaj::receive(link, &mut message, &mut handles) {
-                Ok((n, given)) => {
-                    for &handle in &handles[..given] {
-                        let _ = taaj::close(handle);
-                    }
-                    let Some(m) = Message::decode(&message[..n]) else { continue };
-                    welcomed |= m == Message::Welcome { nonce };
-                    if let (true, Message::Attached(device)) = (welcomed, m) {
-                        if let What::Radio { dci, .. } = device.what {
-                            pings = drive(link, pings, device.slot, dci, Place(device.port, device.route));
-                        }
-                    }
-                    // Reports of a radio already driven: nothing reads
-                    // them yet.
-                }
-                Err(Error::PeerClosed) => return 0,
-                Err(_) => return 3,
-            },
-            Ok(_) => {
-                if let Some(channel) = pings {
-                    if !taaj::answer_pings(channel) {
-                        pings = None;
-                    }
+        let ready = match taaj::object_wait(&waiting[..length]) {
+            Ok(n) => n,
+            Err(Error::PeerClosed) => return 0,
+            Err(_) => return 3,
+        };
+        if ready == 2 {
+            if let Some(channel) = pings {
+                if !taaj::answer_pings(channel) {
+                    pings = None;
                 }
             }
+            continue;
+        }
+        match taaj::receive(waiting[ready], &mut message, &mut handles) {
+            Ok((got, given)) => {
+                for &handle in &handles[..given] {
+                    let _ = taaj::close(handle);
+                }
+                if ready == 0 {
+                    let Some(m) = Message::decode(&message[..got]) else { continue };
+                    welcomed |= m == Message::Welcome { nonce };
+                    // Until this life's Hello is answered, what comes was
+                    // meant for the last one - except a Welcome, which
+                    // ends it all.
+                    if welcomed || matches!(m, Message::Welcome { .. }) {
+                        transport.from_usb(m);
+                    }
+                } else if let Some(m) = link::Message::decode(&message[..got]) {
+                    transport.from_btd(m);
+                }
+            }
+            // init keeps both ends of each: closed only as the system
+            // goes down.
             Err(Error::PeerClosed) => return 0,
             Err(_) => return 3,
         }

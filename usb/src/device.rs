@@ -98,14 +98,18 @@ pub struct Attached {
     pub radio: Option<Radio>,
 }
 
-/// A Bluetooth radio's interface and its event endpoint (interrupt IN):
-/// HCI commands go to the interface as class requests, events come from
-/// the endpoint. Its bulk endpoints (ACL data) are not configured yet.
+/// A Bluetooth radio's interface, its event endpoint (interrupt IN) and
+/// its ACL endpoints (bulk IN and OUT; bt-3): HCI commands go to the
+/// interface as class requests, events come from the interrupt endpoint,
+/// ACL data both ways on the bulk ones (Core, volume 4, part B, 2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Radio {
     pub interface: u8,
     pub dci: u8,
     pub packet: u16,
+    pub acl_in_dci: u8,
+    pub acl_out_dci: u8,
+    pub acl_out_packet: u16,
 }
 
 /// A network adapter, set up.
@@ -290,7 +294,12 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
                 Err(why) => attached.storage_problem = Some(why),
             }
         } else if let Some(interface) = bluetooth_interface(&config) {
-            attached.radio = Some(set_up_radio(controller, slot, config.value, &interface)?);
+            // A radio that will not be set up is not driven, and the log
+            // says why (as a stick's problem is said).
+            match set_up_radio(controller, slot, config.value, &interface) {
+                Ok(radio) => attached.radio = Some(radio),
+                Err(why) => attached.storage_problem = Some(why),
+            }
         }
         return Ok(attached); // nothing else here this driver uses
     }
@@ -364,16 +373,24 @@ pub fn bluetooth_interface(config: &Configuration) -> Option<Interface> {
     })
 }
 
-/// Configures a radio and asks its event endpoint for its first packet.
+/// Configures a radio - its event endpoint and its two ACL endpoints -
+/// and asks the event endpoint for its first packet and the ACL bulk IN
+/// for its first piece. A radio without both bulk endpoints is refused:
+/// the specification gives every radio them, and without them nothing
+/// but commands could be done.
 fn set_up_radio<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8, interface: &Interface) -> Result<Radio, &'static str> {
     let events = interface.interrupt_in.ok_or("the radio has no event endpoint")?;
+    let (Some(acl_in), Some(acl_out)) = (interface.bulk_in, interface.bulk_out) else {
+        return Err("the radio has no ACL endpoints");
+    };
     controller
         .control(slot, descriptor::set_configuration(configuration), &[])
         .map_err(|_| "the radio would not take its configuration")?;
-    let [dci, _] = controller.configure_interrupt_in(slot, &[events])?;
+    let (acl_out_dci, acl_in_dci, dci) = controller.configure_bulk_and_notify(slot, acl_out, acl_in, Some(events))?;
     let packet = events.1 & 0x7FF;
     controller.queue_in(slot, dci, usize::from(packet).min(REPORT_MAX))?;
-    Ok(Radio { interface: interface.number, dci, packet })
+    controller.queue_in(slot, acl_in_dci, crate::class::ACL_PIECE)?;
+    Ok(Radio { interface: interface.number, dci, packet, acl_in_dci, acl_out_dci, acl_out_packet: acl_out.1 & 0x7FF })
 }
 
 /// The first interface that is a USB stick: mass storage, SCSI commands,

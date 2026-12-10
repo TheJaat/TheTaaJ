@@ -5,6 +5,7 @@
 //! and classic inquiry.
 
 use super::*;
+use crate::link;
 use std::collections::VecDeque;
 use std::vec::Vec;
 
@@ -308,32 +309,60 @@ fn advertising_data_with_a_bad_length_ends_there() {
     assert_eq!(ad::fields(&[]).count(), 0);
 }
 
-/// The driver program's view of a radio: a simulated `usb::Pipe` - every
-/// command answered by the simulated controller, every event coming as
-/// the endpoint's 16-byte packets, one per `packet` call.
-struct SimPipe {
+/// The host's view of a radio (bt-3): the link to the transport,
+/// simulated whole - each command the host sends goes through the link's
+/// encoding to the simulated controller; each event it answers is cut
+/// into the interrupt endpoint's 16-byte packets, put together again by
+/// the transport's side (`usb::Radio`), and comes back through the
+/// link's encoding. Messages about other radios can be put in the way.
+struct SimLink {
     radio: Sim,
-    packets: VecDeque<Vec<u8>>,
+    number: u8,
+    transport: crate::usb::Radio,
+    incoming: VecDeque<link::Message>,
     /// Inquiry results to give once Inquiry is sent: whole events.
     inquiry: Vec<Vec<u8>>,
+    /// Messages for others, put before each event.
+    interleaved: VecDeque<link::Message>,
 }
 
-impl crate::usb::Pipe for SimPipe {
-    fn command(&mut self, bytes: &[u8]) -> bool {
+fn through_the_wire(message: &link::Message) -> link::Message {
+    let mut out = [0u8; link::MESSAGE_MAX];
+    let n = message.encode(&mut out);
+    link::Message::decode(&out[..n]).expect("the message comes through")
+}
+
+impl SimLink {
+    fn new(radio: Sim) -> SimLink {
+        SimLink { radio, number: 7, transport: crate::usb::Radio::new(), incoming: VecDeque::new(), inquiry: Vec::new(), interleaved: VecDeque::new() }
+    }
+}
+
+impl link::Channel for SimLink {
+    fn send(&mut self, message: &link::Message) -> bool {
+        let message = through_the_wire(message);
+        let Some((radio, link::Kind::Command, bytes)) = message.bytes() else { panic!("only commands are sent here: {message:?}") };
+        assert_eq!(radio, self.number);
         let opcode = u16::from_le_bytes([bytes[0], bytes[1]]);
         let ok = self.radio.command(bytes);
         if opcode == op::INQUIRY {
             self.radio.events.extend(self.inquiry.drain(..));
         }
         while let Some(event) = self.radio.events.pop_front() {
-            self.packets.extend(event.chunks(16).map(<[u8]>::to_vec));
+            if let Some(other) = self.interleaved.pop_front() {
+                self.incoming.push_back(other);
+            }
+            for packet in event.chunks(16) {
+                if let Some(whole) = self.transport.event_packet(packet) {
+                    let message = link::Message::packet(self.number, link::Kind::Event, whole).expect("a well-formed event");
+                    self.incoming.push_back(through_the_wire(&message));
+                }
+            }
         }
         ok
     }
-    fn packet(&mut self, into: &mut [u8; crate::usb::PACKET_MAX]) -> Option<usize> {
-        let packet = self.packets.pop_front()?;
-        into[..packet.len()].copy_from_slice(&packet);
-        Some(packet.len())
+    fn receive(&mut self) -> Option<link::Message> {
+        self.incoming.pop_front()
     }
     fn pause(&mut self) {
         self.radio.time += 1;
@@ -344,7 +373,7 @@ impl crate::usb::Pipe for SimPipe {
 }
 
 #[test]
-fn the_driver_starts_a_radio_through_its_usb_pipe_and_finds_devices() {
+fn the_host_starts_a_radio_over_the_link_and_finds_devices() {
     let mut sim = Sim::new();
     sim.le = false;
     let mut parameters = vec![1];
@@ -353,9 +382,9 @@ fn the_driver_starts_a_radio_through_its_usb_pipe_and_finds_devices() {
     let mut eir = vec![0u8; 240];
     eir[..10].copy_from_slice(&[9, ad::NAME_COMPLETE, b'K', b'e', b'y', b'b', b'o', b'a', b'r', b'd']);
     parameters.extend_from_slice(&eir);
-    let inquiry = vec![event(ev::EXTENDED_INQUIRY_RESULT, &parameters), event(ev::INQUIRY_COMPLETE, &[0])];
-    let pipe = SimPipe { radio: sim, packets: VecDeque::new(), inquiry };
-    let mut controller = Controller::start(crate::usb::Hci::new(pipe)).unwrap();
+    let mut channel = SimLink::new(sim);
+    channel.inquiry = vec![event(ev::EXTENDED_INQUIRY_RESULT, &parameters), event(ev::INQUIRY_COMPLETE, &[0])];
+    let mut controller = Controller::start(link::Host::new(channel, 7)).unwrap();
     assert_eq!(controller.info.address.to_string(), "00:1A:7D:DA:71:13");
     let mut found = [None; 4];
     assert_eq!(discover(&mut controller, 4, &mut found), Ok(1));
@@ -364,20 +393,228 @@ fn the_driver_starts_a_radio_through_its_usb_pipe_and_finds_devices() {
     assert!(keyboard.is_input());
     assert!(controller.inquiry_complete);
     // Inquiry's own long event (EIR, 257 bytes) came as 17 packets.
-    assert_eq!(controller.transport().pipe.radio.opcodes().last(), Some(&op::INQUIRY));
+    assert_eq!(controller.transport().channel.radio.opcodes().last(), Some(&op::INQUIRY));
 }
 
 #[test]
 fn discovery_ends_at_its_time_without_inquiry_complete() {
-    let pipe = SimPipe { radio: Sim::new(), packets: VecDeque::new(), inquiry: Vec::new() };
-    let mut controller = Controller::start(crate::usb::Hci::new(pipe)).unwrap();
+    let mut controller = Controller::start(link::Host::new(SimLink::new(Sim::new()), 7)).unwrap();
     let before = controller.transport().ticks();
     let mut found = [None; 4];
     assert_eq!(discover(&mut controller, 2, &mut found), Ok(0));
     let waited = controller.transport().ticks() - before;
     assert!((256..=400).contains(&waited), "waited {waited} ticks");
     // LE scanning was switched off at the end.
-    assert_eq!(controller.transport().pipe.radio.sent.last().unwrap(), &(op::LE_SET_SCAN_ENABLE, vec![0, 0]));
+    assert_eq!(controller.transport().channel.radio.sent.last().unwrap(), &(op::LE_SET_SCAN_ENABLE, vec![0, 0]));
+}
+
+#[test]
+fn what_comes_for_others_while_a_radio_starts_is_kept_for_later() {
+    // bt-3: another radio plugged in, another radio's event, and this
+    // radio's own ACL packet arrive between the start's events: the start
+    // goes on; the first two are kept in order, the ACL packet (no
+    // connection is open) is not.
+    let mut channel = SimLink::new(Sim::new());
+    let other_event = link::Message::packet(9, link::Kind::Event, &[0x0E, 4, 1, 0x03, 0x0C, 0]).unwrap();
+    let own_acl = link::Message::packet(7, link::Kind::Acl, &[0x40, 0x20, 1, 0, 0xAA]).unwrap();
+    channel.interleaved.extend([link::Message::Radio { radio: 9, vendor: 1, product: 2, port: 3, route: 0 }, other_event, own_acl]);
+    let mut controller = Controller::start(link::Host::new(channel, 7)).unwrap();
+    assert!(controller.info.le);
+    let host = controller.transport();
+    assert_eq!(host.next_kept(), Some(link::Message::Radio { radio: 9, vendor: 1, product: 2, port: 3, route: 0 }));
+    assert_eq!(host.next_kept(), Some(other_event));
+    assert_eq!(host.next_kept(), None);
+    assert!(!host.gone);
+}
+
+#[test]
+fn the_host_stops_talking_to_a_radio_that_is_gone() {
+    let mut channel = SimLink::new(Sim::new());
+    channel.interleaved.push_back(link::Message::Gone { radio: 7 });
+    let mut host = link::Host::new(channel, 7);
+    assert!(Transport::command(&mut host, Command::new(op::RESET, &[]).bytes()));
+    let mut event = [0u8; EVENT_MAX];
+    while Transport::event(&mut host, &mut event).is_some() {}
+    assert!(host.gone);
+    assert!(!Transport::command(&mut host, Command::new(op::RESET, &[]).bytes()), "nothing more is sent");
+    assert_eq!(host.next_kept(), Some(link::Message::Gone { radio: 7 }));
+}
+
+mod link_tests {
+    use crate::link::{self, Kind, Message};
+
+    fn wire(message: &Message) -> std::vec::Vec<u8> {
+        let mut out = [0u8; link::MESSAGE_MAX];
+        let n = message.encode(&mut out);
+        out[..n].to_vec()
+    }
+
+    #[test]
+    fn every_message_comes_back_as_it_went() {
+        let acl: std::vec::Vec<u8> = [0x40, 0x20, 0x00, 0x04].into_iter().chain((0..1024u32).map(|n| n as u8)).collect();
+        let mut command = std::vec![0x01, 0x0C, 255];
+        command.resize(3 + 255, 0x5A);
+        let mut event = std::vec![0x2F, 255];
+        event.resize(2 + 255, 0x11);
+        for message in [
+            Message::Hello { nonce: 0x0102_0304 },
+            Message::Radio { radio: 7, vendor: 0x8087, product: 0x0a2b, port: 3, route: 0x21 },
+            Message::Gone { radio: 7 },
+            Message::Undelivered { radio: 7, kind: Kind::Acl },
+            Message::packet(7, Kind::Acl, &acl).unwrap(),
+            Message::packet(7, Kind::Command, &command).unwrap(),
+            Message::packet(7, Kind::Event, &event).unwrap(),
+            Message::packet(7, Kind::Acl, &[1, 0, 0, 0]).unwrap(),
+        ] {
+            assert_eq!(Message::decode(&wire(&message)), Some(message));
+        }
+    }
+
+    #[test]
+    fn a_packet_that_is_not_exactly_what_it_says_is_no_message() {
+        // A command whose length byte is not its parameters'; one past
+        // HCI's 255 bytes of parameters; an event too short for its
+        // header; an ACL packet whose header says more or less than it
+        // has, or more data than ACL_DATA_MAX.
+        assert_eq!(Message::packet(7, Kind::Command, &[0x03, 0x0C, 1]), None);
+        assert_eq!(Message::packet(7, Kind::Command, &[0x03, 0x0C]), None);
+        let mut long = std::vec![0x01, 0x0C, 255];
+        long.resize(3 + 256, 0);
+        assert_eq!(Message::packet(7, Kind::Command, &long), None);
+        assert_eq!(Message::packet(7, Kind::Event, &[0x0E]), None);
+        assert_eq!(Message::packet(7, Kind::Event, &[0x0E, 2, 0]), None);
+        assert_eq!(Message::packet(7, Kind::Acl, &[0x40, 0x20, 2, 0, 1]), None);
+        assert_eq!(Message::packet(7, Kind::Acl, &[0x40, 0x20, 0, 0, 1]), None);
+        let mut big = std::vec![0x40, 0x20, 0x01, 0x04];
+        big.resize(4 + 1025, 0);
+        assert_eq!(Message::packet(7, Kind::Acl, &big), None);
+        // On the wire: a length that is not the message's, a kind that is
+        // none of the three, bytes after a whole message, a lying packet.
+        let good = wire(&Message::packet(7, Kind::Acl, &[0x40, 0x20, 1, 0, 0xAA]).unwrap());
+        assert!(Message::decode(&good).is_some());
+        assert_eq!(Message::decode(&good[..good.len() - 1]), None);
+        let mut more = good.clone();
+        more.push(0);
+        assert_eq!(Message::decode(&more), None);
+        let mut kind = good.clone();
+        kind[2] = 3;
+        assert_eq!(Message::decode(&kind), None);
+        let mut lying = good.clone();
+        lying[7] = 2;
+        assert_eq!(Message::decode(&lying), None);
+        assert_eq!(Message::decode(&[5, 7, 9]), None);
+        assert_eq!(Message::decode(&[2, 7]), None);
+        assert_eq!(Message::decode(&[3, 7, 0]), None);
+        assert_eq!(Message::decode(&[]), None);
+        assert_eq!(Message::decode(&[0]), None);
+    }
+}
+
+mod acl_stream_tests {
+    use crate::usb::{AclStream, Dropped, ACL_PIECE};
+    use std::vec::Vec;
+
+    fn acl(handle: u16, data: &[u8]) -> Vec<u8> {
+        let mut p = crate::acl_header(handle, 2, data.len() as u16).to_vec();
+        p.extend_from_slice(data);
+        p
+    }
+
+    fn push(stream: &mut AclStream, data: &[u8], lost: bool) -> (Vec<Vec<u8>>, Option<Dropped>) {
+        let mut got = Vec::new();
+        let dropped = stream.push(data, lost, |p| got.push(p.to_vec()));
+        (got, dropped)
+    }
+
+    #[test]
+    fn packets_are_cut_from_one_transfer_and_joined_across_transfers() {
+        let mut stream = AclStream::new();
+        // Two in one short transfer.
+        let (a, b) = (acl(0x40, &[1, 2, 3]), acl(0x41, &[4]));
+        let both: Vec<u8> = a.iter().chain(&b).copied().collect();
+        assert_eq!(push(&mut stream, &both, false), (std::vec![a, b], None));
+        // One of 1024 bytes of data (1028 in all): a full transfer, then
+        // 4 bytes in the next, which ends short.
+        let big = acl(0x40, &[7; 1024]);
+        assert_eq!(push(&mut stream, &big[..ACL_PIECE], false), (Vec::new(), None));
+        assert_eq!(push(&mut stream, &big[ACL_PIECE..], false), (std::vec![big.clone()], None));
+        // A packet that ends exactly on a full transfer's edge, then a
+        // zero-length packet ends the transfer: nothing is held.
+        let edge = acl(0x40, &[9; ACL_PIECE - 4]);
+        assert_eq!(push(&mut stream, &edge, false), (std::vec![edge.clone()], None));
+        assert_eq!(push(&mut stream, &[], false), (Vec::new(), None));
+        assert_eq!((stream.lost, stream.too_long, stream.unfinished), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_header_that_lies_costs_only_its_transfer() {
+        let mut stream = AclStream::new();
+        // Claims 2000 bytes: dropped, and the rest of the transfer with
+        // it (here a good packet after it is lost too - the stream cannot
+        // be trusted past a lie)...
+        let mut bad = std::vec![0x40, 0x20, 0xD0, 0x07, 1, 2];
+        bad.extend_from_slice(&acl(0x41, &[5]));
+        assert_eq!(push(&mut stream, &bad, false), (Vec::new(), Some(Dropped::TooLong)));
+        // ... but the next transfer is read again.
+        let good = acl(0x41, &[6, 6]);
+        assert_eq!(push(&mut stream, &good, false), (std::vec![good.clone()], None));
+        // A full transfer that lies, then the rest of it in the next full
+        // one: skipped until a transfer ends short.
+        let mut lying = std::vec![0x40, 0x20, 0xFF, 0xFF];
+        lying.resize(ACL_PIECE, 0);
+        assert_eq!(push(&mut stream, &lying, false).1, Some(Dropped::TooLong));
+        assert_eq!(push(&mut stream, &[0; ACL_PIECE], false), (Vec::new(), None));
+        assert_eq!(push(&mut stream, &good[..3], false), (Vec::new(), None), "the end of the lying transfer");
+        assert_eq!(push(&mut stream, &good, false), (std::vec![good.clone()], None));
+        assert_eq!(stream.too_long, 2);
+    }
+
+    #[test]
+    fn a_packet_unfinished_when_its_transfer_ends_or_fails_is_dropped() {
+        let mut stream = AclStream::new();
+        // Says 10 bytes, has 3, and the transfer ended.
+        assert_eq!(push(&mut stream, &[0x40, 0x20, 10, 0, 1, 2, 3], false), (Vec::new(), Some(Dropped::Unfinished)));
+        // Half a header, then the transfer ended.
+        assert_eq!(push(&mut stream, &[0x40, 0x20], false), (Vec::new(), Some(Dropped::Unfinished)));
+        // A full transfer in the middle of a long packet, then a failed one.
+        let big = acl(0x40, &[3; 1024]);
+        assert_eq!(push(&mut stream, &big[..ACL_PIECE], false), (Vec::new(), None));
+        assert_eq!(push(&mut stream, &[], true), (Vec::new(), Some(Dropped::Lost)));
+        // A failure with nothing held drops nothing.
+        assert_eq!(push(&mut stream, &[], true), (Vec::new(), None));
+        let good = acl(0x40, &[1]);
+        assert_eq!(push(&mut stream, &good, false), (std::vec![good.clone()], None));
+        assert_eq!((stream.lost, stream.too_long, stream.unfinished), (1, 0, 2));
+    }
+
+    #[test]
+    fn whatever_comes_only_whole_well_formed_packets_go_on() {
+        // A deterministic stream of random pieces: every packet given on
+        // is one HCI packet whose header is its length, no longer than
+        // ACL_MAX - whatever the radio sends.
+        let mut stream = AclStream::new();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20_000 {
+            let length = match next() % 4 {
+                0 => ACL_PIECE,
+                1 => 0,
+                _ => (next() % ACL_PIECE as u64) as usize,
+            };
+            let mut data: Vec<u8> = (0..length).map(|_| next() as u8).collect();
+            // Now and then plausible headers, so packets do get through.
+            if length >= 4 && next() % 2 == 0 {
+                let n = (next() % (length as u64 - 3)) as u16;
+                data[2..4].copy_from_slice(&n.to_le_bytes());
+            }
+            stream.push(&data, next() % 50 == 0, |p| assert!(crate::link::well_formed(crate::link::Kind::Acl, p), "{p:?}"));
+        }
+    }
 }
 
 mod l2cap_tests {

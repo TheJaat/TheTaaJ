@@ -33,10 +33,15 @@
 //! controller (`tests`). QEMU has no Bluetooth device any more, and
 //! nothing here has met a real radio yet.
 //!
-//! Not yet (written as "left" in its journal entry): `usb` handing a
-//! Bluetooth device to a class driver of its own (as sticks go to
-//! `usbstorage`), pairing (Secure Simple Pairing, LE Secure Connections
-//! - the keys kept), L2CAP and its channels, HID over L2CAP and over GATT
+//! Who uses it (bt-3): `usbbt`, the transport, puts a radio's events and
+//! ACL packets together from what `usb` hands it (`usb`) and passes each
+//! whole packet to `btd`, the host, over a channel (`link`); `btd` runs
+//! the `Controller` over that link (`link::Host`). So everything that
+//! reads what a remote device says is in a program with no hardware.
+//!
+//! Not yet (written as "left" in its journal entries): connections and
+//! L2CAP's channels (bt-4), pairing - Secure Connections only, the keys
+//! sealed in the keyring (bt-5, bt-6) - HID over L2CAP and over GATT
 //! (keyboards and mice), A2DP for headsets.
 
 #![cfg_attr(not(test), no_std)]
@@ -250,6 +255,11 @@ impl Assembler {
     pub fn event(&self) -> Option<Event<'_>> {
         self.complete().then(|| Event::parse(&self.bytes[..self.have])).flatten()
     }
+
+    /// The event's bytes - code, length, parameters - once it is there.
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.complete().then_some(&self.bytes[..self.have])
+    }
 }
 
 /// An ACL data packet's header: the connection's handle (12 bits), the
@@ -333,6 +343,24 @@ pub trait Transport {
     fn pause(&mut self);
     /// The time, in ticks (100 a second).
     fn ticks(&mut self) -> u64;
+}
+
+/// A transport lent: the controller runs over it, and its owner keeps
+/// it when the controller is done or failed (`btd` reads what its
+/// `link::Host` kept for later either way).
+impl<T: Transport> Transport for &mut T {
+    fn command(&mut self, bytes: &[u8]) -> bool {
+        (**self).command(bytes)
+    }
+    fn event(&mut self, into: &mut [u8; EVENT_MAX]) -> Option<usize> {
+        (**self).event(into)
+    }
+    fn pause(&mut self) {
+        (**self).pause()
+    }
+    fn ticks(&mut self) -> u64 {
+        (**self).ticks()
+    }
 }
 
 /// How long a command may take: 1 s (Reset's limit, which is the
@@ -674,6 +702,7 @@ fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
 }
 
 pub mod l2cap;
+pub mod link;
 pub mod usb;
 
 #[cfg(test)]

@@ -11,6 +11,10 @@ name = "acpi"
 version = "0.1.0"
 
 [[package]]
+name = "bluetooth"
+version = "0.1.0"
+
+[[package]]
 name = "console"
 version = "0.1.0"
 dependencies = [
@@ -39,6 +43,7 @@ name = "fuzz"
 version = "0.1.0"
 dependencies = [
  "acpi",
+ "bluetooth",
  "fileserver",
  "hid",
  "image",

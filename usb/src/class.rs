@@ -43,6 +43,17 @@
 //!     what it must not (an RNDIS device halted or reset itself) and is
 //!     let go: usbnet starts again, its state for it gone with it. A
 //!     `Detached` follows.
+//!   - `Command` (usbbt -> bus; K219): an HCI command, sent as the class
+//!     request to the radio's interface (Bluetooth Core, volume 4, part
+//!     B, 2.2), at most `HCI_COMMAND_MAX` bytes; answered with `Done`.
+//!     The radio's events come as `Report`s from its interrupt endpoint.
+//!   - `AclIn` (bus -> usbbt; bt-3): what a radio's ACL bulk IN brought,
+//!     a piece of the stream of ACL packets (at most `ACL_PIECE` bytes),
+//!     or that a transfer failed. usbbt puts the packets together by
+//!     their headers and checks them; the bus only bounds the lengths.
+//!   - `AclOut` (usbbt -> bus; bt-3): one whole ACL packet to send out
+//!     of the radio's bulk OUT, at most `ACL_OUT_MAX` bytes; answered with
+//!     `Done`. The bus sends it out of that radio only.
 
 use crate::storage::Pipes;
 use crate::xhci::Failure;
@@ -55,6 +66,22 @@ pub const REPORT_MAX: usize = crate::device::REPORT_MAX;
 pub const MESSAGE_MAX: usize = NET_OUT_HEADER + crate::net::NTB_OUT_MAX;
 const NET_OUT_HEADER: usize = 8;
 const NET_IN_HEADER: usize = 5;
+const COMMAND_HEADER: usize = 8;
+const ACL_IN_HEADER: usize = 5;
+const ACL_OUT_HEADER: usize = 8;
+
+/// The longest HCI command: its opcode, its length, 255 bytes of
+/// parameters (Core, volume 4, part E, 5.4.1).
+pub const HCI_COMMAND_MAX: usize = 3 + 255;
+
+/// The most one `AclIn` carries: what the bus asks the radio's bulk IN
+/// for at a time (a whole number of every bulk packet size).
+pub const ACL_PIECE: usize = 1024;
+
+/// The longest ACL packet sent: its 4-byte header and 1024 bytes of
+/// data - more than any radio's buffer takes (1021 at most, as radios
+/// say in Read Buffer Size); the host sends no more than its radio's.
+pub const ACL_OUT_MAX: usize = 4 + 1024;
 
 /// What a device handed to a class driver is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,9 +109,10 @@ pub enum What {
     /// frames go: ECM's, NCM's blocks as agreed (usbnet-2), RNDIS's
     /// packets (usbnet-3).
     Network { out_dci: u8, out_packet: u16, in_dci: u8, notify_dci: u8, control: u8, address: [u8; 6], framing: crate::net::Framing },
-    /// A Bluetooth radio (K219): its interface (for HCI commands) and
-    /// its event endpoint, whose packets come as `Report`s.
-    Radio { interface: u8, dci: u8, packet: u16 },
+    /// A Bluetooth radio (K219): its interface (for HCI commands), its
+    /// event endpoint, whose packets come as `Report`s, and its ACL bulk
+    /// endpoints (bt-3): IN's pieces come as `AclIn`, OUT takes `AclOut`.
+    Radio { interface: u8, dci: u8, packet: u16, acl_in_dci: u8, acl_out_dci: u8, acl_out_packet: u16 },
 }
 
 /// A device, as the bus hands it over.
@@ -125,10 +153,13 @@ pub enum Message {
     /// usbnet's: its adapter in `slot` is dropped (usbnet-3).
     NetDropped { slot: u8 },
     /// An HCI command for a radio (usbbt -> bus): sent as the class
-    /// request to its interface, answered with `Done`. At most
-    /// REPORT_MAX bytes: the commands a host starts a radio with are
-    /// all far shorter.
-    Command { seq: u32, slot: u8, length: u8, data: [u8; REPORT_MAX] },
+    /// request to its interface, answered with `Done`.
+    Command { seq: u32, slot: u8, length: u16, data: [u8; HCI_COMMAND_MAX] },
+    /// usbbt's: a piece of a radio's ACL stream, or (`lost`) a failed
+    /// transfer (bt-3).
+    AclIn { slot: u8, lost: bool, length: u16, data: [u8; ACL_PIECE] },
+    /// usbbt's: one ACL packet to send out of the radio in `slot` (bt-3).
+    AclOut { seq: u32, slot: u8, length: u16, data: [u8; ACL_OUT_MAX] },
 }
 
 /// The most bytes one `SerialOut` carries: what fits beside its header.
@@ -150,6 +181,8 @@ const NET_IN: u8 = 11;
 const NET_OUT: u8 = 12;
 const NET_DROPPED: u8 = 13;
 const COMMAND: u8 = 14;
+const ACL_IN: u8 = 15;
+const ACL_OUT: u8 = 16;
 
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
@@ -226,11 +259,14 @@ impl Message {
                             crate::net::Framing::Rndis => put.u8(2),
                         }
                     }
-                    What::Radio { interface, dci, packet } => {
+                    What::Radio { interface, dci, packet, acl_in_dci, acl_out_dci, acl_out_packet } => {
                         put.u8(RADIO);
                         put.u8(interface);
                         put.u8(dci);
                         put.u16(packet);
+                        put.u8(acl_in_dci);
+                        put.u8(acl_out_dci);
+                        put.u16(acl_out_packet);
                     }
                     What::Stick(p) => {
                         put.u8(STICK);
@@ -263,8 +299,24 @@ impl Message {
                 put.u8(COMMAND);
                 put.u32(seq);
                 put.u8(slot);
-                let n = usize::from(length).min(REPORT_MAX);
-                put.u8(n as u8);
+                let n = usize::from(length).min(HCI_COMMAND_MAX);
+                put.u16(n as u16);
+                put.bytes(&data[..n]);
+            }
+            Message::AclIn { slot, lost, length, data } => {
+                put.u8(ACL_IN);
+                put.u8(slot);
+                put.u8(u8::from(lost));
+                let n = usize::from(length).min(ACL_PIECE);
+                put.u16(n as u16);
+                put.bytes(&data[..n]);
+            }
+            Message::AclOut { seq, slot, length, data } => {
+                put.u8(ACL_OUT);
+                put.u32(seq);
+                put.u8(slot);
+                let n = usize::from(length).min(ACL_OUT_MAX);
+                put.u16(n as u16);
                 put.bytes(&data[..n]);
             }
             Message::Report { slot, dci, length, data } => {
@@ -353,7 +405,14 @@ impl Message {
                     KEYBOARD => What::Keyboard { dci: *b.get(13)?, packet: u16_at(b, 14)? },
                     MOUSE => What::Mouse { dci: *b.get(13)?, packet: u16_at(b, 14)? },
                     REPORT_DEVICE => What::Report { dci: *b.get(13)?, packet: u16_at(b, 14)?, length: u16_at(b, 16)? },
-                    RADIO => What::Radio { interface: *b.get(13)?, dci: *b.get(14)?, packet: u16_at(b, 15)? },
+                    RADIO => What::Radio {
+                        interface: *b.get(13)?,
+                        dci: *b.get(14)?,
+                        packet: u16_at(b, 15)?,
+                        acl_in_dci: *b.get(17)?,
+                        acl_out_dci: *b.get(18)?,
+                        acl_out_packet: u16_at(b, 19)?,
+                    },
                     NETWORK => What::Network {
                         out_dci: *b.get(13)?,
                         out_packet: u16_at(b, 14)?,
@@ -406,14 +465,34 @@ impl Message {
             DETACHED => Message::Detached { slot: *b.get(1)? },
             NET_DROPPED => Message::NetDropped { slot: *b.get(1)? },
             COMMAND => {
-                let (seq, slot, length) = (u32_at(b, 1)?, *b.get(5)?, *b.get(6)?);
+                let (seq, slot, length) = (u32_at(b, 1)?, *b.get(5)?, u16_at(b, 6)?);
                 let n = usize::from(length);
-                if n > REPORT_MAX {
+                if n > HCI_COMMAND_MAX || b.len() != COMMAND_HEADER + n {
                     return None;
                 }
-                let mut data = [0u8; REPORT_MAX];
-                data[..n].copy_from_slice(b.get(7..7 + n)?);
+                let mut data = [0u8; HCI_COMMAND_MAX];
+                data[..n].copy_from_slice(&b[COMMAND_HEADER..]);
                 Message::Command { seq, slot, length, data }
+            }
+            ACL_IN => {
+                let (slot, lost, length) = (*b.get(1)?, *b.get(2)?, u16_at(b, 3)?);
+                let n = usize::from(length);
+                if lost > 1 || n > ACL_PIECE || b.len() != ACL_IN_HEADER + n {
+                    return None;
+                }
+                let mut data = [0u8; ACL_PIECE];
+                data[..n].copy_from_slice(&b[ACL_IN_HEADER..]);
+                Message::AclIn { slot, lost: lost == 1, length, data }
+            }
+            ACL_OUT => {
+                let (seq, slot, length) = (u32_at(b, 1)?, *b.get(5)?, u16_at(b, 6)?);
+                let n = usize::from(length);
+                if n > ACL_OUT_MAX || b.len() != ACL_OUT_HEADER + n {
+                    return None;
+                }
+                let mut data = [0u8; ACL_OUT_MAX];
+                data[..n].copy_from_slice(&b[ACL_OUT_HEADER..]);
+                Message::AclOut { seq, slot, length, data }
             }
             REPORT => {
                 let (slot, dci, length) = (*b.get(1)?, *b.get(2)?, *b.get(3)?);
@@ -557,9 +636,12 @@ mod tests {
             Message::Bulk { seq: 0x0102_0304, slot: 7, dci: 4, at: 0x1000, length: 0x2_0000 },
             Message::ClearStall { seq: 9, slot: 7, dci: 3 },
             Message::Reset { seq: 10, slot: 7 },
-            Message::Attached(device(What::Radio { interface: 0, dci: 3, packet: 16 })),
-            Message::Command { seq: 14, slot: 7, length: 3, data: { let mut d = [0u8; REPORT_MAX]; d[..3].copy_from_slice(&[0x03, 0x0C, 0]); d } },
-            Message::Command { seq: 15, slot: 7, length: REPORT_MAX as u8, data: [0x5A; REPORT_MAX] },
+            Message::Attached(device(What::Radio { interface: 0, dci: 3, packet: 16, acl_in_dci: 5, acl_out_dci: 4, acl_out_packet: 64 })),
+            Message::Command { seq: 14, slot: 7, length: 3, data: { let mut d = [0u8; HCI_COMMAND_MAX]; d[..3].copy_from_slice(&[0x03, 0x0C, 0]); d } },
+            Message::Command { seq: 15, slot: 7, length: HCI_COMMAND_MAX as u16, data: [0x5A; HCI_COMMAND_MAX] },
+            Message::AclIn { slot: 7, lost: false, length: ACL_PIECE as u16, data: [3; ACL_PIECE] },
+            Message::AclIn { slot: 7, lost: true, length: 0, data: [0; ACL_PIECE] },
+            Message::AclOut { seq: 18, slot: 7, length: ACL_OUT_MAX as u16, data: [4; ACL_OUT_MAX] },
             Message::Done { seq: 11, result: Ok(13) },
             Message::Done { seq: 12, result: Err(Failure::Code(6)) },
             Message::Done { seq: 13, result: Err(Failure::TimedOut) },
@@ -629,6 +711,24 @@ mod tests {
         b.resize(NET_OUT_HEADER + crate::net::NTB_OUT_MAX + 1, 0);
         assert_eq!(Message::decode(&b), None);
         assert_eq!(Message::decode(&[NET_OUT, 1, 0, 0, 0, 7, 3, 0, 1, 2]), None);
+        // bt-3: an HCI command longer than any can be, or than the message
+        // holds; an ACL piece past ACL_PIECE; an ACL packet past
+        // ACL_OUT_MAX; a "lost" that is neither 0 nor 1.
+        let mut b = std::vec![COMMAND, 1, 0, 0, 0, 7];
+        b.extend_from_slice(&(HCI_COMMAND_MAX as u16 + 1).to_le_bytes());
+        b.resize(COMMAND_HEADER + HCI_COMMAND_MAX + 1, 0);
+        assert_eq!(Message::decode(&b), None);
+        assert_eq!(Message::decode(&[COMMAND, 1, 0, 0, 0, 7, 4, 0, 1, 2, 3]), None);
+        let mut b = std::vec![ACL_IN, 7, 0];
+        b.extend_from_slice(&(ACL_PIECE as u16 + 1).to_le_bytes());
+        b.resize(ACL_IN_HEADER + ACL_PIECE + 1, 0);
+        assert_eq!(Message::decode(&b), None);
+        assert_eq!(Message::decode(&[ACL_IN, 7, 2, 0, 0]), None);
+        let mut b = std::vec![ACL_OUT, 1, 0, 0, 0, 7];
+        b.extend_from_slice(&(ACL_OUT_MAX as u16 + 1).to_le_bytes());
+        b.resize(ACL_OUT_HEADER + ACL_OUT_MAX + 1, 0);
+        assert_eq!(Message::decode(&b), None);
+        assert_eq!(Message::decode(&[ACL_OUT, 1, 0, 0, 0, 7, 3, 0, 1, 2]), None);
         // usbnet-2: an NCM layout the bus would not have agreed (a
         // remainder past its divisor), or a framing that is none of the
         // three (usbnet-3: 2 is RNDIS).

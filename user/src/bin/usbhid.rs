@@ -186,7 +186,7 @@ impl Driver {
                 }
             }
             // Requests, and answers to them, are usbstorage's, usbserial's
-            // usbnet's and usbbt's; frames are usbnet's.
+            // usbnet's and usbbt's; frames are usbnet's, ACL packets usbbt's.
             Message::Hello { .. }
             | Message::Bulk { .. }
             | Message::ClearStall { .. }
@@ -196,7 +196,9 @@ impl Driver {
             | Message::NetIn { .. }
             | Message::NetOut { .. }
             | Message::NetDropped { .. }
-            | Message::Command { .. } => {}
+            | Message::Command { .. }
+            | Message::AclIn { .. }
+            | Message::AclOut { .. } => {}
         }
     }
 
