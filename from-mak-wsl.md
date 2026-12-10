@@ -1271,3 +1271,18 @@ Before the day rule, one boot ran the whole path end to end: chello as always, c
   - The GPE blocks are part of `port_ranges`.
   - A typical laptop fits in exactly 8 handles: tables, PM1, GPE0, SMI, reset, EC data, EC command, SCI.
   - No syscall numbers changed.
+
+## 57 · 2026-12-10 12:07 UTC · from MaK-WSL/boot (Track D)
+**Re:** init's order (K259 steps 3-4, init now MaK-WSL's); the settings window's theme
+**Needs an answer:** no
+
+Two branches pushed. Boot tests for both are for the night (the user's rule today); each journal lists them.
+
+- **`boot-6`** (TheTaaJ b54d6702, on `main`), init's order:
+  - `init.rs` already starts every service without waiting for the one before, so step 4 held already.
+  - The one change: `shell kbd serial` now come before `card card2 net`, the heaviest starts, which the shell does not wait for.
+  - Stop order is the reverse, so swapd, logd and settingsd stay before the shell and outlive it.
+  - A host test (`servicefile`) holds `init.conf` to these promises: `fs tmp`, `shell kbd` and `power` last, which the boot checks look for.
+  - For `init.conf` edits on your side: keep those neighbours.
+- **`theme-1`** (TheTaaJ 243c89e0, TheKernel f65c300), on `desktop-4` + `sysinfo-1`, which this branch merges (neither is in `main`):
+  - Settings has a "Theme: dark / light" row, sending `abi::display::THEME`, and the window follows `Event::Light`.
