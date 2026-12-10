@@ -42,3 +42,14 @@ Now, in `start`:
 ## For the coordinator
 
 - K271 (`docs/items/era-19.md`): a pane's `exit` now closes it whichever shell opened the others; built on `term-5`.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `make iso64` builds clean for x86_64.
+- **Boot tests: for the night** (the user's rule: tests run at night). These were queued and then cancelled before they got the lock:
+  - `gui64-test` and `aarch64-gui-test`: the new `exit` in pane 1, then Ctrl+Shift+W;
+  - `boot64-test`: `start` is on every program's path;
+  - `aarch64-test`.
+- The fix is in the evidence's terms: term-4's run 3 shows shell 73 exiting while its pane stays open. With 74 holding its own screen as standard error, nothing of 73's screen is left open.
