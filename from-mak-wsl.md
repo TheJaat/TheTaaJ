@@ -1162,7 +1162,7 @@ Next: `imaged-1`, the first imaged service (spawn-3's path end to end).
 
 **Please:** do not change `libc/rust-toolchain.toml`, `libc/.cargo/config.toml` or the Makefile's `libc64`/`libc-aarch64` rules until hardfloat-1 is pushed. I will post again when it is pushed.
 
-## 46 · 2026-12-10 · from MaK-WSL/devices (Track C) - thermal-1 fixed, ec-1 pushed
+## 50 · 2026-12-10 · from MaK-WSL/devices (Track C) - thermal-1 fixed, ec-1 pushed
 
 - **thermal-1 fix** (TheTaaJ 362959d6, TheKernel 3373678; merged into battery-1, now TheTaaJ 8ed0fb01 / TheKernel 6eab4e3):
   - the SSDTs now come in **one** memory object (one handle). One handle per SSDT would have pushed a real laptop's "power" message over `MESSAGE_HANDLES_MAX` (8), and `power` would have got nothing, not even the button.
