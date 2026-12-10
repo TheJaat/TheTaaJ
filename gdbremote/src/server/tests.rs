@@ -372,3 +372,148 @@ fn interrupts_resends_kills_and_hangups() {
     let mut server = Server::new(Pretend::new(Arch::X86_64));
     assert_eq!(server.handle(b"vKill;31"), Reply::End(Some(b"OK".to_vec()), Outcome::Killed));
 }
+
+/// A real connection on this host, for the next test.
+struct Socket(std::net::TcpStream);
+
+impl Link for Socket {
+    fn receive(&mut self, buffer: &mut [u8]) -> Result<usize, Closed> {
+        use std::io::Read;
+        match self.0.read(buffer) {
+            Ok(0) => Err(Closed),
+            Ok(count) => Ok(count),
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(0),
+            Err(_) => Err(Closed),
+        }
+    }
+    fn send(&mut self, bytes: &[u8]) -> Result<(), Closed> {
+        use std::io::Write;
+        self.0.write_all(bytes).map_err(|_| Closed)
+    }
+}
+
+/// The host's own gdb against the server and a pretend program, over
+/// TCP: target.xml, registers, memory, a breakpoint, continue, stepi,
+/// kill - the protocol as gdb speaks it, not as these tests think it
+/// does. Passed over where there is no gdb.
+#[test]
+fn the_hosts_gdb_against_a_pretend_program() {
+    if std::process::Command::new("gdb").arg("--version").output().is_err() {
+        std::eprintln!("no gdb on this host: passed over");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gdb = std::process::Command::new("gdb")
+        .args(["-batch", "-nx", "-ex", "set pagination off", "-ex", "set confirm off"])
+        .args(["-ex", &alloc::format!("target remote 127.0.0.1:{port}")])
+        .args(["-ex", "show architecture", "-ex", "p/x $rip", "-ex", "p/x $rsp", "-ex", "x/4xb 0x400000"])
+        .args(["-ex", "break *0x400010", "-ex", "continue", "-ex", "p/x $rip", "-ex", "x/1xb 0x400010"])
+        .args(["-ex", "stepi", "-ex", "p/x $rip", "-ex", "set var $rax = 0x1234", "-ex", "p/x $rax", "-ex", "kill"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    let handle = std::thread::spawn(move || {
+        let outcome = server.serve(&mut Socket(stream));
+        (outcome, server.debugee.registers.general[0], server.debugee.code[0x10])
+    });
+    let output = gdb.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+    let (outcome, rax, byte) = handle.join().unwrap();
+    for wanted in ["i386:x86-64", "$1 = 0x400000", "$2 = 0x7000", "0x400000:\t0x90\t0x90\t0x90\t0x90", "$3 = 0x400010", "0x400010:\t0x90", "$4 = 0x400011", "$5 = 0x1234"] {
+        assert!(said.contains(wanted), "gdb did not say {wanted:?}:\n{said}");
+    }
+    assert_eq!(outcome, Outcome::Killed, "{said}");
+    assert_eq!(rax, 0x1234, "gdb's register write reached the program");
+    assert_eq!(byte, 0x90, "no breakpoint left in the code");
+}
+
+#[test]
+fn registers_by_number_and_by_x86_encoding() {
+    let mut registers = Registers::default();
+    for (n, value) in registers.general.iter_mut().enumerate() {
+        *value = n as u64;
+    }
+    registers.sp = 0x99;
+    // An instruction's numbering: rax rcx rdx rbx rsp rbp rsi rdi r8-r15,
+    // against the Context's rax rbx rcx rdx rsi rdi rbp r8-r15.
+    let expected = [0, 2, 3, 1, 0x99, 6, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14];
+    for (n, &value) in expected.iter().enumerate() {
+        assert_eq!(registers.x86(n as u8), value, "register {n}");
+    }
+    assert_eq!(registers.x86(16), 0);
+    // AArch64: P and G, cpsr's 32 bits.
+    let mut server = Server::new(Pretend::new(Arch::Aarch64));
+    assert_eq!(answer(&mut server, "P1f=0080000000000000"), "OK", "sp");
+    assert_eq!(server.debugee.registers.sp, 0x8000);
+    assert_eq!(answer(&mut server, "P21=c5030000"), "OK", "cpsr");
+    assert_eq!(server.debugee.registers.flags, 0x3c5);
+    assert_eq!(answer(&mut server, "P42=00000000"), "E01", "fpsr: not settable");
+    assert_eq!(answer(&mut server, "p43"), "xxxxxxxx", "fpcr: unavailable");
+    assert_eq!(answer(&mut server, "p44"), "E01");
+    let g = answer(&mut server, "g");
+    assert_eq!(answer(&mut server, &alloc::format!("G{g}")), "OK", "the same back");
+    assert_eq!(answer(&mut server, "qHostInfo"), "triple:616172636836342d756e6b6e6f776e2d7461616a;ptrsize:8;endian:little;");
+    // x86: eflags keeps its high half; a segment written is kept as it is.
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    server.debugee.registers.flags = 0xffff_0000_0000_0246;
+    assert_eq!(answer(&mut server, "P11=02020000"), "OK");
+    assert_eq!(server.debugee.registers.flags, 0xffff_0000_0000_0202);
+    assert_eq!(answer(&mut server, "P12=33000000"), "OK", "cs: accepted, kept");
+    assert_eq!(answer(&mut server, "p12"), "00000000");
+    assert_eq!(answer(&mut server, "qSymbol::"), "OK");
+}
+
+#[test]
+fn steps_and_breakpoints_that_cannot_be_done() {
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    // The last byte of the code: fewer than 15 bytes can be read there,
+    // the nop is decoded from what can; the next pc is past the code, so
+    // no breakpoint can go there.
+    server.debugee.registers.pc = CODE + 0xff;
+    assert_eq!(answer(&mut server, "s"), "E01");
+    assert_eq!(server.debugee.resumed, 0);
+    assert!(server.breakpoints.is_empty());
+    // je .+0x7f at 0x90: the next instruction can have its breakpoint, the
+    // branch's target (0x111) cannot - and the first is taken back.
+    server.debugee.registers.pc = CODE + 0x90;
+    server.debugee.code[0x90..0x92].copy_from_slice(&[0x74, 0x7f]);
+    assert_eq!(answer(&mut server, "s"), "E01");
+    assert_eq!(server.debugee.code[0x92], 0x90, "the first breakpoint taken back");
+    assert!(server.breakpoints.is_empty());
+    // A breakpoint where there is no memory.
+    assert_eq!(answer(&mut server, "Z0,500000,1"), "E01");
+    // AArch64: no code at pc to read.
+    let mut server = Server::new(Pretend::new(Arch::Aarch64));
+    server.debugee.registers.pc = 0x500000;
+    assert_eq!(answer(&mut server, "s"), "E01");
+    // c from an address that cannot be set: registers refused while
+    // running is the pretend's way to say no.
+    server.debugee.running = true;
+    assert_eq!(answer(&mut server, "c400000"), "E01");
+    assert_eq!(answer(&mut server, "g"), "E01");
+    assert_eq!(answer(&mut server, "p0"), "E01");
+    assert_eq!(answer(&mut server, "P0=0000000000000000"), "E01");
+    assert_eq!(answer(&mut server, "G00"), "E01");
+}
+
+#[test]
+fn quiet_after_no_ack_mode_and_deaf_while_running() {
+    // After QStartNoAckMode a bad packet gets no "-"; a packet while the
+    // program runs is not answered.
+    let mut wire = Wire {
+        input: VecDeque::from([b"$QStartNoAckMode#b0".to_vec(), b"$?#00".to_vec(), b"$c#63".to_vec(), b"$g#67".to_vec(), b"\x03".to_vec()]),
+        output: Vec::new(),
+        close: true,
+    };
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    server.debugee.forever = true;
+    assert_eq!(server.serve(&mut wire), Outcome::Closed);
+    assert_eq!(String::from_utf8_lossy(&wire.output), "+$OK#9a$T02thread:1;#d4");
+    assert!(server.debugee.killed, "the connection gone: killed");
+}

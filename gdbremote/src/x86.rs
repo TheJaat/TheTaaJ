@@ -460,5 +460,18 @@ mod tests {
         assert_eq!(at(&[0x64, 0xff, 0x20]), None, "jmp fs:[rax]: fs's base unknown");
         assert_eq!(at(&[0xcd, 0x80]), None, "int 0x80");
         assert_eq!(at(&[0x0f, 0x05]), Some(alloc::vec![0x400002]), "syscall comes back after itself");
+        // What a step cannot follow; and the rarer encodings.
+        assert_eq!(at(&[0xcb]), None, "far ret");
+        assert_eq!(at(&[0x48, 0x0f, 0x07]), None, "sysret");
+        assert_eq!(at(&[0xff, 0x28]), None, "jmp far [rax]");
+        assert_eq!(at(&[0x66, 0xe9, 0x10, 0x00, 0x00, 0x00]), Some(alloc::vec![0x400016]), "jmp rel32 under 0x66: still 32 bits");
+        assert_eq!(at(&[0x67, 0xff, 0x20]), None, "jmp [eax]: [0x1000] not readable here");
+        assert_eq!(at(&[0x67, 0xff, 0x60, 0x10]), Some(alloc::vec![0x406000]), "jmp [eax+16], 32-bit addressing");
+        assert_eq!(at(&[0xfe, 0xc0]), Some(alloc::vec![0x400002]), "inc al: FE is no jump");
+        assert_eq!(length(&[0x66, 0x6b, 0xc0, 0x05]), 4, "imul ax, ax, 5");
+        assert_eq!(length(&[0x6c]), 1, "insb");
+        assert_eq!(length(&[0xd7]), 1, "xlat");
+        assert_eq!(length(&[0x0f, 0x0f, 0xc1, 0xb4]), 4, "3DNow!");
+        assert!(decode(&[0xc4, 0xe4, 0x7d, 0x00, 0xc0]).is_none(), "VEX map 4: none");
     }
 }
