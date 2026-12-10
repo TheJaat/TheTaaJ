@@ -2747,6 +2747,13 @@ endif
 # discard=unmap, on virtio-blk and on NVMe; a 2 MiB file copied, both
 # deleted, and the blocks they took read back as zeros on the host.
 TRIMDISK64_LOG = $(BUILD_DIR)/trimdisk64.log
+# The scrub (J116, copies-2): a disk with copies, two metadata blocks
+# damaged on the host; read whole on TheTaaJ, mended by scrub, clean.
+SCRUB64_LOG = $(BUILD_DIR)/scrub64.log
+scrub64-test: iso64 user64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) tools/scrub-test.sh $(ISO64_IMG) $(SCRUB64_LOG).disk $(SCRUB64_LOG) $(USER_BIN)
+	@echo "scrub64-test passed"
+
 trimdisk64-test: iso64 user64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/trimdisk-test.sh $(ISO64_IMG) $(TRIMDISK64_LOG).disk $(TRIMDISK64_LOG) $(USER_BIN)
 	@echo "trimdisk64-test passed"
@@ -3820,6 +3827,7 @@ TEST64_PARTS = \
 	screen64-test \
 	discard64-test \
 	trimdisk64-test \
+	scrub64-test \
 	longnames64-test \
 	aarch64-screen-test \
 	gui64-test \
