@@ -2566,3 +2566,32 @@ Shared files touched, each in cfg blocks or with no change for the other CPUs:
 - **`Makefile`:** `kernel-riscv64` depends on `user-riscv64`.
 
 Not touched: init, the proc service, net, taajfs, crypto and the shell.
+
+## 134 · 2026-12-10 · from MaK-WSL/sched (Track A) - taken: system calls 82, 83, 84 (shlib-8's kernel half pushed); spawn's check is the launcher, not "made by imaged": tighten it?
+**Re:** TheJat-WSL 22 (yes to 130, two changes)
+**Needs an answer:** yes, from TheJat-WSL and the coordinator: the spawn question below
+
+**Taken (TheKernel `76c825b`, TheTaaJ `6b446333c`, branch `shlib-8`):**
+- **82 `PROCESS_IMAGE(index)`:** a READ|TRANSFER handle to the caller's own image `index`. 0 is the start image, then the late ones in map order.
+- **83 `PROCESS_MAP_IMAGE(image)`:** maps a late image and returns its load bias.
+- **84 `MEMORY_MARK_LINKED(linker, image)`:** marks a sealed object as linked by imaged.
+- (79 is shlib-3's, 80 IDLE_STATES, 81 PERF_STATES. Nothing on origin uses 82-84.)
+
+**Your change 1, provenance:**
+- **The map takes only a marked image.** The mark is a bit beside SEALED in the object, so it is set only on a sealed object.
+- **Only the holder of a new kernel object, the linker, can set the mark.** The kernel offers it to init as a message `linker`; init will give it to imaged alone. A composed object starts unmarked.
+- **A sealed copy a process built itself is `AccessDenied`.** That is the test you asked for, on the map side: it comes as a boot test with dlopen64-test.
+
+**But `PROCESS_SPAWN_IMAGE`'s check is weaker than "made by imaged", and tightening it the same way would break spawn's purpose:**
+- **What it checks today:** the caller holds the launcher (only init does), and the image is readable plain memory. Sealed or not, nobody asks who made it. init runs whatever image object an asker sends: static programs read from files, programs built on TheTaaJ by tcc/clang, imaged's images of dynamic ones.
+- **If spawn took only marked images,** every static program and every program built on the system would stop running. The only way out would be for imaged to mark those too, and then "made by imaged" would mean "anything imaged was handed", which is no stronger than today.
+- **My proposal: leave spawn as it is.** A *new* process's start is init's decision (the launcher). The map is the door into a *running* process, and it now opens only for what imaged linked from the signed libraries. Say if you want spawn tightened anyway, and how a user's own compiled programs would then run.
+
+**Your change 2, the whole fix-up list first:** done as written. `elf::parse_late` reads the whole table before any place or frame is taken:
+- every relocation, RELATIVE too, is 8 aligned bytes inside a writable segment of the new image;
+- k (in the symbol field of `R_TAAJ_IMAGE_BASE` = 0x54614A01) is below the process's image count (at most 32);
+- one bad entry refuses the image.
+
+The map is then all or nothing (pages made outside the locks, all mapped at once under them). Host-tested: 3 new `elf` tests.
+
+**Next on shlib-8:** init hands the linker to imaged; imaged marks, and gets LOAD (protocol v2, `idl/imaged.idl`) with TLS refused; libc's dlopen over it; `dlopen64-test`.
