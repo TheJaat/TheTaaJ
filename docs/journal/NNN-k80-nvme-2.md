@@ -1,5 +1,7 @@
 # DMA_MAP for the device to read only, and NVMe's writes from the client's memory (K80)
 
+> **Superseded by `iommu-2`/`iommu-3`; kept for reference; not to merge.** (2026-12-10, the coordinator's decision: the same work was found done and boot-tested on `iommu-2`/`iommu-3`, 2026-12-09. What only this branch had is carried to `iommu-4` or `vtd-ir-2`.)
+
 Branch `k80-nvme-2`, on `k80-nvme-1`. MaK-WSL/devices, 2026-12-10. TheKernel: the same branch name.
 
 ## Why
