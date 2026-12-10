@@ -51,7 +51,7 @@ The stalled boots typed `cat long` and then the next line. The lost-line path ne
 ## For the coordinator
 
 - Merge after `cat-stall-2`. TheKernel is unchanged.
-- `shell.rs` conflicts with my shell-16/17 only around `type_to` (they do not touch it), so a merge should be clean; checked with `git merge-tree` below.
+- `git merge-tree` with shell-16, shell-17, sh-fixes-2 and watch-sweep-1: `shell.rs` and `lineedit` merge cleanly; only `docs/who-does-what.md` and the kernel pointer conflict, as every stacked branch does.
 
 ## Testing note
 
