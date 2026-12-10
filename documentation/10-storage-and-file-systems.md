@@ -2321,7 +2321,7 @@ The `fat` crate's `exfat` module (entry NNN, J119's first step) reads it. It che
 
 What is wrong is an error saying what. The tests' volumes come from a builder that shares no code with the reader, and `fsck.exfat` checks them. Volumes `mkfs.exfat` makes are read too, and they found the one bug the builder could not, because the builder and the reader made the same assumption:
 
-`fat/src/exfat/mod.rs:826-849`
+`fat/src/exfat/mod.rs:877-900`
 
 ```rust
 fn expand_upcase(bytes: &[u8]) -> Result<Vec<u16>, Error> {
@@ -2355,7 +2355,7 @@ fn expand_upcase(bytes: &[u8]) -> Result<Vec<u16>, Error> {
 ### Since entry NNN: exFAT at /mnt, read only
 
 `mnt` now serves an exFAT volume too (J119's second step). Three small pieces join the reader to the service:
-- **`ExFatStore`** (`fileserver/src/exfat.rs`), beside `FatStore`. It says it is read-only, so every channel to it is, and an open to write is refused at once. A change asked for anyway is refused with `ReadOnly` (`the files are read-only here`), or with what another store would say first: `NotFound`, `Exists`, `IsDirectory`. Files show as `r--`, directories as `r-x`.
+- **`ExFatStore`** (`fileserver/src/exfat.rs`), beside `FatStore`. In this step it says it is read-only, so every channel to it is, and an open to write is refused at once. A change asked for anyway is refused with `ReadOnly` (`the files are read-only here`), or with what another store would say first: `NotFound`, `Exists`, `IsDirectory`. Files show as `r--`, directories as `r-x`.
 - **`find_fat`** also takes MBR type 0x07, which exFAT shares with NTFS. GPT's basic data type was already taken.
 - **`mnt` looks at the boot sector**: `EXFAT   ` at byte 3 gives the exFAT store, anything else the FAT one. It says which: `[mnt] ready: install.disk's exFAT at sectors 0 to 16439, 8004 of 8192 KiB free, at /mnt, read only`, and warns when the volume was not put away cleanly.
 
@@ -2363,7 +2363,23 @@ The test disk comes from the same builder as the reader's tests, moved into the 
 
 `make mnt64-test` (and `aarch64-mnt-test`) now ends with `tools/mnt-exfat-test.sh`: two more boots, the volume on a whole disk and in an MBR partition. They type `ls`, `cat` and `wc` (a file whose clusters lie apart, and one with no chain), then `write`, `mkdir` and `rm`, which must each say `the files are read-only here`. Afterwards the disk must be byte for byte as it was made.
 
-Writing exFAT, and ext4 and NTFS, are J119's next steps.
+### Since entry NNN: exFAT written
+
+The `fat` crate writes exFAT too (`fat/src/exfat/write.rs`, J119's third step), and `mnt` mounts it read-write.
+
+exFAT has no journal, so what a pulled stick leaves depends only on the order of the writes:
+- **The dirty flag first.** The volume is marked dirty before the first change, and clean again at the flush the file service does after each group of requests. A volume found dirty at mount stays so, and `mnt` serves it read only and says why.
+- **Growing:** the bitmap, then zeros (for a directory), then the table's links, then the data, and **last the entry set**, which gives the file its new length and ValidDataLength.
+- **Shrinking and removing** go the other way: the set first, then the clusters freed.
+- **A move** within a directory is one sector written, when the new name's set fits the old one's place. Across directories the new name comes first, then the old one goes.
+
+A file is kept in a row (NoFatChain) while it can grow in place. When it cannot, it becomes a chain in two whole steps before it grows, because fsck.exfat follows the table even for a file in a row.
+
+The tests cut a run of changes off after each of its writes. `make fatcheck` holds each cut volume to fsck.exfat: it must be clean, or show only clusters past a file's end, or two names from a move across directories. `fsck.exfat -y` must then make it clean. Random runs of changes are compared with a model, and dump.exfat's free clusters must be the model's count.
+
+`make mnt64-test` now writes on `/mnt`. It runs `write`, `mkdir`, `cp` of 78,000 bytes, a `mv` across directories, a rename and an `rm`. Then, on the host, fsck.exfat must find the volume clean, its dirty flag clear, and every file as written. A second boot gives `mnt` a dirty volume, which it must serve read only.
+
+ext4 and NTFS, read only, are J119's next steps.
 
 ### Read more
 
@@ -2371,6 +2387,7 @@ Writing exFAT, and ext4 and NTFS, are J119's next steps.
 - [320 /mnt: a FAT volume on a second disk](../docs/journal/320-files-1.md)
 - Entry NNN, exfat-1: exFAT, read only ([the journal's list](../docs/journal/README.md))
 - Entry NNN, exfat-2: exFAT at /mnt, read only ([the journal's list](../docs/journal/README.md))
+- Entry NNN, exfat-3: exFAT written ([the journal's list](../docs/journal/README.md))
 
 ---
 
