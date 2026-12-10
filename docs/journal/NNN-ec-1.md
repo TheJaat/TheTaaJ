@@ -99,11 +99,6 @@ The interpreter and the protocol are tested. Their meeting with a real chip is n
 2. **The EC's two ports would have made a laptop's power message 9 handles, over the 8 a message can carry.** *Evidence:* the abi test, written for a typical laptop (SMI port, SCI, SSDTs, EC), came to 9. *Cause:* one handle per port range, though PM1a's event and control blocks are adjacent. *Fix:* `port_ranges` merges ranges that touch; the kernel and init both count from it. *Proof:* the abi test gives 8 for that machine. `thermal64-test`'s boot 4 (with the EC) and `power64-test` pass, as do boots 1-3.
 3. **The kernel's `PowerInfo` was missing the new fields** (a build error, E0063). *Fix:* `ec_data`/`ec_command` start at 0 and are set once the EC is found.
 
-## Testing note
-
-- `thermal64-test` has a fourth boot (about 30 s), with an EC declared and none there.
-- The host tests of `devices` cover the protocol on a simulated EC (8 tests with the AML one).
-
 ## What is still missing
 
 - **The SCI's GPE.** The EC's `_GPE` names a general-purpose event bit, and its events should arrive as an interrupt. The kernel hands no GPE block (the FADT's GPE0_BLK), so `power` polls SCI_EVT every 2 s instead. The lid, hot keys and AC plug events are therefore seen within 2 s, not at once. Next step: the GPE block's ports in `PowerInfo`, which may need another handle merged.
@@ -111,3 +106,8 @@ The interpreter and the protocol are tested. Their meeting with a real chip is n
 - **The global lock** (a field declared `Lock`) is not taken. On machines where SMM also uses the EC, firmware expects the OS to take it.
 - **An EC whose `_CRS` names other ports than 0x62/0x66, with no ECDT,** is not used: the kernel would have to hand those ports, and it runs no AML.
 - **SMBus-over-EC** (smart batteries, ACPI 13) is not read.
+
+## Testing note
+
+- `thermal64-test` has a fourth boot (about 30 s), with an EC declared and none there.
+- The host tests of `devices` cover the protocol on a simulated EC (8 tests with the AML one).
