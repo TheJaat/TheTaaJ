@@ -89,4 +89,5 @@ All built with this machine's LLVM 18.1.3, as on the other laptops.
   - `make libc-test`: passes.
   - The kernel's host tests: 347 passed.
   - `abi`'s tests: passed (`BREAKPOINT_RISCV64`).
-- **For the night, after the merge:** `make crypto-ct-test` on x86-64, TheJat-WSL's check that the RISC-V arm in `crypto/build.rs` changes nothing for the PC. Also `make riscv64-test` (the FP selftest now runs on RISC-V), and `aarch64-test` and `test64` as for any change to libc's shared files.
+- `make crypto-ct-test` on x86-64, with the arm, on this branch: passed ("every branch is one that was read").
+- **For the night, after the merge:** `make crypto-ct-test` on x86-64 again, TheJat-WSL's check that the RISC-V arm in `crypto/build.rs` changes nothing for the PC. Also `make riscv64-test` (the FP selftest now runs on RISC-V), and `aarch64-test` and `test64` as for any change to libc's shared files.
