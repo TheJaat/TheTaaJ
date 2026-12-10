@@ -6,6 +6,7 @@
  * the host's own (inet_test.c, `make libc-test`). */
 
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -272,4 +273,53 @@ char *inet_ntoa(struct in_addr address)
     static char text[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &address, text, sizeof text);
     return text;
+}
+
+/* ---- getnameinfo (netdb.h): numbers only ---- */
+
+int getnameinfo(const struct sockaddr *address, socklen_t length, char *host, socklen_t host_size,
+                char *service, socklen_t service_size, int flags)
+{
+    if (address == NULL || (host == NULL && service == NULL))
+        return EAI_NONAME;
+    const void *bytes;
+    unsigned port;
+    if (address->sa_family == AF_INET && length >= (socklen_t)sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)address;
+        bytes = &in->sin_addr;
+        port = ntohs(in->sin_port);
+    } else if (address->sa_family == AF_INET6 && length >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *in = (const struct sockaddr_in6 *)address;
+        bytes = &in->sin6_addr;
+        port = ntohs(in->sin6_port);
+    } else {
+        return EAI_FAMILY;
+    }
+    if (host != NULL && host_size > 0) {
+        if (flags & NI_NAMEREQD)
+            return EAI_NONAME;
+        /* inet_ntop wants room for the longest address: written to a
+         * buffer that has it, and copied if it fits. */
+        char text[INET6_ADDRSTRLEN];
+        if (inet_ntop(address->sa_family, bytes, text, sizeof text) == NULL)
+            return EAI_FAMILY;
+        size_t needed = strlen(text) + 1;
+        if (needed > host_size)
+            return EAI_OVERFLOW;
+        memcpy(host, text, needed);
+    }
+    if (service != NULL && service_size > 0) {
+        char digits[6];
+        size_t count = 0;
+        do {
+            digits[count++] = (char)('0' + port % 10);
+            port /= 10;
+        } while (port != 0);
+        if (count + 1 > service_size)
+            return EAI_OVERFLOW;
+        for (size_t n = 0; n < count; n++)
+            service[n] = digits[count - 1 - n];
+        service[count] = '\0';
+    }
+    return 0;
 }
