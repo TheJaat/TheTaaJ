@@ -32,3 +32,12 @@ None found.
 ## For the coordinator
 
 - K274: left are the links underlined under the pointer (on term-8, with desktop-11's hover moves) and a boot test of Ctrl+click.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `console`'s host tests: 36 pass. The new `every_match_on_a_line_term_10` checks any case, overlapping matches, a line with none, a line past the end, and an empty query.
+- `term` builds for x86_64 and AArch64.
+- `kernel64/scripts/gui-test.sh`: the existing find of "printf" must now log `, N in sight` with N at least 1.
+- **Boot tests: for the night:** `gui64-test` and `aarch64-gui-test`. The search's screendump would show the highlighting; the check reads the log.

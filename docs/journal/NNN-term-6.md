@@ -67,3 +67,24 @@ None found while building it. One limit found, not a bug in this branch:
 
 - K269 and K273: everything is built except 24-bit colour at full depth and `TERM` for programs (both under Not done).
 - **For Track F (the desktop):** for 1003, `Desktop::pointer` would deliver a move with no button held to the window under the pointer, when that window is focused, or always. It would be delivered as today's `Pointer` event with `buttons` 0. The terminal ignores such moves unless a pane's program asked for 1003. Other programs would need checking for a `Pointer` with `buttons` 0 that comes without a press before it.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `console`'s host tests: 34 pass, among them the new `reports_and_modes_of_term_6`. It checks:
+  - each report's answer and their order;
+  - that other numbers are not answered;
+  - multi-digit positions;
+  - a hundred `CSI 6 n` in a row: whole answers only, never over 128 bytes;
+  - every new mode set, reset and ended by `ESC c`;
+  - 1003 against 1000;
+  - `Report::Motion` given only under 1003.
+- `gui`'s host tests: 152 pass.
+- `term` builds for x86_64 and AArch64 (`cargo build --release`, both targets). No full `make iso64` in this tree: by day no boot, and the night run builds it.
+- `kernel64/scripts/gui-test.sh` (TheKernel), after the mouse-report steps:
+  - `printf "\033[5n"; stty raw 1`: the terminal must log `answered a report (4 bytes)`, and the shell's raw read must print `raw: 1b 5b 30 6e`;
+  - `printf "\033[?1h"; stty raw 1`, then Up: the raw read must print `raw: 1b 4f 41`.
+- **Boot tests: for the night** (the user's rule: no boot tests by day):
+  - `gui64-test` and `aarch64-gui-test`: the new steps and checks above, and the rest of the terminal's checks unchanged;
+  - `edit-test`: the editor runs in the terminal and uses its keys.

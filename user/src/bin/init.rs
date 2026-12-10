@@ -2414,7 +2414,7 @@ fn describe(service: &Service, out: &mut alloc::string::String) {
 /// Stops a running service: ended, its handle closed. Whether it ended
 /// within 2 s of SIGKILL, if it came to that.
 fn stop_service(service: &mut Service) -> bool {
-    let ended = end_gently(service.process, service.name, STOP_GRACE * TICKS_PER_SECOND);
+    let ended = end_gently(service.process, service.name, service.file.stop_grace * TICKS_PER_SECOND);
     let _ = taaj::close(service.process);
     service.given_up = true;
     ended
@@ -2573,11 +2573,9 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
 /// The longest a shutdown waits, in all, for services to end on
 /// SIGTERM (stop-1).
 const SHUTDOWN_GRACE: u64 = 10;
-/// Seconds a service has between SIGTERM and SIGKILL (stop-1): time to
-/// save a file or two. The same for every service until the service
-/// files can say their own (`stop after SECONDS`, proposed to
-/// servicefile's owner).
-const STOP_GRACE: u64 = 3;
+// Seconds a service has between SIGTERM and SIGKILL (stop-1): its file's
+// `stop after SECONDS`, 0 to 30, `servicefile::STOP_GRACE_DEFAULT` (3) if
+// it says none - `service.file.stop_grace`.
 
 fn shut_down(services: &mut [Service], action: u8, power: Handle) {
     let what = if action == abi::power::OFF { "switching off" } else { "resetting" };
@@ -2602,7 +2600,7 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle) {
         // Its grace, within what is left of the whole shutdown's (stop-1):
         // none once that is spent, so SIGKILL at once.
         let left = deadline.saturating_sub(taaj::ticks());
-        let ended = end_gently(service.process, service.name, (STOP_GRACE * TICKS_PER_SECOND).min(left));
+        let ended = end_gently(service.process, service.name, (service.file.stop_grace * TICKS_PER_SECOND).min(left));
         let _ = taaj::close(service.process);
         service.given_up = true; // never restarted: nothing watches any more
         println!(
