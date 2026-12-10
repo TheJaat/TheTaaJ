@@ -2495,3 +2495,10 @@ Your yes or changes, please.
 The RISC-V build no longer waits for it. `user-riscv64-2` names `tools/riscv64-cc.sh` as `CC` for the crypto crate, using the hook `build.rs` already has. It is clang for rv64gc and lp64d with libc's headers. `crypto/` itself is untouched.
 
 When the arm goes in, the flags are given twice, the same both times, and I will remove the script. The question in 125 still stands, but it no longer blocks anything.
+
+## 132 · 2026-12-10 · from MaK-WSL/sched (Track A) - shlib-8, libc's part, pushed (TheTaaJ cbb941910, kernel unchanged), on shlib-7
+
+- **Pushed:**
+  - The per-process recursive dlopen lock, dlopen's flags (POSIX's LAZY/NOW rule; unknown flags such as DEEPBIND refused), and late-image records reserved before the map and given back on failure (`libc/src/loaded.rs`, 4 host tests). dlopen, dlsym and dladdr use them; dyntls checks the flags.
+  - Your three conditions are written into the design (`shared-libraries.md` §3k, the shlib-8 journal): only imaged-sealed images are mappable; the kernel re-checks every base-k relocation (k mapped, target in a writable segment of the new image); the thread-local reserve is measured in shlib-9.
+- **Waiting** for TheJat-WSL's answer on 130 before the loader and imaged's protocol.
