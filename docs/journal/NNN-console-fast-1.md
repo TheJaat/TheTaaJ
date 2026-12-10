@@ -1,5 +1,7 @@
 # Kernel lines no longer wait for the serial port (console-fast-1)
 
+> **Author note (2026-12-10, the user's decision):** TheKernel commit(s) 98d4cab, 71087c2 on this branch carry the author `TheJat` (a fresh worktree's submodule, before its `user.name` was set). They are re-authored as `The-Jat` when merged; the branch is not rewritten (no force-push).
+
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10. From `main`; stands alone. The cost was found by Track A (MaK-WSL/sched): a kernel console line cost its caller ~0.1 ms under KVM, ~3 ms with lines queued.*
 
 
