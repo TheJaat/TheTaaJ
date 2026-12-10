@@ -1413,6 +1413,7 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | The clock | UTC | Local time: time zones are libc's, and the display is not a libc program |
 | Notifications' fonts | The built-in ones only (entry 243) | The disk's fonts: the display would have to wait for the file service while it draws |
 | Searching the menu (desktop-12) | In the display: the rows show what was found, and a row goes back to its program there | In the window manager: it would need the program names and the typed letters, and the display already has both. Rows changing size or number: the manager decides clicks by row, so the rows stay as they are |
+| Searching files (search-1) | A program of its own, listing the disk once at its start and narrowing in memory | In the display: it would wait on the disk while it draws. Asking the file service at each key: a listing of the whole disk for every letter. An index kept up to date by the file service: a service's change for a first step; the walk is bounded instead |
 
 ### See it work
 
@@ -1984,6 +1985,15 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 - **Who does what:** the window manager keeps the menu's rows as they were and decides clicks, digits and Enter by row (Enter goes to it as `Choose`). The display turns the row back into the program it shows, so a click, a digit and Enter always start what the row says.
 - **Cleared when the menu opens, not when it closes:** the manager closes the menu before it says which row was chosen.
 - **The screen reader** says each change: the chosen program and its place ("calc, 1 of 2"), or "nothing found for zz".
+
+**Searching files and settings** (search-1, K233). `search [TEXT]` is a window that finds files by their names, and the settings by their words. It is a program of its own, not part of the menu: finding files means reading the disk, and the display never waits on the disk while it draws.
+- **The disk, listed once:** at its start, breadth first from `/`, so the nearest files come first (`gui::launcher::walk`). It stops at 4000 entries or 8 directories down, and says so ("the nearest"). `/dev`, `/proc` and `/mnt` are listed but not gone into: they are devices, processes and other disks, and each listing of them asks a service of its own. Ctrl+R lists the disk again.
+- **Typing** narrows what was found, ranked as the menu ranks (`gui::launcher::ranked`), each file by its own name: "pics" finds the directory `/docs/pics/`, not the files inside it. The settings come first ("contrast on" finds "setting: high contrast on"). At most 200 rows are shown, with the count of all.
+- **Up, Down, Page Up and Page Down** choose while the typing field keeps the keys. **Enter**, or a click on the chosen row, does what the row is:
+  - a setting is asked of the window server, as the settings window and the shell's `display` ask it, and search stays open for the next;
+  - a file opens in the program for it (`gui::launcher::opener`): a directory in `fileman`, a PNG or JPEG in `view`, a WAV in `player`, an HTML page in `browse`, anything else in `edit`. It is started through init (`taaj::start`), with that program's own manifest, and search closes.
+- **Rights** (`user/manifests/search.manifest`): windows, files, and init to start the opener. It is given no `tmp`, `dev` or `mnt`.
+- **The screen reader** says the count and the first found ("3 found, /docs/a.txt"), or "nothing found for zz", and the setting chosen.
 
 ### Why this way
 
