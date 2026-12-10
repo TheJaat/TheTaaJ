@@ -369,6 +369,21 @@ pub fn command_header(write: bool, prds: u16, table: u64) -> [u32; 8] {
     header
 }
 
+/// The most one PRD entry moves: its byte count is 22 bits, holding the
+/// count less one.
+pub const PRD_MAX: u32 = 1 << 22;
+
+/// Whether one PRD entry can say a run of `bytes` at `address` (K80: a
+/// client's memory, lent to the HBA through the IOMMU): an even address
+/// and an even count (AHCI 1.3, 4.2.3.3 reserves bit 0 of both), from 2
+/// bytes to `PRD_MAX`. A run it cannot say is copied through the slot
+/// instead (`begin_at` is not used for it). Today's block requests are
+/// at most 128 KiB, page-aligned: neither edge comes up, so this guards
+/// against a later change rather than splitting the run.
+pub const fn prd_can_say(address: u64, bytes: u32) -> bool {
+    address % 2 == 0 && bytes % 2 == 0 && bytes >= 2 && bytes <= PRD_MAX
+}
+
 /// A PRD entry: `bytes` (even, at most 4 MiB) at `physical`. Its own
 /// interrupt bit stays off: the command's end interrupts anyway.
 pub fn prd(physical: u64, bytes: u32) -> [u32; 4] {
@@ -802,6 +817,7 @@ impl<H: Hba> Disk<H> {
         assert!(n < self.depth && self.in_flight & 1 << n == 0, "slot {n} is not free");
         assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
         let bytes = count * SECTOR as u32;
+        assert!(prd_can_say(data, bytes), "one PRD entry cannot say {bytes} bytes at {data:#x}");
         if self.queued {
             self.send(n, &queued_fis(write, sector, count, n as u8), data, bytes, write);
         } else {

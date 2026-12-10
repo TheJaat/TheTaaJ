@@ -145,6 +145,11 @@ impl Queued for Sata {
 
     /// K80: one PRD entry at the client's memory instead of the slot's.
     fn start_at(&mut self, slot: usize, write: bool, sector: u64, count: u32, at: u64) -> Option<u8> {
+        // One PRD entry: an even address and count, at most 4 MiB - else
+        // copied through the slot.
+        if !ahci::prd_can_say(at, count.checked_mul(ahci::SECTOR as u32)?) {
+            return None;
+        }
         self.flight[slot] = (write, sector, count);
         self.disk.begin_at(slot, write, sector, count, at);
         Some(block::OK)
