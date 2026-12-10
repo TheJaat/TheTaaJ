@@ -100,3 +100,15 @@ Under the lock, on this branch:
 - `make boot64-test` passed, both before and after init's line was moved. Its two "panicked at serve.rs:784" lines are K148's file-service crash test, as expected.
 
 The byte-for-byte comparison is in J90's table above: every C program built with this branch's changes stashed, then again with them, compared with `cmp`.
+
+## Testing note
+
+Copied from this entry's "How it was checked" above, so that `docs/testing-notes.md` has it:
+
+Under the lock, on this branch:
+- `make libc-test` passed, with `imaged-test`'s 5 tests;
+- `make tcc64-test` passed;
+- `make libmake64-test` passed;
+- `make boot64-test` passed, both before and after init's line was moved. Its two "panicked at serve.rs:784" lines are K148's file-service crash test, as expected.
+
+The byte-for-byte comparison is in J90's table above: every C program built with this branch's changes stashed, then again with them, compared with `cmp`.
