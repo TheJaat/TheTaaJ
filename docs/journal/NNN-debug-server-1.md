@@ -125,5 +125,6 @@ The crate first, against a pretend program and a pretend connection: packets, th
 ## Testing note
 
 - `cd gdbremote && cargo test` (also in `make kernel64-test`); `python3 tools/coverage.py gdbremote`.
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`: debugserver64-test passed, boot64-test passed, aarch64-test "all passed"; no gdb left running after them.
 - `make debugserver64-test` (needs gdb on the host): "debugserver64-test passed"; gdb's session is `build/debugserver64.log.gdb`.
 - By hand, under QEMU with `-netdev user,id=n0,hostfwd=tcp:127.0.0.1:1234-:1234`: on TheTaaJ, `debugserver --from 10.0.2.2 1234 PROGRAM`; on the host, `gdb PROGRAM-WITH-SYMBOLS`, then `target remote 127.0.0.1:1234`.
