@@ -44,6 +44,12 @@ K245 asked for hibernation: the machine's memory written to the disk, the power 
 - **AArch64's `energy` gave the x86 reason** (`aarch64-top-test`, which `tools/touched-parts.py` picks for this stack). *Evidence:* `energy: no energy counters: this CPU has none the kernel knows (RAPL: ...)` on AArch64. *Cause:* AArch64's boot does not call `energies::init`, so the static's starting value - the x86 reason - stood. *Fix:* the static starts with the reason that is true on the architecture it is built for (TheKernel, `energies.rs`; the same commit on `power-2`). *Proof:* `aarch64-top-test passed`.
 - **Every boot test this stack touches**, after these fixes, under the lock: `hibernate64-test`, `boot64-test`, `top64-test`, `aarch64-test`, `aarch64-top-test` all passed.
 
+**Found by the kernel64-test sweep (Track C, 2026-12-10): the file service's test did not compile.**
+- **Evidence:** `make kernel64-test` stopped at `error[E0063]: missing field 'wakeups' in initializer of 'abi::ProcessEntry'` (fileserver's lib test).
+- **Cause:** this branch's kernel has power-2's `ProcessEntry::wakeups`, but its TheTaaJ was not stacked on power-2, so it lacked power-2's matching test line.
+- **Fix:** that one test-only line (power-2's 475f4cf0f; TheJat-WSL's file, their yes in mailbox 63).
+- **Proof:** the sweep's rerun of this branch.
+
 ## What is still missing
 
 - Resume (the loader and the kernel's restore, design point 5) - the next step.
@@ -52,12 +58,6 @@ K245 asked for hibernation: the machine's memory written to the disk, the power 
 - The kernel's choice of A or B recorded in the header (K132).
 - A key from a TPM instead of a passphrase.
 - AArch64: the same snapshot, once its direct map and page size are checked for it.
-
-**Found by the kernel64-test sweep (Track C, 2026-12-10): the file service's test did not compile.**
-- **Evidence:** `make kernel64-test` stopped at `error[E0063]: missing field 'wakeups' in initializer of 'abi::ProcessEntry'` (fileserver's lib test).
-- **Cause:** this branch's kernel has power-2's `ProcessEntry::wakeups`, but its TheTaaJ was not stacked on power-2, so it lacked power-2's matching test line.
-- **Fix:** that one test-only line (power-2's 475f4cf0f; TheJat-WSL's file, their yes in mailbox 63).
-- **Proof:** the sweep's rerun of this branch.
 
 ## Testing note
 
