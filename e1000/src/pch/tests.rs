@@ -605,6 +605,7 @@ fn the_hardware_is_set_up_as_linux_leaves_it_and_auto_negotiation_restarted() {
     assert_eq!(sim.read(mac::TXDCTL0), (1 << 22) | 0x0101_001F);
     assert_eq!(sim.read(mac::TARC1), (1 << 24) | (1 << 26) | (1 << 28) | (1 << 30));
     assert_eq!(sim.read(mac::GCR), !mac::GCR_NO_SNOOP_ALL, "Linux's value, bit for bit");
+    assert_eq!(sim.read(mac::GCR) & 0x3F, 0, "no no-snoop bit: every DMA snoops the caches");
     assert_ne!(sim.read(mac::FFLT_DBG) & mac::FFLT_DBG_DONT_GATE_WAKE_DMA_CLK, 0);
     assert_ne!(sim.read(mac::CTRL_EXT) & mac::CTRL_EXT_RO_DIS, 0);
     // The ME blocking the PHY: the PHY left alone, the MAC still set up.

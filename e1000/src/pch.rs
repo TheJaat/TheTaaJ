@@ -1012,10 +1012,16 @@ impl<B: Bus> Start<'_, B> {
             value = (value & !mac::TXDCTL_PTHRESH) | mac::TXDCTL_MAX_TX_DESC_PREFETCH;
             self.bus.write(txdctl, value);
         }
-        // e1000e_set_pcie_no_snoop(hw, ~PCIE_NO_SNOOP_ALL): the six
-        // no-snoop bits cleared (every DMA snooped) - and, as Linux's
-        // code does, every other bit of GCR set by the same `|=`. Kept
-        // exactly: it is the value every I219 under Linux runs with.
+        // e1000e_set_pcie_no_snoop(hw, ~PCIE_NO_SNOOP_ALL). GCR's six low
+        // bits are *no-snoop* requests (defines.h: RXD, RXDSCW, RXDSCR,
+        // TXD, TXDSCW, TXDSCR - receive and transmit data, descriptor
+        // writes and reads). They are cleared, so every DMA of the card
+        // snoops the CPU's caches: our cached rings and buffers stay
+        // right with no flushing (as rtl8168 requires of its bridge).
+        // Only the ICH8 (`PCIE_ICH8_SNOOP_ALL`) has the opposite
+        // polarity, and no I219 is one. Linux's `|=` of the same value
+        // also sets every other GCR bit; kept exactly, as the value every
+        // I219 under Linux runs with. A test checks the six stay clear.
         let gcr = self.bus.read(mac::GCR);
         self.bus.write(mac::GCR, (gcr & !mac::GCR_NO_SNOOP_ALL) | !mac::GCR_NO_SNOOP_ALL);
         if matches!(self.pch, Pch::Tgp | Pch::Adp | Pch::Mtp) {
