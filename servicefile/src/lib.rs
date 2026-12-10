@@ -65,7 +65,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use abi::rights::{DEBUG, DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
+use abi::rights::{DEBUG, DUPLICATE, POWER, READ, RECEIVE, SEND, TRANSFER, WRITE};
 
 pub mod audit;
 pub mod crashes;
@@ -302,6 +302,10 @@ fn rights(words: &[&str]) -> Result<u32, &'static str> {
             // Reading what a handle reaches from inside: the system's
             // with it copies all of memory (K245's hibernation).
             "debug" => DEBUG,
+            // The power hardware, on the system's handle: which idle
+            // states the CPUs may enter (K157, idle-states-1) - the
+            // power service's alone (yes: TheJat-WSL, mailbox 19).
+            "power" => POWER,
             _ => return Err("no such right"),
         };
     }

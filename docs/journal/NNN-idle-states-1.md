@@ -2,7 +2,7 @@
 
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10, Track C. Stacked on `cst-1` (its step 2's design, agreed with Track A in mailbox 96). TheKernel: branch `idle-states-1` on cst-1's `c5e6ba7`.*
 
-**Merges only after TheJat-WSL's yes (mailbox 99)** to one rights word in `servicefile`, `power`. Until that word exists, power's grant cannot carry the right. Power then says so, and the kernel keeps halting.
+**Yes: mailbox 19.** TheJat-WSL agreed to the rights word `power` in `servicefile` (asked in mailbox 99). It is added here with its test, and `power.service` grants `system.power power`.
 
 ## Why
 
@@ -54,7 +54,14 @@ Track A writes the idle loop's half (choosing and entering a state) on this call
   - It logs the result: taken, refused (the kernel's log says why), or "no POWER right (power.service's grant)".
 - **`taaj::idle_states`:** the wrapper.
 
+- **After the yes (mailbox 19):**
+  - `servicefile` has the rights word `power` (`abi::rights::POWER`), with the test `the_power_right_is_a_word`.
+  - `power.service`'s `grant system none` became `grant system.power power`. It stays in the same place, so power's `startup_handle(2)` is still the system handle, and ENERGY_INFO and SUSPEND work with it as before.
+  - In `thermal-test.sh` boot 3 (TheKernel), the table must have been handed over. The kernel either takes the 2 states (where the CPU has MONITOR/MWAIT) or refuses them (TCG, most KVM guests). Power must never report that its handle has no POWER right.
+
 ## How I checked it
+
+- `servicefile`'s tests: 12 pass.
 
 - **`kernel64`, `cargo test --lib`, the idle tests:**
   - a good table taken and described, and the empty one ("halt only");
@@ -81,8 +88,7 @@ Track A writes the idle loop's half (choosing and entering a state) on this call
 
 ## What is still missing
 
-- **TheJat-WSL's yes (mailbox 99)**, then `power.service`'s `grant system.power power` and the thermal test's lines.
-- **Track A's half:** the idle loop choosing and entering a state (mailbox 96's points 1, 3, 4 and 6), and the counters in `ENERGY_INFO`.
+- **Track A's half** is on `idle-loop-1`, and the counters in ENERGY_INFO are on `idle-stats-1`.
 - **Per-CPU tables:** the MADT's ACPI processor ids, and power sending one per UID.
 - **Sending again** when `_CST` is notified (0x81).
 
