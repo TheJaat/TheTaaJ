@@ -461,7 +461,7 @@ Handles, in order: answer, events.
 
 ## Space (request 99)
 
-How big the volume `name` is on is, and how much room is left (K227: df, statvfs): an Answer of the block size (u32), the blocks, the free blocks and those a program may use (u64 each), the longest name (u32) and flags (u32: 1 read-only), little-endian. NotSupported where the store cannot say.
+How big the volume `name` is on is, and how much room is left (K227: df, statvfs): an Answer of the block size (u32), the blocks, the free blocks and those a program may use (u64 each), the longest name (u32) and flags (u32: 1 read-only), little-endian; then (volid-1) the volume's id, 16 bytes, zeros where it has none - a client of before reads the first 36. NotSupported where the store cannot say.
 
 | Byte | Field | Type |
 |---|---|---|
