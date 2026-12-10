@@ -36,6 +36,8 @@
 #define FILES_OP_ATTR_READ 27
 #define FILES_OP_ATTR_WRITE 28
 #define FILES_OP_ATTR_REMOVE 29
+#define FILES_OP_FLOCK 105
+#define FILES_OP_LOCK 106
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -483,7 +485,37 @@ static inline size_t files_attr_remove_encode(unsigned char *out, size_t room, c
     return at;
 }
 
-/* What most requests are answered: a Status (0 Ok ... 20 NotSupported), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
+/* flock's lock of the whole of what this channel has open, held by the channel (locks-1): `number` 1 shared or 2 exclusive, + 4 not to wait; or 8 to let go. Ok when held; WouldBlock (25) when another's is in the way and it may not wait; Deadlock (26) when waiting would never end. Otherwise the answer waits until the lock can be had. Let go when the channel closes. (105: after every number version 2 uses.) Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_flock_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 105))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* fcntl's record locks on this channel's open file, held by the channel: `number` 0 GET, 1 SET, 2 SET_WAIT; `data` the lock, a type (u8: 0 read, 1 write, 2 unlock), its start and length (u64 LE each, length 0 to the end). GET: an Answer of the first lock in the way, the same three fields (type 2 if none). SET and SET_WAIT: as Flock. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_lock_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 106))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* What most requests are answered: a Status (0 Ok ... 20 NotSupported, 25 WouldBlock, 26 Deadlock), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t files_answer_encode(unsigned char *out, size_t room, uint8_t status, const void *payload, size_t payload_length)
 {
     size_t at = 0;

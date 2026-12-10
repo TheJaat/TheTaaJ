@@ -59,9 +59,15 @@ int openat(int dirfd, const char *path, int flags, ...);
  *   F_SETFL           O_APPEND and O_NONBLOCK on or off (the others
  *                     cannot change, as POSIX says)
  *   F_GETLK, F_SETLK, F_SETLKW
- *                     record locks: TheTaaJ keeps no locks between
- *                     programs, so these fail with ENOLCK - POSIX's "no
- *                     locks available" - rather than lock nothing */
+ *                     record locks on a range of bytes (locks-1), kept by
+ *                     the file service: held by the open file - every
+ *                     descriptor sharing it - as Linux's open file
+ *                     description locks are, not by the process (the
+ *                     service cannot tell processes apart); let go when
+ *                     its last descriptor closes. F_SETLK: EAGAIN if
+ *                     another's is in the way; F_SETLKW waits, or
+ *                     EDEADLK if that would never end. F_GETLK's l_pid
+ *                     is -1 (no process owns it) */
 #define F_DUPFD 0
 #define F_GETFD 1
 #define F_SETFD 2

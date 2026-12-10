@@ -37,6 +37,8 @@ pub const OP_ATTRS: u8 = 26;
 pub const OP_ATTR_READ: u8 = 27;
 pub const OP_ATTR_WRITE: u8 = 28;
 pub const OP_ATTR_REMOVE: u8 = 29;
+pub const OP_FLOCK: u8 = 105;
+pub const OP_LOCK: u8 = 106;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -1142,7 +1144,81 @@ impl<'a> AttrRemove<'a> {
     }
 }
 
-/// What most requests are answered: a Status (0 Ok ... 20 NotSupported), then what the request says.
+/// flock's lock of the whole of what this channel has open, held by the channel (locks-1): `number` 1 shared or 2 exclusive, + 4 not to wait; or 8 to let go. Ok when held; WouldBlock (25) when another's is in the way and it may not wait; Deadlock (26) when waiting would never end. Otherwise the answer waits until the lock can be had. Let go when the channel closes. (105: after every number version 2 uses.)
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flock<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> Flock<'a> {
+    pub const OP: u8 = 105;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text8(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text8(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Flock { name, number, data })
+    }
+}
+
+/// fcntl's record locks on this channel's open file, held by the channel: `number` 0 GET, 1 SET, 2 SET_WAIT; `data` the lock, a type (u8: 0 read, 1 write, 2 unlock), its start and length (u64 LE each, length 0 to the end). GET: an Answer of the first lock in the way, the same three fields (type 2 if none). SET and SET_WAIT: as Flock.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lock<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> Lock<'a> {
+    pub const OP: u8 = 106;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text8(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text8(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Lock { name, number, data })
+    }
+}
+
+/// What most requests are answered: a Status (0 Ok ... 20 NotSupported, 25 WouldBlock, 26 Deadlock), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
     pub status: u8,
@@ -1316,6 +1392,8 @@ pub enum Request<'a> {
     AttrRead(AttrRead<'a>),
     AttrWrite(AttrWrite<'a>),
     AttrRemove(AttrRemove<'a>),
+    Flock(Flock<'a>),
+    Lock(Lock<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -1352,6 +1430,8 @@ impl<'a> Request<'a> {
             AttrRead::OP => AttrRead::decode(message).map(Request::AttrRead),
             AttrWrite::OP => AttrWrite::decode(message).map(Request::AttrWrite),
             AttrRemove::OP => AttrRemove::decode(message).map(Request::AttrRemove),
+            Flock::OP => Flock::decode(message).map(Request::Flock),
+            Lock::OP => Lock::decode(message).map(Request::Lock),
             _ => None,
         }
     }
@@ -1485,6 +1565,14 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(AttrRemove::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::AttrRemove(sent)));
+        let sent = Flock { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Flock::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Flock(sent)));
+        let sent = Lock { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Lock::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Lock(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

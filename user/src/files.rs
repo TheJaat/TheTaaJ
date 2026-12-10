@@ -46,7 +46,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub use fileserver::path;
-pub use fileserver::protocol::{open, Kind, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX};
+pub use fileserver::protocol::{flock, lock, open, Kind, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX};
 use fileserver::protocol::{self, Request, MESSAGE_MAX};
 
 use crate::{Error, Handle};
@@ -849,7 +849,9 @@ fn exchange_for(channel: Handle, patience: u64, request: Request, more: &[Handle
         // not sent: still ours
         close_all(&handles[..=more.len()]);
     }
-    let deadline = crate::ticks() + patience;
+    // (Saturating: a patience of u64::MAX is abi::wait::FOREVER - a
+    // lock that waits until it can be had.)
+    let deadline = crate::ticks().saturating_add(patience);
     let answered = sent.and_then(|()| crate::receive_until(answer, reply, received, deadline));
     let _ = crate::close(answer);
     let (n, count) = answered.map_err(FileError::Unreachable)?;
@@ -864,6 +866,36 @@ fn exchange_for(channel: Handle, patience: u64, request: Request, more: &[Handle
             Err(FileError::Refused(status))
         }
     }
+}
+
+/// File::flock on an open file's channel, for a caller that holds the
+/// channel but not the `File` (libc's descriptors: a wait must not hold
+/// their table). (locks-1)
+pub fn flock_on(channel: Handle, flags: u64) -> Result<(), FileError> {
+    let mut reply = [0u8; MESSAGE_MAX];
+    let waits = flags & (protocol::flock::NOWAIT | protocol::flock::UNLOCK) == 0;
+    let patience = if waits { u64::MAX } else { crate::ANSWER_WAIT };
+    exchange(channel, patience, Request::new(protocol::FLOCK, "", flags), &[], &mut reply).map(|_| ())
+}
+
+/// File::lock on an open file's channel, as `flock_on`.
+pub fn lock_on(channel: Handle, command: u64, kind: u8, start: u64, length: u64) -> Result<Option<(u8, u64, u64)>, FileError> {
+    let mut data = [0u8; protocol::lock::DATA];
+    data[0] = kind;
+    data[1..9].copy_from_slice(&start.to_le_bytes());
+    data[9..17].copy_from_slice(&length.to_le_bytes());
+    let mut reply = [0u8; MESSAGE_MAX];
+    let waits = command == protocol::lock::SET_WAIT && kind != protocol::lock::UNLOCK;
+    let patience = if waits { u64::MAX } else { crate::ANSWER_WAIT };
+    let n = exchange(channel, patience, Request { op: protocol::LOCK, name: "", number: command, data: &data }, &[], &mut reply)?;
+    if command != protocol::lock::GET {
+        return Ok(None);
+    }
+    if n < protocol::lock::DATA {
+        return Err(FileError::Refused(Status::BadRequest));
+    }
+    let number = |at: usize| u64::from_le_bytes(reply[at..at + 8].try_into().expect("8 bytes"));
+    Ok((reply[1] != protocol::lock::UNLOCK).then(|| (reply[1], number(2), number(10))))
 }
 
 /// An open file or directory: a channel of its own to the file service
@@ -938,6 +970,24 @@ impl File {
     pub fn remove_attribute(&self, name: &str) -> Result<(), FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
         self.call(Request { op: protocol::ATTR_REMOVE, name: "", number: 0, data: name.as_bytes() }, &mut reply).map(|_| ())
+    }
+
+    /// flock's lock of the whole file (protocol::FLOCK, locks-1), held by
+    /// this channel - and every copy of it - until let go or closed:
+    /// `flags` protocol::flock's SHARED or EXCLUSIVE, with NOWAIT, or
+    /// UNLOCK. Without NOWAIT it waits as long as it takes (the service
+    /// answers when the lock can be had). WouldBlock, Deadlock: refused.
+    pub fn flock(&self, flags: u64) -> Result<(), FileError> {
+        flock_on(self.channel, flags)
+    }
+
+    /// fcntl's record lock (protocol::LOCK): `command` protocol::lock's
+    /// GET, SET or SET_WAIT; `kind` READ, WRITE or UNLOCK; the bytes from
+    /// `start`, `length` of them (0: to the end). GET returns the first
+    /// lock in the way - its kind, start and length - or None. SET_WAIT
+    /// waits as long as it takes.
+    pub fn lock(&self, command: u64, kind: u8, start: u64, length: u64) -> Result<Option<(u8, u64, u64)>, FileError> {
+        lock_on(self.channel, command, kind, start, length)
     }
 
     /// Up to `out.len()` bytes from `offset` (at most protocol::READ_MAX

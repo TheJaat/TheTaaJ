@@ -394,9 +394,35 @@ An attribute taken from `name`, its name in `data`; NoAttribute if there was non
 
 Handles, in order: answer.
 
+## Flock (request 105)
+
+flock's lock of the whole of what this channel has open, held by the channel (locks-1): `number` 1 shared or 2 exclusive, + 4 not to wait; or 8 to let go. Ok when held; WouldBlock (25) when another's is in the way and it may not wait; Deadlock (26) when waiting would never end. Otherwise the answer waits until the lock can be had. Let go when the channel closes. (105: after every number version 2 uses.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 105 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Lock (request 106)
+
+fcntl's record locks on this channel's open file, held by the channel: `number` 0 GET, 1 SET, 2 SET_WAIT; `data` the lock, a type (u8: 0 read, 1 write, 2 unlock), its start and length (u64 LE each, length 0 to the end). GET: an Answer of the first lock in the way, the same three fields (type 2 if none). SET and SET_WAIT: as Flock.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 106 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
-What most requests are answered: a Status (0 Ok ... 20 NotSupported), then what the request says.
+What most requests are answered: a Status (0 Ok ... 20 NotSupported, 25 WouldBlock, 26 Deadlock), then what the request says.
 
 | Byte | Field | Type |
 |---|---|---|

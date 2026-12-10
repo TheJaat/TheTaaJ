@@ -188,6 +188,16 @@ int execl(const char *path, const char *argument, ...);
 int execlp(const char *file, const char *argument, ...);
 int execle(const char *path, const char *argument, ...);
 
+/* lockf: fcntl's record locks (fcntl.h) from the descriptor's offset,
+ * `length` bytes (0: to the end) - F_LOCK waits, F_TLOCK does not
+ * (EAGAIN), F_ULOCK lets go, F_TEST asks (EACCES if another holds one).
+ * Held by the open file, as fcntl's are here. */
+#define F_ULOCK 0
+#define F_LOCK 1
+#define F_TLOCK 2
+#define F_TEST 3
+int lockf(int fd, int command, off_t length);
+
 /* Copies the running program: not how TheTaaJ starts programs (a new
  * one is started from its file: posix_spawn, in spawn.h): always -1,
  * ENOSYS. */

@@ -32,6 +32,7 @@ extern crate alloc;
 pub mod dev;
 pub mod disk;
 pub mod fat;
+pub mod locks;
 pub mod mapcache;
 pub mod nodes;
 pub mod packages;
@@ -268,6 +269,43 @@ pub mod protocol {
     pub const ATTR_REMOVE: u8 = 29;
     /// The longest attribute name, as TaajFS's.
     pub const ATTR_NAME_MAX: usize = 255;
+
+    /// FLOCK, on an open file's or directory's own channel (`nodes`):
+    /// flock's lock of the whole of it (`locks`), held by that channel -
+    /// every descriptor sharing it - and let go when it closes.
+    /// `number` is `flock` flags: SHARED or EXCLUSIVE, with NOWAIT, or
+    /// UNLOCK. Answered Ok when it is held (or let go); WouldBlock with
+    /// NOWAIT if another channel holds a lock in the way; Deadlock if
+    /// waiting would never end. Without NOWAIT the answer waits until
+    /// the lock can be had. (105: after every number the file protocol
+    /// uses, version 2's 65-104 among them.)
+    pub const FLOCK: u8 = 105;
+    pub mod flock {
+        pub const SHARED: u64 = 1;
+        pub const EXCLUSIVE: u64 = 2;
+        pub const NOWAIT: u64 = 4;
+        pub const UNLOCK: u64 = 8;
+    }
+    /// LOCK, on an open file's own channel: fcntl's record locks - a
+    /// range of bytes, to read or to write - held by that channel
+    /// (`locks`: the service cannot tell processes apart, so the open
+    /// file is the owner, as Linux's open file description locks).
+    /// `number` is the command, `data` the lock: [type u8: READ, WRITE,
+    /// UNLOCK] [start u64 LE] [length u64 LE, 0: to the end, however far
+    /// it grows]. GET answers Ok and the first lock in its way, the same
+    /// three fields (type UNLOCK if there is none); SET and SET_WAIT as
+    /// FLOCK does without and with waiting.
+    pub const LOCK: u8 = 106;
+    pub mod lock {
+        pub const GET: u64 = 0;
+        pub const SET: u64 = 1;
+        pub const SET_WAIT: u64 = 2;
+        pub const READ: u8 = 0;
+        pub const WRITE: u8 = 1;
+        pub const UNLOCK: u8 = 2;
+        /// The data's length.
+        pub const DATA: usize = 1 + 8 + 8;
+    }
 
     /// ATTR_WRITE's data: the name, then the value; its length, or None
     /// if the name is empty or too long, or it does not fit `out`.
@@ -507,6 +545,13 @@ pub mod protocol {
         /// What this store does not keep: attributes outside TaajFS
         /// (J111). C's ENOTSUP.
         NotSupported = 20,
+        /// A lock another channel holds is in the way, and the request
+        /// said not to wait (FLOCK, LOCK). C's EAGAIN (EWOULDBLOCK).
+        /// (25: after version 2's 21-24.)
+        WouldBlock = 25,
+        /// Waiting for the lock would never end: what holds it waits,
+        /// in the end, for this channel (`locks`). C's EDEADLK.
+        Deadlock = 26,
     }
 
     impl Status {
@@ -532,6 +577,8 @@ pub mod protocol {
                 18 => Status::NotPermitted,
                 19 => Status::NoAttribute,
                 20 => Status::NotSupported,
+                25 => Status::WouldBlock,
+                26 => Status::Deadlock,
                 _ => Status::BadRequest,
             }
         }
@@ -559,6 +606,8 @@ pub mod protocol {
                 Status::NotPermitted => "not possible on this file system",
                 Status::NoAttribute => "no such attribute",
                 Status::NotSupported => "this file system keeps no attributes",
+                Status::WouldBlock => "a lock is in the way",
+                Status::Deadlock => "waiting for the lock would never end",
             }
         }
     }
