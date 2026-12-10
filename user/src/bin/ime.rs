@@ -3,7 +3,9 @@
 //! it, `ime devanagari &` (or `ime hindi`), the letters turned into
 //! Devanagari as they are typed; or (ime-3) Korean on the two-set
 //! layout, `ime hangul &` (or `ime korean`), each key a jamo, the
-//! syllables committed as they are finished. `ime pinyin &` starts it: its window tells the
+//! syllables committed as they are finished; or (ime-4) Japanese kana
+//! typed in romaji, `ime kana &` (or `ime japanese`), committed in
+//! hiragana, or katakana with Ctrl+K. `ime pinyin &` starts it: its window tells the
 //! display it is the input method (`Request::InputMethod`), and is put
 //! away until Ctrl+Space turns it on. While on, the keys meant for the
 //! window with the focus come here; the letters are composed, shown in
@@ -49,40 +51,6 @@ macro_rules! log {
     }};
 }
 
-/// A key's bytes as the method's key, if it is one it may take: letters,
-/// digits, space, `-` `=`, Enter, Backspace, Escape alone. Anything else
-/// (an arrow's escape sequence, a control key) is never the method's.
-fn method_key(bytes: &[u8]) -> Option<Key> {
-    match bytes {
-        [] => None,
-        [b'\n' | b'\r'] => Some(Key::Enter),
-        [0x08 | 0x7f] => Some(Key::Backspace),
-        [0x1b] => Some(Key::Escape),
-        [b'\t'] => Some(Key::Tab),
-        [c] if c.is_ascii_graphic() || *c == b' ' => Some(Key::Char(*c as char)),
-        // The terminal's sequences for the keys that move (ime-3): each
-        // a key that is no text, which commits what is composed and then
-        // goes to the window as it came (`Outcome::CommitAndPass`).
-        [0x1b, b'[' | b'O', b'A'] => Some(Key::Up),
-        [0x1b, b'[' | b'O', b'B'] => Some(Key::Down),
-        [0x1b, b'[' | b'O', b'C'] => Some(Key::Right),
-        [0x1b, b'[' | b'O', b'D'] => Some(Key::Left),
-        [0x1b, b'[' | b'O', b'H'] | [0x1b, b'[', b'1' | b'7', b'~'] => Some(Key::Home),
-        [0x1b, b'[' | b'O', b'F'] | [0x1b, b'[', b'4' | b'8', b'~'] => Some(Key::End),
-        [0x1b, b'[', b'2', b'~'] => Some(Key::Insert),
-        [0x1b, b'[', b'3', b'~'] => Some(Key::Delete),
-        [0x1b, b'[', b'5', b'~'] => Some(Key::PageUp),
-        [0x1b, b'[', b'6', b'~'] => Some(Key::PageDown),
-        // A character of another layout (ü, é): text, as a letter is.
-        _ if core::str::from_utf8(bytes).is_ok_and(|text| text.chars().count() == 1 && !text.starts_with(|c: char| c.is_control())) => {
-            core::str::from_utf8(bytes).ok().and_then(|text| text.chars().next()).map(Key::Char)
-        }
-        // Anything else - another sequence, a control key (Ctrl+C): no
-        // text, so what is composed goes first.
-        _ => Some(Key::Unknown(0)),
-    }
-}
-
 struct Composer {
     window: Window,
     theme: Theme,
@@ -116,12 +84,17 @@ impl Composer {
         if hangul && !composition.is_empty() {
             let _ = write!(line, "space or Enter: {}", self.ime.preview());
         }
+        // Kana (ime-4): the kana as typed above, and what commits them.
+        let kana = self.ime.method() == Method::Kana;
+        if kana && !composition.is_empty() {
+            let _ = write!(line, "space or Enter: {}   Ctrl+K: katakana", self.ime.preview());
+        }
         let mut surface = self.window.surface();
         surface.fill(bounds, theme.panel);
         let cells = (WIDTH / ((gui::toolkit::GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
         let first = if composition.is_empty() {
             self.ime.method().name()
-        } else if hangul {
+        } else if hangul || kana {
             self.ime.preview()
         } else {
             composition
@@ -144,7 +117,7 @@ fn main() -> i64 {
         Some(name) => match Method::from_name(name.as_bytes()) {
             Some(method) => method,
             None => {
-                eprintln!("ime: no input method \"{name}\" (there are: pinyin, devanagari, hangul)");
+                eprintln!("ime: no input method \"{name}\" (there are: pinyin, devanagari, hangul, kana)");
                 return 1;
             }
         },
@@ -181,7 +154,7 @@ fn main() -> i64 {
             // given back as it came (ime-1's bug 3).
             Event::Key(bytes) if !on => ime.commit(bytes),
             Event::Key(bytes) => {
-                let outcome = match method_key(bytes) {
+                let outcome = match input::ime::key_of(bytes) {
                     Some(key) => ime.ime.key(key),
                     None => Outcome::Pass,
                 };
@@ -209,10 +182,11 @@ fn main() -> i64 {
             Event::InputMethod(now) => {
                 on = now;
                 // Off with letters composed: given up, as Escape would
-                // give them up - but a Hangul syllable is committed, as
-                // Korean input methods do (it is text already typed).
+                // give them up - but Hangul and kana are committed, as
+                // Korean and Japanese input methods do (they are text
+                // already shown as typed).
                 if !on && !ime.ime.composition().is_empty() {
-                    if ime.ime.method() == Method::Hangul {
+                    if matches!(ime.ime.method(), Method::Hangul | Method::Kana) {
                         if let Outcome::Commit { .. } = ime.ime.key(Key::Enter) {
                             let committed = ime.ime.committed();
                             ime.commit(committed);

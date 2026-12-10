@@ -56,11 +56,22 @@
 //!   Backspace  take back the last jamo
 //!   Escape, an arrow, Home, End, Tab...  commit the syllable, then the key
 //!
+//! The fourth (ime-4) is Japanese kana typed in romaji (`crate::kana`):
+//! "konnichiha" is こんにちは as it is typed. No dictionary yet, so the
+//! kana are what is committed. Its keys:
+//!   letters, -  add to the composition (- is the long vowel mark ー)
+//!   space, Enter  commit the hiragana
+//!   Ctrl+K   commit it in katakana (コーヒー)
+//!   . , [ ]  the Japanese 。、「」 - after the kana, or alone
+//!   a digit or another sign  commit the kana, and it
+//!   Backspace a letter; Escape  give the composition up
+//!
 //! Every method, with letters composed, commits them before a key that
 //! is no text (an arrow, Home, End, Tab, a function key) and passes the
 //! key on (`Outcome::CommitAndPass`): pinyin its letters as they are,
-//! Devanagari its Devanagari. Escape gives the composition up in pinyin
-//! and Devanagari, as Chinese input methods do; in Hangul it commits.
+//! Devanagari its Devanagari, kana its hiragana. Escape gives the
+//! composition up in pinyin, Devanagari and kana, as Chinese and
+//! Japanese input methods do; in Hangul it commits.
 
 use crate::Key;
 
@@ -82,6 +93,8 @@ pub enum Method {
     Devanagari,
     /// Korean, on the two-set layout (ime-3).
     Hangul,
+    /// Japanese kana, typed in romaji (ime-4).
+    Kana,
 }
 
 impl Method {
@@ -90,6 +103,7 @@ impl Method {
             Method::Pinyin => "pinyin",
             Method::Devanagari => "devanagari",
             Method::Hangul => "hangul",
+            Method::Kana => "kana",
         }
     }
 
@@ -98,6 +112,7 @@ impl Method {
             b"pinyin" => Some(Method::Pinyin),
             b"devanagari" | b"hindi" => Some(Method::Devanagari),
             b"hangul" | b"korean" => Some(Method::Hangul),
+            b"kana" | b"japanese" | b"hiragana" => Some(Method::Kana),
             _ => None,
         }
     }
@@ -122,6 +137,41 @@ pub enum Outcome {
     /// came - held, it would surprise the typist and lose the cursor's
     /// move; passed alone, the text would land where the cursor went.
     CommitAndPass,
+}
+
+/// The key a window's key event is (its bytes, as the display sends
+/// them - `crate::terminal_bytes`'s), for an input method: Enter,
+/// Backspace, Escape, Tab, a character (of any layout: ü is text), the
+/// keys that move by their VT100 sequences, and anything else - another
+/// sequence, a control byte - a key that is no text, `Key::Unknown` with
+/// the first byte after any ESC (a control byte as itself: Ctrl+K is
+/// `Unknown(0x0b)`). None for no bytes. (ime-3's bug 2 was the `ime`
+/// program knowing only the first four, so a moving key passed while
+/// letters were composed; here, out of the program, it is host-tested.)
+pub fn key_of(bytes: &[u8]) -> Option<Key> {
+    Some(match bytes {
+        [] => return None,
+        [b'\n' | b'\r'] => Key::Enter,
+        [0x08 | 0x7f] => Key::Backspace,
+        [0x1b] => Key::Escape,
+        [b'\t'] => Key::Tab,
+        [0x1b, b'[' | b'O', b'A'] => Key::Up,
+        [0x1b, b'[' | b'O', b'B'] => Key::Down,
+        [0x1b, b'[' | b'O', b'C'] => Key::Right,
+        [0x1b, b'[' | b'O', b'D'] => Key::Left,
+        [0x1b, b'[' | b'O', b'H'] | [0x1b, b'[', b'1' | b'7', b'~'] => Key::Home,
+        [0x1b, b'[' | b'O', b'F'] | [0x1b, b'[', b'4' | b'8', b'~'] => Key::End,
+        [0x1b, b'[', b'2', b'~'] => Key::Insert,
+        [0x1b, b'[', b'3', b'~'] => Key::Delete,
+        [0x1b, b'[', b'5', b'~'] => Key::PageUp,
+        [0x1b, b'[', b'6', b'~'] => Key::PageDown,
+        [c] if c.is_ascii_control() => Key::Unknown(*c),
+        [0x1b, next, ..] => Key::Unknown(*next),
+        _ => match core::str::from_utf8(bytes).ok().map(|text| (text.chars().next(), text.chars().count())) {
+            Some((Some(c), 1)) if !c.is_control() => Key::Char(c),
+            _ => Key::Unknown(bytes[0]),
+        },
+    })
 }
 
 /// A key that is no text: one that moves, or does, in the window.
@@ -226,6 +276,13 @@ impl Ime {
             let letters = self.letters;
             let composed = core::str::from_utf8(&letters[..self.count]).unwrap_or("");
             self.preview_len = devanagari(composed, &mut self.preview);
+            return outcome;
+        }
+        if self.method == Method::Kana {
+            let outcome = self.kana_key(key);
+            let letters = self.letters;
+            let romaji = core::str::from_utf8(&letters[..self.count]).unwrap_or("");
+            self.preview_len = crate::kana::kana(romaji, false, false, &mut self.preview);
             return outcome;
         }
         if self.method == Method::Hangul {
@@ -372,6 +429,85 @@ impl Ime {
             }
             _ => Outcome::Shown,
         }
+    }
+
+    fn kana_key(&mut self, key: Key) -> Outcome {
+        // Japanese punctuation, typed or after the kana: 。、「」.
+        let sign = |c: char| match c {
+            '.' => Some("。"),
+            ',' => Some("、"),
+            '[' => Some("「"),
+            ']' => Some("」"),
+            _ => None,
+        };
+        match key {
+            Key::Char(c) if c.is_ascii_alphabetic() || c == '-' => {
+                // Full: the kana already finished are committed - up to
+                // the last vowel or ー, after which a kana is whole - and
+                // the rest kept, so a long sentence loses no letter (a
+                // Japanese sentence has no spaces to commit at).
+                let mut outcome = Outcome::Shown;
+                if self.count == LETTERS_MAX {
+                    let letters = self.letters;
+                    let whole = letters[..self.count].iter().rposition(|l| b"aiueoAIUEO-".contains(l)).map_or(self.count, |at| at + 1);
+                    let mut text = [0u8; COMMIT_MAX];
+                    let n = crate::kana::kana(core::str::from_utf8(&letters[..whole]).unwrap_or(""), true, false, &mut text);
+                    outcome = self.commit(&text[..n], whole);
+                }
+                self.letters[self.count] = c as u8;
+                self.count += 1;
+                match outcome {
+                    Outcome::Commit { .. } => Outcome::Commit { composing: true },
+                    other => other,
+                }
+            }
+            Key::Char(c) if self.count == 0 => match sign(c) {
+                Some(sign) => self.commit(sign.as_bytes(), 0),
+                None => Outcome::Pass,
+            },
+            _ if self.count == 0 => Outcome::Pass,
+            // Space or Enter: the kana (a dictionary would offer kanji
+            // here - a later step).
+            Key::Char(' ') | Key::Enter => self.commit_kana(false, ""),
+            // Ctrl+K: the composition in katakana.
+            Key::Unknown(0x0b) => self.commit_kana(true, ""),
+            Key::Backspace => {
+                self.count -= 1;
+                if self.count == 0 {
+                    Outcome::Closed
+                } else {
+                    Outcome::Shown
+                }
+            }
+            // Escape gives it up, as Japanese input methods do.
+            Key::Escape => {
+                self.count = 0;
+                Outcome::Closed
+            }
+            key if is_command(key) => {
+                self.commit_kana(false, "");
+                Outcome::CommitAndPass
+            }
+            // A digit or a sign: the kana, then it (Japanese punctuation
+            // for . , [ ]).
+            Key::Char(c) if !c.is_control() => {
+                let mut own = [0u8; 4];
+                let after = sign(c).unwrap_or(c.encode_utf8(&mut own));
+                self.commit_kana(false, after)
+            }
+            _ => Outcome::Shown,
+        }
+    }
+
+    /// The composition in kana (katakana if asked), finished - a last n
+    /// is ん - then `after`.
+    fn commit_kana(&mut self, katakana: bool, after: &str) -> Outcome {
+        let mut text = [0u8; COMMIT_MAX];
+        let n = crate::kana::kana(self.composition(), true, katakana, &mut text);
+        let m = after.len().min(COMMIT_MAX - n);
+        text[n..n + m].copy_from_slice(&after.as_bytes()[..m]);
+        let count = self.count;
+        self.commit(&text[..n + m], count)
     }
 
     /// The composition in Hangul, then `after`.
@@ -883,9 +1019,42 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_key_bytes_are_read_as_the_key_they_are() {
+        use crate::{terminal_bytes, KeyEvent};
+        // Every key the display sends bytes for comes back as itself.
+        let keys = [Key::Enter, Key::Backspace, Key::Tab, Key::Escape, Key::Up, Key::Down, Key::Right, Key::Left, Key::Home, Key::End, Key::Insert, Key::Delete, Key::PageUp, Key::PageDown, Key::Char('a'), Key::Char(' '), Key::Char('~'), Key::Char('ü'), Key::Char('€')];
+        for key in keys {
+            let bytes = terminal_bytes(KeyEvent { key, pressed: true }, false, false).unwrap();
+            assert_eq!(key_of(bytes.as_bytes()), Some(key), "{key:?}");
+        }
+        // Other terminals' spellings of the same keys.
+        assert_eq!(key_of(b"\x1bOA"), Some(Key::Up));
+        assert_eq!(key_of(b"\x1b[1~"), Some(Key::Home));
+        assert_eq!(key_of(b"\x1b[8~"), Some(Key::End));
+        assert_eq!(key_of(b"\r"), Some(Key::Enter));
+        assert_eq!(key_of(b"\x7f"), Some(Key::Backspace));
+        // With Ctrl or Alt, or Alt and a letter, or Ctrl and a letter: no
+        // text - an input method commits before them (`is_command`).
+        for control in [false, true] {
+            for key in [Key::Left, Key::Home] {
+                let bytes = terminal_bytes(KeyEvent { key, pressed: true }, control, !control).unwrap();
+                assert!(key_of(bytes.as_bytes()).is_some_and(is_command), "{key:?} {control}");
+            }
+        }
+        let alt_b = terminal_bytes(KeyEvent { key: Key::Char('b'), pressed: true }, false, true).unwrap();
+        assert_eq!(key_of(alt_b.as_bytes()), Some(Key::Unknown(b'b')));
+        let ctrl_k = terminal_bytes(KeyEvent { key: Key::Char('k'), pressed: true }, true, false).unwrap();
+        assert_eq!(key_of(ctrl_k.as_bytes()), Some(Key::Unknown(0x0b)));
+        // Nothing, broken UTF-8, two characters: never text by mistake.
+        assert_eq!(key_of(b""), None);
+        assert_eq!(key_of(&[0xC3]), Some(Key::Unknown(0xC3)));
+        assert_eq!(key_of(b"ab"), Some(Key::Unknown(b'a')));
+    }
+
+    #[test]
     fn a_key_that_is_no_text_commits_then_passes_in_every_method() {
         let keys = [Key::Left, Key::Right, Key::Up, Key::Down, Key::Home, Key::End, Key::Tab, Key::PageUp, Key::PageDown, Key::Delete, Key::Insert, Key::Function(5), Key::Unknown(0)];
-        for (method, typed_keys, committed) in [(Method::Pinyin, "ni", "ni"), (Method::Devanagari, "nam", "नम"), (Method::Hangul, "rk", "가")] {
+        for (method, typed_keys, committed) in [(Method::Pinyin, "ni", "ni"), (Method::Devanagari, "nam", "नम"), (Method::Hangul, "rk", "가"), (Method::Kana, "kan", "かん")] {
             for key in keys {
                 let mut ime = Ime::new(method);
                 // Nothing composed: the window's, as ever.
@@ -908,7 +1077,7 @@ mod tests {
             assert!(ime.composing());
         }
         // Escape: given up in pinyin and Devanagari, committed in Hangul.
-        for (method, typed_keys, outcome) in [(Method::Pinyin, "ni", Outcome::Closed), (Method::Devanagari, "nam", Outcome::Closed), (Method::Hangul, "rk", Outcome::CommitAndPass)] {
+        for (method, typed_keys, outcome) in [(Method::Pinyin, "ni", Outcome::Closed), (Method::Devanagari, "nam", Outcome::Closed), (Method::Hangul, "rk", Outcome::CommitAndPass), (Method::Kana, "kan", Outcome::Closed)] {
             let mut ime = Ime::new(method);
             for c in typed_keys.chars() {
                 ime.key(Key::Char(c));
@@ -916,6 +1085,65 @@ mod tests {
             assert_eq!(ime.key(Key::Escape), outcome, "{method:?}");
             assert!(!ime.composing());
         }
+    }
+
+    #[test]
+    fn kana_is_shown_as_typed_and_committed_in_hiragana_or_katakana() {
+        let mut ime = Ime::new(Method::Kana);
+        assert_eq!(Method::from_name(b"japanese"), Some(Method::Kana));
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Pass, "nothing composed: the window's");
+        for c in "konnichiha".chars() {
+            assert_eq!(ime.key(Key::Char(c)), Outcome::Shown);
+        }
+        assert_eq!((ime.composition(), ime.preview()), ("konnichiha", "こんにちは"));
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "こんにちは", "no space: Japanese has none");
+        // An n at the end: shown as n, committed as ん.
+        typed(&mut ime, "nihon");
+        assert_eq!(ime.preview(), "にほn");
+        assert_eq!(ime.key(Key::Enter), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "にほん");
+        // Ctrl+K: katakana.
+        typed(&mut ime, "ko-hi-");
+        assert_eq!(ime.key(Key::Unknown(0x0b)), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "コーヒー");
+        // Japanese punctuation, after the kana and alone.
+        typed(&mut ime, "desu");
+        assert_eq!(ime.key(Key::Char('.')), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "です。");
+        assert_eq!(ime.key(Key::Char(',')), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "、");
+        assert_eq!(ime.key(Key::Char('[')), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "「");
+        // A digit: the kana, then it.
+        typed(&mut ime, "ni");
+        assert_eq!(ime.key(Key::Char('2')), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "に2");
+        // Backspace a letter; Escape gives it up.
+        typed(&mut ime, "kana");
+        assert_eq!(ime.key(Key::Backspace), Outcome::Shown);
+        assert_eq!(ime.preview(), "かn");
+        assert_eq!(ime.key(Key::Escape), Outcome::Closed);
+        assert_eq!(ime.preview(), "");
+        // A long sentence: when the letters are full, the kana already
+        // whole are committed, and no letter is lost.
+        let mut text = std::string::String::new();
+        for c in "watashihanihongowobenkyoushiteimasu".chars() {
+            if let Outcome::Commit { composing } = ime.key(Key::Char(c)) {
+                assert!(composing);
+                text.push_str(core::str::from_utf8(ime.committed()).unwrap());
+            }
+        }
+        assert_eq!(ime.key(Key::Char('.')), Outcome::Commit { composing: false });
+        text.push_str(core::str::from_utf8(ime.committed()).unwrap());
+        assert_eq!(text, "わたしはにほんごをべんきょうしています。");
+        // Even letters that make no kana: bounded, all committed.
+        for _ in 0..LETTERS_MAX + 3 {
+            ime.key(Key::Char('n'));
+        }
+        assert!(ime.composition().len() <= LETTERS_MAX);
+        assert_eq!(ime.key(Key::Enter), Outcome::Commit { composing: false });
+        assert!(ime.committed().len() <= COMMIT_MAX);
     }
 
     #[test]
