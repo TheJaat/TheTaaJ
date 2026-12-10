@@ -239,6 +239,22 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.indexes().map_err(status)
     }
 
+    /// The volume's blocks, and the free map's count of the free ones.
+    /// Every free block is a program's to have: TaajFS keeps none back
+    /// (a commit that would not fit is refused, Full, and the volume is
+    /// left as it was).
+    fn space(&mut self) -> Result<crate::protocol::Space, Status> {
+        let free = u64::from(self.volume.free_blocks());
+        Ok(crate::protocol::Space {
+            block_size: taajfs::format::BLOCK_SIZE as u32,
+            blocks: u64::from(self.volume.superblock().total_blocks),
+            free,
+            available: free,
+            name_max: taajfs::format::LONG_NAME_MAX as u32,
+            flags: 0,
+        })
+    }
+
     fn make_index(&mut self, name: &str, kind: u32) -> Result<(), Status> {
         self.volume.make_index(name, kind).map_err(status)
     }

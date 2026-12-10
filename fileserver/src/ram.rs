@@ -654,7 +654,7 @@ mod tests {
         let mut reply = [0u8; MESSAGE_MAX];
         assert_eq!(serve(&mut files, Access::ReadWrite, &[WRITE], &mut reply), 1);
         assert_eq!(Status::from_u8(reply[0]), Status::BadRequest, "truncated");
-        assert_eq!(call(&mut files, Request::new(99, "a", 0)).0, Status::BadRequest, "unknown op");
+        assert_eq!(call(&mut files, Request::new(protocol::LONG + 100, "a", 0)).0, Status::BadRequest, "unknown op");
         let invalid_utf8 = [READ, 1, 0, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0];
         serve(&mut files, Access::ReadWrite, &invalid_utf8, &mut reply);
         assert_eq!(Status::from_u8(reply[0]), Status::BadRequest);

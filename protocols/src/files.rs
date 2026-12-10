@@ -42,6 +42,7 @@ pub const OP_INDEXES: u8 = 95;
 pub const OP_MKINDEX: u8 = 96;
 pub const OP_RMINDEX: u8 = 97;
 pub const OP_LIVE: u8 = 98;
+pub const OP_SPACE: u8 = 99;
 pub const OP_SCRUB: u8 = 100;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
@@ -1333,6 +1334,43 @@ impl<'a> Live<'a> {
     }
 }
 
+/// How big the volume `name` is on is, and how much room is left (K227: df, statvfs): an Answer of the block size (u32), the blocks, the free blocks and those a program may use (u64 each), the longest name (u32) and flags (u32: 1 read-only), little-endian. NotSupported where the store cannot say.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> Space<'a> {
+    pub const OP: u8 = 99;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Space { name, number, data })
+    }
+}
+
 /// A scrub of the volume `name` is on (J116): each metadata block read with its copy, and the bad one of a pair written again from the good one - in steps, between other requests. Answered when it is done: an Answer whose payload is four u64s - pairs read, mended, lost (neither good), unknown (no check to tell). A volume without copies: NotSupported; a channel for reading: ReadOnly; a scrub already running: Busy. (99 is left for Space, df-1's request 35 under version 1.)
 ///
 /// Its handles, in order: answer.
@@ -1549,6 +1587,7 @@ pub enum Request<'a> {
     Mkindex(Mkindex<'a>),
     Rmindex(Rmindex<'a>),
     Live(Live<'a>),
+    Space(Space<'a>),
     Scrub(Scrub<'a>),
 }
 
@@ -1591,6 +1630,7 @@ impl<'a> Request<'a> {
             Mkindex::OP => Mkindex::decode(message).map(Request::Mkindex),
             Rmindex::OP => Rmindex::decode(message).map(Request::Rmindex),
             Live::OP => Live::decode(message).map(Request::Live),
+            Space::OP => Space::decode(message).map(Request::Space),
             Scrub::OP => Scrub::decode(message).map(Request::Scrub),
             _ => None,
         }
@@ -1745,6 +1785,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Live::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Live(sent)));
+        let sent = Space { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Space::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Space(sent)));
         let sent = Scrub { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Scrub::decode(&out[..n]), Some(sent));

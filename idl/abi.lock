@@ -277,4 +277,6 @@ files 2 Answer reply status:u8 payload:bytes
 files 2 Written reply status:u8 count:u64
 files 2 Described reply status:u8 size:u64 kind:u8 stamp:u64 modified:u64 owner:u32 group:u32 mode:u32 changed:u64 accessed:u64 links:u32
 files 2 Linked reply status:u8 consumed:u16 length:u16 target:bytes
+files 1 Space 35 name:text8 number:u64 data:bytes &answer
+files 2 Space 99 name:text16 number:u64 data:bytes &answer
 files 2 Scrub 100 name:text16 number:u64 data:bytes &answer

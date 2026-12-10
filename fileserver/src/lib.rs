@@ -326,6 +326,61 @@ pub mod protocol {
     /// left for SPACE, df-1's request.)
     pub const SCRUB: u8 = LONG + 36;
 
+    /// How big the volume the path is on is, and how much room is left
+    /// (K227: `df`, libc's statvfs). Payload: a `Space`, SPACE_BYTES
+    /// long. NotSupported where the store cannot say (files in memory,
+    /// /proc). A channel for reading may ask it; its answer says
+    /// read-only.
+    pub const SPACE: u8 = LONG + 35;
+
+    /// SPACE's payload: the block size (u32), the blocks, the free
+    /// blocks and those a program may use (u64 each), the longest name
+    /// (u32) and flags (u32, `SPACE_READ_ONLY`), all LE.
+    pub const SPACE_BYTES: usize = 4 + 8 * 3 + 4 + 4;
+    /// The volume cannot be changed through this channel.
+    pub const SPACE_READ_ONLY: u32 = 1;
+
+    /// A volume's size and room, as SPACE says it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Space {
+        /// The size of a block, in bytes.
+        pub block_size: u32,
+        /// How many blocks the volume has.
+        pub blocks: u64,
+        /// How many are free.
+        pub free: u64,
+        /// How many of those a program may have (the same, unless the
+        /// store keeps some back).
+        pub available: u64,
+        /// The longest name a file may have, in bytes.
+        pub name_max: u32,
+        /// SPACE_READ_ONLY.
+        pub flags: u32,
+    }
+
+    impl Space {
+        /// SPACE's payload.
+        pub fn encode(&self) -> [u8; SPACE_BYTES] {
+            let mut out = [0; SPACE_BYTES];
+            out[0..4].copy_from_slice(&self.block_size.to_le_bytes());
+            out[4..12].copy_from_slice(&self.blocks.to_le_bytes());
+            out[12..20].copy_from_slice(&self.free.to_le_bytes());
+            out[20..28].copy_from_slice(&self.available.to_le_bytes());
+            out[28..32].copy_from_slice(&self.name_max.to_le_bytes());
+            out[32..36].copy_from_slice(&self.flags.to_le_bytes());
+            out
+        }
+
+        /// SPACE's payload read: None if it is too short. Longer is
+        /// taken: a later service may say more after it.
+        pub fn decode(payload: &[u8]) -> Option<Space> {
+            let bytes = payload.get(..SPACE_BYTES)?;
+            let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            Some(Space { block_size: u32_at(0), blocks: u64_at(4), free: u64_at(12), available: u64_at(20), name_max: u32_at(28), flags: u32_at(32) })
+        }
+    }
+
     /// The paths of a QUERY payload.
     pub fn query_entries(payload: &[u8]) -> impl Iterator<Item = &str> {
         let mut rest = payload;
@@ -970,6 +1025,12 @@ pub trait Store {
     fn remove_index(&mut self, _name: &str) -> Result<(), Status> {
         Err(Status::NoAttribute)
     }
+    /// How big the store is and how much room is left (SPACE, K227);
+    /// the read-only flag is the service's to add. A store that cannot
+    /// say: NotSupported.
+    fn space(&mut self) -> Result<protocol::Space, Status> {
+        Err(Status::NotSupported)
+    }
     /// Starts a scrub (J116): each metadata block read with its copy,
     /// the bad one of a pair written again (`scrub_step`). A store with
     /// no copies to read - memory, /dev, /proc, FAT - NotSupported.
@@ -1382,6 +1443,15 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             }
             Ok(at)
         }
+        protocol::SPACE => {
+            store.stat(name)?;
+            let mut space = store.space()?;
+            if access == Access::ReadOnly || store.read_only() {
+                space.flags |= protocol::SPACE_READ_ONLY;
+            }
+            out.get_mut(..protocol::SPACE_BYTES).ok_or(Status::TooBig)?.copy_from_slice(&space.encode());
+            Ok(protocol::SPACE_BYTES)
+        }
         protocol::INDEXES => {
             store.stat(name)?;
             let mut at = 0;
@@ -1451,6 +1521,7 @@ mod idl_tests {
             Link = protocol::LINK, Map = protocol::MAP, Attrs = protocol::ATTRS, AttrRead = protocol::ATTR_READ,
             AttrWrite = protocol::ATTR_WRITE, AttrRemove = protocol::ATTR_REMOVE, Query = protocol::QUERY,
             Indexes = protocol::INDEXES, Mkindex = protocol::MKINDEX, Rmindex = protocol::RMINDEX, Live = protocol::LIVE,
+            Space = protocol::SPACE,
             Scrub = protocol::SCRUB,
         );
     }
@@ -1783,10 +1854,66 @@ mod tests {
         (status, protocol::query_entries(&payload).map(String::from).collect())
     }
 
+    /// Files in memory have no size of their own to say: SPACE is
+    /// refused, NotSupported, and a payload is never made up.
+    #[test]
+    fn space_in_memory_is_not_said() {
+        let mut store = RamStore::new();
+        let (status, payload) = ask(&mut store, Access::ReadWrite, protocol::SPACE, "", &[]);
+        assert_eq!((status, payload.len()), (Status::NotSupported, 0));
+        assert_eq!(protocol::Space::decode(&[0; protocol::SPACE_BYTES - 1]), None, "too short");
+        let space = protocol::Space { block_size: 512, blocks: 9, free: 8, available: 7, name_max: 255, flags: 1 };
+        let bytes = space.encode();
+        assert_eq!(protocol::Space::decode(&bytes), Some(space));
+        let mut longer = bytes.to_vec();
+        longer.push(0xff);
+        assert_eq!(protocol::Space::decode(&longer), Some(space), "a later service may say more");
+    }
+
     /// On a disk of its own: 400 files, too slow under Miri, whose
     /// big-endian run skips `disk::` (as the store's own tests).
     mod disk {
         use super::*;
+
+        /// SPACE (K227): the volume's blocks and the free ones, which
+        /// fall as a file is written and come back when it is removed;
+        /// read-only said on a channel for reading; refused on a name
+        /// that is not there.
+        #[test]
+        fn a_volume_says_its_space() {
+            let mut device = MemDevice::new(512);
+            format_volume(&mut device, 512).unwrap();
+            let mut store = DiskStore::mount(device).unwrap();
+            let space = |store: &mut DiskStore<MemDevice>, access, name: &str| {
+                let (status, payload) = ask(store, access, protocol::SPACE, name, &[]);
+                (status, protocol::Space::decode(&payload))
+            };
+            let (status, Some(before)) = space(&mut store, Access::ReadWrite, "") else { panic!("no space said") };
+            assert_eq!(status, Status::Ok);
+            assert_eq!((before.block_size as usize, before.blocks, before.flags), (taajfs::format::BLOCK_SIZE, 512, 0));
+            assert!(before.free > 0 && before.free < before.blocks && before.available == before.free, "{before:?}");
+            assert_eq!(before.name_max as usize, taajfs::format::LONG_NAME_MAX);
+
+            let big = alloc::vec![7u8; 10 * taajfs::format::BLOCK_SIZE];
+            // In pieces a message holds.
+            const PIECE: usize = 1024;
+            assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "big", &big[..PIECE]).0, Status::Ok);
+            let mut at = PIECE;
+            while at < big.len() {
+                let end = (at + PIECE).min(big.len());
+                assert_eq!(ask_number(&mut store, Access::ReadWrite, WRITE, "big", at as u64, &big[at..end]).0, Status::Ok);
+                at = end;
+            }
+            let (_, Some(after)) = space(&mut store, Access::ReadWrite, "big") else { panic!("no space said") };
+            assert!(after.free + 10 <= before.free, "ten blocks of data taken at least: {before:?} then {after:?}");
+            assert_eq!(ask(&mut store, Access::ReadWrite, protocol::REMOVE, "big", &[]).0, Status::Ok);
+            let (_, Some(removed)) = space(&mut store, Access::ReadWrite, "") else { panic!("no space said") };
+            assert_eq!(removed.free, before.free, "every block came back");
+
+            let (status, Some(look)) = space(&mut store, Access::ReadOnly, "") else { panic!("no space said") };
+            assert_eq!((status, look.flags), (Status::Ok, protocol::SPACE_READ_ONLY));
+            assert_eq!(space(&mut store, Access::ReadWrite, "nothing").0, Status::NotFound);
+        }
 
         #[test]
         fn queries_on_disk_are_answered_from_indexes_and_page() {
