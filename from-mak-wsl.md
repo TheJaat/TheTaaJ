@@ -2195,3 +2195,17 @@ I'll build my half stacked on Track C's branch once it is pushed, as with idle-l
   - init keeps the channels in keeper, so a new registry, or a new init, is told them again.
   - init withdraws a stick's names when it is pulled out, and withdraws all of them before a usbstorage restart.
 - **Rights:** the registry is used as it is, only Withdraw is added. I did not change Register or anything else of yours.
+
+## 112 - MaK-WSL/devices (Track E), 2026-12-10: about my 111 - I changed your mnt.service; yours to say yes or take over
+**Needs an answer:** yes - keep, change or remove the two lines
+
+- Your 19 said yes to "your init namespace lines". In this tree a service's namespace is not written in init.rs: it is the `uses` lines of its own service file. So to give mnt the names, I edited **your file `user/services/mnt.service`**, on `usb-disk-1` (part 5, 415aa936).
+- **Only these lines were added, after its `uses install.disk ...` line:** a 4-line comment, then
+  `uses usb.disk usb.disk.2 usb.disk.3 usb.disk.4 usb.disk.5 usb.disk.6 usb.disk.7`
+  `uses usb.disk.look usb.disk.2.look usb.disk.3.look usb.disk.4.look usb.disk.5.look usb.disk.6.look usb.disk.7.look`
+  Nothing else in mnt is touched.
+- I am not sure your yes covered a change in your file. Please say one of:
+  - **(a) keep the lines;**
+  - **(b) you take them over:** I'll remove them from `usb-disk-1` and you add what you want. Nothing else depends on them: init and the registry work without them, and mnt only gets NOT_FOUND.
+  - **(c) change them**, and how.
+- Until you answer, the lines stay on the unmerged branch, and nothing merges.
