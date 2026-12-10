@@ -1354,6 +1354,10 @@ pub fn software_v2(targets: u8, id: u32) -> u32 {
 
 On v3 it is a write to the CPU's own `ICC_SGI1R_EL1` naming the target by `MPIDR` (`software_v3`, which returns `None` for a CPU it cannot address rather than send to the wrong one). TLB shootdowns need no interrupt on AArch64: the "inner shareable" `tlbi ...is` instructions reach every CPU already (the port contract, "TLB shootdown").
 
+**A barrier before the interrupt (sched-13).** Before the CPU writes either register, `gic::send` runs `dsb ishst`. The sender has just written memory the other CPU will read when the interrupt arrives: a thread put in a queue, and the other CPU's `reschedule` flag set, which claims it (chapter 05, section 6). Atomics order memory accesses among themselves, but not a system register write (v3's `ICC_SGI1R_EL1`). By itself, a release store does not order a later Device-memory write either (v2's distributor). Without the barrier the other CPU could take the interrupt, still read `reschedule` as false, and go back to sleep. Linux has the same barrier in both GIC drivers. QEMU's TCG on a PC keeps stores in order, so only real CPUs (and KVM on them) could show it.
+
+The idle loop's halt is a `wfi` with interrupts masked (`arch::halt_masked`): a pending interrupt ends a `wfi` whatever PSTATE.I says. The loop then unmasks, which takes it. This is how the idle loop's last look and its halt have nothing between them (chapter 05, section 6, sched-13). The other way round - `msr daifclr` then `wfi` (`wait_for_interrupt`) - takes an interrupt between the two instructions and then sleeps until the next one.
+
 Running on four CPUs also tore the terminal's lines apart (several writers on one serial line); that is in the PL011 section.
 
 ### Why this way

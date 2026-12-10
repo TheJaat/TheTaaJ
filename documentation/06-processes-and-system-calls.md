@@ -288,7 +288,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
 
 and ends the same way for every call:
 
-`kernel/kernel64/src/syscall.rs:133-147`
+`kernel/kernel64/src/syscall.rs:133-148`
 ```rust
     // A call that woke a thread more important than this one, here on
     // this CPU (a futex, a channel), has asked this CPU to choose again:
@@ -303,6 +303,7 @@ and ends the same way for every call:
     // kernel's left on the stack to lose.
     process::stop_if_killed();
     arch::disable_interrupts();
+    crate::tracing::point(abi::trace::kind::SYSCALL_END, number);
     abi::encode(result)
 }
 ```
@@ -950,7 +951,7 @@ Why return an error instead of ending the thread right inside the wait? Because 
 
 **Who may kill?** Authority is a right on a handle, so entry 017 added the KILL right. The handle a starter gets back for a new process carries it. There is no "kill by process ID": a number is not authority. The system call is short:
 
-`kernel/kernel64/src/ipc.rs:1011-1018`
+`kernel/kernel64/src/ipc.rs:1060-1067`
 ```rust
 pub fn kill(handle: Handle) -> Result<u64, Error> {
     let target = match me()?.handles.lock().get(handle, Rights(rights::KILL))? {
