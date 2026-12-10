@@ -108,6 +108,14 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 - **Static stays the default** for the system's own programs until the measurement says otherwise. A dynamic one is built with `-lc` against `libc.so`.
 - The start-up code (`_start`) is the same. A dynamic program's libc is already relocated when `_start` runs, so libc's own start-up relocation step is skipped for it (a flag in the image).
 
+### 5a. The float ABI (with hardfloat-1, 2026-12-10)
+
+ELF has no field for how floating-point values are passed. A soft-float program and a hard-float library link, and then pass each other garbage. So:
+
+- **Every program and shared object carries a note:** name "TheTaaJ", type 1, bit 0 for hard float (`libc/src/imaged.rs`, `ABI_NOTE`). It is written by libc and kept in a PT_NOTE by `user.ld` and `cxx.ld`. Its value comes from the target's own features.
+- **Every shared object is built with the same targets and the same libc.a** as the programs and as imaged. So imaged's own build says what this system's libraries are.
+- **imaged refuses**, with the reason, a program to be linked with libraries if it is of the other kind or has no note. In shlib-2 it checks each library in the same way. A trivial image links nothing and is not asked.
+
 ### 6. Capabilities and safety
 
 - A program can name libraries only by `DT_NEEDED`. They are resolved only from the package store's sealed objects.

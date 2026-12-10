@@ -55,7 +55,7 @@ pub fn plan(file: &[u8]) -> Plan {
     let u32_at = |at: usize| u32::from_le_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]]);
     let u64_at = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap_or([0xFF; 8]));
     if u16_at(16) != ET_EXEC {
-        return Plan::Refused("a position-independent program: linking it ahead of time is not built yet (K216)");
+        return Plan::Refused(float_abi_refusal(file).unwrap_or("a position-independent program: linking it ahead of time is not built yet (K216)"));
     }
     let first = u64_at(32) as usize;
     let (size, count) = (usize::from(u16_at(54)), usize::from(u16_at(56)));
@@ -65,7 +65,9 @@ pub fn plan(file: &[u8]) -> Plan {
             PT_INTERP if interp_at.is_none() => interp_at = Some(header),
             PT_INTERP => return Plan::Refused("two PT_INTERP headers"),
             PT_DYNAMIC if u64_at(header + 32) > 0 => {
-                return Plan::Refused("it needs shared libraries or relocations: linking ahead of time is not built yet (K216)")
+                return Plan::Refused(
+                    float_abi_refusal(file).unwrap_or("it needs shared libraries or relocations: linking ahead of time is not built yet (K216)"),
+                )
             }
             _ => {}
         }
@@ -75,6 +77,23 @@ pub fn plan(file: &[u8]) -> Plan {
         // Dynamic, `dynamic` said, and no PT_INTERP: a non-empty
         // PT_DYNAMIC, refused above.
         None => Plan::Refused("it needs shared libraries: linking ahead of time is not built yet (K216)"),
+    }
+}
+
+/// Why a program that would be linked with this system's libraries
+/// cannot be, by its float ABI (hardfloat-1): ELF has no field for it,
+/// so libc puts a note in every program (`decide::ABI_NOTE`), and a
+/// program of the other kind - or with no note, its kind unknown - would
+/// pass floating-point values where its libraries do not look. None if
+/// it matches. The libraries are built as imaged is, with the same
+/// targets and the same libc, so imaged's own build says what they are.
+/// A trivial image is linked with nothing, and is not asked.
+pub fn float_abi_refusal(file: &[u8]) -> Option<&'static str> {
+    match (decide::hard_float(file), decide::BUILT_HARD_FLOAT) {
+        (None, _) => Some("it has no note of its float ABI (built before TheTaaJ wrote one, or without libc): its libraries' could not be matched (K216)"),
+        (Some(true), false) => Some("it was built hard float, and this system's shared libraries are soft float"),
+        (Some(false), true) => Some("it was built soft float, and this system's shared libraries are hard float"),
+        _ => None,
     }
 }
 
@@ -135,6 +154,43 @@ mod tests {
         assert!(matches!(plan(&elf(ET_EXEC, &[(PT_DYNAMIC, 160)])), Plan::Refused(_)));
         assert!(matches!(plan(&elf(3, &[(PT_INTERP, 20)])), Plan::Refused(_)));
         assert!(matches!(plan(&elf(ET_EXEC, &[(PT_INTERP, 20), (PT_INTERP, 20)])), Plan::Refused(_)));
+    }
+
+    /// `file` with a TheTaaJ ABI note appended, in a PT_NOTE header
+    /// added after the others (`count` of them).
+    fn noted(mut file: Vec<u8>, hard: bool) -> Vec<u8> {
+        let count = u16::from_le_bytes([file[56], file[57]]) as usize;
+        let note_at = file.len() + 56;
+        // A new header at the end of the table: the table is last in
+        // these files but for nothing, so it can grow in place.
+        let mut header = [0u8; 56];
+        header[..4].copy_from_slice(&4u32.to_le_bytes());
+        header[8..16].copy_from_slice(&(note_at as u64).to_le_bytes());
+        header[32..40].copy_from_slice(&28u64.to_le_bytes());
+        assert_eq!(file.len(), 64 + 56 * count);
+        file.extend_from_slice(&header);
+        file[56..58].copy_from_slice(&((count + 1) as u16).to_le_bytes());
+        for word in [8u32, 4, decide::NOTE_ABI] {
+            file.extend_from_slice(&word.to_le_bytes());
+        }
+        file.extend_from_slice(&decide::NOTE_NAME);
+        file.extend_from_slice(&u32::from(hard).to_le_bytes());
+        file
+    }
+
+    #[test]
+    fn a_program_of_the_other_float_abi_or_none_is_refused_with_that_reason() {
+        let ours = decide::BUILT_HARD_FLOAT;
+        let needs = elf(ET_EXEC, &[(PT_INTERP, 20), (PT_DYNAMIC, 160)]);
+        let Plan::Refused(why) = plan(&noted(needs.clone(), !ours)) else { panic!() };
+        assert!(why.contains(if ours { "built soft float" } else { "built hard float" }), "{why}");
+        let Plan::Refused(why) = plan(&needs) else { panic!() };
+        assert!(why.contains("no note of its float ABI"), "{why}");
+        // Its own kind: only "not built yet", for now.
+        let Plan::Refused(why) = plan(&noted(needs, ours)) else { panic!() };
+        assert!(why.contains("not built yet"), "{why}");
+        // A trivial image is linked with nothing: no note needed.
+        assert!(matches!(plan(&elf(ET_EXEC, &[(PT_INTERP, 20)])), Plan::Image { .. }));
     }
 
     #[test]

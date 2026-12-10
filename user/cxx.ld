@@ -34,6 +34,12 @@ PHDRS
      * written out like this, even with -z stack-size; a big program's
      * build writes the size in afterwards (tools/build-llvm.py). */
     stack  PT_GNU_STACK FLAGS(6);
+    /* The ABI it was built for (libc/src/imaged.rs, ABI_NOTE): float
+     * values in general or floating-point registers. ELF has no field
+     * for it; imaged reads this before linking a program with
+     * libraries, and refuses the other kind (K216). Last, so that no
+     * header before it moves. */
+    note   PT_NOTE;
 }
 
 /* Between the segments: a new 4 KiB page - or, when the link defines
@@ -81,6 +87,9 @@ SECTIONS
         KEEP(*(.eh_frame))
         __eh_frame_end = .;
     } :rodata
+    /* KEEP: nothing refers to it; before /DISCARD/, which throws out
+     * every other note. */
+    .note.taaj : { KEEP(*(.note.taaj.abi)) } :rodata :note
 
     . = DEFINED(TAAJ_SEGMENT_SPACING) ? ALIGN(TAAJ_SEGMENT_SPACING) + (. & 0xFFF) : ALIGN(4K);
     .tdata : { *(.tdata .tdata.*) } :data :tls

@@ -22,6 +22,11 @@ PHDRS
      * loader finds its relocations (kernel64/src/elf.rs). Empty in a
      * program built for a fixed address. */
     dynamic PT_DYNAMIC;
+    /* The ABI it was built for (libc/src/imaged.rs, ABI_NOTE): float
+     * values in general or floating-point registers. ELF has no field
+     * for it; imaged reads this before linking a program with
+     * libraries, and refuses the other kind (K216). */
+    note   PT_NOTE;
 }
 
 /* Between the segments: a new 4 KiB page - or, when the link defines
@@ -66,6 +71,9 @@ SECTIONS
     .hash : { *(.hash) } :rodata
     .dynstr : { *(.dynstr) } :rodata
     .rela.dyn : { *(.rela.dyn) *(.rela.*) } :rodata
+    /* KEEP: nothing refers to it, and --gc-sections would throw it out;
+     * before /DISCARD/, which throws out every other note. */
+    .note.taaj : { KEEP(*(.note.taaj.abi)) } :rodata :note
 
     . = DEFINED(TAAJ_SEGMENT_SPACING) ? ALIGN(TAAJ_SEGMENT_SPACING) + (. & 0xFFF) : ALIGN(4K);
     .tdata : { *(.tdata .tdata.*) } :data :tls
