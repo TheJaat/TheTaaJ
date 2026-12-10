@@ -36,8 +36,12 @@ That function now records which CPU is stopping the system (`STOPPER`, its initi
 ## How it was checked
 
 - **Builds:** the ordinary kernel, and the `fault-ud` and `fault-init` kernels, build with no warnings.
-- **Boot tests: for the night** (the user's rule for the day: develop only, test at night). `crashstop64-test` was already under way when the rule was repeated, and its result is added here if it ends. The exact list for the night test, in this branch:
-  - `crashstop64-test` (new): fault-ud's and fault-init's last words through the firmware;
+- **Boot tests: for the night** (the user's rule for the day: develop only, test at night). `crashstop64-test` was already under way when the rule was repeated, and passed (KVM):
+  - `fault-ud`: `*** CPU EXCEPTION 6: invalid opcode`, then `these last words (759 bytes) are in the firmware's variable TaajCrash`. The next boot: `the last boot's crash record: 759 bytes, handed to the kernel and deleted`, `[crash] | *** CPU EXCEPTION 6: invalid opcode`, `[crash] |     on the CPU with APIC id 0`.
+  - `fault-init`: `*** THE SYSTEM HAS STOPPED: init exited with code 42`, then 297 bytes written. The next boot showed them from its first line.
+
+  The rest still runs tonight. The exact list for the night test, in this branch:
+  - `crashstop64-test`: again, as part of the whole;
   - `crashwords64-test`: the panic's (TheJat-WSL's), with `halt_forever`'s new call made after the panic handler's own, which must still write once;
   - `crashrec64-test`: the loader's hand-over and the kernel's `SetVariable`;
   - `fault64-test`: every fault kernel still stops and says so, `halt_forever` changed under them all;
