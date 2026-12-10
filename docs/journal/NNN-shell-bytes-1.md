@@ -8,7 +8,7 @@ TheJat-WSL's `sh-fixes-1` and `sh-fixes-2` gave the shell language's `System` tw
 - `write_bytes`, for output that need not be text (`printf '\303'`);
 - `capture_bytes`, for `$(...)` keeping a byte that is not UTF-8.
 
-Both default to the text calls, so a `System` that does not override them turns such a byte into U+FFFD. libc's `System` overrides them; the shell at the keyboard (`user/src/bin/shell.rs`, `Keyboard`) did not. So `printf '\303'; printf '\251\n'` typed at the prompt showed two U+FFFD, not é, and `$(printf '\377')` lost its byte there. The coordinator asked for both overrides on `sh-fixes-2` (mailbox 115's follow-ups).
+Both default to the text calls, so a `System` that does not override them turns such a byte into U+FFFD. libc's `System` overrides them; the shell at the keyboard (`user/src/bin/shell.rs`, `Keyboard`) did not. So `printf '\303'; printf '\251\n'` typed at the prompt showed two U+FFFD, not é, and `$(printf '\377')` lost its byte there. The coordinator asked for both overrides, on `sh-fixes-2`.
 
 ## What it is
 
