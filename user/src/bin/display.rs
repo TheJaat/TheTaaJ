@@ -635,6 +635,15 @@ impl Mouse {
     }
 }
 
+/// `text` cut to at most `max` bytes, at a character's edge.
+fn cut(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// The gestures' clock: milliseconds since the start.
 fn now_ms() -> u64 {
     taaj::monotonic_ns() / 1_000_000
@@ -1265,6 +1274,22 @@ impl Server {
     fn hush(&self) {
         if self.reader {
             self.speak("");
+        }
+    }
+
+    /// A window's own text (`Request::Say`), for the screen reader:
+    /// said once the display's words are said, never cutting them off
+    /// (K127). To the terminal, as `say`'s.
+    fn say_after(&self, text: &str) {
+        if !self.reader {
+            return;
+        }
+        let text = cut(text, gui::protocol::SAY_MAX);
+        if text.is_empty() {
+            return;
+        }
+        if let Some(client) = self.terminal.and_then(|id| self.client(id)) {
+            client.send(Event::SpeakAfter(text.as_bytes()));
         }
     }
 
@@ -2079,9 +2104,11 @@ impl Server {
             }
             // Text to say (K127): from the window with the focus only - one
             // behind it must not talk over the one being used.
+            // Said after the display's own words, never over them: the
+            // user hears where they are, then what is there.
             Some(Request::Say(text)) => {
                 if self.desktop.focus() == Some(id) {
-                    self.say(&String::from_utf8_lossy(text));
+                    self.say_after(&String::from_utf8_lossy(text));
                 }
             }
             Some(Request::Title(title)) => {

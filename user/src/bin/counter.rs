@@ -237,7 +237,7 @@ fn main() -> i64 {
                 counter.reader = on;
                 log!("screen reader {}", if on { "on" } else { "off" });
             }
-            Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::InputMethod(_) => {}
+            Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) => {}
         }
     }
 }

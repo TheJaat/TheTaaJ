@@ -162,6 +162,7 @@ const READER: u8 = 15;
 const SPEAK: u8 = 16;
 const LIGHT: u8 = 17;
 const INPUT_METHOD_ON: u8 = 18;
+const SPEAK_AFTER: u8 = 19;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -256,6 +257,12 @@ pub enum Event<'a> {
     /// window with the focus's `Request::Say` - and the terminal says
     /// it, its own text too only once the display has passed it back.
     Speak(&'a [u8]),
+    /// To the terminal only (K127): a window's own text for the voice
+    /// (the focused window's `Request::Say`), said once the display's
+    /// words (`Speak`) are said - it never cuts them off, and they drop
+    /// it if it still waits (`taaj::speaker::say_after`). At most
+    /// SAY_MAX bytes, never empty.
+    SpeakAfter(&'a [u8]),
 }
 
 impl<'a> Event<'a> {
@@ -340,6 +347,13 @@ impl<'a> Event<'a> {
                 writer.byte(SPEAK)?;
                 writer.bytes(text)?;
             }
+            Event::SpeakAfter(text) => {
+                if text.is_empty() || text.len() > SAY_MAX {
+                    return None;
+                }
+                writer.byte(SPEAK_AFTER)?;
+                writer.bytes(text)?;
+            }
         }
         Some(writer.length)
     }
@@ -380,6 +394,7 @@ impl<'a> Event<'a> {
             (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
             (INPUT_METHOD_ON, 1) if rest[0] <= 1 => Some(Event::InputMethod(rest[0] == 1)),
             (SPEAK, 0..=SAY_MAX) => Some(Event::Speak(rest)),
+            (SPEAK_AFTER, 1..=SAY_MAX) => Some(Event::SpeakAfter(rest)),
             (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             (RESIZE, 8) => Some(Event::Resize {
                 width: u32::from_le_bytes(rest[0..4].try_into().ok()?),
@@ -710,6 +725,14 @@ mod tests {
             assert_eq!(Event::decode(&out[..n]), Some(Event::Speak(text)));
         }
         assert_eq!(Event::Speak(&[b'a'; SAY_MAX + 1]).encode(&mut out), None);
+        // A window's text, after the display's words: never empty (a
+        // hush is the display's alone).
+        let n = Event::SpeakAfter(b"line 3").encode(&mut out).unwrap();
+        assert_eq!(out[0], SPEAK_AFTER);
+        assert_eq!(Event::decode(&out[..n]), Some(Event::SpeakAfter(b"line 3")));
+        assert_eq!(Event::SpeakAfter(b"").encode(&mut out), None);
+        assert_eq!(Event::decode(&[SPEAK_AFTER]), None);
+        assert_eq!(Event::SpeakAfter(&[b'a'; SAY_MAX + 1]).encode(&mut out), None);
     }
 
     #[test]

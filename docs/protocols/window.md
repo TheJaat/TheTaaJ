@@ -362,3 +362,12 @@ Server to program, to the input method's window only: kind 18, the input method 
 | 0 | kind | u8 |
 | 1 | on | u8 |
 
+## SpeakAfter (a reply)
+
+Server to program, to the terminal only: kind 19 (SPEAK_AFTER), the focused window's own text for the screen reader's voice, 1 to SAY_MAX bytes - said once the display's words (Speak) are said, never cutting them off (K127).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | text | bytes |
+

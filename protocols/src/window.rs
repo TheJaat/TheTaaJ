@@ -1094,6 +1094,33 @@ impl InputMethodOn {
     }
 }
 
+/// Server to program, to the terminal only: kind 19 (SPEAK_AFTER), the focused window's own text for the screen reader's voice, 1 to SAY_MAX bytes - said once the display's words (Speak) are said, never cutting them off (K127).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeakAfter<'a> {
+    pub kind: u8,
+    pub text: &'a [u8],
+}
+
+impl<'a> SpeakAfter<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_bytes(out, &mut at, self.text)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let text = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(SpeakAfter { kind, text })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -1298,5 +1325,8 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(InputMethodOn::decode(&out[..n]), Some(sent));
         assert_eq!(InputMethodOn::decode(&out[..n + 1]), None);
+        let sent = SpeakAfter { kind: 7, text: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(SpeakAfter::decode(&out[..n]), Some(sent));
     }
 }
