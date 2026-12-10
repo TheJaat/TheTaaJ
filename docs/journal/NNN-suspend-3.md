@@ -2,7 +2,7 @@
 
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10, Track C. Stacked on `power-events-1` (K159's `power.watch`, which this builds on). TheKernel: branch `suspend-3` on power-events-1's `358b0d4` (abi's constants and the suspend test).*
 
-**Merges only after TheJat-WSL's yes (mailbox 87).** It adds two more requests to power's protocol, whose lock lines in `idl/abi.lock` are theirs. It stacks on power-events-1 (TheJat-WSL's yes to that one's protocol lines: mailbox 16; its shell.service line asked in 87).
+**TheJat-WSL's yes: mailbox 18** (their answer to 87). It covers the two new requests on power's protocol (`Hold 10`, `Ready 11`), their lock lines in `idl/abi.lock`, the generated files and the protocol test. It stacks on power-events-1, whose protocol lines they said yes to in mailbox 16 and whose shell.service line in mailbox 18.
 
 ## Why
 
@@ -61,7 +61,7 @@ None found while writing it. One hazard was designed out before it could happen:
 
 ## What is still missing
 
-- **No holder yet among the services:** the file service (TheJat-WSL's) flushing its write-back before S3 is the obvious first. It needs `uses power.watch` in its service file, `taaj::power_hold`, and a flush on the event. Theirs to add, if they want it; mailbox 87 offers it.
+- **No holder yet among the services:** the file service (TheJat-WSL's) flushing its write-back before S3 is the obvious first. It needs `uses power.watch` in its service file, `taaj::power_hold`, and a flush on the event. Theirs to add: they will, after these branches merge (mailbox 18).
 - **After the wake** nobody is waited for: "back" is told, and programs act on it as they like.
 - **The 2 s is fixed** (abi). A setting could make it longer for a machine whose disks are slow to flush.
 
