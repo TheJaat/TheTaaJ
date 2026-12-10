@@ -20,12 +20,14 @@ pub struct Given {
     pub output: Option<Handle>,
     pub input: Option<Handle>,
     pub error: Option<Handle>,
-    /// The output is the screen (`startup::SCREEN`): the program then
-    /// writes its output as display text, as the screen takes it, and
-    /// not as a stream. A starter that hands on its own output says
-    /// so when its own is the screen (`Given::inherited`): without it,
-    /// the program's stream messages went to the display, which takes
-    /// only text, and everything it printed was lost (start-stdout-1).
+    /// The output is the screen (`startup::SCREEN`). A program writes
+    /// to the screen as it would to any stream (the same message), but
+    /// copies what it shows there to the kernel's log - which the
+    /// serial line shows, and every boot test reads - and gives up on a
+    /// screen that has stopped instead of waiting. A starter that hands
+    /// on its own output says so when its own is the screen
+    /// (`Given::inherited`): without it, what the program printed
+    /// reached the screen and never the log (start-stdout-1).
     pub screen: bool,
     /// Not to pass on the right to write the kernel's log (K111), which
     /// the program is otherwise given if this one has it.
