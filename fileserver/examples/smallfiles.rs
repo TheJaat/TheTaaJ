@@ -32,7 +32,7 @@ use taajfs::format::{Block, BLOCK_SIZE};
 
 /// The volume: 256 MiB, as smallfiles-test's disk.
 const BLOCKS: u32 = 65536;
-/// fs's smallest cache (on a machine of 512 MiB it has about 3300
+/// fs's smallest cache (on a machine of 512 MiB it has about 3800
 /// blocks: smallfiles-2). The smallest shows what a miss costs.
 const CACHE_BLOCKS: usize = 256;
 

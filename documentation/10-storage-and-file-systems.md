@@ -196,7 +196,7 @@ cd taajfs && cargo test cache
 
 The cache tests check that a second read does not reach the device, that the least recently used block is evicted, that held writes are written in runs at a flush, and a power cut at every request through a small cache (entry 322).
 
-On TheTaaJ, the fs ready line at boot names the cache: `[fs] ready: TaajFS on the disk, N of M blocks free; a cache of C blocks; mounted in X ms`. C is a thirty-second of the memory the service may use, from 256 blocks (1 MiB) to 4096 (16 MiB): about 3300 on a 512 MiB machine (entry NNN, smallfiles-2, which found that 256 blocks could not hold a thousand files' inodes). The pattern `\[fs\] ready: TaajFS on the disk` is in the Makefile's `EXPECT_FILES`.
+On TheTaaJ, the fs ready line at boot names the cache: `[fs] ready: TaajFS on the disk, N of M blocks free; a cache of C blocks; mounted in X ms`. C is a thirty-second of the memory the service may use, from 256 blocks (1 MiB) to 4096 (16 MiB): about 3800 on a 512 MiB machine (entry NNN, smallfiles-2, which found that 256 blocks could not hold a thousand files' inodes). The pattern `\[fs\] ready: TaajFS on the disk` is in the Makefile's `EXPECT_FILES`.
 
 ### Read more
 
