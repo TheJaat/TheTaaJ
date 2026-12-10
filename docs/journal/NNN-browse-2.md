@@ -77,6 +77,12 @@ K235's next step for `browse` (browse-1 read HTML with no CSS and showed a pictu
    - **Fix:** the step waits for the page's title, which only the line after drawing has, then a monitor command's 0.2 s.
    - **Proof:** written before any boot; see Testing.
 
+3. **gui-test expected the JPEG's size as height by width.**
+   - **Evidence:** the full run on ime-2's top: gui64-test said "browse did not decode the look page's JPEG". The log had `[browse] picture /www/look/photo.jpg: 37x29`, and the page said `2 picture(s)`.
+   - **Cause:** the check was written as 29x37. The file is 37 wide and 29 high (its SOF0 header, and `file`), and browse logs width by height, as it does for tile.png (64x32). The decoder was right.
+   - **Fix:** the check expects 37x29, with a comment.
+   - **Proof:** the rest of gui-test's checks, the screendump's colours among them, passed against that same log. gui64-test passes on the stack (see Testing).
+
 ## Limits
 
 - **No inherited CSS but colour, weight and size**, as CSS's inherited properties are. Backgrounds are on blocks only: an inline element's background is read and not drawn.
