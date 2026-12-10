@@ -278,6 +278,9 @@ pub struct Editor {
     /// Shift held, as the window was last told (`set_modifiers`): the
     /// moves then select.
     shift: bool,
+    /// Control held (edit-6): the arrows, Backspace and Delete then go
+    /// by words.
+    control: bool,
     undo: Vec<Change>,
     redo: Vec<Change>,
     /// How many changes the undo list held when the text was last as
@@ -328,6 +331,7 @@ impl Editor {
             message: String::new(),
             anchor: None,
             shift: false,
+            control: false,
             undo: Vec::new(),
             redo: Vec::new(),
             saved_at: Some(0),
@@ -538,6 +542,7 @@ impl Editor {
     /// the window is told of: with Shift, the moves select.
     pub fn set_modifiers(&mut self, modifiers: u8) {
         self.shift = modifiers & crate::protocol::SHIFT != 0;
+        self.control = modifiers & crate::protocol::CONTROL != 0;
     }
 
     /// The next byte from the keyboard.
@@ -668,6 +673,24 @@ impl Editor {
                 text.extend_from_slice(&line[..blanks]);
                 self.put(&text, joined);
             }
+            // A word back (edit-6), or the line joined at its start.
+            Key::Backspace if self.control && self.selection().is_none() && self.column > 0 => {
+                let from = word_before(&self.lines[self.row], self.column);
+                self.remove((self.row, from), (self.row, self.column), false);
+            }
+            // A word forward (edit-6), or the next line joined at the end.
+            Key::Delete if self.control && self.selection().is_none() && self.column < self.lines[self.row].len() => {
+                let to = word_after(&self.lines[self.row], self.column);
+                self.remove((self.row, self.column), (self.row, to), false);
+            }
+            // In the indentation (edit-6): a stop forward, as far as the
+            // spaces go - what Backspace does back (edit-5).
+            Key::Delete if self.selection().is_none() && self.lines[self.row][..self.column].iter().all(|&c| c == ' ') && self.lines[self.row].get(self.column) == Some(&' ') => {
+                let line = &self.lines[self.row];
+                let spaces = line[self.column..].iter().take_while(|&&c| c == ' ').count();
+                let gone = spaces.min(TAB - self.column % TAB);
+                self.remove((self.row, self.column), (self.row, self.column + gone), false);
+            }
             Key::Backspace => {
                 if self.selection().is_some() {
                     self.delete_selection();
@@ -694,6 +717,11 @@ impl Editor {
                     self.remove((self.row, self.column), (self.row + 1, 0), false);
                 }
             }
+            // By words (edit-6): to the start of this word or the one
+            // before; at a line's start, the end of the line above.
+            Key::Left if self.control && self.column > 0 => self.column = word_before(&self.lines[self.row], self.column),
+            // To the end of this word or the next.
+            Key::Right if self.control && self.column < self.lines[self.row].len() => self.column = word_after(&self.lines[self.row], self.column),
             Key::Left => {
                 if self.column > 0 {
                     self.column = cluster_before(&self.lines[self.row], self.column);
@@ -1600,6 +1628,54 @@ fn cluster_before(line: &[char], at: usize) -> usize {
 }
 
 /// Where the cluster at place `at` ends.
+/// What a character is to the word keys (edit-6): a blank, a word's
+/// (a letter, a digit, '_'), or anything else - a run of punctuation is
+/// a word of its own, as in other editors.
+fn word_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+/// Where Ctrl+Left goes from `at` (edit-6): back over blanks, then over
+/// the run of one class before them - cluster by cluster, a cluster
+/// being what its first character is, so an accent never parts from its
+/// letter.
+fn word_before(line: &[char], at: usize) -> usize {
+    let class_before = |at: usize| word_class(line[cluster_before(line, at)]);
+    let mut at = at;
+    while at > 0 && class_before(at) == 0 {
+        at = cluster_before(line, at);
+    }
+    if at > 0 {
+        let class = class_before(at);
+        while at > 0 && class_before(at) == class {
+            at = cluster_before(line, at);
+        }
+    }
+    at
+}
+
+/// Where Ctrl+Right goes from `at` (edit-6): over blanks, then to the
+/// end of the run of one class after them, cluster by cluster.
+fn word_after(line: &[char], at: usize) -> usize {
+    let mut at = at;
+    while at < line.len() && word_class(line[at]) == 0 {
+        at = cluster_after(line, at);
+    }
+    if at < line.len() {
+        let class = word_class(line[at]);
+        while at < line.len() && word_class(line[at]) == class {
+            at = cluster_after(line, at);
+        }
+    }
+    at
+}
+
 fn cluster_after(line: &[char], at: usize) -> usize {
     if plain(line) || at >= line.len() {
         return (at + 1).min(line.len());
@@ -2492,6 +2568,85 @@ mod tests {
         assert_eq!(e.selection(), Some(((0, 0), (2, 0))));
         e.command(Key::Tab);
         assert_eq!(e.text(), "    a\n    b\nc");
+    }
+
+    #[test]
+    fn control_moves_and_deletes_by_words() {
+        // edit-6.
+        use crate::protocol::{CONTROL, SHIFT};
+        let mut e = editor("let x_1 = foo(bar);\nnext");
+        e.set_modifiers(CONTROL);
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (0, 3), "the end of `let`");
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (0, 7), "x_1 is one word");
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (0, 9), "`=` a word of its own");
+        e.command(Key::Right);
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (0, 14), "`foo` then `(`");
+        e.command(Key::End);
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (1, 0), "past the end: the next line");
+        e.command(Key::Left);
+        assert_eq!(e.cursor(), (0, 19), "and back");
+        e.command(Key::Left);
+        assert_eq!(e.cursor(), (0, 17), "`);` back");
+        e.command(Key::Left);
+        assert_eq!(e.cursor(), (0, 14), "`bar`");
+        // With Shift: a word selected.
+        e.set_modifiers(CONTROL | SHIFT);
+        e.command(Key::Left);
+        e.set_modifiers(0);
+        assert_eq!(e.selection(), Some(((0, 13), (0, 14))));
+        e.cancel();
+        // Ctrl+Backspace and Ctrl+Delete: a word, one undo each.
+        let mut e = editor("one two three");
+        e.command(Key::End);
+        e.set_modifiers(CONTROL);
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "one two ");
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "one ");
+        e.command(Key::Home);
+        e.command(Key::Delete);
+        assert_eq!(e.text(), " ");
+        e.set_modifiers(0);
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "one ");
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "one two ");
+        // At a line's ends: the lines joined, as without Control.
+        let mut e = editor("ab\ncd");
+        e.command(Key::Down);
+        e.set_modifiers(CONTROL);
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "abcd");
+        // Accents stay with their letters: "café" one word, decomposed.
+        let mut e = editor("cafe\u{301} x");
+        e.set_modifiers(CONTROL);
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (0, 5));
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), " x");
+        let mut e = editor("ε\u{301}ναι, δύο");
+        e.set_modifiers(CONTROL);
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (0, 5), "a Greek word, its accent kept");
+        // Delete in the indentation: a stop forward.
+        let mut e = editor("      x");
+        e.command(Key::Delete);
+        assert_eq!(e.text(), "  x");
+        e.command(Key::Delete);
+        assert_eq!(e.text(), "x");
+        let mut e = editor("      x");
+        e.command(Key::Right);
+        e.command(Key::Delete);
+        assert_eq!(e.text(), "   x", "from column 1 to the stop at 4: three");
+        let mut e = editor("a   b");
+        e.command(Key::Right);
+        e.command(Key::Delete);
+        assert_eq!(e.text(), "a  b", "after text: one character");
     }
 
     #[test]
