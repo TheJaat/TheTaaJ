@@ -1,6 +1,6 @@
 # The `history` command (shell-17)
 
-*MaK-WSL/desktop (Track B), 2026-12-11, in the night of development only (the user: no night test). Stacked on `edit-5` (by merge, never rebased). It changes `lineedit` (the listing and the clearing), the shell's own commands (`user/src/bin/shell.rs`, not the language: `sh.rs` is TheJat-WSL's) and `docs/using-taaj.md`. Searched first: no history command on any branch.*
+*MaK-WSL/desktop (Track B), 2026-12-11, in the night of development only (the user: no night test). Stacked on `edit-5` (by merge, never rebased). It changes `lineedit` (the listing and the clearing), TheKernel's `power-test.sh` (a boot check of `history -c`), the shell's own commands (`user/src/bin/shell.rs`, not the language: `sh.rs` is TheJat-WSL's) and `docs/using-taaj.md`. Searched first: no history command on any branch.*
 
 ## Why
 
@@ -31,16 +31,22 @@ None found.
   - an escape sequence and a C1 control shown as `?`;
   - after the clear: nothing listed, Up finds nothing, nothing left to save.
 - `shell` built for x86_64 and AArch64, with no warnings.
-- **Boot tests: for the night:** `power-test` (the history file is still saved at poweroff), `shell64-test`.
+- **A boot check, written now and run on the next test night:** `power-test.sh`'s pc-off machine (the one booted with a kept test disk) does four things first:
+  - it writes `/.sh_history` holding `typed-by-mistake`, as an earlier session would have left it;
+  - it types `history -c`;
+  - then the existing steps run, ending in `poweroff`;
+  - afterwards the script checks that the shell said `history: forgotten, and the file removed`, and that the `.sh_history` read from the disk holds neither `typed-by-mistake` nor `history -c`.
+
+  The existing check that `write saved before-off` is in the history still holds: the line was typed after the clear. (`bash -n` passes; not booted tonight.)
+- **Boot tests: for the night:** `power-test` (the new check above), `shell64-test`.
 
 ## Not done
 
-- A boot check that `history -c` removes the file on the disk. `power-test.sh` (TheKernel) reads `.sh_history` from the disk after poweroff and could check it gone after `history -c`. That is a kernel-script change, left for a step with a boot.
 - Overwriting the removed file's blocks on the disk is TaajFS's work (TheJat-WSL's lane), not the shell's.
 
 ## For the coordinator
 
-- Merge after `edit-5`. No TheKernel commit.
+- Merge after `edit-5`. TheKernel: `shell-17` (9fe0af0), on `edit-4`'s 9500a88.
 
 ## Testing note
 
@@ -52,4 +58,11 @@ Copied from this entry's "How I checked it" above, so that `docs/testing-notes.m
   - an escape sequence and a C1 control shown as `?`;
   - after the clear: nothing listed, Up finds nothing, nothing left to save.
 - `shell` built for x86_64 and AArch64, with no warnings.
-- **Boot tests: for the night:** `power-test` (the history file is still saved at poweroff), `shell64-test`.
+- **A boot check, written now and run on the next test night:** `power-test.sh`'s pc-off machine (the one booted with a kept test disk) does four things first:
+  - it writes `/.sh_history` holding `typed-by-mistake`, as an earlier session would have left it;
+  - it types `history -c`;
+  - then the existing steps run, ending in `poweroff`;
+  - afterwards the script checks that the shell said `history: forgotten, and the file removed`, and that the `.sh_history` read from the disk holds neither `typed-by-mistake` nor `history -c`.
+
+  The existing check that `write saved before-off` is in the history still holds: the line was typed after the clear. (`bash -n` passes; not booted tonight.)
+- **Boot tests: for the night:** `power-test` (the new check above), `shell64-test`.
