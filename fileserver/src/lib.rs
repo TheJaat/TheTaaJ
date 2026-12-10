@@ -547,11 +547,12 @@ pub mod protocol {
         NotSupported = 20,
         /// A lock another channel holds is in the way, and the request
         /// said not to wait (FLOCK, LOCK). C's EAGAIN (EWOULDBLOCK).
-        /// (25: after version 2's 21-24.)
-        WouldBlock = 25,
+        /// (26: after 21-25, which version 2's branches took - 23 Quota,
+        /// 24 OldProtocol, 25 NameTooLong.)
+        WouldBlock = 26,
         /// Waiting for the lock would never end: what holds it waits,
         /// in the end, for this channel (`locks`). C's EDEADLK.
-        Deadlock = 26,
+        Deadlock = 27,
     }
 
     impl Status {
@@ -577,8 +578,8 @@ pub mod protocol {
                 18 => Status::NotPermitted,
                 19 => Status::NoAttribute,
                 20 => Status::NotSupported,
-                25 => Status::WouldBlock,
-                26 => Status::Deadlock,
+                26 => Status::WouldBlock,
+                27 => Status::Deadlock,
                 _ => Status::BadRequest,
             }
         }

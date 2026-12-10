@@ -485,7 +485,7 @@ static inline size_t files_attr_remove_encode(unsigned char *out, size_t room, c
     return at;
 }
 
-/* flock's lock of the whole of what this channel has open, held by the channel (locks-1): `number` 1 shared or 2 exclusive, + 4 not to wait; or 8 to let go. Ok when held; WouldBlock (25) when another's is in the way and it may not wait; Deadlock (26) when waiting would never end. Otherwise the answer waits until the lock can be had. Let go when the channel closes. (105: after every number version 2 uses.) Handles: answer. Its length, or 0 if it does not fit. */
+/* flock's lock of the whole of what this channel has open, held by the channel (locks-1): `number` 1 shared or 2 exclusive, + 4 not to wait; or 8 to let go. Ok when held; WouldBlock (26) when another's is in the way and it may not wait; Deadlock (27) when waiting would never end. Otherwise the answer waits until the lock can be had. Let go when the channel closes. (105: after every number version 2 uses.) Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_flock_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
@@ -515,7 +515,7 @@ static inline size_t files_lock_encode(unsigned char *out, size_t room, const vo
     return at;
 }
 
-/* What most requests are answered: a Status (0 Ok ... 20 NotSupported, 25 WouldBlock, 26 Deadlock), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
+/* What most requests are answered: a Status (0 Ok ... 20 NotSupported, then version 2's 21-25, 26 WouldBlock, 27 Deadlock), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t files_answer_encode(unsigned char *out, size_t room, uint8_t status, const void *payload, size_t payload_length)
 {
     size_t at = 0;

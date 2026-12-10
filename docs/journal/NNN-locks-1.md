@@ -25,8 +25,8 @@ TheTaaJ kept no locks between programs. `flock` and fcntl's F_SETLK failed with 
 - **Let go when that channel closes**: its last descriptor closed, the program ended, or it crashed. A request on the root's channels, which everybody shares, is refused.
 - **Waiting** (flock without LOCK_NB, F_SETLKW): the service keeps the waiter's reply channel and answers when the lock can be had. Each time a lock is let go, the waiters are looked at in the order they came.
 - **Deadlock** (EDEADLK): before a request waits, the owners in its way are followed (what each waits for, and what is in the way of that). If that leads back to the one asking, it is refused. Cycles of any length within one file service are found, across files and across both families. A cycle through two services (a lock on /tmp and one on the disk) is not.
-- **New statuses**: WouldBlock (25, EAGAIN) and Deadlock (26, EDEADLK).
-- **Numbers**: requests 105 and 106, statuses 25 and 26, after every number in use on any branch (version 2's requests 65-104 and statuses 21-24 among them).
+- **New statuses**: WouldBlock (26, EAGAIN) and Deadlock (27, EDEADLK).
+- **Numbers**: requests 105 and 106, statuses 26 and 27, after every number in use on any branch (version 2's requests 65-104 and statuses 21-25: 23 Quota, 24 OldProtocol, 25 NameTooLong).
 
 **The client** (`taaj::files`): `File::flock` and `File::lock`, and `flock_on`/`lock_on` on a channel. A request that may wait waits for ever (`abi::wait::FOREVER`). It ends only when answered, or when the service is gone (PeerClosed).
 

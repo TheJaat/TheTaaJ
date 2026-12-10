@@ -396,7 +396,7 @@ Handles, in order: answer.
 
 ## Flock (request 105)
 
-flock's lock of the whole of what this channel has open, held by the channel (locks-1): `number` 1 shared or 2 exclusive, + 4 not to wait; or 8 to let go. Ok when held; WouldBlock (25) when another's is in the way and it may not wait; Deadlock (26) when waiting would never end. Otherwise the answer waits until the lock can be had. Let go when the channel closes. (105: after every number version 2 uses.)
+flock's lock of the whole of what this channel has open, held by the channel (locks-1): `number` 1 shared or 2 exclusive, + 4 not to wait; or 8 to let go. Ok when held; WouldBlock (26) when another's is in the way and it may not wait; Deadlock (27) when waiting would never end. Otherwise the answer waits until the lock can be had. Let go when the channel closes. (105: after every number version 2 uses.)
 
 | Byte | Field | Type |
 |---|---|---|
@@ -422,7 +422,7 @@ Handles, in order: answer.
 
 ## Answer (a reply)
 
-What most requests are answered: a Status (0 Ok ... 20 NotSupported, 25 WouldBlock, 26 Deadlock), then what the request says.
+What most requests are answered: a Status (0 Ok ... 20 NotSupported, then version 2's 21-25, 26 WouldBlock, 27 Deadlock), then what the request says.
 
 | Byte | Field | Type |
 |---|---|---|
