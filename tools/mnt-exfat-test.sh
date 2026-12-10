@@ -1,37 +1,44 @@
 #!/bin/sh
 # mnt-exfat-test.sh - /mnt on exFAT (TheTaaJ J119): an exFAT volume made
-# on this host, on a second disk, read by the machine's programs - and
-# not written: every change is refused, and the disk is byte for byte
-# as it was made. The step after kernel64/scripts/mnt-test.sh's FAT
-# boots, in mnt64-test and aarch64-mnt-test.
+# on this host, on a second disk, read and written by the machine's
+# programs, then held here to fsck.exfat and read back; and one left
+# dirty, which mnt must serve read only. The step after
+# kernel64/scripts/mnt-test.sh's FAT boots, in mnt64-test and
+# aarch64-mnt-test.
 #
-#   usage: mnt-exfat-test.sh ARCH IMAGE DISK LOG EXFATMAKE SCRIPTS
+#   usage: mnt-exfat-test.sh ARCH IMAGE DISK LOG EXFATMAKE SCRIPTS FATTOOL
 #
 # ARCH, IMAGE, DISK and LOG as mnt-test.sh's; EXFATMAKE the fat crate's
 # examples/exfatmake (the volume is made by the crate's own builder, so
-# nothing from exfatprogs is needed - though with fsck.exfat on the PATH
-# the volume is held to it first); SCRIPTS kernel64/scripts, for
-# qemu-boot.sh and aarch64-boot.sh.
+# making it needs nothing from exfatprogs); SCRIPTS kernel64/scripts, for
+# qemu-boot.sh and aarch64-boot.sh; FATTOOL the crate's examples/fattool,
+# which reads the volume back here.
 #
 # Two boots, the system disk as for every test and a second disk:
 #
-#   1. a disk that is one exFAT volume throughout (as a stick is made),
-#      on virtio;
-#   2. a disk with an MBR and an exFAT partition (type 0x07) at 1 MiB,
-#      on NVMe (on AArch64, virtio over PCIe, as mnt-test.sh's).
+#   1. the volume as the whole disk, on virtio. Typed at the shell:
 #
-# Typed at the machine's shell, each time:
+#        ls /mnt                               what exfatmake put there
+#        cat /mnt/hello.txt                    read
+#        wc /mnt/big.txt                       78000 bytes, clusters apart
+#        write /mnt/made.txt written by taaj   a file made
+#        mkdir /mnt/made                       a directory made
+#        cp /mnt/hello.txt /mnt/made/copy.txt  a file copied into it
+#        cp /mnt/big.txt /mnt/made/big.txt     78000 bytes written
+#        mv /mnt/dir/note.txt /mnt/made/note.txt     moved across directories
+#        mv /mnt/alongername.text /mnt/renamed.text  renamed in place
+#        rm /mnt/straight.txt                  removed
+#        ls /mnt/made
 #
-#   ls /mnt                              what exfatmake put there
-#   cat /mnt/hello.txt                   read
-#   cat /mnt/alongername.text            a long name
-#   cat /mnt/dir/note.txt                in a subdirectory
-#   wc /mnt/big.txt                      78000 bytes, its clusters apart
-#   wc /mnt/straight.txt                 the same, with no table chain
-#   write /mnt/made.txt by taaj          refused: read-only
-#   mkdir /mnt/made                      refused
-#   rm /mnt/hello.txt                    refused
-#   ls /mnt/dir
+#      Then here: fsck.exfat finds the volume clean (if it is installed;
+#      else the reader's own checks only), its dirty flag is clear, and
+#      each file reads back as written;
+#
+#   2. the volume with its dirty flag set (as a stick pulled out while it
+#      was written leaves it), in an MBR partition (type 0x07) at 1 MiB,
+#      on NVMe (on AArch64, virtio over PCIe): mnt must say it is read
+#      only and why, read it, refuse a write - and the disk be byte for
+#      byte as it was.
 
 set -u
 ARCH=$1
@@ -40,6 +47,7 @@ DISK=$3
 LOG=$4
 EXFATMAKE=$5
 HERE=$6
+FATTOOL=$7
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -50,66 +58,101 @@ keys() {
     echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g' -e 's/\./dot/g' -e 's/\//slash/g'
 }
 
-KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'cat /mnt/alongername.text') ret ~ \
-$(keys 'cat /mnt/dir/note.txt') ret ~ $(keys 'wc /mnt/big.txt') ret ~ $(keys 'wc /mnt/straight.txt') ret ~ \
-$(keys 'write /mnt/made.txt by taaj') ret ~ $(keys 'mkdir /mnt/made') ret ~ $(keys 'rm /mnt/hello.txt') ret ~ \
-$(keys 'ls /mnt/dir') ret ~"
+WRITTEN_KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'wc /mnt/big.txt') ret ~ \
+$(keys 'write /mnt/made.txt written by taaj') ret ~ $(keys 'mkdir /mnt/made') ret ~ \
+$(keys 'cp /mnt/hello.txt /mnt/made/copy.txt') ret ~ $(keys 'cp /mnt/big.txt /mnt/made/big.txt') ret ~ \
+$(keys 'mv /mnt/dir/note.txt /mnt/made/note.txt') ret ~ $(keys 'mv /mnt/alongername.text /mnt/renamed.text') ret ~ \
+$(keys 'rm /mnt/straight.txt') ret ~ $(keys 'ls /mnt/made') ret ~"
+
+DIRTY_KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'write /mnt/made.txt by taaj') ret ~ \
+$(keys 'rm /mnt/hello.txt') ret ~"
+
+FSCK=$(command -v fsck.exfat || true)
+[ -n "$FSCK" ] || [ ! -x /usr/sbin/fsck.exfat ] || FSCK=/usr/sbin/fsck.exfat
 
 "$EXFATMAKE" "$LOG.volume.img" || fail "exfatmake could not make the volume"
-if command -v fsck.exfat > /dev/null 2>&1; then
-    fsck.exfat -n "$LOG.volume.img" > "$LOG.fsck" 2>&1 || { cat "$LOG.fsck"; fail "fsck.exfat finds exfatmake's volume damaged"; }
+if [ -n "$FSCK" ]; then
+    "$FSCK" -n "$LOG.volume.img" > "$LOG.fsck" 2>&1 || { cat "$LOG.fsck"; fail "fsck.exfat finds exfatmake's volume damaged"; }
     echo "mnt-exfat: fsck.exfat finds exfatmake's volume clean"
 else
-    echo "mnt-exfat: no fsck.exfat here: exfatmake's volume is not held to it (exfat-check does that)"
+    echo "mnt-exfat: no fsck.exfat here (sudo apt install exfatprogs): the volumes are not held to it"
 fi
+"$FATTOOL" "$LOG.volume.img" exfat cat big.txt > "$LOG.big" || fail "fattool cannot read exfatmake's big.txt"
 
-# boot WHAT DEVICE FILE START: one boot with FILE as the second disk on
-# DEVICE, its exFAT volume at sector START; then FILE checked against
-# what it was.
+# boot WHAT DEVICE FILE KEYS: one boot with FILE as the second disk on
+# DEVICE, KEYS typed.
 boot() {
-    what=$1 device=$2 file=$3 start=$4 log="$LOG.$1"
-    cp "$file" "$file.before"
+    what=$1 device=$2 file=$3 typed=$4 log="$LOG.$1"
     echo "Booting $ARCH with $what on a second disk (log: $log)..."
     if [ "$ARCH" = aarch64 ]; then
-        KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$file,format=raw,if=none,id=m0 -device $device,drive=m0" \
+        KEYS="$typed" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$file,format=raw,if=none,id=m0 -device $device,drive=m0" \
             "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 90
     else
-        DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-drive file=$file,format=raw,if=none,id=m0 -device $device,drive=m0" \
+        DISK="$DISK" SMP=1 KEYS="$typed" QEMU_ARGS="-drive file=$file,format=raw,if=none,id=m0 -device $device,drive=m0" \
             "$HERE/qemu-boot.sh" "$IMAGE" "$log" 60
     fi
-    said() {
-        grep -aEq "$1" "$log" || fail "$what: $2"
-    }
-    said "\[mnt\] ready: install\.disk's exFAT at sectors $start to [0-9]+, [0-9]+ of 8192 KiB free, at /mnt, read only" "mnt did not find the exFAT volume"
-    said ' hello\.txt.?$' "ls /mnt did not list hello.txt"
-    said ' alongername\.text.?$' "ls /mnt did not list the long name"
-    said ' straight\.txt.?$' "ls /mnt did not list straight.txt"
-    said '^hello from the host' "cat did not read hello.txt"
-    said '^a name longer than eight and three' "cat did not read the file with a long name"
-    said '^a note in a directory' "cat did not read dir/note.txt"
-    said '/mnt/big\.txt: 3000 lines, 18000 words, 78000 bytes' "wc did not count big.txt (clusters apart) right"
-    said '/mnt/straight\.txt: 3000 lines, 18000 words, 78000 bytes' "wc did not count straight.txt (no chain) right"
-    said 'made\.txt: the files are read-only here' "write was not refused as read-only"
-    said 'mkdir: /mnt/made: the files are read-only here' "mkdir was not refused as read-only"
-    said 'rm: /mnt/hello\.txt: the files are read-only here' "rm was not refused as read-only"
-    said ' note\.txt.?$' "ls /mnt/dir did not list note.txt"
-    cmp -s "$file" "$file.before" || fail "$what: the disk was changed - nothing may be written"
-    rm -f "$file.before"
-    echo "mnt-exfat: $what: read, every change refused, the disk unchanged"
 }
 
-# 1: one exFAT volume, the whole disk.
-cp "$LOG.volume.img" "$LOG.whole.img"
+said() {
+    grep -aEq "$1" "$log" || fail "$what: $2"
+}
+
+# Byte 106 of the boot sector at SECTOR: the volume's flags; 2 is
+# VolumeDirty.
+flags() {
+    od -An -tu1 -j $(($2 * 512 + 106)) -N1 "$1" | tr -d ' '
+}
+
+read_back() {
+    "$FATTOOL" "$image" exfat cat "$1" 2>/dev/null
+}
+
+# 1: written, the whole disk.
 if [ "$ARCH" = aarch64 ]; then WHOLE_DEVICE=virtio-blk-pci PARTED_DEVICE=virtio-blk-pci; else WHOLE_DEVICE=virtio-blk-pci PARTED_DEVICE="nvme,serial=taajexfat"; fi
-boot whole $WHOLE_DEVICE "$LOG.whole.img" 0
+image="$LOG.whole.img"
+cp "$LOG.volume.img" "$image"
+boot whole "$WHOLE_DEVICE" "$image" "$WRITTEN_KEYS"
+said "\[mnt\] ready: install\.disk's exFAT at sectors 0 to [0-9]+, [0-9]+ of 8192 KiB free, at /mnt.?$" "mnt did not mount the exFAT volume"
+grep -aq "exFAT volume is read only" "$log" && fail "$what: mnt mounted the volume read only"
+said ' hello\.txt.?$' "ls /mnt did not list hello.txt"
+said '^hello from the host' "cat did not read hello.txt"
+said '/mnt/big\.txt: 3000 lines, 18000 words, 78000 bytes' "wc did not count big.txt"
+said '/mnt/made\.txt: 16 bytes' "write did not write made.txt"
+said ' copy\.txt.?$' "ls /mnt/made did not list the copy"
+said ' note\.txt.?$' "ls /mnt/made did not list the moved note"
+if [ -n "$FSCK" ]; then
+    "$FSCK" -n "$image" > "$log.fsck" 2>&1 || { cat "$log.fsck"; fail "$what: fsck.exfat finds the written volume damaged"; }
+fi
+[ $(( $(flags "$image" 0) & 2 )) = 0 ] || fail "$what: the volume is still marked dirty"
+[ "$(read_back made.txt)" = "written by taaj" ] || fail "$what: made.txt is not as written"
+[ "$(read_back made/copy.txt)" = "hello from the host" ] || fail "$what: the copy is not on the disk"
+read_back made/big.txt | cmp -s - "$LOG.big" || fail "$what: the copy of big.txt is not big.txt"
+[ "$(read_back made/note.txt)" = "a note in a directory" ] || fail "$what: the moved note is not in made/"
+[ "$(read_back renamed.text)" = "a name longer than eight and three" ] || fail "$what: the renamed file is not there"
+tree=$("$FATTOOL" "$image" exfat tree) || fail "$what: the reader cannot walk the written volume"
+for gone in alongername.text straight.txt dir/note.txt; do
+    if echo "$tree" | grep -q " $gone\( \|$\)"; then fail "$what: $gone is still there"; fi
+done
+echo "mnt-exfat: whole: written by the machine, $([ -n "$FSCK" ] && echo 'clean by fsck.exfat, ')read back as written"
 
-# 2: an MBR, and an exFAT partition (type 0x07) at 1 MiB.
-rm -f "$LOG.parted.img"
-dd if=/dev/zero of="$LOG.parted.img" bs=1M count=12 2>/dev/null
+# 2: dirty, in an MBR partition: read only.
+image="$LOG.parted.img"
+rm -f "$image"
+dd if=/dev/zero of="$image" bs=1M count=12 2>/dev/null
 SECTORS=$(($(wc -c < "$LOG.volume.img") / 512))
-printf 'label: dos\nstart=2048, size=%s, type=7\n' "$SECTORS" | sfdisk -q "$LOG.parted.img" || fail "sfdisk could not make the partition table"
-dd if="$LOG.volume.img" of="$LOG.parted.img" bs=512 seek=2048 conv=notrunc 2>/dev/null
-boot parted "$PARTED_DEVICE" "$LOG.parted.img" 2048
+printf 'label: dos\nstart=2048, size=%s, type=7\n' "$SECTORS" | sfdisk -q "$image" || fail "sfdisk could not make the partition table"
+dd if="$LOG.volume.img" of="$image" bs=512 seek=2048 conv=notrunc 2>/dev/null
+printf '\002' | dd of="$image" bs=1 seek=$((2048 * 512 + 106)) conv=notrunc 2>/dev/null
+[ "$(flags "$image" 2048)" = 2 ] || fail "the dirty flag was not set"
+cp "$image" "$image.before"
+boot dirty "$PARTED_DEVICE" "$image" "$DIRTY_KEYS"
+said "\[mnt\] ready: install\.disk's exFAT at sectors 2048 to [0-9]+, [0-9]+ of 8192 KiB free, at /mnt" "mnt did not find the exFAT partition"
+said "\[mnt\] install\.disk's exFAT volume is read only: it was not put away cleanly" "mnt did not say the dirty volume is read only, and why"
+said '^hello from the host' "cat did not read hello.txt"
+said 'made\.txt: the files are read-only here' "write was not refused as read-only"
+said 'rm: /mnt/hello\.txt: the files are read-only here' "rm was not refused as read-only"
+cmp -s "$image" "$image.before" || fail "$what: the dirty volume was changed"
+echo "mnt-exfat: dirty: read only, and said why; read, every change refused, the disk unchanged"
 
-rm -f "$LOG.volume.img" "$LOG.whole.img" "$LOG.parted.img"
+rm -f "$LOG.volume.img" "$LOG.whole.img" "$LOG.parted.img" "$LOG.parted.img.before" "$LOG.big" "$LOG.fsck"
 exit 0

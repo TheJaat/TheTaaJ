@@ -23,7 +23,11 @@
 //! every cluster number, every length against what the clusters hold,
 //! and that each cluster read is one the bitmap says is used. What is
 //! wrong is an error that says what, never a panic or wrong bytes.
-//! Writing is a later step (J119's notes).
+//!
+//! It writes too (`write.rs`, J119's third step): files and directories
+//! made, written, cut, moved and removed, in an order that leaves a
+//! volume cut off at any write with at worst clusters no file holds -
+//! see that file.
 
 use alloc::string::String;
 use alloc::vec;
@@ -36,6 +40,9 @@ use crate::volume::{fat_to_unix, Error};
 pub mod make;
 #[cfg(test)]
 mod tests;
+mod write;
+#[cfg(test)]
+mod write_tests;
 
 /// Bytes of one directory entry.
 const ENTRY: usize = 32;
@@ -171,6 +178,10 @@ pub struct ExEntry {
     pub modified: u64,
     units: Vec<u16>,
     stream: Stream,
+    /// Its entry set as read, and where: the directory it is in and the
+    /// byte there (None for the root, which has no set).
+    set: Vec<u8>,
+    place: Option<(Stream, u64)>,
 }
 
 /// A mounted exFAT volume.
@@ -198,6 +209,19 @@ pub struct ExFat<D: Sectors> {
     /// index in it, and that cluster - so a file read from start to end
     /// follows its chain once.
     position: Option<(u32, u64, u32)>,
+    // What writing needs (write.rs):
+    /// One table and bitmap, or two (TexFAT's, which is not written).
+    fats: u8,
+    /// Mounted from the backup boot region: the main one is damaged, and
+    /// nothing is written.
+    from_backup: bool,
+    /// The bitmap, whole, once something is written.
+    bitmap_bytes: Option<Vec<u8>>,
+    /// The volume is marked dirty on the disk by this mount, to be
+    /// cleared by `flush`.
+    marked_dirty: bool,
+    /// Nanoseconds since 1970, for the times written.
+    clock: fn() -> u64,
 }
 
 /// The geometry a boot region gives.
@@ -222,10 +246,10 @@ pub fn is_exfat(boot_sector: &[u8]) -> bool {
 impl<D: Sectors> ExFat<D> {
     /// The exFAT volume on `device`, checked as far as a mount can.
     pub fn mount(mut device: D) -> Result<ExFat<D>, Error> {
-        let boot = match read_boot(&mut device, false) {
-            Ok(boot) => boot,
+        let (boot, from_backup) = match read_boot(&mut device, false) {
+            Ok(boot) => (boot, false),
             // The main boot region damaged: its backup, right after it.
-            Err(main @ (Error::Corrupt(_) | Error::NotFat(_))) => read_boot(&mut device, true).map_err(|_| main)?,
+            Err(main @ (Error::Corrupt(_) | Error::NotFat(_))) => (read_boot(&mut device, true).map_err(|_| main)?, true),
             Err(error) => return Err(error),
         };
         let mut volume = ExFat {
@@ -243,6 +267,11 @@ impl<D: Sectors> ExFat<D> {
             fat_cache: None,
             bitmap_cache: None,
             position: None,
+            fats: boot.fats,
+            from_backup,
+            bitmap_bytes: None,
+            marked_dirty: false,
+            clock: no_clock,
         };
         // The root's own entries: the bitmap (the live one, of two when
         // there are two tables), the up-case table, the label.
@@ -374,6 +403,8 @@ impl<D: Sectors> ExFat<D> {
                 modified: 0,
                 units: Vec::new(),
                 stream: self.root_stream(),
+                set: Vec::new(),
+                place: None,
             }),
         }
     }
@@ -483,7 +514,9 @@ impl<D: Sectors> ExFat<D> {
             if set_checksum(set) != u16_at(set, 2) {
                 return Err(Error::Corrupt("a file's entry set is not what its checksum says"));
             }
-            found.push(self.file_set(set)?);
+            let (mut entry, hash) = self.file_set(set)?;
+            entry.place = Some((*stream, (i * ENTRY) as u64));
+            found.push((entry, hash));
             i += 1 + secondaries;
         }
         Ok(found)
@@ -553,7 +586,18 @@ impl<D: Sectors> ExFat<D> {
         self.check_stream(&stream)?;
         let name = char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
         let modified = timestamp(u32_at(file, 12), file[21], file[23]);
-        Ok((ExEntry { name, directory, read_only: attributes & ATTR_READ_ONLY != 0, size: stream.length, modified, units, stream }, hash))
+        let entry = ExEntry {
+            name,
+            directory,
+            read_only: attributes & ATTR_READ_ONLY != 0,
+            size: stream.length,
+            modified,
+            units,
+            stream,
+            set: set.to_vec(),
+            place: None,
+        };
+        Ok((entry, hash))
     }
 
     /// The bytes of the directory at `stream`: its length, or - the root
@@ -637,6 +681,9 @@ impl<D: Sectors> ExFat<D> {
     fn allocated(&mut self, cluster: u32) -> Result<bool, Error> {
         let bit = u64::from(cluster - FIRST_CLUSTER);
         let byte = bit / 8;
+        if let Some(bytes) = &self.bitmap_bytes {
+            return Ok(bytes[byte as usize] & (1 << (bit % 8)) != 0);
+        }
         let index = byte / SECTOR as u64;
         if self.bitmap_cache.as_ref().is_none_or(|(i, _)| *i != index) {
             let mut block = [0u8; SECTOR];
@@ -723,6 +770,10 @@ impl<D: Sectors> ExFat<D> {
         }
         Ok(())
     }
+}
+
+fn no_clock() -> u64 {
+    0
 }
 
 /// The main boot region, or its `backup` (the twelve sectors after it,

@@ -47,6 +47,7 @@ fn status(error: Error) -> Status {
         Error::TooBig => Status::TooBig,
         Error::Name => Status::BadName,
         Error::IntoItself => Status::IntoItself,
+        Error::ReadOnly => Status::ReadOnly,
         Error::Device(_) | Error::Corrupt(_) | Error::NotFat(_) => Status::DiskError,
     }
 }

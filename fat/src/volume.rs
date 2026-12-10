@@ -39,6 +39,9 @@ pub enum Error {
     Corrupt(&'static str),
     /// No FAT volume here.
     NotFat(&'static str),
+    /// A volume that is not written: exFAT's with two tables (TexFAT),
+    /// or one mounted from its backup boot region.
+    ReadOnly,
 }
 
 impl From<DeviceError> for Error {
@@ -62,6 +65,7 @@ impl fmt::Display for Error {
             Error::Device(error) => write!(f, "device: {error}"),
             Error::Corrupt(what) => write!(f, "damaged: {what}"),
             Error::NotFat(why) => write!(f, "not a FAT volume: {why}"),
+            Error::ReadOnly => f.write_str("the volume is not written"),
         }
     }
 }
@@ -128,7 +132,7 @@ pub(crate) fn fat_to_unix(date: u16, time: u16) -> u64 {
 
 /// Seconds since 1970 as a FAT date and time: from 1980 to 2107, the
 /// years FAT has.
-fn unix_to_fat(seconds: u64) -> (u16, u16) {
+pub(crate) fn unix_to_fat(seconds: u64) -> (u16, u16) {
     let days = (seconds / 86_400) as i64;
     let rest = seconds % 86_400;
     let z = days + 719_468;
