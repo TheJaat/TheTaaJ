@@ -16,9 +16,24 @@
  *  32   a thread's writes reached the other thread's copy
  *  64   errno is shared between threads
  * 128   pthread_create or pthread_join failed
+ * 256   built with CTLS_OFFSET, but the template is not that far off its
+ *       alignment - the case below was not tested
+ *
+ * The template's offset: a thread-local block is placed by the
+ * template's address modulo its alignment, which the linker counted
+ * with (on AArch64 and RISC-V; threads.rs, area_layout). A template on
+ * its alignment, as the linker leaves it unless told otherwise, does
+ * not tell a right placement from one that ignores the offset. So the
+ * Makefile's RISC-V build links ctls with its .tdata put CTLS_OFFSET
+ * (32) bytes past a multiple of 64, and compiles it with
+ * -DCTLS_OFFSET=32: this checks the template really is there, and the
+ * 64-byte-aligned variable then lands on 64 bytes only if the block
+ * was placed by that rule.
  */
 
+#include <elf.h>
 #include <errno.h>
+#include <link.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -42,6 +57,18 @@ static int fresh(void)
 
 static void *main_counter;
 
+#ifdef CTLS_OFFSET
+/* The PT_TLS header's address modulo its alignment, or -1. */
+static int template_offset(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    for (int i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_TLS && info->dlpi_phdr[i].p_align)
+            *(long *)data = (long)(info->dlpi_phdr[i].p_vaddr % info->dlpi_phdr[i].p_align);
+    return 1;
+}
+#endif
+
 static void *other(void *unused)
 {
     (void)unused;
@@ -57,6 +84,12 @@ static void *other(void *unused)
 int main(void)
 {
     int failed = fresh();
+#ifdef CTLS_OFFSET
+    long offset = -1;
+    dl_iterate_phdr(template_offset, &offset);
+    if (offset != CTLS_OFFSET)
+        failed |= 256;
+#endif
     main_counter = &counter;
     counter = 100;
     errno = 0;

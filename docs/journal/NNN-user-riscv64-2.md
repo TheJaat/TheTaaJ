@@ -40,6 +40,16 @@ It builds for the PC too.
 - So every RISC-V program builds now, with `crypto/` untouched. Once the arm is in, the flags are given twice, the same both times, and the script can go.
 
 **The Makefile:**
+**The template off its alignment (the coordinator's follow-up 1).** At first, `ctls`'s TLS segment started on its alignment (0x430880, on 64), as the linker leaves it. There a block placed at tp, and one placed at tp + (address mod alignment), are the same, so the rule from `user-riscv64-1` went untested.
+- `cprogs-riscv64` now links `ctls` a second time, with a copy of `user.ld` whose `.tdata` is at `ALIGN(64) + 32`. lld warns that this is not a multiple of the alignment; that is the point, and the rule hides only that line.
+- The template is now at 0x430ae0, 32 past a multiple of 64. The 64-byte-aligned variable's own address in the template is still on 64, at offset 32 in the segment. So it lands on 64 bytes in each thread only if the block starts at tp + 32.
+- `ctls` is compiled for this link with `-DCTLS_OFFSET=32`. It reads its own PT_TLS header (`dl_iterate_phdr`) and sets bit 256 unless the template is really 32 off. A build that quietly lost the offset therefore fails rather than passing untested.
+
+**Crypto's RISC-V build kept apart (the coordinator's follow-up 2).** cargo does not see `CC` change, so a crypto build made without the script (compiled for the host) would be taken again, and the link would fail.
+- The RISC-V builds of `user/` and libc go into their own target directories, `user/target/riscv64-cc` and `libc/target/riscv64-cc` (`RV64_CARGO`). Nothing builds there without the script.
+- When `tools/riscv64-cc.sh` is newer than the directory's `cc.stamp`, crypto's build there is cleaned first (`rv64-crypto-fresh`: `cargo clean -p crypto`).
+- `programs.rs` and `LIBC_RV64_RUST` read from those directories.
+
 - `kernel-riscv64` first builds only the seven programs and `ctls`, so the RISC-V kernel's build stays short on every machine. `make user-riscv64` still builds all 118 programs.
 - `cprogs-riscv64` builds `C_RV64_PROGRAMS`: AArch64's C programs and `ctls`.
 
@@ -56,12 +66,12 @@ It builds for the PC too.
 
 - This is the first time any program runs on RISC-V: the whole of `arch-riscv64-4` and `-5`.
 - `regs` prints its own lines, but the check is its exit code.
-- `ctls`'s TLS segment happens to start on its alignment (0x430880, aligned on 64). So the layout's "address modulo alignment" case is not exercised by this file; the rule was checked against lld's source for RISC-V.
-- If a stale crypto build from before `RV64_CRYPTO_CC` is left in `user/target` or `libc/target`, it is not rebuilt by itself: cargo does not watch `CC`. A fresh tree is right. Touching `crypto/build.rs` makes it rebuild.
+- The thread-local placement rule is now tested at boot, not only read from lld's source (the coordinator's follow-up). See "The template off its alignment" below.
+- A crypto build compiled for the host can no longer be reused. See "Crypto's RISC-V build kept apart" below.
 
 ## Testing note
 
-- `make kernel-riscv64`: builds the seven programs, `ctls` and the kernel, with `crypto/build.rs` as on `main`, untouched. `ctls`'s TLS segment: 0xac bytes, aligned on 0x40.
+- `make kernel-riscv64`: builds the seven programs, `ctls` and the kernel, with `crypto/build.rs` as on `main`, untouched. `ctls`'s TLS segment: at 0x430ae0 (32 past a multiple of 64), aligned on 0x40; lld's warning seen by hand. The two new target directories were made, each with its `cc.stamp`.
 - The kernel's host tests: 348 passed, including the two loader tests above.
 - `make unsafe-check`: clean.
 - `cargo check` of the AArch64 and x86_64 kernels: clean.

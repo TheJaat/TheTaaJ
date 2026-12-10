@@ -2182,7 +2182,8 @@ HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n 
 # short (`make user-riscv64` builds them all).
 RV64_FIRST_BINS = hello peek cli memro spin heapcheck regs
 kernel-riscv64:
-	cd user && $(RV64_CRYPTO_CC) $(USER_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(RV64_FIRST_BINS))
+	@$(call rv64-crypto-fresh,user)
+	cd user && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(RV64_FIRST_BINS))
 	$(MAKE) --no-print-directory cprogs-riscv64 C_RV64_PROGRAMS=ctls
 	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_RV64_TARGET)
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_RV64_ELF)
@@ -2201,18 +2202,28 @@ endif
 # rv64gc, the lp64d ABI - doubles in fa0-fa7, long double IEEE's 128
 # bits in software, as on AArch64. The same programs as AArch64's, and
 # the same link (a static PIE for Rust, C at 4 MiB, segments 64 KiB
-# apart). Built, not yet embedded in the RISC-V kernel: that is the next
-# step (a first program run).
+# apart). The RISC-V kernel embeds its first ones (kernel-riscv64).
 USER_RV64_TARGET = riscv64gc-unknown-none-elf
 USER_RV64_BINS  := $(USER_A64_BINS)
 # CC: the crypto crate's C compiler for this target (tools/riscv64-cc.sh
 # says why), until crypto/build.rs knows RISC-V itself.
+#
+# In a target directory of their own (target/riscv64-cc, in user/ and
+# libc/): cargo does not see CC change, so a crypto build made without
+# the script - compiled for the host - would otherwise be taken again,
+# and the link fail. And when the script itself changes, crypto's
+# build there is cleaned (rv64-crypto-fresh), for the same reason.
 RV64_CRYPTO_CC = CC=$(CURDIR)/tools/riscv64-cc.sh
+RV64_CARGO     = $(RV64_CRYPTO_CC) CARGO_TARGET_DIR=target/riscv64-cc $(USER_CARGO)
+rv64-crypto-fresh = cd $(1) && if [ ! -f target/riscv64-cc/cc.stamp ] || [ ../tools/riscv64-cc.sh -nt target/riscv64-cc/cc.stamp ]; then \
+        CARGO_TARGET_DIR=target/riscv64-cc $(USER_CARGO) clean --quiet --release --target $(USER_RV64_TARGET) -p crypto 2>/dev/null; \
+        mkdir -p target/riscv64-cc && touch target/riscv64-cc/cc.stamp; fi
 user-riscv64:
-	cd user && $(RV64_CRYPTO_CC) $(USER_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(USER_RV64_BINS))
+	@$(call rv64-crypto-fresh,user)
+	cd user && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(USER_RV64_BINS))
 
 C_RV64_BIN      = $(BUILD_DIR)/c-riscv64
-LIBC_RV64_RUST  = $(LIBC_DIR)/target/$(USER_RV64_TARGET)/release/libc.a
+LIBC_RV64_RUST  = $(LIBC_DIR)/target/riscv64-cc/$(USER_RV64_TARGET)/release/libc.a
 LIBC_C_RV64     = $(LIBC_C_A64)
 # ctls: the C library's thread-locals checked by exit code (K169's first
 # programs, embedded in the RISC-V kernel); written for any CPU.
@@ -2227,7 +2238,8 @@ TAAJ_RV64_CFLAGS = --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mcmod
 TAAJ_RV64_LDFLAGS = $(TAAJ_A64_LDFLAGS)
 cprogs-riscv64:
 ifeq ($(HAVE_CC),yes)
-	cd $(LIBC_DIR) && $(RV64_CRYPTO_CC) $(USER_CARGO) build --release --target $(USER_RV64_TARGET)
+	@$(call rv64-crypto-fresh,$(LIBC_DIR))
+	cd $(LIBC_DIR) && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET)
 	@if $(call libc-stale,$(C_RV64_BIN)/libc.a,$(LIBC_RV64_RUST)); then \
 	    mkdir -p $(C_RV64_BIN)/lib/libm/ld128 $(C_RV64_BIN)/lib/musl && \
 	    for part in $(LIBC_C_RV64); do \
@@ -2244,6 +2256,18 @@ ifeq ($(HAVE_CC),yes)
 	    clang $(TAAJ_RV64_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_RV64_BIN)/$$program.o || exit 1; \
 	    ld.lld $(TAAJ_RV64_LDFLAGS) $(C_RV64_BIN)/$$program.o $(C_RV64_BIN)/libc.a -o $(C_RV64_BIN)/$$program || exit 1; \
 	done
+	@# ctls again, its thread-local template 32 bytes past a multiple of
+	@# 64 (libc/programs/ctls.c says why): the linker would otherwise
+	@# put it on its alignment. lld says so, as it should ("not a
+	@# multiple of alignment"); that warning is the point here.
+	@if echo " $(C_RV64_PROGRAMS) " | grep -q " ctls "; then \
+	    sed 's/^    \.tdata :/    .tdata ALIGN(64) + 32 :/' user/user.ld > $(C_RV64_BIN)/ctls.ld && \
+	    grep -q 'ALIGN(64) + 32' $(C_RV64_BIN)/ctls.ld && \
+	    clang $(TAAJ_RV64_CFLAGS) -DCTLS_OFFSET=32 -c $(LIBC_DIR)/programs/ctls.c -o $(C_RV64_BIN)/ctls.o && \
+	    ld.lld $(filter-out -T user/user.ld,$(TAAJ_RV64_LDFLAGS)) -T $(C_RV64_BIN)/ctls.ld $(C_RV64_BIN)/ctls.o $(C_RV64_BIN)/libc.a -o $(C_RV64_BIN)/ctls 2>&1 \
+	        | grep -v "is not a multiple of alignment" || true; \
+	    test $(C_RV64_BIN)/ctls -nt $(C_RV64_BIN)/ctls.o || { echo "ctls: the link with its offset template failed"; exit 1; }; \
+	fi
 else
 	@echo "Clang or lld not found: no C programs for RISC-V 64 (sudo apt install clang lld)"
 endif
