@@ -297,6 +297,7 @@ impl Device {
             self.event(kind, code, value, out, pointer_out);
             self.offer(n);
         }
+        taaj::device::check_queue("hid", "event", &self.queue);
         if any {
             self.notify();
         }

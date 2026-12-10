@@ -100,6 +100,28 @@ pub fn sync_through(memory: Handle, physical: u64, size: u64) {
     SYNC_MEMORY.store(memory, Ordering::Release);
 }
 
+/// The exit code of a driver whose device broke a virtio queue.
+pub const QUEUE_BROKEN: i64 = 9;
+
+/// Whether this driver has said that its device lied (once a driver).
+static LIES_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// After a driver takes from a virtio queue: what `Queue` found wrong
+/// in what the device gave back (virtio-used-1). The first lie is said,
+/// once a driver - the queue already skipped or cut it. A broken queue
+/// (its used index run more than a ring ahead) will never give anything
+/// back again: rather than wait on it for ever, the driver says so and
+/// ends, and init starts it afresh, which resets the device.
+pub fn check_queue(program: &str, queue_name: &str, queue: &virtio::Queue) {
+    if queue.lies() > 0 && !LIES_SAID.swap(true, Ordering::Relaxed) {
+        crate::println!("[{program}] the device gave back on its {queue_name} queue what it was not given, or said it wrote more than it could: passed over (said once)");
+    }
+    if queue.broken() {
+        crate::println!("[{program}] the device broke its {queue_name} queue (its used index ran more than a ring ahead): ending, to be started afresh");
+        crate::exit(QUEUE_BROKEN);
+    }
+}
+
 /// For a driver whose device does not see the caches (K164): names its
 /// DMA memory - mapped at `mapped`, `physical` for the device - and
 /// forgets whatever the CPU holds of all of it, written back first, so

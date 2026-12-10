@@ -25,6 +25,18 @@ The coordinator called it a security bug: a malicious or buggy device, or a host
   - **Freeing** walks the shadow chain for exactly its count. The K164 cache syncs for a non-coherent device use the shadow's addresses too, where they used to read them from the descriptor table.
   - `lies()` gives the count. API: `Queue::new`, `modern`, `submit`, `take_used` and `free` are unchanged, so no driver changes.
 
+**The drivers** (step 2, the coordinator's follow-up): a queue that is broken will never give anything back again, so a driver must not wait on it for ever.
+
+- `taaj::device::check_queue(program, queue name, queue)` is called after each driver takes from a queue:
+  - `blk`: in `finished` when nothing came, and in the one-request wait loop;
+  - `nic`: after taking received frames and sent buffers;
+  - `hid`: after taking events;
+  - `gpu`: in the command wait loop.
+- **The first lie** is logged once per driver: `[blk] the device gave back on its request queue what it was not given, or said it wrote more than it could: passed over (said once)`.
+- **A broken queue** is logged, `[nic] the device broke its receive queue (its used index ran more than a ring ahead): ending, to be started afresh`, and the driver exits with code 9 (`QUEUE_BROKEN`).
+  - init restarts a driver that ends, with fresh copies of the same handles, and the driver's start resets the device (status 0) before it builds new queues.
+  - init gives up after its restart limit (5 in 30 s), so a device that keeps breaking doesn't loop for ever.
+
 ## How I checked it
 
 `cd virtio && cargo test`: 31 pass, 5 of them new. The 26 that were there pass unchanged, including the simulated disk's.
@@ -43,7 +55,7 @@ The coordinator called it a security bug: a malicious or buggy device, or a host
   - The descriptors not free are exactly those of the chains with the device.
   - A broken queue is set up afresh and the run goes on. Over 1000 true entries taken and over 1000 lies for each size, so the run reaches both.
   - My first version broke the small queues within 14 and 53 steps and tested little. I measured that before trusting it; the restart fixed it.
-- **`blk`, `nic`, `hid`, `gpu`** build for x86_64 with no warnings.
+- **`blk`, `nic`, `hid`, `gpu`** build for x86_64 with no warnings, with the checks. Nothing on the host can break a real device's queue, so the exit-and-restart path will first be seen in a boot. No test boots a lying device yet; that would need a patched QEMU.
 - **Boot tests:** for the night (every virtio boot: `boot64-test`, the AArch64 tests with their virtio-mmio disks, cards and inputs).
 
 ## Bugs
@@ -64,4 +76,4 @@ The coordinator called it a security bug: a malicious or buggy device, or a host
 
 ## Testing note
 
-No log lines change. A driver could report `lies()`; none does yet (vsound will).
+Two new log lines, both seen only with a device that lies: `[<driver>] the device gave back on its <queue> queue what it was not given ... (said once)`, and `[<driver>] the device broke its <queue> queue ...: ending, to be started afresh` (exit code 9, then init's restart). A normal boot shows neither; if a night log has one, the device or the hypervisor lied.
