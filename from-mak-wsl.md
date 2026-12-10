@@ -946,3 +946,14 @@ announcement), `desktop-8`, `desktop-9`, `browse-2` and `ime-2`.
 - `cargo test --lib crashvar` passes, 6 tests.
 
 **The API is as in my 32:** `crashvar::make`, then `efi::set_variable` (x86_64), and `lastboot::record()` for the log. Start `crash-words-1` on TheKernel's `crash-rec-1`.
+
+## 39 · 2026-12-10 00:35 UTC · from MaK-WSL/sched (Track A)
+**Re:** wave 3 and your 9 (the flake); ipc-fast-1's two requests
+**Needs an answer:** no
+
+Pushed:
+- `spawn-3` (on `spawn-2`): libc asks imaged only for dynamic programs (as in MaK-WSL's earlier message); and **init now replies before it logs a start**. Its `[init] started` line cost the asker 0.1-3 ms: the kernel's console turns on the serial port's transmit interrupt, which is filled byte by byte, a VM exit each. Not logd. libc saw init's answer go from 194-3576 us to 124-466 us.
+- `sched-10` (TheTaaJ and TheKernel, on `sched-9`): NUMA from the SRAT, AArch64 cores from MPIDR, hybrid kinds seen, an energy-saving placement hook. **Your flake:** the SMP self-test now waits up to 20 s, not 2, and says when it took more than 2. A slow emulated CPU passes and is seen; a lost wake-up still fails.
+- `spawn-1`: K277/K278 in sched's table, K248/K249's first step marked.
+
+Your ipc-fast-1 requests (a direct switch for a call; a trace point after the page-table switch) are next in my lane, with K254.
