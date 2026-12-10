@@ -71,6 +71,12 @@ const CACHE_BYTES: u64 = 32 << 20;
 const SIGNED_HASH: &str = "TAAJ:sha256";
 /// The libraries kept, checked, for the next link (System::checked).
 const LIBRARY_BYTES: usize = 8 << 20;
+/// The rights of the handles to an image imaged hands out: every one
+/// but WRITE. A composed image's handle has no WRITE (MEMORY_COMPOSE:
+/// it is sealed), and a duplicate cannot ask for more than its handle
+/// has - asking for all of them, as before spawn-5, would be refused,
+/// and no image kept. A sealed copy is written by nobody either.
+const IMAGE_RIGHTS: u32 = abi::rights::ALL & !abi::rights::WRITE;
 /// The zeroes images are composed of where they have nothing else
 /// (spawn-5): the gaps between a library's segments, up to its alignment
 /// - 64 KiB on AArch64.
@@ -303,7 +309,7 @@ impl State {
             program = Some(hash);
             let system = &self.system;
             if let Some(&image) = self.images.find(&hash, |name| system.signed_hash(name)) {
-                let mine = taaj::duplicate(image, abi::rights::ALL).map_err(|_| String::from("no handle for the image now"))?;
+                let mine = taaj::duplicate(image, IMAGE_RIGHTS).map_err(|_| String::from("no handle for the image now"))?;
                 let (count, held) = self.images.held();
                 return Ok((
                     mine,
@@ -344,7 +350,7 @@ impl State {
         let Some(signed) = signed else { return Ok((handle, line)) };
         // The asker gets a handle of its own; without one, the image
         // goes to it and is not kept.
-        let Ok(mine) = taaj::duplicate(handle, abi::rights::ALL) else {
+        let Ok(mine) = taaj::duplicate(handle, IMAGE_RIGHTS) else {
             return Ok((handle, line));
         };
         let program = program.unwrap_or_else(key);

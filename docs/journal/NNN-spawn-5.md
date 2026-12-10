@@ -20,7 +20,13 @@ The coordinator, after spawn-4: "libc.so shared between different programs (a st
 - Every piece's object must be sealed plain memory (not paged, not a device's, not DMA). Then none of those frames can change.
 - The composed object is sealed too. It holds every object it took frames from (`parts`), so **no frame is freed while it, or anything mapping it, lives**. It frees none itself, and nothing is charged for it: the frames stay counted to whoever made the pieces.
   - A program started from it gets its maker's limit, as from any object its maker made (`limited_by`, `process::load_limited`).
-- At most 1024 pieces. Each handle needs READ, and the new handle has every right but WRITE.
+- At most 1024 pieces.
+- **Its rights** (the coordinator's checklist, each enforced and tested):
+  - **READ on every source.** The caller can only compose what it could map and read itself. A source handle without READ is refused with AccessDenied (`CapTable::get` in `ipc::memory_compose`), and so is one that is not a memory object (WrongType).
+  - **Every source is sealed, plain memory.** It cannot be paged, a device's, or DMA memory. Otherwise the call is refused with InvalidArgument (`MemoryObject::composed`; the boot self-test tries an unsealed piece).
+  - **The result is sealed from birth** (`writers` starts at SEALED). No handle can map it writable, and nobody can unseal it. Its frames are sealed objects' frames, so nobody else writes them either. Only a private copy-on-write mapping (K201) or a start's copy-on-write pages can change a page, and both change a copy, not the frame.
+  - **It gives no more rights than the sources.** The new handle carries only the rights that **every** source handle carries, and never WRITE (`Rights::composed`, host test `a_composed_object_has_no_right_a_source_lacks_and_never_write`). A source handle without DUPLICATE or TRANSFER gives a composed handle that cannot be duplicated or passed on either.
+  - TheTaaJ has no EXEC right: starting a program from a memory object needs READ (`spawn_image`), which composing already requires. So composing cannot make runnable what the caller could not already start.
 - Nothing else in the kernel changes: `load_sealed` (J29) maps a composed image like any sealed one. With spawn-4, its unchanged pages are the pieces' own frames.
 - A boot self-test (`selftest::composed`) checks four things:
   - the frames are the pieces' own;
@@ -76,8 +82,15 @@ What it means:
 
 ## Bugs
 
-None found.
-- The design avoids one trap: imaged reads library bytes through a mapping of the kept object. A library pushed out of the kept list while a request still uses it would be unmapped under that request. So each library is held by `Rc`, and unmapped only when the last holder is done.
+**1. imaged would never have kept a composed image.** Found in review, before any test.
+- **Evidence:** imaged duplicated each image's handle with every right (`taaj::duplicate(handle, rights::ALL)`): once to keep it, once at each start from the cache. A composed image's handle has no WRITE. `CapTable::duplicate` refuses a duplicate that asks for more than its handle holds.
+- **Effect:** the image would have been handed out but never kept, and every start would link again. The night's `imaged-test` would have caught it ("from its kept image" twice).
+- **Cause:** shlib-2's images were plain sealed copies, whose handles had every right. The new handle's rights changed under that code.
+- **Fix:** imaged duplicates with `IMAGE_RIGHTS`, every right but WRITE. That is enough for any use of an image: a sealed object is never written.
+- **Proof:** for the night, `imaged64-test` and `aarch64-imaged-test` (the cache checks).
+
+Also avoided by design:
+- imaged reads library bytes through a mapping of the kept object. A library pushed out of the kept list while a request still uses it would be unmapped under that request. So each library is held by `Rc`, and unmapped only when the last holder is done.
 
 ## The goals
 
@@ -110,6 +123,7 @@ Host tests in the day (boot tests run at night):
   - A segment that points out of its file shares nothing and does not panic.
   - Runs join neighbours, number the image's own pages, and stop zero runs at the zero object's length.
   - `sharing_of_these` (ignored) is the measurement above. The other tests in the run are link.rs's own (`imaged-link-test`, 4 passed, with the new layout).
+- `cargo test --lib` (kernel64, the host's triple), `cap::`: 9 passed. One is new: `a_composed_object_has_no_right_a_source_lacks_and_never_write`. It checks that the result has every right but WRITE from full handles; that a source without TRANSFER gives a result without it; that READ alone gives READ alone; and that a source without READ is refused.
 - `cargo check` of the kernel (x86_64 and AArch64) and of imaged (both): clean.
 
 **Boot tests for the night**, before (spawn-4) and after:
