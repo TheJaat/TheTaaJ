@@ -719,6 +719,8 @@ DISK_PROGRAMS += pagecheck swapcheck
 DISK_PROGRAMS += keyring keycheck
 # Attributes (J111): a file's named, typed values.
 DISK_PROGRAMS += attr
+# The host's gdb debugging a program (K262, debug-server-1).
+DISK_PROGRAMS += debugserver
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -1362,6 +1364,21 @@ debug64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/debug-test.sh $(ISO64_IMG) $(DEBUG64_LOG).disk $(DEBUG64_LOG)
 	@echo "debug64-test passed"
 
+# The host's gdb debugging a program on the machine (K262, debug-server-1;
+# kernel64/scripts/debugserver-test.sh): debugserver on the machine, gdb
+# here through a forwarded port. The program, debugee.c, is built -O0 -g
+# and not stripped (TAAJ_LDFLAGS less -s): gdb reads its lines and
+# variables from this copy, the machine runs the same file.
+DEBUGSERVER64_LOG = $(BUILD_DIR)/debugserver64.log
+DEBUGEE_C         = $(KERNEL64_DIR)/scripts/debugee.c
+debugserver64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(DEBUGSERVER64_LOG).disk)
+	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_BIN)/debugee.o
+	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugee.o $(LIBC_A) -o $(C_BIN)/debugee
+	@$(call put-program,$(DEBUGSERVER64_LOG).disk,debugee,$(C_BIN)/debugee)
+	@$(KERNEL64_DIR)/scripts/debugserver-test.sh $(ISO64_IMG) $(DEBUGSERVER64_LOG).disk $(DEBUGSERVER64_LOG) $(C_BIN)/debugee
+	@echo "debugserver64-test passed"
+
 # The same ISO, the same kernel, booted by UEFI firmware instead.
 boot64-uefi-test: iso64 cprogs64 tfstool-rs | smp64-test
 ifneq ($(HAVE_CLANG),yes)
@@ -1651,6 +1668,7 @@ kernel64-test:
 	cd protocols && cargo test
 	cd ring && cargo test --release
 	cd net && cargo test
+	cd gdbremote && cargo test
 	cd tls && cargo test --features audited
 	cd pkg && cargo test --features audited
 	cd keyring && cargo test --features audited
@@ -3687,6 +3705,7 @@ TEST64_PARTS = \
 	profile64-test \
 	aarch64-profile-test \
 	debug64-test \
+	debugserver64-test \
 	aarch64-power-test \
 	aarch64-keys-test \
 	clang64-test \

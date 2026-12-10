@@ -49,6 +49,7 @@ usb = { path = "../usb" }
 devices = { path = "../devices" }
 acpi = { path = "../acpi" }
 net = { path = "../net" }
+gdbremote = { path = "../gdbremote" }
 tls = { path = "../tls" }
 syslog = { path = "../syslog" }
 keyring = { path = "../keyring", features = ["audited"] }
