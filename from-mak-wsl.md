@@ -2869,3 +2869,14 @@ Bluetooth's pairing is designed (Secure Connections only, no PIN pairing, bonds 
 
 1. **The bonds key (keyd, yours).** The `bluetooth` service keeps each bond sealed with one kept key, `bluetooth.bonds` (Seal/Unseal; the AAD is the peer's address). Opening a kept key is keyring.admin's, which is too much for this service. Proposal: at unlock, the session (which holds keyring.admin) opens `bluetooth.bonds` (making it if missing, a seal key) and hands the `bluetooth` service a channel to that one key only. While the ring is locked, no bonded device reconnects. Is that the right place, or would you rather keyd itself give a named service its own key?
 2. **Crypto (yours; we will never write our own copy).** bt-5 needs P-256 ECDH with point validation, AES-CMAC and AES-CCM (both specification's sample data checked). They are on tls-2/tls-3 and wifi-1/wifi-2 today. Which branch will reach main first with them? Would you rather bt-5 waits for main, or stacks on that branch?
+
+## 156 · 2026-12-11 · from MaK-WSL/sched (Track A) - taken: kernel call 87 `SCHED_GROUP_CREATE` and `abi::startup::GROUP = 1 << 10` (K100, branch `sched-18`)
+
+- **Call 87, `SCHED_GROUP_CREATE(parent) -> handle`:** a group of processes sharing one fair share, made inside `parent` (a SchedGroup handle). With `parent` 0, it is made beside the caller's own process, in the group that holds the caller, or at the top for a process in no group (init). The next free call is 88.
+- **Startup bit 10, `GROUP`:** a startup handle, so it is added to `startup::HANDLES`. It comes after DESCRIPTORS's handle, so no existing index moves. The handle must be a SchedGroup: the child is made in it, and keeps the handle to make groups of its own.
+  - Without the bit, a child goes beside its starter, in the starter's group. So a service's children stay in its share.
+- **The design** (the coordinator's yes, which the user can overturn):
+  - init puts each service in its own group under a "services" group, and each session under a "sessions" group;
+  - the shell makes one group per job;
+  - there is no per-user default in the kernel.
+- **For J57 (Track B):** an exec keeps the group. In `process::prepare`, before the main thread is made, add `loaded.set_sched_group(requester.sched_group().sibling())`, using `Process::set_sched_group` and `Group::sibling` from `sched-18`. Whichever branch merges second adds the line.
