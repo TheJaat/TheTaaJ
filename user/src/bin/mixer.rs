@@ -143,6 +143,10 @@ struct Card {
     sent: u64,
     /// The block sent and not yet answered: where its answer comes.
     in_flight: Option<Handle>,
+    /// The noise that dithers the sum when the card takes 16 bits
+    /// (sound-6): one source for the card, kept from block to block,
+    /// so the hiss does not repeat with each block.
+    dither: mix::Dither,
     /// How far ahead of the card the sum was at the last answer, in
     /// frames (the driver says, in bytes): `sent` less this is being
     /// heard.
@@ -307,6 +311,7 @@ fn pump(card: &mut Card, sessions: &mut [Session]) {
             frames,
             master,
             card.bits,
+            &mut card.dither,
             &mut message[1..],
         );
         if card.send(&message[..=size * frames]).is_err() {
@@ -444,7 +449,7 @@ fn main() -> i64 {
         println!("[mixer] started without the driver or its requests");
         return 1;
     };
-    let mut card = Card { driver, started: false, bits: 16, flowing: false, sent: 0, in_flight: None, ahead: 0, level: mix::LEVEL_MAX, muted: false };
+    let mut card = Card { driver, started: false, bits: 16, flowing: false, sent: 0, in_flight: None, dither: mix::Dither::new(), ahead: 0, level: mix::LEVEL_MAX, muted: false };
     // The shared session first, always there.
     let mut sessions: Vec<Session> = alloc::vec![Session::new(None, 0)];
     let mut next_number = 1;

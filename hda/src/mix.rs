@@ -29,6 +29,9 @@
 //! The streams are then added sample by sample, and what passes full
 //! volume is clipped (`mix`), into the card's format: 16-bit, or 32-bit
 //! (`CARD_BITS`) for a card that takes more than 16 - 24 bits reach it.
+//! Cut to 16 bits, the sum is dithered first (`Dither`: triangular
+//! noise of one step), so the cut bits become a steady hiss at -96 dB
+//! and not an error that follows the sound.
 //!
 //! Volume (K237): each stream has a gain, and the sum one more - the
 //! overall volume - applied before the clipping. A level of 0 to 100
@@ -499,10 +502,57 @@ pub const fn card_frame_bytes(bits: u8) -> usize {
     }
 }
 
+/// The noise that dithers the 24 bits cut to 16 (sound-6): xorshift32,
+/// one number a sample. Its quality need only be "not a tone": it is
+/// heard as a hiss at -96 dB, where a pattern repeating every 2^32
+/// samples (a day at 48 kHz stereo) is nothing.
+pub struct Dither(u32);
+
+impl Dither {
+    pub const fn new() -> Dither {
+        Dither(0x9E37_79B9)
+    }
+
+    /// Triangular noise of one 16-bit step each way, in 24-bit units
+    /// (-255 to 255): the difference of two even numbers 0 to 255 -
+    /// TPDF, the dither that leaves no trace of the signal in the
+    /// error's level.
+    fn tpdf(&mut self) -> i32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        (x & 0xFF) as i32 - ((x >> 8) & 0xFF) as i32
+    }
+
+    /// A 24-bit sample made 16 bits. Rounding alone turns the cut bits
+    /// into an error that follows the signal: a fade's last bits become
+    /// a buzz, and a sound under half a 16-bit step is gone. TPDF
+    /// dither added before the rounding makes that error a steady hiss
+    /// and keeps the quiet sound in it, on average (the test hears a
+    /// 0.4-step sine). Only a sample with bits to cut is dithered: one
+    /// that is 16 bits already (every 16-bit file at its own volume)
+    /// passes exactly, and digital silence stays silent.
+    pub fn narrow(&mut self, x: i32) -> i16 {
+        if x & 0xFF == 0 {
+            return (x >> 8) as i16;
+        }
+        ((x + 128 + self.tpdf()) >> 8).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+    }
+}
+
+impl Default for Dither {
+    fn default() -> Dither {
+        Dither::new()
+    }
+}
+
 /// A sum of frames as the card's bytes, clipped to full volume: 16-bit
-/// (the top 16 of the 24, rounded) or 32-bit (the 24 at its top),
-/// little-endian, left then right. Returns the bytes written.
-pub fn clip(sum: Sum, bits: u8, out: &mut [u8]) -> usize {
+/// (the top 16 of the 24, dithered: `Dither::narrow`) or 32-bit (the 24
+/// at its top), little-endian, left then right. Returns the bytes
+/// written.
+pub fn clip(sum: Sum, bits: u8, dither: &mut Dither, out: &mut [u8]) -> usize {
     let one = |x: i64| x.clamp(-i64::from(FULL), i64::from(FULL) - 1) as i32;
     let (l, r) = (one(sum.0), one(sum.1));
     if bits > 16 {
@@ -510,9 +560,8 @@ pub fn clip(sum: Sum, bits: u8, out: &mut [u8]) -> usize {
         out[4..8].copy_from_slice(&(r << 8).to_le_bytes());
         8
     } else {
-        let narrow = |x: i32| ((x + 128) >> 8).min(i32::from(i16::MAX)) as i16;
-        out[..2].copy_from_slice(&narrow(l).to_le_bytes());
-        out[2..4].copy_from_slice(&narrow(r).to_le_bytes());
+        out[..2].copy_from_slice(&dither.narrow(l).to_le_bytes());
+        out[2..4].copy_from_slice(&dither.narrow(r).to_le_bytes());
         4
     }
 }
@@ -521,8 +570,9 @@ pub fn clip(sum: Sum, bits: u8, out: &mut [u8]) -> usize {
 /// `master`'s volume and clipped into `out` in the card format `bits`
 /// (`card_frame_bytes` a frame): each stream's next frame, or silence
 /// where one has run dry. Takes them off the streams - a muted
-/// stream's too, so that it keeps its time.
-pub fn mix<'a>(streams: impl Iterator<Item = (&'a mut VecDeque<Frame>, u32)>, frames: usize, master: u32, bits: u8, out: &mut [u8]) {
+/// stream's too, so that it keeps its time. `dither` is the mixer's
+/// one noise source, kept from block to block.
+pub fn mix<'a>(streams: impl Iterator<Item = (&'a mut VecDeque<Frame>, u32)>, frames: usize, master: u32, bits: u8, dither: &mut Dither, out: &mut [u8]) {
     let size = card_frame_bytes(bits);
     assert!(out.len() >= size * frames);
     let mut sums = alloc::vec![(0i64, 0i64); frames];
@@ -532,7 +582,7 @@ pub fn mix<'a>(streams: impl Iterator<Item = (&'a mut VecDeque<Frame>, u32)>, fr
         }
     }
     for (n, sum) in sums.into_iter().enumerate() {
-        clip((scaled(sum.0, master), scaled(sum.1, master)), bits, &mut out[size * n..size * (n + 1)]);
+        clip((scaled(sum.0, master), scaled(sum.1, master)), bits, dither, &mut out[size * n..size * (n + 1)]);
     }
 }
 
@@ -746,7 +796,7 @@ mod tests {
         let mut a: VecDeque<Frame> = [(w(1000), w(-1000)), (w(30000), w(-30000)), (w(5), w(5))].into_iter().collect();
         let mut b: VecDeque<Frame> = [(w(1), w(2)), (w(10000), w(-10000))].into_iter().collect();
         let mut out = [0u8; 16];
-        mix([(&mut a, UNITY), (&mut b, UNITY)].into_iter(), 4, UNITY, 16, &mut out);
+        mix([(&mut a, UNITY), (&mut b, UNITY)].into_iter(), 4, UNITY, 16, &mut Dither::new(), &mut out);
         assert_eq!(samples_of(&out), [1001, -998, 32767, -32768, 5, 5, 0, 0]);
         assert!(a.is_empty() && b.is_empty(), "taken off the streams");
     }
@@ -755,14 +805,72 @@ mod tests {
     fn the_card_is_given_24_bits_in_32() {
         let mut a: VecDeque<Frame> = [(0x12_3456, -0x12_3456), (FULL, -FULL - 5)].into_iter().collect();
         let mut out = [0u8; 16];
-        mix([(&mut a, UNITY)].into_iter(), 2, UNITY, 32, &mut out);
+        mix([(&mut a, UNITY)].into_iter(), 2, UNITY, 32, &mut Dither::new(), &mut out);
         let got: Vec<i32> = out.chunks(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         assert_eq!(got, [0x1234_5600, -0x1234_5600, i32::MAX - 0xFF, i32::MIN]);
         assert_eq!((card_frame_bytes(32), card_frame_bytes(16)), (8, 4));
-        // 16 bits: rounded, not cut - 0x12_3480 is 0x1235.
-        let mut a: VecDeque<Frame> = [(0x12_3480, 0x12_347F)].into_iter().collect();
-        mix([(&mut a, UNITY)].into_iter(), 1, UNITY, 16, &mut out);
-        assert_eq!(samples_of(&out[..4]), [0x1235, 0x1234]);
+        // 16 bits: dithered, then rounded - 0x12_3480 (0x1234.5) is
+        // 0x1234 or 0x1235, half and half on average; 0x12_3400 is
+        // 0x1234 exactly, every time.
+        let mut a: VecDeque<Frame> = (0..4000).map(|_| (0x12_3480, 0x12_3400)).collect();
+        let mut out = std::vec![0u8; 4 * 4000];
+        mix([(&mut a, UNITY)].into_iter(), 4000, UNITY, 16, &mut Dither::new(), &mut out);
+        let got = samples_of(&out);
+        assert!(got.iter().step_by(2).all(|&x| x == 0x1234 || x == 0x1235));
+        let ups = got.iter().step_by(2).filter(|&&x| x == 0x1235).count();
+        assert!((1800..=2200).contains(&ups), "{ups} of 4000 rounded up");
+        assert!(got.iter().skip(1).step_by(2).all(|&x| x == 0x1234));
+    }
+
+    #[test]
+    fn dither_keeps_a_sound_under_one_step_and_adds_no_tone() {
+        // A 1 kHz sine at 0.4 of a 16-bit step (102 in 24-bit units):
+        // rounding alone makes it silence; dithered, it is still there,
+        // at its own level, in a hiss of about half a step.
+        let (frames, rate) = (48_000usize, 48_000.0);
+        let sine: Vec<f64> = (0..frames).map(|n| 0.4 * 256.0 * (2.0 * core::f64::consts::PI * 1000.0 * n as f64 / rate).sin()).collect();
+        let mut dither = Dither::new();
+        let mut got = Vec::new();
+        let mut plain = Vec::new();
+        for &x in &sine {
+            let x = x.round() as i32;
+            got.push(f64::from(dither.narrow(x)));
+            plain.push(((x + 128) >> 8) as f64);
+        }
+        assert!(plain.iter().all(|&x| x == 0.0), "rounded alone, the sound is gone");
+        let level = |v: &[f64]| {
+            let (mut s, mut c) = (0.0, 0.0);
+            for (n, x) in v.iter().enumerate() {
+                let t = 2.0 * core::f64::consts::PI * 1000.0 * n as f64 / rate;
+                s += x * t.sin();
+                c += x * t.cos();
+            }
+            2.0 * (s * s + c * c).sqrt() / v.len() as f64
+        };
+        let heard = level(&got);
+        assert!((0.36..=0.44).contains(&heard), "the sine heard at {heard} steps, not 0.4");
+        // The error: no DC, about half a step RMS (rounding's 1/12 plus
+        // TPDF's 1/6 of a step squared: 1/4), and no tone at 3 kHz (a
+        // harmonic of the signal, where rounding's error would be).
+        let error: Vec<f64> = got.iter().zip(&sine).map(|(g, x)| g - x / 256.0).collect();
+        let mean = error.iter().sum::<f64>() / frames as f64;
+        let rms = (error.iter().map(|e| e * e).sum::<f64>() / frames as f64).sqrt();
+        assert!(mean.abs() < 0.02, "a DC of {mean}");
+        assert!((0.45..=0.55).contains(&rms), "an error of {rms} steps RMS");
+        let at = |v: &[f64], hz: f64| {
+            let (mut s, mut c) = (0.0, 0.0);
+            for (n, x) in v.iter().enumerate() {
+                let t = 2.0 * core::f64::consts::PI * hz * n as f64 / rate;
+                s += x * t.sin();
+                c += x * t.cos();
+            }
+            2.0 * (s * s + c * c).sqrt() / v.len() as f64
+        };
+        assert!(at(&error, 3000.0) < 0.02, "a harmonic in the error: {}", at(&error, 3000.0));
+        // Digital silence stays silent, and the ends are clipped, not
+        // wrapped.
+        assert_eq!((0..1000).map(|_| dither.narrow(0)).filter(|&x| x != 0).count(), 0);
+        assert!((0..1000).all(|_| dither.narrow(-FULL + 1) >= i16::MIN && dither.narrow(FULL - 1) == i16::MAX));
     }
 
     #[test]
@@ -783,17 +891,17 @@ mod tests {
         let mut b: VecDeque<Frame> = [(w(1000), w(1000)), (w(1000), w(1000))].into_iter().collect();
         let mut out = [0u8; 8];
         // a at half (a quarter of its power), b muted, the sum whole.
-        mix([(&mut a, gain(50, false)), (&mut b, gain(50, true))].into_iter(), 2, UNITY, 16, &mut out);
+        mix([(&mut a, gain(50, false)), (&mut b, gain(50, true))].into_iter(), 2, UNITY, 16, &mut Dither::new(), &mut out);
         assert_eq!(samples_of(&out), [2000, -2000, 2000, 2000]);
         assert!(b.is_empty(), "a muted stream's frames are taken too: it keeps its place in time");
         // The overall volume, after the streams are added.
         let mut a: VecDeque<Frame> = [(w(8000), w(-8000))].into_iter().collect();
         let mut b: VecDeque<Frame> = [(w(8000), w(-8000))].into_iter().collect();
         let mut out = [0u8; 4];
-        mix([(&mut a, UNITY), (&mut b, UNITY)].into_iter(), 1, gain(50, false), 16, &mut out);
+        mix([(&mut a, UNITY), (&mut b, UNITY)].into_iter(), 1, gain(50, false), 16, &mut Dither::new(), &mut out);
         assert_eq!(samples_of(&out), [4000, -4000]);
         let mut a: VecDeque<Frame> = [(w(8000), w(-8000))].into_iter().collect();
-        mix([(&mut a, UNITY)].into_iter(), 1, gain(70, true), 16, &mut out);
+        mix([(&mut a, UNITY)].into_iter(), 1, gain(70, true), 16, &mut Dither::new(), &mut out);
         assert_eq!(samples_of(&out), [0, 0], "all muted");
     }
 
@@ -805,11 +913,11 @@ mod tests {
         let top = (FULL - 1, -FULL);
         let mut streams: Vec<VecDeque<Frame>> = (0..16).map(|_| [top].into_iter().collect()).collect();
         let mut out = [0u8; 4];
-        mix(streams.iter_mut().map(|s| (s, UNITY)), 1, gain(25, false), 16, &mut out);
+        mix(streams.iter_mut().map(|s| (s, UNITY)), 1, gain(25, false), 16, &mut Dither::new(), &mut out);
         assert_eq!(samples_of(&out), [i16::MAX, i16::MIN]);
         // And at full volume, clipped, without overflowing on the way.
         let mut streams: Vec<VecDeque<Frame>> = (0..16).map(|_| [top].into_iter().collect()).collect();
-        mix(streams.iter_mut().map(|s| (s, UNITY)), 1, UNITY, 16, &mut out);
+        mix(streams.iter_mut().map(|s| (s, UNITY)), 1, UNITY, 16, &mut Dither::new(), &mut out);
         assert_eq!(samples_of(&out), [i16::MAX, i16::MIN]);
     }
 }

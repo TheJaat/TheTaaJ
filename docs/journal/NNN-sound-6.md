@@ -1,0 +1,52 @@
+# Dither when the mixer cuts 24 bits to 16 (sound-6)
+
+*Journal entry #NNN · MaK-WSL/devices, 2026-12-10, Track C. Stacked on `sound-5` (and so on `sound-4`, whose 24-bit mixer and "still missing" list this follows). TheKernel: unchanged from sound-5's `2d7f725`.*
+
+## Why
+
+sound-4 made the mixer 24-bit from end to end. A card that takes only 16 bits gets the sum rounded to 16. sound-4's "What is still missing" named the cost:
+- Rounding's error follows the signal. A fade's last bits become a buzz (harmonics of the sound), not noise.
+- A sound quieter than half a 16-bit step (reverb tails, a fade's end) rounds to silence.
+
+The HD Audio card in QEMU takes 16 bits. sound-4's boot showed it: "the card started at 16 bits after its 32 was refused". So does much real hardware.
+
+## What changed
+
+- **`hda::mix::Dither`**: a noise source (xorshift32) and `narrow`, which makes a 24-bit sample 16 bits.
+  - TPDF dither is added before the rounding: triangular noise of one 16-bit step each way, the difference of two uniform numbers 0-255.
+  - Only a sample with bits to cut is dithered. A sample that is already 16 bits (every 16-bit file played at its own rate and full volume) passes exactly, and digital silence stays silent: no hiss between sounds.
+  - The result is clamped: dither at full scale cannot wrap.
+- **`clip` and `mix`** take a `&mut Dither`. The 32-bit card format is unchanged: 24 bits reach it whole.
+- **`mixer`**: one `Dither` in its `Card`, kept from block to block, so the noise does not restart with each block.
+
+## How I checked it
+
+- **Host tests** (`hda`, 36; one new, one changed):
+  - `dither_keeps_a_sound_under_one_step_and_adds_no_tone`: a 1 kHz sine at 0.4 of a 16-bit step.
+    - Rounded alone, it is all zeros.
+    - Dithered, its level measured by correlation is 0.36-0.44 steps: it is still there.
+    - The error has no DC, is 0.45-0.55 steps RMS (theory: 0.5), and has nothing at 3 kHz, the harmonic rounding would make.
+    - Silence stays zero; full scale is clipped, not wrapped.
+  - `the_card_is_given_24_bits_in_32` (changed): it had asked for 0x12_3480 to round to exactly 0x1235. Now it asks for 0x1234 or 0x1235, about half and half over 4000 frames. 0x12_3400 is still 0x1234 every time.
+  - The other mixer tests use whole 16-bit values and pass unchanged: those values are not dithered.
+- **Builds:** `mixer` for x86_64 and AArch64.
+
+**Boot tests: for the night:** `make audio64-test` (the card takes 16 bits in QEMU, so every sound now goes through the dither). Its checks allow for it:
+- the byte counts are unchanged;
+- the tones' lengths and pitches are unaffected by one step of noise;
+- the peak comparisons are within 5 to 15%; one step is 0.01% of the tones' 8192.
+
+`usbaudio64-test` takes the 32-bit stream: no dither there.
+
+## Bugs
+
+None found: the item is the fix for sound-4's listed defect (rounding without dither).
+
+## What is still missing
+
+- Noise shaping, which moves the hiss up to where hearing is less sensitive. It is worth it only for a 16-bit card on real speakers; plain TPDF first.
+- `usbaudio`'s own resampler, for a speaker that takes only 44.1 kHz, writes what the mixer gives it and does not cut bits, so it needs nothing.
+
+## Testing note
+
+If `audio64-test` fails only on a tone's peak, by a step or two, that is the dither, and the check's margin is too tight. With 8192-step tones it should never happen. `dither_keeps_a_sound_under_one_step_and_adds_no_tone` measures with floats on the host, in about 0.1 s.
