@@ -53,3 +53,23 @@ TheTaaJ's x86_64 clock counts TSC cycles at a rate learnt at boot (`apic::calibr
 - **Refining the rate against the CMOS clock or the HPET over the first seconds** (the coordinator's third step). The remaining ~85 ppm is what the shortest window still lost.
 - **kvmclock** (KVM's paravirtual clock states the TSC's scale exactly, and needs no `-cpu` option).
 - The same for AArch64, whose generic timer states its own frequency (CNTFRQ) and has no such problem.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- Host tests (`kernel64` library, `tscrate`, 4):
+  - the old single window: ~300 ppm high with 3 µs lost to the ports, over 1000 ppm with a little delay, as soak-1 saw;
+  - the new method with windows delayed by up to 1 ms: within 1 ppm, and under 60 ppm when every window was delayed a little;
+  - the APIC timer measured against a known TSC;
+  - CPUID 0x15 read for Raptor Lake (38.4 MHz × 76 = 2918.4 MHz) and for Skylake (leaf 0x16).
+- `cargo check --release` of the kernel: clean.
+- **soak-1's own measure, before and after** (`make soak64 SOAK_MINUTES=3`, KVM, this PC: an i7-13620H whose TSC the host states as 2918.400 MHz). Both runs used soak-1 with the kernel merged locally for the second; that merge was not pushed.
+
+  | | rate at boot | vs the host's TSC | drift column (63 s, 123 s, 181 s) |
+  |---|---|---|---|
+  | before (soak-1) | 2920185200 Hz | +612 ppm | -569, -599, -611 |
+  | after (tsc-1) | 2918654870 Hz | +87 ppm | -59, -92, -82 |
+
+  The error is seven times smaller, and the drift column follows the rate as soak-1 found. This KVM does not pass CPUID 0x15 to the guest under the repository's `-cpu`, so the PIT path was the one used. Where a source states the rate it is exact.
+- Boot: `make boot64-test smp64-test` (KVM, under the test lock) passed, with the new check. The three boots measured 2918534071, 2918812667 and 2918852267 Hz: +46, +141 and +155 ppm from the host's 2918.4 MHz. Before this change, soak-1 measured 270 ppm high at best.
