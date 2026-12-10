@@ -38,12 +38,6 @@ Since entry 316 the kernel runs wherever it is put, a whole number of 2 MiB up f
   - `install64-test`, `ab64-test` (installed disks booted by BIOS, kernels A and B);
   - `uefi-place64-test` (the UEFI half, unchanged, for comparison).
 
-## Testing note
-
-- `stage2-test` (host): `moves_a_kernel_whose_place_is_taken` and `the_window_follows_a_moved_kernel` cover the BIOS loader's move (K135). No QEMU boot can move it: SeaBIOS keeps nothing at 1 MiB.
-- For the night: `boot64-test`, `smp64-test`, `big64-test`, `la57-64-test`, `install64-test`, `ab64-test`, `uefi-place64-test`. They show the kernel is still put where it is linked when nothing is in the way.
-- Lesson: a host test that reuses one buffer across many tests can find it sitting on an address that is now in use. `elf_test.c`'s file buffer was the 32-bit staging buffer after the 32-bit tests (Bug 1).
-
 ## Bugs
 
 **Bug 1 (in the test, not the loader): the moved kernel was written over its own file.**
@@ -57,3 +51,9 @@ Since entry 316 the kernel runs wherever it is put, a whole number of 2 MiB up f
 - A boot that really moves the kernel by BIOS: QEMU cannot reserve memory at 1 MiB under SeaBIOS. A real PC with such a map (K1-K4), or a test hook, would show it.
 - Random placement by BIOS (see above), if wanted.
 - K25's rest: the C and C++ programs built position-independent.
+
+## Testing note
+
+- `stage2-test` (host): `moves_a_kernel_whose_place_is_taken` and `the_window_follows_a_moved_kernel` cover the BIOS loader's move (K135). No QEMU boot can move it: SeaBIOS keeps nothing at 1 MiB.
+- For the night: `boot64-test`, `smp64-test`, `big64-test`, `la57-64-test`, `install64-test`, `ab64-test`, `uefi-place64-test`. They show the kernel is still put where it is linked when nothing is in the way.
+- Lesson: a host test that reuses one buffer across many tests can find it sitting on an address that is now in use. `elf_test.c`'s file buffer was the 32-bit staging buffer after the 32-bit tests (Bug 1).
