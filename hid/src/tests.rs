@@ -106,6 +106,131 @@ fn bad_descriptors_are_refused_and_push_pop_and_long_items_read() {
     assert_eq!(d.fields()[0].value(&[0xFF, 0x7F], false), Some(32767));
 }
 
+/// QEMU's usb-tablet (hw/usb/dev-hid.c's report descriptor): a mouse
+/// application whose X and Y are absolute, 0..0x7FFF, three buttons, a
+/// relative wheel - the device the PC's usb64-test boot has plugged in.
+pub fn qemu_tablet() -> Vec<u8> {
+    std::vec![
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03,
+        0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x35,
+        0x00, 0x46, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0x05, 0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x35, 0x00, 0x45, 0x00,
+        0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+    ]
+}
+
+#[test]
+fn a_tablets_absolute_reports_are_scaled_to_the_screen() {
+    let d = Descriptor::parse(&qemu_tablet()).unwrap();
+    assert_eq!(report::pointing(&d), report::Pointing::Absolute);
+    assert_eq!(report::pointer(&d, &[0; 6]), None, "not a relative pointer");
+    // Left button, the middle of the surface, the wheel one step down.
+    let got = report::absolute(&d, &[0x01, 0x00, 0x40, 0xFF, 0x7F, 0xFF]).unwrap();
+    assert_eq!(got, report::Absolute { buttons: 1, x: 0x4000 * 0x7FFF / 0x7FFF, y: report::ABSOLUTE_MAX, wheel: -1 });
+    assert_eq!(report::absolute(&d, &[0x04, 0, 0, 0]), None, "a report cut short before Y");
+    // The wheel mouse above is relative.
+    let mouse = Descriptor::parse(&touchpad_descriptor()).unwrap();
+    assert_ne!(report::pointing(&mouse), report::Pointing::Relative, "a touchpad's fingers are absolute");
+}
+
+#[test]
+fn coordinates_are_clamped_into_the_range_and_an_empty_range_is_refused() {
+    use report::{scale, ABSOLUTE_MAX};
+    assert_eq!(scale(0, 0, 100), Some(0));
+    assert_eq!(scale(100, 0, 100), Some(ABSOLUTE_MAX));
+    assert_eq!(scale(50, 0, 100), Some(ABSOLUTE_MAX / 2));
+    // More than the device promised: on the edge, never past it.
+    assert_eq!(scale(1000, 0, 100), Some(ABSOLUTE_MAX));
+    assert_eq!(scale(-5, 0, 100), Some(0));
+    // Signed ranges, and the widest one there is.
+    assert_eq!(scale(0, -100, 100), Some(ABSOLUTE_MAX / 2));
+    assert_eq!(scale(i32::MAX, i32::MIN, i32::MAX), Some(ABSOLUTE_MAX));
+    assert_eq!(scale(i32::MIN, i32::MIN, i32::MAX), Some(0));
+    // Nothing between min and max: no division by zero.
+    assert_eq!(scale(5, 7, 7), None);
+    assert_eq!(scale(5, 9, 1), None);
+    // A tablet whose X range is empty gives no report at all.
+    let mut bytes = qemu_tablet();
+    let at = bytes.windows(3).position(|w| w == [0x26, 0xFF, 0x7F]).unwrap();
+    bytes[at..at + 3].copy_from_slice(&[0x26, 0x00, 0x00]);
+    let d = Descriptor::parse(&bytes).unwrap();
+    assert_eq!(report::absolute(&d, &[0, 1, 0, 1, 0, 0]), None);
+}
+
+#[test]
+fn a_descriptor_past_the_bound_is_refused() {
+    // 4 KiB of Usage items is read; one byte more is not.
+    let mut bytes = std::vec![0x09u8, 0x01].repeat(report::DESCRIPTOR_MAX / 2);
+    assert!(Descriptor::parse(&bytes).is_ok());
+    bytes.push(0x00);
+    assert_eq!(Descriptor::parse(&bytes).err(), Some(Error::TooBig));
+    // Collections nested past DEPTH_MAX, Push past PUSH_MAX.
+    assert_eq!(Descriptor::parse(&[0xA1, 0x00].repeat(report::DEPTH_MAX + 1)).err(), Some(Error::TooBig));
+    assert_eq!(Descriptor::parse(&[0xA4].repeat(report::PUSH_MAX + 1)).err(), Some(Error::TooBig));
+    // A long item that says it runs past the end.
+    assert_eq!(Descriptor::parse(&[0xFE, 0x40, 0x00]).err(), Some(Error::Truncated));
+    // A usage range at the very top, with many fields: no overflow.
+    assert!(Descriptor::parse(&[0x1B, 0xFF, 0xFF, 0xFF, 0xFF, 0x2B, 0xFF, 0xFF, 0xFF, 0xFF, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02]).is_ok());
+}
+
+/// The coordinator's rule for untrusted device input: random descriptors
+/// and random reports, many of them - nothing panics, and nothing an
+/// absolute pointer gives is off the screen. (The libFuzzer target
+/// `hid_report` goes further, steered by coverage.)
+#[test]
+fn random_descriptors_and_reports_never_panic_or_leave_the_screen() {
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // Items more likely than noise: the prefixes a descriptor is made of.
+    const PREFIXES: [u8; 24] = [
+        0x05, 0x09, 0x19, 0x29, 0x15, 0x25, 0x26, 0x16, 0x75, 0x95, 0x81, 0x91, 0xB1, 0xA1, 0xC0, 0x85, 0xA4, 0xB4, 0x0B, 0x27, 0x17, 0xFE, 0x35, 0x45,
+    ];
+    let rounds = if cfg!(miri) { 50 } else { 20_000 };
+    let mut parsed = 0;
+    for round in 0..rounds {
+        let length = (next() % 200) as usize;
+        let mut bytes = std::vec::Vec::with_capacity(length);
+        if round % 3 == 0 {
+            // A real descriptor, a few bytes changed.
+            bytes = qemu_tablet();
+            for _ in 0..1 + next() % 4 {
+                let at = (next() as usize) % bytes.len();
+                bytes[at] = next() as u8;
+            }
+        } else {
+            while bytes.len() < length {
+                if next() % 4 == 0 {
+                    bytes.push(next() as u8);
+                } else {
+                    bytes.push(PREFIXES[(next() % PREFIXES.len() as u64) as usize]);
+                    for _ in 0..(next() % 3) {
+                        bytes.push(next() as u8);
+                    }
+                }
+            }
+        }
+        let Ok(d) = Descriptor::parse(&bytes) else { continue };
+        parsed += 1;
+        for _ in 0..8 {
+            let report: std::vec::Vec<u8> = (0..next() % 40).map(|_| next() as u8).collect();
+            let _ = report::pointer(&d, &report);
+            let _ = report::touchpad(&d, &report);
+            let _ = report::pointing(&d);
+            if let Some(a) = report::absolute(&d, &report) {
+                assert!((0..=report::ABSOLUTE_MAX).contains(&a.x) && (0..=report::ABSOLUTE_MAX).contains(&a.y), "{a:?} from {bytes:02x?}");
+            }
+            for kind in [Kind::Input, Kind::Output, Kind::Feature] {
+                let _ = d.report_length(kind, report.first().copied().unwrap_or(0));
+            }
+        }
+    }
+    assert!(parsed > rounds / 10, "only {parsed} of {rounds} parsed: the test is not reaching the readers");
+}
+
 // HID over I2C through a simulated DesignWare controller.
 
 /// A touchpad on the bus at 0x2C: its registers as a real one's are laid

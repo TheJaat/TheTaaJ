@@ -42,6 +42,13 @@ pub const CONTACT_COUNT: Usage = usage(DIGITIZER, 0x54);
 pub const FIELDS_MAX: usize = 128;
 /// The most collections (applications, fingers, ...).
 pub const COLLECTIONS_MAX: usize = 32;
+/// The longest descriptor read: a device's own words, so bounded. The
+/// biggest real ones (a touchpad with its vendor reports) are under 1
+/// KiB; USB asks for it in one control transfer of at most a page.
+pub const DESCRIPTOR_MAX: usize = 4096;
+/// The most collections open at once, and Push without Pop.
+pub const DEPTH_MAX: usize = 16;
+pub const PUSH_MAX: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -137,7 +144,14 @@ struct Globals {
 const LONG_ITEM: u8 = 0xFE;
 
 impl Descriptor {
+    /// Reads a descriptor. Everything in it is the device's say, so it
+    /// is bounded: `DESCRIPTOR_MAX` bytes (so at most that many items),
+    /// `FIELDS_MAX` fields, `COLLECTIONS_MAX` collections, `DEPTH_MAX`
+    /// open at once, `PUSH_MAX` pushes - past any, `Error::TooBig`.
     pub fn parse(bytes: &[u8]) -> Result<Descriptor, Error> {
+        if bytes.len() > DESCRIPTOR_MAX {
+            return Err(Error::TooBig);
+        }
         let blank = Field {
             kind: Kind::Input,
             report_id: 0,
@@ -161,13 +175,13 @@ impl Descriptor {
             has_ids: false,
         };
         let mut globals = Globals::default();
-        let mut stack = [Globals::default(); 4];
+        let mut stack = [Globals::default(); PUSH_MAX];
         let mut pushed = 0;
         // Local items: usages (up to 16), a usage range.
         let mut usages = [0 as Usage; 16];
         let mut usage_count = 0;
         let mut range: (Option<Usage>, Option<Usage>) = (None, None);
-        let mut open = [0u8; 16];
+        let mut open = [0u8; DEPTH_MAX];
         let mut depth = 0;
         // Where the next field of each kind goes, per report ID (IDs are
         // a byte; reports are kept apart by ID).
@@ -178,6 +192,11 @@ impl Descriptor {
             let prefix = bytes[at];
             if prefix == LONG_ITEM {
                 let size = *bytes.get(at + 1).ok_or(Error::Truncated)? as usize;
+                // A long item's tag and data: past the end is the same
+                // mistake as a short item's (the loop ends either way).
+                if at + 3 + size > bytes.len() {
+                    return Err(Error::Truncated);
+                }
                 at += 3 + size;
                 continue;
             }
@@ -213,7 +232,9 @@ impl Descriptor {
                             for n in 0..globals.count {
                                 let (first, last) = match (variable, range) {
                                     (true, (Some(min), Some(max))) => {
-                                        let u = (min + n).min(max);
+                                        // The device's numbers: a range
+                                        // near the top must not overflow.
+                                        let u = min.saturating_add(n).min(max);
                                         (u, u)
                                     }
                                     (true, _) if usage_count > 0 => {
@@ -416,4 +437,87 @@ pub fn pointer(d: &Descriptor, report: &[u8]) -> Option<(u8, i32, i32, i32)> {
     }
     let wheel = d.input(WHEEL, id, None).and_then(|f| f.value(report, d.has_ids)).unwrap_or(0);
     Some((buttons, x.value(report, d.has_ids)?, y.value(report, d.has_ids)?, wheel))
+}
+
+/// The range absolute coordinates are given in: 0 to this, across the
+/// device's whole surface (the display's `abi::display::ABSOLUTE_MAX`;
+/// the driver checks they agree).
+pub const ABSOLUTE_MAX: i32 = 0x7FFF;
+
+/// `value` in `min..=max` put on 0..=ABSOLUTE_MAX: clamped to the range
+/// first, so a device that says more than it promised lands on an edge,
+/// never off the screen. None for a range with nothing in it (`max` not
+/// above `min`), which would divide by zero.
+pub fn scale(value: i32, min: i32, max: i32) -> Option<i32> {
+    if max <= min {
+        return None;
+    }
+    let span = i64::from(max) - i64::from(min);
+    let at = i64::from(value.clamp(min, max)) - i64::from(min);
+    Some((at * i64::from(ABSOLUTE_MAX) / span) as i32)
+}
+
+/// An absolute pointer's report read: a tablet, a touchscreen, a
+/// virtual machine's mouse. `x` and `y` are on 0..=ABSOLUTE_MAX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Absolute {
+    pub buttons: u8,
+    pub x: i32,
+    pub y: i32,
+    pub wheel: i32,
+}
+
+/// The report of a device with absolute X and Y (any report protocol):
+/// buttons 1 to 8 - or, with none, the tip switch as the first - and a
+/// wheel if it has one. None if `report` is not that report, or its X
+/// or Y range is empty.
+pub fn absolute(d: &Descriptor, report: &[u8]) -> Option<Absolute> {
+    let id = if d.has_ids { *report.first()? } else { 0 };
+    let x = d.input(X, id, None).filter(|f| !f.relative)?;
+    let y = d.input(Y, id, None).filter(|f| !f.relative)?;
+    let mut buttons = 0u8;
+    let mut any = false;
+    for n in 0..8u16 {
+        if let Some(field) = d.input(usage(BUTTON, n + 1), id, None) {
+            any = true;
+            if field.value(report, d.has_ids)? != 0 {
+                buttons |= 1 << n;
+            }
+        }
+    }
+    if !any {
+        if let Some(tip) = d.input(TIP_SWITCH, id, None) {
+            buttons = u8::from(tip.value(report, d.has_ids)? != 0);
+        }
+    }
+    let wheel = d.input(WHEEL, id, None).and_then(|f| f.value(report, d.has_ids)).unwrap_or(0);
+    Some(Absolute {
+        buttons,
+        x: scale(x.value(report, d.has_ids)?, x.logical_min, x.logical_max)?,
+        y: scale(y.value(report, d.has_ids)?, y.logical_min, y.logical_max)?,
+        wheel,
+    })
+}
+
+/// What a device described this way is, for a driver to choose: an
+/// absolute pointer (X and Y not relative), a relative one, or neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointing {
+    Absolute,
+    Relative,
+    Neither,
+}
+
+pub fn pointing(d: &Descriptor) -> Pointing {
+    let xy = |relative: bool| {
+        d.fields().iter().any(|f| f.kind == Kind::Input && f.variable && f.usage == X && f.relative == relative)
+            && d.fields().iter().any(|f| f.kind == Kind::Input && f.variable && f.usage == Y && f.relative == relative)
+    };
+    if xy(false) {
+        Pointing::Absolute
+    } else if xy(true) {
+        Pointing::Relative
+    } else {
+        Pointing::Neither
+    }
 }

@@ -35,6 +35,11 @@ use crate::xhci::{Bus, Controller, Speed};
 pub enum Kind {
     Keyboard,
     Mouse,
+    /// Any other HID interface with an interrupt IN endpoint: in the
+    /// report protocol, its reports described by its report descriptor
+    /// (a tablet, a touchscreen, a mouse without the boot protocol) -
+    /// which the class driver reads and decides about.
+    Report,
 }
 
 /// A keyboard or a mouse inside a device: its interface and the
@@ -45,6 +50,9 @@ pub struct Function {
     pub interface: u8,
     pub dci: u8,
     pub packet: u16,
+    /// `Kind::Report`'s report descriptor's length (at most
+    /// `REPORT_DESCRIPTOR_MAX`); 0 for the others.
+    pub report_length: u16,
 }
 
 /// A device, attached.
@@ -86,6 +94,23 @@ impl Attached {
     pub fn function(&self, dci: u8) -> Option<Function> {
         self.functions.iter().flatten().find(|f| f.dci == dci).copied()
     }
+}
+
+/// The longest report descriptor asked for: one control transfer's page.
+/// A device that says more is not driven (`hid::report::DESCRIPTOR_MAX`
+/// is the same bound, on the reading side).
+pub const REPORT_DESCRIPTOR_MAX: u16 = 4096;
+
+/// `function`'s report descriptor, asked of the device again: what the
+/// class driver is given. Only a `Kind::Report` function has one.
+pub fn report_descriptor<'c, B: Bus>(controller: &'c mut Controller<B>, slot: u8, function: &Function) -> Result<&'c [u8], &'static str> {
+    if function.kind != Kind::Report || function.report_length == 0 || function.report_length > REPORT_DESCRIPTOR_MAX {
+        return Err("no report descriptor");
+    }
+    let n = controller
+        .control(slot, descriptor::get_report_descriptor(function.interface, function.report_length), &[])
+        .map_err(|_| "the device would not give its report descriptor")?;
+    Ok(controller.control_data(n.min(usize::from(function.report_length))))
 }
 
 /// The most a report is asked for: a boot keyboard's is 8 bytes, a
@@ -195,35 +220,48 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
     }
     let dcis = controller.configure_interrupt_in(slot, &endpoints[..count])?;
     for (n, (kind, interface)) in wanted.iter().flatten().enumerate() {
-        controller
-            .control(slot, descriptor::set_boot_protocol(interface.number), &[])
-            .map_err(|_| "the device would not switch to the boot protocol")?;
+        // A report-protocol device stays in it (its default once
+        // configured); the boot ones are switched to the boot protocol.
+        if *kind != Kind::Report {
+            controller
+                .control(slot, descriptor::set_boot_protocol(interface.number), &[])
+                .map_err(|_| "the device would not switch to the boot protocol")?;
+        }
         // Some devices refuse SET_IDLE (a stall); they report as they
         // please, which is fine.
         let _ = controller.control(slot, descriptor::set_idle(interface.number), &[]);
         let packet = endpoints[n].1 & 0x7FF;
-        attached.functions[n] = Some(Function { kind: *kind, interface: interface.number, dci: dcis[n], packet });
+        let report_length = if *kind == Kind::Report { interface.report_length } else { 0 };
+        attached.functions[n] = Some(Function { kind: *kind, interface: interface.number, dci: dcis[n], packet, report_length });
         controller.queue_in(slot, dcis[n], usize::from(packet).min(REPORT_MAX))?;
     }
     Ok(attached)
 }
 
 /// The keyboards and mice in a configuration that speak the boot
-/// protocol and have an interrupt IN endpoint: at most two.
+/// protocol and have an interrupt IN endpoint - and, after them, any
+/// other HID interface with one whose report descriptor is no longer
+/// than `REPORT_DESCRIPTOR_MAX` (`Kind::Report`): at most two.
 pub fn boot_functions(config: &Configuration) -> [Option<(Kind, descriptor::Interface)>; 2] {
     let mut found = [None; 2];
     let mut count = 0;
-    for interface in config.interfaces.iter().flatten() {
-        if interface.class != descriptor::CLASS_HID || interface.subclass != descriptor::HID_BOOT || interface.interrupt_in.is_none() {
-            continue;
-        }
-        let kind = match interface.protocol {
-            descriptor::HID_KEYBOARD => Kind::Keyboard,
-            descriptor::HID_MOUSE => Kind::Mouse,
-            _ => continue,
-        };
+    let hid = |i: &&descriptor::Interface| i.class == descriptor::CLASS_HID && i.interrupt_in.is_some();
+    let boot = |i: &descriptor::Interface| match (i.subclass, i.protocol) {
+        (descriptor::HID_BOOT, descriptor::HID_KEYBOARD) => Some(Kind::Keyboard),
+        (descriptor::HID_BOOT, descriptor::HID_MOUSE) => Some(Kind::Mouse),
+        _ => None,
+    };
+    let boots = config.interfaces.iter().flatten().filter(hid).filter_map(|i| boot(i).map(|kind| (kind, *i)));
+    let reports = config
+        .interfaces
+        .iter()
+        .flatten()
+        .filter(hid)
+        .filter(|i| boot(i).is_none() && (1..=REPORT_DESCRIPTOR_MAX).contains(&i.report_length))
+        .map(|i| (Kind::Report, *i));
+    for function in boots.chain(reports) {
         if count < found.len() {
-            found[count] = Some((kind, *interface));
+            found[count] = Some(function);
             count += 1;
         }
     }

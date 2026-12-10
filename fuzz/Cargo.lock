@@ -40,6 +40,7 @@ version = "0.1.0"
 dependencies = [
  "acpi",
  "fileserver",
+ "hid",
  "image",
  "kernel64",
  "net",
@@ -49,6 +50,10 @@ dependencies = [
 
 [[package]]
 name = "heap"
+version = "0.1.0"
+
+[[package]]
+name = "hid"
 version = "0.1.0"
 
 [[package]]

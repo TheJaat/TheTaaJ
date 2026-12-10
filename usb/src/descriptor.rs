@@ -40,6 +40,10 @@ pub const CLASS_HUB: u8 = 9;
 pub const CLASS_STORAGE: u8 = 8;
 /// HID: the boot subclass, and its two protocols.
 pub const HID_BOOT: u8 = 1;
+/// The HID class descriptor (in the configuration, after its
+/// interface), and the report descriptor it gives the length of.
+pub const HID: u8 = 0x21;
+pub const HID_REPORT: u8 = 0x22;
 pub const HID_KEYBOARD: u8 = 1;
 pub const HID_MOUSE: u8 = 2;
 /// Mass storage: SCSI commands (the subclass), carried by the Bulk-Only
@@ -59,6 +63,13 @@ pub const fn set_configuration(value: u8) -> Setup {
 /// HID: report in the boot protocol (0), not the report protocol.
 pub const fn set_boot_protocol(interface: u8) -> Setup {
     Setup { request_type: 0x21, request: HID_SET_PROTOCOL, value: 0, index: interface as u16, length: 0 }
+}
+
+/// HID: the report descriptor of `interface`, `length` bytes (the HID
+/// descriptor's wDescriptorLength) - asked of the interface, not the
+/// device.
+pub const fn get_report_descriptor(interface: u8, length: u16) -> Setup {
+    Setup { request_type: 0x81, request: GET_DESCRIPTOR, value: (HID_REPORT as u16) << 8, index: interface as u16, length }
 }
 
 /// HID: report only when something changes (idle rate 0).
@@ -193,6 +204,9 @@ pub struct Interface {
     /// (address, packet size)
     pub bulk_in: Option<(u8, u16)>,
     pub bulk_out: Option<(u8, u16)>,
+    /// A HID interface's report descriptor's length, as its HID
+    /// descriptor says (0: none said).
+    pub report_length: u16,
 }
 
 /// A configuration: its number, and its interfaces (the first eight).
@@ -238,11 +252,18 @@ pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
                 // interface as configured: skipped.
                 if d[3] == 0 {
                     config.interfaces[count] =
-                        Some(Interface { number: d[2], class: d[5], subclass: d[6], protocol: d[7], interrupt_in: None, bulk_in: None, bulk_out: None });
+                        Some(Interface { number: d[2], class: d[5], subclass: d[6], protocol: d[7], interrupt_in: None, bulk_in: None, bulk_out: None, report_length: 0 });
                     current = Some(count);
                     count += 1;
                 } else {
                     current = None;
+                }
+            }
+            // A HID descriptor: its first class descriptor is the report
+            // descriptor (HID 1.11, 6.2.1), and how long it is.
+            HID if length >= 9 && d[6] == HID_REPORT => {
+                if let Some(Some(interface)) = current.map(|n| &mut config.interfaces[n]) {
+                    interface.report_length = u16::from_le_bytes([d[7], d[8]]);
                 }
             }
             ENDPOINT if length >= 7 => {

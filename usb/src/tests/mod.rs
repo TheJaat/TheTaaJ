@@ -515,3 +515,53 @@ fn hub_depth_is_the_route_strings_tiers() {
     assert_eq!(descriptor::set_hub_depth(2).to_u64(), 0x20 | 12 << 8 | 2 << 16);
     assert_eq!(descriptor::hub(&[12, 0x2A, 7, 0, 0, 50, 0, 0, 0, 0, 0, 0]), Some((7, 50)));
 }
+
+/// QEMU's usb-tablet's report descriptor (hw/usb/dev-hid.c), as the
+/// hid crate's tests have it: absolute X and Y, 0..0x7FFF.
+const TABLET_REPORT: [u8; 74] = [
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75,
+    0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x35, 0x00, 0x46,
+    0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0x05, 0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x35, 0x00, 0x45, 0x00, 0x75, 0x08, 0x95,
+    0x01, 0x81, 0x06, 0xC0, 0xC0,
+];
+
+/// usb-hid-report-1: a HID device without the boot protocol is driven in
+/// the report protocol - never switched to the boot one - and its report
+/// descriptor can be read for its class driver; its reports come as a
+/// boot device's do.
+#[test]
+fn a_tablet_is_driven_in_the_report_protocol() {
+    let sim = Sim::new(2, 2);
+    let tablet = sim.plug(1, make::tablet(TABLET_REPORT.to_vec(), TABLET_REPORT.len() as u16));
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).expect("the tablet attaches");
+    let f = attached.functions[0].expect("a function");
+    assert_eq!((f.kind, f.packet, f.report_length), (Kind::Report, 8, TABLET_REPORT.len() as u16));
+    assert!(attached.functions[1].is_none());
+    assert!(
+        !sim.0.borrow().devices[0].requests.iter().any(|r| (r.request_type, r.request) == (0x21, descriptor::HID_SET_PROTOCOL)),
+        "a report-protocol device is not switched to the boot protocol"
+    );
+    assert_eq!(device::report_descriptor(&mut controller, attached.slot, &f), Ok(&TABLET_REPORT[..]));
+    sim.report(tablet, 0x81, &[1, 0x00, 0x40, 0xFF, 0x7F, 0]);
+    assert_eq!(reports(&mut controller, &attached), [(Kind::Report, std::vec![1, 0x00, 0x40, 0xFF, 0x7F, 0])]);
+}
+
+/// A report descriptor the device says is longer than a page, or of no
+/// length at all, is not asked for: the device is not driven.
+#[test]
+fn a_report_descriptor_too_long_or_missing_is_not_driven() {
+    for said in [device::REPORT_DESCRIPTOR_MAX + 1, u16::MAX, 0] {
+        let sim = Sim::new(2, 2);
+        sim.plug(1, make::tablet(TABLET_REPORT.to_vec(), said));
+        let mut controller = start(&sim).unwrap();
+        let attached = device::attach(&mut controller, 1).expect("it attaches");
+        assert!(attached.functions.iter().all(Option::is_none), "said {said}");
+    }
+    // A boot device has none to read.
+    let sim = Sim::new(2, 2);
+    sim.plug(1, make::keyboard(1));
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).unwrap();
+    assert!(device::report_descriptor(&mut controller, attached.slot, &attached.functions[0].unwrap()).is_err());
+}

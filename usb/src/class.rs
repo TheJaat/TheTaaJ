@@ -55,6 +55,11 @@ pub enum What {
     /// 115200 8N1 by the bus; its kind (FTDI's packets carry status
     /// bytes) and its bulk IN packet size.
     Serial { pipes: Pipes, flavour: crate::serial::Flavour, packet: u16 },
+    /// A HID device in the report protocol (a tablet, a touchscreen):
+    /// its interrupt endpoint and packet size, and its report
+    /// descriptor's length - the descriptor itself comes with the
+    /// message, in a page of memory the class driver may only read.
+    Report { dci: u8, packet: u16, length: u16 },
 }
 
 /// A device, as the bus hands it over.
@@ -107,6 +112,7 @@ const MOUSE: u8 = 2;
 const STICK: u8 = 3;
 const SERIAL_FTDI: u8 = 4;
 const SERIAL_CDC_ACM: u8 = 5;
+const REPORT_DEVICE: u8 = 6;
 
 /// `Done`'s result: the bytes moved, a completion code, or -1 for "no
 /// answer in time".
@@ -146,6 +152,12 @@ impl Message {
                         put.u8(if matches!(d.what, What::Keyboard { .. }) { KEYBOARD } else { MOUSE });
                         put.u8(dci);
                         put.u16(packet);
+                    }
+                    What::Report { dci, packet, length } => {
+                        put.u8(REPORT_DEVICE);
+                        put.u8(dci);
+                        put.u16(packet);
+                        put.u16(length);
                     }
                     What::Stick(p) => {
                         put.u8(STICK);
@@ -239,6 +251,7 @@ impl Message {
                 let what = match *b.get(12)? {
                     KEYBOARD => What::Keyboard { dci: *b.get(13)?, packet: u16_at(b, 14)? },
                     MOUSE => What::Mouse { dci: *b.get(13)?, packet: u16_at(b, 14)? },
+                    REPORT_DEVICE => What::Report { dci: *b.get(13)?, packet: u16_at(b, 14)?, length: u16_at(b, 16)? },
                     STICK => What::Stick(Pipes {
                         slot,
                         interface: *b.get(13)?,
@@ -375,6 +388,7 @@ mod tests {
             Message::Welcome { nonce: 0 },
             Message::Attached(device(What::Keyboard { dci: 3, packet: 8 })),
             Message::Attached(device(What::Mouse { dci: 5, packet: 4 })),
+            Message::Attached(device(What::Report { dci: 3, packet: 8, length: 74 })),
             Message::Attached(device(What::Stick(pipes))),
             Message::Attached(device(What::Serial { pipes, flavour: crate::serial::Flavour::Ftdi, packet: 64 })),
             Message::Attached(device(What::Serial { pipes, flavour: crate::serial::Flavour::CdcAcm, packet: 512 })),

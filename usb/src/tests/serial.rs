@@ -17,6 +17,7 @@ fn interface(number: u8, class: u8, subclass: u8, bulk: bool) -> Interface {
         interrupt_in: None,
         bulk_in: bulk.then_some((0x81, 64)),
         bulk_out: bulk.then_some((0x02, 64)),
+        report_length: 0,
     }
 }
 

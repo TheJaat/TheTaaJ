@@ -105,6 +105,10 @@ struct InUse {
     attached: Attached,
     /// Failed transfers in a row: a device that only fails is let go.
     errors: u32,
+    /// Each `Kind::Report` function's report descriptor, in a page of
+    /// memory of its own (0: none), lent read-only to usbhid with the
+    /// device (usb-hid-report-1). Closed when the device goes.
+    reports: [Handle; 2],
 }
 
 /// A class driver's channel.
@@ -176,7 +180,8 @@ impl Driver {
 
     /// What a class driver is handed of a device: one message per
     /// keyboard or mouse in it, or its stick.
-    fn hand_over(&self, attached: &Attached, class: ClassOf) {
+    fn hand_over(&self, in_use: &InUse, class: ClassOf) {
+        let attached = &in_use.attached;
         let device = |what| class::Device {
             slot: attached.slot,
             port: attached.port,
@@ -188,10 +193,20 @@ impl Driver {
         };
         match class {
             ClassOf::Hid => {
-                for function in attached.functions.iter().flatten() {
+                for (n, function) in attached.functions.iter().enumerate() {
+                    let Some(function) = function else { continue };
                     let what = match function.kind {
                         Kind::Keyboard => What::Keyboard { dci: function.dci, packet: function.packet },
                         Kind::Mouse => What::Mouse { dci: function.dci, packet: function.packet },
+                        Kind::Report => {
+                            // Its descriptor goes with it, read-only: a copy
+                            // of the handle each time (usbhid restarted is
+                            // handed everything again).
+                            let Ok(copy) = taaj::duplicate(in_use.reports[n], abi::rights::READ | abi::rights::TRANSFER) else { continue };
+                            let what = What::Report { dci: function.dci, packet: function.packet, length: function.report_length };
+                            self.tell(ClassOf::Hid, Message::Attached(device(what)), &[copy]);
+                            continue;
+                        }
                     };
                     self.tell(ClassOf::Hid, Message::Attached(device(what)), &[]);
                 }
@@ -225,8 +240,29 @@ impl Driver {
         };
         self.tell(class, Message::Welcome { nonce }, &given[..count]);
         for in_use in self.devices.iter().flatten() {
-            self.hand_over(&in_use.attached, class);
+            self.hand_over(in_use, class);
         }
+    }
+
+    /// A report-protocol function's report descriptor (usb-hid-report-1),
+    /// asked of the device and put in a page of memory of its own - the
+    /// device's words, which usbhid reads, bounded and checked; this
+    /// program only copies them.
+    fn descriptor_memory(&mut self, slot: u8, function: &device::Function) -> Result<Handle, &'static str> {
+        let bytes = device::report_descriptor(&mut self.controller, slot, function)?;
+        if bytes.len() as u64 > taaj::page_size() {
+            return Err("its report descriptor is longer than a page");
+        }
+        let memory = taaj::memory_create(taaj::page_size()).map_err(|_| "no memory for its report descriptor")?;
+        let Ok(base) = taaj::memory_map(memory, true) else {
+            let _ = taaj::close(memory);
+            return Err("no memory for its report descriptor");
+        };
+        // SAFETY: a fresh page mapped for writing, at least `bytes.len()`
+        // long (checked above), and no one else's.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), base, bytes.len()) };
+        let _ = taaj::memory_unmap(base);
+        Ok(memory)
     }
 
     /// The adapter in `slot`, if usbserial was handed one there.
@@ -296,11 +332,12 @@ fn refused(slot: u8, what: &str) -> Failure {
 /// Classes worth a word in the log, for devices not driven.
 fn class_name(class: u8) -> &'static str {
     match class {
-        descriptor::CLASS_HID => "an input device without the boot protocol",
+        descriptor::CLASS_HID => "an input device with neither the boot protocol nor a report descriptor read here",
         descriptor::CLASS_STORAGE => "mass storage",
         descriptor::CLASS_HUB => "a hub",
         0x01 => "audio",
         0x02 | 0x0A => "a modem or network adapter",
+        0x0B => "a smart card reader",
         0x0E => "a camera",
         0xE0 => "a wireless adapter",
         _ => "a device of a class not driven here",
@@ -333,7 +370,7 @@ impl Driver {
         let slot = usize::from(attached.slot) - 1;
         if attached.hub_ports > 0 {
             println!("[usb] port {port}: a hub ({vendor:04x}:{product:04x}, {speed}), {} ports", attached.hub_ports);
-            self.devices[slot] = Some(InUse { attached, errors: 0 });
+            self.devices[slot] = Some(InUse { attached, errors: 0, reports: [0; 2] });
             for below in 1..=attached.hub_ports {
                 match device::attach_below(&mut self.controller, &attached, below) {
                     Ok(child) => self.adopt(child),
@@ -345,14 +382,18 @@ impl Driver {
         }
         if attached.storage.is_some() {
             println!("[usb] port {port}: a stick ({vendor:04x}:{product:04x}, {speed}) - to usbstorage");
-            self.devices[slot] = Some(InUse { attached, errors: 0 });
-            self.hand_over(&attached, ClassOf::Storage);
+            self.devices[slot] = Some(InUse { attached, errors: 0, reports: [0; 2] });
+            if let Some(in_use) = &self.devices[slot] {
+                self.hand_over(in_use, ClassOf::Storage);
+            }
             return;
         }
         if attached.serial.is_some() && self.serial.is_some() {
             println!("[usb] port {port}: a serial adapter ({vendor:04x}:{product:04x}, {speed}) - to usbserial");
-            self.devices[slot] = Some(InUse { attached, errors: 0 });
-            self.hand_over(&attached, ClassOf::Serial);
+            self.devices[slot] = Some(InUse { attached, errors: 0, reports: [0; 2] });
+            if let Some(in_use) = &self.devices[slot] {
+                self.hand_over(in_use, ClassOf::Serial);
+            }
             return;
         }
         if attached.functions.iter().all(Option::is_none) {
@@ -370,15 +411,29 @@ impl Driver {
             }
             return;
         }
-        for function in attached.functions.iter().flatten() {
+        let mut reports = [0; 2];
+        for (n, function) in attached.functions.iter().enumerate() {
+            let Some(function) = function else { continue };
             let what = match function.kind {
                 Kind::Keyboard => "keyboard",
                 Kind::Mouse => "mouse",
+                Kind::Report => match self.descriptor_memory(attached.slot, function) {
+                    Ok(memory) => {
+                        reports[n] = memory;
+                        "HID device (report protocol)"
+                    }
+                    Err(why) => {
+                        println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, HID - not driven: {why}");
+                        continue;
+                    }
+                },
             };
             println!("[usb] port {port}: {what} ({vendor:04x}:{product:04x}, {speed}) ready");
         }
-        self.devices[slot] = Some(InUse { attached, errors: 0 });
-        self.hand_over(&attached, ClassOf::Hid);
+        self.devices[slot] = Some(InUse { attached, errors: 0, reports });
+        if let Some(in_use) = &self.devices[slot] {
+            self.hand_over(in_use, ClassOf::Hid);
+        }
     }
 
     /// The device on root port `port` is gone - and, if it was a hub,
@@ -403,7 +458,11 @@ impl Driver {
     /// A device's slot given back, and its class driver told.
     fn let_go(&mut self, attached: &Attached) {
         let slot = attached.slot;
-        self.devices[usize::from(slot) - 1] = None;
+        if let Some(gone) = self.devices[usize::from(slot) - 1].take() {
+            for memory in gone.reports.into_iter().filter(|&m| m != 0) {
+                let _ = taaj::close(memory);
+            }
+        }
         self.controller.disable_slot(slot);
         if attached.storage.is_some() {
             self.tell(ClassOf::Storage, Message::Detached { slot }, &[]);

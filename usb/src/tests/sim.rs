@@ -61,6 +61,8 @@ pub struct Device {
     pub hub: Vec<HubPort>,
     /// A USB 3 hub's depth, once SET_HUB_DEPTH told it (K2).
     pub hub_depth: Option<u16>,
+    /// A HID device's report descriptor, asked of its interface.
+    pub report_descriptor: Vec<u8>,
     /// A serial adapter (usbserial): it takes FTDI's vendor requests and
     /// CDC's line requests; one told to refuse a request stalls it.
     pub serial: bool,
@@ -661,6 +663,7 @@ impl State {
                 2 => Some(d.config.clone()),
                 _ => None,
             },
+            (0x81, 6) if setup.value >> 8 == 0x22 && !d.report_descriptor.is_empty() => Some(d.report_descriptor.clone()),
             (0x00, 9) => {
                 assert_eq!(setup.value as u8, d.config[5], "SET_CONFIGURATION with a value the device does not have");
                 d.configured = Some(setup.value as u8);
@@ -772,9 +775,10 @@ impl State {
                     let (_, mut bytes) = self.devices[device].reports.remove(n);
                     // A keyboard in the report protocol puts its report
                     // ID first. (A hub's status bitmap, K2, is no HID
-                    // report: it has none.)
+                    // report: it has none; nor does a device sent its
+                    // own report descriptor's reports, a tablet's.)
                     let interface = 0;
-                    let hid = self.devices[device].hub.is_empty();
+                    let hid = self.devices[device].hub.is_empty() && self.devices[device].report_descriptor.is_empty();
                     if hid && self.devices[device].protocol.get(&interface) != Some(&0) && address == 0x81 {
                         bytes.insert(0, 1);
                     }
@@ -1243,7 +1247,8 @@ pub mod make {
         for (n, &(class, subclass, protocol, endpoint)) in interfaces.iter().enumerate() {
             c.extend_from_slice(&[9, 4, n as u8, 0, u8::from(endpoint.is_some()), class, subclass, protocol, 0]);
             if class == 3 {
-                // HID's own descriptor: skipped by the parser.
+                // HID's own descriptor: its report descriptor is 63 bytes
+                // (read only for a device without the boot protocol).
                 c.extend_from_slice(&[9, 0x21, 0x11, 0x01, 0, 1, 0x22, 63, 0]);
             }
             if let Some((address, packet)) = endpoint {
@@ -1266,8 +1271,6 @@ pub mod make {
         }
     }
 
-    /// A USB stick of `sectors` sectors: one interface, mass storage /
-    /// SCSI / Bulk-Only, bulk IN 0x81 and bulk OUT 0x02, 512-byte packets.
     /// QEMU's usb-serial: an FTDI FT232R, one vendor-specific
     /// interface, bulk IN 0x81 and OUT 0x02 of 64 bytes.
     pub fn ftdi() -> super::Device {
@@ -1296,6 +1299,8 @@ pub mod make {
         super::Device { speed: 3, descriptor: device(64, 0x2E8A, 0x000A), config: c, serial: true, ..super::Device::default() }
     }
 
+    /// A USB stick of `sectors` sectors: one interface, mass storage /
+    /// SCSI / Bulk-Only, bulk IN 0x81 and bulk OUT 0x02, 512-byte packets.
     pub fn stick(sectors: u64) -> super::Device {
         let mut c = std::vec![9, 2, 0, 0, 1, 1, 0, 0x80, 100];
         c.extend_from_slice(&[9, 4, 0, 0, 2, 8, 6, 0x50, 0]);
@@ -1340,6 +1345,21 @@ pub mod make {
             hub: std::vec![super::HubPort::default(); ports],
             ..super::Device::default()
         }
+    }
+
+    /// QEMU's usb-tablet: one HID interface, no boot protocol (subclass
+    /// and protocol 0), its report descriptor `report` (wDescriptorLength
+    /// `said`, which a device may get wrong), reports of 6 bytes.
+    pub fn tablet(report: Vec<u8>, said: u16) -> super::Device {
+        let mut c = std::vec![9, 2, 0, 0, 1, 1, 0, 0xA0, 50];
+        c.extend_from_slice(&[9, 4, 0, 0, 1, 3, 0, 0, 0]);
+        let l = said.to_le_bytes();
+        c.extend_from_slice(&[9, 0x21, 0x01, 0x00, 0, 1, 0x22, l[0], l[1]]);
+        c.extend_from_slice(&[7, 5, 0x81, 3, 8, 0, 10]);
+        let total = (c.len() as u16).to_le_bytes();
+        c[2] = total[0];
+        c[3] = total[1];
+        super::Device { speed: 1, descriptor: device(8, 0x0627, 0x0001), config: c, report_descriptor: report, ..super::Device::default() }
     }
 
     pub fn mouse(speed: u8, packet0: u8) -> super::Device {
