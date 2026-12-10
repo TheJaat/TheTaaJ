@@ -27,7 +27,7 @@ On a machine where every device has MSI-X or MSI (every QEMU test machine except
 
 - The GPU (MSI-X only), the sound card (no interrupt) and the test device are not held back: none can want a pin.
 - `[init] started:` names a held service as started a moment early: its driver starts when its answer comes.
-- Drivers asking for `WIRED`: e1000 is TheJat-WSL's - the change is proposed in the mailbox (message 62): `&[abi::device::MSI]` becomes `&[abi::device::MSI, abi::device::WIRED]` in `user/src/bin/e1000.rs`'s `claim_pci`. Until then an e1000 without MSI gets its route told and still runs without an interrupt, as today.
+- Drivers other than e1000 asking for `WIRED` (below).
 - Bridges without their own `_PRT` (the swizzle): unchanged from step 1.
 
 ## How I checked it
@@ -38,9 +38,18 @@ On a machine where every device has MSI-X or MSI (every QEMU test machine except
 ## Boot tests: for the night
 
 1. `make boot64-test`, `make ahci64-test`, `make usb64-test`, `make nvme64-test`: no `[init] ... has no MSI` line wanted, and nothing else changed.
-2. The e1000 tests (`e1000-64-82540em-test`, `-82574l-test`, `-ip-test`, `-tcp-test`): if QEMU's 82540EM has no MSI, the card's driver now starts after power, with `[init] card: 00:0N.0 has no MSI: INTA# arrives at GSI 1N` and the kernel's `[pci] ... wired` not yet (e1000 does not ask). Watch that `net` copes with its card's driver starting a second or two later.
+2. The e1000 tests (`e1000-64-82540em-test`, `-82574l-test`, `-ip-test`, `-tcp-test`): if QEMU's 82540EM has no MSI, the card's driver now starts after power, with `[init] card: 00:0N.0 has no MSI: INTA# arrives at GSI 1N`, then the kernel's `[pci] ...: pin INTA# wired to GSI 1N (level, active low)` when e1000 asks for WIRED, and the card working on that line. Watch that `net` copes with its card's driver starting a second or two later.
 3. `make power64-test`, and a press while a route is owed (on an e1000 machine, if QEMU's 82540EM has no MSI): it must switch off as before.
 4. `make ahci64-test` with two disks (the installer's other disk held, if its controller had no MSI - QEMU's ICH9 has MSI, so no change wanted).
+
+
+## e1000 tries WIRED last (TheJat-WSL's yes)
+
+e1000 is TheJat-WSL's driver. The change was proposed in mailbox message 62, and they said yes in their message 15 of 2026-12-10, through the coordinator. They checked `nic_service`: it reads ICR on every wake, so a wake on a shared line, with cause 0, costs one look and needs nothing more. A counter of such wakes would be welcome but is optional, and is not done here.
+
+- `user/src/bin/e1000.rs`: `claim_pci`'s kinds become `&[abi::device::MSI, abi::device::WIRED]`, and the comment above says why.
+- So an e1000 without MSI, whose route init told the kernel, now gets its pin as its interrupt. Without a route, WIRED is NotFound and the driver goes on without an interrupt, as before.
+- Built: `make user64`, no warnings.
 
 ## Bugs
 
@@ -67,6 +76,6 @@ Host tests and builds, done:
 For the night, on this branch as pushed:
 
 1. `make boot64-test`, `make ahci64-test`, `make usb64-test`, `make nvme64-test`: no `[init] ... has no MSI` line wanted, and nothing else changed.
-2. The e1000 tests (`e1000-64-82540em-test`, `-82574l-test`, `-ip-test`, `-tcp-test`): if QEMU's 82540EM has no MSI, the card's driver now starts after power, with `[init] card: 00:0N.0 has no MSI: INTA# arrives at GSI 1N` and the kernel's `[pci] ... wired` not yet (e1000 does not ask). Watch that `net` copes with its card's driver starting a second or two later.
+2. The e1000 tests (`e1000-64-82540em-test`, `-82574l-test`, `-ip-test`, `-tcp-test`): if QEMU's 82540EM has no MSI, the card's driver now starts after power, with `[init] card: 00:0N.0 has no MSI: INTA# arrives at GSI 1N`, then the kernel's `[pci] ...: pin INTA# wired to GSI 1N (level, active low)` when e1000 asks for WIRED, and the card working on that line. Watch that `net` copes with its card's driver starting a second or two later.
 3. `make power64-test`, and a press while a route is owed (on an e1000 machine, if QEMU's 82540EM has no MSI): it must switch off as before.
 4. `make ahci64-test` with two disks (the installer's other disk held, if its controller had no MSI - QEMU's ICH9 has MSI, so no change wanted).
