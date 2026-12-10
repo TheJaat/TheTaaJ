@@ -68,11 +68,22 @@ J57's fourth step is the exec itself. The calling process becomes the record pre
 
 ## Bugs
 
-None found in this step. Two points from Track A's review are built in here rather than fixed: pending bits are decided again, and EXEC checks `now()` and calls `begin_exec` again.
+**A debugger could make an exec wait for ever** (Track A's review of this branch):
+- Cause:
+  - `detach_all` cleared `stop`, but the debugger kept its DEBUG handle. `debug::call` set `attached` again, and `op::STOP` set `stop` again, after or during the exec's detach.
+  - On the way back to the program, `debug::checkpoint` runs before `stop_if_killed` (signals.rs). So a thread of the old program parked in `checkpoint`, waiting on `stop && !kill_requested()`, which ignored the exec's stopping.
+  - The exec's `threads::join` waited for that thread for ever. A SIGKILL could not end it, because the exec's own waits ignore kills.
+- Fix:
+  - `checkpoint` neither stops nor stays stopped while the process must stop (a kill, or an exec stopping its threads): `exec::stays_stopped(stop, must_stop)`.
+  - `debug::call` refuses with Interrupted once the target is not Running or an exec is stopping its threads (`exec::debuggable`). This is checked under the debug lock, which `detach_all` takes after the exec has begun: a call that saw the process running is undone by the detach, and a STOP after that is let go by `checkpoint`'s rule.
+- Proof: the host test `a_debugger_cannot_hold_an_exec`.
+- **For the merge with Track D's `debug-kernel-1` and `debug-kernel-2`:** their `checkpoint` must keep the same rule (`stays_stopped` with `must_stop`, not `kill_requested`), and their `call` the same refusal.
+
+Two other points from Track A's review are built in here rather than fixed: pending bits are decided again, and EXEC checks `now()` and calls `begin_exec` again.
 
 ## How I checked it
 
-- `cargo test --lib` in `kernel/kernel64` (host): 343 pass, among them `a_signal_carried_by_an_exec_is_decided_by_the_new_programs_handlers` (a bit caught by the old program and not by the new one ends the program, never stays pending; ignored stays ignored).
+- `cargo test --lib` in `kernel/kernel64` (host): 344 pass, among them `a_debugger_cannot_hold_an_exec`, and `a_signal_carried_by_an_exec_is_decided_by_the_new_programs_handlers` (a bit caught by the old program and not by the new one ends the program, never stays pending; ignored stays ignored).
 - `cargo test` in `kernel/abi`: 62 pass.
 - The kernel checks for x86_64 and AArch64 with no warnings, with empty program stand-ins (removed afterwards). A deliberate type error was caught, so the check really compiled.
 - **Not boot-tested yet:** no program calls 86 until libc and init do (j57-5). Its boot test should run: an exec keeping the pid; a kill while exec'ing; a second thread exec'ing at the same time; a watcher (wait) on the pid across the exec; a parent's SIGCHLD; a debugger attached; and the tags given back (the boot's tag report).
@@ -85,7 +96,7 @@ None found in this step. Two points from Track A's review are built in here rath
   - libc's `exec*`, reading the two words when `startup::EXEC` is set;
   - the ticket wrapper;
   - the boot test above.
-- **At merge with `debug-kernel-1`:** call Track D's `debug::detach`.
+- **At merge with `debug-kernel-1`/`-2`:** call Track D's `debug::detach`, and keep the checkpoint's and the call's exec rule (see Bugs).
 - **At merge with `shlib-8`:** check the stub's mappings drop takes its images (`Mapping::Image`) with them.
 - Waits that ignore kills today (a join, a wait for a pid) ignore the exec's stopping too. A thread in one leaves when it ends. That is as for a kill, and was not changed here.
 
@@ -97,4 +108,4 @@ None found in this step. Two points from Track A's review are built in here rath
 
 ## Testing note
 
-- `cargo test --lib` in `kernel/kernel64` (host): 343 pass, the carried-signal decision among them. `cargo test` in `kernel/abi`: 62 pass. The kernel checks for x86_64 and AArch64. Boot tests: for the night (no program calls 86 before j57-5).
+- `cargo test --lib` in `kernel/kernel64` (host): 344 pass, the carried-signal decision and the debugger's hold on an exec among them. `cargo test` in `kernel/abi`: 62 pass. The kernel checks for x86_64 and AArch64. Boot tests: for the night (no program calls 86 before j57-5).
