@@ -68,7 +68,7 @@ No bug was found in the code by the tests; the review points above (data blocks 
 - **fileserver:** 96 host tests, 1 new: a scrub in steps through DiskStore, Busy for a second, NotSupported without copies.
 - `make idl-check`.
 - **`scrub64-test`** (new, in test64) passed. Blocks 33 (d's directory) and 32 (kept.txt's inode) were damaged on the host; kept.txt read whole; `scrub` said 2 mended; fsck was clean, and each block equal to its copy. The file service logged `[fs] scrubbed: 26 pairs, 2 mended, 0 lost, 0 unknown; 1 steps in 7 ms, the longest 7791 us` (KVM). So a step of up to 32 pairs, 64 reads from the virtio disk, keeps other requests waiting about 8 ms at most. The list's walk is taken when the scrub starts, inside that request.
-- **The other boot tests,** from `touched-parts.py`: below.
+- **The other boot tests,** from `touched-parts.py`: `boot64-test` and `aarch64-test` passed, each under the lock.
 
 ## Not done
 
