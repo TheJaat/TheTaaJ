@@ -121,7 +121,7 @@ impl Driver {
                             return;
                         }
                     },
-                    What::Stick(_) | What::Serial { .. } => return,
+                    What::Stick(_) | What::Serial { .. } | What::Network { .. } => return,
                 };
                 // Said once it is this program's: what is typed from
                 // here on arrives (tests wait for this line, not for
@@ -185,13 +185,16 @@ impl Driver {
                     }
                 }
             }
-            // Requests, and answers to them, are usbstorage's and usbserial's.
+            // Requests, and answers to them, are usbstorage's, usbserial's
+            // and usbnet's; frames are usbnet's.
             Message::Hello { .. }
             | Message::Bulk { .. }
             | Message::ClearStall { .. }
             | Message::Reset { .. }
             | Message::Done { .. }
-            | Message::SerialOut { .. } => {}
+            | Message::SerialOut { .. }
+            | Message::NetIn { .. }
+            | Message::NetOut { .. } => {}
         }
     }
 

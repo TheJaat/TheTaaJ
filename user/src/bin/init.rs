@@ -1160,6 +1160,11 @@ fn main() -> i64 {
     // And usbserial, the serial adapters' driver (usbserial-1).
     let Ok((usb_serial_link, usbserial_link)) = keeper.pair("usb.serial.link") else { return 2 };
     let Ok((usbserial_ping_tx, usbserial_ping_rx)) = keeper.pair("usbserial.ping.tx") else { return 2 };
+    // And usbnet, the network adapters' driver (usbnet-1): its link to
+    // usb, its pings, and its requests - served as "nic.usb".
+    let Ok((usb_net_link, usbnet_link)) = keeper.pair("usb.net.link") else { return 2 };
+    let Ok((usbnet_ping_tx, usbnet_ping_rx)) = keeper.pair("usbnet.ping.tx") else { return 2 };
+    let Ok((usbnet_in, usbnet_out)) = keeper.pair("usbnet.in") else { return 2 };
     // power's selective suspend policy to usb, the bus (usb-suspend-1):
     // power sends, usb receives; both ends kept, so either restarts.
     let Ok((usb_power_tx, usb_power_rx)) = keeper.pair("usb.power.tx") else { return 2 };
@@ -1182,7 +1187,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 115] = [
+    let named: [(&str, Handle); 120] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1273,6 +1278,11 @@ fn main() -> i64 {
         ("usb.serial.link", usb_serial_link),
         ("usb.power.rx", usb_power_rx),
         ("usb.power.tx", usb_power_tx),
+        ("usbnet.link", usbnet_link),
+        ("usbnet.ping.rx", usbnet_ping_rx),
+        ("usbnet.ping.tx", usbnet_ping_tx),
+        ("usbnet.in", usbnet_in),
+        ("usbnet.out", usbnet_out),
         ("usbserial.link", usbserial_link),
         ("usbserial.ping.rx", usbserial_ping_rx),
         ("usbserial.ping.tx", usbserial_ping_tx),
@@ -1632,8 +1642,8 @@ fn main() -> i64 {
         if let (Some((info, _, _)), "usb") = (usb_controller, service.name) {
             let mut message = [0u8; PciDeviceInfo::SIZE + 8];
             message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
-            let mut copies = [0u64; 1];
-            let count = match usb_buffer {
+            let mut copies = [0u64; 2];
+            let mut count = match usb_buffer {
                 Some((memory, physical)) => {
                     message[PciDeviceInfo::SIZE..].copy_from_slice(&physical.to_le_bytes());
                     copies[0] = taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER)?;
@@ -1641,7 +1651,24 @@ fn main() -> i64 {
                 }
                 None => 0,
             };
-            if let Err(error) = taaj::send(usb_info_tx, &message, &copies[..count]) {
+            // And its end of usbnet's channel (usbnet-1), last: usb has
+            // all eight startup handles a program can be given
+            // (abi::SPAWN_HANDLES_MAX), so this one comes here instead.
+            match taaj::duplicate(usb_net_link, SEND | RECEIVE | TRANSFER) {
+                Ok(copy) => {
+                    copies[count] = copy;
+                    count += 1;
+                }
+                Err(error) => {
+                    for &copy in &copies[..count] {
+                        let _ = taaj::close(copy);
+                    }
+                    return Err(error);
+                }
+            }
+            // Only the buffer's physical address when there is a buffer.
+            let length = if usb_buffer.is_some() { message.len() } else { PciDeviceInfo::SIZE };
+            if let Err(error) = taaj::send(usb_info_tx, &message[..length], &copies[..count]) {
                 for &copy in &copies[..count] {
                     let _ = taaj::close(copy);
                 }

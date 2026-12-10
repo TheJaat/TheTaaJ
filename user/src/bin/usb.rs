@@ -16,7 +16,13 @@
 //!     of this program, checked against what was handed out, and done;
 //!   - serial adapters (FTDI, CDC-ACM) to `usbserial`, configured and set
 //!     to 115200 8N1 here: what it writes comes as `SerialOut`, sent from
-//!     this program's own memory - nothing shared, nothing read back.
+//!     this program's own memory - nothing shared, nothing read back;
+//!   - network adapters (CDC-ECM) to `usbnet` (usbnet-1), configured and
+//!     their address checked here: each piece of a frame their bulk IN
+//!     brings is passed on (`NetIn`) and the next asked for; their
+//!     notifications too (as `Report`s); a frame to send comes whole
+//!     (`NetOut`) and goes out of that adapter only. Frames are copied
+//!     through messages - no memory is shared with usbnet.
 //!
 //! So a bug in a class driver costs it a restart, not the bus and every
 //! other device on it: when `usbstorage` stopped answering (`disk
@@ -31,12 +37,16 @@
 //!   0  the controller's registers: the memory of its BAR 0, uncached
 //!   1  its DMA memory: physically contiguous, its address known
 //!   2  the device channel: the PciDeviceInfo comes first, then the
-//!      sticks' buffer's physical address, with the buffer
+//!      sticks' buffer's physical address, with the buffer; and, as the
+//!      message's last handle, the channel to usbnet (usbnet-1) - in
+//!      this message because a program is given at most eight startup
+//!      handles (abi::SPAWN_HANDLES_MAX), and usb has eight
 //!   3  the channel to usbhid (send and receive)
 //!   4  the channel to usbstorage (send and receive)
 //!   5  pings from init (abi::PING)
 //!   6  the channel to usbserial (send and receive) - without it,
 //!      adapters are not driven
+//!   7  power's selective suspend policy (usb-suspend-1)
 //!
 //! (The controller's interrupt is asked of its handle, K75: no longer
 //! a startup handle.)
@@ -117,6 +127,7 @@ enum ClassOf {
     Hid,
     Storage,
     Serial,
+    Net,
 }
 
 /// The buffer handed to usbstorage for its sticks' commands: DMA memory
@@ -134,6 +145,8 @@ struct Driver {
     storage: Handle,
     /// usbserial's channel, if init gave one.
     serial: Option<Handle>,
+    /// usbnet's channel, if init gave one (usbnet-1).
+    net: Option<Handle>,
     buffer: Option<Buffer>,
     /// Ports whose device was looked at and is not driven (a hub, a
     /// pointer without the boot protocol, ...), one bit each: left
@@ -171,6 +184,7 @@ impl Driver {
             ClassOf::Hid => self.hid,
             ClassOf::Storage => self.storage,
             ClassOf::Serial => self.serial.unwrap_or(0),
+            ClassOf::Net => self.net.unwrap_or(0),
         }
     }
 
@@ -229,6 +243,19 @@ impl Driver {
                     self.tell(ClassOf::Serial, Message::Attached(device(What::Serial { pipes, flavour, packet })), &[]);
                 }
             }
+            ClassOf::Net => {
+                if let Some(n) = attached.network {
+                    let what = What::Network {
+                        out_dci: n.out_dci,
+                        out_packet: n.ecm.bulk_out.1,
+                        in_dci: n.in_dci,
+                        notify_dci: n.notify_dci,
+                        control: n.ecm.control,
+                        address: n.address,
+                    };
+                    self.tell(ClassOf::Net, Message::Attached(device(what)), &[]);
+                }
+            }
         }
     }
 
@@ -278,6 +305,11 @@ impl Driver {
         self.devices.get(usize::from(slot).wrapping_sub(1))?.as_ref()?.attached.serial.map(|(pipes, _, _)| pipes)
     }
 
+    /// The network adapter in `slot`, if usbnet was handed one there.
+    fn network(&self, slot: u8) -> Option<device::Network> {
+        self.devices.get(usize::from(slot).wrapping_sub(1))?.as_ref()?.attached.network
+    }
+
     /// The stick in `slot`, if usbstorage was handed one there.
     fn stick(&self, slot: u8) -> Option<Pipes> {
         self.devices.get(usize::from(slot).wrapping_sub(1))?.as_ref()?.attached.storage
@@ -316,6 +348,22 @@ impl Driver {
                 };
                 (seq, result)
             }
+            // A frame, out of usbnet's own adapter only (usbnet-1). A
+            // failed one leaves the endpoint usable for the next.
+            (ClassOf::Net, Message::NetOut { seq, slot, length, data }) => {
+                let result = match self.network(slot) {
+                    Some(network) => {
+                        let n = usize::from(length).min(data.len());
+                        let sent = self.controller.bulk_out_frame(slot, network.out_dci, &data[..n], network.ecm.bulk_out.1);
+                        if sent.is_err() && self.controller.endpoint_halted(slot, network.out_dci) {
+                            self.controller.recover_endpoint(slot, network.out_dci);
+                        }
+                        sent.map(|n| n as u32)
+                    }
+                    None => Err(refused(slot, "a network adapter that is not its own")),
+                };
+                (seq, result)
+            }
             (ClassOf::Storage, Message::Reset { seq, slot }) => {
                 let result = match self.stick(slot) {
                     Some(pipes) => storage::reset_on(&mut self.controller, &pipes).map(|()| 0),
@@ -332,7 +380,13 @@ impl Driver {
 /// A request a class driver had no business asking: said, and answered
 /// as a transfer that failed.
 fn refused(slot: u8, what: &str) -> Failure {
-    let who = if what.starts_with("an adapter") { "usbserial" } else { "usbstorage" };
+    let who = if what.starts_with("an adapter") {
+        "usbserial"
+    } else if what.starts_with("a network adapter") {
+        "usbnet"
+    } else {
+        "usbstorage"
+    };
     println!("[usb] {who} asked for {what} (slot {slot}) - refused");
     Failure::Code(0)
 }
@@ -396,6 +450,19 @@ impl Driver {
             }
             return;
         }
+        if attached.network.is_some() && self.net.is_some() {
+            let address = attached.network.map_or([0; 6], |n| n.address);
+            let [a, b, c, d, e, f] = address;
+            println!("[usb] port {port}: a network adapter ({vendor:04x}:{product:04x}, {speed}), {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x} - to usbnet");
+            self.devices[slot] = Some(InUse { attached, errors: 0, reports: [0; 2] });
+            if let Some(in_use) = &self.devices[slot] {
+                self.hand_over(in_use, ClassOf::Net);
+            }
+            return;
+        }
+        if attached.network.is_some() {
+            attached.storage_problem = Some("no usbnet to drive it");
+        }
         if attached.serial.is_some() && self.serial.is_some() {
             println!("[usb] port {port}: a serial adapter ({vendor:04x}:{product:04x}, {speed}) - to usbserial");
             self.devices[slot] = Some(InUse { attached, errors: 0, reports: [0; 2] });
@@ -422,7 +489,10 @@ impl Driver {
         }
         if attached.functions.iter().all(Option::is_none) {
             match attached.storage_problem {
-                Some(why) => println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, mass storage - not driven: {why}"),
+                // What it is by its class: a refused network adapter or
+                // serial adapter is not "mass storage" (as all three were
+                // said to be before usbnet-1).
+                Some(why) => println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, {} - not driven: {why}", class_name(attached.class)),
                 None => println!(
                     "[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, {} (class {:#04x}) - not driven",
                     class_name(attached.class),
@@ -493,6 +563,8 @@ impl Driver {
             self.tell(ClassOf::Storage, Message::Detached { slot }, &[]);
         } else if attached.serial.is_some() {
             self.tell(ClassOf::Serial, Message::Detached { slot }, &[]);
+        } else if attached.network.is_some() {
+            self.tell(ClassOf::Net, Message::Detached { slot }, &[]);
         } else if attached.functions.iter().any(Option::is_some) {
             self.tell(ClassOf::Hid, Message::Detached { slot }, &[]);
         }
@@ -599,6 +671,12 @@ impl Driver {
             self.hub_report(hub, code, remaining);
             return;
         }
+        if let Some(network) = in_use.attached.network {
+            if dci == network.in_dci || dci == network.notify_dci {
+                self.adapter_said(slot, network, dci, code, remaining);
+            }
+            return;
+        }
         let Some(function) = in_use.attached.function(dci) else { return };
         let asked = usize::from(function.packet).min(device::REPORT_MAX);
         if code == xhci::code::SUCCESS || code == xhci::code::SHORT_PACKET {
@@ -616,6 +694,49 @@ impl Driver {
                 println!("[usb] port {}: endpoint {dci} fails every time (code {code}) - let go", attached.port);
                 self.let_go(&attached);
                 return;
+            }
+            self.controller.recover_endpoint(slot, dci);
+        }
+        if self.controller.queue_in(slot, dci, asked).is_err() {
+            println!("[usb] slot {slot}: endpoint {dci} cannot be asked again");
+        }
+    }
+
+    /// What a network adapter's bulk IN or notification endpoint brought
+    /// (usbnet-1): passed on to usbnet as it came - a piece of a frame, or
+    /// a notification - and the next asked for. usbnet puts the frames
+    /// together and checks everything; here only lengths are bounded. A
+    /// failed piece is said, so the frame it was in is dropped; an adapter
+    /// that only fails is let go.
+    fn adapter_said(&mut self, slot: u8, network: device::Network, dci: u8, code: u8, remaining: u32) {
+        let notify = dci == network.notify_dci;
+        let asked = if notify { network.ecm.notify.map_or(0, |(_, packet, _)| usize::from(packet & 0x7FF)).min(device::REPORT_MAX) } else { usb::net::PIECE };
+        let Some(in_use) = self.devices.get_mut(usize::from(slot) - 1).and_then(Option::as_mut) else { return };
+        if code == xhci::code::SUCCESS || code == xhci::code::SHORT_PACKET {
+            in_use.errors = 0;
+            let got = self.controller.endpoint_data(slot, dci, asked.saturating_sub(remaining as usize));
+            let message = if notify {
+                let mut data = [0u8; class::REPORT_MAX];
+                let n = got.len().min(class::REPORT_MAX);
+                data[..n].copy_from_slice(&got[..n]);
+                Message::Report { slot, dci, length: n as u8, data }
+            } else {
+                let mut data = [0u8; usb::net::PIECE];
+                let n = got.len().min(usb::net::PIECE);
+                data[..n].copy_from_slice(&got[..n]);
+                Message::NetIn { slot, lost: false, length: n as u16, data }
+            };
+            self.tell(ClassOf::Net, message, &[]);
+        } else {
+            in_use.errors += 1;
+            if in_use.errors > 10 {
+                let attached = in_use.attached;
+                println!("[usb] port {}: endpoint {dci} fails every time (code {code}) - let go", Place(attached.port, attached.route));
+                self.let_go(&attached);
+                return;
+            }
+            if !notify {
+                self.tell(ClassOf::Net, Message::NetIn { slot, lost: true, length: 0, data: [0; usb::net::PIECE] }, &[]);
             }
             self.controller.recover_endpoint(slot, dci);
         }
@@ -753,20 +874,26 @@ fn main() -> i64 {
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     // Its description, then the sticks' buffer's physical address, with
     // the buffer (K78; init's, kept across restarts of this program).
-    let (description, buffer) = match taaj::receive(described, &mut message, &mut handles) {
+    // And usbnet's channel, the last handle (usbnet-1): one more than the
+    // buffer's.
+    let (description, buffer, net) = match taaj::receive(described, &mut message, &mut handles) {
         Ok((n, given)) => {
-            let buffer = match (message.get(PciDeviceInfo::SIZE..n), given) {
-                (Some(&[a, b, c, d, e, f, g, h]), 1) => Some(Buffer { memory: handles[0], physical: u64::from_le_bytes([a, b, c, d, e, f, g, h]) }),
-                _ => {
-                    for &handle in &handles[..given] {
-                        let _ = taaj::close(handle);
-                    }
-                    None
-                }
+            let has_buffer = n == PciDeviceInfo::SIZE + 8;
+            let net = (given == usize::from(has_buffer) + 1).then(|| handles[given - 1]);
+            let buffer = match (message.get(PciDeviceInfo::SIZE..n), has_buffer && given >= 1) {
+                (Some(&[a, b, c, d, e, f, g, h]), true) => Some(Buffer { memory: handles[0], physical: u64::from_le_bytes([a, b, c, d, e, f, g, h]) }),
+                _ => None,
             };
-            (&message[..n.min(PciDeviceInfo::SIZE)], buffer)
+            // Anything else given: not what init sends, let go.
+            for (k, &handle) in handles[..given].iter().enumerate() {
+                let kept = (buffer.is_some() && k == 0) || (net.is_some() && k == given - 1);
+                if !kept {
+                    let _ = taaj::close(handle);
+                }
+            }
+            (&message[..n.min(PciDeviceInfo::SIZE)], buffer, net)
         }
-        Err(_) => (&[][..], None),
+        Err(_) => (&[][..], None, None),
     };
     let buffer = buffer.filter(|b| taaj::memory_size(b.memory).is_ok_and(|size| size as usize >= storage::BUFFER));
     if buffer.is_none() {
@@ -800,6 +927,7 @@ fn main() -> i64 {
         hid,
         storage: storage_link,
         serial,
+        net,
         buffer,
         not_driven: [0; 4],
         idle: usb::suspend::Ports::default(),
@@ -816,6 +944,9 @@ fn main() -> i64 {
     driver.welcome(ClassOf::Storage, 0);
     if serial.is_some() {
         driver.welcome(ClassOf::Serial, 0);
+    }
+    if net.is_some() {
+        driver.welcome(ClassOf::Net, 0);
     }
 
     // What is plugged in already. A controller may say so with a port
@@ -837,8 +968,17 @@ fn main() -> i64 {
         // The controller, the class drivers, or init's pings; a polled
         // controller every tick.
         driver.suspend_due();
-        let mut waiting = [hid, storage_link, serial.unwrap_or(0), 0, 0, 0];
-        let mut length = if serial.is_some() { 3 } else { 2 };
+        // The class drivers' channels first, those init gave.
+        let mut waiting = [0; 7];
+        let mut kinds = [ClassOf::Hid; 4];
+        let mut length = 0;
+        for (class, channel) in [(ClassOf::Hid, Some(hid)), (ClassOf::Storage, Some(storage_link)), (ClassOf::Serial, serial), (ClassOf::Net, net)] {
+            if let Some(channel) = channel {
+                waiting[length] = channel;
+                kinds[length] = class;
+                length += 1;
+            }
+        }
         let classes = length;
         let ping_at = length;
         if let Some(channel) = pings {
@@ -866,11 +1006,7 @@ fn main() -> i64 {
         };
         match ready {
             Ok(Some(n)) if n < classes => {
-                let (class, channel) = match n {
-                    0 => (ClassOf::Hid, hid),
-                    1 => (ClassOf::Storage, storage_link),
-                    _ => (ClassOf::Serial, waiting[2]),
-                };
+                let (class, channel) = (kinds[n], waiting[n]);
                 match taaj::receive(channel, &mut message, &mut handles) {
                     Ok((got, given)) => {
                         for &handle in &handles[..given] {
