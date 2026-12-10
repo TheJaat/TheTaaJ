@@ -42,7 +42,7 @@
 use abi::{block, PciDeviceInfo};
 use nvme::{layout, reg, Bus, Dma, Failure};
 use taaj::block_service::{self, Queued, DEPTH_MAX};
-use taaj::{println, Handle};
+use taaj::{println, Error, Handle};
 
 taaj::program!(main);
 
@@ -104,6 +104,12 @@ struct Nvme {
     /// Transfers done start to finish (`start`), their answers not yet
     /// given (`finished`).
     done: [Option<(usize, u8)>; DEPTH_MAX],
+    /// The device's handle, for DMA_MAP (K80); 0 once the kernel has
+    /// said it cannot map (no IOMMU): asked no more.
+    lend_to: Handle,
+    /// Whether a DMA_MAP has worked: after one has, NotFound means only
+    /// that the device's addresses are full for now.
+    lent_before: bool,
 }
 
 /// A transfer's or a flush's failure, said on the log; its block status.
@@ -167,6 +173,41 @@ impl Queued for Nvme {
                 block::OK
             }
             None => result, // cannot be: a slot each, DEPTH_MAX of them
+        }
+    }
+
+    /// K80: the client's memory mapped for the controller, through the
+    /// IOMMU, and the command pointed at it. Only one command's worth
+    /// (a whole number of blocks): the rest is copied, as before.
+    fn start_lent(&mut self, slot: usize, write: bool, sector: u64, count: u32, lent: Handle) -> Option<Result<Handle, u8>> {
+        if self.lend_to == 0 || !self.disk.one_command(sector, count) {
+            return None;
+        }
+        // 64-bit addresses: NVMe takes any.
+        let (mapping, address) = match taaj::device::dma_map(self.lend_to, lent, 0) {
+            Ok(mapped) => mapped,
+            // No IOMMU, the first time: never asked again. (Later, the
+            // device's addresses full for now: this one copied.)
+            Err(Error::NotFound) if !self.lent_before => {
+                println!("[nvme] no IOMMU: clients' memory is copied through the DMA memory");
+                self.lend_to = 0;
+                return None;
+            }
+            // This memory object only - lent without WRITE (every
+            // WRITE_MANY's), a pager's, a sealed one - or no room: copied.
+            Err(_) => return None,
+        };
+        if !self.lent_before {
+            println!("[nvme] clients' memory mapped for the controller (IOMMU): reads land in it with no copy");
+            self.lent_before = true;
+        }
+        let what = if write { "write" } else { "read" };
+        match self.disk.begin_at(slot, write, sector, count, address) {
+            Ok(()) => Some(Ok(mapping)),
+            Err(failure) => {
+                let _ = taaj::close(mapping);
+                Some(Err(status(what, sector, count, Err(failure))))
+            }
         }
     }
 
@@ -307,7 +348,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     );
     // Queues the controller did not allow: their lines stay unused.
     let more_count = more_count.min(disk.queues() - 1);
-    Ok(Nvme { disk, interrupt, more, more_count, done: [None; DEPTH_MAX] })
+    Ok(Nvme { disk, interrupt, more, more_count, done: [None; DEPTH_MAX], lend_to: device, lent_before: false })
 }
 
 fn main() -> i64 {

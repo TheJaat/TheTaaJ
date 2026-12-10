@@ -513,6 +513,10 @@ pub struct Disk<B: Bus> {
     /// Slots' commands finished while `run` waited for one of its own:
     /// kept for `poll` to give.
     stash: [Option<(usize, Result<(), Failure>)>; SLOTS_MAX],
+    /// K80: how many of each slot's PRP list entries a lent buffer's
+    /// pages took (`begin_at`): put back before the slot's own data is
+    /// used again.
+    listed_lent: [usize; SLOTS_MAX],
 }
 
 impl<B: Bus> Disk<B> {
@@ -593,6 +597,7 @@ impl<B: Bus> Disk<B> {
             scratch: layout::DATA + depth * slot_pages * layout::PAGE,
             flight: [None; SLOTS_MAX],
             stash: [None; SLOTS_MAX],
+            listed_lent: [0; SLOTS_MAX],
         };
         disk.enable()?;
 
@@ -804,15 +809,49 @@ impl<B: Bus> Disk<B> {
     /// Sends slot `slot`'s transfer (`one_command` must hold) and returns
     /// at once: `poll` says when it is done (K10).
     pub fn begin(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
+        self.begin_with(slot, write, sector, count, None)
+    }
+
+    /// As `begin`, but the data is not the slot's: it is at `address` in
+    /// the device's addresses (K80) - a client's memory, mapped for the
+    /// device through the IOMMU (abi::device::DMA_MAP), one run there,
+    /// page-aligned. Nothing is copied. The slot's part of the PRP list
+    /// lists that run's pages; the slot's own are put back by the next
+    /// `begin` in it.
+    pub fn begin_at(&mut self, slot: usize, write: bool, sector: u64, count: u32, address: u64) -> Result<(), Failure> {
+        assert!(address.is_multiple_of(layout::PAGE as u64), "a lent buffer begins a page");
+        self.begin_with(slot, write, sector, count, Some(address))
+    }
+
+    fn begin_with(&mut self, slot: usize, write: bool, sector: u64, count: u32, address: Option<u64>) -> Result<(), Failure> {
         assert!(slot < self.depth && self.flight[slot].is_none(), "slot {slot} is not free");
         assert!(count >= 1 && self.one_command(sector, count), "not one command: {count} at {sector}");
         self.awake()?;
         let per = u64::from(self.per_block);
         let (lba, blocks) = (sector / per, count / self.per_block);
         let at = self.slot_at(slot);
-        let first = self.dma.physical(at);
-        let list = self.dma.physical(layout::PRP_LIST + 8 * ((at - layout::DATA) / layout::PAGE).min(511));
-        let prps = prps(first, list, blocks as usize * self.namespace.block_size as usize);
+        let bytes = blocks as usize * self.namespace.block_size as usize;
+        let list_at = layout::PRP_LIST + 8 * ((at - layout::DATA) / layout::PAGE).min(511);
+        // The slot's list entries: the lent run's pages after its first,
+        // or the slot's own (as `start` listed them) where a lent run's
+        // were before.
+        let first = address.unwrap_or_else(|| self.dma.physical(at));
+        let lent_pages = address.map_or(0, |_| bytes.div_ceil(layout::PAGE).saturating_sub(1));
+        let rewrite = lent_pages.max(self.listed_lent[slot]);
+        if rewrite != 0 {
+            let mut words = [0u32; 2 * layout::SLOT_PAGES];
+            for n in 1..=rewrite.min(layout::SLOT_PAGES) {
+                let entry = match address {
+                    Some(address) if n <= lent_pages => address + (n * layout::PAGE) as u64,
+                    _ => self.dma.physical(at + n * layout::PAGE),
+                };
+                words[2 * (n - 1)] = entry as u32;
+                words[2 * (n - 1) + 1] = (entry >> 32) as u32;
+            }
+            self.dma.write_words(list_at, &words[..2 * rewrite.min(layout::SLOT_PAGES)]);
+            self.listed_lent[slot] = lent_pages;
+        }
+        let prps = prps(first, self.dma.physical(list_at), bytes);
         let own = [lba as u32, (lba >> 32) as u32, blocks - 1, 0, 0, 0];
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);

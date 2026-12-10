@@ -367,6 +367,16 @@ pub trait Queued {
     /// the disk and `slot`'s buffer. block::OK if it started - it then
     /// finishes later, through `finished` - else the status to answer.
     fn start(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> u8;
+    /// K80: as `start`, but straight between the disk and `lent`, the
+    /// client's memory object (READ_MANY, WRITE_MANY; checked to hold
+    /// the sectors), mapped for the device - no copy through the slot.
+    /// Some(Ok(mapping)): started, and the mapping, closed when it
+    /// finishes; Some(Err(status)): it could not start. None: not done
+    /// this way (no IOMMU, a memory object that cannot be mapped, a
+    /// transfer that is not one command) - the caller copies.
+    fn start_lent(&mut self, _slot: usize, _write: bool, _sector: u64, _count: u32, _lent: Handle) -> Option<Result<Handle, u8>> {
+        None
+    }
     /// A transfer that has finished: its slot, and its block status.
     fn finished(&mut self) -> Option<(usize, u8)>;
     /// What to wait on for `finished` to have news: its interrupt. None:
@@ -445,6 +455,9 @@ enum Answer {
     Into(*mut u8, usize),
     /// A write: only the status.
     Status,
+    /// READ_MANY or WRITE_MANY done in the client's own memory (K80):
+    /// the device's mapping of it, closed before the answer goes.
+    Lent(Handle),
 }
 
 /// A request in flight: its slot's.
@@ -494,6 +507,11 @@ fn finish(device: &mut impl Queued, slot: usize, flight: InFlight, status: u8) {
             }
             let _ = crate::memory_unmap(theirs);
         }
+        // The device's access taken back before the client hears: from
+        // the answer on, the memory is the client's alone.
+        Answer::Lent(mapping) => {
+            let _ = crate::close(mapping);
+        }
         _ => {}
     }
     send_answer(flight.reply, flight.lent, &bytes[..length]);
@@ -530,6 +548,10 @@ fn begin(
         let lent = lent.ok_or(block::BAD_REQUEST)?;
         if !crate::memory_size(lent).is_ok_and(|size| size >= length as u64) {
             return Err(block::BAD_REQUEST);
+        }
+        // K80: in the client's memory itself, if the device can.
+        if let Some(started) = device.start_lent(slot, write, sector, count, lent) {
+            return started.map(Answer::Lent);
         }
         let theirs = crate::memory_map(lent, !write).map_err(|_| block::BAD_REQUEST)?;
         if write {

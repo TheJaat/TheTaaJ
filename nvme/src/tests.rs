@@ -1064,3 +1064,39 @@ fn a_reset_makes_every_queue_again() {
     }
     assert_eq!(done, 4);
 }
+
+// ---- K80: a lent buffer, mapped for the device ------------------------------
+
+#[test]
+fn a_lent_buffer_is_read_into_and_written_from_with_no_copy_and_the_slot_list_comes_back() {
+    let sim = machine_for(4);
+    let mut disk = start(&sim, true).unwrap();
+    // The "lent" run: slot 3's data, at its address as the device knows
+    // it (a client's memory mapped through the IOMMU, in the driver).
+    let base = sim.0.borrow().memory.base() as usize;
+    let lent = PHYSICAL + (disk.slot_data(3).0 as usize - base) as u64;
+    slot(&mut disk, 0, 64 * SECTOR).fill(0xEE);
+    slot(&mut disk, 3, 64 * SECTOR).fill(0);
+    // 64 sectors: 8 pages, so the PRP list is used.
+    disk.begin_at(0, false, 100, 64, lent).unwrap();
+    assert_eq!(disk.poll(), Some((0, Ok(()))));
+    assert_eq!(slot(&mut disk, 3, 64 * SECTOR), &disk_bytes(&sim, 100, 64)[..], "the read landed in the lent run");
+    assert!(slot(&mut disk, 0, 64 * SECTOR).iter().all(|&b| b == 0xEE), "and not in the slot's own data");
+    // The slot's own list is back for its next command.
+    disk.begin(0, false, 200, 64).unwrap();
+    assert_eq!(disk.poll(), Some((0, Ok(()))));
+    assert_eq!(slot(&mut disk, 0, 64 * SECTOR), &disk_bytes(&sim, 200, 64)[..], "the slot's own pages again");
+    // A write from a lent run: 3 pages, then 2 (fewer list entries than
+    // before - the rest put back too).
+    slot(&mut disk, 3, 24 * SECTOR).fill(0x5A);
+    disk.begin_at(1, true, 300, 24, lent).unwrap();
+    assert_eq!(disk.poll(), Some((1, Ok(()))));
+    assert_eq!(disk_bytes(&sim, 300, 24), [0x5Au8; 24 * SECTOR]);
+    slot(&mut disk, 3, 16 * SECTOR).fill(0xA5);
+    disk.begin_at(1, true, 400, 16, lent).unwrap();
+    assert_eq!(disk.poll(), Some((1, Ok(()))));
+    assert_eq!(disk_bytes(&sim, 400, 16), [0xA5u8; 16 * SECTOR]);
+    disk.begin(1, false, 500, 64).unwrap();
+    assert_eq!(disk.poll(), Some((1, Ok(()))));
+    assert_eq!(slot(&mut disk, 1, 64 * SECTOR), &disk_bytes(&sim, 500, 64)[..]);
+}
