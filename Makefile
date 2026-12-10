@@ -2322,10 +2322,13 @@ endif
 # test key, and swtpm's TPM on virt's memory-mapped interface
 # (scripts/secureboot-test.sh aarch64).
 # The last boot's crash on AArch64 (K224): planted by the loader, handed
-# over in /chosen's taaj,crash-record, deleted (scripts/crashrec-test.sh).
-aarch64-crashrec-test: aarch64-esp
+# over in /chosen's taaj,crash-record, deleted; written by the kernel
+# itself through SetVariable (/chosen's taaj,efi-runtime, crash-rec-2) at
+# boot (crashrec=write) and as a fault-null kernel stops
+# (scripts/crashrec-test.sh).
+aarch64-crashrec-test: aarch64-esp $(KERNEL_SIGN)
 ifeq ($(HAVE_A64_UEFI),yes)
-	@$(KERNEL64_DIR)/scripts/crashrec-test.sh aarch64 $(A64_ESP_IMG) $(BUILD_DIR)
+	@OBJCOPY=$(LLVM_OBJCOPY) KERNEL_SIGN=$(KERNEL_SIGN) KERNEL_KEY=$(KERNEL_KEY) $(KERNEL64_DIR)/scripts/crashrec-test.sh aarch64 $(A64_ESP_IMG) $(BUILD_DIR)
 	@echo "aarch64-crashrec-test passed"
 else
 	@echo "NOTE: aarch64-crashrec-test skipped - it needs clang, lld and QEMU's firmware (sudo apt install clang lld qemu-efi-aarch64)"

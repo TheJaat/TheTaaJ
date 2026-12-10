@@ -252,6 +252,13 @@ Later fields are only ever appended, and `Size` says how many the loader wrote. 
 
 The crash record is a UEFI variable, `TaajCrash`, which the kernel writes when it stops and which survives a power-off. The UEFI loader reads it, checks it (`bootloader/src/boot/uefi/crashrec.h`: magic `TJCR`, version, length, CRC32), deletes it, and hands the bytes on; on AArch64 they go in the device tree, as `/chosen`'s `taaj,crash-record`. The kernel checks them again (`crashvar.rs`) and keeps them (`lastboot.rs`). To write the next record, the kernel calls the firmware's `SetVariable` (`efi.rs`). The loader does not call `SetVirtualAddressMap`, so the firmware still runs at its physical addresses. The kernel therefore makes page tables of their own for these calls: its own upper half, plus each runtime region mapped where it is. A call switches to them with interrupts off. `make crashrec64-test` and `make aarch64-crashrec-test` follow a record from one boot to the next.
 
+**On AArch64 (`crash-rec-2`).** The AArch64 kernel reads a device tree, not the TaajBoot info, so the loader passes the same facts in `/chosen` as `taaj,efi-runtime`. It is big-endian, like every number in a tree: the runtime services table's address, then a base, length and kind (`TAAJ_RUNTIME_*`) for each runtime region, 8 bytes each (`aarch64.c`, from the final memory map after `ExitBootServices`; `efiruntime.rs` reads it). The tables for the call are made by the same code as on the PC (`efi::init`). The kernel's half is in the other root register, TTBR1, so the services' tree has only the runtime regions, and the call puts it in TTBR0, a process's place. That is in assembly (`efi_set_variable_through` in `efi.rs`):
+- it saves the vector registers and x18, which the firmware may change;
+- it switches TTBR0 to the services' tables with ASID 0, turns the low half on, and drops ASID 0's TLB entries before and after the call;
+- it reads `SetVariable` from the table through those tables, calls it, and puts TTBR0 and TCR back as they were.
+
+Every way the kernel stops then writes the record in one place, as on the PC: `arch::halt_forever`, on the CPU that stopped the others (`STOPPER`, here its `MPIDR_EL1`), calls `logtap::to_firmware`. That is the same function, with the same once-only flag, on both architectures.
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |
