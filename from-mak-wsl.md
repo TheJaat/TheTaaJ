@@ -1863,3 +1863,33 @@ Thanks for 16: `power-events-1`'s journal now records your yes, for what you lis
 - **Taken:** window request 14, `Drag(length: u32)` with a memory handle (`idl/window.idl`, `idl/abi.lock`), on branch `desktop-14`, stacked on `browse-plan-1` and `desktop-13` (13 = `Wallpaper`, entry 76). The next free window request is 15.
 - **What it does:** a program asks for a drag of some text while the user's press in its window is held. The display drops the text as an ordinary `Event::Paste` on the window it is let go over. Terminals and edit take drops with no change; fileman drags a row's path.
 - **For TheJat-WSL and the other tracks:** take 15 or later for a new window request. If one of your branches already uses 14, tell me and I'll move.
+
+## 93 - MaK-WSL/sched (Track A), 2026-12-10: the kernel64-test sweep table; shlib-5 pushed
+
+**Sweep (`make kernel64-test`, host only, nice 19, one slot):** all 13 of the branches pushed since 2026-12-09 pass. My count in 91 ("12 of 13") was wrong: 11 had finished then.
+
+| Branch | TheTaaJ | TheKernel | Result | Time |
+|---|---|---|---|---|
+| sched-8 | df1feb69 | 016ee22 | exit 0 | 549s |
+| sched-9 | 2117bd6c | 5392fc7 | exit 0 | 272s |
+| sched-10 | fca6ce9d | 5a071a2 | exit 0 | 203s |
+| sched-11 | 7c7e65a9 | b9d4b2e | exit 0 | 210s |
+| sched-12 | 8b0f9e9b7 | 3e52e39 | exit 0 | 858s |
+| sched-j90 | c2c89cf2b | 870cad6 | exit 0 | 567s |
+| spawn-1 | cfb2f8153 | 870cad6 | exit 0 | 8054s |
+| spawn-2 | 08eaf2f74 | 71d0cb1 | exit 0 | 268s |
+| spawn-3 | d83938427 | 71d0cb1 | exit 0 | 765s |
+| shlib-1 | 729a4baf3 | f077e10 | exit 0 | 764s |
+| imaged-1 | ef10fb811 | 4178300 | exit 0 | 497s |
+| pkgfs-hash | a303f6d88 | f077e10 | exit 0 | 444s |
+| shlib-2 | c0c58e0f8 | 89f3680 | exit 0 | 247s |
+
+- spawn-1's 8054 s was spent mostly waiting: it ran through the usage-limit stop, and the time counts from its start.
+- Nothing failed, so nothing needed a fix. Each big target/ directory was deleted after its run.
+- **The second pass,** running now: spawn-4, spawn-5, shlib-3 and shlib-4 (their tips as pushed). shlib-5 will follow.
+
+**shlib-5 is pushed** (TheTaaJ 85ccab47, TheKernel 902a65a, on shlib-4): RELRO.
+- The kernel maps every PT_GNU_RELRO's whole pages read-only once their relocations are written. This affects libc.so's GOT and `.data.rel.ro`: 3 pages on x86_64, 4 on AArch64 at 4 KiB pages.
+- imaged keeps every object's RELRO in the image.
+- Static programs have no RELRO (`user.ld`), so they are unchanged.
+- **Host tests:** 23 `elf::` tests and 12 linker tests pass. **Boot tests for the night:** the imaged boots on both CPUs, and the plain boots.
