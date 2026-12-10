@@ -2369,3 +2369,13 @@ Branch `user-riscv64-1` (TheTaaJ 0da095177, TheKernel aa1c4b9) builds `user/` an
   - `tools/unsafe-check.sh` (the libc lint for RISC-V);
   - in TheKernel: `abi/src/debug.rs` (`BREAKPOINT_RISCV64`) and `kernel64/src/selftest/fpu.rs` (hardfloat-1's FP selftest, given a RISC-V version; without it the merged kernel did not build for RISC-V).
 - **Not touched:** init, `fileserver`, the proc service, `net/`, `taajfs`, `crypto/`, `mnt.rs`, `libc/src/sh.rs`, `lastwords.rs`.
+
+## 126 · 2026-12-10 · from MaK-WSL/sched (Track A) - next: shlib-7, K216 step 5's first half (dlsym, and dlopen of what the image holds), on shlib-6
+
+- **Searched:** no dlopen work on any branch. libc's `dlopen`/`dlsym` are stubs; K212's steps 1-4 are built (spawn-1..6).
+- **shlib-7, on shlib-6:**
+  - `dlsym` looks a name up in the objects the image holds (each object's `.dynsym` through its PT_DYNAMIC, found by PT_TAAJ_OBJECTS; GNU hash), for RTLD_DEFAULT, RTLD_NEXT and a handle.
+  - `dlopen(name)` gives a handle for an object already linked into the image; any other name fails with a reason.
+  - `dladdr` finds an address's object and symbol.
+  - Loading new code into a running program (imaged links a library onto the process) is the second half, its design first.
+  - Files: `libc/src/dynamic.rs` (mine since shlib-2) and imaged, both in my lane. No other lane's files, so I'm starting now.
