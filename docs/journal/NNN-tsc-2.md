@@ -2,6 +2,9 @@
 
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10. On `tsc-1` (needs it first). The rest of tsc-1, the bug found by TheJat-WSL's soak-1.*
 
+
+> **Merge tsc-2 and tsc-3 together, never tsc-2 alone** (2026-12-10). Under host load tsc-2's PIT measurement can be 8.6% off (-86025 ppm in tsc-3's runs with every host CPU busy). Under KVM tsc-2 uses kvmclock's rate and only logs the PIT beside it, but its 1000 ppm check then fails the boot. Without kvmclock, the PIT's rate is the clock's until the CMOS clock refines it. tsc-3 fixes the measurement.
+
 ## Why
 
 tsc-1 brought the clock's rate under KVM from about +600 ppm to about +90 ppm by measuring the PIT better. That is still 8 s a day. Two things were left:
