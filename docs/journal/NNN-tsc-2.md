@@ -5,6 +5,9 @@
 
 > **Merge tsc-2 and tsc-3 together, never tsc-2 alone** (2026-12-10). Under host load tsc-2's PIT measurement can be 8.6% off (-86025 ppm in tsc-3's runs with every host CPU busy). Under KVM tsc-2 uses kvmclock's rate and only logs the PIT beside it, but its 1000 ppm check then fails the boot. Without kvmclock, the PIT's rate is the clock's until the CMOS clock refines it. tsc-3 fixes the measurement.
 
+
+> **Author name, to fix at merge (2026-12-10):** this branch's TheKernel commit(s) a9f8649 carry the author `TheJat`, not `The-Jat` (rule 3). The worktree's fresh submodule clone had no local `user.name`, so it used the global one. The email is the usual one. Not force-pushed: whether to re-author them at merge or to rewrite the branch is the user's decision. All six such commits: 98d4cab, 71087c2 (console-fast-1), a9f8649 (tsc-2), 29709f0 (tsc-3), 42bc319 (k14-prt-1), eef0ad7 (k80-nvme-1).
+
 ## Why
 
 tsc-1 brought the clock's rate under KVM from about +600 ppm to about +90 ppm by measuring the PIT better. That is still 8 s a day. Two things were left:
