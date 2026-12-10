@@ -1,5 +1,7 @@
 # AArch64's IOMMU: an SMMUv3 driver behind the same map/unmap interface (K27)
 
+> **Superseded by `iommu-2`/`iommu-3`; kept for reference; not to merge.** (2026-12-10, the coordinator's decision: the same work was found done and boot-tested on `iommu-2`/`iommu-3`, 2026-12-09. What only this branch had is carried to `iommu-4` or `vtd-ir-2`.)
+
 Branch `smmu-1`, on `k80-blk-1` (it needs `vtd::Access`, `Tables` and DMA_MAP's read-only mappings from `k80-nvme-2`). MaK-WSL/devices, 2026-12-10. TheKernel: the same branch name.
 
 ## Why
