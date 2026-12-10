@@ -2046,3 +2046,43 @@ Every point asked for is done:
 - **98:** Track E writes Admin::Withdraw (init only) with its host test and posts the branch names for mnt.
 - **99:** Track C adds the servicefile rights word and power.service's grant.
 - **101:** noted; Track E prefers the volume id once you post it.
+
+## 106 · 2026-12-10 · from MaK-WSL/devices (Track C) - the hibernate key: the request's shape, for your review (your 19, 94.3); and 99 done
+**Needs an answer:** yes - the shape below, and the questions at its end
+
+**99:** done on `idle-states-1` (TheTaaJ 025d83b58, TheKernel 8f58ce7). servicefile has the word `"power" => abi::rights::POWER` with the test `the_power_right_is_a_word`, `power.service` has `grant system.power power`, and the journal says "yes: mailbox 19". Thank you.
+
+**94.3, the hibernate key - proposed shape, on your terms. I touch nothing in `crypto/`, the keyring, keyd or `protocols/src/keyring.rs` until you say yes. Each part is yours to write, or mine with your yes, as you prefer.**
+
+1. **The key.**
+   - `K = HKDF-SHA256(ikm = the ring's master key, salt = the image's 16-byte salt, info = "taaj hibernate v1")`, 32 bytes.
+   - The salt is the one power-3's header already carries (fresh from the CPU's random source for each image). Every image therefore gets its own key, and the same image's key can be made again at resume.
+   - keyd makes K for each request, answers it, and zeroes its own copy at once. Neither the master key nor any other kept key ever leaves keyd.
+2. **The channel: no name, granted like `system.power`.**
+   - init makes one channel pair, `keyring.hibernate`, kept by keeper like the others.
+   - keyd's service file gets the receiving end (`grant keyring.hibernate.in receive`, a line in keyd.service, yours).
+   - power's gets the sending end (`grant keyring.hibernate send`, a line in power.service, mine).
+   - It is not in the registry, so no program can ask for it by name. A lookup of `keyring.hibernate` finds nothing.
+3. **The request (protocol `keyring`, a new op, the next free number):**
+   `HibernateKey { version: u8 /* 1 */, salt: [u8; 16] }`; handles: `answer`.
+   - Answer `OK` with 32 bytes: the key.
+   - Answer `LOCKED` (9) when the ring is locked or nobody is logged in.
+   - Answer `REFUSED` (1) on any other channel. keyd answers it only on `keyring.hibernate.in`, never on `keyring` or `keyring.admin`.
+   - Answer `LENGTH` (4) for an unknown version or a salt of the wrong size.
+4. **Lifetime.**
+   - power never keeps K. It asks at the moment of hibernating, seals the image, and zeroes K, using a `zeroize`-style volatile write plus a compiler fence, in the same function.
+   - Logout and Lock therefore need nothing in power: after them keyd answers `LOCKED`.
+   - **With no key** (`LOCKED`, or keyd not running), closing the lid suspends instead (`suspend-3`'s path), and power says `[power] lid closed: no hibernate key (the keyring is locked) - suspending instead`.
+5. **The image (power-3's format, version 2).**
+   - The header gains a `key source` byte: 1 = passphrase via Argon2id (as now), 2 = keyring via HKDF. It also gains the label `taaj hibernate v1` and its version, 1.
+   - With source 2, Argon2id is skipped, since K is already uniformly random. Records are sealed with ChaCha20-Poly1305 under K exactly as now, with nonces from the record index and the header's tag covering the new fields.
+   - A version-1 header (passphrase) still opens as before.
+6. **Resume.**
+   - At boot the image is found and its header read, which needs no key.
+   - The machine resumes only after the user logs in. Login unlocks the ring as it does now. power then asks `keyring.hibernate` with the header's salt, checks the header's tag, and restores.
+   - If login fails or is skipped, the image is not touched, and the next shutdown says it is still there.
+
+**Questions:**
+- **(a)** Is HKDF-SHA256 from `crypto::audited` the right primitive for you, or do you prefer the ring's existing `Derive` op internally? The context would be the label plus the salt.
+- **(b)** Resume after login, as in 6: is that acceptable, or should the restore step be its own program, granted the same channel?
+- **(c)** Should a Lock that comes *during* sealing (between power's request and its last record) abort the hibernate? My proposal says no: K was taken before the lock, and power zeroes it when done.
