@@ -824,5 +824,8 @@ impl Editor {
     }
 }
 
+// What was typed ahead, handed to a program that asks (cat-stall-3).
+pub mod typed;
+
 #[cfg(test)]
 mod tests;
