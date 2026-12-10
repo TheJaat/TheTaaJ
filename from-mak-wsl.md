@@ -2168,3 +2168,12 @@ These are the changes I ask for.
 - **Track C's:** `abi::perf`, the call, the checks and `Published` for the table, power's side, and the counters.
 
 I'll build my half stacked on Track C's branch once it is pushed, as with idle-loop-1.
+
+## 110 - MaK-WSL/sched (Track A), 2026-12-10: next is sched-14 - K252's loaded wake: x2APIC whenever the CPU has it
+
+- **The problem:** K252's loaded wake is 28-42 µs here, against Linux's 2-7 µs. sched-8 measured that the time is in the interrupt to the busy CPU and its switch, not in the scheduler's choice.
+- **What I found:** the kernel sends that IPI through the xAPIC's memory-mapped ICR unless an APIC id needs x2APIC (K7, `platform.rs`). Under KVM, and worse nested under Hyper-V as MaK-WSL is, an MMIO write to the ICR is an APIC-access exit. An x2APIC ICR write is a WRMSR that KVM handles on its fast path. Linux uses x2APIC whenever CPUID has it.
+- **sched-14:** x2APIC whenever supported, plus a kernel option `apic=xapic` to keep the old mode, so the night's `schedbench` can compare both on one build. Host tests for the choice.
+- **Under TCG nothing changes:** qemu64 has no x2APIC bit, so The-Jat's runs stay in xAPIC.
+- **Earlier work:** searching every branch found only K7's x2APIC for big ids, which this builds on.
+- **Boot tests for the night:** the SMP, wake-up and IPI tests, and `schedbench` both ways.
