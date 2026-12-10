@@ -18,7 +18,7 @@ The coordinator's conditions (2026-12-10):
 
 ## Part 2: which stick is the system's disk - by what it is, not by order
 
-The coordinator's decision (2026-12-10): two ways, in order - first this fallback, then the boot volume's id from BootInfo (part 4), which usbstorage prefers when the loaders pass it.
+The coordinator's decision (2026-12-10): two ways, in order - first this fallback, then the boot volume's id from BootInfo, which usbstorage prefers when the loaders pass it - built as `usb-disk-2` (the disk's MBR signature or GPT GUID: TaajFS has no volume id, and BootInfo's fields after crash-rec-2's), stacked on this branch.
 
 - `usb::storage`: `Storage::start` also asks INQUIRY's VPD page 0x80, the unit serial number (most sticks have one: the SCSI layer's copy of USB's iSerialNumber), spaces trimmed - `serial`, `serial_length`. A stick that refuses the page is not refused: it has none.
 - `usb::disks::Identity`: vendor, product, the serial number, the port and route. `same_stick`: the same make and serial number; for sticks without one, the same make in the same place.
@@ -70,4 +70,4 @@ Host tests and builds, done: `cargo test` in `usb`, 39 passed (new: the names ta
 For the next night test, on this branch as pushed:
 
 1. `make usb64-test`: two sticks named, neither the system's; the sole stick the system's and not named; the `hotstick` boot - named, pulled out and withdrawn, named again, nothing stopped.
-2. `make stick64-test`: as before. Boot tests: none yet.
+2. `make stick64-test`: as before.
