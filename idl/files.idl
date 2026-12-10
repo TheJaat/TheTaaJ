@@ -246,7 +246,7 @@ request Live 98
     handle answer
     handle events
 
-# What most requests are answered: a Status (0 Ok ... 25 NameTooLong), then what the request says.
+# What most requests are answered: a Status (0 Ok ... 26 NoMedium), then what the request says.
 reply Answer
     status: u8
     payload: bytes

@@ -39,6 +39,7 @@ pub mod ntfs;
 pub mod fat;
 pub mod live;
 pub mod mapcache;
+pub mod mounts;
 pub mod nodes;
 pub mod packages;
 pub mod path;
@@ -622,6 +623,9 @@ pub mod protocol {
         /// ENAMETOOLONG): a name a FAT, exFAT or NTFS volume can hold -
         /// 255 UTF-16 units - can be longer than that in UTF-8.
         NameTooLong = 25,
+        /// Nothing in the drive: the medium the name was on - a USB stick
+        /// at /mnt/usb - was taken out (C's ENOMEDIUM).
+        NoMedium = 26,
     }
 
     impl Status {
@@ -652,6 +656,7 @@ pub mod protocol {
                 23 => Status::Quota,
                 24 => Status::OldProtocol,
                 25 => Status::NameTooLong,
+                26 => Status::NoMedium,
                 _ => Status::BadRequest,
             }
         }
@@ -684,6 +689,7 @@ pub mod protocol {
                 Status::Quota => "over the disk quota",
                 Status::OldProtocol => "the program speaks an older file protocol: it needs building again",
                 Status::NameTooLong => "a name is longer than 255 bytes",
+                Status::NoMedium => "nothing in the drive",
             }
         }
     }
