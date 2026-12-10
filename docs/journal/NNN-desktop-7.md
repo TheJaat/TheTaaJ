@@ -98,7 +98,7 @@ Track B's `toolkit-1` guide is not pushed yet (there is no `origin/toolkit-1`), 
 
 Existing everyday apps (checked first): `calc`, `edit` (notes too), `view` (images), `fileman`, `player`, `browse`. Missing before this branch: a clock/timer and a calendar.
 
-## Testing
+## Testing note
 
 - Host: `cd gui && cargo test` (`gui::clock`: five tests, among them days to dates and back over 800 000 days either side of 1970, February 2026's grid, and a timer done only once).
 - Boots, under the lock (KVM), the six `tools/touched-parts.py` names:

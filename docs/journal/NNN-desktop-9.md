@@ -56,7 +56,7 @@
 - A `Form` cannot hold a grid, a tree or a large label, so a program that has one draws it with `draw_with` and routes keys itself. A 2.0 could make `Widget` `#[non_exhaustive]`, with a custom-widget variant, so that later widgets are minor additions.
 - A timed wait is only `next_until`; a repeating timer (`App::every`) would save each program its arithmetic.
 
-## Testing
+## Testing note
 
 - Host: `cd gui && cargo test` (151 + the API lock's 4; the grid's test among them).
 - Boots: see Testing notes.

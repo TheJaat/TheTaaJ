@@ -27,7 +27,7 @@ pub const OP_CONTRAST: u8 = 16;
 pub const OP_ZOOM: u8 = 17;
 pub const OP_READER: u8 = 18;
 pub const OP_THEME: u8 = 21;
-pub const OP_MONITORS: u8 = 22;
+pub const OP_MONITORS: u8 = 23;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -642,7 +642,7 @@ pub struct Monitors {
 }
 
 impl Monitors {
-    pub const OP: u8 = 22;
+    pub const OP: u8 = 23;
     pub const HANDLES: usize = 0;
 
     /// Written into `out`: its length, or None if it does not fit.
