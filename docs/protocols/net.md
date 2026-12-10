@@ -189,6 +189,17 @@ net.admin's, a test (K59): answered Status OK, then the service ends and init st
 
 Handles, in order: answer.
 
+## Hosts (request 16)
+
+The addresses /etc/hosts gives `name` (hosts-1), as the service reads it: for programs given the network and not the files. Answered HostsFound (none if the file does not name it), or Status.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 16 |
+| 1 | name | bytes |
+
+Handles, in order: answer.
+
 ## Status (a reply)
 
 What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
@@ -261,6 +272,15 @@ What Info6 is answered: OK, the router and the name server a router named (all z
 | 17 | dns_first | u64 |
 | 25 | dns_last | u64 |
 | 33 | addresses | bytes |
+
+## HostsFound (a reply)
+
+Hosts's answer: each address 16 bytes, an IPv4 one as ::ffff:a.b.c.d; HOSTS_ADDRESSES_MAX at most.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | addresses | bytes |
 
 ## Datagram6 (a reply)
 

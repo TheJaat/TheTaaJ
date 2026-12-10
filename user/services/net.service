@@ -12,7 +12,9 @@ grant system write
 # it is started again (K59).
 grant crashes read write
 grant hold send receive
-uses nic nic.2
+# The files, read-only, for /etc/hosts (hosts-1): HOSTS answers
+# programs given the network and not the files.
+uses nic nic.2 files.look
 serves net net.out send
 serves net.admin net.admin.out send
 # The longer patience, as for fs: it waits on the card's driver.

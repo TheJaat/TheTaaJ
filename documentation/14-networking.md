@@ -648,7 +648,7 @@ A SYN is tried 4 more times (1 + 2 + 4 + 8 + 16 = 31 seconds), data 6. When the 
 
 **Fast retransmit.** Waiting for the timer is slow when only one segment in the middle was lost. The receiver then answers every later segment with the *same* acknowledgment. Three such **duplicate ACKs** in a row and the missing segment is sent at once, and the congestion window is halved:
 
-`net/src/tcp.rs:1276-1281`
+`net/src/tcp.rs:1281-1286`
 ```rust
                 self.duplicates = self.duplicates.saturating_add(1);
                 if self.duplicates == 3 {
@@ -678,7 +678,7 @@ It starts at 10 segments (`FIRST_SEGMENTS`, RFC 6928). This is roughly the class
 
 **What arrives ahead of a gap** is written straight into the receive buffer where it will belong, and up to four such pieces are tracked (`AHEAD = 4`). When the missing segment comes, everything it joins up with is delivered at once:
 
-`net/src/tcp.rs:1335-1348`
+`net/src/tcp.rs:1340-1353`
 ```rust
         let taken = self.receive.push(payload);
         self.receive_next = self.receive_next.wrapping_add(taken as u32);
@@ -704,7 +704,7 @@ arrives:  1001..2461   -> delivered 1001..5381, acknowledgment 5381
 
 **Old segments must undo nothing.** Most conditions in `segment_synchronized` exist so that a late, old segment (an old ACK, an old window, an old FIN) changes nothing. A RST is believed only with exactly the number expected next (RFC 5961); a RST that is merely close is answered with where this side is:
 
-`net/src/tcp.rs:1216-1223`
+`net/src/tcp.rs:1221-1228`
 ```rust
         if segment.has(RST) {
             if segment.sequence == expected {
@@ -718,7 +718,7 @@ arrives:  1001..2461   -> delivered 1001..5381, acknowledgment 5381
 
 **The simulated network.** The test that matters most runs two connections through a network that loses, doubles and delays segments, using a seeded random number generator (`Dice`) so that any failure can be replayed:
 
-`net/src/tcp.rs:2381-2390`
+`net/src/tcp.rs:2402-2411`
 ```rust
             for (to_b, sent) in outgoing {
                 if dice.roll(100) < lost {
@@ -797,7 +797,7 @@ On a connection's channel, each message starts with one byte saying what it is:
 
 **Back-pressure in both directions.** Neither the network nor the program may make the service keep unlimited bytes. The service only *waits on* a stream's channel while the connection has room for a whole message:
 
-`user/src/bin/net.rs:1354-1378`
+`user/src/bin/net.rs:1372-1396`
 ```rust
     /// What to wait on besides the card and the requests: written to
     /// `handles` and `which`, the count returned. A stream's channel
@@ -833,7 +833,7 @@ The `?` inside the closures is the "try" operator on `Option`: if the value is `
 
 When a program goes away, its channel closes, the service sees an error on receive, and the connection is closed in order by the stack alone:
 
-`user/src/bin/net.rs:1139-1146`
+`user/src/bin/net.rs:1157-1164`
 ```rust
             // The program has gone: what it wrote is still sent, and
             // the connection closed in order - by the stack alone.
@@ -1285,7 +1285,7 @@ DHCP is arriving at a hotel without a room: you shout at the lobby "is there a r
 
 The messages are bytes in `net/src/dhcp.rs` and `net/src/dns.rs`, tested on the host. The network service asks DHCP before its main loop, on each card:
 
-`user/src/bin/net.rs:718-726`
+`user/src/bin/net.rs:736-744`
 ```rust
     fn ask_dhcp(&mut self, card: &mut [Nic], on: usize, frames: &mut Frames) -> Option<dhcp::Lease> {
         let mac = self.stack.interfaces().get(on)?.mac;
@@ -1349,15 +1349,18 @@ fn name_at(message: &[u8], mut at: usize) -> Option<(Vec<u8>, usize)> {
 
 The lookup itself is in `taaj::net` (so Rust programs have it too), and libc's `getaddrinfo` (`libc/src/netdb.rs`) calls it:
 
-`user/src/net.rs:280-294`
+`user/src/net.rs:360-377`
 ```rust
     pub fn resolve(&self, name: &str, server: Option<(Ipv4, u16)>) -> Result<alloc::vec::Vec<Ipv4>, Lookup> {
         use ::net::dns;
         if let Some(address) = Ipv4::parse(name) {
             return Ok(alloc::vec![address]);
         }
-        if name.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
-            return Ok(alloc::vec![Ipv4([127, 0, 0, 1])]);
+        // The file first, as glibc's own order is (files, then dns). A
+        // name it gives IPv6 addresses alone is asked of DNS for IPv4's.
+        let known: alloc::vec::Vec<Ipv4> = self.known(name).into_iter().filter_map(|ip| if let Ip::V4(v4) = ip { Some(v4) } else { None }).collect();
+        if !known.is_empty() {
+            return Ok(known);
         }
         let (to, port) = match server {
             Some(server) => server,
@@ -1369,6 +1372,24 @@ The lookup itself is in `taaj::net` (so Rust programs have it too), and libc's `
 ```
 
 The question goes out over UDP twice at most, two seconds each, with a random id. The C side also reads the environment variable `TAAJ_NAMESERVER` (`ADDRESS` or `ADDRESS:PORT`).
+
+**`/etc/hosts` (hosts-1).** Before any name server, the names this machine knows itself: `/etc/hosts`, the file every Unix has - an address, then a name and its aliases, `#` to the end of a line a comment. `taaj::net::hosts` gives a name's addresses from it, IPv4 and IPv6, in the file's order; `localhost` is both loopbacks when the file does not name it, so it works with no file at all. Both `Net::resolve` and libc's `getaddrinfo` look there first, glibc's own order (files, then DNS). Most programs given the network are given nothing else - `cnet`, `ping`, `netbench` have no files at all - so the *network service* reads the file for them, through the read-only `files.look`, and answers `HOSTS` (`abi::net` 16) with the name's addresses; a program with no network service reads it itself, if it has the files. The file is looked at again (one STAT, its change stamp and size) at each lookup, and read again only when it changed: an edit counts at once, and an unchanged file costs one round trip to the file service. The parsing is in the `net` crate, tested on the host; a line that is not one - no address, a wrong one, no name - is skipped, and the rest of the file still counts:
+
+`net/src/hosts.rs:45-54`
+```rust
+pub fn entries(text: &str) -> impl Iterator<Item = (Ip, core::str::SplitAsciiWhitespace<'_>)> {
+    text.lines().filter_map(|line| {
+        let line = line.split_once('#').map_or(line, |(before, _)| before);
+        let mut words = line.split_ascii_whitespace();
+        let address = Ip::parse(words.next()?)?;
+        // At least one name.
+        words.clone().next()?;
+        Some((address, words))
+    })
+}
+```
+
+Every disk the build makes gets a default file with localhost's two lines (`tools/put-hosts.sh`, from `tools/hosts.default`), unless it has one already: a run disk keeps what was written in it.
 
 **The benchmark (K53).** `netbench` (`user/src/bin/netbench.rs`) against `netbench-host.py` measures TCP out and in, connections per second, ping round-trip, and TCP through loopback. The first numbers (entry 279, KVM, QEMU's user network): virtio 31 MB/s out, 39 in; loopback 468 MB/s. Loopback being 12 to 20 times the card said the stack was not the limit: the copies and messages between the service, the driver and the card were. That led to offloads (K58) and shared rings (K54) below. The test checks that each number was *measured*, not how fast, because a floor fails on a busy host.
 
@@ -1385,6 +1406,7 @@ From entry 279:
 | Renewing the lease | Not yet | QEMU's lease is a day |
 | Where the lookup is | `taaj::net` (Rust), which libc calls | In libc only: Rust programs would need their own |
 | Which name server | `TAAJ_NAMESERVER`, else DHCP's, else QEMU's | `/etc/resolv.conf`: no such file yet |
+| Names the machine knows itself (hosts-1) | `/etc/hosts` before DNS, read by the network service (read-only) and again when its stamp moves; `localhost` built in | Each program reading it: most are not given the files; `/etc/nsswitch.conf` to choose the order: one order is all anyone here needs; reading the file once: an edit would not count until a restart |
 | What the benchmark checks | That each number was measured | A floor on each: flaky on a busy host |
 
 ### See it work
@@ -1396,12 +1418,14 @@ TheTaaJ (`make run64`), from entry 279's testing note:
 | (the boot log) | `[net] the address is DHCP's, from 10.0.2.2, for 86400 s; the name server is 10.0.2.3` |
 | `netinfo` | a `dns      10.0.2.3` line |
 | `cnet resolve localhost` | `cnet: localhost is 127.0.0.1, port 80` |
+| `append /etc/hosts 127.0.0.1 here.test`, then `cnet loop here.test` | `cnet: loop here.test: 127.0.0.1, 15 bytes across` |
 
-`make tcp64-test` runs `cnet resolve` against `dns-host.py`, a name server on the host, and requires `cnet: taaj.test is 10.0.2.99, port 80`, `cnet: alias.taaj.test is 10.0.2.99, port 80` and `cnet: nowhere.taaj.test: no such name`. `make netbench64-test` requires lines like `netbench: TCP out, 16 MiB: N MB/s` and `netbench: ping, 50 of 56 bytes: median N us, worst N us`.
+`make tcp64-test` runs `cnet resolve` against `dns-host.py`, a name server on the host, and requires `cnet: taaj.test is 10.0.2.99, port 80`, `cnet: alias.taaj.test is 10.0.2.99, port 80` and `cnet: nowhere.taaj.test: no such name`; then a name the name server does not know, written into `/etc/hosts`, found at once and connected to (`cnet loop`). `make netbench64-test` requires lines like `netbench: TCP out, 16 MiB: N MB/s` and `netbench: ping, 50 of 56 bytes: median N us, worst N us`.
 
 ### Read more
 
 - [279 DHCP, DNS, and the network measured](../docs/journal/279-net-2.md)
+- Entry NNN, hosts-1: `/etc/hosts` and `localhost` before DNS ([the journal's list](../docs/journal/README.md))
 
 ## Random initial sequence numbers, IP fragments and ICMP errors, and who may listen where
 
@@ -1446,7 +1470,7 @@ The keyed-hash ISN is like a cloakroom that numbers its tickets with a secret co
 
 The secret comes from the kernel's random numbers when the service starts (`taaj::random`, chapter [16-security](16-security.md)); without them the service falls back to the clock and the card, and says so:
 
-`user/src/bin/net.rs:1628-1634`
+`user/src/bin/net.rs:1657-1663`
 ```rust
     let mut secret = [0u8; net::stack::SECRET];
     if taaj::random(&mut secret).is_err() {
@@ -1492,7 +1516,7 @@ In C, a *connected* UDP socket's next receive then fails with `ECONNREFUSED`, as
 
 **K56, who may listen where.** The service has a second name, `net.admin`: the same requests on a second channel, but only through it may a program bind or listen below port 1024, or set the filter's rules:
 
-`user/src/bin/net.rs:1550-1555`
+`user/src/bin/net.rs:1577-1582`
 ```rust
 /// Whether a program may bind or listen on port `asked` (K56): any
 /// port above the first 1024 (0 is "any free one", which is), and
@@ -1682,7 +1706,7 @@ A routing table is a set of signposts at a junction: "Town centre (this district
 
 **K32.** The service asks each card's driver for its link once a second (`LINK_LOOK = 100` ticks) and says what changed:
 
-`user/src/bin/net.rs:930-945`
+`user/src/bin/net.rs:948-963`
 ```rust
             if !info.link_up {
                 println!("[net] the link is down{which}: nothing reaches the network until it is back");
@@ -1958,7 +1982,7 @@ The consumer checks everything it reads of the producer's before it touches memo
 
 The card protocol gains `LISTEN_RING` (`abi::nic`, 11): the client (the network service) makes the memory, `RING_MEMORY` bytes holding two rings of `RING_CAPACITY` (256 KiB) each, one each way, and gives it to the driver, which sets a word (`RING_TAKEN`) if it took it. An older driver simply closes the handles, and the client listens with messages as before. The service asks for rings for as long as it takes:
 
-`user/src/bin/net.rs:1557-1567`
+`user/src/bin/net.rs:1584-1594`
 ```rust
 /// Asks the card's driver for this service's frames, for as long as it
 /// takes: a driver being replaced answers when the new one runs. Both
@@ -2057,7 +2081,7 @@ The `ring` crate gains the second flag, `waiting`, on the consumer's cache line,
 
 **Reading.** `take` brings in whatever has come: a record, or, with the ring empty, a message after saying it sleeps. It leaves the flag set when nothing comes, so that `poll`, which waits on the channel next, is woken by the service's doorbell:
 
-`user/src/net.rs:706-723`
+`user/src/net.rs:789-806`
 ```rust
     /// Something from the service, if it comes by tick `deadline`: a
     /// record from the ring, or a message - its bytes held, the end or
@@ -2188,7 +2212,7 @@ const SOLICIT_WAIT_MS: u64 = 4000;
 
 The addresses are made from the card's MAC:
 
-`net/src/lib.rs:229-234`
+`net/src/lib.rs:230-235`
 ```rust
     /// The last 64 bits made from a card's address (EUI-64, RFC 4291
     /// appendix A): ff:fe in its middle, and the bit that says "this
@@ -2200,7 +2224,7 @@ The addresses are made from the card's MAC:
 
 So QEMU's card `52:54:00:12:34:56` becomes `fe80::5054:ff:fe12:3456` (`0x52 ^ 0x02 = 0x50`), and with QEMU's advertised prefix `fec0::/64`, `fec0::5054:ff:fe12:3456`.
 
-`net/src/lib.rs:252-259`
+`net/src/lib.rs:253-260`
 ```rust
     /// ff02::1:ffXX:XXXX, with this address's last three bytes: where
     /// "who has this address?" is asked (RFC 4291 2.7.1), so that only
@@ -2271,7 +2295,7 @@ A hotel changes receptionist mid-shift. The guest list and the room keys stay in
 
 **K59.** Entry 300 (K146) gave services a **hold**: named entries of a few bytes and some handles, kept by init across a service's restarts. The network service now leaves each UDP socket and each listener in it as it is made:
 
-`user/src/bin/net.rs:513-529`
+`user/src/bin/net.rs:518-534`
 ```rust
 /// Socket `socket` left in the hold (K59): under its port, whether it is
 /// IPv6's, and its channel.
@@ -2294,7 +2318,7 @@ fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
 
 A new service takes them all back before its first request. Note how it treats what it reads from the hold as untrusted bytes: the port must parse and not be 0, the data must have exactly the expected shape, the port must still be free; anything else is "gone", and its handles are closed:
 
-`user/src/bin/net.rs:669-684`
+`user/src/bin/net.rs:687-702`
 ```rust
         for (udp, name, (data, handles)) in held {
             let port = name.split_once('.').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|&port| port != 0);

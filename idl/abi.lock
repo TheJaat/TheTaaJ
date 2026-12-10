@@ -223,3 +223,5 @@ net 1 StreamRings reply what:u8 &memory
 net 1 StreamRingsTaken reply what:u8 taken:u8
 net 1 StreamReady reply what:u8
 net 1 StreamRoom reply what:u8
+net 1 Hosts 16 name:bytes &answer
+net 1 HostsFound reply status:u8 addresses:bytes

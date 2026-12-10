@@ -1,0 +1,4 @@
+# Names this machine knows without asking a name server: an address,
+# then its names. Read before DNS, and again whenever it changes.
+127.0.0.1	localhost
+::1	localhost ip6-localhost ip6-loopback

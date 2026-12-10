@@ -506,6 +506,11 @@ struct Service {
     /// Where its sockets and listeners are left (K59, K146), if init
     /// gave it a hold.
     hold: Option<Hold>,
+    /// Its registry, where "files.look" is found when first needed.
+    registry: Handle,
+    /// `/etc/hosts`, read through "files.look" (hosts-1) for programs
+    /// given the network and not the files: None until first asked.
+    hosts: Option<taaj::net::HostsFile>,
     /// Asked to end (RESTART, K59's test): after this turn.
     ending: bool,
 }
@@ -560,6 +565,19 @@ fn answer(reply: Handle, message: &[u8]) {
 }
 
 impl Service {
+    /// What `/etc/hosts` gives `name`, the file read through "files.look"
+    /// - read-only, and patient for a second at most, so that a slow file
+    /// service holds this one up no longer than that. Nothing if there is
+    /// no file service yet: it is looked for again next time.
+    fn hosts_lookup(&mut self, name: &str) -> alloc::vec::Vec<Ip> {
+        if self.hosts.is_none() {
+            if let Ok(files) = Services::new(self.registry).lookup("files.look") {
+                self.hosts = Some(taaj::net::HostsFile::new(Some(taaj::files::Files::with_patience(files, abi::TICKS_PER_SECOND))));
+            }
+        }
+        self.hosts.as_mut().map(|hosts| hosts.lookup(name)).unwrap_or_default()
+    }
+
     fn info(&self) -> Info {
         let config = self.stack.config();
         let counted = self.stack.counters();
@@ -1476,6 +1494,15 @@ impl Service {
                     answer(reply, &[protocol::NOT_ALLOWED]);
                 }
             }
+            // /etc/hosts (hosts-1): its addresses for the name, if any.
+            ([protocol::HOSTS, name @ ..], &[reply]) => match core::str::from_utf8(name) {
+                Ok(name) if !name.is_empty() && name.len() <= protocol::HOSTS_NAME_MAX => {
+                    let mut message = alloc::vec![protocol::OK];
+                    net::hosts::encode(&self.hosts_lookup(name), &mut message);
+                    answer(reply, &message);
+                }
+                _ => answer(reply, &[protocol::BAD_REQUEST]),
+            },
             ([protocol::INFO6], &[reply]) => {
                 let mut message = [0u8; 1 + 32 + protocol::INFO6_ADDRESSES_MAX * protocol::INFO6_ADDRESS];
                 message[0] = protocol::OK;
@@ -1618,6 +1645,8 @@ fn main() -> i64 {
         groups_told: None,
         said6: alloc::vec::Vec::new(),
         hold: Hold::find(),
+        registry,
+        hosts: None,
         ending: false,
     };
 

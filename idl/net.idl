@@ -89,6 +89,11 @@ request Info6 14
 request Restart 15
     handle answer
 
+# The addresses /etc/hosts gives `name` (hosts-1), as the service reads it: for programs given the network and not the files. Answered HostsFound (none if the file does not name it), or Status.
+request Hosts 16
+    name: bytes
+    handle answer
+
 # What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
 reply Status
     status: u8
@@ -140,6 +145,11 @@ reply Described6
     router_last: u64
     dns_first: u64
     dns_last: u64
+    addresses: bytes
+
+# Hosts's answer: each address 16 bytes, an IPv4 one as ::ffff:a.b.c.d; HOSTS_ADDRESSES_MAX at most.
+reply HostsFound
+    status: u8
     addresses: bytes
 
 # On an IPv6 socket's channel, both ways: one datagram, as Datagram.

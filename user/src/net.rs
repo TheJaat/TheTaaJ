@@ -61,13 +61,72 @@ pub struct Net {
     requests: Handle,
 }
 
-const REPLY_MAX: usize = 1 + max(max(Info::SIZE, FILTER_MAX), INFO6_MAX);
+const REPLY_MAX: usize = 1 + max(max(max(Info::SIZE, FILTER_MAX), INFO6_MAX), net::HOSTS_ADDRESSES_MAX * 16);
 const INFO6_MAX: usize = 32 + net::INFO6_ADDRESSES_MAX * net::INFO6_ADDRESS;
 
 const fn max(a: usize, b: usize) -> usize {
     if a > b { a } else { b }
 }
 const FILTER_MAX: usize = net::FILTER_RULES_MAX * net::FilterRule::SIZE;
+
+/// `/etc/hosts`, read through a file service and kept: at each lookup
+/// one STAT, and the file read again only if its change stamp or size
+/// moved. The network service keeps one (for programs given the network
+/// and not the files); a program with no network service, its own.
+pub struct HostsFile {
+    files: Option<crate::files::Files>,
+    stamp: u64,
+    size: u64,
+    text: Option<alloc::string::String>,
+}
+
+impl HostsFile {
+    pub fn new(files: Option<crate::files::Files>) -> HostsFile {
+        HostsFile { files, stamp: 0, size: 0, text: None }
+    }
+
+    /// What the file gives `name`, as it is now: empty if it does not
+    /// name it, or there is no file (`localhost` is not added here).
+    pub fn lookup(&mut self, name: &str) -> alloc::vec::Vec<Ip> {
+        let now = self.files.as_ref().and_then(|files| files.stat_stamped(::net::hosts::PATH).ok());
+        match now {
+            Some((crate::files::Kind::File, size, stamp)) => {
+                if self.text.is_none() || (stamp, size) != (self.stamp, self.size) {
+                    let mut bytes = alloc::vec::Vec::new();
+                    let read = self.files.as_ref().map(|files| files.read(::net::hosts::PATH, |piece| bytes.extend_from_slice(piece)));
+                    self.text = matches!(read, Some(Ok(_))).then(|| alloc::string::String::from_utf8_lossy(&bytes).into_owned());
+                    (self.stamp, self.size) = (stamp, size);
+                }
+            }
+            // Gone, or never there: forgotten.
+            _ => self.text = None,
+        }
+        self.text.as_deref().map(|text| ::net::hosts::lookup(text, name)).unwrap_or_default()
+    }
+}
+
+const _: () = assert!(net::HOSTS_ADDRESSES_MAX == ::net::hosts::ANSWER_MAX);
+
+/// This program's own `/etc/hosts`, through its file service if it was
+/// given one.
+static HOSTS: crate::sync::Mutex<Option<HostsFile>> = crate::sync::Mutex::new(None);
+
+fn hosts_here(name: &str) -> alloc::vec::Vec<Ip> {
+    let mut held = HOSTS.lock();
+    held.get_or_insert_with(|| HostsFile::new(crate::file_service())).lookup(name)
+}
+
+/// What this machine knows of `name` without asking a name server
+/// (`::net::hosts`, hosts-1): `/etc/hosts`'s addresses for it, in the
+/// file's order - asked of the network service if there is one
+/// (`Net::known`), else read here - or, if the file does not name it,
+/// both loopbacks for `localhost`. Empty: not known here.
+pub fn hosts(name: &str) -> alloc::vec::Vec<Ip> {
+    match Net::find() {
+        Some(net) => net.known(name),
+        None => ::net::hosts::or_localhost(hosts_here(name), name),
+    }
+}
 
 impl Net {
     pub fn new(requests: Handle) -> Net {
@@ -272,18 +331,42 @@ impl Net {
         }
     }
 
+    /// What this machine knows of `name` without a name server (hosts-1):
+    /// the addresses `/etc/hosts` gives it - as the network service reads
+    /// the file, so that a program given the network and not the files
+    /// has it too; read here if the service does not answer HOSTS - or,
+    /// for `localhost` the file does not name, both loopbacks.
+    pub fn known(&self, name: &str) -> alloc::vec::Vec<Ip> {
+        let found = if name.is_empty() || name.len() > net::HOSTS_NAME_MAX {
+            alloc::vec::Vec::new()
+        } else {
+            let mut request = alloc::vec![net::HOSTS];
+            request.extend_from_slice(name.as_bytes());
+            let mut reply = [0u8; REPLY_MAX];
+            match self.call(&request, None, 0, &mut reply) {
+                Ok(length) => ::net::hosts::decode(&reply[1..1 + length]).unwrap_or_default(),
+                // A service from before HOSTS, or none answering.
+                Err(_) => hosts_here(name),
+            }
+        };
+        ::net::hosts::or_localhost(found, name)
+    }
+
     /// `name`'s IPv4 addresses (K31): an address written as one is
-    /// itself, "localhost" is 127.0.0.1, and anything else is asked of a
-    /// name server - `server` if given, else the one DHCP named (K30),
-    /// else QEMU's (10.0.2.3) - over UDP, twice at most, two seconds
-    /// each.
+    /// itself; then what `known` knows (`/etc/hosts`, and `localhost`);
+    /// and anything else is asked of a name server - `server` if given,
+    /// else the one DHCP named (K30), else QEMU's (10.0.2.3) - over UDP,
+    /// twice at most, two seconds each.
     pub fn resolve(&self, name: &str, server: Option<(Ipv4, u16)>) -> Result<alloc::vec::Vec<Ipv4>, Lookup> {
         use ::net::dns;
         if let Some(address) = Ipv4::parse(name) {
             return Ok(alloc::vec![address]);
         }
-        if name.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
-            return Ok(alloc::vec![Ipv4([127, 0, 0, 1])]);
+        // The file first, as glibc's own order is (files, then dns). A
+        // name it gives IPv6 addresses alone is asked of DNS for IPv4's.
+        let known: alloc::vec::Vec<Ipv4> = self.known(name).into_iter().filter_map(|ip| if let Ip::V4(v4) = ip { Some(v4) } else { None }).collect();
+        if !known.is_empty() {
+            return Ok(known);
         }
         let (to, port) = match server {
             Some(server) => server,
