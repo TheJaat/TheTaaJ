@@ -427,7 +427,7 @@ pub struct Superblock {
 
 **Mounting: choose the newest valid slot.** The checksum covers every other field. A superblock torn by a power cut fails it, and the other slot, the previous state, is used:
 
-`taajfs/src/volume.rs:974-1000`
+`taajfs/src/volume.rs:1032-1058`
 
 ```rust
         for slot in [SUPER_A, SUPER_B] {
@@ -465,7 +465,7 @@ pub struct Superblock {
 
 **Committing.** Every change ends with a call to `commit` with the first block of a new root directory. `commit_as` writes it with `commit_now`, then tells the device which blocks became free (TRIM, section 10.36):
 
-`taajfs/src/volume.rs:2802-2909`
+`taajfs/src/volume.rs:3055-3162`
 
 ```rust
     fn commit_now(&mut self, new_root: Ptr, version: u32) -> Result<()> {
@@ -590,7 +590,7 @@ The test disk is a vector of blocks in memory with a write counter. When it reac
 
 The test tries every cut point:
 
-`taajfs/src/volume.rs:7057-7089`
+`taajfs/src/volume.rs:7321-7353`
 
 ```rust
         for writes_allowed in 0.. {
@@ -729,7 +729,7 @@ pub const VERSION_DIRECTORIES: u32 = 2;
 
 The fix commits the current tree, unchanged, **twice** as the new version, once into each slot, before the new kind of thing is written (changes still held are committed first, by a commit of their own, `commit_held_first`):
 
-`taajfs/src/volume.rs:3271-3294`
+`taajfs/src/volume.rs:3539-3562`
 
 ```rust
     fn raise_version(&mut self, version: u32) -> Result<()> {
@@ -762,7 +762,7 @@ Cut the power at each point (entry 026's table):
 
 **Version 4: change stamps (entry 078).** `make` decides what to rebuild by asking which file changed last. TheTaaJ had no clock that survives a power cut, so a stamp is the **generation of the commit** the inode goes into:
 
-`taajfs/src/volume.rs:3259-3262`
+`taajfs/src/volume.rs:3527-3530`
 
 ```rust
     /// The stamp the next commit gives what it changes: its generation.
@@ -775,7 +775,7 @@ Generations only grow, so a file written later has a higher stamp, across reboot
 
 **Version 6: file times (entry 101).** A stamp orders changes but is not a time of day. A timed inode adds the time of the change in **nanoseconds since 1970** (32-byte header, 1016 slots). Two clocks write to the same disk: the host's `tfstool` with the host's clock, and TheTaaJ with one that starts from the real-time clock's whole seconds. So the volume never stores a time that goes backwards:
 
-`taajfs/src/volume.rs:3221-3226`
+`taajfs/src/volume.rs:3489-3494`
 
 ```rust
     fn time_now(&mut self) -> u64 {
@@ -879,7 +879,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
 
 **Walking down** returns the first block of every directory on the way, not just the last, because a change needs all of them:
 
-`taajfs/src/volume.rs:3729-3740`
+`taajfs/src/volume.rs:3993-4004`
 
 ```rust
     fn descend_from(&mut self, root: Ptr, dirs: &[&str]) -> Result<Vec<Ptr>> {
@@ -900,7 +900,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
 
 **Path copying.** The bottom directory gets a new copy with one entry changed, then each parent gets a new copy pointing at its child's new first block, up to a new root:
 
-`taajfs/src/volume.rs:3916-3952`
+`taajfs/src/volume.rs:4180-4216`
 
 ```rust
     fn rewrite_path_from(&mut self, root: Ptr, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
@@ -1062,7 +1062,7 @@ Entry 190's benchmark measured what to bring down: mounting read about 2,100 blo
 - what only the new tree reaches becomes used;
 - the map's own new blocks are used, the ones they replace free. A new block for one chunk can change another chunk, so this repeats until nothing more changes.
 
-`taajfs/src/volume.rs:940-948`
+`taajfs/src/volume.rs:998-1006`
 
 ```rust
     pub fn mount(device: D) -> Result<Volume<D>> {
@@ -1155,7 +1155,7 @@ The analogy breaks for "wrong parcel": a CRC catches accidents, not someone forg
 
 **Pointers carry checks.** At version 8 a pointer is 12 bytes: the block number (u64) and the CRC32 of the block. Every read through a pointer is verified:
 
-`taajfs/src/volume.rs:1071-1094`
+`taajfs/src/volume.rs:1130-1150`
 
 ```rust
     /// A block read through a pointer: checked against the CRC32 the
@@ -1167,9 +1167,6 @@ The analogy breaks for "wrong parcel": a CRC catches accidents, not someone forg
     /// block has no copy: the block there is another, and its check is
     /// not this one's.)
     fn read_checked(&mut self, (number, check): Ptr) -> Result<Block> {
-        if let Some(recording) = self.recording.as_mut() {
-            recording.pointers.push((number, check));
-        }
         let primary = self.read(number).and_then(|block| verify(number, check, &block).map(|()| block));
         match primary {
             Err(error) if self.sb.copies() && check != 0 && number < self.sb.total_blocks => {
@@ -1257,7 +1254,7 @@ Entry 321 added an **inode table**: a hidden directory in the root, whose entrie
 - A write through any name is redirected to the table's entry, in the one place where paths are rewritten (`rewrite_path_from`), so every name sees it.
 - Removing a name lowers the count; at the last, the table's entry goes, and its blocks are freed at the commit.
 
-`taajfs/src/volume.rs:3854-3867`
+`taajfs/src/volume.rs:4118-4131`
 
 ```rust
     pub fn link(&mut self, from: &str, to: &str) -> Result<()> {
@@ -1534,7 +1531,7 @@ The analogy misses what makes a two-directory move hard: both catalogue cards mu
 
 **Rename in one commit.** A move between two directories changes two paths of the tree. Entry 029 rejected a clever "find the fork and patch both branches" in favour of two plain steps on an **uncommitted** tree: remove the entry from the old directory (producing a new root, written but not committed), then add it to the new directory *starting from that root*, then commit once. This is the end of `Volume::rename`:
 
-`taajfs/src/volume.rs:6088-6096`
+`taajfs/src/volume.rs:6352-6360`
 
 ```rust
                 // (What it replaces is taken out first here too: put
@@ -1552,7 +1549,7 @@ Why it is safe: the intermediate tree, where the file is in neither place, reall
 
 **What a move refuses**, checked before anything is written:
 
-`taajfs/src/volume.rs:6045-6055`
+`taajfs/src/volume.rs:6309-6319`
 
 ```rust
         if entry.kind == TYPE_DIR {
@@ -1794,7 +1791,7 @@ The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds t
 
 Inside TaajFS, `hold` makes `commit` record the new root as **pending** instead of writing a superblock; the next change builds on the pending tree, and `commit_held` publishes the last one:
 
-`taajfs/src/volume.rs:2072-2088`
+`taajfs/src/volume.rs:2325-2341`
 
 ```rust
     fn commit(&mut self, new_root: Ptr) -> Result<()> {
@@ -2616,7 +2613,7 @@ Entry 358 (`attrs-1`) added version 10:
 
 Setting one is one commit, like any change. The volume writes a new attribute block, a new copy of the inode, and the path above it. The file's stamp stays the same, so `make` does not rebuild because a tag was added.
 
-`taajfs/src/volume.rs:4476-4495`
+`taajfs/src/volume.rs:4740-4759`
 
 ```rust
     pub fn set_attribute(&mut self, path: &str, attribute: Attribute) -> Result<()> {
@@ -2705,7 +2702,7 @@ Entry NNN (`query-1`) added version 11:
 
 A query is parsed, then **planned**: which records of which indexes hold every file it can find. A term on an indexed attribute gives a range of keys; `&&` takes the files both sides find, or one side's if only it has an index; `||` needs both sides to have one. A query with no such term - only `name == "x"`, or `!(rating > 3)` - is refused, not answered by walking. Then each file the plan names is checked against the whole query.
 
-`taajfs/src/volume.rs:4869-4884`
+`taajfs/src/volume.rs:5133-5148`
 
 ```rust
     fn run_plan(&mut self, indexes: &mut Indexes, plan: &Plan) -> Result<BTreeSet<u32>> {
@@ -2844,7 +2841,7 @@ Entry NNN (`index-tree-1`) added version 12:
 - **Version 11's lists still read.** A list on a volume raised to version 12 is written as a tree the next time it changes, and making an index makes every index again, as trees. `tfstool mkindex` and `index make` raise a volume to 12.
 - **The check** reads a tree whole and checks it as a tree: each node reached once, every leaf at the same depth, each record within its parent's bounds, the count right, the free list free, and no node lost.
 
-`taajfs/src/volume.rs:4915-4931`
+`taajfs/src/volume.rs:5179-5195`
 
 ```rust
     fn write_tree(&mut self, name: &str, tree: &mut Tree, inode: Option<&Inode>) -> Result<DirEntry> {
@@ -3034,7 +3031,7 @@ Entry NNN (`snap-1`) added version 15.
 - **Rolling back** makes the live root the snapshot's root with the snapshots' directory put back. The inode table and the indexes are inside the root, so they go back too, and every snapshot stays.
 - **The check** walks each snapshot after the live tree. Damage in one is reported as one problem, and repair deletes that snapshot, which it cannot mend.
 
-`taajfs/src/volume.rs:1658-1674`
+`taajfs/src/volume.rs:1902-1918`
 
 ```rust
     fn tree_changes(&mut self, old_root: Ptr, new_root: Ptr) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
@@ -3094,13 +3091,10 @@ Entry NNN (`copies-1`) added version 16.
 - **Turning copies on** writes every metadata block again with its copy, in the commit that raises the version. On a volume of 16, every one has a copy.
 - **The check is the scrub.** It reads each copy too, and says which of a pair is bad. Repair writes it again from the other, in place: the same bytes the pointer's check already names.
 
-`taajfs/src/volume.rs:1079-1094`
+`taajfs/src/volume.rs:1138-1150`
 
 ```rust
     fn read_checked(&mut self, (number, check): Ptr) -> Result<Block> {
-        if let Some(recording) = self.recording.as_mut() {
-            recording.pointers.push((number, check));
-        }
         let primary = self.read(number).and_then(|block| verify(number, check, &block).map(|()| block));
         match primary {
             Err(error) if self.sb.copies() && check != 0 && number < self.sb.total_blocks => {
@@ -3129,7 +3123,9 @@ Entry NNN (`copies-1`) added version 16.
 A read falls back to the copy, but the bad block stays bad until something writes it again. **A scrub** reads every metadata block with its copy and writes the bad one of a pair again from the good one, while the volume is in use. Entry NNN (`copies-2`) added it to the file service, as the file protocol's SCRUB request, and a `scrub` program to ask for it.
 - **The list:** the walk that builds the free map, run on a bitmap of its own, records every block it marks as metadata, with the check its pointer carries. Only those are on the list: a data block has no copy, and what lies at its "copy's" place belongs to another file.
 - **The reads go past the cache to the disk** (`read_medium`): a block cached before the disk went bad would look good.
-- **In steps:** 32 pairs at a time, whenever no request is waiting, and after every group of requests, so other programs are never kept waiting long. A commit between steps frees blocks and writes new ones, so the list is made again, and the scrub goes on from the block number it had reached.
+- **In steps:** 32 pairs at a time, whenever no request is waiting, and after every group of requests, so other programs are never kept waiting long.
+- **No walk at the start** (entry NNN, `scrub-steps-1`): the walk itself goes in steps, a stack of what is left to visit and two bits a block (done, finished), with no list of every block. On a volume of 50,000 files the start took 4.2 seconds before, longer than init's watchdog allows, and the longest step 4.4 seconds; now the start takes microseconds and the longest step about 8 ms.
+- **A commit between steps:** it tells the scrub what it freed and what it wrote, which it works out for its free map anyway. The scrub clears the freed blocks' marks, takes the written ones as done (written with their copies), and starts again at the new root, passing over finished subtrees. Every pointer it follows is read in the tree as it is now, so a mend never writes old bytes to a block given out again.
 
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
@@ -3146,6 +3142,7 @@ On TheTaaJ, on a disk with copies, type `scrub`: it says how many metadata block
 
 - Entry NNN, copies-1: A copy of every metadata block, and mending from it, version 16 ([the journal's list](../docs/journal/README.md))
 - Entry NNN, copies-2: A scrub on TheTaaJ ([the journal's list](../docs/journal/README.md))
+- Entry NNN, scrub-steps-1: the scrub's walk in steps ([the journal's list](../docs/journal/README.md))
 
 ---
 
