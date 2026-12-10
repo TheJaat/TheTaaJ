@@ -51,6 +51,7 @@ extern crate alloc;
 pub mod eval;
 pub mod name;
 pub mod resource;
+pub mod routing;
 #[cfg(test)]
 mod tests;
 

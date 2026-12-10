@@ -545,3 +545,66 @@ fn names_are_printed_and_paths_walked() {
     assert_eq!(format!("{n}"), "^LNKA._STA");
     assert_eq!(name::exact("\\_SB_.PCI0", &n), Some("\\_SB_.LNKA._STA".into()));
 }
+
+/// K14: QEMU's q35 board routes every slot's pins through its eight
+/// GSI links (GSIA-GSIH: global interrupts 16-23, level, active high),
+/// once the firmware is told the APIC is used (`\_PIC(1)`).
+#[test]
+fn qemus_q35_prt_routes_every_slot() {
+    use crate::routing;
+    let mut aml = Interpreter::new();
+    let mut m = Machine::default();
+    aml.load(&qemu_table("q35-dsdt.aml"), &mut m).unwrap();
+    let bridges = routing::routes(&mut aml, &mut m);
+    assert_eq!(bridges.len(), 1, "{bridges:?}");
+    let root = &bridges[0];
+    assert_eq!((root.path.as_str(), root.bus), ("\\_SB_.PCI0", 0));
+    let routes = root.routes.as_ref().unwrap();
+    // 32 slots, four pins each.
+    assert_eq!(routes.len(), 128, "{routes:?}");
+    for r in routes {
+        assert!((16..=23).contains(&r.gsi), "{r:?}");
+        assert!(r.level && !r.active_low, "{r:?}");
+    }
+    // Every pin of a slot on a different line, and the lines shared out
+    // evenly between slots.
+    for slot in 0..32u8 {
+        let mut gsis: Vec<u32> = (0..4).map(|pin| routing::find(routes, slot, pin).unwrap().gsi).collect();
+        gsis.sort();
+        gsis.dedup();
+        assert_eq!(gsis.len(), 4, "slot {slot}: {gsis:?}");
+    }
+}
+
+/// K14: QEMU's AArch64 `virt` board wires its PCI slots straight to GIC
+/// interrupts: sources 0, the index the interrupt.
+#[test]
+fn qemus_virt_prt_names_interrupts_directly() {
+    use crate::routing;
+    let mut aml = Interpreter::new();
+    let mut m = Machine::default();
+    aml.load(&qemu_table("virt-dsdt.aml"), &mut m).unwrap();
+    let bridges = routing::routes(&mut aml, &mut m);
+    let root = bridges.iter().find(|b| b.routes.is_ok()).unwrap_or_else(|| panic!("{bridges:?}"));
+    let routes = root.routes.as_ref().unwrap();
+    assert!(!routes.is_empty());
+    // The pins rotate over four interrupts from slot to slot.
+    let a0 = routing::find(routes, 0, 0).unwrap().gsi;
+    let a1 = routing::find(routes, 1, 0).unwrap().gsi;
+    let b0 = routing::find(routes, 0, 1).unwrap().gsi;
+    assert_ne!(a0, a1);
+    assert_ne!(a0, b0);
+    let mut all: Vec<u32> = routes.iter().map(|r| r.gsi).collect();
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), 4, "{all:?}");
+}
+
+#[test]
+fn a_bridge_rotates_pins_by_slot() {
+    use crate::routing::swizzle;
+    assert_eq!(swizzle(0, 0), 0);
+    assert_eq!(swizzle(1, 0), 1);
+    assert_eq!(swizzle(3, 2), 1);
+    assert_eq!(swizzle(4, 3), 3);
+}

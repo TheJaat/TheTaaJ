@@ -11,6 +11,7 @@ pub const OP_VERSION: u8 = 0;
 pub const OP_OFF: u8 = 1;
 pub const OP_RESET: u8 = 2;
 pub const OP_BUTTON: u8 = 3;
+pub const OP_ROUTE: u8 = 4;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -118,6 +119,65 @@ impl Button {
     }
 }
 
+/// Where a PCI pin's interrupt arrives (K14), as the firmware's _PRT says: the bus, the slot (device number) and the pin (0-3 for INTA#-INTD#). Answered with Route, or with nothing (no fields) where the firmware says nothing. Whoever holds the device's handle tells the kernel (abi::device::ROUTE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub bus: u8,
+    pub device: u8,
+    pub pin: u8,
+}
+
+impl Route {
+    pub const OP: u8 = 4;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.bus)?;
+        put_u8(out, &mut at, self.device)?;
+        put_u8(out, &mut at, self.pin)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let bus = get_u8(message, &mut at)?;
+        let device = get_u8(message, &mut at)?;
+        let pin = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Route { bus, device, pin })
+    }
+}
+
+/// Route's answer: abi::device::route(gsi, level, active_low) - the global system interrupt in the low 32 bits, bit 32 level-triggered, bit 33 active low.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Routed {
+    pub route: u64,
+}
+
+impl Routed {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u64(out, &mut at, self.route)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let route = get_u64(message, &mut at)?;
+        (at == message.len()).then_some(Routed { route })
+    }
+}
+
 /// Why Off or Reset did not work, as text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Failed<'a> {
@@ -215,6 +275,7 @@ pub enum Request {
     Off(Off),
     Reset(Reset),
     Button(Button),
+    Route(Route),
 }
 
 impl Request {
@@ -225,6 +286,7 @@ impl Request {
             Off::OP => Off::decode(message).map(Request::Off),
             Reset::OP => Reset::decode(message).map(Request::Reset),
             Button::OP => Button::decode(message).map(Request::Button),
+            Route::OP => Route::decode(message).map(Request::Route),
             _ => None,
         }
     }
@@ -257,6 +319,15 @@ mod written_tests {
         assert_eq!(Button::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Button(sent)));
         assert_eq!(Button::decode(&out[..n + 1]), None);
+        let sent = Route { bus: 7, device: 7, pin: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Route::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Route(sent)));
+        assert_eq!(Route::decode(&out[..n + 1]), None);
+        let sent = Routed { route: 0x1234_5678_9abc_def0 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Routed::decode(&out[..n]), Some(sent));
+        assert_eq!(Routed::decode(&out[..n + 1]), None);
         let sent = Failed { why: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Failed::decode(&out[..n]), Some(sent));

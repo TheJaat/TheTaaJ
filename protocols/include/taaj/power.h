@@ -10,6 +10,7 @@
 #define POWER_OP_OFF 1
 #define POWER_OP_RESET 2
 #define POWER_OP_BUTTON 3
+#define POWER_OP_ROUTE 4
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t power_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -45,6 +46,30 @@ static inline size_t power_button_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 3))
+        return 0;
+    return at;
+}
+
+/* Where a PCI pin's interrupt arrives (K14), as the firmware's _PRT says: the bus, the slot (device number) and the pin (0-3 for INTA#-INTD#). Answered with Route, or with nothing (no fields) where the firmware says nothing. Whoever holds the device's handle tells the kernel (abi::device::ROUTE). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_route_encode(unsigned char *out, size_t room, uint8_t bus, uint8_t device, uint8_t pin)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 4))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, bus))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, device))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, pin))
+        return 0;
+    return at;
+}
+
+/* Route's answer: abi::device::route(gsi, level, active_low) - the global system interrupt in the low 32 bits, bit 32 level-triggered, bit 33 active low. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_routed_encode(unsigned char *out, size_t room, uint64_t route)
+{
+    size_t at = 0;
+    if (!taaj_put_u64(out, room, &at, route))
         return 0;
     return at;
 }

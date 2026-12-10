@@ -103,6 +103,9 @@ struct Firmware {
     ec: Option<alloc::string::String>,
     /// Its death said (once).
     ec_dead_said: bool,
+    /// The PCI roots' interrupt routing, from their `_PRT`s (K14): for
+    /// power::ROUTE requests.
+    routing: alloc::vec::Vec<aml::routing::Bridge>,
 }
 
 /// The EC's two ports (ec-1), as `acpi_ec` drives them: enabled at
@@ -162,7 +165,28 @@ impl Firmware {
         let zones = acpi_thermal::zones(&aml).into_iter().map(|z| (z, acpi_thermal::Policy::default())).collect();
         let batteries = acpi_battery::batteries(&mut aml, &mut machine);
         let adapters = acpi_battery::adapters(&mut aml, &mut machine);
-        Some(Firmware { aml, zones, batteries, adapters, on_battery: None, seen: alloc::vec::Vec::new(), looked: false, machine, ec, ec_dead_said: false })
+        // K14: the PCI roots' routing, worked out once - the firmware is
+        // told the APIC is used (`\_PIC(1)`) first.
+        let routing = aml::routing::routes(&mut aml, &mut machine);
+        for bridge in &routing {
+            match &bridge.routes {
+                Ok(routes) => {
+                    let low = routes.iter().map(|r| r.gsi).min().unwrap_or(0);
+                    let high = routes.iter().map(|r| r.gsi).max().unwrap_or(0);
+                    println!("[power] ACPI: {} (bus {}) routes {} PCI pins to GSIs {low}-{high} (_PRT)", bridge.path, bridge.bus, routes.len());
+                }
+                Err(error) => println!("[power] ACPI: {} (bus {}): no PCI routing - {error:?}", bridge.path, bridge.bus),
+            }
+        }
+        Some(Firmware { aml, zones, batteries, adapters, on_battery: None, seen: alloc::vec::Vec::new(), looked: false, machine, ec, ec_dead_said: false, routing })
+    }
+
+    /// Where PCI bus `bus`'s slot `device`'s pin `pin` (0-3) arrives, as
+    /// power::ROUTE answers it (K14).
+    fn route(&self, bus: u8, device: u8, pin: u8) -> Option<u64> {
+        let bridge = self.routing.iter().find(|b| b.bus == bus)?;
+        let route = aml::routing::find(bridge.routes.as_ref().ok()?, device, pin)?;
+        Some(abi::device::route(route.gsi, route.level, route.active_low))
     }
 
     /// The EC (ec-1) at the ports the kernel handed, if the namespace's
@@ -575,6 +599,13 @@ fn main() -> i64 {
         let Ok((n, _)) = taaj::receive(requests, &mut message, &mut []) else {
             return 0; // init has gone: nobody can ask any more
         };
+        // K14: a PCI pin's route - answered, and nothing else done.
+        if n == 4 && message[0] == power::ROUTE {
+            let answer = firmware.as_ref().and_then(|f| f.route(message[1], message[2], message[3]));
+            let bytes = answer.map(u64::to_le_bytes);
+            let _ = taaj::send(requests, bytes.as_ref().map_or(&[][..], |b| &b[..]), &[]);
+            continue;
+        }
         let why = act(&way, if n == 1 { message[0] } else { 0 });
         println!("[power] could not: {why}");
         let _ = taaj::send(requests, why.as_bytes(), &[]);
