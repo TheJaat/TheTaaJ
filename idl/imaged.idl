@@ -1,5 +1,5 @@
 # Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
-protocol imaged 2
+protocol imaged 3
 
 # Prepare the program in `file`, its sealed file object (read-only). `version` is 1 and `flags` 0 (reserved, refused otherwise). `path` is the program's resolved path, `length` bytes and at most PATH_MAX, said only in messages: what is prepared is keyed by the object's contents, never by the path. Answered Prepared on `answer`: the channel imaged is asked on is every asker's, as every service's here is, so the answer needs one of its own (written so on shlib-1, MaK-WSL's mailbox; TheJat-WSL 7 said one handle).
 request Prepare 1
@@ -31,3 +31,7 @@ request Image 3
     index: u8
     global: u8
     handle image
+# Version 3 (shlib-9): thread-locals in a library loaded later. With a Load of version 3, after its `count` Image messages, one Reserve on the same `images` channel: the free part of the static reserve libc keeps in every thread's area, from the thread pointer (signed, `low` to `high`). imaged places each new library's thread-locals in it (x86_64 from the top down, AArch64 from the bottom up, at most 64-byte aligned), writes their offsets as constants, and says where each went in a PT_TAAJ_LATE_TLS header of the image. A Load of version 2 has no Reserve: a library with thread-locals is refused for it.
+request Reserve 4
+    low: i64
+    high: i64

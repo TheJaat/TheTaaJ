@@ -227,3 +227,9 @@ imaged 2 Prepare 1 version:u16 flags:u16 length:u16 path:text &file &answer
 imaged 2 Prepared reply status:u32 reason:text &image
 imaged 2 Load 2 version:u16 flags:u16 count:u8 length:u16 name:text &answer &images
 imaged 2 Image 3 index:u8 global:u8 &image
+imaged 3 Version 0 version:u16 &answer
+imaged 3 Prepare 1 version:u16 flags:u16 length:u16 path:text &file &answer
+imaged 3 Prepared reply status:u32 reason:text &image
+imaged 3 Load 2 version:u16 flags:u16 count:u8 length:u16 name:text &answer &images
+imaged 3 Image 3 index:u8 global:u8 &image
+imaged 3 Reserve 4 low:i64 high:i64

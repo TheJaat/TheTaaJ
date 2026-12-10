@@ -82,6 +82,20 @@ pub const PT_TAAJ_FINI_ARRAY: u32 = 0x6000_7a02;
 ///   its base (linked; `dlpi_addr` is that, moved);
 /// - the names, each ending in 0; the headers, 56 bytes each.
 pub const PT_TAAJ_OBJECTS: u32 = 0x6000_7a03;
+/// A late image's thread-locals (shlib-9), one header for each library
+/// in it that has any: its template at p_vaddr (p_filesz bytes, in the
+/// library's own segment, moved by the kernel with the image), its part
+/// p_memsz bytes on p_align, and where the part is in every thread's
+/// area - from the thread pointer, signed - in p_paddr. libc copies the
+/// template there in every thread, before the image's constructors.
+pub const PT_TAAJ_LATE_TLS: u32 = 0x6000_7a04;
+/// `__tls_get_addr`'s module for a late image's thread-locals (shlib-9):
+/// the offset is from the thread pointer, not in the start image's block
+/// (module 1). libc/src/dynamic.rs.
+pub const TLS_MODULE_FROM_THREAD: u64 = 2;
+/// The most a late library's thread-locals may be aligned to: libc keeps
+/// the thread pointer on this (libc/src/threads.rs, RESERVE_ALIGN).
+pub const RESERVE_ALIGN: u64 = 64;
 
 const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
@@ -1346,6 +1360,7 @@ enum Scoped {
 pub fn link_late<'a>(
     name: &str,
     process: &impl Process,
+    reserve: Option<(i64, i64)>,
     mut find: impl FnMut(&str) -> Option<&'a [u8]>,
     float_check: impl Fn(&[u8]) -> Option<&'static str>,
 ) -> Result<LateImage, String> {
@@ -1384,8 +1399,36 @@ pub fn link_late<'a>(
         }
         next += 1;
     }
+    // Thread-locals (shlib-9): each new library's part placed in the
+    // static reserve libc keeps in every thread's area, `reserve` its free
+    // range from the thread pointer. x86_64's parts lie below the thread
+    // pointer, so they are taken from the top of the range down; AArch64's
+    // above it, from the bottom up. An asker with no reserve (protocol
+    // version 2) gets the refusal of before.
+    let mut tls_at: Vec<Option<i64>> = vec![None; objects.len()];
     if let Some(object) = objects.iter().find(|o| o.tls.is_some()) {
-        return Err(format!("{}: thread-locals in a library loaded later: not yet", object.name));
+        let Some((low, high)) = reserve else {
+            return Err(format!("{}: thread-locals in a library loaded later, and its asker keeps no room for them", object.name));
+        };
+        let (mut low, mut high) = (low, high);
+        for (o, object) in objects.iter().enumerate() {
+            let Some(t) = &object.tls else { continue };
+            let (size, align) = (t.memory_size, t.align.max(1));
+            if !align.is_power_of_two() || align > RESERVE_ALIGN || t.file_size > size || size > high.wrapping_sub(low) as u64 {
+                return Err(format!("{}: thread-locals in a library loaded later: {size} bytes on {align}, and {} left in the reserve (at most {RESERVE_ALIGN}-byte alignment)", object.name, high.saturating_sub(low).max(0)));
+            }
+            let (size, align) = (size as i64, align as i64);
+            let at = if machine == EM_X86_64 { (high - size) & !(align - 1) } else { (low + align - 1) & !(align - 1) };
+            if at < low || at + size > high {
+                return Err(format!("{}: thread-locals in a library loaded later: {size} bytes, and the reserve is full", object.name));
+            }
+            if machine == EM_X86_64 {
+                high = at;
+            } else {
+                low = at + size;
+            }
+            tls_at[o] = Some(at);
+        }
     }
     // Places: one after another from 0, SPACING apart, as `link` puts
     // libraries after a program.
@@ -1428,9 +1471,10 @@ pub fn link_late<'a>(
     // The bytes: every segment at a file offset that agrees with its
     // address within its alignment, after the headers.
     let loads: usize = objects.iter().map(|o| o.loads.len()).sum();
-    // The loads; a RELRO each; the arrays' load, RELRO and two headers;
-    // the objects' table's load and header; the dynamic's load and header.
-    let headers = loads + objects.len() + 8;
+    // The loads; a RELRO each and a thread-locals' header each; the
+    // arrays' load, RELRO and two headers; the objects' table's load and
+    // header; the dynamic's load and header.
+    let headers = loads + 2 * objects.len() + 8;
     let mut offset = (64 + headers as u64 * 56).next_multiple_of(PAGE);
     let mut placed: Vec<(u64, u64, u64, u64, u32, u64)> = Vec::new();
     let mut bytes = vec![0u8; offset as usize];
@@ -1493,7 +1537,46 @@ pub fn link_late<'a>(
                 }
                 Kind::None => {}
                 Kind::TlsModule | Kind::TlsOffset | Kind::TlsFromThread | Kind::TlsDescriptor => {
-                    return Err(format!("{}: thread-locals in a library loaded later: not yet", object.name));
+                    // A thread-local of this image (shlib-9): its place in
+                    // every thread's area, from the thread pointer, is
+                    // known now - written as a constant, no relocation.
+                    let (d, value) = match symbol {
+                        None => (own, 0),
+                        Some(s) if s.defined && !s.global => (own, s.value),
+                        Some(s) => match lookup(s.name) {
+                            Some(Target::Here(d, value)) => (d, value),
+                            Some(Target::There(_)) => return Err(format!("{}: the thread-local {} of a library loaded before it: not yet", object.name, s.name)),
+                            None => return Err(format!("{} needs the thread-local {}, which nobody has", object.name, s.name)),
+                        },
+                    };
+                    let Some(at) = tls_at[d] else {
+                        return Err(format!("{}: a thread-local of a library with no thread-local storage", object.name));
+                    };
+                    let from_thread = (at as u64).wrapping_add(value).wrapping_add(r.addend);
+                    let mut write = |place: u64, value: u64| -> Result<(), String> {
+                        let at = file_at(&placed, place).ok_or_else(|| format!("{}: a relocation outside its file's bytes", object.name))?;
+                        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+                        Ok(())
+                    };
+                    match r.kind {
+                        Kind::TlsModule => write(place, TLS_MODULE_FROM_THREAD)?,
+                        // Module 2's offsets are from the thread pointer.
+                        Kind::TlsOffset | Kind::TlsFromThread => write(place, from_thread)?,
+                        // Two words: libc.so's resolver, which gives back
+                        // the second - fixed, as in a start image.
+                        _ => {
+                            let in_writable = object.loads.iter().any(|l| l.flags & 2 != 0 && l.address <= r.offset + 8 && r.offset + 16 <= l.address + l.memory_size);
+                            if !in_writable {
+                                return Err(format!("{}: a TLS descriptor at {:#x}, outside its writable memory", object.name, r.offset));
+                            }
+                            match lookup(TLSDESC_RESOLVER) {
+                                Some(Target::There(found)) => foreign.push((place, found.image, found.address)),
+                                Some(Target::Here(o, value)) => relative.push((place, objects[o].base.wrapping_add(value))),
+                                None => return Err(format!("{}: a TLS descriptor, and no image has {TLSDESC_RESOLVER} (libc.so does)", object.name)),
+                            }
+                            write(place + 8, from_thread)?;
+                        }
+                    }
                 }
             }
         }
@@ -1632,6 +1715,23 @@ pub fn link_late<'a>(
             .map(|&(start, at, _, _, _, _)| at + address - start)
             .ok_or_else(|| format!("{}: its RELRO is in no segment", object.name))?;
         list.push(header(PT_GNU_RELRO, 4, at, address, size, size, 1));
+    }
+    for (object, at) in objects.iter().zip(&tls_at) {
+        let (Some(t), Some(at)) = (&object.tls, at) else { continue };
+        let address = object.base + t.address;
+        // (.tbss alone: no bytes to copy, and nowhere they need be.)
+        let in_file = if t.file_size == 0 {
+            0
+        } else {
+            placed
+                .iter()
+                .find(|&&(start, _, file, _, _, _)| start <= address && address + t.file_size <= start + file)
+                .map(|&(start, offset, _, _, _, _)| offset + address - start)
+                .ok_or_else(|| format!("{}: its thread-locals' template is in no segment", object.name))?
+        };
+        let mut h = header(PT_TAAJ_LATE_TLS, 4, in_file, address, t.file_size, t.memory_size, t.align.max(1));
+        h[24..32].copy_from_slice(&(*at as u64).to_le_bytes());
+        list.push(h);
     }
     list.push(header(PT_GNU_RELRO, 4, arrays_at, arrays, arrays_size, arrays_size, 1));
     let (init_bytes, fini_bytes) = (init.len() as u64 * 8, fini.len() as u64 * 8);
@@ -2363,7 +2463,7 @@ __attribute__((constructor)) static void dep_make(void) { dep_made = seen + 1; }
         };
         let start = Images(vec![Held::read(0, false, &image).unwrap()]);
         let library_base = Held::read(0, false, &image).unwrap().objects[1].0;
-        let made = link_late("late.so", &start, files, no_float_check).unwrap();
+        let made = link_late("late.so", &start, None, files, no_float_check).unwrap();
         assert_eq!(made.libraries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["late.so", "dep.so"], "dep.so comes with it");
         assert_eq!(made.foreign, 2, "from_program and lib_add, in image 0");
         // Mapped as the kernel maps it, image 0 somewhere, it elsewhere.
@@ -2392,14 +2492,14 @@ __attribute__((constructor)) static void dep_make(void) { dep_made = seen + 1; }
         // Then uses.so, RTLD_LOCAL's dep.so already there in image 1:
         // its helper, from image 1, not linked again.
         let both = Images(vec![Held::read(0, false, &image).unwrap(), late_image]);
-        let second = link_late("uses.so", &both, files, no_float_check).unwrap();
+        let second = link_late("uses.so", &both, None, files, no_float_check).unwrap();
         assert_eq!(second.libraries.len(), 1, "dep.so is not linked twice");
         let bias1 = base;
         let memory = map_late(&second.bytes, 0x30_0000_0000, &[bias0, bias1]);
         let at = second.libraries[0].1 + own(&uses, "uses_at");
         assert_eq!(u64::from_le_bytes(memory[at as usize..at as usize + 8].try_into().unwrap()), bias1 + dep_base + own(&dep, "helper"));
         // Refused, with why, and nothing made.
-        let refused = |name: &str, images: &Images, why: &str| match link_late(name, images, files, no_float_check) {
+        let refused = |name: &str, images: &Images, why: &str| match link_late(name, images, None, files, no_float_check) {
             Err(error) => assert!(error.contains(why), "{name}: {error}"),
             Ok(_) => panic!("{name} linked"),
         };
@@ -2421,6 +2521,95 @@ __attribute__((constructor)) static void dep_make(void) { dep_made = seen + 1; }
     #[test]
     fn a_library_loaded_later_points_into_the_images_before_it_on_aarch64() {
         loads_later_on("late-a64", "aarch64-unknown-none");
+    }
+
+    /// shlib-9: a late library's thread-locals, placed in the reserve the
+    /// asker names - x86_64's from its top down, AArch64's from its
+    /// bottom up - each on its alignment; their offsets from the thread
+    /// pointer written as constants; a header for libc; refused when the
+    /// reserve is too small or the alignment too big.
+    fn late_thread_locals_on(name: &str, triple: &str) {
+        let Some((dir, program, library, image, _)) = build_late(name, triple) else {
+            eprintln!("no clang: {name} not checked");
+            return;
+        };
+        let target = format!("--target={triple}");
+        let sources = [
+            ("tls1.c", "__thread int t = 3;\n__thread long big[4] __attribute__((aligned(32))) = {1};\nint get(void) { return t; }\nlong *bigp(void) { return big; }\n"),
+            ("tls2.c", "__thread char wide[64] __attribute__((aligned(128)));\nchar *widep(void) { return wide; }\n"),
+        ];
+        for (file, source) in sources {
+            std::fs::write(dir.join(file), source).unwrap();
+            run(&dir, "clang", &[&target, "-O2", "-ffreestanding", "-fPIC", "-ftls-model=initial-exec", "-c", file]).unwrap();
+        }
+        run(&dir, "ld.lld", &["-shared", "-z", "now", "-soname", "tls1.so", "tls1.o", "-o", "tls1.so"]).unwrap();
+        run(&dir, "ld.lld", &["-shared", "-z", "now", "-soname", "tls2.so", "tls2.o", "-o", "tls2.so"]).unwrap();
+        let (tls1, tls2) = (std::fs::read(dir.join("tls1.so")).unwrap(), std::fs::read(dir.join("tls2.so")).unwrap());
+        let files = |n: &str| match n {
+            "tls1.so" => Some(&tls1[..]),
+            "tls2.so" => Some(&tls2[..]),
+            "libtest.so" => Some(&library[..]),
+            _ => None,
+        };
+        let _ = program;
+        let start = Images(vec![Held::read(0, false, &image).unwrap()]);
+        let x86 = triple.starts_with("x86_64");
+        // libc's reserve, from the thread pointer: below it on x86_64,
+        // above the program's block on AArch64.
+        let reserve = if x86 { (-1024 - 48, -48) } else { (80, 80 + 1024) };
+        let made = link_late("tls1.so", &start, Some(reserve), files, no_float_check).unwrap();
+        let count = u16::from_le_bytes([made.bytes[56], made.bytes[57]]) as usize;
+        let header = |n: usize, at: usize| u64::from_le_bytes(made.bytes[64 + n * 56 + at..64 + n * 56 + at + 8].try_into().unwrap());
+        let kind = |n: usize| u32::from_le_bytes(made.bytes[64 + n * 56..64 + n * 56 + 4].try_into().unwrap());
+        let tls: Vec<usize> = (0..count).filter(|&n| kind(n) == PT_TAAJ_LATE_TLS).collect();
+        assert_eq!(tls.len(), 1, "one header, tls1.so's");
+        let (at, file, memory, align) = (header(tls[0], 24) as i64, header(tls[0], 32), header(tls[0], 40), header(tls[0], 48));
+        assert_eq!(align, 32);
+        assert_eq!(at % 32, 0, "on its alignment from the (64-aligned) thread pointer");
+        assert!(reserve.0 <= at && at + memory as i64 <= reserve.1, "{at} {memory} in {reserve:?}");
+        if x86 {
+            assert!(at + memory as i64 > reserve.1 - 32, "x86_64 takes from the top: {at}+{memory}");
+        } else {
+            assert_eq!(at, 96, "AArch64 takes from the bottom, 80 on 32");
+        }
+        // The template: what the file has at p_vaddr's place.
+        assert!(file > 0 && file <= memory);
+        // Every TLS relocation of tls1.so: the variable's offset from the
+        // thread pointer, written in the image.
+        let object = Object::read("tls1.so", &tls1, None, false).unwrap();
+        let value_of = |name: &str| object.symbols.iter().find(|s| s.defined && s.name == name).unwrap().value;
+        let template = &made.bytes[header(tls[0], 8) as usize..][..file as usize];
+        assert_eq!(template[value_of("t") as usize..][..4], 3i32.to_le_bytes(), "t = 3 in the template");
+        assert_eq!(template[value_of("big") as usize..][..8], 1i64.to_le_bytes(), "big[0] = 1 in the template");
+        let memory_image = map_late(&made.bytes, 0x20_0000_0000, &[0x7_0000_0000]);
+        let word = |a: u64| u64::from_le_bytes(memory_image[a as usize..a as usize + 8].try_into().unwrap());
+        let mut seen = 0;
+        for r in object.relocations.iter().filter(|r| r.kind == Kind::TlsFromThread) {
+            let symbol = &object.symbols[r.symbol];
+            let expected = (at as u64).wrapping_add(symbol.value).wrapping_add(r.addend);
+            assert_eq!(word(made.libraries[0].1 + r.offset), expected, "{}", symbol.name);
+            seen += 1;
+        }
+        assert_eq!(seen, 2, "t and big, initial-exec");
+        // Refused: no reserve, too small a reserve, too big an alignment.
+        let refused = |name: &str, reserve: Option<(i64, i64)>, why: &str| match link_late(name, &start, reserve, files, no_float_check) {
+            Err(error) => assert!(error.contains(why), "{name}: {error}"),
+            Ok(_) => panic!("{name} linked"),
+        };
+        refused("tls1.so", None, "keeps no room");
+        refused("tls1.so", Some((reserve.0, reserve.0 + 40)), "left in the reserve");
+        refused("tls2.so", Some(reserve), "at most 64-byte alignment");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_late_librarys_thread_locals_go_in_the_reserve_on_x86_64() {
+        late_thread_locals_on("late-tls-x86", "x86_64-unknown-none");
+    }
+
+    #[test]
+    fn a_late_librarys_thread_locals_go_in_the_reserve_on_aarch64() {
+        late_thread_locals_on("late-tls-a64", "aarch64-unknown-none");
     }
 
     /// The boot test's own files (imaged-test.sh's dlopentest), when
@@ -2446,7 +2635,7 @@ __attribute__((constructor)) static void dep_make(void) { dep_made = seen + 1; }
         };
         let image = link("/dlopentest", &program, files, no_float_check).unwrap().bytes;
         let start = Images(vec![Held::read(0, false, &image).unwrap()]);
-        let made = link_late("liblate.so", &start, files, no_float_check).unwrap();
+        let made = link_late("liblate.so", &start, None, files, no_float_check).unwrap();
         assert_eq!(made.libraries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["liblate.so", "liblatedep.so"]);
         assert_eq!(made.foreign, 3, "strcmp and dlsym in libc.so, dlopentest_value in the program: all image 0");
         let (bias0, base) = (0x7_0000_0000u64, 0x20_0000_0000u64);
@@ -2454,10 +2643,23 @@ __attribute__((constructor)) static void dep_make(void) { dep_made = seen + 1; }
         let word = |at: u64| u64::from_le_bytes(memory[at as usize..at as usize + 8].try_into().unwrap());
         let late_base = made.libraries[0].1;
         assert_eq!(word(late_base + own(&late, "late_value")), bias0 + own(&program, "dlopentest_value"), "into the program");
-        match link_late("liblatetls.so", &start, files, no_float_check) {
+        match link_late("liblatetls.so", &start, None, files, no_float_check) {
             Err(error) => assert!(error.contains("thread-locals in a library loaded later"), "{error}"),
-            Ok(_) => panic!("liblatetls.so linked"),
+            Ok(_) => panic!("liblatetls.so linked with no reserve"),
         }
+        // shlib-9: with a reserve, linked; its part in it, one header; the
+        // general dynamic model's __tls_get_addr (x86_64), or AArch64's
+        // descriptor resolver, from libc.so in image 0.
+        let x86 = u16::from_le_bytes([program[18], program[19]]) == EM_X86_64;
+        let reserve = if x86 { (-1088, -64) } else { (64, 64 + 1024) };
+        let made = link_late("liblatetls.so", &start, Some(reserve), files, no_float_check).unwrap();
+        let count = u16::from_le_bytes([made.bytes[56], made.bytes[57]]) as usize;
+        let kind = |n: usize| u32::from_le_bytes(made.bytes[64 + n * 56..64 + n * 56 + 4].try_into().unwrap());
+        let tls: Vec<usize> = (0..count).filter(|&n| kind(n) == PT_TAAJ_LATE_TLS).collect();
+        assert_eq!(tls.len(), 1);
+        let at = i64::from_le_bytes(made.bytes[64 + tls[0] * 56 + 24..64 + tls[0] * 56 + 32].try_into().unwrap());
+        assert!(reserve.0 <= at && at < reserve.1 && at % 32 == 0, "{at}");
+        assert!(made.foreign >= 1, "__tls_get_addr or the resolver, in libc.so");
     }
 
     #[test]
