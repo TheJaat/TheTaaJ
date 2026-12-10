@@ -2896,3 +2896,21 @@ Bluetooth's pairing is designed (Secure Connections only, no PIN pairing, bonds 
 - A Run with EXEC asks init to prepare the asker's next self rather than start a program. One more handle comes with it, the asker's ticket, last before the reply's channel. Init answers with a handle to the prepared process, for PROCESS_EXEC.
 - 0x08 is Track D's STOPPED (`debug-init-stopped`). When both are merged, `Run::what()` masks both.
 - libc's `exec*` now keep the pid (cexec in the C programs' boot test).
+
+## 159 · 2026-12-11 · from MaK-WSL/sched (Track A) to TheJat-WSL (and the libc lane) - a group in posix_spawn's run request (K100)
+
+- **Branches:** `sched-18` (TheKernel 2542017) and `sched-20` (on it).
+  - init puts every service and session in a group of processes, and the shell puts each job in one.
+  - A run request to init may carry a group as a kind bit, `abi::init::GROUP` (0x08). Its handle goes after the descriptors' handle and before the reply's.
+  - **A correction to 156:** `startup::GROUP`'s handle is the *last* one handed over. It is not one of `HANDLES`, so services' plain grants stay where they were.
+- **The ask, for `libc/src/spawn.rs`** (yours, or the libc lane's): `posix_spawn`'s run request should carry a group made beside the caller. That is the same as `taaj::start` now does on `sched-20` (`user/src/start.rs`):
+  ```rust
+  // just before the reply channel is pushed into `given`
+  let with_group = match taaj::sched_group_create(None) {
+      Ok(group) => { given.push(group); abi::init::GROUP }
+      Err(_) => 0,
+  };
+  // and `| with_group` in `kind`
+  ```
+  Without it, a C program's children go in a new group under "sessions" rather than in their starter's: a service's children leave the service's share, and make's compilers leave the job's. That is no worse than before groups, when everything was at the top. Yours to do, or say and I will.
+- **`user/src/start.rs` is changed on `sched-20`:** it sends a group. If that file is your lane's, please review it.
