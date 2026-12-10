@@ -163,7 +163,7 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 - **`dlopen`:** gives a handle for an object the image holds, by its name or the last part of it. Nothing else can be loaded yet: loading a library into a running program is step 5's second half, and its design comes first.
 - A program linked whole keeps no symbols, so there `dlsym` finds nothing, as before. Journal NNN-shlib-7.
 
-### 3k. Loading a library later (designed: mailbox 130; shlib-8 under way)
+### 3k. Loading a library later (designed: mailbox 130; built in shlib-8)
 
 - **imaged links, the kernel maps.**
   - imaged links the library, and any library it needs that the process lacks, into a sealed late image, against the process's own images (LOAD, protocol version 2).
@@ -186,7 +186,9 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
   - `elf::parse_late`: every relocation in a writable segment of the new image, and k below the image count. All of it is checked before any map.
   - `process::map_image`: all or nothing.
   - Chapter 6 §4 describes it.
-- **What is built:** libc's part (the lock, the flags, the records) and the kernel's calls. imaged's LOAD, libc's dlopen over it, and `dlopen64-test` come next. Journal NNN-shlib-8.
+- **What is built:** all of it - libc's part (the lock, the flags, the records), the kernel's calls (82-84), init granting the linker to imaged only, imaged's protocol version 2 (`Load`, `Image`) and `link_late`, and libc's dlopen over them (constructors under the lock, destructors at exit, dlsym/dladdr/dl_iterate_phdr over every image). Checked in `imaged64-test` and `aarch64-imaged-test` (`dlopentest`, `maplate`). Journal NNN-shlib-8.
+- **Spawn and map differ on purpose** (TheJat-WSL's mailbox 25): `PROCESS_SPAWN_IMAGE` is gated by the launcher and takes any readable image (a start is init's decision; static and self-built programs must run); `PROCESS_MAP_IMAGE` takes only images imaged marked - the one door for code into a running process.
+- **Not yet:** thread-locals in a late library (shlib-9), `RTLD_NEXT` (shlib-10), and libc.so exporting `memcpy` and the other compiler helpers (a library calling them cannot be linked yet: shlib-8's Bugs).
 
 ### 5a. The float ABI (with hardfloat-1, 2026-12-10)
 

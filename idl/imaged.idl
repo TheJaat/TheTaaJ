@@ -1,5 +1,5 @@
 # Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
-protocol imaged 1
+protocol imaged 2
 
 # Prepare the program in `file`, its sealed file object (read-only). `version` is 1 and `flags` 0 (reserved, refused otherwise). `path` is the program's resolved path, `length` bytes and at most PATH_MAX, said only in messages: what is prepared is keyed by the object's contents, never by the path. Answered Prepared on `answer`: the channel imaged is asked on is every asker's, as every service's here is, so the answer needs one of its own (written so on shlib-1, MaK-WSL's mailbox; TheJat-WSL 7 said one handle).
 request Prepare 1
@@ -14,4 +14,20 @@ request Prepare 1
 reply Prepared
     status: u32
     reason: text
+    handle image
+
+# Version 2 (shlib-8): a library loaded later, for libc's dlopen. Link the library `name` (`length` bytes; a name in /system/lib, never a path) for the asking process, against the images it already has: they come on `images`, a channel of the asker's own, as `count` Image messages, before this request is sent. `flags` bit 0 is RTLD_GLOBAL (the new library's; kept by libc - imaged only says it back), the rest 0. Answered Prepared on `answer`: 0 IMAGE, with the late image - sealed, and marked with the kernel's linker handle, so that PROCESS_MAP_IMAGE maps it; 2 REFUSED, and why (not in /system/lib, a symbol nobody has, thread-locals, already loaded); 3 NOT_NOW (no linker handle, busy). Nothing in the process changes until the asker maps the image.
+request Load 2
+    version: u16
+    flags: u16
+    count: u8
+    length: u16
+    name: text
+    handle answer
+    handle images
+
+# One of the asking process's images, for Load, on its `images` channel: `index` its number (k: 0 the start image, then the late ones in the order they were mapped - the kernel's numbering, PROCESS_IMAGE's), `global` 1 if it is in the global scope (the start image always is), and the image itself, read-only (PROCESS_IMAGE's handle).
+request Image 3
+    index: u8
+    global: u8
     handle image

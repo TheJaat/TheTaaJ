@@ -1,13 +1,15 @@
-/* The `imaged` protocol, version 1. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
+/* The `imaged` protocol, version 2. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
  * Written by tools/idl from idl/imaged.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_IMAGED_H
 #define TAAJ_PROTOCOL_IMAGED_H
 
 #include <taaj/wire.h>
 
-#define IMAGED_VERSION 1
+#define IMAGED_VERSION 2
 #define IMAGED_OP_VERSION 0
 #define IMAGED_OP_PREPARE 1
+#define IMAGED_OP_LOAD 2
+#define IMAGED_OP_IMAGE 3
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t imaged_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -44,6 +46,38 @@ static inline size_t imaged_prepared_encode(unsigned char *out, size_t room, uin
     if (!taaj_put_u32(out, room, &at, status))
         return 0;
     if (!taaj_put_text(out, room, &at, reason, reason_length))
+        return 0;
+    return at;
+}
+
+/* Version 2 (shlib-8): a library loaded later, for libc's dlopen. Link the library `name` (`length` bytes; a name in /system/lib, never a path) for the asking process, against the images it already has: they come on `images`, a channel of the asker's own, as `count` Image messages, before this request is sent. `flags` bit 0 is RTLD_GLOBAL (the new library's; kept by libc - imaged only says it back), the rest 0. Answered Prepared on `answer`: 0 IMAGE, with the late image - sealed, and marked with the kernel's linker handle, so that PROCESS_MAP_IMAGE maps it; 2 REFUSED, and why (not in /system/lib, a symbol nobody has, thread-locals, already loaded); 3 NOT_NOW (no linker handle, busy). Nothing in the process changes until the asker maps the image. Handles: answer, images. Its length, or 0 if it does not fit. */
+static inline size_t imaged_load_encode(unsigned char *out, size_t room, uint16_t version, uint16_t flags, uint8_t count, uint16_t length, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 2))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, version))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, flags))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, count))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, length))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* One of the asking process's images, for Load, on its `images` channel: `index` its number (k: 0 the start image, then the late ones in the order they were mapped - the kernel's numbering, PROCESS_IMAGE's), `global` 1 if it is in the global scope (the start image always is), and the image itself, read-only (PROCESS_IMAGE's handle). Handles: image. Its length, or 0 if it does not fit. */
+static inline size_t imaged_image_encode(unsigned char *out, size_t room, uint8_t index, uint8_t global)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 3))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, index))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, global))
         return 0;
     return at;
 }

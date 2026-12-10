@@ -2,8 +2,8 @@
 //! getauxval, and dlfcn.h's dlopen, dlsym and the rest.
 //!
 //! Every program here is one static file, loaded whole by the kernel
-//! where its linker put it: there is no dynamic linker, no shared
-//! object, nothing loaded later. So:
+//! where its linker put it (or an image imaged linked ahead of time):
+//! there is no dynamic linker in the process. So:
 //!
 //! - **dl_iterate_phdr** calls back once, for the program itself: its
 //!   program headers (a copy, from the kernel's PROGRAM_HEADERS - the
@@ -22,8 +22,11 @@
 //! - **dlsym** and **dladdr** read the objects' own dynamic symbol
 //!   tables in place, in a program imaged linked with its libraries
 //!   (shlib-7, `symbols`); **dlopen** gives a handle for any object that
-//!   image holds. Loading a library the image does not hold is not built
-//!   yet. A program linked whole keeps no symbols: there dlsym finds
+//!   image holds, and since shlib-8 loads one it does not: imaged links
+//!   the library against the process's images (Load), the kernel maps
+//!   the late image (PROCESS_MAP_IMAGE, only an image imaged marked),
+//!   and its constructors run under the dlopen lock. A program linked
+//!   whole keeps no symbols and loads nothing: there dlsym finds
 //!   nothing, and callers that look up a function "if it is there"
 //!   (Rust's std does, for newer Linux calls) do without it, which is
 //!   what they are written to do.
@@ -104,39 +107,45 @@ pub unsafe extern "C" fn dl_iterate_phdr(callback: Option<Callback>, data: *mut 
     let (phdr, count) = headers();
     // SAFETY: `count` headers of PHENT bytes each at `phdr`.
     let kind = |n: usize| unsafe { phdr.add(n * PHENT).cast::<u32>().read_unaligned() };
-    if let Some(n) = (0..count).find(|&n| kind(n) == PT_TAAJ_OBJECTS) {
-        // SAFETY: imaged's table, mapped read-only for the program's
-        // life, at the header's (moved) address: its first word is
-        // where it was linked, the second how many objects follow.
-        unsafe {
-            let table = field(phdr, n, 16) as *const u8;
-            let bias = (table as usize).wrapping_sub(table.cast::<usize>().read());
-            let objects = table.add(8).cast::<u64>().read() as usize;
-            let mut answer = 0;
-            for o in 0..objects {
-                let entry = table.add(16 + 32 * o).cast::<u64>();
-                // The image's one thread-local block is module 1, the
-                // program's: the libraries' parts are in it (shlib-3).
-                let first = o == 0;
-                let has_tls = first && (0..count).any(|n| kind(n) == PT_TLS);
-                let mut info = DlPhdrInfo {
-                    dlpi_addr: bias.wrapping_add(entry.add(3).read() as usize),
-                    // The program's name is "", as glibc gives it.
-                    dlpi_name: if first { c"".as_ptr() } else { table.add(entry.read() as usize).cast() },
-                    dlpi_phdr: table.add(entry.add(1).read() as usize).cast(),
-                    dlpi_phnum: entry.add(2).read() as u16,
-                    dlpi_adds: 1,
-                    dlpi_subs: 0,
-                    dlpi_tls_modid: usize::from(has_tls),
-                    dlpi_tls_data: if has_tls { crate::threads::tls_block().cast() } else { ptr::null_mut() },
-                };
-                answer = callback(&mut info, core::mem::size_of::<DlPhdrInfo>(), data);
+    if (0..count).any(|n| kind(n) == PT_TAAJ_OBJECTS) {
+        // Every image's objects: the start image's (the program first),
+        // then each library loaded later (shlib-8), in load order - so
+        // an unwinder finds the frames of code in a late library too.
+        // Under the dlopen lock, which a callback may take again.
+        let _locked = Locked::take();
+        // SAFETY: the dlopen lock is held.
+        let (all, images) = unsafe { images() };
+        let mut answer = 0;
+        for (k, (image, _)) in all[..images].iter().enumerate().filter_map(|(k, image)| Some((k, image.as_ref()?))) {
+            for o in 0..image.count {
+                // SAFETY: imaged's table, mapped read-only for the
+                // program's life (Image::object's promise).
+                unsafe {
+                    let entry = image.table.add(16 + 32 * o).cast::<u64>();
+                    // The start image's one thread-local block is module
+                    // 1, the program's: the libraries' parts are in it
+                    // (shlib-3). A late image has none (refused).
+                    let first = k == 0 && o == 0;
+                    let has_tls = first && (0..count).any(|n| kind(n) == PT_TLS);
+                    let mut info = DlPhdrInfo {
+                        dlpi_addr: image.bias.wrapping_add(entry.add(3).read() as usize),
+                        // The program's name is "", as glibc gives it.
+                        dlpi_name: if first { c"".as_ptr() } else { image.table.add(entry.read() as usize).cast() },
+                        dlpi_phdr: image.table.add(entry.add(1).read() as usize).cast(),
+                        dlpi_phnum: entry.add(2).read() as u16,
+                        dlpi_adds: images as u64,
+                        dlpi_subs: 0,
+                        dlpi_tls_modid: usize::from(has_tls),
+                        dlpi_tls_data: if has_tls { crate::threads::tls_block().cast() } else { ptr::null_mut() },
+                    };
+                    answer = callback(&mut info, core::mem::size_of::<DlPhdrInfo>(), data);
+                }
                 if answer != 0 {
-                    break;
+                    return answer;
                 }
             }
-            return answer;
         }
+        return answer;
     }
     // SAFETY: `count` headers of PHENT bytes each at `phdr`.
     let has_tls = (0..count).any(|n| unsafe { phdr.add(n * PHENT).cast::<u32>().read_unaligned() } == PT_TLS);
@@ -240,10 +249,10 @@ impl crate::loaded::Raw for DlMutex {
 /// dladdr's reading of the records, under it.
 static DL_LOCK: crate::loaded::Recursive<DlMutex> = crate::loaded::Recursive::new(DlMutex(core::cell::UnsafeCell::new(crate::threads::PthreadMutex::new())));
 
-/// The libraries loaded after the start (none until imaged's LOAD and
-/// the kernel's map are built; the design's 32 image bases, the start
-/// image's included).
-static LATE: crate::loaded::Records<31> = crate::loaded::Records::new();
+/// The libraries loaded after the start (shlib-8), in load order: slot n
+/// is the kernel's image n + 1 (the start image is 0), since slots fill
+/// in order and nothing is unloaded.
+static LATE: crate::loaded::Records<{ abi::image::IMAGES_MAX - 1 }> = crate::loaded::Records::new();
 
 /// Holds the dlopen lock while it lives.
 struct Locked(u64);
@@ -266,18 +275,30 @@ impl Drop for Locked {
 /// with it, in the order a dynamic linker searches them.
 static SELF: u8 = 0;
 
-/// The most objects one image's handles name; one more is not given a
-/// handle (dlopen fails, saying so).
-const MOST: usize = 256;
+/// The most images a process has (the kernel's: the start image and 31
+/// late ones), and the most objects one image's handles name; one more
+/// is not given a handle (dlopen fails, saying so).
+const IMAGES: usize = abi::image::IMAGES_MAX;
+const MOST: usize = 128;
 
-/// dlopen's handle for the image's object `n` is the address of
-/// `HANDLES[n]`: nothing is kept behind it, since nothing is ever
-/// unloaded.
-static HANDLES: [u8; MOST] = [0; MOST];
+/// dlopen's handle for object `o` of image `k` is the address of
+/// `HANDLES[k * MOST + o]`: nothing is kept behind it, since nothing is
+/// ever unloaded.
+static HANDLES: [u8; IMAGES * MOST] = [0; IMAGES * MOST];
 
-/// The image's objects (imaged's PT_TAAJ_OBJECTS, shlib-6), as
-/// `symbols` reads them: (each object, its name), the program first.
-/// None for a program linked whole, which has no such table.
+/// One object: its image (k: 0 the start image, then the late ones in
+/// load order, as the kernel numbers them) and its place in that
+/// image's table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Id {
+    k: usize,
+    o: usize,
+}
+
+/// One image's objects (imaged's PT_TAAJ_OBJECTS, shlib-6), as
+/// `symbols` reads them: (each object, its name), its first object
+/// first - the program, in the start image.
+#[derive(Clone, Copy)]
 struct Image {
     table: *const u8,
     bias: usize,
@@ -285,18 +306,28 @@ struct Image {
 }
 
 impl Image {
+    /// The start image's. None for a program linked whole, which has no
+    /// such table.
     fn find() -> Option<Image> {
         let (phdr, count) = headers();
         // SAFETY: `count` headers of PHENT bytes each at `phdr`.
         let kind = |n: usize| unsafe { phdr.add(n * PHENT).cast::<u32>().read_unaligned() };
         let n = (0..count).find(|&n| kind(n) == PT_TAAJ_OBJECTS)?;
-        // SAFETY: imaged's table, mapped read-only for the program's
-        // life, at the header's (moved) address (`dl_iterate_phdr`).
+        // SAFETY: the header's (moved) address.
+        Some(unsafe { Image::at(field(phdr, n, 16) as *const u8) })
+    }
+
+    /// The image whose table is at `table`.
+    ///
+    /// # Safety
+    /// imaged's table, mapped read-only for the program's life: its first
+    /// word is where it was linked, the second how many objects follow.
+    unsafe fn at(table: *const u8) -> Image {
+        // SAFETY: the caller's promise.
         unsafe {
-            let table = field(phdr, n, 16) as *const u8;
             let bias = (table as usize).wrapping_sub(table.cast::<usize>().read());
             let count = (table.add(8).cast::<u64>().read() as usize).min(MOST);
-            Some(Image { table, bias, count })
+            Image { table, bias, count }
         }
     }
 
@@ -315,72 +346,317 @@ impl Image {
             (object, name)
         }
     }
+}
 
-    /// The object named `name` (by `symbols::same_object`).
-    fn named(&self, name: &[u8]) -> Option<usize> {
-        (0..self.count).find(|&o| crate::symbols::same_object(name, self.object(o).1))
+/// Every image of the process: the start image, then the late ones in
+/// load order, each with its number and whether it is in the global
+/// scope (the start image always is). Empty for a program linked whole.
+///
+/// # Safety
+/// The dlopen lock is held while the answer is used.
+unsafe fn images() -> ([Option<(Image, bool)>; IMAGES], usize) {
+    let mut all = [None; IMAGES];
+    let Some(start) = Image::find() else { return (all, 0) };
+    all[0] = Some((start, true));
+    let mut count = 1;
+    for n in 0..IMAGES - 1 {
+        // SAFETY: the caller holds the lock; a mapped late image's table
+        // stays for the program's life.
+        if let Some(late) = unsafe { LATE.get(n) } {
+            all[n + 1] = Some((unsafe { Image::at(late.table as *const u8) }, late.global));
+            count = n + 2;
+        }
     }
+    (all, count)
+}
 
-    /// The objects a handle for object `o` searches, in order: it, then
-    /// what it needs, breadth first, each once - a dynamic linker's
-    /// dependency order. `o` None: every object, in the image's order
-    /// (the program, then its libraries breadth first).
-    fn scope(&self, o: Option<usize>) -> ([usize; MOST], usize) {
-        let mut order = [0usize; MOST];
-        let Some(first) = o else {
-            for (n, slot) in order.iter_mut().enumerate().take(self.count) {
-                *slot = n;
+/// The object named `name` (by `symbols::same_object`), in any image,
+/// the start image's first.
+///
+/// # Safety
+/// The dlopen lock is held.
+unsafe fn named(name: &[u8]) -> Option<Id> {
+    // SAFETY: the caller's promise.
+    let (all, count) = unsafe { images() };
+    all[..count].iter().enumerate().find_map(|(k, image)| {
+        let (image, _) = image.as_ref()?;
+        (0..image.count).find(|&o| crate::symbols::same_object(name, image.object(o).1)).map(|o| Id { k, o })
+    })
+}
+
+/// The objects a handle searches, in order. `which` None (RTLD_DEFAULT,
+/// dlopen(NULL)): the global scope - the start image's objects, then
+/// those of the late images loaded RTLD_GLOBAL, in load order. Some
+/// object: it, then what it needs, breadth first, each once, wherever
+/// each is - a dynamic linker's dependency order.
+///
+/// # Safety
+/// The dlopen lock is held.
+unsafe fn scope(which: Option<Id>) -> ([Id; MOST], usize) {
+    let mut order = [Id { k: 0, o: 0 }; MOST];
+    // SAFETY: the caller's promise.
+    let (all, count) = unsafe { images() };
+    let Some(first) = which else {
+        let mut length = 0;
+        for (k, image) in all[..count].iter().enumerate() {
+            let Some((image, global)) = image else { continue };
+            if !global {
+                continue;
             }
-            return (order, self.count);
-        };
-        let mut seen = [false; MOST];
-        let (mut length, mut next) = (1, 0);
-        order[0] = first;
-        seen[first] = true;
-        while next < length {
-            let (object, _) = self.object(order[next]);
-            next += 1;
-            // SAFETY: an object of the image, mapped whole.
-            if let Some(tables) = unsafe { object.tables() } {
-                // SAFETY: as above.
-                unsafe {
-                    tables.needed(|name| {
-                        if let Some(n) = self.named(name) {
-                            if !seen[n] && length < MOST {
-                                seen[n] = true;
-                                order[length] = n;
-                                length += 1;
-                            }
-                        }
-                    })
-                };
+            for o in 0..image.count {
+                if length < MOST {
+                    order[length] = Id { k, o };
+                    length += 1;
+                }
             }
         }
-        (order, length)
+        return (order, length);
+    };
+    let (mut length, mut next) = (1, 0);
+    order[0] = first;
+    while next < length {
+        let Id { k, o } = order[next];
+        next += 1;
+        let Some((image, _)) = all[k] else { continue };
+        let (object, _) = image.object(o);
+        // SAFETY: an object of the image, mapped whole.
+        if let Some(tables) = unsafe { object.tables() } {
+            // SAFETY: as above, and the caller's promise.
+            unsafe {
+                tables.needed(|name| {
+                    if let Some(id) = named(name) {
+                        if !order[..length].contains(&id) && length < MOST {
+                            order[length] = id;
+                            length += 1;
+                        }
+                    }
+                })
+            };
+        }
     }
+    (order, length)
 }
 
 /// Which object a handle names: Some(None) for the program's own
-/// (every object), Some(Some(n)) for object n's, None for no handle.
-fn handle_object(handle: *mut c_void) -> Option<Option<usize>> {
+/// (the global scope), Some(Some(id)) for an object's, None for no
+/// handle.
+fn handle_object(handle: *mut c_void) -> Option<Option<Id>> {
     let address = handle as usize;
     let first = HANDLES.as_ptr() as usize;
     if handle.is_null() || ptr::eq(handle.cast_const().cast(), ptr::addr_of!(SELF)) {
         Some(None)
-    } else if (first..first + MOST).contains(&address) {
-        Some(Some(address - first))
+    } else if (first..first + IMAGES * MOST).contains(&address) {
+        let n = address - first;
+        Some(Some(Id { k: n / MOST, o: n % MOST }))
     } else {
         None
     }
 }
 
+fn handle_of(id: Id) -> *mut c_void {
+    ptr::addr_of!(HANDLES[id.k * MOST + id.o]).cast_mut().cast()
+}
+
+/// imaged's reason for the last refusal, for dlerror: written under the
+/// dlopen lock, read by dlerror (which C lets a later dlopen overwrite).
+struct Reason(core::cell::UnsafeCell<[u8; 320]>);
+
+// SAFETY: written only under the dlopen lock.
+unsafe impl Sync for Reason {}
+
+static REASON: Reason = Reason(core::cell::UnsafeCell::new([0; 320]));
+
+/// dlerror's text: "dlopen: " and imaged's reason.
+///
+/// # Safety
+/// The dlopen lock is held.
+unsafe fn failed_because(why: &str) {
+    // SAFETY: the caller holds the lock: nobody else writes it.
+    let buffer = unsafe { &mut *REASON.0.get() };
+    let prefix = b"dlopen: ";
+    let length = why.len().min(buffer.len() - prefix.len() - 1);
+    buffer[..prefix.len()].copy_from_slice(prefix);
+    buffer[prefix.len()..prefix.len() + length].copy_from_slice(&why.as_bytes()[..length]);
+    buffer[prefix.len() + length] = 0;
+    LAST.store(buffer.as_mut_ptr().cast(), Ordering::Relaxed);
+}
+
+/// Each late image's destructors, (first, past the last), for exit.
+struct Finis(core::cell::UnsafeCell<[(usize, usize); IMAGES]>);
+
+// SAFETY: written only under the dlopen lock, before the handler that
+// reads the slot is registered.
+unsafe impl Sync for Finis {}
+
+static FINIS: Finis = Finis(core::cell::UnsafeCell::new([(0, 0); IMAGES]));
+
+extern "C" {
+    fn __cxa_atexit(function: unsafe extern "C" fn(*mut c_void), argument: *mut c_void, dso: *mut c_void) -> c_int;
+}
+
+/// At exit: late image `n`'s destructors, last first (as libc runs a
+/// fini array). Registered when the image was loaded, so exit runs the
+/// late images' before the program's, the latest first.
+unsafe extern "C" fn run_finis(n: *mut c_void) {
+    // SAFETY: written before this was registered, never after.
+    let (first, past) = unsafe { (*FINIS.0.get())[n as usize] };
+    let mut at = past;
+    while at > first {
+        at -= 8;
+        // SAFETY: a slot of the image's fini array, which the kernel
+        // relocated: a function's address, or 0 or -1 (none).
+        let function = unsafe { (at as *const usize).read() };
+        if function != 0 && function != usize::MAX {
+            // SAFETY: a destructor of the image.
+            let function: extern "C" fn() = unsafe { core::mem::transmute(function) };
+            function();
+        }
+    }
+}
+
+/// What a late image's headers say, read before it is mapped.
+struct Headers {
+    /// Its objects' table, and its two arrays (address, bytes) - as
+    /// linked: the kernel's bias moves each.
+    table: u64,
+    init: (u64, u64),
+    fini: (u64, u64),
+}
+
+const PT_TAAJ_INIT_ARRAY: u32 = 0x6000_7a01;
+const PT_TAAJ_FINI_ARRAY: u32 = 0x6000_7a02;
+
+/// The headers of the image in the sealed object `image`: mapped
+/// read-only, read, unmapped. None if it is not an image imaged made.
+fn late_headers(image: taaj::Handle) -> Option<Headers> {
+    let size = usize::try_from(taaj::memory_size(image).ok()?).ok()?;
+    let at = taaj::memory_map(image, false).ok()?;
+    // SAFETY: `size` bytes, read-only, unmapped below.
+    let bytes = unsafe { core::slice::from_raw_parts(at, size) };
+    let word = |at: usize| -> Option<u64> { Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?)) };
+    let read = || -> Option<Headers> {
+        let first = usize::try_from(word(32)?).ok()?;
+        let count = usize::from(u16::from_le_bytes(bytes.get(56..58)?.try_into().ok()?));
+        let mut headers = Headers { table: 0, init: (0, 0), fini: (0, 0) };
+        for n in 0..count {
+            let h = first.checked_add(n * PHENT)?;
+            let kind = u32::from_le_bytes(bytes.get(h..h + 4)?.try_into().ok()?);
+            let (address, size) = (word(h + 16)?, word(h + 40)?);
+            match kind {
+                PT_TAAJ_OBJECTS => headers.table = address,
+                PT_TAAJ_INIT_ARRAY => headers.init = (address, size),
+                PT_TAAJ_FINI_ARRAY => headers.fini = (address, size),
+                _ => {}
+            }
+        }
+        (headers.table != 0).then_some(headers)
+    };
+    let headers = read();
+    let _ = taaj::memory_unmap(at);
+    headers
+}
+
+/// A library loaded later (shlib-8): imaged links `name` against this
+/// process's images (Load, protocol version 2); its headers are read;
+/// the kernel maps it (PROCESS_MAP_IMAGE, all or nothing). Its load bias
+/// and its headers - or why not, with nothing mapped. Under the dlopen
+/// lock, its record reserved.
+///
+/// # Safety
+/// The dlopen lock is held.
+unsafe fn load_late(name: &[u8], global: bool) -> Result<(usize, Headers), &'static str> {
+    use crate::imaged::{image as image_message, load as load_message, prepared, IMAGE, LOAD_PATIENCE_TICKS, REASON_MAX};
+    let close = |handles: &[taaj::Handle]| {
+        for &handle in handles {
+            let _ = taaj::close(handle);
+        }
+    };
+    // The images, read-only, each as an Image message on a channel of
+    // its own: the start image, and each late one.
+    let (images_in, images_out) = taaj::channel_create().map_err(|_| "no channel for the images now")?;
+    // SAFETY: the caller holds the lock.
+    let (all, count) = unsafe { images() };
+    for (k, image) in all[..count].iter().enumerate() {
+        let Some((_, global)) = image else { continue };
+        let Ok(handle) = taaj::process_image(k as u64) else {
+            close(&[images_in, images_out]);
+            return Err("an image of this program cannot be handed to imaged (it was not started from a sealed file)");
+        };
+        if taaj::send(images_in, &image_message(k as u8, *global), &[handle]).is_err() {
+            close(&[images_in, images_out, handle]);
+            return Err("its images could not be handed to imaged");
+        }
+    }
+    close(&[images_in]);
+    let mut request = [0u8; 16 + crate::imaged::NAME_MAX];
+    let Some(length) = load_message(name, global, count as u8, &mut request) else {
+        close(&[images_out]);
+        return Err("a library name too long");
+    };
+    let Some(service) = taaj::services().and_then(|services| services.lookup("imaged").ok()) else {
+        close(&[images_out]);
+        return Err("imaged is not there to link it");
+    };
+    let Ok((ours, theirs)) = taaj::channel_create() else {
+        close(&[images_out, service]);
+        return Err("no channel for the answer now");
+    };
+    let sent = taaj::send(service, &request[..length], &[theirs, images_out]);
+    close(&[service]);
+    if sent.is_err() {
+        close(&[ours, theirs, images_out]);
+        return Err("imaged could not be asked");
+    }
+    let mut message = [0u8; 4 + REASON_MAX];
+    let mut handles = [0 as taaj::Handle; 1];
+    let got = match taaj::object_wait_until(&[ours], taaj::ticks() + LOAD_PATIENCE_TICKS) {
+        Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles).ok(),
+        _ => None,
+    };
+    close(&[ours]);
+    let (n, given) = got.ok_or("imaged did not answer")?;
+    let image = (given > 0).then_some(handles[0]);
+    match (prepared(&message[..n]), image) {
+        (Some((IMAGE, _)), Some(image)) => {
+            // Its headers first: after the map, nothing may fail.
+            let Some(headers) = late_headers(image) else {
+                close(&[image]);
+                return Err("imaged's image could not be read");
+            };
+            let mapped = taaj::process_map_image(image);
+            close(&[image]);
+            match mapped {
+                Ok(bias) => Ok((bias as usize, headers)),
+                Err(_) => Err("the kernel would not map the library"),
+            }
+        }
+        (Some((_, why)), image) => {
+            if let Some(image) = image {
+                close(&[image]);
+            }
+            // SAFETY: the caller holds the lock.
+            unsafe { failed_because(why) };
+            Err("")
+        }
+        (None, image) => {
+            if let Some(image) = image {
+                close(&[image]);
+            }
+            Err("imaged's answer could not be read")
+        }
+    }
+}
+
 /// `dlopen(name, flags)`: with a null name, a handle for the program and
-/// everything linked with it. With a name, a handle for that library if
-/// imaged linked it into this program's image (by its name or its last
-/// part: "libm.so" and "/system/lib/libm.so" are the same). Loading a
-/// library the image does not hold is not built yet (K216 step 5's
-/// second half): that fails, and dlerror says so. RTLD_NOLOAD changes
-/// nothing - nothing is loaded either way.
+/// everything linked with it. With a name, a handle for that library:
+/// one the process holds already (by its name or its last part:
+/// "libm.so" and "/system/lib/libm.so" are the same), or else one
+/// loaded now (shlib-8) - imaged links it, and what it needs that the
+/// process lacks, from /system/lib only; the kernel maps it; its
+/// constructors run, once, under the dlopen lock. RTLD_GLOBAL puts its
+/// objects in the global scope (and promotes one loaded local before);
+/// RTLD_NOLOAD gives a handle only for what is there. On any failure
+/// nothing changes, and dlerror says why.
 ///
 /// # Safety
 /// `name` null or a string.
@@ -397,43 +673,89 @@ pub unsafe extern "C" fn dlopen(name: *const c_char, flags: c_int) -> *mut c_voi
         return ptr::addr_of!(SELF).cast_mut().cast();
     }
     let _locked = Locked::take();
-    let Some(image) = Image::find() else {
-        failed(c"dlopen: this program is linked whole - it holds no shared objects, and loading one later is not built yet");
+    if Image::find().is_none() {
+        failed(c"dlopen: this program is linked whole - it holds no shared objects, and cannot load one");
         return ptr::null_mut();
-    };
+    }
     // SAFETY: the caller's string.
     let asked = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
-    // An object of the start image: there already, and in the global
-    // scope already (RTLD_GLOBAL changes nothing for it).
-    if let Some(o) = image.named(asked) {
-        return ptr::addr_of!(HANDLES[o]).cast_mut().cast();
+    // There already. RTLD_GLOBAL promotes a late image loaded local (the
+    // start image's objects are global already).
+    // SAFETY: the dlopen lock is held.
+    if let Some(id) = unsafe { named(asked) } {
+        if mode.global && id.k > 0 {
+            // SAFETY: as above.
+            unsafe { LATE.promote(id.k - 1) };
+        }
+        return handle_of(id);
     }
     if mode.noload {
         failed(c"dlopen: not loaded (RTLD_NOLOAD)");
         return ptr::null_mut();
     }
-    // A load, in the design's order: the record reserved, then the map,
+    let Some(library) = crate::imaged::library_name(asked) else {
+        failed(c"dlopen: only libraries in /system/lib are loaded, by name");
+        return ptr::null_mut();
+    };
+    // The design's order: the record reserved, then imaged and the map,
     // then the record - or the record given back and nothing changed.
-    // The map (imaged's LOAD, the kernel's PROCESS_MAP_IMAGE) waits for
-    // TheJat-WSL's answer on the design (mailbox 130).
+    let mut arrays = None;
     // SAFETY: the dlopen lock is held.
     let loaded = unsafe {
-        crate::loaded::load(&LATE, mode.global, || Err(c"dlopen: not linked into this program's image (loading a library later is not built yet)"))
+        crate::loaded::load(&LATE, mode.global, || match load_late(library, mode.global) {
+            Ok((bias, headers)) => {
+                let moved = |(address, bytes): (u64, u64)| (bias.wrapping_add(address as usize), bytes as usize);
+                arrays = Some((moved(headers.init), moved(headers.fini)));
+                Ok((bias, bias.wrapping_add(headers.table as usize)))
+            }
+            // imaged's reason is dlerror's already.
+            Err("") => Err(c""),
+            Err(_) => Err(c"dlopen: the library could not be loaded later (imaged, or the kernel's map, refused)"),
+        })
     };
-    match loaded {
-        Ok(_) => unreachable!("nothing is mapped yet"),
+    let n = match loaded {
+        Ok(n) => n,
         Err(why) => {
-            failed(why);
-            ptr::null_mut()
+            if !why.is_empty() {
+                failed(why);
+            }
+            return ptr::null_mut();
+        }
+    };
+    // Recorded: a constructor's dlopen of it finds it. Its destructors
+    // are registered for exit before its constructors run, as glibc's
+    // order; then the constructors, each library before those that need
+    // it (imaged's array).
+    if let Some(((init, init_bytes), (fini, fini_bytes))) = arrays {
+        if fini_bytes > 0 {
+            // SAFETY: the lock is held; the slot is this image's, written
+            // once, before its handler exists.
+            unsafe {
+                (*FINIS.0.get())[n] = (fini, fini + fini_bytes);
+                __cxa_atexit(run_finis, n as *mut c_void, ptr::null_mut());
+            }
+        }
+        for at in (init..init + init_bytes).step_by(8) {
+            // SAFETY: a slot of the image's init array, relocated by the
+            // kernel: a constructor's address, or 0 or -1 (none).
+            let function = unsafe { (at as *const usize).read() };
+            if function != 0 && function != usize::MAX {
+                // SAFETY: a constructor of the image.
+                let function: extern "C" fn() = unsafe { core::mem::transmute(function) };
+                function();
+            }
         }
     }
+    // Its first object is the library asked for.
+    handle_of(Id { k: n + 1, o: 0 })
 }
 
 /// `dlsym(handle, name)`: the address of `name`, looked up as a dynamic
-/// linker does in the objects imaged linked into this program
-/// (`symbols`: each object's .dynsym through its hash table):
-/// - RTLD_DEFAULT (null) or dlopen(NULL)'s handle: every object, the
-///   program first, then its libraries breadth first;
+/// linker does in the objects of the process's images (`symbols`: each
+/// object's .dynsym through its hash table):
+/// - RTLD_DEFAULT (null) or dlopen(NULL)'s handle: the global scope -
+///   the program, its libraries breadth first, then the libraries loaded
+///   later with RTLD_GLOBAL, in load order;
 /// - a library's handle: it, then what it needs, breadth first.
 ///
 /// Null, with dlerror saying why, for a name no object defines, a
@@ -459,23 +781,27 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut
         failed(c"dlsym: not a handle dlopen gave");
         return ptr::null_mut();
     };
-    let Some(image) = Image::find() else {
+    if Image::find().is_none() {
         failed(c"dlsym: symbol not found (a program linked whole keeps no symbols to look up)");
-        return ptr::null_mut();
-    };
-    if which.is_some_and(|o| o >= image.count) {
-        failed(c"dlsym: not a handle dlopen gave");
         return ptr::null_mut();
     }
     // SAFETY: the caller's string.
     let wanted = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
     let _locked = Locked::take();
-    let (order, length) = image.scope(which);
+    // SAFETY: the dlopen lock is held.
+    let (all, count) = unsafe { images() };
+    if which.is_some_and(|id| id.k >= count || all[id.k].is_none_or(|(image, _)| id.o >= image.count)) {
+        failed(c"dlsym: not a handle dlopen gave");
+        return ptr::null_mut();
+    }
+    // SAFETY: as above.
+    let (order, length) = unsafe { scope(which) };
     let mut thread_local = false;
-    for &o in &order[..length] {
+    for &Id { k, o } in &order[..length] {
+        let Some((image, _)) = all[k] else { continue };
         let (object, _) = image.object(o);
-        // SAFETY: an object of the image, mapped whole for the
-        // program's life.
+        // SAFETY: an object of an image, mapped whole for the program's
+        // life.
         let Some(tables) = (unsafe { object.tables() }) else { continue };
         // SAFETY: as above.
         match unsafe { tables.lookup(wanted) } {
@@ -498,9 +824,9 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut
     ptr::null_mut()
 }
 
-/// `dlclose(handle)`: nothing is unloaded (the objects are the image's,
-/// for the program's life). 0 for a handle dlopen gave; else non-zero,
-/// and dlerror says so.
+/// `dlclose(handle)`: nothing is unloaded (RTLD_NODELETE always: code
+/// other code points into stays). 0 for a handle dlopen gave; else
+/// non-zero, and dlerror says so.
 #[no_mangle]
 pub extern "C" fn dlclose(handle: *mut c_void) -> c_int {
     match handle_object(handle) {
@@ -528,9 +854,9 @@ pub struct DlInfo {
     dli_saddr: *mut c_void,
 }
 
-/// `dladdr(address, info)`: which object of the image holds `address`
-/// (its name - the program's path for the program - and where it
-/// starts), and the symbol it is in, or the nearest below it (null
+/// `dladdr(address, info)`: which object of the process's images holds
+/// `address` (its name - the program's path for the program - and where
+/// it starts), and the symbol it is in, or the nearest below it (null
 /// both if none). 0 if no object holds it, or for a program linked
 /// whole.
 ///
@@ -538,27 +864,30 @@ pub struct DlInfo {
 /// `info` points at a Dl_info.
 #[no_mangle]
 pub unsafe extern "C" fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int {
-    let Some(image) = Image::find() else { return 0 };
     let address = address as usize;
     let _locked = Locked::take();
-    for o in 0..image.count {
-        let (object, name) = image.object(o);
-        // SAFETY: an object of the image, mapped whole.
-        if !unsafe { object.contains(address) } {
-            continue;
+    // SAFETY: the dlopen lock is held.
+    let (all, count) = unsafe { images() };
+    for (image, _) in all[..count].iter().flatten() {
+        for o in 0..image.count {
+            let (object, name) = image.object(o);
+            // SAFETY: an object of an image, mapped whole.
+            if !unsafe { object.contains(address) } {
+                continue;
+            }
+            // SAFETY: as above.
+            let near = unsafe { object.tables() }.and_then(|tables| unsafe { tables.nearest(address) });
+            // SAFETY: the caller's Dl_info.
+            unsafe {
+                *info = DlInfo {
+                    dli_fname: name.as_ptr().cast(),
+                    dli_fbase: object.start() as *mut c_void,
+                    dli_sname: near.map_or(ptr::null(), |found| found.name.cast()),
+                    dli_saddr: near.map_or(ptr::null_mut(), |found| found.address as *mut c_void),
+                };
+            }
+            return 1;
         }
-        // SAFETY: as above.
-        let near = unsafe { object.tables() }.and_then(|tables| unsafe { tables.nearest(address) });
-        // SAFETY: the caller's Dl_info.
-        unsafe {
-            *info = DlInfo {
-                dli_fname: name.as_ptr().cast(),
-                dli_fbase: object.start() as *mut c_void,
-                dli_sname: near.map_or(ptr::null(), |found| found.name.cast()),
-                dli_saddr: near.map_or(ptr::null_mut(), |found| found.address as *mut c_void),
-            };
-        }
-        return 1;
     }
     0
 }

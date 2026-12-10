@@ -2961,9 +2961,11 @@ IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
 # a program linked with it has of its own) - and the C programs in
 # LIBC_SO_PROGRAMS linked with it, in build/c/dynamic. imaged links them
 # with /system/lib/libc.so ahead of time. tools/build-libc-so.sh says how.
-LIBC_SO_PROGRAMS = chello clib dyntls
-# Test libraries for them (shlib-3): libc/programs/libNAME.c.
-export LIBC_SO_LIBRARIES = tls
+LIBC_SO_PROGRAMS = chello clib dyntls dlopentest
+# Test libraries for them (shlib-3): libc/programs/libNAME.c; those only
+# dlopentest loads later (shlib-8), never linked with a program.
+export LIBC_SO_LIBRARIES = tls latedep late latetls
+export LIBC_SO_LATE = latedep late latetls
 libc-shared64: libc64
 ifeq ($(HAVE_CC),yes)
 	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_AR=$(LLVM_AR) tools/build-libc-so.sh x86_64 $(C_BIN) "$(TAAJ_CFLAGS)" "$(LIBC_C_X86)" "$(LIBC_SO_PROGRAMS)" $(LIBC_RUST_PRIVATE)
@@ -2974,13 +2976,13 @@ ifeq ($(HAVE_CC),yes)
 endif
 
 imaged64-test: iso64 user64 cprogs64 libc-shared64 tfstool-rs
-	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello
+	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask MAPLATE=$(USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello
 	@echo "imaged64-test passed"
 
 aarch64-imaged-test: kernel-aarch64 user-aarch64 cprogs-aarch64 libc-shared-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@SH=$(C_A64_BIN)/sh IMAGEDASK=$(A64_USER_BIN)/imagedask TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) $(KERNEL64_DIR)/scripts/imaged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_A64_LOG).disk $(IMAGED_A64_LOG) $(C_A64_BIN)/chello
+	@SH=$(C_A64_BIN)/sh IMAGEDASK=$(A64_USER_BIN)/imagedask MAPLATE=$(A64_USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) $(KERNEL64_DIR)/scripts/imaged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_A64_LOG).disk $(IMAGED_A64_LOG) $(C_A64_BIN)/chello
 	@echo "aarch64-imaged-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 imaged boot is not run"

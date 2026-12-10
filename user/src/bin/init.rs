@@ -731,6 +731,10 @@ fn main() -> i64 {
     // Tracing's rings (K139): the handle for tracing, for the shell's
     // `trace`, by name; 0 if none.
     let mut trace_memory = 0;
+    // The kernel's linker handle (shlib-8): the right to mark an image
+    // as linked by imaged, which alone may then be mapped into a running
+    // process (dlopen). For imaged only; 0 if the kernel gave none.
+    let mut linker = 0;
     // And the kernel's symbols that come with them, for the profiler
     // (K140); 0 if none.
     let mut trace_symbols = 0;
@@ -847,6 +851,9 @@ fn main() -> i64 {
             }
         } else if (message, count) == (&b"log"[..], 1) {
             log_memory = handles[0];
+            used = true;
+        } else if (message, count) == (&b"linker"[..], 1) {
+            linker = handles[0];
             used = true;
         } else if message == b"trace" && (1..=2).contains(&count) {
             trace_memory = handles[0];
@@ -1178,7 +1185,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 111] = [
+    let named: [(&str, Handle); 112] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1292,6 +1299,8 @@ fn main() -> i64 {
         // Tracing's rings (K139) and the kernel's symbols (K140).
         ("trace.memory", trace_memory),
         ("trace.symbols", trace_symbols),
+        // The linker handle (shlib-8): imaged's alone.
+        ("linker", linker),
         ("proc.in", proc_in),
         ("proc.out", proc_out),
         ("packages.in", packages_in),
@@ -1341,6 +1350,7 @@ fn main() -> i64 {
         "ps2" => PS2_KEYBOARD,
         "power" => power.is_some(),
         "log" => log_memory != 0,
+        "linker" => linker != 0,
         "screen-text" => screen_text != 0,
         "recovery" => recovery,
         _ => false,

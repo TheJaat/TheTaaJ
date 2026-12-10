@@ -142,22 +142,36 @@ mkdir -p "$OUT/dynamic"
 # Test libraries (LIBC_SO_LIBRARIES, by name: libc/programs/libNAME.c to
 # OUT/dynamic/libNAME.so), for programs that use them (shlib-3's libtls,
 # for dyntls). Each program is linked with them --as-needed: only one
-# that uses a library names it.
+# that uses a library names it. A library that needs others says so in
+# its source, on a line " * needs: NAME ..." (shlib-8's liblate needs
+# liblatedep): linked with them, built before it in LIBC_SO_LIBRARIES.
+# Those only loaded later (dlopen: names in LIBC_SO_LATE) are never
+# linked with a program.
 libraries=""
 for library in ${LIBC_SO_LIBRARIES:-}; do
     echo "  CC      lib$library.c (a shared library, $ARCH)"
     # shellcheck disable=SC2086
     clang $PIC_FLAGS -c "libc/programs/lib$library.c" -o "$OUT/dynamic/lib$library.o"
+    needs=""
+    for need in $(sed -n 's/^ \* needs: //p' "libc/programs/lib$library.c"); do
+        needs="$needs $OUT/dynamic/lib$need.so"
+    done
     # shellcheck disable=SC2086
     ld.lld -shared -z now -z undefs --gc-sections -s $SO_PAGES -soname "lib$library.so" \
-        "$OUT/dynamic/lib$library.o" -o "$OUT/dynamic/lib$library.so"
-    libraries="$libraries $OUT/dynamic/lib$library.so"
+        "$OUT/dynamic/lib$library.o" $needs -o "$OUT/dynamic/lib$library.so"
+    case " ${LIBC_SO_LATE:-} " in
+        *" $library "*) ;;
+        *) libraries="$libraries $OUT/dynamic/lib$library.so" ;;
+    esac
 done
 for program in $PROGRAMS; do
     echo "  CC      $program.c (linked with libc.so, $ARCH)"
     # shellcheck disable=SC2086
     clang $PIE_FLAGS -c "libc/programs/$program.c" -o "$OUT/dynamic/$program.o"
     # shellcheck disable=SC2086
-    ld.lld -pie -z now -nostdlib --gc-sections -s -T user/user.ld $PROGRAM_PAGES \
+    # A program's symbols named dlopentest_* are exported, for the
+    # libraries dlopentest loads later to find (shlib-8); no other
+    # program has such names.
+    ld.lld -pie -z now -nostdlib --gc-sections -s -T user/user.ld $PROGRAM_PAGES --export-dynamic-symbol='dlopentest_*' \
         "$OUT/dynamic/$program.o" "$OUT/libc_nonshared.a" --as-needed $libraries --no-as-needed "$OUT/libc.so" -o "$OUT/dynamic/$program"
 done

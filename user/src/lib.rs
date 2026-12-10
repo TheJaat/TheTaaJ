@@ -1047,6 +1047,27 @@ pub fn memory_compose(pieces: &[(Handle, u64, u64)]) -> Result<Handle, Error> {
     abi::decode(syscall(call::MEMORY_COMPOSE, words.as_ptr() as u64, words.len() as u64, 0))
 }
 
+/// A read-only handle to this process's own image `index` (shlib-8): 0
+/// the one it started from, then the libraries mapped later, in order.
+/// NotFound past the last, or for an image with no sealed file.
+pub fn process_image(index: u64) -> Result<Handle, Error> {
+    abi::decode(syscall(call::PROCESS_IMAGE, index, 0, 0))
+}
+
+/// Maps a late image - a library imaged linked for this process - and
+/// returns its load bias (shlib-8). AccessDenied for an image imaged
+/// did not mark; NotExecutable for one the kernel's checks refuse;
+/// nothing mapped on any failure.
+pub fn process_map_image(image: Handle) -> Result<u64, Error> {
+    abi::decode(syscall(call::PROCESS_MAP_IMAGE, image, 0, 0))
+}
+
+/// Marks the sealed memory object `image` as linked by imaged (shlib-8),
+/// with the kernel's linker handle, which only imaged holds.
+pub fn memory_mark_linked(linker: Handle, image: Handle) -> Result<(), Error> {
+    abi::decode(syscall(call::MEMORY_MARK_LINKED, linker, image, 0)).map(|_| ())
+}
+
 /// A new memory object of at least `size` bytes, zeroed.
 pub fn memory_create(size: u64) -> Result<Handle, Error> {
     abi::decode(syscall(call::MEMORY_CREATE, size, 0, 0))

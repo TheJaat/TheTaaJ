@@ -1,6 +1,6 @@
-# Loading a library later, libc's part first: the dlopen lock, its flags, the record before the map (shlib-8, K216 step 5's second half)
+# Loading a library later: dlopen over imaged's Load and the kernel's map (shlib-8, K216 step 5's second half)
 
-*Journal entry #NNN · MaK-WSL/sched (Track A), 2026-12-10. On `shlib-7`: merge after it. A step in progress: libc's part, then (after TheJat-WSL's yes) the kernel's calls; imaged's LOAD and the test next.*
+*Journal entry #NNN · MaK-WSL/sched (Track A), 2026-12-10. On `shlib-7`: merge after it. libc's part, then (after TheJat-WSL's yes) the kernel's calls, then init's grant, imaged's Load, and dlopen over them.*
 
 ## The design, and the conditions it was approved with
 
@@ -58,7 +58,13 @@ The coordinator approved it, with three conditions. They are part of the design 
   - The caller must hold the **launcher**, which only init has.
   - The image must be a memory object the caller can READ: plain memory, not a pager's, at most `PROGRAM_IMAGE_MAX`. It may be sealed (then its pages are shared) or not (then it is read or copied).
   - **Nothing asks who made it.** init runs whatever image object an asker sends: a static program read from a file, a program built on TheTaaJ with tcc or clang, or imaged's prepared image of a dynamic one.
-  - So the check is weaker than "made by imaged". But tightening spawn the same way would stop every static program, and every program built on the system, from running, and that is what spawn is for. **Not done: asked** (mailbox 134). The difference is that spawn starts a *new* process, whose start init decides, while the map adds code to a *running* one. That is the door change 1 is about, and it is shut below.
+  - So the check is weaker than "made by imaged". But tightening spawn the same way would stop every static program, and every program built on the system, from running, and that is what spawn is for. I asked (mailbox 137).
+  - **Decided (TheJat-WSL, their mailbox 25): spawn stays as it is.** The two calls differ on purpose:
+
+    | Call | Who may | Which images |
+    |---|---|---|
+    | `PROCESS_SPAWN_IMAGE` | the launcher's holder (init) | any readable image: a start is init's decision, and static and self-built programs must run |
+    | `PROCESS_MAP_IMAGE` | the process itself | only images imaged marked: the one door for code into a *running* process, open only for what imaged linked from the signed libraries |
 - **Change 1, provenance: a mark only imaged can set.**
   - **A new kernel object, the linker** (`Object::Linker`). The kernel offers it to init (a message "linker", as `trace` and `log` are offered). init will give it to imaged alone.
   - **`MEMORY_MARK_LINKED` (84)** takes the linker and a sealed object, and marks the object. The mark is a bit beside SEALED in the object's `writers` word, so it can only be set on a sealed object: what was marked can never change afterwards. A composed object (`MEMORY_COMPOSE`) starts unmarked, even if its pieces were marked, so a process cannot assemble a marked image out of a real one's pages.
@@ -81,9 +87,44 @@ The coordinator approved it, with three conditions. They are part of the design 
   - `MEMORY_UNMAP` of a late image is `AccessDenied` (dlclose unloads nothing). A fault in one is not ours, as for any mapped page.
 - **Where it is placed:** the first free range from the mapping area's random start (K25). Late images one after another lie side by side. That is the same randomness as memory objects get, not a fresh place for each image. This could be improved later if wanted.
 
+## The user half: init, imaged, libc
+
+- **init gives the linker to imaged.**
+  - The kernel offers it to init as the message `linker` (one handle).
+  - init keeps it, names it `linker` for service files, and makes the fact `linker` true. Only `imaged.service` asks for it: `grant linker none if linker` (startup handle 2).
+  - `servicefile` knows the new fact.
+- **imaged's protocol version 2** (`idl/imaged.idl`, generated into `protocols/` and `docs/protocols/imaged.md`):
+  - `Load 2 {version, flags (bit 0 GLOBAL), count, name}` with an answer channel and an images channel;
+  - `Image 3 {index, global}`, one per image on the images channel, each with a read-only handle to that image (`PROCESS_IMAGE`);
+  - the answer is `Prepared`: IMAGE with the sealed, marked image, REFUSED with why, or NOT_NOW.
+  - Prepare still accepts version 1, so older libc's spawn keeps working.
+- **imaged's Load** (`imaged.rs`, `load`):
+  - it reads the asker's images (at most `IMAGES_MAX`, each within the deadline), links with `link_late`, seals, marks with `MEMORY_MARK_LINKED`, and answers with a duplicate that has only the image rights;
+  - it says `[imaged] linked NAME for a running process, against its N images, with [...]` or `[imaged] refused loading NAME later: WHY`.
+- **`link_late`** (`link.rs`) links a library and what it needs that the process does not have into one late image:
+  - it reads the process's images as untrusted (`Held`: every offset checked; a damaged image is refused, never read wrong - a test changes every byte of a real image's headers and table);
+  - lookup: the global scope first, then the library's own (glibc's order for dlopen); a library the process already has is used where it is, never linked twice;
+  - a reference into another image is `R_TAAJ_IMAGE_BASE` with its image's number, one into this image `RELATIVE`: imaged never learns where anything was put;
+  - refused, with why: thread-locals (shlib-9), relocations outside writable segments, constructors that point into other images;
+  - the constructor and destructor arrays sit in a writable segment of their own under a `PT_GNU_RELRO`: the kernel writes them, then maps them read-only.
+- **libc's dlopen** (`libc/src/dynamic.rs`):
+  - a library the process holds gives its handle (by name or by its last part); RTLD_GLOBAL promotes one loaded local;
+  - otherwise only `/system/lib` names are asked for (`imaged::library_name`). It hands imaged every image (`PROCESS_IMAGE`), asks `Load`, waits at most `LOAD_PATIENCE_TICKS`, and reads the image's headers *before* `PROCESS_MAP_IMAGE`: after the map nothing can fail;
+  - the record is reserved before, written after (`loaded::load`); then the destructors are registered with `__cxa_atexit` (so exit runs them before the program's, the latest image first), then the constructors run, once, under the dlopen lock;
+  - imaged's reason becomes dlerror's text;
+  - handles name (image, object); dlsym's scopes, dladdr and `dl_iterate_phdr` cover the late images (an unwinder finds frames in them).
+- **The boot test** (`imaged-test.sh`, both CPUs):
+  - `dlopentest` (a C program linked with libc.so only) loads `liblate.so`, which needs `liblatedep.so`: references into the program (`dlopentest_value`, exported by `--export-dynamic-symbol='dlopentest_*'`), into libc.so (`strcmp`), into its dependency and into itself; constructors once and in order; local, then promoted; dlsym, dladdr, dl_iterate_phdr; its destructor at exit. A library nobody has, a path outside `/system/lib`, and `liblatetls.so` (thread-locals) are refused;
+  - `maplate` (Rust) tries `PROCESS_MAP_IMAGE` on its own start image, a sealed copy it made itself, and an unsealed one, and marking without the linker handle: every one must be refused. This is the check TheJat-WSL's change 1 asked for;
+  - `tools/build-libc-so.sh` builds the test libraries from `LIBC_SO_LIBRARIES`; a library's ` * needs: NAME` line links it with others; those in `LIBC_SO_LATE` are never linked with a program.
+
 ## Bugs
 
-None found.
+- **libc.so exports none of the memory and string helpers.** Found by the host check of the boot test's files: `liblate.so` first took `strlen` from libc.so, and `link_late` refused it ("needs the symbol strlen, which neither the program nor its libraries have").
+  - Evidence: `llvm-readelf --dyn-syms build/c/libc.so` has no `memcpy`, `memset`, `memmove`, `memcmp`, `bcmp` or `strlen`. They come from compiler_builtins, whose symbols are hidden in libc's Rust archive; `tools/build-libc-so.sh` puts them in `libc_nonshared.a`, so each program has its own copy and none is exported.
+  - Cause: from shlib-2 on. Programs were never hurt (each links its own copy), but **a shared library that calls `memcpy` - which compilers emit by themselves - cannot be linked**, ahead of time or later, unless it carries its own.
+  - Not fixed here (it changes libc.so for every program). The test library uses `strcmp`. A new item for the next shlib step: export them from libc.so (an exported wrapper per helper, or compiler_builtins' objects linked without hidden visibility), with a test that links a library calling `memcpy`.
+- **Two test mistakes of my own, found by the host tests before any boot:** the test library's constructors were folded away by the optimizer (GlobalOpt evaluated them at compile time, leaving no `.init_array`), so their bodies now read a `volatile`; and `Held::read` first moved each object's addresses to the image's, which broke every lookup through its dynamic section - it now moves only where the bytes are.
 
 ## The goals
 
@@ -92,16 +133,15 @@ None found.
 | Fast | The lock is one uncontended compare-and-swap for dlopen, dlsym and dladdr. A program linked whole never takes it |
 | Safe | Failure leaves the process unchanged: the record is reserved before any map and given back on failure (host-tested, including no map when no record can be had). Unknown flags are refused. In the kernel, only imaged-marked sealed images are mapped, and every relocation is checked before anything is mapped (host-tested: every bad place, every bad k, either kind) |
 | Microkernel | The kernel gains three small calls, and no knowledge of symbols: it adds "base of image k" at offsets imaged chose and the kernel checked. Linking stays in imaged, in user space |
-| Portable | Both CPUs (libc checked for x86_64 and AArch64; dyntls compiled for both) |
+| Portable | Both CPUs: libc and the user programs built for x86_64 and AArch64; `link_late` tested on both, including the boot test's own files |
 
 ## Not done
 
-- **Spawn's check is not tightened** (see "The kernel's half"). This is asked in mailbox 134.
-- init giving the linker to imaged, and imaged marking what it links. Until then, no image is marked and every map is refused.
-- imaged's LOAD (protocol version 2).
-- Running the late image's constructors, and its destructors at exit.
-- `dlsym`'s scope over the late images (the records are kept for it).
-- `dlopen64-test`.
+- Spawn's check is not tightened, by decision (see "The kernel's half": TheJat-WSL's mailbox 25).
+- Thread-locals in a late library: refused until shlib-9's static reserve.
+- `RTLD_NEXT`: shlib-10.
+- libc.so exporting the memory helpers (Bugs above).
+- No separate `dlopen64-test`: the checks are in `imaged64-test` and `aarch64-imaged-test`, which already build libc.so and its programs.
 
 ## Testing note
 
@@ -123,7 +163,12 @@ The kernel's half:
 - `abi`: 62 passed.
 - `cargo check --release`, x86_64 and AArch64: clean.
 
+The user half:
+- `make libc-test`: exit 0, all passed (with `loaded-test`, `symbols-test`, and `imaged-test`'s 9: Load's message, Image's, and `library_name`).
+- `link.rs` (`rustc --test`): 21 passed, 2 ignored. New: `a_library_loaded_later_points_into_the_images_before_it_on_x86_64` and `_on_aarch64`, `a_damaged_image_is_refused_not_read_wrong`, and `the_boot_tests_late_library_links_against_its_program` - run with `TAAJ_C_DIR=build/c` and `build/c-aarch64` on the real `dlopentest`, `libc.so`, `liblate.so`, `liblatedep.so` and `liblatetls.so`: passed for both CPUs (this test found the Bug above).
+- `make libc-shared64 user64 libc-shared-aarch64 user-aarch64`: built.
+- `sh -n imaged-test.sh`: clean.
+
 **Boot tests for the night:**
-- the libc.so rebuild and `imaged64-test` (dyntls with the shlib-7 and shlib-8 checks);
-- every boot test that starts programs, since spawn now keeps each program's sealed file in its image list: `boot64-test`, `spawn64-test`;
-- `dlopen64-test`, when it exists: a self-built sealed image refused by `PROCESS_MAP_IMAGE`, and a marked one mapped.
+- `imaged64-test` and `aarch64-imaged-test`: dyntls with the shlib-7 and shlib-8 checks; `dlopentest` ("dlopentest: loaded later right", liblate's destructor at exit); `maplate` ("every try refused"); imaged's version is now 2;
+- every boot test that starts programs, since spawn now keeps each program's sealed file in its image list and init grants imaged the linker: `boot64-test`, `spawn64-test`, `services64-test`.
