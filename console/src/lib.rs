@@ -311,7 +311,25 @@ const NO_WRAP: u32 = 4;
 const MOUSE_PRESS: u32 = 8;
 const MOUSE_DRAG: u32 = 16;
 const MOUSE_SGR: u32 = 32;
-const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOUSE_SGR;
+/// The cursor keys in the application's form (DECCKM, 1): `ESC O A`, not
+/// `ESC [ A` (term-6).
+const CURSOR_KEYS: u32 = 64;
+/// The keypad in the application's form (DECKPAM, `ESC =`; `ESC >` ends
+/// it) (term-6).
+const KEYPAD: u32 = 128;
+/// Bracketed paste (2004): a paste between `ESC [ 200 ~` and `ESC [ 201 ~`.
+const PASTE: u32 = 256;
+/// Focus reports (1004): `ESC [ I` when the window gets the keys, `ESC [ O`
+/// when it loses them.
+const FOCUS: u32 = 512;
+/// Any-motion tracking (1003): every move of the pointer reported, a
+/// button held or not.
+const MOUSE_MOTION: u32 = 1024;
+const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOUSE_SGR | CURSOR_KEYS | KEYPAD | PASTE | FOCUS | MOUSE_MOTION;
+/// Room for the answers to reports asked for (term-6) between two looks
+/// by the terminal: a few dozen bytes each, so a program that asks many
+/// times in one write loses the last ones, not the terminal its memory.
+pub const REPLIES_MAX: usize = 128;
 
 /// The lines that scrolled off the top (K270): a ring of words, each line
 /// its length and its cells (character, look), the oldest dropped when
@@ -384,12 +402,43 @@ impl History {
     }
 }
 
+/// `ESC [ row ; column R`, the answer to CSI 6 n (term-6), into `out`: its
+/// length.
+fn report_position(out: &mut [u8; 16], row: usize, column: usize) -> usize {
+    let mut n = 0;
+    let mut put = |byte: u8| {
+        out[n] = byte;
+        n += 1;
+    };
+    put(0x1b);
+    put(b'[');
+    for (k, value) in [row, column].into_iter().enumerate() {
+        if k > 0 {
+            put(b';');
+        }
+        let value = value.min(9999);
+        let mut started = false;
+        for div in [1000, 100, 10, 1] {
+            let digit = (value / div) % 10;
+            if digit != 0 || started || div == 1 {
+                put(b'0' + digit as u8);
+                started = true;
+            }
+        }
+    }
+    put(b'R');
+    n
+}
+
 /// The mouse reports a program asked for (K273, `Grid::mouse`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Mouse {
     /// Moves with a button held reported too (1002), not only presses and
     /// releases (1000).
     pub drag: bool,
+    /// Every move reported, no button held too (1003, term-6): as a drag
+    /// of "no button" (3).
+    pub motion: bool,
     /// In SGR's form (1006): `ESC [ < b ; x ; y M` (or `m` for a
     /// release), any column; else xterm's first form, `ESC [ M` and three
     /// bytes, columns and rows to 223.
@@ -405,6 +454,8 @@ pub enum Report {
     Release(u8),
     /// The pointer moved while it is held.
     Drag(u8),
+    /// The pointer moved with no button held (1003, term-6).
+    Motion,
     /// The wheel: up (away from the user) or down.
     Wheel { up: bool },
 }
@@ -420,6 +471,9 @@ impl Mouse {
             Report::Release(b) => (u32::from(b.min(2)), true),
             Report::Drag(_) if !self.drag => return 0,
             Report::Drag(b) => (32 + u32::from(b.min(2)), false),
+            Report::Motion if !self.motion => return 0,
+            // "No button" (3), moving (32): xterm's code for a plain move.
+            Report::Motion => (35, false),
             Report::Wheel { up } => (if up { 64 } else { 65 }, false),
         };
         let (x, y) = (column + 1, row + 1);
@@ -510,6 +564,9 @@ pub struct Grid {
     main_attrs: [[u32; MAX_COLUMNS]; MAX_ROWS],
     main_cursor: [u32; 3],
     history: History,
+    /// Answers to reports, not yet taken by the terminal (term-6).
+    replies: [u8; REPLIES_MAX],
+    replied: u32,
 }
 
 impl Grid {
@@ -556,6 +613,8 @@ impl Grid {
             main_attrs: [[0; MAX_COLUMNS]; MAX_ROWS],
             main_cursor: [0; 3],
             history: History { words: [0; HISTORY_WORDS], starts: [0; HISTORY_LINES], first: 0, count: 0, end: 0 },
+            replies: [0; REPLIES_MAX],
+            replied: 0,
         }
     }
 
@@ -577,6 +636,7 @@ impl Grid {
         }
         self.next_entry = 0;
         (self.pen, self.top, self.bottom, self.modes, self.saved) = (0, 0, (rows - 1) as u32, 0, [0; 3]);
+        self.replied = 0;
         (self.escape, self.count, self.private, self.intermediate) = (GROUND, 0, 0, 0);
         self.main_cursor = [0; 3];
         self.history.clear();
@@ -640,6 +700,9 @@ impl Grid {
             // Entries no cell holds are free.
             self.collect();
             self.modes &= MODES;
+            // Answers for a program that crashed with the terminal: not
+            // the new shell's to read.
+            self.replied = 0;
             (self.escape, self.count, self.private, self.intermediate) = (GROUND, 0, 0, 0);
             if self.top >= self.bottom || self.bottom as usize >= rows {
                 (self.top, self.bottom) = (0, (rows - 1) as u32);
@@ -706,7 +769,52 @@ impl Grid {
     /// moves with a button held are reported too, and whether in SGR's
     /// form (1006) rather than the old bytes.
     pub fn mouse(&self) -> Option<Mouse> {
-        (self.modes & (MOUSE_PRESS | MOUSE_DRAG) != 0).then_some(Mouse { drag: self.modes & MOUSE_DRAG != 0, sgr: self.modes & MOUSE_SGR != 0 })
+        (self.modes & (MOUSE_PRESS | MOUSE_DRAG | MOUSE_MOTION) != 0).then_some(Mouse {
+            drag: self.modes & (MOUSE_DRAG | MOUSE_MOTION) != 0,
+            motion: self.modes & MOUSE_MOTION != 0,
+            sgr: self.modes & MOUSE_SGR != 0,
+        })
+    }
+
+    /// Whether the cursor keys are to be sent in the application's form
+    /// (DECCKM, term-6): `ESC O A` for up, not `ESC [ A`.
+    pub fn cursor_keys_application(&self) -> bool {
+        self.modes & CURSOR_KEYS != 0
+    }
+
+    /// Whether the keypad is in the application's form (DECKPAM, term-6).
+    pub fn keypad_application(&self) -> bool {
+        self.modes & KEYPAD != 0
+    }
+
+    /// Whether a paste is to be bracketed (2004, term-6).
+    pub fn bracketed_paste(&self) -> bool {
+        self.modes & PASTE != 0
+    }
+
+    /// Whether the program asked to be told of the focus (1004, term-6).
+    pub fn focus_reports(&self) -> bool {
+        self.modes & FOCUS != 0
+    }
+
+    /// The answers to reports the program asked for (term-6: the cursor's
+    /// place, CSI 6 n; the device, CSI c), since the last call: for the
+    /// terminal to send back as if typed. Taken: the next call has only
+    /// newer ones.
+    pub fn take_replies(&mut self, out: &mut [u8; REPLIES_MAX]) -> usize {
+        let n = (self.replied as usize).min(REPLIES_MAX);
+        out[..n].copy_from_slice(&self.replies[..n]);
+        self.replied = 0;
+        n
+    }
+
+    /// An answer kept for `take_replies`; dropped whole if there is no room.
+    fn reply(&mut self, bytes: &[u8]) {
+        let at = (self.replied as usize).min(REPLIES_MAX);
+        if at + bytes.len() <= REPLIES_MAX {
+            self.replies[at..at + bytes.len()].copy_from_slice(bytes);
+            self.replied = (at + bytes.len()) as u32;
+        }
     }
 
     /// Whether the alternate screen is shown (1049): a full-screen
@@ -987,6 +1095,9 @@ impl Grid {
                     b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#' | b'%' | b' ' => self.escape = DESIGNATE,
                     b'7' => self.save_cursor(),
                     b'8' => self.restore_cursor(),
+                    // The keypad's forms (term-6): application, numeric.
+                    b'=' => self.modes |= KEYPAD,
+                    b'>' => self.modes &= !KEYPAD,
                     // Index, next line, reverse index.
                     b'D' => self.linefeed(damage),
                     b'E' => {
@@ -1099,6 +1210,13 @@ impl Grid {
             }
             return;
         }
+        // The secondary device attributes (CSI > c, term-6): a VT220 type
+        // (1), firmware 10, no cartridge - what a program asking expects
+        // of a terminal that is not xterm.
+        if self.private == u32::from(b'>') && last == b'c' && self.param(0, 0) == 0 {
+            self.reply(b"\x1b[>1;10;0c");
+            return;
+        }
         if self.private != 0 {
             return;
         }
@@ -1193,8 +1311,22 @@ impl Grid {
             b'm' => self.select_graphic_rendition(),
             b's' => self.save_cursor(),
             b'u' => self.restore_cursor(),
-            // The rest - reports (they would need an answer to the
-            // program), modes, window operations: nothing here.
+            // Reports (term-6), answered through `take_replies`: the
+            // terminal's state (CSI 5 n: "OK"), the cursor's place (CSI 6
+            // n: row and column from 1, as in the scrolling region's
+            // absence), and what the terminal is (CSI c: a VT100 with the
+            // advanced video option - the answer most programs test for).
+            b'n' => match self.param(0, 0) {
+                5 => self.reply(b"\x1b[0n"),
+                6 => {
+                    let mut answer = [0u8; 16];
+                    let n = report_position(&mut answer, self.row + 1, column + 1);
+                    self.reply(&answer[..n]);
+                }
+                _ => {}
+            },
+            b'c' if self.param(0, 0) == 0 => self.reply(b"\x1b[?1;2c"),
+            // The rest - modes, window operations: nothing here.
             _ => {}
         }
     }
@@ -1233,14 +1365,22 @@ impl Grid {
             // xterm - setting one replaces the other, resetting either
             // ends the reports; the form (1006) apart.
             1000 | 1002 => {
-                flag(&mut self.modes, MOUSE_PRESS | MOUSE_DRAG, false);
+                flag(&mut self.modes, MOUSE_PRESS | MOUSE_DRAG | MOUSE_MOTION, false);
                 if set {
                     flag(&mut self.modes, if mode == 1000 { MOUSE_PRESS } else { MOUSE_PRESS | MOUSE_DRAG }, true);
                 }
             }
             1006 => flag(&mut self.modes, MOUSE_SGR, set),
-            // Bracketed paste, any-motion tracking (1003) and the rest:
-            // not here.
+            // term-6: the cursor keys' form, any-motion tracking (one
+            // tracking mode at a time, as 1000 and 1002), focus reports,
+            // bracketed paste.
+            1 => flag(&mut self.modes, CURSOR_KEYS, set),
+            1003 => {
+                flag(&mut self.modes, MOUSE_PRESS | MOUSE_DRAG | MOUSE_MOTION, false);
+                flag(&mut self.modes, MOUSE_MOTION, set);
+            }
+            1004 => flag(&mut self.modes, FOCUS, set),
+            2004 => flag(&mut self.modes, PASTE, set),
             _ => {}
         }
     }
@@ -1764,12 +1904,12 @@ mod tests {
         let mut g = grid(20, 5);
         assert_eq!(g.mouse(), None);
         write(&mut g, "\x1b[?1000h");
-        assert_eq!(g.mouse(), Some(Mouse { drag: false, sgr: false }));
+        assert_eq!(g.mouse(), Some(Mouse { drag: false, motion: false, sgr: false }));
         write(&mut g, "\x1b[?1002h\x1b[?1006h");
-        assert_eq!(g.mouse(), Some(Mouse { drag: true, sgr: true }));
+        assert_eq!(g.mouse(), Some(Mouse { drag: true, motion: false, sgr: true }));
         // Kept through a grid taken over, as the other modes are.
         assert!(g.adopt(20, 5));
-        assert_eq!(g.mouse(), Some(Mouse { drag: true, sgr: true }));
+        assert_eq!(g.mouse(), Some(Mouse { drag: true, motion: false, sgr: true }));
         write(&mut g, "\x1b[?1002l\x1b[?1006l");
         assert_eq!(g.mouse(), None);
         let encode = |mouse: Mouse, report, column, row| {
@@ -1777,18 +1917,67 @@ mod tests {
             let n = mouse.encode(report, column, row, &mut out);
             out[..n].to_vec()
         };
-        let old = Mouse { drag: false, sgr: false };
+        let old = Mouse { drag: false, motion: false, sgr: false };
         // xterm's first form: 32 + button, 32 + column + 1, 32 + row + 1.
         assert_eq!(encode(old, Report::Press(0), 0, 0), b"\x1b[M !!");
         assert_eq!(encode(old, Report::Release(2), 9, 4), b"\x1b[M#*%");
         assert_eq!(encode(old, Report::Drag(0), 1, 1), b"", "no drags asked for");
         assert_eq!(encode(old, Report::Wheel { up: true }, 0, 0), b"\x1b[M`!!");
         assert_eq!(encode(old, Report::Press(0), 223, 0), b"", "past what a byte can say");
-        let sgr = Mouse { drag: true, sgr: true };
+        let sgr = Mouse { drag: true, motion: false, sgr: true };
         assert_eq!(encode(sgr, Report::Press(0), 0, 0), b"\x1b[<0;1;1M");
         assert_eq!(encode(sgr, Report::Release(2), 299, 4), b"\x1b[<2;300;5m");
         assert_eq!(encode(sgr, Report::Drag(0), 11, 2), b"\x1b[<32;12;3M");
         assert_eq!(encode(sgr, Report::Wheel { up: false }, 4, 0), b"\x1b[<65;5;1M");
+    }
+
+    #[test]
+    fn reports_and_modes_of_term_6() {
+        let mut g = Grid::new(20, 5);
+        let mut out = [0u8; REPLIES_MAX];
+        // Nothing asked, nothing to answer.
+        assert_eq!(g.take_replies(&mut out), 0);
+        // The cursor's place (rows and columns from 1), the state, what
+        // the terminal is, its second answer - in the order asked.
+        write(&mut g, "ab\r\n   x\x1b[6n\x1b[5n\x1b[c\x1b[0c\x1b[>c");
+        let n = g.take_replies(&mut out);
+        assert_eq!(&out[..n], b"\x1b[2;5R\x1b[0n\x1b[?1;2c\x1b[?1;2c\x1b[>1;10;0c");
+        // Taken: none left; reports with other numbers are not answered.
+        assert_eq!(g.take_replies(&mut out), 0);
+        write(&mut g, "\x1b[7n\x1b[1c\x1b[>1c");
+        assert_eq!(g.take_replies(&mut out), 0);
+        // Far down and right: more than one digit each.
+        let mut big = Grid::new(120, 40);
+        write(&mut big, "\x1b[33;101H\x1b[6n");
+        let n = big.take_replies(&mut out);
+        assert_eq!(&out[..n], b"\x1b[33;101R");
+        // A program asking without end loses answers, never more memory.
+        for _ in 0..100 {
+            write(&mut g, "\x1b[6n");
+        }
+        let n = g.take_replies(&mut out);
+        assert!(n <= REPLIES_MAX && n % 6 == 0, "whole answers only: {n}");
+        // The modes: set, said, reset.
+        assert!(!g.cursor_keys_application() && !g.keypad_application() && !g.bracketed_paste() && !g.focus_reports());
+        write(&mut g, "\x1b[?1h\x1b=\x1b[?2004h\x1b[?1004h");
+        assert!(g.cursor_keys_application() && g.keypad_application() && g.bracketed_paste() && g.focus_reports());
+        write(&mut g, "\x1b[?1l\x1b>\x1b[?2004l\x1b[?1004l");
+        assert!(!g.cursor_keys_application() && !g.keypad_application() && !g.bracketed_paste() && !g.focus_reports());
+        // Any motion (1003): one tracking mode at a time.
+        write(&mut g, "\x1b[?1003h\x1b[?1006h");
+        let mouse = g.mouse().expect("1003 is a tracking mode");
+        assert!(mouse.motion && mouse.drag && mouse.sgr);
+        let mut bytes = [0u8; 32];
+        let n = mouse.encode(Report::Motion, 4, 2, &mut bytes);
+        assert_eq!(&bytes[..n], b"\x1b[<35;5;3M");
+        write(&mut g, "\x1b[?1000h");
+        assert_eq!(g.mouse(), Some(Mouse { drag: false, motion: false, sgr: true }));
+        assert_eq!(g.mouse().unwrap().encode(Report::Motion, 4, 2, &mut bytes), 0, "no plain moves under 1000");
+        write(&mut g, "\x1b[?1003h\x1b[?1003l");
+        assert_eq!(g.mouse(), None);
+        // A full reset ends them all.
+        write(&mut g, "\x1b[?2004h\x1bc");
+        assert!(!g.bracketed_paste());
     }
 
     #[test]

@@ -31,7 +31,8 @@ everything below is what a program told that may send.
 | `ESC ( B` and `ESC )`, `*`, `+`, `-`, `.`, `/`, `#`, `%`, space with a byte | Character sets, line sizes | Swallowed: one character set, UTF-8 |
 | `ESC ]` ... BEL or `ESC \` | OSC (a window's title, colours) | Swallowed whole |
 | `ESC P`, `ESC X`, `ESC ^`, `ESC _` ... `ESC \` | DCS, SOS, PM, APC | Swallowed whole |
-| `ESC =`, `ESC >`, any other | | Nothing |
+| `ESC =`, `ESC >` | DECKPAM, DECKPNM | The keypad in the application's form (term-6): its digits, `.`, `+`, `-` and `*` send `ESC O` and xterm's letter (`p` to `y`, `n`, `k`, `m`, `j`), whatever Num Lock says; back to its own characters. The keypad's Enter and `/` reach the terminal as the main keys, so they stay `\r` and `/` |
+| Any other | | Nothing |
 
 ## CSI sequences (`ESC [` ... final byte)
 
@@ -60,7 +61,22 @@ the sequence is ignored. `:` is read as `;`.
 | `CSI ? 1000 h`, `l`; `CSI ? 1002 h`, `l` | | Mouse reports (K273): presses and releases; with moves while a button is held. One at a time: setting one replaces the other, resetting either ends them |
 | `CSI ? 1006 h`, `l` | | The reports in SGR's form, `CSI < b ; x ; y M` (`m` for a release), any column |
 | `CSI ? 1048 h`, `l` | | Save, restore the cursor |
-| Any other | | Swallowed to its final byte, nothing done - reports (`CSI 6 n`, `CSI c`) too: the terminal has no way to answer yet |
+| `CSI ? 1 h`, `l` | DECCKM | The cursor keys (and Home, End) in the application's form, `ESC O A`, or the normal one, `ESC [ A` (term-6) |
+| `CSI ? 1003 h`, `l` | | Any-motion tracking (term-6): every move of the pointer over the pane reported, a button held or not - a move with none as button 3 and 32, xterm's `35`. One tracking mode with 1000 and 1002. The moves with no button held do not reach the terminal yet: see the mouse, below |
+| `CSI ? 1004 h`, `l` | | Focus reports (term-6): `CSI I` when the window gets the keys, `CSI O` when it loses them, to the pane that has the keys |
+| `CSI ? 2004 h`, `l` | | Bracketed paste (term-6): a Ctrl+Shift+V paste comes between `CSI 200 ~` and `CSI 201 ~` |
+| `CSI 5 n` | DSR | Answered `CSI 0 n`: "in working order" (term-6) |
+| `CSI 6 n` | DSR, CPR | Answered `CSI r ; c R`: the cursor's row and column, from 1 (term-6) |
+| `CSI c`, `CSI 0 c` | DA | Answered `CSI ? 1 ; 2 c`: a VT100 with advanced video, what programs test for (term-6) |
+| `CSI > c` | DA2 | Answered `CSI > 1 ; 10 ; 0 c`: a VT220, firmware 10 (term-6) |
+| Any other | | Swallowed to its final byte, nothing done |
+
+The answers to reports (term-6) are typed back to the program as if from
+the keyboard, past the line discipline, as the mouse's reports are: a
+program that asks reads raw keys. They are kept in the grid until the
+terminal takes them, after each piece of the program's text; at most
+`console::REPLIES_MAX` (128) bytes between two looks - an answer that
+does not fit is dropped whole, never cut.
 
 Erasing (ED, EL, ECH, IL, DL, ICH, DCH, the scrolls) fills with the
 current background colour, as xterm's `bce`.
@@ -206,8 +222,12 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
   form or SGR's (1006), gets the clicks, the drags and the wheel as
   xterm sends them, instead of the terminal selecting or scrolling.
   **Shift** with the pointer selects and scrolls all the same, as in
-  xterm. Any-motion tracking (1003) is not offered: the window is told
-  of the pointer only while a button is held.
+  xterm. Any-motion tracking (1003, term-6) is understood, and the
+  terminal reports a move with no button held, one report a cell - but
+  the desktop (`gui::desktop`, `Desktop::pointer`) tells a window of the
+  pointer only from a press in it until the release, so no such move
+  comes yet. When the desktop sends the moves over a window too, 1003
+  works with no change here.
 
 ## A terminfo description
 

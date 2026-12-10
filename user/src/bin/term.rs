@@ -271,6 +271,14 @@ const KEY_MINUS: u16 = 12;
 const KEY_EQUAL: u16 = 13;
 const KEY_KP_MINUS: u16 = 74;
 const KEY_KP_PLUS: u16 = 78;
+/// The keypad in the application's form (DECKPAM, term-6): each key's
+/// code and the letter after `ESC O` that xterm sends for it. The codes
+/// the keyboard tells apart - its Enter and `/` come as the main keys'
+/// codes, so they are sent as those.
+const KEYPAD_APPLICATION: [(u16, u8); 14] = [
+    (82, b'p'), (79, b'q'), (80, b'r'), (81, b's'), (75, b't'), (76, b'u'), (77, b'v'),
+    (71, b'w'), (72, b'x'), (73, b'y'), (83, b'n'), (KEY_KP_PLUS, b'k'), (KEY_KP_MINUS, b'm'), (55, b'j'),
+];
 /// Ctrl+Shift+F: find (K274).
 const KEY_F: u16 = 33;
 /// Ctrl+Shift+T a new tab, Ctrl+Shift+D a pane beside, Ctrl+Shift+W the
@@ -1328,6 +1336,16 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             *selection = Selection::default();
                         }
                         grid.write_all(bytes, &mut |_| {});
+                        // What the program asked of the terminal (term-6:
+                        // CSI 6 n, CSI c): the answers, typed back to it -
+                        // as the mouse's reports are, past the line
+                        // discipline, as a program asking reads raw keys.
+                        let mut replies = [0u8; console::REPLIES_MAX];
+                        let n = grid.take_replies(&mut replies);
+                        if n > 0 {
+                            Pane::send_keys(keys, shell_keys, &replies[..n]);
+                            println!("[term] window {}: pane {p} answered a report ({n} bytes)", window.id());
+                        }
                         wrote = wrote.saturating_add(bytes.iter().filter(|&&b| (0x20..0x7F).contains(&b)).count() as u32);
                         if let Some(spoken) = voice.as_mut() {
                             spoken.shown(bytes, taaj::ticks());
@@ -1445,8 +1463,15 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                         if let Some(Event::KeyCode { modifiers: held, .. }) = event {
                             modifiers = held;
                         }
-                        if let Some(Event::Focus(_)) = event {
+                        if let Some(Event::Focus(focused)) = event {
                             modifiers = 0;
+                            // To the program in the pane with the keys, if
+                            // it asked (1004, term-6).
+                            let Pane { grid, keys, shell_keys, .. } = &mut panes[focus];
+                            if grid.focus_reports() {
+                                Pane::send_keys(keys, *shell_keys, if focused { b"\x1b[I" } else { b"\x1b[O" });
+                                println!("[term] window {}: a focus report for the program ({})", window.id(), if focused { "in" } else { "out" });
+                            }
                         }
                         let ctrl_shift = gui::protocol::CONTROL | gui::protocol::SHIFT;
                         let only = |held: u8, bits: u8| held & (gui::protocol::CONTROL | gui::protocol::SHIFT | gui::protocol::ALT) == bits;
@@ -1582,11 +1607,38 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                     *view = View::default();
                                     *selection = Selection::default();
                                 }
+                                // The cursor keys in the application's form
+                                // when the program asked (DECCKM, term-6):
+                                // `ESC O A`, as vi and less expect after
+                                // `ESC [ ? 1 h`.
+                                let mut cursor_key = [0x1b, b'O', 0];
+                                let bytes = match bytes {
+                                    [0x1b, b'[', last @ (b'A' | b'B' | b'C' | b'D' | b'H' | b'F')] if grid.cursor_keys_application() => {
+                                        cursor_key[2] = *last;
+                                        &cursor_key[..]
+                                    }
+                                    _ => bytes,
+                                };
                                 discipline.key(bytes, &mut |shown: &[u8]| show(grid, &mut wrote, &mut spoken, shown), &mut |piece: &[u8]| Pane::send_keys(keys, shell_keys, piece));
                             }
                             // Shift+Page Up and Down (K270): the view a page up
                             // or down the history - a page less a line, so
                             // that one line stays in sight.
+                            // The keypad in the application's form, when
+                            // the program asked (`ESC =`, term-6): `ESC O`
+                            // and a letter, whatever Num Lock says; the
+                            // key's own bytes, which follow, dropped.
+                            Some(Event::KeyCode { code, down: true, modifiers: held })
+                                if only(held, 0)
+                                    && panes[focus].search.is_none()
+                                    && panes[focus].grid.keypad_application()
+                                    && KEYPAD_APPLICATION.iter().any(|&(key, _)| key == code) =>
+                            {
+                                let letter = KEYPAD_APPLICATION.iter().find(|&&(key, _)| key == code).map_or(b'p', |&(_, letter)| letter);
+                                let Pane { keys, shell_keys, .. } = &mut panes[focus];
+                                Pane::send_keys(keys, *shell_keys, &[0x1b, b'O', letter]);
+                                swallow = true;
+                            }
                             Some(Event::KeyCode { code: code @ (PAGE_UP | PAGE_DOWN), down: true, modifiers }) if modifiers & gui::protocol::SHIFT != 0 => {
                                 let Pane { grid, view, selection, place: pane_place, .. } = &mut panes[focus];
                                 let page = pane_place.rows.saturating_sub(1).max(1);
@@ -1705,6 +1757,21 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                     }
                                     pointer.cell = at;
                                 }
+                                // Any motion (1003, term-6): a move with no
+                                // button held, over a pane whose program
+                                // asked - one report a cell.
+                                if buttons == 0 && pointer.buttons == 0 {
+                                    if let Some(p) = pane_at(&panes, &tabs[current], x, y) {
+                                        let Pane { grid, place: pane_place, rect, keys, shell_keys, .. } = &mut panes[p];
+                                        let at = cell_at(pane_place, grid, x - rect.x, y - rect.y);
+                                        if let Some(mouse) = grid.mouse().filter(|mouse| mouse.motion && modifiers & gui::protocol::SHIFT == 0) {
+                                            if at != pointer.cell {
+                                                report(mouse, Report::Motion, at, keys, *shell_keys);
+                                                pointer.cell = at;
+                                            }
+                                        }
+                                    }
+                                }
                                 if buttons == 0 {
                                     pointer.pane = None;
                                     pointer.word = false;
@@ -1729,7 +1796,17 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                     let shell_keys = *shell_keys;
                                     // The keys typed before it go first.
                                     keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
+                                    // Bracketed (2004, term-6) if the program
+                                    // asked: it then knows typed from pasted.
+                                    let bracketed = grid.bracketed_paste();
+                                    if bracketed {
+                                        sent(taaj::send(shell_keys, b"\x1b[200~", &[]));
+                                    }
                                     paste(*memory, length, shell_keys, discipline, &mut |shown: &[u8]| show(grid, &mut wrote, &mut spoken, shown));
+                                    if bracketed {
+                                        sent(taaj::send(shell_keys, b"\x1b[201~", &[]));
+                                        println!("[term] window {}: the paste bracketed", window.id());
+                                    }
                                     handles = rest;
                                 }
                             }
