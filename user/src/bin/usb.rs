@@ -138,6 +138,11 @@ struct Driver {
     /// each such device was enumerated again on every event (seen
     /// in VMware: three times each).
     not_driven: [u64; 4],
+    /// Selective suspend (usb-suspend-1): the undriven root ports' idle
+    /// time and state, and how long one waits (ticks) - None until
+    /// power's policy allows it.
+    idle: usb::suspend::Ports,
+    suspend_after: Option<u64>,
 }
 
 impl Driver {
@@ -367,6 +372,10 @@ impl Driver {
             self.controller.disable_slot(attached.slot);
             if attached.route == 0 {
                 self.set_not_driven(attached.port, true);
+                // Nobody drives it: suspended once idle, if power's
+                // policy allows (usb-suspend-1). Root ports only, for
+                // now.
+                self.idle.idle_from(attached.port, taaj::ticks());
             }
             return;
         }
@@ -421,6 +430,7 @@ impl Driver {
                 self.controller.port_seen(port);
                 if !status.connected {
                     self.set_not_driven(port, false);
+                    self.idle.gone(port);
                 }
                 match (status.connected, self.devices.iter().flatten().any(|d| d.attached.port == port)) {
                     (true, false) => self.attach(port),
@@ -430,6 +440,44 @@ impl Driver {
             }
             Event::Transfer { slot, endpoint, code, remaining, .. } => self.report(slot, endpoint, code, remaining),
             Event::Command { .. } | Event::Other => {}
+        }
+    }
+
+    /// power's policy (usb-suspend-1): only undriven devices may be
+    /// suspended in this step - a class allowed besides is said and not
+    /// taken (a device handed to a class driver is never suspended:
+    /// HID must wake the machine, a stick may be in use, a serial
+    /// adapter's port may be open).
+    fn policy(&mut self, policy: devices::usb_power::Policy) {
+        use devices::usb_power::{HID, HUB, SERIAL, STORAGE, UNCLAIMED};
+        if [HID, STORAGE, SERIAL, HUB].iter().any(|&c| policy.allow[c]) {
+            println!("[usb] selective suspend: only devices nobody drives in this step - the classes asked for are not suspended");
+        }
+        self.suspend_after = policy.allow[UNCLAIMED].then(|| u64::from(policy.idle_ms).div_ceil(1000 / abi::TICKS_PER_SECOND));
+        match self.suspend_after {
+            Some(_) => println!("[usb] selective suspend: devices nobody drives, after {} ms idle", policy.idle_ms),
+            None => println!("[usb] selective suspend: off"),
+        }
+    }
+
+    /// The undriven ports idle long enough: their links put into U3.
+    fn suspend_due(&mut self) {
+        let now = taaj::ticks();
+        let mut due = [0u8; 8];
+        let mut n = 0;
+        for port in self.idle.due(now, self.suspend_after) {
+            if n < due.len() {
+                due[n] = port;
+                n += 1;
+            }
+        }
+        for &port in &due[..n] {
+            // Marked either way: a port that cannot be (its link not in
+            // U0) is not tried again until its device is replaced.
+            self.idle.suspended(port);
+            if self.is_not_driven(port) && self.controller.suspend_port(port) {
+                println!("[usb] port {port}: suspended - nobody drives its device (selective suspend)");
+            }
         }
     }
 
@@ -628,7 +676,12 @@ fn main() -> i64 {
         serial,
         buffer,
         not_driven: [0; 4],
+        idle: usb::suspend::Ports::default(),
+        suspend_after: None,
     };
+    // power's policy for selective suspend (usb-suspend-1): handle 7,
+    // after usbserial's. Nothing is suspended until it comes.
+    let mut policy_channel = taaj::startup_handle(7);
     // A class driver still running from before this program started
     // again: everything it was handed is gone (nonce 0: not an answer).
     // One starting now says Hello and is welcomed in turn.
@@ -656,7 +709,8 @@ fn main() -> i64 {
 
         // The controller, the class drivers, or init's pings; a polled
         // controller every tick.
-        let mut waiting = [hid, storage_link, serial.unwrap_or(0), 0, 0];
+        driver.suspend_due();
+        let mut waiting = [hid, storage_link, serial.unwrap_or(0), 0, 0, 0];
         let mut length = if serial.is_some() { 3 } else { 2 };
         let classes = length;
         let ping_at = length;
@@ -664,13 +718,21 @@ fn main() -> i64 {
             waiting[length] = channel;
             length += 1;
         }
+        let policy_at = length;
+        if let Some(channel) = policy_channel {
+            waiting[length] = channel;
+            length += 1;
+        }
         if let Some(line) = interrupt {
             waiting[length] = line;
             length += 1;
         }
-        let ready = match interrupt {
-            None => taaj::object_wait_until(&waiting[..length], taaj::ticks() + 1),
-            Some(_) => taaj::object_wait(&waiting[..length]).map(Some),
+        // Woken for the next port due to be suspended, too.
+        let due = driver.idle.next_due(driver.suspend_after);
+        let ready = match (interrupt, due) {
+            (None, _) => taaj::object_wait_until(&waiting[..length], taaj::ticks() + 1),
+            (Some(_), Some(at)) => taaj::object_wait_until(&waiting[..length], at.max(taaj::ticks() + 1)),
+            (Some(_), None) => taaj::object_wait(&waiting[..length]).map(Some),
         };
         match ready {
             Ok(Some(n)) if n < classes => {
@@ -692,6 +754,22 @@ fn main() -> i64 {
                     // goes down.
                     Err(Error::PeerClosed) => return 0,
                     Err(_) => return 3,
+                }
+            }
+            Ok(Some(n)) if n == policy_at && policy_channel.is_some() => {
+                match taaj::receive(waiting[policy_at], &mut message, &mut handles) {
+                    Ok((got, given)) => {
+                        for &handle in &handles[..given] {
+                            let _ = taaj::close(handle);
+                        }
+                        match devices::usb_power::Policy::decode(&message[..got]) {
+                            Some(policy) => driver.policy(policy),
+                            None => println!("[usb] a selective suspend policy that is not one - ignored"),
+                        }
+                    }
+                    // Not waited on again (a closed channel would wake
+                    // this loop for ever); the policy in force is kept.
+                    Err(_) => policy_channel = None,
                 }
             }
             Ok(Some(n)) if n == ping_at && pings.is_some() => {

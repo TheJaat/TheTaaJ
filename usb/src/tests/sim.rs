@@ -90,6 +90,8 @@ pub struct Port {
     pub enabled: bool,
     pub changes: u32,
     pub resets: u32,
+    /// The link state (PLS), written with LWS (usb-suspend-1).
+    pub link: u32,
 }
 
 #[derive(Clone, Default)]
@@ -385,7 +387,7 @@ impl State {
     fn portsc(&self, port: usize) -> u32 {
         let p = &self.ports[port];
         let speed = p.device.map_or(0, |d| u32::from(self.devices[d].speed));
-        u32::from(p.device.is_some()) | u32::from(p.enabled) << 1 | 1 << 9 | speed << 10 | p.changes
+        u32::from(p.device.is_some()) | u32::from(p.enabled) << 1 | p.link << 5 | 1 << 9 | speed << 10 | p.changes
     }
 
     fn write_portsc(&mut self, port: usize, value: u32) {
@@ -397,6 +399,15 @@ impl State {
             p.enabled = false;
         }
         p.changes &= !(value & (0x7F << 17));
+        // The link state, only with the strobe (LWS); U3 only from U0 on
+        // an enabled port, as xHCI 1.2 5.4.8 - and its change said (PLC).
+        if value & (1 << 16) != 0 {
+            let asked = (value >> 5) & 0xF;
+            assert!(asked == 0 || asked == 3 || asked == 15, "PLS {asked} is not writable");
+            assert!(asked != 3 || (p.enabled && p.link == 0), "U3 asked of a port not enabled or not in U0");
+            p.link = asked;
+            p.changes |= 1 << 22;
+        }
         if value & (1 << 4) != 0 {
             p.resets += 1;
             if p.device.is_some() {

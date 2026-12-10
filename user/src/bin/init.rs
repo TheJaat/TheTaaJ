@@ -1160,6 +1160,9 @@ fn main() -> i64 {
     // And usbserial, the serial adapters' driver (usbserial-1).
     let Ok((usb_serial_link, usbserial_link)) = keeper.pair("usb.serial.link") else { return 2 };
     let Ok((usbserial_ping_tx, usbserial_ping_rx)) = keeper.pair("usbserial.ping.tx") else { return 2 };
+    // power's selective suspend policy to usb, the bus (usb-suspend-1):
+    // power sends, usb receives; both ends kept, so either restarts.
+    let Ok((usb_power_tx, usb_power_rx)) = keeper.pair("usb.power.tx") else { return 2 };
     let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     if card.is_none() {
         keeper.close_end("net.in", (net_in, net_out), 0);
@@ -1179,7 +1182,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 113] = [
+    let named: [(&str, Handle); 115] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1268,6 +1271,8 @@ fn main() -> i64 {
         ("usb.hid.link", usb_hid_link),
         ("usb.storage.link", usb_storage_link),
         ("usb.serial.link", usb_serial_link),
+        ("usb.power.rx", usb_power_rx),
+        ("usb.power.tx", usb_power_tx),
         ("usbserial.link", usbserial_link),
         ("usbserial.ping.rx", usbserial_ping_rx),
         ("usbserial.ping.tx", usbserial_ping_tx),

@@ -205,6 +205,29 @@ fn a_device_that_is_not_a_keyboard_or_mouse_is_left_alone() {
 }
 
 #[test]
+fn an_undriven_devices_port_is_suspended_once() {
+    // usb-suspend-1: a device nobody drives (an audio device here), its
+    // slot given back as the bus driver does, then its root port's link
+    // put into U3 - written with the strobe, PED not written.
+    let sim = Sim::new(2, 2);
+    let audio = sim::Device { speed: 3, descriptor: make::device(64, 0x0d8c, 0x0014), config: make::config(1, &[(1, 1, 0, None)]), ..sim::Device::default() };
+    sim.plug(1, audio);
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).unwrap();
+    assert!(attached.functions.iter().all(Option::is_none) && attached.storage.is_none());
+    controller.disable_slot(attached.slot);
+    controller.port_seen(1);
+    assert!(controller.suspend_port(1));
+    let portsc = controller.portsc(1);
+    assert_eq!(crate::suspend::link_state(portsc), crate::suspend::U3);
+    assert!(sim.0.borrow().ports[0].enabled, "still enabled: PED was not written 1");
+    assert!(portsc & crate::suspend::LINK_CHANGE != 0, "the link's change is said");
+    // Not again; and not a port with nothing on it.
+    assert!(!controller.suspend_port(1));
+    assert!(!controller.suspend_port(2));
+}
+
+#[test]
 fn a_refused_request_halts_endpoint_0_and_it_is_recovered() {
     let sim = Sim::new(2, 2);
     let mut kbd = make::keyboard(1);

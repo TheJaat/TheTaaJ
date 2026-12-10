@@ -11,5 +11,7 @@ grant usb.storage.link send receive
 grant usb.ping.rx receive
 # Serial adapters' driver (usbserial-1): the seventh handle.
 grant usb.serial.link send receive
+# power's selective suspend policy (usb-suspend-1): the eighth handle.
+grant usb.power.rx receive
 watch usb.ping.tx ping 200
 priority interactive

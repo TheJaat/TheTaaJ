@@ -727,6 +727,24 @@ impl<B: Bus> Controller<B> {
         }
     }
 
+    /// Port `port`'s status and control register as it is.
+    pub fn portsc(&mut self, port: u8) -> u32 {
+        self.bus.read(self.operational + op::portsc(port))
+    }
+
+    /// Suspends the device on root port `port` (usb-suspend-1): its link
+    /// put into U3. False, and nothing written, unless the port has a
+    /// device, is enabled and its link is in U0 (`suspend::may_suspend`).
+    pub fn suspend_port(&mut self, port: u8) -> bool {
+        let register = self.operational + op::portsc(port);
+        let status = self.bus.read(register);
+        if !crate::suspend::may_suspend(status) {
+            return false;
+        }
+        self.bus.write(register, crate::suspend::suspend_value(status));
+        true
+    }
+
     /// Clears what a port says changed, so that the next change makes a
     /// new event.
     pub fn port_seen(&mut self, port: u8) {
