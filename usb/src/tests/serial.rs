@@ -236,3 +236,21 @@ fn an_adapter_that_refuses_its_settings_is_not_driven() {
     assert_eq!(attached.serial, None);
     assert_eq!(attached.storage_problem, Some("the adapter would not take its line settings"));
 }
+
+/// usbserial's output goes out of the adapter's bulk OUT endpoint from
+/// the bus driver's own memory, a piece at a time - and nothing goes
+/// out of an IN endpoint, or past the endpoint's buffer.
+#[test]
+fn output_goes_out_on_the_adapters_line() {
+    let sim = Sim::new(4, 2);
+    sim.plug(1, make::ftdi());
+    let mut controller = start(&sim).expect("it starts");
+    let attached = device::attach(&mut controller, 1).expect("it attaches");
+    let (pipes, _, _) = attached.serial.expect("an adapter");
+    assert_eq!(controller.bulk_out_bytes(attached.slot, pipes.out_dci, b"[kernel] hello\r\n"), Ok(16));
+    assert_eq!(controller.bulk_out_bytes(attached.slot, pipes.out_dci, b"again"), Ok(5));
+    assert!(controller.bulk_out_bytes(attached.slot, pipes.in_dci, b"x").is_err(), "an IN endpoint");
+    assert!(controller.bulk_out_bytes(attached.slot, pipes.out_dci, &[0; 2048]).is_err(), "past the buffer");
+    assert!(controller.bulk_out_bytes(attached.slot, 30, b"x").is_err(), "no such endpoint");
+    assert_eq!(sim.0.borrow().devices[0].line, b"[kernel] hello\r\nagain");
+}

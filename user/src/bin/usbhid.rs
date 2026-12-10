@@ -106,8 +106,13 @@ impl Driver {
                     }
                 }
             }
-            // Requests, and answers to them, are usbstorage's.
-            Message::Hello { .. } | Message::Bulk { .. } | Message::ClearStall { .. } | Message::Reset { .. } | Message::Done { .. } => {}
+            // Requests, and answers to them, are usbstorage's and usbserial's.
+            Message::Hello { .. }
+            | Message::Bulk { .. }
+            | Message::ClearStall { .. }
+            | Message::Reset { .. }
+            | Message::Done { .. }
+            | Message::SerialOut { .. } => {}
         }
     }
 

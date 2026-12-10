@@ -1106,6 +1106,21 @@ impl<B: Bus> Controller<B> {
         self.dma.bytes(at, length.min(layout::ENDPOINT_SPAN))
     }
 
+    /// Sends `data` out of bulk endpoint `dci` from that endpoint's own
+    /// buffer (at most `ENDPOINT_SPAN` bytes): a serial adapter's output
+    /// (usbserial), with no buffer shared with the class driver.
+    pub fn bulk_out_bytes(&mut self, slot: u8, dci: u8, data: &[u8]) -> Result<usize, Failure> {
+        let Some(n) = self.slot(slot).and_then(|s| s.endpoints.iter().position(|e| matches!(e, Some((d, _)) if *d == dci))) else {
+            return Err(Failure::Code(0));
+        };
+        if dci & 1 != 0 || data.len() > layout::ENDPOINT_SPAN {
+            return Err(Failure::Code(0));
+        }
+        let at = layout::device(slot) + 3 * layout::PAGE + layout::ENDPOINT_BUFFER + n * layout::ENDPOINT_SPAN;
+        self.dma.bytes_mut(at, data.len()).copy_from_slice(data);
+        self.bulk(slot, dci, at, data.len())
+    }
+
     /// After a failed transfer on an endpoint: make it usable again.
     pub fn recover_endpoint(&mut self, slot: u8, dci: u8) {
         self.recover(slot, dci);

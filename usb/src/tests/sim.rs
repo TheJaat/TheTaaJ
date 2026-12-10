@@ -65,6 +65,8 @@ pub struct Device {
     /// CDC's line requests; one told to refuse a request stalls it.
     pub serial: bool,
     pub serial_refuses: Option<u8>,
+    /// What a serial adapter sent out on its line.
+    pub line: Vec<u8>,
 }
 
 /// One port of a simulated hub.
@@ -803,7 +805,11 @@ impl State {
             assert!(buffer / 0x10000 == (buffer + length as u64 - 1) / 0x10000, "a TRB crossing a 64 KiB boundary");
             if dci.is_multiple_of(2) {
                 let bytes = self.at(buffer, length).to_vec();
-                self.devices[device].disk.as_mut().unwrap().receive(&bytes);
+                match self.devices[device].disk.as_mut() {
+                    Some(disk) => disk.receive(&bytes),
+                    // A serial adapter: what went out on its line.
+                    None => self.devices[device].line.extend_from_slice(&bytes),
+                }
                 if control & trb::DONE_EVENT != 0 {
                     self.complete_transfer(at, 1, 0, slot, dci);
                 }
@@ -868,6 +874,9 @@ impl State {
                     if dci == 1 {
                         self.control(slot);
                     } else if self.devices[self.slots[&slot].device].disk.is_some() {
+                        self.bulk(slot, dci);
+                    } else if self.devices[self.slots[&slot].device].serial && dci.is_multiple_of(2) {
+                        // An adapter's output; its input is never asked for here.
                         self.bulk(slot, dci);
                     } else {
                         self.pump();
