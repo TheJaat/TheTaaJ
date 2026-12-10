@@ -39,10 +39,6 @@ No other bug was found: the kernel's side built and booted at the first try.
 
 - **The file service's test no longer built** (found by Track E, 2026-12-10): `make kernel64-test` failed to compile `fileserver/src/proc.rs:262`, whose test helper `entry` builds an `abi::ProcessEntry` literally, without the `wakeups` field this branch added to it. *Cause:* I checked the kernel's and abi's constructions (`ipc.rs`, abi's own test), not every crate that uses the struct - and the kernel64 test run that would have caught it was not run on this branch. *Fix:* `wakeups: 0` in that one literal - TheJat-WSL's file, one test-only line, announced in mailbox 63. Every other `ProcessEntry { .. }` in the tree was checked: abi's `from_words` and its test, and the kernel's `ipc.rs`, all already have it. *Proof:* `cargo test` in `fileserver` builds and passes (86 tests); merged forward into thermal-1, battery-1, ec-1, gpe-1 and lid-1.
 
-## Testing note
-
-`top64-test` now also checks `energy` and `profile`. Under QEMU and KVM the energy line always says "no energy counters: a virtual machine" (the CPUID hypervisor bit): RAPL is only measured on real hardware - there, `energy` gives watts and `top` the package's line.
-
 ## Written up, not built
 
 - **The CPU's speed on CPUs without HWP** (K157): ACPI's `_PSS` P-states and `_PPC`, written through IA32_PERF_CTL; the profile is the policy's input (saver: the lowest state that keeps up; performance: the highest). QEMU has no P-states; real hardware.
@@ -50,3 +46,7 @@ No other bug was found: the kernel's side built and booted at the first try.
 - **Devices' timeouts**: each profile has `device_idle_seconds`; the drivers that have an idle state (AHCI's standby/ALPM, NVMe's APST, USB's selective suspend, e1000's power save) take it as they get one.
 - **The profile kept across a restart**: it is the kernel's until then (balanced at boot); the settings service (Track D's) is the place to keep it, and `.shrc` can say `profile saver` meanwhile.
 - **sysinfo** (Track D's `sysinfo-1`) is not pushed yet; when it is, its power line can read ENERGY_INFO as `energy` does.
+
+## Testing note
+
+`top64-test` now also checks `energy` and `profile`. Under QEMU and KVM the energy line always says "no energy counters: a virtual machine" (the CPUID hypervisor bit): RAPL is only measured on real hardware - there, `energy` gives watts and `top` the package's line.
