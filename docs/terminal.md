@@ -62,7 +62,7 @@ the sequence is ignored. `:` is read as `;`.
 | `CSI ? 1006 h`, `l` | | The reports in SGR's form, `CSI < b ; x ; y M` (`m` for a release), any column |
 | `CSI ? 1048 h`, `l` | | Save, restore the cursor |
 | `CSI ? 1 h`, `l` | DECCKM | The cursor keys (and Home, End) in the application's form, `ESC O A`, or the normal one, `ESC [ A` (term-6) |
-| `CSI ? 1003 h`, `l` | | Any-motion tracking (term-6): every move of the pointer over the pane reported, a button held or not - a move with none as button 3 and 32, xterm's `35`. One tracking mode with 1000 and 1002. The moves with no button held do not reach the terminal yet: see the mouse, below |
+| `CSI ? 1003 h`, `l` | | Any-motion tracking (term-6): every move of the pointer over the pane reported, a button held or not - a move with none as button 3 and 32, xterm's `35`. One tracking mode with 1000 and 1002. The terminal asks the desktop for the moves with no button held only while some pane's program has 1003 on (term-8) |
 | `CSI ? 1004 h`, `l` | | Focus reports (term-6): `CSI I` when the window gets the keys, `CSI O` when it loses them, to the pane that has the keys |
 | `CSI ? 2004 h`, `l` | | Bracketed paste (term-6): a Ctrl+Shift+V paste comes between `CSI 200 ~` and `CSI 201 ~` |
 | `CSI 5 n` | DSR | Answered `CSI 0 n`: "in working order" (term-6) |
@@ -225,12 +225,16 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
   form or SGR's (1006), gets the clicks, the drags and the wheel as
   xterm sends them, instead of the terminal selecting or scrolling.
   **Shift** with the pointer selects and scrolls all the same, as in
-  xterm. Any-motion tracking (1003, term-6) is understood, and the
-  terminal reports a move with no button held, one report a cell - but
-  the desktop (`gui::desktop`, `Desktop::pointer`) tells a window of the
-  pointer only from a press in it until the release, so no such move
-  comes yet. When the desktop sends the moves over a window too, 1003
-  works with no change here.
+  xterm. Any-motion tracking (1003, term-6) reports a move with no
+  button held too, one report a cell. The desktop tells a window of
+  those moves only if it asks (desktop-11's `Window::motion`), and the
+  terminal asks only while some pane's program has 1003 on, or Ctrl is
+  held (below), and gives them back after (term-8): a move a frame is
+  work nothing else needs.
+- **Links under the pointer** (term-8, K274): with **Ctrl** held, the
+  address or path under the pointer is underlined - what Ctrl+click
+  opens. In rows of plain text; a row drawn whole (text beyond ASCII)
+  shows no underline.
 
 ## A terminfo description
 

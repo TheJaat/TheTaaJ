@@ -264,9 +264,17 @@ impl Matches {
 struct Marks<'a> {
     selection: &'a Selection,
     matches: &'a Matches,
+    /// The link under the pointer (term-8): row, cells `start..end`.
+    link: Option<(usize, usize, usize)>,
 }
 
 impl Marks<'_> {
+    /// Whether the cell is in the link under the pointer (term-8): drawn
+    /// underlined.
+    fn on_link(&self, column: usize, row: usize) -> bool {
+        self.link.is_some_and(|(r, start, end)| r == row && (start..end).contains(&column))
+    }
+
     fn at(&self, column: usize, row: usize) -> Mark {
         if self.selection.contains(column, row) {
             Mark::Selected
@@ -608,6 +616,9 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
                 (Cell::Char { c, .. }, attr) => (c, attr),
                 (Cell::WideTail, attr) => (' ', attr),
             };
+            // The link under the pointer, with Ctrl held (term-8):
+            // underlined - a look that differs, so drawn again.
+            let attr = if marks.on_link(column, row) { Attr(attr.0 | console::UNDERLINE) } else { attr };
             let here = (column, row);
             // A cell is stale if its character changed, or its look
             // (K269), or if the cursor arrived or left, or the selection
@@ -1204,6 +1215,9 @@ struct Pane {
     view: View,
     selection: Selection,
     search: Option<Search>,
+    /// The link under the pointer while Ctrl is held (term-8, K274): its
+    /// row in the view and its cells `start..end`, drawn underlined.
+    link: Option<(usize, usize, usize)>,
     /// Its cells, and where it is in the window (its pixels).
     place: Place,
     rect: Rect,
@@ -1291,6 +1305,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         view: View::default(),
         selection: Selection::default(),
         search: None,
+        link: None,
         place,
         rect: Rect::new(0, 0, place.content_width, place.content_height),
     });
@@ -1335,6 +1350,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // comes up - no selection is made by it.
     let mut on_link = false;
     let mut pointer = Pointer::default();
+    // Whether the window was asked for every move of the pointer
+    // (term-8, desktop-11's `Window::motion`): while a pane's program
+    // asked for any-motion reports (1003), or Ctrl is held - links are
+    // underlined under the pointer then. Not otherwise: a move a frame
+    // is work for the display and the terminal that nothing else needs.
+    let mut motion = false;
     paint(&mut window, &place, &colours, &mut panes, &tabs, current, focus);
     let what = if link.is_some() { "console" } else { "another terminal" };
     // The cells' size and scale too: the languages test draws rows on the
@@ -1564,6 +1585,13 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                         // that key's: dropped. Anything else ends that.
                         let swallowed = core::mem::take(&mut swallow) && matches!(event, Some(Event::Key(_)));
                         if let Some(Event::KeyCode { modifiers: held, .. }) = event {
+                            // Ctrl let go (term-8): no link is underlined.
+                            if held & gui::protocol::CONTROL == 0 && modifiers & gui::protocol::CONTROL != 0 {
+                                for pane in panes.iter_mut().filter(|pane| pane.link.is_some()) {
+                                    pane.link = None;
+                                    repaint = true;
+                                }
+                            }
                             modifiers = held;
                         }
                         if let Some(Event::Focus(focused)) = event {
@@ -1879,6 +1907,28 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                     }
                                     pointer.cell = at;
                                 }
+                                // With Ctrl held and no button (term-8, K274):
+                                // the link under the pointer underlined, as
+                                // Ctrl+click would open it.
+                                if buttons == 0 && pointer.buttons == 0 && modifiers & gui::protocol::CONTROL != 0 {
+                                    let under = pane_at(&panes, &tabs[current], x, y);
+                                    for (p, pane) in panes.iter_mut().enumerate() {
+                                        let link = if Some(p) == under {
+                                            let at = cell_at(&pane.place, &pane.grid, x - pane.rect.x, y - pane.rect.y);
+                                            let line: Vec<char> = (0..pane.place.columns).map(|c| pane.grid.shown_at(pane.view.back, c, at.1)).collect();
+                                            gui::terminal::link_at(&line, at.0).map(|(start, end, _)| (at.1, start, end))
+                                        } else {
+                                            None
+                                        };
+                                        if pane.link != link {
+                                            if let Some((row, start, end)) = link {
+                                                println!("[term] window {}: pane {p}: a link under the pointer, row {row}, columns {start} to {end}", window.id());
+                                            }
+                                            pane.link = link;
+                                            repaint = true;
+                                        }
+                                    }
+                                }
                                 // Any motion (1003, term-6): a move with no
                                 // button held, over a pane whose program
                                 // asked - one report a cell.
@@ -2057,8 +2107,10 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
             // off; it says so if either is turned on again.
             looks = Looks::default();
             colours = Colours::new(format, looks);
-            // And with the screen reader off, as high contrast.
+            // And with the screen reader off, as high contrast - and not
+            // sending every move of the pointer (term-8): asked again below.
             spoken = None;
+            motion = false;
             paint(&mut window, &place, &colours, &mut panes, &tabs, current, focus);
             println!("[term] the display was replaced: {} lines shown again in window {}", panes[0].grid.rows_used(), window.id());
             continue;
@@ -2070,6 +2122,16 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
             if dropped > 0 {
                 println!("[term] {dropped} keys dropped: typed while nothing read them, more than are kept");
             }
+        }
+        // Every move of the pointer (term-8): asked for while a pane's
+        // program has any-motion reports on (1003) or Ctrl is held, and
+        // given back when neither - checked after each event and piece of
+        // output, which is when either changes.
+        let want = modifiers & gui::protocol::CONTROL != 0 || panes.iter().any(|pane| pane.grid.mouse().is_some_and(|mouse| mouse.motion));
+        if want != motion {
+            window.motion(want);
+            motion = want;
+            println!("[term] window {}: every move of the pointer {}", window.id(), if want { "asked for" } else { "no longer asked for" });
         }
         // What was shown, said once the output has paused (K127).
         if let Some(text) = spoken.as_mut().and_then(|spoken| spoken.take(taaj::ticks())) {
@@ -2155,6 +2217,7 @@ fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, want: Want, text: Handl
         view: View::default(),
         selection: Selection::default(),
         search: None,
+        link: None,
         place: *place,
         rect: Rect::default(),
     });
@@ -2216,7 +2279,7 @@ fn sync_pane(surface: &mut Surface, colours: &Colours, pane: &mut Pane) -> Rect 
     // Every match of the search in sight (term-10), highlighted; the one
     // found is the selection, inverted.
     let matches = Matches::of(&pane.grid, pane.view, pane.search.as_ref());
-    let marks = Marks { selection: &pane.selection, matches: &matches };
+    let marks = Marks { selection: &pane.selection, matches: &matches, link: pane.link };
     let mut changed = sync(&mut part, &pane.place, colours, &pane.grid, pane.view, &mut pane.shown, &marks);
     if let Some(open) = &pane.search {
         changed = changed.union(&bar(&mut part, &pane.place, colours, open));
