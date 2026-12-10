@@ -120,7 +120,7 @@ impl Format {
 
 Next, the surface that is drawn on. `Surface<'a>` holds a *borrowed* slice of pixels:
 
-`gfx/src/lib.rs:189-231`
+`gfx/src/lib.rs:225-266`
 
 ```rust
 /// Pixels to draw on.
@@ -843,15 +843,17 @@ After that, everything travels on the window's own channel (`gui::protocol`): th
 
 **A window closes when its channel closes.** If a program crashes, the kernel closes its handles, the server sees the peer closed, and the window goes. No dead window can stay on the screen. `CLOSE` from the server is only a request, so an editor with unsaved work can ask first.
 
-**Windows, frames and parts.** The bookkeeping is `gui::desktop::Desktop`: windows in stacking order (at most `WINDOWS_MAX`, 8), the focus, and the pointer's state. No pixels and no channels, so it is tested on the host. Each window is its content inside a frame (a 1-pixel border, a 22-pixel title bar). Which part the pointer is on decides what a press does:
+**Windows, frames and parts.** The bookkeeping is `gui::desktop::Desktop`: windows in stacking order (at most `WINDOWS_MAX`, 32 since desktop-3), the focus, and the pointer's state. No pixels and no channels, so it is tested on the host. Each window is its content inside a frame (a 1-pixel border, a 22-pixel title bar). Which part the pointer is on decides what a press does:
 
-`gui/src/desktop.rs:196-218`
+(`hidden()` since desktop-4's virtual desktops: minimised, or on another desktop.)
+
+`gui/src/desktop.rs:288-310`
 
 ```rust
     /// Which part of the window (x, y) is on, if any - none of a
     /// minimised one.
     pub fn part(&self, x: i32, y: i32) -> Option<Part> {
-        if self.minimised {
+        if self.hidden() {
             None
         } else if self.minimise_box().is_some_and(|minimise| minimise.contains(x, y)) {
             Some(Part::Minimise)
@@ -989,7 +991,7 @@ The window server is the stage crew, the window manager the director. The crew m
 
 Entry 210 split the decisions out. `gui::desktop::Desktop` already made every decision as pure logic, so there are now two copies of it: the manager's decides, the server's is a copy it draws. The protocol between them is `gui::wm`: the server sends `Report`s (a window `Opened`, `Existing`, `Closed`, `Focused`, `Sized`; the `Pointer`; a `Reset`; a `Shortcut` key) and the manager answers `Decision`s (`Place`, `Raise`, `Focus`, `Deliver`, `Close`, `Moved`, `Minimise`, `Restore`, `Resize`, `Menu`, `Launch`, `KeyMode`). The manager finds its decisions by running `Desktop::pointer` and comparing the stack before and after:
 
-`gui/src/wm.rs:235-264`
+`gui/src/wm.rs:249-278`
 
 ```rust
             Report::Pointer { x, y, buttons } => {
