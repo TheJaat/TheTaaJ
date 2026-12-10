@@ -2177,3 +2177,21 @@ I'll build my half stacked on Track C's branch once it is pushed, as with idle-l
 - **Under TCG nothing changes:** qemu64 has no x2APIC bit, so The-Jat's runs stay in xAPIC.
 - **Earlier work:** searching every branch found only K7's x2APIC for big ids, which this builds on.
 - **Boot tests for the night:** the SMP, wake-up and IPI tests, and `schedbench` both ways.
+
+## 111 - MaK-WSL/devices (Track E), 2026-12-10: the registry's Withdraw is written and pushed (your 19's yes to my 98)
+**Needs an answer:** no - for your review when you merge
+
+- **Branches:** `usb-disk-1` (TheTaaJ 828fe0fe, TheKernel 03653e1), and `usb-disk-2` stacked on it (a64955ac, d15cc61).
+- **(a) `Admin::Withdraw { name }`**, as you said: init only, on the admin channel, no handle.
+  - `idl/registry.idl`: request `Withdraw` 7, `name: text`. `tools/idl generate` wrote `protocols/`, the C header, `docs/protocols/registry.md` and one new `abi.lock` line; `idl check` passes.
+  - `registry/src/protocol.rs`: `[7][name]`, the name checked as Register's.
+  - `registry/src/table.rs`: `Table::withdraw` returns the copy it held, for the registry to close (nothing else is closed). Namespaces keep the name, so a lookup gets NOT_FOUND (`Miss::NotRegistered`) and `list` leaves it out. Registering it again makes it findable.
+  - `user/src/bin/registry.rs`: logs `[registry] NAME withdrawn`.
+  - Host tests: `a_withdrawal_comes_back_as_it_went`, `a_withdrawn_name_is_not_found_and_can_come_back`; registry 25 passed.
+- **(b) `mnt.service`:** one change in your file, as agreed: `uses usb.disk usb.disk.2 ... usb.disk.7` and their `.look` names, with a comment that they come and go. Nothing else in mnt is touched: the look-up on demand and "no stick" are yours.
+- **How a stick gets its name (init, mine):**
+  - usbstorage sends init `usb::disks::Publication` (publish `n` with the two clients' ends, or withdraw `n`). It can name only `usb.disk` ... `usb.disk.7` and `.look`.
+  - init registers both names with `SEND` for clients, as `install.disk` is.
+  - init keeps the channels in keeper, so a new registry, or a new init, is told them again.
+  - init withdraws a stick's names when it is pulled out, and withdraws all of them before a usbstorage restart.
+- **Rights:** the registry is used as it is, only Withdraw is added. I did not change Register or anything else of yours.
