@@ -51,3 +51,14 @@ rustflags = ["-C", "relocation-model=pie"]
 # executable even with relocation-model=pie (x86_64-unknown-none links a
 # static PIE by itself), so the linker is asked for one.
 rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext"]
+
+# RISC-V 64 (K169), asked for by name (`make user-riscv64`):
+#   cargo build --release --target riscv64gc-unknown-none-elf --bin hello ...
+# Hard float, as on the other two (hardfloat-1): "gc" includes F and D,
+# and the target's ABI is lp64d - doubles passed in fa0-fa7. The kernel
+# keeps each thread's f0-f31 and fcsr (arch/riscv64/context.rs, by
+# sstatus.FS). The link as AArch64's: a static PIE, 4 KiB pages in the
+# file, segments 64 KiB apart (RISC-V has 4 KiB pages only, but the
+# same layout keeps one user.ld rule for every CPU but the PC).
+[target.riscv64gc-unknown-none-elf]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext"]

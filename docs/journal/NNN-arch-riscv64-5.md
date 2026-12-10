@@ -49,7 +49,7 @@ None found in the code; the gap was found by reading, with the coordinator's not
 ## Risks (known only by booting)
 
 - `.option arch, +d` in the kernel's assembly, and fcsr's `frcsr`/`fscsr`, were assembled and disassembled here (`fsd ft0, 0(a0)` and so on) but never run.
-- A signal handler's FP use: the signal context (`abi::signal::Context`) holds no FP registers on any CPU, so a handler that uses floating point changes the interrupted code's. This is the same on x86 and AArch64 today; not changed here.
+- A signal handler's FP use: the kernel's signal context (`abi::signal::Context`) holds no FP registers on any CPU; libc's `__taaj_signal_entry` keeps them around the handler on x86 and AArch64, and `user-riscv64-1` adds RISC-V's. (Corrected there: this line first said no CPU kept them.)
 - Lazy first use means a trap per thread's first FP instruction. If programs use FP from their first instructions (libc's startup), every thread pays one trap: cheap, but unmeasured.
 
 ## Testing note

@@ -79,7 +79,7 @@
 //! each thread has its own copy of `_Thread_local`, C++'s `thread_local`
 //! and Rust's `#[thread_local]` variables, at its thread pointer, laid
 //! out from the program's PT_TLS template the way each CPU's ELF ABI
-//! says (variant II on x86_64, I on AArch64). `errno` is each thread's
+//! says (variant II on x86_64, I on AArch64 and RISC-V). `errno` is each thread's
 //! own too, a field of its record. C++ is still compiled with
 //! `-femulated-tls` (the Makefile's flags for it), so its `thread_local`
 //! goes through `__emutls_get_address`, here: a copy per thread, made

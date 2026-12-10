@@ -118,7 +118,7 @@ DIVIDE(__divdc3, double, )
 #if defined(__x86_64__)
 MULTIPLY(__mulxc3, long double, l)
 DIVIDE(__divxc3, long double, l)
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__riscv)
 MULTIPLY(__multc3, long double, l)
 DIVIDE(__divtc3, long double, l)
 #else

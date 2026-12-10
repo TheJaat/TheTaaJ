@@ -7,7 +7,7 @@ KERNEL_DIR = kernel
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -2188,6 +2188,52 @@ ifeq ($(HAVE_RV64),yes)
 	$(KERNEL64_DIR)/scripts/riscv64-test.sh $(KERNEL_RV64_IMAGE) $(LLVM_OBJCOPY)
 else
 	@echo "qemu-system-riscv64 not found: the RISC-V kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
+endif
+
+# RISC-V 64's programs (K169, user-riscv64-1): the user/ crate and the C
+# library for the third CPU, hard float as the other two (hardfloat-1):
+# rv64gc, the lp64d ABI - doubles in fa0-fa7, long double IEEE's 128
+# bits in software, as on AArch64. The same programs as AArch64's, and
+# the same link (a static PIE for Rust, C at 4 MiB, segments 64 KiB
+# apart). Built, not yet embedded in the RISC-V kernel: that is the next
+# step (a first program run).
+USER_RV64_TARGET = riscv64gc-unknown-none-elf
+USER_RV64_BINS  := $(USER_A64_BINS)
+user-riscv64:
+	cd user && $(USER_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(USER_RV64_BINS))
+
+C_RV64_BIN      = $(BUILD_DIR)/c-riscv64
+LIBC_RV64_RUST  = $(LIBC_DIR)/target/$(USER_RV64_TARGET)/release/libc.a
+LIBC_C_RV64     = $(LIBC_C_A64)
+# medany: code and data anywhere within 2 GiB of each other - the
+# model the Rust half is compiled for; clang's default (medlow) would
+# also hold for programs at 4 MiB, but not for one placed higher.
+TAAJ_RV64_CFLAGS = --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mcmodel=medany \
+                   -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding \
+                   $(TAAJ_STACK_FLAGS) -fno-pic \
+                   -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_RV64_LDFLAGS = $(TAAJ_A64_LDFLAGS)
+cprogs-riscv64:
+ifeq ($(HAVE_CC),yes)
+	cd $(LIBC_DIR) && $(USER_CARGO) build --release --target $(USER_RV64_TARGET)
+	@if $(call libc-stale,$(C_RV64_BIN)/libc.a,$(LIBC_RV64_RUST)); then \
+	    mkdir -p $(C_RV64_BIN)/lib/libm/ld128 $(C_RV64_BIN)/lib/musl && \
+	    for part in $(LIBC_C_RV64); do \
+	        clang $(TAAJ_RV64_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; libm/ld128/*) echo -Wno-missing-braces -Wno-unused-variable;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_RV64_BIN)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(LIBC_RV64_RUST) $(C_RV64_BIN)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_RV64_BIN)/libc.a.new && \
+	    ar rs $(C_RV64_BIN)/libc.a.new $(addprefix $(C_RV64_BIN)/lib/,$(addsuffix .o,$(LIBC_C_RV64))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_RV64_BIN)/libc.a.new && \
+	    { $(call replace-if-changed,$(C_RV64_BIN)/libc.a); }; \
+	else echo "  libc.a (RISC-V 64) is up to date"; fi
+	@for program in $(C_A64_PROGRAMS); do \
+	    echo "  CC      $$program.c (RISC-V 64)"; \
+	    clang $(TAAJ_RV64_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_RV64_BIN)/$$program.o || exit 1; \
+	    ld.lld $(TAAJ_RV64_LDFLAGS) $(C_RV64_BIN)/$$program.o $(C_RV64_BIN)/libc.a -o $(C_RV64_BIN)/$$program || exit 1; \
+	done
+else
+	@echo "Clang or lld not found: no C programs for RISC-V 64 (sudo apt install clang lld)"
 endif
 
 # The whole system on AArch64, used: the disk the PC's boot test gets
