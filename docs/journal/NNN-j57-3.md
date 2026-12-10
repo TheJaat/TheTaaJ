@@ -10,11 +10,11 @@ J57's third step: an exec's next self, built ahead of time with everything it ne
 
 ### Call 85, `PROCESS_PREPARE(launcher, image, request)`
 
-- **A ticket, with no arguments** (all three 0): a handle to the caller's own process, with no right but TRANSFER. The caller sends it to init with its exec request (j57-5), so that init can name the process to prepare for.
+- **A ticket, with no arguments** (all three 0): `Object::ExecTicket`, the caller's own record, with TRANSFER and DUPLICATE. Only this call makes one, and only for the caller itself. It keeps the whole record alive while it is held. The caller sends it to init with its exec request (j57-5), so that init can name the process to prepare for.
   - This answers a question the design left open: init otherwise has no way to know which process asked.
   - The ticket cannot be used to wait for, kill or debug the process, so passing it on gives nothing away.
 - **Init's half:**
-  - Arguments as PROCESS_SPAWN_IMAGE (PROCESS_SPAWN's built-in programs for an image of 0). The request is one word longer (`abi::EXEC_REQUEST_WORDS`): the ticket.
+  - Arguments as PROCESS_SPAWN_IMAGE (PROCESS_SPAWN's built-in programs for an image of 0). The request is one word longer (`abi::EXEC_REQUEST_WORDS`): the ticket. **Only a ticket is taken**; a process handle is WrongType (`exec::ticket`).
   - It returns a handle to the Prepared, TRANSFER only, for init to send back.
   - Refused (InvalidArgument) unless the requester is running: not prepared, replaced, ending or ended.
 
@@ -45,11 +45,16 @@ J57's third step: an exec's next self, built ahead of time with everything it ne
 
 ## Bugs
 
-None found in this step. j57-2's three races (Track A's review) were fixed on j57-2 before this step, which is stacked on them.
+**A ticket could be forged** (Track A's review of this branch):
+- Cause: init's half took any `Object::Process` as the ticket. A parent could pass its child's handle, or a duplicate of it with TRANSFER, and make init prepare again and again in the child's name. Each time it charged the child's account (peak is old plus new), held that memory, and logged "an exec prepared" as the child. The parent could not exec the result, but it was a denial of service.
+- Fix: a separate object, `ExecTicket`, made only by no-argument PREPARE for the caller itself. Init's half takes nothing else (`kernel64::exec::ticket`), and nothing turns a process handle into a ticket.
+- Proof: the host test `only_a_ticket_names_the_process_to_prepare_for` (a process handle is refused as WrongType).
+
+Otherwise none found in this step. j57-2's three races (Track A's review) were fixed on j57-2 before this step, which is stacked on them.
 
 ## How I checked it
 
-- `cargo test --lib` in `kernel/kernel64` (host): 341 pass. `exec_exit_and_kill_take_turns_by_one_word` now covers Prepared: nothing begins on it until `run`.
+- `cargo test --lib` in `kernel/kernel64` (host): 342 pass. `exec_exit_and_kill_take_turns_by_one_word` now covers Prepared: nothing begins on it until `run`. `only_a_ticket_names_the_process_to_prepare_for` is the forged-ticket refusal.
 - `cargo test` in `kernel/abi`: 62 pass.
 - The kernel checks for x86_64 and AArch64 with no warnings, with empty program stand-ins, removed afterwards.
 - **Not boot-tested yet:** no program calls 85 until libc and init do (j57-5), whose boot test runs prepare, exec, give-up, and a kill while execing.
@@ -72,6 +77,6 @@ None found in this step. j57-2's three races (Track A's review) were fixed on j5
 
 ## Testing note
 
-- `cargo test --lib` in `kernel/kernel64` (host): 341 pass. `cargo test` in `kernel/abi`: 62 pass.
+- `cargo test --lib` in `kernel/kernel64` (host): 342 pass, the forged-ticket refusal among them. `cargo test` in `kernel/abi`: 62 pass.
 - The kernel checks for x86_64 and AArch64 with no warnings.
 - Boot tests: for the night (every spawn and every process end pass through changed code). Call 85 itself is boot-tested from j57-5.
