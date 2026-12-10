@@ -67,9 +67,15 @@ TheTaaJ:
 
 ## Boot tests: for the night
 
-1. `make aarch64-iommu-test` (new): both machines (v2m and ITS) as above.
+1. `make aarch64-iommu-test` (new): both machines (v2m and ITS) as above; the v2m machine logs that its interrupts are not isolated (Limits), the ITS machine does not.
 2. `make aarch64-test`, `aarch64-pci-test`, `aarch64-its-test`: no SMMU there, so one new line, `[iommu] none: devices reach all of memory`, and nothing else changed.
 3. `make iommu64-test` (and its ahci and blk variants): the x86 code is unchanged apart from the removed `cfg`s, with the same results.
+
+## Limits
+
+- **Interrupts on GICv2m are not isolated.** Each domain maps the MSI doorbell one to one, or no MSI would get through. GICv3's ITS isolates devices by DeviceID: the ITS looks the writing device's ID up, so a device can raise only the events it was given. GICv2m has no such isolation. A write of any SPI number to the frame's SETSPI raises that SPI, so on a v2m machine a malicious device can inject any of the frame's interrupts, another driver's included. Its DMA is still confined. The kernel says this once at boot when the SMMU runs with v2m: `[iommu] MSIs through GICv2m: a device can raise any of the frame's interrupts, not only its own (an ITS would tell devices apart)`. Closing the gap would need a frame per device, or an ITS.
+- One SMMU, and only the PCI bus behind it (virtio-mmio devices are behind none). Stage 2, PRI, ATS and stalls are not used.
+- One-to-one mappings must lie below 2^39; a function's own DMA memory above that is refused, and said.
 
 ## Bugs
 
@@ -88,6 +94,6 @@ Host tests and builds, done:
 
 For the night, on this branch as pushed:
 
-1. `make aarch64-iommu-test` (new): the SMMU found and on, NVMe's MSI-X and disk through it, K80's lending, edu's checks, and exactly the two refusals - on GICv2 (v2m) and GICv3 (ITS).
+1. `make aarch64-iommu-test` (new): the SMMU found and on, NVMe's MSI-X and disk through it, K80's lending, edu's checks, and exactly the two refusals - on GICv2 (v2m) and GICv3 (ITS); on v2m the line saying its interrupts are not isolated, and on the ITS machine not.
 2. `make aarch64-test`, `aarch64-pci-test`, `aarch64-its-test`: only the new `[iommu] none` line.
 3. `make iommu64-test` and its ahci and blk variants: unchanged.
