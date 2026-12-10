@@ -1370,6 +1370,18 @@ suspend64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/suspend-test.sh $(ISO64_IMG) $(SUSPEND64_LOG).disk $(SUSPEND64_LOG) $(CURDIR)/tools/fake-ssdt.py
 	@echo "suspend64-test passed"
 
+# The file service holds a suspend until its data is safe (fs-suspend-1,
+# with suspend-3): a file written just before `suspend`, read back after
+# the wake; fs ready - what it held committed, the disk flushed - before
+# the sleep began (tools/fs-suspend/fs-suspend-test.sh).
+FS_SUSPEND64_LOG = $(BUILD_DIR)/fs-suspend64.log
+.PHONY: fs-suspend64-test
+fs-suspend64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(FS_SUSPEND64_LOG).disk)
+	@tools/fs-suspend/fs-suspend-test.sh $(ISO64_IMG) $(FS_SUSPEND64_LOG).disk $(FS_SUSPEND64_LOG)
+	@rm -f $(FS_SUSPEND64_LOG).disk
+	@echo "fs-suspend64-test passed"
+
 # Tracing (K139): `trace` records the kernel's events on every CPU for a
 # span, and shows them (scripts/trace-test.sh).
 TRACE64_LOG = $(BUILD_DIR)/trace64.log

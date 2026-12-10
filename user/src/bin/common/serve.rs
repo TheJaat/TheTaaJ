@@ -309,6 +309,9 @@ struct Service<'a, S: Store> {
     name: &'a str,
     /// Where each request's time goes, if asked (smallfiles-2).
     times: Times,
+    /// The power.watch channel this service holds suspends on, if any
+    /// (fs-suspend-1).
+    power: Option<Handle>,
     /// Whether this group's changes must be on the disk before its
     /// answers go (smallfiles-3): every change but an OPEN that only made
     /// an empty file - and every request on an open file's channel, which
@@ -364,6 +367,8 @@ const ROOM: u64 = 2 << 32;
 const NODE: u64 = 3 << 32;
 /// A watch's channel: its client closed it, or sent on it (watch-sweep-1).
 const WATCH: u64 = 4 << 32;
+/// The power.watch channel: an event from power (fs-suspend-1).
+const POWER: u64 = 5 << 32;
 const KIND: u64 = !0xFFFF_FFFF;
 
 /// The service's port: what closing a stream unbinds it from.
@@ -537,6 +542,14 @@ fn bind(channel: Handle, key: u64) {
 /// commit of one, as before. Many programs at once share commits, and
 /// each costs the disk far less (journal entry 226).
 pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>) -> i64 {
+    serve_with(name, store, requests, look, None)
+}
+
+/// `serve`, holding suspends on `power` - a `taaj::power_watch` channel
+/// it has sent `power_hold` on (fs-suspend-1): before each suspend, what
+/// is held is committed and the device flushed, then Ready
+/// (`fileserver::power`). The file service's, for its disk.
+pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>, power: Option<Handle>) -> i64 {
     let nodes = Nodes::new(store);
     let times = Times::new(store.stat(TIMES_FILE).is_ok());
     let defer = store.stat(DEFER_FILE).is_ok();
@@ -556,6 +569,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
     let mut service = Service {
         name,
         times,
+        power,
         must_commit: false,
         made: false,
         defer,
@@ -591,6 +605,9 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
     bind(requests, REQUESTS);
     if let Some(look) = look {
         bind(look, LOOK);
+    }
+    if let Some(power) = power {
+        bind(power, POWER);
     }
     // What the last process left in the hold (K146), once the port is
     // there to bind them to: its open nodes and watches, served again -
@@ -825,6 +842,8 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         }
         // Room on an input stream: the loop's send_inputs sends.
         ROOM => return Served::Nothing,
+        // Power: a suspend coming, or the wake after one (fs-suspend-1).
+        POWER => return power_events(service),
         // A watch's channel: its client gone, the watch goes now - not
         // at the next change it would hear of (watch-sweep-1).
         WATCH => {
@@ -1223,6 +1242,56 @@ fn closed(channel: Handle) -> bool {
         }
     }
     false
+}
+
+/// Power's side of `fileserver::power`: Ready, on the watch channel.
+struct PowerReady(Handle);
+
+impl fileserver::power::PowerChannel for PowerReady {
+    fn ready(&mut self) {
+        let _ = taaj::power_ready(self.0);
+    }
+}
+
+/// Every event waiting on the power.watch channel (fs-suspend-1). A
+/// suspend coming: what is held committed, the device flushed, Ready -
+/// and how long it took, in the log. The wake: nothing to redo, since
+/// every change answered was on the disk. Power gone: nothing more to
+/// hold for.
+fn power_events<S: Store>(service: &mut Service<S>) -> Served {
+    let Some(channel) = service.power else { return Served::Nothing };
+    let name = service.name;
+    let mut message = [0u8; 256];
+    while matches!(taaj::poll(&[channel]), Ok(Some(_))) {
+        let n = match taaj::receive(channel, &mut message, &mut []) {
+            Ok((n, _)) => n,
+            Err(_) => {
+                println!("[{name}] power is gone: suspends are no longer held");
+                let _ = taaj::port_unbind(port(), POWER);
+                let _ = taaj::close(channel);
+                service.power = None;
+                return Served::Nothing;
+            }
+        };
+        let Some(event) = protocols::power::Event::decode(&message[..n]) else { continue };
+        let start = taaj::monotonic_ns();
+        match fileserver::power::on_event(event.kind, service.store, &mut PowerReady(channel)) {
+            Some(Ok(())) => {
+                let took = taaj::monotonic_ns() - start;
+                println!("[{name}] suspend coming: what was held committed and the disk flushed in {}.{:03} ms; ready", took / 1_000_000, took / 1000 % 1000);
+            }
+            Some(Err(status)) => {
+                println!("[{name}] suspend coming: the disk failed ({}); ready, and ending", status.describe());
+                return Served::Fail(3);
+            }
+            None if event.kind == abi::power::EVENT_WOKE => {
+                println!("[{name}] woke: nothing to redo - every change answered was on the disk");
+            }
+            None => {}
+        }
+    }
+    bind(channel, POWER);
+    Served::Nothing
 }
 
 /// The watches' channels, as `fileserver::watch::Watchers` needs them:

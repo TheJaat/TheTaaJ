@@ -186,7 +186,20 @@ fn main() -> i64 {
                 took / 1_000_000,
                 took / 1000 % 1000
             );
-            serve::serve("fs", &mut store, requests, look)
+            // Each suspend held until what is held is committed and the
+            // disk flushed (fs-suspend-1). No power.watch (an older
+            // system, a test without power): served as before.
+            let power = taaj::power_watch().and_then(|watch| match taaj::power_hold(watch, "fs") {
+                Ok(()) => Some(watch),
+                Err(_) => {
+                    let _ = taaj::close(watch);
+                    None
+                }
+            });
+            if power.is_some() {
+                println!("[fs] holds suspends: what it holds committed and the disk flushed before each");
+            }
+            serve::serve_with("fs", &mut store, requests, look, power)
         }
         None => {
             println!(

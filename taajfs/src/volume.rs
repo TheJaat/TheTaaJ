@@ -807,7 +807,12 @@ impl<D: BlockDevice> Volume<D> {
         (self.sb.root_dir, self.sb.root_check)
     }
 
-    fn flush(&mut self) -> Result<()> {
+    /// What the device holds written goes to the medium: a cache's
+    /// held blocks, then the device's own flush (the block protocol's
+    /// FLUSH). A commit does this already, before and after its
+    /// superblock; public for a service that must be sure before the
+    /// machine sleeps (fs-suspend-1).
+    pub fn flush(&mut self) -> Result<()> {
         Ok(self.device.flush()?)
     }
 

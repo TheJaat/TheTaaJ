@@ -8,6 +8,10 @@ grant crashes read write
 # take back when it is started again (K146). Right after `crashes`.
 grant hold send receive
 uses disk
+# Power's events (fs-suspend-1): it holds each suspend until what it
+# holds is committed and the disk flushed. Without it - an older system,
+# or no power service - it serves as before.
+uses power.watch
 serves files files.out send delegable
 serves files.look files.look.out send delegable
 # The longer patience: it waits on the disk's driver, and must outlast
