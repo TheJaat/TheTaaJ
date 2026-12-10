@@ -72,3 +72,20 @@ Host tests: `tscrate` and `hypervisor`, 10, passed. The kernel builds.
 
 - The longest-gap rule, measured (the night's item 2).
 - Under TCG most windows fail the rules; the CMOS refinement covers that.
+
+## Testing note
+
+Copied from this entry's "Boot tests: for the night" above, so that `docs/testing-notes.md` has it:
+
+The user's rule for the day (2026-12-04): develop only, tests at night. Done before the rule was given, on this branch's state *before* the longest-gap rule:
+
+- `make boot64-test smp64-test` (KVM): passed.
+- `make boot64-test TAAJ_ACCEL=tcg`: passed. Under TCG, 2 to 8 long windows of 8 came clean. The CMOS clock refined the rate from +300 ppm to 2918398033 Hz.
+
+For the night, on this branch as pushed:
+
+1. `make boot64-test smp64-test` and `make boot64-test TAAJ_ACCEL=tcg`. These are the first boots with the longest-gap rule.
+2. **The under-load remeasure:** `tools/boot-timeline.py build/image64.iso --accel kvm --until "[irq] the interrupt controller"`, 10 boots, with one busy loop per host CPU at nice 19. Wanted: every boot's PIT within ±500 ppm of kvmclock, and the "kept" counts. The longest-gap rule should bring tsc-3's +918 down. If it does not, the rule is wrong: set it aside and write why.
+3. The same 10 boots on a quiet host, for the spread.
+
+Host tests: `tscrate` and `hypervisor`, 10, passed. The kernel builds.
