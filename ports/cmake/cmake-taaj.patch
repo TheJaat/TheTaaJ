@@ -1,0 +1,338 @@
+--- a/Source/cmSystemTools.cxx
++++ b/Source/cmSystemTools.cxx
+@@ -116,6 +116,9 @@
+ 
+ #  include <sys/time.h>
+ #endif
++#if defined(__TAAJ__)
++#  include <climits> /* PATH_MAX, for /proc/self/exe */
++#endif
+ 
+ #if defined(_WIN32) &&                                                        \
+   (defined(_MSC_VER) || defined(__WATCOMC__) || defined(__MINGW32__))
+@@ -3165,7 +3168,27 @@
+ void cmSystemTools::FindCMakeResources(char const* argv0)
+ {
+   std::string exe = FindOwnExecutable(argv0);
+-#ifdef CMAKE_BOOTSTRAP
++#if defined(CMAKE_BOOTSTRAP) && defined(__TAAJ__)
++  // TheTaaJ (ports/cmake): this cmake is built as the bootstrap one is,
++  // and installed - "<prefix>/bin/cmake", its files in
++  // "<prefix>" CMAKE_TAAJ_DATA_DIR - so it looks for them as an
++  // installed one does, from where it is: /proc/self/exe.
++  {
++    char self[PATH_MAX + 1];
++    ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);
++    if (length > 0) {
++      self[length] = '\0';
++      exe = self;
++    }
++  }
++  std::string exe_dir = cmSystemTools::GetFilenamePath(exe);
++  std::string prefix = exe_dir;
++  if (cmHasLiteralSuffix(prefix, "/bin")) {
++    prefix.resize(prefix.size() - 4);
++  }
++  cmSystemToolsCMakeRoot = cmStrCat(prefix, CMAKE_TAAJ_DATA_DIR);
++  cmSystemToolsCMakeCommand = exe;
++#elif defined(CMAKE_BOOTSTRAP)
+   // The bootstrap cmake knows its resource locations.
+   cmSystemToolsCMakeRoot = CMAKE_BOOTSTRAP_SOURCE_DIR;
+   cmSystemToolsCMakeCommand = exe;
+--- a/Source/kwsys/ProcessUNIX.c
++++ b/Source/kwsys/ProcessUNIX.c
+@@ -69,6 +69,9 @@
+ #include <sys/wait.h>  /* waitpid */
+ #include <time.h>      /* gettimeofday */
+ #include <unistd.h>    /* pipe, close, fork, execvp, select, _exit */
++#if defined(__TAAJ__)
++#  include <spawn.h> /* posix_spawnp: TheTaaJ has no fork (ports/cmake) */
++#endif
+ 
+ #if defined(__VMS)
+ #  define KWSYSPE_VMS_NONBLOCK , O_NONBLOCK
+@@ -1708,6 +1711,65 @@
+ int decc$set_child_standard_streams(int fd1, int fd2, int fd3);
+ #endif
+ 
++#if defined(__TAAJ__)
++/* TheTaaJ (ports/cmake): no fork. The child is started with posix_spawnp,
++   its file actions doing what the forked child below does before execvp:
++   its standard input, output and error, and a session of its own if
++   asked. A program that cannot be started is an error here, at once, as
++   the error pipe would have said; nothing is left running. (Detached
++   processes, OptionDetach, are started the same way: TheTaaJ's process
++   has no parent that it could outlive.) */
++static int kwsysProcessCreate(kwsysProcess* cp, int prIndex,
++                              kwsysProcessCreateInformation* si)
++{
++  posix_spawn_file_actions_t actions;
++  posix_spawnattr_t attributes;
++  pid_t pid;
++  int err;
++  int fd;
++  int from[3];
++
++  from[0] = si->StdIn;
++  from[1] = si->StdOut;
++  from[2] = si->StdErr;
++  if ((err = posix_spawn_file_actions_init(&actions)) != 0) {
++    errno = err;
++    return 0;
++  }
++  if ((err = posix_spawnattr_init(&attributes)) != 0) {
++    posix_spawn_file_actions_destroy(&actions);
++    errno = err;
++    return 0;
++  }
++  for (fd = 0; fd < 3 && err == 0; ++fd) {
++    if (fd == 0 && from[0] < 0) {
++      err = posix_spawn_file_actions_addclose(&actions, 0);
++    } else if (fd == 0 && from[0] == 0) {
++      continue; /* this process's own input, as the child below keeps it */
++    } else {
++      /* Onto itself too: that clears its close-on-exec. */
++      err = posix_spawn_file_actions_adddup2(&actions, from[fd], fd);
++    }
++  }
++  if (err == 0 && cp->CreateProcessGroup) {
++    err = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID);
++  }
++  if (err == 0) {
++    err = posix_spawnp(&pid, cp->Commands[prIndex][0], &actions, &attributes,
++                       cp->Commands[prIndex], environ);
++  }
++  posix_spawnattr_destroy(&attributes);
++  posix_spawn_file_actions_destroy(&actions);
++  if (err != 0) {
++    strncpy(cp->ErrorMessage, strerror(err), KWSYSPE_PIPE_BUFFER_SIZE);
++    errno = err;
++    return 0;
++  }
++  cp->ForkPIDs[prIndex] = pid;
++  ++cp->CommandsLeft;
++  return 1;
++}
++#else
+ static int kwsysProcessCreate(kwsysProcess* cp, int prIndex,
+                               kwsysProcessCreateInformation* si)
+ {
+@@ -1887,6 +1949,7 @@
+ 
+   return 1;
+ }
++#endif
+ 
+ static void kwsysProcessDestroy(kwsysProcess* cp)
+ {
+--- a/Utilities/cmlibuv/src/uv-common.c
++++ b/Utilities/cmlibuv/src/uv-common.c
+@@ -32,6 +32,10 @@
+ 
+ #if defined(_WIN32)
+ # include <malloc.h> /* malloc */
++#elif defined(__TAAJ__)
++/* TheTaaJ (ports/cmake): no interfaces by name - a zone is ignored, as an
++ * unknown interface is below. */
++# include <sys/un.h> /* AF_UNIX, sockaddr_un */
+ #else
+ # include <net/if.h> /* if_nametoindex */
+ # include <sys/un.h> /* AF_UNIX, sockaddr_un */
+@@ -256,6 +260,8 @@
+     /* NOTE: unknown interface (id=0) is silently ignored */
+ #ifdef _WIN32
+     addr->sin6_scope_id = atoi(zone_index);
++#elif defined(__TAAJ__)
++    addr->sin6_scope_id = 0;
+ #else
+     addr->sin6_scope_id = if_nametoindex(zone_index);
+ #endif
+--- a/Utilities/cmlibuv/src/unix/fs.c
++++ b/Utilities/cmlibuv/src/unix/fs.c
+@@ -88,7 +88,8 @@
+       defined(__MVS__)    || \
+       defined(__NetBSD__) || \
+       defined(__HAIKU__)  || \
+-      defined(__QNX__)
++      defined(__QNX__)    || \
++      defined(__TAAJ__)
+ # include <sys/statvfs.h>
+ #else
+ # include <sys/statfs.h>
+@@ -683,7 +684,8 @@
+     defined(__MVS__)    || \
+     defined(__NetBSD__) || \
+     defined(__HAIKU__)  || \
+-    defined(__QNX__)
++    defined(__QNX__)    || \
++    defined(__TAAJ__)
+   struct statvfs buf;
+ 
+   if (0 != statvfs(req->path, &buf))
+@@ -705,7 +707,8 @@
+     defined(__OpenBSD__)  || \
+     defined(__NetBSD__)   || \
+     defined(__HAIKU__)    || \
+-    defined(__QNX__)
++    defined(__QNX__)      || \
++    defined(__TAAJ__)
+   stat_fs->f_type = 0;  /* f_type is not supported. */
+ #else
+   stat_fs->f_type = buf.f_type;
+--- a/Utilities/cmlibuv/src/unix/pipe.c
++++ b/Utilities/cmlibuv/src/unix/pipe.c
+@@ -287,7 +287,12 @@
+ 
+ 
+ int uv_pipe_getpeername(const uv_pipe_t* handle, char* buffer, size_t* size) {
++#if defined(__TAAJ__)
++  /* TheTaaJ (ports/cmake): its library does not keep a socket's peer. */
++  return UV_ENOTSUP;
++#else
+   return uv__pipe_getsockpeername(handle, getpeername, buffer, size);
++#endif
+ }
+ 
+ 
+--- a/Utilities/cmlibuv/src/unix/process.c
++++ b/Utilities/cmlibuv/src/unix/process.c
+@@ -56,6 +56,29 @@
+ #  define POSIX_SPAWN_SETSID 1024
+ # endif
+ 
++#elif defined(__TAAJ__)
++/* TheTaaJ (ports/cmake): there is no fork. A program is started with
++ * posix_spawn, as macOS's path below starts it - its file actions doing
++ * what the child of a fork would. */
++# define UV_USE_APPLE_POSIX_SPAWN
++# include <spawn.h>
++/* Where a command with no PATH is looked for: the root, then /bin, as
++ * TheTaaJ's own posix_spawnp looks. */
++# define _PATH_DEFPATH "/:/bin"
++/* Descriptors are passed down unless close-on-exec; libuv's own are. */
++# define POSIX_SPAWN_CLOEXEC_DEFAULT 0
++# define posix_spawn_file_actions_addinherit_np uv__taaj_addinherit
++extern char **environ;
++/* A descriptor kept where it is: a dup2 onto itself, which clears its
++ * close-on-exec (POSIX 2024). But not a keyboard as standard input: it
++ * gives its lines to whoever asks for one, and cannot be handed on - the
++ * child gets no standard input then, as every program TheTaaJ starts
++ * that is given none. */
++static int uv__taaj_addinherit(posix_spawn_file_actions_t* actions, int fd) {
++  if (fd == 0 && isatty(0))
++    return 0;
++  return posix_spawn_file_actions_adddup2(actions, fd, fd);
++}
+ #else
+ extern char **environ;
+ #endif
+@@ -210,8 +233,31 @@
+     assert(container->data.stream != NULL);
+     if (container->data.stream->type != UV_NAMED_PIPE)
+       return UV_EINVAL;
++#if defined(__TAAJ__)
++    /* TheTaaJ has no socketpair: a pipe, the way the child uses it -
++     * fds[0] this process's end, fds[1] the child's. */
++    {
++      int ends[2];
++      int err;
++      if ((container->flags & UV_READABLE_PIPE) &&
++          (container->flags & UV_WRITABLE_PIPE))
++        return UV_ENOTSUP;
++      err = uv__make_pipe(ends, 0);
++      if (err)
++        return err;
++      if (container->flags & UV_READABLE_PIPE) {
++        fds[0] = ends[1];
++        fds[1] = ends[0];
++      } else {
++        fds[0] = ends[0];
++        fds[1] = ends[1];
++      }
++      return 0;
++    }
++#else
+     else
+       return uv_socketpair(SOCK_STREAM, 0, fds, 0, 0);
++#endif
+ 
+   case UV_INHERIT_FD:
+   case UV_INHERIT_STREAM:
+@@ -465,13 +511,24 @@
+ 
+ 
+ static void uv__spawn_init_posix_spawn_fncs(void) {
++#if defined(__TAAJ__)
++  posix_spawn_fncs.file_actions.addchdir_np =
++    (int (*)(const posix_spawn_file_actions_t *, const char *))
++    posix_spawn_file_actions_addchdir_np;
++#else
+   /* Try to locate all non-portable functions at runtime */
+   posix_spawn_fncs.file_actions.addchdir_np =
+     dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_addchdir_np");
++#endif
+ }
+ 
+ 
+ static void uv__spawn_init_can_use_setsid(void) {
++#if defined(__TAAJ__)
++  /* Every process is a session of its own: POSIX_SPAWN_SETSID is so. */
++  posix_spawn_can_use_setsid = 1;
++}
++#else
+   int which[] = {CTL_KERN, KERN_OSRELEASE};
+   unsigned major;
+   unsigned minor;
+@@ -489,6 +546,7 @@
+ 
+   posix_spawn_can_use_setsid = (major >= 19);  /* macOS Catalina */
+ }
++#endif
+ 
+ 
+ static void uv__spawn_init_posix_spawn(void) {
+--- a/Utilities/cmlibuv/src/unix/tcp.c
++++ b/Utilities/cmlibuv/src/unix/tcp.c
+@@ -305,10 +305,15 @@
+   if (handle->delayed_error)
+     return handle->delayed_error;
+ 
++#if defined(__TAAJ__)
++  /* TheTaaJ (ports/cmake): its library does not keep a socket's peer. */
++  return UV_ENOTSUP;
++#else
+   return uv__getsockpeername((const uv_handle_t*) handle,
+                              getpeername,
+                              name,
+                              namelen);
++#endif
+ }
+ 
+ 
+--- a/Modules/Platform/TheTaaJ.cmake
++++ b/Modules/Platform/TheTaaJ.cmake
+@@ -0,0 +1,24 @@
++# TheTaaJ (ports/cmake, K263): what CMake needs to know of the system
++# it runs on, when uname says "TheTaaJ".
++#
++# Programs are static ELF files (TheTaaJ has no shared libraries yet:
++# K216), found by name in the root and then /bin - where the system's
++# own are. A compiler's headers are in /include, its libraries in /lib.
++
++set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS FALSE)
++
++set(UNIX 1)
++set(CMAKE_DL_LIBS "")
++
++set(CMAKE_EXECUTABLE_SUFFIX "")
++set(CMAKE_STATIC_LIBRARY_PREFIX "lib")
++set(CMAKE_STATIC_LIBRARY_SUFFIX ".a")
++set(CMAKE_FIND_LIBRARY_PREFIXES "lib")
++set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
++
++# Where find_program, find_library and find_path look by default.
++list(APPEND CMAKE_SYSTEM_PREFIX_PATH /)
++list(APPEND CMAKE_SYSTEM_PROGRAM_PATH / /bin)
++list(APPEND CMAKE_SYSTEM_INCLUDE_PATH /include)
++list(APPEND CMAKE_SYSTEM_LIBRARY_PATH /lib)
++list(APPEND CMAKE_C_IMPLICIT_INCLUDE_DIRECTORIES /include)

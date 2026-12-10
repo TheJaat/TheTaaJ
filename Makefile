@@ -1708,7 +1708,7 @@ FORMAT_RENAMED = -Dvsnprintf=taaj_vsnprintf -Dsnprintf=taaj_snprintf -Dvsprintf=
                  -Dvasprintf=taaj_vasprintf -Dasprintf=taaj_asprintf
 # What unix.c defines, renamed taaj_NAME for its test on the host (its
 # calls to malloc, fprintf and the rest go to the host's).
-UNIX_NAMES = __errno_location basename dirname getopt getopt_long getopt_long_only getloadavg optarg optind opterr optopt environ getenv setenv unsetenv putenv \
+UNIX_NAMES = __errno_location basename dirname getopt getopt_long getopt_long_only getloadavg sendmsg recvmsg socketpair scandir alphasort optarg optind opterr optopt environ getenv setenv unsetenv putenv \
              fnmatch glob globfree popen pclose errno
 # wide.c's functions, renamed for the host (wide_test.c).
 WIDE_RENAMED = $(foreach f,swprintf vswprintf fwprintf vfwprintf wprintf vwprintf wcscoll wcsxfrm wcstol wcstoul wcstoll \
@@ -3001,6 +3001,50 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 ninja boot is not run"
 endif
 
+# CMake 4.2.3 (ports/cmake, K263): the cmake CMake's own bootstrap
+# builds first - configuring projects, writing their Ninja builds,
+# scripts (-P) and -E - from the release, downloaded once into
+# host-tools/, checked by its SHA-256 and changed by
+# ports/cmake/cmake-taaj.patch (no fork: posix_spawn, in libuv and
+# kwsys). tools/build-cmake.sh says how. cmake64-test configures a
+# project with tcc there, builds it with ninja and runs it.
+.PHONY: cmake64 cmake-aarch64 cmake64-test aarch64-cmake-test
+CMAKE_X86_DIR = $(BUILD_DIR)/cmake/x86_64
+CMAKE_A64_DIR = $(BUILD_DIR)/cmake/aarch64
+CMAKE_SRC     = $(BUILD_DIR)/cmake/cmake-4.2.3
+CMAKE64_LOG   = $(BUILD_DIR)/cmake64.log
+CMAKE_A64_LOG = $(BUILD_DIR)/aarch64/cmake.log
+cmake64: cxx64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-cmake.sh x86_64 $(CMAKE_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_CXXFLAGS)" "$(TAAJ_CXX_LDFLAGS)" $(CXX_X86_DIR)/libc++.a $(LIBC_A)
+else
+	@echo "Clang or lld not found: no cmake (sudo apt install clang lld)"
+endif
+
+cmake-aarch64: cxx-aarch64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-cmake.sh aarch64 $(CMAKE_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_CXXFLAGS)" "$(TAAJ_A64_CXX_LDFLAGS)" $(CXX_A64_DIR)/libc++.a $(C_A64_BIN)/libc.a
+else
+	@echo "Clang or lld not found: no cmake for AArch64 (sudo apt install clang lld)"
+endif
+
+cmake64-test: iso64 user64 cprogs64 tcc64 ninja64 cmake64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append SH=$(C_BIN)/sh NINJA=$(NINJA_X86_DIR)/ninja $(KERNEL64_DIR)/scripts/cmake-test.sh x86_64 $(ISO64_IMG) $(CMAKE64_LOG).disk $(CMAKE64_LOG) $(TCC_X86_DIR) $(LIBC_A) $(CMAKE_X86_DIR)/cmake $(CMAKE_SRC)
+	@echo "cmake64-test passed"
+else
+	@echo "FAIL: cmake needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-cmake-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tcc-aarch64 ninja-aarch64 cmake-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(A64_USER_BIN)/append SH=$(C_A64_BIN)/sh NINJA=$(NINJA_A64_DIR)/ninja $(KERNEL64_DIR)/scripts/cmake-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CMAKE_A64_LOG).disk $(CMAKE_A64_LOG) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a $(CMAKE_A64_DIR)/cmake $(CMAKE_SRC)
+	@echo "aarch64-cmake-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cmake boot is not run"
+endif
+
 # make on TheTaaJ: pdpmake builds a program with tcc there, and then
 # only what each change puts out of date (journal entry 078).
 MAKE64_LOG   = $(BUILD_DIR)/make64.log
@@ -3840,6 +3884,8 @@ TEST64_PARTS = \
 	aarch64-nasm-test \
 	ninja64-test \
 	aarch64-ninja-test \
+	cmake64-test \
+	aarch64-cmake-test \
 	git64-test \
 	aarch64-git-test \
 	make64-test \

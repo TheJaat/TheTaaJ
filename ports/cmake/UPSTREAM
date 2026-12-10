@@ -1,0 +1,39 @@
+CMake 4.2.3, the cross-platform build system generator
+(https://cmake.org), by Kitware and CMake's contributors, under the
+OSI-approved BSD 3-Clause License (Copyright.txt in the release; the
+third-party parts it bundles under their own, as their files say).
+
+  from     https://github.com/Kitware/CMake/releases/download/v4.2.3/cmake-4.2.3.tar.gz
+           sha256 7efaccde8c5a6b2968bad6ce0fe60e19b6e10701a12fce948c2bf79bac8a11e9
+           (as the release's cmake-4.2.3-SHA-256.txt beside it says)
+
+Not copied into this repository: the release is 12 MB packed and 157 MB
+unpacked. tools/build-cmake.sh downloads it once into host-tools/,
+checks it, unpacks it into the build directory and applies what is
+here:
+
+  cmake-taaj.patch   TheTaaJ's change to the release (a diff of the
+                     unpacked tree), every part under __TAAJ__:
+    Utilities/cmlibuv/src/unix/process.c
+                     libuv starts a program with posix_spawn - the
+                     path it has for macOS, its file actions doing what
+                     a forked child would - since TheTaaJ has no fork;
+                     a child's pipes are pipes (no socketpair here);
+                     standard input from a keyboard is not handed on
+    Source/kwsys/ProcessUNIX.c
+                     kwsys's processes (exec_program) by posix_spawnp
+    Source/cmSystemTools.cxx
+                     the cmake built here finds its files as an
+                     installed one does: /proc/self/exe's
+                     <prefix>/bin/cmake, <prefix>/share/cmake-4.2
+    Utilities/cmlibuv/src/uv-common.c, unix/fs.c, unix/pipe.c,
+    unix/tcp.c       no interfaces by name (an IPv6 zone is ignored),
+                     statvfs for statfs, no socket peer names
+    Modules/Platform/TheTaaJ.cmake
+                     what CMake knows of TheTaaJ when uname says so:
+                     static programs, /bin, /include, /lib
+
+What is built is the cmake CMake's own bootstrap builds first (its own
+sources, kwsys, a small libuv, librhash, jsoncpp; the Ninja generator):
+it configures projects, writes their builds, runs scripts (-P) and -E.
+Not built: curl, the archive libraries, ctest, cpack, the full libuv.

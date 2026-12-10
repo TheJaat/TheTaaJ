@@ -49,6 +49,15 @@ DIR *fdopendir(int fd);
  * for, closed by closedir). */
 int dirfd(DIR *dir);
 
+/* scandir(path, &list, keep, order): every entry of the directory that
+ * keep (if not null) says yes to, each copied into memory of its own,
+ * in a list made with malloc, sorted by order (if not null; alphasort:
+ * by name, strcmp's order - the C locale's, the only one). How many, or
+ * -1 with errno; the caller frees each entry, then the list. */
+int scandir(const char *path, struct dirent ***list, int (*keep)(const struct dirent *),
+            int (*order)(const struct dirent **, const struct dirent **));
+int alphasort(const struct dirent **a, const struct dirent **b);
+
 #ifdef __cplusplus
 }
 #endif

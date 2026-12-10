@@ -1625,6 +1625,58 @@ static void unlinking_links(void)
     check(rmdir("clibdir") == 0 && unlink("clibkept") == 0, "the directory and the file are gone again");
 }
 
+/* What CMake's libuv asked of the library (K263, cmake-1): getrusage;
+ * the socket message types and their CMSG macros, as Linux lays them
+ * out; sendmsg's refusal of control data, and socketpair's two. */
+static void for_cmake(void)
+{
+    struct rusage before, after;
+    check(getrusage(RUSAGE_SELF, &before) == 0, "getrusage RUSAGE_SELF");
+    volatile unsigned long spin = 0;
+    clock_t start = clock();
+    while (clock() - start < CLOCKS_PER_SEC / 20)
+        spin++;
+    check(getrusage(RUSAGE_SELF, &after) == 0, "getrusage again");
+    long used = (after.ru_utime.tv_sec - before.ru_utime.tv_sec) * 1000000L + (after.ru_utime.tv_usec - before.ru_utime.tv_usec);
+    check(used >= 40000 && after.ru_utime.tv_usec < 1000000, "getrusage: ru_utime grew by the 50 ms the processor spent");
+    check(after.ru_stime.tv_sec == 0 && after.ru_stime.tv_usec == 0 && after.ru_maxrss == 0, "getrusage: ru_stime and the counts 0");
+    struct rusage children;
+    memset(&children, 0xff, sizeof children);
+    check(getrusage(RUSAGE_CHILDREN, &children) == 0 && children.ru_utime.tv_sec == 0 && children.ru_utime.tv_usec == 0
+              && children.ru_nivcsw == 0, "getrusage RUSAGE_CHILDREN: all 0");
+    errno = 0;
+    check(getrusage(7, &children) == -1 && errno == EINVAL, "getrusage of something else: EINVAL");
+
+    check(CMSG_LEN(sizeof(int)) == 20 && CMSG_SPACE(sizeof(int)) == 24 && CMSG_SPACE(3 * sizeof(int)) == 32,
+          "CMSG_LEN and CMSG_SPACE as on Linux");
+    union {
+        struct cmsghdr header;
+        char room[CMSG_SPACE(sizeof(int)) * 2];
+    } control;
+    memset(&control, 0, sizeof control);
+    struct msghdr message = {0};
+    check(CMSG_FIRSTHDR(&message) == NULL, "CMSG_FIRSTHDR of no control data: NULL");
+    message.msg_control = control.room;
+    message.msg_controllen = sizeof control.room;
+    struct cmsghdr *first = CMSG_FIRSTHDR(&message);
+    first->cmsg_len = CMSG_LEN(sizeof(int));
+    first->cmsg_level = SOL_SOCKET;
+    first->cmsg_type = SCM_RIGHTS;
+    struct cmsghdr *second = CMSG_NXTHDR(&message, first);
+    check(first == (struct cmsghdr *)control.room && (char *)second == control.room + CMSG_SPACE(sizeof(int)),
+          "CMSG_NXTHDR: the next header, aligned");
+    check((char *)CMSG_DATA(first) == control.room + sizeof(struct cmsghdr), "CMSG_DATA: just after the header");
+    second->cmsg_len = CMSG_LEN(sizeof(int));
+    check(CMSG_NXTHDR(&message, second) == NULL, "CMSG_NXTHDR after the last: NULL");
+    errno = 0;
+    check(sendmsg(-1, &message, 0) == -1 && errno == EOPNOTSUPP, "sendmsg with control data: EOPNOTSUPP");
+    int pair[2];
+    errno = 0;
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1 && errno == EAFNOSUPPORT, "socketpair AF_UNIX: EAFNOSUPPORT");
+    errno = 0;
+    check(socketpair(AF_INET, SOCK_DGRAM, 0, pair) == -1 && errno == EOPNOTSUPP, "socketpair AF_INET: EOPNOTSUPP");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "smash") == 0) {
@@ -1655,6 +1707,7 @@ int main(int argc, char **argv)
     zones();
     for_rust_std();
     for_python();
+    for_cmake();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else
