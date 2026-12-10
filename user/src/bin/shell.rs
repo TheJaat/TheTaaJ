@@ -2554,6 +2554,13 @@ impl sh::System for Keyboard<'_> {
     }
 
     fn capture(&mut self, command: &sh::Command) -> (String, i32) {
+        let (bytes, status) = self.shell.capture(command);
+        (String::from_utf8_lossy(&bytes).into_owned(), status)
+    }
+
+    /// `$(COMMAND)` as the bytes it wrote (sh-fixes-2): `$(printf
+    /// '\377')` keeps its byte. The shell's kept output is bytes already.
+    fn capture_bytes(&mut self, command: &sh::Command) -> (Vec<u8>, i32) {
         self.shell.capture(command)
     }
 
@@ -2577,9 +2584,16 @@ impl sh::System for Keyboard<'_> {
     /// error - a builtin's complaint, the language's own - is for the
     /// user, wherever the output went, as the shell's own messages are.
     fn write(&mut self, fd: u32, text: &str) {
+        self.write_bytes(fd, text.as_bytes());
+    }
+
+    /// The same, for bytes that need not be text (sh-fixes-1): `printf
+    /// '\303'` writes its one byte, not U+FFFD - the terminal or file
+    /// gets what was asked for, as `write` gives bytes anyway.
+    fn write_bytes(&mut self, fd: u32, bytes: &[u8]) {
         match fd {
-            2 => self.shell.tell(text.as_bytes()),
-            _ => self.shell.write(text.as_bytes()),
+            2 => self.shell.tell(bytes),
+            _ => self.shell.write(bytes),
         }
     }
 
@@ -2849,8 +2863,9 @@ impl Shell {
 
     /// `$(COMMAND)`: what it printed, and its status. Its output is kept
     /// in memory, as an own command's first in a pipeline is - up to
-    /// KEPT_MAX, and said if there was more.
-    fn capture(&self, command: &sh::Command) -> (String, i32) {
+    /// KEPT_MAX, and said if there was more. As bytes: text or not is
+    /// for the caller (`Keyboard::capture`, `capture_bytes`).
+    fn capture(&self, command: &sh::Command) -> (Vec<u8>, i32) {
         let previous = self.redirection.replace(Redirection { output: Some(Sink::Memory), ..Redirection::default() });
         let status = match &command.shell {
             Some(copy) => self.run_copy(copy, &command.words, &command.environment),
@@ -2860,7 +2875,7 @@ impl Shell {
         if done.overflowed {
             tell!(self, "$(...): more than {} KiB of output; the rest was dropped\n", KEPT_MAX / 1024);
         }
-        (String::from_utf8_lossy(&done.kept).into_owned(), status)
+        (done.kept, status)
     }
 
     /// The paths that match a wildcard (sh::glob), from the directories
