@@ -67,6 +67,42 @@ pub fn dma(handle: Handle, pages: u64) -> Result<(Handle, u64), Error> {
     Ok((memory, physical))
 }
 
+/// Tells the kernel where the device's pin arrives (K14): `route` as
+/// abi::device::route made it, from the power service's answer. Once,
+/// before anyone asks for its interrupt; again: AccessDenied.
+pub fn route(handle: Handle, route: u64) -> Result<(), Error> {
+    device(handle, op::ROUTE, route, 0).map(|_| ())
+}
+
+/// The pin (1-4: INTA#-INTD#) of a PCI function that has neither MSI-X
+/// nor MSI (K14) - its only interrupt then - or None: it has one of
+/// them, or no pin. Read from its configuration space: the status
+/// register's capabilities bit, then the list from offset 0x34.
+pub fn wired_only_pin(handle: Handle) -> Option<u8> {
+    const STATUS: u64 = 0x06;
+    const STATUS_CAPABILITIES: u64 = 1 << 4;
+    const CAPABILITIES: u64 = 0x34;
+    const MSI: u64 = 0x05;
+    const MSIX: u64 = 0x11;
+    const INTERRUPT_PIN: u64 = 0x3D;
+    if config_read(handle, STATUS, 2).ok()? & STATUS_CAPABILITIES != 0 {
+        let mut at = config_read(handle, CAPABILITIES, 1).ok()? & !3;
+        // A list that loops (broken hardware) ends after as many
+        // entries as the 192 bytes past the header can hold.
+        for _ in 0..48 {
+            if at < 0x40 {
+                break;
+            }
+            if matches!(config_read(handle, at, 1).ok()?, MSI | MSIX) {
+                return None;
+            }
+            at = config_read(handle, at + 1, 1).ok()? & !3;
+        }
+    }
+    let pin = config_read(handle, INTERRUPT_PIN, 1).ok()? as u8;
+    (1..=4).contains(&pin).then_some(pin)
+}
+
 /// Whether the device's DMA sees the CPUs' caches (K164). If not, its
 /// driver makes its DMA memory agree with them around each transfer
 /// (`dma_sync`, or `sync_through` and `sync_physical`). A kernel that

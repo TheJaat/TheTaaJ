@@ -137,6 +137,55 @@ enum Device {
     Mmio(MmioDeviceInfo),
 }
 
+/// Asks power where PCI function `info`'s pin `pin` (1-4) arrives, and
+/// tells the kernel (K14), before `driver` starts: `driver` then gets
+/// the pin as its interrupt (abi::device::WIRED). No answer, or none
+/// in time, and the kernel is told nothing: the driver's WIRED is
+/// NotFound, as before routing.
+fn route_pin(power: Handle, driver: &str, info: &PciDeviceInfo, device: Handle, pin: u8) {
+    let (bus, slot, function) = (info.bus, info.device, info.function);
+    let pin_name = (b'A' + pin - 1) as char;
+    if taaj::send(power, &[abi::power::ROUTE, bus, slot, pin - 1], &[]).is_err() {
+        println!("[init] {driver}: could not ask power where {bus:02x}:{slot:02x}.{function}'s INT{pin_name}# arrives");
+        return;
+    }
+    // Power answers once its firmware's AML is loaded: a second or two
+    // under emulation, so 10 s.
+    let deadline = taaj::ticks() + 10 * abi::TICKS_PER_SECOND;
+    let mut answer = [0u8; 128];
+    loop {
+        if !matches!(taaj::object_wait_until(&[power], deadline), Ok(Some(_))) {
+            println!("[init] {driver}: power did not say in time where {bus:02x}:{slot:02x}.{function}'s INT{pin_name}# arrives");
+            return;
+        }
+        let Ok((n, _)) = taaj::receive(power, &mut answer, &mut []) else { return };
+        match n {
+            8 => {
+                let mut route = [0u8; 8];
+                route.copy_from_slice(&answer[..8]);
+                let route = u64::from_le_bytes(route);
+                match taaj::device::route(device, route) {
+                    Ok(()) => println!("[init] {driver}: {bus:02x}:{slot:02x}.{function} has no MSI: INT{pin_name}# arrives at GSI {}", route & u64::from(u32::MAX)),
+                    Err(error) => println!("[init] {driver}: the kernel refused {bus:02x}:{slot:02x}.{function}'s route: {error:?}"),
+                }
+                return;
+            }
+            0 => {
+                println!("[init] {driver}: {bus:02x}:{slot:02x}.{function} has no MSI, and the firmware does not say where INT{pin_name}# arrives");
+                return;
+            }
+            // Power's one unasked word: the button (K15). Pressed in
+            // these few moments before supervising begins, it is not
+            // acted on - said, so that it is pressed again.
+            1 if answer[0] == abi::power::BUTTON => println!("[init] the power button was pressed while starting: press it again"),
+            _ => {
+                println!("[init] {driver}: power's answer about {bus:02x}:{slot:02x}.{function} was not a route ({n} bytes)");
+                return;
+            }
+        }
+    }
+}
+
 /// DMA memory for the device a handle names, as much as `driver` gets:
 /// the memory's handle, its physical address and its size. Kept by
 /// init, so that a restarted driver is given the same memory, and the
@@ -1656,6 +1705,33 @@ fn main() -> i64 {
     // An init started again (K147) adopts each service still running -
     // its process kept by the init before - and starts the rest.
     let mut adopted = alloc::vec::Vec::new();
+    // K14: a driver whose PCI device has neither MSI-X nor MSI has only
+    // its pin, and where a pin arrives is the firmware's (_PRT), which
+    // power reads - and power starts last. So such a driver is held
+    // back until power has answered and the kernel been told
+    // (abi::device::ROUTE). Not when init starts again: the first init
+    // told the kernel, which keeps it.
+    let pci_of = |held: Option<(Device, [Handle; 3], usize)>| match held {
+        Some((Device::Pci(info), [handle, ..], _)) => Some((info, handle)),
+        _ => None,
+    };
+    let held_back: alloc::vec::Vec<(&str, PciDeviceInfo, Handle, u8)> = [
+        (disk_driver, pci_of(disk)),
+        (card_driver, pci_of(card)),
+        ("card2", pci_of(card2)),
+        ("usb", usb_controller.map(|(info, [handle, ..], _)| (info, handle))),
+    ]
+    .into_iter()
+    .filter(|_| !recovering)
+    .filter_map(|(name, held)| held.and_then(|(info, handle)| taaj::device::wired_only_pin(handle).map(|pin| (name, info, handle, pin))))
+    .collect();
+    let start = |service: &mut Service| match launch(service) {
+        Ok(process) => service.process = process,
+        Err(error) => {
+            println!("[init] could not start {}: {error:?}", service.name);
+            service.given_up = true;
+        }
+    };
     for service in services.iter_mut().filter(|s| !s.given_up) {
         if recovering {
             if let Some(process) = keeper.running(&alloc::format!("process.{}", service.name)) {
@@ -1664,12 +1740,18 @@ fn main() -> i64 {
                 continue;
             }
         }
-        match launch(service) {
-            Ok(process) => service.process = process,
-            Err(error) => {
-                println!("[init] could not start {}: {error:?}", service.name);
-                service.given_up = true;
-            }
+        if held_back.iter().any(|&(name, ..)| name == service.name) {
+            continue;
+        }
+        start(service);
+    }
+    let power_runs = services.iter().any(|s| s.name == "power" && !s.given_up);
+    for &(name, info, handle, pin) in &held_back {
+        if power_runs {
+            route_pin(power_ask, name, &info, handle, pin);
+        }
+        for service in services.iter_mut().filter(|s| s.name == name && !s.given_up && s.process == 0) {
+            start(service);
         }
     }
     // One line, written at once: other services are already printing.
