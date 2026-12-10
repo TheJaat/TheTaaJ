@@ -113,8 +113,12 @@ On the host (`imaged-link-test --ignored --nocapture`), with the host loaded by 
 - **The very first link with a library** pays its check once: 3.2 ms for libc.so. That is the price of never linking bytes other than those signed.
 
 **Spawn time, static against a prepared image:**
-- **In the kernel, a prepared image is a static PIE.** The loader copies its segments and writes its RELATIVE relocations. But a dynamic program's image holds all of libc.so: 1.18 MB to copy for chello, against 122 KB for the static chello. **The image is copied at every start, so a dynamic chello starts slower than a static one, cache or not.** TheTaaJ's numbers come tonight: `imaged64-test`'s `timed` part prints libc's `spawn times:` for chello and dchello, twice each.
-- **The win that is left** is not copying at all. The kernel could map the sealed image's read-only pages (text and constants, about 1 MB of libc.so) into the new process, shared, instead of copying them. A sealed object can never change, so sharing its pages is safe. That is a kernel change to the loader (K212's step 4 and K216's §4), and the next item, not done here. Until it is, the system's own programs stay static (§5: static is the default until measurement says otherwise).
+- **In the kernel, a prepared image is a static PIE, loaded from a sealed object.** *(Corrected the same day, in spawn-4: the first version of this paragraph said the kernel copies the whole image at every start. It does not.)* `process::load_sealed` already maps a sealed object's whole, unrelocated pages as the object's own frames: read-only ones shared (J29), writable ones shared until written (K87).
+  - Of dchello's image on x86_64, 278 pages are shared, 9 are copied (22 KB: the pages libc.so's relocations land in, and the partial ones), and 37 pages of .bss were zeroed at each start.
+  - The static chello shares 28 pages, copies 1, and zeroes 3.
+  - So what a dynamic start adds in the kernel is mapping 250 more pages and zeroing 33 more. `spawn-4` leaves .bss for the first touch.
+  - TheTaaJ's numbers come tonight: `imaged64-test`'s `timed` part prints libc's `spawn times:` for chello and dchello, twice each.
+- **What is not shared yet** is libc.so *between different programs*: each program's image is its own sealed object, with its own copy of libc.so's pages. Sharing those would need an image made of several objects, the program's and libc.so's own file. That is for later (§4).
 - **K212's condition:** the linking, the cache and libc.so are all in user space (imaged, packagefs's attribute, the build); the kernel gained nothing.
 
 **A disk cache?** Not now.
@@ -145,7 +149,7 @@ Every shared object TheTaaJ ships is linked with `user.ld`'s rules and the same 
 
 ## Not done
 
-- **Mapping a sealed image's read-only pages instead of copying them** (the kernel's loader): without it, a dynamic program starts slower than a static one.
+- **libc.so's pages shared between different programs:** an image made of several sealed objects (§4).
 - **A disk cache of images:** not worth it yet (the numbers above).
 - **The system's packages ship no libc.so yet.** It is in imaged-test's own package. Adding it to the base package (pkgtool's `programs`) waits for the first point above.
 - **C++ with libc.so** (`libc++` as a shared library), and tcc and clang on TheTaaJ linking against it.

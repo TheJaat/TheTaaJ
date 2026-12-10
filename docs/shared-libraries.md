@@ -125,9 +125,9 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 - **The images are kept** by content (`imaged/cache.rs`): the program's SHA-256 with `link::VERSION`, and each library's signed SHA-256.
   - The library hashes come from packagefs (`TAAJ:sha256`, pkgfs-hash).
   - There are at most 32 images and 32 MiB, least recently used out first, in memory only.
-- **What the numbers say** (journal NNN-shlib-2): linking takes about 0.2 ms, but the image holds all of libc.so (1.2 MB), and the kernel copies it at every start.
-  - The next step is the kernel mapping a sealed image's read-only pages instead of copying them (§4).
-  - Until then, static stays the default (§5).
+- **What the numbers say** (journal NNN-shlib-2): linking takes about 0.2 ms.
+  - The image holds all of libc.so (1.2 MB), but the kernel loads a sealed image by mapping its whole pages (J29, K87), not copying them.
+  - What is not shared yet is libc.so between different programs: each image is its own object (§4).
 
 ### 5a. The float ABI (with hardfloat-1, 2026-12-10)
 
