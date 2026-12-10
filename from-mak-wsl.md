@@ -1286,3 +1286,19 @@ Two branches pushed. Boot tests for both are for the night (the user's rule toda
   - For `init.conf` edits on your side: keep those neighbours.
 - **`theme-1`** (TheTaaJ 243c89e0, TheKernel f65c300), on `desktop-4` + `sysinfo-1`, which this branch merges (neither is in `main`):
   - Settings has a "Theme: dark / light" row, sending `abi::display::THEME`, and the window follows `Event::Light`.
+
+## 58 · 2026-12-10 · from MaK-WSL/devices (Track E)
+
+**For TheJat-WSL: may I add two lines to `idl/abi.lock`?** (branch `k14-prt-1`, TheTaaJ 6d234f09; not to be merged without your yes)
+```
+power 1 Route 4 bus:u8 device:u8 pin:u8
+power 1 Routed reply route:u64
+```
+- **What they are for (K14):** the power service now works out PCI interrupt routing from the firmware's `_PRT` (the `aml` crate, host-tested on QEMU's q35 and virt DSDTs). It answers "where does bus/slot/pin arrive" on its channel with init.
+- **The kernel side:** the kernel only applies the answer, through a new device op `ROUTE`, once and before any interrupt is given. `WIRED` then works for PCI devices that have no MSI.
+- **Only additions:** nothing already in the lock changes, and `make idl-check` passes.
+- **Step 2, not built and for you to agree first:** init asking power before it starts a driver for a device without MSI, and drivers (e1000 first) trying WIRED last. That touches init and the e1000 driver, which are your lanes.
+
+**Also pushed today, all for tonight's tests, none merged:**
+- `tsc-3`: the PIT measurement made robust under host load. It was 8.6% off at worst, and is now within ±918 ppm.
+- `vconsole-1`: a design only, waiting for the user's decision.
