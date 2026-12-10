@@ -1,4 +1,4 @@
-# A program's .bss is filled when first touched, not at every start; a start's page plan in one place, tested on the host (spawn-4, K212)
+# A program's .bss is charged at load but filled when first touched, not zeroed at every start; a start's page plan in one place, tested on the host (spawn-4, K212)
 
 *Journal entry #NNN · MaK-WSL/sched, 2026-12-10. On `shlib-2` (its imaged test gives the numbers before and after): merge after it.*
 
@@ -47,13 +47,15 @@ AArch64's static programs are the same to within a page: chello 28/1/3, clib 147
   `process::load_from` follows it. The rules for sharing are unchanged; they are only in one place now, and tested on the host.
 - **.bss is filled when first touched.** A page of a writable segment with nothing of the file in it and no relocation in it is `Zero`.
   - The loader leaves it out of the tables and records its range in `Process::zero_fill`.
-  - `fill` (the fault path) treats those ranges as the stack's: a read maps the shared zero page (K92); a write gets a zeroed frame of its own, charged then (`written_at_last`, or a fresh frame).
+  - **It is charged at load, all of it** (`elf::Image::charge_later`, the coordinator's rule): a program over its limit is refused at load, as before, never ended mid-run by a touch of its own .bss. Only the frame and the zeroing move to the first touch.
+  - `fill` (the fault path) treats those ranges as the stack's, without charging again: a read maps the shared zero page (K92); a write gets a zeroed frame of its own (`written_at_last`, or a fresh frame).
+  - **If the machine has no free frame at that touch**, it is handled as stack growth is today: the fault is `NoMemory`, and the program is ended with "killed: out of memory - the machine has none left" (`out_of_memory`). The limit cannot be the reason; only the machine running out can, as for any page of the stack or of reserved memory.
   - The kernel's own copies into the process (`with_user_pages`, `copy_between`) go through `fill`, as for the stack, so a message received into .bss works as before.
   - Read-only memory past the file's bytes is still zeroed at the start: nothing could fill it later.
   - A page with a relocation in it is still filled at the start, even past the file's bytes (only a hostile file has one there).
 - **The debugger** (`Process::debug_memory`) used to fail on a page never touched ("pages it never touched are not there"). Now:
   - a read of untouched .bss or stack gives zeroes;
-  - a write gives the page a zeroed frame of its own (`zeroed_page`), as the program's own write would.
+  - a write gives the page a zeroed frame of its own (`zeroed_page`), as the program's own write would - not charged again for .bss.
 
   Before this branch, .bss was always there, so reading a global variable never failed.
 
@@ -66,8 +68,10 @@ AArch64's static programs are the same to within a page: chello 28/1/3, clib 147
 | clib | 40 | 1 |
 | dclib | 47 | 9 |
 
-- **Memory** is now counted as .bss is used, not as the program is loaded.
-  - A program whose .bss is over its limit no longer fails at load. It is ended at the touch that goes over, as with the stack.
+- **Memory is counted as before:** the whole .bss at load, and a program over its limit is refused at load. What changes is when the machine's frames are taken.
+  - **Risks:**
+    - A program's .bss frames are taken when it first touches them. On a machine out of frames altogether, that touch ends the program ("the machine has none left") where the start would have failed before. That was already true of its stack and its reserved memory, and never of its limit.
+    - `memory_used` reports the charge, so programs that measure it (pages, bigmem, heapcheck) see what they saw before.
   - The machine-wide `elf::MEMORY_MAX` check is unchanged.
 - **A dynamic program's start in the kernel** now differs from a static one only in the pages mapped (278 against 28 for chello, each a table entry) and 8 more pages copied, the ones libc.so's relocations land in.
 
@@ -83,7 +87,7 @@ AArch64's static programs are the same to within a page: chello 28/1/3, clib 147
 | Goal | Kept? How |
 |---|---|
 | Fast | Fewer pages zeroed at every start (46 to 9 for dchello, 40 to 1 for clib); nothing added to the fault path but a range check |
-| Safe | .bss gets the stack's rules: zero page to read, a zeroed frame to write, charged; W^X unchanged (.bss is never executable); a hostile file's relocation in .bss still filled at load |
+| Safe | .bss charged at load, so the limit is met at load, never mid-run; then the stack's rules: zero page to read, a zeroed frame to write; W^X unchanged (.bss is never executable); a hostile file's relocation in .bss still filled at load |
 | Microkernel | No new path, no new call: the loader and the fault path the stack already uses |
 | Portable | Both CPUs: the plan is in elf.rs, the filling in process.rs, neither per CPU |
 
@@ -95,23 +99,24 @@ AArch64's static programs are the same to within a page: chello 28/1/3, clib 147
 ## Testing note
 
 Host tests in the day (boot tests run at night):
-- `cargo test --lib` (kernel64, the host's triple), `elf::`: 21 passed, 5 of them new:
+- `cargo test --lib` (kernel64, the host's triple), `elf::`: 22 passed, 6 of them new:
   - code is the file's own pages;
   - a segment starting inside a page shares the file's page, and one whose offset does not agree is copied;
   - .bss is left for the first touch;
   - a page with relocations is a copy, even in .bss;
-  - read-only memory past the file is never left for later.
+  - read-only memory past the file is never left for later;
+  - **.bss over the limit is refused at load:** with room for the pages filled at load and the seven left, it is taken; one page short, it is refused and nothing is charged for the .bss.
 
   `start_cost` (ignored) is the measurement above:
   ```
   TAAJ_ELF_FILES="build/c/chello ..." cargo test --lib --target x86_64-unknown-linux-gnu elf::tests::start_cost -- --ignored --nocapture
   ```
-- `cargo check` of the kernel: clean.
+- `cargo check` of the kernel for x86_64 and AArch64: clean.
 
 **Boot tests: for the night**, on this branch:
 - **`imaged64-test` and `aarch64-imaged-test`:** the `imaged-test:` lines of the `timed` part, libc's `spawn times:` for chello and dchello twice each. Compare them with the same lines from `shlib-2`'s run (before).
 - **Every program's .bss is now filled when first touched:**
   - `boot64-test` and `aarch64-test` (their self-tests and C programs);
-  - `pages64-test` and `aarch64-pages-test`, `bigmem64-test` and `aarch64-bigmem-test` (they count `memory_used` around their own steps);
+  - `pages64-test` and `aarch64-pages-test`, `bigmem64-test` and `aarch64-bigmem-test` (they count `memory_used` around their own steps: unchanged, since .bss is charged at load);
   - `threads64-test`, `cxx64-test`, `clang64-test`.
 - **The debugger** reading and writing untouched .bss: `debug64-test`, `gdb64-test`.
