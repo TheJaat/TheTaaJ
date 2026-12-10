@@ -884,6 +884,10 @@ A PC idles in its shallowest state with `hlt`. Deeper states (C2, C3, ...) save 
 - **Never waiting on a writer.** The loop reads the table with `try_read`, which gives up if the power service is writing it. A masked CPU spinning on a preempted writer could wait as long as that writer did. It then halts, and reads again next time.
 - `mwait` runs with interrupts masked and ECX bit 0, so a masked interrupt ends it. Like AArch64's `wfi`, it is taken when the loop unmasks. With no table, under TCG (no MONITOR), and on AArch64, nothing changes.
 
+#### Work ahead: frames zeroed while idle (spawn-6, K212)
+
+Before the masked part, after the debug log's queue, the idle loop does work ahead (`IdleCpu::work_ahead`). It zeroes one frame per step into a small per-CPU pool (`kernel64::memory::ahead`, 32 frames), filled only while memory is plentiful. A page fault on that CPU then takes a ready frame (`mm::zeroed_program_frame`). Between steps interrupts are on, so a woken thread waits for one frame's zeroing at most (about 0.4 µs). The gain for small programs is small (journal NNN-spawn-6 has the numbers), and the night's `zeroed ahead` self-test line measures it.
+
 ### Why this way
 
 From entries 047, 181 and 252:
