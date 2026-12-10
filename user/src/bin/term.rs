@@ -1196,6 +1196,14 @@ const KEPT_GRID: usize = (core::mem::size_of::<Grid>() + 63) & !63;
 const KEPT_HEADER: usize = 256;
 const KEPT_SLOTS: usize = PANES_MAX - 1;
 const _: () = assert!(abi::display::KEPT_SIZE as usize - KEPT_GRID >= KEPT_HEADER + KEPT_SLOTS * 64 * 1024);
+/// Room left over in init's kept memory (term-24): at least this much
+/// must stay free after the first grid, the header and the slots, so that
+/// a grid that grows past it fails the build, here, and not a boot -
+/// with time to decide (a bigger KEPT_SIZE, smaller slots) before the
+/// room is gone. With term-24 (a grid of 1,543,680 bytes, 3 slots of
+/// 64 KiB) about 348 KiB is free; 64 KiB must stay.
+const KEPT_MARGIN: usize = 64 * 1024;
+const _: () = assert!(abi::display::KEPT_SIZE as usize >= KEPT_GRID + KEPT_HEADER + KEPT_SLOTS * 64 * 1024 + KEPT_MARGIN, "the kept terminal layout leaves less than KEPT_MARGIN of init's kept memory free");
 /// Says the header and the slots are whole (and, "2", written after
 /// term-7's bigger grid: before, they began 16 KiB nearer): cleared while they are
 /// written, so a crash in the middle leaves nothing to trust, not half.

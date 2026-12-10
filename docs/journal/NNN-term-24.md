@@ -36,7 +36,10 @@ The danger it answers: the text of an OSC 8 link is the program's to choose and 
   - `ESC c` ends it.
   - So does a crash (`adopt`): the links kept are kept.
   - `reset` forgets them all.
-- **`LAYOUT` 0x5447_0008.** The grid is 1,543,656 bytes, within init's kept 2 MiB with the other panes' slots (the compile-time check passes).
+- **`LAYOUT` 0x5447_0008.** The grid is 1,543,656 bytes.
+- **Init's kept memory** (2 MiB) holds the first pane's grid (rounded to 1,543,680), a 256-byte header, and 3 slots of 64 KiB for the other panes (`PANES_MAX` is 4). That leaves **356,608 bytes (about 348 KiB) free**.
+  - A new compile-time check, `KEPT_MARGIN`, the coordinator's guard: at least 64 KiB must stay free. A grid that grows past that fails the build, not a boot.
+  - Checked: with a 400 KiB margin the build fails with the check's message.
 
 ### gui::terminal
 
@@ -85,7 +88,7 @@ The danger it answers: the text of an OSC 8 link is the program's to choose and 
 
 - Merge after `term-23`. TheKernel: `term-24` (gui-test), on term-23's kernel.
 - `LAYOUT` goes to 8: term-19 to term-24 in one night cost one blank kept screen.
-- The grid grows by 33 KiB (64 entries of 524 bytes). About 90 KiB of init's kept 2 MiB is left over.
+- The grid grows by 33 KiB (64 entries of 524 bytes). Of init's kept 2 MiB, about 348 KiB is left. My earlier "90 KiB" counted 8 panes; `PANES_MAX` is 4. `KEPT_MARGIN` (64 KiB) now fails the build before the room runs out.
 
 ## Testing note
 
@@ -96,7 +99,7 @@ The danger it answers: the text of an OSC 8 link is the program's to choose and 
 - `cargo test` in `gui/`: 189. New tests:
   - `only_a_path_is_a_link_to_open`;
   - `a_link_opens_on_the_second_ctrl_click_only`.
-- `term` built for x86_64 and AArch64, with no warnings.
+- `term` built for x86_64 and AArch64, with no warnings. `KEPT_MARGIN`'s check fails the build when the margin is set beyond the room (checked with 400 KiB).
 - **Boot check, run on the next test night** (`gui-test`'s third boot): `cat osc8`, a link with `file:///docs/hidden-address`, then `cat osc7`, whose log line it waits for. The log must never hold `hidden-address`.
 - **Not boot-tested:** the Ctrl+click and the bar. gui-test has no Ctrl+click on a pane's text; the host tests are the proof.
 - Boot tests: for the night.
