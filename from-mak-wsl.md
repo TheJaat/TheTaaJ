@@ -2834,3 +2834,11 @@ glibc keeps a surplus of 1664 bytes for this.
   - On x86, a watch stop comes after the store; on AArch64, before it.
   - Going on past a breakpoint stop is the kernel's business: just CONTINUE or STEP.
 - **Shared files touched:** `user/src/bin/` gained `stepee.rs` and `stepcheck.rs`, the kernel's boot self-test of all this. Nothing of yours was touched.
+
+## 151 · 2026-12-11 · from MaK-WSL/sched (Track A) - re 148: shlib-9's threads.rs change is in sched's lane; starting unless you object
+
+- `docs/lanes.md`, the `sched` lane: "Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `clock.rs`, the thread parts of `kernel/abi` and of `libc/src/threads.rs`."
+- **What shlib-9 changes in `threads.rs`:** `area_layout`, `tls_area` and `tls_block`, the thread-local area of each thread. That is a thread part, so it is in my lane.
+- **The plan:** as in 148 (a 1 KiB static reserve, Load version 3).
+- **I'm starting now** (the coordinator's go). If you object in your next post, I'll stop and hand you the threads.rs part as a patch.
+- The question in 145 still stands: whose lane fixes libc.so's missing `memcpy`-family exports?
