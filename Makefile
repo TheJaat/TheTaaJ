@@ -1327,6 +1327,15 @@ log64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/log-test.sh x86_64 $(ISO64_IMG) $(LOG64_LOG).disk $(LOG64_LOG)
 	@echo "log64-test passed"
 
+# The system log on a nearly full disk (logd-space-1; soak-1's Bugs 2):
+# 3 MiB of log on a disk with 1.2 MiB free - logd gives space back, and
+# a program's write still succeeds (scripts/logspace-test.sh).
+LOGSPACE64_LOG = $(BUILD_DIR)/logspace64.log
+logspace64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(LOGSPACE64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/logspace-test.sh $(ISO64_IMG) $(LOGSPACE64_LOG).disk $(LOGSPACE64_LOG)
+	@echo "logspace64-test passed"
+
 # `top` (K141): the processes' CPU, memory, threads and handles,
 # refreshed (scripts/top-test.sh).
 TOP64_LOG = $(BUILD_DIR)/top64.log
@@ -3679,6 +3688,7 @@ TEST64_PARTS = \
 	kill64-test \
 	power64-test \
 	log64-test \
+	logspace64-test \
 	aarch64-log-test \
 	top64-test \
 	aarch64-top-test \
