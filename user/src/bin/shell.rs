@@ -324,6 +324,15 @@ struct Shell {
     /// Ctrl+C was pressed while the line read a typed line (`read x`):
     /// the language is told so at its next question (`interrupted`).
     interrupt: Cell<bool>,
+    /// What `trap` asked for SIGINT (sh-1's `System::trap_signal`): the
+    /// keyboard's Ctrl+C is the only signal this shell is sent, so the
+    /// only one it can catch or ignore.
+    int_trap: Cell<IntTrap>,
+    /// Ctrl+C came while SIGINT was caught: `caught` says so once.
+    int_caught: Cell<bool>,
+    /// Each command's status in the pipeline being run, for `set -o
+    /// pipefail` (J123): collected by `run_pipeline` while Some.
+    statuses: RefCell<Option<Vec<i32>>>,
     /// This shell is an extra terminal's (K?-more-terminals), started by
     /// another shell: `exit` ends it. The first terminal's shell is
     /// init's, which would only start it again.
@@ -973,6 +982,7 @@ impl Shell {
                 }
                 None => self.run_words(&commands[0].words),
             }
+            self.record_status(self.outcome());
             let mut redirection = self.redirection.borrow_mut();
             redirection.output = output;
             redirection.background = background;
@@ -1055,12 +1065,30 @@ impl Shell {
             return self.background(names, started, output, feed);
         }
         let codes = self.wait_for(&started, output, feed);
+        let mut last = 0;
         for (n, &process) in started.iter().enumerate() {
             if !failed {
                 let code = codes.as_ref().map(|codes| codes[n]).map_err(|&error| error);
                 self.report(name(&programs[n]), code, false);
+                last = status_of(code);
+                self.record_status(last);
             }
             let _ = taaj::close(process);
+        }
+        // A pipeline's status is its last command's, as POSIX says:
+        // `false | true` is 0. `report` above set it from any that
+        // failed, so `false | true` was 1 - what `set -o pipefail` asks
+        // for, which is now `pipeline_statuses`' to say.
+        if !failed {
+            self.status.set(last);
+            self.failed.set(last != 0);
+        }
+    }
+
+    /// One command's status, kept for `pipeline_statuses` if it asked.
+    fn record_status(&self, status: i32) {
+        if let Some(statuses) = self.statuses.borrow_mut().as_mut() {
+            statuses.push(status);
         }
     }
 
@@ -1097,6 +1125,15 @@ impl Shell {
                 let _ = self.attend(Until::Jobs, &mut [0u8; PIECE_MAX]);
             }
             "kill" => match arguments {
+                // A signal (shell-7): `kill -TERM %1`, `kill -s HUP $$`,
+                // `kill -15 2` - to a job's programs, or to this shell.
+                [flag, target] | [_, flag, target] if flag.starts_with('-') && (arguments.len() == 2 || arguments[0] == "-s") => {
+                    let name = if arguments.len() == 3 { flag.as_str() } else { &flag[1..] };
+                    match signals::named(name) {
+                        Some(signal) => self.signal_job(target, signal),
+                        None => say!(self, "kill: {name}: no such signal\n"),
+                    }
+                }
                 // `%1` is how a Unix shell writes job 1; allowed.
                 [job] => match job.strip_prefix('%').unwrap_or(job).parse::<usize>() {
                     Ok(number @ 1..) => self.kill_job(number),
@@ -2148,7 +2185,13 @@ impl Shell {
         let mut reply = [0u8; 64];
         let mut handle = [0u64; 1];
         match taaj::receive(init, &mut reply, &mut handle) {
-            Ok((2, 1)) if &reply[..2] == b"ok" => Some(handle[0]),
+            Ok((2, 1)) if &reply[..2] == b"ok" => {
+                // SIGCHLD when it ends (shell-7, `trap CMD CHLD`), as libc
+                // asks for its children. Not caught, the kernel drops it
+                // (it is ignored by default): one call a program.
+                let _ = taaj::process_notify(handle[0], abi::signal::SIGCHLD);
+                Some(handle[0])
+            }
             Ok((n, _)) => {
                 self.tell(&reply[..n]);
                 self.tell(b"\n");
@@ -2527,6 +2570,32 @@ impl Shell {
     /// and waits until each has ended - which is at once: the kernel
     /// ends a program wherever it is. The next prompt says the job
     /// was stopped.
+    /// `kill -SIG TARGET` (shell-7): `signal` to this shell itself (its
+    /// process number, `$$`) or to each program of a job still running
+    /// (`%N` or N). A program that does not catch it ends as the signal
+    /// says; its end is noticed as any other's.
+    fn signal_job(&self, target: &str, signal: u64) {
+        if target.parse::<u64>().ok() == Some(taaj::process_id()) {
+            if let Err(error) = taaj::signal_send(abi::signal::SELF, signal) {
+                say!(self, "kill: {error:?}\n");
+            }
+            return;
+        }
+        let Ok(number @ 1..) = target.strip_prefix('%').unwrap_or(target).parse::<usize>() else {
+            return self.write(b"usage: kill [-SIGNAL] N (a job's number: see jobs; or $$, this shell)\n");
+        };
+        let jobs = self.jobs.borrow();
+        let Some(job) = jobs.iter().find(|job| job.number == number) else {
+            drop(jobs);
+            return say!(self, "kill: no job {number} (see jobs)\n");
+        };
+        for (n, &process) in job.processes.iter().enumerate() {
+            if job.codes[n].is_none() {
+                let _ = taaj::signal_send(process, signal);
+            }
+        }
+    }
+
     fn kill_job(&self, number: usize) {
         let mut jobs = self.jobs.borrow_mut();
         let Some(job) = jobs.iter_mut().find(|job| job.number == number) else {
@@ -2772,9 +2841,227 @@ impl sh::System for Keyboard<'_> {
         println!("[shell] {name} line {line}: {text:?}");
     }
 
+    /// Ctrl+C asked for a stop: with SIGINT caught the stop still
+    /// happens - the loop ends - and the trap runs after it, as bash
+    /// does at its prompt; with SIGINT ignored, Ctrl+C stops nothing.
     fn interrupted(&mut self) -> bool {
-        self.shell.interrupted()
+        let asked = self.shell.interrupted();
+        match (asked, self.shell.int_trap.get()) {
+            (true, IntTrap::Ignore) => false,
+            (true, IntTrap::Catch) => {
+                self.shell.int_caught.set(true);
+                true
+            }
+            (asked, _) => asked,
+        }
     }
+
+    // ---- sh-1's System (J120-J123), as libc's sh_system.rs does them ----
+
+    /// Each command's status (`set -o pipefail`): `run_pipeline` keeps
+    /// them as it waits. One command, or a pipeline that could not be
+    /// started, has one: the whole's.
+    fn pipeline_statuses(&mut self, commands: &[sh::Command]) -> Vec<i32> {
+        *self.shell.statuses.borrow_mut() = Some(Vec::new());
+        let status = self.shell.run_commands(commands, None);
+        let statuses = self.shell.statuses.borrow_mut().take().unwrap_or_default();
+        // A pipeline cut short, or its redirection not put back (a
+        // status with every command's 0): the whole's status.
+        if statuses.len() != commands.len() || commands.len() < 2 || (status != 0 && statuses.iter().all(|&s| s == 0)) {
+            return alloc::vec![status];
+        }
+        statuses
+    }
+
+    /// SIGINT as the Ctrl+C key (the keyboard shell's Ctrl+C is a key it
+    /// reads, not a signal), and every signal the kernel can deliver -
+    /// TERM, HUP, CHLD, USR1, ... - caught by `signals`' entry (shell-7).
+    /// KILL and STOP, which nothing catches, are refused.
+    fn trap_signal(&mut self, signal: i32, how: sh::Disposition) -> bool {
+        if signal == abi::signal::SIGINT as i32 {
+            self.shell.int_trap.set(match how {
+                sh::Disposition::Catch => IntTrap::Catch,
+                sh::Disposition::Ignore => IntTrap::Ignore,
+                sh::Disposition::Default => IntTrap::Default,
+            });
+        }
+        // Every signal - SIGINT too, sent by `kill` rather than typed -
+        // through the kernel (shell-7): `signals::set`.
+        signals::set(signal, how)
+    }
+
+    /// Ctrl+C's SIGINT first, then the signals the kernel delivered.
+    fn caught(&mut self) -> Option<i32> {
+        if self.shell.int_caught.replace(false) {
+            return Some(abi::signal::SIGINT as i32);
+        }
+        signals::take()
+    }
+
+    /// Where `run_words` would find the program: the root, then /bin.
+    fn find_program(&mut self, name: &str) -> Option<String> {
+        let files = self.shell.look.as_ref().or(self.shell.files.as_ref())?;
+        let path = self.shell.program_path(name);
+        matches!(files.stat(&path), Ok((Kind::File, _))).then(|| alloc::format!("/{path}"))
+    }
+
+    /// As libc's getrlimit says them, for the programs this shell starts:
+    /// memory (RLIMIT_DATA 2, RLIMIT_AS 9) is the process's memory limit,
+    /// which they inherit; descriptors (RLIMIT_NOFILE 7) libc's table of
+    /// 32; the rest of 0 to 15 none.
+    fn limit(&mut self, resource: i32) -> Option<(u64, u64)> {
+        match resource {
+            RLIMIT_NOFILE => Some((32, 32)),
+            RLIMIT_DATA | RLIMIT_AS => {
+                let bytes = taaj::memory_limit(0);
+                Some((bytes, bytes))
+            }
+            0..=15 => Some((u64::MAX, u64::MAX)),
+            _ => None,
+        }
+    }
+
+    /// Memory's limit can be lowered (and the programs started after it
+    /// get it), never raised; the others cannot be changed.
+    fn set_limit(&mut self, resource: i32, soft: Option<u64>, hard: Option<u64>) -> Result<(), String> {
+        let (now_soft, now_hard) = self.limit(resource).ok_or_else(|| String::from("no such limit"))?;
+        let (soft, hard) = (soft.unwrap_or(now_soft), hard.unwrap_or(now_hard));
+        if (resource == RLIMIT_DATA || resource == RLIMIT_AS) && soft <= hard && soft <= now_soft {
+            taaj::memory_limit(soft.max(taaj::page_size()));
+            return Ok(());
+        }
+        if (soft, hard) == (now_soft, now_hard) {
+            return Ok(());
+        }
+        Err(String::from("this limit cannot be raised, or changed, here"))
+    }
+
+    /// TheTaaJ's files have no permission bits yet: the mask is kept by
+    /// the language (`umask` says it) and changes nothing made - as
+    /// libc's `umask` does.
+    fn set_umask(&mut self, _mask: u32) {}
+
+    /// This shell's own processor time; its children's is not counted.
+    fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
+        (Some(taaj::process_cpu_ns()), None)
+    }
+}
+
+/// Signals for `trap` at the keyboard (shell-7): the kernel delivers a
+/// caught signal by starting a thread at an entry the program names,
+/// with the signal and the registers it had (abi `SIGNAL_SETUP`, kernel64
+/// signals.rs). libc's entry saves the vector registers and calls C
+/// handlers; this one needs neither: it only sets the signal's bit in
+/// CAUGHT - a few instructions that touch no vector register and no
+/// stack - and gives the registers back (`SIGNAL_RETURN`). The shell
+/// runs the trap between commands (`System::caught`), as sh.rs asks.
+/// A wait cut short by the signal is made again by `taaj` (`restarting`).
+mod signals {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Bit n: signal n came and its trap has not run yet.
+    pub static CAUGHT: AtomicU64 = AtomicU64::new(0);
+    /// What the kernel was told: caught, ignored.
+    static TOLD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+    #[cfg(target_arch = "x86_64")]
+    core::arch::global_asm!(
+        ".global taaj_shell_signal_entry",
+        "taaj_shell_signal_entry:",
+        // rdi the signal, rsi the context (kernel64 signals.rs).
+        "lock bts qword ptr [rip + {caught}], rdi",
+        "mov rdi, rsi",
+        "mov eax, {back}",
+        "syscall",
+        "ud2",
+        caught = sym CAUGHT,
+        back = const abi::call::SIGNAL_RETURN,
+    );
+
+    #[cfg(target_arch = "aarch64")]
+    core::arch::global_asm!(
+        ".global taaj_shell_signal_entry",
+        "taaj_shell_signal_entry:",
+        // x0 the signal, x1 the context; x9-x12 are free - the context
+        // has every register, and signal_return puts them all back.
+        "mov x9, #1",
+        "lsl x9, x9, x0",
+        "adrp x10, {caught}",
+        "add x10, x10, :lo12:{caught}",
+        "2: ldxr x11, [x10]",
+        "orr x11, x11, x9",
+        "stxr w12, x11, [x10]",
+        "cbnz w12, 2b",
+        "mov x0, x1",
+        "mov x8, #{back}",
+        "svc #0",
+        "brk #0",
+        caught = sym CAUGHT,
+        back = const abi::call::SIGNAL_RETURN,
+    );
+
+    extern "C" {
+        fn taaj_shell_signal_entry();
+    }
+
+    /// `trap`'s choice for `signal`, told to the kernel. False for one
+    /// that cannot be caught or ignored (KILL, STOP), or out of range.
+    pub fn set(signal: i32, how: crate::sh::Disposition) -> bool {
+        let Ok(signal @ 1..=63) = u64::try_from(signal) else { return false };
+        if signal == abi::signal::SIGKILL || signal == abi::signal::SIGSTOP {
+            return false;
+        }
+        let bit = abi::signal::bit(signal);
+        let (mut caught, mut ignored) = (TOLD[0].load(Ordering::Relaxed) & !bit, TOLD[1].load(Ordering::Relaxed) & !bit);
+        match how {
+            crate::sh::Disposition::Catch => caught |= bit,
+            crate::sh::Disposition::Ignore => ignored |= bit,
+            crate::sh::Disposition::Default => {}
+        }
+        let entry = if caught != 0 { taaj_shell_signal_entry as *const () as usize as u64 } else { 0 };
+        if taaj::signal_setup(entry, caught, ignored, 0).is_err() {
+            return false;
+        }
+        TOLD[0].store(caught, Ordering::Relaxed);
+        TOLD[1].store(ignored, Ordering::Relaxed);
+        // One that came before it was caught no longer runs a trap.
+        CAUGHT.fetch_and(!bit | caught, Ordering::AcqRel);
+        true
+    }
+
+    /// The lowest signal that came, taken: one at a time.
+    pub fn take() -> Option<i32> {
+        let pending = CAUGHT.load(Ordering::Acquire);
+        if pending == 0 {
+            return None;
+        }
+        let signal = pending.trailing_zeros();
+        CAUGHT.fetch_and(!(1 << signal), Ordering::AcqRel);
+        Some(signal as i32)
+    }
+
+    /// A signal as `kill` takes it: TERM, SIGTERM, term, or 15.
+    pub fn named(name: &str) -> Option<u64> {
+        if let Ok(number @ 1..=63) = name.parse::<u64>() {
+            return Some(number);
+        }
+        let upper = name.to_ascii_uppercase();
+        let upper = upper.strip_prefix("SIG").unwrap_or(&upper);
+        (1..=63).find(|&n| abi::signal::name(n).strip_prefix("SIG") == Some(upper))
+    }
+}
+
+/// libc's resource numbers (sys/resource.h, Linux's), as `ulimit` asks.
+const RLIMIT_DATA: i32 = 2;
+const RLIMIT_NOFILE: i32 = 7;
+const RLIMIT_AS: i32 = 9;
+
+/// What `trap` asked for SIGINT, the one signal the keyboard shell gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntTrap {
+    Default,
+    Catch,
+    Ignore,
 }
 
 /// A redirection the keyboard's shell does not have yet, said.
@@ -3285,6 +3572,9 @@ fn main() -> i64 {
         timings: RefCell::new(Vec::new()),
         copies: Cell::new(0),
         interrupt: Cell::new(false),
+        int_trap: Cell::new(IntTrap::Default),
+        int_caught: Cell::new(false),
+        statuses: RefCell::new(None),
         extra,
         read_unsent: Cell::new(false),
         terminals: RefCell::new(Vec::new()),
@@ -3343,12 +3633,19 @@ fn main() -> i64 {
             Ok(n) => n,
             Err(Error::PeerClosed) => {
                 println!("[shell] the keyboard driver is gone");
+                // The end of input ends the shell: its EXIT trap runs
+                // (what it writes may have nowhere to go).
+                language.finish();
                 return 0;
             }
             Err(_) => return 1,
         };
         match &input[..n] {
             CTRL_C => {
+                // A trapped SIGINT (`trap CMD INT`) runs at the next line.
+                if shell.int_trap.get() == IntTrap::Catch {
+                    shell.int_caught.set(true);
+                }
                 shell.screen_only(b"^C\n");
                 shell.editor.borrow_mut().cancel();
                 // A command half typed over several lines goes too.
@@ -3372,8 +3669,10 @@ fn main() -> i64 {
                     match step {
                         lineedit::Step::Going => {}
                         lineedit::Step::Complete => {
-                            let (word, command) = shell.editor.borrow().word();
-                            let words = shell.completions(&word, command);
+                            let (word, _) = shell.editor.borrow().word();
+                            let before = shell.editor.borrow().before_cursor();
+                            let context = lineedit::complete::context(&before);
+                            let words = lineedit::complete::candidates(&context, &word, &mut Completing { shell: &shell, language: &mut language });
                             let mut out = Vec::new();
                             let listed = shell.editor.borrow_mut().complete(&words, &mut out);
                             shell.screen_only(&out);
@@ -3436,6 +3735,10 @@ fn run_typed(shell: &Shell, language: &mut sh::Shell<Keyboard>, mut text: String
     if language.take_exit().is_some() {
         if shell.extra {
             shell.save_history();
+            // The shell's end: its EXIT trap (`trap CMD EXIT`, J120) runs
+            // now, while the terminal is still there to show it.
+            shell.set_mode(abi::display::MODE_DEFAULT);
+            language.finish();
             println!("[shell] exit: this terminal's shell ends (process {})", taaj::process_id());
             return false;
         }
@@ -3499,4 +3802,62 @@ fn opener(path: &str, directory: bool) -> &'static str {
 /// LAUNCH (K119), a path to OPEN (K274), a PANE asked for (K271).
 fn is_marked(piece: &[u8]) -> bool {
     abi::stream::launched(piece).is_some() || abi::stream::opened(piece).is_some() || piece == abi::stream::PANE
+}
+
+/// Where Tab's words come from (K267): this shell's files, commands and
+/// services, the language's variables, and the programs' descriptions.
+struct Completing<'a, 'b> {
+    shell: &'a Shell,
+    language: &'a mut sh::Shell<Keyboard<'b>>,
+}
+
+/// Where descriptions of programs are looked for (`lineedit::complete`):
+/// `/etc/complete/NAME`, before the built-in ones.
+const COMPLETE_DIRECTORY: &str = "etc/complete";
+/// The biggest description read: a description is a few lines.
+const COMPLETE_FILE_MAX: u64 = 16 * 1024;
+
+impl lineedit::complete::Sources for Completing<'_, '_> {
+    fn files(&mut self, word: &str, dirs: bool) -> Vec<String> {
+        let mut words = self.shell.completions(word, false);
+        if dirs {
+            words.retain(|w| w.ends_with('/'));
+        }
+        words
+    }
+
+    fn commands(&mut self, word: &str) -> Vec<String> {
+        self.shell.completions(word, true)
+    }
+
+    fn services(&mut self) -> Vec<String> {
+        self.shell.services.list().unwrap_or_default()
+    }
+
+    /// The language's variables, as `set` lists them (`NAME=value`, a
+    /// line each, values quoted), its output kept in memory, not shown.
+    fn variables(&mut self) -> Vec<String> {
+        let previous = self.shell.redirection.replace(Redirection { output: Some(Sink::Memory), ..Redirection::default() });
+        self.language.builtin(&[String::from("set")]);
+        let done = self.shell.redirection.replace(previous);
+        let text = String::from_utf8_lossy(&done.kept);
+        // A quoted value can hold a new line: only lines that start with
+        // a name and '=' are names.
+        let is_name = |name: &str| name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        text.lines().filter_map(|line| line.split_once('=').map(|(name, _)| name)).filter(|name| is_name(name)).map(String::from).collect()
+    }
+
+    /// `/etc/complete/NAME` (only a plain name: no '/' or "..") if it is
+    /// there, else the built-in one.
+    fn spec(&mut self, program: &str) -> Option<lineedit::complete::Spec> {
+        let name = program.rsplit('/').next().unwrap_or(program);
+        if !name.is_empty() && name != "." && name != ".." {
+            if let Some(files) = self.shell.files.as_ref() {
+                if let Some(text) = read_whole(files, &alloc::format!("{COMPLETE_DIRECTORY}/{name}"), COMPLETE_FILE_MAX) {
+                    return Some(lineedit::complete::Spec::parse(&text));
+                }
+            }
+        }
+        lineedit::complete::built_in(name)
+    }
 }

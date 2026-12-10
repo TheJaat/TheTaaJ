@@ -371,7 +371,7 @@ A program receives the list with `taaj::arguments()`, a `Vec<String>`. Programs 
 
 **The splitter today is the `sh` language's lexer.** Entry 30 wrote a small three-state machine in `input::line`. Since entry 339 the keyboard's shell reads the full POSIX language (section 9), and `input::line` is gone: there is one parser, in `libc/src/sh.rs`. Its word reader keeps quoted and unquoted parts apart, because later steps (wildcards, field splitting) treat them differently:
 
-`libc/src/sh.rs:769-814`
+`libc/src/sh.rs:849-894`
 ```rust
     /// A word, up to a blank or an operator outside quotes.
     fn word(&mut self) -> Result<Word, Refused> {
@@ -425,7 +425,7 @@ Rust notes: `Result<Word, Refused>` is the return type of something that can fai
 
 A quote that is never closed is refused and nothing runs. A real shell would print a second prompt and wait for the rest; TheTaaJ does not have continuation lines yet. Guessing where the quote ends could run a command nobody wrote: `rm "old notes` would remove something.
 
-`libc/src/sh.rs:873-882`
+`libc/src/sh.rs:953-962`
 ```rust
     fn single_quoted(&mut self) -> Result<String, Refused> {
         let mut text = String::new();
@@ -1054,7 +1054,7 @@ TheTaaJ has an `sh` program on every disk with C programs (`/bin/sh`), built fro
 
 **The language does not know what system it runs on.** Everything it cannot do itself, it asks of a **trait**:
 
-`libc/src/sh.rs:107-121`
+`libc/src/sh.rs:111-125`
 ```rust
 /// What the shell needs done by the system it runs on.
 pub trait System {
@@ -1085,7 +1085,7 @@ The journal's lesson: "the language needs about eight things from the system. Be
 
 **The script is parsed whole before anything runs.** The parser makes lists of and-or lists of pipelines of commands, and a command is one of:
 
-`libc/src/sh.rs:1221-1246`
+`libc/src/sh.rs:1305-1330`
 ```rust
 enum Cmd {
     Simple(Simple),
@@ -1119,7 +1119,7 @@ This is a **syntax tree** written as Rust enums. `Box<Cmd>` puts the function's 
 
 **A fork without fork.** TheTaaJ has no `fork` (see [chapter 06](06-processes-and-system-calls.md)). Where a Unix shell would fork a copy of itself, TheTaaJ's `sh` starts its own program file again, with the text to run:
 
-`libc/src/sh_system.rs:147-155`
+`libc/src/sh_system.rs:148-156`
 ```rust
         let environment = environment_bytes(&command.environment);
         if let Some(copy) = &command.shell {
@@ -1147,7 +1147,7 @@ A builtin in a pipeline (`echo x | wc`) runs as `sh -c '"$@"' sh echo x`. A comp
 - Quotes inside `${NAME-word}` within double quotes, and `~` starting a default word, now follow POSIX.
 - **A `case` inside `$( )`.** `$(case $A in a) echo x;; esac)` ended at the pattern's `)`. Counting parentheses cannot tell a `case` pattern's `)` from the end of the substitution. The fix asks the grammar instead: the end is the first `)` after which the text so far parses as a script.
 
-`libc/src/sh.rs:292-309`
+`libc/src/sh.rs:372-389`
 ```rust
 fn command_end(chars: &[char], start: usize) -> Option<usize> {
     let mut depth = 1;
@@ -1205,9 +1205,55 @@ From entries 81 and 82:
 
 - **Automated:** `make pipe64-test` drives `system()` and `popen()` through `sh` (74 checks in entry 81); `make make64-test` runs every recipe of the ported `make` through it; `make conformance64-test` runs libc-test's `functional/wordexp`.
 
+### Since entry NNN: `trap`, aliases, the rest of POSIX's builtins, `local` and `pipefail`
+
+Entry NNN (`sh-1`) added what portable scripts use and the shell still refused, and from bash only the two things the user chose (J123):
+- **`trap`**: a command run when the shell ends (`EXIT`) or a signal comes. A signal's trap runs between commands, as in other shells, with `$?` kept. On TheTaaJ, `sh` catches the signal through libc's `signal`, whose handler only sets a bit. A system that cannot catch signals refuses the trap instead of keeping one that would never run.
+- **`alias` and `unalias`**: a command's first word read as other text. The parser does it, at the start of each command, splicing the alias's tokens in where its name stood; an alias is never expanded inside its own text, and one ending in a blank has the next word looked up too, as POSIX says.
+- **`getopts`, `command`, `type`, `hash`, `readonly`, `umask`, `ulimit`, `times`**.
+- **`local`** in a function, and **`set -o pipefail`**: a pipeline's status is its last failing command's.
+
+`libc/src/sh.rs:1427-1462`
+
+```rust
+    fn expand_alias(&mut self) -> Result<(), Refused> {
+        loop {
+            let Some((Token::Word(word), start, end)) = self.tokens.get(self.at) else { return Ok(()) };
+            let (start, end) = (*start, *end);
+            let Some(name) = word.plain() else { return Ok(()) };
+            let at = self.at;
+            if self.expanded.iter().any(|(expanding, ends)| expanding == name && at < *ends) {
+                return Ok(());
+            }
+            // ...
+            let added = tokens.len();
+            self.tokens.splice(at..=at, tokens.into_iter().map(|(token, _, _)| (token, start, end)));
+            // ...
+            self.expanded.push((name, at + added));
+            // ...
+        }
+    }
+```
+
+A whole script is still read before any of it runs, so a script that cannot be read does not half run. But an alias must apply to the commands after it. So `Shell::run_text` runs the top-level commands one at a time, and after one that changed the aliases it reads the rest of the text again. A copy of the shell (a subshell, a function in a pipeline) is given the aliases first, then the variables and functions, so the functions are read with them.
+
+Every new `System` method has a default, so the keyboard's shell (which includes `sh.rs`) builds unchanged; until it gives its own, `trap` of a signal is refused there and `command -v` finds builtins and functions but not programs.
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| When an alias applies | From the next top-level command, the rest re-read | Only from the next script read: `alias x=...` at the top of a script would do nothing |
+| A signal's trap | Run between commands, from a bit the handler sets | Run in the handler: the shell's state may be half changed there |
+| A system without signals | `trap` of a signal refused, said | Kept: a cleanup that would silently never run |
+| `local NAME` with no value | Keeps the value it has, as dash and ash do | Unset, as bash does: the shells scripts for `sh` are tested on keep it |
+| `hash` | Keeps no table, says what would not be found | A table: every program is looked for as it starts anyway |
+| From bash | `local` and `pipefail` only | Arrays, `[[`, `<(...)`: the user's decision (J123) |
+
+**See it work.** `make libc-test` runs 58 tests of `sh.rs`, 11 of them this entry's. `make pipe64-test` runs `posix.sh` with `sh` on TheTaaJ: an EXIT trap, an alias, `local`, `readonly` kept in a subshell, `getopts` over real arguments, `command -v pipes`, `umask`, `ulimit -n` and `pipefail` with two real programs.
+
 ### Read more
 
 - [081 A small shell](../docs/journal/081-a-small-shell.md)
+- Entry NNN, sh-1: trap, alias, the rest of POSIX's builtins, local and pipefail ([the journal's list](../docs/journal/README.md))
 - [082 Control flow in sh](../docs/journal/082-control-flow-in-sh.md)
 - [221 The shell's words](../docs/journal/221-shell-words.md)
 - [237 The shell's words, second part](../docs/journal/237-shell-words-2.md)
@@ -1294,7 +1340,7 @@ pub enum Step {
 }
 ```
 
-For Tab the shell offers, for a command's name, its own commands, the language's builtins and the files in `/` and `/bin`; for anything else, the names in the directory the word names. The history (500 lines) is kept in `/.sh_history`, read at the start and written at `exit`, `poweroff` and `reboot`; `/.shrc`, if present, runs before the first prompt.
+For Tab the shell offers, for a command's name, its own commands, the language's builtins and the files in `/` and `/bin`; for anything else, the names in the directory the word names. Since K267 (shell-6) what comes after a program's name is read from a **description** of the program (`lineedit::complete`): a short text, one rule a line - `-x` an option, offered when the word starts with `-`; `N KIND-OR-WORDS` what argument N is (`files`, `dirs`, `commands`, `services` - the registry's names -, `variables`, `none`, or the words themselves); `* ...` any other argument. It is read from `/etc/complete/NAME` if there is one, else from the descriptions built into `lineedit` for TheTaaJ's own programs and the shell's commands; with none, the argument is a file, as before. After `$` (or `${`) the language's variables are offered, whatever the program. The descriptions are files rather than each program answering `--complete`: nothing is started at a Tab, and a program that cannot be changed can still be described. The history (500 lines) is kept in `/.sh_history`, read at the start and written at `exit`, `poweroff` and `reboot`; `/.shrc`, if present, runs before the first prompt.
 
 Neither of TheTaaJ's terminals moves the cursor by escape sequences, so the editor shows changes using only characters, spaces and Backspace (one cell back). A line longer than a row is edited at its end only, and a change that would have to cross back over a row's start is shown on a new row. Before running a line, the shell puts the terminal back in its default mode, so programs and `read` find it as they always have:
 

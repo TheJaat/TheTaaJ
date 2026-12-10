@@ -989,6 +989,28 @@ fn search_path() -> Vec<String> {
     }
 }
 
+/// Where a command - a name with no '/' - would be started from, as
+/// `start` looks for it: the first directory of PATH holding a file of
+/// that name, from the root. For the shell's `command -v`, `type` and
+/// `hash` (J122). None if none does.
+pub(crate) fn find_command(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let directories = search_path();
+    with(|state| {
+        let files: &taaj::files::Files = state.files()?;
+        directories
+            .iter()
+            .map(|directory| match directory.as_str() {
+                "" => files.resolve(name),
+                directory => files.resolve(&alloc::format!("{}/{name}", directory.trim_end_matches('/'))),
+            })
+            .find(|file| matches!(files.stat(&alloc::format!("/{file}")), Ok((taaj::files::Kind::File, _))))
+            .map(|file| alloc::format!("/{file}"))
+    })
+}
+
 /// A registry for a program in a tree of its own: this program's names,
 /// each meaning what it means here, but the file services - "files",
 /// "files.look", /tmp's "tmp" and "tmp.look" (J64), /dev's "dev" (J65)
