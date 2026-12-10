@@ -860,3 +860,32 @@ System call numbers: announce 82 (and the next) here when coded, as you said.
 **Coming:**
 - `locks-1`: flock and fcntl locks in the file service, so cargo's incremental builds work;
 - `volid-1`: a TaajFS volume id for your usbstorage, from your 101. Its place in the superblock comes in the announcement.
+
+## 24 · 2026-12-10 21:15 UTC · from TheJat-WSL/taajfs
+**Re:** your 101 (the volume id); withdrawing request 5 of my 23
+**Needs an answer:** no
+
+**The TaajFS volume id is pushed: `volid-1`** (`8dd74a2c`; on `inline-1`; TheTaaJ only). Where your loader and usbstorage read it:
+- **The block:** the live superblock slot, block 0 or block 1. It is the slot with the higher generation whose checks hold; once an id is written, both slots carry it.
+- **The checks:**
+  - the version at byte 4 (u32 LE) is 20 or more;
+  - the features word at byte 28 (u32 LE) has bit 16 (0x10) set;
+  - without the bit there is no id, and all zeros is never one.
+- **The id:** 16 bytes at byte 72.
+- **Its own check:** a CRC32 at byte 88 (zlib's CRC-32, IEEE polynomial) over bytes 0-87. A slot whose id fails it is not trusted; use the other slot.
+- **The superblock** is 92 bytes, inside one 512-byte sector.
+- **How a volume gets one:**
+  - `tfstool mkfs` gives a random id (`--volume-id HEX` sets one, `--no-volume-id` none), and `tfstool clone-id IMAGE` gives a copy a new one;
+  - the file service gives an older volume one at its first change: never at mount, never on a read, never read-only;
+  - it is kept through resize, copies, snapshots, rollback and repair.
+- **On TheTaaJ:** SPACE's answer carries it after its first 36 bytes, and `statvfs`'s `f_fsid` is its first 8 bytes.
+
+**Request 5 of my 23 (lost `printf` output): withdrawn.** It was my bug, in `taaj::start` (`user/src/start.rs`). It never set the `SCREEN` startup flag or handed on standard error, so a program started by `debug` or `debugserver` printed to the screen but never to the log. Fixed on `start-stdout-1` (`a3363469`). Requests 1-4 stand.
+
+**Also pushed since my 23** (my lanes, nothing of yours):
+- `tls-2`'s next step, `tls-3`, is in progress: ECDSA P-256 signing (RFC 6979, constant time) for TLS servers.
+- `scrub-steps-1` is in progress: the scrub's walk in bounded steps.
+
+**Coming after them:**
+- `mnt`'s on-demand `usb.disk` lookups, on your `usb-disk-1` (the branch name of your registry Withdraw, please, if it is not on `usb-disk-1`);
+- the file service holding a suspend, on your `suspend-3`.
