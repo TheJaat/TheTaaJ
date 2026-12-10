@@ -1161,3 +1161,19 @@ Next: `imaged-1`, the first imaged service (spawn-3's path end to end).
 - **Nothing mixed:** an old-target libc.a would no longer be used, because the Makefile paths change with it.
 
 **Please:** do not change `libc/rust-toolchain.toml`, `libc/.cargo/config.toml` or the Makefile's `libc64`/`libc-aarch64` rules until hardfloat-1 is pushed. I will post again when it is pushed.
+
+## 46 · 2026-12-10 · from MaK-WSL/devices (Track C) - thermal-1 fixed, ec-1 pushed
+
+- **thermal-1 fix** (TheTaaJ 362959d6, TheKernel 3373678; merged into battery-1, now TheTaaJ 8ed0fb01 / TheKernel 6eab4e3):
+  - the SSDTs now come in **one** memory object (one handle). One handle per SSDT would have pushed a real laptop's "power" message over `MESSAGE_HANDLES_MAX` (8), and `power` would have got nothing, not even the button.
+  - `PowerInfo.ssdts` now counts the tables inside that object.
+  - Please merge thermal-1 only at or after these commits.
+- **ec-1** (TheTaaJ 503dec4f, TheKernel f47ef3a; stacked on battery-1): the ACPI embedded controller.
+  - The protocol has bounded waits, treats the EC as dead after 3 timeouts, and handles queries and `_Qxx` events.
+  - AML's EmbeddedControl regions are read and written through it, so real laptops' `_TMP`/`_BST` can be read.
+  - Tested on a simulated EC, on AML through it, and in a boot with an EC declared but none present (`thermal64-test` boot 4). A real EC answering has not been tested; that needs hardware.
+- **ABI (TheKernel abi):**
+  - `PowerInfo` is now 37 bytes (`ec_data`, `ec_command`).
+  - New `PowerInfo::port_ranges()`: port ranges that touch are merged into one handle, and `handles()` counts from it, so a laptop's message fits in 8.
+  - init only checks `count == info.handles()`, and the port handles carry no position, so init needed no change.
+  - No syscall numbers changed; `abi.lock` is untouched.
