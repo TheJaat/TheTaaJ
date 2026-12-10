@@ -29,17 +29,34 @@ K231 (the looks) asked for transparency. desktop-4 left it for later, and deskto
    - **Fix:** it is taken only when the top window is solid, or high contrast is on.
    - **Proof:** read in the code; a boot's screen check would show it (Testing note).
 
+## The blend's cost (the coordinator's question)
+
+Measured on the host (i7-13620H, under WSL2), with a small program outside the repository (`~/scratch-taaj/trackF/blendbench`) using this branch's `gfx`: a 1920 x 1080 window mixed at 247 over another of the same size, 20 times, the median and the best. The host was busy with three kernel64-test sweeps (load 17 to 19), so the times wander; each was run three times or more.
+
+| What | Median (ms) | Best (ms) |
+|---|---|---|
+| A solid window copied (`Surface::copy`) | 0.43 to 1.9 | 0.41 to 1.5 |
+| `blend` with `Format::mix`, three divisions a pixel (the first version) | 5.3 to 8.2 | 5.3 to 7.5 |
+| `blend` now (`mix_bytes`, two channels in one multiplication) | 2.5 to 4.3 | 2.5 to 4.1 |
+| The same loop, bare (no rows, no checks) | 1.8 to 3.0 | 1.7 to 2.2 |
+| 8 pixels at a time in 16-bit lanes, for the compiler to vectorise (SSE2's `pmullw`) | 2.8 to 3.6 | 2.7 to 2.8 |
+| The first version built for AVX2 (`x86-64-v3`) | 2.4 | 1.8 |
+
+- **What was done:** `blend` now mixes formats whose channels are whole bytes (`Format::bytes`: XRGB8888 and its BGR twin) with `mix_bytes`, the bytes at 0 and 16 in one multiplication and the one at 8 in another. Division by 255 becomes (t + (t >> 8)) >> 8 with t = x + 128. That is exact for every value up to 255 x 255, so the pixels are the same as `mix`'s: `mixing_bytes_two_at_a_time_is_mix_for_every_value` checks every channel value under and over at every alpha (in release; a sample in debug). Other formats still use `mix`.
+- **SIMD:** the 16-bit lanes the compiler vectorises for SSE2 were no faster than the two-at-a-time scalar loop. AVX2 helped the first version, but TheTaaJ's programs are built for the baseline x86-64: the kernel does not turn on XSAVE, so AVX faults (#UD). Hand-written SSE2 (and NEON for AArch64) could be the next step if a translucent window ever shows in a profile.
+- **Only the damaged area** was already what is mixed (above, in Limits).
+
 ## Limits
 
 - **The user can't choose a window's opacity yet:** only its program can. A key or a menu for it is the next step (a window-manager shortcut, or the settings' window, which is another lane's).
 - **One opacity for the whole content,** not per pixel: a window's pixels have no alpha today, and every program would have to fill it. Rounded corners or a see-through part of a window need that.
-- **The cost:** a translucent window's damage mixes each pixel (three channel divisions) where a solid one is copied: 213 000 pixels for search's 560 x 380 window each time it is drawn. Not measured yet.
+- **The cost** (measured, see below): a full 1920 x 1080 translucent window costs about 2.5 to 4 ms to draw, against 0.4 to 1 ms for a solid one copied. Only the damaged rectangle is mixed, never the whole window: `compose` draws into the region of the damage, and `blend` is cut to it. search's 560 x 380 window is a tenth of a full screen.
 - **No blur** behind the content, as some desktops do: it would read many pixels for each one drawn.
 
 ## Testing note
 
 - **Host:**
-  - `cd gfx && cargo test`: 18 passed, with `a_blend_mixes_by_alpha_and_cuts_as_a_copy_does` (half over black is 0x80 each; 0 leaves it, 255 copies; off every edge only what lands is mixed, nothing panics).
+  - `cd gfx && cargo test`: 19 passed, with `mixing_bytes_two_at_a_time_is_mix_for_every_value` (and `cargo test --release mixing`: every value) and `a_blend_mixes_by_alpha_and_cuts_as_a_copy_does` (half over black is 0x80 each; 0 leaves it, 255 copies; off every edge only what lands is mixed, nothing panics).
   - `cd gui && cargo test`: 174 + 4 passed, with `opacity_comes_in_steps_and_never_below_the_least` (every value of 0 to 255) and `a_kept_window_reads_back_as_it_was` (the opacity in byte 13's top bits, the desk and minimised kept beside it; the same step changes nothing).
   - `cd protocols && cargo test`: 41 passed; `window_requests_are_gui_s` has two Opacity cases.
   - `make idl` and `make idl-check`, `make user64`, `make unsafe-check` (x86_64 and AArch64 programs): passed.
