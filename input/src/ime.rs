@@ -53,7 +53,14 @@
 //!   space    commit the syllable, and a space
 //!   Enter    commit the syllable (Enter again goes to the window)
 //!   a digit or a sign  commit the syllable, and it
-//!   Backspace  take back the last jamo; Escape  forget the syllable
+//!   Backspace  take back the last jamo
+//!   Escape, an arrow, Home, End, Tab...  commit the syllable, then the key
+//!
+//! Every method, with letters composed, commits them before a key that
+//! is no text (an arrow, Home, End, Tab, a function key) and passes the
+//! key on (`Outcome::CommitAndPass`): pinyin its letters as they are,
+//! Devanagari its Devanagari. Escape gives the composition up in pinyin
+//! and Devanagari, as Chinese input methods do; in Hangul it commits.
 
 use crate::Key;
 
@@ -109,6 +116,21 @@ pub enum Outcome {
     /// Taken: the composition was given up (Escape, or its last letter
     /// taken back) - nothing to show any more.
     Closed,
+    /// A key that is no text (an arrow, Home, End, Tab, a function key;
+    /// Escape in Hangul) while composing: the composition committed
+    /// (`Ime::committed`), and then the key passed to the window as it
+    /// came - held, it would surprise the typist and lose the cursor's
+    /// move; passed alone, the text would land where the cursor went.
+    CommitAndPass,
+}
+
+/// A key that is no text: one that moves, or does, in the window.
+/// Modifiers alone (Shift, Control...) are not: they change keys to come.
+pub fn is_command(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Tab | Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::Insert | Key::Delete | Key::Function(_) | Key::Unknown(_)
+    )
 }
 
 /// One candidate: its text, and how many of the letters it stands for.
@@ -254,8 +276,15 @@ impl Ime {
                 self.page = 0;
                 Outcome::Closed
             }
-            // Anything else is held back while composing: a key that
-            // went to the window now would land before the text.
+            // A key that is no text: the letters as they are, then it
+            // (as every method does, `Outcome::CommitAndPass`).
+            key if is_command(key) => {
+                let (letters, count) = (self.letters, self.count);
+                self.commit(&letters[..count], count);
+                Outcome::CommitAndPass
+            }
+            // Any other character is held back while composing: a key
+            // that went to the window now would land before the text.
             _ => Outcome::Shown,
         }
     }
@@ -287,6 +316,11 @@ impl Ime {
             Key::Escape => {
                 self.count = 0;
                 Outcome::Closed
+            }
+            // A key that is no text: the Devanagari, then it.
+            key if is_command(key) => {
+                self.commit_devanagari("");
+                Outcome::CommitAndPass
             }
             _ => Outcome::Shown,
         }
@@ -324,9 +358,12 @@ impl Ime {
                     Outcome::Shown
                 }
             }
-            Key::Escape => {
-                self.count = 0;
-                Outcome::Closed
+            // Escape, and any key that is no text: the syllable, then the
+            // key - as Korean input methods do (Escape in an editor such
+            // as vi must leave its insert mode with the syllable typed).
+            key if key == Key::Escape || is_command(key) => {
+                self.commit_hangul("");
+                Outcome::CommitAndPass
             }
             // A digit or a sign: the syllable, then it - as typed.
             Key::Char(c) if !c.is_control() => {
@@ -776,10 +813,13 @@ mod tests {
         assert_eq!(ime.key(Key::Char('-')), Outcome::Shown);
         assert_eq!(ime.key(Key::Char('4')), Outcome::Commit { composing: false });
         assert_eq!(ime.committed(), "事".as_bytes());
-        // Other keys are held back while composing.
+        // A sign is held back while composing; a key that is no text
+        // commits the letters as they are, then goes on (ime-3).
         typed(&mut ime, "wo");
-        assert_eq!(ime.key(Key::Up), Outcome::Shown);
+        assert_eq!(ime.key(Key::Char(',')), Outcome::Shown);
         assert_eq!(ime.composition(), "wo");
+        assert_eq!(ime.key(Key::Up), Outcome::CommitAndPass);
+        assert_eq!((ime.committed(), ime.composition()), (&b"wo"[..], ""));
     }
 
     #[test]
@@ -843,6 +883,42 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_is_no_text_commits_then_passes_in_every_method() {
+        let keys = [Key::Left, Key::Right, Key::Up, Key::Down, Key::Home, Key::End, Key::Tab, Key::PageUp, Key::PageDown, Key::Delete, Key::Insert, Key::Function(5), Key::Unknown(0)];
+        for (method, typed_keys, committed) in [(Method::Pinyin, "ni", "ni"), (Method::Devanagari, "nam", "नम"), (Method::Hangul, "rk", "가")] {
+            for key in keys {
+                let mut ime = Ime::new(method);
+                // Nothing composed: the window's, as ever.
+                assert_eq!(ime.key(key), Outcome::Pass, "{method:?} {key:?}");
+                for c in typed_keys.chars() {
+                    ime.key(Key::Char(c));
+                }
+                assert_eq!(ime.key(key), Outcome::CommitAndPass, "{method:?} {key:?}");
+                assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), committed, "{method:?} {key:?}");
+                assert!(!ime.composing() && ime.preview().is_empty(), "{method:?} {key:?}: nothing left composed");
+            }
+            // Modifiers alone change keys to come: not committed.
+            let mut ime = Ime::new(method);
+            for c in typed_keys.chars() {
+                ime.key(Key::Char(c));
+            }
+            for key in [Key::Shift, Key::Control, Key::Alt, Key::CapsLock] {
+                assert_eq!(ime.key(key), Outcome::Shown, "{method:?} {key:?}");
+            }
+            assert!(ime.composing());
+        }
+        // Escape: given up in pinyin and Devanagari, committed in Hangul.
+        for (method, typed_keys, outcome) in [(Method::Pinyin, "ni", Outcome::Closed), (Method::Devanagari, "nam", Outcome::Closed), (Method::Hangul, "rk", Outcome::CommitAndPass)] {
+            let mut ime = Ime::new(method);
+            for c in typed_keys.chars() {
+                ime.key(Key::Char(c));
+            }
+            assert_eq!(ime.key(Key::Escape), outcome, "{method:?}");
+            assert!(!ime.composing());
+        }
+    }
+
+    #[test]
     fn hangul_commits_each_syllable_as_it_is_finished() {
         let mut ime = Ime::new(Method::Hangul);
         assert_eq!(Method::from_name(b"korean"), Some(Method::Hangul));
@@ -863,7 +939,10 @@ mod tests {
         assert_eq!(ime.key(Key::Char('k')), Outcome::Commit { composing: true });
         assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "가");
         assert_eq!(ime.preview(), "바");
-        assert_eq!(ime.key(Key::Escape), Outcome::Closed);
+        // Escape commits the syllable, then goes on (vi leaves its
+        // insert mode with it typed).
+        assert_eq!(ime.key(Key::Escape), Outcome::CommitAndPass);
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "바");
         hangul_typed(&mut ime, "sud");
         assert_eq!(ime.preview(), "녕");
         assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
@@ -882,8 +961,8 @@ mod tests {
         assert_eq!(ime.preview(), "갑");
         assert_eq!(ime.key(Key::Backspace), Outcome::Shown);
         assert_eq!(ime.preview(), "가");
-        assert_eq!(ime.key(Key::Escape), Outcome::Closed);
-        assert_eq!(ime.preview(), "");
+        assert_eq!(ime.key(Key::Left), Outcome::CommitAndPass);
+        assert_eq!((core::str::from_utf8(ime.committed()).unwrap(), ime.preview()), ("가", ""));
         // A long run of keys that never finish a syllable is bounded.
         for _ in 0..LETTERS_MAX + 3 {
             ime.key(Key::Char('k'));

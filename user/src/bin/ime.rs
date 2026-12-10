@@ -54,11 +54,32 @@ macro_rules! log {
 /// (an arrow's escape sequence, a control key) is never the method's.
 fn method_key(bytes: &[u8]) -> Option<Key> {
     match bytes {
+        [] => None,
         [b'\n' | b'\r'] => Some(Key::Enter),
         [0x08 | 0x7f] => Some(Key::Backspace),
         [0x1b] => Some(Key::Escape),
+        [b'\t'] => Some(Key::Tab),
         [c] if c.is_ascii_graphic() || *c == b' ' => Some(Key::Char(*c as char)),
-        _ => None,
+        // The terminal's sequences for the keys that move (ime-3): each
+        // a key that is no text, which commits what is composed and then
+        // goes to the window as it came (`Outcome::CommitAndPass`).
+        [0x1b, b'[' | b'O', b'A'] => Some(Key::Up),
+        [0x1b, b'[' | b'O', b'B'] => Some(Key::Down),
+        [0x1b, b'[' | b'O', b'C'] => Some(Key::Right),
+        [0x1b, b'[' | b'O', b'D'] => Some(Key::Left),
+        [0x1b, b'[' | b'O', b'H'] | [0x1b, b'[', b'1' | b'7', b'~'] => Some(Key::Home),
+        [0x1b, b'[' | b'O', b'F'] | [0x1b, b'[', b'4' | b'8', b'~'] => Some(Key::End),
+        [0x1b, b'[', b'2', b'~'] => Some(Key::Insert),
+        [0x1b, b'[', b'3', b'~'] => Some(Key::Delete),
+        [0x1b, b'[', b'5', b'~'] => Some(Key::PageUp),
+        [0x1b, b'[', b'6', b'~'] => Some(Key::PageDown),
+        // A character of another layout (ü, é): text, as a letter is.
+        _ if core::str::from_utf8(bytes).is_ok_and(|text| text.chars().count() == 1 && !text.starts_with(|c: char| c.is_control())) => {
+            core::str::from_utf8(bytes).ok().and_then(|text| text.chars().next()).map(Key::Char)
+        }
+        // Anything else - another sequence, a control key (Ctrl+C): no
+        // text, so what is composed goes first.
+        _ => Some(Key::Unknown(0)),
     }
 }
 
@@ -173,14 +194,32 @@ fn main() -> i64 {
                         ime.commit(committed);
                         ime.draw();
                     }
+                    // What was composed, then the key itself (ime-3): in
+                    // this order on one channel, so the window gets them
+                    // so.
+                    Outcome::CommitAndPass => {
+                        let committed = ime.ime.committed();
+                        log!("committed \"{}\" before a key that is no text", core::str::from_utf8(committed).unwrap_or("?"));
+                        ime.commit(committed);
+                        ime.commit(bytes);
+                        ime.draw();
+                    }
                 }
             }
             Event::InputMethod(now) => {
                 on = now;
-                // Off with letters composed: they are given up, as
-                // Escape would.
+                // Off with letters composed: given up, as Escape would
+                // give them up - but a Hangul syllable is committed, as
+                // Korean input methods do (it is text already typed).
                 if !on && !ime.ime.composition().is_empty() {
-                    ime.ime.key(Key::Escape);
+                    if ime.ime.method() == Method::Hangul {
+                        if let Outcome::Commit { .. } = ime.ime.key(Key::Enter) {
+                            let committed = ime.ime.committed();
+                            ime.commit(committed);
+                        }
+                    } else {
+                        ime.ime.key(Key::Escape);
+                    }
                     ime.draw();
                 }
                 log!("{}", if on { "on" } else { "off" });
