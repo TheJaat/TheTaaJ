@@ -1469,7 +1469,7 @@ Where it stops: on a ship, the right is known by face. Here it is a bit in the k
 
 `DEBUG_WRITE` is refused unless the process may log:
 
-`kernel/kernel64/src/syscall.rs:163-172`
+`kernel/kernel64/src/syscall.rs:170-179`
 ```rust
 fn debug_write(pointer: u64, length: u64) -> Result<u64, Error> {
     // Behind a right (K111): whoever was not given it cannot fill the
