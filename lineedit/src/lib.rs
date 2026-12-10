@@ -91,6 +91,11 @@ const KNOWN: u8 = 32;
 const UNKNOWN: u8 = 31;
 /// The history's suggestion after the cursor: grey (bright black).
 const SUGGESTED: u8 = 90;
+/// A quoted string, quotes and all (shell-10): yellow.
+const STRING: u8 = 33;
+/// A quote not yet closed (shell-10): the quote mark itself, magenta -
+/// Enter would ask for more (PS2), not run the line.
+const OPEN_QUOTE: u8 = 35;
 
 /// The words of the language that come where a command does: known, as
 /// the commands are.
@@ -505,6 +510,102 @@ fn separates(c: char) -> bool {
     matches!(c, ' ' | '\t' | ';' | '|' | '&' | '<' | '>' | '(' | ')')
 }
 
+/// A word of a typed line, as the highlighting reads it (shell-10).
+struct Word {
+    /// Its text with the quotes taken off.
+    value: String,
+    /// Some of it was quoted (or escaped with `\`).
+    quoted: bool,
+    /// A quote or `\` came before its first `=` (`'A=1'` is no
+    /// assignment).
+    quoted_before_equals: bool,
+    /// A `$` or a backquote outside single quotes: its text is not known
+    /// until it runs.
+    dynamic: bool,
+    /// Each quoted part: from its opening quote to past its closing one.
+    strings: Vec<(usize, usize)>,
+    /// A quote not closed by the line's end: where it opened.
+    open: Option<usize>,
+}
+
+/// The word starting at `*at` in `line`, read to the first blank or
+/// operator outside quotes; `*at` left past it. Single quotes keep all;
+/// in double quotes `\` escapes `"`, `\`, `$` and the backquote; outside,
+/// `\` escapes any one character.
+fn scan_word(line: &[char], at: &mut usize) -> Word {
+    let mut word = Word { value: String::new(), quoted: false, quoted_before_equals: false, dynamic: false, strings: Vec::new(), open: None };
+    let mut i = *at;
+    let mut seen_equals = false;
+    while i < line.len() && !separates(line[i]) {
+        let c = line[i];
+        match c {
+            '\'' | '"' => {
+                word.quoted = true;
+                if !seen_equals {
+                    word.quoted_before_equals = true;
+                }
+                let start = i;
+                i += 1;
+                let mut closed = false;
+                while i < line.len() {
+                    let d = line[i];
+                    if d == c {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    if c == '"' && d == '\\' && i + 1 < line.len() {
+                        word.value.push(line[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    if c == '"' && (d == '$' || d == '`') {
+                        word.dynamic = true;
+                    }
+                    word.value.push(d);
+                    i += 1;
+                }
+                word.strings.push((start, i));
+                if !closed {
+                    word.open = Some(start);
+                }
+            }
+            '\\' => {
+                word.quoted = true;
+                if !seen_equals {
+                    word.quoted_before_equals = true;
+                }
+                if let Some(&next) = line.get(i + 1) {
+                    word.value.push(next);
+                }
+                i = (i + 2).min(line.len());
+            }
+            _ => {
+                if c == '$' || c == '`' {
+                    word.dynamic = true;
+                }
+                if c == '=' {
+                    seen_equals = true;
+                }
+                word.value.push(c);
+                i += 1;
+            }
+        }
+    }
+    *at = i;
+    word
+}
+
+/// A word's quoted parts in `STRING`, an open quote's mark `OPEN_QUOTE`.
+fn mark_strings(styles: &mut [u8], word: &Word) {
+    for &(start, end) in &word.strings {
+        styles[start..end].fill(STRING);
+    }
+    if let Some(open) = word.open {
+        styles[open] = OPEN_QUOTE;
+    }
+}
+
 impl Editor {
     pub fn new() -> Editor {
         Editor {
@@ -822,7 +923,12 @@ impl Editor {
     /// The style of each character of `line` (K268): with highlighting
     /// on, each command's name - the first word, and the first after
     /// `;`, `|`, `&` or `(`, past any NAME=value - in green or red.
-    /// Quotes are not looked into: a quoted name is coloured as typed.
+    /// Quotes are read as the language reads them (shell-10): a word
+    /// runs on through quoted blanks and operators; a quoted name is
+    /// looked up without its quotes (`'ls'` is `ls`; a quoted `if` is no
+    /// keyword); a name made by `$` or a backquote is not known until it
+    /// runs, so not coloured; a quoted string in an argument is yellow,
+    /// and a quote not yet closed is marked.
     fn styles_of(&self, line: &[char]) -> Vec<u8> {
         let mut styles = alloc::vec![PLAIN; line.len()];
         if !self.highlight {
@@ -841,25 +947,46 @@ impl Editor {
                     command = false;
                     i += 1;
                 }
+                // A comment: to the line's end, as typed.
+                '#' => break,
                 _ => {
                     let start = i;
-                    while i < line.len() && !separates(line[i]) {
-                        i += 1;
-                    }
+                    let word = scan_word(line, &mut i);
                     if command {
-                        let word: String = line[start..i].iter().collect();
                         // An assignment before the command: not it.
-                        if word.find('=').is_some_and(|at| at > 0) {
+                        if word.value.find('=').is_some_and(|at| at > 0) && !word.quoted_before_equals {
+                            mark_strings(&mut styles, &word);
                             continue;
                         }
-                        styles[start..i].fill(if self.known(&word) { KNOWN } else { UNKNOWN });
+                        let style = if word.dynamic {
+                            PLAIN
+                        } else if self.known_name(&word.value, word.quoted) {
+                            KNOWN
+                        } else {
+                            UNKNOWN
+                        };
+                        styles[start..i].fill(style);
+                        if let Some(open) = word.open {
+                            styles[open] = OPEN_QUOTE;
+                        }
                         // After these words a command comes again.
-                        command = matches!(word.as_str(), "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "{");
+                        command = !word.quoted && matches!(word.value.as_str(), "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "{");
+                    } else {
+                        mark_strings(&mut styles, &word);
                     }
                 }
             }
         }
         styles
+    }
+
+    /// `known`, for a name as the language sees it: a keyword only when
+    /// not quoted.
+    fn known_name(&self, word: &str, quoted: bool) -> bool {
+        if quoted && KEYWORDS.contains(&word) {
+            return word.contains('/') || self.commands.binary_search_by(|c| c.as_str().cmp(word)).is_ok();
+        }
+        self.known(word)
     }
 
     fn older(&mut self) {

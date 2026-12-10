@@ -603,6 +603,66 @@ fn a_prompt_s_escapes() {
 }
 
 #[test]
+fn quotes_are_read_as_the_language_reads_them() {
+    // shell-10 (K268): a quoted name is looked up without its quotes; a
+    // quoted operator is no operator; strings are yellow; a quote not
+    // closed is marked; a name made by `$` is not coloured.
+    let (green, red, yellow, magenta, plain) = (console::Colour::Index(2), console::Colour::Index(1), console::Colour::Index(3), console::Colour::Index(5), console::Colour::Default);
+    let shown = |commands: &[&str], typed: &str| {
+        let mut g = grid(60);
+        let mut e = coloured(&mut g, "> ", commands, "");
+        type_on(&mut e, &mut g, typed.as_bytes());
+        assert_eq!(row_of(&g, 0), alloc::format!("> {typed}"));
+        g
+    };
+    let g = shown(&["ls", "echo"], "'ls' \"a b\" | e\"ch\"o 'x;y' z");
+    assert_eq!(colour(&g, 2, 0), green, "'ls' is ls");
+    assert_eq!(colour(&g, 3, 0), green);
+    assert_eq!((colour(&g, 7, 0), colour(&g, 9, 0), colour(&g, 11, 0)), (yellow, yellow, yellow), "a string, quotes and all");
+    assert_eq!(colour(&g, 15, 0), green, "e\"ch\"o is echo");
+    assert_eq!(colour(&g, 24, 0), yellow, "'x;y': no ; inside");
+    assert_eq!(colour(&g, 25, 0), yellow, "y is no command");
+    assert_eq!(colour(&g, 28, 0), plain, "a plain argument");
+    // A quoted keyword is a command's name, and none here.
+    let g = shown(&["ls"], "'if' ls");
+    assert_eq!((colour(&g, 2, 0), colour(&g, 7, 0)), (red, plain), "'if' is no keyword: ls after it an argument");
+    // A name made by $ or a backquote: not known until it runs.
+    let g = shown(&["ls"], "$cmd x; \"$c\" y; `w` z");
+    assert_eq!((colour(&g, 2, 0), colour(&g, 10, 0), colour(&g, 18, 0)), (plain, plain, plain));
+    // A quote not closed: its mark magenta, the rest a string.
+    let g = shown(&["echo"], "echo 'it is");
+    assert_eq!((colour(&g, 7, 0), colour(&g, 8, 0), colour(&g, 12, 0)), (magenta, yellow, yellow));
+    let g = shown(&[], "\"ls");
+    assert_eq!(colour(&g, 2, 0), magenta, "even in a command's name");
+    // Escapes: \; is a character, not an operator.
+    let g = shown(&["echo"], "echo a\\;b c");
+    assert_eq!(colour(&g, 12, 0), plain, "c is an argument still");
+    // Assignments, quoted values and all; a quoted one is no assignment.
+    let g = shown(&["ls"], "X=\"a b\" ls");
+    assert_eq!((colour(&g, 4, 0), colour(&g, 10, 0)), (yellow, green));
+    let g = shown(&["ls"], "'X=1' ls");
+    assert_eq!(colour(&g, 2, 0), red, "'X=1' is a command's name");
+    // A comment: as typed.
+    let g = shown(&["ls"], "ls # \"x\" rm");
+    assert_eq!((colour(&g, 7, 0), colour(&g, 11, 0)), (plain, plain));
+}
+
+#[test]
+fn a_closed_string_is_sent_whole_in_its_colour() {
+    // What the boot test looks for (shell-10): typed key by key, the
+    // closing quote redraws the string in yellow from its opening quote.
+    let mut e = Editor::new();
+    e.set_colours(true, false, alloc::vec!["echo".to_string()]);
+    e.begin("> ", 80);
+    let mut out = Vec::new();
+    for k in b"echo 'a b' x" {
+        e.feed(&[*k], &mut out);
+    }
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("\x1b[33m'a b'"), "{text:?}");
+}
+
+#[test]
 fn the_command_is_green_if_known_and_red_if_not() {
     let mut g = grid(40);
     let mut e = coloured(&mut g, "> ", &["ls", "echo"], "");

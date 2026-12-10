@@ -647,7 +647,10 @@ EXPECT_KEYBOARD = ^1 line, 2 words, 10 bytes;^\[shell\] line: .echo clean.;^cat 
 # kernel's signals too: TERM and HUP sent to the shell itself (`kill -TERM
 # $$`), CHLD when a background program ends. (The EXIT trap running is
 # gui-test's: a second terminal's shell ends. The first terminal's never
-# does.)
+# does.) shell-9: `wc -` and Tab twice lists its options with what they
+# do. shell-10: with HIGHLIGHT=1, a quoted argument is sent in yellow
+# from its opening quote (SGR 33) when its closing quote is typed; then
+# HIGHLIGHT is unset, so nothing after it is coloured.
 SH1_KEYS = c o m m a n d spc minus v spc l s ret \
            s e t spc minus o spc p i p e f a i l semicolon spc f a l s e spc shift-backslash spc t r u e semicolon spc e c h o spc p i p e f a i l equal shift-4 shift-slash ret \
            s e t spc shift-equal o spc p i p e f a i l semicolon spc f a l s e spc shift-backslash spc t r u e semicolon spc e c h o spc p l a i n equal shift-4 shift-slash ret \
@@ -659,8 +662,9 @@ SH1_KEYS = c o m m a n d spc minus v spc l s ret \
            t r a p spc apostrophe e c h o spc g o t spc t e r m apostrophe spc shift-t shift-e shift-r shift-m semicolon spc k i l l spc minus shift-t shift-e shift-r shift-m spc shift-4 shift-4 semicolon spc t r u e ret \
            t r a p spc apostrophe e c h o spc g o t spc h u p apostrophe spc shift-h shift-u shift-p semicolon spc k i l l spc minus s spc shift-h shift-u shift-p spc shift-4 shift-4 semicolon spc t r u e ret \
            t r a p spc apostrophe e c h o spc g o t spc c h l d apostrophe spc shift-c shift-h shift-l shift-d semicolon spc h e l l o spc shift-7 ret \
-           w a i t semicolon spc t r u e semicolon spc t r a p spc minus spc shift-t shift-e shift-r shift-m spc shift-h shift-u shift-p spc shift-c shift-h shift-l shift-d ret
-EXPECT_SH1 = ^/(bin/)?ls\s*$$;^pipefail=1\s*$$;^plain=0\s*$$;^trap -- 'echo bye' EXIT;^got int\s*$$;\[shell\] Tab listed 3 names: start status stop\s*$$;\[shell\] Tab listed 3 names, 3 with what they do: -c -l -w\s*$$;^-c  bytes\s*$$;\[shell\] line: .echo [$$]tabvar .;^7\s*$$;^got term\s*$$;^got hup\s*$$;^got chld\s*$$
+           w a i t semicolon spc t r u e semicolon spc t r a p spc minus spc shift-t shift-e shift-r shift-m spc shift-h shift-u shift-p spc shift-c shift-h shift-l shift-d ret \
+           shift-h shift-i shift-g shift-h shift-l shift-i shift-g shift-h shift-t equal 1 ret e c h o spc apostrophe q spc q apostrophe spc h l ret u n s e t spc shift-h shift-i shift-g shift-h shift-l shift-i shift-g shift-h shift-t ret
+EXPECT_SH1 = ^/(bin/)?ls\s*$$;^pipefail=1\s*$$;^plain=0\s*$$;^trap -- 'echo bye' EXIT;^got int\s*$$;\[shell\] Tab listed 3 names: start status stop\s*$$;\[shell\] Tab listed 3 names, 3 with what they do: -c -l -w\s*$$;^-c  bytes\s*$$;\[shell\] line: .echo [$$]tabvar .;^7\s*$$;^got term\s*$$;^got hup\s*$$;^got chld\s*$$;33m'q q'
 EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 bytes;^ls: nodir: no such file or directory
 # Keys typed while the display lags (K?-lost-key): it reads nothing for
 # 3 s but answers init, and a line of 36 keys is typed meanwhile - 72
