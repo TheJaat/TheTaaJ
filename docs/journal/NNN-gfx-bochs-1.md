@@ -48,3 +48,18 @@ The display (`display.rs`, the desktop lane's) reads the screen once, at start. 
 - **Vertical blank and flips**: DISPI has a virtual height and Y offset - double buffering by panning, the model for page flips on real hardware.
 - A setting to keep the chosen mode across boots (`settings`, K150).
 - **virtio-gpu** modes (`GET_DISPLAY_INFO`, a new scanout size) through the same `screen.mode` - the second model driver.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- Host tests: `bochs` (3: the firmware's mode read and another set, off first and on last; sizes refused with nothing written; a device that is not DISPI, an old one that does not say its memory, one that ignores the writes; `parse_size`); `devices` (5, the VGA and bochs-display now driven, two GPUs taken); `servicefile` (11).
+- `cargo check --release` of `init`, `bochs`, `mode` for x86-64 and AArch64: clean.
+- Boot: `make mode64-test` (new; KVM, under the test lock), run four times to find bugs 3-5 below. On the last run every log check passed:
+  - `[bochs] QEMU's VGA, 16 MiB: the firmware's 1024x768 kept until another is asked`;
+  - the modes listed, the current first: `1024x768 640x480 800x600 1280x720 1280x800 1280x1024 1600x900 1920x1080 2560x1440`;
+  - `[bochs] the screen is now 800x600`, init's line, `[init] display stopped for the new screen - starting it again`, `[display] painted the 800x600 screen`;
+  - the same for 1280x800, larger than the firmware's screen;
+  - `801x600: refused`;
+  - the shell answering after it all.
+  The saved screens are 800x600 and 1280x800, with 85 colours each. That run then failed only at the screens' check (bug 5). The fixed check passes on that run's two pictures. A fifth run, with the see: texts made exact and the check fixed, passed: `mode: 1024x768 at boot, then 800x600, then 1280x800; 801x600 refused` and `mode64-test passed`. Then `make boot64-test screen64-test` passed, with the driver now started on every standard-VGA boot.
