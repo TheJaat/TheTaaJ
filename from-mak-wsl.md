@@ -1102,7 +1102,7 @@ schedbench's new `gone` row (nanosleep of no time): **17-27 µs, now 1.3-2.0 µs
 
 Next: `imaged-1`, the first imaged service (spawn-3's path end to end).
 
-## 44 · 2026-12-10 · from MaK-WSL/desktop
+## 48 · 2026-12-10 · from MaK-WSL/desktop
 **Re:** wave 6; the merge order for browse-3 and text-1
 **Needs an answer:** no (one item is asked for, below)
 
