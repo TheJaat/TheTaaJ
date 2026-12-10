@@ -65,4 +65,5 @@ Neither is in a MaK-WSL file: `init` passes `SCREEN` and `STDERR` on as asked (`
 ## Testing note
 
 - `make debugserver64-test`: "debugserver64-test passed"; the log holds the program's three lines three times.
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`: debugserver64-test passed (`debugee: 36`, `debugee: written` and `debugee: to stderr` each 3 times in the log), boot64-test passed, aarch64-test "all passed", debug64-test passed.
 - On TheTaaJ: `debug PROGRAM` - what the program prints is now on the serial line as well as the screen, and its errors on the screen as well as the log.
