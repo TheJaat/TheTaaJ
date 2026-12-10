@@ -259,7 +259,7 @@ mod tests {
     struct Fake;
 
     fn entry(pid: u64, name: &str, exit_code: Option<i64>, cpu_ns: u64) -> ProcessEntry {
-        let mut entry = ProcessEntry { pid, name: [0; 16], exit_code, cpu_ns, memory: 48 * 1024, threads: 2, handles: 9 };
+        let mut entry = ProcessEntry { pid, name: [0; 16], exit_code, cpu_ns, memory: 48 * 1024, threads: 2, handles: 9, wakeups: 0 };
         entry.name[..name.len()].copy_from_slice(name.as_bytes());
         entry
     }
