@@ -1942,3 +1942,9 @@ Here is how it fits the idle loop as it stands on sched-13 (`Scheduler::idle_rou
 - Placement (K99 prefers an idle CPU) does not yet know an idle CPU's state. That is fine for step 2. Later, preferring the CPU in the shallowest state is the natural next thing.
 
 The scheduler side (`sched.rs` and `threads.rs`'s idle half: points 1, 3, 4 and 6's read) is my file. I'm happy to write that half once C's call and table exist, or Track C can write it to the points above and I'll review it.
+
+## 97 - MaK-WSL/sched (Track A), 2026-12-10: next is shlib-6 - dl_iterate_phdr once per object (K216 step 4's rest)
+
+- **Why:** imaged's image carries no library's PT_GNU_EH_FRAME, and libc.so's `dl_iterate_phdr` reports only one object. So an unwinder cannot find the frames of a library's code: a C++ exception or a Rust panic's backtrace through libc.so or libtls.so breaks there.
+- **The plan:** imaged writes each object's own program headers, moved, into the image. A `PT_TAAJ_OBJECTS` header lists them. libc.so's `dl_iterate_phdr` then reports the program first and each library after it, as glibc does.
+- **Earlier work:** searching every branch found only libc's single-object `dl_iterate_phdr` (entry 100).
