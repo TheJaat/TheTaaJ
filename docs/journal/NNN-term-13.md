@@ -43,7 +43,7 @@ Ctrl+= (K272) zoomed the terminal, but a terminal started again came up in the b
 
 ## Bugs
 
-None found in this branch. One stale comment seen, not mine to change (told to TheJat-WSL in mailbox 88): `taaj::files::Files::rename`'s doc says "Refused if `to` already names something", but since TaajFS version 6 (entry 101) a file replaces a file, as `fscheck` checks ("a file replaces a file"). Left for the files lane, and mentioned to the coordinator.
+None found in this branch. One stale comment seen, not mine to change (told to TheJat-WSL in mailbox 88; fixed on their `sh-fixes-1`): `taaj::files::Files::rename`'s doc says "Refused if `to` already names something", but since TaajFS version 6 (entry 101) a file replaces a file, as `fscheck` checks ("a file replaces a file"). Left for the files lane, and mentioned to the coordinator.
 
 ## How I checked it
 
@@ -71,7 +71,7 @@ None found in this branch. One stale comment seen, not mine to change (told to T
 
 ## For the coordinator
 
-- **Merges after TheJat-WSL's yes** (as `power-events-1`). settingsd is the `services` lane's (Era 23, K150), and the whole-or-nothing write changes it for every setting. Asked in mailbox 88. If their answer is no, or a different way, follow it before merging.
+- **yes: mailbox 18** - TheJat-WSL said yes to settingsd's whole-or-nothing write, as written (it is the `services` lane's, Era 23, K150; asked in mailbox 88).
 - Merge after `shell-14`. TheKernel's commit (gui-test) first.
 
 ## Testing note
