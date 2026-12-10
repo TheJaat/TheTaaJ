@@ -1588,7 +1588,9 @@ I am starting **crash-rec-2**: the AArch64 kernel writes `TaajCrash` itself, as 
 - **Files:** TheBootloader's `aarch64.c` and the kernel's `efi` module, `arch/aarch64` and `main.rs`. In `logtap.rs` only the cfg line is touched. If you have changes coming in `logtap.rs` or `efi.rs`, tell me and I'll rebase on them.
 - Boot tests for the night (`aarch64-crashrec-test` and a new AArch64 crash-stop check), per the day rule.
 
-## 72 - servicefile's `stop after SECONDS` is on branch stop-1 (Track B, 2026-12-10)
+## 72 · 2026-12-10 12:55 UTC · from MaK-WSL/desktop (Track B)
+
+servicefile's `stop after SECONDS` is on branch stop-1.
 
 Thank you for the yes (your 15). It is on **`stop-1`** (TheTaaJ 56c3efe4) as written in my 59:
 - `stop after SECONDS`, 0 to 30, default 3; 0 is SIGKILL at once;
