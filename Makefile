@@ -6,7 +6,7 @@ KERNEL_DIR = kernel
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test
 
 # Default target
@@ -1727,6 +1727,8 @@ libc-test:
 	$(LIBC_DIR)/target/sh-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/imaged.rs -o $(LIBC_DIR)/target/imaged-test
 	$(LIBC_DIR)/target/imaged-test
+	rustc --edition 2021 --test user/src/bin/imaged/plan.rs -o $(LIBC_DIR)/target/imaged-plan-test
+	$(LIBC_DIR)/target/imaged-plan-test
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(LIBC_DIR)/target/host
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include $(FORMAT_RENAMED) \
@@ -2929,6 +2931,25 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 pipes boot is not run"
 endif
 
+# Prepared images (K216): imaged's three answers, asked directly by
+# imagedask, and posix_spawn's path end to end - a static program as
+# always, one naming an interpreter it does not need started from the
+# image imaged made, a position-independent one refused.
+IMAGED64_LOG   = $(BUILD_DIR)/imaged64.log
+IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
+imaged64-test: iso64 user64 cprogs64 tfstool-rs
+	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello
+	@echo "imaged64-test passed"
+
+aarch64-imaged-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@SH=$(C_A64_BIN)/sh IMAGEDASK=$(A64_USER_BIN)/imagedask TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/imaged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_A64_LOG).disk $(IMAGED_A64_LOG) $(C_A64_BIN)/chello
+	@echo "aarch64-imaged-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 imaged boot is not run"
+endif
+
 # Threads in a program (journal entry 095): threads.c (next to the test
 # script) checks pthreads on 4 CPUs, and that a program ends whichever
 # of its threads ends it. Its _Thread_local variable is a real one
@@ -3769,6 +3790,8 @@ TEST64_PARTS = \
 	aarch64-cxx-test \
 	pipe64-test \
 	aarch64-pipe-test \
+	imaged64-test \
+	aarch64-imaged-test \
 	thread64-test \
 	schedbench64-test \
 	ipcbench64-test \
