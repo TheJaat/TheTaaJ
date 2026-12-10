@@ -28,7 +28,27 @@ All of it is in `kernel64/src/process.rs`.
 
 ## Bugs
 
-None found.
+**Three races, found by Track A's review of this branch (read, not built) and fixed here before j57-3.** Each one lost an act sent to a process while it execs:
+
+1. **A kill could be lost.**
+   - Cause: `kill_with` looked up `now()`, then set the kill request. If an exec set its forward between the two, the kill landed on the old record after the exec's carry. That record is a stub, which runs nothing.
+   - Fix: `exec::deliver`. The kill is set, then the forward is read again, and the kill is set again on the record it leads to. The exec's carry must move the kill's flag and code (written in exec.rs's rules, for j57-4).
+   - This also covers `end_current`'s Execing case, which is a kill.
+2. **A forwarded signal was decided by the old program's handlers.**
+   - Cause: `send_signal` decided once, on the record it was sent to: pending if caught, an end if ending by default, nothing if ignored. It then let the bit follow the forward.
+   - Fix: the signal is decided again by each record `deliver` reaches, with that record's handlers, and that record's threads are woken.
+3. **A watcher's entry (PROCESS_NOTIFY) could be left on a stub, or the watcher told "ended" when the process had only exec'd.**
+   - Fix: `exec::register`. The entry goes on the record's list under its lock.
+     - If the list is gone and there is a forward, the entry follows it.
+     - If the list is gone, there is no forward, and the state is Execing, it waits for the forward (rule: an exec moves the list under the lock, then sets the forward).
+     - Only an ended record tells the watcher at once.
+
+4. **A race in my first `register`, found by its own test** (1 full run in 12):
+   - Cause: it read the forward, then the state. An exec that finished between the two reads (forward set, then Replaced) looked like an end, and the watcher was told "ended".
+   - Fix: the state is read first. An exec sets the forward before it says Replaced, so a Replaced state's forward is always seen.
+   - Proof: after the fix, 30 runs of the exec tests in a row pass.
+
+**Proof:** a host test for each race (see below). The kill test fails 5 times in 5 when `kill` acts on `now()` instead of delivering, the old code's pattern. The watcher test panics in 3 runs of 3 without the Execing wait.
 
 ## How I checked it
 
@@ -37,7 +57,9 @@ None found.
   - `now()` is the record itself;
   - `end_seen` is the record once Ended, which `end_current` sets right after the exit code;
   - `send` sets the bit once.
-- `cargo test --lib` in `kernel/kernel64` on the host: 339 pass (j57-1's rules among them).
+- `cargo test --lib` in `kernel/kernel64` on the host: 341 pass. New with the fixes:
+  - `a_kill_sent_while_a_process_execs_is_never_lost`: 20,000 rounds. A killer and three execs start together at a barrier; the newest record must be killed.
+  - `a_watcher_registered_while_a_process_execs_is_told_once`: 500 rounds. Four threads register 32 watchers while the process execs 6 times; each must be on the newest record exactly once. An ended process tells the watcher at once.
 - **The kernel checks for x86_64 and AArch64 with no warnings.**
   - Checked with empty stand-ins for the programs it embeds, which were removed afterwards.
   - A deliberate type error in `process.rs` failed both checks (checked), so the file is compiled for both.
@@ -56,6 +78,6 @@ None found.
 
 ## Testing note
 
-- `cargo test --lib` in `kernel/kernel64` (host): 339 pass.
+- `cargo test --lib` in `kernel/kernel64` (host): 341 pass, among them the kill and watcher races of Track A's review (each fails without its fix).
 - The kernel checks for x86_64 and AArch64, with no warnings. Empty program stand-ins were used and then removed; a deliberate error proved `process.rs` was compiled for both.
 - Boot tests: for the night. All of `make test64`'s process tests: exit, kill, signals and wait pass through the changed code.
