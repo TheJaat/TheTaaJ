@@ -129,6 +129,13 @@ pub trait System {
     fn kind(&mut self, path: &str) -> Option<Kind>;
     /// Writes to one of this shell's descriptors (1 or 2).
     fn write(&mut self, fd: u32, text: &str);
+    /// The same, for bytes that need not be text - `printf '\303'`
+    /// writes one byte (sh-fixes-1). By default `write` of them as text,
+    /// a byte that is not UTF-8 then U+FFFD: a `System` that can write
+    /// bytes says so.
+    fn write_bytes(&mut self, fd: u32, bytes: &[u8]) {
+        self.write(fd, &String::from_utf8_lossy(bytes));
+    }
     /// A line of standard input, without its new line; None at the end.
     fn read_line(&mut self) -> Option<String>;
     /// Changes this shell's own descriptors, in order, as `redirections`
@@ -2360,8 +2367,20 @@ pub fn is_builtin(name: &str) -> bool {
 /// conversions (%s %b %c %d %i %u %o %x %X %%, with flags, width and
 /// precision), used again while values are left, as POSIX has it. False
 /// if a number was not one.
-fn printf(format: &str, values: &[String]) -> (String, bool) {
-    let mut out = String::new();
+///
+/// Bytes, not text: `\NNN` is one byte, the octal number's, as in C and
+/// every shell - `printf '\303\251'` writes C3 A9, the two bytes of "é"
+/// in UTF-8, not the characters U+00C3 U+00A9 (four bytes; found by
+/// MaK-WSL). A number over 0o377 (`\777`) keeps its low eight bits, as
+/// bash and dash do (they store it in a `char`). Text - the format's
+/// own and every argument - goes out as its UTF-8 bytes.
+fn printf(format: &str, values: &[String]) -> (Vec<u8>, bool) {
+    let mut out: Vec<u8> = Vec::new();
+    // A character, as its UTF-8 bytes.
+    fn put(out: &mut Vec<u8>, c: char) {
+        let mut buffer = [0u8; 4];
+        out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+    }
     let mut ok = true;
     let mut next = 0;
     let chars: Vec<char> = format.chars().collect();
@@ -2373,14 +2392,14 @@ fn printf(format: &str, values: &[String]) -> (String, bool) {
                 '\\' => {
                     i += 1;
                     match chars.get(i) {
-                        Some('n') => out.push('\n'),
-                        Some('t') => out.push('\t'),
-                        Some('r') => out.push('\r'),
-                        Some('\\') => out.push('\\'),
-                        Some('a') => out.push('\u{7}'),
-                        Some('b') => out.push('\u{8}'),
-                        Some('f') => out.push('\u{c}'),
-                        Some('v') => out.push('\u{b}'),
+                        Some('n') => out.push(b'\n'),
+                        Some('t') => out.push(b'\t'),
+                        Some('r') => out.push(b'\r'),
+                        Some('\\') => out.push(b'\\'),
+                        Some('a') => out.push(0x07),
+                        Some('b') => out.push(0x08),
+                        Some('f') => out.push(0x0c),
+                        Some('v') => out.push(0x0b),
                         Some(&c) if c.is_digit(8) => {
                             let mut value = 0;
                             let mut n = 0;
@@ -2390,18 +2409,19 @@ fn printf(format: &str, values: &[String]) -> (String, bool) {
                                 n += 1;
                             }
                             i -= 1;
-                            out.push(char::from_u32(value).unwrap_or('?'));
+                            // One byte: the low eight bits (see above).
+                            out.push((value & 0xFF) as u8);
                         }
                         Some(&c) => {
-                            out.push('\\');
-                            out.push(c);
+                            out.push(b'\\');
+                            put(&mut out, c);
                         }
-                        None => out.push('\\'),
+                        None => out.push(b'\\'),
                     }
                     i += 1;
                 }
                 '%' if chars.get(i + 1) == Some(&'%') => {
-                    out.push('%');
+                    out.push(b'%');
                     i += 2;
                 }
                 '%' => {
@@ -2420,7 +2440,7 @@ fn printf(format: &str, values: &[String]) -> (String, bool) {
                         }
                     }
                     let Some(&conversion) = chars.get(i) else {
-                        out.extend(&chars[start..]);
+                        chars[start..].iter().for_each(|&c| put(&mut out, c));
                         break;
                     };
                     i += 1;
@@ -2435,10 +2455,12 @@ fn printf(format: &str, values: &[String]) -> (String, bool) {
                         Some((w, p)) => (w.parse::<usize>().unwrap_or(0), Some(p.parse::<usize>().unwrap_or(0))),
                         None => (rest.parse::<usize>().unwrap_or(0), None),
                     };
-                    let body = match conversion {
-                        's' => precision.map_or(String::from(value), |p| value.chars().take(p).collect()),
+                    let body: Vec<u8> = match conversion {
+                        's' => precision.map_or(String::from(value), |p| value.chars().take(p).collect()).into_bytes(),
+                        // Its argument's escapes, as bytes too.
                         'b' => printf(value, &[]).0,
-                        'c' => value.chars().next().map(String::from).unwrap_or_default(),
+                        // The argument's first character, whole.
+                        'c' => value.chars().next().map(String::from).unwrap_or_default().into_bytes(),
                         'd' | 'i' | 'u' | 'o' | 'x' | 'X' => {
                             let number = if value.is_empty() {
                                 Some(0)
@@ -2458,28 +2480,33 @@ fn printf(format: &str, values: &[String]) -> (String, bool) {
                                 _ if spec.contains('+') && number >= 0 => format!("+{number}"),
                                 _ => number.to_string(),
                             }
+                            .into_bytes()
                         }
                         _ => {
-                            out.extend(&chars[start..i]);
+                            chars[start..i].iter().for_each(|&c| put(&mut out, c));
                             continue;
                         }
                     };
-                    let pad = width.saturating_sub(body.chars().count());
+                    // The width counts characters where the body is text,
+                    // as before; bytes where `%b` made bytes that are not.
+                    let shown = core::str::from_utf8(&body).map_or(body.len(), |text| text.chars().count());
+                    let pad = width.saturating_sub(shown);
                     if left {
-                        out.push_str(&body);
-                        out.extend(core::iter::repeat_n(' ', pad));
+                        out.extend_from_slice(&body);
+                        out.extend(core::iter::repeat_n(b' ', pad));
                     } else if zero && conversion != 's' && conversion != 'c' {
-                        let (sign, digits) = body.strip_prefix(['-', '+']).map_or(("", body.as_str()), |d| (&body[..1], d));
-                        out.push_str(sign);
-                        out.extend(core::iter::repeat_n('0', pad));
-                        out.push_str(digits);
+                        let signed = matches!(body.first(), Some(b'-' | b'+'));
+                        let (sign, digits) = if signed { body.split_at(1) } else { (&body[..0], &body[..]) };
+                        out.extend_from_slice(sign);
+                        out.extend(core::iter::repeat_n(b'0', pad));
+                        out.extend_from_slice(digits);
                     } else {
-                        out.extend(core::iter::repeat_n(' ', pad));
-                        out.push_str(&body);
+                        out.extend(core::iter::repeat_n(b' ', pad));
+                        out.extend_from_slice(&body);
                     }
                 }
                 c => {
-                    out.push(c);
+                    put(&mut out, c);
                     i += 1;
                 }
             }
@@ -3688,8 +3715,8 @@ impl<S: System> Shell<S> {
             }
             "printf" => match arguments.split_first() {
                 Some((format, values)) => {
-                    let (text, ok) = printf(format, values);
-                    self.system.write(1, &text);
+                    let (bytes, ok) = printf(format, values);
+                    self.system.write_bytes(1, &bytes);
                     i32::from(!ok)
                 }
                 None => {
@@ -4724,6 +4751,9 @@ mod tests {
         cwd: String,
         out: String,
         err: String,
+        /// Standard output as bytes, every write to it (sh-fixes-1): what
+        /// `out` holds, where all of it was text.
+        out_bytes: Vec<u8>,
         /// Files there are to read, by name: their text.
         contents: BTreeMap<String, String>,
         /// What was written to files, by name.
@@ -4885,8 +4915,16 @@ mod tests {
         }
 
         fn write(&mut self, fd: u32, text: &str) {
+            self.write_bytes(fd, text.as_bytes());
+        }
+
+        fn write_bytes(&mut self, fd: u32, bytes: &[u8]) {
+            let text = &String::from_utf8_lossy(bytes);
             match self.open(fd) {
-                Some(Open::Out) => self.out.push_str(text),
+                Some(Open::Out) => {
+                    self.out_bytes.extend_from_slice(bytes);
+                    self.out.push_str(text);
+                }
                 Some(Open::Err) => self.err.push_str(text),
                 Some(Open::File(name)) => self.written.entry(name).or_default().push_str(text),
                 _ => {}
@@ -5202,6 +5240,28 @@ mod tests {
         // printf, built in.
         let shell = run("printf 'a\\nb\\n'; printf '%s-%d|%5s|%-3d|%03d\\n' x 7 r 4 9; printf '%s\\n' one two");
         assert_eq!(shell.system.out, "a\nb\nx-7|    r|4  |009\none\ntwo\n");
+    }
+
+    /// sh-fixes-1 (MaK-WSL's finding): an octal escape is one byte, not
+    /// a character - in the format and in `%b`'s argument; text goes out
+    /// as its UTF-8 bytes, unchanged.
+    #[test]
+    fn printf_writes_an_octal_escape_as_one_byte() {
+        let bytes = |script: &str| run(script).system.out_bytes;
+        assert_eq!(bytes("printf '\\303\\251'"), [0xC3, 0xA9], "the two bytes of é, not four");
+        assert_eq!(bytes("printf 'a\\0b'"), [b'a', 0, b'b'], "\\0: a NUL byte");
+        assert_eq!(bytes("printf '\\377'"), [0xFF]);
+        assert_eq!(bytes("printf '\\101'"), *b"A");
+        assert_eq!(bytes("printf '\\1011'"), *b"A1", "three digits at most");
+        assert_eq!(bytes("printf '\\777'"), [0xFF], "over 0o377: the low eight bits, as bash and dash");
+        assert_eq!(bytes("printf '%b' '\\303\\251'"), [0xC3, 0xA9], "%b's escapes too");
+        assert_eq!(bytes("printf '[%b]' 'x\\0y'"), [b'[', b'x', 0, b'y', b']']);
+        assert_eq!(bytes("printf '%s' \u{e9}"), "\u{e9}".as_bytes(), "text: its UTF-8 bytes, unchanged");
+        assert_eq!(bytes("printf '%c' \u{e9}t"), "\u{e9}".as_bytes(), "%c: the whole first character");
+        assert_eq!(bytes("printf '\u{e9}%s\\n' \u{fc}"), "\u{e9}\u{fc}\n".as_bytes(), "the format's own text too");
+        assert_eq!(bytes("printf '%3s|%-3s|' \u{e9} \u{e9}"), "  \u{e9}|\u{e9}  |".as_bytes(), "the width counts characters, as before");
+        // What was text before reads as before.
+        assert_eq!(run("printf '\\303\\251'").system.out, "\u{e9}");
     }
 
     #[test]

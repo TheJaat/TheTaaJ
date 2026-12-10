@@ -683,9 +683,14 @@ impl Files {
 
     /// Gives what `from` names the path `to` instead: a new name, a
     /// new directory, or both. A directory moves with all that is in
-    /// it. Refused if `to` already names something. Both must be under
-    /// the same mount (CrossMount, as Unix's EXDEV), and neither may be
-    /// a mount (MountPoint, EBUSY): a request goes to one directory.
+    /// it. What `to` already names is replaced, in the same commit, as
+    /// POSIX's rename does (TaajFS version 6, entry 101): a file by a
+    /// file, an empty directory by a directory. A file onto a directory
+    /// is refused (IsDirectory), a directory onto a file too
+    /// (NotDirectory), and onto a directory that is not empty
+    /// (NotEmpty). Both must be under the same mount (CrossMount, as
+    /// Unix's EXDEV), and neither may be a mount (MountPoint, EBUSY): a
+    /// request goes to one directory.
     pub fn rename(&self, from: &str, to: &str) -> Result<(), FileError> {
         let (channel, from, from_mount) = self.route(from);
         let (other, to, to_mount) = self.route(to);

@@ -2804,7 +2804,7 @@ Handing a sentence to the shell's own interpreter and asking only for the list o
 
 glibc and musl start a shell process for every call. TheTaaJ's libc contains a shell (`libc/src/sh.rs`, the one `sh -c` and `system` use; chapter 11), so `wordexp` calls its expansion directly, after a check of the words:
 
-`libc/src/sh_system.rs:578-598`
+`libc/src/sh_system.rs:583-603`
 ```rust
 pub unsafe extern "C" fn wordexp(words: *const c_char, result: *mut WordExp, flags: c_int) -> c_int {
     // SAFETY: the caller's promise.
