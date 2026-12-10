@@ -16,7 +16,7 @@ use protocols::settings;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use servicefile::settings::{split, Settings};
+use servicefile::settings::{log_line, split, Settings};
 use taaj::files::Files;
 use taaj::sync::Mutex;
 use taaj::{println, Handle};
@@ -205,7 +205,8 @@ impl Service {
                         if let Err(why) = save(files, table.text().as_bytes()) {
                             println!("[settings] could not write /{FILE}: {why}");
                         }
-                        println!("[settings] {name}={value}");
+                        // A private one's value is left out (PRIVATE_PREFIXES).
+                        println!("{}", log_line(name, value));
                         let mut event = [0u8; 1 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
                         let length = settings::Changed { text }.encode(&mut event).unwrap_or(0);
                         watchers.retain(|(prefix, watcher)| {

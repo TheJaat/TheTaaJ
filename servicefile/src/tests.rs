@@ -263,6 +263,20 @@ fn the_manifests_the_shell_is_built_with_are_right() {
 }
 
 #[test]
+fn private_settings_are_logged_without_their_values() {
+    use crate::settings::log_line;
+    // A pane's directory: its length only.
+    assert_eq!(log_line("terminal.directory.0", "/home/someone/secret plans"), "[settings] terminal.directory.0=(26 bytes, private)");
+    assert_eq!(log_line("terminal.directory.12", ""), "[settings] terminal.directory.12=(0 bytes, private)");
+    // Everything else as before - the prefix's own name too, and names
+    // that only start alike.
+    assert_eq!(log_line("keyboard.layout", "de"), "[settings] keyboard.layout=de");
+    assert_eq!(log_line("terminal.directory", "/x"), "[settings] terminal.directory=/x");
+    assert_eq!(log_line("terminal.directoryx.1", "/x"), "[settings] terminal.directoryx.1=/x");
+    assert_eq!(log_line("terminal.font", "mono"), "[settings] terminal.font=mono");
+}
+
+#[test]
 fn settings_are_named_set_listed_and_kept_as_text() {
     use crate::settings::{split, valid_name, valid_value, Settings};
     let mut settings = Settings::parse("time.zone=UTC\nkeyboard.layout=us\nbad line\n=x\nok.but=\u{7}\n");
