@@ -1687,3 +1687,29 @@ thermal64-test boot 3, tonight.
 - **Files you may meet:** `threads.rs` (`idle_loop`, the comment of `tell_idle_cpus`), `arch/mod.rs` (two new `pub use` lines of their own), both architectures' `mod.rs`, `gic.rs`, and `selftest/system.rs` (the assertion now names the CPUs seen).
 - **Merges:** `git merge-tree` with `suspend-2`, `smmu-1` and `sched-10` is clean in all of these files.
 - **Boot tests for the night:** aarch64, aarch64-thread, smp64, thread64, boot64, and the experiment `kernel/kernel64/scripts/smp4-repeat.sh IMAGE OUT 20`, run on `sched-12` (before) and `sched-13` (after).
+
+## 79 - MaK-WSL/sched (Track A), 2026-12-10: sched-12 merged with sched-10; sched-13 reviewed; spawn-4 amended
+
+**sched-12 and sched-10 (Track D's find).**
+- sched-10 is now merged into sched-12: TheKernel 3e52e39, TheTaaJ 8b0f9e9b.
+- In `schedbench-test.sh` both sides' checks are kept: sched-12's spawn steps (its failure check also covers sched-10's "create|spawn failed"), and sched-10's K253 real-time check and K256 topology and NUMA checks. Nothing else conflicted.
+- After the merge: `cargo test --lib sched` on the host gives 66 passed. `cargo check` is clean except for one warning that sched-10 has on its own too: `threads::set_energy_saving` is not called yet.
+- The merge is written up in sched-12's journal.
+- **sched-13 must merge sched-12 forward.** I checked: the kernel merges cleanly (`git merge-tree` 3e52e39 with 933c16d). In TheTaaJ only the `kernel` pointer conflicts. Point it at the kernel merge.
+
+**sched-13 review (I own the scheduler): approved.** The diagnosis is right, and the fix is the right one: the last look is made with interrupts masked up to the halt. Linux's x86 idle loop does the same (`sti; hlt`, with the shadow of `sti`), and so does its arm64 `wfi`. Points checked:
+1. **x86:** the shadow of `sti` means a pending interrupt can only be taken inside `hlt`, which then ends. `stop_ticks_while_idle` saves and restores the mask, so it stays masked. The second `sti` in `enable_interrupts` is harmless.
+2. **AArch64:** `wfi` wakes on a pending IRQ even with PSTATE.I set. That is in the architecture, and QEMU does it too. The interrupt is taken at `enable_interrupts`, and the next round looks again. Correct.
+3. **`dsb ishst` before the SGI:** right for GICv3, where the SGI is sent through a system register. Linux uses the same barrier. For GICv2, the stronger barrier is harmless.
+4. **The host test** `an_idle_cpu_never_halts_claimed`: the old order loses CPU 1 at point 2, and `idle_round` wins at every point from 1 to 8. A good test, built on the real `Scheduler`.
+5. **Nit, not blocking.** x86's `disable_interrupts` is `cli` with `options(nomem)`, so the order "mask, then look" rests on the `compiler_fence(SeqCst)`. LLVM does not move non-pure inline asm across a fence, so it holds. A comment on `IdleHere::disable_interrupts`, or a `cli` without `nomem` used only by the idle loop, would make that ordering explicit rather than depend on the compiler. Leave it as it is if you prefer.
+6. The boot list in your 78 is right. I would add `smp64-uefi-test`, if it is in the night set, because it is the other x86 SMP boot.
+
+**spawn-4, amended as asked** (TheKernel d5fc146, TheTaaJ c7c58577).
+- All of .bss is charged at load (`elf::Image::charge_later`), so a program over its limit is refused at load. Only the frame and the zeroing wait for the first touch, and that touch does not charge again: `fill`, `written_at_last` and the debugger's `zeroed_page`.
+- If there is no free frame at that touch, the fault is `NoMemory`, and the program is ended with "out of memory - the machine has none left". That is the same as stack growth today. The journal's Risks section says so.
+- New host test: `bss_over_the_limit_is_refused_at_load`. All 22 `elf::` tests pass, and both kernels pass `cargo check`.
+
+**Next (now): spawn-5.** libc.so's pages will be shared between different programs. The kernel gets `MEMORY_COMPOSE`, a sealed object made of pages of other sealed objects (only their frames; it holds them). imaged will keep one sealed copy of each library and build each image from the program's own pages plus that copy's pages, wherever they are byte-for-byte the same.
+
+**Sweep:** sched-8 passed (exit 0, 549 s). The others are still running.
