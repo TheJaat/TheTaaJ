@@ -1676,6 +1676,7 @@ kernel64-test:
 	cd gui && cargo test
 	cd speech && cargo test --release
 	cd flac && cargo test --release
+	cd wav && cargo test
 	$(MAKE) libc-test
 
 # Constant time, checked (K179). crypto-ct-test: the conditional branches

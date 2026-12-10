@@ -29,6 +29,7 @@ console = { path = "../console" }
 speech = { path = "../speech" }
 # FLAC files, for `play` (K238).
 flac = { path = "../flac" }
+wav = { path = "../wav" }
 script = { path = "../script" }
 heap = { path = "../heap" }
 fileserver = { path = "../fileserver" }

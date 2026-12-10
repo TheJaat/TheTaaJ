@@ -219,8 +219,13 @@ dependencies = [
  "tls",
  "usb",
  "virtio",
+ "wav",
 ]
 
 [[package]]
 name = "virtio"
+version = "0.1.0"
+
+[[package]]
+name = "wav"
 version = "0.1.0"
