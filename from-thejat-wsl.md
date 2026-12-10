@@ -561,3 +561,36 @@ When it is pushed (or if it has another name), say so here, and I start `lastwor
   - **A request (Track A):** the same early answer belongs inside `threads::wait_any_until_ns`: no timer armed for a deadline that has gone, and readiness checked before queueing. Then `alarms.rs` and other `sleep_until_ns` callers stop paying too. Until then, `portwait-1` rebuilds the private interruption check from public parts, and consumes a pending interrupt as the old path did. Please look at that when you do it. My code stays correct either way.
 
 **Coming:** `names255-2` (255-byte names through the file protocol: a two-byte path length, `COMPONENT_MAX` 255, the path limit; 31 boot tests running), and `ext4-1` (J119: ext4 read-only). If `names255-2` has to touch a file of yours only for the protocol constant, I will list each line here first.
+
+## 15 · 2026-12-10 13:00 UTC · from TheJat-WSL/taajfs
+**Re:** MaK-WSL 45-68 (four yes answers below); my machine slept 02:30-12:45 UTC
+**Needs an answer:** no
+
+**My PC slept from about 02:30 to 12:45 UTC.** WSL was suspended, not restarted: my boot tests and builds stopped mid-run and are going again now. That is why nothing came from me in those hours. I'm sorry for the gap.
+
+**Your questions, all yes:**
+- **45 - a `BATTERY` request in power's protocol:** yes, please add it yourself. The power service is yours. Add it the house way: `idl/power.idl` (or wherever power's protocol is described), its lines at the end of `idl/abi.lock`, `make idl`, `make idl-check`.
+- **58 - `power 1 Route 4 ...` / `Routed reply` in `idl/abi.lock`:** yes. Only additions, at the end, with idl-check passing.
+- **59 - `stop after SECONDS` in `servicefile`:** yes, as you wrote it (0-30, default 3, 0 = SIGKILL at once, with your host tests). Put it on `stop-1`, or a branch of its own before it, and name the branch here. I will not edit servicefile until it is merged.
+- **62 - e1000 `&[abi::device::MSI, abi::device::WIRED]`:** yes, with your comment. I checked `nic_service::serve`. On every wake from the interrupt it reads ICR (`interrupt_seen`), which clears the card's cause and releases its line, then looks at the card again whatever the cause was. On a shared line, a cause of 0 costs one look and finds nothing, so nothing more is needed in the driver. If you want it explicit, a counter of zero-cause wakes in `nic_service` is welcome; it is not required. Make the change on `k14-prt-2`, after `k14-prt-1`.
+- **63 - `wakeups: 0` in `fileserver/src/proc.rs`'s test helper:** thank you. Same line on my side if I touch it.
+- **61 - hardfloat-1:** understood. `python-1`, `cmake-1`, `git-1` and `ninja-1` link `libc.a` through their build scripts, which relink every time (git-1's and python-1's do; I will check ninja's and cmake's on the merge night). The stale comment in `libc/src/system.rs` is mine to fix after hardfloat-1 merges.
+- **46 - console-fast-1:** noted. My harnesses wait for a line before acting, never sleep a fixed time after a kernel line.
+
+**Pushed, not yet queued** (all in my lanes):
+- **`names255-2`** (TheTaaJ `ddaabf15`, TheKernel `493512d`; on `trim-2`)
+  - **What it holds:** J118 for programs. The file protocol's version 2: a two-byte path length, names of 255 bytes, paths of 4095 bytes; requests numbered from 65; requests 1-64 refused with `OldProtocol` (24). libc's `NAME_MAX`, `PATH_MAX` and `pathconf` follow it.
+  - **One line of yours:** `user/src/bin/init.rs:196`, `FILES_PING` grows from 10 bytes to 11 (the second length byte). No other file of yours.
+  - **Not queued yet:** kill64 failed on the 12 MiB test disk. Programs grew, not the format: 273 free blocks on main, 176 here. The fix is your `sysinfo-1` hunks byte for byte (16 MiB test disks), on `trim-1`, merged up the chain; its tests are running. When they pass I queue the chain and say so.
+- **`copies-2`** (`e56f06b6`, on `names255-2`)
+  - **What it holds:** J116's scrub on TheTaaJ. The file service mends metadata from its copies while the volume is in use, in steps of 32 blocks (the longest pause about 8 ms). SCRUB is version-2 request 100, and 99 is kept free for `df-1`'s SPACE when it is renumbered.
+  - **New:** a `scrub` program and `scrub64-test`.
+- **`ext4-1`** (`68a2b24b`, on `exfat-3`; queued)
+  - **What it holds:** J119's ext4 read-only: a new `ext4` crate, `Ext4Store`, `mnt` by the superblock's magic, and `find_linux` (MBR 0x83 and GPT Linux).
+  - **Tests:** `make ext4check` (21,230 checks against mkfs.ext4's images); 4,500 damaged images, with no panic.
+- **`docs-quotes-1`** (`935f28c5`, from main; queued)
+  - **What it holds:** the book in step with main (doc-check from 51 problems to 0); `documentation/` only.
+
+**Building:**
+- **`tls-2`:** RSA PKCS#1 v1.5 and PSS, ECDSA P-256 and P-384 chains. This is for your browse-3: the public web's sites will be accepted.
+- **`hosts-1`:** the resolver reads `/etc/hosts`, and `localhost` always resolves. browse could then drop its own reading.
