@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_battery, acpi_ec, acpi_thermal};
+use devices::{acpi_battery, acpi_ec, acpi_gpe, acpi_thermal};
 use taaj::{println, Handle};
 
 extern crate alloc;
@@ -103,13 +103,20 @@ struct Firmware {
     ec: Option<alloc::string::String>,
     /// Its death said (once).
     ec_dead_said: bool,
+    /// The GPE blocks (gpe-1), with a handler for each GPE enabled.
+    gpes: acpi_gpe::Gpes,
+    /// The EC's events come by the SCI (its `_GPE` enabled): the poll
+    /// is then only the fallback, and says so when it finds one.
+    ec_by_sci: bool,
+    fallback_said: bool,
 }
 
-/// The EC's two ports (ec-1), as `acpi_ec` drives them: enabled at
-/// start with the rest of the kernel's port handles.
-struct EcPorts;
+/// Byte ports: the EC's two (ec-1, as `acpi_ec` drives them) and the GPE
+/// blocks (gpe-1, `acpi_gpe`) - enabled at start with the rest of the
+/// kernel's port handles.
+struct BytePorts;
 
-impl acpi_ec::Ports for EcPorts {
+impl acpi_ec::Ports for BytePorts {
     fn inb(&mut self, port: u16) -> u8 {
         // SAFETY: the EC's data or status port, enabled at start;
         // reading data takes the byte the protocol is waiting for.
@@ -131,16 +138,16 @@ impl acpi_ec::Ports for EcPorts {
 /// through the EC when there is one (ec-1); every other space refused,
 /// so a method that needs other hardware (the chipset's registers,
 /// SMBus) fails and says so.
-type Machine = acpi_ec::Board<EcPorts>;
+type Machine = acpi_ec::Board<BytePorts>;
 
 /// How often the thermal zones, batteries and adapters are read: every 2 s.
 const LOOK_TICKS: u64 = 200;
 
 impl Firmware {
     /// The tables (the DSDT first) loaded; None if none loads.
-    fn load(tables: &[&[u8]], ec_ports: Option<(u16, u16)>) -> Option<Firmware> {
+    fn load(tables: &[&[u8]], ec_ports: Option<(u16, u16)>, blocks: alloc::vec::Vec<acpi_gpe::Block>) -> Option<Firmware> {
         let mut aml = aml::Interpreter::new();
-        let mut machine = Machine { ec: None, ports: EcPorts };
+        let mut machine = Machine { ec: None, ports: BytePorts };
         let mut loaded = 0;
         for (i, table) in tables.iter().enumerate() {
             match aml.load(table, &mut machine) {
@@ -162,7 +169,78 @@ impl Firmware {
         let zones = acpi_thermal::zones(&aml).into_iter().map(|z| (z, acpi_thermal::Policy::default())).collect();
         let batteries = acpi_battery::batteries(&mut aml, &mut machine);
         let adapters = acpi_battery::adapters(&mut aml, &mut machine);
-        Some(Firmware { aml, zones, batteries, adapters, on_battery: None, seen: alloc::vec::Vec::new(), looked: false, machine, ec, ec_dead_said: false })
+        let (gpes, ec_by_sci) = Self::enable_gpes(&mut aml, &mut machine, ec.as_deref(), blocks);
+        Some(Firmware {
+            aml,
+            zones,
+            batteries,
+            adapters,
+            on_battery: None,
+            seen: alloc::vec::Vec::new(),
+            looked: false,
+            machine,
+            ec,
+            ec_dead_said: false,
+            gpes,
+            ec_by_sci,
+            fallback_said: false,
+        })
+    }
+
+    /// The GPEs (gpe-1): all disabled and cleared, then each with a
+    /// handler enabled - the firmware's `\_GPE._Lxx`/`_Exx`, and the
+    /// EC's (its `_GPE`), which runs its queries. Whether the EC's
+    /// events now come by the SCI.
+    fn enable_gpes(aml: &mut aml::Interpreter, machine: &mut Machine, ec: Option<&str>, blocks: alloc::vec::Vec<acpi_gpe::Block>) -> (acpi_gpe::Gpes, bool) {
+        let mut gpes = acpi_gpe::Gpes::new(blocks);
+        if gpes.blocks.is_empty() {
+            return (gpes, false);
+        }
+        gpes.reset(&mut machine.ports);
+        let methods = gpes.methods(aml.names().map(|(path, _)| path.as_str()));
+        for (n, handler) in methods {
+            gpes.install(&mut machine.ports, n, handler);
+        }
+        let mut ec_by_sci = false;
+        if let Some(ec) = ec {
+            match aml.evaluate(&alloc::format!("{ec}._GPE"), &[], machine) {
+                Ok(aml::Object::Integer(n)) if gpes.install(&mut machine.ports, n as u32, acpi_gpe::Handler::Ec) => ec_by_sci = true,
+                Ok(aml::Object::Integer(n)) => println!("[power] GPE: the EC's _GPE {n:#x} is in no block handed - its events polled"),
+                // A package (a GPE block device's) or none: polled.
+                _ => println!("[power] GPE: the EC names no GPE in the FADT's blocks - its events polled"),
+            }
+        }
+        let list: alloc::vec::Vec<_> = gpes
+            .handlers
+            .iter()
+            .map(|(n, h)| match h {
+                acpi_gpe::Handler::Method(path, acpi_gpe::Kind::Level) => alloc::format!("{n:#04x} {path} (level)"),
+                acpi_gpe::Handler::Method(path, acpi_gpe::Kind::Edge) => alloc::format!("{n:#04x} {path} (edge)"),
+                acpi_gpe::Handler::Ec => alloc::format!("{n:#04x} the EC"),
+            })
+            .collect();
+        println!("[power] GPE: {} enabled, by the SCI: {}", list.len(), list.join(", "));
+        (gpes, ec_by_sci)
+    }
+
+    /// After an SCI (gpe-1): the GPEs that fired, each handled - its
+    /// method run, or the EC queried - edge ones cleared before, level
+    /// ones after (acpi_gpe). True if any fired.
+    fn on_sci(&mut self) -> bool {
+        let fired = self.gpes.take(&mut self.machine.ports, taaj::ticks());
+        for f in &fired {
+            match &f.handler {
+                acpi_gpe::Handler::Ec => self.query_ec(false),
+                acpi_gpe::Handler::Method(path, _) => match self.aml.evaluate(path, &[], &mut self.machine) {
+                    Ok(_) => println!("[power] GPE {:#04x}: {path} run, by the SCI", f.number),
+                    Err(error) => println!("[power] GPE {:#04x}: {path} failed ({error:?}), by the SCI", f.number),
+                },
+            }
+        }
+        for n in self.gpes.finish(&mut self.machine.ports, &fired) {
+            println!("[power] GPE {n:#04x}: fired {} times in a second - a storm: disabled", acpi_gpe::STORM);
+        }
+        !fired.is_empty()
     }
 
     /// The EC (ec-1) at the ports the kernel handed, if the namespace's
@@ -198,10 +276,12 @@ impl Firmware {
 
     /// The EC's events (ec-1): while SCI_EVT says one waits, its query
     /// number read and the firmware's `_Qxx` run - the lid, a hot key,
-    /// a battery plugged in. Polled here, every LOOK_TICKS: the SCI's
-    /// GPE is not routed yet (ec-1's journal). At most 8 a look, so a
-    /// stuck SCI_EVT cannot hold `power`.
-    fn look_at_events(&mut self) {
+    /// a battery plugged in. By the SCI when its GPE is enabled (gpe-1:
+    /// `on_sci`); else, and as the fallback, polled every LOOK_TICKS
+    /// (`polled`) - a poll that finds an event when the SCI should have
+    /// brought it says so, once. At most 8 at a time, so a stuck
+    /// SCI_EVT cannot hold `power`.
+    fn query_ec(&mut self, polled: bool) {
         let Some(path) = self.ec.clone() else { return };
         for _ in 0..8 {
             let acpi_ec::Board { ec, ports } = &mut self.machine;
@@ -214,6 +294,10 @@ impl Firmware {
                     break;
                 }
             };
+            if polled && self.ec_by_sci && !self.fallback_said {
+                self.fallback_said = true;
+                println!("[power] EC {path}: an event waited, and no SCI came for it - found by the poll (the fallback)");
+            }
             let method = acpi_ec::query_method(&path, q);
             if self.aml.get(&method).is_none() {
                 println!("[power] EC {path}: event {q:#04x}, and no {method} to run");
@@ -293,7 +377,7 @@ impl Firmware {
     /// power button does, so the system stops cleanly.
     fn look(&mut self, requests: Handle, system: Option<Handle>) {
         use acpi_thermal::{celsius, Action};
-        self.look_at_events();
+        self.query_ec(true);
         self.look_at_batteries(system);
         let first = !self.looked;
         self.looked = true;
@@ -355,12 +439,11 @@ fn start(described: Handle) -> Result<(Way, Option<Firmware>), &'static str> {
 }
 
 fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmware>), &'static str> {
-    // The ports: every handle after the DSDT's and the SSDTs' - but the
-    // SCI's line, the last, if it came.
-    let first_port = 1 + usize::from(info.ssdts != 0);
+    // The ports: every handle after the tables' - but the SCI's line,
+    // the last, if it came.
     let (ports, sci) = match info.sci {
-        0 => (&handles[first_port..], None),
-        _ => (&handles[first_port..handles.len() - 1], handles.last().copied()),
+        0 => (&handles[1..], None),
+        _ => (&handles[1..handles.len() - 1], handles.last().copied()),
     };
     for &ports in ports {
         taaj::ioports_enable(ports).map_err(|_| "the kernel would not enable the ports")?;
@@ -373,48 +456,45 @@ fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmw
         reset_port: info.reset_port,
         reset_value: info.reset_value,
     };
-    // The DSDT, mapped read-only: the handle allows nothing else.
-    let offset = (info.dsdt % taaj::page_size()) as usize;
-    let length = info.dsdt_length as usize;
-    let fits = taaj::memory_size(handles[0]).is_ok_and(|size| (offset + length) as u64 <= size);
+    // The AML, mapped read-only (the handle allows nothing else): the
+    // DSDT from the object's first byte, then the SSDTs (thermal-1), one
+    // after another, each table's length in its header.
     let mut tables: alloc::vec::Vec<&[u8]> = alloc::vec::Vec::new();
-    let types = match (fits, taaj::memory_map(handles[0], false)) {
-        (true, Ok(page)) => {
-            // SAFETY: inside the mapping (checked above), which nothing
-            // writes: the firmware's table, read-only, mapped for as
-            // long as this program runs.
-            let table: &'static [u8] = unsafe { core::slice::from_raw_parts(page.add(offset), length) };
-            tables.push(table);
-            acpi::sleep_type(table, 5)
-        }
-        _ => Err("the DSDT could not be read"),
+    let size = taaj::memory_size(handles[0]).unwrap_or(0) as usize;
+    let all: &'static [u8] = match taaj::memory_map(handles[0], false) {
+        // SAFETY: the object's `size` bytes, mapped read-only for as
+        // long as this program runs; nothing writes them.
+        Ok(page) => unsafe { core::slice::from_raw_parts(page, size) },
+        Err(_) => &[],
     };
-    // The SSDTs (thermal-1): all in one object, one after another from
-    // its first byte, each table's length in its header.
-    if info.ssdts != 0 {
-        let object = handles[1];
-        let size = taaj::memory_size(object).unwrap_or(0) as usize;
-        match taaj::memory_map(object, false) {
-            Err(error) => println!("[power] ACPI: the SSDTs could not be mapped ({error:?}): their names are not read"),
-            Ok(page) => {
-                // SAFETY: the object's `size` bytes, mapped read-only
-                // for as long as this program runs.
-                let all: &'static [u8] = unsafe { core::slice::from_raw_parts(page, size) };
-                let mut at = 0;
-                for _ in 0..info.ssdts {
-                    let length = all.get(at + 4..at + 8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
-                    let Some(table) = all.get(at..at + length).filter(|_| length >= 36) else {
-                        println!("[power] ACPI: SSDT at {at} of the copy has a bad length ({length}): the rest are not read");
-                        break;
-                    };
-                    tables.push(table);
-                    at += length;
-                }
-            }
+    let dsdt_length = info.dsdt_length as usize;
+    let types = match all.get(..dsdt_length) {
+        Some(dsdt) => {
+            tables.push(dsdt);
+            acpi::sleep_type(dsdt, 5)
         }
+        None => Err("the DSDT could not be read"),
+    };
+    let mut at = dsdt_length;
+    for _ in 0..info.ssdts {
+        let length = all.get(at + 4..at + 8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+        let Some(table) = all.get(at..at + length).filter(|_| length >= 36) else {
+            println!("[power] ACPI: the SSDT at {at} of the copy has a bad length ({length}): the rest are not read");
+            break;
+        };
+        tables.push(table);
+        at += length;
     }
     let ec_ports = (info.ec_data != 0).then_some((info.ec_data, info.ec_command));
-    let firmware = Firmware::load(&tables, ec_ports);
+    // The GPE blocks (gpe-1): GPE0's events from 0, GPE1's from its base.
+    let mut blocks = alloc::vec::Vec::new();
+    if info.gpe0_block != 0 {
+        blocks.push(acpi_gpe::Block { port: info.gpe0_block, length: info.gpe0_length, base: 0 });
+    }
+    if info.gpe1_block != 0 {
+        blocks.push(acpi_gpe::Block { port: info.gpe1_block, length: info.gpe1_length, base: u32::from(info.gpe1_base) });
+    }
+    let firmware = Firmware::load(&tables, ec_ports, blocks);
     let button = sci.and_then(|line| arm_button(info, &controls).map(|events| (events, line)));
     Ok((Way::Acpi(controls, types, button), firmware))
 }
@@ -552,9 +632,14 @@ fn main() -> i64 {
                 Ok(None) => continue,
                 Ok(Some(1)) => {
                     let _ = taaj::interrupt_wait(line); // taken: it fired
+                    // The SCI is shared: the button (PM1's fixed event)
+                    // and the GPEs (gpe-1) - each looked at.
                     if pressed(&events) && !told {
                         println!("[power] the power button was pressed - telling init");
                         told = taaj::send(requests, &[power::BUTTON], &[]).is_ok();
+                    }
+                    if let Some(f) = firmware.as_mut() {
+                        f.on_sci();
                     }
                     continue;
                 }
