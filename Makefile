@@ -2630,7 +2630,7 @@ exfatmake:
 # "nothing in the drive", the mount gone; another plugged in, mounted
 # again. The PC only, as usb64-test.
 MNTUSB64_LOG = $(BUILD_DIR)/mntusb64.log
-mntusb64-test: iso64 cprogs64 tfstool-rs
+mntusb64-test: iso64 user64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(MNTUSB64_LOG).disk)
 	@sh tools/mnt-usb-test.sh $(ISO64_IMG) $(MNTUSB64_LOG).disk $(MNTUSB64_LOG) $(KERNEL64_DIR)/scripts
 	@echo "mntusb64-test passed"
