@@ -7,7 +7,7 @@ KERNEL_DIR = kernel
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 riscv64-disk riscv64-disk-test run-riscv64 run-riscv64-screen
+        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 riscv64-disk riscv64-disk-test riscv64-pci-test run-riscv64 run-riscv64-screen
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -2214,6 +2214,16 @@ ifeq ($(HAVE_RV64),yes)
 	$(KERNEL64_DIR)/scripts/riscv64-disk-test.sh $(KERNEL_RV64_IMAGE) $(RV64_DISK)
 else
 	@echo "qemu-system-riscv64 not found: the RISC-V disk was made, its boots are not run"
+endif
+
+# The AIA and PCI on RISC-V (rv-aia-1): `virt,aia=aplic-imsic` with
+# the disk on NVMe and a virtio network card on PCI. By name only, as
+# riscv64-disk-test.
+riscv64-pci-test: kernel-riscv64 riscv64-disk
+ifeq ($(HAVE_RV64),yes)
+	$(KERNEL64_DIR)/scripts/riscv64-pci-test.sh $(KERNEL_RV64_IMAGE) $(RV64_DISK)
+else
+	@echo "qemu-system-riscv64 not found: the RISC-V kernel and disk were made, the PCI boot is not run"
 endif
 
 # As run-aarch64 and run-aarch64-screen, on RISC-V's `virt`, with its disk.
