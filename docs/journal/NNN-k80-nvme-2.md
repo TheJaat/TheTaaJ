@@ -61,3 +61,28 @@ The safety property: a driver that holds the memory with READ only must never be
 ## Bugs
 
 None found: nothing has run at boot yet.
+
+## Testing note
+
+Copied from this entry's "How I checked it" and "Boot tests: for the night" above, so that `docs/testing-notes.md` has it. The user's rule for the day (2026-12-04): develop only, tests at night - no boot of this branch has run yet.
+
+Host tests and builds, done:
+
+- `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu`: 334 passed. That includes the new `vtd` test `a_read_only_mapping_has_no_write_bit_and_a_read_write_one_has_both`, which covers:
+  - 3- and 4-level tables;
+  - a leaf's R/W bits and address for each kind;
+  - a page mapped again the other way, where the bit follows;
+  - an address with no tables on the way, which reads back as None.
+- `cd kernel/abi && cargo test`: passed.
+- `make kernel64`, `make kernel-aarch64` and `make user64`: built, no warnings.
+- `bash -n` on `iommu-test.sh`.
+
+For the night, on this branch as pushed:
+
+1. `make iommu64-test`. Wanted:
+   - edu's read-only lines;
+   - two `[iommu] refused` lines, the new one naming edu's write to the read-only page (reason 0x05 or the unit's write-permission fault);
+   - NVMe's "reads and writes with no copy";
+   - disk check and files passing, with files written through NVMe from the client's memory.
+2. `make nvme64-test`, `make install64-test`: no change wanted (no IOMMU, "copied" once).
+3. The measurement from `k80-nvme-1`'s journal, now for writes as well.

@@ -50,3 +50,23 @@ K80's first part (`devices-irq-dma`, entry 317) gave drivers `DMA_MAP`: a progra
 ## Bugs
 
 None found: nothing has run at boot yet.
+
+## Testing note
+
+Copied from this entry's "How I checked it" and "Boot tests: for the night" above, so that `docs/testing-notes.md` has it. The user's rule for the day (2026-12-04): develop only, tests at night - no boot of this branch has run yet.
+
+Host tests and builds, done:
+
+- `cd nvme && cargo test`: 26 passed, 1 of them new (`a_lent_buffer_is_read_into_and_written_from_with_no_copy_and_the_slot_list_comes_back`). It covers:
+  - a read into a lent run, with the slot's own data untouched;
+  - the slot's list put back for its next `begin`;
+  - writes of 3 pages, then 2 pages, from a lent run;
+  - a read in the same slot afterwards.
+- A mutation check: when the list's put-back was cut to the lent pages only, the test failed. It passed again once restored.
+- `make user64`: built, no warnings.
+
+For the night, on this branch as pushed:
+
+1. `make iommu64-test`: the new line wanted, disk check and files as before, and exactly one `[iommu] refused`.
+2. `make nvme64-test` and `make install64-test` (NVMe, no IOMMU): `[nvme] no IOMMU: ...` once, nothing else changed.
+3. Measure: `blkcheck`'s or a `dd`-style READ_MANY loop of 128 KiB reads on the IOMMU machine, mapped vs. copied (the copy path is forced by building with `lend_to: 0`). Keep the mapping only if it is not slower.
