@@ -556,6 +556,32 @@ Later entries extended the loader. The same header (`elf.rs:19-34`) describes th
 
 The program's file is read through `Source`, so a big program is read straight out of the memory object it came in, without one large copy (section 8 explains memory objects as the way a file reaches init).
 
+**A library loaded later (shlib-8).** Since shlib-8, the loader also maps a *late image* into a running process: a library that `dlopen` asked for, which imaged linked against the process's own images. It is the only way code enters a process after its start. A process can never map memory executable itself. There are three calls:
+
+| Call | What it does |
+|---|---|
+| `PROCESS_IMAGE` (82) | Returns a read-only handle to the process's image number k: 0 is the image it started from, then the late ones in the order they were mapped. libc sends these to imaged, which links the library against their symbols. |
+| `PROCESS_MAP_IMAGE` (83) | Maps a late image and returns its load bias. |
+| `MEMORY_MARK_LINKED` (84) | imaged marks an image it linked. Only the holder of the kernel's *linker* handle may do it. The kernel offers that handle to init, which gives it to imaged alone. Only a sealed object can be marked, so what was marked never changes. |
+
+`PROCESS_MAP_IMAGE` maps only a marked image. A sealed object the process made itself, even a copy of a real library, is refused with `AccessDenied`. So late code comes only from the signed libraries imaged reads.
+
+`elf::parse_late` checks the whole image before anything is mapped:
+- the late image must be position-independent;
+- no segment may be both writable and executable;
+- its relocations may be RELATIVE, or TheTaaJ's own `R_TAAJ_IMAGE_BASE`, which means "the load bias of the process's image k, plus the addend" (k is in the symbol field, and must be below the process's image count);
+- every relocation must be 8 aligned bytes inside a *writable* segment of this image. The kernel never writes a late image's code or constants, nor anything outside it.
+
+One bad relocation refuses the whole image.
+
+`process::map_image` then works in four steps:
+1. It checks the image.
+2. It takes a free place in the mapping area.
+3. It makes the pages, with no lock held. Code and constants are the sealed object's own frames, shared. Every other page gets a frame of the process's own, charged to it, with the relocations written in.
+4. It maps all the pages at once under the process's locks, and records the image's bias.
+
+If any step fails, everything it made is given back, and the process is as it was. At most 32 images fit in a process. A late image is never unmapped: `MEMORY_UNMAP` refuses it, because dlclose unloads nothing. The design is in `docs/shared-libraries.md` §3k.
+
 ### Why this way
 
 From entry 008:
@@ -567,6 +593,7 @@ From entry 008:
 | Writable and executable | Refused (W^X) | Allowed: that is how injected code runs |
 | Low memory | Nothing below 64 KiB | Mapping page 0: a null pointer would not fault |
 | Parser | Pure logic, host-tested (later with every truncation and bit flip of a good header, entry 015) | Tested only by booting |
+| Code after the start (shlib-8) | Only an image imaged linked and marked, mapped by the kernel's own loader, every relocation checked first | libc mapping code itself (the process could then map anything); any sealed object (a process could build its own) |
 
 ### See it work
 

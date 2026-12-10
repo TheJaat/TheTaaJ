@@ -176,7 +176,17 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 - **Thread-locals:** refused at first. Then a static reserve in every thread's block, measured before it is chosen.
 - **Binding and scope:** binding is complete at link time, so LAZY means NOW. RTLD_GLOBAL joins the global scope, and a later RTLD_GLOBAL promotes a library loaded local. References already bound never change.
 - **dlclose** unloads nothing.
-- **What is built:** shlib-8 has libc's part (the lock, the flags, the records). The loader and the protocol wait for TheJat-WSL's answer. Journal NNN-shlib-8.
+- **TheJat-WSL's two changes** (yes to 130, their mailbox 22):
+  - Provenance: the map takes only an image imaged made, never "any sealed object".
+  - The whole fix-up list is checked before anything is mapped.
+- **The kernel's half, built in shlib-8:**
+  - The calls `PROCESS_IMAGE` (82), `PROCESS_MAP_IMAGE` (83) and `MEMORY_MARK_LINKED` (84).
+  - The linker handle: offered to init, given only to imaged. It marks a sealed image, and only marked images can be mapped.
+  - The relocation `R_TAAJ_IMAGE_BASE` (k in its symbol field).
+  - `elf::parse_late`: every relocation in a writable segment of the new image, and k below the image count. All of it is checked before any map.
+  - `process::map_image`: all or nothing.
+  - Chapter 6 §4 describes it.
+- **What is built:** libc's part (the lock, the flags, the records) and the kernel's calls. imaged's LOAD, libc's dlopen over it, and `dlopen64-test` come next. Journal NNN-shlib-8.
 
 ### 5a. The float ABI (with hardfloat-1, 2026-12-10)
 
