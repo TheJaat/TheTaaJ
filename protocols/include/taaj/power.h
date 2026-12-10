@@ -58,8 +58,8 @@ static inline size_t power_failed_encode(unsigned char *out, size_t room, const 
     return at;
 }
 
-/* How the machine is switched off (abi::PowerInfo, 33 bytes), sent by init on power's second startup channel - not an answer. `kind` is 1 for ACPI, 2 for PSCI; `reset_from_fadt` is 1 or 0. Its handles depend on the fields, so none are listed here: for PSCI, the power handle; for ACPI, the DSDT's memory, then I/O ports for PM1a control, PM1b control if `pm1b_control` is not 0, the SMI command port if `smi_command` is not 0, and the reset port; then, if `sci` is not 0, PM1a's event ports, PM1b's if `pm1b_event` is not 0, and the SCI's interrupt line last. Handles: none. Its length, or 0 if it does not fit. */
-static inline size_t power_description_encode(unsigned char *out, size_t room, uint8_t kind, uint64_t dsdt, uint32_t dsdt_length, uint16_t pm1a_control, uint16_t pm1b_control, uint8_t pm1_control_length, uint16_t smi_command, uint8_t acpi_enable, uint16_t reset_port, uint8_t reset_value, uint8_t reset_from_fadt, uint16_t pm1a_event, uint16_t pm1b_event, uint8_t pm1_event_length, uint16_t sci, uint8_t ssdts)
+/* How the machine is switched off (abi::PowerInfo, 37 bytes), sent by init on power's second startup channel - not an answer. `kind` is 1 for ACPI, 2 for PSCI; `reset_from_fadt` is 1 or 0. Its handles depend on the fields, so none are listed here: for PSCI, the power handle; for ACPI, the DSDT's memory, then I/O ports for PM1a control, PM1b control if `pm1b_control` is not 0, the SMI command port if `smi_command` is not 0, and the reset port; then, if `sci` is not 0, PM1a's event ports, PM1b's if `pm1b_event` is not 0, and the SCI's interrupt line last. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_description_encode(unsigned char *out, size_t room, uint8_t kind, uint64_t dsdt, uint32_t dsdt_length, uint16_t pm1a_control, uint16_t pm1b_control, uint8_t pm1_control_length, uint16_t smi_command, uint8_t acpi_enable, uint16_t reset_port, uint8_t reset_value, uint8_t reset_from_fadt, uint16_t pm1a_event, uint16_t pm1b_event, uint8_t pm1_event_length, uint16_t sci, uint8_t ssdts, uint16_t ec_data, uint16_t ec_command)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, kind))
@@ -93,6 +93,10 @@ static inline size_t power_description_encode(unsigned char *out, size_t room, u
     if (!taaj_put_u16(out, room, &at, sci))
         return 0;
     if (!taaj_put_u8(out, room, &at, ssdts))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, ec_data))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, ec_command))
         return 0;
     return at;
 }
