@@ -130,6 +130,8 @@ struct State {
     log_refused: bool,
     /// The next log page read, as given instead of the true one.
     log_page: Option<[u8; SECTOR]>,
+    /// The disk's sectors' size (ahci-4kn-1); 0: 512 bytes.
+    logical: usize,
 }
 
 /// An NCQ error log page (log 10h): the tag (or NQ), status and error,
@@ -145,14 +147,14 @@ fn ncq_log_page(tag: Option<usize>, error: u8) -> [u8; SECTOR] {
 }
 
 /// A queued command the disk has taken and not finished.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Queued {
     port: usize,
     slot: usize,
     write: bool,
     lba: u64,
     count: u32,
-    buffer: u64,
+    buffer: Vec<(u64, usize)>,
 }
 
 #[derive(Clone)]
@@ -172,6 +174,26 @@ impl State {
         let start = physical.checked_sub(self.physical).expect("an address below the DMA memory") as usize;
         assert!(start + length <= self.memory.len(), "an address past the DMA memory: {physical:#x}+{length}");
         &mut self.memory[start..start + length]
+    }
+
+    /// The disk's sector size (ahci-4kn-1): 512, or `logical`.
+    fn unit(&self) -> usize {
+        if self.logical == 0 { SECTOR } else { self.logical }
+    }
+
+    /// The bytes of a PRD list's pieces, in order.
+    fn gather(&mut self, list: &[(u64, usize)]) -> Vec<u8> {
+        list.iter().flat_map(|&(at, length)| self.at(at, length).to_vec()).collect()
+    }
+
+    /// `data` into a PRD list's pieces, in order; it must fill them.
+    fn scatter(&mut self, list: &[(u64, usize)], data: &[u8]) {
+        assert_eq!(list.iter().map(|&(_, length)| length).sum::<usize>(), data.len(), "the PRDs cover the data");
+        let mut from = 0;
+        for &(at, length) in list {
+            self.at(at, length).copy_from_slice(&data[from..from + length]);
+            from += length;
+        }
     }
 
     fn word(&mut self, physical: u64) -> u32 {
@@ -202,22 +224,24 @@ impl State {
         assert_eq!(header[0] & 0x1F, 5, "the FIS is five words long");
         let write = header[0] & (1 << 6) != 0;
         let prds = header[0] >> 16;
-        assert!(prds <= 1, "at most one PRD entry");
+        assert!(prds as usize <= layout::PRDS_MAX, "{prds} PRD entries: more than the table holds");
         let table = u64::from(header[2]) | u64::from(header[3]) << 32;
         assert_eq!(table % 128, 0, "a command table must be 128-byte aligned");
         let fis = self.at(table, 20).to_vec();
         assert_eq!(fis[0], ata::FIS_H2D);
         assert_eq!(fis[1], ata::FIS_COMMAND);
-        let prd: Vec<u32> = (0..4).map(|i| self.word(table + 0x80 + 4 * i)).collect();
-        let buffer = u64::from(prd[0]) | u64::from(prd[1]) << 32;
-        // No PRD entry: no data moves (FLUSH CACHE).
-        let bytes = if prds == 0 {
-            0
-        } else {
-            assert_eq!(buffer % 2, 0, "a PRD's address must be even");
-            assert_eq!(prd[3] & 1, 1, "a PRD's length must be even (stored minus one)");
-            (prd[3] & 0x3F_FFFF) as usize + 1
-        };
+        // The PRD list: the data's pieces, in order (ahci-4kn-1: up to
+        // three). None: no data moves (FLUSH CACHE).
+        let buffer: Vec<(u64, usize)> = (0..u64::from(prds))
+            .map(|k| {
+                let prd: Vec<u32> = (0..4).map(|i| self.word(table + 0x80 + 16 * k + 4 * i)).collect();
+                let at = u64::from(prd[0]) | u64::from(prd[1]) << 32;
+                assert_eq!(at % 2, 0, "a PRD's address must be even");
+                assert_eq!(prd[3] & 1, 1, "a PRD's length must be even (stored minus one)");
+                (at, (prd[3] & 0x3F_FFFF) as usize + 1)
+            })
+            .collect();
+        let bytes: usize = buffer.iter().map(|&(_, length)| length).sum();
 
         if self.hang_next {
             self.hang_next = false;
@@ -267,7 +291,7 @@ impl State {
                 });
                 // Reading the log clears the disk's error.
                 self.ncq_error = None;
-                self.at(buffer, SECTOR).copy_from_slice(&page);
+                self.scatter(&buffer, &page);
                 None
             }
             ata::SET_FEATURES => {
@@ -281,23 +305,24 @@ impl State {
                     Some((port, _, identify)) if *port == n => identify.clone(),
                     _ => self.identify.clone(),
                 };
-                self.at(buffer, SECTOR).copy_from_slice(&identify);
+                self.scatter(&buffer, &identify);
                 None
             }
             ata::READ_DMA_EXT | ata::READ_DMA | ata::WRITE_DMA_EXT | ata::WRITE_DMA => {
                 let is_write = matches!(command, ata::WRITE_DMA_EXT | ata::WRITE_DMA);
                 assert_eq!(write, is_write, "the header's direction matches the command");
-                assert_eq!(bytes, count as usize * SECTOR, "the PRD covers the sectors");
-                if lba + u64::from(count) > (self.disk_of(n).len() / SECTOR) as u64 {
+                let unit = self.unit();
+                assert_eq!(bytes, count as usize * unit, "the PRD covers the sectors");
+                if lba + u64::from(count) > (self.disk_of(n).len() / unit) as u64 {
                     Some(0x10) // IDNF: no such sector
                 } else {
-                    let range = lba as usize * SECTOR..(lba as usize + count as usize) * SECTOR;
+                    let range = lba as usize * unit..(lba as usize + count as usize) * unit;
                     if is_write {
-                        let data = self.at(buffer, bytes).to_vec();
+                        let data = self.gather(&buffer);
                         self.disk_of(n)[range].copy_from_slice(&data);
                     } else {
                         let data = self.disk_of(n)[range].to_vec();
-                        self.at(buffer, bytes).copy_from_slice(&data);
+                        self.scatter(&buffer, &data);
                     }
                     None
                 }
@@ -334,7 +359,7 @@ impl State {
     /// A READ or WRITE FPDMA QUEUED: the disk takes it (CI's bit clears,
     /// a register FIS comes back), then finishes it now or, holding, when
     /// `finish_held` says.
-    fn take_queued(&mut self, n: usize, slot: usize, fis: &[u8], write: bool, buffer: u64, bytes: usize) {
+    fn take_queued(&mut self, n: usize, slot: usize, fis: &[u8], write: bool, buffer: Vec<(u64, usize)>, bytes: usize) {
         let p = self.ports[n];
         assert_ne!(p[reg(port::SACT)] & 1 << slot, 0, "a queued command whose SACT bit is not set");
         assert_eq!(usize::from(fis[12] >> 3), slot, "the tag is the slot");
@@ -344,7 +369,7 @@ impl State {
         let lba = u64::from_le_bytes([fis[4], fis[5], fis[6], fis[8], fis[9], fis[10], 0, 0]);
         let count = u32::from(fis[3]) | u32::from(fis[11]) << 8;
         let count = if count == 0 { 65536 } else { count };
-        assert_eq!(bytes, count as usize * SECTOR, "the PRD covers the sectors");
+        assert_eq!(bytes, count as usize * self.unit(), "the PRD covers the sectors");
         if self.hang_next {
             self.hang_next = false;
             return; // CI stays set; nothing ever happens
@@ -369,7 +394,8 @@ impl State {
         if self.ports[n][reg(port::SACT)] & 1 << q.slot == 0 {
             return; // the port was stopped meanwhile: forgotten
         }
-        let sectors = (self.disk_of(n).len() / SECTOR) as u64;
+        let unit = self.unit();
+        let sectors = (self.disk_of(n).len() / unit) as u64;
         let error = match self.fail_next.take() {
             Some(error) => Some(error),
             None if q.lba + u64::from(q.count) > sectors => Some(0x10),
@@ -384,14 +410,13 @@ impl State {
             self.raise(n, port::IS_TFES | port::IS_SDBS);
             return;
         }
-        let range = q.lba as usize * SECTOR..(q.lba as usize + q.count as usize) * SECTOR;
-        let bytes = range.len();
+        let range = q.lba as usize * unit..(q.lba as usize + q.count as usize) * unit;
         if q.write {
-            let data = self.at(q.buffer, bytes).to_vec();
+            let data = self.gather(&q.buffer);
             self.disk_of(n)[range].copy_from_slice(&data);
         } else {
             let data = self.disk_of(n)[range].to_vec();
-            self.at(q.buffer, bytes).copy_from_slice(&data);
+            self.scatter(&q.buffer, &data);
         }
         let command = if q.write { ata::WRITE_FPDMA_QUEUED } else { ata::READ_FPDMA_QUEUED };
         self.done.push((command, q.lba, q.count));
@@ -911,11 +936,21 @@ fn identify_answers_are_read_and_checked() {
     data[99] = 0; // word 49: no LBA
     assert_eq!(answer(data), Err("the disk does not number its sectors (no LBA)"));
     assert_eq!(answer(identify_data(0, true, "X")), Err("the disk says it has no sectors"));
-    // A 4Kn disk: logical sectors of 2048 words.
+    // A 4Kn disk (ahci-4kn-1): logical sectors of 2048 words; its size
+    // in 512-byte ones.
     let mut data = identify_data(1000, true, "X");
     data[212..214].copy_from_slice(&(0x4000u16 | 1 << 12).to_le_bytes());
     data[234..236].copy_from_slice(&2048u16.to_le_bytes());
-    assert_eq!(answer(data), Err("its sectors are not 512 bytes"));
+    let identity = answer(data).unwrap();
+    assert_eq!((identity.logical, identity.sectors), (4096, 8000));
+    // Sizes it does not take: less than 512 bytes, not a power of two,
+    // more than LOGICAL_MAX.
+    for words in [128u16, 3000, 32768] {
+        let mut data = identify_data(1000, true, "X");
+        data[212..214].copy_from_slice(&(0x4000u16 | 1 << 12).to_le_bytes());
+        data[234..236].copy_from_slice(&words.to_le_bytes());
+        assert_eq!(answer(data), Err("its logical sectors are of a size this driver does not take"), "{words} words");
+    }
     // 512-byte ones, said explicitly, are fine.
     let mut data = identify_data(1000, true, "X");
     data[212..214].copy_from_slice(&(0x4000u16 | 1 << 12).to_le_bytes());
@@ -1470,4 +1505,88 @@ fn a_command_sent_again_resend_max_times_fails_itself() {
         }
     }
     assert_eq!(disk.poll(), None);
+}
+
+/// A 4Kn disk (ahci-4kn-1): the same bytes as `machine`'s, in sectors
+/// of 4096; `slots` queued (NCQ) if more than 1. DMA memory for the
+/// slots, and the two sectors of scratch.
+fn kn_machine(slots: usize) -> Sim {
+    let sim = if slots > 1 { ncq_machine(slots) } else { machine(Some(0)) };
+    {
+        let mut s = sim.0.borrow_mut();
+        s.logical = 4096;
+        let mut identify = identify_data(DISK_SECTORS / 8, true, "QEMU HARDDISK");
+        identify[2 * 75..2 * 75 + 4].copy_from_slice(&s.identify[2 * 75..2 * 75 + 4]); // NCQ's words, if any
+        identify[212..214].copy_from_slice(&(0x4000u16 | 1 << 12).to_le_bytes());
+        identify[234..236].copy_from_slice(&2048u16.to_le_bytes());
+        s.identify = identify;
+        let size = if slots > 1 { layout::needed_for(slots) } else { layout::needed(16 * SECTOR) };
+        s.memory = Memory::new(size + 2 * 4096);
+    }
+    sim
+}
+
+#[test]
+fn a_4kn_disk_is_counted_in_512_byte_sectors() {
+    let sim = kn_machine(1);
+    let disk = start(&sim, false).unwrap();
+    assert_eq!((disk.logical(), disk.identity.sectors), (4096, DISK_SECTORS));
+    assert_eq!(disk.sectors_max(), 16);
+    assert!(disk.aligned(8, 16) && !disk.aligned(3, 8) && !disk.aligned(8, 4));
+    // Too little memory for its scratch: refused, not overrun.
+    let small = kn_machine(1);
+    small.0.borrow_mut().memory = Memory::new(layout::needed(16 * SECTOR));
+    assert_eq!(start(&small, false).err(), Some("too little DMA memory for the disk's sectors"));
+}
+
+#[test]
+fn a_4kn_disk_reads_whole_sectors_and_hands_back_only_the_request() {
+    for slots in [1, 4] {
+        let sim = kn_machine(slots);
+        let mut disk = start(&sim, false).unwrap();
+        // Aligned: one of its sectors per 8 of ours.
+        disk.transfer(false, 16, 8).unwrap();
+        let expected = sim.0.borrow().disk[16 * SECTOR..24 * SECTOR].to_vec();
+        assert_eq!(slot_data(&mut disk, 0, 8 * SECTOR), &expected[..]);
+        // Not on the edges: sectors 3 to 9 are in its sectors 0 and 1,
+        // read whole; only ours come back, at the buffer's start.
+        disk.transfer(false, 3, 7).unwrap();
+        let expected = sim.0.borrow().disk[3 * SECTOR..10 * SECTOR].to_vec();
+        assert_eq!(slot_data(&mut disk, 0, 7 * SECTOR), &expected[..]);
+        let read = if slots > 1 { ata::READ_FPDMA_QUEUED } else { ata::READ_DMA_EXT };
+        let done = sim.0.borrow().done.clone();
+        assert_eq!(&done[done.len() - 2..], &[(read, 2, 1), (read, 0, 2)][..], "{slots} slots");
+    }
+}
+
+#[test]
+fn a_4kn_disk_keeps_the_bytes_around_a_write_not_on_its_edges() {
+    for slots in [1, 4] {
+        let sim = kn_machine(slots);
+        let mut disk = start(&sim, false).unwrap();
+        let mut expected = sim.0.borrow().disk.clone();
+        // Over the edge between its sectors 0 and 1; then inside its
+        // sector 2 alone (bytes kept before and after); then aligned.
+        for (slot, sector, count) in [(0, 5u64, 6u32), (slots - 1, 17, 2), (0, 24, 8)] {
+            let data: Vec<u8> = (0..count as usize * SECTOR).map(|i| (i % 251) as u8 ^ sector as u8).collect();
+            slot_data(&mut disk, slot, data.len()).copy_from_slice(&data);
+            let range = sector as usize * SECTOR..sector as usize * SECTOR + data.len();
+            expected[range].copy_from_slice(&data);
+            if slot == 0 {
+                disk.transfer(true, sector, count).unwrap();
+            } else {
+                assert!(disk.idle());
+                disk.write_unaligned(slot, sector, count).unwrap();
+            }
+            assert!(sim.0.borrow().disk == expected, "the disk after writing {count} at {sector}, {slots} slots");
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "an unaligned write")]
+fn an_unaligned_write_is_never_queued() {
+    let sim = kn_machine(4);
+    let mut disk = start(&sim, false).unwrap();
+    disk.begin(1, true, 3, 1);
 }

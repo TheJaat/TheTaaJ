@@ -94,6 +94,20 @@ struct Sata {
     /// What each slot's command is, for the log if it fails: whether a
     /// write, its first sector, how many.
     flight: [(bool, u64, u32); DEPTH_MAX],
+    /// Transfers that ended while an unaligned write waited for the disk
+    /// to be idle (ahci-4kn-1), and the write itself: said by `finished`
+    /// before the disk is asked.
+    done: [Option<(usize, u8)>; DEPTH_MAX],
+}
+
+/// A disk's own sector size in its startup line (ahci-4kn-1): nothing
+/// for 512 bytes, as before; ", 4096-byte sectors" for a 4Kn disk.
+struct Logical(u32);
+
+impl core::fmt::Display for Logical {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        if self.0 as usize == block::SECTOR { Ok(()) } else { write!(f, ", {}-byte sectors", self.0) }
+    }
 }
 
 /// A failed command's block status, said in the log.
@@ -111,6 +125,28 @@ fn status(what: core::fmt::Arguments, result: Result<(), Failure>) -> u8 {
         Err(Failure::Aborted) => {
             println!("[ahci] {what}: aborted by another queued command's failure");
             block::IO_ERROR
+        }
+    }
+}
+
+impl Sata {
+    /// A transfer that ended: its slot and block status, a failure said
+    /// in the log.
+    fn report(&mut self, slot: usize, result: Result<(), Failure>) -> (usize, u8) {
+        if self.disk.lpm_dropped() {
+            println!("[ahci] port {}: a link error with link power management on - the link is kept awake from now on", self.disk.port());
+        }
+        let (write, sector, count) = self.flight[slot];
+        let what = if write { "write" } else { "read" };
+        (slot, status(format_args!("{what} of sector {sector} (+{count})"), result))
+    }
+
+    /// `report`, kept for `finished` to say (ahci-4kn-1). A slot each, so
+    /// there is always room.
+    fn keep(&mut self, slot: usize, result: Result<(), Failure>) {
+        let ended = self.report(slot, result);
+        if let Some(free) = self.done.iter_mut().find(|d| d.is_none()) {
+            *free = Some(ended);
         }
     }
 }
@@ -138,18 +174,30 @@ impl Queued for Sata {
 
     fn start(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> u8 {
         self.flight[slot] = (write, sector, count);
+        if write && !self.disk.aligned(sector, count) {
+            // A write not on a 4Kn disk's sectors' edges (ahci-4kn-1):
+            // read back around it and written whole, start to finish -
+            // so what is in flight ends first, kept for `finished`.
+            while !self.disk.idle() {
+                match self.disk.poll() {
+                    Some((other, result)) => self.keep(other, result),
+                    None => self.disk.pause(),
+                }
+            }
+            let result = self.disk.write_unaligned(slot, sector, count);
+            self.keep(slot, result);
+            return block::OK;
+        }
         self.disk.begin(slot, write, sector, count);
         block::OK
     }
 
     fn finished(&mut self) -> Option<(usize, u8)> {
-        let (slot, result) = self.disk.poll()?;
-        if self.disk.lpm_dropped() {
-            println!("[ahci] port {}: a link error with link power management on - the link is kept awake from now on", self.disk.port());
+        if let Some(done) = self.done.iter_mut().find_map(Option::take) {
+            return Some(done);
         }
-        let (write, sector, count) = self.flight[slot];
-        let what = if write { "write" } else { "read" };
-        Some((slot, status(format_args!("{what} of sector {sector} (+{count})"), result)))
+        let (slot, result) = self.disk.poll()?;
+        Some(self.report(slot, result))
     }
 
     fn interrupt(&self) -> Option<Handle> {
@@ -294,7 +342,7 @@ fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interru
     let (major, minor, _) = disk.version;
     let sectors = disk.identity.sectors;
     println!(
-        "[ahci] AHCI {major}.{minor} controller at {:02x}:{:02x}.{}, {} ports; disk on port {}: {}, {} sectors ({} MiB), {}, {}",
+        "[ahci] AHCI {major}.{minor} controller at {:02x}:{:02x}.{}, {} ports; disk on port {}: {}, {} sectors ({} MiB){}, {}, {}",
         info.bus,
         info.device,
         info.function,
@@ -303,6 +351,8 @@ fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interru
         disk.identity.model(),
         sectors,
         sectors / 2048,
+        // A 4Kn disk (ahci-4kn-1) says so; 512-byte ones as before.
+        Logical(disk.logical()),
         Depth(disk.queued(), disk.depth().min(DEPTH_MAX)),
         match (info.msix, info.msi) {
             (true, _) => "MSI-X interrupts",
@@ -312,7 +362,7 @@ fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interru
     );
     let mut disk = disk;
     start_lpm(&mut disk, info.vendor_id);
-    Ok(Sata { disk, interrupt, bell: false, flight: [(false, 0, 0); DEPTH_MAX] })
+    Ok(Sata { disk, interrupt, bell: false, flight: [(false, 0, 0); DEPTH_MAX], done: [None; DEPTH_MAX] })
 }
 
 /// A Sata moved to the thread that serves it (ahci-ports-2). Not Send by

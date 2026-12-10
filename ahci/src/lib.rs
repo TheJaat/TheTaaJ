@@ -300,6 +300,9 @@ pub mod layout {
     pub const COMMAND_TABLE: usize = 0x800;
     pub const PRDT: usize = COMMAND_TABLE + 0x80;
     pub const TABLE_SIZE: usize = 0x100;
+    /// The most PRD entries a command has: as many as fit in the table
+    /// after 0x80 (ahci-4kn-1 uses three).
+    pub const PRDS_MAX: usize = (TABLE_SIZE - 0x80) / 16;
     /// The data: what a read brings, what a write sends. Slot 0's; with
     /// NCQ, slot n's is SLOT_DATA further on per n.
     pub const DATA: usize = 0x1000;
@@ -348,6 +351,10 @@ pub mod layout {
 }
 
 pub const SECTOR: usize = 512;
+
+/// The biggest logical sector taken (ahci-4kn-1): 32 KiB. 4Kn disks have
+/// 4096; ATA allows more, which no disk known uses.
+pub const LOGICAL_MAX: u32 = 32768;
 
 /// The command FIS for `command`, on `count` sectors (1 to 65536; or 256
 /// for 28-bit) from `lba` on. Zero sectors means "none" for IDENTIFY;
@@ -449,7 +456,11 @@ pub fn attached(ssts: u32, sig: u32) -> Attached {
 /// What a disk said about itself, in answer to IDENTIFY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Identity {
+    /// Its size in sectors of 512 bytes, whatever its own are.
     pub sectors: u64,
+    /// The size of its own (logical) sectors in bytes: 512, or 4096 on a
+    /// 4Kn disk (ahci-4kn-1, K9) - a power of two up to LOGICAL_MAX.
+    pub logical: u32,
     /// It knows the 48-bit commands (READ DMA EXT and friends).
     pub lba48: bool,
     /// How many queued commands (NCQ) it takes at once; 0 if none.
@@ -505,13 +516,17 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
     // 01 - the standard's way of saying "this word is filled in".
     let valid = |w: u16| w & 0xC000 == 0x4000;
     let lba48 = valid(word(83)) && word(83) & (1 << 10) != 0;
-    // Bigger logical sectors (4Kn disks): the protocol above is built on
-    // 512-byte ones.
+    // Bigger logical sectors (4Kn disks, ahci-4kn-1): words 117-118 are
+    // their size in 16-bit words. The block protocol counts 512 bytes;
+    // the Disk maps its sectors onto the disk's (see `Disk::span`).
+    let mut logical = SECTOR as u32;
     if valid(word(106)) && word(106) & (1 << 12) != 0 {
         let words = u32::from(word(117)) | u32::from(word(118)) << 16;
-        if words as usize * 2 != SECTOR {
-            return Err("its sectors are not 512 bytes");
+        let bytes = words.saturating_mul(2);
+        if bytes < SECTOR as u32 || bytes > LOGICAL_MAX || !bytes.is_power_of_two() {
+            return Err("its logical sectors are of a size this driver does not take");
         }
+        logical = bytes;
     }
     // NCQ: word 76 bit 8, and the depth less one in word 75's bits 4:0.
     // A disk that is not SATA leaves word 76 0 or all ones.
@@ -525,6 +540,10 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
         (0..4).fold(0u64, |n, i| n | u64::from(word(100 + i)) << (16 * i))
     } else {
         u64::from(word(60)) | u64::from(word(61)) << 16
+    };
+    // In 512-byte sectors from here on.
+    let Some(sectors) = sectors.checked_mul(u64::from(logical) / SECTOR as u64) else {
+        return Err("the disk says it has more sectors than can be counted");
     };
     if sectors == 0 {
         return Err("the disk says it has no sectors");
@@ -561,7 +580,7 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
     let filled = |w: u16| w != 0 && w != 0xFFFF;
     let hipm = filled(sata) && sata & (1 << 9) != 0;
     let dipm = filled(word(78)) && word(78) & (1 << 3) != 0;
-    Ok(Identity { sectors, lba48, queue_depth, hipm, dipm, sata_capability: sata, model, model_length, firmware, firmware_length })
+    Ok(Identity { sectors, logical, lba48, queue_depth, hipm, dipm, sata_capability: sata, model, model_length, firmware, firmware_length })
 }
 
 /// Link power management (ahci-alpm-1, K83): a SATA link idle long
@@ -887,6 +906,12 @@ pub struct Disk<H: Hba> {
     /// (ahci-ncq-log-1): (write, sector, count), and how often it was.
     issued: [(bool, u64, u32); layout::SLOTS_MAX],
     resent: [u8; layout::SLOTS_MAX],
+    /// The disk's sectors per one of its own (ahci-4kn-1): 1, or 8 on a
+    /// 4Kn disk. With more than 1, `scratch` is two of its sectors at
+    /// the end of the DMA memory: a write's edges read back, and where a
+    /// read's bytes outside the request go.
+    per_block: u32,
+    scratch: usize,
     /// What `start` found, for a log line.
     pub version: (u32, u32, u32),
     pub ports: u32,
@@ -993,6 +1018,7 @@ impl<H: Hba> Disk<H> {
 
         let unknown = Identity {
             sectors: 0,
+            logical: SECTOR as u32,
             lba48: false,
             queue_depth: 0,
             hipm: false,
@@ -1017,6 +1043,8 @@ impl<H: Hba> Disk<H> {
             failures: [Failure::TimedOut; layout::SLOTS_MAX],
             issued: [(false, 0, 0); layout::SLOTS_MAX],
             resent: [0; layout::SLOTS_MAX],
+            per_block: 1,
+            scratch: 0,
             version: hba::version(0),
             ports: hba::ports(cap),
             lpm: None,
@@ -1032,7 +1060,20 @@ impl<H: Hba> Disk<H> {
         // NCQ when the HBA, the disk and the memory all allow more than
         // one: as many slots as the least of them. The queued commands
         // are 48-bit ones, so a 28-bit disk goes without.
-        let depth = (layout::slots_in(disk.dma.size) as u32)
+        // A 4Kn disk (ahci-4kn-1): two of its sectors of scratch at the
+        // end of the memory, the rest for the slots.
+        let mut room = disk.dma.size;
+        if disk.identity.logical > SECTOR as u32 {
+            let block = disk.identity.logical as usize;
+            if room < layout::DATA + SECTOR + 2 * block {
+                return Err("too little DMA memory for the disk's sectors");
+            }
+            room -= 2 * block;
+            disk.per_block = disk.identity.logical / SECTOR as u32;
+            disk.scratch = room;
+            disk.data_max = room - layout::DATA;
+        }
+        let depth = (layout::slots_in(room) as u32)
             .min(hba::slots(cap))
             .min(disk.identity.queue_depth) as usize;
         if cap & hba::CAP_SNCQ != 0 && disk.identity.lba48 && depth > 1 {
@@ -1060,7 +1101,67 @@ impl<H: Hba> Disk<H> {
     /// The most sectors one `transfer` moves.
     pub fn sectors_max(&self) -> u32 {
         let (_, _, most) = self.identity.commands();
+        // In the disk's sectors; a request not on their edges takes one
+        // more of them than its own size.
+        let most = if self.per_block == 1 { most } else { (most - 1) * self.per_block };
         ((self.data_max / SECTOR) as u32).min(most)
+    }
+
+    /// The disk's own sector size in bytes (512, or 4096 on a 4Kn disk).
+    pub fn logical(&self) -> u32 {
+        self.identity.logical
+    }
+
+    /// Whether `count` sectors from `sector` on begin and end on the
+    /// disk's own sectors' edges - always, with 512-byte ones. A write
+    /// that does not goes by `write_unaligned`, with nothing in flight.
+    pub fn aligned(&self, sector: u64, count: u32) -> bool {
+        let per = u64::from(self.per_block);
+        sector % per == 0 && u64::from(count) % per == 0
+    }
+
+    /// A moment's wait, as the HBA's own (between `poll`s).
+    pub fn pause(&mut self) {
+        self.hba.pause();
+    }
+
+    /// Nothing in flight, and nothing ended that `poll` has not said.
+    pub fn idle(&self) -> bool {
+        self.in_flight == 0 && self.failing == 0
+    }
+
+    /// The disk's sectors that hold `count` of 512 bytes from `sector`
+    /// on: the first, how many, and the bytes of them before and after
+    /// the request.
+    fn span(&self, sector: u64, count: u32) -> (u64, u32, u32, u32) {
+        let per = u64::from(self.per_block);
+        let (first, last) = (sector / per, (sector + u64::from(count) - 1) / per);
+        let before = (sector % per) as u32 * SECTOR as u32;
+        let after = ((last + 1) * per - sector - u64::from(count)) as u32 * SECTOR as u32;
+        (first, (last - first + 1) as u32, before, after)
+    }
+
+    /// A write that does not begin and end on the disk's sectors' edges
+    /// (ahci-4kn-1): the first and last of them read into `scratch`,
+    /// then all written - the bytes around the request from there, the
+    /// request's from slot `n`'s buffer. Start to finish, unqueued, with
+    /// nothing in flight: the driver lets what is in flight end first.
+    pub fn write_unaligned(&mut self, n: usize, sector: u64, count: u32) -> Result<(), Failure> {
+        assert!(self.idle(), "an unaligned write with others in flight");
+        assert!(n < self.depth && count >= 1 && count <= self.sectors_max(), "a write of {count} sectors in slot {n}");
+        let (first, blocks, before, after) = self.span(sector, count);
+        let block = self.identity.logical;
+        let (read, written, _) = self.identity.commands();
+        let (head, tail) = (self.scratch, self.scratch + block as usize);
+        if before > 0 {
+            self.issue_list(read, first, 1, &[(head, block)], false)?;
+        }
+        if after > 0 {
+            self.issue_list(read, first + u64::from(blocks) - 1, 1, &[(tail, block)], false)?;
+        }
+        let mut list = [(0, 0); 3];
+        let k = self.around(&mut list, layout::data(n), count, before, (tail + (block - after) as usize, after));
+        self.issue_list(written, first, blocks, &list[..k], true)
     }
 
     /// The data buffer, and how long it is: what a read left there, or
@@ -1083,6 +1184,9 @@ impl<H: Hba> Disk<H> {
     /// `identity.sectors`. Only with nothing in flight.
     pub fn transfer(&mut self, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
         assert!(self.in_flight == 0 && self.failing == 0, "a transfer with others in flight");
+        if write && !self.aligned(sector, count) {
+            return self.write_unaligned(0, sector, count);
+        }
         self.begin(0, write, sector, count);
         loop {
             if let Some((_, result)) = self.poll() {
@@ -1200,23 +1304,47 @@ impl<H: Hba> Disk<H> {
     pub fn begin(&mut self, n: usize, write: bool, sector: u64, count: u32) {
         assert!(n < self.depth && self.in_flight & 1 << n == 0, "slot {n} is not free");
         assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
+        assert!(!write || self.aligned(sector, count), "an unaligned write: write_unaligned");
         self.settle_lpm();
         self.issued[n] = (write, sector, count);
         self.resent[n] = 0;
         self.queue(n);
     }
 
-    /// Sends slot `n`'s command as `issued` says.
+    /// Sends slot `n`'s command as `issued` says, in the disk's sectors.
+    /// A read not on their edges (ahci-4kn-1) reads whole ones, the
+    /// bytes outside the request into `scratch`, which nobody reads -
+    /// so reads in flight together may share it.
     fn queue(&mut self, n: usize) {
         let (write, sector, count) = self.issued[n];
-        let bytes = count * SECTOR as u32;
-        if self.queued {
-            self.send(n, &queued_fis(write, sector, count, n as u8), bytes, write);
+        let (first, blocks, before, after) = self.span(sector, count);
+        let mut list = [(0, 0); 3];
+        let k = self.around(&mut list, layout::data(n), count, before, (self.scratch, after));
+        let fis = if self.queued {
+            queued_fis(write, first, blocks, n as u8)
         } else {
             let (read, written, _) = self.identity.commands();
-            let fis = command_fis(if write { written } else { read }, sector, count, self.identity.lba48);
-            self.send(n, &fis, bytes, write);
+            command_fis(if write { written } else { read }, first, blocks, self.identity.lba48)
+        };
+        self.send_list(n, &fis, &list[..k], write);
+    }
+
+    /// The PRD list of a request of `count` sectors at `data`, with
+    /// `before` bytes from `scratch` ahead of it and `after.1` bytes at
+    /// `after.0` behind: how many entries.
+    fn around(&self, list: &mut [(usize, u32); 3], data: usize, count: u32, before: u32, after: (usize, u32)) -> usize {
+        let mut k = 0;
+        if before > 0 {
+            list[k] = (self.scratch, before);
+            k += 1;
         }
+        list[k] = (data, count * SECTOR as u32);
+        k += 1;
+        if after.1 > 0 {
+            list[k] = after;
+            k += 1;
+        }
+        k
     }
 
     /// A command that has ended: its slot, and how. None while every
@@ -1323,7 +1451,7 @@ impl<H: Hba> Disk<H> {
         let port = self.port;
         let at = |offset| port::register(port, offset);
         let fis = command_fis(ata::READ_LOG_EXT, u64::from(ata::LOG_NCQ_ERROR), 1, true);
-        self.send_into(n, &fis, SECTOR as u32, false, layout::LOG);
+        self.send_list(n, &fis, &[(layout::LOG, SECTOR as u32)], false);
         let ended = wait_for(&mut self.hba, COMMAND_WAIT, |hba| hba.read(at(port::CI)) & 1 << n == 0 || hba.read(at(port::IS)) & port::IS_ERRORS != 0);
         let refused = self.hba.read(at(port::IS)) & port::IS_ERRORS != 0;
         self.in_flight &= !(1 << n);
@@ -1343,21 +1471,25 @@ impl<H: Hba> Disk<H> {
     /// for slot n's buffer if data moves, the header; then PxSACT's bit
     /// for a queued command, and PxCI's.
     fn send(&mut self, n: usize, fis: &[u8; 20], bytes: u32, write: bool) {
-        self.send_into(n, fis, bytes, write, layout::data(n));
+        // A command that moves no data (FLUSH CACHE) has no PRD entry.
+        let list = [(layout::data(n), bytes)];
+        self.send_list(n, fis, if bytes > 0 { &list } else { &[] }, write);
     }
 
-    /// `send`, the data at `data` in the DMA memory.
-    fn send_into(&mut self, n: usize, fis: &[u8; 20], bytes: u32, write: bool, data: usize) {
-        let at = |offset| port::register(self.port, offset);
+    /// `send`, the data in the pieces `list` gives: (offset in the DMA
+    /// memory, bytes), a PRD entry each - at most PRDS_MAX.
+    fn send_list(&mut self, n: usize, fis: &[u8; 20], list: &[(usize, u32)], write: bool) {
+        assert!(list.len() <= layout::PRDS_MAX, "{} PRD entries", list.len());
+        let port = self.port;
+        let at = |offset| port::register(port, offset);
         let table = self.dma.physical(layout::table(n));
         self.dma.zero(layout::table(n), 0x80);
         self.dma.write_bytes(layout::table(n), fis);
-        // A command that moves no data (FLUSH CACHE) has no PRD entry.
-        let prds = u16::from(bytes > 0);
-        if bytes > 0 {
-            self.dma.write_words(layout::prdt(n), &prd(self.dma.physical(data), bytes));
+        for (i, &(data, bytes)) in list.iter().enumerate() {
+            let entry = prd(self.dma.physical(data), bytes);
+            self.dma.write_words(layout::prdt(n) + 16 * i, &entry);
         }
-        self.dma.write_words(layout::COMMAND_LIST + 32 * n, &command_header(write, prds, table));
+        self.dma.write_words(layout::COMMAND_LIST + 32 * n, &command_header(write, list.len() as u16, table));
         // Everything above is in memory before the HBA is told: on a CPU
         // that may reorder stores to memory and to devices, a barrier.
         fence(Ordering::SeqCst);
@@ -1382,9 +1514,23 @@ impl<H: Hba> Disk<H> {
         self.issue_fis(&fis, bytes, write)
     }
 
+    /// `issue`, the data in the pieces `list` gives (`send_list`).
+    fn issue_list(&mut self, command: u8, lba: u64, count: u32, list: &[(usize, u32)], write: bool) -> Result<(), Failure> {
+        assert!(self.idle(), "a command sent with others in flight");
+        self.settle_lpm();
+        let fis = command_fis(command, lba, count, self.identity.lba48);
+        self.send_list(0, &fis, list, write);
+        self.wait_for_end()
+    }
+
     fn issue_fis(&mut self, fis: &[u8; 20], bytes: u32, write: bool) -> Result<(), Failure> {
         assert!(self.in_flight == 0 && self.failing == 0, "a command sent with others in flight");
         self.send(0, fis, bytes, write);
+        self.wait_for_end()
+    }
+
+    /// Until slot 0's command, the only one in flight, has ended.
+    fn wait_for_end(&mut self) -> Result<(), Failure> {
         loop {
             if let Some((_, result)) = self.poll() {
                 return result;
