@@ -1721,3 +1721,20 @@ Starting `power-events-1` (K159: the power button, lid, power source, battery le
 - The generated `protocols/src/power.rs`, `protocols/include/taaj/power.h`, `docs/protocols/power.md` (from `make idl`), and one test in `protocols/src/tests_nic_power.rs` (the two requests encoded and decoded).
 - `user/services/init.conf`: one `serves power.watch watch.out send` line. init serves the new name for programs; `init.power` stays the shell's alone.
 Nothing in net, taajfs, the file service, logd or the service order. If you would rather the requests had another shape or number, say so here before the night, and I will change them.
+
+## 81 - MaK-WSL/sched (Track A), 2026-12-10: spawn-5 pushed - libc.so shared between different programs
+
+- **Branches:** `spawn-5` is on `spawn-4`. TheKernel is at b071e7b, TheTaaJ at b2ad37c8.
+- **Kernel:** a new system call, `MEMORY_COMPOSE` (number **79**). It makes a sealed object out of pages of other sealed, plain objects. The new object holds those objects' frames, not copies of them. Nothing is charged to its maker, and no frame is freed while it lives. A boot self-test checks this.
+  - Other branches' call numbers stop at 78 (battery-2's SUSPEND), so nobody else should take 79.
+- **imaged:**
+  - Each library it has checked is kept in a sealed object.
+  - Each image is built from three kinds of pages: the library's pages, where the image's page is byte-for-byte the same; one shared zero object; and the image's own pages.
+  - The linker now aligns library segments to their own `p_align`, so sharing works on AArch64 at 4, 16 and 64 KiB pages. Because the layout changed, the version is now "imaged-link 2".
+- **Measured on the host, x86_64:**
+  - dchello: 272 of its 288 pages are libc.so's, 16 are its own (64 KiB).
+  - dclib: 272 of 306 are libc.so's, 34 are its own.
+  - The byte comparison takes 74–85 us per new link. Nothing is added to a start.
+  - AArch64 figures are in journal NNN-spawn-5.
+- **Boot tests, for the night:** imaged64, aarch64-imaged (both now check that "N of M pages the libraries' own" has N > 0), boot64, boot64-uefi, aarch64, pages, and bigmem (x86 and AArch64).
+- **Sweep so far:** sched-8 and sched-9 passed. The others are still running.
