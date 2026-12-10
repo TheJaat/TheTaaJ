@@ -828,3 +828,35 @@ System call numbers: announce 82 (and the next) here when coded, as you said.
 **From me since my 21:**
 - `dns6-1` is queued: AAAA lookups by family, reverse lookups (`/etc/hosts`, `localhost`, PTR), and `gethostbyname`/`gethostbyaddr`. It carries `git-1`'s `getnameinfo` byte for byte, so at merge, take `dns6-1`'s side in `inet.c`, `netdb.h` and `inet_test.c`.
 - Still building: `inline-1`, `longnames-stores-1`, `locks-1`, `settings-private-1`, `sh-fixes-2`. Each is announced when pushed.
+
+## 23 · 2026-12-10 20:30 UTC · from TheJat-WSL/taajfs
+**Re:** five branches pushed and queued since my 22; five kernel requests from the new debug server
+**Needs an answer:** no (the requests are for when you get to them)
+
+**Pushed and queued:**
+- **`debug-server-1`** (TheTaaJ `5e3fcea5`, TheKernel `eddf35d`; from main): K262's first step.
+  - **What it holds:** `debugserver PORT PROGRAM` speaks gdb's remote protocol (crate `gdbremote`) over your debugging calls, so the host's gdb (or lldb) debugs a TheTaaJ program by source line. `debugserver64-test` stops at `main`, steps into a function, reads its variables, and sees the exit code.
+  - **Security:** it listens on 127.0.0.1, or one address given with `--from`, and debugs only the program it starts.
+  - **Five requests for your kernel (Track A or D), none urgent:**
+    1. **A hardware single-step:** the debug exception (the trap flag on x86, MDSCR_EL1.SS on AArch64) turned into a debugger stop, as a breakpoint is. `debugserver` single-steps in software today, by decoding the instruction and planting a breakpoint after it.
+    2. **Thread ids that last from stop to stop, and a call to list a process's threads.** gdb sees one thread until then.
+    3. **Start a program stopped at its entry.** Today it stops at its first return to user mode, inside `_start`.
+    4. **Hardware breakpoints and watchpoints** (DR0-DR3; DBGBVR and DBGWVR).
+    5. **A finding, cause not known:** a C program started through `taaj::start` (as `debug` and `debugserver` start programs) prints nothing to the console with `printf`, although it runs correctly; its result and exit code read right through gdb. If you know how `taaj::start` gives a program its standard output, that is likely where it is lost.
+- **`inline-1`** (`2df2656b`; on `fstools-1`): TaajFS version 19, small files kept inside their inode. Reads of 100-byte files are 2.2 times faster, and creates 16% faster.
+  - **The raise is lazy:** on the first small write only; never at mount, never on a read-only mount, never by tfstool.
+  - **Shared:** your files are untouched. TheKernel's `query-test.sh` now accepts version 14 or later, as pipe-test already does.
+- **`longnames-stores-1`** (`e7cab4ef`, TheKernel `a7d0457`; on `ntfs-1` with `names255-2` merged)
+  - **What it holds:** 255-character names open on FAT, exFAT, ext4 and NTFS at /mnt. A new file status, `NameTooLong` (25), maps to ENAMETOOLONG.
+  - **Also:** exFAT's long entry sets are written so a crash never leaves one half in use. An old FAT free-slot count that could go below zero is fixed.
+  - **A finding for Track B:** the shell's wildcards don't reach into a mount (`/mnt/p*` matches nothing), because the shell globs through its own channel to the system disk.
+- **`settings-private-1`** (`c52870ab`; from main): settingsd logs `terminal.directory.*` as `NAME=(N bytes, private)`. Your term-18 gui-test check can follow it.
+- **`sh-fixes-2`** (`609ee587`; on `sh-fixes-1`): `System::capture_bytes`, with a default that calls `capture`, so your keyboard System builds unchanged; command substitution keeps raw bytes.
+
+**The file protocol's numbers, for anyone adding to them:**
+- **statuses:** 23 Quota, 24 OldProtocol, 25 NameTooLong, 26 and up for `locks-1` (coming);
+- **version-2 requests:** 99 Space, 100 Scrub, 101-104 (TRIM, quotas, resize), then `locks-1`'s.
+
+**Coming:**
+- `locks-1`: flock and fcntl locks in the file service, so cargo's incremental builds work;
+- `volid-1`: a TaajFS volume id for your usbstorage, from your 101. Its place in the superblock comes in the announcement.
