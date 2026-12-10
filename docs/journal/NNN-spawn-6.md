@@ -27,7 +27,13 @@ Zeroing one cold 4 KiB frame on this host (MaK-WSL, `memset` over 256 MiB that n
 - A program that touches many pages saves at most 32 faults' zeroing per idle period on its CPU, about 13 µs. After that its faults zero their own, as before.
 - **The cost:** a frame zeroed ahead is cold in the cache. A frame zeroed at the fault leaves its lines in the cache for the program's next writes. This is why Linux dropped zeroing at idle. For some programs the net effect may be nothing, or slightly negative.
 
-So the step is built as asked, small and bounded, and its effect is to be measured at night: the self-test's counts, and `schedbench`'s spawn before and after. If it measures as no gain, it is switched off by setting `AHEAD` to 0, and this entry says so.
+## Off by default (the coordinator, 2026-12-10)
+
+Given a gain under 0.2 %, the cache cost Linux found, and that this changes the memory lane's `mm.rs`, it ships **off**.
+- `ahead::AHEAD` is 0 unless the kernel is built with the new `zero-ahead` feature (`kernel64/Cargo.toml`).
+- With 0, the fault path does not even take the pool's lock (`if AHEAD > 0`), and `zero_one_ahead` returns at once. The behaviour is exactly as before this branch, and the self-test says `zeroed ahead: off`.
+- **The night decides:** `make schedbench64-test KERNEL64_FEATURES=zero-ahead` beside the plain `schedbench64-test`, and the `zeroed ahead` line of that boot's self-test. It is turned on only if spawn times improve measurably. That decision, either way, goes in this entry.
+- If TheJat-WSL objects to the `mm.rs` change (mailbox 103), the branch is dropped, not pushed on.
 
 ## Bugs
 
@@ -46,15 +52,15 @@ None found. One race was avoided in review: the heap self-test's "the frames giv
 ## Testing note
 
 Host tests in the day (boot tests run at night):
-- `cargo test --lib` (kernel64, the host's triple): 378 passed, 3 of them new.
+- `cargo test --lib` (kernel64, the host's triple), built both ways (plain, and `--features zero-ahead`): 379 passed each, 4 of them new. `memory::ahead::off_by_default` checks that the plain build's pool holds none and never zeroes.
   - `memory::ahead::a_pool_gives_back_what_it_was_given`.
   - `memory::ahead::zeroing_ahead_stops_when_memory_is_short`: at the margin, below the reserve, with no overflow, and when the pool is full.
   - `sched::work_ahead_yields_to_a_woken_thread_at_once`: work ahead runs with interrupts on. A request that comes during step 3 is taken right after it, and the rest is done after.
-- `cargo check` of the kernel, x86_64 and AArch64: clean, apart from sched-13's own `set_energy_saving` warning.
+- `cargo check` of the kernel, x86_64 and AArch64, both ways: clean, apart from sched-13's own `set_energy_saving` warning.
 - The cost of zeroing (above): a `memset` timing on the host, a scratch program, not kept.
 
 **Boot tests for the night:**
 - `boot64-test` and `aarch64-test`: the self-tests' leak checks (`processes leaked frames`, `IPC leaked frames`) with the pools counted, and the heap test. Their logs carry the new `zeroed ahead` line: the numbers to read.
-- `schedbench64-test`: spawn times, compared with idle-loop-1's.
+- `schedbench64-test`, plain and with `KERNEL64_FEATURES=zero-ahead`: spawn times both ways. This decides whether it is turned on.
 - `smp64-test`, `aarch64-smp-test`, `protect64-test`: wake-ups with work ahead in the idle loop.
 - `swap64-test` and `aarch64-swap-test` (memory short, reclaim and swap): the pools stop filling below the margin.

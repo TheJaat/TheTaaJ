@@ -886,7 +886,7 @@ A PC idles in its shallowest state with `hlt`. Deeper states (C2, C3, ...) save 
 
 #### Work ahead: frames zeroed while idle (spawn-6, K212)
 
-Before the masked part, after the debug log's queue, the idle loop does work ahead (`IdleCpu::work_ahead`). It zeroes one frame per step into a small per-CPU pool (`kernel64::memory::ahead`, 32 frames), filled only while memory is plentiful. A page fault on that CPU then takes a ready frame (`mm::zeroed_program_frame`). Between steps interrupts are on, so a woken thread waits for one frame's zeroing at most (about 0.4 µs). The gain for small programs is small (journal NNN-spawn-6 has the numbers), and the night's `zeroed ahead` self-test line measures it.
+Before the masked part, after the debug log's queue, the idle loop does work ahead (`IdleCpu::work_ahead`). It zeroes one frame per step into a small per-CPU pool (`kernel64::memory::ahead`, 32 frames), filled only while memory is plentiful. A page fault on that CPU then takes a ready frame (`mm::zeroed_program_frame`). Between steps interrupts are on, so a woken thread waits for one frame's zeroing at most (about 0.4 µs). The gain for small programs is small (journal NNN-spawn-6 has the numbers), and it is **off by default** (`AHEAD` is 0 without the kernel's `zero-ahead` feature). The night's `schedbench` run with it on decides.
 
 ### Why this way
 
