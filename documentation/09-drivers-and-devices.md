@@ -1127,8 +1127,8 @@ Entry 317 (K27) built VT-d support: `kernel64::vtd` (host-tested: the DMAR table
 //! Only machines with one remapping unit (QEMU's `-device intel-iommu`,
 //! many PCs) are handled; with more, or none,
 //! devices reach all of memory as before, and the boot log says so.
-//! Interrupt remapping is not used: an MSI is a write to 0xFEEx_xxxx,
-//! which the unit passes as an interrupt, untranslated.
+//! (Interrupt remapping, when the unit has it: every message names an
+//! entry of the unit's table, and the entry its one requester.)
 ```
 
 The device's own DMA memory is mapped **one to one** (device address = physical address), so no driver had to change:
@@ -1191,7 +1191,8 @@ An honest gap from entry 317's bug 1: QEMU 10's DMAR names each function in the 
 | Address of a device's own DMA memory | One to one, the physical address | New device addresses: every driver would have to change |
 | A driver's own pages for its device | `DMA_MAP`, from a 16 MiB-4 GiB window, held while the handle is open (K80) | Always copying: the copy stays for drivers that have not moved yet (blk, nvme, ahci) |
 | AArch64 | Arm's SMMUv3, stage 1, behind the same functions (`iommu_smmu.rs`, branch `smmu-1`) | Stage 2: optional in the architecture, in QEMU only since 8.1 and only when asked for |
-| Machines with several units, AMD-Vi, interrupt remapping | Not handled yet (entry 317's "still missing") | — |
+| Interrupts (VT-d) | Interrupt remapping when the unit has it (branch `vtd-ir-1`): every MSI and I/O APIC input through an entry naming its one source; compatibility-format messages blocked; `intremap=off` turns it off | Leaving MSIs as they were: a device could raise any vector on any CPU |
+| Machines with several units, AMD-Vi | Not handled yet (entry 317's "still missing") | — |
 
 ### See it work
 

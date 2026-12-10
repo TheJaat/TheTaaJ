@@ -1206,6 +1206,34 @@ endif
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).disk $(IOMMU64_LOG)
 	@echo "iommu64-test passed"
 
+# Interrupt remapping (K27) for every interrupt, not only the IOMMU
+# test's: the boot test and three CPU counts on a q35 whose VT-d remaps
+# interrupts - the I/O APIC's inputs (keyboard, serial) and every
+# device's MSI through the unit's table - so that ordinary interrupts
+# are shown to still arrive. And none refused.
+INTREMAP64_LOG = $(BUILD_DIR)/intremap64.log
+INTREMAP64_ARGS = -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=off -bios $(OVMF)
+intremap64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@echo "Booting the 64-bit kernel on a q35 with interrupt remapping (serial log: $(INTREMAP64_LOG))..."
+	$(call make-test-disk,$(INTREMAP64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	@DISK=$(INTREMAP64_LOG).disk QEMU_ARGS="$(INTREMAP64_ARGS)" KEYS="$(TEST_KEYS)" $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(INTREMAP64_LOG) 30
+	@DISK=$(INTREMAP64_LOG).disk TFSTOOL=$(TFSTOOL_RS) CWORDS_HOST=$(CWORDS_HOST) CWORDS_TAAJ=$(C_BIN)/cwords CPRIMES_HOST=$(CPRIMES_HOST) CPRIMES_LIMIT=$(CPRIMES_LIMIT) TYPED="$(TEST_TYPED)" EXPECT="$(TEST_EXPECT)" SCREEN_MAX_INK=700 \
+	    $(KERNEL64_DIR)/scripts/check-boot.sh $(INTREMAP64_LOG) UEFI
+	@grep -aq '^\[iommu\] interrupt remapping on: ' $(INTREMAP64_LOG) || { echo "FAIL: interrupt remapping was not switched on (log: $(INTREMAP64_LOG))"; exit 1; }
+	@! grep -aq '\[iommu\] refused' $(INTREMAP64_LOG) || { echo "FAIL: something was refused (log: $(INTREMAP64_LOG))"; exit 1; }
+	@for cpus in 20 2 1; do \
+	    echo "Booting it with $$cpus CPU(s) (serial log: $(INTREMAP64_LOG)-$$cpus.log)..."; \
+	    SMP=$$cpus QEMU_ARGS="$(INTREMAP64_ARGS)" $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(INTREMAP64_LOG)-$$cpus.log 40; \
+	    SMP=$$cpus SCREEN_MAX_INK=700 $(KERNEL64_DIR)/scripts/check-boot.sh $(INTREMAP64_LOG)-$$cpus.log UEFI > $(INTREMAP64_LOG)-$$cpus.out \
+	        || { tail -5 $(INTREMAP64_LOG)-$$cpus.out; echo "FAIL: with $$cpus CPU(s) (all of it in $(INTREMAP64_LOG)-$$cpus.out)"; exit 1; }; \
+	    grep -aq '^\[iommu\] interrupt remapping on: ' $(INTREMAP64_LOG)-$$cpus.log || { echo "FAIL: $$cpus CPU(s): remapping not on"; exit 1; }; \
+	    ! grep -aq '\[iommu\] refused' $(INTREMAP64_LOG)-$$cpus.log || { echo "FAIL: $$cpus CPU(s): something was refused"; exit 1; }; \
+	done
+	@echo "intremap64-test passed"
+
 # The same with the system disk on the q35's own AHCI controller (K80:
 # AHCI's reads and writes in its clients' memory, through the IOMMU).
 IOMMU_AHCI64_LOG = $(BUILD_DIR)/iommu-ahci64.log
@@ -3710,6 +3738,7 @@ TEST64_PARTS = \
 	iommu64-test \
 	iommu-ahci64-test \
 	iommu-blk64-test \
+	intremap64-test \
 	install64-test \
 	ab64-test \
 	audio64-test \

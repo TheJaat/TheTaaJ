@@ -2025,7 +2025,7 @@ Rust notes: `Arc<Device>` is a reference-counted shared pointer (several owners;
 
 - **The IOMMU** (entry 317, Intel VT-d on the PC): at boot the kernel reads the ACPI DMAR table; on a machine with one remapping unit for every function (QEMU's and many PCs), every PCI function gets its own **domain**, with empty page tables, as it is handed to init. A device's DMA memory is mapped for it one to one, so drivers did not change. Then translation goes on: `[iommu] translation on: each device reaches only the memory given to it`. A refused DMA is logged, for example `[iommu] refused: 00:04.0 writing 0x1000000 - not writable (reason 0x05)`. A new call, `DMA_MAP`, lets a driver map one of its own memory objects for its device and take it back.
 
-Not done: several remapping units, interrupt remapping and AMD-Vi. (AArch64's SMMUv3: branch `smmu-1`. With GICv2m, not an ITS, a device's MSIs are not isolated: it can raise any of the frame's interrupts, and the boot log says so.)
+Not done: several remapping units and AMD-Vi. (VT-d's interrupt remapping: branch `vtd-ir-1` - a device raises only its own interrupts.) (AArch64's SMMUv3: branch `smmu-1`. With GICv2m, not an ITS, a device's MSIs are not isolated: it can raise any of the frame's interrupts, and the boot log says so.)
 
 ### Why this way
 
