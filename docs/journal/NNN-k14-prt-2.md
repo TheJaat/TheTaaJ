@@ -61,7 +61,7 @@ None at boot yet: nothing has run at boot.
 
 ## What is still missing
 
-- e1000 and the other drivers trying `WIRED` last (proposed for e1000).
+- The other drivers trying `WIRED` last (e1000 does, above).
 - The swizzle for devices behind bridges.
 
 ## Testing note
