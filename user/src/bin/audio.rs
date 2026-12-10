@@ -86,7 +86,13 @@ const DRAIN_WAIT: u64 = 1000;
 /// silence before it stops.
 const CODEC_BUFFER: u64 = 8192;
 
-fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle) -> Result<Player<Registers>, i64> {
+/// How long the card may sit idle - not playing, not recording, no
+/// request - before it is put in D3hot (K83, devpower-1): 5 s. Its next
+/// request wakes it (D0, which resets it) and sets it up again.
+const IDLE_TICKS: u64 = 500;
+
+/// The registers and the DMA memory, mapped once: (registers, memory).
+fn map(info: &PciDeviceInfo, registers: Handle, dma: Handle) -> Result<(*mut u8, *mut u8), i64> {
     let offset = (info.registers % taaj::page_size()) as usize;
     let size = info.registers_size as usize;
     let fits = taaj::memory_size(registers).is_ok_and(|mapped| (offset + size) as u64 <= mapped);
@@ -100,7 +106,13 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle) -> Result<Player<
     };
     // SAFETY: the registers' page is mapped, and `offset + size` fits in
     // it (checked above).
-    let base = unsafe { page.add(offset) };
+    Ok((unsafe { page.add(offset) }, memory))
+}
+
+/// The controller reset and its codec found: at start, and after each
+/// wake from D3hot (which reset it).
+fn start(info: &PciDeviceInfo, (base, memory): (*mut u8, *mut u8)) -> Result<Player<Registers>, i64> {
+    let size = info.registers_size as usize;
     // SAFETY: the DMA memory is this driver's alone, mapped, at the
     // physical address init asked for and told us.
     let dma = unsafe { Dma::new(memory, info.dma_physical, info.dma_size as usize) };
@@ -162,10 +174,19 @@ fn main() -> i64 {
             return 2;
         }
     };
-    let mut player = match start(&info, registers, dma) {
+    let mapped = match map(&info, registers, dma) {
+        Ok(mapped) => mapped,
+        Err(code) => return code,
+    };
+    let mut player = match start(&info, mapped) {
         Ok(player) => player,
         Err(code) => return code,
     };
+    // Idle power (K83): asleep in D3hot, and when it last did anything;
+    // false once the device says it has no power management.
+    let mut asleep = false;
+    let mut can_sleep = true;
+    let mut last_used = taaj::ticks();
     let mut text = [0u8; 159];
     let n = describe(&player, &mut text);
     println!("[audio] {}", core::str::from_utf8(&text[..n]).unwrap_or("?"));
@@ -178,15 +199,54 @@ fn main() -> i64 {
         // driver sleeps until it is asked something.
         // (And while it records: a look a tick keeps count of the input
         // ring, so that what is not taken in time is counted lost.)
-        let deadline = if player.running() || player.recording() { taaj::ticks() + 1 } else { u64::MAX };
+        let busy = player.running() || player.recording() || started;
+        let deadline = if busy {
+            taaj::ticks() + 1
+        } else if can_sleep && !asleep {
+            last_used + IDLE_TICKS
+        } else {
+            u64::MAX
+        };
         match taaj::object_wait_until(&[requests], deadline) {
-            Ok(None) => {
+            Ok(None) if busy => {
                 let _ = player.poll();
                 let _ = player.record_poll();
+                last_used = taaj::ticks();
+                continue;
+            }
+            // Idle long enough: the card to D3hot.
+            Ok(None) => {
+                match taaj::device::power(device, abi::device::D3HOT) {
+                    Ok(_) => {
+                        asleep = true;
+                        println!("[audio] idle for {} s: the card is in D3hot", IDLE_TICKS / 100);
+                    }
+                    Err(error) => {
+                        can_sleep = false;
+                        println!("[audio] idle, and the card has no power state to go to ({error:?}): it stays on");
+                    }
+                }
                 continue;
             }
             Ok(Some(_)) => {}
             Err(_) => return 0,
+        }
+        last_used = taaj::ticks();
+        // A request: an asleep card woken first (D0 resets it), and set
+        // up again as at start.
+        if asleep {
+            asleep = false;
+            let woken = taaj::device::power(device, abi::device::D0).ok().and_then(|_| start(&info, mapped).ok());
+            match woken {
+                Some(again) => {
+                    player = again;
+                    println!("[audio] asked something: the card is in D0 again, set up anew");
+                }
+                None => {
+                    println!("[audio] the card did not come back from D3hot");
+                    return 6;
+                }
+            }
         }
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, count) = match taaj::receive(requests, &mut message, &mut handles) {
