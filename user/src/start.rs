@@ -13,15 +13,34 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// What the started program is given besides its arguments: channels
-/// for its output and its input, each optional (its startup handles
-/// `startup::STDOUT` and `startup::STDIN`).
+/// for its output, its input and its errors, each optional (its startup
+/// handles `startup::STDOUT`, `STDIN` and `STDERR`).
 #[derive(Default, Clone, Copy)]
 pub struct Given {
     pub output: Option<Handle>,
     pub input: Option<Handle>,
+    pub error: Option<Handle>,
+    /// The output is the screen (`startup::SCREEN`): the program then
+    /// writes its output as display text, as the screen takes it, and
+    /// not as a stream. A starter that hands on its own output says
+    /// so when its own is the screen (`Given::inherited`): without it,
+    /// the program's stream messages went to the display, which takes
+    /// only text, and everything it printed was lost (start-stdout-1).
+    pub screen: bool,
     /// Not to pass on the right to write the kernel's log (K111), which
     /// the program is otherwise given if this one has it.
     pub no_log: bool,
+}
+
+impl Given {
+    /// This program's own output and standard error, copied for the
+    /// program it starts, said to be the screen if this program's is.
+    pub fn inherited() -> Given {
+        let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
+        let copy = |handle: Option<Handle>| handle.and_then(|handle| crate::duplicate(handle, rights).ok());
+        let output = copy(crate::stdout());
+        Given { output, input: None, error: copy(crate::stderr()), screen: output.is_some() && crate::output_is_screen(), no_log: false }
+    }
 }
 
 /// Starts `name` with `arguments`: the file `/name`, or `/bin/name`
@@ -30,7 +49,7 @@ pub struct Given {
 /// whether it started or not.
 pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, String> {
     let close_given = || {
-        for handle in [given.output, given.input].into_iter().flatten() {
+        for handle in [given.output, given.input, given.error].into_iter().flatten() {
             let _ = crate::close(handle);
         }
     };
@@ -79,16 +98,24 @@ pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, Str
         return Err(String::from("arguments too long"));
     };
     let mut flags = 0u64;
-    // The handles in the flags' order (STDOUT, then STDIN), after the
-    // image; the reply's last.
+    // The handles in the flags' order (STDOUT, STDIN, STDERR), after the
+    // image; the reply's last. SCREEN brings no handle: it says what the
+    // output is.
     let mut handles: Vec<Handle> = alloc::vec![image];
     if let Some(output) = given.output {
         flags |= abi::startup::STDOUT;
+        if given.screen {
+            flags |= abi::startup::SCREEN;
+        }
         handles.push(output);
     }
     if let Some(input) = given.input {
         flags |= abi::startup::STDIN;
         handles.push(input);
+    }
+    if let Some(error) = given.error {
+        flags |= abi::startup::STDERR;
+        handles.push(error);
     }
     let request = abi::init::Run {
         // The kernel's log (K111): passed on only if this program may.

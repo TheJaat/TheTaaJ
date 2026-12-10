@@ -24,7 +24,7 @@ fn main() -> i64 {
     // A copy of this program, started without the right; what it says
     // comes back on a channel of ours.
     let Ok((theirs, ours)) = taaj::channel_create() else { return 1 };
-    let given = taaj::start::Given { output: Some(theirs), input: None, no_log: true };
+    let given = taaj::start::Given { output: Some(theirs), no_log: true, ..Default::default() };
     let child = match taaj::start::start("logcheck", &["child"], given) {
         Ok(child) => child,
         Err(why) => {

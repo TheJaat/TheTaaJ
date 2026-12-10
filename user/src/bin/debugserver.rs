@@ -168,14 +168,18 @@ fn address(text: &str) -> Option<Ipv4> {
     parts.next().is_none().then_some(Ipv4(bytes))
 }
 
-/// Starts `name` through init, with this program's output as its own:
-/// its process handle, with DEBUG (as `debug` does).
+/// Starts `name` through init, with this program's output and errors
+/// as its own (the screen, if they are): its process handle, with DEBUG
+/// (as `debug` does).
 fn start(name: &str, arguments: &[String]) -> Result<Handle, String> {
-    let output = taaj::stdout()
-        .and_then(|out| taaj::duplicate(out, abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER).ok())
-        .ok_or("no output to give it")?;
+    // This program's output and errors, and whether they are the screen
+    // (without that, a program printed into nothing: start-stdout-1).
+    let given = taaj::start::Given::inherited();
+    if given.output.is_none() {
+        return Err(String::from("no output to give it"));
+    }
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    taaj::start::start(name, &words, taaj::start::Given { output: Some(output), input: None, no_log: false })
+    taaj::start::start(name, &words, given)
 }
 
 fn main() -> i64 {
