@@ -60,12 +60,12 @@ None found. The host tests passed the first time they ran.
 - **`_CSD`** (states shared between processors) and `_CST`'s Notify (the list changing on battery) are not read.
 - **P-states (`_PSS`, `_PCT`) and frequency:** later steps of K157.
 
-## Step 2's design (for Track A's agreement, not built)
+## Step 2's design (agreed with Track A, mailbox 96; not built here)
 
 The coordinator's rule: ACPI stays in `power`. The kernel receives only a small validated table, through one privileged call that only power's capability allows. It refuses port-I/O states. Halt stays the default.
 
 **1. The capability.**
-- A new right on the system handle, `rights::POWER` (bit 8), checked by the one new call.
+- A new right on the system handle, `rights::POWER` (bit 8), checked by the one new call. It stays **out of `rights::ALL`** (Track A), so no copy made "with every right" gets it by accident: only init's explicit duplicate for "system.power" carries it.
 - init makes three copies of the system handle:
   - "system", for every program that uses it: without DEBUG or POWER;
   - "system.debug", as now: without POWER;
@@ -85,17 +85,20 @@ The coordinator's rule: ACPI stays in `power`. The kernel receives only a small 
 **3. What the kernel checks, refusing the whole table on any failure:**
 - every kind is 1 or 2. There is no I/O kind at all, so `_CST`'s System I/O states never reach the kernel: power leaves them out, and says so;
 - mwait entries are taken only if CPUID.1:ECX.MONITOR is set and CPUID leaf 5 says that C-state (the hint's bits 7:4) has at least (bits 3:0 + 1) sub-states;
-- an entry deeper than C1 (hint bits 7:4 > 0) needs ARAT (CPUID.6:EAX bit 2). Without it the local APIC timer stops in that state, and the CPU would sleep through its own deadline;
+- an entry deeper than C1 (hint bits 7:4 > 0) needs ARAT (CPUID.6:EAX bit 2) **and an invariant TSC** (CPUID 0x80000007:EDX bit 8, Track A). Without ARAT the local APIC timer stops in that state, and the CPU would sleep through its own deadline. Without an invariant TSC the clock would stop or slow there;
 - no state that needs bus-master avoidance: that is a chipset port (`ARB_DIS`), so power drops states flagged with it;
 - exit latencies are non-decreasing, each at most 10 ms; there are at most 4 entries.
-- The table lands in a per-CPU array, swapped whole. Its contents are said in the kernel's log once: `[idle] CPU n: C1 halt, C2 mwait 0x10 (50 us)`.
+- The table is read by the idle loop **without a lock** (Track A): each CPU's table is published with a per-CPU sequence count, written by the call and read by the loop, which retries on a change. A new table never frees one an idle CPU may still be reading. Its contents are said in the kernel's log once: `[idle] CPU n: C1 halt, C2 mwait 0x10 (50 us)`.
 
-**4. The idle loop (Track A's file, `sched.rs` and arch's `wait_for_interrupt`):**
-- The scheduler gives the expected idle time: the time to this CPU's next timer deadline (the earliest sleeper or timeout, else the next tick).
-- The loop takes the deepest entry whose `target_residency_us` is at most that time, and whose `exit_latency_us` is at most a cap: `IDLE_LATENCY_MAX_US`, 200 µs at first, a constant. A per-program latency request (like Linux's PM QoS) is later.
-- mwait is entered as `monitor` on the CPU's need-to-reschedule word, then `mwait` with ECX bit 0 set and interrupts off, so an interrupt still wakes it and there is no gap between the check and the sleep. A halt stays `sti; hlt`, exactly as now.
-- With no table, or on AArch64 (WFI stays WFI; PSCI's CPU_SUSPEND is a later step), nothing changes.
-- Each CPU counts its entries and time per state. `ENERGY_INFO` gains a word for this, so `top` and power can show residency and measure the saving.
+**4. The idle loop (Track A's half, written by Track A once the call exists):**
+- **The expected idle time** comes from K72's tickless step: the time to this CPU's next timer deadline. CPU 0's limit is its next tick.
+- **The choice of state** is a small host-tested function outside the scheduler: the deepest entry whose `target_residency_us` fits the expected time, and whose `exit_latency_us` is at most `IDLE_LATENCY_MAX_US` (200 µs at first). A per-program latency request is later.
+- **`monitor` is armed before the idle loop's last look** at its run queue, not at the halt. A wake-up's write between that look and `mwait` then still ends the `mwait`. `mwait` itself runs with ECX bit 0 set and interrupts off.
+- **The reschedule flag gets its own cache line**, so that only a real wake-up touches the monitored line.
+- **The wake-up IPI to idle CPUs stays** in step 2. Waking by the monitored write alone is a later measurement.
+- A halt stays `sti; hlt`, exactly as now. With no table, or on AArch64 (WFI stays WFI), nothing changes.
+- Each CPU counts its entries and time per state; `ENERGY_INFO` gains a word for this.
+- **Measured later under KVM:** the real-time wake cost, with `schedbench`.
 
 **5. power's side (this lane):**
 - From each processor's `_CST`, power drops I/O and unknown states, and states with bus-master avoidance, saying each one.
@@ -103,7 +106,7 @@ The coordinator's rule: ACPI stays in `power`. The kernel receives only a small 
 - It sends again when `_CST` is notified (0x81, the list changed on battery).
 
 **Tests:**
-- host tests for the validation, as a pure function in `kernel64::idle`: refusals, ARAT, leaf 5;
+- host tests for the validation, as a pure function in `kernel64::idle`: refusals, ARAT, invariant TSC, leaf 5 (and Track A's for the choice of state);
 - `thermal64-test` under KVM with `-cpu host`, where the host has MONITOR, ARAT and leaf 5: boot 3's fake `_CST` sent and taken (C1 halt, C2 mwait 0x10), C3's I/O refused, and the residency counters non-zero;
 - under TCG (no MONITOR): the mwait entries refused, and the log says why.
 
