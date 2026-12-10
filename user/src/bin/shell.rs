@@ -822,6 +822,20 @@ impl Shell {
         let commands = if highlight { self.completions("", true) } else { Vec::new() };
         let mut editor = self.editor.borrow_mut();
         editor.set_colours(highlight, suggest, commands);
+        // Syntax errors marked as typed (shell-12), with the colours: the
+        // line read after what PS2 continues, so that `fi` on its own
+        // line after `if true` is right. sh::parse only reads text - no
+        // expansion, no command run, no file or variable touched.
+        let before = self.continued.borrow().clone();
+        editor.set_checker(highlight.then(|| -> alloc::boxed::Box<dyn Fn(&str) -> Option<usize>> {
+            alloc::boxed::Box::new(move |text: &str| {
+                if before.is_empty() {
+                    return lineedit::syntax::first_error(text, syntax_verdict);
+                }
+                let whole = alloc::format!("{before}\n{text}");
+                lineedit::syntax::first_error(&whole, syntax_verdict).and_then(|at| at.checked_sub(before.len() + 1))
+            })
+        }));
         editor.begin(&prompt, columns);
     }
 
@@ -4061,19 +4075,24 @@ const CONTINUED_MAX: usize = 16 * 1024;
 /// substitution is not closed, a here-document has no end line, or the
 /// line ends in a `\`. Any other mistake is said at once.
 fn unfinished(script: &str) -> bool {
-    if script.ends_with('\\') && !script.ends_with("\\\\") {
-        return true;
+    syntax_verdict(script) == lineedit::syntax::Verdict::Unfinished
+}
+
+/// What the language makes of `text` (shell-12): right, unfinished (PS2's
+/// - a trailing `\`, or sh-1 saying it ends too soon) or wrong. Only
+/// `sh::parse`: a function of the text alone, given no `System`, so
+/// nothing is expanded, run, read or set. lineedit's tests run this same
+/// code with sh-1's parser (`tests/with_sh.rs`).
+fn syntax_verdict(text: &str) -> lineedit::syntax::Verdict {
+    use lineedit::syntax::Verdict;
+    if text.ends_with('\\') && !text.ends_with("\\\\") {
+        return Verdict::Unfinished;
     }
-    match sh::parse(script) {
-        Err(sh::Refused::Syntax(what)) => {
-            // "echo >" ends too soon as well, but a file name is not
-            // what a next line is for: said at once, as bash does.
-            (what.starts_with("the end ") && !what.contains("where a file"))
-                || what == "a \\ at the end"
-                || what.starts_with("a here-document")
-                || (what.contains(" with no ") && what.ends_with(" after it"))
-        }
-        _ => false,
+    match sh::parse(text) {
+        Ok(_) => Verdict::Right,
+        Err(sh::Refused::Syntax(what)) if lineedit::syntax::ends_too_soon(&what) => Verdict::Unfinished,
+        Err(sh::Refused::Syntax(_)) => Verdict::Wrong,
+        Err(_) => Verdict::Right,
     }
 }
 

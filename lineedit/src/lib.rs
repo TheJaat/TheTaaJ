@@ -67,6 +67,7 @@
 extern crate alloc;
 
 pub mod complete;
+pub mod syntax;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -96,6 +97,9 @@ const STRING: u8 = 33;
 /// A quote not yet closed (shell-10): the quote mark itself, magenta -
 /// Enter would ask for more (PS2), not run the line.
 const OPEN_QUOTE: u8 = 35;
+/// A word the language refuses (shell-12): on red (SGR 41), so that it
+/// differs from a command that does not exist (red letters).
+const ERROR: u8 = 41;
 
 /// The words of the language that come where a command does: known, as
 /// the commands are.
@@ -316,6 +320,13 @@ pub struct Editor {
     /// The colours (K268): the command highlighted, the history's
     /// suggestion shown; the commands the shell knows, sorted.
     highlight: bool,
+    /// Where the line's syntax is wrong, if anywhere (shell-12, K268's
+    /// errors): the shell's, which knows the language - given the line,
+    /// the byte where the first word it refuses starts. None from it for
+    /// a line that is right or only unfinished.
+    checker: Option<alloc::boxed::Box<dyn Fn(&str) -> Option<usize>>>,
+    /// The last line `checker` was asked about, and its answer.
+    checked: core::cell::RefCell<Option<(String, Option<usize>)>>,
     suggest: bool,
     commands: Vec<String>,
 }
@@ -695,9 +706,18 @@ impl Editor {
             tabs: 0,
             typed: Vec::new(),
             highlight: false,
+            checker: None,
+            checked: core::cell::RefCell::new(None),
             suggest: false,
             commands: Vec::new(),
         }
+    }
+
+    /// The syntax checked as the line is typed (shell-12), with
+    /// highlighting on: `checker` gives the byte of the line where the
+    /// first wrong word starts. That word is shown on red.
+    pub fn set_checker(&mut self, checker: Option<alloc::boxed::Box<dyn Fn(&str) -> Option<usize>>>) {
+        self.checker = checker;
     }
 
     /// The colours (K268): `highlight` the command typed - green if it
@@ -1044,6 +1064,34 @@ impl Editor {
                     } else {
                         mark_strings(&mut styles, &word);
                     }
+                }
+            }
+        }
+        // A syntax error (shell-12): the word where it is, on red, over
+        // whatever colour it had.
+        if let Some(check) = &self.checker {
+            let text: String = line.iter().collect();
+            // The last line asked about kept: a redraw of the same line,
+            // or the cursor moving, parses nothing (shell-12's bound).
+            let found = {
+                let mut checked = self.checked.borrow_mut();
+                match &*checked {
+                    Some((was, found)) if *was == text => *found,
+                    _ => {
+                        let found = if text.len() > syntax::CHECK_MAX { None } else { check(&text) };
+                        *checked = Some((text.clone(), found));
+                        found
+                    }
+                }
+            };
+            if let Some(at) = found.filter(|&at| at <= text.len() && text.is_char_boundary(at)) {
+                let start = text[..at].chars().count().min(line.len().saturating_sub(1));
+                let mut end = start + 1;
+                while end < line.len() && !separates(line[end]) && !separates(line[start]) {
+                    end += 1;
+                }
+                if start < line.len() {
+                    styles[start..end].fill(ERROR);
                 }
             }
         }

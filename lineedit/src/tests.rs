@@ -739,6 +739,35 @@ fn a_closed_string_is_sent_whole_in_its_colour() {
 }
 
 #[test]
+fn a_syntax_error_is_shown_on_red_and_checked_once_a_line() {
+    // shell-12: the checker says where the first wrong word starts; it is
+    // drawn on red (SGR 41). The same line redrawn asks it nothing more.
+    let asked = alloc::rc::Rc::new(core::cell::Cell::new(0));
+    let counter = asked.clone();
+    let mut g = grid(40);
+    let mut e = coloured(&mut g, "> ", &["ls", "wc"], "");
+    e.set_checker(Some(alloc::boxed::Box::new(move |text: &str| {
+        counter.set(counter.get() + 1);
+        text.find(" | |").map(|at| at + 3)
+    })));
+    type_on(&mut e, &mut g, b"ls | | wc");
+    assert_eq!(row_of(&g, 0), "> ls | | wc");
+    let red = console::Colour::Index(1);
+    assert_eq!(g.background(g.attr(7, 0)), red, "the second |");
+    assert_ne!(g.background(g.attr(5, 0)), red, "the first is right");
+    assert_ne!(g.background(g.attr(9, 0)), red);
+    let typed = asked.get();
+    assert!(typed <= 2 * 9, "about once a key: {typed}");
+    // The cursor moved: the same line, nothing asked.
+    type_on(&mut e, &mut g, b"\x1b[D\x1b[D\x1b[C");
+    assert_eq!(asked.get(), typed);
+    // Mended: nothing on red.
+    type_on(&mut e, &mut g, b"\x05\x7f\x7f\x7f\x7fwc");
+    assert_eq!(row_of(&g, 0), "> ls | wc");
+    assert!((0..12).all(|c| g.background(g.attr(c, 0)) != red));
+}
+
+#[test]
 fn the_command_is_green_if_known_and_red_if_not() {
     let mut g = grid(40);
     let mut e = coloured(&mut g, "> ", &["ls", "echo"], "");
