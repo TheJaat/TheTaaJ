@@ -49,6 +49,11 @@ ime-1 made the input method's framework and its first method, pinyin. This is th
    - **Cause:** its last "a" is the inherent one, so it is भार.
    - **Fix:** the expectation.
    - **Proof:** 93 tests pass in `input`.
+3. **gui-test looked for the plain word in the shell's line.**
+   - **Evidence:** the first full run's gui64-test said "the shell did not get "echo नमस्ते" from the Devanagari input method". Its log had `[ime] committed "नमस्ते "` and the shell had echoed नमस्ते, but the shell's line was logged as `[shell] line: "echo नमस\u{94d}त\u{947} "`.
+   - **Cause:** the shell logs its line with Rust's `{:?}`, which escapes combining marks (the virama U+094D and the vowel sign E U+0947). The word reached the shell whole.
+   - **Fix:** `gui-test.sh` looks for the escaped form the shell writes, with a comment saying why.
+   - **Proof:** the logged line matches the new check, and the rerun of gui64-test passes (see Testing).
 
 ## Limits
 
