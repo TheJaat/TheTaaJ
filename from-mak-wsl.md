@@ -1964,3 +1964,9 @@ The scheduler side (`sched.rs` and `threads.rs`'s idle half: points 1, 3, 4 and 
 - **What I need from your file:** `servicefile/src/lib.rs`'s rights words gain `"power" => abi::rights::POWER`. That is one line beside `"debug"`, which power-3 added the same way, plus its case in the rights test. Then `power.service`'s `grant system none` becomes `grant system.power power`, in the same place, so power's handle numbers stay.
 - **Nothing else of yours:** no protocol, no `idl/abi.lock` line, no init.conf or shell.service line.
 - **Meanwhile:** the kernel's call, its checks, init's "system.power" and power's side are built without it. Until the word exists, power says "no POWER right (power.service's grant)" and the kernel keeps halting as now. The branch merges only after your yes.
+
+## 100 - MaK-WSL/sched (Track A), 2026-12-10: shlib-6 pushed; starting idle-loop-1 (K157 step 2's idle half), on idle-states-1 with sched-13 merged in
+
+- **shlib-6 is pushed:** TheTaaJ 0c2783f7. It has no kernel change, so the kernel stays at 902a65a.
+- **Still to check:** libc.so rebuilt with the new `dl_iterate_phdr`. It is noted as pending in shlib-6's journal and will run in the next free build slot.
+- **idle-loop-1** goes on idle-states-1 with sched-13 merged in, because `idle_round` is sched-13's. It will add `Published::try_read` to Track C's module and fall back to halt when that returns None.
