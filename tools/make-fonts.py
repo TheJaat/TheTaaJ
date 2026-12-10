@@ -155,7 +155,25 @@ def save(font, name):
     print(f"{name}: {os.path.getsize(path)} bytes, {len(font.getGlyphOrder())} glyphs")
 
 
+# On the disk (term-14): DejaVu Sans Mono's bold, oblique and bold
+# oblique faces, for the terminal's bold and italic text - the same
+# characters as the built-in regular face (MONO), loaded the first time
+# a cell needs one (gui::glyphs). Made alone by `--mono-styles
+# DEJAVU_DIR`, so the other fonts are not made again by a newer fontTools.
+MONO_STYLES = ["DejaVuSansMono-Bold.ttf", "DejaVuSansMono-Oblique.ttf", "DejaVuSansMono-BoldOblique.ttf"]
+
+
+def mono_styles(dejavu):
+    for name in MONO_STYLES:
+        font = TTFont(os.path.join(dejavu, name))
+        cut(font, MONO, layout=False)
+        save(font, os.path.join("disk", name))
+
+
 def main():
+    if sys.argv[1] == "--mono-styles":
+        mono_styles(sys.argv[2])
+        return
     dejavu, noto = sys.argv[1], sys.argv[2]
     for name, unicodes in [("DejaVuSansMono.ttf", MONO), ("DejaVuSans.ttf", SANS)]:
         font = TTFont(os.path.join(dejavu, name))
@@ -172,6 +190,7 @@ def main():
     cut(font, cjk_characters(), layout=False)
     to_truetype(font)
     save(font, os.path.join("disk", "NotoSansCJK-Regular.ttf"))
+    mono_styles(dejavu)
 
 
 if __name__ == "__main__":

@@ -43,6 +43,30 @@ const RETRY: u32 = 64;
 /// 3.4 MB (fonts/README.txt).
 const FILE_MAX: u64 = 8 << 20;
 
+/// DejaVu Sans Mono's other faces, on the disk (term-14): bold, oblique
+/// and bold oblique - the same characters as the built-in regular face
+/// (tools/make-fonts.py's MONO). Not fallbacks for characters: only
+/// drawn in for text in those styles.
+pub const STYLE_FONTS: [&str; 3] = ["DejaVuSansMono-Bold.ttf", "DejaVuSansMono-Oblique.ttf", "DejaVuSansMono-BoldOblique.ttf"];
+
+/// Where the style faces' fonts are numbered (`Glyphs::font`), past any
+/// count of the disk's.
+const STYLED: usize = 1 << 16;
+
+/// A style face (term-14), loaded only when asked (`load_styles`), never
+/// while a glyph is drawn: a cell drawn in a style before it is loaded,
+/// or whose face is damaged or missing, has bold and italic made from the
+/// regular face, as before.
+enum Styled {
+    /// Not drawn in yet.
+    Unwanted,
+    /// Text in it was drawn: to be loaded at `load_styles`.
+    Wanted,
+    Loaded(Font<'static>),
+    /// Not there, not read, or not a font this reads: never asked again.
+    Failed,
+}
+
 /// Where a program's fonts come from (`/fonts` on the disk): implemented
 /// by the program, with its file service (`taaj::fonts`).
 pub trait FontFiles {
@@ -109,6 +133,8 @@ pub struct Glyphs {
     /// How glyphs are drawn (text-1): hinted and darkened, in grey,
     /// unless `set_render` says otherwise.
     render: Render,
+    /// The style faces (term-14), in STYLE_FONTS' order.
+    styles: [Styled; 3],
 }
 
 /// One cluster of a line, as shown: characters `start..end` of the
@@ -220,7 +246,7 @@ impl Glyphs {
     pub fn new(scale: usize) -> Option<Glyphs> {
         let built_in = vec![Font::parse(ttf::embedded::MONO)?, Font::parse(ttf::embedded::SANS)?];
         let scale = scale.max(1) as u32;
-        Some(Glyphs { built_in, disk: Vec::new(), files: None, looked: false, misses: 0, kept: Vec::new(), size: (scale * 96 + 5) / 10, baseline: 7 * scale as i32, ascii: false, bold: false, italic: false, render: Render::DEFAULT })
+        Some(Glyphs { built_in, disk: Vec::new(), files: None, looked: false, misses: 0, kept: Vec::new(), size: (scale * 96 + 5) / 10, baseline: 7 * scale as i32, ascii: false, bold: false, italic: false, render: Render::DEFAULT, styles: [Styled::Unwanted, Styled::Unwanted, Styled::Unwanted] })
     }
 
     /// Back to the bitmap font's cells at `scale` (`new`'s size and
@@ -238,12 +264,14 @@ impl Glyphs {
         (self.size, self.baseline, self.ascii) = (size.clamp(1, ttf::SIZE_MAX), baseline, true);
     }
 
-    /// Bold and italic for what is drawn next (K272), each made from the
-    /// regular face: bold the glyph again a pixel to the right (more at
-    /// big sizes), italic each row moved right by a fifth of its height
-    /// above the baseline - a slant of about 11 degrees, as oblique
-    /// faces have. TheTaaJ carries no separate faces: each would be
-    /// another 0.5 MB in the kernel's image (fonts/README.txt).
+    /// Bold and italic for what is drawn next (K272). In DejaVu Sans
+    /// Mono's own bold and oblique faces once they are loaded from the
+    /// disk (term-14, `load_styles`); until then, or without them, made
+    /// from the regular face: bold the glyph again a pixel to the right
+    /// (more at big sizes), italic each row moved right by a fifth of its
+    /// height above the baseline - a slant of about 11 degrees, as
+    /// oblique faces have. The faces are not built in: each would be
+    /// another 0.2 MB in the kernel's image (fonts/README.txt).
     pub fn set_style(&mut self, bold: bool, italic: bool) {
         (self.bold, self.italic) = (bold, italic);
     }
@@ -295,6 +323,75 @@ impl Glyphs {
         self.disk.iter().filter(|d| d.font.is_some()).map(|d| d.name.as_str()).collect()
     }
 
+    /// Whether text was drawn in a style whose face is still to be
+    /// loaded (term-14): the program calls `load_styles` when it is idle.
+    pub fn styles_wanted(&self) -> bool {
+        self.files.is_some() && self.styles.iter().any(|s| matches!(s, Styled::Wanted))
+    }
+
+    /// The style faces text was drawn in, loaded from the disk (term-14):
+    /// called by the program when it is idle, never while drawing, so a
+    /// style switch does not wait for the disk. Read and parsed as the
+    /// disk's other fonts are (FILE_MAX, `read_exactly`, `Font::parse`),
+    /// and a face must have the regular face's 'M', its cell's measure: a
+    /// file missing, short, damaged or of another font is Failed, logged,
+    /// and the made-up styles stay. Whether any was loaded: the text in
+    /// it is then to be drawn again.
+    pub fn load_styles(&mut self) -> bool {
+        let Some(files) = self.files.as_mut() else { return false };
+        let mut any = false;
+        for (k, name) in STYLE_FONTS.iter().enumerate() {
+            if !matches!(self.styles[k], Styled::Wanted) {
+                continue;
+            }
+            let font = files
+                .size(name)
+                .filter(|&size| size <= FILE_MAX)
+                .and_then(|size| read_exactly(files, name, 0, size as usize))
+                .and_then(|bytes| {
+                    // Kept for as long as the program runs, as the disk's
+                    // other fonts: its glyphs are drawn from it.
+                    let bytes: &'static [u8] = Vec::leak(bytes);
+                    Font::parse(bytes)
+                })
+                .filter(|font| font.glyph('M').is_some());
+            self.styles[k] = match font {
+                Some(font) => {
+                    files.note(&alloc::format!("[fonts] loaded {name}: {} glyphs", font.glyph_count()));
+                    any = true;
+                    Styled::Loaded(font)
+                }
+                None => {
+                    files.note(&alloc::format!("[fonts] {name}: not there or not a font this reads; bold and italic made from the regular face"));
+                    Styled::Failed
+                }
+            };
+        }
+        // Glyphs drawn before in the made-up style are kept under the
+        // regular face's number, not the style's: nothing to forget.
+        any
+    }
+
+    /// The style face for what is drawn next, if bold or italic is asked
+    /// for and it is loaded: its font number. If it is not, marked
+    /// wanted, for `load_styles`.
+    fn style_face(&mut self) -> Option<usize> {
+        let k = match (self.bold, self.italic) {
+            (false, false) => return None,
+            (true, false) => 0,
+            (false, true) => 1,
+            (true, true) => 2,
+        };
+        match self.styles[k] {
+            Styled::Loaded(_) => Some(STYLED + k),
+            Styled::Unwanted if self.files.is_some() => {
+                self.styles[k] = Styled::Wanted;
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// The disk's fonts: each one's character map read (its table
     /// directory, then its cmap table), nothing more.
     fn look(&mut self) {
@@ -306,7 +403,8 @@ impl Glyphs {
         self.looked = true;
         names.sort();
         for name in names {
-            if !name.ends_with(".ttf") || self.disk.iter().any(|d| d.name == name) {
+            // The style faces are no character's fallback (term-14).
+            if !name.ends_with(".ttf") || STYLE_FONTS.contains(&name.as_str()) || self.disk.iter().any(|d| d.name == name) {
                 continue;
             }
             let map = read_exactly(files, &name, 0, 12)
@@ -379,6 +477,12 @@ impl Glyphs {
     }
 
     fn font(&self, n: usize) -> Option<&Font<'static>> {
+        if let Some(k) = n.checked_sub(STYLED) {
+            return match self.styles.get(k)? {
+                Styled::Loaded(font) => Some(font),
+                _ => None,
+            };
+        }
         match n.checked_sub(self.built_in.len()) {
             None => self.built_in.get(n),
             Some(d) => self.disk.get(d)?.font.as_ref(),
@@ -388,7 +492,7 @@ impl Glyphs {
     /// Font `n`'s size and baseline (below the cell's top) in a cell
     /// `height` high.
     fn metrics(&self, n: usize, height: u32) -> (u32, i32) {
-        let Some(font) = self.font(n).filter(|_| n >= self.built_in.len()) else {
+        let Some(font) = self.font(n).filter(|_| n >= self.built_in.len() && n < STYLED) else {
             return (self.size, self.baseline);
         };
         let line = i32::from(font.typo_ascender) - i32::from(font.typo_descender);
@@ -450,11 +554,20 @@ impl Glyphs {
         let alone = chars.len() == 1 || chars[1..].iter().all(|&c| c == '\u{200B}');
         if alone && n < self.built_in.len() {
             // One character: its glyph, in the middle by its advance (as
-            // the terminal has drawn since K43).
-            let Some(glyph) = font.glyph(base) else { return };
+            // the terminal has drawn since K43). DejaVu Sans Mono's, in
+            // its bold or oblique face if that is loaded and has it
+            // (term-14) - drawn as it is, not made bold again.
+            let styled = if n == 0 { self.style_face().and_then(|s| Some((s, self.font(s)?.glyph(base)?))) } else { None };
+            let (n, glyph, style) = match styled {
+                Some((s, glyph)) => (s, glyph, (false, false)),
+                None => match font.glyph(base) {
+                    Some(glyph) => (n, glyph, (self.bold, self.italic)),
+                    None => return,
+                },
+            };
             let mut origin = x;
             let mut advance = 0;
-            let (style, em_size) = ((self.bold, self.italic), self.size);
+            let em_size = self.size;
             if let Some(image) = self.image(n, glyph, size) {
                 (origin, advance) = (x + (width as i32 - image.advance as i32) / 2, image.advance as i32);
                 put(surface, format, origin + image.left, baseline - image.top, image, baseline, colour, style, em_size);
@@ -463,7 +576,8 @@ impl Glyphs {
             // stroke (a tatweel's) across the gap on the sides it joins -
             // the right for the letter before it, the left for the one
             // after - so a word is joined as it is written.
-            if let (Some((before, after)), Some(tatweel)) = (script::joining_sides(base), font.glyph('\u{0640}')) {
+            // The tatweel of the face the letter was drawn in.
+            if let (Some((before, after)), Some(tatweel)) = (script::joining_sides(base), self.font(n).and_then(|f| f.glyph('\u{0640}'))) {
                 let right = x + width as i32;
                 if let Some(image) = self.image(n, tatweel, size) {
                     let top = baseline - image.top;
@@ -773,6 +887,109 @@ pub(crate) mod tests {
         // Back to the bitmap font's cells.
         glyphs.set_scale(2);
         assert!(!glyphs.draws('A') && glyphs.size() == 19);
+    }
+
+    /// A glyphs at 20 pixels per em with `disk` as its files.
+    fn sized_with(disk: Disk) -> Glyphs {
+        let mut glyphs = Glyphs::new(2).unwrap();
+        let (_, _, baseline) = crate::terminal::mono_cell(20);
+        glyphs.set_size(20, baseline as i32);
+        glyphs.set_files(Box::new(disk));
+        glyphs
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn bold_and_italic_come_from_their_own_faces_once_loaded() {
+        // term-14: drawn made-up first, the face wanted, not read while
+        // drawing; loaded when the program says, then drawn in it.
+        let (disk, notes) = Disk::new();
+        let mut glyphs = sized_with(disk);
+        glyphs.set_style(true, false);
+        let made_up = drawn(&mut glyphs, "H", 1);
+        assert!(glyphs.styles_wanted(), "bold was drawn: its face is wanted");
+        assert!(notes.borrow().iter().all(|n| !n.contains("Bold")), "nothing read while drawing: {:?}", notes.borrow());
+        let started = std::time::Instant::now();
+        assert!(glyphs.load_styles());
+        let took = started.elapsed();
+        std::println!("the bold face loaded in {took:?}");
+        assert!(!glyphs.styles_wanted());
+        assert!(notes.borrow().iter().any(|n| n.starts_with("[fonts] loaded DejaVuSansMono-Bold.ttf")), "{:?}", notes.borrow());
+        let real = drawn(&mut glyphs, "H", 1);
+        assert_ne!(real, made_up, "the bold face's H, not the regular one drawn twice");
+        assert!(lit(&real) > 20);
+        // Italic, and bold italic: each wanted alone.
+        glyphs.set_style(false, true);
+        let made_up_italic = drawn(&mut glyphs, "l", 1);
+        glyphs.set_style(true, true);
+        drawn(&mut glyphs, "l", 1);
+        assert!(glyphs.load_styles());
+        glyphs.set_style(false, true);
+        let italic = drawn(&mut glyphs, "l", 1);
+        assert_ne!(italic, made_up_italic);
+        glyphs.set_style(false, false);
+        let upright = drawn(&mut glyphs, "l", 1);
+        let first = |rows: &[String]| rows.iter().find(|r| r.contains('#')).unwrap().find('#').unwrap();
+        assert!(first(&italic) > first(&upright), "the oblique face leans: {italic:#?}");
+        // Regular text is never drawn from them, nor any character's
+        // fallback: the disk's fonts listed leave them out.
+        assert!(!glyphs.loaded().iter().any(|name| name.starts_with("DejaVuSansMono")), "{:?}", glyphs.loaded());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_style_face_missing_or_damaged_leaves_the_made_up_style() {
+        // term-14: whatever the file holds, no panic - the made-up style
+        // drawn as without a disk, and the face not asked for again.
+        let without = {
+            let mut glyphs = Glyphs::new(2).unwrap();
+            let (_, _, baseline) = crate::terminal::mono_cell(20);
+            glyphs.set_size(20, baseline as i32);
+            glyphs.set_style(true, false);
+            drawn(&mut glyphs, "H", 1)
+        };
+        let bold = "DejaVuSansMono-Bold.ttf";
+        let real = Disk::new().0.files[bold].clone();
+        let thai = Disk::new().0.files["NotoSansThai-Regular.ttf"].clone();
+        let mut flipped = real.clone();
+        // Its table directory's offsets made nonsense.
+        for byte in &mut flipped[12..12 + 16 * 4] {
+            *byte ^= 0xA5;
+        }
+        let cases: [(&str, Option<Vec<u8>>); 6] = [
+            ("missing", None),
+            ("empty", Some(Vec::new())),
+            ("cut short", Some(real[..real.len() / 3].to_vec())),
+            ("its directory damaged", Some(flipped)),
+            ("not a font", Some(b"MZ not a font".to_vec())),
+            ("a font without the Latin letters", Some(thai)),
+        ];
+        for (what, bytes) in cases {
+            let (mut disk, notes) = Disk::new();
+            match bytes {
+                Some(bytes) => {
+                    disk.files.insert(bold.to_string(), bytes);
+                }
+                None => {
+                    disk.files.remove(bold);
+                }
+            }
+            let mut glyphs = sized_with(disk);
+            glyphs.set_style(true, false);
+            assert_eq!(drawn(&mut glyphs, "H", 1), without, "{what}: before loading");
+            assert!(!glyphs.load_styles(), "{what}");
+            assert!(notes.borrow().iter().any(|n| n.contains(bold) && n.contains("made from the regular face")), "{what}: {:?}", notes.borrow());
+            assert_eq!(drawn(&mut glyphs, "H", 1), without, "{what}: after");
+            assert!(!glyphs.styles_wanted(), "{what}: not asked for again");
+        }
+    }
+
+    #[test]
+    fn without_files_no_style_face_is_wanted() {
+        let mut glyphs = Glyphs::new(2).unwrap();
+        glyphs.set_style(true, true);
+        drawn(&mut glyphs, "é", 1);
+        assert!(!glyphs.styles_wanted() && !glyphs.load_styles());
     }
 
     #[test]

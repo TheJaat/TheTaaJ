@@ -25,13 +25,26 @@ kept.
   DejaVu Sans: what the first has not of those scripts - Hebrew, more
   Arabic, its presentation forms.
 
-On the disk - fonts/disk/*.ttf (licence: LICENSE-OFL.txt), 4.1 MB. Put in
+On the disk - fonts/disk/*.ttf (licences: LICENSE-OFL.txt for Noto,
+LICENSE-DejaVu.txt for DejaVu; both put in /fonts with them), 4.7 MB. Put in
 /fonts on a disk by tools/put-fonts.sh (make run64's disk has them). A
 program that draws text loads one the first time it meets a character
 the built-in fonts do not have (gui::glyphs; taaj::fonts reads them
 through the program's file service): the user's decision of 2026-11-30,
 so that the kernel's image does not carry them. One file a script:
 
+  DejaVuSansMono-Bold.ttf, -Oblique.ttf, -BoldOblique.ttf
+                              (term-14) 236, 169 and 171 KB: the
+                              terminal's bold and italic, the same
+                              characters as the built-in regular face
+                              (make-fonts.py's MONO), no hinting; from
+                              fonts-dejavu-core 2.37 (334, 253 and 255 KB
+                              whole). Made alone by
+                              make-fonts.py --mono-styles DEJAVU_DIR.
+                              Loaded when the terminal is idle after
+                              text in the style was drawn; until then,
+                              or if one is missing or damaged, bold and
+                              italic are made from the regular face.
   NotoSansCJK-Regular.ttf     3.4 MB, 13155 glyphs: Noto Sans CJK SC's
                               Chinese characters - every one of GB 2312
                               (simplified), JIS X 0208 (Japanese) and

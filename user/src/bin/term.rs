@@ -212,6 +212,18 @@ fn keep_zoom(face: Face) {
 /// again later.
 const FONT_PATIENCE: u64 = 200;
 
+/// How long nothing must come before the style faces are loaded
+/// (term-14): a tenth of a second - between a burst of output or keys and
+/// the next, so loading them never delays what is being drawn.
+const STYLE_IDLE: u64 = abi::TICKS_PER_SECOND / 10;
+
+/// Whether text was drawn in a style whose face is still to be loaded.
+fn styles_wanted() -> bool {
+    // SAFETY: GLYPHS, main thread only; a shared look, no other
+    // reference held.
+    unsafe { (*(&raw const GLYPHS)).as_ref() }.is_some_and(Glyphs::styles_wanted)
+}
+
 /// The fonts, made the first time they are wanted - at the face and size
 /// `place` draws in (K272).
 fn glyphs(place: &Place) -> Option<&'static mut Glyphs> {
@@ -1490,9 +1502,14 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         waiting.clear();
         waiting.push(window.handle());
         waiting.extend(panes.iter().map(|pane| pane.text));
-        if taaj::object_wait_until(&waiting, deadline).is_err() {
+        // Bold or italic text drawn in made-up styles (term-14): their
+        // faces loaded from the disk once nothing has come for a moment -
+        // never while a key's echo waits to be drawn.
+        let styles_due = styles_wanted().then(|| taaj::ticks() + STYLE_IDLE);
+        let deadline = deadline.min(styles_due.unwrap_or(u64::MAX));
+        let Ok(woke) = taaj::object_wait_until(&waiting, deadline) else {
             return 5;
-        }
+        };
         // Everything already waiting, up to BATCH, before any drawing.
         let mut taken = 0;
         let mut lost = false;
@@ -1501,6 +1518,18 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         let mut wrote = 0u32;
         // The whole window to be drawn again (a pane came or went).
         let mut repaint = false;
+        if woke.is_none() && styles_due.is_some_and(|due| taaj::ticks() >= due) {
+            let started = taaj::ticks();
+            // SAFETY: GLYPHS, main thread only; no other reference held.
+            if unsafe { (*(&raw mut GLYPHS)).as_mut() }.is_some_and(Glyphs::load_styles) {
+                // How long it took, for the record: the measure asked for
+                // (a style's first use waits for nothing; this is the
+                // idle moment's cost).
+                println!("[term] window {}: bold and italic faces loaded in {} ms", window.id(), (taaj::ticks() - started) * 1000 / abi::TICKS_PER_SECOND);
+                panes.iter_mut().for_each(Pane::forget_view);
+                repaint = true;
+            }
+        }
         while taken < BATCH {
             waiting.clear();
             waiting.push(window.handle());

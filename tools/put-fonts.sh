@@ -16,4 +16,10 @@ for font in "$HERE"/fonts/disk/*.ttf; do
     "$TFSTOOL" put "$DISK" "fonts/$name" "$font" > /dev/null || { echo "put-fonts: cannot put $name on $DISK"; exit 1; }
     count=$((count + 1))
 done
+# Their licences with them (term-14): DejaVu's for DejaVu Sans Mono's
+# bold and oblique faces, the OFL for the Noto fonts.
+for licence in LICENSE-DejaVu.txt LICENSE-OFL.txt; do
+    "$TFSTOOL" rm "$DISK" "fonts/$licence" > /dev/null 2>&1
+    "$TFSTOOL" put "$DISK" "fonts/$licence" "$HERE/fonts/$licence" > /dev/null || { echo "put-fonts: cannot put $licence on $DISK"; exit 1; }
+done
 echo "put-fonts: $count fonts in /fonts"

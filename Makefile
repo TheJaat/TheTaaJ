@@ -2905,7 +2905,8 @@ endif
 # Chinese, Japanese, Korean, nine Indian scripts, Hebrew, Arabic and Thai
 # from the fonts in /fonts, and the screen is searched for each row as
 # the same code draws it on the host (languages-test.sh). 16 MiB: the
-# fonts are 4.1 MB, 1010 blocks more than a test disk's 2048 hold.
+# fonts are 4.7 MB with the terminal's bold and oblique faces (term-14),
+# 1208 blocks with their licences - more than a test disk's 2048 hold.
 LANGUAGES64_LOG     = $(BUILD_DIR)/languages64.log
 LANGUAGES_A64_LOG   = $(BUILD_DIR)/aarch64/languages.log
 LANGUAGES_DISK_BLOCKS = 4096
