@@ -149,6 +149,11 @@ int sigismember(const sigset_t *set, int signal);
 int sigprocmask(int how, const sigset_t *set, sigset_t *old);
 int sigpending(sigset_t *set);
 int sigsuspend(const sigset_t *mask);
+/* Waits until one of the signals in set - which the caller has blocked
+ * - is pending, takes it (it is no longer pending, and no handler runs
+ * for it) and says which in *signal. 0, or an error number: EINVAL for
+ * an empty set. */
+int sigwait(const sigset_t *set, int *signal);
 int pthread_sigmask(int how, const sigset_t *set, sigset_t *old);
 int pthread_kill(unsigned long thread, int signal); /* J59: see pthread.h */
 

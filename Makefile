@@ -3045,6 +3045,36 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cmake boot is not run"
 endif
 
+# cargo on TheTaaJ (ports/cargo, K261): Rust 1.100.0's cargo, cross-
+# compiled from the release tools/build-rustc.sh built rustc from - its
+# own sources and vendored crates, nothing downloaded - with no TLS, SSH
+# or HTTP/2 (ports/cargo/cargo-taaj.patch): it builds from local crates.
+# tools/build-cargo.sh says how. It needs that release built (make
+# rustc64, half an hour the first time) and the host's rustup 1.100.0.
+# cargo64-test builds a project with one vendored dependency on TheTaaJ,
+# with TheTaaJ's rustc and lld (make llvm64), runs it and its tests.
+.PHONY: cargo64 cargo64-test
+CARGO_DIR     = $(BUILD_DIR)/cargo
+CARGO64_LOG   = $(BUILD_DIR)/cargo64.log
+CARGO_RELEASE = host-tools/rustc-1.100.0/build/x86_64-unknown-linux-gnu
+# rustc for TheTaaJ: x.py's stage 2, or where x.py's cargo left it.
+# lld for TheTaaJ (make llvm64), unless given: CARGO_LLD=path.
+CARGO_LLD    ?= $(LLVM_X86_DIR)/bin/lld
+CARGO_RUSTC   = $(firstword $(wildcard $(RUSTC_TAAJ) $(CARGO_RELEASE)/stage2-rustc/x86_64-unknown-taaj/release/rustc-main) $(RUSTC_TAAJ))
+cargo64: cxx64
+ifeq ($(HAVE_CC),yes)
+	@nice -n 19 tools/build-cargo.sh $(CARGO_DIR)
+else
+	@echo "FAIL: cargo for TheTaaJ needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+cargo64-test: iso64 tfstool-rs cargo64
+	$(call make-test-disk,$(CARGO64_LOG).disk,163840)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/cargo-test.sh $(ISO64_IMG) $(CARGO64_LOG).disk $(CARGO64_LOG) \
+	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_RELEASE)/stage1/lib/rustlib/x86_64-unknown-taaj/lib \
+	    $(CARGO_LLD) $(CARGO_DIR)/lib
+	@echo "cargo64-test passed"
+
 # make on TheTaaJ: pdpmake builds a program with tcc there, and then
 # only what each change puts out of date (journal entry 078).
 MAKE64_LOG   = $(BUILD_DIR)/make64.log

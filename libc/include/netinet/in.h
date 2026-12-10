@@ -80,11 +80,34 @@ extern const struct in6_addr in6addr_loopback; /* "::1" */
 #define IPV6_MULTICAST_LOOP 19
 #define IPV6_ADD_MEMBERSHIP 20
 #define IPV6_DROP_MEMBERSHIP 21
+/* And these (Rust's socket2, K261): a packet's type of service, and the
+ * interface multicast goes out on, and source-specific multicast -
+ * refused as well. */
+#define IP_TOS 1
+#define IP_RECVTOS 13
+#define IP_MULTICAST_IF 32
+#define IP_ADD_SOURCE_MEMBERSHIP 39
+#define IP_DROP_SOURCE_MEMBERSHIP 40
+#define IPV6_MULTICAST_IF 17
+#define IPV6_RECVTCLASS 66
 
 /* A multicast group to join (IP_ADD_MEMBERSHIP, IPV6_ADD_MEMBERSHIP). */
 struct ip_mreq {
     struct in_addr imr_multiaddr;
     struct in_addr imr_interface;
+};
+/* IP_ADD_MEMBERSHIP's longer form (an interface by its index), and a
+ * group with one source (IP_ADD_SOURCE_MEMBERSHIP), as Linux lays them
+ * out: for the options above, which are refused. */
+struct ip_mreqn {
+    struct in_addr imr_multiaddr;
+    struct in_addr imr_address;
+    int imr_ifindex;
+};
+struct ip_mreq_source {
+    struct in_addr imr_multiaddr;
+    struct in_addr imr_interface;
+    struct in_addr imr_sourceaddr;
 };
 struct ipv6_mreq {
     struct in6_addr ipv6mr_multiaddr;

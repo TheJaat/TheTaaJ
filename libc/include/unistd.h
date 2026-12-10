@@ -142,6 +142,9 @@ int getentropy(void *buffer, size_t length);
 
 /* The least room for a program's arguments POSIX lets a system give. */
 #define _POSIX_ARG_MAX 4096
+/* POSIX's threads (pthread.h) are here: POSIX 2008's value, as glibc's.
+ * Programs that ask whether there are threads ask this. */
+#define _POSIX_THREADS 200809L
 long sysconf(int name);
 
 /* A file system's limits (J40): the same on every one TheTaaJ has -

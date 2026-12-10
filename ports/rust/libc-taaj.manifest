@@ -185,6 +185,19 @@ raw     pub fn __errno_location() -> *mut c_int;
 raw     pub fn sem_init(semaphore: *mut crate::sem_t, shared: c_int, value: c_uint) -> c_int;
 raw }
 
+# And those cargo's crates need (K261, cargo-1): sys/mman.h's madvise
+# (memmap2).
+raw extern "C" {
+raw     pub fn madvise(address: *mut c_void, length: size_t, advice: c_int) -> c_int;
+raw     pub fn sendmsg(socket: c_int, message: *const crate::msghdr, flags: c_int) -> ssize_t;
+raw     pub fn recvmsg(socket: c_int, message: *mut crate::msghdr, flags: c_int) -> ssize_t;
+raw }
+# sys/socket.h's and netinet/in.h's (socket2): a message, and two
+# multicast requests.
+struct msghdr
+struct ip_mreqn
+struct ip_mreq_source
+
 # sys/wait.h's macros, as the functions the crate makes them: each
 # exactly its C macro.
 raw pub const fn WEXITSTATUS(status: c_int) -> c_int {

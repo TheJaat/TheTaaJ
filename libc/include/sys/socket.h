@@ -54,6 +54,12 @@ struct sockaddr_storage {
 #define PF_INET6 AF_INET6
 #define SOCK_STREAM 1  /* a connection: TCP */
 #define SOCK_DGRAM 2   /* datagrams: UDP */
+/* The other types, named for programs that ask for them (Rust's socket2,
+ * K261): socket() refuses them (EPROTONOSUPPORT), TCP and UDP being all
+ * there is. */
+#define SOCK_RAW 3
+#define SOCK_RDM 4
+#define SOCK_SEQPACKET 5
 /* Or'd into socket()'s type: what would wait fails with EAGAIN; the
  * descriptor is closed in a program this one starts. */
 #define SOCK_NONBLOCK 04000
@@ -65,6 +71,10 @@ struct sockaddr_storage {
  * POSIX programs ask for it, and refused (EOPNOTSUPP) until the sockets
  * keep what they have read. */
 #define MSG_PEEK 0x2
+/* Out-of-band data and the end of a record: named (Rust's socket2,
+ * K261) and never so - TCP's urgent data and records are not here. */
+#define MSG_OOB 0x1
+#define MSG_EOR 0x80
 
 /* The one option there is: asked for by most servers, so that a port
  * can be listened on again at once. Here that is always so. */
@@ -86,6 +96,7 @@ struct sockaddr_storage {
 #define SO_BROADCAST 6
 #define SO_SNDBUF 7
 #define SO_RCVBUF 8
+#define SO_OOBINLINE 10
 #define SO_KEEPALIVE 9
 #define SO_RCVTIMEO 20
 #define SO_SNDTIMEO 21
