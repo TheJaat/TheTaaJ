@@ -44,6 +44,9 @@ const KEYS_MAX: usize = 1024;
 /// may never send (K182's review).
 const REQUESTS: u64 = u64::MAX;
 const ADMIN: u64 = u64::MAX - 1;
+/// keyring.hibernate's (keyd-hibernate-1): the hibernation image's key,
+/// and nothing else, asked by the one `hibernate` run init starts.
+const HIBERNATE: u64 = u64::MAX - 2;
 const INDEX_BITS: u32 = 16;
 
 fn port_key(index: usize, generation: u32) -> u64 {
@@ -184,6 +187,28 @@ impl Keyd {
         if let Some(key) = self.keys[index].take() {
             let _ = taaj::port_unbind(self.port, port_key(index, key.generation));
             let _ = taaj::close(key.channel);
+        }
+    }
+
+    /// A request on keyring.hibernate (keyd-hibernate-1, K245): only
+    /// Hibernate - the image's key for its salt, while unlocked. Init
+    /// holds this channel's sending end alone and hands a copy to the
+    /// one `hibernate` run it starts, so whoever asks here is that run.
+    /// The key is put in the answer only, wiped from it after the send
+    /// (the loop below), and never logged.
+    fn hibernate(&mut self, message: &[u8], reply: &mut Vec<u8>) {
+        match protocol::Request::decode(message) {
+            Some(protocol::Request::Hibernate(protocol::Hibernate { salt })) => match self.ring.hibernate_key::<Audited>(salt) {
+                Ok(key) => {
+                    reply.push(OK);
+                    reply.extend_from_slice(key.bytes());
+                }
+                Err(error) => reply.push(status(error)),
+            },
+            _ => {
+                reply.push(REFUSED);
+                reply.extend_from_slice(b"only the hibernation key is asked on this channel");
+            }
         }
     }
 
@@ -380,6 +405,12 @@ fn main() -> i64 {
     };
     keyd.bind(requests, REQUESTS);
     keyd.bind(admin, ADMIN);
+    // keyring.hibernate (keyd-hibernate-1): handle 3, if keyd.service
+    // grants it.
+    let hibernate = taaj::startup_handle(3);
+    if let Some(channel) = hibernate {
+        keyd.bind(channel, HIBERNATE);
+    }
     let there = keyd.disk.read(keyring::RING_FILE).map(|ring| ring.is_some());
     println!(
         "[keyd] ready: locked; {}",
@@ -401,6 +432,10 @@ fn main() -> i64 {
             let (channel, admin) = match which {
                 REQUESTS => (requests, false),
                 ADMIN => (admin, true),
+                HIBERNATE => match hibernate {
+                    Some(channel) => (channel, false),
+                    None => continue,
+                },
                 // A key's, if it is still the one the port spoke of.
                 _ => match keyd.keys.get(slot).and_then(Option::as_ref) {
                     Some(key) if port_key(slot, key.generation) == which => (key.channel, false),
@@ -416,6 +451,9 @@ fn main() -> i64 {
             let (length, given) = match taaj::receive(channel, &mut message, &mut handles) {
                 Ok(got) => got,
                 // A key's holder let go of it (or ended).
+                // Nobody holds keyring.hibernate's other end: init's, so
+                // it has gone; not listened to again.
+                Err(_) if which == HIBERNATE => continue,
                 Err(_) if which != REQUESTS && which != ADMIN => {
                     keyd.drop_key(slot);
                     continue;
@@ -429,12 +467,15 @@ fn main() -> i64 {
             if answer.is_some() {
                 match which {
                     REQUESTS | ADMIN => keyd.request(admin, &message[..length], &handles[..given], &mut reply),
+                    HIBERNATE => keyd.hibernate(&message[..length], &mut reply),
                     _ => keyd.use_key(slot, &message[..length], &handles[..given], &mut reply),
                 }
             }
             // A passphrase is not left in the buffer.
             crypto::ct::wipe(&mut message[..length]);
-            for &extra in handles[..given].iter().skip(2) {
+            // keyring.hibernate takes the answer channel only.
+            let skip = if which == HIBERNATE { 1 } else { 2 };
+            for &extra in handles[..given].iter().skip(skip) {
                 let _ = taaj::close(extra);
             }
             if let Some(answer) = answer {
@@ -444,7 +485,7 @@ fn main() -> i64 {
             crypto::ct::wipe(&mut reply);
             // The request channels and a key still held: listen again.
             match which {
-                REQUESTS | ADMIN => keyd.bind(channel, which),
+                REQUESTS | ADMIN | HIBERNATE => keyd.bind(channel, which),
                 _ => {
                     if keyd.keys.get(slot).and_then(Option::as_ref).is_some_and(|key| port_key(slot, key.generation) == which) {
                         keyd.bind(channel, which);

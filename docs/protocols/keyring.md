@@ -102,6 +102,17 @@ Whether the ring is unlocked: answered Answer with OK and `locked` or `unlocked`
 
 Handles, in order: answer.
 
+## Hibernate (request 9)
+
+On keyring.hibernate only, the channel init alone holds the sending end of and hands one `hibernate` run (keyd-hibernate-1, K245): the key a hibernation image is sealed with, for its 16-byte `salt` - derived from the master key as Derive derives (HKDF-SHA256, kind seal, "taaj hibernate v1" then the salt). Answered Answer with its 32 bytes, or LOCKED; the answer channel is closed after.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 9 |
+| 1 | salt | bytes8 |
+
+Handles, in order: answer.
+
 ## Seal (request 16)
 
 On a seal key's channel: `data` sealed, bound to `aad`. Answered Answer with the sealed bytes (24 of nonce, the data, 16 of tag).

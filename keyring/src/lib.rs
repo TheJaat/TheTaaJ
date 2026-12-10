@@ -68,6 +68,10 @@ const SALT: usize = 16;
 const SEAL_INFO: &[u8] = b"TheTaaJ keyring seal 1";
 /// What a derived key is made with (HKDF's salt).
 const DERIVE_SALT: &[u8] = b"TheTaaJ keyring derive 1";
+/// The hibernation image key's label, and its salt's length - the
+/// image's header holds the salt (devices::hibernate, version 3).
+pub const HIBERNATE_LABEL: &[u8] = b"taaj hibernate v1";
+pub const HIBERNATE_SALT: usize = 16;
 /// What the ring's check seals, and what it is bound to.
 const CHECK_TEXT: &[u8] = b"TheTaaJ keyring 1";
 const CHECK_AAD: &[u8] = b"TheTaaJ keyring check";
@@ -436,6 +440,22 @@ impl Ring {
                 Ok(Unlocked::Made)
             }
         }
+    }
+
+    /// The key a hibernation image is sealed with (keyd-hibernate-1, K245):
+    /// derived from the master key by `derive` - HKDF-SHA256, the kind
+    /// (seal) then `HIBERNATE_LABEL` then the image's `salt` as its info -
+    /// so the same salt gives the same key while the ring is the same,
+    /// and nothing else derives it (keyd's Derive works on keys handed
+    /// out, never on the master key). Refused while locked.
+    pub fn hibernate_key<S: Suite>(&self, salt: &[u8]) -> Result<Secret, Error> {
+        if salt.len() != HIBERNATE_SALT {
+            return Err(Error::Length);
+        }
+        let mut context = [0u8; HIBERNATE_LABEL.len() + HIBERNATE_SALT];
+        context[..HIBERNATE_LABEL.len()].copy_from_slice(HIBERNATE_LABEL);
+        context[HIBERNATE_LABEL.len()..].copy_from_slice(salt);
+        derive::<S>(self.master()?, Kind::Seal, &context)
     }
 
     /// The master key forgotten (wiped).

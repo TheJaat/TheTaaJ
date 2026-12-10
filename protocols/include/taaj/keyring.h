@@ -15,6 +15,7 @@
 #define KEYRING_OP_UNLOCK 6
 #define KEYRING_OP_LOCK 7
 #define KEYRING_OP_STATE 8
+#define KEYRING_OP_HIBERNATE 9
 #define KEYRING_OP_SEAL 16
 #define KEYRING_OP_UNSEAL 17
 #define KEYRING_OP_SIGN 18
@@ -111,6 +112,17 @@ static inline size_t keyring_state_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 8))
+        return 0;
+    return at;
+}
+
+/* On keyring.hibernate only, the channel init alone holds the sending end of and hands one `hibernate` run (keyd-hibernate-1, K245): the key a hibernation image is sealed with, for its 16-byte `salt` - derived from the master key as Derive derives (HKDF-SHA256, kind seal, "taaj hibernate v1" then the salt). Answered Answer with its 32 bytes, or LOCKED; the answer channel is closed after. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t keyring_hibernate_encode(unsigned char *out, size_t room, const void *salt, size_t salt_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 9))
+        return 0;
+    if (!taaj_put_bytes8(out, room, &at, salt, salt_length))
         return 0;
     return at;
 }

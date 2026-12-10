@@ -400,3 +400,27 @@ fn kept_keys_are_at_most_kept_max() {
     ring.forget("k0", &mut disk).unwrap();
     assert!(ring.make_kept::<Ours>("one-more", Kind::Seal, &mut disk, &mut random).is_ok());
 }
+
+#[test]
+fn the_hibernate_key_comes_from_the_master_key_and_the_salt_only_while_unlocked() {
+    let mut disk = Disk::default();
+    let mut random = Counter(7);
+    let mut ring = Ring::new();
+    let salt = [5u8; HIBERNATE_SALT];
+    assert_eq!(ring.hibernate_key::<Ours>(&salt).map(|_| ()), Err(Error::Locked));
+    ring.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
+    let k = ring.hibernate_key::<Ours>(&salt).unwrap();
+    assert_eq!(k.bytes(), ring.hibernate_key::<Ours>(&salt).unwrap().bytes(), "the same each time");
+    assert_ne!(k.bytes(), ring.hibernate_key::<Ours>(&[6u8; HIBERNATE_SALT]).unwrap().bytes(), "another salt, another key");
+    assert_eq!(ring.hibernate_key::<Ours>(&[5u8; 15]).map(|_| ()), Err(Error::Length));
+    // What it is: Derive's HKDF on the master key, seal, label then salt.
+    let mut context = HIBERNATE_LABEL.to_vec();
+    context.extend_from_slice(&salt);
+    assert_eq!(k.bytes(), derive::<Ours>(ring.master().unwrap(), Kind::Seal, &context).unwrap().bytes());
+    // The same ring opened again by a new keyd: the same key.
+    let mut again = Ring::new();
+    again.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
+    assert_eq!(k.bytes(), again.hibernate_key::<Ours>(&salt).unwrap().bytes());
+    ring.lock();
+    assert_eq!(ring.hibernate_key::<Ours>(&salt).map(|_| ()), Err(Error::Locked));
+}

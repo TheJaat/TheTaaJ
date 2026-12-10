@@ -4,6 +4,9 @@
 grant keyring.in receive
 grant keyring.admin.in receive
 grant files.out send
+# The hibernation image's key (keyd-hibernate-1, K245): handle 3, asked
+# only by the `hibernate` run init starts, which alone gets the other end.
+grant keyring.hibernate.in receive
 serves keyring keyring.out send
 serves keyring.admin keyring.admin.out send
 # The longer patience: an unlock makes the master key with Argon2id (8
