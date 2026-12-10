@@ -23,7 +23,7 @@ On a machine where every device has MSI-X or MSI (every QEMU test machine except
 ## Not in this step
 
 - The drivers started before the services' loop - the GPU (MSI-X only), the installer's other disks (`start_target`), the sound card (no interrupt) and the test device - are not held back. Of those only the other disks could want a pin (an old AHCI controller); it is the next part.
-- Drivers asking for `WIRED`: e1000 is TheJat-WSL's - the change is proposed in the mailbox (message 59): `&[abi::device::MSI]` becomes `&[abi::device::MSI, abi::device::WIRED]` in `user/src/bin/e1000.rs`'s `claim_pci`. Until then an e1000 without MSI gets its route told and still runs without an interrupt, as today.
+- Drivers asking for `WIRED`: e1000 is TheJat-WSL's - the change is proposed in the mailbox (message 62): `&[abi::device::MSI]` becomes `&[abi::device::MSI, abi::device::WIRED]` in `user/src/bin/e1000.rs`'s `claim_pci`. Until then an e1000 without MSI gets its route told and still runs without an interrupt, as today.
 - Bridges without their own `_PRT` (the swizzle): unchanged from step 1.
 
 ## How I checked it
