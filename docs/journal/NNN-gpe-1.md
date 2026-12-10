@@ -93,13 +93,13 @@ Run under the test lock, in this order:
 1. **The DSDT's own handle would have taken a laptop to 9 handles with GPE0.** *Evidence:* the budget for the Intel laptop above came to 9. *Cause:* the DSDT was handed in place, as an object of its own, beside the SSDTs' copy. *Fix:* one object holds all the AML (the DSDT copied first); init gives READ on it; `power` reads the DSDT from byte 0. *Proof:* the abi test gives 8 for that laptop. The boots are tonight's.
 2. **My first latency measurement hung, holding the test lock.** *Evidence:* `nc: .../m.log.monitor: No such file or directory`, then nothing for minutes, while another track's run waited for the lock. *Cause:* the script waited for power's "pressed" line with no bound, after `nc` had failed to reach the monitor (the socket was not there when it ran). *Fix:* stopped it (no QEMU was left). `tools/button-latency.sh` bounds every wait, checks for the socket before using it, and logs a boot that fails instead of waiting. *Proof:* tonight's run.
 
-## Testing note
-
-`thermal64-test` gains boot 5, about 30 s, with `SMP=2,maxcpus=4` and `SLOTS=2`.
-
 ## What is still missing
 
 - **GPE wake** (`_PRW`): GPEs that wake the machine from sleep are not set up. There is no S3 yet.
 - **GPE block devices** (ACPI0006), and an EC whose `_GPE` is a package naming one, are not handled: the EC is then polled.
 - **Notify:** a `_Lxx`/`_Qxx` method that does `Notify (\_TZ.TZ00, 0x80)` or `Notify (BAT0, 0x80)` should make `power` re-read that zone or battery at once. The interpreter's Notify is not routed to `power` yet, so the 2 s look still does it.
 - **An SCI with no button,** where arming the button failed: then `power` does not wait on the SCI at all, and GPEs are not dispatched. That is rare; the kernel's log says the button is not armed.
+
+## Testing note
+
+`thermal64-test` gains boot 5, about 30 s, with `SMP=2,maxcpus=4` and `SLOTS=2`.
