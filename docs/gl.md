@@ -125,6 +125,9 @@ Vulkan).
   `gui64-test`'s output; K230's journal entry has KVM's and TCG's).
 - `gldemo scene` (gl-2): the scene's milliseconds a frame (gui64-test's
   output); on the host, `cargo run --release --example frame_cost
-  scene` (gl-2's journal entry: 5.3 ms at 320x240, 70 ns a fragment).
+  scene` (gl-2's journal entry: 5.3 ms at 320x240, 70 ns a fragment;
+  123 ms in TheTaaJ, whose programs are built soft float - the first
+  thing to change for speed, now that the kernel saves the FPU's
+  registers on a switch).
 - Next, when llvmpipe runs: the same scene in both, and glmark2's
   scores against Linux's llvmpipe on the same machine.

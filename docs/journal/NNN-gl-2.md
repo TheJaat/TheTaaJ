@@ -50,7 +50,18 @@ Host (MaK-WSL, one core, `cargo run --release --example frame_cost scene`, 600 f
 | gldemo's cube (fixed shaders) | 836-849 us a frame, 52 ns a pixel written | 803-854 us, 50-53 ns |
 | the scene (52 triangles, 67,302 pixels written and 7,872 discarded a frame) | - | 6.36-6.39 ms before the two changes below; 5.69-6.02 ms with `inverse_sqrt`; **5.33-5.35 ms** with the divisions gone: 70 ns a fragment shaded |
 
-So moving the pipeline onto programs cost the cube nothing. In TheTaaJ (`gui64-test`, KVM): see the Testing note.
+Built as TheTaaJ's programs are (`opt-level = "s"`), on the host: the cube 1.35 ms (gl-1) and 1.45-1.47 ms (gl-2), **8% slower**.
+
+In TheTaaJ (`gui64-test`, KVM, MaK-WSL, text-1's top and gl-2 booted one after the other, 2026-12-10):
+
+| | gl-1 (text-1's top) | gl-2 |
+|---|---|---|
+| `gldemo 120`, the cube | 15.8-16.1 ms a frame drawn, 50 shown a second | 16.9-17.2 ms, 48-49 a second (**7% slower**) |
+| `gldemo scene 60` | - | **122.6 ms a frame drawn**, 7 a second; 52 triangles, 67,515 pixels written and 7,822 discarded a frame |
+
+An earlier boot of gl-2 the same night said 25.7 ms for the cube and 178 ms for the scene, with gl-1's 15.5 ms the boot before: a busy machine, not the code - the two runs above, back to back, are the comparison. The 7% is the generic pipeline (varyings in a 16-float array blended in a loop, not six named fields) at `opt-level = "s"`; it is left (What is left), since the cube is 1.1 ms of a 16 ms frame on the host's arithmetic.
+
+**The finding: TheTaaJ draws 20-30 times slower than the host - soft float.** The same frames cost 0.8 ms (cube) and 5.3 ms (scene) on the host and 16 and 123 ms in TheTaaJ, on the same CPU under KVM. User programs are built for `x86_64-unknown-none` (and `aarch64-unknown-none-softfloat`), whose ABI is **soft float**: every f32 add, multiply and compare is a library call. `user/.cargo/config.toml` says why: "the kernel does not save FPU state on a switch yet" - but since sched-6 it does (`xsave64`/`fxsave64`, kernel64/src/arch/x86_64/context.rs). User programs with SSE (a target of TheTaaJ's own, hard float) is the largest speed-up `gl` - and every program with floats (ttf, the toolkit's layout, speech, image) - can have; it touches every program's build and the C library's ABI, so it is asked for as its own item (in this entry's announcement), not done here.
 
 ## Bugs
 
@@ -63,10 +74,11 @@ So moving the pipeline onto programs cost the cube nothing. In TheTaaJ (`gui64-t
 
 - **No mipmaps:** the far floor shimmers (aliases) as it does in gl-1's perspective picture; trilinear filtering needs them (GL ES 2's `glGenerateMipmap`).
 - No stencil, no framebuffer objects (render to texture), no cube maps, no point or line primitives; attributes are floats only.
-- One core, a pixel at a time; spans, SIMD and tiles across cores are next (docs/gl.md, Measures).
+- **Soft float** in every user program (Measured): the first thing to change for speed, before spans, SIMD and tiles across cores (docs/gl.md, Measures).
+- The cube 7% slower than gl-1's fixed pipeline at `opt-level = "s"` (Measured): a varying count known when compiling (a const generic on `Program`) would give the loop back its fixed size.
 - The `Program` trait is Rust's, not C's: a GL ES 2 C API over `es2` is still to come, for ports that use only fixed shaders; GLSL is Mesa's.
 
 ## Testing note
 
 - Host: `cd gl && cargo test` (20, debug): gl-1's 12 (the perspective reference rewritten, bug 4) and 8 new - the API's triangle equal to gl-1's reference drawn by the fixed shader, the depth test in either order and off, six blend pairs, robust reads and `glGetError`, the viewport and scissor from the bottom, the depth mask on draws and clears, the scene's two references (`gl/tests/reference/scene-{0,70}.ppm`, looked at before committing) with discards and culls counted, and the glass. `inverse_sqrt` against the host's 1/sqrt in the arithmetic test.
-- Boot: see the who-does-what row and the results below.
+- Boot, under the lock, KVM, MaK-WSL, 2026-12-10, on gl-2 (TheTaaJ `0d23c4f3`, TheKernel `09d8c80`): `gui64-test` passed twice (gldemo's cube and scene, the lines in Measured), `kernel64-test` passed (gl's 20 host tests in debug among them), `aarch64-gui-test` passed on its second run. Its first run failed at "counter was told Enter came up, but its down went to the terminal (K116)" - a focus check in counter's part of the test, before any gl program (gldemo is not run on AArch64); passed when run again, nothing changed.
