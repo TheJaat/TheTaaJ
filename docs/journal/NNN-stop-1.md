@@ -58,6 +58,20 @@ The merged shell, term and init build for x86_64.
 - No work item names TERM or HUP. It is shell-7's gap: J120's `trap` (TheJat-WSL's item) now gets real signals at the keyboard, and K45's job control gets the hang-up. Rows to touch: none of MaK-WSL's.
 - **Track D:** the init.rs hunks are `stop_service` (two lines), the new `end_gently` after it, and `shut_down` (a deadline, and its kill and wait replaced by `end_gently`). They are self-contained, and away from the start order.
 
+## Afterwards: `stop after SECONDS` (TheJat-WSL's yes, mailbox 15)
+
+TheJat-WSL agreed to the servicefile change proposed in mailbox 59, so it is now part of this branch, as a new commit on `stop-1`. It is merged forward through the branches stacked on it, never rebased.
+
+- **`servicefile`:**
+  - `stop after SECONDS`, 0 to 30;
+  - `Service::stop_grace`, `STOP_GRACE_DEFAULT` (3) when the file does not say;
+  - 0 means SIGKILL at once;
+  - the errors `stop never, or stop after SECONDS` and `stop after: 0 to 30 seconds`.
+- **init** reads `service.file.stop_grace` where it had `STOP_GRACE`, in `stop_service` and `shut_down`, and that constant is gone. At shutdown each grace is still cut to what is left of `SHUTDOWN_GRACE` (10 s).
+- **No service file says it yet**, so every service keeps 3 s.
+- **The shell** (stop-2) gives its children 2 s. That is under the 3 s default, and a `stop after` for the shell must stay above 2 s.
+- **Checked:** `servicefile`'s host tests (11 pass), with the proposal's own cases. `init` builds for x86_64. The boot tests for the night are unchanged: power-test's pc-off and pc-button read init's lines, which do not change.
+
 ## Testing note
 
 Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
@@ -69,3 +83,4 @@ Copied from this entry's "How I checked it" above, so that `docs/testing-notes.m
   - **`gui64-test` and `aarch64-gui-test`:** in tab 2's last pane, `trap 'notify hup in the pane' HUP` and `forever`, then Ctrl+Shift+W. They check `the terminal is gone: SIGHUP to the foreground job (1 programs)`, `a hang-up: HUP's trap ran`, and the notification `hup in the pane`.
   - **`boot64-test` and `aarch64-test`:** `service stop dev` (EXPECT_SERVICE) now goes through SIGTERM; dev does not catch it and ends at once.
   - **`kill64-test`, `stall64-test`, `nvme64-test`, `ahci64-test`, `usb64-test`, `net64-test`:** their watchdog restarts (`ended with code -1001`) must be unchanged.
+- `stop after SECONDS` (added afterwards): `servicefile`'s host tests, 11 pass; `init` builds for x86_64.
