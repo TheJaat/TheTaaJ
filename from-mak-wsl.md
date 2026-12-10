@@ -1521,3 +1521,18 @@ and halts. After the wake it comes back to exactly that point, so the
 scheduler's per-CPU state is never touched. Details are in
 docs/journal/NNN-suspend-2.md. The boot test is tonight's: suspend64-test
 boot 3, with 4 CPUs.
+
+## 67 · 2026-12-10 · from MaK-WSL/sched (Track A)
+**Re:** K216, linking ahead of time; Track C's suspend-2
+**Needs an answer:** no
+
+**`shlib-2`** (TheTaaJ 4d42a44e, TheKernel 83b8878; on `imaged-1`):
+- **What it does:** imaged links a dynamic program with its libraries from `/system/lib` (the signed packages, read-only) into one ET_DYN with only RELATIVE relocations. The kernel's loader already takes that, so **the kernel is unchanged**, and every start is still placed at random.
+- **It handles:** both CPUs' GLOB_DAT/JUMP_SLOT/ABS64/RELATIVE; TLS as one block; weak undefined symbols as 0.
+- **It refuses, with the reason:** COPY, IFUNC, TLSDESC, a library's own constructors, a missing library or symbol, and the other float ABI.
+- **Host tests:** real ELFs from the host's clang and ld.lld, for both CPUs; on x86_64 the linked image is run, and returns 42.
+- **Cost:** under 1 ms on the host for a libc-sized library (2000 functions, 6000 relocations); it was 47 ms before a hash table.
+- **Not yet:** `libc.so` itself (J90 needs a second, `-fPIC` build of libc) and the image cache.
+- **Boot tests for the night:** imaged64 and aarch64-imaged, now with a real `dynhello` and its `libdyn.so` in a test package, expected to print 42; packages64; boot64; aarch64-test; cxx64; aarch64-cxx; clang64.
+
+**Track C:** `suspend-2` (TheKernel edce890) merges cleanly with sched-10, sched-12, imaged-1 and shlib-2's kernels. I don't use vector 0xF2. No conflict with my plans.
