@@ -49,6 +49,61 @@ impl Default for Voice {
     }
 }
 
+/// The settings a voice is read from (voice-1), in the machine's settings
+/// (settingsd): `speech.rate`, `speech.pitch` and `speech.volume`.
+pub const SETTINGS_PREFIX: &str = "speech.";
+
+/// Each setting's name and range: a value past them is brought to the
+/// nearer end. Volume has a floor, not 0 (the coordinator's rule): the
+/// voice is the screen reader's, and a blind user cannot read a screen
+/// to undo a silent one.
+pub const RATE_RANGE: (u16, u16) = (25, 400);
+pub const PITCH_RANGE: (u16, u16) = (50, 300);
+pub const VOLUME_RANGE: (u16, u16) = (20, 100);
+
+/// How a setting was taken (voice-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// As written.
+    Kept,
+    /// Past its range: this value instead.
+    Clamped(u16),
+    /// Not a whole number: the setting left as it was.
+    Refused,
+    /// Not a voice's setting (another `speech.` name): nothing changed.
+    Unknown,
+}
+
+impl Voice {
+    /// `name=value`, from the settings (any text: never a panic). The
+    /// default again for an empty value - a setting removed.
+    pub fn take(&mut self, name: &str, value: &str) -> Taken {
+        let (field, (least, most), default) = match name {
+            "speech.rate" => (0, RATE_RANGE, Voice::default().rate),
+            "speech.pitch" => (1, PITCH_RANGE, Voice::default().pitch),
+            "speech.volume" => (2, VOLUME_RANGE, u16::from(Voice::default().volume)),
+            _ => return Taken::Unknown,
+        };
+        let value = value.trim();
+        let (number, taken) = if value.is_empty() {
+            (default, Taken::Kept)
+        } else if !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Taken::Refused;
+        } else {
+            // Digits too many for a u16 are past the top.
+            let wanted = value.parse::<u64>().unwrap_or(u64::MAX);
+            let number = wanted.clamp(u64::from(least), u64::from(most)) as u16;
+            (number, if u64::from(number) == wanted { Taken::Kept } else { Taken::Clamped(number) })
+        };
+        match field {
+            0 => self.rate = number,
+            1 => self.pitch = number,
+            _ => self.volume = number as u8,
+        }
+        taken
+    }
+}
+
 const FRAME_MS: u32 = 5;
 /// Q14: the resonators' numbers are scaled by this.
 const ONE: f32 = 16384.0;
