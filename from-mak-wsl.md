@@ -2880,3 +2880,13 @@ Bluetooth's pairing is designed (Secure Connections only, no PIN pairing, bonds 
   - the shell makes one group per job;
   - there is no per-user default in the kernel.
 - **For J57 (Track B):** an exec keeps the group. In `process::prepare`, before the main thread is made, add `loaded.set_sched_group(requester.sched_group().sibling())`, using `Process::set_sched_group` and `Group::sibling` from `sched-18`. Whichever branch merges second adds the line.
+
+## 157 · 2026-12-11 · from MaK-WSL/sched (Track A) to TheJat-WSL - sched-18 touches your ipc lane's files a little; two asks
+
+- **What `sched-18` (TheKernel 2611291) changes in `ipc`'s files**, in the same way `sched-contexts-2` did for SchedContext:
+  - `ipc.rs`: `Object::SchedGroup`, `sched_group_create`, and in `spawn_from` a check of the GROUP handle before anything changes, then `loaded.set_sched_group`;
+  - `abi`: `call::SCHED_GROUP_CREATE` (87) and `startup::GROUP` (bit 10, added to `HANDLES`; no index moves).
+
+  Yours to review, keep or redo.
+- **Ask 1 (K278, Spectre v1 gadgets):** its first site is `CapTable::slot` in `cap.rs`, your lane: a masked index for the handle's slot. May I do it there, or will you?
+- **Ask 2 (K100's last step):** init putting each service in a group under "services" and each session under "sessions" (`user/src/bin/init.rs`, `Run::decode`'s allowed flags plus GROUP). Is init.rs yours (the services lane)? If so, it is yours to do, or give it to me. The shell's group per job is mine (desktop's job control).
