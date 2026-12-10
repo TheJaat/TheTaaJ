@@ -91,6 +91,10 @@ request Theme 21
 request Monitors 23
     count: u8
 
+# Reduce motion (K231): 1 the windows' animations off, 0 on again. High contrast turns them off too.
+request ReduceMotion 24
+    on: u8
+
 # The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 reply SizeAnswer
     kind: u8

@@ -1418,6 +1418,7 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | Drag and drop (desktop-14) | Started by the program while the user's press in its window is held; dropped by the display as a paste to the window under the pointer, found in its copy of the desktop | Started by the display on any press: it can't tell a drag of a file from a text selection or a scroll, only the program can. A new event for drops: every program that takes a paste (terminals, edit, fields) takes a drop at once. The window manager finding the target: one more message each way for something the display can see, as it does for the wheel |
 | Snapping by keys (desktop-15) | Super with the arrows, decided by the window manager as a drag's snap is | Ctrl+Alt with the arrows: those switch virtual desktops (desktop-4). A key of the display's own: Super is what other desktops use, and keyboards have it |
 | Translucent windows (desktop-17) | The program asks for its window's opacity; the display mixes only the content over what is behind, in 16 steps, never below 135 of 255, the title bar and border solid | Any opacity: a window nearly invisible, laid over another program's, could take the clicks and keys meant for that one. The frame translucent too: whose window it is must stay plain. Per-pixel alpha from the program: its pixels have no alpha today, and every program would have to fill it |
+| Window animations (desktop-18) | Drawing only, from the clock: each frame shows the moment it is drawn at, 150 ms in all, frames skipped when the display is busy; off with reduce motion or high contrast | Moving the window step by step: it would take clicks at places it is only passing through, and a busy display would fall behind. Longer or bouncing animations: they hold the eye, and some people are made unwell by motion |
 
 ### See it work
 
@@ -1982,6 +1983,16 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 - **Only the content:** the title bar and the border stay solid, so whose window it is stays plain; its shadow is drawn as before.
 - **How it is drawn:** while composing, bottom to top, the content is mixed over what is drawn below it by then (`gfx::Surface::blend`, each channel in the screen's own bits, as `Format::mix` mixes). Everything under a damaged rectangle is drawn again each time, so nothing is mixed twice. The composing shortcut, which copies only the top window's content when it covers the whole rectangle, is not taken for a translucent window. Only the damaged rectangle is mixed. For the screen's usual formats, whose channels are whole bytes, two channels are mixed in one multiplication (`mix_bytes`), giving the same pixels as `mix`: a full 1920 x 1080 window takes about 2.5 to 4 ms on the host, against 5 to 8 with three divisions a pixel.
 - **High contrast wins:** with it on, every window is solid.
+
+**Window animations** (desktop-18, K231). Opening, minimising and restoring a window are shown, not just done.
+- **Opening:** the new window's content fades in over 150 ms; its title bar and border are there, solid, at once.
+- **Minimising:** an outline, two pixels of the theme's title colour, shrinks from the frame into the window's task bar button.
+- **Restoring:** an outline grows from the button to the frame, and the content fades in.
+- **Only drawing:** the desktop's state changes at once, as before. A window takes keys and clicks from the first moment, and one minimised takes none. Nothing in delivering input asks about animations.
+- **From the clock, frames skipped:** each frame shows the moment it is drawn at (`gui::animation`, nanoseconds from `taaj::monotonic_ns`), eased out (fast, then settling). A frame is drawn each tick (10 ms) while one runs, after the batch of input is taken. A display that was busy draws the state of now, never the frames it missed.
+- **Off:** with reduce motion (`abi::display::REDUCE_MOTION`, display message 24; `search`'s "reduce motion on") or high contrast. Turning either on ends those running and draws the screen again.
+- **What a frame costs** is logged when the last animation ends: `[display] animations ended: N frames, S skipped, longest X us, mean Y us`. On the host, a frame of a fading 800 x 600 window costs about 1 ms, and a full 1920 x 1080 one about 5.5 ms (desktop-18's journal).
+- **Not animated:** windows put back after a display restart (K204), and the input method's window, which comes and goes with Ctrl+Space.
 
 **Moves with no button held** (desktop-11). Until now a window heard of the pointer only from a press in it until all buttons were up: the grab. A terminal whose program asks for xterm's any-motion mode (1003), or a drawing program's hover, needs the moves in between too.
 - **Opting in:** a window asks with `Request::Motion(true)` (`taaj::window::Window::motion`). Every window starts with it off, so ordinary windows are not sent a message for every pixel the pointer crosses.

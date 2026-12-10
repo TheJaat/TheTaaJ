@@ -28,6 +28,7 @@
 
 extern crate alloc;
 
+pub mod animation;
 pub mod calc;
 pub mod desktop;
 pub mod drag;

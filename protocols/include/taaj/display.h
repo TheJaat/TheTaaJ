@@ -27,6 +27,7 @@
 #define DISPLAY_OP_READER 18
 #define DISPLAY_OP_THEME 21
 #define DISPLAY_OP_MONITORS 23
+#define DISPLAY_OP_REDUCE_MOTION 24
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t display_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -273,6 +274,17 @@ static inline size_t display_monitors_encode(unsigned char *out, size_t room, ui
     if (!taaj_put_u8(out, room, &at, 23))
         return 0;
     if (!taaj_put_u8(out, room, &at, count))
+        return 0;
+    return at;
+}
+
+/* Reduce motion (K231): 1 the windows' animations off, 0 on again. High contrast turns them off too. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_reduce_motion_encode(unsigned char *out, size_t room, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 24))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, on))
         return 0;
     return at;
 }

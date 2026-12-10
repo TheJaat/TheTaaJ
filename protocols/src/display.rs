@@ -28,6 +28,7 @@ pub const OP_ZOOM: u8 = 17;
 pub const OP_READER: u8 = 18;
 pub const OP_THEME: u8 = 21;
 pub const OP_MONITORS: u8 = 23;
+pub const OP_REDUCE_MOTION: u8 = 24;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -664,6 +665,35 @@ impl Monitors {
     }
 }
 
+/// Reduce motion (K231): 1 the windows' animations off, 0 on again. High contrast turns them off too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReduceMotion {
+    pub on: u8,
+}
+
+impl ReduceMotion {
+    pub const OP: u8 = 24;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(ReduceMotion { on })
+    }
+}
+
 /// The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeAnswer {
@@ -718,6 +748,7 @@ pub enum Request<'a> {
     Reader(Reader),
     Theme(Theme),
     Monitors(Monitors),
+    ReduceMotion(ReduceMotion),
 }
 
 impl<'a> Request<'a> {
@@ -745,6 +776,7 @@ impl<'a> Request<'a> {
             Reader::OP => Reader::decode(message).map(Request::Reader),
             Theme::OP => Theme::decode(message).map(Request::Theme),
             Monitors::OP => Monitors::decode(message).map(Request::Monitors),
+            ReduceMotion::OP => ReduceMotion::decode(message).map(Request::ReduceMotion),
             _ => None,
         }
     }
@@ -860,6 +892,11 @@ mod written_tests {
         assert_eq!(Monitors::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Monitors(sent)));
         assert_eq!(Monitors::decode(&out[..n + 1]), None);
+        let sent = ReduceMotion { on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ReduceMotion::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::ReduceMotion(sent)));
+        assert_eq!(ReduceMotion::decode(&out[..n + 1]), None);
         let sent = SizeAnswer { kind: 7, columns: 0x1234, rows: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SizeAnswer::decode(&out[..n]), Some(sent));

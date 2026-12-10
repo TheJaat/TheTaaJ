@@ -208,6 +208,15 @@ The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by si
 | 0 | (what it is) | u8 = 23 |
 | 1 | count | u8 |
 
+## ReduceMotion (request 24)
+
+Reduce motion (K231): 1 the windows' animations off, 0 on again. High contrast turns them off too.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 24 |
+| 1 | on | u8 |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

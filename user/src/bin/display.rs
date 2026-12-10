@@ -71,6 +71,7 @@ use abi::rights::{READ, TRANSFER};
 use abi::FramebufferInfo;
 use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
+use gui::animation::{self, Animations, Kind};
 use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, SHADOW, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::glyphs::Glyphs;
 use gui::screen::Layout as Monitors;
@@ -652,6 +653,14 @@ struct Server {
     /// start a drag (K233) - the user's own press, never a program's.
     pressed: Option<Id>,
     drag: Option<Dragged>,
+    /// The windows' animations (K231): opening, minimising, restoring -
+    /// drawing only, the windows where they will be and taking input
+    /// from the first moment. `animated_at` is the time the frame being
+    /// composed shows (`taaj::monotonic_ns`).
+    animations: Animations,
+    animated_at: u64,
+    /// Reduce motion (`abi::display::REDUCE_MOTION`): no animations.
+    reduce_motion: bool,
     /// Super is down and no other key has been since (K233): let go, it
     /// opens the menu.
     super_alone: bool,
@@ -1301,6 +1310,54 @@ impl Server {
         }
     }
 
+    /// Whether windows are animated (K231): not with reduce motion, nor in
+    /// high contrast, where nothing on the screen should move needlessly.
+    fn animating(&self) -> bool {
+        !self.reduce_motion && !self.contrast
+    }
+
+    /// Window `id`'s task bar button, if it has one.
+    fn task_button(&self, id: Id) -> Option<Rect> {
+        self.desktop.tasks().find(|&(task, _)| task == id).map(|(_, button)| button)
+    }
+
+    /// Starts window `id`'s animation of `kind` (K231), if windows are
+    /// animated. The window is already where it will be: this only
+    /// draws.
+    fn animate(&mut self, id: Id, kind: Kind) {
+        if !self.animating() {
+            return;
+        }
+        let Some(frame) = self.desktop.window(id).map(|window| window.frame()) else { return };
+        let button = self.task_button(id).unwrap_or(frame);
+        let (from, to) = match kind {
+            Kind::Open => (frame, frame),
+            Kind::Minimise => (frame, button),
+            Kind::Restore => (button, frame),
+        };
+        if let Some(old) = self.animations.start(id, kind, taaj::monotonic_ns(), from, to) {
+            self.damage.add(old);
+        }
+    }
+
+    /// Every animation ended at once (reduce motion or high contrast
+    /// turned on): the whole screen drawn again, as it is.
+    fn stop_animations(&mut self) {
+        if !self.animations.is_empty() {
+            self.animations.stop_all();
+            self.damage.add(self.desktop.screen());
+        }
+    }
+
+    /// Reduce motion on or off (`abi::display::REDUCE_MOTION`).
+    fn set_reduce_motion(&mut self, on: bool) {
+        self.reduce_motion = on;
+        if on {
+            self.stop_animations();
+        }
+        println!("[display] reduce motion {}", if on { "on: no animations" } else { "off" });
+    }
+
     /// The next tick something is due (`tick`): a notification's end, or
     /// the next minute.
     fn next_due(&self) -> u64 {
@@ -1342,6 +1399,9 @@ impl Server {
         self.theme = Theme::chosen(format, on, self.light);
         (self.backdrop.band, self.backdrop.navy) = if on { (format.pixel(0xFF, 0xFF, 0), format.pixel(0, 0, 0)) } else { (format.pixel(0xE8, 0xA8, 0x38), format.pixel(0x10, 0x18, 0x30)) };
         self.backdrop.contrast = on;
+        if on {
+            self.stop_animations();
+        }
         println!("[display] high contrast {}", if on { "on" } else { "off" });
         // Every window's program told (K127): their content in it too,
         // not only the frames.
@@ -1737,6 +1797,9 @@ impl Server {
         if !terminal {
             self.keep_window(id);
         }
+        // Its content fades in (K231) - the window takes keys and clicks
+        // already.
+        self.animate(id, Kind::Open);
         let frame = self.desktop.window(id).expect("just opened").frame();
         let title = self.title(id);
         println!(
@@ -2238,6 +2301,10 @@ impl Server {
         if self.copy_asked == Some(client.id) {
             self.copy_asked = None;
         }
+        // Its animation ends with it, its outline drawn over (K231).
+        if let Some(outline) = self.animations.stop(client.id) {
+            self.damage.add(outline);
+        }
         let response = self.desktop.close(client.id);
         self.tell_wm(WmReport::Closed { id: client.id });
         self.apply(response);
@@ -2324,11 +2391,13 @@ impl Server {
             Decision::Minimise { id } => {
                 let response = self.desktop.minimise(id);
                 self.keep_window(id);
+                self.animate(id, Kind::Minimise);
                 response
             }
             Decision::Restore { id } => {
                 let response = self.desktop.restore(id);
                 self.keep_window(id);
+                self.animate(id, Kind::Restore);
                 response
             }
             // The panel's menu (K119).
@@ -2506,7 +2575,10 @@ impl Server {
         // notifications (K119, K126).
         // The drag's label (K233), over everything but the system's screens.
         let drag_label = self.drag.as_ref().map(|drag| (self.drag_rect(drag.label.len(), self.pointer_at), drag.label.clone()));
-        let over = (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
+        // The animations' outlines (K231), over the windows too.
+        let now = self.animated_at;
+        let over = self.animations.outlines(now).any(|outline| !outline.clip(&area).is_empty())
+            || (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty())
             || drag_label.as_ref().is_some_and(|(rect, _)| !rect.clip(&area).is_empty());
         // By frame and shadow (K231): a window whose shadow alone falls
@@ -2519,14 +2591,14 @@ impl Server {
             return;
         }
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
             match top {
                 // (Not where its grip is drawn over the content, K40; not
                 // when what is behind it shows through, K231.)
-                Some(window) if window.content.clip(&area) == area && window.grip().is_none_or(|grip| grip.clip(&area).is_empty()) && (window.opacity == 255 || *contrast) => {
+                Some(window) if window.content.clip(&area) == area && window.grip().is_none_or(|grip| grip.clip(&area).is_empty()) && (window.opacity == 255 || *contrast) && animations.frame(window.id, now).is_none_or(|frame| frame.fade.is_none()) => {
                     if let Some(image) = content_of(window.id) {
                         region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y);
                     }
@@ -2556,11 +2628,23 @@ impl Server {
                         // Translucent (K231): mixed over what is drawn
                         // below it by now - solid in high contrast, where
                         // nothing may be faint.
+                        // Fading in (K231): a share of that, growing.
                         if let Some(image) = content_of(window.id) {
                             let opacity = if *contrast { 255 } else { window.opacity };
+                            let opacity = match animations.frame(window.id, now).and_then(|frame| frame.fade) {
+                                Some(share) => (u32::from(opacity) * share / animation::ONE) as u8,
+                                None => opacity,
+                            };
                             region.blend(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y, opacity, format);
                         }
                         draw_grip(&mut region, window, theme, -area.x, -area.y);
+                    }
+                    // The animations' outlines (K231): over the windows,
+                    // under the menu and the notices.
+                    for outline in animations.outlines(now) {
+                        for band in animation::outline_bands(outline) {
+                            region.fill(band.offset(-area.x, -area.y), theme.title_focused);
+                        }
                     }
                     // The clock (K119), in the band: the hour and minute,
                     // then "UTC" smaller.
@@ -2868,6 +2952,9 @@ fn main() -> i64 {
         clipboard: None,
         pressed: None,
         drag: None,
+        animations: Animations::default(),
+        animated_at: 0,
+        reduce_motion: false,
         super_alone: false,
         copy_asked: None,
         damage: Damage::default(),
@@ -2994,6 +3081,8 @@ fn main() -> i64 {
         // And the clock's next minute, or a notification's end (K119,
         // K126).
         let due = server.next_due();
+        // While an animation runs, the next tick: a frame each, at most.
+        let due = if server.animations.is_empty() { due } else { due.min(taaj::ticks() + 1) };
         let next = Some(next.map_or(due, |at| at.min(due)));
         // Until something comes - or a held key's next repeat (K116).
         match next {
@@ -3086,7 +3175,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -3100,6 +3189,16 @@ fn main() -> i64 {
         server.send_hover();
         // Everything damaged, to the screen - the arrow off while that
         // is drawn, back on after.
+        // The animations' frame (K231), after the batch: what they draw
+        // at this moment, whatever moments were missed (`gui::animation`:
+        // skipped, never caught up) - and the input was all taken first.
+        let animated = (!server.animations.is_empty()).then(|| {
+            let now = taaj::monotonic_ns();
+            server.animated_at = now;
+            let Server { animations, desktop, damage, .. } = &mut server;
+            animations.advance(now, |id| desktop.window(id).filter(|window| !window.hidden()).map(|window| window.content), &mut |rect| damage.add(rect));
+            now
+        });
         let damage = core::mem::take(&mut server.damage);
         let drawn = mouse.arrow.shown().is_some();
         if !damage.is_empty() || batch.moved {
@@ -3117,6 +3216,21 @@ fn main() -> i64 {
         }
         // A virtio GPU's screen (K123): what was drawn, shown.
         server.screen.flush();
+        // What an animation's frame cost, from its time to the screen:
+        // logged when the last ends (the measure the frames are kept to).
+        if let Some(at) = animated {
+            server.animations.drawn(at, taaj::monotonic_ns().saturating_sub(at));
+            if server.animations.is_empty() {
+                let a = &server.animations;
+                println!(
+                    "[display] animations ended: {} frames, {} skipped, longest {} us, mean {} us",
+                    a.frames,
+                    a.skipped,
+                    a.longest / 1000,
+                    a.total / u64::from(a.frames.max(1)) / 1000
+                );
+            }
+        }
         // What this batch drew is on the screen: keys whose echo the
         // terminal drew have reached it.
         server.key_times.shown(core::mem::take(&mut server.terminal_drew));
@@ -3255,6 +3369,7 @@ impl Server {
             [abi::display::BENCH] => batch.bench = true,
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1),
+            [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), mouse),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
