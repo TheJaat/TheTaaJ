@@ -31,7 +31,7 @@
 use abi::{block, PciDeviceInfo};
 use ahci::{layout, Dma, Failure, Hba};
 use taaj::block_service::{self, Queued, DEPTH_MAX};
-use taaj::{println, Handle};
+use taaj::{println, Error, Handle};
 
 taaj::program!(main);
 
@@ -87,6 +87,12 @@ struct Sata {
     /// What each slot's command is, for the log if it fails: whether a
     /// write, its first sector, how many.
     flight: [(bool, u64, u32); DEPTH_MAX],
+    /// The controller's handle, for DMA_MAP (K80); 0 once the kernel has
+    /// said it cannot map (no IOMMU): asked no more.
+    lend_to: Handle,
+    /// Whether a DMA_MAP has worked: after one has, NotFound means only
+    /// that the device's addresses are full for now.
+    lent_before: bool,
 }
 
 /// A failed command's block status, said in the log.
@@ -133,6 +139,39 @@ impl Queued for Sata {
         self.flight[slot] = (write, sector, count);
         self.disk.begin(slot, write, sector, count);
         block::OK
+    }
+
+    /// K80: the client's memory mapped for the HBA through the IOMMU -
+    /// read-write for a read, read-only for a write (the HBA only reads
+    /// a write's data) - and the slot's one PRD entry pointed at it.
+    /// None, and copied as before: no IOMMU, a memory object that cannot
+    /// be mapped, or a run one PRD entry cannot say (`ahci::lent_prd`).
+    fn start_lent(&mut self, slot: usize, write: bool, sector: u64, count: u32, lent: Handle) -> Option<Result<Handle, u8>> {
+        if self.lend_to == 0 {
+            return None;
+        }
+        let bits = if self.disk.addresses_64 { 0 } else { 32 };
+        let mapped = if write { taaj::device::dma_map_read_only(self.lend_to, lent, bits) } else { taaj::device::dma_map(self.lend_to, lent, bits) };
+        let (mapping, address) = match mapped {
+            Ok(mapped) => mapped,
+            // No IOMMU, the first time: never asked again.
+            Err(Error::NotFound) if !self.lent_before => {
+                println!("[ahci] no IOMMU: clients' memory is copied through the DMA memory");
+                self.lend_to = 0;
+                return None;
+            }
+            Err(_) => return None,
+        };
+        if !self.disk.begin_at(slot, write, sector, count, address) {
+            let _ = taaj::close(mapping);
+            return None;
+        }
+        if !self.lent_before {
+            println!("[ahci] clients' memory mapped for the controller (IOMMU): reads and writes with no copy");
+            self.lent_before = true;
+        }
+        self.flight[slot] = (write, sector, count);
+        Some(Ok(mapping))
     }
 
     fn finished(&mut self) -> Option<(usize, u8)> {
@@ -215,7 +254,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
             _ => "polled",
         }
     );
-    Ok(Sata { disk, interrupt, flight: [(false, 0, 0); DEPTH_MAX] })
+    Ok(Sata { disk, interrupt, flight: [(false, 0, 0); DEPTH_MAX], lend_to: 0, lent_before: false })
 }
 
 /// "8 at once (NCQ)", or "one at a time": what the log says.
@@ -265,5 +304,6 @@ fn main() -> i64 {
         Ok(sata) => sata,
         Err(code) => return code,
     };
+    sata.lend_to = handle;
     block_service::serve_queued(&mut sata, "ahci", writers, readers)
 }

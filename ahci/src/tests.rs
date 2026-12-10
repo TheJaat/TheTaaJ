@@ -1066,3 +1066,49 @@ fn a_queued_command_is_laid_out_as_the_standard_says() {
     assert_eq!(fis[4..14], [0x01, 0x02, 0x03, ata::DEVICE_LBA, 0x04, 0x05, 0x06, 1, 7 << 3, 0]);
     assert_eq!(queued_fis(false, 0, 65536, 0)[2..12], [ata::READ_FPDMA_QUEUED, 0, 0, 0, 0, ata::DEVICE_LBA, 0, 0, 0, 0]);
 }
+
+// ---- K80: a lent buffer, one run through the IOMMU --------------------------
+
+#[test]
+fn a_lent_prd_entry_is_refused_past_its_limits() {
+    // The edges: 4 MiB is one entry's most, its count stored less one.
+    assert_eq!(lent_prd(0x10_0000, PRD_MAX), Some([0x10_0000, 0, 0, PRD_MAX - 1]));
+    assert_eq!(lent_prd(0x10_0000, PRD_MAX + 2), None, "past 4 MiB: not one entry");
+    // Even addresses and counts only (bit 0 of both reserved).
+    assert_eq!(lent_prd(0x10_0001, 512), None, "an odd address");
+    assert_eq!(lent_prd(0x10_0002, 512), Some([0x10_0002, 0, 0, 511]), "an even one, not a page's start");
+    assert_eq!(lent_prd(0x10_0000, 511), None, "an odd count");
+    assert_eq!(lent_prd(0x10_0000, 0), None, "nothing");
+    // Above 4 GiB: both halves of the address.
+    assert_eq!(lent_prd(0x1_2345_6000, 4096), Some([0x2345_6000, 1, 0, 4095]));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "sectors past the smaller disk Miri gets (K187)")]
+fn a_lent_run_is_read_into_and_written_from_and_the_slot_buffer_is_untouched() {
+    let sim = ncq_machine(4);
+    let mut disk = start(&sim, false).unwrap();
+    // The "lent" run: slot 3's buffer, at its address as the HBA knows
+    // it (a client's memory mapped through the IOMMU, in the driver).
+    let lent = PHYSICAL + layout::data(3) as u64;
+    slot_data(&mut disk, 0, 16 * SECTOR).fill(0xEE);
+    slot_data(&mut disk, 3, 16 * SECTOR).fill(0);
+    assert!(disk.begin_at(0, false, 300, 16, lent));
+    assert_eq!(ended(&sim, &mut disk, 1), [(0, Ok(()))]);
+    let want = sim.0.borrow().disk[300 * SECTOR..316 * SECTOR].to_vec();
+    assert_eq!(slot_data(&mut disk, 3, 16 * SECTOR), &want[..], "the read landed in the lent run");
+    assert!(slot_data(&mut disk, 0, 16 * SECTOR).iter().all(|&b| b == 0xEE), "not in the slot's own buffer");
+    // A write from the lent run.
+    slot_data(&mut disk, 3, 8 * SECTOR).fill(0x5A);
+    assert!(disk.begin_at(1, true, 400, 8, lent));
+    assert_eq!(ended(&sim, &mut disk, 1), [(1, Ok(()))]);
+    assert!(sim.0.borrow().disk[400 * SECTOR..408 * SECTOR].iter().all(|&b| b == 0x5A));
+    // An odd address: refused, nothing sent - the slot stays free.
+    assert!(!disk.begin_at(2, false, 500, 1, lent + 1));
+    assert_eq!(disk.poll(), None);
+    // And the slot's own buffer is used again by `begin`.
+    disk.begin(0, false, 600, 4);
+    assert_eq!(ended(&sim, &mut disk, 1), [(0, Ok(()))]);
+    let want = sim.0.borrow().disk[600 * SECTOR..604 * SECTOR].to_vec();
+    assert_eq!(slot_data(&mut disk, 0, 4 * SECTOR), &want[..]);
+}

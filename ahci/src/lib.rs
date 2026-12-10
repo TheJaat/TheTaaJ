@@ -375,6 +375,20 @@ pub fn prd(physical: u64, bytes: u32) -> [u32; 4] {
     [physical as u32, (physical >> 32) as u32, 0, (bytes - 1) & 0x3F_FFFF]
 }
 
+/// The most one PRD entry moves: its byte count is 22 bits (the count
+/// less one).
+pub const PRD_MAX: u32 = 1 << 22;
+
+/// A PRD entry for `bytes` at `address` in the device's addresses (K80:
+/// a client's memory, one run there through the IOMMU), if one entry
+/// can say it: the address and the count even (AHCI 1.3, 4.2.3.3: bit
+/// 0 of both is reserved), the count at most PRD_MAX. None: not as one
+/// entry - the caller copies through the slot's buffer instead.
+pub fn lent_prd(address: u64, bytes: u32) -> Option<[u32; 4]> {
+    let fits = address.is_multiple_of(2) && bytes != 0 && bytes.is_multiple_of(2) && bytes <= PRD_MAX;
+    fits.then(|| prd(address, bytes))
+}
+
 /// What is on a port, from its link status and signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attached {
@@ -601,6 +615,9 @@ pub struct Disk<H: Hba> {
     /// What `start` found, for a log line.
     pub version: (u32, u32, u32),
     pub ports: u32,
+    /// Whether the HBA makes 64-bit addresses (CAP.S64A): else a lent
+    /// buffer (K80) must be mapped below 4 GiB in its addresses.
+    pub addresses_64: bool,
 }
 
 impl<H: Hba> Disk<H> {
@@ -699,6 +716,7 @@ impl<H: Hba> Disk<H> {
             failure: Failure::TimedOut,
             version: hba::version(0),
             ports: hba::ports(cap),
+            addresses_64: cap & hba::CAP_S64A != 0,
         };
         disk.version = hba::version(disk.hba.read(hba::VS));
         disk.issue(ata::IDENTIFY, 0, 0, SECTOR as u32, false).map_err(|_| "the disk did not answer IDENTIFY")?;
@@ -790,15 +808,31 @@ impl<H: Hba> Disk<H> {
     /// done. The slot must be free and below `depth`; the caller checks
     /// the range against `identity.sectors`.
     pub fn begin(&mut self, n: usize, write: bool, sector: u64, count: u32) {
-        assert!(n < self.depth && self.in_flight & 1 << n == 0, "slot {n} is not free");
         assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
-        let bytes = count * SECTOR as u32;
+        let data = prd(self.dma.physical(layout::data(n)), count * SECTOR as u32);
+        self.begin_with(n, write, sector, count, data);
+    }
+
+    /// As `begin`, but the data is at `address` in the device's
+    /// addresses, not in the slot's buffer (K80): a client's memory,
+    /// mapped for the HBA through the IOMMU - one run there, so one PRD
+    /// entry. False, and nothing sent, if one entry cannot say it
+    /// (`lent_prd`): the caller copies instead.
+    pub fn begin_at(&mut self, n: usize, write: bool, sector: u64, count: u32, address: u64) -> bool {
+        assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
+        let Some(data) = lent_prd(address, count * SECTOR as u32) else { return false };
+        self.begin_with(n, write, sector, count, data);
+        true
+    }
+
+    fn begin_with(&mut self, n: usize, write: bool, sector: u64, count: u32, data: [u32; 4]) {
+        assert!(n < self.depth && self.in_flight & 1 << n == 0, "slot {n} is not free");
         if self.queued {
-            self.send(n, &queued_fis(write, sector, count, n as u8), bytes, write);
+            self.send_with(n, &queued_fis(write, sector, count, n as u8), Some(data), write);
         } else {
             let (read, written, _) = self.identity.commands();
             let fis = command_fis(if write { written } else { read }, sector, count, self.identity.lba48);
-            self.send(n, &fis, bytes, write);
+            self.send_with(n, &fis, Some(data), write);
         }
     }
 
@@ -865,14 +899,20 @@ impl<H: Hba> Disk<H> {
     /// for slot n's buffer if data moves, the header; then PxSACT's bit
     /// for a queued command, and PxCI's.
     fn send(&mut self, n: usize, fis: &[u8; 20], bytes: u32, write: bool) {
+        let data = (bytes > 0).then(|| prd(self.dma.physical(layout::data(n)), bytes));
+        self.send_with(n, fis, data, write);
+    }
+
+    /// `send`, with the PRD entry given (None: no data moves).
+    fn send_with(&mut self, n: usize, fis: &[u8; 20], data: Option<[u32; 4]>, write: bool) {
         let at = |offset| port::register(self.port, offset);
         let table = self.dma.physical(layout::table(n));
         self.dma.zero(layout::table(n), 0x80);
         self.dma.write_bytes(layout::table(n), fis);
         // A command that moves no data (FLUSH CACHE) has no PRD entry.
-        let prds = u16::from(bytes > 0);
-        if bytes > 0 {
-            self.dma.write_words(layout::prdt(n), &prd(self.dma.physical(layout::data(n)), bytes));
+        let prds = u16::from(data.is_some());
+        if let Some(data) = data {
+            self.dma.write_words(layout::prdt(n), &data);
         }
         self.dma.write_words(layout::COMMAND_LIST + 32 * n, &command_header(write, prds, table));
         // Everything above is in memory before the HBA is told: on a CPU

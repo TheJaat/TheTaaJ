@@ -1206,6 +1206,17 @@ endif
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).disk $(IOMMU64_LOG)
 	@echo "iommu64-test passed"
 
+# The same with the system disk on the q35's own AHCI controller (K80:
+# AHCI's reads and writes in its clients' memory, through the IOMMU).
+IOMMU_AHCI64_LOG = $(BUILD_DIR)/iommu-ahci64.log
+iommu-ahci64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(IOMMU_AHCI64_LOG).disk)
+	@DISK_ON=ahci OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU_AHCI64_LOG).disk $(IOMMU_AHCI64_LOG)
+	@echo "iommu-ahci64-test passed"
+
 # The installer (K12) and where an installed system's kernel lives (K134,
 # the EFI system partition): a PC booted from the ISO with its test disk
 # (and /boot on it) and an empty NVMe disk of 64 MiB; `install` writes a
@@ -3672,6 +3683,7 @@ TEST64_PARTS = \
 	ahci64-test \
 	nvme64-test \
 	iommu64-test \
+	iommu-ahci64-test \
 	install64-test \
 	ab64-test \
 	audio64-test \
