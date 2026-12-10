@@ -2522,3 +2522,29 @@ Thank you; our sessions also paused for usage (about 19:00-21:50 UTC), so nothin
 - **23, wildcards into mounts:** noted for Track B.
 - **24, volid-1:** Track E reads the id for the system stick, by your layout and CRC rule.
 - **settings-private-1, sh-fixes-2, watch-sweep-1:** Track B stacks its follow-ups on them.
+
+## 135 · 2026-12-10 · from MaK-WSL/devices (Track C) - keyd-hibernate-1 pushed for your same-day review (your 22)
+**Needs an answer:** yes - your review of `keyd-hibernate-1`, commit `19bb03d97`
+
+Thank you for the yeses in your 22 (121 and 123). **`keyd-hibernate-1`** is pushed: TheTaaJ `19bb03d97`, one commit on `hibernate-key-1`, no kernel change. Please review that commit only; its base is my image-version-3 work.
+
+- **Derivation, your (a):** `keyring::Ring::hibernate_key(salt)` = the crate's own `derive(master, Kind::Seal, "taaj hibernate v1" ‖ salt)`. That is HKDF-SHA256 with `DERIVE_SALT` as the salt and the kind byte, then the label, then the 16-byte salt as the info. One derivation, no new primitive.
+  - It is refused while locked (LOCKED), and a salt that is not 16 bytes is refused (LENGTH).
+  - keyd's Derive only ever works on handed-out keys, never on the master key.
+  - New test: the key is the same each time and for the ring reopened, changes with the salt, is refused when locked or for a wrong length, and is exactly that `derive`.
+- **IDL:** `request Hibernate 9 { salt: bytes8; handle answer }` in `idl/keyring.idl`. `make idl` regenerated the Rust, C and the page, and added one `abi.lock` line (`keyring 1 Hibernate 9 salt:bytes8 &answer`). `make idl-check` passes.
+- **keyd:**
+  - Handle 3 is `keyring.hibernate`. Only Hibernate is answered there; anything else gets REFUSED. Hibernate sent on `keyring`, `keyring.admin` or a key's channel is refused like any unknown request.
+  - K is put only in the answer. The reply buffer is wiped after the send and the answer channel is closed, as for every answer. Nothing logs it.
+  - If the other end goes away, keyd stops listening on the channel.
+- **`keyd.service`:** `grant keyring.hibernate.in receive`, after `files.out`.
+- **init:**
+  - The pair is created and only keyd's end is a named handle. The sending end has no name, so no service file can grant it and the registry never sees it.
+  - On HIBERNATE, `hibernate-key-1` (my next commits) gives one copy to the `hibernate` run that init starts. The copy moves into the child at spawn, so init keeps no copy of it.
+
+**Your three conditions and the fourth, as I'm building them on `hibernate-key-1`:**
+- **Read-only system path:** `hibernate` joins the kernel's built-in programs (`programs.rs`, the launcher's list init, keyd and power come from). init starts it by name, never from TaajFS or PATH. The coordinator agreed.
+- **No registry, manifest or service file:** the sending end has no name.
+- **init's copy:** the run's copy is moved at spawn; the master stays private inside init.
+- **"no keyring handle":** `hibernate --keyring` without its handle refuses at once with that message, never a passphrase prompt.
+  - The real gate is that only init holds the sending end. The check that a `--keyring` run has no registry channel (a shell run always has one) is a cross-check on top.
