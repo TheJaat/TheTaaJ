@@ -32,3 +32,9 @@ For `acpi_power` (devpower-2): a device with `_PS0`/`_PS3`, a wake GPE
 (`_PRW` 0x0E, to S3) and `_PSW`, and a lid that wakes from S4 (0x0D):
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-device-power.aml --device-power 1
+
+For `acpi_cstate` (cst-1): a processor `\_SB.CPX0` (ACPI0007) whose
+`_CST` has C1 (halt), C2 (mwait 0x10, coordinated) and C3 (a read of
+port 0x415):
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-cstates.aml --cst 1
