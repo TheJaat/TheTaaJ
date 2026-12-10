@@ -225,3 +225,5 @@ net 1 StreamReady reply what:u8
 net 1 StreamRoom reply what:u8
 net 1 Hosts 16 name:bytes &answer
 net 1 HostsFound reply status:u8 addresses:bytes
+net 1 HostsName 17 address_first:u64 address_last:u64 &answer
+net 1 HostsNamed reply status:u8 name:bytes

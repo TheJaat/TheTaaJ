@@ -797,7 +797,7 @@ On a connection's channel, each message starts with one byte saying what it is:
 
 **Back-pressure in both directions.** Neither the network nor the program may make the service keep unlimited bytes. The service only *waits on* a stream's channel while the connection has room for a whole message:
 
-`user/src/bin/net.rs:1372-1396`
+`user/src/bin/net.rs:1378-1402`
 ```rust
     /// What to wait on besides the card and the requests: written to
     /// `handles` and `which`, the count returned. A stream's channel
@@ -833,7 +833,7 @@ The `?` inside the closures is the "try" operator on `Option`: if the value is `
 
 When a program goes away, its channel closes, the service sees an error on receive, and the connection is closed in order by the stack alone:
 
-`user/src/bin/net.rs:1157-1164`
+`user/src/bin/net.rs:1163-1170`
 ```rust
             // The program has gone: what it wrote is still sent, and
             // the connection closed in order - by the stack alone.
@@ -1285,7 +1285,7 @@ DHCP is arriving at a hotel without a room: you shout at the lobby "is there a r
 
 The messages are bytes in `net/src/dhcp.rs` and `net/src/dns.rs`, tested on the host. The network service asks DHCP before its main loop, on each card:
 
-`user/src/bin/net.rs:736-744`
+`user/src/bin/net.rs:742-750`
 ```rust
     fn ask_dhcp(&mut self, card: &mut [Nic], on: usize, frames: &mut Frames) -> Option<dhcp::Lease> {
         let mac = self.stack.interfaces().get(on)?.mac;
@@ -1310,14 +1310,15 @@ pub fn discover(out: &mut [u8], mac: [u8; 6], xid: u32) -> usize {
 }
 ```
 
-DNS's name reader follows pointers only backwards, so a loop of pointers (a classic way to make a parser spin) is refused:
+DNS's name reader follows pointers only backwards, so a loop of pointers (a classic way to make a parser spin) is refused, and a name longer than 255 bytes is no name (dns6-1):
 
-`net/src/dns.rs:77-105`
+`net/src/dns.rs:128-160`
 ```rust
 fn name_at(message: &[u8], mut at: usize) -> Option<(Vec<u8>, usize)> {
     let mut name = Vec::new();
     let mut end = None;
-    // Pointers may only point back: a loop of them is not followed for ever.
+    // Pointers may only point back: each one moves `at` lower, so a loop
+    // of them ends; the count is a second guard.
     for _ in 0..128 {
         let length = *message.get(at)?;
         match length {
@@ -1336,6 +1337,9 @@ fn name_at(message: &[u8], mut at: usize) -> Option<(Vec<u8>, usize)> {
                     name.push(b'.');
                 }
                 name.extend(label.iter().map(u8::to_ascii_lowercase));
+                if name.len() > WIRE_NAME_MAX {
+                    return None;
+                }
                 at += 1 + usize::from(l);
             }
             _ => return None,
@@ -1347,31 +1351,23 @@ fn name_at(message: &[u8], mut at: usize) -> Option<(Vec<u8>, usize)> {
 
 `message.get(at)?` returns `None` instead of panicking when `at` is past the end: every read of an untrusted message is bounds-checked this way.
 
-The lookup itself is in `taaj::net` (so Rust programs have it too), and libc's `getaddrinfo` (`libc/src/netdb.rs`) calls it:
+The lookup itself is in `taaj::net` (so Rust programs have it too), and libc's `getaddrinfo` (`libc/src/netdb.rs`) calls it. Since dns6-1 it asks for the records of the family wanted - A, AAAA, or both:
 
-`user/src/net.rs:360-377`
+`user/src/net.rs:440-445`
 ```rust
-    pub fn resolve(&self, name: &str, server: Option<(Ipv4, u16)>) -> Result<alloc::vec::Vec<Ipv4>, Lookup> {
-        use ::net::dns;
-        if let Some(address) = Ipv4::parse(name) {
-            return Ok(alloc::vec![address]);
-        }
-        // The file first, as glibc's own order is (files, then dns). A
-        // name it gives IPv6 addresses alone is asked of DNS for IPv4's.
-        let known: alloc::vec::Vec<Ipv4> = self.known(name).into_iter().filter_map(|ip| if let Ip::V4(v4) = ip { Some(v4) } else { None }).collect();
-        if !known.is_empty() {
-            return Ok(known);
-        }
-        let (to, port) = match server {
-            Some(server) => server,
-            None => {
-                let named = self.info().map_or(Ipv4::NONE, |info| Ipv4(info.dns));
-                (if named == Ipv4::NONE { Ipv4([10, 0, 2, 3]) } else { named }, dns::PORT)
-            }
+        let kinds: &[u16] = match family {
+            Family::V4 => &[dns::TYPE_A],
+            Family::V6 => &[dns::TYPE_AAAA],
+            Family::Both if self.prefers_ipv6() => &[dns::TYPE_AAAA, dns::TYPE_A],
+            Family::Both => &[dns::TYPE_A, dns::TYPE_AAAA],
         };
 ```
 
-The question goes out over UDP twice at most, two seconds each, with a random id. The C side also reads the environment variable `TAAJ_NAMESERVER` (`ADDRESS` or `ADDRESS:PORT`).
+Each question goes out over UDP twice at most, two seconds each, with a random id; an answer cut short (TC, more than UDP's 512 bytes) is asked for once more over TCP, its length in two bytes before it (RFC 7766). The answer must be to the question asked - its id, its name, its type - and every length and pointer in it is checked against the message. The C side also reads the environment variable `TAAJ_NAMESERVER` (`ADDRESS` or `ADDRESS:PORT`).
+
+**Which family first (dns6-1).** For AF_UNSPEC both are asked; IPv6's addresses come first only if this machine has a route for IPv6 - a router, and an address of its own beyond the wire (`Net::prefers_ipv6`), RFC 6724's simplest rule, as glibc's AI_ADDRCONFIG has it. A program that tries the addresses in order then does not try first an IPv6 address it cannot reach.
+
+**Addresses to names (dns6-1).** `getnameinfo` asks `/etc/hosts` first (the network service reads it: `HOSTS_NAME`, the first name on the first line with the address), `localhost` for a loopback address, then a name server: a PTR question for the address's bytes backwards under `in-addr.arpa`, or its nibbles under `ip6.arpa`. With no name it gives the numbers, unless NI_NAMEREQD. POSIX's older `gethostbyname` and `gethostbyaddr` (IPv4, a static answer, `h_errno`) are the same lookups.
 
 **`/etc/hosts` (hosts-1).** Before any name server, the names this machine knows itself: `/etc/hosts`, the file every Unix has - an address, then a name and its aliases, `#` to the end of a line a comment. `taaj::net::hosts` gives a name's addresses from it, IPv4 and IPv6, in the file's order; `localhost` is both loopbacks when the file does not name it, so it works with no file at all. Both `Net::resolve` and libc's `getaddrinfo` look there first, glibc's own order (files, then DNS). Most programs given the network are given nothing else - `cnet`, `ping`, `netbench` have no files at all - so the *network service* reads the file for them, through the read-only `files.look`, and answers `HOSTS` (`abi::net` 16) with the name's addresses; a program with no network service reads it itself, if it has the files. The file is looked at again (one STAT, its change stamp and size) at each lookup, and read again only when it changed: an edit counts at once, and an unchanged file costs one round trip to the file service. The parsing is in the `net` crate, tested on the host; a line that is not one - no address, a wrong one, no name - is skipped, and the rest of the file still counts:
 
@@ -1426,6 +1422,7 @@ TheTaaJ (`make run64`), from entry 279's testing note:
 
 - [279 DHCP, DNS, and the network measured](../docs/journal/279-net-2.md)
 - Entry NNN, hosts-1: `/etc/hosts` and `localhost` before DNS ([the journal's list](../docs/journal/README.md))
+- Entry NNN, dns6-1: IPv6's addresses (AAAA), names of addresses (PTR, getnameinfo), DNS over TCP ([the journal's list](../docs/journal/README.md))
 
 ## Random initial sequence numbers, IP fragments and ICMP errors, and who may listen where
 
@@ -1470,7 +1467,7 @@ The keyed-hash ISN is like a cloakroom that numbers its tickets with a secret co
 
 The secret comes from the kernel's random numbers when the service starts (`taaj::random`, chapter [16-security](16-security.md)); without them the service falls back to the clock and the card, and says so:
 
-`user/src/bin/net.rs:1657-1663`
+`user/src/bin/net.rs:1675-1681`
 ```rust
     let mut secret = [0u8; net::stack::SECRET];
     if taaj::random(&mut secret).is_err() {
@@ -1516,7 +1513,7 @@ In C, a *connected* UDP socket's next receive then fails with `ECONNREFUSED`, as
 
 **K56, who may listen where.** The service has a second name, `net.admin`: the same requests on a second channel, but only through it may a program bind or listen below port 1024, or set the filter's rules:
 
-`user/src/bin/net.rs:1577-1582`
+`user/src/bin/net.rs:1595-1600`
 ```rust
 /// Whether a program may bind or listen on port `asked` (K56): any
 /// port above the first 1024 (0 is "any free one", which is), and
@@ -1706,7 +1703,7 @@ A routing table is a set of signposts at a junction: "Town centre (this district
 
 **K32.** The service asks each card's driver for its link once a second (`LINK_LOOK = 100` ticks) and says what changed:
 
-`user/src/bin/net.rs:948-963`
+`user/src/bin/net.rs:954-969`
 ```rust
             if !info.link_up {
                 println!("[net] the link is down{which}: nothing reaches the network until it is back");
@@ -1982,7 +1979,7 @@ The consumer checks everything it reads of the producer's before it touches memo
 
 The card protocol gains `LISTEN_RING` (`abi::nic`, 11): the client (the network service) makes the memory, `RING_MEMORY` bytes holding two rings of `RING_CAPACITY` (256 KiB) each, one each way, and gives it to the driver, which sets a word (`RING_TAKEN`) if it took it. An older driver simply closes the handles, and the client listens with messages as before. The service asks for rings for as long as it takes:
 
-`user/src/bin/net.rs:1584-1594`
+`user/src/bin/net.rs:1602-1612`
 ```rust
 /// Asks the card's driver for this service's frames, for as long as it
 /// takes: a driver being replaced answers when the new one runs. Both
@@ -2081,7 +2078,7 @@ The `ring` crate gains the second flag, `waiting`, on the consumer's cache line,
 
 **Reading.** `take` brings in whatever has come: a record, or, with the ring empty, a message after saying it sleeps. It leaves the flag set when nothing comes, so that `poll`, which waits on the channel next, is woken by the service's doorbell:
 
-`user/src/net.rs:789-806`
+`user/src/net.rs:958-975`
 ```rust
     /// Something from the service, if it comes by tick `deadline`: a
     /// record from the ring, or a message - its bytes held, the end or
@@ -2318,7 +2315,7 @@ fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
 
 A new service takes them all back before its first request. Note how it treats what it reads from the hold as untrusted bytes: the port must parse and not be 0, the data must have exactly the expected shape, the port must still be free; anything else is "gone", and its handles are closed:
 
-`user/src/bin/net.rs:687-702`
+`user/src/bin/net.rs:693-708`
 ```rust
         for (udp, name, (data, handles)) in held {
             let port = name.split_once('.').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|&port| port != 0);

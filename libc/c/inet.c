@@ -275,7 +275,13 @@ char *inet_ntoa(struct in_addr address)
     return text;
 }
 
-/* ---- getnameinfo (netdb.h): numbers only ---- */
+/* ---- getnameinfo (netdb.h) ---- */
+
+/* The address's name (dns6-1, libc/src/netdb.rs): /etc/hosts's, as the
+ * network service reads it, then a name server's (PTR). 0 and the name
+ * in `host`; EAI_NONAME if it has none; EAI_OVERFLOW if it does not fit;
+ * EAI_AGAIN or EAI_FAIL if no name server could say. */
+int __taaj_name_of(int family, const void *bytes, char *host, socklen_t host_size);
 
 int getnameinfo(const struct sockaddr *address, socklen_t length, char *host, socklen_t host_size,
                 char *service, socklen_t service_size, int flags)
@@ -296,17 +302,23 @@ int getnameinfo(const struct sockaddr *address, socklen_t length, char *host, so
         return EAI_FAMILY;
     }
     if (host != NULL && host_size > 0) {
-        if (flags & NI_NAMEREQD)
-            return EAI_NONAME;
-        /* inet_ntop wants room for the longest address: written to a
-         * buffer that has it, and copied if it fits. */
-        char text[INET6_ADDRSTRLEN];
-        if (inet_ntop(address->sa_family, bytes, text, sizeof text) == NULL)
-            return EAI_FAMILY;
-        size_t needed = strlen(text) + 1;
-        if (needed > host_size)
-            return EAI_OVERFLOW;
-        memcpy(host, text, needed);
+        /* Its name, unless only numbers are asked for; the numbers if it
+         * has none - or an error, if a name is required (NI_NAMEREQD),
+         * or the name found does not fit. */
+        int named = (flags & NI_NUMERICHOST) ? EAI_NONAME : __taaj_name_of(address->sa_family, bytes, host, host_size);
+        if (named == EAI_OVERFLOW || (named != 0 && (flags & NI_NAMEREQD)))
+            return named;
+        if (named != 0) {
+            /* inet_ntop wants room for the longest address: written to a
+             * buffer that has it, and copied if it fits. */
+            char text[INET6_ADDRSTRLEN];
+            if (inet_ntop(address->sa_family, bytes, text, sizeof text) == NULL)
+                return EAI_FAMILY;
+            size_t needed = strlen(text) + 1;
+            if (needed > host_size)
+                return EAI_OVERFLOW;
+            memcpy(host, text, needed);
+        }
     }
     if (service != NULL && service_size > 0) {
         char digits[6];

@@ -13,15 +13,16 @@
 //! socket type unless the hints ask for one, each with its struct
 //! sockaddr_in, all from malloc in one piece each.
 //!
-//! IPv6 (K36): an IPv6 address written as one is itself, with a struct
-//! sockaddr_in6, for AF_INET6 or AF_UNSPEC; so is an IPv6 address
-//! /etc/hosts gives (and ::1 for "localhost"). A name server is asked for
-//! IPv4 addresses only (no AAAA questions yet): with AF_INET6 a name
-//! /etc/hosts does not give an IPv6 address has none.
+//! IPv6 (K36, dns6-1): an IPv6 address written as one is itself, with a
+//! struct sockaddr_in6, for AF_INET6 or AF_UNSPEC; so is an IPv6 address
+//! /etc/hosts gives (and ::1 for "localhost"). A name server is asked
+//! for the family's records: A for AF_INET, AAAA for AF_INET6, both for
+//! AF_UNSPEC - IPv6's first only if this machine has a route for IPv6
+//! (`Net::prefers_ipv6`).
 
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 
-use taaj::net::{Ip, Ipv4, Ipv6, Lookup};
+use taaj::net::{Family, Ip, Ipv4, Ipv6, Lookup};
 
 const AF_UNSPEC: c_int = 0;
 const AF_INET: c_int = 2;
@@ -47,6 +48,7 @@ const EAI_SOCKTYPE: c_int = -7;
 const EAI_SERVICE: c_int = -8;
 const EAI_MEMORY: c_int = -10;
 const EAI_ADDRFAMILY: c_int = -9;
+const EAI_OVERFLOW: c_int = -12;
 
 /// netdb.h's struct addrinfo.
 #[repr(C)]
@@ -182,9 +184,16 @@ pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char
         };
         let looked_up = match (local.is_empty(), crate::sockets::net()) {
             (false, _) => Ok(local),
-            // Only IPv4 addresses are looked up.
-            (true, _) if family == AF_INET6 => return EAI_NODATA,
-            (true, Ok(net)) => net.resolve(name, named_server()).map(|found| found.into_iter().map(Ip::V4).collect()),
+            // A name server asked for the family's records (dns6-1):
+            // A for AF_INET, AAAA for AF_INET6, both for AF_UNSPEC.
+            (true, Ok(net)) => {
+                let wanted = match family {
+                    AF_INET => Family::V4,
+                    AF_INET6 => Family::V6,
+                    _ => Family::Both,
+                };
+                net.resolve_family(name, named_server(), wanted)
+            }
             // Not given the network: no other name can be looked up.
             (true, Err(_)) => return EAI_FAIL,
         };
@@ -281,7 +290,200 @@ pub extern "C" fn gai_strerror(code: c_int) -> *const c_char {
         EAI_SOCKTYPE => c"a socket type that is not TCP or UDP",
         EAI_SERVICE => c"no such service",
         EAI_MEMORY => c"no memory for the answer",
+        EAI_OVERFLOW => c"the answer does not fit in the room given",
         _ => c"getaddrinfo failed",
     };
     text.as_ptr()
+}
+
+/// An address's family and bytes (`sa_family`'s, 4 or 16 of them) as an
+/// address; None if they are not one.
+///
+/// # Safety
+/// `bytes` is 4 bytes for AF_INET, 16 for AF_INET6.
+unsafe fn address_of(family: c_int, bytes: *const c_void) -> Option<Ip> {
+    if bytes.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's promise, for the family's length.
+    unsafe {
+        match family {
+            AF_INET => Some(Ip::V4(Ipv4(*bytes.cast::<[u8; 4]>()))),
+            AF_INET6 => Some(Ip::V6(Ipv6(*bytes.cast::<[u8; 16]>()))),
+            _ => None,
+        }
+    }
+}
+
+/// An address's name (dns6-1), for getnameinfo (libc/c/inet.c):
+/// `/etc/hosts`'s - as the network service reads it, or this program if
+/// it has no network - then a name server's (PTR), through
+/// TAAJ_NAMESERVER's or the usual one. 0 and the name, ending in a 0, in
+/// `host`; EAI_NONAME if the address has none; EAI_OVERFLOW if it does
+/// not fit; EAI_AGAIN if no name server answered, EAI_FAIL if one failed.
+///
+/// # Safety
+/// `bytes` as for `address_of`; `host` has room for `size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_name_of(family: c_int, bytes: *const c_void, host: *mut c_char, size: c_uint) -> c_int {
+    // SAFETY: the caller's promise.
+    let Some(address) = (unsafe { address_of(family, bytes) }) else { return EAI_FAMILY };
+    let found = match crate::sockets::net() {
+        Ok(net) => net.name_of(address, named_server()),
+        Err(_) => taaj::net::address_name(address),
+    };
+    let name = match found {
+        Ok(name) => name,
+        Err(Lookup::NoSuchName | Lookup::NoAddress) => return EAI_NONAME,
+        Err(Lookup::NoAnswer) => return EAI_AGAIN,
+        Err(Lookup::Failed) => return EAI_FAIL,
+    };
+    if host.is_null() || name.len() + 1 > size as usize {
+        return EAI_OVERFLOW;
+    }
+    // SAFETY: `host` has room for `size` bytes, and the name and its 0
+    // are no more.
+    unsafe {
+        core::ptr::copy_nonoverlapping(name.as_ptr(), host.cast::<u8>(), name.len());
+        *host.add(name.len()) = 0;
+    }
+    0
+}
+
+// gethostbyname and gethostbyaddr (dns6-1): POSIX's older calls, IPv4
+// only, as it defines them; the answer in storage of this library's,
+// overwritten by the next call (as POSIX allows), and why there is none
+// in h_errno.
+
+const HOST_NOT_FOUND: c_int = 1;
+const TRY_AGAIN: c_int = 2;
+const NO_RECOVERY: c_int = 3;
+const NO_DATA: c_int = 4;
+/// The most addresses one answer here holds.
+const HOST_ADDRESSES_MAX: usize = 16;
+
+/// netdb.h's struct hostent.
+#[repr(C)]
+pub struct HostEnt {
+    pub h_name: *mut c_char,
+    pub h_aliases: *mut *mut c_char,
+    pub h_addrtype: c_int,
+    pub h_length: c_int,
+    pub h_addr_list: *mut *mut c_char,
+}
+
+/// Why gethostbyname or gethostbyaddr found nothing: HOST_NOT_FOUND,
+/// TRY_AGAIN, NO_RECOVERY, NO_DATA. (One for the whole program: C's
+/// `extern int h_errno`, an int as the atomic is.)
+#[no_mangle]
+pub static h_errno: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+/// The answer's storage: the entry, and what its pointers point into.
+struct HostStore {
+    entry: HostEnt,
+    name: [u8; 256],
+    addresses: [[u8; 4]; HOST_ADDRESSES_MAX],
+    list: [*mut c_char; HOST_ADDRESSES_MAX + 1],
+    aliases: [*mut c_char; 1],
+}
+
+struct HostCell(core::cell::UnsafeCell<HostStore>);
+// SAFETY: the store is only written under HOST_LOCK; what a caller reads
+// of it afterwards may be overwritten by another call, which POSIX says
+// of these calls (they are not thread-safe).
+unsafe impl Sync for HostCell {}
+
+static HOST: HostCell = HostCell(core::cell::UnsafeCell::new(HostStore {
+    entry: HostEnt { h_name: core::ptr::null_mut(), h_aliases: core::ptr::null_mut(), h_addrtype: 0, h_length: 0, h_addr_list: core::ptr::null_mut() },
+    name: [0; 256],
+    addresses: [[0; 4]; HOST_ADDRESSES_MAX],
+    list: [core::ptr::null_mut(); HOST_ADDRESSES_MAX + 1],
+    aliases: [core::ptr::null_mut(); 1],
+}));
+static HOST_LOCK: taaj::sync::Mutex<()> = taaj::sync::Mutex::new(());
+
+/// The answer: `name` and `addresses` in the store, which is returned.
+fn host_entry(name: &str, addresses: &[Ipv4]) -> *mut HostEnt {
+    let _held = HOST_LOCK.lock();
+    let store = HOST.0.get();
+    // SAFETY: the store is static, and written only here, under the lock.
+    unsafe {
+        let s = &mut *store;
+        let n = name.len().min(s.name.len() - 1);
+        s.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+        s.name[n] = 0;
+        let count = addresses.len().min(HOST_ADDRESSES_MAX);
+        for (k, address) in addresses[..count].iter().enumerate() {
+            s.addresses[k] = address.0;
+            s.list[k] = s.addresses[k].as_mut_ptr().cast();
+        }
+        s.list[count] = core::ptr::null_mut();
+        s.aliases[0] = core::ptr::null_mut();
+        s.entry = HostEnt { h_name: s.name.as_mut_ptr().cast(), h_aliases: s.aliases.as_mut_ptr(), h_addrtype: AF_INET, h_length: 4, h_addr_list: s.list.as_mut_ptr() };
+        &mut s.entry
+    }
+}
+
+/// Nothing, and why in h_errno.
+fn no_host(why: Lookup) -> *mut HostEnt {
+    let code = match why {
+        Lookup::NoSuchName => HOST_NOT_FOUND,
+        Lookup::NoAddress => NO_DATA,
+        Lookup::NoAnswer => TRY_AGAIN,
+        Lookup::Failed => NO_RECOVERY,
+    };
+    h_errno.store(code, core::sync::atomic::Ordering::Relaxed);
+    core::ptr::null_mut()
+}
+
+/// `gethostbyname(name)`: its IPv4 addresses, as getaddrinfo finds them
+/// (an address written as one; /etc/hosts; a name server's A records).
+/// NULL, and h_errno, if it has none.
+///
+/// # Safety
+/// `name` null or a string.
+#[no_mangle]
+pub unsafe extern "C" fn gethostbyname(name: *const c_char) -> *mut HostEnt {
+    if name.is_null() {
+        return no_host(Lookup::NoSuchName);
+    }
+    // SAFETY: the caller's promise.
+    let Ok(name) = unsafe { CStr::from_ptr(name) }.to_str() else { return no_host(Lookup::NoSuchName) };
+    let v4 = |found: alloc::vec::Vec<Ip>| found.into_iter().filter_map(|ip| if let Ip::V4(v4) = ip { Some(v4) } else { None }).collect::<alloc::vec::Vec<Ipv4>>();
+    if let Some(address) = Ipv4::parse(name) {
+        return host_entry(name, &[address]);
+    }
+    let found = match crate::sockets::net() {
+        Ok(net) => net.resolve(name, named_server()),
+        // No network: what the file says, and localhost.
+        Err(_) => Some(v4(taaj::net::hosts(name))).filter(|found| !found.is_empty()).ok_or(Lookup::NoSuchName),
+    };
+    match found {
+        Ok(addresses) if !addresses.is_empty() => host_entry(name, &addresses),
+        Ok(_) => no_host(Lookup::NoAddress),
+        Err(why) => no_host(why),
+    }
+}
+
+/// `gethostbyaddr(address, length, type)`: the name of an IPv4 address
+/// (AF_INET, 4 bytes), as getnameinfo finds it. NULL, and h_errno, if it
+/// has none - or for any other kind of address.
+///
+/// # Safety
+/// `address` has `length` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn gethostbyaddr(address: *const c_void, length: c_uint, kind: c_int) -> *mut HostEnt {
+    if kind != AF_INET || length != 4 {
+        return no_host(Lookup::NoAddress);
+    }
+    // SAFETY: four bytes, the caller's promise.
+    let Some(Ip::V4(v4)) = (unsafe { address_of(AF_INET, address) }) else { return no_host(Lookup::NoAddress) };
+    let found = match crate::sockets::net() {
+        Ok(net) => net.name_of(Ip::V4(v4), named_server()),
+        Err(_) => taaj::net::address_name(Ip::V4(v4)),
+    };
+    match found {
+        Ok(name) => host_entry(&name, &[v4]),
+        Err(why) => no_host(why),
+    }
 }

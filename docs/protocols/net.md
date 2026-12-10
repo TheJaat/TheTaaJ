@@ -200,6 +200,18 @@ The addresses /etc/hosts gives `name` (hosts-1), as the service reads it: for pr
 
 Handles, in order: answer.
 
+## HostsName (request 17)
+
+The name /etc/hosts gives `address` (dns6-1), an IPv4 one as ::ffff:a.b.c.d: the first name on the first line with it. Answered HostsNamed (no name if none), or Status.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 17 |
+| 1 | address_first | u64 |
+| 9 | address_last | u64 |
+
+Handles, in order: answer.
+
 ## Status (a reply)
 
 What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
@@ -281,6 +293,15 @@ Hosts's answer: each address 16 bytes, an IPv4 one as ::ffff:a.b.c.d; HOSTS_ADDR
 |---|---|---|
 | 0 | status | u8 |
 | 1 | addresses | bytes |
+
+## HostsNamed (a reply)
+
+HostsName's answer: the name, as text; empty if the file has none for the address.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | name | bytes |
 
 ## Datagram6 (a reply)
 

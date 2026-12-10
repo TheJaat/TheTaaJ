@@ -570,12 +570,18 @@ impl Service {
     /// service holds this one up no longer than that. Nothing if there is
     /// no file service yet: it is looked for again next time.
     fn hosts_lookup(&mut self, name: &str) -> alloc::vec::Vec<Ip> {
+        self.hosts_file().map(|hosts| hosts.lookup(name)).unwrap_or_default()
+    }
+
+    /// The file, kept; found through "files.look" the first time there
+    /// is a file service to find.
+    fn hosts_file(&mut self) -> Option<&mut taaj::net::HostsFile> {
         if self.hosts.is_none() {
             if let Ok(files) = Services::new(self.registry).lookup("files.look") {
                 self.hosts = Some(taaj::net::HostsFile::new(Some(taaj::files::Files::with_patience(files, abi::TICKS_PER_SECOND))));
             }
         }
-        self.hosts.as_mut().map(|hosts| hosts.lookup(name)).unwrap_or_default()
+        self.hosts.as_mut()
     }
 
     fn info(&self) -> Info {
@@ -1503,6 +1509,18 @@ impl Service {
                 }
                 _ => answer(reply, &[protocol::BAD_REQUEST]),
             },
+            // /etc/hosts's name for an address (dns6-1), if any.
+            (&[protocol::HOSTS_NAME, ref address @ ..], &[reply]) if address.len() == 16 => {
+                let address = Ip::from_ipv6(Ipv6(address.try_into().unwrap_or([0; 16])));
+                let mut message = alloc::vec![protocol::OK];
+                if let Some(name) = self.hosts_file().and_then(|hosts| hosts.name_of(address)) {
+                    // A name longer than a name can be is no name.
+                    if name.len() <= net::dns::NAME_MAX + 1 {
+                        message.extend_from_slice(name.as_bytes());
+                    }
+                }
+                answer(reply, &message);
+            }
             ([protocol::INFO6], &[reply]) => {
                 let mut message = [0u8; 1 + 32 + protocol::INFO6_ADDRESSES_MAX * protocol::INFO6_ADDRESS];
                 message[0] = protocol::OK;

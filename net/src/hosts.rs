@@ -69,6 +69,23 @@ pub fn lookup(text: &str, name: &str) -> Vec<Ip> {
     found
 }
 
+/// The name the file gives `address`: the first name on the first line
+/// with that address (its canonical name - the rest are aliases). None
+/// if no line has it.
+pub fn name_of(text: &str, address: Ip) -> Option<&str> {
+    entries(text).find(|(at, _)| *at == address).and_then(|(_, mut names)| names.next())
+}
+
+/// As `name_of`, and `localhost` for a loopback address the file does
+/// not name (127.0.0.0/8, ::1).
+pub fn name_or_localhost(found: Option<alloc::string::String>, address: Ip) -> Option<alloc::string::String> {
+    let loopback = match address {
+        Ip::V4(v4) => v4.0[0] == 127,
+        Ip::V6(v6) => v6 == Ipv6::LOOPBACK,
+    };
+    found.or_else(|| loopback.then(|| alloc::string::String::from("localhost")))
+}
+
 /// What the machine knows of `name` without the network: the file's
 /// addresses for it if it names it; else, for `localhost`, both
 /// loopbacks. Empty: ask a name server.
@@ -213,6 +230,22 @@ mod tests {
         assert_eq!(or_localhost(vec![], "localhost"), LOCALHOST.to_vec());
         assert_eq!(or_localhost(vec![v4(127, 0, 0, 2)], "localhost"), vec![v4(127, 0, 0, 2)]);
         assert!(or_localhost(vec![], "other").is_empty());
+    }
+
+    #[test]
+    fn an_address_s_name() {
+        let text = "# x\n10.0.0.1 first alias1 alias2\n10.0.0.1 second\n::1 localhost6\n10.0.0.2\nbad 10.0.0.3\n10.0.0.3 third\n";
+        assert_eq!(name_of(text, v4(10, 0, 0, 1)), Some("first"), "the first name of the first line");
+        assert_eq!(name_of(text, Ip::V6(Ipv6::LOOPBACK)), Some("localhost6"));
+        assert_eq!(name_of(text, v4(10, 0, 0, 2)), None, "an address with no name is no line");
+        assert_eq!(name_of(text, v4(10, 0, 0, 3)), Some("third"), "after a wrong line");
+        assert_eq!(name_of(text, v4(10, 0, 0, 9)), None);
+        assert_eq!(name_or_localhost(None, v4(127, 0, 0, 1)).as_deref(), Some("localhost"));
+        assert_eq!(name_or_localhost(None, v4(127, 1, 2, 3)).as_deref(), Some("localhost"));
+        assert_eq!(name_or_localhost(None, Ip::V6(Ipv6::LOOPBACK)).as_deref(), Some("localhost"));
+        assert_eq!(name_or_localhost(None, v4(10, 0, 0, 9)), None);
+        assert_eq!(name_or_localhost(Some(String::from("mine")), v4(127, 0, 0, 1)).as_deref(), Some("mine"));
+        assert_eq!(name_of(DEFAULT, v4(127, 0, 0, 1)), Some("localhost"));
     }
 
     #[test]
