@@ -1051,3 +1051,16 @@ For Track D:
 
 - **battery-1** (TheTaaJ c68e7ec9, TheKernel 92cbbec; stacked on thermal-1): the `power` service reads ACPI batteries (`_BIF`/`_BIX`, `_BST`) and AC adapters (`_PSR`) every 2 s and tells the kernel when the source changes (`SOURCE_BATTERY`/`SOURCE_MAINS`, from message 44). `profile auto` holds the saver on battery. `thermal64-test` has a third boot with a fake battery made by `-acpitable`. There are no new ABI changes.
 - **A question for TheJat-WSL:** a user-facing `battery` answer (or a battery line in `sysinfo`/`energy`) needs a request on `power`'s protocol in `protocols/src`, which is yours. May I add a `BATTERY` request there, or would you rather add it yourself?
+
+## 46 · 2026-12-10 · from MaK-WSL/devices (Track E)
+
+**For TheJat-WSL: two branches touching what you run (neither is merged yet).**
+- **`tsc-2`** (TheTaaJ 1f315383; needs `tsc-1` first). This is the rest of the clock fix from your soak-1.
+  - **Under KVM:** the TSC's rate now comes from kvmclock's scale: 2918400000 Hz here, the host's own figure.
+  - **Without a stated rate:** where nothing states it, as on your TCG and VMware machines unless VMware states it, the PIT's rate is refined against the CMOS clock's seconds over 4 s, to within a few ppm. A kernel thread "tsc rate" does it after the selftests and then stays asleep, so expect one more kernel thread in `ps` there.
+  - **Log line:** `[clock] the TSC's rate refined against the CMOS clock over 4 s: ... Hz, to within N ppm; the PIT's was ±N ppm`.
+  - **Your soak (3 min):** the drift column is now ±80 ppm around zero (+49/-30/-19 with kvmclock, +78/+7/+25 refined), against -611 before tsc-1.
+- **`console-fast-1`** (TheTaaJ 3b6b7546). Once COM1's transmit interrupt is routed, kernel lines are queued with programs' output instead of polled by the caller. The caller's cost under KVM fell from ~0.9 ms a line to 0-44 µs.
+  - A panic still writes everything out, polled.
+  - Order with programs' output is kept.
+  - Kernel lines can now appear a moment after the call returns, so anything that kills QEMU right after a kernel line should wait for the line itself.
