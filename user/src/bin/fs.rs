@@ -74,9 +74,18 @@ taaj::program!(main);
 
 const SECTOR: usize = abi::block::SECTOR;
 const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR) as u64;
-/// Blocks kept in memory: 1 MiB. Plenty for the metadata of a small
-/// volume, and for a program read twice.
-const CACHE_BLOCKS: usize = 256;
+/// Blocks kept in memory: a thirty-second of what this service may use,
+/// at least 1 MiB and at most 16 MiB - grown only as blocks are read.
+/// 1 MiB (256 blocks) held a small volume's metadata, but not the inodes
+/// of a directory of a thousand files: each STAT in it was a read of the
+/// disk, half its time (smallfiles-2, J115). On a 512 MiB machine, 3774
+/// blocks (about 15 MiB); on 128 MiB, under a fifth of that.
+fn cache_blocks() -> usize {
+    const LEAST: usize = (1 << 20) / BLOCK_SIZE;
+    const MOST: usize = (16 << 20) / BLOCK_SIZE;
+    let share = taaj::memory_limit(0) / 32 / BLOCK_SIZE as u64;
+    (share as usize).clamp(LEAST, MOST)
+}
 
 /// The disk as TaajFS sees it: 4 KiB blocks, each one request to the
 /// block driver for eight sectors, through a window of shared memory -
@@ -122,7 +131,7 @@ fn mount(disk: Handle) -> Option<DiskStore<Cache<DiskDevice>>> {
             return None;
         }
     };
-    match DiskStore::mount(Cache::new(Region::new(disk, window, start, sectors), CACHE_BLOCKS)) {
+    match DiskStore::mount(Cache::new(Region::new(disk, window, start, sectors), cache_blocks())) {
         Ok(mut store) if u64::from(store.total_blocks()) * SECTORS_PER_BLOCK <= sectors => {
             // A file's time is the machine's (TaajFS version 6): the
             // real-time clock at boot, and the counter since.
@@ -173,7 +182,7 @@ fn main() -> i64 {
                 "[fs] ready: TaajFS on the disk, {} of {} blocks free; a cache of {} blocks; mounted in {}.{:03} ms",
                 store.free_blocks(),
                 store.total_blocks(),
-                CACHE_BLOCKS,
+                cache_blocks(),
                 took / 1_000_000,
                 took / 1000 % 1000
             );

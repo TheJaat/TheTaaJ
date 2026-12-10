@@ -114,3 +114,10 @@ unsafe impl GlobalAlloc for UserHeap {
 pub fn heap_usage() -> (usize, usize) {
     HEAP.with(|heap| (heap.used(), heap.total()))
 }
+
+/// How many free blocks the heap's list holds: what each allocation may
+/// walk (first fit). For programs that report it (the file service's
+/// times, smallfiles-3).
+pub fn heap_free_blocks() -> usize {
+    HEAP.with(|heap| heap.free_blocks())
+}

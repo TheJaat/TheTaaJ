@@ -44,7 +44,7 @@ pub use dev::DevStore;
 pub use disk::DiskStore;
 pub use fat::FatStore;
 pub use proc::ProcStore;
-pub use nodes::{NodeId, Nodes};
+pub use nodes::{NodeId, Nodes, Opened};
 pub use packages::PackageStore;
 pub use ram::RamStore;
 
@@ -675,6 +675,16 @@ pub fn valid_path(path: &str) -> bool {
     valid_directory(path) && names(path).next().is_some()
 }
 
+/// What a STAT answers (`Store::stat_all`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatAll {
+    pub kind: Kind,
+    pub size: u64,
+    pub stamp: u64,
+    pub time: u64,
+    pub meta: protocol::FileMeta,
+}
+
 /// Wherever files are kept. Each method is one request's worth of work;
 /// a refused request must change nothing.
 pub trait Store {
@@ -721,6 +731,22 @@ pub trait Store {
     /// `FileMeta::default_for` its kind does.
     fn metadata(&mut self, path: &str) -> Result<protocol::FileMeta, Status> {
         Ok(protocol::FileMeta::default_for(self.stat(path)?.0))
+    }
+    /// Everything a STAT answers about `path`: `stat`, `stamp`, `time`
+    /// and `metadata` at once - or Link, if it is a symbolic link and
+    /// `follow` (the client follows it, J77). By default those four calls,
+    /// in that order, as STAT made them. A store that can find it all with
+    /// one look says the same with one (`DiskStore`: one path walk, not
+    /// four - smallfiles-2, J115).
+    fn stat_all(&mut self, path: &str, follow: bool) -> Result<StatAll, Status> {
+        let (kind, size) = self.stat(path)?;
+        if kind == Kind::Symlink && follow {
+            return Err(Status::Link);
+        }
+        let stamp = self.stamp(path)?;
+        let time = self.time(path)?;
+        let meta = self.metadata(path)?;
+        Ok(StatAll { kind, size, stamp, time, meta })
     }
     /// Sets the mode (CHMOD). A store that keeps none: yes, forgotten -
     /// a program that sets a mode on /tmp should not fail for it.
@@ -793,6 +819,18 @@ pub trait Store {
     /// change had succeeded - every answer held must say so instead.
     fn commit_held(&mut self) -> Result<(), Status> {
         Ok(())
+    }
+    /// Whether anything is held for `commit_held` to put on the disk.
+    /// The service looks for more requests to share a commit only while
+    /// there is one to share (smallfiles-2): a group that changed nothing
+    /// is answered at once. By default yes - it always looks, as before.
+    fn holds_changes(&self) -> bool {
+        true
+    }
+    /// Reads of the store's block cache so far, if it has one: from
+    /// memory, and from the disk (the file service's times).
+    fn cache_counts(&self) -> Option<(u64, u64)> {
+        None
     }
     /// The attributes of what `path` names (J111), by name. A store that
     /// keeps none: none, as a directory has.
@@ -1095,18 +1133,13 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         protocol::TRUNCATE => store.truncate(name, request.number).map(|()| 0),
         protocol::REMOVE => store.remove(name).map(|()| 0),
         protocol::STAT => {
-            let (kind, size) = store.stat(name)?;
             // `stat`, not `lstat`: the client follows the link (J77).
-            if kind == Kind::Symlink && request.number == protocol::STAT_FOLLOW {
-                return Err(Status::Link);
-            }
-            let stamp = store.stamp(name)?;
-            let time = store.time(name)?;
-            out[8] = kind as u8;
-            out[9..17].copy_from_slice(&stamp.to_le_bytes());
-            out[17..25].copy_from_slice(&time.to_le_bytes());
-            store.metadata(name)?.write(&mut out[25..protocol::STAT_SIZE]);
-            put_number(out, size);
+            let all = store.stat_all(name, request.number == protocol::STAT_FOLLOW)?;
+            out[8] = all.kind as u8;
+            out[9..17].copy_from_slice(&all.stamp.to_le_bytes());
+            out[17..25].copy_from_slice(&all.time.to_le_bytes());
+            all.meta.write(&mut out[25..protocol::STAT_SIZE]);
+            put_number(out, all.size);
             Ok(protocol::STAT_SIZE)
         }
         protocol::CHMOD if request.number <= 0o7777 => store.set_mode(name, request.number as u16).map(|()| 0),
