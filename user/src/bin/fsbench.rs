@@ -7,6 +7,13 @@
 //!   with files fsbench fill    files of 1 MiB until the volume is full,
 //!                              kept: a full volume for the next boot to
 //!                              mount (fs says how long mounting took)
+//!   with files fsbench small SIZE COUNT
+//!                              J115: COUNT files of SIZE bytes in one
+//!                              directory, as a C program makes them
+//!                              (open with CREATE and TRUNCATE, write,
+//!                              close), looked up, read, removed - the
+//!                              workload `tools/smallfiles/` runs on
+//!                              Linux's ext4 too
 //!
 //! Measured (each a mean; the files under /fsbench):
 //!   - small files: 200 files of 1 KiB made and written, read, removed;
@@ -34,7 +41,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use taaj::files::{FileError, Files};
+use fileserver::{DiskStore, Store};
+use taaj::files::{open, FileError, Files};
 use taaj::{eprintln, println};
 
 taaj::program!(main);
@@ -202,6 +210,102 @@ fn many_names(files: &Files) -> Result<(), (&'static str, FileError)> {
     Ok(())
 }
 
+/// J115: what a C program's small files cost - `open(O_CREAT|O_TRUNC)`,
+/// `write`, `close` - then `stat`, a whole read, `unlink`, each a mean
+/// over `count` files of `size` bytes in one directory. The same steps
+/// as `tools/smallfiles/smallfiles.c` on Linux. Then, for comparison,
+/// the same files made by `Files::write` (TRUNCATE, then WRITE by name):
+/// what this program's other measurements use.
+fn small_sized(files: &Files, size: usize, count: usize) -> Result<(), (&'static str, FileError)> {
+    let data = vec![0x5au8; size];
+    let directory = format!("smallfiles-{size}-{count}");
+    files.make_directory(&directory).map_err(|e| ("making the directory", e))?;
+    let name = |n: usize| format!("{directory}/f{n:05}");
+    let made = timed(count, |n| {
+        let file = files.open(&name(n), open::WRITE | open::CREATE | open::TRUNCATE)?;
+        if size > 0 {
+            file.write_at(0, &data)?;
+        }
+        Ok(())
+    })
+    .map_err(|e| ("making a small file", e))?;
+    let mut sizes = 0u64;
+    let looked = timed(count, |n| files.stat(&name(n * 7919 % count)).map(|(_, size)| sizes += size)).map_err(|e| ("looking a small file up", e))?;
+    let mut total = 0u64;
+    let read = timed(count, |n| files.read(&name(n), |piece| total += piece.len() as u64).map(|_| ())).map_err(|e| ("reading a small file", e))?;
+    if total != (count * size) as u64 || sizes != total {
+        return Err(("reading the small files back: not every byte came", FileError::Refused(taaj::files::Status::BadRequest)));
+    }
+    // What a request costs apart from TaajFS: STAT of dev/null (the same
+    // protocol, answered by `dev`, which looks nothing up on a disk), and
+    // STAT on a file already open (`fs`, with no path to resolve).
+    // (A program not given `dev` says "none" for it.)
+    let floor = timed(count, |_| files.stat("dev/null").map(|_| ())).map(|ns| mean(ns, count)).unwrap_or_else(|_| String::from("none"));
+    let opened = files.open(&name(0), open::READ).map_err(|e| ("opening a small file", e))?;
+    let on_open = timed(count, |_| opened.stat().map(|_| ())).map_err(|e| ("asking an open file", e))?;
+    drop(opened);
+    let removed = timed(count, |n| files.remove(&name(n))).map_err(|e| ("removing a small file", e))?;
+    let by_name = timed(count, |n| files.write(&name(n), &data).map(|_| ())).map_err(|e| ("writing a small file by name", e))?;
+    for n in 0..count {
+        files.remove(&name(n)).map_err(|e| ("removing a small file written by name", e))?;
+    }
+    files.remove(&directory).map_err(|e| ("removing the directory", e))?;
+    println!(
+        "fsbench: small {size} B x {count}: made {} us, looked up {} us, read {} us, removed {} us each; made by name {} us each",
+        mean(made, count),
+        mean(looked, count),
+        mean(read, count),
+        mean(removed, count),
+        mean(by_name, count)
+    );
+    println!(
+        "fsbench: small {size} B x {count}: a request's floor - STAT of dev/null {floor} us, STAT on an open file {} us each",
+        mean(on_open, count)
+    );
+    Ok(())
+}
+
+/// TaajFS's own code, here, as `fs` runs it (built as every program
+/// is): a volume on a disk in this program's memory, under the same
+/// store and cache as `fs`'s, with no messages and no disk - what
+/// fileserver's `smallfiles` example measures on the host. With the
+/// times through the service, it says how much of them is TaajFS.
+fn in_memory() -> Result<(), (&'static str, FileError)> {
+    // 16 MiB: room for the files' inodes and directory blocks.
+    const BLOCKS: u32 = (16 << 20) / taajfs::format::BLOCK_SIZE as u32;
+    const FILES: usize = 1000;
+    let failed = |what| (what, FileError::Refused(taaj::files::Status::BadRequest));
+    let block = vec![0x5au8; taajfs::format::BLOCK_SIZE];
+    let mut sum = 0u32;
+    let start = taaj::monotonic_ns();
+    for _ in 0..FILES {
+        sum ^= taajfs::format::block_check(core::hint::black_box(&block));
+    }
+    let check = taaj::monotonic_ns() - start;
+    let mut device = taajfs::device::MemDevice::new(BLOCKS);
+    taajfs::volume::format(&mut device, BLOCKS).map_err(|_| failed("making a volume in memory"))?;
+    let mut store = DiskStore::mount(taajfs::cache::Cache::new(device, 256)).map_err(|_| failed("mounting it"))?;
+    store.make_directory("d").map_err(|_| failed("making a directory in it"))?;
+    let name = |n: usize| format!("d/f{n:05}");
+    let start = taaj::monotonic_ns();
+    for n in 0..FILES {
+        store.write(&name(n), fileserver::protocol::APPEND, &[]).map_err(|_| failed("making a file in it"))?;
+    }
+    let made = taaj::monotonic_ns() - start;
+    let start = taaj::monotonic_ns();
+    for n in 0..FILES {
+        store.stat(&name(n * 7919 % FILES)).map_err(|_| failed("looking a file up in it"))?;
+    }
+    let looked = taaj::monotonic_ns() - start;
+    println!(
+        "fsbench: TaajFS's code here, on a disk in memory: a block's check {} us, an empty file made {} us, looked up {} us each ({sum:x})",
+        mean(check, FILES),
+        mean(made, FILES),
+        mean(looked, FILES)
+    );
+    Ok(())
+}
+
 fn all(files: &Files) -> i64 {
     let started = taaj::monotonic_ns();
     if let Err(error) = files.make_directory("fsbench") {
@@ -243,11 +347,27 @@ fn main() -> i64 {
         eprintln!("fsbench: this program was not given the files (with files fsbench all)");
         return 2;
     };
-    match taaj::arguments().first().map(String::as_str) {
+    // Read once: the arguments come on a channel, which a second read
+    // finds empty.
+    let arguments = taaj::arguments();
+    match arguments.first().map(String::as_str) {
         Some("all") => all(&files),
         Some("fill") => fill(&files),
+        Some("small") => {
+            let number = |n: usize| arguments.get(n).and_then(|a| a.parse::<usize>().ok());
+            match (number(1), number(2)) {
+                (Some(size), Some(count)) if count > 0 && count <= 100_000 => match small_sized(&files, size, count).and_then(|()| in_memory()) {
+                    Ok(()) => 0,
+                    Err((what, error)) => failed(what, error),
+                },
+                _ => {
+                    eprintln!("usage: fsbench small SIZE COUNT (COUNT 1 to 100000)");
+                    2
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: fsbench all | fill");
+            eprintln!("usage: fsbench all | fill | small SIZE COUNT");
             2
         }
     }

@@ -13,8 +13,8 @@ use alloc::vec::Vec;
 use fileserver::mapcache::MapCache;
 use fileserver::nodes::{NodeId, ROOT, ROOT_READ_ONLY};
 use fileserver::protocol::{self, Request, Status, MESSAGE_MAX};
-use fileserver::watch::{self, Change, What};
-use fileserver::{Nodes, Store, Stream};
+use fileserver::watch::{Change, Sent, WatchChannels, Watcher, Watchers, What};
+use fileserver::{Nodes, Opened, Store, Stream};
 use taaj::{println, Error, Handle};
 
 /// A READ_INTO: the file's bytes, straight into the memory object the
@@ -71,6 +71,12 @@ const STREAM_TURN: usize = 64;
 /// its group to be served - at most this many - and then for one commit
 /// instead of its own.
 const GROUP_MAX: usize = 32;
+/// The longest a file made by OPEN waits for its commit, if no request
+/// commits it first (smallfiles-3): two ticks, 10 to 20 ms.
+const DEFER_TICKS: u64 = 2;
+/// A file that, there when the service starts, lets a file made by OPEN
+/// be answered before its commit (smallfiles-3; off by default).
+const DEFER_FILE: &str = "etc/fs-defer";
 
 /// An answer kept until its group's commit is on the disk.
 struct Answer {
@@ -121,19 +127,6 @@ enum Served {
     End,
     /// Waiting or receiving failed: the service ends with this code.
     Fail(i64),
-}
-
-/// A watch a client asked for (J69): the end of its channel the service
-/// keeps, and what it watches.
-struct Watcher {
-    channel: Handle,
-    path: String,
-    directory: bool,
-    /// Its name in the hold (K146): "watch.KEY".
-    key: u64,
-    /// An event found the channel full: OVERFLOWED goes first, as soon
-    /// as there is room.
-    overflowed: bool,
 }
 
 /// The sealed copies of files this service keeps for MAP (J79), and
@@ -314,6 +307,21 @@ fn make_copy(store: &mut impl Store, path: &str, offset: u64, want: u64, size: u
 /// Everything the service keeps between requests.
 struct Service<'a, S: Store> {
     name: &'a str,
+    /// Where each request's time goes, if asked (smallfiles-2).
+    times: Times,
+    /// Whether this group's changes must be on the disk before its
+    /// answers go (smallfiles-3): every change but an OPEN that only made
+    /// an empty file - and every request on an open file's channel, which
+    /// is how `fsync` asks for what is held to be committed.
+    must_commit: bool,
+    /// This group made a file with OPEN (`Opened::Made`).
+    made: bool,
+    /// Whether a file made by OPEN may be answered before its commit:
+    /// only where `DEFER_FILE` is on the store when the service starts
+    /// (smallfiles-3: measured, it made a small file faster and every
+    /// later request in the guest slower, for a reason not yet found -
+    /// so it is not the default).
+    defer: bool,
     store: &'a mut S,
     nodes: Nodes,
     /// The root open to change: requests on it may change files.
@@ -326,7 +334,7 @@ struct Service<'a, S: Store> {
     opened: Vec<(Handle, NodeId, u64)>,
     /// The watches (J69): each its channel, what it watches, and
     /// whether events were lost on it since the last that went.
-    watchers: Vec<Watcher>,
+    watchers: Watchers,
     /// The requests this service died serving (K148), if init keeps a
     /// record for it.
     crashes: Option<servicefile::crashes::Crashes<'static>>,
@@ -354,10 +362,157 @@ const STREAM: u64 = 1 << 32;
 const ROOM: u64 = 2 << 32;
 /// An open file's or directory's channel.
 const NODE: u64 = 3 << 32;
+/// A watch's channel: its client closed it, or sent on it (watch-sweep-1).
+const WATCH: u64 = 4 << 32;
 const KIND: u64 = !0xFFFF_FFFF;
 
 /// The service's port: what closing a stream unbinds it from.
 static PORT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// J115 (smallfiles-2): where a request's time goes, step by step - off
+/// unless the store has `TIMES_FILE` when the service starts, and then
+/// one line per kind of request every `TIMES_EVERY` requests:
+///   `[fs] times, STAT x1000: receive N, outputs N, serve N, after N,
+///    poll N, commit N, send N, upkeep N, top N us each`
+/// (the wait for a request not counted). Off, a step is one test of a
+/// bool: no clock is read.
+struct Times {
+    on: bool,
+    /// The request being served: its first byte (its operation), or
+    /// CLOSED for an open file's last handle closed.
+    op: u8,
+    /// When the last step ended.
+    mark: u64,
+    /// The current request's steps so far: filed under its operation
+    /// when it is done (the first step, OUTPUTS, comes before the
+    /// operation is known).
+    current: [u64; STEPS],
+    /// Per operation: how many, and each step's nanoseconds.
+    kinds: Vec<(u8, u64, [u64; STEPS])>,
+    /// Per operation (in the order of `kinds`): how many were answered
+    /// before what was held was committed (smallfiles-3).
+    early: Vec<u64>,
+    /// The current request was answered so.
+    answered_early: bool,
+    /// Per operation (in the order of `kinds`): the block cache's reads
+    /// that went to the disk while serving it.
+    misses: Vec<u64>,
+    /// The cache's misses when the current request began.
+    missed: u64,
+    count: u64,
+}
+
+/// A file that, there when the service starts, turns the times on.
+const TIMES_FILE: &str = "etc/fs-times";
+const TIMES_EVERY: u64 = 1000;
+/// The steps, in the order the loop takes them.
+const STEPS: usize = 9;
+const STEP_NAMES: [&str; STEPS] = ["receive", "outputs", "serve", "after", "poll", "commit", "send", "upkeep", "top"];
+const RECEIVE: usize = 0;
+const OUTPUTS: usize = 1;
+const SERVE: usize = 2;
+const AFTER: usize = 3;
+const POLL: usize = 4;
+const COMMIT: usize = 5;
+const SEND: usize = 6;
+const UPKEEP: usize = 7;
+const TOP: usize = 8;
+/// `op` for a request that is an open file's channel closing.
+const CLOSED: u8 = 0xFF;
+
+impl Times {
+    fn new(on: bool) -> Times {
+        Times { on, op: 0, mark: 0, current: [0; STEPS], kinds: Vec::new(), early: Vec::new(), answered_early: false, misses: Vec::new(), missed: 0, count: 0 }
+    }
+
+    /// The clock starts: a step begins now.
+    fn start(&mut self) {
+        if self.on {
+            self.mark = taaj::monotonic_ns();
+        }
+    }
+
+    /// The step `step` of the current request ended now.
+    fn lap(&mut self, step: usize) {
+        if !self.on {
+            return;
+        }
+        let now = taaj::monotonic_ns();
+        self.current[step] += now.saturating_sub(self.mark);
+        self.mark = now;
+    }
+
+    /// One request done (after its TOP step): counted, and every
+    /// TIMES_EVERY a line per kind, then counted again from nothing.
+    /// `missed`: the store's cache misses so far.
+    fn done(&mut self, name: &str, missed: Option<u64>) {
+        if !self.on {
+            return;
+        }
+        let missed = missed.unwrap_or(0);
+        let new_misses = missed.saturating_sub(core::mem::replace(&mut self.missed, missed));
+        let (op, current) = (self.op, core::mem::replace(&mut self.current, [0; STEPS]));
+        if current.iter().all(|&spent| spent == 0) {
+            // Not a request: the first lap, or a wake for nothing.
+            return;
+        }
+        let index = match self.kinds.iter().position(|kind| kind.0 == op) {
+            Some(index) => index,
+            None => {
+                self.kinds.push((op, 0, [0; STEPS]));
+                self.early.push(0);
+                self.misses.push(0);
+                self.kinds.len() - 1
+            }
+        };
+        self.kinds[index].1 += 1;
+        if core::mem::take(&mut self.answered_early) {
+            self.early[index] += 1;
+        }
+        self.misses[index] += new_misses;
+        for (total, spent) in self.kinds[index].2.iter_mut().zip(current) {
+            *total += spent;
+        }
+        self.count += 1;
+        if self.count < TIMES_EVERY {
+            return;
+        }
+        println!("[{name}] times: {} KiB of memory in use; the heap's free list {} blocks long", taaj::memory_used() / 1024, taaj::heap_free_blocks());
+        let early = core::mem::take(&mut self.early);
+        let misses = core::mem::take(&mut self.misses);
+        for (((op, count, steps), early), misses) in self.kinds.drain(..).zip(early).zip(misses) {
+            if count == 0 {
+                continue;
+            }
+            let mut line = alloc::format!("[{name}] times, {} x{count}:", op_name(op));
+            for (step, total) in steps.iter().enumerate() {
+                let tenths = total / 100 / count;
+                line.push_str(&alloc::format!(" {} {}.{}", STEP_NAMES[step], tenths / 10, tenths % 10));
+                line.push(if step + 1 < STEPS { ',' } else { ' ' });
+            }
+            let tenths = misses * 10 / count;
+            println!("{line}us each; {early} answered before a commit of what was held; {}.{} disk reads each", tenths / 10, tenths % 10);
+        }
+        self.count = 0;
+    }
+}
+
+/// A request's operation, by name, for the times.
+fn op_name(op: u8) -> &'static str {
+    match op {
+        CLOSED => "CLOSE",
+        protocol::STAT => "STAT",
+        protocol::READ => "READ",
+        protocol::WRITE => "WRITE",
+        protocol::TRUNCATE => "TRUNCATE",
+        protocol::REMOVE => "REMOVE",
+        protocol::OPEN => "OPEN",
+        protocol::LIST => "LIST",
+        protocol::RENAME => "RENAME",
+        protocol::MKDIR => "MKDIR",
+        _ => "OTHER",
+    }
+}
 
 fn port() -> Handle {
     PORT.load(core::sync::atomic::Ordering::Relaxed)
@@ -383,15 +538,34 @@ fn bind(channel: Handle, key: u64) {
 /// each costs the disk far less (journal entry 226).
 pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>) -> i64 {
     let nodes = Nodes::new(store);
+    let times = Times::new(store.stat(TIMES_FILE).is_ok());
+    let defer = store.stat(DEFER_FILE).is_ok();
+    if defer {
+        println!("[{name}] files made by OPEN answered before their commit ({DEFER_FILE} is there)");
+    }
+    if times.on {
+        // A clock read is a system call: what each step's number has in
+        // it besides the step.
+        let start = taaj::monotonic_ns();
+        for _ in 0..1000 {
+            core::hint::black_box(taaj::monotonic_ns());
+        }
+        let read = (taaj::monotonic_ns() - start) / 1000;
+        println!("[{name}] times: on ({TIMES_FILE} is there) - a line per kind of request every {TIMES_EVERY}; a clock read costs {read} ns");
+    }
     let mut service = Service {
         name,
+        times,
+        must_commit: false,
+        made: false,
+        defer,
         store,
         nodes,
         requests,
         look,
         streams: Vec::new(),
         opened: Vec::new(),
-        watchers: Vec::new(),
+        watchers: Watchers::new(),
         crashes: None,
         hold: taaj::hold::Hold::find(),
         maps: Maps::new(),
@@ -456,7 +630,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
                     let key = next_id();
                     hold.keep(&alloc::format!("watch.{key}"), &bytes, &[channel]);
                     let path = String::from(core::str::from_utf8(path).unwrap_or(""));
-                    service.watchers.push(Watcher { channel, path, directory: directory == 1, key, overflowed: false });
+                    service.watchers.add(Watcher { channel, path, directory: directory == 1, key, overflowed: false }, &mut Channels { hold: service.hold.as_ref() });
                     watches_back += 1;
                 }
                 _ => {
@@ -473,24 +647,56 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
     }
     let mut answers: Vec<Answer> = Vec::new();
     let mut keys = [0u64; 1];
+    // Files made by OPEN and not yet committed (smallfiles-3): by when
+    // they are, if no request commits them first.
+    let mut deferred: Option<u64> = None;
     loop {
+        service.times.start();
         send_inputs(service.store, &mut service.streams, &mut service.message);
         // An input stream that found no room, or has more to send: told
         // when there is room (K64's WRITABLE, through the port).
         for open in service.streams.iter().filter(|open| open.full) {
             let _ = taaj::port_bind(port, open.channel, ROOM | open.id, abi::wait::WRITABLE);
         }
-        let mut from = match taaj::port_wait(port, &mut keys, None) {
+        // (The top of the loop is counted to the request before.)
+        service.times.lap(TOP);
+        if service.times.on && service.times.count + 1 >= TIMES_EVERY {
+            println!(
+                "[{name}] times: {} open files, {} streams, {} watches, {} copies kept",
+                service.opened.len(),
+                service.streams.len(),
+                service.watchers.len(),
+                service.maps.cache.len()
+            );
+        }
+        service.times.done(name, service.store.cache_counts().map(|(_, misses)| misses));
+        let mut from = match taaj::port_wait(port, &mut keys, deferred) {
             Ok(Some(_)) => keys[0],
-            Ok(None) => continue,
+            Ok(None) => {
+                // No request in time to carry the files made: committed
+                // now, on their own.
+                if deferred.take().is_some() {
+                    if let Err(status) = service.store.commit_held() {
+                        println!("[{name}] cannot write the disk: {}; files made and answered are lost, and ending", status.describe());
+                        return 3;
+                    }
+                    let changes = service.nodes.take_changes();
+                    service.maps.seen = 0;
+                    service.watchers.tell(&changes, &mut Channels { hold: service.hold.as_ref() });
+                }
+                continue;
+            }
             Err(error) => {
                 println!("[{name}] cannot wait: {error:?}");
                 return 2;
             }
         };
+        service.times.start();
 
         // The group: this request, and every one already waiting.
         service.store.hold();
+        service.must_commit = false;
+        service.made = false;
         let mut stall = None;
         let mut end = None;
         let mut served = 0;
@@ -509,14 +715,57 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
             if stall.is_some() || end.is_some() || served >= GROUP_MAX {
                 break;
             }
-            match taaj::port_wait(port, &mut keys, Some(taaj::ticks())) {
+            // Requests waiting share this group's commit. With nothing
+            // held there is no commit to share: answered now, without the
+            // look - a system call, 17 us under KVM (smallfiles-2). The
+            // next ones are the next group's, served as soon.
+            // (Nor where this group has nothing of its own to commit:
+            // only reads - whatever the store says it may hold, /dev and
+            // memory saying yes - or only files made while they may wait
+            // (etc/fs-defer). A change, or a file made while they may
+            // not, looks - smallfiles-3.)
+            let commits = service.must_commit || (service.made && !service.defer);
+            if !commits || !service.store.holds_changes() {
+                break;
+            }
+            let more = taaj::port_wait(port, &mut keys, Some(taaj::ticks()));
+            service.times.lap(POLL);
+            match more {
                 Ok(Some(_)) => from = keys[0],
                 _ => break,
             }
         }
+        // (A group of more than one: the steps after it are counted to
+        // its last request.)
+
+        // Only files made, empty, by OPEN (smallfiles-3): answered now,
+        // committed with the next change, at the next request on an open
+        // file, or when DEFER_TICKS have passed - POSIX promises no more
+        // of a file made until fsync, and Linux keeps no more without one.
+        // A crash before loses an empty file nobody wrote to.
+        // (Only where a file was made, now or before and still held: a
+        // store that holds nothing, or says it might - /dev, memory -
+        // answers as before.)
+        if service.defer && !service.must_commit && (service.made || deferred.is_some()) && service.store.holds_changes() && stall.is_none() && end.is_none() {
+            service.times.answered_early = true;
+            service.times.lap(COMMIT);
+            for answer in answers.drain(..) {
+                answer.send();
+            }
+            service.times.lap(SEND);
+            // The watches are told once it is on the disk; the MAP cache
+            // forgets what changed now.
+            service.maps.forget_changed(&service.nodes);
+            deferred.get_or_insert(taaj::ticks() + DEFER_TICKS);
+            service.times.lap(UPKEEP);
+            continue;
+        }
+        deferred = None;
 
         // On the disk, then answered.
-        if let Err(status) = service.store.commit_held() {
+        let committed = service.store.commit_held();
+        service.times.lap(COMMIT);
+        if let Err(status) = committed {
             // Every answer said what its request did, and none of it is
             // on the disk: each is told so instead. What this service
             // keeps in memory - the open files' paths, renamed with the
@@ -531,6 +780,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         for answer in answers.drain(..) {
             answer.send();
         }
+        service.times.lap(SEND);
         // And the watches told what changed: on the disk, and answered.
         // The MAP cache told first: what it keeps of them goes; and all
         // of it, if memory runs low.
@@ -538,7 +788,8 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         service.maps.give_back_if_short();
         let changes = service.nodes.take_changes();
         service.maps.seen = 0;
-        tell_watchers(&mut service.watchers, &changes, service.hold.as_ref());
+        service.watchers.tell(&changes, &mut Channels { hold: service.hold.as_ref() });
+        service.times.lap(UPKEEP);
         if let Some(code) = end {
             return code;
         }
@@ -557,11 +808,14 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
 /// goes once its group is on the disk. The channel is bound again if it
 /// stays.
 fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
+    // (A stream's bytes, or a wake for nothing: OTHER in the times.)
+    service.times.op = 0;
     // Changes are noted only while someone watches (J69), or copies are
     // kept that they could make stale (J79).
     service.nodes.watching = !service.watchers.is_empty() || !service.maps.cache.is_empty();
     match key & KIND {
         STREAM => {
+            service.must_commit = true;
             if let Some(index) = service.streams.iter().position(|open| open.id == key & !KIND) {
                 if take_from(service.store, &mut service.nodes, &mut service.streams, index, &mut service.message) {
                     bind(service.streams[index].channel, key);
@@ -571,6 +825,12 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         }
         // Room on an input stream: the loop's send_inputs sends.
         ROOM => return Served::Nothing,
+        // A watch's channel: its client gone, the watch goes now - not
+        // at the next change it would hear of (watch-sweep-1).
+        WATCH => {
+            service.watchers.woken(key & !KIND, &mut Channels { hold: service.hold.as_ref() });
+            return Served::Nothing;
+        }
         _ => {}
     }
     let (channel, from) = match key {
@@ -584,7 +844,13 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
             None => return Served::Nothing,
         },
     };
+    // A request on an open file's channel - a write, `fsync`'s STAT, or
+    // its last handle closed: what is held goes to the disk first.
+    if from >= 2 {
+        service.must_commit = true;
+    }
     let served = serve_request(service, channel, from);
+    service.times.lap(SERVE);
     // Served, and the service lived: no request in the record (K148).
     if let Some(crashes) = service.crashes.as_mut() {
         crashes.end();
@@ -598,6 +864,7 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
     if stays {
         bind(channel, key);
     }
+    service.times.lap(AFTER);
     served
 }
 
@@ -608,18 +875,39 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // its file: a program that waited for another to end, and then reads
     // what it wrote, finds all of it there.
     empty_outputs(service.store, &mut service.nodes, &mut service.streams, &mut service.message);
+    service.times.lap(OUTPUTS);
     let node = match from {
         0 => ROOT,
         1 => ROOT_READ_ONLY,
         _ => service.opened[from - 2].1,
     };
     let name = service.name;
-    let (store, nodes, message, reply) = (&mut *service.store, &mut service.nodes, &mut service.message, &mut service.reply);
+    let (store, nodes, message, reply, times) = (&mut *service.store, &mut service.nodes, &mut service.message, &mut service.reply, &mut service.times);
     // Room for the largest message and the most handles one can carry:
     // a message that did not fit would stay at the head of the queue,
     // and be refused again, forever.
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-    let (n, count) = match taaj::receive(channel, message, &mut handles) {
+    let received = taaj::receive(channel, message, &mut handles);
+    times.op = match received {
+        Ok((n, _)) if n > 0 => message[0],
+        Ok(_) => 0,
+        Err(_) => CLOSED,
+    };
+    times.lap(RECEIVE);
+    // A request on a root that may change something is committed before
+    // it is answered; one that only reads is not, and an OPEN is judged
+    // by what it did (below).
+    if let Ok((n, _)) = received {
+        let reads = n > 0
+            && matches!(
+                message[0],
+                protocol::STAT | protocol::READ | protocol::LIST | protocol::READLINK | protocol::ATTRS | protocol::ATTR_READ | protocol::ACCESS | protocol::MAP | protocol::READ_INTO | protocol::WATCH | protocol::OPEN
+            );
+        if !reads {
+            service.must_commit = true;
+        }
+    }
+    let (n, count) = match received {
         Ok(received) => received,
         // The service lives as long as its first channel has a sender;
         // the second going only means fewer to watch.
@@ -668,19 +956,10 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // the kernel copies it first (ipc::spawn).
     // A watch: its channel kept, events sent on it after each commit.
     if count == 2 && message[0] == protocol::WATCH {
+        // (A watch closed goes when its close wakes the service; a
+        // sweep, should one be missed, before refusing for want of room.)
         if service.watchers.len() >= protocol::WATCHES_MAX {
-            let mut index = 0;
-            while index < service.watchers.len() {
-                if closed(service.watchers[index].channel) {
-                    let gone = service.watchers.remove(index);
-                    if let Some(hold) = service.hold.as_ref() {
-                        hold.forget(&alloc::format!("watch.{}", gone.key));
-                    }
-                    let _ = taaj::close(gone.channel);
-                } else {
-                    index += 1;
-                }
-            }
+            service.watchers.sweep(&mut Channels { hold: service.hold.as_ref() });
         }
         let (length, watching) = if service.watchers.len() >= protocol::WATCHES_MAX {
             reply[0] = Status::Busy as u8;
@@ -696,7 +975,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                     bytes.extend_from_slice(path.as_bytes());
                     hold.keep(&alloc::format!("watch.{key}"), &bytes, &[handles[1]]);
                 }
-                service.watchers.push(Watcher { channel: handles[1], path, directory, key, overflowed: false })
+                service.watchers.add(Watcher { channel: handles[1], path, directory, key, overflowed: false }, &mut Channels { hold: service.hold.as_ref() })
             }
             None => {
                 let _ = taaj::close(handles[1]);
@@ -706,6 +985,12 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     }
     if count == 2 && message[0] == protocol::OPEN {
         let (length, opened) = nodes.open(store, node, &message[..n], reply);
+        // A file emptied is a change to what was there: committed first.
+        match nodes.last_opened {
+            Opened::Emptied => service.must_commit = true,
+            Opened::Made => service.made = true,
+            Opened::Unchanged => {}
+        }
         match opened {
             Some(opened) => {
                 let id = next_id();
@@ -940,46 +1225,35 @@ fn closed(channel: Handle) -> bool {
     false
 }
 
-/// Every watch told of `changes`, in order (J69). A channel that is full
-/// loses the event, and the watch hears OVERFLOWED first once there is
-/// room; a channel whose client has gone ends its watch.
-fn tell_watchers(watchers: &mut Vec<Watcher>, changes: &[Change], hold: Option<&taaj::hold::Hold>) {
-    for change in changes {
-        let mut index = 0;
-        while index < watchers.len() {
-            let watcher = &mut watchers[index];
-            let keep = match watch::event(&watcher.path, watcher.directory, change) {
-                Some(event) => send_event(watcher, &event),
-                None => true,
-            };
-            if keep {
-                index += 1;
-            } else {
-                let gone = watchers.remove(index);
-                if let Some(hold) = hold {
-                    hold.forget(&alloc::format!("watch.{}", gone.key));
-                }
-                let _ = taaj::close(gone.channel);
-            }
-        }
-    }
+/// The watches' channels, as `fileserver::watch::Watchers` needs them:
+/// this service's port (each watch's channel wakes it, under WATCH and
+/// the watch's key), the hold (K146), and the system calls.
+struct Channels<'a> {
+    hold: Option<&'a taaj::hold::Hold>,
 }
 
-/// Sends one event on a watch's channel; false if its client has gone.
-fn send_event(watcher: &mut Watcher, event: &[u8]) -> bool {
-    if watcher.overflowed {
-        match taaj::send(watcher.channel, &[protocol::event::OVERFLOWED], &[]) {
-            Ok(()) => watcher.overflowed = false,
-            Err(Error::QueueFull) => return true,
-            Err(_) => return false,
+impl WatchChannels for Channels<'_> {
+    fn closed(&mut self, channel: u64) -> bool {
+        closed(channel)
+    }
+
+    fn send(&mut self, channel: u64, event: &[u8]) -> Sent {
+        match taaj::send(channel, event, &[]) {
+            Ok(()) => Sent::Done,
+            Err(Error::QueueFull) => Sent::Full,
+            Err(_) => Sent::Gone,
         }
     }
-    match taaj::send(watcher.channel, event, &[]) {
-        Ok(()) => true,
-        Err(Error::QueueFull) => {
-            watcher.overflowed = true;
-            true
+
+    fn bind(&mut self, channel: u64, key: u64) {
+        bind(channel, WATCH | key);
+    }
+
+    fn let_go(&mut self, channel: u64, key: u64) {
+        let _ = taaj::port_unbind(port(), WATCH | key);
+        if let Some(hold) = self.hold {
+            hold.forget(&alloc::format!("watch.{key}"));
         }
-        Err(_) => false,
+        let _ = taaj::close(channel);
     }
 }

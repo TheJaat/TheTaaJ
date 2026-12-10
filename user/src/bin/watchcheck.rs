@@ -4,6 +4,11 @@
 //! read fast enough.
 //!
 //!   with files watchcheck
+//!   with files watchcheck quiet    a watch on a quiet directory,
+//!                                  closed, and nothing changed after:
+//!                                  the test counts the system's
+//!                                  channels with `ps` before and after
+//!                                  (watch-sweep-1); /wquiet is left
 //!
 //! Says `watchcheck: N checks passed`, or the first that did not, and
 //! leaves nothing behind (its directory, /wcheck, is removed).
@@ -127,11 +132,35 @@ fn run(files: &Files) -> Result<usize, String> {
     Ok(c.passed)
 }
 
+/// A watch on a quiet directory, closed: the file service is to let its
+/// end go at once (watch-sweep-1, MaK-WSL's finding), not at the next
+/// change in the directory - and nothing changes after it here.
+fn quiet(files: &Files) -> i64 {
+    if let Err(error) = files.make_directory("wquiet") {
+        if !matches!(error, FileError::Refused(taaj::files::Status::Exists)) {
+            eprintln!("watchcheck: FAILED - making wquiet: {}", error.describe());
+            return 1;
+        }
+    }
+    match files.watch("wquiet") {
+        Ok(watch) => drop(watch),
+        Err(error) => {
+            eprintln!("watchcheck: FAILED - watching wquiet: {}", error.describe());
+            return 1;
+        }
+    }
+    println!("watchcheck: a watch on wquiet made and closed; nothing changed after it");
+    0
+}
+
 fn main() -> i64 {
     let Some(files) = taaj::file_service() else {
         eprintln!("watchcheck: this program was not given the files (with files watchcheck)");
         return 2;
     };
+    if taaj::arguments().first().map(String::as_str) == Some("quiet") {
+        return quiet(&files);
+    }
     match run(&files) {
         Ok(passed) => {
             println!("watchcheck: {passed} checks passed");
