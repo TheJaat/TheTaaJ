@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::acpi_thermal;
+use devices::{acpi_battery, acpi_thermal};
 use taaj::{println, Handle};
 
 extern crate alloc;
@@ -83,10 +83,19 @@ impl acpi::Ports for Ports {
 
 /// Reads the description and its handles, and gets ready.
 /// The firmware's AML (thermal-1), loaded from the DSDT and SSDTs, and
-/// what is watched in it: the thermal zones, each with its policy.
+/// what is watched in it: the thermal zones, each with its policy;
+/// the batteries and AC adapters (battery-1), and the source last told
+/// to the kernel.
 struct Firmware {
     aml: aml::Interpreter,
     zones: alloc::vec::Vec<(alloc::string::String, acpi_thermal::Policy)>,
+    batteries: alloc::vec::Vec<alloc::string::String>,
+    adapters: alloc::vec::Vec<alloc::string::String>,
+    /// What the kernel was told: Some(true) on battery. None until the
+    /// machine says (a desktop, a VM never does).
+    on_battery: Option<bool>,
+    /// The batteries as last logged, so that a change is logged once.
+    seen: alloc::vec::Vec<acpi_battery::Battery>,
     looked: bool,
 }
 
@@ -107,7 +116,7 @@ impl aml::Host for NoMachine {
     }
 }
 
-/// How often the thermal zones are read: every 2 s.
+/// How often the thermal zones, batteries and adapters are read: every 2 s.
 const LOOK_TICKS: u64 = 200;
 
 impl Firmware {
@@ -132,7 +141,66 @@ impl Firmware {
             return None;
         }
         let zones = acpi_thermal::zones(&aml).into_iter().map(|z| (z, acpi_thermal::Policy::default())).collect();
-        Some(Firmware { aml, zones, looked: false })
+        let batteries = acpi_battery::batteries(&mut aml, &mut NoMachine);
+        let adapters = acpi_battery::adapters(&mut aml, &mut NoMachine);
+        Some(Firmware { aml, zones, batteries, adapters, on_battery: None, seen: alloc::vec::Vec::new(), looked: false })
+    }
+
+    /// Anything to read every LOOK_TICKS.
+    fn watching(&self) -> bool {
+        !self.zones.is_empty() || !self.batteries.is_empty() || !self.adapters.is_empty()
+    }
+
+    /// The batteries and adapters read (battery-1): a battery's state
+    /// logged when it changes (its percent by whole steps of 5, so a
+    /// draining battery is not a line every 2 s), and the kernel told
+    /// the source when it changes - under `profile auto` it then holds
+    /// the saver on battery (energy::effective).
+    fn look_at_batteries(&mut self, system: Option<Handle>) {
+        let read: alloc::vec::Vec<_> = self.batteries.iter().map(|b| acpi_battery::read(&mut self.aml, b, &mut NoMachine)).collect();
+        let online: alloc::vec::Vec<_> = self.adapters.iter().map(|a| acpi_battery::online(&mut self.aml, a, &mut NoMachine)).collect();
+        for (n, b) in read.iter().enumerate() {
+            let step = |b: &acpi_battery::Battery| (b.present, b.state, b.percent().map(|p| p / 5));
+            if self.seen.get(n).is_some_and(|old| step(old) == step(b)) {
+                continue;
+            }
+            match (b.present, b.percent()) {
+                (false, _) => println!("[power] battery {}: not in its bay", b.path),
+                (true, percent) => println!(
+                    "[power] battery {}: {}{}, {} of {} mWh (design {}), {}{}",
+                    b.path,
+                    if b.model.is_empty() { "a battery" } else { b.model.as_str() },
+                    percent.map(|p| alloc::format!(" at {p}%")).unwrap_or_default(),
+                    b.remaining.map(|v| alloc::format!("{v}")).unwrap_or("?".into()),
+                    b.full.map(|v| alloc::format!("{v}")).unwrap_or("?".into()),
+                    b.design.map(|v| alloc::format!("{v}")).unwrap_or("?".into()),
+                    b.state_text(),
+                    b.rate.map(|r| alloc::format!(" at {r} mW")).unwrap_or_default(),
+                ),
+            }
+        }
+        if !self.looked {
+            for (path, on) in self.adapters.iter().zip(&online) {
+                let what = match on {
+                    Some(true) => "plugged in",
+                    Some(false) => "unplugged",
+                    None => "says nothing (_PSR)",
+                };
+                println!("[power] AC adapter {path}: {what}");
+            }
+        }
+        let now = acpi_battery::on_battery(&online, &read);
+        self.seen = read;
+        if now.is_some() && now != self.on_battery {
+            let what = if now == Some(true) { abi::energy::SOURCE_BATTERY } else { abi::energy::SOURCE_MAINS };
+            let done = system.is_some_and(|s| taaj::energy_info(s, what).is_ok());
+            println!(
+                "[power] the power source: {}{}",
+                if now == Some(true) { "the battery" } else { "mains" },
+                if done { " - told to the kernel" } else { " (not told: no system handle)" }
+            );
+            self.on_battery = now;
+        }
     }
 
     /// Each zone read, and what it calls for done: fans through their
@@ -141,6 +209,7 @@ impl Firmware {
     /// power button does, so the system stops cleanly.
     fn look(&mut self, requests: Handle, system: Option<Handle>) {
         use acpi_thermal::{celsius, Action};
+        self.look_at_batteries(system);
         let first = !self.looked;
         self.looked = true;
         for (path, policy) in self.zones.iter_mut() {
@@ -371,16 +440,16 @@ fn main() -> i64 {
         _ => None,
     };
     if let Some(f) = firmware.as_ref() {
-        println!("[power] ACPI: the firmware's AML loaded ({} names); {} thermal zones", f.aml.names().count(), f.zones.len());
+        println!("[power] ACPI: the firmware's AML loaded ({} names); {} thermal zones, {} batteries, {} AC adapters", f.aml.names().count(), f.zones.len(), f.batteries.len(), f.adapters.len());
     }
     // Told init of a press: once is enough - it is switching off.
     let mut told = false;
     let mut message = [0u8; 8];
     let mut next_look = taaj::ticks();
     loop {
-        // The thermal zones, every LOOK_TICKS (thermal-1), between
-        // requests and presses.
-        let watching = firmware.as_ref().is_some_and(|f| !f.zones.is_empty());
+        // The thermal zones (thermal-1), the batteries and adapters
+        // (battery-1), every LOOK_TICKS, between requests and presses.
+        let watching = firmware.as_ref().is_some_and(Firmware::watching);
         if watching && taaj::ticks() >= next_look {
             if let Some(f) = firmware.as_mut() {
                 f.look(requests, system);

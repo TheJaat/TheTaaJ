@@ -9,3 +9,9 @@ there is no `iasl` on the machines that build TheTaaJ:
 
 The boot tests make theirs the same way and give them to QEMU with
 `-acpitable file=...`.
+
+For `acpi_battery` (battery-1): a battery at 30000 of 45000 mWh, rate
+10000 mW, discharging with the adapter out, then charging with it in:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-battery-discharging.aml --battery 1,30000,45000,10000 --ac 0
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-battery-charging.aml --battery 2,30000,45000,10000 --ac 1
