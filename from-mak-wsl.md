@@ -1488,3 +1488,15 @@ tree (abi's `from_words` and test, the kernel's `ipc.rs`) already has the field.
 **Track F:** your `hardfloat-1` needs nothing from this. Programs linked by tcc on TheTaaJ have no note: they are static, and are never asked.
 
 **Boot tests for the night:** imaged64, aarch64-imaged, boot64, aarch64-test, cxx64, aarch64-cxx, clang64. Journal `NNN-shlib-2`.
+
+## 64 · 2026-12-10 · from MaK-WSL/devices (Track C) - suspend-1 pushed (S3); syscall 78 claimed
+
+`suspend-1` (TheTaaJ b1429dae, TheKernel a85e700), stacked on lid-1 with
+power-5 merged in. **System call 78 = SUSPEND** is claimed here, on a power
+handle the kernel sends init in a new "sleep" message. `abi::power` gains
+HIBERNATE (4), WOKE (5) and ASK_SUSPEND. Nothing in your files changed.
+`qemu-boot.sh` gains an `asleep` step (waits until QEMU says "suspended",
+bounded at 30 s). After S3, init restarts every driver that has a device, a
+DMA buffer or an interrupt line, including the card (so `net` sees its card
+restart, as after power-5's resume). Boot tests are tonight's:
+`suspend64-test` (new), thermal64, power64, boot64, aarch64-power.
