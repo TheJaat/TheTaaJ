@@ -77,7 +77,7 @@ Entry 10 calls this "supervision is a wiring problem": recovery works because of
 
 init's main loop waits for any of its services to end, then restarts it, with the restart limit:
 
-`user/src/bin/init.rs:1830-1877`
+`user/src/bin/init.rs:1836-1883`
 ```rust
         // A service ended; it is ready, so this returns at once.
         let Ok((_, code)) = taaj::wait_any(&watched[index..=index]) else { return 3 };
@@ -213,7 +213,7 @@ const FILES_PING: [u8; 10] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0,
 
 **init's state per watched service:**
 
-`user/src/bin/init.rs:233-258`
+`user/src/bin/init.rs:235-260`
 ```rust
 /// The watchdog's view of one service.
 struct Watch {
@@ -245,7 +245,7 @@ struct Watch {
 
 **Asking.** A ping that cannot be sent because the queue is full is retried; the clock runs anyway, so a queue that stays full for the whole patience counts as silence:
 
-`user/src/bin/init.rs:268-287`
+`user/src/bin/init.rs:270-289`
 ```rust
     /// Sends a ping, if one is due. The time limit starts with the first
     /// attempt, sent or not: a ping that cannot be sent - the queue is
@@ -271,7 +271,7 @@ struct Watch {
 
 **Never waiting.** init's main loop is one wait over everything: the services' processes, the shell's requests, and each service's answer channel. The wait has a deadline: the next moment the watchdog has something to do. A service that never answers costs init nothing but a deadline passing.
 
-`user/src/bin/init.rs:1716-1737`
+`user/src/bin/init.rs:1722-1743`
 ```rust
         // The watchdog. Ask whoever is due; end whoever has been silent
         // too long - its process then ends, and is restarted below like
@@ -777,7 +777,7 @@ The program looks the name up, and fails cleanly if it was not given it:
 
 A service is in one of four states:
 
-`user/src/bin/init.rs:2197-2204`
+`user/src/bin/init.rs:2203-2210`
 ```rust
 fn state(service: &Service) -> &'static str {
     match service {
@@ -793,7 +793,7 @@ fn state(service: &Service) -> &'static str {
 
 Some services cannot be stopped: the registry (everything finds the others through it), the shell (everything runs under it), and power (it is what switches off, `stop never`):
 
-`user/src/bin/init.rs:2284-2299`
+`user/src/bin/init.rs:2290-2305`
 ```rust
         (Some(op @ (STOP | START | RESTART)), Some(at)) => {
             let service = &mut services[at];
@@ -861,7 +861,7 @@ Where it stops: stagehands can see what hangs from what. init only knows the ord
 
 The stop order is the reverse of the start order. For that to be right, entry 296 moved the disk driver to start **before** the file service. In reverse: the shell stops before the files, fs before the disk driver, the registry last. Before each service stops, its file's `finish` lines are done: the file service is waited for until it is between two requests; the disk driver is told to write its cache and that power is going.
 
-`user/src/bin/init.rs:2344-2377`
+`user/src/bin/init.rs:2350-2383`
 ```rust
 /// Switches off or resets (K149): every service stopped in the reverse
 /// of the order it started in - so each is stopped before what it
@@ -1017,7 +1017,7 @@ serves init.power off.out send receive
 
 On "init", the same request is refused, with a word saying where to ask (not ignored: a program would wait for an answer that never comes):
 
-`user/src/bin/init.rs:1919-1927`
+`user/src/bin/init.rs:1925-1933`
 ```rust
     // Switching off, or resetting, is not asked here (K28): every program
     // the shell gives "init" could. It is asked on "init.power", which
@@ -1163,7 +1163,7 @@ fn serve(channel: Handle, kept: &mut Vec<Entry>) {
 
 **An init started again** finds the mark the first one left, takes everything back, and adopts every service whose process is still running:
 
-`user/src/bin/init.rs:712-719`
+`user/src/bin/init.rs:714-721`
 ```rust
     let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT) };
     // An init ran before this one: its services are adopted, not started.
@@ -1298,7 +1298,7 @@ A node whose file is gone is not restored: its channel closes and the client is 
 
 When init gives up on a service, it lets go of its hold, so clients find their channels closed instead of waiting for a service that will never come:
 
-`user/src/bin/init.rs:2111-2120`
+`user/src/bin/init.rs:2117-2126`
 ```rust
 /// What a service left in its hold (K146), let go once it will not be
 /// started again (given up on): its clients find their channels closed

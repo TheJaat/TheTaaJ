@@ -46,7 +46,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub use fileserver::path;
-pub use fileserver::protocol::{open, Kind, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX};
+pub use fileserver::protocol::{open, Kind, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, NAME_MAX, PATH_ROOM};
 use fileserver::protocol::{self, Request, MESSAGE_MAX};
 
 use crate::{Error, Handle};

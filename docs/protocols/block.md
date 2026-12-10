@@ -4,7 +4,7 @@
 
 The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 READ_ONLY, 4 BAD_REQUEST, 5 NO_MEDIUM, 6 UNSUPPORTED) and a payload.
 
-Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
+Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
 ## Version (request 0)
 

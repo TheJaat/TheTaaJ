@@ -439,7 +439,8 @@ mod tests {
         let free = s.free_blocks();
         assert_eq!(s.write(&"n".repeat(27), 0, b"x").map(|_| ()), Ok(()), "27 bytes fit a slot");
         assert_eq!(s.write(&"m".repeat(64), 0, b"x").map(|_| ()), Ok(()), "64 fit two");
-        assert_eq!(s.write(&"n".repeat(65), 0, b"x"), Err(Status::BadName), "65 do not");
+        assert_eq!(s.write(&"l".repeat(255), 0, b"x").map(|_| ()), Ok(()), "255 fit five (version 17)");
+        assert_eq!(s.write(&"n".repeat(256), 0, b"x"), Err(Status::BadName), "256 do not");
         assert_eq!(s.write("a/b", 0, b"x"), Err(Status::NotFound), "no directory a");
         assert_eq!(s.write("keep/b", 0, b"x"), Err(Status::NotDirectory));
         assert_eq!(s.write("a/..", 0, b"x"), Err(Status::BadName));
@@ -453,6 +454,7 @@ mod tests {
         assert_eq!(s.remove("nothing"), Err(Status::NotFound));
         s.remove(&"n".repeat(27)).unwrap();
         s.remove(&"m".repeat(64)).unwrap();
+        s.remove(&"l".repeat(255)).unwrap();
         assert_eq!(s.free_blocks(), free, "every block of the refused writes came back");
         assert_eq!(contents(&mut remount(s), "keep"), b"safe");
     }
@@ -515,7 +517,7 @@ mod tests {
         assert_eq!(call(&mut s, rw, "notes", "nowhere/x"), Status::NotFound);
         assert_eq!(call(&mut s, rw, "docs", "notes/today/x"), Status::NotDirectory);
         assert_eq!(call(&mut s, rw, "notes", "a/../b"), Status::BadName);
-        assert_eq!(call(&mut s, rw, "notes", &"n".repeat(65)), Status::BadName, "too long for TaajFS");
+        assert_eq!(call(&mut s, rw, "notes", &"n".repeat(256)), Status::BadName, "too long for TaajFS");
         assert_eq!(call(&mut s, rw, "notes", &"a-name-of-forty-bytes-for-the-notes-dir."), Status::Ok);
         assert_eq!(call(&mut s, rw, "a-name-of-forty-bytes-for-the-notes-dir.", "notes"), Status::Ok);
         assert_eq!(call(&mut s, rw, "notes", ""), Status::BadName);

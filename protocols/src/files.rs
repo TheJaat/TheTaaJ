@@ -1,47 +1,47 @@
-//! The `files` protocol, version 1. The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
+//! The `files` protocol, version 2. The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory, its length in two bytes), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
 //!
 //! Written by tools/idl from idl/files.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "files";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 pub const OP_VERSION: u8 = 0;
-pub const OP_LIST: u8 = 1;
-pub const OP_READ: u8 = 2;
-pub const OP_WRITE: u8 = 3;
-pub const OP_TRUNCATE: u8 = 4;
-pub const OP_REMOVE: u8 = 5;
-pub const OP_STAT: u8 = 6;
-pub const OP_STALL: u8 = 7;
-pub const OP_ACCESS: u8 = 8;
-pub const OP_MKDIR: u8 = 9;
-pub const OP_RENAME: u8 = 10;
-pub const OP_READ_INTO: u8 = 11;
-pub const OP_TOUCH: u8 = 12;
-pub const OP_STREAM_OUT: u8 = 13;
-pub const OP_STREAM_IN: u8 = 14;
-pub const OP_WRITE_FROM: u8 = 15;
-pub const OP_OPEN: u8 = 16;
-pub const OP_WATCH: u8 = 17;
-pub const OP_CHMOD: u8 = 18;
-pub const OP_CHOWN: u8 = 19;
-pub const OP_UTIMES: u8 = 20;
-pub const OP_SYMLINK: u8 = 21;
-pub const OP_READLINK: u8 = 22;
-pub const OP_CRASH: u8 = 23;
-pub const OP_LINK: u8 = 24;
-pub const OP_MAP: u8 = 25;
-pub const OP_ATTRS: u8 = 26;
-pub const OP_ATTR_READ: u8 = 27;
-pub const OP_ATTR_WRITE: u8 = 28;
-pub const OP_ATTR_REMOVE: u8 = 29;
-pub const OP_QUERY: u8 = 30;
-pub const OP_INDEXES: u8 = 31;
-pub const OP_MKINDEX: u8 = 32;
-pub const OP_RMINDEX: u8 = 33;
-pub const OP_LIVE: u8 = 34;
+pub const OP_LIST: u8 = 65;
+pub const OP_READ: u8 = 66;
+pub const OP_WRITE: u8 = 67;
+pub const OP_TRUNCATE: u8 = 68;
+pub const OP_REMOVE: u8 = 69;
+pub const OP_STAT: u8 = 70;
+pub const OP_STALL: u8 = 71;
+pub const OP_ACCESS: u8 = 72;
+pub const OP_MKDIR: u8 = 73;
+pub const OP_RENAME: u8 = 74;
+pub const OP_READ_INTO: u8 = 75;
+pub const OP_TOUCH: u8 = 76;
+pub const OP_STREAM_OUT: u8 = 77;
+pub const OP_STREAM_IN: u8 = 78;
+pub const OP_WRITE_FROM: u8 = 79;
+pub const OP_OPEN: u8 = 80;
+pub const OP_WATCH: u8 = 81;
+pub const OP_CHMOD: u8 = 82;
+pub const OP_CHOWN: u8 = 83;
+pub const OP_UTIMES: u8 = 84;
+pub const OP_SYMLINK: u8 = 85;
+pub const OP_READLINK: u8 = 86;
+pub const OP_CRASH: u8 = 87;
+pub const OP_LINK: u8 = 88;
+pub const OP_MAP: u8 = 89;
+pub const OP_ATTRS: u8 = 90;
+pub const OP_ATTR_READ: u8 = 91;
+pub const OP_ATTR_WRITE: u8 = 92;
+pub const OP_ATTR_REMOVE: u8 = 93;
+pub const OP_QUERY: u8 = 94;
+pub const OP_INDEXES: u8 = 95;
+pub const OP_MKINDEX: u8 = 96;
+pub const OP_RMINDEX: u8 = 97;
+pub const OP_LIVE: u8 = 98;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -85,14 +85,14 @@ pub struct List<'a> {
 }
 
 impl<'a> List<'a> {
-    pub const OP: u8 = 1;
+    pub const OP: u8 = 65;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -104,7 +104,7 @@ impl<'a> List<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(List { name, number, data })
@@ -122,14 +122,14 @@ pub struct Read<'a> {
 }
 
 impl<'a> Read<'a> {
-    pub const OP: u8 = 2;
+    pub const OP: u8 = 66;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -141,7 +141,7 @@ impl<'a> Read<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Read { name, number, data })
@@ -159,14 +159,14 @@ pub struct Write<'a> {
 }
 
 impl<'a> Write<'a> {
-    pub const OP: u8 = 3;
+    pub const OP: u8 = 67;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -178,7 +178,7 @@ impl<'a> Write<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Write { name, number, data })
@@ -196,14 +196,14 @@ pub struct Truncate<'a> {
 }
 
 impl<'a> Truncate<'a> {
-    pub const OP: u8 = 4;
+    pub const OP: u8 = 68;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -215,7 +215,7 @@ impl<'a> Truncate<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Truncate { name, number, data })
@@ -233,14 +233,14 @@ pub struct Remove<'a> {
 }
 
 impl<'a> Remove<'a> {
-    pub const OP: u8 = 5;
+    pub const OP: u8 = 69;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -252,7 +252,7 @@ impl<'a> Remove<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Remove { name, number, data })
@@ -270,14 +270,14 @@ pub struct Stat<'a> {
 }
 
 impl<'a> Stat<'a> {
-    pub const OP: u8 = 6;
+    pub const OP: u8 = 70;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -289,7 +289,7 @@ impl<'a> Stat<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Stat { name, number, data })
@@ -307,14 +307,14 @@ pub struct Stall<'a> {
 }
 
 impl<'a> Stall<'a> {
-    pub const OP: u8 = 7;
+    pub const OP: u8 = 71;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -326,7 +326,7 @@ impl<'a> Stall<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Stall { name, number, data })
@@ -344,14 +344,14 @@ pub struct Access<'a> {
 }
 
 impl<'a> Access<'a> {
-    pub const OP: u8 = 8;
+    pub const OP: u8 = 72;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -363,7 +363,7 @@ impl<'a> Access<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Access { name, number, data })
@@ -381,14 +381,14 @@ pub struct Mkdir<'a> {
 }
 
 impl<'a> Mkdir<'a> {
-    pub const OP: u8 = 9;
+    pub const OP: u8 = 73;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -400,7 +400,7 @@ impl<'a> Mkdir<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Mkdir { name, number, data })
@@ -418,14 +418,14 @@ pub struct Rename<'a> {
 }
 
 impl<'a> Rename<'a> {
-    pub const OP: u8 = 10;
+    pub const OP: u8 = 74;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -437,7 +437,7 @@ impl<'a> Rename<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Rename { name, number, data })
@@ -455,14 +455,14 @@ pub struct ReadInto<'a> {
 }
 
 impl<'a> ReadInto<'a> {
-    pub const OP: u8 = 11;
+    pub const OP: u8 = 75;
     pub const HANDLES: usize = 2;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -474,7 +474,7 @@ impl<'a> ReadInto<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(ReadInto { name, number, data })
@@ -492,14 +492,14 @@ pub struct Touch<'a> {
 }
 
 impl<'a> Touch<'a> {
-    pub const OP: u8 = 12;
+    pub const OP: u8 = 76;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -511,7 +511,7 @@ impl<'a> Touch<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Touch { name, number, data })
@@ -529,14 +529,14 @@ pub struct StreamOut<'a> {
 }
 
 impl<'a> StreamOut<'a> {
-    pub const OP: u8 = 13;
+    pub const OP: u8 = 77;
     pub const HANDLES: usize = 2;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -548,7 +548,7 @@ impl<'a> StreamOut<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(StreamOut { name, number, data })
@@ -566,14 +566,14 @@ pub struct StreamIn<'a> {
 }
 
 impl<'a> StreamIn<'a> {
-    pub const OP: u8 = 14;
+    pub const OP: u8 = 78;
     pub const HANDLES: usize = 2;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -585,7 +585,7 @@ impl<'a> StreamIn<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(StreamIn { name, number, data })
@@ -603,14 +603,14 @@ pub struct WriteFrom<'a> {
 }
 
 impl<'a> WriteFrom<'a> {
-    pub const OP: u8 = 15;
+    pub const OP: u8 = 79;
     pub const HANDLES: usize = 2;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -622,7 +622,7 @@ impl<'a> WriteFrom<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(WriteFrom { name, number, data })
@@ -640,14 +640,14 @@ pub struct Open<'a> {
 }
 
 impl<'a> Open<'a> {
-    pub const OP: u8 = 16;
+    pub const OP: u8 = 80;
     pub const HANDLES: usize = 2;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -659,7 +659,7 @@ impl<'a> Open<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Open { name, number, data })
@@ -677,14 +677,14 @@ pub struct Watch<'a> {
 }
 
 impl<'a> Watch<'a> {
-    pub const OP: u8 = 17;
+    pub const OP: u8 = 81;
     pub const HANDLES: usize = 2;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -696,7 +696,7 @@ impl<'a> Watch<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Watch { name, number, data })
@@ -714,14 +714,14 @@ pub struct Chmod<'a> {
 }
 
 impl<'a> Chmod<'a> {
-    pub const OP: u8 = 18;
+    pub const OP: u8 = 82;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -733,7 +733,7 @@ impl<'a> Chmod<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Chmod { name, number, data })
@@ -751,14 +751,14 @@ pub struct Chown<'a> {
 }
 
 impl<'a> Chown<'a> {
-    pub const OP: u8 = 19;
+    pub const OP: u8 = 83;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -770,7 +770,7 @@ impl<'a> Chown<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Chown { name, number, data })
@@ -788,14 +788,14 @@ pub struct Utimes<'a> {
 }
 
 impl<'a> Utimes<'a> {
-    pub const OP: u8 = 20;
+    pub const OP: u8 = 84;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -807,7 +807,7 @@ impl<'a> Utimes<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Utimes { name, number, data })
@@ -825,14 +825,14 @@ pub struct Symlink<'a> {
 }
 
 impl<'a> Symlink<'a> {
-    pub const OP: u8 = 21;
+    pub const OP: u8 = 85;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -844,7 +844,7 @@ impl<'a> Symlink<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Symlink { name, number, data })
@@ -862,14 +862,14 @@ pub struct Readlink<'a> {
 }
 
 impl<'a> Readlink<'a> {
-    pub const OP: u8 = 22;
+    pub const OP: u8 = 86;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -881,7 +881,7 @@ impl<'a> Readlink<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Readlink { name, number, data })
@@ -899,14 +899,14 @@ pub struct Crash<'a> {
 }
 
 impl<'a> Crash<'a> {
-    pub const OP: u8 = 23;
+    pub const OP: u8 = 87;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -918,7 +918,7 @@ impl<'a> Crash<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Crash { name, number, data })
@@ -936,14 +936,14 @@ pub struct Link<'a> {
 }
 
 impl<'a> Link<'a> {
-    pub const OP: u8 = 24;
+    pub const OP: u8 = 88;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -955,7 +955,7 @@ impl<'a> Link<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Link { name, number, data })
@@ -973,14 +973,14 @@ pub struct Map<'a> {
 }
 
 impl<'a> Map<'a> {
-    pub const OP: u8 = 25;
+    pub const OP: u8 = 89;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -992,7 +992,7 @@ impl<'a> Map<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Map { name, number, data })
@@ -1010,14 +1010,14 @@ pub struct Attrs<'a> {
 }
 
 impl<'a> Attrs<'a> {
-    pub const OP: u8 = 26;
+    pub const OP: u8 = 90;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -1029,7 +1029,7 @@ impl<'a> Attrs<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Attrs { name, number, data })
@@ -1047,14 +1047,14 @@ pub struct AttrRead<'a> {
 }
 
 impl<'a> AttrRead<'a> {
-    pub const OP: u8 = 27;
+    pub const OP: u8 = 91;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -1066,7 +1066,7 @@ impl<'a> AttrRead<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(AttrRead { name, number, data })
@@ -1084,14 +1084,14 @@ pub struct AttrWrite<'a> {
 }
 
 impl<'a> AttrWrite<'a> {
-    pub const OP: u8 = 28;
+    pub const OP: u8 = 92;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -1103,7 +1103,7 @@ impl<'a> AttrWrite<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(AttrWrite { name, number, data })
@@ -1121,14 +1121,14 @@ pub struct AttrRemove<'a> {
 }
 
 impl<'a> AttrRemove<'a> {
-    pub const OP: u8 = 29;
+    pub const OP: u8 = 93;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -1140,7 +1140,7 @@ impl<'a> AttrRemove<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(AttrRemove { name, number, data })
@@ -1158,14 +1158,14 @@ pub struct Query<'a> {
 }
 
 impl<'a> Query<'a> {
-    pub const OP: u8 = 30;
+    pub const OP: u8 = 94;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -1177,7 +1177,7 @@ impl<'a> Query<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Query { name, number, data })
@@ -1195,14 +1195,14 @@ pub struct Indexes<'a> {
 }
 
 impl<'a> Indexes<'a> {
-    pub const OP: u8 = 31;
+    pub const OP: u8 = 95;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -1214,7 +1214,7 @@ impl<'a> Indexes<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Indexes { name, number, data })
@@ -1232,14 +1232,14 @@ pub struct Mkindex<'a> {
 }
 
 impl<'a> Mkindex<'a> {
-    pub const OP: u8 = 32;
+    pub const OP: u8 = 96;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -1251,7 +1251,7 @@ impl<'a> Mkindex<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Mkindex { name, number, data })
@@ -1269,14 +1269,14 @@ pub struct Rmindex<'a> {
 }
 
 impl<'a> Rmindex<'a> {
-    pub const OP: u8 = 33;
+    pub const OP: u8 = 97;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -1288,7 +1288,7 @@ impl<'a> Rmindex<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Rmindex { name, number, data })
@@ -1306,14 +1306,14 @@ pub struct Live<'a> {
 }
 
 impl<'a> Live<'a> {
-    pub const OP: u8 = 34;
+    pub const OP: u8 = 98;
     pub const HANDLES: usize = 2;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, Self::OP)?;
-        put_text8(out, &mut at, self.name)?;
+        put_text16(out, &mut at, self.name)?;
         put_u64(out, &mut at, self.number)?;
         put_bytes(out, &mut at, self.data)?;
         Some(at)
@@ -1325,14 +1325,14 @@ impl<'a> Live<'a> {
         if get_u8(message, &mut at)? != Self::OP {
             return None;
         }
-        let name = get_text8(message, &mut at)?;
+        let name = get_text16(message, &mut at)?;
         let number = get_u64(message, &mut at)?;
         let data = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Live { name, number, data })
     }
 }
 
-/// What most requests are answered: a Status (0 Ok ... 23 Quota), then what the request says.
+/// What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
     pub status: u8,

@@ -238,3 +238,42 @@ block 3 ShutDown 10 &answer
 block 3 Discard 11 first:u64 count:u32 &answer
 block 3 Described reply status:u8 sectors:u64 read_only:u8 depth:u8 discard:u8 discard_granularity:u32 discard_max:u32
 block 3 Answer reply status:u8 payload:bytes
+files 2 Version 0 version:u16 &answer
+files 2 List 65 name:text16 number:u64 data:bytes &answer
+files 2 Read 66 name:text16 number:u64 data:bytes &answer
+files 2 Write 67 name:text16 number:u64 data:bytes &answer
+files 2 Truncate 68 name:text16 number:u64 data:bytes &answer
+files 2 Remove 69 name:text16 number:u64 data:bytes &answer
+files 2 Stat 70 name:text16 number:u64 data:bytes &answer
+files 2 Stall 71 name:text16 number:u64 data:bytes &answer
+files 2 Access 72 name:text16 number:u64 data:bytes &answer
+files 2 Mkdir 73 name:text16 number:u64 data:bytes &answer
+files 2 Rename 74 name:text16 number:u64 data:bytes &answer
+files 2 ReadInto 75 name:text16 number:u64 data:bytes &answer &memory
+files 2 Touch 76 name:text16 number:u64 data:bytes &answer
+files 2 StreamOut 77 name:text16 number:u64 data:bytes &answer &stream
+files 2 StreamIn 78 name:text16 number:u64 data:bytes &answer &stream
+files 2 WriteFrom 79 name:text16 number:u64 data:bytes &answer &memory
+files 2 Open 80 name:text16 number:u64 data:bytes &answer &node
+files 2 Watch 81 name:text16 number:u64 data:bytes &answer &events
+files 2 Chmod 82 name:text16 number:u64 data:bytes &answer
+files 2 Chown 83 name:text16 number:u64 data:bytes &answer
+files 2 Utimes 84 name:text16 number:u64 data:bytes &answer
+files 2 Symlink 85 name:text16 number:u64 data:bytes &answer
+files 2 Readlink 86 name:text16 number:u64 data:bytes &answer
+files 2 Crash 87 name:text16 number:u64 data:bytes &answer
+files 2 Link 88 name:text16 number:u64 data:bytes &answer
+files 2 Map 89 name:text16 number:u64 data:bytes &answer
+files 2 Attrs 90 name:text16 number:u64 data:bytes &answer
+files 2 AttrRead 91 name:text16 number:u64 data:bytes &answer
+files 2 AttrWrite 92 name:text16 number:u64 data:bytes &answer
+files 2 AttrRemove 93 name:text16 number:u64 data:bytes &answer
+files 2 Query 94 name:text16 number:u64 data:bytes &answer
+files 2 Indexes 95 name:text16 number:u64 data:bytes &answer
+files 2 Mkindex 96 name:text16 number:u64 data:bytes &answer
+files 2 Rmindex 97 name:text16 number:u64 data:bytes &answer
+files 2 Live 98 name:text16 number:u64 data:bytes &answer &events
+files 2 Answer reply status:u8 payload:bytes
+files 2 Written reply status:u8 count:u64
+files 2 Described reply status:u8 size:u64 kind:u8 stamp:u64 modified:u64 owner:u32 group:u32 mode:u32 changed:u64 accessed:u64 links:u32
+files 2 Linked reply status:u8 consumed:u16 length:u16 target:bytes

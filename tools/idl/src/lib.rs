@@ -23,7 +23,8 @@
 //! ```
 //!
 //! Field types: `u8` `u16` `u32` `u64` `i64`; `text8` and `bytes8`, a
-//! length in a byte and that many bytes; `text` and `bytes`, the rest of
+//! length in a byte and that many bytes; `text16`, a length in two bytes
+//! (little-endian) and that many (J118: a path of up to 4095); `text` and `bytes`, the rest of
 //! the message - the last field only; `words`, the rest too, as texts
 //! each ending in a zero byte (as abi::arguments lays out a command line). Every protocol also has request 0,
 //! `Version` (K153): a client's version, answered with the service's.
@@ -43,6 +44,7 @@ pub enum Type {
     I64,
     Text8,
     Bytes8,
+    Text16,
     Text,
     Bytes,
     /// Texts, each ending in a zero byte, to the end (abi::arguments).
@@ -59,6 +61,7 @@ impl Type {
             "i64" => Type::I64,
             "text8" => Type::Text8,
             "bytes8" => Type::Bytes8,
+            "text16" => Type::Text16,
             "text" => Type::Text,
             "bytes" => Type::Bytes,
             "words" => Type::Words,
@@ -75,6 +78,7 @@ impl Type {
             Type::I64 => "i64",
             Type::Text8 => "text8",
             Type::Bytes8 => "bytes8",
+            Type::Text16 => "text16",
             Type::Text => "text",
             Type::Bytes => "bytes",
             Type::Words => "words",
@@ -104,7 +108,7 @@ impl Type {
             Type::U32 => "u32",
             Type::U64 => "u64",
             Type::I64 => "i64",
-            Type::Text8 | Type::Text => "&'a str",
+            Type::Text8 | Type::Text16 | Type::Text => "&'a str",
             Type::Bytes8 | Type::Bytes | Type::Words => "&'a [u8]",
         }
     }
@@ -413,7 +417,7 @@ fn sample(ty: Type) -> &'static str {
         Type::U32 => "0x1234_5678",
         Type::U64 => "0x1234_5678_9abc_def0",
         Type::I64 => "-3",
-        Type::Text8 | Type::Text => "\"x\"",
+        Type::Text8 | Type::Text16 | Type::Text => "\"x\"",
         Type::Bytes8 | Type::Bytes => "b\"x\"",
         Type::Words => "b\"x\\0\"",
     }
@@ -481,7 +485,7 @@ pub fn page(protocol: &Protocol) -> String {
     if !protocol.doc.is_empty() {
         let _ = writeln!(out, "{}\n", protocol.doc);
     }
-    let _ = writeln!(out, "Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.\n");
+    let _ = writeln!(out, "Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.\n");
     for message in &protocol.messages {
         match message.op {
             Some(op) => {

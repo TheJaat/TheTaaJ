@@ -230,28 +230,31 @@ The service is split the way the kernel is. The **logic** is a library crate, `f
 
 The protocol, from the crate's header:
 
-`fileserver/src/lib.rs:52-63`
+`fileserver/src/lib.rs:52-66`
 
 ```rust
 /// The protocol: one request per message, one reply per request.
 ///
-/// A request:   [op: u8] [path length: u8] [path] [number: u64 LE] [data]
+/// A request:   [op: u8] [path length: u16 LE] [path] [number: u64 LE] [data]
 /// A reply:     [status: u8] [payload]
+///
+/// That is version 2 of the protocol (J118, names255-2). Version 1 said
+/// a path's length in one byte, and numbered its requests from 1; version
+/// 2 numbers them from LONG + 1, so a request of version 1 is never read
+/// as one of 2 - it is answered OldProtocol, and nothing else is done.
 ///
 /// `number` is an offset, a length or an index, depending on `op`. Each
 /// request carries a channel end for its reply as its one handle, so a
 /// client waiting for an answer from a service that crashed hears
 /// PeerClosed - the reply end died with the service - and does not wait
 /// forever.
-pub mod protocol {
-    pub const MESSAGE_MAX: usize = abi::MESSAGE_MAX as usize;
 ```
 
 **A reply channel per request.** Each request brings, as its handle, the sending end of a fresh channel. The client waits on the other end. Replies cannot cross between clients, and if `fs` dies before answering, that end dies with it and the client hears `PeerClosed` instead of waiting forever (entry 013).
 
 **One store trait, several stores.** The service is generic over a trait, `Store`. Each method is one request's worth of work, and "a refused request must change nothing":
 
-`fileserver/src/lib.rs:758-771`
+`fileserver/src/lib.rs:794-807`
 
 ```rust
 /// Wherever files are kept. Each method is one request's worth of work;
@@ -1319,7 +1322,7 @@ It stops short because a bank can see your face. A channel request carries no id
 
 The kernel knows nothing about files, so it cannot tell a "read" message from a "remove" message. Entry 022 weighed three options: the client says "I am read-only" (useless; a cheat leaves it out), the service keeps a table of clients (channels are anonymous on purpose), or **a different channel for each kind of access**. The third was chosen. `fs` listens on two request channels; requests on the second may only read.
 
-The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1136-1162`, shown in full:
+The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1181-1207`, shown in full:
 
 ```rust
 pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &Request, out: &mut [u8], hidden: Option<(&str, usize)>) -> Result<usize, Status> {
@@ -1659,7 +1662,7 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
 
 The service checks everything before touching the store, inside a closure called at once so that `?` can be used for every early refusal:
 
-`fileserver/src/lib.rs:973-986`
+`fileserver/src/lib.rs:1009-1022`
 
 ```rust
     let written = (|| {
@@ -3139,6 +3142,7 @@ A notebook's index: one page of entries is enough for a thin notebook. A thick o
 
 Entry NNN (`names255-1`) added version 17.
 - **Names of up to 255 bytes.** An entry of a version-8 directory block takes up to five 64-byte slots: 40 bytes of name in the first, then 60 in each slot after. A name of up to 64 bytes is written byte for byte as before, so only a longer name raises the volume.
+- **Programs reach them** since entry NNN (`names255-2`): the file protocol's version 2 sends a path's length in two bytes, takes names of 255 bytes (`COMPONENT_MAX`) and paths of 4095 (`NAME_MAX`, one less than C's `PATH_MAX`, 4 KiB). libc's `NAME_MAX`, `PATH_MAX` and `pathconf` are read from those constants. Version 2's requests are numbered from 65, so a program built for version 1 is answered `OldProtocol` and its request is never misread.
 - **A free map of two levels.** A map of more chunks than its index names (past about 32 GiB) has the magic "JAM9". Each pointer in its index names a group block of 341 chunk pointers. That reaches about 10.6 TiB. A commit writes again only the groups whose chunks moved.
 - **A features word.** Version 16 meant "every metadata block has a copy" (section 10.34). From 17 on, copies are a bit in the superblock's spare word, so a volume can have long names without paying for copies.
 - **`Volume::resize`** changes the block count in one commit, the tree unchanged. Growing needs the device to have the blocks. Shrinking needs every block past the new end free; otherwise it fails with how many are in use, changing nothing. Copies are placed by the volume's size (`copy_of`), so a volume with them has them dropped, resized, and made again at their new places.
@@ -3170,11 +3174,12 @@ Entry NNN (`names255-1`) added version 17.
 
 ### See it work
 
-On the host: `tfstool put v.img "$(printf 'L%.0s' {1..255})" file` raises the volume to 17. `tfstool grow v.img 10000` and `tfstool shrink v.img 5000` change its size; `tfstool fsck v.img` is clean after each. `cargo test` in `taajfs/` grows a sparse volume past 32 GiB, cuts the power at every write of a resize, and fills a hashed directory with names of 255 bytes.
+On the host: `tfstool put v.img "$(printf 'L%.0s' {1..255})" file` raises the volume to 17. `tfstool grow v.img 10000` and `tfstool shrink v.img 5000` change its size; `tfstool fsck v.img` is clean after each. `cargo test` in `taajfs/` grows a sparse volume past 32 GiB, cuts the power at every write of a resize, and fills a hashed directory with names of 255 bytes. On TheTaaJ, `make longnames64-test` makes, lists, renames and removes names of 255 bytes through libc and the shell, and reads the disk back on the host.
 
 ### Read more
 
 - Entry NNN, names255-1: Names of 255 bytes, a free map of two levels, and resizing, version 17 ([the journal's list](../docs/journal/README.md))
+- Entry NNN, names255-2: the file protocol's version 2, names of 255 bytes for programs ([the journal's list](../docs/journal/README.md))
 
 ---
 

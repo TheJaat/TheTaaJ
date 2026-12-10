@@ -2196,7 +2196,7 @@ audit 1 Answer reply status:u8 text:text
 
 (these are the file's first five lines). `make idl` adds the layouts of each new version. `make idl-check` fails if the generated code is not what `idl/` says, if a layout in the lock changed while its protocol's version stayed, or if a C header does not compile. The comparison:
 
-`tools/idl/src/lib.rs:524-543`
+`tools/idl/src/lib.rs:528-547`
 ```rust
 /// What `lock` (the released layouts) says against `protocol`: each
 /// message whose layout changed while the version stayed. Empty if none.
