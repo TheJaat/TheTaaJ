@@ -535,6 +535,61 @@ fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) 
     })
 }
 
+/// What one `hibernate ... --keyring` run is given (hibernate-key-1).
+struct Hibernation {
+    /// keyring.hibernate's sending end: init's alone - no service file
+    /// names it and the registry never has it. Not handed over itself:
+    /// `start` hands over a duplicate, moved into the child at spawn,
+    /// so init holds no copy of what the run was given (and closes the
+    /// duplicate itself if the spawn fails).
+    keyring: Handle,
+    files: Handle,
+    system: Handle,
+    services: Handle,
+}
+
+/// How long a hibernate run may take: writing a machine's memory out
+/// is seconds; anything near this is stuck, and init goes on without it.
+const HIBERNATE_SECONDS: u64 = 300;
+
+/// Starts `hibernate WHAT --keyring` (hibernate-key-1) and waits for it,
+/// at most HIBERNATE_SECONDS: its exit code, or None if it could not be
+/// started or did not end in time (then it is killed). The program is
+/// the kernel's built-in one - the launcher starts programs by name from
+/// the kernel image, never from a file - so what gets the keyring's
+/// channel is the system's own, not one a user could replace. Startup
+/// handles, in this order (hibernate.rs's `keyring_run`): the arguments,
+/// keyring.hibernate, the files, system.debug, init.services. No
+/// registry channel and no screen.
+fn hibernate_by_keyring(launcher: Handle, handed: &Hibernation, what: &[u8]) -> Option<i64> {
+    let (arguments_tx, arguments_rx) = taaj::channel_create().ok()?;
+    let mut line = [0u8; 32];
+    let tail = b"\0--keyring\0";
+    line[..what.len()].copy_from_slice(what);
+    line[what.len()..what.len() + tail.len()].copy_from_slice(tail);
+    let _ = taaj::send(arguments_tx, &line[..what.len() + tail.len()], &[]);
+    let _ = taaj::close(arguments_tx);
+    let grants = [(arguments_rx, RECEIVE), (handed.keyring, SEND), (handed.files, SEND), (handed.system, abi::rights::ALL), (handed.services, SEND)];
+    let started = start(launcher, "hibernate", &grants, abi::startup::ARGUMENTS);
+    let _ = taaj::close(arguments_rx);
+    let process = match started {
+        Ok(process) => process,
+        Err(error) => {
+            println!("[init] could not start hibernate: {error:?}");
+            return None;
+        }
+    };
+    let ended = matches!(taaj::object_wait_until(&[process], taaj::ticks() + HIBERNATE_SECONDS * TICKS_PER_SECOND), Ok(Some(_)));
+    let code = if ended {
+        taaj::wait_any(&[process]).ok().map(|(_, code)| code)
+    } else {
+        let _ = taaj::kill(process);
+        None
+    };
+    let _ = taaj::close(process);
+    code
+}
+
 /// Starts `kernels good a|b` (K132), once: its arguments on a channel of
 /// their own, as the shell gives a program its command line, and its
 /// namespace - the system disk, "boot.disk", only.
@@ -1096,7 +1151,7 @@ fn main() -> i64 {
     // service file can ask for it, and the registry never has it. Init
     // alone holds it, and hands a copy to the one `hibernate` run it
     // starts (hibernate-key-1).
-    let Ok((keyring_hibernate_in, _keyring_hibernate_out)) = keeper.pair("keyring.hibernate.in") else { return 2 };
+    let Ok((keyring_hibernate_in, keyring_hibernate_out)) = keeper.pair("keyring.hibernate.in") else { return 2 };
     AUDIT.store(audit_out, core::sync::atomic::Ordering::Relaxed);
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
@@ -1921,12 +1976,22 @@ fn main() -> i64 {
                 println!("[init] woke from S3: {restarted}");
                 continue;
             }
-            // The lid asks to hibernate (suspend-1). `hibernate image`
-            // seals the image with a passphrase, and nobody is there to
-            // type one: until the user decides where it comes from
-            // (suspend-1's journal), said and not done.
+            // The lid asks to hibernate (suspend-1). Nobody is there to
+            // type a passphrase, so the image is sealed with the
+            // keyring's key (hibernate-key-1): `hibernate image
+            // --keyring`, given keyring.hibernate. Written, the machine
+            // is switched off as `poweroff` would; not written (the
+            // ring locked, not a test disk, a write failed), it stays on.
             if matches!(got, Ok((1, _)) if said[0] == abi::power::HIBERNATE) {
-                println!("[init] the lid asks to hibernate: hibernate needs a passphrase, and none is kept for the lid yet - nothing done");
+                let handed = Hibernation { keyring: keyring_hibernate_out, files: files_out, system: system_debug, services: services_out };
+                match hibernate_by_keyring(launcher, &handed, b"image") {
+                    Some(0) => {
+                        println!("[init] the lid asks to hibernate: the image is written - switching off");
+                        shut_down(&mut services, abi::power::OFF, power_ask);
+                    }
+                    Some(code) => println!("[init] the lid asks to hibernate: hibernate ended with code {code} - no image, staying on"),
+                    None => println!("[init] the lid asks to hibernate: hibernate could not be started or did not end in time - staying on"),
+                }
                 continue;
             }
             let pressed = matches!(got, Ok((1, _)) if said[0] == abi::power::BUTTON);

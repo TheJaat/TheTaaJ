@@ -9,6 +9,10 @@
 //!   hibernate check PASSPHRASE   var/hibernate read back: its header,
 //!                                every page's seal, the frames in order
 //!
+//!   hibernate image --keyring    as `image`, sealed with the keyring's
+//!   hibernate resume --keyring   key instead (hibernate-key-1): only as
+//!                                init starts it (see `Given`)
+//!
 //! The image is sealed as K183's swap is - ChaCha20-Poly1305, the
 //! audited library - but with a key made from the passphrase
 //! (Argon2id, a fresh salt each image), since it must open again after
@@ -70,31 +74,130 @@ fn key(passphrase: &str, header: &Header) -> Option<Key> {
 }
 
 fn usage() -> i64 {
-    eprintln!("usage: hibernate image PASSPHRASE | hibernate check PASSPHRASE | hibernate resume PASSPHRASE");
+    eprintln!("usage: hibernate image PASSPHRASE | hibernate check PASSPHRASE | hibernate resume PASSPHRASE | hibernate image --keyring | hibernate resume --keyring");
     2
+}
+
+/// Where the image's key comes from.
+enum Secret<'a> {
+    Passphrase(&'a str),
+    /// keyd's answer on keyring.hibernate (keyd-hibernate-1).
+    Keyring(taaj::Handle),
+}
+
+/// What this run was given: the files, the system's handle with DEBUG,
+/// init's services channel (to restart the drivers after a resume).
+struct Given {
+    files: taaj::files::Files,
+    system: Option<taaj::Handle>,
+    init_services: Option<taaj::Handle>,
+}
+
+/// The keyring run's startup handles, in init's order (hibernate-key-1):
+/// 0 the arguments, then these.
+const KEYRING_HANDLE: u64 = 1;
+const FILES_HANDLE: u64 = 2;
+const SYSTEM_HANDLE: u64 = 3;
+const SERVICES_HANDLE: u64 = 4;
+
+/// The keyring run's handles. The gate is init's: only init holds the
+/// sending end of keyring.hibernate (no name in any service file, never
+/// in the registry), and it hands a copy to the one run it starts - so
+/// a keyring channel here can only have come from init. As a cross-check
+/// on top, a run with a registry channel (every run the shell starts has
+/// one; init's has none) is refused too. None: "no keyring handle" - and
+/// never a passphrase asked for instead.
+fn keyring_run() -> Option<(taaj::Handle, Given)> {
+    if taaj::services().is_some() {
+        return None;
+    }
+    let keyring = taaj::startup_handle(KEYRING_HANDLE)?;
+    let files = taaj::files::Files::new(taaj::startup_handle(FILES_HANDLE)?);
+    let given = Given { files, system: taaj::startup_handle(SYSTEM_HANDLE), init_services: taaj::startup_handle(SERVICES_HANDLE) };
+    Some((keyring, given))
 }
 
 fn main() -> i64 {
     let arguments = taaj::arguments();
-    let (Some(what), Some(passphrase), None) = (arguments.first(), arguments.get(1), arguments.get(2)) else { return usage() };
-    let Some(files) = taaj::file_service() else {
-        eprintln!("hibernate: this program was not given the files");
-        return 2;
+    let (Some(what), Some(how), None) = (arguments.first(), arguments.get(1), arguments.get(2)) else { return usage() };
+    let (secret, given) = if how == "--keyring" {
+        match keyring_run() {
+            Some((keyring, given)) => (Secret::Keyring(keyring), given),
+            None => {
+                println!("hibernate: no keyring handle - `--keyring` is only for the run init starts; nothing done");
+                return 2;
+            }
+        }
+    } else {
+        let Some(files) = taaj::file_service() else {
+            eprintln!("hibernate: this program was not given the files");
+            return 2;
+        };
+        let services = taaj::services();
+        let system = services.as_ref().and_then(|services| services.lookup("system.debug").ok());
+        let init_services = services.as_ref().and_then(|services| services.lookup("init.services").ok());
+        (Secret::Passphrase(how), Given { files, system, init_services })
     };
+    let files = &given.files;
     if files.size(MARK).is_err() {
         eprintln!("hibernate: this is not a test disk (no {MARK} on it): nothing written - hibernation is tried on test disks only, for now");
         return 3;
     }
-    match what.as_str() {
-        "image" => image(&files, passphrase),
-        "check" => check(&files, passphrase),
-        "resume" => resume(&files, passphrase),
+    match (what.as_str(), &secret) {
+        ("image", _) => image(&given, &secret),
+        ("check", Secret::Passphrase(_)) => check(files, &secret),
+        ("resume", _) => resume(&given, &secret),
         _ => usage(),
     }
 }
 
-fn image(files: &taaj::files::Files, passphrase: &str) -> i64 {
-    let Some(system) = taaj::services().and_then(|services| services.lookup("system.debug").ok()) else {
+/// The image's key, from keyd: its answer to Hibernate for the header's
+/// salt (keyd-hibernate-1). The answer channel is closed after, and the
+/// answer's bytes wiped; K is said nowhere.
+fn keyring_key(keyring: taaj::Handle, header: &Header) -> Result<Key, &'static str> {
+    use protocols::keyring as protocol;
+    let mut request = [0u8; 2 + 16];
+    let length = protocol::Hibernate { salt: &header.salt }.encode(&mut request).ok_or("the request does not fit")?;
+    let (answer, theirs) = taaj::channel_create().map_err(|_| "no channel for keyd's answer")?;
+    if taaj::send(keyring, &request[..length], &[theirs]).is_err() {
+        let _ = taaj::close(answer);
+        return Err("keyd cannot be asked (keyring.hibernate)");
+    }
+    let mut reply = [0u8; 64];
+    let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 3000);
+    let _ = taaj::close(answer);
+    let result = match got {
+        Ok((33, _)) if reply[0] == 0 => {
+            let mut key = Key([0; 32]);
+            key.0.copy_from_slice(&reply[1..33]);
+            Ok(key)
+        }
+        Ok((n, _)) if n >= 1 && reply[0] == 9 => Err("the keyring is locked"),
+        Ok(_) => Err("keyd refused"),
+        Err(_) => Err("keyd did not answer"),
+    };
+    crypto::ct::wipe(&mut reply);
+    result
+}
+
+/// The key for `header`, from where `secret` says.
+fn key_for(secret: &Secret, header: &Header) -> Result<Key, &'static str> {
+    match *secret {
+        Secret::Passphrase(passphrase) => key(passphrase, header).ok_or("the key could not be made"),
+        Secret::Keyring(keyring) => keyring_key(keyring, header),
+    }
+}
+
+fn source(secret: &Secret) -> hibernate::Source {
+    match secret {
+        Secret::Passphrase(_) => hibernate::Source::Passphrase,
+        Secret::Keyring(_) => hibernate::Source::Keyring,
+    }
+}
+
+fn image(given: &Given, secret: &Secret) -> i64 {
+    let files = &given.files;
+    let Some(system) = given.system else {
         eprintln!("hibernate: this program was not given the system's handle with DEBUG (system.debug)");
         return 2;
     };
@@ -104,7 +207,7 @@ fn image(files: &taaj::files::Files, passphrase: &str) -> i64 {
         // and every other, goes on from here (power-4).
         Ok(abi::hibernate::RESUMED) => {
             println!("hibernate: resumed - this machine is back where it was when the image was made");
-            return restart_drivers();
+            return restart_drivers(given.init_services);
         }
         Ok(handle) => handle,
         Err(abi::Error::AccessDenied) if taaj::system_info(system).is_ok_and(|i| i.cpus > 1) => {
@@ -133,12 +236,17 @@ fn image(files: &taaj::files::Files, passphrase: &str) -> i64 {
         eprintln!("hibernate: no random numbers for the salt");
         return 1;
     }
-    let header = Header { salt, memory_kib: MEMORY_KIB, passes: PASSES, count, frames, source: hibernate::Source::Passphrase };
+    let header = Header { salt, memory_kib: MEMORY_KIB, passes: PASSES, count, frames, source: source(secret) };
     let mut resume = [0u64; hibernate::RESUME_WORDS];
     resume.copy_from_slice(&words[6..6 + hibernate::RESUME_WORDS]);
-    let Some(key) = key(passphrase, &header) else {
-        eprintln!("hibernate: the key could not be made");
-        return 1;
+    // K, for this function only: wiped when `key` is dropped at its end
+    // (Key's Drop: volatile writes).
+    let key = match key_for(secret, &header) {
+        Ok(key) => key,
+        Err(why) => {
+            eprintln!("hibernate: no key for the image: {why}");
+            return 1;
+        }
     };
     let _ = files.make_directory("var");
     if files.write(FILE, &header.encode_resume(&key, &resume)).is_err() {
@@ -181,7 +289,7 @@ fn image(files: &taaj::files::Files, passphrase: &str) -> i64 {
 
 /// The image's header read, its key made and checked, its length
 /// checked: (header, key, the header's bytes), or the exit status.
-fn open(files: &taaj::files::Files, passphrase: &str) -> Result<(Header, Key, alloc::vec::Vec<u8>), i64> {
+fn open(files: &taaj::files::Files, secret: &Secret) -> Result<(Header, Key, alloc::vec::Vec<u8>), i64> {
     let mut first = alloc::vec::Vec::new();
     let _ = files.read_from(FILE, 0, |piece| first.extend_from_slice(piece));
     let Some(header) = Header::peek(&first) else {
@@ -189,14 +297,23 @@ fn open(files: &taaj::files::Files, passphrase: &str) -> Result<(Header, Key, al
         return Err(1);
     };
     // A keyring image (version 3, hibernate-key-1) is never opened with
-    // a passphrase: no downgrade.
-    if !header.opens_with(hibernate::Source::Passphrase) {
-        println!("hibernate: /{FILE} is sealed with the keyring's key, not a passphrase - it opens only after login");
+    // a passphrase, nor a passphrase's with the keyring: no downgrade.
+    if !header.opens_with(source(secret)) {
+        match secret {
+            Secret::Passphrase(_) => println!("hibernate: /{FILE} is sealed with the keyring's key, not a passphrase - it opens only after login"),
+            Secret::Keyring(_) => println!("hibernate: /{FILE} is sealed with a passphrase, not the keyring's key - left alone"),
+        }
         return Err(1);
     }
-    let Some(key) = key(passphrase, &header) else { return Err(1) };
+    let key = match key_for(secret, &header) {
+        Ok(key) => key,
+        Err(why) => {
+            println!("hibernate: no key for /{FILE}: {why}");
+            return Err(1);
+        }
+    };
     if !header.verify(&first, &key) {
-        println!("hibernate: /{FILE}: the passphrase is not the image's, or its header was changed");
+        println!("hibernate: /{FILE}: the key is not the image's (a wrong passphrase, or another ring), or its header was changed");
         return Err(1);
     }
     if files.size(FILE).ok() != Some(header.file_bytes()) {
@@ -225,8 +342,8 @@ fn read_record(files: &taaj::files::Files, i: u64, record: &mut [u8; RECORD]) ->
     true
 }
 
-fn check(files: &taaj::files::Files, passphrase: &str) -> i64 {
-    let (header, key, _) = match open(files, passphrase) {
+fn check(files: &taaj::files::Files, secret: &Secret) -> i64 {
+    let (header, key, _) = match open(files, secret) {
         Ok(opened) => opened,
         Err(status) => return status,
     };
@@ -253,8 +370,9 @@ fn check(files: &taaj::files::Files, passphrase: &str) -> i64 {
 /// kernel's snapshot was, and handed to HIBERNATE_RESTORE - which
 /// replaces this boot's memory with it and does not come back. One CPU
 /// only, as the image was made with.
-fn resume(files: &taaj::files::Files, passphrase: &str) -> i64 {
-    let Some(system) = taaj::services().and_then(|services| services.lookup("system.debug").ok()) else {
+fn resume(given: &Given, secret: &Secret) -> i64 {
+    let files = &given.files;
+    let Some(system) = given.system else {
         eprintln!("hibernate: this program was not given the system's handle with DEBUG (system.debug)");
         return 2;
     };
@@ -262,7 +380,7 @@ fn resume(files: &taaj::files::Files, passphrase: &str) -> i64 {
         println!("hibernate: more than one CPU runs - an image is resumed with one, as it was made: nothing done");
         return 1;
     }
-    let (header, key, first) = match open(files, passphrase) {
+    let (header, key, first) = match open(files, secret) {
         Ok(opened) => opened,
         Err(status) => return status,
     };
@@ -329,8 +447,8 @@ fn resume(files: &taaj::files::Files, passphrase: &str) -> i64 {
 /// After a resume (power-5): the devices were set up again by the boot
 /// that restored, their DMA stopped - init restarts their drivers and
 /// what uses them ("resumed", on init.services).
-fn restart_drivers() -> i64 {
-    let Some(services) = taaj::services().and_then(|s| s.lookup("init.services").ok()) else {
+fn restart_drivers(init_services: Option<taaj::Handle>) -> i64 {
+    let Some(services) = init_services else {
         println!("hibernate: not given init.services - the drivers were not restarted");
         return 1;
     };
