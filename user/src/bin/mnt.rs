@@ -2,7 +2,18 @@
 //! besides the system's, for /mnt. A disk that is one FAT volume
 //! throughout (as sticks and SD cards are made), or a FAT partition on
 //! it (MBR's or GPT's), through the file protocol every file service
-//! speaks (J61), on `fileserver`'s FatStore (J68).
+//! speaks (J61), on `fileserver`'s FatStore (J68) - or an exFAT volume,
+//! as sticks and cards of more than 32 GiB come, on its ExFatStore
+//! (J119). The volume's boot sector says which. An exFAT volume is read
+//! only when the disk is (a stick's lock switch), or when its dirty flag
+//! was set when it was mounted (cut off while it was written): it says
+//! so, and why. Or Linux's ext4 (or ext2, or ext3), read only, on its
+//! Ext4Store: a whole disk, or a Linux partition (MBR type 0x83, or GPT's
+//! Linux filesystem type), told by its superblock's magic number. Or
+//! Windows' NTFS, read only, on its NtfsStore: told by its boot sector's
+//! name ("NTFS    "), in a partition of the type it shares with exFAT
+//! (0x07) or GPT's basic data. One Windows left hibernated, or with its
+//! log not clean, is not mounted, and mnt says why.
 //!
 //! Its startup handles are fs's:
 //!
@@ -13,7 +24,8 @@
 //!   3, 4  its record of the requests it died serving, and where it
 //!      leaves its clients' channels (K148, K146), as fs's
 //!
-//! The first of those disks with a FAT volume is mounted. With none it
+//! The first of those disks with a FAT, exFAT, ext4 or NTFS volume is
+//! mounted. With none it
 //! serves an empty directory that cannot be changed, so that /mnt is
 //! there and says so.
 //!
@@ -28,7 +40,7 @@ extern crate alloc;
 
 use fat::{DeviceError, Sectors};
 use fileserver::protocol::{Kind, Status};
-use fileserver::{FatStore, Store};
+use fileserver::{ExFatStore, Ext4Store, FatStore, NtfsStore, Store};
 use taaj::disk::{Disk, Window};
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Handle};
@@ -157,29 +169,79 @@ impl Store for Nothing {
     }
 }
 
-/// The FAT volume on disk `name`, if there is one.
-fn mount(name: &str, disk: Handle) -> Option<FatStore<DiskSectors>> {
-    let disk = Disk::new(disk);
-    let sectors = match disk.info() {
-        Ok((sectors, false)) => sectors,
-        Ok((_, true)) => {
-            println!("[mnt] {name} is read-only: not mounted");
-            return None;
+/// What was mounted: FAT, read and written, or exFAT, read only.
+enum Volume {
+    Fat(FatStore<DiskSectors>),
+    ExFat(ExFatStore<DiskSectors>),
+    Ext4(Ext4Store<DiskSectors>),
+    Ntfs(NtfsStore<DiskSectors>),
+}
+
+/// The ntfs crate reads bytes too: as the ext4 crate's.
+impl ntfs::Device for DiskSectors {
+    fn size(&self) -> u64 {
+        self.sectors * SECTOR as u64
+    }
+
+    fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<(), ntfs::DeviceError> {
+        ext4::Device::read(self, offset, out).map_err(|e| ntfs::DeviceError(e.0))
+    }
+}
+
+/// Whether a boot sector is NTFS's: its name at bytes 3 to 10.
+fn is_ntfs(boot: &[u8]) -> bool {
+    &boot[3..11] == b"NTFS    "
+}
+
+/// The ext4 crate reads bytes, from anywhere: the sectors they are in,
+/// read whole.
+impl ext4::Device for DiskSectors {
+    fn size(&self) -> u64 {
+        self.sectors * SECTOR as u64
+    }
+
+    fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<(), ext4::DeviceError> {
+        let first = offset / SECTOR as u64;
+        let skip = (offset % SECTOR as u64) as usize;
+        let count = (skip + out.len()).div_ceil(SECTOR);
+        if skip == 0 && out.len() % SECTOR == 0 {
+            return Sectors::read(self, first, out).map_err(|_| ext4::DeviceError("disk read"));
         }
+        let mut whole = alloc::vec![0u8; count * SECTOR];
+        Sectors::read(self, first, &mut whole).map_err(|_| ext4::DeviceError("disk read"))?;
+        out.copy_from_slice(&whole[skip..skip + out.len()]);
+        Ok(())
+    }
+}
+
+/// Whether the 512 bytes at byte 1024 of a volume - the first half of an
+/// ext2/3/4 superblock - hold its magic number.
+fn is_ext4(superblock: &[u8; SECTOR]) -> bool {
+    superblock[0x38] == 0x53 && superblock[0x39] == 0xEF
+}
+
+/// The FAT or exFAT volume on disk `name`, if there is one.
+fn mount(name: &str, disk: Handle) -> Option<Volume> {
+    let disk = Disk::new(disk);
+    let (sectors, read_only) = match disk.info() {
+        Ok(info) => info,
         // No such disk: its channel is closed (init's way of saying so).
         Err(_) => return None,
     };
-    // A disk that is one FAT volume throughout (as many sticks are made)
-    // has its boot sector at sector 0; else a FAT partition, if any.
+    // A disk that is one volume throughout (as many sticks are made) has
+    // its boot sector at sector 0; else a FAT or exFAT partition, if any.
     let mut sector0 = [0u8; SECTOR];
     if disk.read(0, &mut sector0).is_err() {
         println!("[mnt] cannot read {name}: not mounted");
         return None;
     }
-    let (start, count) = if fat::boot::layout(&sector0, sectors).is_ok() {
+    let mut sector2 = [0u8; SECTOR];
+    let whole_ext4 = sectors > 2 && disk.read(2, &mut sector2).is_ok() && is_ext4(&sector2);
+    let (start, count) = if fat::boot::layout(&sector0, sectors).is_ok() || fat::exfat::is_exfat(&sector0) || is_ntfs(&sector0) || whole_ext4 {
         (0, sectors)
     } else {
-        match taajfs::partition::find_fat(sectors, &mut |lba, out| disk.read(lba, out).is_ok()) {
+        let fat = taajfs::partition::find_fat(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
+        match fat.or_else(|| taajfs::partition::find_linux(sectors, &mut |lba, out| disk.read(lba, out).is_ok())) {
             Some(found) => found,
             None => return None,
         }
@@ -196,7 +258,77 @@ fn mount(name: &str, disk: Handle) -> Option<FatStore<DiskSectors>> {
         println!("[mnt] cannot read {name}: not mounted");
         return None;
     }
-    match FatStore::mount(DiskSectors { disk, window, start, sectors: count, boot }) {
+    let device = DiskSectors { disk, window, start, sectors: count, boot };
+    if fat::exfat::is_exfat(&boot) {
+        return match ExFatStore::mount(device, !read_only) {
+            Ok(mut store) => {
+                store.set_clock(taaj::realtime_ns);
+                println!(
+                    "[mnt] ready: {name}'s exFAT at sectors {start} to {}, {} of {} KiB free, at /mnt",
+                    start + count - 1,
+                    store.free_bytes() / 1024,
+                    store.total_bytes() / 1024
+                );
+                if let Some(why) = store.read_only_because() {
+                    println!("[mnt] {name}'s exFAT volume is read only: {why}");
+                }
+                Some(Volume::ExFat(store))
+            }
+            Err(error) => {
+                println!("[mnt] {name}, sectors {start} to {}: {error}: not mounted", start + count - 1);
+                None
+            }
+        };
+    }
+    if is_ntfs(&boot) {
+        return match NtfsStore::mount(device) {
+            Ok(mut store) => {
+                println!(
+                    "[mnt] ready: {name}'s NTFS at sectors {start} to {}, {} of {} KiB free, at /mnt, read only",
+                    start + count - 1,
+                    store.free_bytes() / 1024,
+                    store.total_bytes() / 1024
+                );
+                if store.dirty() {
+                    println!("[mnt] {name}'s NTFS volume is marked dirty: Windows wants chkdsk run on it");
+                }
+                Some(Volume::Ntfs(store))
+            }
+            Err(error) => {
+                println!("[mnt] {name}, sectors {start} to {}: {error}: not mounted", start + count - 1);
+                None
+            }
+        };
+    }
+    let mut superblock = [0u8; SECTOR];
+    if count > 2 && device.disk.read(start + 2, &mut superblock).is_ok() && is_ext4(&superblock) {
+        return match Ext4Store::mount(device) {
+            Ok(store) => {
+                println!(
+                    "[mnt] ready: {name}'s ext4 at sectors {start} to {}, {} of {} KiB free, at /mnt, read only",
+                    start + count - 1,
+                    store.free_bytes() / 1024,
+                    store.total_bytes() / 1024
+                );
+                if !store.clean() {
+                    println!("[mnt] {name}'s ext4 volume was not unmounted cleanly (its journal needs nothing replayed): what it holds may be partly written");
+                }
+                if store.has_errors() {
+                    println!("[mnt] {name}'s ext4 volume has errors Linux found and e2fsck has not mended");
+                }
+                Some(Volume::Ext4(store))
+            }
+            Err(error) => {
+                println!("[mnt] {name}, sectors {start} to {}: {error}: not mounted", start + count - 1);
+                None
+            }
+        };
+    }
+    if read_only {
+        println!("[mnt] {name} is read-only: not mounted (FAT is mounted only to be written)");
+        return None;
+    }
+    match FatStore::mount(device) {
         Ok(mut store) => {
             store.set_clock(taaj::realtime_ns);
             println!(
@@ -206,7 +338,7 @@ fn mount(name: &str, disk: Handle) -> Option<FatStore<DiskSectors>> {
                 store.free_bytes() / 1024,
                 store.total_bytes() / 1024
             );
-            Some(store)
+            Some(Volume::Fat(store))
         }
         Err(error) => {
             println!("[mnt] {name}, sectors {start} to {}: {error}: not mounted", start + count - 1);
@@ -241,9 +373,12 @@ fn main() -> i64 {
         }
     }
     match store {
-        Some(mut store) => serve::serve("mnt", &mut store, requests, look),
+        Some(Volume::Fat(mut store)) => serve::serve("mnt", &mut store, requests, look),
+        Some(Volume::ExFat(mut store)) => serve::serve("mnt", &mut store, requests, look),
+        Some(Volume::Ext4(mut store)) => serve::serve("mnt", &mut store, requests, look),
+        Some(Volume::Ntfs(mut store)) => serve::serve("mnt", &mut store, requests, look),
         None => {
-            println!("[mnt] no FAT volume on another disk: /mnt is empty");
+            println!("[mnt] no FAT, exFAT, ext4 or NTFS volume on another disk: /mnt is empty");
             serve::serve("mnt", &mut Nothing, requests, look)
         }
     }

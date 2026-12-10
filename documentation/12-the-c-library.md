@@ -148,7 +148,7 @@ crt0 is the stage manager before a play. The actor (`main`) walks on stage expec
 
 TheTaaJ's `_start` is not assembly. It is an ordinary Rust function with the C calling convention, because the kernel enters a program as if calling a function with two arguments: the number of **startup handles** the program was given, and the parent's **startup flags** (chapter 06). On x86_64 those arrive in `rdi` and `rsi`; on AArch64 in `x0` and `x1`.
 
-`libc/src/lib.rs:230-266`
+`libc/src/lib.rs:231-267`
 ```rust
 #[no_mangle]
 pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
@@ -191,7 +191,7 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
 
 and, after the environment is turned into `environ`:
 
-`libc/src/lib.rs:285-294`
+`libc/src/lib.rs:286-295`
 ```rust
     // SAFETY: a C function taking and returning nothing; what it calls
     // is the program's own code, compiled to be called exactly here.
@@ -223,7 +223,7 @@ The translation `_start` performs is between two ideas of "a program's arguments
 
 `main` itself is declared in Rust and defined in C, in an `extern "C"` block. Such a block is a *declaration*: "a function with this name and shape exists somewhere; the linker will find it". The same block declares the C half's functions that `_start` and `exit` call:
 
-`libc/src/lib.rs:137-156`
+`libc/src/lib.rs:138-157`
 ```rust
 extern "C" {
     /// The C program's own `main`. Declared here, defined there: the
@@ -249,7 +249,7 @@ extern "C" {
 
 At the other end, `exit` and `_exit` differ in one thing: whether buffered output is written out.
 
-`libc/src/lib.rs:303-321`
+`libc/src/lib.rs:304-322`
 ```rust
 #[no_mangle]
 pub extern "C" fn exit(code: c_int) -> ! {
@@ -457,7 +457,7 @@ A shop has a counter where it hands out what customers bought, and a separate co
 
 A program on TheTaaJ receives its streams as **startup handles**, with a bit in the startup flags for each one it got (chapter 06). Entry 037 added one constant, `STDERR`, bit 5. The shell offers standard error as a copy of its own handle on the display, whatever the line typed did with standard output. In the C library, descriptor 2 is just an entry in the descriptor table whose `write` goes to the runtime's `write_error`:
 
-`libc/src/descriptors.rs:564-566`
+`libc/src/descriptors.rs:569-571`
 ```rust
     match open {
         Open::Output => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
@@ -1208,7 +1208,7 @@ The table starts with 0, 1 and 2 as ordinary entries, which is why `write(1, ...
 
 `lseek` shows best that the offset is just a number someone has to hold:
 
-`libc/src/descriptors.rs:781-810`
+`libc/src/descriptors.rs:786-815`
 ```rust
 pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
     let file = match with(|state| state.entry(fd)) {

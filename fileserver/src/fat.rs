@@ -47,6 +47,7 @@ fn status(error: Error) -> Status {
         Error::TooBig => Status::TooBig,
         Error::Name => Status::BadName,
         Error::IntoItself => Status::IntoItself,
+        Error::ReadOnly => Status::ReadOnly,
         Error::Device(_) | Error::Corrupt(_) | Error::NotFat(_) => Status::DiskError,
     }
 }
@@ -109,7 +110,10 @@ impl<D: Sectors> Store for FatStore<D> {
     fn list(&mut self, directory: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
         let mut entries = self.volume.list(check_directory(directory)?).map_err(status)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        for entry in entries.iter().skip(from) {
+        // A name of up to 255 UTF-16 units can be longer than 255 bytes
+        // in UTF-8 (J118): no request can name it, and a listing's entry
+        // could not hold it. Left out - before `from` counts.
+        for entry in entries.iter().filter(|e| e.name.len() <= protocol::COMPONENT_MAX).skip(from) {
             let kind = if entry.directory { Kind::Directory } else { Kind::File };
             if !each(&entry.name, kind, u64::from(entry.size)) {
                 break;

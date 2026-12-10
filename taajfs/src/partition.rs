@@ -135,21 +135,38 @@ pub fn find_esp(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) 
 }
 
 /// The MBR types a FAT partition may have: FAT12, FAT16 (small and
-/// big), FAT32 (by CHS and by LBA), FAT16 by LBA, and EFI's system
-/// partition in an MBR.
-pub const FAT_TYPES: [u8; 7] = [0x01, 0x04, 0x06, 0x0B, 0x0C, 0x0E, ESP_TYPE];
+/// big), FAT32 (by CHS and by LBA), FAT16 by LBA, EFI's system
+/// partition in an MBR - and exFAT's (J119), 0x07, which it shares with
+/// NTFS: the caller tells them apart by the boot sector.
+pub const FAT_TYPES: [u8; 8] = [0x01, 0x04, 0x06, 0x0B, 0x0C, 0x0E, ESP_TYPE, EXFAT_TYPE];
+
+/// The MBR type of an exFAT partition (and of NTFS's, and once HPFS's).
+pub const EXFAT_TYPE: u8 = 0x07;
 
 /// GPT's "basic data" partition, EBD0A0A2-B9E5-4433-87C0-68B6B72699C7:
 /// what Windows and most tools give a FAT (or NTFS, or exFAT) partition.
 pub const BASIC_DATA_GUID: [u8; 16] = [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7];
 
-/// Where the first FAT partition is (J67): of an MBR type of FAT_TYPES,
-/// or GPT's EFI system or basic data type - which may hold something
-/// else; the caller looks at its boot sector. None if there is none (a
+/// Where the first FAT or exFAT partition is (J67, J119): of an MBR
+/// type of FAT_TYPES, or GPT's EFI system or basic data type - which
+/// may hold something else; the caller looks at its boot sector. None if there is none (a
 /// stick that is one FAT volume throughout has no table: the caller
 /// looks at sector 0 itself first).
 pub fn find_fat(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
     find_partition_of(disk_sectors, &FAT_TYPES, &[ESP_GUID, BASIC_DATA_GUID], read)
+}
+
+/// Linux's MBR type for its file systems (ext2, ext3, ext4 and others).
+pub const LINUX_TYPE: u8 = 0x83;
+
+/// GPT's "Linux filesystem data" type, 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
+pub const LINUX_GUID: [u8; 16] = [0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4];
+
+/// Where the first Linux partition is (J119): of MBR type 0x83, or GPT's
+/// Linux filesystem type - which may hold ext4 or another; the caller
+/// looks at its superblock.
+pub fn find_linux(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
+    find_partition(disk_sectors, LINUX_TYPE, LINUX_GUID, read)
 }
 
 /// The first partition of MBR type `mbr_type`, or of GPT type `gpt_type`
@@ -505,6 +522,9 @@ mod tests {
         }
         disk[0] = mbr(&[(0x83, 100, 200)]);
         assert_eq!(fat_on(&disk), None, "Linux's type is not FAT");
+        // exFAT's type, after one that is not FAT's (J119).
+        disk[0] = mbr(&[(0x83, 100, 200), (EXFAT_TYPE, 300, 400)]);
+        assert_eq!(fat_on(&disk), Some((300, 400)));
         // GPT: an EFI system partition, and a basic data one.
         for kind in [ESP_GUID, BASIC_DATA_GUID] {
             let mut disk = vec![[0u8; SECTOR]; 8192];
@@ -517,6 +537,34 @@ mod tests {
         }
         // A TaajFS GPT disk has no FAT partition.
         assert_eq!(fat_on(&gpt_disk(8192, 2048, 4096)), None);
+    }
+
+    #[test]
+    fn linux_partitions_are_found_by_both_tables() {
+        let linux_on = |disk: &[[u8; SECTOR]]| {
+            find_linux(disk.len() as u64, &mut |lba, out| match disk.get(lba as usize) {
+                Some(sector) => {
+                    *out = *sector;
+                    true
+                }
+                None => false,
+            })
+        };
+        let mut disk = vec![[0u8; SECTOR]; 4096];
+        disk[0] = mbr(&[(0x0C, 100, 200), (LINUX_TYPE, 2048, 1024)]);
+        assert_eq!(linux_on(&disk), Some((2048, 1024)));
+        assert_eq!(fat_on(&disk), Some((100, 200)), "and the FAT one is FAT's");
+        let mut disk = vec![[0u8; SECTOR]; 8192];
+        let partition = Partition { kind: LINUX_GUID, guid: [3; 16], first: 2048, count: 4096, name: "linux" };
+        for (lba, sector) in gpt_table(8192, [1; 16], &[partition]).unwrap() {
+            disk[lba as usize] = sector;
+        }
+        assert_eq!(linux_on(&disk), Some((2048, 4096)));
+        assert_eq!(fat_on(&disk), None);
+        // As sgdisk prints it.
+        let g = LINUX_GUID;
+        let text = alloc::format!("{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}", g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6]);
+        assert_eq!(text, "0FC63DAF-8483-4772");
     }
 
     #[test]

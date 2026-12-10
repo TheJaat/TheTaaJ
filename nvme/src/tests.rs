@@ -148,6 +148,8 @@ struct State {
     /// but kept, up to this tail, until `release_reversed`.
     hold_io: bool,
     held_tail: Option<u32>,
+    /// J117: it takes Dataset Management (ONCS bit 2).
+    dataset_management: bool,
 }
 
 #[derive(Clone)]
@@ -273,6 +275,9 @@ impl State {
                             page[24..24 + self.model.len()].copy_from_slice(self.model.as_bytes());
                             page[77] = self.mdts;
                             page[516..520].copy_from_slice(&4u32.to_le_bytes());
+                            if self.dataset_management {
+                                page[520] = ONCS_DATASET_MANAGEMENT as u8;
+                            }
                         }
                         admin::CNS_NAMESPACE => {
                             let active = self.namespaces.clone().unwrap_or(vec![1]);
@@ -342,6 +347,22 @@ impl State {
             if opcode == io::FLUSH {
                 assert_eq!((prp1, prp2), (0, 0), "a flush has no data");
                 self.done.push((opcode, namespace, 0, 0));
+                return 0;
+            }
+            if opcode == io::DATASET_MANAGEMENT {
+                // One range, deallocated: its blocks read as zeros after
+                // (as QEMU's do with discard=unmap).
+                assert!(self.dataset_management, "Dataset Management sent to a controller without it");
+                assert_eq!((c[10], c[11]), (0, io::DEALLOCATE), "one range, deallocated");
+                let range = self.at(prp1, 16).to_vec();
+                let word = |n: usize| u32::from_le_bytes(range[4 * n..4 * n + 4].try_into().unwrap());
+                let (blocks, lba) = (word(1), u64::from(word(2)) | u64::from(word(3)) << 32);
+                if lba + u64::from(blocks) > (self.disk.len() >> self.block_shift) as u64 {
+                    return 0x80;
+                }
+                let shift = self.block_shift;
+                self.disk[(lba as usize) << shift..((lba + u64::from(blocks)) as usize) << shift].fill(0);
+                self.done.push((opcode, namespace, lba, blocks));
                 return 0;
             }
             let lba = u64::from(c[10]) | u64::from(c[11]) << 32;
@@ -1063,4 +1084,38 @@ fn a_reset_makes_every_queue_again() {
         done += 1;
     }
     assert_eq!(done, 4);
+}
+
+/// J117: a discard deallocates the whole blocks inside it, by one
+/// Dataset Management range; a controller that does not say it takes the
+/// command is not sent one (the driver answers UNSUPPORTED before that).
+#[test]
+fn a_discard_deallocates_the_whole_blocks_inside_it() {
+    assert_eq!(discard_blocks(0, 16, 1), Some((0, 16)));
+    assert_eq!(discard_blocks(3, 16, 8), Some((1, 1)), "sectors 3-18 hold one whole 4 KiB block: 8-15");
+    assert_eq!(discard_blocks(3, 10, 8), None, "no whole block in sectors 3-12");
+    assert_eq!(dataset_range(0x1_0000_0002, 7), [0, 7, 2, 1]);
+
+    let sim = machine();
+    assert!(!start(&sim, true).unwrap().controller.dataset_management);
+    sim.0.borrow_mut().dataset_management = true;
+    sim.0.borrow_mut().block_shift = 12;
+    let mut disk = start(&sim, true).unwrap();
+    assert!(disk.controller.dataset_management);
+    assert_eq!(disk.per_block(), 8);
+    let before = disk_bytes(&sim, 0, BLOCKS);
+    disk.discard(3, 40).unwrap();
+    let after = disk_bytes(&sim, 0, BLOCKS);
+    // Blocks 1-4 (sectors 8-39) zeroed; sectors 3-7 and 40-42 kept.
+    assert!(after[8 * SECTOR..40 * SECTOR].iter().all(|&b| b == 0));
+    assert_eq!(after[..8 * SECTOR], before[..8 * SECTOR]);
+    assert_eq!(after[40 * SECTOR..], before[40 * SECTOR..]);
+    assert_eq!(sim.0.borrow().done.last(), Some(&(io::DATASET_MANAGEMENT, 1, 1, 4)));
+    // Nothing whole: no command at all.
+    let commands = sim.0.borrow().done.len();
+    disk.discard(41, 5).unwrap();
+    assert_eq!(sim.0.borrow().done.len(), commands);
+    // A transfer after it works as before.
+    disk.transfer(false, 0, 8).unwrap();
+    assert_eq!(data(&mut disk, 8 * SECTOR), &before[..8 * SECTOR]);
 }

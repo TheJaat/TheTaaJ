@@ -25,6 +25,11 @@ for tool in mkfs.fat fsck.fat mcopy mdir mmd sfdisk; do
 done
 PATH=$PATH:/usr/sbin:/sbin
 TOOL=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+# Names of 255 UTF-16 units: ASCII ones, and 510 bytes of UTF-8 (each é
+# one unit) - as long as FAT's names go.
+L255=$(printf 'l%.0s' $(seq 255))
+M255=$(printf 'm%.0s' $(seq 255))
+E255=$(printf 'é%.0s' $(seq 255))
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 export MTOOLS_SKIP_CHECK=1 LC_ALL=C.UTF-8
@@ -98,6 +103,9 @@ for kind in 12 16 32; do
     mcopy -i "$image" data.2049 "::/dir/Sub Dir/ünïcødé name.txt"
     mcopy -i "$image" data.4096 "::/dir/Sub Dir/deeper/x"
     mcopy -i "$image" data.70000 ::/big.bin
+    # A name of 255 units: 20 long-name entries (J118's names, through
+    # protocol v2).
+    mcopy -i "$image" data.513 "::/dir/$L255"
     n=0
     while [ $n -lt 150 ]; do
         printf '%s\n' "$n" > one
@@ -113,6 +121,8 @@ for kind in 12 16 32; do
     run put "made by us/And A Long Name For A Directory Too/file.dat" data.70000
     run put "made by us/SHORT.TXT" data.513
     run put "made by us/short.txt.too" data.1
+    run put "made by us/$M255" data.512
+    run put "made by us/$E255" data.2049
     run write big.bin 69990 data.512
     run write EMPTY 3000 data.1
     run truncate "dir/Sub Dir/ünïcødé name.txt" 100
@@ -136,6 +146,10 @@ for kind in 12 16 32; do
     whole "$image" "FAT$kind changed by ours"
     same "$image" "FAT$kind changed by ours"
     # What each change should have left, as mtools reads it.
+    mcopy -n -i "$image" "::/made by us/$M255" got
+    cmp -s got data.512 || fail "FAT$kind: mtools does not read ours' name of 255 units"
+    mcopy -n -i "$image" "::/made by us/$E255" got
+    cmp -s got data.2049 || fail "FAT$kind: mtools does not read ours' name of 255 units past ASCII"
     mcopy -n -i "$image" ::/big.bin got
     { head -c 69990 data.70000; cat data.512; } > want
     cmp -s got want || fail "FAT$kind: a write over the end"

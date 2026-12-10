@@ -2,14 +2,18 @@
 name = "fileserver"
 version = "0.1.0"
 edition = "2021"
-description = "The file service: its protocol, and files in memory, on a TaajFS disk or on a FAT volume"
+description = "The file service: its protocol, and files in memory, on a TaajFS disk, or on a FAT, exFAT, ext4 or NTFS volume"
 publish = false
 
 [dependencies]
 abi = { path = "../kernel/abi" }
 taajfs = { path = "../taajfs" }
 fat = { path = "../fat" }
+ext4 = { path = "../ext4" }
+ntfs = { path = "../ntfs" }
 
 [dev-dependencies]
 # Its protocol as idl/files.idl says it (K152).
 protocols = { path = "../protocols" }
+# exFAT volumes for ExFatStore's tests, made by the fat crate's builder.
+fat = { path = "../fat", features = ["make"] }

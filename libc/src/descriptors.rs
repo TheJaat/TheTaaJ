@@ -339,9 +339,15 @@ pub(crate) fn reason(error: FileError) -> c_int {
         // Attributes (J111): none of that name; none kept here.
         FileError::Refused(No::NoAttribute) => crate::errno::ENODATA,
         FileError::Refused(No::NotSupported) => crate::errno::ENOTSUP,
+        // A query (J112) that is not one, or that no index answers.
+        FileError::Refused(No::BadQuery) => EINVAL,
+        FileError::Refused(No::NotIndexed) => crate::errno::ENOTSUP,
+        FileError::Refused(No::Quota) => crate::errno::EDQUOT,
+        // A name past 255 bytes (J118).
+        FileError::Refused(No::NameTooLong) => crate::errno::ENAMETOOLONG,
         // Still a link after LINKS_MAX of them were followed (J77).
         FileError::Refused(No::Link) => crate::errno::ELOOP,
-        FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned) => EIO,
+        FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned | No::OldProtocol) => EIO,
         FileError::Unreachable(Error::TimedOut) => ETIMEDOUT,
         FileError::Unreachable(_) => EIO,
     }
@@ -366,8 +372,9 @@ pub(crate) unsafe fn text<'a>(path: *const c_char) -> Result<&'a str, c_int> {
     Ok(path)
 }
 
-/// limits.h's NAME_MAX: the longest name in a path. The file service's
-/// limit, which TaajFS (since version 5) and its memory store share.
+/// limits.h's NAME_MAX: the longest name in a path. The file protocol's
+/// limit (255 since its version 2, J118), which TaajFS (since version
+/// 17) and its memory store share.
 pub const NAME_MAX: usize = taaj::files::COMPONENT_MAX;
 
 /// `open(path, flags)`: what the C function `open` calls (libc/c/fcntl.c
@@ -893,8 +900,9 @@ fn fail_null(code: c_int) -> *mut c_char {
 }
 
 /// The room a path needs, its zero byte included: limits.h's PATH_MAX
-/// (libc/include/limits.h), which must say the same.
-const PATH_MAX: usize = 4096;
+/// (libc/include/limits.h), which must say the same - the file
+/// protocol's room for a path (J118).
+pub const PATH_MAX: usize = taaj::files::PATH_ROOM;
 
 /// `unlink(path)`: removes a file. (A directory is `rmdir`'s to remove.)
 ///

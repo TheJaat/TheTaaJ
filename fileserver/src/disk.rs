@@ -47,6 +47,11 @@ fn status(error: Error) -> Status {
         // READLINK of something that is not one: EINVAL.
         Error::IsLink => Status::Link,
         Error::NotLink => Status::BadRequest,
+        // Queries (J112).
+        Error::Query(_) => Status::BadQuery,
+        Error::NotIndexed => Status::NotIndexed,
+        Error::InUse(_) => Status::Full,
+        Error::Quota(_) => Status::Quota,
         // A block that is not what was written (J74) is the disk's fault
         // too: an error, never wrong data.
         Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) | Error::Checksum(_) => Status::DiskError,
@@ -106,6 +111,12 @@ impl<D: BlockDevice> DiskStore<D> {
     /// nanoseconds since 1970 (the machine's clock, on TheTaaJ).
     pub fn set_clock(&mut self, clock: fn() -> u64) {
         self.volume.set_clock(clock);
+    }
+
+    /// Whether the blocks commits free are told to the device (J117):
+    /// for a disk that takes discards.
+    pub fn set_discard(&mut self, on: bool) {
+        self.volume.set_discard(on);
     }
 
     pub fn free_blocks(&self) -> u32 {
@@ -212,6 +223,25 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
         match self.volume.remove_attribute(check(path)?, name).map_err(status)? {
+            true => Ok(()),
+            false => Err(Status::NoAttribute),
+        }
+    }
+
+    fn query(&mut self, path: &str, text: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        self.volume.query(check_directory(path)?, text).map_err(status)
+    }
+
+    fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
+        self.volume.indexes().map_err(status)
+    }
+
+    fn make_index(&mut self, name: &str, kind: u32) -> Result<(), Status> {
+        self.volume.make_index(name, kind).map_err(status)
+    }
+
+    fn remove_index(&mut self, name: &str) -> Result<(), Status> {
+        match self.volume.remove_index(name).map_err(status)? {
             true => Ok(()),
             false => Err(Status::NoAttribute),
         }
@@ -338,6 +368,21 @@ mod tests {
     }
 
     #[test]
+    fn a_quota_refused_is_said_as_quota() {
+        // (J117: EDQUOT in libc.)
+        let mut s = fresh();
+        s.write("mine", 0, b"x").unwrap();
+        s.set_owner("mine", 1000, 1000).unwrap();
+        s.volume.set_quota(1000, 2, 0).unwrap();
+        let block = vec![7u8; BLOCK_SIZE];
+        assert_eq!(s.write("mine", 0, &block), Ok(BLOCK_SIZE as u64));
+        assert_eq!(s.write("mine", BLOCK_SIZE as u64, &block), Err(Status::Quota));
+        assert_eq!(s.size("mine"), Ok(BLOCK_SIZE as u64), "nothing written");
+        assert_eq!(Status::from_u8(Status::Quota as u8), Status::Quota);
+        assert_eq!(Status::Quota.describe(), "over the disk quota");
+    }
+
+    #[test]
     fn files_survive_a_remount() {
         let mut s = fresh();
         assert_eq!(s.write("notes", 0, b"hello\n"), Ok(6));
@@ -394,7 +439,8 @@ mod tests {
         let free = s.free_blocks();
         assert_eq!(s.write(&"n".repeat(27), 0, b"x").map(|_| ()), Ok(()), "27 bytes fit a slot");
         assert_eq!(s.write(&"m".repeat(64), 0, b"x").map(|_| ()), Ok(()), "64 fit two");
-        assert_eq!(s.write(&"n".repeat(65), 0, b"x"), Err(Status::BadName), "65 do not");
+        assert_eq!(s.write(&"l".repeat(255), 0, b"x").map(|_| ()), Ok(()), "255 fit five (version 17)");
+        assert_eq!(s.write(&"n".repeat(256), 0, b"x"), Err(Status::BadName), "256 do not");
         assert_eq!(s.write("a/b", 0, b"x"), Err(Status::NotFound), "no directory a");
         assert_eq!(s.write("keep/b", 0, b"x"), Err(Status::NotDirectory));
         assert_eq!(s.write("a/..", 0, b"x"), Err(Status::BadName));
@@ -408,6 +454,7 @@ mod tests {
         assert_eq!(s.remove("nothing"), Err(Status::NotFound));
         s.remove(&"n".repeat(27)).unwrap();
         s.remove(&"m".repeat(64)).unwrap();
+        s.remove(&"l".repeat(255)).unwrap();
         assert_eq!(s.free_blocks(), free, "every block of the refused writes came back");
         assert_eq!(contents(&mut remount(s), "keep"), b"safe");
     }
@@ -470,7 +517,7 @@ mod tests {
         assert_eq!(call(&mut s, rw, "notes", "nowhere/x"), Status::NotFound);
         assert_eq!(call(&mut s, rw, "docs", "notes/today/x"), Status::NotDirectory);
         assert_eq!(call(&mut s, rw, "notes", "a/../b"), Status::BadName);
-        assert_eq!(call(&mut s, rw, "notes", &"n".repeat(65)), Status::BadName, "too long for TaajFS");
+        assert_eq!(call(&mut s, rw, "notes", &"n".repeat(256)), Status::NameTooLong, "too long for TaajFS");
         assert_eq!(call(&mut s, rw, "notes", &"a-name-of-forty-bytes-for-the-notes-dir."), Status::Ok);
         assert_eq!(call(&mut s, rw, "a-name-of-forty-bytes-for-the-notes-dir.", "notes"), Status::Ok);
         assert_eq!(call(&mut s, rw, "notes", ""), Status::BadName);

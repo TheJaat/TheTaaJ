@@ -17,3 +17,23 @@ What is missing: **no CI** - tests run only when someone runs them, on their own
 | J95 | **No flaky tests**: every part run 50 times in CI; each that ever fails is fixed or its limits measured again (K50, K52) | M | After J93 |
 | J96 | **Coverage** of the host tests of the kernel's crates, kept in the journal; a floor that may only rise | S | **Done (entry 137)**: `make coverage` (`tools/coverage.py`) - 17 crates, rustc's instrumentation and llvm-cov of the pinned Rust, the tests' own lines left out; the floor per crate in `tools/coverage-floor`, raised by `make coverage-raise`; a part of `make test64`, about 20 s. Lowest: console 78%, abi 87%, fileserver 89% |
 | J97 | **TheTaaJ builds itself**: libc and the C programs today (J45, J46), the kernel once Rust runs there (after R4) | L | After Era 9 |
+
+### Added 2026-12-09: the user's comparisons with other systems (for later)
+
+| # | Item | Size | Notes |
+|---|---|---|---|
+| K213 | **A soak test** (the user, 2026-12-09: for later). TheTaaJ under a steady load for 24-72 hours - programs started and ended, files written and read, the network, the desktop - counting stalls, restarts, leaks (memory, handles, frames) and the clock's drift. Run by the night runner on nights with a short queue. Why: the longest runs so far are test boots of minutes; reliability over days is unmeasured | M | In `sched`'s lane (`docs/lanes.md`) |
+| K214 | **Faults injected at random times** (the user, 2026-12-09: for later). Any service or driver killed at a random moment, power cut at any point of a write, memory starved: many runs, counting the ones the system did not recover from. Why: `kill64-test`, the power-loss tests and `fuzz64-test` check chosen moments; random ones find the cases nobody thought of. Kills of TheJat-WSL's services (`services`, `network`) told to TheJat-WSL first | M | In `sched`'s lane (`docs/lanes.md`) |
+| K215 | **The same failures on Linux** (the user, 2026-12-09: for later). The failures both can survive, done to both on this PC: a user-space service killed, a virtual disk pulled in the middle of a write, power cut during a write, memory starved. What each lost and how long it took to recover, side by side - the first fair reliability comparison with another OS (Windows and macOS would follow the same way where they can be run) | M | In `sched`'s lane (`docs/lanes.md`) |
+
+### Added 2026-12-09: the developer's tools around the compilers (for later)
+
+| # | Item | Size | Notes |
+|---|---|---|---|
+| K260 | **git on TheTaaJ** (the user, 2026-12-09: for later): **first of these** - with it TheTaaJ works on its own code (clone, commit, push over SSH, after K185); a port of git, or a smaller implementation of the same format | L | In `ci`'s table (`lanes-1`, TheJat-WSL, 2026-12-09) |
+| K261 | **cargo on TheTaaJ** (the user, 2026-12-09: for later): Rust's package and build tool, so Rust projects build as they do elsewhere; J22 drives rustc from Makefiles today. Crates from a local mirror first (no network needed) | L | In `ci`'s table (`lanes-1`, TheJat-WSL, 2026-12-09); after J22 |
+| K262 | **A real debugger** (the user, 2026-12-09: for later): lldb (LLVM is already ported, entries 73-76, 340) on TheTaaJ's own debugging calls (entry 170) - source lines, breakpoints, threads, C, C++ and Rust | L | In `ci`'s table (`lanes-1`, TheJat-WSL, 2026-12-09) |
+| K263 | **CMake and Ninja** (the user, 2026-12-09: for later): the build systems most C and C++ projects need (LLVM's own among them) | M | In `ci`'s table (`lanes-1`, TheJat-WSL, 2026-12-09) |
+| K264 | **Python** (the user, 2026-12-09: for later): CPython ported, for the many builds and tools that need it (and TheTaaJ's own `tools/`) | L | In `ci`'s table (`lanes-1`, TheJat-WSL, 2026-12-09); easier after K216 (its extension modules are shared libraries) |
+| K265 | **Big tools start fast** (the user, 2026-12-09: for later): on AArch64 `ld.lld --version` takes 7.6 s, its 46 MB loaded at about 6 MB/s, clang's 82 MB 13 s (entry 76's notes) - with K212's prepared images and faster file reads, a big compiler starting in well under a second | M | With K212 (MaK-WSL/sched); measured on branch `spawn-1` (`NNN-spawn-1.md`, `schedbench load`) |
+

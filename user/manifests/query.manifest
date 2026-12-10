@@ -1,0 +1,6 @@
+# query: it finds files by their attributes, from the indexes (J112).
+uses files
+uses tmp
+uses mnt
+uses dev
+uses proc

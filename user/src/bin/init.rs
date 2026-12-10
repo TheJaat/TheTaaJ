@@ -193,7 +193,7 @@ const DELEGABLE_HANDLES: &[&str] =
     &["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "mnt.out", "mnt.look.out", "dev.out", "proc.out", "packages.out"];
 
 /// The file service's ping: "what does this channel allow?"
-const FILES_PING: [u8; 10] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const FILES_PING: [u8; 11] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// The bytes of a watchdog's ping.
 fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {

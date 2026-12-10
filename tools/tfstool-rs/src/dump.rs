@@ -74,9 +74,28 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             7 => "directories, big files, change stamps, long names, file times and a free map",
             8 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, and symbolic links",
             9 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, and hard links",
-            _ => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, and attributes",
+            10 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, and attributes",
+            11..=14 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, and indexes of them",
+            15 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, and snapshots",
+            16 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block",
+            17 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block if its features say so",
+            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas and compressed files",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
+        if live.version >= taajfs::format::VERSION_LIMITS {
+            let mut said = Vec::new();
+            if live.copies() {
+                said.push("copies of the metadata");
+            }
+            if live.features() & taajfs::format::FEATURE_QUOTAS != 0 {
+                said.push("quotas");
+            }
+            if live.features() & taajfs::format::FEATURE_COMPRESSION != 0 {
+                said.push("compressed files");
+            }
+            let said = if said.is_empty() { "none".to_string() } else { said.join(", ") };
+            writeln!(out, "features: {said}")?;
+        }
     }
 
     writeln!(out, "\ntree:")?;
@@ -182,6 +201,9 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
         }
         Event::Directory { depth, entry } if depth == 0 && entry.is_named(taajfs::format::TABLE_NAME) => {
             writeln!(out, "    (the inode table: the files with more than one name)/")
+        }
+        Event::Directory { depth, entry } if depth == 0 && entry.is_named(taajfs::format::SNAPSHOTS_DIR) => {
+            writeln!(out, "    (the snapshots: trees kept read only, each walked after the live one)/")
         }
         Event::Directory { depth, entry } => writeln!(out, "{}    {}/", "  ".repeat(depth), entry.name_lossy()),
         Event::Linked { depth, entry } => writeln!(out, "{}    {:<20} file {} of the inode table", "  ".repeat(depth), entry.name_lossy(), entry.inode),

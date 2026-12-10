@@ -39,6 +39,9 @@ pub enum Error {
     Corrupt(&'static str),
     /// No FAT volume here.
     NotFat(&'static str),
+    /// A volume that is not written: exFAT's with two tables (TexFAT),
+    /// or one mounted from its backup boot region.
+    ReadOnly,
 }
 
 impl From<DeviceError> for Error {
@@ -62,6 +65,7 @@ impl fmt::Display for Error {
             Error::Device(error) => write!(f, "device: {error}"),
             Error::Corrupt(what) => write!(f, "damaged: {what}"),
             Error::NotFat(why) => write!(f, "not a FAT volume: {why}"),
+            Error::ReadOnly => f.write_str("the volume is not written"),
         }
     }
 }
@@ -112,7 +116,7 @@ impl Entry {
 }
 
 /// A FAT date and time as seconds since 1970.
-fn fat_to_unix(date: u16, time: u16) -> u64 {
+pub(crate) fn fat_to_unix(date: u16, time: u16) -> u64 {
     let year = 1980 + i64::from(date >> 9);
     let month = i64::from((date >> 5) & 0x0F).clamp(1, 12);
     let day = i64::from(date & 0x1F).max(1);
@@ -128,7 +132,7 @@ fn fat_to_unix(date: u16, time: u16) -> u64 {
 
 /// Seconds since 1970 as a FAT date and time: from 1980 to 2107, the
 /// years FAT has.
-fn unix_to_fat(seconds: u64) -> (u16, u16) {
+pub(crate) fn unix_to_fat(seconds: u64) -> (u16, u16) {
     let days = (seconds / 86_400) as i64;
     let rest = seconds % 86_400;
     let z = days + 719_468;
@@ -638,8 +642,9 @@ impl<D: Sectors> Volume<D> {
         for slot in 0..slots {
             let first = bytes[slot * 32];
             if first == 0 {
-                // The end: every slot from here is free.
-                if slots - slot >= count {
+                // The end: every slot from here is free - and so are the
+                // deleted ones just before it.
+                if run + (slots - slot) >= count {
                     return Ok((slot - run, clusters));
                 }
                 run += slots - slot;
@@ -1257,6 +1262,33 @@ mod tests {
         let n = volume.read(path, 0, &mut out).unwrap();
         out.truncate(n);
         out
+    }
+
+    #[test]
+    fn long_names_of_64_to_255_units_are_made_read_moved_and_removed() {
+        for mut v in kinds() {
+            v.make_directory("d").unwrap();
+            for (n, unit) in [(64, "a"), (65, "b"), (200, "c"), (255, "d"), (255, "é")] {
+                let name = unit.repeat(n);
+                assert_eq!(name.encode_utf16().count(), n);
+                v.write(&name, 0, name.as_bytes()).unwrap();
+                assert!(names(&mut v, "").contains(&name), "{n} {unit}");
+                assert_eq!(contents(&mut v, &name), name.as_bytes());
+                // In other letters (FAT: ASCII ones), and moved into a directory under
+                // another long name.
+                assert_eq!(v.find(&name.to_ascii_uppercase()).unwrap().size as usize, name.len());
+                let moved = format!("d/{}", "z".repeat(n));
+                v.rename(&name, &moved).unwrap();
+                assert_eq!(contents(&mut v, &moved), name.as_bytes());
+                v.remove(&moved).unwrap();
+                assert!(names(&mut v, "d").is_empty());
+            }
+            // 256 units: no FAT name holds them.
+            assert_eq!(v.write(&"e".repeat(256), 0, b"x"), Err(Error::Name));
+            // What was used is free again.
+            let mut again = Volume::mount(v.into_device()).unwrap();
+            assert_eq!(names(&mut again, ""), ["d"]);
+        }
     }
 
     #[test]

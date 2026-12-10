@@ -2,7 +2,12 @@
 BOOTLOADER_DIR = bootloader
 KERNEL_DIR = kernel
 
-.PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck \
+# The system's own tools - mkfs.fat, fsck.exfat, mkntfs, e2fsck, sfdisk -
+# are in /usr/sbin and /sbin, which a user's PATH may not have: after
+# whatever it has, so that nothing it finds first changes.
+export PATH := $(PATH):/usr/sbin:/sbin
+
+.PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck ext4check ntfscheck exfatmake \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
@@ -150,11 +155,34 @@ tfscheck: tfstool tfstool-rs
 	sh tools/tfstool-rs/gpt-check.sh
 
 # J68: the fat crate's own tests, then the crate on real FAT volumes,
-# held to mtools and fsck.fat (tools/fat-check.sh).
+# held to mtools and fsck.fat (tools/fat-check.sh). J119: the exFAT
+# volumes the tests make, kept in EXFAT_SAMPLES, and mkfs.exfat's, held
+# to exfatprogs (tools/exfat-check.sh).
+EXFAT_SAMPLES = $(BUILD_DIR)/exfat-samples
 fatcheck:
-	cd fat && cargo test
+	rm -rf $(EXFAT_SAMPLES) && mkdir -p $(EXFAT_SAMPLES)
+	cd fat && EXFAT_SAMPLES=$(abspath $(EXFAT_SAMPLES)) cargo test
 	cd fat && cargo build --release --example fattool
 	sh tools/fat-check.sh fat/target/release/examples/fattool
+	sh tools/exfat-check.sh fat/target/release/examples/fattool $(EXFAT_SAMPLES)
+
+# The ext4 crate (J119): its tests, which make volumes with mkfs.ext4,
+# then tools/ext4-check.sh - volumes of seven kinds read back by ext4tool
+# as the tree they were made from. Both need e2fsprogs, and say so
+# without it.
+ext4check:
+	cd ext4 && cargo test
+	cd ext4 && cargo build --release --example ext4tool
+	sh tools/ext4-check.sh ext4/target/release/examples/ext4tool
+
+# The ntfs crate (J119): its tests, which make volumes with mkntfs and
+# fill them through ntfs-3g (FUSE), then tools/ntfs-check.sh - a tree
+# copied onto volumes of three cluster sizes, read back by ntfstool. Both
+# need ntfs-3g and FUSE, and say so without them.
+ntfscheck:
+	cd ntfs && cargo test
+	cd ntfs && cargo build --release --example ntfstool
+	sh tools/ntfs-check.sh ntfs/target/release/examples/ntfstool
 
 TFS_IMG = $(BUILD_DIR)/tfs.img
 
@@ -713,12 +741,16 @@ DISK_PROGRAMS += say
 # The installer (K12), on a line of its own too, and the kernels' A and
 # B (K132).
 DISK_PROGRAMS += install kernels
+# The discard test (J117): the installer's disks, each driver's TRIM.
+DISK_PROGRAMS += discardcheck
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
 # The keyring (K182): the program, and its boot test's.
 DISK_PROGRAMS += keyring keycheck
 # Attributes (J111): a file's named, typed values.
 DISK_PROGRAMS += attr
+# Indexes and queries (J112): files found by their attributes.
+DISK_PROGRAMS += query index
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -728,7 +760,7 @@ $(TFSTOOL_RS) mkdir $(1) bin > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) $(2) > /dev
 endef
 # make-test-disk-from DISK USER_BIN C_BIN [BLOCKS]: the programs are those
 # compiled for one CPU or the other; everything else is the same. The
-# programs go in /bin (J55). 12 MiB, TEST_DISK_BLOCKS: at 4 MiB the boot test's
+# programs go in /bin (J55). 12 MiB (16 MiB since sysinfo-1), TEST_DISK_BLOCKS: at 4 MiB the boot test's
 # session left 9 blocks of 1024 once libc had regex (the test-disk-8m
 # journal entry), and every C program carries libc; at 8 MiB what is put
 # on it took 1931 of 2048 blocks, and after K117 (every program that
@@ -739,7 +771,13 @@ endef
 # (make-http-disk) are HTTP_DISK_BLOCKS - at 2048 they started with 37
 # blocks free, the crash reports and logs a test writes filled them, and
 # fs ended in the middle of a download (the fix-kill64 journal entry).
-TEST_DISK_BLOCKS = 3072
+# 16 MiB since 2026-12-09 (sysinfo-1, agreed with TheJat-WSL in the
+# mailbox): that night's branches add programs to every test disk -
+# sysinfo and lsdev here, volume and temp on others - and 12 MiB had
+# about 260 blocks free once its files were on, near TEST_DISK_MIN_FREE.
+# The ahci, nvme, usb and aarch64-pci tests check the size the drivers
+# read (32768 sectors, 16 MiB) and moved with it.
+TEST_DISK_BLOCKS = 4096
 # The three boot tests' disks (boot64, boot64-uefi, aarch64's: the long
 # session of TEST_KEYS, which writes the most): 16 MiB. At 12 MiB, in the
 # night test of 2026-12-05, main's boot test started with 325 blocks free
@@ -749,7 +787,8 @@ TEST_DISK_BLOCKS = 3072
 # aarch64-std) use it too: they put rusthello (1.1 MiB) on a disk that
 # already holds every program, and with shell-3's the x86 one had too
 # little room left ("put: no free blocks"). The other tests' disks stay
-# 12 MiB: the ahci, nvme, usb and aarch64-pci tests check that size.
+# 16 MiB now, as TEST_DISK_BLOCKS: the ahci, nvme, usb and aarch64-pci
+# tests check that size.
 # EXPECT_DISK's size line is worked out from this.
 BOOT_TEST_DISK_BLOCKS = 4096
 # The disks the loader and kernel are put on as /boot (`put-boot`:
@@ -764,8 +803,13 @@ BOOT_PUT_DISK_BLOCKS = 6144
 # blocks free and its tests used up to about 90; the 16 MiB boot disk
 # 1286, of which its long session used about 290; the 24 MiB /boot disks
 # 2053 with the loader and kernel. A disk below this fails at once, with
-# its numbers, instead of a test failing in its middle.
-TEST_DISK_MIN_FREE = 192
+# its numbers, instead of a test failing in its middle. 640 KiB since
+# query-1 (2026-12-09): with `query` and `index` the 12 MiB disks had 190
+# blocks free, under the 192 first chosen - still twice the 90 a test
+# was measured to use. The next program put on every disk needs them
+# bigger (TEST_DISK_BLOCKS; ahci, nvme, usb and aarch64-pci-test say
+# their size).
+TEST_DISK_MIN_FREE = 160
 # The time zones a test disk has (J103), and a run disk: the zones in use,
 # one or more for every offset there is. tools/put-zoneinfo.sh DISK, with
 # no zones, puts the whole database (435 zones, 3.5 MiB).
@@ -2556,20 +2600,40 @@ endif
 # /mnt (J67, J68, kernel64/scripts/mnt-test.sh): FAT volumes made on
 # this host with mkfs.fat and mtools, on a second disk - one FAT32
 # throughout, one FAT16 partition - read and written by the machine's
-# programs, then checked here by mtools and fsck.fat.
+# programs, then checked here by mtools and fsck.fat. Then exFAT (J119,
+# tools/mnt-exfat-test.sh): a volume made by the fat crate's builder
+# (exfatmake) on the whole disk, read and written there, then held to
+# fsck.exfat and read back by fattool; and one in an MBR partition with
+# its dirty flag set, which mnt must serve read only.
+# Then ext4 (J119, tools/mnt-ext4-test.sh): a volume mkfs.ext4 makes, in
+# a Linux partition, read - links followed, a hashed directory searched -
+# and not written.
+# Then NTFS (J119, tools/mnt-ntfs-test.sh): a volume mkntfs makes and
+# ntfs-3g fills, in a partition of type 0x07, read and not written.
 MNT64_LOG = $(BUILD_DIR)/mnt64.log
-mnt64-test: iso64 cprogs64 tfstool-rs
+EXFATMAKE = fat/target/release/examples/exfatmake
+FATTOOL = fat/target/release/examples/fattool
+mnt64-test: iso64 cprogs64 tfstool-rs exfatmake
 	$(call make-test-disk,$(MNT64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/mnt-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG)
+	@sh tools/mnt-exfat-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts $(FATTOOL)
+	@sh tools/mnt-ext4-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).ext4 $(KERNEL64_DIR)/scripts
+	@sh tools/mnt-ntfs-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).ntfs $(KERNEL64_DIR)/scripts
 	@echo "mnt64-test passed"
+
+exfatmake:
+	cd fat && cargo build --release --features make --example exfatmake --example fattool
 
 # The same on AArch64 (K168).
 MNT_A64_LOG = $(BUILD_DIR)/aarch64/mnt.log
-aarch64-mnt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+aarch64-mnt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs exfatmake
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(MNT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@$(KERNEL64_DIR)/scripts/mnt-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG)
+	@sh tools/mnt-exfat-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts $(FATTOOL)
+	@sh tools/mnt-ext4-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).ext4 $(KERNEL64_DIR)/scripts
+	@sh tools/mnt-ntfs-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).ntfs $(KERNEL64_DIR)/scripts
 	@echo "aarch64-mnt-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
@@ -2708,6 +2772,37 @@ screen64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SCREEN64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/screen-test.sh x86_64 $(ISO64_IMG) $(SCREEN64_LOG).disk $(SCREEN64_LOG)
 	@echo "screen64-test passed"
+
+# DISCARD (J117, TRIM) through virtio-blk, NVMe and AHCI: three disks
+# beside the system's, a range discarded on each, the images read back.
+DISCARD64_LOG = $(BUILD_DIR)/discard64.log
+discard64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(DISCARD64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/discard-test.sh $(ISO64_IMG) $(DISCARD64_LOG).disk $(DISCARD64_LOG)
+	@echo "discard64-test passed"
+
+# Names of 255 bytes on TheTaaJ (J118, names255-2): the file protocol's
+# version 2 through libc (clong, built for this test alone: not on every
+# disk) and the shell, the disk read back on the host.
+LONGNAMES64_LOG = $(BUILD_DIR)/longnames64.log
+longnames64-test: iso64 user64 libc64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@mkdir -p $(C_BIN)
+	@clang $(TAAJ_CFLAGS) -c $(LIBC_DIR)/programs/clong.c -o $(C_BIN)/clong.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/clong.o $(LIBC_A) -o $(C_BIN)/clong
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/longnames-test.sh $(ISO64_IMG) $(LONGNAMES64_LOG).disk $(LONGNAMES64_LOG) $(USER_BIN) $(C_BIN)/clong
+	@echo "longnames64-test passed"
+else
+	@echo "clang not found: longnames64-test is not run"
+endif
+
+# TRIM through the file service (J117, trim-2): the system's disk, with
+# discard=unmap, on virtio-blk and on NVMe; a 2 MiB file copied, both
+# deleted, and the blocks they took read back as zeros on the host.
+TRIMDISK64_LOG = $(BUILD_DIR)/trimdisk64.log
+trimdisk64-test: iso64 user64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/trimdisk-test.sh $(ISO64_IMG) $(TRIMDISK64_LOG).disk $(TRIMDISK64_LOG) $(USER_BIN)
+	@echo "trimdisk64-test passed"
 
 aarch64-screen-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -3002,6 +3097,27 @@ attrs64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/attrs-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(ATTRS64_LOG).disk $(ATTRS64_LOG) \
 	    $(USER_BIN) $(A64_USER_BIN)
 	@echo "attrs64-test passed"
+
+# Indexes and queries (J112): files found by their attributes, from the
+# volume's indexes - made on the host and at the shell, kept through a
+# copy and a move, asked again by the host - on both CPUs
+# (scripts/query-test.sh).
+QUERY64_LOG = $(BUILD_DIR)/query64.log
+query64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/query-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(QUERY64_LOG).disk $(QUERY64_LOG) \
+	    $(USER_BIN) $(A64_USER_BIN)
+	@echo "query64-test passed"
+
+# Live queries (J113): livecheck - a query that stays open hears files
+# enter and leave it as values change and files are renamed, moved and
+# removed, hears that it was not read fast enough, and ends when its index
+# goes; then the volume checks on the host - on both CPUs
+# (scripts/live-test.sh).
+LIVE64_LOG = $(BUILD_DIR)/live64.log
+live64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/live-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(LIVE64_LOG).disk $(LIVE64_LOG) \
+	    $(USER_BIN)/livecheck $(A64_USER_BIN)/livecheck
+	@echo "live64-test passed"
 
 # Change notification (J69): watchcheck - every event a watch on a
 # directory and on a file hears, and the overflow - on both CPUs
@@ -3702,6 +3818,8 @@ TEST64_PARTS = \
 	aarch64-libmake-test \
 	kernel64-test \
 	fatcheck \
+	ext4check \
+	ntfscheck \
 	coverage \
 	$(BIGENDIAN_PARTS) \
 	unsafe-check \
@@ -3755,6 +3873,9 @@ TEST64_PARTS = \
 	http64-test \
 	aarch64-http-test \
 	screen64-test \
+	discard64-test \
+	trimdisk64-test \
+	longnames64-test \
 	aarch64-screen-test \
 	gui64-test \
 	aarch64-gui-test \
@@ -3772,6 +3893,8 @@ TEST64_PARTS = \
 	ipcbench64-test \
 	fsbench64-test \
 	attrs64-test \
+	query64-test \
+	live64-test \
 	tools64-test \
 	watch64-test \
 	packages64-test \

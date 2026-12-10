@@ -7,6 +7,8 @@
 //!             are; and `format`, which makes a new one
 //!   name    - long names and the 8.3 short names beside them
 //!   volume  - mount, and every change: files, directories, renames
+//!   exfat   - exFAT, read only (J119): its own boot region, bitmap,
+//!             up-case table and entry sets, on the same `Sectors`
 //!
 //! FAT12, FAT16 and FAT32, read and written, with long names (VFAT).
 //! Only `core` and `alloc`, as TaajFS: the same code serves the host
@@ -25,9 +27,11 @@ extern crate alloc;
 
 pub mod boot;
 pub mod device;
+pub mod exfat;
 pub mod name;
 pub mod volume;
 
 pub use boot::{format, Kind};
+pub use exfat::{ExEntry, ExFat};
 pub use device::{DeviceError, MemDisk, Sectors, SECTOR};
 pub use volume::{Entry, Error, Volume};

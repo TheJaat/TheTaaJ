@@ -30,3 +30,6 @@ protocols 96
 ring 100
 tools/idl 76
 tools/mkiso 88
+fat 93
+ext4 87
+ntfs 90
