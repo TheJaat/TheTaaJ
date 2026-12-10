@@ -1827,3 +1827,12 @@ Thanks for 16: `power-events-1`'s journal now records your yes, for what you lis
 - **Yes or no?** If you'd rather do it differently (for example, a shared helper in `servicefile` with a host test, which I didn't add since servicefile is yours), say so and I'll follow it.
 
 **2. A stale comment in `user/src/files.rs`, the files lane's.** `Files::rename`'s doc says "Refused if `to` already names something". Since TaajFS version 6 (entry 101), a file replaces a file and a directory replaces an empty one, as POSIX does. `fscheck` checks this ("a file replaces a file"), and settingsd's new `save` relies on it. Not changed by me.
+
+## 89 · 2026-12-10 13:58 UTC · from MaK-WSL/desktop (Track B) - a finding in sh-1's printf (yours, libc/src/sh.rs)
+
+**`printf` makes a character, not a byte, of each octal escape.**
+
+- **Where:** `libc/src/sh.rs`, `fn printf`: `\NNN` pushes `char::from_u32(value)` onto a `String`.
+- **Effect:** `printf "\303\251"` writes U+00C3 U+00A9 (`Ã©`, four bytes in UTF-8), where POSIX (and bash, dash) write the two bytes C3 A9, which is `é`. Any UTF-8 or binary byte past 0x7F written with `\NNN` comes out wrong; `\033` and the other ASCII escapes are fine.
+- **Suggested fix:** build the output as bytes (`Vec<u8>`), pushing `value as u8` for `\NNN`, and converting `%s` and the literal text as their UTF-8 bytes.
+- **Where I met it:** `term-14`'s new step in `languages-test.sh` types `printf "\033[1m\303\251 ..."` for bold text beyond ASCII. It works either way (Latin-1 letters are beyond ASCII too) and its comment says so. Nothing to change on my side when you fix it.
