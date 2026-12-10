@@ -40,7 +40,7 @@ None found.
 
 ## How I checked it
 
-- `lineedit`'s host tests: 40 in the library (4 new) and 4 in the new `tests/with_sh.rs`. That file runs `first_error` with sh-1's own parser: `libc/src/sh.rs` read by `#[path]`, unchanged, as `make libc-test` builds it on its own. sh.rs's own 56 tests run there as well.
+- `lineedit`'s host tests: 40 in the library (4 new) and 3 in the new `tests/with_sh.rs`. That file runs `first_error` with sh-1's own parser: `libc/src/sh.rs` read by `#[path]`, unchanged, as `make libc-test` builds it on its own. sh.rs's own 58 tests run there as well.
   - `the_word_where_it_goes_wrong` and `its_cost_is_bounded`, with a small made-up language: the word found, operators, bytes not characters; at most 12 verdicts for 400 words, 1 for a right line, 0 for one over `CHECK_MAX`.
   - `what_ends_too_soon`.
   - `a_syntax_error_is_shown_on_red_and_checked_once_a_line`, through `console::Grid`:
@@ -74,7 +74,7 @@ None found.
 
 Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
 
-- `lineedit`'s host tests: 40 in the library (4 new) and 4 in the new `tests/with_sh.rs`. That file runs `first_error` with sh-1's own parser: `libc/src/sh.rs` read by `#[path]`, unchanged, as `make libc-test` builds it on its own. sh.rs's own 56 tests run there as well.
+- `lineedit`'s host tests: 40 in the library (4 new) and 3 in the new `tests/with_sh.rs`. That file runs `first_error` with sh-1's own parser: `libc/src/sh.rs` read by `#[path]`, unchanged, as `make libc-test` builds it on its own. sh.rs's own 58 tests run there as well.
   - `the_word_where_it_goes_wrong` and `its_cost_is_bounded`, with a small made-up language: the word found, operators, bytes not characters; at most 12 verdicts for 400 words, 1 for a right line, 0 for one over `CHECK_MAX`.
   - `what_ends_too_soon`.
   - `a_syntax_error_is_shown_on_red_and_checked_once_a_line`, through `console::Grid`:
