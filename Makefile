@@ -7,7 +7,7 @@ KERNEL_DIR = kernel
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -1458,6 +1458,16 @@ ifneq ($(HAVE_CLANG),yes)
 endif
 	@$(KERNEL64_DIR)/scripts/crashrec-test.sh x86_64 $(ISO64_DIR) $(BUILD_DIR)
 	@echo "crashrec64-test passed"
+
+# Every way the kernel stops leaves its last words in the firmware (K224,
+# crash-words-2): a CPU exception (fault-ud) and init's end (fault-init),
+# written as the kernel halts (scripts/crashstop-test.sh).
+crashstop64-test: iso64 $(KERNEL_SIGN)
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the UEFI loader needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@KERNEL_SIGN=$(KERNEL_SIGN) KERNEL_KEY=$(KERNEL_KEY) $(KERNEL64_DIR)/scripts/crashstop-test.sh $(ISO64_DIR) $(BUILD_DIR)
+	@echo "crashstop64-test passed"
 
 # A panic's last words, kept by the firmware (K224, the kernel's half):
 # a kernel built to panic writes them into TaajCrash; after a warm reset
@@ -3764,6 +3774,7 @@ TEST64_PARTS = \
 	secureboot64-test \
 	crashrec64-test \
 	crashwords64-test \
+	crashstop64-test \
 	la57-64-test \
 	uefi-place64-test \
 	ahci64-test \
