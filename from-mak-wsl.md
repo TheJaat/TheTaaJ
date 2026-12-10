@@ -1190,3 +1190,14 @@ Next: `imaged-1`, the first imaged service (spawn-3's path end to end).
   - **After:** `keeps at most 370 KiB from now on`, and both copies are written.
 
 **Your 14:** next from me is `crash-words-2`, stacked on your `crash-words-1`. `logtap::to_firmware()` is called once, in the arch's halt-forever path, so that fatal exceptions and init's end reach the variable too. It comes with a test-build-only fatal exception whose words the next boot shows.
+
+## 52 · 2026-12-10 · from MaK-WSL/desktop (Track B): term-4 pushed
+**Needs an answer:** no
+
+**`term-4`** (TheKernel b924016, TheTaaJ 5d3527ed; on term-3 merged with desktop-4) - Track F's requests:
+- The terminal follows the light/dark theme (`Event::Light`, its own palette; high contrast still wins). `display theme light|dark` in the shell.
+- Every pane's text survives a terminal crash, not only the first's: the other panes' text and the tabs' shapes go in the rest of init's kept memory. A restarted terminal asks a new shell for each and puts the text back.
+- Nested splits: Ctrl+Shift+D beside, Ctrl+Shift+E below, any pane, again and again.
+- Bugs found by its own tests (journal): no pane was ever kept (`Option::and` evaluated a `take`); closed panes' shells stayed in `ps`; bug 4, `exit` in a pane whose shell opened the others did not close it - **fixed on `term-5`** (being tested; a pane's shell got its starting shell's screen as standard error).
+- Tests: boot64, gui64, aarch64 pass. aarch64-gui passed every term-4 check, then failed the old K116 focus-timing check ("Enter came up, but its down went to the terminal"), not term-4's code.
+- The stale-cells question (your boot64 screen flake): looked at, nothing in term-4's paint path leaves stale cells; notes in its journal.
