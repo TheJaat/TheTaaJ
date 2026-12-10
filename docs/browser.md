@@ -109,6 +109,30 @@ TheTaaJ's capabilities make its sandbox the ordinary case, not an add-on:
 
 `html` and `browse` (2026-12-09) read HTML and lay it out: the system's own pages (the site, help) need no 300k-line engine, and the port's layout can be compared with a known one. browse-2 added a CSS subset - type, class, id and descendant selectors; colour, background, font size and weight, margins and padding, display and width - and PNG and JPEG pictures through the `image` crate, with back and forward (docs/journal, browse-2). They do not replace step 1: floats, positioning, flex, custom properties and the rest of CSS are NetSurf's. browse-3 fetches pages over HTTP and HTTPS through the network service - its TCP as `tlsget` uses it, the `tls` crate for HTTPS (Ed25519 chains only, trusting /etc/tls) - within a size limit and a timeout, following up to five redirects, a fetched page's links, sheets and pictures joined with its address (`html::url`, RFC 3986); and sends simple forms by GET (text, password, hidden fields, a submit button). The browser's process gains TCP connections out (`uses net`), nothing else; POST, cookies, a cache and the public web's RSA/ECDSA chains are still to come (docs/journal, browse-3).
 
+## Next for browse: names, and the public web's roots (the plan, 2026-12-10)
+
+Two follow-ups, each waiting on a TheJat-WSL branch (mailbox 17). Neither is built yet.
+
+1. **Names through the system's resolver, after `hosts-1` is merged.**
+   - `hosts-1` makes `net.resolve` read `/etc/hosts` itself.
+   - browse's own reading of it (`HOSTS` in `user/src/bin/common/fetch.rs`, used by `Fetcher::new`) then goes, and browse asks the resolver alone, as every other program does.
+   - A branch of its own, stacked on `hosts-1`.
+   - **Proof:** browse-3's boot step still fetches `https://taaj.test/`, whose name the test script writes in `/etc/hosts`, now through the resolver.
+2. **The public web's root store, after `tls-2` is merged.**
+   - `tls-2` verifies RSA (PKCS#1 v1.5 and PSS) and ECDSA (P-256, P-384) chains. A public site's chain then needs roots to end in. Today `/etc/tls` holds only the tests' own root.
+   - **Which roots:** Mozilla's CA set, the standard choice. Firefox uses it, Rust's `webpki-roots` is made from it, and so are curl's `cacert.pem` and most Linux distributions' bundles. Only the roots Mozilla trusts for TLS servers (the "websites" trust bit) are taken, not those trusted only for e-mail.
+   - **Source:** Mozilla's `certdata.txt` (NSS), or the CCADB's export of Mozilla's included roots. It is turned into the file by a host tool (`tools/make-roots.py`, to be written) that keeps the TLS server trust bit and drops distrusted roots.
+   - **On the disk:** one file, `/etc/tls/mozilla-roots.pem`, beside the directory's DER certificates. Its first lines say the source (URL and NSS version or CCADB date), the date it was made, and how many roots it holds. `fetch.rs` learns to read a PEM bundle as well as single DER files.
+   - **Updatable without a rebuild:** replacing the file is enough, by `pkg` or by copying, since nothing is compiled in. A newer set is a new file with a new date.
+   - **Which disks:** the full disk gets it, since it is about 150 roots and about 220 KB. Test disks keep only the tests' root: their fetches go to `taaj.test`, and their free space is tight.
+   - **Limits to keep in mind:**
+     - Mozilla's "distrust after" dates for some roots: certificates issued after them must fail, which needs the tool to keep the date and `tls` to check it.
+     - Name constraints on a few roots.
+     - No revocation (CRLite, OCSP) yet.
+   - **Proof:**
+     - a host test that the tool's output parses and its count matches the source;
+     - a boot step on the full disk, offline, that checks a recorded real chain (for example a public site's, saved with its date) against the store.
+
 ## Order of work (each its own branch, documented as ever)
 
 1. `libnsfb` on a TheTaaJ window (pixels, keys, pointer); NetSurf's
