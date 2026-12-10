@@ -218,6 +218,50 @@ fn failed(why: &'static core::ffi::CStr) {
     LAST.store(why.as_ptr().cast_mut(), Ordering::Relaxed);
 }
 
+/// libc's mutex as the dlopen lock's plain lock.
+struct DlMutex(core::cell::UnsafeCell<crate::threads::PthreadMutex>);
+
+// SAFETY: the mutex is made for sharing between threads; it is reached
+// only through pthread_mutex_lock and _unlock.
+unsafe impl Sync for DlMutex {}
+
+impl crate::loaded::Raw for DlMutex {
+    fn lock(&self) {
+        // SAFETY: a mutex made by PthreadMutex::new, never destroyed.
+        unsafe { crate::threads::pthread_mutex_lock(self.0.get()) };
+    }
+    fn unlock(&self) {
+        // SAFETY: as above, held by this thread (`Recursive`'s promise).
+        unsafe { crate::threads::pthread_mutex_unlock(self.0.get()) };
+    }
+}
+
+/// The dlopen lock (shlib-8): everything dlopen does, and dlsym's and
+/// dladdr's reading of the records, under it.
+static DL_LOCK: crate::loaded::Recursive<DlMutex> = crate::loaded::Recursive::new(DlMutex(core::cell::UnsafeCell::new(crate::threads::PthreadMutex::new())));
+
+/// The libraries loaded after the start (none until imaged's LOAD and
+/// the kernel's map are built; the design's 32 image bases, the start
+/// image's included).
+static LATE: crate::loaded::Records<31> = crate::loaded::Records::new();
+
+/// Holds the dlopen lock while it lives.
+struct Locked(u64);
+
+impl Locked {
+    fn take() -> Locked {
+        let me = crate::threads::pthread_self() as u64;
+        DL_LOCK.enter(me);
+        Locked(me)
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        DL_LOCK.leave(self.0);
+    }
+}
+
 /// The handle dlopen(NULL) gives: the program and everything linked
 /// with it, in the order a dynamic linker searches them.
 static SELF: u8 = 0;
@@ -341,20 +385,45 @@ fn handle_object(handle: *mut c_void) -> Option<Option<usize>> {
 /// # Safety
 /// `name` null or a string.
 #[no_mangle]
-pub unsafe extern "C" fn dlopen(name: *const c_char, _flags: c_int) -> *mut c_void {
+pub unsafe extern "C" fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void {
+    let mode = match crate::loaded::mode(flags) {
+        Ok(mode) => mode,
+        Err(why) => {
+            failed(why);
+            return ptr::null_mut();
+        }
+    };
     if name.is_null() {
         return ptr::addr_of!(SELF).cast_mut().cast();
     }
+    let _locked = Locked::take();
     let Some(image) = Image::find() else {
         failed(c"dlopen: this program is linked whole - it holds no shared objects, and loading one later is not built yet");
         return ptr::null_mut();
     };
     // SAFETY: the caller's string.
     let asked = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
-    match image.named(asked) {
-        Some(o) => ptr::addr_of!(HANDLES[o]).cast_mut().cast(),
-        None => {
-            failed(c"dlopen: not linked into this program's image (loading a library later is not built yet)");
+    // An object of the start image: there already, and in the global
+    // scope already (RTLD_GLOBAL changes nothing for it).
+    if let Some(o) = image.named(asked) {
+        return ptr::addr_of!(HANDLES[o]).cast_mut().cast();
+    }
+    if mode.noload {
+        failed(c"dlopen: not loaded (RTLD_NOLOAD)");
+        return ptr::null_mut();
+    }
+    // A load, in the design's order: the record reserved, then the map,
+    // then the record - or the record given back and nothing changed.
+    // The map (imaged's LOAD, the kernel's PROCESS_MAP_IMAGE) waits for
+    // TheJat-WSL's answer on the design (mailbox 130).
+    // SAFETY: the dlopen lock is held.
+    let loaded = unsafe {
+        crate::loaded::load(&LATE, mode.global, || Err(c"dlopen: not linked into this program's image (loading a library later is not built yet)"))
+    };
+    match loaded {
+        Ok(_) => unreachable!("nothing is mapped yet"),
+        Err(why) => {
+            failed(why);
             ptr::null_mut()
         }
     }
@@ -400,6 +469,7 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut
     }
     // SAFETY: the caller's string.
     let wanted = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
+    let _locked = Locked::take();
     let (order, length) = image.scope(which);
     let mut thread_local = false;
     for &o in &order[..length] {
@@ -470,6 +540,7 @@ pub struct DlInfo {
 pub unsafe extern "C" fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int {
     let Some(image) = Image::find() else { return 0 };
     let address = address as usize;
+    let _locked = Locked::take();
     for o in 0..image.count {
         let (object, name) = image.object(o);
         // SAFETY: an object of the image, mapped whole.

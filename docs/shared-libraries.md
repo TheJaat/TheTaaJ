@@ -163,6 +163,21 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 - **`dlopen`:** gives a handle for an object the image holds, by its name or the last part of it. Nothing else can be loaded yet: loading a library into a running program is step 5's second half, and its design comes first.
 - A program linked whole keeps no symbols, so there `dlsym` finds nothing, as before. Journal NNN-shlib-7.
 
+### 3k. Loading a library later (designed: mailbox 130; shlib-8 under way)
+
+- **imaged links, the kernel maps.**
+  - imaged links the library, and any library it needs that the process lacks, into a sealed late image, against the process's own images (LOAD, protocol version 2).
+  - The kernel maps it with the start's loader code: W^X, the relocations, RELRO, a random place, all or nothing.
+  - libc never maps code. It asks, keeps a record reserved before the map, and runs the constructors under one recursive lock per process.
+- **The kernel's two checks** (the coordinator's conditions):
+  - Only an image imaged sealed can be mapped.
+  - Every "plus image k's base" relocation is re-checked: k must be an image the caller has mapped, and the place written must lie inside a writable segment of the new image.
+- **Files:** the startup rules: the system library paths and `taaj:sha256`, with no override for any program.
+- **Thread-locals:** refused at first. Then a static reserve in every thread's block, measured before it is chosen.
+- **Binding and scope:** binding is complete at link time, so LAZY means NOW. RTLD_GLOBAL joins the global scope, and a later RTLD_GLOBAL promotes a library loaded local. References already bound never change.
+- **dlclose** unloads nothing.
+- **What is built:** shlib-8 has libc's part (the lock, the flags, the records). The loader and the protocol wait for TheJat-WSL's answer. Journal NNN-shlib-8.
+
 ### 5a. The float ABI (with hardfloat-1, 2026-12-10)
 
 ELF has no field for how floating-point values are passed. A soft-float program and a hard-float library link, and then pass each other garbage. So:

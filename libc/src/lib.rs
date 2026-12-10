@@ -104,6 +104,7 @@ extern crate crypto as _;
 
 pub mod descriptors;
 pub mod dynamic;
+pub mod loaded;
 pub mod symbols;
 pub mod errno;
 pub mod at;

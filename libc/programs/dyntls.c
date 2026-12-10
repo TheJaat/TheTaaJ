@@ -123,6 +123,10 @@ int main(void)
               && info.dli_saddr == (void *)&lib_bump,
           "dladdr(lib_bump) is not libtls.so's lib_bump");
     check(tls && dlclose(tls) == 0, "dlclose of dlopen's handle failed");
+    /* shlib-8: dlopen's flags as POSIX has them; RTLD_NOLOAD. */
+    check(dlopen("libtls.so", 0) == NULL && dlerror() != NULL, "dlopen took flags with neither RTLD_LAZY nor RTLD_NOW");
+    check(dlopen("libtls.so", RTLD_LAZY | RTLD_GLOBAL | RTLD_NOLOAD) == tls, "dlopen(RTLD_NOLOAD) of a library there gave another handle");
+    check(dlopen("libnothere.so", RTLD_NOW | RTLD_NOLOAD) == NULL && dlerror() != NULL, "dlopen(RTLD_NOLOAD) of a library not there");
     if (wrong) {
         printf("dyntls: WRONG - %s\n", wrong);
         return 1;

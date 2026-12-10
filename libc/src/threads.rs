@@ -1025,6 +1025,12 @@ fn me() -> u32 {
 }
 
 impl PthreadMutex {
+    /// A normal mutex, unlocked: PTHREAD_MUTEX_INITIALIZER, for libc's
+    /// own statics (dynamic.rs's dlopen lock).
+    pub const fn new() -> PthreadMutex {
+        PthreadMutex { kind: NORMAL, state: AtomicU32::new(0) }
+    }
+
     fn kind(&self) -> c_int {
         self.kind & 0x7F
     }

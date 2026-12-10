@@ -1730,6 +1730,9 @@ libc-test:
 	@# dlsym's and dladdr's reading of the objects' symbol tables (shlib-7).
 	rustc --edition 2021 --test $(LIBC_DIR)/src/symbols.rs -o $(LIBC_DIR)/target/symbols-test
 	$(LIBC_DIR)/target/symbols-test
+	@# The dlopen lock, its flags, records reserved before a map (shlib-8).
+	rustc --edition 2021 --test $(LIBC_DIR)/src/loaded.rs -o $(LIBC_DIR)/target/loaded-test
+	$(LIBC_DIR)/target/loaded-test
 	rustc --edition 2021 --test user/src/bin/imaged/plan.rs -o $(LIBC_DIR)/target/imaged-plan-test
 	$(LIBC_DIR)/target/imaged-plan-test
 	@# Linking ahead of time (shlib-2): programs and libraries built by
