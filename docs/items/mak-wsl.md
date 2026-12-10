@@ -12,7 +12,7 @@
 | K3 | **Use TheTaaJ for a day** on the real PC (Era 7's "done when"), noting what hurts | L | |
 | K4 | Fix whatever K1-K3 find (likely: ACPI tables, interrupt routing, the screen mode, the disk controller) | L | |
 | K5 | **Intel I219 and later onboard network cards** (e1000e) | M | The common onboard card |
-| K6 | **Realtek RTL8111/8168** network card | M | The other common one |
+| K6 | **Realtek RTL8111/8168** network card | M | The other common one. `rtl8168-1` (Track C, 2026-12-10): the crate and the driver program, 8168B and C/CP, others refused by XID; never run on hardware |
 | K7 | **x2APIC** and APIC ids above 255 | S | Bigger real machines **Built on branch `sched-cpus` (entry 251), merged**: x2APIC mode when needed or chosen by the firmware; MADT type 9 entries |
 | K8 | NVMe: shutdown notification (CC.SHN), more than one command at a time, 4K blocks | M | **Done (entries 262, 287)**: the shutdown notification and 4K blocks (262); 8 commands in flight at once, each in a slot of the DMA memory, answered in any order, a late one failing with a controller reset (287, with K10). A write of part of a 4 KiB block still goes start to finish |
 | K9 | AHCI: NCQ, more than one disk, 4Kn disks | M | STANDBY IMMEDIATE before power-off done (entry 262). NCQ done (entry 288): READ/WRITE FPDMA QUEUED, 8 in flight on `serve_queued` when the HBA and the disk both can; an error fails what the disk had not finished. Left: more than one disk, 4Kn (why: entry 262), and READ LOG EXT to tell which queued command failed |

@@ -1312,10 +1312,12 @@ fn main() -> i64 {
         Some((Device::Pci(info), _, _)) if (info.class, info.subclass) == (ahci::CLASS, ahci::SUBCLASS) => "ahci",
         _ => "blk",
     };
-    // Which program drives the network card: the virtio one or the
-    // Intel one. Both speak abi::nic, on the same channel.
+    // Which program drives the network card: the virtio one, the Intel
+    // one or the Realtek one (K6). All speak abi::nic, on the same
+    // channel.
     let driver_of = |card: &Option<(Device, [Handle; 3], usize)>| match card {
         Some((Device::Pci(info), _, _)) if e1000::model(info.vendor_id, info.device_id).is_some() => "e1000",
+        Some((Device::Pci(info), _, _)) if rtl8168::is_rtl8168(info.vendor_id, info.device_id) => "rtl8168",
         _ => "nic",
     };
     let card_driver = driver_of(&card);

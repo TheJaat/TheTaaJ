@@ -166,6 +166,10 @@ pub const DRIVERS: &[Driver] = &[
     // Two descriptor rings (a page each), 32 receive and 16 transmit
     // buffers of 2048 bytes (e1000/src/lib.rs, `layout`).
     Driver { name: "e1000", kind: Kind::Card, dma_pages: 2 + (32 + 16) / 2, matches: Match::IntelCard },
+    // Realtek's RTL8111/8168 (K6): its rings and buffers
+    // (rtl8168/src/lib.rs, `layout`) - used only without an IOMMU; with
+    // one, the driver maps memory of its own for the card.
+    Driver { name: "rtl8168", kind: Kind::Card, dma_pages: rtl8168::layout::NEEDED.div_ceil(rtl8168::layout::PAGE) as u64, matches: Match::PciIds(rtl8168::VENDOR, &rtl8168::DEVICES) },
     // Five pages of the controller's own, four for each of 8 devices, and
     // up to 32 scratchpad pages (usb/src/xhci.rs, `layout`). The sticks'
     // buffer is memory of its own since K78: `USB_STICK_BUFFER_PAGES`.
@@ -301,6 +305,12 @@ mod tests {
         assert_eq!(name(for_pci(&pci(0x1033, 0x0194, (0x0c, 3, 0x30)))), Some("usb"));
         assert_eq!(name(for_pci(&pci(0x8086, 0x100e, (2, 0, 0)))), Some("e1000"));
         assert_eq!(name(for_pci(&pci(0x8086, 0x10d3, (2, 0, 0)))), Some("e1000"));
+        assert_eq!(name(for_pci(&pci(0x10ec, 0x8168, (2, 0, 0)))), Some("rtl8168"));
+        assert_eq!(name(for_pci(&pci(0x10ec, 0x8161, (2, 0, 0)))), Some("rtl8168"));
+        // The 8169 (a PCI card, older) and RTL8139 are not this driver's.
+        assert_eq!(name(for_pci(&pci(0x10ec, 0x8169, (2, 0, 0)))), None);
+        assert_eq!(name(for_pci(&pci(0x10ec, 0x8139, (2, 0, 0)))), None);
+        assert_eq!(dma_pages("rtl8168"), Some(26));
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, 1)), Some("blk"));
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, 2)), Some("blk"));
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_NETWORK, 2)), Some("nic"));

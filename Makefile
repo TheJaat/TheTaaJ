@@ -1644,6 +1644,7 @@ kernel64-test:
 	cd nvme && cargo test
 	cd acpi && cargo test
 	cd e1000 && cargo test
+	cd rtl8168 && cargo test
 	cd hda && cargo test
 	cd usb && cargo test
 	cd devices && cargo test

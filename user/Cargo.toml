@@ -43,6 +43,7 @@ virtio = { path = "../virtio" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
 e1000 = { path = "../e1000" }
+rtl8168 = { path = "../rtl8168" }
 hda = { path = "../hda" }
 usb = { path = "../usb" }
 # The device manager's table: which driver takes which device (K76).
