@@ -81,8 +81,8 @@ const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR) as u64;
 /// disk, half its time (smallfiles-2, J115). On a 512 MiB machine, 3774
 /// blocks (about 15 MiB); on 128 MiB, under a fifth of that.
 fn cache_blocks() -> usize {
-    const LEAST: usize = 256;
-    const MOST: usize = 4096;
+    const LEAST: usize = (1 << 20) / BLOCK_SIZE;
+    const MOST: usize = (16 << 20) / BLOCK_SIZE;
     let share = taaj::memory_limit(0) / 32 / BLOCK_SIZE as u64;
     (share as usize).clamp(LEAST, MOST)
 }
