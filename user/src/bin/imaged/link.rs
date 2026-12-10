@@ -25,11 +25,9 @@
 //! Refused, with the reason, rather than linked wrongly:
 //! - copy relocations;
 //! - IFUNCs;
-//! - TLS descriptors;
 //! - text relocations;
 //! - REL or RELR tables;
-//! - a library's own constructors (DT_INIT, DT_INIT_ARRAY): only the
-//!   program's run, from libc's start;
+//! - a library's DT_PREINIT_ARRAY (only a program may have one);
 //! - a symbol found nowhere;
 //! - a library of the other float ABI (`float_check`, the caller's).
 //!
@@ -53,6 +51,14 @@ const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_TLS: u32 = 7;
 const PT_GNU_STACK: u32 = 0x6474_e551;
+/// TheTaaJ's own headers (shlib-4), in the OS-specific range: where the
+/// image's constructors and destructors are, the program's and every
+/// library's, in the order they run - for libc's start
+/// (libc/c/dynamic_start.c), which runs these instead of the program's
+/// own arrays when they are there. Each is an array of addresses, at
+/// p_vaddr, p_memsz bytes; the kernel moves p_vaddr with the image.
+pub const PT_TAAJ_INIT_ARRAY: u32 = 0x6000_7a01;
+pub const PT_TAAJ_FINI_ARRAY: u32 = 0x6000_7a02;
 
 const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
@@ -66,6 +72,11 @@ const DT_RELAENT: u64 = 9;
 const DT_STRSZ: u64 = 10;
 const DT_SYMENT: u64 = 11;
 const DT_INIT: u64 = 12;
+const DT_FINI: u64 = 13;
+const DT_INIT_ARRAY: u64 = 25;
+const DT_FINI_ARRAY: u64 = 26;
+const DT_FINI_ARRAYSZ: u64 = 28;
+const DT_PREINIT_ARRAYSZ: u64 = 33;
 const DT_REL: u64 = 17;
 const DT_RELSZ: u64 = 18;
 const DT_PLTREL: u64 = 20;
@@ -83,7 +94,7 @@ pub const LIBRARIES_MAX: usize = 64;
 /// What this linker is, for the images imaged keeps (cache.rs): part of
 /// every image's key. Changed whenever an image this file makes would
 /// differ, so that an image kept by an older imaged is never taken.
-pub const VERSION: &str = "imaged-link 3";
+pub const VERSION: &str = "imaged-link 4";
 pub const IMAGE_MAX: u64 = 1 << 30;
 /// Libraries are placed this far apart, at least: AArch64's largest page
 /// (K205), so no two objects share a page of any size.
@@ -163,6 +174,12 @@ struct Object<'a> {
     needed: Vec<String>,
     symbols: Vec<Symbol<'a>>,
     relocations: Vec<Relocation>,
+    /// Its constructors and destructors (shlib-4): DT_INIT and DT_FINI,
+    /// and DT_INIT_ARRAY and DT_FINI_ARRAY as (address, bytes).
+    init: Option<u64>,
+    init_array: (u64, u64),
+    fini: Option<u64>,
+    fini_array: (u64, u64),
     /// The program, not a library.
     program: bool,
     /// Where it is put in the image: added to its own addresses.
@@ -233,6 +250,10 @@ impl<'a> Object<'a> {
             needed: Vec::new(),
             symbols: Vec::new(),
             relocations: Vec::new(),
+            init: None,
+            init_array: (0, 0),
+            fini: None,
+            fini_array: (0, 0),
             program,
             base: 0,
         };
@@ -289,8 +310,29 @@ impl<'a> Object<'a> {
                 _ => {}
             }
         }
-        if !self.program && (get(DT_INIT).is_some_and(|v| v != 0) || get(DT_INIT_ARRAYSZ).is_some_and(|v| v != 0)) {
-            return Err(format!("{name}: constructors of its own (a library's are not run yet)"));
+        // Its constructors and destructors (shlib-4): run, all of them,
+        // in the image's order. A library's DT_PREINIT_ARRAY, which only a
+        // program may have (the ELF standard), is refused.
+        if !self.program && get(DT_PREINIT_ARRAYSZ).is_some_and(|v| v != 0) {
+            return Err(format!("{name}: a DT_PREINIT_ARRAY (only a program may have one)"));
+        }
+        self.init = get(DT_INIT).filter(|&v| v != 0);
+        self.fini = get(DT_FINI).filter(|&v| v != 0);
+        for (array, size, slot) in [(DT_INIT_ARRAY, DT_INIT_ARRAYSZ, 0), (DT_FINI_ARRAY, DT_FINI_ARRAYSZ, 1)] {
+            let (Some(address), Some(bytes)) = (get(array), get(size)) else { continue };
+            if bytes == 0 {
+                continue;
+            }
+            // Whole addresses, in its file (an array is never .bss).
+            if bytes % 8 != 0 || bytes > ARRAY_MAX * 8 {
+                return Err(format!("{name}: a constructor or destructor array of {bytes} bytes"));
+            }
+            self.file_offset(address, bytes)?;
+            if slot == 0 {
+                self.init_array = (address, bytes);
+            } else {
+                self.fini_array = (address, bytes);
+            }
         }
         if get(DT_PLTREL).is_some_and(|v| v != DT_RELA) && get(DT_PLTRELSZ).is_some_and(|v| v != 0) {
             return Err(format!("{name}: PLT relocations that are not RELA"));
@@ -485,6 +527,35 @@ pub struct Image {
     pub from_libraries: Vec<(usize, u64, u64, u64)>,
 }
 
+/// The most constructors (or destructors) in one object's array.
+const ARRAY_MAX: u64 = 1 << 16;
+
+/// The image's constructors and destructors (shlib-4): the objects in
+/// the order their constructors run - every library before the
+/// libraries that need it, the program last: the libraries in reverse of
+/// the order they were found (breadth first from the program), then the
+/// program. In each, DT_INIT then DT_INIT_ARRAY; and for the fini array,
+/// laid out in the same object order, DT_FINI then DT_FINI_ARRAY - libc
+/// runs a fini array from its end, so the program's destructors run
+/// first, each object's DT_FINI after its array's, and every library's
+/// after those of the objects that need it. `value(object, n)` is the
+/// address in slot n of an object's array; `entries` its (init, init
+/// array, fini, fini array) with the array's length. 0 and -1, which
+/// mean "none" in an array, are left out.
+fn ordered_arrays(objects: usize, entries: impl Fn(usize) -> (Option<u64>, u64, Option<u64>, u64), value: impl Fn(usize, bool, u64) -> u64) -> (Vec<u64>, Vec<u64>) {
+    let order = (1..objects).rev().chain(core::iter::once(0));
+    let (mut init, mut fini) = (Vec::new(), Vec::new());
+    let real = |v: u64| v != 0 && v != u64::MAX;
+    for o in order {
+        let (first, inits, last, finis) = entries(o);
+        init.extend(first);
+        init.extend((0..inits).map(|n| value(o, true, n)).filter(|&v| real(v)));
+        fini.extend(last);
+        fini.extend((0..finis).map(|n| value(o, false, n)).filter(|&v| real(v)));
+    }
+    (init, fini)
+}
+
 /// The function a TLS descriptor calls (libc.so's, dynamic.rs): it
 /// gives back the descriptor's second word.
 pub const TLSDESC_RESOLVER: &str = "__taaj_tlsdesc_static";
@@ -676,7 +747,7 @@ pub fn link<'a>(
     // The image: every segment's bytes, at file offsets that agree with
     // their addresses within a page, after the headers.
     let loads: usize = objects.iter().map(|o| o.loads.len()).sum();
-    let headers = loads + 5; // the loads, the TLS template's, the table's, TLS, stack, dynamic
+    let headers = loads + 8; // the loads, the TLS template's, the arrays', the table's, TLS, stack, dynamic, the two arrays
     let mut offset = (64 + headers as u64 * 56).next_multiple_of(PAGE);
     let mut placed: Vec<(u64, u64, u64, u64, u32, u64)> = Vec::new(); // address, offset, file, memory, flags, align
     let mut bytes = vec![0u8; offset as usize];
@@ -846,6 +917,51 @@ pub fn link<'a>(
         }
     }
 
+    // The constructors and destructors (shlib-4): if a library has any,
+    // one array of each for the whole image, in a read-only segment of
+    // their own, named by TheTaaJ's two headers for libc's start.
+    let mut arrays_header = None;
+    if objects.iter().skip(1).any(|o| o.init.is_some() || o.fini.is_some() || o.init_array.1 > 0 || o.fini_array.1 > 0) {
+        // What a slot of an array holds once linked: the address its
+        // relocation gives (kept for the kernel, or written), or the
+        // word in the file.
+        let moved: alloc::collections::BTreeMap<u64, u64> = relative.iter().copied().collect();
+        let slot = |o: usize, init: bool, n: u64| -> u64 {
+            let object = &objects[o];
+            let (address, _) = if init { object.init_array } else { object.fini_array };
+            let place = object.base + address + n * 8;
+            match moved.get(&place) {
+                Some(&value) => value,
+                None => file_at(&placed, place).map_or(0, |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))),
+            }
+        };
+        let (init, fini) = ordered_arrays(
+            objects.len(),
+            |o| {
+                let object = &objects[o];
+                (object.init.map(|v| object.base + v), object.init_array.1 / 8, object.fini.map(|v| object.base + v), object.fini_array.1 / 8)
+            },
+            slot,
+        );
+        let address = cursor.next_multiple_of(SPACING);
+        offset = (bytes.len() as u64).next_multiple_of(PAGE);
+        bytes.resize(offset as usize, 0);
+        let size = ((init.len() + fini.len()) as u64 * 8).max(8);
+        for (n, &value) in init.iter().chain(&fini).enumerate() {
+            let place = address + n as u64 * 8;
+            if movable {
+                relative.push((place, value));
+                bytes.extend_from_slice(&0u64.to_le_bytes());
+            } else {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        bytes.resize((offset + size) as usize, 0);
+        placed.push((address, offset, size, size, 4, PAGE));
+        arrays_header = Some((address, offset, init.len() as u64 * 8, fini.len() as u64 * 8));
+        cursor = address + size;
+    }
+
     // The entry: the program's, or `_start` from a library (libc.so's).
     let mut entry = u64_at(program, 24)?;
     if entry == 0 {
@@ -907,6 +1023,10 @@ pub fn link<'a>(
     }
     if let Some(stack) = objects[0].stack {
         table.push(stack);
+    }
+    if let Some((address, at, init, fini)) = arrays_header {
+        table.push(header(PT_TAAJ_INIT_ARRAY, 4, at, address, init, init, 8));
+        table.push(header(PT_TAAJ_FINI_ARRAY, 4, at + init, address + init, fini, fini, 8));
     }
     if let Some((address, at, size)) = tail_header {
         table.push(header(PT_DYNAMIC, 4, at, address, size, size, 8));
@@ -1048,6 +1168,110 @@ void _start(void) { for (;;) {} }
         assert_eq!(word(symbol(&program, "function")), base + library_base + symbol(&library, "lib_add"));
         assert_eq!(word(library_base + symbol(&library, "counter_at")), base + library_base + symbol(&library, "counter"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- Constructors and destructors of every object (shlib-4) ---------
+
+    #[test]
+    fn libraries_construct_before_whoever_needs_them_and_destruct_after() {
+        // Three objects: the program (0) needs library 1, which needs 2.
+        // Each: DT_INIT 10*o+1, its init array 10*o+2.., DT_FINI 10*o+5,
+        // its fini array 10*o+6..; library 1 has a "none" (0) and a -1.
+        let entries = |o: usize| (Some(100 * o as u64 + 1), 2, Some(100 * o as u64 + 5), 2);
+        let value = |o: usize, init: bool, n: u64| match (o, n) {
+            (1, 1) => if init { 0 } else { u64::MAX },
+            _ => 100 * o as u64 + if init { 2 } else { 6 } + n,
+        };
+        let (init, fini) = ordered_arrays(3, entries, value);
+        // Library 2 first, then 1, then the program; DT_INIT first in each.
+        assert_eq!(init, [201, 202, 203, 101, 102, 1, 2, 3]);
+        // Laid out the same way; libc runs it from its end: the program's
+        // array (3, 2) then its DT_FINI (1)... library 2's last.
+        assert_eq!(fini, [205, 206, 207, 105, 106, 5, 6, 7]);
+        let run: Vec<u64> = fini.iter().rev().copied().collect();
+        assert_eq!(run, [7, 6, 5, 106, 105, 207, 206, 205]);
+    }
+
+    // (`step` volatile: clang would otherwise run b_ctor at compile time.)
+    const CTOR_B: &str = "int b_order; static volatile int step; int next_step(void) { return ++step; } void b_init(void) { b_order = next_step(); } __attribute__((constructor)) static void b_ctor(void) { next_step(); } __attribute__((destructor)) static void b_dtor(void) {} void b_fini(void) {}\n";
+    const CTOR_A: &str = "extern int next_step(void); int a_order; __attribute__((constructor)) static void a_ctor(void) { a_order = next_step(); } __attribute__((destructor)) static void a_dtor(void) {}\n";
+    const CTOR_PROGRAM: &str = "extern int a_order; int p_order; extern int next_step(void); __attribute__((constructor)) static void p_ctor(void) { p_order = next_step(); } __attribute__((destructor)) static void p_dtor(void) {} void _start(void) { for (;;) {} }\n";
+
+    /// A program needing liba.so, which needs libb.so: every constructor
+    /// and destructor in the image's two arrays, by name, in order.
+    fn constructors_on(name: &str, triple: &str) {
+        let dir = scratch(name);
+        std::fs::write(dir.join("b.c"), CTOR_B).unwrap();
+        std::fs::write(dir.join("a.c"), CTOR_A).unwrap();
+        std::fs::write(dir.join("main.c"), CTOR_PROGRAM).unwrap();
+        let target = format!("--target={triple}");
+        let built = (|| {
+            for (source, kind) in [("a.c", "-fPIC"), ("b.c", "-fPIC"), ("main.c", "-fPIE")] {
+                run(&dir, "clang", &[&target, "-O2", "-ffreestanding", "-fno-plt", kind, "-c", source])?;
+            }
+            run(&dir, "ld.lld", &["-shared", "-z", "now", "-soname", "libb.so", "-init", "b_init", "-fini", "b_fini", "b.o", "-o", "libb.so"])?;
+            run(&dir, "ld.lld", &["-shared", "-z", "now", "-soname", "liba.so", "a.o", "libb.so", "-o", "liba.so"])?;
+            run(&dir, "ld.lld", &["-pie", "-z", "now", "-e", "_start", "main.o", "liba.so", "libb.so", "-o", "program"])
+        })();
+        if built.is_none() {
+            eprintln!("no clang: {name} not checked");
+            return;
+        }
+        let read = |file: &str| std::fs::read(dir.join(file)).unwrap();
+        let (program, a, b) = (read("program"), read("liba.so"), read("libb.so"));
+        let image = link("/program", &program, |n| match n {
+            "liba.so" => Some(&a[..]),
+            "libb.so" => Some(&b[..]),
+            _ => None,
+        }, no_float_check)
+        .unwrap();
+        // Every function's address in the image, by name, from each
+        // object's symbols (the static ones from .symtab: read here by
+        // the host's tool, as imaged reads only the dynamic ones).
+        let mut names: Vec<(u64, String)> = Vec::new();
+        for (file, base) in [("program", 0), ("liba.so", image.libraries.iter().find(|l| l.0 == "liba.so").unwrap().1), ("libb.so", image.libraries.iter().find(|l| l.0 == "libb.so").unwrap().1)] {
+            let out = Command::new("llvm-nm").arg(dir.join(file)).output();
+            let Ok(out) = out else {
+                eprintln!("no llvm-nm: {name} not checked");
+                return;
+            };
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut words = line.split_whitespace();
+                let (Some(value), Some(_), Some(symbol)) = (words.next(), words.next(), words.next()) else { continue };
+                if let Ok(value) = u64::from_str_radix(value, 16) {
+                    names.push((base + value, symbol.to_string()));
+                }
+            }
+        }
+        let count = u16::from_le_bytes([image.bytes[56], image.bytes[57]]) as usize;
+        let header = |n: usize, at: usize| u64::from_le_bytes(image.bytes[64 + n * 56 + at..64 + n * 56 + at + 8].try_into().unwrap());
+        let kind = |n: usize| u32::from_le_bytes(image.bytes[64 + n * 56..64 + n * 56 + 4].try_into().unwrap());
+        let base = 0x7_0000_0000;
+        let memory = load(&image.bytes, base);
+        let array = |wanted: u32| -> Vec<String> {
+            let n = (0..count).find(|&n| kind(n) == wanted).expect("the array's header");
+            let (address, size) = (header(n, 16), header(n, 40));
+            (address..address + size)
+                .step_by(8)
+                .map(|at| {
+                    let value = u64::from_le_bytes(memory[at as usize..at as usize + 8].try_into().unwrap()) - base;
+                    names.iter().find(|(v, _)| *v == value).map_or(format!("{value:#x}"), |(_, s)| s.clone())
+                })
+                .collect()
+        };
+        assert_eq!(array(PT_TAAJ_INIT_ARRAY), ["b_init", "b_ctor", "a_ctor", "p_ctor"]);
+        assert_eq!(array(PT_TAAJ_FINI_ARRAY), ["b_fini", "b_dtor", "a_dtor", "p_dtor"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_objects_constructors_in_one_array_on_x86_64() {
+        constructors_on("ctor-x86", "x86_64-unknown-none-elf");
+    }
+
+    #[test]
+    fn every_objects_constructors_in_one_array_on_aarch64() {
+        constructors_on("ctor-arm", "aarch64-unknown-none-elf");
     }
 
     // ---- Thread-local storage in several objects (shlib-3) ------------

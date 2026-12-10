@@ -113,7 +113,7 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 - **`user/src/bin/imaged/link.rs`**, tested on the host: the program and its DT_NEEDED libraries, from `/system/lib` (the signed packages, read-only), become one ET_DYN with only RELATIVE relocations: what the kernel's loader already takes. The kernel does not change, and every start keeps its own random addresses.
 - **Order:** the program, then the libraries breadth first. They are placed 64 KiB apart. Symbols are resolved in the ELF order.
 - **TLS** is one block, written as constants.
-- **Refused, with the reason:** copy relocations, IFUNCs, TLS descriptors, a library's own constructors, TLS in two objects, a missing library or symbol, and the other float ABI (§5a).
+- **Refused, with the reason:** copy relocations, IFUNCs, TLS descriptors and TLS in two objects (both linked since shlib-3, §3f), a library's own constructors (run since shlib-4, §3g), a missing library or symbol, and the other float ABI (§5a).
 - **The cost**, on the host, for a libc-sized library (2000 functions, 6000 relocations): under 1 ms. Journal NNN-shlib-2.
 - **Next:** `libc.so` (J90: libc built a second time, `-fPIC`), and the image cache keyed by contents.
 
@@ -139,6 +139,11 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 
 - imaged links every object's thread-locals into the image's one block, laid out as a dynamic linker lays out the static TLS. On x86_64 the program's part ends at the thread pointer and the libraries' parts come before it. On AArch64 the program's part comes first after the 16-byte TCB, and the libraries' parts follow.
 - TLS descriptors (AArch64's default) become two words: libc's `__taaj_tlsdesc_static` and the fixed offset from the thread pointer. libc also has `__tls_get_addr` for x86_64's default model. Journal NNN-shlib-3.
+
+### 3g. Every library's constructors and destructors (shlib-4, 2026-12-10)
+
+- imaged makes one init array and one fini array for the whole image, in a dynamic linker's order: libraries before what needs them, the program last, and each object's DT_INIT before its array. The fini array is laid out the same way and run from its end.
+- The arrays are named by two headers of TheTaaJ's own (`PT_TAAJ_INIT_ARRAY`, `PT_TAAJ_FINI_ARRAY`). libc.so's `atexit.c` runs them instead of the program's own arrays, which they include. Journal NNN-shlib-4.
 
 ### 5a. The float ABI (with hardfloat-1, 2026-12-10)
 

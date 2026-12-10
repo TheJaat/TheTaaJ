@@ -5,7 +5,9 @@
  * `lib_value` both read directly (the program's initial-exec reference
  * into the library) and through the library's own code (__tls_get_addr
  * on x86_64, a TLS descriptor on AArch64). A new thread starts with
- * every initial value again, and what it changes stays its own.
+ * every initial value again, and what it changes stays its own. And
+ * libtls.so's constructor runs before the program's (shlib-4); its
+ * destructor says so on the kernel's log after main returns.
  *
  *   dyntls      says "dyntls: thread-locals right", exits 0; or says
  *               which check failed, exits 1 */
@@ -16,6 +18,15 @@ extern __thread int lib_value;
 extern int *lib_value_at(void);
 extern int lib_bump(void);
 extern long lib_zero_now(void);
+extern int lib_constructed;
+
+/* shlib-4: the library's constructor ran before this one. */
+static int own_constructed;
+
+__attribute__((constructor)) static void construct(void)
+{
+    own_constructed = lib_constructed + 1;
+}
 
 __thread int own = 5;
 
@@ -41,6 +52,8 @@ static void *thread(void *unused)
 
 int main(void)
 {
+    check(lib_constructed == 1, "libtls.so's constructor did not run");
+    check(own_constructed == 2, "the program's constructor ran before its library's");
     check(own == 5, "the program's own thread-local does not start at 5");
     check(lib_value == 7, "the library's thread-local does not start at 7");
     check(lib_value_at() == &lib_value, "the library's and the program's address of its thread-local differ");
