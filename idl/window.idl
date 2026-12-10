@@ -39,6 +39,23 @@ request Setting 7
 request Say 8
     text: bytes
 
+# Program to server: this window is an input method's (K234) - never focused; while on, the keys meant for the focused window come to it.
+request InputMethod 9
+
+# Program to server, from the input method's window: text, 1 to TITLE_MAX bytes of UTF-8, typed into the window the keys were meant for (K234).
+request Commit 10
+    text: bytes
+
+# Program to server: where the window's caret is, in its pixels - an input method's window goes under it (K234).
+request Caret 11
+    x: u16
+    y: u16
+    height: u16
+
+# Program to server: `on` 1 - send this window every move of the pointer over its content as a Pointer event (buttons 0 when none are held), at most one a frame; 0 - only the moves from a press to its release, as every window starts.
+request Motion 12
+    on: u8
+
 # Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
 reply Open
     kind: u8
@@ -146,5 +163,10 @@ reply Speak
 
 # Server to program: kind 17 (LIGHT), the light theme 1 on, 0 off (K231) - high contrast, when on, still wins.
 reply Light
+    kind: u8
+    on: u8
+
+# Server to program, to the input method's window only: kind 18, the input method 1 on, 0 off (K234).
+reply InputMethodOn
     kind: u8
     on: u8

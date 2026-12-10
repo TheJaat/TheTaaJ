@@ -1328,6 +1328,157 @@ impl Tree {
     }
 }
 
+/// A grid of cells (toolkit 1.1, desktop-9): `columns` x `rows` of text,
+/// each cell the same size, one of them selected - a calendar's days, a
+/// palette, a board. Not one of a `Form`'s widgets (a new `Widget`
+/// would change the stable enum): the program draws it beside its form
+/// (`App::draw_with`) and gives it the keys and clicks the form does
+/// not take. A cell may be empty (nothing to select) or marked (drawn
+/// framed: today, the current one).
+pub struct Grid {
+    pub rect: Rect,
+    columns: usize,
+    rows: usize,
+    cells: Vec<String>,
+    selected: Option<usize>,
+    marked: Option<usize>,
+}
+
+/// What a key or a click did to a `Grid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridOutcome {
+    Nothing,
+    /// The selection moved to this cell: draw it again.
+    Selected(usize),
+    /// Enter, or a click on the selected cell.
+    Activated(usize),
+    /// An arrow off its edge: the program may turn a page (the calendar
+    /// goes to the next month), -1 for before, 1 for after.
+    Beyond(i8),
+}
+
+impl Grid {
+    pub fn new(rect: Rect, columns: usize, rows: usize) -> Grid {
+        let mut cells = Vec::new();
+        cells.resize(columns * rows, String::new());
+        Grid { rect, columns: columns.max(1), rows: rows.max(1), cells, selected: None, marked: None }
+    }
+
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Cell `index`'s text (row by row, from the top left).
+    pub fn set(&mut self, index: usize, text: &str) {
+        if let Some(cell) = self.cells.get_mut(index) {
+            cell.clear();
+            cell.push_str(text);
+        }
+    }
+
+    pub fn cell(&self, index: usize) -> &str {
+        self.cells.get(index).map_or("", String::as_str)
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    /// Selects `index`, if that cell has text; None selects nothing.
+    pub fn select(&mut self, index: Option<usize>) {
+        self.selected = index.filter(|&n| !self.cell(n).is_empty());
+    }
+
+    pub fn mark(&mut self, index: Option<usize>) {
+        self.marked = index;
+    }
+
+    /// Cell `index`'s rectangle.
+    pub fn cell_rect(&self, index: usize) -> Rect {
+        let (w, h) = (self.rect.width / self.columns as u32, self.rect.height / self.rows as u32);
+        let (column, row) = ((index % self.columns) as u32, (index / self.columns) as u32);
+        Rect::new(self.rect.x + (column * w) as i32, self.rect.y + (row * h) as i32, w, h)
+    }
+
+    /// The arrows move the selection over the cells with text, Home and
+    /// End to the first and last; Enter activates. Off the edge: Beyond.
+    pub fn key(&mut self, key: Key) -> GridOutcome {
+        let filled = |n: usize| !self.cell(n).is_empty();
+        let first = (0..self.cells.len()).find(|&n| filled(n));
+        let last = (0..self.cells.len()).rev().find(|&n| filled(n));
+        let Some(at) = self.selected.or(first) else { return GridOutcome::Nothing };
+        let step: isize = match key {
+            Key::Enter => return GridOutcome::Activated(at),
+            Key::Left => -1,
+            Key::Right => 1,
+            Key::Up => -(self.columns as isize),
+            Key::Down => self.columns as isize,
+            Key::Home => return self.moved(first),
+            Key::End => return self.moved(last),
+            _ => return GridOutcome::Nothing,
+        };
+        if self.selected.is_none() {
+            return self.moved(Some(at));
+        }
+        let to = at as isize + step;
+        if to < 0 || to as usize >= self.cells.len() || !filled(to as usize) {
+            return GridOutcome::Beyond(if step < 0 { -1 } else { 1 });
+        }
+        self.moved(Some(to as usize))
+    }
+
+    fn moved(&mut self, to: Option<usize>) -> GridOutcome {
+        match to {
+            Some(n) => {
+                self.selected = Some(n);
+                GridOutcome::Selected(n)
+            }
+            None => GridOutcome::Nothing,
+        }
+    }
+
+    /// A press of the left button (bit 0 of `buttons`) on a cell with
+    /// text selects it; on the selected one, activates it.
+    pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> GridOutcome {
+        if buttons & 1 == 0 || !self.rect.contains(x, y) {
+            return GridOutcome::Nothing;
+        }
+        let Some(n) = (0..self.cells.len()).find(|&n| self.cell_rect(n).contains(x, y)) else { return GridOutcome::Nothing };
+        if self.cell(n).is_empty() {
+            return GridOutcome::Nothing;
+        }
+        if self.selected == Some(n) {
+            return GridOutcome::Activated(n);
+        }
+        self.moved(Some(n))
+    }
+
+    pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format) {
+        surface.fill(self.rect, theme.panel);
+        for (n, text) in self.cells.iter().enumerate() {
+            let r = self.cell_rect(n);
+            let selected = self.selected == Some(n);
+            if selected {
+                surface.fill(inset(r, 1), if focused { theme.title_focused } else { theme.title_unfocused });
+            }
+            if self.marked == Some(n) {
+                for edge in [Rect::new(r.x, r.y, r.width, 1), Rect::new(r.x, r.y + r.height as i32 - 1, r.width, 1), Rect::new(r.x, r.y, 1, r.height), Rect::new(r.x + r.width as i32 - 1, r.y, 1, r.height)] {
+                    surface.fill(edge, theme.button_edge);
+                }
+            }
+            let cells = (r.width.saturating_sub(4) / CELL_WIDTH) as usize;
+            let width = text.chars().count().min(cells) as u32 * CELL_WIDTH;
+            let x = r.x + (r.width.saturating_sub(width) / 2) as i32;
+            let y = r.y + (r.height.saturating_sub(text_height()) / 2) as i32;
+            text_line(surface, x, y, text, cells, if selected { theme.title_text } else { theme.text }, glyphs, format);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1795,4 +1946,27 @@ mod tests {
         assert!(ink(&pixels, 0, CELL_WIDTH));
         assert!(!ink(&pixels, 3 * CELL_WIDTH, 4 * CELL_WIDTH), "the b is past the cells asked for");
     }
+    #[test]
+    fn a_grid_moves_over_its_filled_cells_and_says_when_an_arrow_goes_off_it() {
+        // A week of three days in a 7 x 2 grid: Friday to Sunday, then a week.
+        let mut grid = Grid::new(Rect::new(0, 0, 70, 20), 7, 2);
+        for (n, day) in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"].iter().enumerate() {
+            grid.set(4 + n, day);
+        }
+        assert_eq!(grid.key(Key::Right), GridOutcome::Selected(4), "the first filled cell, at first");
+        assert_eq!(grid.key(Key::Left), GridOutcome::Beyond(-1), "an empty cell is not selected");
+        assert_eq!(grid.key(Key::Down), GridOutcome::Selected(11));
+        assert_eq!(grid.key(Key::Down), GridOutcome::Beyond(1));
+        assert_eq!(grid.key(Key::End), GridOutcome::Selected(13));
+        assert_eq!(grid.key(Key::Enter), GridOutcome::Activated(13));
+        assert_eq!(grid.cell(13), "10");
+        // Clicks: the cell under it (each 10 x 10), then again to activate.
+        assert_eq!(grid.pointer(55, 5, 1), GridOutcome::Selected(5));
+        assert_eq!(grid.pointer(55, 5, 1), GridOutcome::Activated(5));
+        assert_eq!(grid.pointer(5, 5, 1), GridOutcome::Nothing, "empty");
+        assert_eq!(grid.pointer(15, 15, 0), GridOutcome::Nothing, "no button");
+        grid.select(Some(0));
+        assert_eq!(grid.selected(), None, "an empty cell is never selected");
+    }
+
 }

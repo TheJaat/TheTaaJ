@@ -30,7 +30,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use gfx::{Format, Rect, Surface};
 use script::{arabic, bidi, cluster, Bidi};
-use ttf::{rasterise, CharMap, Font, Glyph};
+use ttf::{rasterise_with, CharMap, Font, Glyph, Render};
 
 /// Glyphs kept, drawn once each: a screen of text uses a few hundred.
 const KEEP: usize = 512;
@@ -106,6 +106,9 @@ pub struct Glyphs {
     /// and italic made from the one face there is (`put`).
     bold: bool,
     italic: bool,
+    /// How glyphs are drawn (text-1): hinted and darkened, in grey,
+    /// unless `set_render` says otherwise.
+    render: Render,
 }
 
 /// One cluster of a line, as shown: characters `start..end` of the
@@ -217,7 +220,7 @@ impl Glyphs {
     pub fn new(scale: usize) -> Option<Glyphs> {
         let built_in = vec![Font::parse(ttf::embedded::MONO)?, Font::parse(ttf::embedded::SANS)?];
         let scale = scale.max(1) as u32;
-        Some(Glyphs { built_in, disk: Vec::new(), files: None, looked: false, misses: 0, kept: Vec::new(), size: (scale * 96 + 5) / 10, baseline: 7 * scale as i32, ascii: false, bold: false, italic: false })
+        Some(Glyphs { built_in, disk: Vec::new(), files: None, looked: false, misses: 0, kept: Vec::new(), size: (scale * 96 + 5) / 10, baseline: 7 * scale as i32, ascii: false, bold: false, italic: false, render: Render::DEFAULT })
     }
 
     /// Back to the bitmap font's cells at `scale` (`new`'s size and
@@ -261,6 +264,19 @@ impl Glyphs {
     /// Whether fonts from the disk can be loaded.
     pub fn has_files(&self) -> bool {
         self.files.is_some()
+    }
+
+    /// How glyphs are drawn from now on - subpixels for an LCD, say: the
+    /// glyphs kept are drawn again.
+    pub fn set_render(&mut self, render: Render) {
+        if render != self.render {
+            self.render = render;
+            self.kept.clear();
+        }
+    }
+
+    pub fn render(&self) -> Render {
+        self.render
     }
 
     /// Pixels per em the built-in fonts are drawn at.
@@ -392,7 +408,8 @@ impl Glyphs {
         let at = match self.kept.iter().position(|k| k.font == n && k.glyph == glyph && k.size == size) {
             Some(at) => at,
             None => {
-                let drawn = self.font(n).and_then(|font| rasterise(font, glyph, size));
+                let render = self.render;
+                let drawn = self.font(n).and_then(|font| rasterise_with(font, glyph, size, render));
                 if self.kept.len() >= KEEP {
                     self.kept.remove(0);
                 }
@@ -557,8 +574,6 @@ impl Glyphs {
     }
 }
 
-/// The character a cluster is drawn by the font of: its first that is
-/// not a mark.
 /// `image` drawn with its top-left corner at (x, y), in the style asked
 /// for (`Glyphs::set_style`): bold drawn twice, `size / 16` pixels apart
 /// (at least one); italic a row at a time, each moved right a fifth of
@@ -566,20 +581,26 @@ impl Glyphs {
 #[allow(clippy::too_many_arguments)]
 fn put(surface: &mut Surface, format: &Format, x: i32, y: i32, image: &Glyph, baseline: i32, colour: u32, (bold, italic): (bool, bool), size: u32) {
     let weight = (size / 16).max(1) as i32;
-    let width = image.width as usize;
-    if width == 0 {
+    // Three coverages a pixel for subpixels (text-1's `Render`).
+    let across = if image.subpixel { 3 } else { 1 };
+    let stride = image.width as usize * across;
+    if stride == 0 {
         return;
     }
     for pass in 0..1 + i32::from(bold) {
         let dx = pass * weight;
         if !italic {
-            surface.coverage(x + dx, y, image.width, &image.coverage, colour, format);
+            laid(surface, format, x + dx, y, image, colour);
             continue;
         }
-        for (r, row) in image.coverage.chunks(width).enumerate() {
+        for (r, row) in image.coverage.chunks(stride).enumerate() {
             let at = y + r as i32;
             let slant = (baseline - at).max(0) / 5;
-            surface.coverage(x + dx + slant, at, image.width, row, colour, format);
+            if image.subpixel {
+                surface.coverage_rgb(x + dx + slant, at, image.width, row, colour, format);
+            } else {
+                surface.coverage(x + dx + slant, at, image.width, row, colour, format);
+            }
         }
     }
 }
@@ -591,15 +612,34 @@ fn clipped(surface: &mut Surface, format: &Format, x: i32, y: i32, image: &Glyph
     if first >= last {
         return;
     }
-    let rows = image.coverage.len() / (image.width as usize).max(1);
+    // Three coverages a pixel for subpixels.
+    let across = if image.subpixel { 3 } else { 1 };
+    let stride = image.width as usize * across;
+    let rows = image.coverage.len() / stride.max(1);
     let width = last - first;
-    let mut part = Vec::with_capacity(width * rows);
-    for row in image.coverage.chunks(image.width as usize).take(rows) {
-        part.extend_from_slice(&row[first..last]);
+    let mut part = Vec::with_capacity(width * across * rows);
+    for row in image.coverage.chunks(stride).take(rows) {
+        part.extend_from_slice(&row[first * across..last * across]);
     }
-    surface.coverage(x + first as i32, y, width as u32, &part, colour, format);
+    if image.subpixel {
+        surface.coverage_rgb(x + first as i32, y, width as u32, &part, colour, format);
+    } else {
+        surface.coverage(x + first as i32, y, width as u32, &part, colour, format);
+    }
 }
 
+/// `image` laid on the surface with its top-left corner at (x, y): grey
+/// coverage, or three a pixel for subpixels.
+fn laid(surface: &mut Surface, format: &Format, x: i32, y: i32, image: &Glyph, colour: u32) {
+    if image.subpixel {
+        surface.coverage_rgb(x, y, image.width, &image.coverage, colour, format);
+    } else {
+        surface.coverage(x, y, image.width, &image.coverage, colour, format);
+    }
+}
+
+/// The character a cluster is drawn by the font of: its first that is
+/// not a mark.
 fn base_of(chars: &[char]) -> char {
     chars.iter().copied().find(|&c| !script::extends(c)).unwrap_or(chars[0])
 }

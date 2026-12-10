@@ -91,7 +91,7 @@ pub fn ramfb_config(address: u64, width: u32, height: u32, stride: u32) -> [u8; 
 
 **Drawing with no machine in it: `gfx`.** Every drawing routine is in the `gfx` crate, which knows pixels and nothing else, so it is tested on the host against a `Vec<u32>`. First, the pixel format:
 
-`gfx/src/lib.rs:39-58`
+`gfx/src/lib.rs:41-60`
 
 ```rust
 impl Format {
@@ -120,7 +120,7 @@ impl Format {
 
 Next, the surface that is drawn on. `Surface<'a>` holds a *borrowed* slice of pixels:
 
-`gfx/src/lib.rs:189-231`
+`gfx/src/lib.rs:225-266`
 
 ```rust
 /// Pixels to draw on.
@@ -478,7 +478,7 @@ impl Mouse {
 
 **The arrow** is a 12 x 19 picture in `gfx` (black outline, white inside), drawn with save-under:
 
-`gfx/src/lib.rs:452-485`
+`gfx/src/lib.rs:506-539`
 
 ```rust
     /// Draws it with its tip at (x, y), first saving what it covers.
@@ -843,15 +843,17 @@ After that, everything travels on the window's own channel (`gui::protocol`): th
 
 **A window closes when its channel closes.** If a program crashes, the kernel closes its handles, the server sees the peer closed, and the window goes. No dead window can stay on the screen. `CLOSE` from the server is only a request, so an editor with unsaved work can ask first.
 
-**Windows, frames and parts.** The bookkeeping is `gui::desktop::Desktop`: windows in stacking order (at most `WINDOWS_MAX`, 8), the focus, and the pointer's state. No pixels and no channels, so it is tested on the host. Each window is its content inside a frame (a 1-pixel border, a 22-pixel title bar). Which part the pointer is on decides what a press does:
+**Windows, frames and parts.** The bookkeeping is `gui::desktop::Desktop`: windows in stacking order (at most `WINDOWS_MAX`, 32 since desktop-3), the focus, and the pointer's state. No pixels and no channels, so it is tested on the host. Each window is its content inside a frame (a 1-pixel border, a 22-pixel title bar). Which part the pointer is on decides what a press does:
 
-`gui/src/desktop.rs:196-218`
+(`hidden()` since desktop-4's virtual desktops: minimised, or on another desktop.)
+
+`gui/src/desktop.rs:288-310`
 
 ```rust
     /// Which part of the window (x, y) is on, if any - none of a
     /// minimised one.
     pub fn part(&self, x: i32, y: i32) -> Option<Part> {
-        if self.minimised {
+        if self.hidden() {
             None
         } else if self.minimise_box().is_some_and(|minimise| minimise.contains(x, y)) {
             Some(Part::Minimise)
@@ -959,6 +961,7 @@ The order of the `if`s matters: the small boxes are tested before the title bar 
 | Pixel format | The screen's, told in OPENED | A fixed format converted by the server: a conversion per pixel per frame |
 | Focus | Click to focus | Focus follows the mouse: the rest of a word goes elsewhere when the mouse is nudged |
 | A press that leaves its window | Still its window's until all buttons are up (a grab) | To whatever is under the pointer: dragging a scroll bar would stop when the pointer leaves by a pixel |
+| Moves with no button held (desktop-11) | Only to a window that asked (`Request::Motion`), over its content, the last of a frame | To every window under the pointer: a message for every pixel crossed, to programs that ignore them; every move, uncoalesced: a fast mouse floods a busy program's channel |
 | How many windows | 8 | More: the server waits on every window's channel at once, and the kernel's limit is 32 handles per wait |
 | The terminal | First a window drawn by the server from its own grid (entry 067); since entry 175 a program of its own, `term` | Kept in the server: a bug in the console would take the whole screen down |
 
@@ -989,7 +992,7 @@ The window server is the stage crew, the window manager the director. The crew m
 
 Entry 210 split the decisions out. `gui::desktop::Desktop` already made every decision as pure logic, so there are now two copies of it: the manager's decides, the server's is a copy it draws. The protocol between them is `gui::wm`: the server sends `Report`s (a window `Opened`, `Existing`, `Closed`, `Focused`, `Sized`; the `Pointer`; a `Reset`; a `Shortcut` key) and the manager answers `Decision`s (`Place`, `Raise`, `Focus`, `Deliver`, `Close`, `Moved`, `Minimise`, `Restore`, `Resize`, `Menu`, `Launch`, `KeyMode`). The manager finds its decisions by running `Desktop::pointer` and comparing the stack before and after:
 
-`gui/src/wm.rs:235-264`
+`gui/src/wm.rs:249-278`
 
 ```rust
             Report::Pointer { x, y, buttons } => {
@@ -1144,7 +1147,7 @@ Resizing is like asking a painter for the same picture on a bigger canvas: the g
 
 **Minimise and the task bar (entry 213).** A minimised window is not drawn and not under the pointer (`part` returns `None` for it, as seen above). The task bar sits in the band at the top of the screen, a button for every window in the order they opened. A press on a button follows three rules:
 
-`gui/src/desktop.rs:785-800`
+`gui/src/desktop.rs:974-989`
 
 ```rust
         // The task bar (K40), in the band, which no window covers (K125).
@@ -1198,7 +1201,7 @@ A minimised window comes back on top with the focus; the window on top with the 
 
 **Moving and resizing by keys (entry 239).** Alt+F7 starts moving the window with the keys, Alt+F8 resizing it. The manager keeps the mode (`KeyMode`: which window, which way, where it began) and tells the server `KeyMode { on: true }`; while it is on, the server gives the manager the arrows, Enter, keypad Enter and Escape, and no other key reaches a window. Each arrow is a 16-pixel step. Ending the mode:
 
-`gui/src/wm.rs:388-408`
+`gui/src/wm.rs:426-446`
 
 ```rust
             Shortcut::EndKeys(done) => {
@@ -1593,6 +1596,8 @@ The display waits for messages *or* the next repeat, with the deadline wait from
                 }
 ```
 
+**German and French** (desktop-5, K234). The layouts' tables are characters, not ASCII bytes, and reach the ISO keyboards' extra key (scancode 0x56). `de` (QWERTZ) and `fr` (AZERTY) have a third layer, **AltGr** (the right Alt, which on those layouts makes characters instead of being an Alt): AltGr+Q is `@` on a German keyboard. **Dead keys** (keys that make no character but mark the next one) are combining marks in the tables: the decoder keeps the mark and `input::compose` joins it with the next letter (^ then e is ê), a space makes the accent alone, and anything else comes as it is. `display layout de` or `fr` chooses them.
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |
@@ -1898,7 +1903,7 @@ The magnifier is a reading glass moved over a newspaper: what is under the glass
 
 A window that opens while contrast is on gets `Contrast(true)` right after `Opened`, so it never draws in the usual colours first. The toolkit's applications swap their theme and draw everything again; `edit` and `counter` do the same; the terminal turns its background black but keeps its text 0xE0E8F0 (pale grey-blue), because the boot tests find the terminal's text by that colour. The high-contrast theme itself:
 
-`gui/src/toolkit.rs:74-94`
+`gui/src/toolkit.rs:126-146`
 
 ```rust
     /// High contrast (K127): black, white and yellow - every text at
@@ -1955,6 +1960,22 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 
 **A light theme** (desktop-4, K231): `Theme::light`, dark text on pale panels with the amber title bar kept, switched while running by `abi::display::THEME` (0 dark, 1 light) - from any window's `Request::Setting`, as the settings window sends the others. The display redraws its frames, panel and a pale desktop, and tells every window `Event::Light`, as it tells them `Contrast`. High contrast wins over both (`Theme::chosen`), and each program keeps both choices (`Looks`), so turning high contrast off goes back to whichever of light and dark was chosen. A host test holds every theme to WCAG's 4.5:1 for its text; it found the dark theme's unfocused title at 4.38:1, now 4.88:1.
 
+**Window shadows** (desktop-10, K231). Each window casts a soft shadow, right of and below its frame, over the windows and the desktop beneath it.
+- **The shape:** the frame's shape moved 3 pixels right and down, fading to nothing 8 pixels out (`SHADOW`).
+- **How it is drawn:** each pixel is mixed towards black by its distance from that core, at most 96 of 255. The fade uses the square of the distance, so no square root is taken.
+- **When it is drawn:** the display draws it while composing, just before the window's frame, so the window lies on it. There is none in high contrast.
+- **What it costs:** two bands of 8 pixels a window, only where a damaged rectangle reaches.
+- **Damage covers it.** The desktop damages `Window::outer()`, the frame and its shadow, wherever it damaged the frame: opening, moving, closing, minimising, raising. So a window dragged away leaves no shadow behind, and one raised casts its shadow over the window it now lies above.
+- **The composing shortcut** finds the top window by the same rectangle. A window whose shadow alone reaches a damaged rectangle never lets a lower window's content be copied there as if nothing lay over it.
+- **The shadow is not part of the frame:** it takes no clicks, and cascading, snapping and maximising place frames as before.
+
+**Moves with no button held** (desktop-11). Until now a window heard of the pointer only from a press in it until all buttons were up: the grab. A terminal whose program asks for xterm's any-motion mode (1003), or a drawing program's hover, needs the moves in between too.
+- **Opting in:** a window asks with `Request::Motion(true)` (`taaj::window::Window::motion`). Every window starts with it off, so ordinary windows are not sent a message for every pixel the pointer crosses.
+- **What it gets:** the moves over its content, never its frame, as the same `Event::Pointer` it already reads, with `buttons` 0. A program that asked needs nothing new to read them.
+- **Who decides:** the window manager, as it decides every delivery. The desktop answers a hover with `Response::hover`, apart from `deliver`, and the manager answers with `Decision::Hover`. They are not sent while the menu is open over the windows, nor while a button pressed outside every window is held.
+- **One a frame:** the display holds the last hover of a batch and sends it once the batch is read. A press or a release sends the held move first, so a program sees moves and buttons in the order they came.
+- **Kept:** the flag is in the window's kept state (byte 13's second bit), so a display started again keeps sending the moves. A new window manager is told it after each window's `Existing`.
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |
@@ -1989,7 +2010,7 @@ A toolkit is a box of standard building bricks: every house built from them has 
 
 The first toolkit (entry 067, `gui::toolkit`) had a `Theme`, a window frame, a `Label` and a `Button`. A button's click rule: pressed over it, and let go over it. Its first version counted a press that began beside the button and was let go on it; the host test `a_button_clicks_only_if_let_go_over_it` caught that before anything booted:
 
-`gui/src/toolkit.rs:281-300`
+`gui/src/toolkit.rs:358-377`
 
 ```rust
     /// The pointer at (x, y) - the window's coordinates - with `buttons`.
@@ -2072,6 +2093,8 @@ pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect> {
 
 Pictures come from the `image` crate, TheTaaJ's own PNG and JPEG decoders (DEFLATE, every PNG colour type and filter, baseline and progressive JPEG), with every size bounded before memory is taken and fuzz targets for both. The icons (`user/icons/`: folder, file, picture, 16 x 16) are PNGs drawn pixel by pixel by `tools/make-icons.py` (entry 239).
 
+**A media player** (desktop-5, K236): `player FILE` plays a WAV file in a window, with Play/Pause and Stop. It has no thread: it sends the card one message of samples, then looks for a window event without waiting (`Window::event_by(now)`), so the card's own pace - it takes a message when it has room - keeps the window answering. The WAV header is read by `taaj::wav`, shared with `play`.
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |
@@ -2113,7 +2136,7 @@ The undo list is a ledger of every change with how to reverse it: "wrote 'hello'
 
 **Keys from bytes.** `gui::text::Keys` is a small state machine: `ESC [` sequences become arrows and page keys, and UTF-8 lead bytes collect their continuation bytes:
 
-`gui/src/text.rs:123-163`
+`gui/src/text.rs:131-171`
 
 ```rust
     fn ground(&mut self, byte: u8) -> Option<Key> {
@@ -2163,7 +2186,7 @@ The undo list is a ledger of every change with how to reverse it: "wrote 'hello'
 
 **Undo and redo (entry 228).** Every change goes through two primitives, put text in and take text out, each recorded as a `Change`:
 
-`gui/src/text.rs:198-212`
+`gui/src/text.rs:206-220`
 
 ```rust
 /// One change to the text, kept to be undone (J49): text put in at
@@ -2185,7 +2208,7 @@ struct Change {
 
 A letter typed right after another, where it ended, joins the last change, so Ctrl+Z takes back a word; a space ends a word:
 
-`gui/src/text.rs:857-873`
+`gui/src/text.rs:865-881`
 
 ```rust
     fn type_char(&mut self, c: char, typing: bool) {
@@ -2209,7 +2232,7 @@ A letter typed right after another, where it ended, joins the last change, so Ct
 
 Undo pops changes, applying each backwards, and continues while a change was marked `with_previous` (a selection typed over is two changes undone as one):
 
-`gui/src/text.rs:917-934`
+`gui/src/text.rs:925-942`
 
 ```rust
     fn undo_one(&mut self) {
@@ -2281,7 +2304,7 @@ Shaping is like a calligrapher copying a word: the letters on the list are the s
 
 **Entry 228** kept ASCII in the bitmap font (so every picture the tests compare stayed the same) and drew everything else with TrueType glyphs. The new crate `ttf` reads the font's tables (`head`, `maxp`, `cmap`, `loca`, `glyf`, `hhea`, `hmtx`) with every read checked: a broken font is a missing glyph, never a panic. The rasteriser uses the accumulation method of Raph Levien's font-rs: each edge adds the exact area it leaves in each pixel it crosses, and a running sum turns those into coverage. The sum runs through the whole bitmap, not row by row:
 
-`ttf/src/lib.rs:666-678`
+`ttf/src/lib.rs:892-904`
 
 ```rust
     /// The sum runs on through the whole bitmap, not row by row: what an
@@ -2298,6 +2321,8 @@ Shaping is like a calligrapher copying a word: the letters on the list are the s
             .collect()
     }
 ```
+
+**text-1 (K231)** draws the small sizes better, as FreeType, Skia and macOS draw theirs. `rasterise_with` takes a `Render`: **light hinting** puts the small letters' height and the capitals' on whole pixels (FreeType's autohinter's rule: the round letters' overshoot rounded up from three eighths of a pixel, the glyph scaled by as much, the flat tops rounded at that scale; only up and down, so widths and shapes stay); **stem darkening** widens strokes sideways by up to 0.3 px below 18 px; **subpixel** rendering gives three coverages a pixel through FreeType's LCD filter, off by default. And `gfx` now mixes a glyph's edges in **linear light** (`Format::mix_light`, through sRGB's curve as tables): a half-covered pixel of white on black is sRGB 188, half the light, not 128. The desktop draws with hinting and darkening (`Render::DEFAULT`); `rasterise` still draws the plain outline. Against FreeType's own drawing of a line at 9 to 14 px, hinting brings TheTaaJ's within 2.1 to 2.8 255ths a pixel (plain: 2.3 to 7.9), at a quarter more time a glyph, paid once (glyphs are kept). Read more: [NNN small text drawn better](../docs/journal/NNN-text-1.md).
 
 `.iter().map(...).collect()` builds a new `Vec<u8>` from the areas. The closure captures `sum` mutably, so each value adds to the running total. Entry 228's first glyphs had full rows through an 'o''s hole because the sum restarted on each row: what an edge leaves past a row's end belongs to the next row's first pixel. The test `an_o_has_a_hole` checks it. Glyphs are drawn with `Surface::coverage`, mixing with `Format::mix`. The fonts carried inside programs are subsets of DejaVu Sans Mono and DejaVu Sans (`fonts/`, with their licence), small enough for the kernel's image (the whole fonts made a big-image test fail through UEFI: entry 228's bug 3). The terminal's grid now holds whole characters, one per cell, with U+FFFD for broken UTF-8.
 
@@ -2385,7 +2410,7 @@ The result was checked against HarfBuzz 15 for 150 words across the scripts (`tt
 
 `gui::glyphs::line` lays out a line for drawing: Arabic joined, clusters found, levels computed and the clusters reordered, brackets mirrored at odd levels. Most text takes a short way: if every character is below U+0300, each is one cell, unchanged:
 
-`gui/src/glyphs.rs:156-205`
+`gui/src/glyphs.rs:159-208`
 
 ```rust
 /// `text` laid out (see `Line`): its clusters, Arabic joined, in the
@@ -2467,6 +2492,37 @@ On the host: `cd ttf && cargo test` (the 150 words against HarfBuzz, `an_o_has_a
 
 - [228 The editor grows up, and text beyond ASCII](../docs/journal/228-editor-and-text.md)
 - [243 Text in every language](../docs/journal/243-k117-scripts.md)
+
+## Input methods
+
+### The idea
+
+A keyboard has keys for a few dozen characters; Chinese has thousands. An **input method** lets the user type letters and choose what they stand for: the letters typed are the **composition**, the characters they may stand for are the **candidates**, and the one chosen is **committed** - typed into the window as if it had a key.
+
+### An analogy
+
+A secretary taking dictation in shorthand: what you say is not written into the letter as you say it, but kept, and written out when you say which word you meant.
+
+### How TheTaaJ does it
+
+The state machine is `input::ime` (host-tested): pinyin's letters composed, candidates in pages of nine, space or a digit to choose, Enter for the letters themselves, Backspace and Escape to take back. An input method is a program with a window, `ime` (ime-1, K234): it tells the display it is the input method (`Request::InputMethod`), and the display puts its window away. **Ctrl+Space** turns it on: the display remembers the window with the focus, shows the input method's window by it, and sends it the keys meant for that window; what the method commits comes back as `Request::Commit` and is given to the remembered window as keys. Keys that are not the method's are committed back unchanged. A window may say where its caret is (`Request::Caret`) to have the method's window put under it.
+
+The second method (ime-2) is Devanagari typed in Latin letters as ITRANS spells them: `ime devanagari &`, then "namaste" becomes नमस्ते as it is typed, and space commits it. It has no dictionary, only rules: a consonant after a consonant is joined by a virama, so the font's conjuncts form, and a vowel after a consonant is its sign. What it commits shapes to the very glyphs HarfBuzz gives for the disk's Noto Sans Devanagari (a host test against the shaping reference).
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where the method runs | A program with its own window | In the display: the display has no file service (it must never wait for the disk), and the characters and a method's dictionary are on the disk |
+| Which window gets the text | The one with the focus when it was turned on | Whatever has the focus at each commit: a window that took the focus would get text meant for another |
+
+### See it work
+
+`make gui64-test`'s last boot types "echo ", turns pinyin on, types "nihao" and space, turns it off and presses Enter: the shell runs `echo 你好`.
+
+### Read more
+
+- [NNN Input methods: Chinese typed as pinyin](../docs/journal/NNN-ime-1.md)
 
 ## Measuring the desktop
 
@@ -2569,6 +2625,8 @@ Before gpu-2 the display sent one rectangle joining everything, and the driver s
 
 Composing on the GPU itself (virgl, virtio-gpu's 3D) is the next step of K229; it needs a host with a GPU render node, which neither of the machines that test TheTaaJ has under QEMU.
 
+**Its memory in pieces, and two monitors (desktop-6, K232).** A device may have at most 2 MiB of DMA memory at a time, too little for a 1024x768 screen. A display controller (PCI class 3) alone may ask the kernel for its screens' memory in pieces (`abi::device::DMA_PIECES`): up to 32 MiB as runs of at most 2 MiB, one memory object that the display maps as one framebuffer, and a list of runs the driver gives the device as the resource's backing (RESOURCE_ATTACH_BACKING's entries). With that room the screen is the device's own size (1280x800 in QEMU). Every enabled output gets its rectangle of one resource as wide as the outputs side by side; the driver tells init the monitors, init tells the display (`gui::screen::Layout`), and the display draws **one desktop** across them, each monitor's part copied at **its own scale** (2 on a high-DPI panel). Windows and the pointer move between monitors as anywhere on the desktop. Ctrl+Alt+P turns a second monitor on or off while running, as `xrandr --auto` does: the display lays the desktop out again and sends the driver a LAYOUT message, the driver makes the resource again in the same pieces. The driver asks for the pieces itself, as many as its device's outputs need side by side - a disabled one counted at the 1024x768 it gets when turned on - so a one-monitor GPU at 1280x800 has 4000 KiB, not 32 MiB (desktop-7). The memory holds its device's budget and gives it back when it is freed (the kernel's `ScreensGrant`), and init watches the GPU's driver: one that ends is started again on the same screen - the same memory, runs and layout, the display's flushes on the same channel - so a driver crash is a pause, not a frozen screen (desktop-8; `service restart gpu` is the test's crash).
+
 Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the name "audio"; it plays WAV files and records, and the screen reader speaks through it. `make run64 RUN_SOUND=pa` adds a sound card that plays on the host's speakers.
 
 ### Why this way
@@ -2577,16 +2635,32 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 |---|---|---|
 | GPU flushes | One rectangle per frame, one in flight, fenced (entry 235) | A flush per change: many commands for one frame; unpaced flushes: faster than the host shows |
 | The display's handles | The GPU channel arrives attached to the INFO message | A new startup handle: the display already has the most a program is started with |
+| Two monitors | One resource, side by side, a scanout's rectangle each (desktop-6) | A resource per monitor: a flush would need to know which, and windows crossing would be two copies |
+| The screens' memory | Pieces of at most 2 MiB, for display controllers only (desktop-6) | Raising every device's 2 MiB cap: a disk or network card has no use for 32 MiB |
 
 ### See it work
 
-`make screen64-test` has a GPU boot; it requires `[gpu] virtio GPU at ...: a 800x600 screen`, `[display] painted the 800x600 screen from ring 3` and `[gpu] the display's first flush shown`. `make audio64-test` exists for sound (see [chapter 09](09-drivers-and-devices.md)).
+`make screen64-test` has a GPU boot; it requires `[gpu] virtio GPU at ...: 1 screen(s) side by side, 1280x800, one 1280x800 framebuffer in N pieces`, `[display] painted the 1280x800 screen from ring 3` and `[gpu] the display's first flush shown`. A second boot gives the GPU two outputs, presses Ctrl+Alt+P, clicks on the second monitor and reads both outputs back (`screendump FILE gpu0 1`). `make audio64-test` exists for sound (see [chapter 09](09-drivers-and-devices.md)).
 
 ### Read more
 
 - [235 A virtio GPU for a screen](../docs/journal/235-virtio-gpu.md)
 - [265 Sound: an Intel HD Audio driver](../docs/journal/265-devices-audio.md)
 - [292 K48's microphone and K47's audio service: recording, and several programs at once](../docs/journal/292-audio-2.md)
+
+## 3-D on the CPU, in brief
+
+`gl` (gl-1, K230) is a software rasteriser with OpenGL ES 2's model: triangles, depth, blending, culling, textures, and a fixed set of shaders in place of GLSL. A program draws into its own `gl::Target` and copies it into its window; the window server sees only pixels, as from any program. `gldemo` turns a lit, textured cube; `gui64-test` runs it. Real OpenGL (Mesa), virtio-gpu's 3-D modes and Vulkan come after it, in the order of [docs/gl.md](../docs/gl.md). Read more: [NNN A software rasteriser](../docs/journal/NNN-gl-1.md).
+
+**Programs and GL ES 2's API (gl-2).** Shaders are Rust: a `gl::Program` is a vertex and a fragment shader (which may discard), compiled with the program that draws, not GLSL interpreted at run time - the fragment shader is most of a CPU's frame, and compiled it is inlined into the rasteriser's loop; real GLSL is Mesa's, later. `gl::es2::Gl` has GL ES 2's calls one method each (buffers, attribute arrays, texture units, uniforms by location, glBlendFunc's factors, `glGetError`), so code written to GL ES 2 moves to it call for call. `gldemo scene` draws a floor, cubes lit per pixel, a cut-out grate and a glass cube through it alone. Read more: [NNN Programs and GL ES 2's API](../docs/journal/NNN-gl-2.md).
+
+## Web pages, in brief
+
+`html` (browse-1, K235) reads HTML as the standard's tokenizer and tree builder do for the common cases, and lays it out in blocks and lines at a width with a browser's default style; `browse FILE.html` shows a local page in a window, follows links inside its site (keys or clicks) and goes back. No scripts yet (browse-1 had no CSS or pictures either), and no HTTP until the network service has it (K228); the browser itself is NetSurf's engine, ported ([docs/browser.md](../docs/browser.md)). browse-2 adds the page's own style - its linked sheets and `<style>`s in a CSS subset (type, class, id and descendant selectors; colour, background, font size and weight, margin, padding, display, width), the cascade's specificity and order - and its PNG and JPEG pictures, set inline at their size; Left and Right go back and forward. browse-3 reaches the web: `browse http://HOST/PATH` (or `https://`, or a link to one) is fetched through the network service's TCP - at most a megabyte a page, ten seconds an exchange, five redirects - its sheets and pictures with it, names from `/etc/hosts` then the name server, HTTPS by the `tls` crate trusting the certificates in `/etc/tls`; and a page's forms are filled in (Tab to a field, type, Enter) and sent by GET. `browse64-test` fetches from a server on the host and from `openssl s_server`. Read more: [NNN HTML read and laid out](../docs/journal/NNN-browse-1.md), [NNN a CSS subset and pictures](../docs/journal/NNN-browse-2.md), [NNN pages from the web, and forms](../docs/journal/NNN-browse-3.md).
+
+## A clock and a calendar, in brief
+
+`clock` and `calendar` (desktop-7, K236) are small applications on the toolkit, built like `calc`. `clock` shows the time (UTC), a stopwatch and a countdown timer: Space starts and stops, R resets, T switches; `clock timer SECONDS` asks for attention when it is done. `calendar [YEAR MONTH]` shows a month in weeks, Monday first, today marked; the arrows go by month and year. Their dates and timers are `gui::clock`, tested on the host: the civil calendar from a day count (exact both ways), months as weeks, a stopwatch whose runs add up, and a timer that is done once. `App::next_until` gives an application an event or a deadline, whichever comes first, so a window can show time passing. On the toolkit's 1.1 (desktop-9) the calendar's days are a `Grid` (cells of text, one selected, one marked, the arrows moving over them and off the edge to the next month) and the clock's time is a label drawn large (`Label::draw_large`); a done timer marks the task bar button and shows a notification (`App::attention`, `App::notify`).
 
 ## Summary
 
@@ -2599,6 +2673,11 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - Keys travel as Linux key codes; the display turns them into characters with a layout chosen while running, repeats held keys the same way for every keyboard, and sends an up only to the window that heard the down.
 - Keys are held, not dropped, when a reader lags, and kept across a display replacement.
 - High contrast reaches inside windows; the magnifier enlarges the desktop round the pointer; a screen reader came later.
+- A GPU's screens get their memory in pieces, as much as its outputs need, given back when freed; a GPU driver that ends is started again on the same screen; two monitors show one desktop, each at its own scale, turned on and off with Ctrl+Alt+P.
+- `clock` and `calendar` are everyday applications on the toolkit; their dates and timers are host-tested.
+- Input methods are programs: Ctrl+Space hands one the keys, and what it commits is typed into the window that had the focus.
+- 3-D is drawn on the CPU by `gl`, a rasteriser with GL ES 2's model, into a program's own memory.
+- `browse` reads and lays out local HTML pages; the full browser is NetSurf, ported.
 - Text beyond ASCII uses TrueType glyphs from TheTaaJ's own rasteriser, shaper and bidi code, with large fonts loaded from the disk when first needed.
 
 ## Glossary
@@ -2631,6 +2710,15 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - **Pointer acceleration**: fast mouse motion moved further than its counts.
 - **ramfb**: QEMU's simplest screen: RAM shown as pixels.
 - **Rasterising**: turning a glyph's outline into pixels at a size.
+- **Cascade (CSS)**: how the rules that match an element are ordered: the more specific selector wins (ids, then classes, then types), then the later; an element's own `style` over all.
+- **Transliteration**: writing a language's letters with another script's; an input method that transliterates turns the Latin letters typed into the script (ITRANS for Devanagari).
+- **Grid (widget)**: cells of text in rows and columns, one selected; the arrows move between them.
+- **Stopwatch and timer**: a stopwatch counts up while it runs, adding up its runs; a timer counts down from a length and is done once, when nothing is left.
+- **Scanout**: one of a GPU's display outputs, showing a rectangle of a resource.
+- **Input method**: a program turning composed keys (pinyin letters) into characters a keyboard has no keys for.
+- **Candidate**: one of the characters or words the composed letters may stand for.
+- **Rasteriser (3-D)**: the stage that finds the pixels a triangle covers and blends its corners' values across them.
+- **Depth buffer**: a distance per pixel, so that the nearer surface wins.
 - **Salted hash**: a one-way hash of a random salt and a secret, stored instead of the secret.
 - **Save-under**: saving the pixels under the arrow before drawing it, and putting them back.
 - **Scale factor**: each desktop pixel drawn as a square of screen pixels.

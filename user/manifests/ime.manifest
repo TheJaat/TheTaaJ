@@ -1,0 +1,4 @@
+# ime (K234): an input method - a window of its own, and the fonts on
+# the disk (Chinese is not in the built-in ones), which it only reads.
+uses windows
+uses files from files.look

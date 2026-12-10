@@ -6,7 +6,20 @@
 //! A widget keeps only what it needs to answer "what did that click
 //! mean?"; the program owns the text it shows and asks for a redraw.
 
+//!
+//! **Its version (K275):** `VERSION`. What an application may rely on -
+//! `gui::widgets`, this module but the window server's own drawing and
+//! the theme's colours, `gui::text::Key`, `taaj::app` - is locked in
+//! `gui/toolkit.lock`; `gui/tests/toolkit_api.rs` fails when it changes
+//! without the version (docs/app-guide.md, "What is stable").
+
 use gfx::{Format, Rect, Surface};
+
+/// The toolkit's version (K275): (major, minor). The minor goes up when
+/// something is added to the stable interface, the major when anything
+/// in it is taken away or changed - an application built for one major
+/// version builds against any later minor one of it.
+pub const VERSION: (u16, u16) = (1, 1);
 
 use crate::desktop::{Window, BORDER, LEFT, TITLE_HEIGHT};
 
@@ -287,6 +300,22 @@ impl Label {
         area.fill(Rect::new(0, 0, self.rect.width, self.rect.height), theme.panel);
         let y = (self.rect.height.saturating_sub(text_height()) / 2) as i32;
         area.text(0, y, text, TEXT_SCALE, theme.text);
+    }
+
+    /// Its text `scale` times the usual size (toolkit 1.1, desktop-9) -
+    /// a clock's time, a result - centred in it; as much as fits.
+    pub fn draw_large(&self, surface: &mut Surface, text: &[u8], scale: u32, theme: &Theme) {
+        let scale = scale.max(1);
+        let (mut area, _) = surface.region(self.rect);
+        area.fill(Rect::new(0, 0, self.rect.width, self.rect.height), theme.panel);
+        let cell = (GLYPH_WIDTH + 1) * scale;
+        let fits = (self.rect.width / cell.max(1)) as usize;
+        let text = &text[..text.len().min(fits)];
+        let width = text.len() as u32 * cell;
+        let height = text_height() / TEXT_SCALE * scale;
+        let x = (self.rect.width.saturating_sub(width) / 2) as i32;
+        let y = (self.rect.height.saturating_sub(height) / 2) as i32;
+        area.text(x, y, text, scale, theme.text);
     }
 }
 

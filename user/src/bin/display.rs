@@ -71,8 +71,9 @@ use abi::rights::{READ, TRANSFER};
 use abi::FramebufferInfo;
 use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
-use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
+use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, SHADOW, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::glyphs::Glyphs;
+use gui::screen::Layout as Monitors;
 use gui::protocol::{Event, Notice, Open, Request};
 use gui::trusted::{Outcome as Trusted_, Screen as TrustedScreen, Trusted};
 use gui::wm::{Decision, Report as WmReport, Shortcut, MESSAGE_MAX as WM_MESSAGE_MAX};
@@ -85,7 +86,7 @@ use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, Press};
 use input::pointer::Acceleration;
 use input::Layout;
-use taaj::{println, Buffer, Error, Handle};
+use taaj::{print, println, Buffer, Error, Handle};
 
 taaj::program!(main);
 
@@ -205,6 +206,13 @@ struct Pixels {
     height: u32,
 }
 
+/// Given back when replaced - the desktop at a new size (K232).
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        let _ = taaj::memory_unmap(self.base.cast());
+    }
+}
+
 impl Pixels {
     fn new(width: u32, height: u32) -> Option<Pixels> {
         let bytes = (u64::from(width) * u64::from(height) * 4).next_multiple_of(taaj::page_size());
@@ -235,10 +243,18 @@ impl Pixels {
 struct Screen {
     fb: FramebufferInfo,
     base: *mut u8,
+    /// How big the framebuffer's memory is: the most monitors may take
+    /// (K232).
+    bytes: u64,
     format: Format,
-    /// Each of the desktop's pixels a square this many pixels wide on the
-    /// screen (K124, `gui::screen`): 1 but on a screen of many pixels.
-    scale: u32,
+    /// The monitors the framebuffer shows (K232: one, or several side by
+    /// side on a virtio GPU), each with its scale - each of the desktop's
+    /// pixels a square that many pixels wide there (K124, `gui::screen`):
+    /// 1 but on a screen of many pixels.
+    layout: Monitors,
+    /// The scale the arrow was last drawn at: rebuilt as it crosses to a
+    /// monitor of another scale.
+    arrow_scale: u32,
     /// A virtio GPU's screen (K123): where the flushes are told, and what
     /// changed since the last one, in the screen's pixels - rectangles
     /// kept apart (gpu-2), so the host copies only what changed.
@@ -320,18 +336,35 @@ impl Screen {
         }
     }
 
-    /// The desktop's size: the screen's, scaled down.
+    /// The desktop's size: the monitors' parts side by side, each its
+    /// screen's size scaled down.
     fn desktop(&self) -> (u32, u32) {
-        (self.fb.width / self.scale, self.fb.height / self.scale)
+        self.layout.desktop()
     }
 
-    /// The arrow, its tip at (x, y) of the desktop: on the screen, where
-    /// that pixel's square starts, as big as the scale.
+    /// The arrow, its tip at (x, y) of the desktop: on the monitor that
+    /// shows that point, where that pixel's square starts, as big as
+    /// that monitor's scale.
     fn show_arrow(&mut self, arrow: &mut Pointer, x: i32, y: i32) {
-        let scale = self.scale as i32;
-        let (x, y) = (x.saturating_mul(scale), y.saturating_mul(scale));
+        let (x, y, scale) = self.layout.to_screen(x, y);
+        if scale != self.arrow_scale {
+            *arrow = Pointer::scaled(self.format.pixel(0, 0, 0), self.format.pixel(0xFF, 0xFF, 0xFF), scale);
+            self.arrow_scale = scale;
+        }
         arrow.show(&mut self.surface(), x, y);
         self.touch_arrow(x, y);
+    }
+
+    /// The desktop's `area` of `back` to the screen: each part on the
+    /// monitor that shows it, each pixel a square of that monitor's scale.
+    fn present(&mut self, back: &Image<'_>, area: Rect) {
+        let layout = self.layout;
+        for (m, (x, y, width, height)) in layout.parts((area.x, area.y, area.width, area.height)) {
+            let s = m.scale;
+            let (to_x, to_y) = (m.x as i32 + (x - m.desk_x as i32) * s as i32, m.y as i32 + y * s as i32);
+            self.surface().copy_scaled_at(back, Rect::new(x, y, width, height), s, to_x, to_y);
+            self.touch(Rect::new(to_x, to_y, width * s, height * s));
+        }
     }
 
     fn hide_arrow(&mut self, arrow: &mut Pointer) {
@@ -412,6 +445,9 @@ struct Client {
     resize_asked: bool,
     /// It asked for attention (K126) and has not had the focus since.
     attention: bool,
+    /// Where its caret is, in its pixels, if it said (K234): an input
+    /// method's window goes under it.
+    caret: Option<(u16, u16, u16)>,
 }
 
 /// Key events held for one window, at most; past it the program has
@@ -602,9 +638,21 @@ struct Server {
     /// Settings windows asked for (K121's `settings`), done after the
     /// batch as the shell's `display` commands are.
     settings: Vec<(u8, u8)>,
+    /// The last move with no button held, for a window that asked for
+    /// every move (`Request::Motion`): held, and sent once the batch is
+    /// read - one a frame, however many the mouse reported. A delivery
+    /// (a press, a release) sends it first, so the program sees the moves
+    /// and the buttons in the order they came.
+    hover: Option<(Id, i32, i32)>,
     /// The screen reader (K127): on or off. What it says goes to the
     /// terminal, which has the voice (`Event::Speak`).
     reader: bool,
+    /// The input method's window (K234, `Request::InputMethod`), if a
+    /// program gave one; whether it is on (Ctrl+Space); and the window
+    /// its text goes to - the one with the focus when it was turned on.
+    ime: Option<Id>,
+    ime_on: bool,
+    ime_target: Option<Id>,
     /// What the system's screen said last (its heading, the length of
     /// what is typed): a passphrase's keys are said as "star", the
     /// heading once.
@@ -637,7 +685,9 @@ const NOTICE_HEIGHT: u32 = 36;
 const KEY_ESCAPE: u16 = 1;
 const KEY_TAB: u16 = 15;
 const KEY_L: u16 = 38;
+const KEY_P: u16 = 25;
 const KEY_S: u16 = 31;
+const KEY_SPACE: u16 = 57;
 const KEY_F4: u16 = 62;
 const KEY_F7: u16 = 65;
 const KEY_F8: u16 = 66;
@@ -665,6 +715,18 @@ impl Server {
         self.clients.iter().flatten().find(|client| client.id == id)
     }
 
+    /// The move held for a window that asked for every move, sent: as
+    /// `Event::Pointer` with no buttons - what a program already takes
+    /// for the release's last report, so one that asked needs nothing
+    /// new to read it.
+    fn send_hover(&mut self) {
+        if let Some((id, x, y)) = self.hover.take() {
+            if let Some(client) = self.client(id) {
+                client.send(Event::Pointer { x, y, buttons: 0 });
+            }
+        }
+    }
+
     fn title(&self, id: Id) -> Buffer<40> {
         let mut title = Buffer::<40>::new();
         if let Some(window) = self.desktop.window(id) {
@@ -682,6 +744,7 @@ impl Server {
             self.damage.add(*rect);
         }
         if let Some((id, x, y, buttons)) = response.deliver {
+            self.send_hover();
             if let Some(client) = self.client(id) {
                 client.send(Event::Pointer { x, y, buttons });
             }
@@ -767,6 +830,17 @@ impl Server {
             return;
         }
         let focus = self.desktop.focus().filter(|&id| self.client(id).is_some());
+        // An input method on (K234): what the window with the focus would
+        // have been told goes to the input method's window instead - its
+        // program sends back what is typed (`Request::Commit`).
+        // Off, its window never takes the keys: if the focus fell to it
+        // (a window closed, and it was the next on the stack), they go
+        // to the window it last typed into (ime-1's bug 3).
+        let focus = match (self.ime.filter(|&ime| self.client(ime).is_some()), self.ime_on) {
+            (Some(ime), true) => Some(ime),
+            (Some(ime), false) if focus == Some(ime) => self.ime_target.filter(|&t| self.client(t).is_some()),
+            _ => focus,
+        };
         // Copy and paste (K120): Ctrl+Shift+C, Ctrl+Shift+X (cut, J49)
         // and Ctrl+Shift+V are the server's, never the window's - not
         // their codes, not their bytes (Ctrl+C's 0x03 would stop the
@@ -852,6 +926,20 @@ impl Server {
             if let (true, Some(&[byte])) = (down, bytes) {
                 let outcome = self.trusted.key(byte);
                 self.trusted_said(outcome);
+            }
+            return true;
+        }
+        // Ctrl+Space: the input method on or off (K234).
+        if pressed && held(CONTROL) && code == KEY_SPACE {
+            self.toggle_input_method();
+            return true;
+        }
+        // Ctrl+Alt+P: the desktop on one monitor or two (K232) - done
+        // with the settings after the batch, where the pointer is known.
+        if pressed && held(CONTROL | ALT) && code == KEY_P {
+            let count = if self.screen.layout.monitors().len() > 1 { 1 } else { 2 };
+            if self.settings.len() < 8 {
+                self.settings.push((abi::display::MONITORS, count));
             }
             return true;
         }
@@ -1123,11 +1211,157 @@ impl Server {
     /// `display zoom N` (K127): the desktop round the pointer, N times
     /// bigger - 1 is no magnifier. The arrow as big, up to the most an
     /// arrow is drawn.
+    /// The desktop on `count` of the GPU's outputs, side by side (K232):
+    /// those it has now at their sizes, the others at 1024x768 - an
+    /// output the host shows nothing on yet, which it shows once given
+    /// a picture, as a monitor turned on under Linux with `xrandr
+    /// --auto`. The GPU's driver lays its screen out again in the same
+    /// memory; here the framebuffer, the desktop and the pixels behind
+    /// it take the new size, the window manager is told it again, and
+    /// everything is drawn.
+    fn set_monitors(&mut self, count: usize, mouse: &mut Mouse) {
+        /// An output's size with no monitor's own to go by.
+        const ADDED: (u32, u32) = (1024, 768);
+        let Some(gpu) = self.screen.gpu else {
+            println!("[display] monitors: this screen is the firmware's, not a GPU's - one monitor");
+            return;
+        };
+        let now = self.screen.layout;
+        let mut screens = [(0u32, 0u32, 0u32, 0u32); gui::screen::MONITORS_MAX];
+        let (mut width, mut height) = (0u32, 0u32);
+        for (n, screen) in screens.iter_mut().enumerate().take(count) {
+            let (w, h) = now.monitors().get(n).map_or(ADDED, |m| (m.width, m.height));
+            *screen = (width, 0, w, h);
+            width += w;
+            height = height.max(h);
+        }
+        let bytes = u64::from(width) * u64::from(height) * 4;
+        let layout = match Monitors::new(&screens[..count]) {
+            Some(layout) if bytes <= self.screen.bytes => layout,
+            _ => {
+                println!("[display] monitors: {count} side by side ({width}x{height}) do not fit in the screen's {} KiB", self.screen.bytes / 1024);
+                return;
+            }
+        };
+        let (desk_width, desk_height) = layout.desktop();
+        let Some(back) = Pixels::new(desk_width, desk_height) else {
+            println!("[display] monitors: no memory for a {desk_width}x{desk_height} desktop");
+            return;
+        };
+        // The driver first: what it is told is what it shows. A rectangle
+        // whose x is LAYOUT, its y how many, then theirs.
+        let mut message = [0u8; 16 * (1 + gui::screen::MONITORS_MAX)];
+        for (n, field) in [u32::MAX - 1, count as u32, 0, 0].iter().enumerate() {
+            message[4 * n..4 * n + 4].copy_from_slice(&field.to_le_bytes());
+        }
+        for (k, &(x, y, w, h)) in screens[..count].iter().enumerate() {
+            for (n, field) in [x, y, w, h].iter().enumerate() {
+                message[16 * (k + 1) + 4 * n..16 * (k + 1) + 4 * n + 4].copy_from_slice(&field.to_le_bytes());
+            }
+        }
+        self.screen.flush();
+        let deadline = taaj::ticks() + 100;
+        while taaj::send(gpu, &message[..16 * (count + 1)], &[]).is_err() {
+            if taaj::ticks() >= deadline {
+                println!("[display] monitors: the GPU's driver took no new layout for a second");
+                return;
+            }
+            taaj::sleep(1);
+        }
+        self.screen.hide_arrow(&mut mouse.arrow);
+        self.screen.changed = virtio::gpu::Batch::default();
+        self.screen.fb.width = width;
+        self.screen.fb.height = height;
+        self.screen.fb.pitch = width * 4;
+        self.screen.layout = layout;
+        self.back = back;
+        self.desktop.set_screen(desk_width, desk_height);
+        self.backdrop.height = desk_height;
+        self.backdrop.band_end = gui::terminal::band_end(desk_height);
+        mouse.x = mouse.x.clamp(0, desk_width as i32 - 1);
+        mouse.y = mouse.y.clamp(0, desk_height as i32 - 1);
+        self.pointer_at = (mouse.x, mouse.y);
+        // The manager told the screen as if it were new to it.
+        self.decided(Decision::Hello);
+        print!("[display] {count} monitor(s):");
+        for m in layout.monitors() {
+            print!(" {}x{} at {} (scale {}),", m.width, m.height, m.x, m.scale);
+        }
+        println!(" one desktop {desk_width}x{desk_height}");
+        // Black first, so no old picture shows where nothing is drawn
+        // (below a shorter monitor), then everything.
+        self.screen.surface().fill(Rect::new(0, 0, width, height), 0);
+        self.screen.touch(Rect::new(0, 0, width, height));
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// Ctrl+Space (K234): the input method on or off. On, the keys meant
+    /// for the window with the focus go to it, and what it commits to
+    /// that window; its window is put under that window's caret.
+    fn toggle_input_method(&mut self) {
+        let Some(ime) = self.ime.filter(|&ime| self.client(ime).is_some()) else {
+            println!("[display] no input method: start one (ime pinyin &)");
+            return;
+        };
+        self.ime_on = !self.ime_on;
+        if self.ime_on {
+            // The window typed into: the one with the focus, unless that
+            // is the input method's own - then the one it had before.
+            if let Some(focus) = self.desktop.focus().filter(|&f| f != ime) {
+                self.ime_target = Some(focus);
+            }
+            // Shown, but the focus left where it was: the window typed
+            // into keeps its focused title bar and caret.
+            let shown = self.desktop.restore(ime);
+            self.apply(shown);
+            if let Some(target) = self.ime_target {
+                let back = self.desktop.focus_on(target);
+                self.apply(back);
+            }
+            self.place_input_method();
+        } else {
+            let put_away = self.desktop.minimise(ime);
+            self.apply(put_away);
+            if let Some(target) = self.ime_target.filter(|&t| self.client(t).is_some()) {
+                let back = self.desktop.focus_on(target);
+                self.apply(back);
+            }
+        }
+        if let Some(client) = self.client(ime) {
+            client.send(Event::InputMethod(self.ime_on));
+        }
+        println!("[display] input method {}, typing into window {}", if self.ime_on { "on" } else { "off" }, self.ime_target.unwrap_or(0));
+    }
+
+    /// The input method's window under the caret of the window it types
+    /// into - or under that window's top-left corner if it said no caret
+    /// - and kept on the desktop.
+    fn place_input_method(&mut self) {
+        let (Some(ime), Some(target)) = (self.ime, self.ime_target) else { return };
+        let (Some(window), Some(frame)) = (self.desktop.window(target), self.desktop.window(ime).map(|w| w.frame())) else { return };
+        let content = window.content;
+        let (x, y) = match self.client(target).and_then(|c| c.caret) {
+            Some((x, y, height)) => (content.x + i32::from(x), content.y + i32::from(y) + i32::from(height) + 4),
+            None => (content.x, content.y + 8),
+        };
+        let screen = self.desktop.screen();
+        let x = x.clamp(0, (screen.width as i32 - frame.width as i32).max(0));
+        let y = y.clamp(0, (screen.height as i32 - frame.height as i32).max(0));
+        let moved = self.desktop.place(ime, x, y);
+        self.apply(moved);
+        let raised = self.desktop.bring_to_top(ime);
+        self.apply(raised);
+    }
+
     fn set_zoom(&mut self, zoom: u32, mouse: &mut Mouse) {
         self.zoom = zoom.clamp(1, 3);
         self.screen.hide_arrow(&mut mouse.arrow);
         let format = self.format;
-        mouse.arrow = Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), self.screen.scale * self.zoom);
+        // (The magnifier shows on the first monitor: K232.)
+        let scale = self.screen.layout.monitors()[0].scale * self.zoom;
+        mouse.arrow = Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), scale);
+        self.screen.arrow_scale = scale;
         println!("[display] zoom {}", self.zoom);
         let screen = self.desktop.screen();
         self.damage.add(screen);
@@ -1137,17 +1371,21 @@ impl Server {
     /// pointer, `zoom` times bigger, the whole screen - and the arrow on
     /// it.
     fn present_zoomed(&mut self, mouse: &mut Mouse) {
-        let screen = self.desktop.screen();
+        // On the first monitor, from the desktop round the pointer
+        // (several monitors: K232).
+        let m = self.screen.layout.monitors()[0];
+        let (desk_width, desk_height) = self.screen.desktop();
         let zoom = self.zoom as i32;
-        let (width, height) = (screen.width as i32 / zoom, screen.height as i32 / zoom);
+        let (width, height) = (m.desk_size().0 as i32 / zoom, m.desk_size().1 as i32 / zoom);
         let (x, y) = self.pointer_at;
-        let left = (x - width / 2).clamp(0, screen.width as i32 - width);
-        let top = (y - height / 2).clamp(0, screen.height as i32 - height);
-        let scale = self.screen.scale * self.zoom;
+        let left = (x - width / 2).clamp(0, desk_width as i32 - width);
+        let top = (y - height / 2).clamp(0, desk_height as i32 - height);
+        let scale = m.scale * self.zoom;
         let back = self.back.image();
-        self.screen.surface().copy_scaled_at(&back, Rect::new(left, top, width as u32, height as u32), scale, 0, 0);
+        let (to_x, to_y) = (m.x as i32, m.y as i32);
+        self.screen.surface().copy_scaled_at(&back, Rect::new(left, top, width as u32, height as u32), scale, to_x, to_y);
         let s = scale as i32;
-        mouse.arrow.show(&mut self.screen.surface(), (x - left) * s, (y - top) * s);
+        mouse.arrow.show(&mut self.screen.surface(), to_x + (x - left) * s, to_y + (y - top) * s);
         let whole = Rect::new(0, 0, self.screen.fb.width, self.screen.fb.height);
         self.screen.touch(whole);
     }
@@ -1282,7 +1520,7 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false };
+        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None };
         client.send(Event::Opened { id, format: self.screen.format });
         // High contrast already on: the new window's program draws in it
         // from the start (K127).
@@ -1389,8 +1627,61 @@ impl Server {
                 }
             }
             Some(Request::Copied(_) | Request::Resized { .. }) => {} // above
+            // An input method's window (K234): one at a time.
+            Some(Request::InputMethod) => match self.ime.filter(|&ime| ime != id && self.client(ime).is_some()) {
+                Some(other) => println!("[display] window {id} wants to be the input method: window {other} is"),
+                None => {
+                    // Put away until it is turned on: it is not a window
+                    // to work in, and the focus goes back to one that is.
+                    self.ime = Some(id);
+                    self.ime_on = false;
+                    let put_away = self.desktop.minimise(id);
+                    self.apply(put_away);
+                    println!("[display] window {id} is the input method: Ctrl+Space turns it on");
+                }
+            },
+            // What the input method typed, to the window its keys were
+            // meant for, as keys - a key event holds KEY_EVENT_MAX bytes,
+            // so longer text goes in pieces, whole characters each.
+            Some(Request::Commit(text)) if self.ime == Some(id) => {
+                let target = self.ime_target.and_then(|target| self.client(target));
+                match (target, core::str::from_utf8(text)) {
+                    (Some(target), Ok(text)) => {
+                        let mut rest = text;
+                        while !rest.is_empty() {
+                            let mut end = rest.len().min(KEY_EVENT_MAX - 2);
+                            while !rest.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            target.send_key(Event::Key(&rest.as_bytes()[..end]));
+                            rest = &rest[end..];
+                        }
+                        println!("[display] the input method typed \"{}\" into window {}", text.escape_debug(), target.id);
+                    }
+                    _ => println!("[display] the input method's text had no window to go to"),
+                }
+            }
+            Some(Request::Commit(_)) => {}
+            // Where a window's caret is (K234): its input method's window
+            // follows it.
+            Some(Request::Caret { x, y, height }) => {
+                if let Some(client) = self.clients[slot].as_mut() {
+                    client.caret = Some((x, y, height));
+                }
+                if self.ime_on && self.ime_target == Some(id) {
+                    self.place_input_method();
+                }
+            }
             // A window asking for attention (K126): its task bar button
             // marked, until it has the focus - not if it has it now.
+            // Every move over it, or only a press's (`Window::motion`):
+            // kept here (a new display reads it back from the hold) and
+            // told the window manager, which decides the hovers.
+            Some(Request::Motion(on)) => {
+                self.desktop.set_motion(id, on);
+                self.keep_window(id);
+                self.tell_wm(WmReport::Motion { id, on });
+            }
             Some(Request::Attention) => {
                 if self.desktop.focus() != Some(id) {
                     if let Some(client) = self.clients[slot].as_mut() {
@@ -1501,7 +1792,7 @@ impl Server {
                     let _ = taaj::close(handle);
                 }
             };
-            let (Some(id), Some(gui::desktop::Kept { width, height, x, y, closable, minimised, title }), &[channel, memory]) =
+            let (Some(id), Some(gui::desktop::Kept { width, height, x, y, closable, minimised, motion, title }), &[channel, memory]) =
                 (name.strip_prefix("window.").and_then(|n| n.parse::<Id>().ok()), gui::desktop::Kept::read(&data), handles.as_slice())
             else {
                 give_up(hold, &handles);
@@ -1528,7 +1819,8 @@ impl Server {
             if minimised {
                 self.desktop.minimise(id);
             }
-            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false };
+            self.desktop.set_motion(id, motion);
+            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None };
             // Paint again: a program draws everything when its colours
             // change (`taaj::app`'s Theme), and a new display has high
             // contrast off.
@@ -1536,6 +1828,9 @@ impl Server {
             self.clients[slot] = Some(client);
             let frame = self.desktop.window(id).map(|window| window.frame()).unwrap_or_default();
             self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised, desk: self.desktop.desk() });
+            if motion {
+                self.tell_wm(WmReport::Motion { id, on: true });
+            }
             println!(
                 "[display] window {id} \"{}\" kept across the restart: {width}x{height} at ({}, {})",
                 core::str::from_utf8(title).unwrap_or("?"),
@@ -1615,6 +1910,14 @@ impl Server {
                 for report in windows.into_iter().flatten() {
                     self.tell_wm(report);
                 }
+                // Which of them asked for every move: after them.
+                let mut motion = [None; WINDOWS_MAX];
+                for (slot, window) in motion.iter_mut().zip(self.desktop.stack().filter(|window| window.motion)) {
+                    *slot = Some(window.id);
+                }
+                for id in motion.into_iter().flatten() {
+                    self.tell_wm(WmReport::Motion { id, on: true });
+                }
                 if let Some(id) = self.desktop.focus() {
                     self.tell_wm(WmReport::Focused { id });
                 }
@@ -1631,6 +1934,11 @@ impl Server {
             Decision::Raise { id } => self.desktop.bring_to_top(id),
             Decision::Focus { id } => self.desktop.focus_on(id),
             Decision::Deliver { id, x, y, buttons } => Response { deliver: Some((id, x, y, buttons)), ..Response::default() },
+            // Held: only the batch's last is sent (`send_hover`).
+            Decision::Hover { id, x, y } => {
+                self.hover = Some((id, x, y));
+                return;
+            }
             Decision::Close { id } => Response { close: Some(id), ..Response::default() },
             Decision::Moved { id, x, y } => {
                 self.keep_window(id);
@@ -1811,14 +2119,17 @@ impl Server {
         // notifications (K119, K126).
         let over = (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty());
-        let top = self.desktop.stack().rev().find(|window| !window.hidden() && !window.frame().clip(&area).is_empty()).copied().filter(|_| !over);
+        // By frame and shadow (K231): a window whose shadow alone falls
+        // in the area is the top one there too, and its content does
+        // not cover the area - so it is all drawn, the shadow with it.
+        let top = self.desktop.stack().rev().find(|window| !window.hidden() && !window.outer().clip(&area).is_empty()).copied().filter(|_| !over);
         let notice_rects: [Rect; NOTICES] = core::array::from_fn(|n| self.notice_rect(n));
         if self.trusted.active() {
             self.compose_trusted(area);
             return;
         }
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -1842,8 +2153,13 @@ impl Server {
                     }
                     for window in desktop.stack() {
                         // Put away (K40): not drawn.
-                        if window.hidden() || window.frame().clip(&area).is_empty() {
+                        if window.hidden() || window.outer().clip(&area).is_empty() {
                             continue;
+                        }
+                        // Its shadow first, over the windows below (K231);
+                        // none in high contrast, where nothing is shaded.
+                        if !*contrast {
+                            draw_shadow(&mut region, window.frame(), format, -area.x, -area.y);
                         }
                         draw_frame(&mut region, window, focus == Some(window.id), theme, -area.x, -area.y);
                         if let Some(image) = content_of(window.id) {
@@ -1896,9 +2212,54 @@ impl Server {
         }
         // To the screen: as it is, or each pixel a square (K124).
         let back = self.back.image();
-        let scale = self.screen.scale;
-        self.screen.surface().copy_scaled(&back, area, scale);
-        self.screen.touch(Rect::new(area.x * scale as i32, area.y * scale as i32, area.width * scale, area.height * scale));
+        self.screen.present(&back, area);
+    }
+}
+
+/// How dark a shadow is where it is darkest, of 255 (K231): a hint of
+/// depth on dark and light themes alike, never hiding what is under it.
+const SHADOW_DARKEST: u32 = 96;
+/// How far the shadow's core sits right of and below the frame; it then
+/// fades over the rest of `SHADOW` - light from above left, as the
+/// title bar's highlight and the buttons' edges already assume.
+const SHADOW_OFFSET: i32 = 3;
+
+/// Draws a window's shadow (K231) - the display's own, not the
+/// toolkit's: programs draw no frames, so none draws a shadow: the frame's shape moved right and
+/// down by `SHADOW_OFFSET`, its edge fading to nothing at `SHADOW` from
+/// the frame - only outside the frame, which is drawn over it next. A
+/// mix towards black, each pixel by its distance from the core (the
+/// square of it, so no square root: the fade is a little faster than a
+/// blur's, and as smooth to the eye). Within `desktop::with_shadow`
+/// (the desktop damages that much on every change to the frame).
+fn draw_shadow(surface: &mut Surface, frame: Rect, format: &Format, dx: i32, dy: i32) {
+    let f = frame.offset(dx, dy);
+    let s = SHADOW as i32;
+    let fade = s - SHADOW_OFFSET;
+    let (right, bottom) = (f.x + f.width as i32, f.y + f.height as i32);
+    let black = format.pixel(0, 0, 0);
+    // The core: the frame moved; its distance in x and in y.
+    let (core_x, core_y) = (f.x + SHADOW_OFFSET, f.y + SHADOW_OFFSET);
+    let away = |at: i32, start: i32, end: i32| if at < start { start - at } else if at >= end { at - end + 1 } else { 0 };
+    // Two bands, no pixel twice: right of the frame (the corner too),
+    // and under it.
+    let bands = [Rect::new(right, f.y, SHADOW, f.height + SHADOW), Rect::new(f.x, bottom, f.width, SHADOW)];
+    for band in bands {
+        let band = band.clip(&surface.bounds());
+        for y in band.y..band.y + band.height as i32 {
+            let ay = away(y, core_y, bottom + SHADOW_OFFSET);
+            for x in band.x..band.x + band.width as i32 {
+                let ax = away(x, core_x, right + SHADOW_OFFSET);
+                let d2 = ax * ax + ay * ay;
+                if d2 >= fade * fade {
+                    continue;
+                }
+                let alpha = SHADOW_DARKEST * (fade * fade - d2) as u32 / (fade * fade) as u32;
+                if let Some(under) = surface.get(x, y) {
+                    surface.put(x, y, format.mix(under, black, alpha as u8));
+                }
+            }
+        }
     }
 }
 
@@ -1926,9 +2287,7 @@ impl Server {
             }
         }
         let back = self.back.image();
-        let scale = self.screen.scale;
-        self.screen.surface().copy_scaled(&back, area, scale);
-        self.screen.touch(Rect::new(area.x * scale as i32, area.y * scale as i32, area.width * scale, area.height * scale));
+        self.screen.present(&back, area);
     }
 }
 
@@ -1973,6 +2332,9 @@ fn main() -> i64 {
     // (With it, on a machine whose screen is a virtio GPU's, the channel
     // the screen's changes are told on: K123.)
     let gpu;
+    // (And after the framebuffer, from a virtio GPU with several
+    // monitors, where each is in it: K232.)
+    let monitors;
     let fb = loop {
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         match taaj::receive(messages, &mut message, &mut handles) {
@@ -1981,7 +2343,9 @@ fn main() -> i64 {
                 for &extra in handles.get(1..count).unwrap_or(&[]) {
                     let _ = taaj::close(extra);
                 }
-                match FramebufferInfo::from_bytes(&message[1..n]) {
+                let end = (1 + FramebufferInfo::SIZE).min(n);
+                monitors = Monitors::from_bytes(&message[end..n]);
+                match FramebufferInfo::from_bytes(&message[1..end]) {
                     Some(fb) => break fb,
                     None => return 2,
                 }
@@ -1999,6 +2363,7 @@ fn main() -> i64 {
         println!("[display] {} bits per pixel: not supported yet", fb.bpp);
         return 3;
     }
+    let bytes = taaj::memory_size(memory).unwrap_or(u64::from(fb.pitch) * u64::from(fb.height));
     let base = match taaj::memory_map(memory, true) {
         Ok(base) => base,
         Err(error) => {
@@ -2015,9 +2380,15 @@ fn main() -> i64 {
         blue_shift: fb.blue_shift,
     };
     // The desktop's size: the screen's, or on a screen of many pixels
-    // half or a third of it, each pixel drawn as a square (K124).
-    let screen_scale = gui::screen::scale(fb.width, fb.height);
-    let (width, height) = gui::screen::desktop(fb.width, fb.height);
+    // half or a third of it, each pixel drawn as a square (K124) - and
+    // with several monitors (K232), their parts side by side, each
+    // scaled by its own size. Monitors said to be outside the
+    // framebuffer are not believed: one monitor, the whole of it.
+    let inside = |l: &Monitors| l.monitors().iter().all(|m| u64::from(m.x) + u64::from(m.width) <= u64::from(fb.width) && u64::from(m.y) + u64::from(m.height) <= u64::from(fb.height));
+    let layout = monitors.filter(inside).unwrap_or_else(|| Monitors::single(fb.width, fb.height));
+    let first = layout.monitors()[0];
+    let screen_scale = first.scale;
+    let (width, height) = layout.desktop();
     let scale = if width >= 800 { 2 } else { 1 };
     let band_end = gui::terminal::band_end(height);
     let title_scale = 2 * scale;
@@ -2038,7 +2409,8 @@ fn main() -> i64 {
     // size as the terminal works out its window's size (K115). With
     // room for no terminal, its window goes in the corner - it will not
     // ask for one.
-    let terminal_at = gui::terminal::place(width, height, font::WIDTH, font::HEIGHT, console::MAX_COLUMNS, console::MAX_ROWS)
+    // (On the first monitor, where there are several.)
+    let terminal_at = gui::terminal::place(first.desk_size().0, first.desk_size().1, font::WIDTH, font::HEIGHT, console::MAX_COLUMNS, console::MAX_ROWS)
         .map_or((0, 0), |place| (place.frame_x, place.frame_y));
 
     let Some(back) = Pixels::new(width, height) else {
@@ -2046,7 +2418,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, format, scale: screen_scale, gpu, changed: virtio::gpu::Batch::default() },
+        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default() },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -2077,7 +2449,11 @@ fn main() -> i64 {
         zoom: 1,
         pointer_at: (width as i32 / 2, height as i32 / 2),
         settings: Vec::new(),
+        hover: None,
         reader: false,
+        ime: None,
+        ime_on: false,
+        ime_target: None,
         trusted_last: ("", 0),
         hold: taaj::hold::Hold::find(),
     };
@@ -2089,7 +2465,13 @@ fn main() -> i64 {
     // The windows the display before this one kept (K204).
     server.restore_windows();
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
-    if screen_scale > 1 {
+    if layout.monitors().len() > 1 {
+        print!("[display] {} monitors:", layout.monitors().len());
+        for m in layout.monitors() {
+            print!(" {}x{} at {} (scale {}),", m.width, m.height, m.x, m.scale);
+        }
+        println!(" one desktop {width}x{height} across them");
+    } else if screen_scale > 1 {
         println!("[display] a screen of many pixels: the desktop is {width}x{height}, each of its pixels {screen_scale}x{screen_scale}");
     }
     // The keys typed while there was no display, in the order typed:
@@ -2263,7 +2645,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -2272,6 +2654,9 @@ fn main() -> i64 {
             println!("[display] a window asked for a setting: {kind} {value}");
             server.take(&message[..length], &mut mouse, &mut batch);
         }
+        // The batch's last hover, if a window that asked for every move
+        // was under the pointer (`Request::Motion`): one a frame.
+        server.send_hover();
         // Everything damaged, to the screen - the arrow off while that
         // is drawn, back on after.
         let damage = core::mem::take(&mut server.damage);
@@ -2422,6 +2807,7 @@ impl Server {
             [abi::display::BENCH] => batch.bench = true,
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1),
+            [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), mouse),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
             [abi::display::ACCEL, level] if level <= abi::display::ACCEL_MAX => {

@@ -161,6 +161,7 @@ const CONTRAST: u8 = 14;
 const READER: u8 = 15;
 const SPEAK: u8 = 16;
 const LIGHT: u8 = 17;
+const INPUT_METHOD_ON: u8 = 18;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -239,6 +240,10 @@ pub enum Event<'a> {
     /// after `Opened` while it is on. A program that does not know it
     /// stays dark.
     Light(bool),
+    /// To the input method's window only (K234, `Request::InputMethod`):
+    /// it was turned on (Ctrl+Space) - the keys meant for the window
+    /// with the focus come to it now - or off.
+    InputMethod(bool),
     /// To the terminal only (K127): text for the screen reader's voice,
     /// at most SAY_MAX bytes - empty to stop what is being said. The
     /// terminal has the voice (`taaj::speaker`), as it has the shell:
@@ -321,6 +326,10 @@ impl<'a> Event<'a> {
                 writer.byte(LIGHT)?;
                 writer.byte(u8::from(on))?;
             }
+            Event::InputMethod(on) => {
+                writer.byte(INPUT_METHOD_ON)?;
+                writer.byte(u8::from(on))?;
+            }
             Event::Speak(text) => {
                 if text.len() > SAY_MAX {
                     return None;
@@ -366,6 +375,7 @@ impl<'a> Event<'a> {
             (CONTRAST, 1) if rest[0] <= 1 => Some(Event::Contrast(rest[0] == 1)),
             (READER, 1) if rest[0] <= 1 => Some(Event::Reader(rest[0] == 1)),
             (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
+            (INPUT_METHOD_ON, 1) if rest[0] <= 1 => Some(Event::InputMethod(rest[0] == 1)),
             (SPEAK, 0..=SAY_MAX) => Some(Event::Speak(rest)),
             (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             (RESIZE, 8) => Some(Event::Resize {
@@ -386,6 +396,10 @@ const RESIZED: u8 = 5;
 const ATTENTION: u8 = 6;
 const SETTING: u8 = 7;
 const SAY: u8 = 8;
+const INPUT_METHOD: u8 = 9;
+const COMMIT: u8 = 10;
+const CARET: u8 = 11;
+const MOTION: u8 = 12;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -432,6 +446,27 @@ pub enum Request<'a> {
     /// cannot talk over the one being used; a newer text cuts off what
     /// is being said.
     Say(&'a [u8]),
+    /// This window is an input method's (K234): its program turns keys
+    /// into text a keyboard has no keys for, and shows what it is
+    /// composing in it. It never takes the focus. While it is on
+    /// (Ctrl+Space, `Event::InputMethod`), the keys meant for the window
+    /// with the focus come to it instead, and the server keeps it by
+    /// that window's caret. One at a time: a second is refused.
+    InputMethod,
+    /// From the input method's window: text, 1 to TITLE_MAX bytes of
+    /// UTF-8, typed into the window the keys were meant for - as if its
+    /// keys had been pressed (`Event::Key`).
+    Commit(&'a [u8]),
+    /// Where the window's caret is, in its pixels: an input method's
+    /// window is put under it (K234). Each side at most SIZE_MAX.
+    Caret { x: u16, y: u16, height: u16 },
+    /// true: send this window every move of the pointer over its content
+    /// as `Event::Pointer` with the buttons held, 0 when none are - not
+    /// only the moves from a press to its release; false: only those
+    /// again (as every window starts). For a terminal whose program asked
+    /// for xterm's any-motion mode (1003), a drawing program's hover.
+    /// The moves are sent at most one a frame: the last.
+    Motion(bool),
 }
 
 impl<'a> Request<'a> {
@@ -487,6 +522,24 @@ impl<'a> Request<'a> {
                 writer.byte(SAY)?;
                 writer.bytes(text)?;
             }
+            Request::InputMethod => writer.byte(INPUT_METHOD)?,
+            Request::Commit(text) => {
+                if text.is_empty() || text.len() > TITLE_MAX {
+                    return None;
+                }
+                writer.byte(COMMIT)?;
+                writer.bytes(text)?;
+            }
+            Request::Caret { x, y, height } => {
+                writer.byte(CARET)?;
+                for field in [x, y, height] {
+                    writer.bytes(&field.to_le_bytes())?;
+                }
+            }
+            Request::Motion(on) => {
+                writer.byte(MOTION)?;
+                writer.byte(u8::from(on))?;
+            }
         }
         Some(writer.length)
     }
@@ -509,6 +562,13 @@ impl<'a> Request<'a> {
             (ATTENTION, 0) => Some(Request::Attention),
             (SETTING, 2) => Some(Request::Setting { kind: rest[0], value: rest[1] }),
             (SAY, 1..=SAY_MAX) => Some(Request::Say(rest)),
+            (INPUT_METHOD, 0) => Some(Request::InputMethod),
+            (COMMIT, 1..=TITLE_MAX) => Some(Request::Commit(rest)),
+            (CARET, 6) => {
+                let field = |n: usize| u16::from_le_bytes([rest[2 * n], rest[2 * n + 1]]);
+                Some(Request::Caret { x: field(0), y: field(1), height: field(2) })
+            }
+            (MOTION, 1) if rest[0] <= 1 => Some(Request::Motion(rest[0] == 1)),
             _ => None,
         }
     }
@@ -630,6 +690,8 @@ mod tests {
             Event::Contrast(false),
             Event::Light(true),
             Event::Light(false),
+            Event::InputMethod(true),
+            Event::InputMethod(false),
         ];
         let mut out = [0u8; 64];
         for event in events {
@@ -669,10 +731,13 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
+        // Motion is 0 or 1, nothing else.
+        assert_eq!(Request::decode(&[MOTION, 2]), None);
+        assert_eq!(Request::decode(&[MOTION]), None);
         assert_eq!(Request::Damage(Rect::new(-1, 0, 5, 5)).encode(&mut out), None);
         assert_eq!(Request::Damage(Rect::new(0, 0, SIZE_MAX + 1, 5)).encode(&mut out), None);
         assert_eq!(Request::Damage(Rect::new(0, 0, u32::MAX, 5)).encode(&mut out), None);
@@ -682,6 +747,8 @@ mod tests {
         long.extend_from_slice(&[b'x'; TITLE_MAX + 1]);
         assert_eq!(Request::decode(&long), None);
         assert_eq!(Request::decode(b"\x03"), None);
+        assert_eq!(Request::Commit(b"").encode(&mut out), None, "nothing to commit");
+        assert_eq!(Request::decode(b"\x0b\x01\x00"), None, "a caret cut short");
     }
 
     #[test]

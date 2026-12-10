@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "abi"
+version = "0.1.0"
+
+[[package]]
+name = "input"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "script",
+]
+
+[[package]]
 name = "script"
 version = "0.1.0"
 
@@ -10,5 +22,6 @@ version = "0.1.0"
 name = "ttf"
 version = "0.1.0"
 dependencies = [
+ "input",
  "script",
 ]

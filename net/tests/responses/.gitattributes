@@ -1,0 +1,2 @@
+# Recorded HTTP answers (browse-3): their CRLF line ends are what is tested.
+*.http -text

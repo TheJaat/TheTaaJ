@@ -23,6 +23,20 @@
 //!      printed (`display bench`), `y` the part of the bench it closes
 //!      (0: what came before the bench).
 //!
+//! Several monitors (K232): the driver asks the kernel for "pieces" - a
+//! memory object of up to 32 MiB, physically in runs of at most 2 MiB
+//! (the kernel's DMA_PIECES, with the device's handle), and where each
+//! run is - as much as the device's outputs need (desktop-7).
+//! Then every scanout the device has enabled is laid side by side, from
+//! the left, in one resource as wide as all of them and as tall as the
+//! tallest, its backing the runs (one entry each); each scanout shows
+//! its own rectangle of it. The framebuffer given to init is that whole
+//! resource, and after its description the monitors - their count, then
+//! each one's x, y, width and height as u32s (`gui::screen::Layout`):
+//! the display spans the desktop across them. A flush names a rectangle
+//! of the resource, and the host shows it on whichever scanouts show
+//! that part. Without pieces: one screen, in the DMA memory, as before.
+//!
 //! The flushes (gpu-2, K229's first step): every rectangle waiting is
 //! kept apart (`gpu::Batch`), not joined into one - the host copies only
 //! what changed - and the batch's commands, a TRANSFER_TO_HOST_2D and a
@@ -34,9 +48,10 @@
 #![no_main]
 
 use abi::{FramebufferInfo, PciDeviceInfo};
-use taaj::{println, Handle};
+use taaj::{print, println, Handle};
 use virtio::gpu::{self, Batch, Rect};
 use virtio::modern::{self, Given, Mapped, Structures, Wanted};
+use virtio::modern::Registers;
 use virtio::{Buffer, Layout, Queue};
 
 taaj::program!(main);
@@ -46,16 +61,24 @@ taaj::program!(main);
 const QUEUE_AREA: u64 = 0x2000;
 const COMMAND_AREA: u64 = 0x1000;
 const ANSWER_AT: usize = 0x800;
-/// The resource's number.
+/// The resource's number - and the screens' in pieces (K232), another,
+/// so that a device that refused them part-way still takes the one.
 const RESOURCE: u32 = 1;
+const SCREENS: u32 = 2;
 /// The sizes it may choose, biggest first, when the display's own does
 /// not fit.
+/// The most monitors told to the display (`gui::screen::MONITORS_MAX`).
+const MONITORS_MAX: usize = 4;
 const SIZES: [(u32, u32); 6] = [(1920, 1080), (1280, 800), (1280, 720), (1024, 768), (800, 600), (640, 480)];
 
 /// A rectangle's size in a flush message: four u32s.
 pub const FLUSH_SIZE: usize = 16;
 /// A rectangle with this x asks for the report.
 const REPORT: u32 = u32::MAX;
+/// A rectangle with this x is a new layout of the monitors (K232, the
+/// display's `set_monitors`): its y how many, then each one's rectangle
+/// of the screen, side by side.
+const LAYOUT: u32 = u32::MAX - 1;
 /// Each command's slot in the command page, and each answer's from
 /// `ANSWER_AT`: room for `2 * gpu::BATCH_MAX` of each.
 const SLOT: usize = 64;
@@ -70,6 +93,13 @@ struct Gpu {
     commands: *mut u8,
     commands_physical: u64,
     fence: u64,
+    /// The resource the flushes show: RESOURCE, or SCREENS.
+    resource: u32,
+    /// The scanouts showing it.
+    scanouts: u32,
+    /// How many outputs the device has (its configuration's
+    /// `num_scanouts`): what the screens' memory is sized for.
+    outputs: u32,
 }
 
 impl Gpu {
@@ -128,6 +158,13 @@ impl Gpu {
         self.slot(0)
     }
 
+    /// The command page up to the answers: for a command longer than a
+    /// slot - a backing of many pieces (K232) - sent before any batch.
+    fn setup_page(&mut self) -> &mut [u8] {
+        // SAFETY: inside the command page, below the answers.
+        unsafe { core::slice::from_raw_parts_mut(self.commands, ANSWER_AT) }
+    }
+
     /// Slot `n` of the command page.
     fn slot(&mut self, n: usize) -> &mut [u8] {
         debug_assert!(n < 2 * gpu::BATCH_MAX);
@@ -156,8 +193,9 @@ impl Gpu {
         let fence = self.fence;
         for (n, r) in rects.iter().enumerate() {
             let last = n + 1 == rects.len();
-            let Some(t) = gpu::transfer(self.slot(2 * n), RESOURCE, *r, stride) else { return false };
-            let Some(f) = gpu::flush(self.slot(2 * n + 1), RESOURCE, *r, last.then_some(fence)) else { return false };
+            let resource = self.resource;
+            let Some(t) = gpu::transfer(self.slot(2 * n), resource, *r, stride) else { return false };
+            let Some(f) = gpu::flush(self.slot(2 * n + 1), resource, *r, last.then_some(fence)) else { return false };
             if self.submit(2 * n, t, gpu::HEADER).is_none() || self.submit(2 * n + 1, f, gpu::HEADER).is_none() {
                 return false;
             }
@@ -229,6 +267,8 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
         })
     };
     let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
+    // virtio-gpu's configuration: events_read, events_clear, num_scanouts.
+    let outputs = structures.device.and_then(region).map_or(1, |mut config| config.read32(8)).clamp(1, gpu::SCANOUTS_MAX as u32);
     let queue_at = info.dma_size - QUEUE_AREA - COMMAND_AREA;
     // SAFETY: the DMA memory's last pages, mapped here.
     unsafe { memory.add(queue_at as usize).write_bytes(0, QUEUE_AREA as usize) };
@@ -247,7 +287,7 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let commands_at = queue_at + QUEUE_AREA;
     // SAFETY: the command page, inside the DMA memory.
     let commands = unsafe { memory.add(commands_at as usize) };
-    Ok((Gpu { queue, notify, interrupt, commands, commands_physical: info.dma_physical + commands_at, fence: 0 }, memory))
+    Ok((Gpu { queue, notify, interrupt, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, outputs }, memory))
 }
 
 fn main() -> i64 {
@@ -262,6 +302,30 @@ fn main() -> i64 {
         println!("[gpu] no description of its device");
         return 2;
     };
+    // A driver started again (desktop-8): init gives back the screens'
+    // memory the first one had, where its runs are, and the layout it
+    // last showed - the display still draws into that memory, so the
+    // new driver shows the same screen in it, and asks for nothing.
+    let mut runs = [(0u64, 0u64); abi::device::PIECES_MAX];
+    let mut screens = None;
+    let mut kept_layout: Option<([Rect; MONITORS_MAX], usize)> = None;
+    let mut again = 0u32;
+    while matches!(taaj::poll(&[described]), Ok(Some(_))) {
+        let mut handles = [0u64; 1];
+        let Ok((n, got)) = taaj::receive(described, &mut message, &mut handles) else { break };
+        if let (Some(list), 1) = (message[..n].strip_prefix(b"pieces"), got) {
+            let mut count = 0;
+            for (run, one) in runs.iter_mut().zip(list.chunks_exact(16)) {
+                *run = (u64::from_le_bytes(one[..8].try_into().unwrap_or_default()), u64::from_le_bytes(one[8..].try_into().unwrap_or_default()));
+                count += 1;
+            }
+            screens = Some((handles[0], count));
+        } else if let Some(bytes) = message[..n].strip_prefix(b"layout") {
+            kept_layout = monitors_of(bytes);
+        } else if let Some(&[a, b, c, d]) = message[..n].strip_prefix(b"again") {
+            again = u32::from_le_bytes([a, b, c, d]);
+        }
+    }
     let read = |at: u8| taaj::device::config_read(device, u64::from(at), 1).map_or(0, |byte| byte as u8);
     let structures = match modern::structures(read) {
         Ok(found) if found.one_bar().is_some() => found,
@@ -286,12 +350,58 @@ fn main() -> i64 {
         }
     };
     // The display's own size, then the biggest size that fits.
-    let own = gpu::get_display_info(gpu.page()).and_then(|n| {
+    let enabled = gpu::get_display_info(gpu.page()).and_then(|n| {
         let _ = gpu.command(n, gpu::DISPLAY_INFO_SIZE)?;
         // SAFETY: the answer, in the command page.
         let answer = unsafe { core::slice::from_raw_parts(gpu.commands.add(ANSWER_AT), gpu::DISPLAY_INFO_SIZE) };
-        gpu::displays(answer)?[0]
+        gpu::displays(answer)
     });
+    let own = enabled.and_then(|all| all[0]);
+    // The screens' memory in pieces (K232), asked of the kernel here with
+    // the device's handle, as much as this device's outputs can show at
+    // once: an enabled one its own size, any other the size it gets when
+    // turned on (devices::GPU_ADDED_SIZE). A device with one output pays
+    // for one screen, not for two (desktop-7: it was 32 MiB whatever).
+    if let (Some((_, count)), Some((monitors, n))) = (screens, kept_layout) {
+        let room: u64 = runs[..count].iter().map(|r| r.1).sum();
+        gpu.resource = SCREENS;
+        let Some((width, height)) = relayout(&mut gpu, &runs[..count], room, &monitors[..n]) else {
+            println!("[gpu] started again, but the screen as before could not be shown");
+            return 5;
+        };
+        let mut whole = Batch::default();
+        whole.add(Rect { x: 0, y: 0, width, height });
+        let shown = gpu.flush(&whole, width * 4);
+        println!("[gpu] started again ({again}): the screen as before, {width}x{height} on {n} output(s), in the same {count} pieces{}", if shown { "" } else { " (not yet shown)" });
+        return flushes_loop(gpu, (width, height), flushes, Some((&runs[..count], room)), to_init);
+    }
+    if let (None, Some(all)) = (screens, enabled) {
+        let (aw, ah) = devices::GPU_ADDED_SIZE;
+        // Side by side: as wide as all of them, as tall as the tallest.
+        let sizes = (0..gpu.outputs as usize).map(|n| all[n].map_or((aw, ah), |r| (r.width, r.height)));
+        let wide: u64 = sizes.clone().map(|(w, _)| u64::from(w)).sum();
+        let tall = sizes.map(|(_, h)| u64::from(h)).max().unwrap_or(0);
+        let need = wide * tall * 4;
+        let pages = need.div_ceil(taaj::page_size()).min(devices::GPU_SCREEN_PAGES);
+        match taaj::device::dma_pieces(device, pages, &mut runs) {
+            Ok((pieces, count)) => screens = Some((pieces, count)),
+            Err(error) => println!("[gpu] no screens' memory in pieces ({error:?}): one screen, in the DMA memory"),
+        }
+    }
+    // Every enabled scanout, side by side, in the pieces (K232).
+    if let (Some((pieces, count)), Some(all)) = (screens, enabled) {
+        let mut scanouts = [Rect::default(); gpu::SCANOUTS_MAX];
+        let mut n = 0;
+        for r in all.iter().flatten() {
+            scanouts[n] = *r;
+            n += 1;
+        }
+        let room: u64 = runs[..count].iter().map(|r| r.1).sum();
+        if let Some(code) = several(&mut gpu, &info, interrupt, &runs[..count], room, &scanouts[..n], pieces, to_init) {
+            return flushes_loop(gpu, code, flushes, Some((&runs[..count], room)), to_init);
+        }
+        println!("[gpu] its screens' memory could not be used: one screen, in its DMA memory");
+    }
     let room = info.dma_size - QUEUE_AREA - COMMAND_AREA;
     let Some((width, height)) = gpu::mode(own.map(|r| (r.width, r.height)), &SIZES, room) else {
         println!("[gpu] no screen size fits in {room} bytes");
@@ -346,6 +456,172 @@ fn main() -> i64 {
         println!("[gpu] init would not take the screen");
         return 6;
     }
+    flushes_loop(gpu, (width, height), flushes, None, to_init)
+}
+
+/// `prefix`, then the monitors as init and the display have them: a
+/// count, then each one's x, y, width and height (u32s); and its length.
+fn layout_bytes(prefix: &[u8], monitors: &[Rect]) -> ([u8; 8 + 16 * MONITORS_MAX], usize) {
+    let mut bytes = [0u8; 8 + 16 * MONITORS_MAX];
+    let count = monitors.len().min(MONITORS_MAX);
+    let at = prefix.len().min(7);
+    bytes[..at].copy_from_slice(&prefix[..at]);
+    bytes[at] = count as u8;
+    for (n, r) in monitors.iter().take(count).enumerate() {
+        for (k, field) in [r.x, r.y, r.width, r.height].iter().enumerate() {
+            let place = at + 1 + 16 * n + 4 * k;
+            bytes[place..place + 4].copy_from_slice(&field.to_le_bytes());
+        }
+    }
+    (bytes, at + 1 + 16 * count)
+}
+
+/// The monitors in `bytes` (`layout_bytes`'s, after its prefix), if
+/// there is at least one and every one has a size.
+fn monitors_of(bytes: &[u8]) -> Option<([Rect; MONITORS_MAX], usize)> {
+    let count = usize::from(*bytes.first()?);
+    if count == 0 || count > MONITORS_MAX || bytes.len() < 1 + 16 * count {
+        return None;
+    }
+    let mut monitors = [Rect::default(); MONITORS_MAX];
+    for (n, monitor) in monitors.iter_mut().take(count).enumerate() {
+        let f = |k: usize| u32::from_le_bytes(bytes[1 + 16 * n + 4 * k..5 + 16 * n + 4 * k].try_into().unwrap_or_default());
+        *monitor = Rect { x: f(0), y: f(1), width: f(2), height: f(3) };
+        if monitor.width == 0 || monitor.height == 0 {
+            return None;
+        }
+    }
+    Some((monitors, count))
+}
+
+/// The screens laid out again (K232): the scanouts showing the old one
+/// turned off, the old resource gone, a new one as wide as `monitors`
+/// side by side in the same pieces, each shown its rectangle. Its size;
+/// None if the device refused (the screen is then dark) or they do not
+/// fit.
+fn relayout(gpu: &mut Gpu, runs: &[(u64, u64)], room: u64, monitors: &[Rect]) -> Option<(u32, u32)> {
+    let width = monitors.iter().map(|m| m.x + m.width).max()?;
+    let height = monitors.iter().map(|m| m.y + m.height).max()?;
+    if u64::from(width) * u64::from(height) * 4 > room {
+        return None;
+    }
+    let none = Rect::default();
+    for scanout in 0..gpu.scanouts {
+        let n = gpu::set_scanout(gpu.page(), scanout, 0, none)?;
+        let _ = gpu.command(n, gpu::HEADER);
+    }
+    let n = gpu::unref(gpu.page(), SCREENS)?;
+    let _ = gpu.command(n, gpu::HEADER);
+    let n = gpu::create_2d(gpu.page(), SCREENS, gpu::FORMAT_B8G8R8X8, width, height)?;
+    if gpu.command(n, gpu::HEADER) != Some(gpu::OK_NODATA) {
+        return None;
+    }
+    let n = gpu::attach_backing_pieces(gpu.setup_page(), SCREENS, runs, u64::from(width) * 4 * u64::from(height))?;
+    if gpu.command(n, gpu::HEADER) != Some(gpu::OK_NODATA) {
+        return None;
+    }
+    gpu.scanouts = 0;
+    for (scanout, r) in monitors.iter().enumerate() {
+        let n = gpu::set_scanout(gpu.page(), scanout as u32, SCREENS, *r)?;
+        if gpu.command(n, gpu::HEADER) != Some(gpu::OK_NODATA) {
+            println!("[gpu] output {scanout} refused its part of the screen");
+            return None;
+        }
+        gpu.scanouts += 1;
+    }
+    print!("[gpu] the screen laid out again: {} output(s),", monitors.len());
+    for r in monitors {
+        print!(" {}x{}", r.width, r.height);
+    }
+    println!(", {width}x{height} in all");
+    Some((width, height))
+}
+
+/// The screens in pieces (K232): every enabled scanout laid side by
+/// side in one resource backed by `runs`, each shown its rectangle of
+/// it; init given the whole and the monitors. The resource's size, or
+/// None (nothing told to init) if the device refused or none fits.
+#[allow(clippy::too_many_arguments)]
+fn several(gpu: &mut Gpu, info: &PciDeviceInfo, interrupt: Option<Handle>, runs: &[(u64, u64)], room: u64, scanouts: &[Rect], pieces: Handle, to_init: Handle) -> Option<(u32, u32)> {
+    // None said enabled: one screen, the biggest that fits.
+    let mut one = [Rect::default()];
+    let scanouts = if scanouts.is_empty() {
+        let (width, height) = gpu::mode(None, &SIZES, room)?;
+        one[0] = Rect { x: 0, y: 0, width, height };
+        &one[..]
+    } else {
+        scanouts
+    };
+    let (placed, width, height) = gpu::side_by_side(scanouts, room)?;
+    let stride = width * 4;
+    let length = u64::from(stride) * u64::from(height);
+    let n = gpu::create_2d(gpu.page(), SCREENS, gpu::FORMAT_B8G8R8X8, width, height)?;
+    if gpu.command(n, gpu::HEADER) != Some(gpu::OK_NODATA) {
+        return None;
+    }
+    let n = gpu::attach_backing_pieces(gpu.setup_page(), SCREENS, runs, length)?;
+    if gpu.command(n, gpu::HEADER) != Some(gpu::OK_NODATA) {
+        return None;
+    }
+    let mut monitors = [0u8; 1 + 16 * MONITORS_MAX];
+    let mut count = 0;
+    for (scanout, r) in placed.iter().enumerate().filter_map(|(n, r)| Some((n, (*r)?))).take(MONITORS_MAX) {
+        let n = gpu::set_scanout(gpu.page(), scanout as u32, SCREENS, r)?;
+        if gpu.command(n, gpu::HEADER) != Some(gpu::OK_NODATA) {
+            return None;
+        }
+        for (k, field) in [r.x, r.y, r.width, r.height].iter().enumerate() {
+            monitors[1 + 16 * count + 4 * k..1 + 16 * count + 4 * k + 4].copy_from_slice(&field.to_le_bytes());
+        }
+        count += 1;
+    }
+    monitors[0] = count as u8;
+    gpu.resource = SCREENS;
+    gpu.scanouts = count as u32;
+    let mut whole = Batch::default();
+    whole.add(Rect { x: 0, y: 0, width, height });
+    if !gpu.flush(&whole, stride) {
+        return None;
+    }
+    print!("[gpu] virtio GPU at {:02x}:{:02x}.{}: {count} screen(s) side by side,", info.bus, info.device, info.function);
+    for r in placed.iter().flatten() {
+        print!(" {}x{}", r.width, r.height);
+    }
+    println!(
+        ", one {width}x{height} framebuffer in {} pieces ({} KiB), {}",
+        runs.len(),
+        room / 1024,
+        if interrupt.is_some() { "MSI-X interrupts" } else { "polled" }
+    );
+    let fb = FramebufferInfo { width, height, pitch: stride, bpp: 32, red_size: 8, red_shift: 16, green_size: 8, green_shift: 8, blue_size: 8, blue_shift: 0 };
+    let mut told = [0u8; 11 + FramebufferInfo::SIZE + 1 + 16 * MONITORS_MAX];
+    told[..11].copy_from_slice(b"framebuffer");
+    told[11..11 + FramebufferInfo::SIZE].copy_from_slice(&fb.to_bytes());
+    let end = 11 + FramebufferInfo::SIZE + 1 + 16 * count;
+    told[11 + FramebufferInfo::SIZE..end].copy_from_slice(&monitors[..1 + 16 * count]);
+    let rights = abi::rights::READ | abi::rights::WRITE | abi::rights::DUPLICATE | abi::rights::TRANSFER;
+    let copy = taaj::duplicate(pieces, rights).ok()?;
+    if taaj::send(to_init, &told[..end], &[copy]).is_err() {
+        println!("[gpu] init would not take the screens");
+        return None;
+    }
+    // Where the runs are, for init to give a driver started again
+    // (desktop-8): the kernel says so only to the one that asked.
+    let mut list = [0u8; 6 + 16 * abi::device::PIECES_MAX];
+    list[..6].copy_from_slice(b"pieces");
+    let count = runs.len().min(abi::device::PIECES_MAX);
+    for (n, &(physical, bytes)) in runs.iter().take(count).enumerate() {
+        list[6 + 16 * n..14 + 16 * n].copy_from_slice(&physical.to_le_bytes());
+        list[14 + 16 * n..22 + 16 * n].copy_from_slice(&bytes.to_le_bytes());
+    }
+    let _ = taaj::send(to_init, &list[..6 + 16 * count], &[]);
+    Some((width, height))
+}
+
+/// The display's flushes, on a `width` x `height` resource, until the
+/// display is gone.
+fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Handle, pieces: Option<(&[(u64, u64)], u64)>, to_init: Handle) -> i64 {
+    let mut stride = width * 4;
     // The display's flushes: every rectangle waiting gathered into a
     // batch, then shown and waited for.
     let mut flushed: u64 = 0;
@@ -362,10 +638,35 @@ fn main() -> i64 {
             }
             match taaj::receive(flushes, &mut message, &mut []) {
                 Ok((n, _)) => {
-                    for one in message[..n - n % FLUSH_SIZE].chunks_exact(FLUSH_SIZE) {
+                    let mut rects = message[..n - n % FLUSH_SIZE].chunks_exact(FLUSH_SIZE);
+                    while let Some(one) = rects.next() {
                         let field = |n: usize| u32::from_le_bytes([one[4 * n], one[4 * n + 1], one[4 * n + 2], one[4 * n + 3]]);
                         if field(0) == REPORT {
                             report = Some(field(1));
+                            continue;
+                        }
+                        if field(0) == LAYOUT {
+                            // The monitors after it; what was waiting was
+                            // drawn for the old layout, and is dropped:
+                            // the display draws everything again.
+                            let mut monitors = [Rect::default(); MONITORS_MAX];
+                            let count = (field(1) as usize).min(MONITORS_MAX);
+                            for monitor in monitors.iter_mut().take(count) {
+                                let Some(m) = rects.next() else { break };
+                                let f = |n: usize| u32::from_le_bytes([m[4 * n], m[4 * n + 1], m[4 * n + 2], m[4 * n + 3]]);
+                                *monitor = Rect { x: f(0), y: f(1), width: f(2), height: f(3) };
+                            }
+                            batch = Batch::default();
+                            match pieces.and_then(|(runs, room)| relayout(&mut gpu, runs, room, &monitors[..count])) {
+                                Some((w, h)) => {
+                                    (width, height, stride) = (w, h, w * 4);
+                                    // Kept by init, for a driver started
+                                    // again to show the same (desktop-8).
+                                    let (bytes, n) = layout_bytes(b"layout", &monitors[..count]);
+                                    let _ = taaj::send(to_init, &bytes[..n], &[]);
+                                }
+                                None => println!("[gpu] the new layout could not be shown"),
+                            }
                             continue;
                         }
                         let (x, y) = (field(0).min(width), field(1).min(height));

@@ -347,6 +347,54 @@ impl Window {
         }
     }
 
+    /// This window is the input method's (K234): never focused; while
+    /// the user has it on, the keys meant for the window with the focus
+    /// come to it (`Event::InputMethod`).
+    pub fn input_method(&self) {
+        let mut message = [0u8; 2];
+        if let Some(n) = Request::InputMethod.encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// Text the input method typed (K234), into the window its keys were
+    /// meant for - in pieces of at most TITLE_MAX bytes, whole characters.
+    pub fn commit(&self, text: &[u8]) {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut end = rest.len().min(gui::protocol::TITLE_MAX);
+            while end > 0 && end < rest.len() && (rest[end] & 0xC0) == 0x80 {
+                end -= 1;
+            }
+            let mut message = [0u8; gui::protocol::TITLE_MAX + 1];
+            if let Some(n) = Request::Commit(&rest[..end]).encode(&mut message) {
+                let _ = crate::send(self.channel, &message[..n], &[]);
+            }
+            rest = &rest[end..];
+        }
+    }
+
+    /// Where the caret is, in the window's pixels (K234): an input
+    /// method's window is put under it.
+    pub fn caret(&self, x: u16, y: u16, height: u16) {
+        let mut message = [0u8; 8];
+        if let Some(n) = (Request::Caret { x, y, height }).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// Every move of the pointer over the window (true), as
+    /// `Event::Pointer` with buttons 0 when none are held - or only those
+    /// from a press to its release (false), as a window starts. The moves
+    /// come at most one a frame. For a terminal whose program asked for
+    /// any-motion reporting (xterm's mode 1003), a hover.
+    pub fn motion(&self, on: bool) {
+        let mut message = [0u8; 4];
+        if let Some(n) = Request::Motion(on).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
     /// One of the user's settings (K121's `settings`): `kind` is the
     /// display's message for it (`abi::display::ACCEL`...), `value` its
     /// value.

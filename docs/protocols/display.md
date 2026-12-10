@@ -209,6 +209,15 @@ To the terminal, from one of its shells (K271): a new tab's or pane's shell - th
 
 Handles, in order: screen, keys.
 
+## Monitors (request 23)
+
+The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by side.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 23 |
+| 1 | count | u8 |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

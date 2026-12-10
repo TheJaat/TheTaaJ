@@ -135,7 +135,7 @@ fn display_messages_the_shell_writes() {
 
 #[test]
 fn window_requests_are_gui_s() {
-    let cases: [(gp::Request, window::Request); 11] = [
+    let cases: [(gp::Request, window::Request); 16] = [
         (gp::Request::Damage(Rect::new(4, 5, 100, 30)), window::Request::Damage(window::Damage { x: 4, y: 5, width: 100, height: 30 })),
         (gp::Request::Damage(Rect::new(0, 2048, 2048, 0)), window::Request::Damage(window::Damage { x: 0, y: 2048, width: 2048, height: 0 })),
         (gp::Request::Title(b"counter: 3"), window::Request::Title(window::Title { title: b"counter: 3" })),
@@ -147,6 +147,11 @@ fn window_requests_are_gui_s() {
         (gp::Request::Setting { kind: hand::ACCEL, value: 2 }, window::Request::Setting(window::Setting { kind: hand::ACCEL, value: 2 })),
         (gp::Request::Setting { kind: hand::READER, value: 1 }, window::Request::Setting(window::Setting { kind: hand::READER, value: 1 })),
         (gp::Request::Say(b"bin  docs"), window::Request::Say(window::Say { text: b"bin  docs" })),
+        (gp::Request::InputMethod, window::Request::InputMethod(window::InputMethod)),
+        (gp::Request::Commit("你好".as_bytes()), window::Request::Commit(window::Commit { text: "你好".as_bytes() })),
+        (gp::Request::Caret { x: 40, y: 300, height: 16 }, window::Request::Caret(window::Caret { x: 40, y: 300, height: 16 })),
+        (gp::Request::Motion(true), window::Request::Motion(window::Motion { on: 1 })),
+        (gp::Request::Motion(false), window::Request::Motion(window::Motion { on: 0 })),
     ];
     for (real, described) in cases {
         let real_bytes = generated(|out| real.encode(out));
@@ -159,6 +164,10 @@ fn window_requests_are_gui_s() {
             window::Request::Attention(m) => m.encode(out),
             window::Request::Setting(m) => m.encode(out),
             window::Request::Say(m) => m.encode(out),
+            window::Request::InputMethod(m) => m.encode(out),
+            window::Request::Commit(m) => m.encode(out),
+            window::Request::Caret(m) => m.encode(out),
+            window::Request::Motion(m) => m.encode(out),
             window::Request::Version(m) => m.encode(out),
         });
         assert_eq!(described_bytes, real_bytes, "{real:?}");

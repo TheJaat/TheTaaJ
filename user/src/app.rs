@@ -73,6 +73,42 @@ impl App {
         Rect::new(0, 0, self.window.width(), self.window.height())
     }
 
+    /// Asks for the user's attention (K126; toolkit 1.1): the window's
+    /// task bar button is marked until it has the focus - a timer done,
+    /// a download finished.
+    pub fn attention(&self) {
+        self.window.attention();
+    }
+
+    /// A notification (K126; toolkit 1.1): `text` shown by the window
+    /// server for a while at the screen's top right.
+    pub fn notify(&self, text: &str) {
+        let _ = crate::window::notify(text);
+    }
+
+    /// Draws `form`, then whatever `also` draws over it - a `Grid`, a
+    /// large label - and shows the window (toolkit 1.1).
+    pub fn draw_with(&mut self, form: &Form, also: impl FnOnce(&mut Surface, &Theme, &mut Option<Glyphs>, &Format)) {
+        let bounds = self.bounds();
+        let theme = self.theme;
+        let format = self.format;
+        let mut surface = self.window.surface();
+        surface.fill(bounds, theme.panel);
+        form.draw(&mut surface, &theme, &mut self.glyphs, &format);
+        also(&mut surface, &theme, &mut self.glyphs, &format);
+        self.window.damage(bounds);
+    }
+
+    /// The next thing that happens before tick `at`, or None at `at`
+    /// (toolkit 1.1): for an application that shows the time (K236's
+    /// clock).
+    pub fn next_until(&mut self, at: u64) -> Option<AppEvent> {
+        if self.pending.is_empty() && !self.window.event_by(at) {
+            return None;
+        }
+        Some(self.next())
+    }
+
     /// The next thing that happened. A key's bytes may make several keys;
     /// they come one by one.
     pub fn next(&mut self) -> AppEvent {
@@ -129,7 +165,7 @@ impl App {
                     self.reader = on;
                     self.read_last = None;
                 }
-                Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) => {}
+                Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) | Event::InputMethod(_) => {}
             }
         }
     }
