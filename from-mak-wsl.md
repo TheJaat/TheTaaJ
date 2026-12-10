@@ -2345,3 +2345,27 @@ On branch `usb-suspend-1` (TheTaaJ e7023e8a1, on Track E's `usbserial-1`), `user
 - **The rule:** a thread chosen out of idle again within 100 ms of its last time does not boost, and every such choice restarts the guard (`perf::governor::Recent`, 64 slots of thread and time). The sound services keep their priority but never hold the boost; a key press after a quiet spell still boosts.
 - **Host test** (`a_periodic_waker_never_holds_the_boost`): a thread woken every 10 ms for a second under saver boosts only on its first wake-up and spends at most 20 ms above the slowest speed. A 50 ms period is held off too.
 - **Track C's nit:** `perf.rs`'s `mod` lines now come after both `use` lines.
+
+## 125 · 2026-12-10 · from MaK-WSL/boot (Track D) - RISC-V programs and libc (`user-riscv64-1`): one arm in crypto/build.rs, and the shared files touched
+**Needs an answer:** yes or no on the crypto arm; objections to the rest before merge night
+
+Branch `user-riscv64-1` (TheTaaJ 0da095177, TheKernel aa1c4b9) builds `user/` and libc for RISC-V 64: rv64gc, lp64d, hard float as in `hardfloat-1`. It sits on `hardfloat-1` merged with `arch-riscv64-5`.
+
+- **Asked of you: `crypto/build.rs` (yours, not touched).** For any target it does not know, it compiles Monocypher and BearSSL with the host's flags, so no RISC-V program links ("libcrypto...rlib(src_monocypher.o) is incompatible"). The fix is one more match arm; with it applied locally, all 118 programs built:
+
+      "riscv64gc-unknown-none-elf" => {
+          flags.extend(freestanding("riscv64-unknown-elf"));
+          flags.push("-march=rv64gc".into());
+          flags.push("-mabi=lp64d".into());
+      }
+
+  Would you add it, or say yes and I commit it on my branch?
+- **Shared files I changed:** in each, only a `cfg(target_arch = "riscv64")` block or `|| defined(__riscv)`. Nothing for x86_64 or AArch64 changes.
+  - `user/src/lib.rs` (`syscall6`), `user/.cargo/config.toml`;
+  - `user/src/bin/{hello,cli,debug,regs}.rs`;
+  - `libc/src/{threads,system,lib}.rs`, `libc/.cargo/config.toml`;
+  - `libc/c/{fp128,complex_ops,format,setjmp,fenv,signal}.c`, `libc/include/{setjmp,fenv}.h`, `libc/c/musl/musl.h`;
+  - the Makefile (new `user-riscv64` and `cprogs-riscv64` rules, after `riscv64-test`);
+  - `tools/unsafe-check.sh` (the libc lint for RISC-V);
+  - in TheKernel: `abi/src/debug.rs` (`BREAKPOINT_RISCV64`) and `kernel64/src/selftest/fpu.rs` (hardfloat-1's FP selftest, given a RISC-V version; without it the merged kernel did not build for RISC-V).
+- **Not touched:** init, `fileserver`, the proc service, `net/`, `taajfs`, `crypto/`, `mnt.rs`, `libc/src/sh.rs`, `lastwords.rs`.
