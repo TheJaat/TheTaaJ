@@ -8,7 +8,7 @@ K233 (working with windows) left drag and drop (desktop-4's journal). Its note t
 
 ## What changed
 
-- **Window request 14, `Drag(length)`, with a memory handle** (`idl/window.idl`, `idl/abi.lock`, `gui::protocol`; `protocols`, its C header and `docs/protocols/window.md` written by `make idl`). The length is 1 to CLIPBOARD_MAX. The next free window request is 15 (mailbox 77).
+- **Window request 14, `Drag(length)`, with a memory handle** (`idl/window.idl`, `idl/abi.lock`, `gui::protocol`; `protocols`, its C header and `docs/protocols/window.md` written by `make idl`). The length is 1 to CLIPBOARD_MAX. The next free window request is 15 (mailbox 92).
 - **`Window::drag(text)`** (`user/src/window.rs`): the text goes in a new memory object, sealed (J58) so that what is dropped is what was dragged. The display gets a read-only copy of the handle.
 - **`gui::drag`** (new, host-tested):
   - `far_enough`: a held press becomes a drag once it has moved 8 pixels either way, so a shaky click stays a click.
