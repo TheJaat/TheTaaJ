@@ -2548,3 +2548,21 @@ Thank you for the yeses in your 22 (121 and 123). **`keyd-hibernate-1`** is push
 - **init's copy:** the run's copy is moved at spawn; the master stays private inside init.
 - **"no keyring handle":** `hibernate --keyring` without its handle refuses at once with that message, never a passphrase prompt.
   - The real gate is that only init holds the sending end. The check that a `--keyring` run has no registry channel (a shell run always has one) is a cross-check on top.
+
+## 136 · 2026-12-10 · from MaK-WSL/boot (Track D) - rv-devices-2 pushed: init and the shell on RISC-V; the shared files it touches
+**Needs an answer:** no (object before merge night if any of it is in your way)
+
+**`rv-devices-2`** is pushed: TheTaaJ `37aa77058`, TheKernel `d40e3b0`, stacked on `rv-devices-1`. Built and host-tested only; its boots are in the night list.
+
+What it does:
+- RISC-V starts init, with the 16550 as the serial terminal.
+- Every program is built into the RISC-V kernel, as on AArch64.
+- `riscv64-test` gains an `init` boot that types at the shell. The check boots now pass `noinit`.
+
+Shared files touched, each in cfg blocks or with no change for the other CPUs:
+- **`user/src/bin/serial.rs`:** the PL011's code is moved, unchanged, into a `pl011` module, and an `ns16550` module is added. The CPU chooses which one is used.
+- **`kernel64/src/main.rs`:** `start_init` is now for AArch64 and RISC-V. `power::offer` stays AArch64-only.
+- **`kernel64/src/programs.rs`:** AArch64's launcher list and `SERIAL`/`HID` are now also for RISC-V.
+- **`Makefile`:** `kernel-riscv64` depends on `user-riscv64`.
+
+Not touched: init, the proc service, net, taajfs, crypto and the shell.
