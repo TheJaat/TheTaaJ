@@ -55,6 +55,7 @@
 extern crate alloc;
 
 use abi::FramebufferInfo;
+use alloc::string::String;
 use alloc::vec::Vec;
 use console::{font, Attr, Cell, Grid, Report, MAX_COLUMNS, MAX_ROWS};
 use gfx::{Format, Rect, Surface};
@@ -237,6 +238,25 @@ fn kept_layout(settings: Handle) -> Option<(Vec<Node>, usize)> {
             None
         }
     }
+}
+
+/// Each pane's directory kept (term-18), panes 0 to `count`-1: None for
+/// one not kept, or one `directory_of` refuses (logged by its pane's
+/// number only - a directory may be private, and the log is everyone's).
+fn kept_directories(settings: Handle, count: usize) -> Vec<Option<String>> {
+    (0..count)
+        .map(|pane| match setting(settings, &gui::terminal::directory_setting(pane)) {
+            Ok(Some(text)) if text.is_empty() => None,
+            Ok(Some(text)) => {
+                let kept = abi::stream::directory_of(text.as_bytes()).map(String::from);
+                if kept.is_none() {
+                    println!("[term] layout: pane {pane}'s directory kept is not one a shell is told: refused");
+                }
+                kept
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The zoom kept for the next start (term-13).
@@ -1028,7 +1048,7 @@ fn main() -> i64 {
         // SAFETY: the only reference to GRID, taken once; one thread.
         let grid = unsafe { (&raw mut GRID).as_mut() }.expect("a static is never null");
         grid.reset(place.columns, place.rows);
-        return run(None, shell_keys, text, place, grid, false, None, None);
+        return run(None, shell_keys, text, place, grid, false, None, None, Vec::new());
     }
     let (Some(link), Some(shell_keys), Some(text)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
         println!("[term] started without its handles");
@@ -1158,7 +1178,12 @@ fn main() -> i64 {
     // started on purpose only - one restarted after a crash has its own,
     // with the text, in init's memory (term-4).
     let layout = if restarted { None } else { settings.and_then(kept_layout) };
-    run(Some(link), shell_keys, text, place, grid, restarted, store.map(|store| Kept { store }), layout)
+    // And each pane's directory (term-18), for the new shells asked.
+    let directories = match (&layout, settings) {
+        (Some((tabs, _)), Some(settings)) => kept_directories(settings, tabs.iter().map(|tab| tab.panes().len()).sum()),
+        _ => Vec::new(),
+    };
+    run(Some(link), shell_keys, text, place, grid, restarted, store.map(|store| Kept { store }), layout, directories)
 }
 
 /// Where the other panes' text starts in init's kept memory: after the
@@ -1377,6 +1402,9 @@ struct Pane {
     /// The title its program set (term-17, OSC 0 or 2: cleaned by the
     /// console), shown as its tab's name.
     title: Option<alloc::string::String>,
+    /// Its shell's directory, as the shell last told it (term-18,
+    /// display::DIRECTORY): kept for the next start's layout.
+    directory: Option<String>,
 }
 
 impl Pane {
@@ -1439,7 +1467,7 @@ const DOUBLE_CLICK: u64 = 50;
 /// drawn and the keys passed on, for as long as it runs. `link` is the
 /// first terminal's to the display; an extra one has none.
 #[allow(clippy::too_many_arguments)]
-fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &'static mut Grid, restarted: bool, mut kept: Option<Kept>, layout: Option<(Vec<Node>, usize)>) -> i64 {
+fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &'static mut Grid, restarted: bool, mut kept: Option<Kept>, layout: Option<(Vec<Node>, usize)>, directories: Vec<Option<String>>) -> i64 {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(mut window) = open(link, &place) else { return 3 };
     let format: Format = window.format();
@@ -1472,6 +1500,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         place,
         rect: Rect::new(0, 0, place.content_width, place.content_height),
         title: None,
+        directory: None,
     });
     // The tabs (K271), each the panes in it, left to right; the one
     // shown, and the pane with the keys.
@@ -1501,18 +1530,27 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     let mut layout = if kept_panes.is_none() { layout } else { None };
     if let Some((tabs, _)) = &layout {
         let count: usize = tabs.iter().map(|tab| tab.panes().len()).sum();
-        for _ in 1..count {
-            if taaj::send(shell_keys, abi::stream::PANE, &[]).is_ok() {
+        for pane in 1..count {
+            // Its directory after the mark (term-18), if one was kept.
+            let mut asked = Vec::from(abi::stream::PANE);
+            if let Some(Some(directory)) = directories.get(pane) {
+                asked.extend_from_slice(directory.as_bytes());
+            }
+            if taaj::send(shell_keys, &asked, &[]).is_ok() {
                 wanted.push_back(Want::Layout);
                 laying += 1;
             }
         }
-        println!("[term] the layout kept in the settings has {count} panes in {} tabs: a new shell asked for each", tabs.len());
+        let placed = directories.iter().skip(1).filter(|directory| directory.is_some()).count();
+        println!("[term] the layout kept in the settings has {count} panes in {} tabs: a new shell asked for each, {placed} in the directory kept", tabs.len());
     }
     // The layout last told to the settings: told again only when it
     // changes, and not while the kept one is still being put back.
     // With none kept, one pane is what is kept: a terminal that is never
     // split writes nothing to the settings.
+    // Each pane's directory last told to the settings (term-18), by its
+    // number: those read at the start, so they are not written again.
+    let mut directories_kept = directories;
     let mut layout_kept = match &layout {
         Some((tabs, current)) => gui::terminal::layout_setting(tabs, *current, abi::settings::VALUE_MAX),
         None => gui::terminal::layout_setting(&[Node::Pane(0)], 0, abi::settings::VALUE_MAX),
@@ -1582,6 +1620,18 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                 if layout_kept.as_deref() != Some(now.as_str()) {
                     set_setting(gui::terminal::LAYOUT_SETTING, &now);
                     layout_kept = Some(now);
+                }
+            }
+            // Each pane's directory (term-18), when its shell told a new
+            // one: empty for none, and for a pane closed since.
+            for pane in 0..panes.len().max(directories_kept.len()) {
+                let now = panes.get(pane).and_then(|pane| pane.directory.clone());
+                if directories_kept.get(pane).cloned().flatten() != now {
+                    set_setting(&gui::terminal::directory_setting(pane), now.as_deref().unwrap_or(""));
+                    if pane >= directories_kept.len() {
+                        directories_kept.resize(pane + 1, None);
+                    }
+                    directories_kept[pane] = now;
                 }
             }
         }
@@ -1659,7 +1709,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                 };
                 let (handles, message) = (&handles[..given], &message[..n]);
                 let mut taken_handles = false;
-                let Pane { grid, keys, discipline, shell_keys, view, selection, place: pane_place, title, .. } = &mut panes[p];
+                let Pane { grid, keys, discipline, shell_keys, view, selection, place: pane_place, title, directory, .. } = &mut panes[p];
                 let shell_keys = *shell_keys;
                 // The screen reader hears the pane with the keys.
                 let mut no_voice = None;
@@ -1789,6 +1839,11 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                     }
                     // The test of a terminal that crashes (K115): a
                     // panic, as a bug would end it.
+                    // Its shell's directory (term-18): kept, or forgotten
+                    // if it is none `directory_of` takes. Never logged.
+                    [abi::display::DIRECTORY, path @ ..] => {
+                        *directory = abi::stream::directory_of(path).map(String::from);
+                    }
                     [abi::display::CRASH_TERMINAL] => {
                         println!("[term] asked to crash");
                         panic!("the terminal was asked to crash (a test)");
@@ -2559,6 +2614,7 @@ fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, want: Want, text: Handl
         place: *place,
         rect: Rect::default(),
         title: None,
+        directory: None,
     });
     match want {
         Want::Split { pane, below } if tabs.iter_mut().any(|tab| tab.split(pane, at, below)) => {}

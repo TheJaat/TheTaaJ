@@ -218,6 +218,15 @@ The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by si
 | 0 | (what it is) | u8 = 23 |
 | 1 | count | u8 |
 
+## Directory (request 25)
+
+To the terminal, from its shell (term-18): the shell's directory, told at a prompt when it changed - absolute, at most 240 bytes, UTF-8 with no control character (abi::stream::directory_of). The terminal keeps each pane's for the next start. (24 is desktop-18's ReduceMotion.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 25 |
+| 1 | path | bytes |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

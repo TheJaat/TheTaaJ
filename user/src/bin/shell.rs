@@ -288,6 +288,9 @@ struct Shell {
     /// goes to whoever reads next: the program, if it asks after all, or
     /// else the shell, as its next commands.
     typed_ahead: RefCell<VecDeque<Vec<u8>>>,
+    /// The directory last told to the terminal (term-18,
+    /// display::DIRECTORY): told again only when it changes.
+    told_directory: RefCell<Option<String>>,
     screen: Option<Handle>,
     init: Option<Handle>,
     /// Switching off and resetting (K28): this shell's alone, never given
@@ -820,6 +823,7 @@ impl Shell {
         // 2004 on the screen, which a serial console would show as text.
         // run_typed puts MODE_DEFAULT back before anything runs.
         self.set_mode(abi::display::MODE_SIGNALS | abi::display::MODE_PASTE);
+        self.tell_directory();
         let columns = self.columns();
         // The colours (K268), if a .shrc asked for them: HIGHLIGHT for
         // the command typed, SUGGEST for the history's suggestion - each
@@ -1519,13 +1523,31 @@ impl Shell {
     /// a screen and keys of its own, and their other ends sent to the
     /// terminal on this shell's screen (`abi::display::PANE`), which
     /// draws and types for it. The terminal closing them ends it.
-    fn open_pane(&self) {
+    /// A new pane's shell (K271), started where this one is - or, for a
+    /// kept layout (term-18), in the directory the terminal asked: if it
+    /// is still a directory; else here, said (without the path, which
+    /// may be private: the log is everyone's).
+    fn open_pane(&self, directory: Option<&str>, asked: bool) {
         let Some(screen) = self.screen else { return };
+        let wanted = directory.map(|directory| path::resolve("", directory)).filter(|wanted| {
+            let files = self.look.as_ref().or(self.files.as_ref());
+            matches!(files.map(|files| files.stat(wanted)), Some(Ok((Kind::Directory, _))))
+        });
+        if asked && wanted.is_none() {
+            println!("[shell] the directory asked for a new pane is not one now: it starts here");
+        }
         let (Ok((keys_out, keys_in)), Ok((screen_out, screen_in))) = (taaj::channel_create(), taaj::channel_create()) else {
             println!("[shell] no channels for a new pane");
             return;
         };
-        let Some(shell) = self.start("shell", &[], None, Grant::Shell, Output::Channel(screen_out), Stdin { channel: Some(keys_in), keyboard: false }) else {
+        // `start` gives the program this shell's directory: the one
+        // asked, for this one start, and this shell's back after.
+        let here = wanted.map(|wanted| self.directory.replace(wanted));
+        let started = self.start("shell", &[], None, Grant::Shell, Output::Channel(screen_out), Stdin { channel: Some(keys_in), keyboard: false });
+        if let Some(here) = here {
+            *self.directory.borrow_mut() = here;
+        }
+        let Some(shell) = started else {
             close_all([keys_out, screen_in]);
             return;
         };
@@ -1615,6 +1637,27 @@ impl Shell {
 
     /// Asks the terminal to treat the keys so (abi::display::MODE);
     /// false if there is no terminal to ask.
+    /// The shell's directory told to its terminal (term-18), when it
+    /// changed since the last prompt: the terminal keeps each pane's, for
+    /// a kept layout to start its shell there again. One that
+    /// `directory_of` refuses (too long, a control character) is told as
+    /// none, so the terminal does not keep an old one. A serial console
+    /// drops the message.
+    fn tell_directory(&self) {
+        let Some(screen) = self.screen else { return };
+        let now = alloc::format!("{}", path::display(&self.directory.borrow()));
+        if self.told_directory.borrow().as_deref() == Some(now.as_str()) {
+            return;
+        }
+        let path = if abi::stream::directory_of(now.as_bytes()).is_some() { now.as_bytes() } else { &[] };
+        let mut message = Vec::with_capacity(1 + path.len());
+        message.push(abi::display::DIRECTORY);
+        message.extend_from_slice(path);
+        if taaj::send(screen, &message, &[]).is_ok() {
+            *self.told_directory.borrow_mut() = Some(now);
+        }
+    }
+
     fn set_mode(&self, mode: u8) -> bool {
         self.screen.is_some_and(|screen| taaj::send(screen, &[abi::display::MODE, mode], &[]).is_ok())
     }
@@ -3838,8 +3881,8 @@ impl Shell {
     fn marked_line(&self, piece: &[u8]) -> Option<String> {
         // A new pane's shell (K271): no line - started here, now, even
         // while a program has the keys.
-        if piece == abi::stream::PANE {
-            self.open_pane();
+        if let Some(directory) = abi::stream::pane_asked(piece) {
+            self.open_pane(directory, piece.len() > abi::stream::PANE.len());
             return None;
         }
         if let Some(name) = abi::stream::launched(piece) {
@@ -3985,6 +4028,7 @@ fn main() -> i64 {
     let shell = Shell {
         keys,
         typed_ahead: RefCell::new(VecDeque::new()),
+        told_directory: RefCell::new(None),
         screen: if extra { own_screen } else { service("display") },
         init: service("init"),
         power: service("init.power"),
@@ -4053,8 +4097,10 @@ fn main() -> i64 {
         let wanted = path::resolve("", &given);
         if !wanted.is_empty() {
             match shell.chdir(&wanted) {
-                Ok(()) => println!("[shell] started in {}", path::display(&wanted)),
-                Err(why) => println!("[shell] started in {}: {why} - in / instead", path::display(&wanted)),
+                // Escaped (term-18): a directory may hold anything but
+                // '/' and NUL, and the log is a line each.
+                Ok(()) => println!("[shell] started in {}", alloc::format!("{}", path::display(&wanted)).escape_debug()),
+                Err(why) => println!("[shell] started in {}: {why} - in / instead", alloc::format!("{}", path::display(&wanted)).escape_debug()),
             }
         }
     }
@@ -4293,7 +4339,7 @@ fn run_line(shell: &Shell, language: &mut sh::Shell<Keyboard>, text: &str) {
 /// Whether a piece of keys is a terminal's mark, not typing: the panel's
 /// LAUNCH (K119), a path to OPEN (K274), a PANE asked for (K271).
 fn is_marked(piece: &[u8]) -> bool {
-    abi::stream::launched(piece).is_some() || abi::stream::opened(piece).is_some() || piece == abi::stream::PANE
+    abi::stream::launched(piece).is_some() || abi::stream::opened(piece).is_some() || abi::stream::pane_asked(piece).is_some()
 }
 
 /// Where Tab's words come from (K267): this shell's files, commands and

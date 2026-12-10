@@ -152,6 +152,13 @@ pub fn read_zoom(text: &str) -> ZoomRead {
 /// (each with a new shell; their text is kept only through a crash).
 pub const LAYOUT_SETTING: &str = "terminal.layout";
 
+/// The setting pane `pane`'s directory is kept in (term-18), beside
+/// LAYOUT_SETTING: its shell's, as the shell last told it - so a kept
+/// layout's new shells start where they were. Empty: none.
+pub fn directory_setting(pane: usize) -> alloc::string::String {
+    alloc::format!("terminal.directory.{pane}")
+}
+
 /// `tabs` (each `Node::encode`d, in hex) and `current` as LAYOUT_SETTING's
 /// value: `CURRENT:TAB,TAB,...`. None if it is longer than `most` bytes
 /// (a setting's VALUE_MAX): not kept then, rather than kept cut.
@@ -1100,6 +1107,16 @@ mod tests {
         assert_eq!(word_at(&line, 2), None, "a blank");
         assert_eq!(word_at(&line, 22), Some((20, 23)));
         assert_eq!(word_at(&line, 99), None);
+    }
+
+    #[test]
+    fn each_panes_directory_has_a_setting_of_its_own() {
+        // term-18: a name each, short enough for any pane a terminal has
+        // (a setting's name is at most 64 bytes).
+        assert_eq!(directory_setting(0), "terminal.directory.0");
+        assert_eq!(directory_setting(15), "terminal.directory.15");
+        assert!(directory_setting(usize::MAX).len() <= 64);
+        assert!(directory_setting(3).starts_with("terminal."), "under the terminal's prefix, beside the layout");
     }
 
     #[test]
