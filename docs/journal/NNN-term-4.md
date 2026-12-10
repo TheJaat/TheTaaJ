@@ -96,3 +96,22 @@ TheJat-WSL once saw boot64's screen check find old cells below the last typed li
 ## For the coordinator
 
 Item rows: K271 "Built on branch term-4 (step 3: nested splits, every pane's text through a crash)"; K231's terminal part on term-4. The merge night must take desktop-3, desktop-4 and term-3 first.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- **`cargo test` in `gui/`**, the new tests:
+  - splits either way, closing up, renumbering, every pixel one pane's;
+  - the tabs' shapes as bytes: torn, made-up and too-deep shapes come back as nothing;
+  - high contrast wins over the theme, and each palette is readable;
+  - a crashed terminal's tabs come back as their panes do.
+- **boot64-test** (the terminal's crash, `TERMINAL_KEYS`, now with a tab open):
+  - "echo kept in a tab" typed in the tab;
+  - after the crash, `1 more panes were kept through the crash`, then `pane 1 put back, its text kept (N bytes)`;
+  - Ctrl+Shift+W closes it, and the shell's `stty size` is the whole window's again.
+- **gui64-test and aarch64-gui-test:**
+  - Ctrl+Shift+E below pane 2, checked from the log to be as wide and about half as tall;
+  - `exit` in each half;
+  - `display theme light`: at least 100000 pixels of the light background in the picture, and fewer than 1000 in the dark one; then `display theme dark`.
+- **aarch64-test.**
