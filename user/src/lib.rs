@@ -1325,22 +1325,34 @@ pub fn file_service() -> Option<files::Files> {
     // somewhere the user did not mean.
     let directory = core::str::from_utf8(&message[..length]).unwrap_or("");
     let files = files::Files::in_directory(channel, directory);
-    // /tmp (J64), if this program was given it: another file service,
-    // its files in memory, mounted at /tmp in this program's namespace
-    // (J62). Without it, /tmp is whatever the disk has there.
-    // And /dev (J65) and /proc (J66), the same way: the devices' service
-    // at /dev, the kernel's numbers at /proc; and /system (J99).
-    let mount = |files: files::Files, at: &str, name: &str| match services.lookup(name).ok().and_then(|service| files::File::from_handle(service).ok()) {
-        Some(service) => files.mounted(at, service).unwrap_or(files),
-        None => files,
-    };
-    let files = mount(files, "/tmp", "tmp");
-    // /mnt (J67): the FAT volume on the disk, by the mnt service.
-    let files = mount(files, "/mnt", "mnt");
-    let files = mount(files, "/dev", "dev");
-    // /system (J99): the packages in use, by the packages service.
-    let files = mount(files, "/system", "packages");
-    Some(mount(files, "/proc", "proc"))
+    Some(with_mounts(files, |name| services.lookup(name).ok(), false))
+}
+
+/// Where each service given is mounted in a program's namespace (J62),
+/// and its name - the one that can change files, then the read-only
+/// one, which a service without one shares:
+///
+/// - /tmp (J64): another file service, its files in memory. Without
+///   it, /tmp is whatever the disk has there.
+/// - /mnt (J67): the FAT volume on the disk, by the mnt service.
+/// - /dev (J65): the devices' service.
+/// - /system (J99): the packages in use, by the packages service.
+/// - /proc (J66): the kernel's numbers.
+pub const MOUNTS: [(&str, &str, &str); 5] =
+    [("/tmp", "tmp", "tmp.look"), ("/mnt", "mnt", "mnt.look"), ("/dev", "dev", "dev"), ("/system", "packages", "packages"), ("/proc", "proc", "proc")];
+
+/// `files` with every service of MOUNTS that `lookup` finds mounted
+/// where it goes - the read-only ones for `look`. Every program's file
+/// service is made so (`file_service`), and the shell's own (a mount
+/// left out there, its wildcards and `cd` would not reach into it,
+/// though the programs it starts would).
+pub fn with_mounts(files: files::Files, lookup: impl Fn(&str) -> Option<Handle>, look: bool) -> files::Files {
+    MOUNTS.iter().fold(files, |files, &(at, name, look_name)| {
+        match lookup(if look { look_name } else { name }).and_then(|service| files::File::from_handle(service).ok()) {
+            Some(service) => files.mounted(at, service).unwrap_or(files),
+            None => files,
+        }
+    })
 }
 
 /// Startup handle `n` (counting from 0), if the parent gave that many.

@@ -670,7 +670,7 @@ Why flags and not a fixed layout ("handle 1 is always standard output")? Entry 0
 
 **The program's side.** Every Rust program for TheTaaJ ends with `taaj::program!(main);`. The macro writes `_start`:
 
-`user/src/lib.rs:1519-1528` (trimmed)
+`user/src/lib.rs:1534-1543` (trimmed)
 ```rust
 #[macro_export]
 macro_rules! program {
@@ -685,7 +685,7 @@ macro_rules! program {
 
 and `set_startup` stores the two values, then states the ABI version (section 3):
 
-`user/src/lib.rs:1390-1400`
+`user/src/lib.rs:1404-1414`
 ```rust
 pub fn set_startup(count: u64, argument: u64) {
     STARTUP_HANDLES.store(count, Ordering::Relaxed);

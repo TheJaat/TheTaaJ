@@ -3090,15 +3090,6 @@ fn close_all(handles: impl IntoIterator<Item = Handle>) {
     }
 }
 
-/// `files` with each service given mounted where it goes - /tmp's
-/// (J64), /dev's (J65), /proc's (J66) - if there is one.
-fn with_mounts(files: Files, mounts: [(&str, Option<Handle>); 3]) -> Files {
-    mounts.into_iter().fold(files, |files, (at, service)| match service.and_then(|service| taaj::files::File::from_handle(service).ok()) {
-        Some(service) => files.mounted(at, service).unwrap_or(files),
-        None => files,
-    })
-}
-
 fn main() -> i64 {
     // Everything the shell works with, asked for by name. Only the
     // keyboard is needed: without the others there is less it can do,
@@ -3114,6 +3105,11 @@ fn main() -> i64 {
     let extra = own_keys.is_some() && own_screen.is_some();
     let services = if extra { taaj::services() } else { None }.unwrap_or_else(|| Services::new(taaj::bootstrap()));
     let service = |name: &str| services.lookup(name).ok();
+    // A mount only for a service in the shell's namespace: asking for
+    // one it was not given (/system's "packages") would only put a
+    // refusal in the registry's log at every start.
+    let given = services.list().unwrap_or_default();
+    let mount = |name: &str| if given.iter().any(|known| known == name) { service(name) } else { None };
     let keys = match if extra { own_keys } else { services.lookup("keys").ok() } {
         Some(keys) => keys,
         None => {
@@ -3128,13 +3124,14 @@ fn main() -> i64 {
         init: service("init"),
         power: service("init.power"),
         system: service("system"),
-        // Each with /tmp mounted (J64), to change or to read, /dev (J65)
-        // and /proc (J66), as the programs it starts have them: `cd /tmp`,
-        // `> /dev/null`, `cat /proc/uptime` here mean what they mean
-        // there.
-        files: service("files").map(|files| with_mounts(Files::new(files), [("/tmp", service("tmp")), ("/dev", service("dev")), ("/proc", service("proc"))])),
+        // Each with every mount the programs it starts have (taaj::MOUNTS:
+        // /tmp, /mnt, /dev, /system, /proc), to change or to read: `cd
+        // /tmp`, `> /dev/null`, `echo /mnt/*.txt` here mean what they
+        // mean there. (/mnt was left out, so wildcards and `cd` did not
+        // reach into it.)
+        files: service("files").map(|files| taaj::with_mounts(Files::new(files), mount, false)),
         disk: service("disk.look").map(Disk::new),
-        look: service("files.look").map(|look| with_mounts(Files::new(look), [("/tmp", service("tmp.look")), ("/dev", service("dev")), ("/proc", service("proc"))])),
+        look: service("files.look").map(|look| taaj::with_mounts(Files::new(look), mount, true)),
         directory: RefCell::new(String::new()),
         redirection: RefCell::new(Redirection::default()),
         jobs: RefCell::new(Vec::new()),
