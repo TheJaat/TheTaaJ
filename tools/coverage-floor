@@ -6,6 +6,7 @@ kernel/abi 87
 input 92
 console 78
 heap 99
+hid 91
 fileserver 88
 registry 100
 taajfs 95

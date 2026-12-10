@@ -61,6 +61,123 @@ pub struct Device {
     pub hub: Vec<HubPort>,
     /// A USB 3 hub's depth, once SET_HUB_DEPTH told it (K2).
     pub hub_depth: Option<u16>,
+    /// A HID device's report descriptor, asked of its interface.
+    pub report_descriptor: Vec<u8>,
+    /// A serial adapter (usbserial): it takes FTDI's vendor requests and
+    /// CDC's line requests; one told to refuse a request stalls it.
+    pub serial: bool,
+    pub serial_refuses: Option<u8>,
+    /// What a serial adapter sent out on its line.
+    pub line: Vec<u8>,
+    /// Configurations after the first (index 1, 2, ...): a network
+    /// adapter's ECM one after RNDIS's (usbnet-1).
+    pub configs: Vec<Vec<u8>>,
+    /// String descriptors, by index (the whole descriptor).
+    pub strings: HashMap<u8, Vec<u8>>,
+    /// Interface -> alternate setting, as SET_INTERFACE left it.
+    pub settings: HashMap<u8, u16>,
+    /// A network adapter (usbnet-1).
+    pub network: Option<Network>,
+    /// The data of the last control request that had some going out
+    /// (NCM's SET_NTB_INPUT_SIZE; usbnet-2).
+    pub out_data: Vec<u8>,
+}
+
+/// A simulated CDC-ECM adapter's wire: frames waiting to come in, and
+/// what went out.
+#[derive(Clone, Default)]
+pub struct Network {
+    pub in_address: u8,
+    pub out_address: u8,
+    /// Its bulk packet size: how it ends frames.
+    pub packet: usize,
+    /// Frames to send the host, the first perhaps partly sent.
+    pub incoming: std::collections::VecDeque<Vec<u8>>,
+    /// A frame that ended on the edge of a transfer and filled its last
+    /// packet: a zero-length packet is owed.
+    pub zero_owed: bool,
+    /// The frame being sent to it, and every frame it has received.
+    pub current: Vec<u8>,
+    pub sent: Vec<Vec<u8>>,
+    pub zero_length_packets: u32,
+    /// The packet filter the host set (SET_ETHERNET_PACKET_FILTER).
+    pub filter: Option<u16>,
+    /// An NCM adapter (usbnet-2): its answer to GET_NTB_PARAMETERS, what
+    /// the host set (the block format, the largest block in), and
+    /// whether it refuses SET_NTB_INPUT_SIZE. A block of exactly the
+    /// largest size either way ends by its size: no zero-length packet.
+    pub ntb_parameters: Option<Vec<u8>>,
+    pub ntb_format: Option<u16>,
+    pub input_size: Option<Vec<u8>>,
+    pub refuses_input_size: bool,
+    pub in_max: Option<usize>,
+    pub out_max: Option<usize>,
+    /// How much of the first incoming frame or block has gone.
+    pub sending: usize,
+    /// An RNDIS adapter (usbnet-3).
+    pub rndis: Option<Rndis>,
+}
+
+/// A simulated RNDIS device's control side (usbnet-3), as QEMU's
+/// hw/usb/dev-network.c answers: each message sent with
+/// SEND_ENCAPSULATED_COMMAND queues its completion, fetched with
+/// GET_ENCAPSULATED_RESPONSE - one zero byte when there is none.
+#[derive(Clone, Default)]
+pub struct Rndis {
+    pub address: [u8; 6],
+    /// Messages waiting to be fetched.
+    pub responses: std::collections::VecDeque<Vec<u8>>,
+    /// Fetches answered "none yet" before each completion is there.
+    pub not_ready: u32,
+    pub not_ready_left: u32,
+    /// An indication (media connected) queued before each completion.
+    pub chatter: bool,
+    /// Its answers, if not the usual ones: INITIALIZE's, QUERY's; SET's
+    /// status.
+    pub init_reply: Option<Vec<u8>>,
+    pub query_reply: Option<Vec<u8>>,
+    pub set_status: u32,
+    /// What the host sent: each message's type, in order; the filter
+    /// set; the keepalives answered (their request IDs).
+    pub messages: Vec<u32>,
+    pub filter: Option<u32>,
+    pub keepalive_answers: Vec<u32>,
+}
+
+/// RNDIS messages as a device writes them (usbnet-3's tests).
+pub mod rndis_wire {
+    use std::vec::Vec;
+
+    pub fn words(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// INITIALIZE's completion: status, version, medium, packets a
+    /// transfer, largest transfer, alignment.
+    pub fn init_cmplt(request: u32, status: u32, major: u32, medium: u32, packets: u32, transfer: u32, alignment: u32) -> Vec<u8> {
+        words(&[0x8000_0002, 52, request, status, major, 0, 1, medium, packets, transfer, alignment, 0, 0])
+    }
+
+    /// QUERY's completion of an address: status, the information's
+    /// length and offset (from byte 8), then the bytes.
+    pub fn query_cmplt(request: u32, status: u32, length: u32, offset: u32, info: &[u8]) -> Vec<u8> {
+        let mut m = words(&[0x8000_0004, 0, request, status, length, offset]);
+        m.extend_from_slice(info);
+        let total = (m.len() as u32).to_le_bytes();
+        m[4..8].copy_from_slice(&total);
+        m
+    }
+
+    pub fn indicate(status: u32) -> Vec<u8> {
+        words(&[0x7, 20, status, 0, 0])
+    }
+
+    /// A PACKET message of `frame`: header, then the frame.
+    pub fn packet(frame: &[u8]) -> Vec<u8> {
+        let mut m = words(&[1, 44 + frame.len() as u32, 36, frame.len() as u32, 0, 0, 0, 0, 0, 0, 0]);
+        m.extend_from_slice(frame);
+        m
+    }
 }
 
 /// One port of a simulated hub.
@@ -75,6 +192,9 @@ pub struct HubPort {
     /// Its change bits (wPortChange): C_PORT_CONNECTION, set when a
     /// device comes or goes, until the driver clears it.
     pub changed: bool,
+    /// Suspended (hub-suspend-1): USB 2's PORT_SUSPEND, a USB 3 port's
+    /// link in U3. A reset or an unplugging ends it.
+    pub suspended: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -84,6 +204,8 @@ pub struct Port {
     pub enabled: bool,
     pub changes: u32,
     pub resets: u32,
+    /// The link state (PLS), written with LWS (usb-suspend-1).
+    pub link: u32,
 }
 
 #[derive(Clone, Default)]
@@ -242,6 +364,7 @@ impl Sim {
         let p = &mut s.devices[hub].hub[usize::from(port) - 1];
         p.device = None;
         p.enabled = false;
+        p.suspended = false;
         p.changed = true;
     }
 
@@ -267,6 +390,21 @@ impl Sim {
         p.changes |= 1 << 17;
         if !s.halted {
             s.post_port(port);
+        }
+    }
+
+    /// A network adapter receives `frame` from its wire, and sends it to
+    /// the host when asked (usbnet-1).
+    pub fn frame(&self, device: usize, frame: &[u8]) {
+        let mut s = self.0.borrow_mut();
+        let network = s.devices[device].network.as_mut().expect("a network adapter");
+        network.incoming.push_back(frame.to_vec());
+        let in_dci = 2 * (network.in_address & 0xF) + 1;
+        let slot = s.slots.iter().find(|(_, d)| d.device == device).map(|(slot, _)| *slot);
+        if let Some(slot) = slot {
+            if s.slots[&slot].endpoints.contains_key(&in_dci) {
+                s.net(slot, in_dci);
+            }
         }
     }
 
@@ -379,7 +517,7 @@ impl State {
     fn portsc(&self, port: usize) -> u32 {
         let p = &self.ports[port];
         let speed = p.device.map_or(0, |d| u32::from(self.devices[d].speed));
-        u32::from(p.device.is_some()) | u32::from(p.enabled) << 1 | 1 << 9 | speed << 10 | p.changes
+        u32::from(p.device.is_some()) | u32::from(p.enabled) << 1 | p.link << 5 | 1 << 9 | speed << 10 | p.changes
     }
 
     fn write_portsc(&mut self, port: usize, value: u32) {
@@ -391,6 +529,15 @@ impl State {
             p.enabled = false;
         }
         p.changes &= !(value & (0x7F << 17));
+        // The link state, only with the strobe (LWS); U3 only from U0 on
+        // an enabled port, as xHCI 1.2 5.4.8 - and its change said (PLC).
+        if value & (1 << 16) != 0 {
+            let asked = (value >> 5) & 0xF;
+            assert!(asked == 0 || asked == 3 || asked == 15, "PLS {asked} is not writable");
+            assert!(asked != 3 || (p.enabled && p.link == 0), "U3 asked of a port not enabled or not in U0");
+            p.link = asked;
+            p.changes |= 1 << 22;
+        }
         if value & (1 << 4) != 0 {
             p.resets += 1;
             if p.device.is_some() {
@@ -616,6 +763,9 @@ impl State {
                 assert_eq!(length, u32::from(setup.length), "the data stage's length");
             }
             assert_eq!(status_control & trb::IN != 0, !(wants_in && data.is_some()), "the status stage goes the other way");
+            if let Some((_, buffer, length, _)) = data.filter(|_| !wants_in) {
+                self.devices[device].out_data = self.at(buffer, length as usize).to_vec();
+            }
             let answer = self.answer(device, setup);
             let Some(answer) = answer else {
                 // Refused: a stall, and the endpoint halts.
@@ -650,13 +800,96 @@ impl State {
     fn answer(&mut self, device: usize, setup: Setup) -> Option<Vec<u8>> {
         let d = &mut self.devices[device];
         match (setup.request_type, setup.request) {
-            (0x80, 6) => match (setup.value >> 8) as u8 {
-                1 => Some(d.descriptor.clone()),
-                2 => Some(d.config.clone()),
+            (0x80, 6) => match ((setup.value >> 8) as u8, (setup.value & 0xFF) as usize) {
+                (1, _) => Some(d.descriptor.clone()),
+                (2, 0) => Some(d.config.clone()),
+                (2, n) => d.configs.get(n - 1).cloned(),
+                (3, n) => {
+                    if n != 0 {
+                        assert_eq!(setup.index, 0x0409, "a string asked for in a language the device has not");
+                    }
+                    d.strings.get(&(n as u8)).cloned()
+                }
                 _ => None,
             },
+            (0x01, 11) => {
+                assert!(d.configured.is_some(), "SET_INTERFACE before SET_CONFIGURATION");
+                d.settings.insert(setup.index as u8, setup.value);
+                Some(Vec::new())
+            }
+            (0x21, 0x43) if d.network.is_some() => {
+                d.network.as_mut().unwrap().filter = Some(setup.value);
+                Some(Vec::new())
+            }
+            // RNDIS's (usbnet-3): a message sent, its completion queued;
+            // a fetch, the first waiting.
+            (0x21, 0x00) if d.network.as_ref().is_some_and(|n| n.rndis.is_some()) => {
+                let m = std::mem::take(&mut d.out_data);
+                let r = d.network.as_mut().unwrap().rndis.as_mut().unwrap();
+                let word = |at: usize| u32::from_le_bytes(m[at..at + 4].try_into().unwrap());
+                assert_eq!(word(4) as usize, m.len(), "an RNDIS message's length is what was sent");
+                let (kind, request) = (word(0), word(8));
+                r.messages.push(kind);
+                if r.chatter {
+                    r.responses.push_back(rndis_wire::indicate(0x4001_000B));
+                }
+                r.not_ready_left = r.not_ready;
+                let reply = match kind {
+                    0x2 => Some(r.init_reply.clone().unwrap_or_else(|| rndis_wire::init_cmplt(request, 0, 1, 0, 1, 1580, 0))),
+                    0x4 => {
+                        assert_eq!(word(12), 0x0101_0101, "only the permanent address is asked for");
+                        Some(r.query_reply.clone().unwrap_or_else(|| rndis_wire::query_cmplt(request, 0, 6, 16, &r.address)))
+                    }
+                    0x5 => {
+                        assert_eq!((word(12), word(16), word(20)), (0x0001_010E, 4, 20), "only the packet filter is set");
+                        r.filter = Some(word(28));
+                        Some(rndis_wire::words(&[0x8000_0005, 16, request, r.set_status]))
+                    }
+                    0x8000_0008 => {
+                        r.keepalive_answers.push(request);
+                        None
+                    }
+                    other => panic!("the host sent RNDIS message {other:#x}"),
+                };
+                if let Some(reply) = reply {
+                    r.responses.push_back(reply);
+                }
+                Some(Vec::new())
+            }
+            (0xA1, 0x01) if d.network.as_ref().is_some_and(|n| n.rndis.is_some()) => {
+                let r = d.network.as_mut().unwrap().rndis.as_mut().unwrap();
+                if r.not_ready_left > 0 {
+                    r.not_ready_left -= 1;
+                    return Some(std::vec![0]);
+                }
+                Some(r.responses.pop_front().unwrap_or_else(|| std::vec![0]))
+            }
+            // NCM's (usbnet-2): asked only while the data interface is
+            // off (NCM10 6.2).
+            (0xA1 | 0x21, 0x80 | 0x84 | 0x86) if d.network.as_ref().is_some_and(|n| n.ntb_parameters.is_some()) => {
+                assert!(d.settings.values().all(|&v| v == 0), "an NTB request with the data interface on");
+                let out = std::mem::take(&mut d.out_data);
+                let n = d.network.as_mut().unwrap();
+                match setup.request {
+                    0x80 => n.ntb_parameters.clone(),
+                    0x84 => {
+                        n.ntb_format = Some(setup.value);
+                        Some(Vec::new())
+                    }
+                    _ if n.refuses_input_size => None,
+                    _ => {
+                        n.in_max = Some(u32::from_le_bytes(out[..4].try_into().unwrap()) as usize);
+                        n.input_size = Some(out);
+                        Some(Vec::new())
+                    }
+                }
+            }
+            (0x81, 6) if setup.value >> 8 == 0x22 && !d.report_descriptor.is_empty() => Some(d.report_descriptor.clone()),
             (0x00, 9) => {
-                assert_eq!(setup.value as u8, d.config[5], "SET_CONFIGURATION with a value the device does not have");
+                assert!(
+                    std::iter::once(&d.config).chain(&d.configs).any(|c| c[5] == setup.value as u8),
+                    "SET_CONFIGURATION with a value the device does not have"
+                );
                 d.configured = Some(setup.value as u8);
                 Some(Vec::new())
             }
@@ -681,6 +914,12 @@ impl State {
                 d.disk.as_mut()?.reset();
                 Some(Vec::new())
             }
+            // A serial adapter's set-up: FTDI's vendor requests, CDC's
+            // SET_LINE_CODING and SET_CONTROL_LINE_STATE.
+            (0x40, 0..=4) | (0x21, 0x20 | 0x22) if d.serial => {
+                assert!(d.configured.is_some(), "an adapter set up before SET_CONFIGURATION");
+                (d.serial_refuses != Some(setup.request)).then(Vec::new)
+            }
             // A hub's (K2): its descriptor, its ports' features, status.
             // A USB 2 hub's descriptor, or a USB 3 hub's (K2): each only
             // its own kind - the other is a stall.
@@ -699,13 +938,24 @@ impl State {
                 assert!(d.configured.is_some(), "a hub's port touched before SET_CONFIGURATION");
                 let usb3 = d.speed == 4;
                 assert!(!usb3 || d.hub_depth.is_some(), "a USB 3 hub's port touched before SET_HUB_DEPTH");
-                let port = d.hub.get_mut(usize::from(setup.index).checked_sub(1)?)?;
+                // PORT_LINK_STATE's state is wIndex's high byte.
+                let port = d.hub.get_mut(usize::from(setup.index & 0xFF).checked_sub(1)?)?;
                 match (setup.request, setup.value) {
                     (3, 8) => port.powered = true,
+                    (3, 2) if !usb3 => {
+                        assert!(port.enabled && !port.suspended, "PORT_SUSPEND on a port not enabled, or suspended already");
+                        port.suspended = true;
+                    }
+                    (3, 5) if usb3 => {
+                        assert_eq!(setup.index >> 8, 3, "only U3 is asked for");
+                        assert!(port.enabled && !port.suspended, "U3 asked of a link not in U0");
+                        port.suspended = true;
+                    }
                     (3, 4) => {
                         assert!(port.powered, "a reset of a hub port without power");
                         port.resets += 1;
                         port.enabled = port.device.is_some() && !port.stuck;
+                        port.suspended = false;
                     }
                     (1, 16) => port.changed = false,
                     (1, 19 | 20) => {}
@@ -725,10 +975,10 @@ impl State {
                     // USB 3 (K2): power at bit 9; the link state in bits
                     // 5-8 - U0 when enabled, RxDetect when nothing is
                     // there, Polling between; the speed field 0 (5 Gb/s).
-                    let link: u16 = if port.enabled { 0 } else if connected != 0 { 7 } else { 5 };
+                    let link: u16 = if port.suspended { 3 } else if port.enabled { 0 } else if connected != 0 { 7 } else { 5 };
                     status |= link << 5 | u16::from(port.powered) << 9;
                 } else {
-                    status |= u16::from(port.powered) << 8;
+                    status |= u16::from(port.powered) << 8 | u16::from(port.suspended) << 2;
                     status |= match speed {
                         2 => 1 << 9,
                         3 => 1 << 10,
@@ -760,9 +1010,15 @@ impl State {
                     let (_, mut bytes) = self.devices[device].reports.remove(n);
                     // A keyboard in the report protocol puts its report
                     // ID first. (A hub's status bitmap, K2, is no HID
-                    // report: it has none; nor a Bluetooth radio's event.)
+                    // report: it has none; nor does a device sent its
+                    // own report descriptor's reports, a tablet's; nor a
+                    // network adapter's notifications; nor a Bluetooth
+                    // radio's events.)
                     let interface = 0;
-                    let hid = self.devices[device].hub.is_empty() && has_hid_interface(&self.devices[device].config);
+                    let hid = self.devices[device].hub.is_empty()
+                        && self.devices[device].report_descriptor.is_empty()
+                        && self.devices[device].network.is_none()
+                        && has_hid_interface(&self.devices[device].config);
                     if hid && self.devices[device].protocol.get(&interface) != Some(&0) && address == 0x81 {
                         bytes.insert(0, 1);
                     }
@@ -775,6 +1031,69 @@ impl State {
                         self.complete_transfer(at, code, remaining, slot, dci);
                     }
                 }
+            }
+        }
+    }
+
+    /// A network adapter's bulk endpoints (usbnet-1). OUT: a transfer
+    /// that is not a whole number of packets - a short packet, or a
+    /// zero-length one - ends a frame. IN: each frame a transfer at a
+    /// time, a transfer ending short where the frame does, and a
+    /// zero-length packet after a frame that ended on a transfer's edge
+    /// and filled its last packet.
+    fn net(&mut self, slot: u8, dci: u8) {
+        let device = self.slots[&slot].device;
+        loop {
+            if dci % 2 == 1 {
+                let n = self.devices[device].network.as_ref().unwrap();
+                if n.incoming.is_empty() && !n.zero_owed {
+                    return;
+                }
+            }
+            let Some((at, buffer, status, control)) = self.next_trb(slot, dci) else { return };
+            assert_eq!(trb::kind(control), trb::NORMAL, "a bulk endpoint is used with Normal TRBs");
+            let length = (status & 0x1FFFF) as usize;
+            if dci % 2 == 0 {
+                let bytes = if length == 0 { Vec::new() } else { self.at(buffer, length).to_vec() };
+                let n = self.devices[device].network.as_mut().unwrap();
+                if length == 0 {
+                    n.zero_length_packets += 1;
+                }
+                n.current.extend_from_slice(&bytes);
+                if length % n.packet != 0 || length == 0 || n.out_max == Some(n.current.len()) {
+                    let frame = std::mem::take(&mut n.current);
+                    n.sent.push(frame);
+                }
+                if control & trb::DONE_EVENT != 0 {
+                    self.complete_transfer(at, 1, 0, slot, dci);
+                }
+                continue;
+            }
+            let n = self.devices[device].network.as_mut().unwrap();
+            if n.zero_owed {
+                n.zero_owed = false;
+                self.complete_transfer(at, 13, length as u32, slot, dci);
+                continue;
+            }
+            let packet = n.packet;
+            let frame = n.incoming.front_mut().unwrap();
+            let give = frame.len().min(length);
+            // How long the frame (or block) was, for the largest's rule.
+            let sent_whole = n.sending + give;
+            let bytes: Vec<u8> = frame.drain(..give).collect();
+            let ended = frame.is_empty();
+            n.sending = if ended { 0 } else { sent_whole };
+            if ended {
+                n.incoming.pop_front();
+                // Ended exactly on the transfer's edge, its last packet
+                // full: the host cannot tell, so a zero-length one follows.
+                n.zero_owed = give == length && give % packet == 0 && n.in_max != Some(sent_whole);
+            }
+            self.at(buffer, bytes.len()).copy_from_slice(&bytes);
+            let remaining = (length - give) as u32;
+            let code = if remaining > 0 && control & trb::SHORT_EVENT != 0 { 13 } else { 1 };
+            if code == 13 || control & trb::DONE_EVENT != 0 {
+                self.complete_transfer(at, code, remaining, slot, dci);
             }
         }
     }
@@ -793,7 +1112,11 @@ impl State {
             assert!(buffer / 0x10000 == (buffer + length as u64 - 1) / 0x10000, "a TRB crossing a 64 KiB boundary");
             if dci.is_multiple_of(2) {
                 let bytes = self.at(buffer, length).to_vec();
-                self.devices[device].disk.as_mut().unwrap().receive(&bytes);
+                match self.devices[device].disk.as_mut() {
+                    Some(disk) => disk.receive(&bytes),
+                    // A serial adapter: what went out on its line.
+                    None => self.devices[device].line.extend_from_slice(&bytes),
+                }
                 if control & trb::DONE_EVENT != 0 {
                     self.complete_transfer(at, 1, 0, slot, dci);
                 }
@@ -857,7 +1180,12 @@ impl State {
                     let dci = value as u8;
                     if dci == 1 {
                         self.control(slot);
+                    } else if self.devices[self.slots[&slot].device].network.as_ref().is_some_and(|n| [2 * (n.in_address & 0xF) + 1, 2 * (n.out_address & 0xF)].contains(&dci)) {
+                        self.net(slot, dci);
                     } else if self.devices[self.slots[&slot].device].disk.is_some() {
+                        self.bulk(slot, dci);
+                    } else if self.devices[self.slots[&slot].device].serial && dci.is_multiple_of(2) {
+                        // An adapter's output; its input is never asked for here.
                         self.bulk(slot, dci);
                     } else {
                         self.pump();
@@ -1236,7 +1564,8 @@ pub mod make {
         for (n, &(class, subclass, protocol, endpoint)) in interfaces.iter().enumerate() {
             c.extend_from_slice(&[9, 4, n as u8, 0, u8::from(endpoint.is_some()), class, subclass, protocol, 0]);
             if class == 3 {
-                // HID's own descriptor: skipped by the parser.
+                // HID's own descriptor: its report descriptor is 63 bytes
+                // (read only for a device without the boot protocol).
                 c.extend_from_slice(&[9, 0x21, 0x11, 0x01, 0, 1, 0x22, 63, 0]);
             }
             if let Some((address, packet)) = endpoint {
@@ -1257,6 +1586,34 @@ pub mod make {
             config: config(1, &[(3, 1, 1, Some((0x81, 8)))]),
             ..super::Device::default()
         }
+    }
+
+    /// QEMU's usb-serial: an FTDI FT232R, one vendor-specific
+    /// interface, bulk IN 0x81 and OUT 0x02 of 64 bytes.
+    pub fn ftdi() -> super::Device {
+        let mut c = std::vec![9, 2, 0, 0, 1, 1, 0, 0x80, 100];
+        c.extend_from_slice(&[9, 4, 0, 0, 2, 0xFF, 0xFF, 0xFF, 0]);
+        c.extend_from_slice(&[7, 5, 0x81, 2, 64, 0, 0]);
+        c.extend_from_slice(&[7, 5, 0x02, 2, 64, 0, 0]);
+        let total = (c.len() as u16).to_le_bytes();
+        c[2] = total[0];
+        c[3] = total[1];
+        super::Device { speed: 1, descriptor: device(8, 0x0403, 0x6001), config: c, serial: true, ..super::Device::default() }
+    }
+
+    /// A CDC-ACM adapter: the control interface (with its interrupt
+    /// endpoint) and the data interface.
+    pub fn acm() -> super::Device {
+        let mut c = std::vec![9, 2, 0, 0, 2, 1, 0, 0x80, 100];
+        c.extend_from_slice(&[9, 4, 0, 0, 1, 2, 2, 1, 0]);
+        c.extend_from_slice(&[7, 5, 0x83, 3, 8, 0, 16]);
+        c.extend_from_slice(&[9, 4, 1, 0, 2, 0x0A, 0, 0, 0]);
+        c.extend_from_slice(&[7, 5, 0x81, 2, 0x00, 0x02, 0]);
+        c.extend_from_slice(&[7, 5, 0x02, 2, 0x00, 0x02, 0]);
+        let total = (c.len() as u16).to_le_bytes();
+        c[2] = total[0];
+        c[3] = total[1];
+        super::Device { speed: 3, descriptor: device(64, 0x2E8A, 0x000A), config: c, serial: true, ..super::Device::default() }
     }
 
     /// A USB stick of `sectors` sectors: one interface, mass storage /
@@ -1305,6 +1662,187 @@ pub mod make {
             hub: std::vec![super::HubPort::default(); ports],
             ..super::Device::default()
         }
+    }
+
+    /// QEMU's usb-tablet: one HID interface, no boot protocol (subclass
+    /// and protocol 0), its report descriptor `report` (wDescriptorLength
+    /// `said`, which a device may get wrong), reports of 6 bytes.
+    pub fn tablet(report: Vec<u8>, said: u16) -> super::Device {
+        let mut c = std::vec![9, 2, 0, 0, 1, 1, 0, 0xA0, 50];
+        c.extend_from_slice(&[9, 4, 0, 0, 1, 3, 0, 0, 0]);
+        let l = said.to_le_bytes();
+        c.extend_from_slice(&[9, 0x21, 0x01, 0x00, 0, 1, 0x22, l[0], l[1]]);
+        c.extend_from_slice(&[7, 5, 0x81, 3, 8, 0, 10]);
+        let total = (c.len() as u16).to_le_bytes();
+        c[2] = total[0];
+        c[3] = total[1];
+        super::Device { speed: 1, descriptor: device(8, 0x0627, 0x0001), config: c, report_descriptor: report, ..super::Device::default() }
+    }
+
+/// An address string descriptor (iMACAddress) of `text`.
+    pub fn string(text: &str) -> Vec<u8> {
+        let mut d = std::vec![(2 + 2 * text.len()) as u8, 3];
+        for c in text.encode_utf16() {
+            d.extend_from_slice(&c.to_le_bytes());
+        }
+        d
+    }
+
+    /// An ECM configuration, as QEMU's usb-net has its second one
+    /// (hw/usb/dev-network.c): the control interface 0 with its header,
+    /// union and Ethernet descriptors (the address string 7, frames of
+    /// 1514) and an interrupt endpoint 0x81 of 16 bytes; the data
+    /// interface 1, setting 0 empty, setting 1 with bulk 0x82 IN and 0x02
+    /// OUT of `packet` bytes.
+    pub fn ecm_config(value: u8, packet: u16) -> Vec<u8> {
+        let p = packet.to_le_bytes();
+        let mut c = std::vec![9, 2, 0, 0, 2, value, 0, 0xC0, 50];
+        c.extend_from_slice(&[9, 4, 0, 0, 1, 0x02, 0x06, 0, 0]);
+        c.extend_from_slice(&[5, 0x24, 0x00, 0x10, 0x01]);
+        c.extend_from_slice(&[5, 0x24, 0x06, 0, 1]);
+        c.extend_from_slice(&[13, 0x24, 0x0F, 7, 0, 0, 0, 0, 0xEA, 0x05, 0, 0, 0]);
+        c.extend_from_slice(&[7, 5, 0x81, 3, 16, 0, 9]);
+        c.extend_from_slice(&[9, 4, 1, 0, 0, 0x0A, 0, 0, 0]);
+        c.extend_from_slice(&[9, 4, 1, 1, 2, 0x0A, 0, 0, 0]);
+        c.extend_from_slice(&[7, 5, 0x82, 2, p[0], p[1], 0]);
+        c.extend_from_slice(&[7, 5, 0x02, 2, p[0], p[1], 0]);
+        let total = (c.len() as u16).to_le_bytes();
+        c[2] = total[0];
+        c[3] = total[1];
+        c
+    }
+
+    /// QEMU's usb-net: RNDIS's configuration first (value 2, which this
+    /// driver does not speak - a vendor-specific control interface
+    /// here), then ECM's (value 1); the address 52:54:00:12:34:57.
+    pub fn usb_net(speed: u8, packet: u16) -> super::Device {
+        let mut descriptor = device(64, 0x0525, 0xA4A2);
+        descriptor[4] = 0x02;
+        descriptor[17] = 2;
+        let mut d = super::Device {
+            speed,
+            descriptor,
+            config: rndis_config(2, packet, (0x02, 0x02, 0xFF)),
+            configs: std::vec![ecm_config(1, packet)],
+            network: Some(super::Network {
+                in_address: 0x82,
+                out_address: 0x02,
+                packet: usize::from(packet),
+                rndis: Some(super::Rndis { address: [0x52, 0x54, 0, 0x12, 0x34, 0x57], ..Default::default() }),
+                ..Default::default()
+            }),
+            ..super::Device::default()
+        };
+        d.strings.insert(7, string("525400123457"));
+        d
+    }
+
+    /// An NCM configuration, as Linux's NCM gadget (a phone tethering) has
+    /// it: the control interface 0 (CDC, NCM's subclass 0x0D) with header,
+    /// union, Ethernet (address string 7, frames of 1514) and NCM
+    /// (capabilities `capabilities`) descriptors and an interrupt endpoint;
+    /// the data interface 1 (CDC Data, protocol NTB 0x01), setting 0 empty,
+    /// setting 1 with bulk 0x82 IN and 0x02 OUT of 512 bytes.
+    pub fn ncm_config(value: u8, capabilities: u8) -> Vec<u8> {
+        let mut c = std::vec![9, 2, 0, 0, 2, value, 0, 0xC0, 50];
+        c.extend_from_slice(&[9, 4, 0, 0, 1, 0x02, 0x0D, 0, 0]);
+        c.extend_from_slice(&[5, 0x24, 0x00, 0x10, 0x01]);
+        c.extend_from_slice(&[5, 0x24, 0x06, 0, 1]);
+        c.extend_from_slice(&[13, 0x24, 0x0F, 7, 0, 0, 0, 0, 0xEA, 0x05, 0, 0, 0]);
+        c.extend_from_slice(&[6, 0x24, 0x1A, 0x00, 0x01, capabilities]);
+        c.extend_from_slice(&[7, 5, 0x81, 3, 16, 0, 9]);
+        c.extend_from_slice(&[9, 4, 1, 0, 0, 0x0A, 0, 1, 0]);
+        c.extend_from_slice(&[9, 4, 1, 1, 2, 0x0A, 0, 1, 0]);
+        c.extend_from_slice(&[7, 5, 0x82, 2, 0, 2, 0]);
+        c.extend_from_slice(&[7, 5, 0x02, 2, 0, 2, 0]);
+        let total = (c.len() as u16).to_le_bytes();
+        c[2] = total[0];
+        c[3] = total[1];
+        c
+    }
+
+    /// GET_NTB_PARAMETERS' answer: 16-bit (and `formats`' other bits), the
+    /// largest blocks, the OUT alignments.
+    pub fn ntb_answer(formats: u16, in_max: u32, out_max: u32, divisor: u16, remainder: u16, alignment: u16) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&28u16.to_le_bytes());
+        b.extend_from_slice(&formats.to_le_bytes());
+        b.extend_from_slice(&in_max.to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes()); // IN divisor
+        b.extend_from_slice(&0u16.to_le_bytes()); // IN remainder
+        b.extend_from_slice(&4u16.to_le_bytes()); // IN alignment
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&out_max.to_le_bytes());
+        b.extend_from_slice(&divisor.to_le_bytes());
+        b.extend_from_slice(&remainder.to_le_bytes());
+        b.extend_from_slice(&alignment.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes()); // most datagrams: no limit
+        b
+    }
+
+    /// An RNDIS configuration, as QEMU's usb-net has its first (value 2):
+    /// the control interface 0 of class `control` (QEMU's: CDC, ACM's
+    /// subclass, the vendor protocol) with CDC's header, call management,
+    /// ACM and union descriptors and an interrupt endpoint 0x81 of 8
+    /// bytes; the data interface 1, one setting, bulk 0x82 IN and 0x02
+    /// OUT of `packet` bytes (usbnet-3).
+    pub fn rndis_config(value: u8, packet: u16, control: (u8, u8, u8)) -> Vec<u8> {
+        let p = packet.to_le_bytes();
+        let mut c = std::vec![9, 2, 0, 0, 2, value, 0, 0xC0, 50];
+        c.extend_from_slice(&[9, 4, 0, 0, 1, control.0, control.1, control.2, 0]);
+        c.extend_from_slice(&[5, 0x24, 0x00, 0x10, 0x01]);
+        c.extend_from_slice(&[5, 0x24, 0x01, 0x00, 0x01]);
+        c.extend_from_slice(&[4, 0x24, 0x02, 0x00]);
+        c.extend_from_slice(&[5, 0x24, 0x06, 0, 1]);
+        c.extend_from_slice(&[7, 5, 0x81, 3, 8, 0, 8]);
+        c.extend_from_slice(&[9, 4, 1, 0, 2, 0x0A, 0, 0, 0]);
+        c.extend_from_slice(&[7, 5, 0x82, 2, p[0], p[1], 0]);
+        c.extend_from_slice(&[7, 5, 0x02, 2, p[0], p[1], 0]);
+        let total = (c.len() as u16).to_le_bytes();
+        c[2] = total[0];
+        c[3] = total[1];
+        c
+    }
+
+    /// An older phone tethering over RNDIS only (usbnet-3): the wireless
+    /// controller class's RNDIS interface, bulk packets of 512 (high
+    /// speed), the address 02:aa:bb:cc:dd:ee.
+    pub fn rndis_phone() -> super::Device {
+        let mut descriptor = device(64, 0x18D1, 0x4EE3);
+        descriptor[4] = 0xE0;
+        super::Device {
+            speed: 3,
+            descriptor,
+            config: rndis_config(1, 512, (0xE0, 0x01, 0x03)),
+            network: Some(super::Network {
+                in_address: 0x82,
+                out_address: 0x02,
+                packet: 512,
+                rndis: Some(super::Rndis { address: [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE], ..Default::default() }),
+                ..Default::default()
+            }),
+            ..super::Device::default()
+        }
+    }
+
+    /// A phone tethering over NCM (usbnet-2): ECM's configuration first
+    /// (value 1) and NCM's second (value 2), as a device offering both
+    /// may - NCM is the one taken; the address 02:11:22:33:44:55; NTB
+    /// parameters `answer`. Bulk packets of 512 (high speed).
+    pub fn ncm_phone(answer: Vec<u8>) -> super::Device {
+        let mut descriptor = device(64, 0x18D1, 0x4EEC);
+        descriptor[4] = 0x02;
+        descriptor[17] = 2;
+        let mut d = super::Device {
+            speed: 3,
+            descriptor,
+            config: ecm_config(1, 512),
+            configs: std::vec![ncm_config(2, 0x20)],
+            network: Some(super::Network { in_address: 0x82, out_address: 0x02, packet: 512, ntb_parameters: Some(answer), ..Default::default() }),
+            ..super::Device::default()
+        };
+        d.strings.insert(7, string("021122334455"));
+        d
     }
 
     pub fn mouse(speed: u8, packet0: u8) -> super::Device {

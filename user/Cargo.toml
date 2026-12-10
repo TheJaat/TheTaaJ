@@ -46,6 +46,8 @@ bluetooth = { path = "../bluetooth" }
 e1000 = { path = "../e1000" }
 hda = { path = "../hda" }
 usb = { path = "../usb" }
+# HID report descriptors, for USB devices beyond the boot protocol.
+hid = { path = "../hid" }
 # The device manager's table: which driver takes which device (K76).
 devices = { path = "../devices" }
 acpi = { path = "../acpi" }

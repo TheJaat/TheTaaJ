@@ -84,6 +84,10 @@ name = "heap"
 version = "0.1.0"
 
 [[package]]
+name = "hid"
+version = "0.1.0"
+
+[[package]]
 name = "image"
 version = "0.1.0"
 
@@ -201,6 +205,7 @@ dependencies = [
  "gui",
  "hda",
  "heap",
+ "hid",
  "image",
  "input",
  "keyring",

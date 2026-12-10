@@ -87,6 +87,27 @@ while at + 16 <= len(data) and n < 40:
     n += 1
 PCAP
         ;;
+    usb_net)
+        # usbnet-2: an NCM block of two frames (chooser 0), and a
+        # phone's NTB parameters (chooser 1, capabilities 0x20).
+        python3 -I -c '
+import struct, sys
+frames = [bytes(range(60)), bytes(range(100))]
+block = bytearray(400)
+block[0:12] = b"NCMH" + struct.pack("<HHHH", 12, 0, len(block), 12)
+block[12:32] = b"NCM0" + struct.pack("<HHHHHHHH", 20, 0, 100, 60, 200, 100, 0, 0)
+block[100:160] = frames[0]
+block[200:300] = frames[1]
+open(sys.argv[1] + "/ntb", "wb").write(bytes([0]) + bytes(block))
+answer = struct.pack("<HHIHHHHIHHHH", 28, 1, 16384, 4, 0, 4, 0, 16384, 4, 0, 4, 0)
+open(sys.argv[1] + "/parameters", "wb").write(bytes([1, 0x20]) + answer)
+# usbnet-3: an RNDIS initialize answer as QEMU gives it (chooser 5), two packets
+# (chooser 6).
+init = struct.pack("<13I", 0x80000002, 52, 1, 0, 1, 0, 1, 0, 1, 1580, 0, 0, 0)
+open(sys.argv[1] + "/rndis-init", "wb").write(bytes([5]) + init)
+pkts = b"".join(struct.pack("<11I", 1, 44 + len(f), 36, len(f), 0, 0, 0, 0, 0, 0, 0) + f for f in frames)
+open(sys.argv[1] + "/rndis-packets", "wb").write(bytes([6]) + pkts)' "$2"
+        ;;
     acpi_aml)
         # QEMU's DSDT as acpi/src/tests.rs makes it: a scope, a device,
         # Name (\_S5, Package (4) { Zero, Zero, Zero, Zero }), a method.

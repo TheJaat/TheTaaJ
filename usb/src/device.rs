@@ -35,6 +35,11 @@ use crate::xhci::{Bus, Controller, Speed};
 pub enum Kind {
     Keyboard,
     Mouse,
+    /// Any other HID interface with an interrupt IN endpoint: in the
+    /// report protocol, its reports described by its report descriptor
+    /// (a tablet, a touchscreen, a mouse without the boot protocol) -
+    /// which the class driver reads and decides about.
+    Report,
 }
 
 /// A keyboard or a mouse inside a device: its interface and the
@@ -45,6 +50,9 @@ pub struct Function {
     pub interface: u8,
     pub dci: u8,
     pub packet: u16,
+    /// `Kind::Report`'s report descriptor's length (at most
+    /// `REPORT_DESCRIPTOR_MAX`); 0 for the others.
+    pub report_length: u16,
 }
 
 /// A device, attached.
@@ -76,6 +84,15 @@ pub struct Attached {
     pub storage: Option<Pipes>,
     /// A mass storage device that is not driven: why.
     pub storage_problem: Option<&'static str>,
+    /// A serial adapter (`serial`): configured, set to 115200 8N1, its
+    /// bulk endpoints ready - for `usbserial`, the class driver. Its kind
+    /// and its bulk IN packet size with it.
+    pub serial: Option<(Pipes, crate::serial::Flavour, u16)>,
+    /// A network adapter (CDC-ECM, `net`; usbnet-1): configured, its data
+    /// interface in the setting with the bulk endpoints, its address read
+    /// and checked, its bulk IN (and notifications) asked for their first
+    /// piece - for `usbnet`, the class driver.
+    pub network: Option<Network>,
     /// A Bluetooth radio (K219): configured, its event endpoint asked
     /// for its first packet. Driven by `usbbt`.
     pub radio: Option<Radio>,
@@ -91,10 +108,66 @@ pub struct Radio {
     pub packet: u16,
 }
 
+/// A network adapter, set up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Network {
+    /// Its slot (usbnet-3: RNDIS's messages are fetched by it).
+    pub slot: u8,
+    pub ecm: crate::net::Ecm,
+    /// How its frames go: ECM's, NCM's blocks as agreed (usbnet-2), or
+    /// RNDIS's packets (usbnet-3).
+    pub framing: crate::net::Framing,
+    pub out_dci: u8,
+    pub in_dci: u8,
+    /// Its notification endpoint's DCI; 0 if it has none.
+    pub notify_dci: u8,
+    pub address: [u8; 6],
+}
+
+impl Network {
+    /// The most bytes one send takes: a frame (ECM) or a block (NCM).
+    pub fn out_max(&self) -> usize {
+        match self.framing {
+            crate::net::Framing::Ecm => crate::net::FRAME_MAX,
+            crate::net::Framing::Ncm(ntb) => usize::from(ntb.out_max),
+            crate::net::Framing::Rndis => crate::rndis::OUT_MAX,
+        }
+    }
+
+    /// Whether a send of `length` bytes is followed by a zero-length
+    /// packet (ECM120 3.3.1; NCM10 3.8.2: not a block of the largest size).
+    pub fn zero_length_after(&self, length: usize) -> bool {
+        let packet = self.ecm.bulk_out.1;
+        match self.framing {
+            // RNDIS's messages never fill their last packet (packet_out
+            // pads them inside), so this is false for them.
+            crate::net::Framing::Ecm | crate::net::Framing::Rndis => crate::net::zero_length_after(length, packet),
+            crate::net::Framing::Ncm(ntb) => crate::net::ntb_zero_length_after(length, packet, ntb.out_max),
+        }
+    }
+}
+
 impl Attached {
     pub fn function(&self, dci: u8) -> Option<Function> {
         self.functions.iter().flatten().find(|f| f.dci == dci).copied()
     }
+}
+
+/// The longest report descriptor asked for: one control transfer's page.
+/// A device that says more is not driven (`hid::report::DESCRIPTOR_MAX`
+/// is the same bound, on the reading side).
+pub const REPORT_DESCRIPTOR_MAX: u16 = 4096;
+
+/// `function`'s report descriptor, asked of the device again: what the
+/// class driver is given. Only a `Kind::Report` function has one.
+pub fn report_descriptor<'c, B: Bus>(controller: &'c mut Controller<B>, slot: u8, function: &Function) -> Result<&'c [u8], &'static str> {
+    if function.kind != Kind::Report || function.report_length == 0 || function.report_length > REPORT_DESCRIPTOR_MAX {
+        return Err("no report descriptor");
+    }
+    let n = controller
+        .control(slot, descriptor::get_report_descriptor(function.interface, function.report_length), &[])
+        .map_err(|_| "the device would not give its report descriptor")?;
+    Ok(controller.control_data(n.min(usize::from(function.report_length))))
 }
 
 /// The most a report is asked for: a boot keyboard's is 8 bytes, a
@@ -151,6 +224,21 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
     let total = descriptor::configuration_length(controller.control_data(n)).ok_or("the configuration descriptor is not one")?;
     let n = read(controller, descriptor::CONFIGURATION, total.min(4096))?;
     let config = descriptor::configuration(controller.control_data(n)).ok_or("the configuration descriptor is not one")?;
+    // A network adapter (usbnet-1): in this configuration, or - an
+    // adapter with several, RNDIS's first, as QEMU's usb-net and many
+    // phones have - in another. NCM is taken before ECM where a device
+    // offers both (usbnet-2): it moves more frames a transfer; RNDIS
+    // only where neither is offered (usbnet-3: `crate::rndis`).
+    let mut ecm = crate::net::ecm(controller.control_data(n));
+    for index in 1..device.configurations.min(NETWORK_CONFIGURATIONS) {
+        if network_rank(&ecm) == 4 {
+            break;
+        }
+        let other = other_configuration(controller, slot, index).and_then(|n| crate::net::ecm(controller.control_data(n)));
+        if network_rank(&other) > network_rank(&ecm) {
+            ecm = other;
+        }
+    }
 
     let mut attached = Attached {
         slot,
@@ -165,11 +253,33 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
         functions: [None; 2],
         storage: None,
         storage_problem: None,
+        serial: None,
+        network: None,
         radio: None,
     };
     if device.class == descriptor::CLASS_HUB || attached.class == descriptor::CLASS_HUB {
         let status = config.interfaces.iter().flatten().find(|i| i.class == descriptor::CLASS_HUB).and_then(|i| i.interrupt_in);
         (attached.hub_ports, attached.hub_status) = set_up_hub(controller, slot, config.value, status, (speed, route))?;
+        return Ok(attached);
+    }
+    if let Some(found) = ecm {
+        // A network adapter: set up here, as a stick is, and handed to
+        // `usbnet`. One that is refused - its descriptors or its address
+        // not what ECM says - is not driven, and the log says why.
+        attached.class = crate::net::CLASS_CDC;
+        match found.map_err(crate::net::Refusal::describe).and_then(|ecm| set_up_network(controller, slot, ecm)) {
+            Ok(network) => attached.network = Some(network),
+            Err(why) => attached.storage_problem = Some(why),
+        }
+        return Ok(attached);
+    }
+    if let Some(found) = crate::serial::adapter(device.vendor, device.product, &config) {
+        // A serial adapter: set up here, as a stick is, and handed to
+        // `usbserial`. One that will not be set up is not driven.
+        match set_up_serial(controller, slot, config.value, &found) {
+            Ok(serial) => attached.serial = Some(serial),
+            Err(why) => attached.storage_problem = Some(why),
+        }
         return Ok(attached);
     }
     let wanted = boot_functions(&config);
@@ -197,35 +307,48 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
     }
     let dcis = controller.configure_interrupt_in(slot, &endpoints[..count])?;
     for (n, (kind, interface)) in wanted.iter().flatten().enumerate() {
-        controller
-            .control(slot, descriptor::set_boot_protocol(interface.number), &[])
-            .map_err(|_| "the device would not switch to the boot protocol")?;
+        // A report-protocol device stays in it (its default once
+        // configured); the boot ones are switched to the boot protocol.
+        if *kind != Kind::Report {
+            controller
+                .control(slot, descriptor::set_boot_protocol(interface.number), &[])
+                .map_err(|_| "the device would not switch to the boot protocol")?;
+        }
         // Some devices refuse SET_IDLE (a stall); they report as they
         // please, which is fine.
         let _ = controller.control(slot, descriptor::set_idle(interface.number), &[]);
         let packet = endpoints[n].1 & 0x7FF;
-        attached.functions[n] = Some(Function { kind: *kind, interface: interface.number, dci: dcis[n], packet });
+        let report_length = if *kind == Kind::Report { interface.report_length } else { 0 };
+        attached.functions[n] = Some(Function { kind: *kind, interface: interface.number, dci: dcis[n], packet, report_length });
         controller.queue_in(slot, dcis[n], usize::from(packet).min(REPORT_MAX))?;
     }
     Ok(attached)
 }
 
 /// The keyboards and mice in a configuration that speak the boot
-/// protocol and have an interrupt IN endpoint: at most two.
+/// protocol and have an interrupt IN endpoint - and, after them, any
+/// other HID interface with one whose report descriptor is no longer
+/// than `REPORT_DESCRIPTOR_MAX` (`Kind::Report`): at most two.
 pub fn boot_functions(config: &Configuration) -> [Option<(Kind, descriptor::Interface)>; 2] {
     let mut found = [None; 2];
     let mut count = 0;
-    for interface in config.interfaces.iter().flatten() {
-        if interface.class != descriptor::CLASS_HID || interface.subclass != descriptor::HID_BOOT || interface.interrupt_in.is_none() {
-            continue;
-        }
-        let kind = match interface.protocol {
-            descriptor::HID_KEYBOARD => Kind::Keyboard,
-            descriptor::HID_MOUSE => Kind::Mouse,
-            _ => continue,
-        };
+    let hid = |i: &&descriptor::Interface| i.class == descriptor::CLASS_HID && i.interrupt_in.is_some();
+    let boot = |i: &descriptor::Interface| match (i.subclass, i.protocol) {
+        (descriptor::HID_BOOT, descriptor::HID_KEYBOARD) => Some(Kind::Keyboard),
+        (descriptor::HID_BOOT, descriptor::HID_MOUSE) => Some(Kind::Mouse),
+        _ => None,
+    };
+    let boots = config.interfaces.iter().flatten().filter(hid).filter_map(|i| boot(i).map(|kind| (kind, *i)));
+    let reports = config
+        .interfaces
+        .iter()
+        .flatten()
+        .filter(hid)
+        .filter(|i| boot(i).is_none() && (1..=REPORT_DESCRIPTOR_MAX).contains(&i.report_length))
+        .map(|i| (Kind::Report, *i));
+    for function in boots.chain(reports) {
         if count < found.len() {
-            found[count] = Some((kind, *interface));
+            found[count] = Some(function);
             count += 1;
         }
     }
@@ -274,6 +397,218 @@ fn set_up_storage<B: Bus>(controller: &mut Controller<B>, slot: u8, configuratio
         .map_err(|_| "the device would not take its configuration")?;
     let (out_dci, in_dci) = controller.configure_bulk(slot, out, inward)?;
     Ok(Pipes { slot, interface: interface.number, out_dci, in_dci, out_address: out.0, in_address: inward.0 })
+}
+
+/// A serial adapter (`serial`): configured, its bulk endpoints set up,
+/// and told 115200 8N1 with the requests `serial::setup` gives - the
+/// class driver never names a control request.
+fn set_up_serial<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8, found: &crate::serial::Found) -> Result<(Pipes, crate::serial::Flavour, u16), &'static str> {
+    let interface = found.data;
+    let (Some(inward), Some(out)) = (interface.bulk_in, interface.bulk_out) else {
+        return Err("no bulk endpoints");
+    };
+    controller
+        .control(slot, descriptor::set_configuration(configuration), &[])
+        .map_err(|_| "the device would not take its configuration")?;
+    let (out_dci, in_dci) = controller.configure_bulk(slot, out, inward)?;
+    let coding = crate::serial::line_coding();
+    for step in crate::serial::setup(found).into_iter().flatten() {
+        controller.control(slot, step, &coding).map_err(|_| "the adapter would not take its line settings")?;
+    }
+    let pipes = Pipes { slot, interface: interface.number, out_dci, in_dci, out_address: out.0, in_address: inward.0 };
+    Ok((pipes, found.flavour, inward.1 & 0x7FF))
+}
+
+/// Which of two adapters found is taken: a usable NCM one, then a usable
+/// ECM one, then a usable RNDIS one, then one refused (so the log says
+/// why), then none.
+fn network_rank(found: &Option<Result<crate::net::Ecm, crate::net::Refusal>>) -> u8 {
+    use crate::net::Protocol;
+    match found {
+        Some(Ok(e)) => match e.protocol {
+            Protocol::Ncm { .. } => 4,
+            Protocol::Ecm => 3,
+            Protocol::Rndis => 2,
+        },
+        Some(Err(_)) => 1,
+        None => 0,
+    }
+}
+
+/// The most configurations looked through for a network adapter.
+const NETWORK_CONFIGURATIONS: u8 = 4;
+
+/// Configuration `index` (not the first) read whole into the control
+/// data; its length, or None if it cannot be.
+fn other_configuration<B: Bus>(controller: &mut Controller<B>, slot: u8, index: u8) -> Option<usize> {
+    let n = controller.control(slot, descriptor::get_descriptor_at(descriptor::CONFIGURATION, index, 9), &[]).ok()?;
+    let total = descriptor::configuration_length(controller.control_data(n))?;
+    controller.control(slot, descriptor::get_descriptor_at(descriptor::CONFIGURATION, index, total.min(4096)), &[]).ok()
+}
+
+/// A network adapter (usbnet-1): its address read and checked first - an
+/// adapter whose address is refused is not configured at all - then its
+/// configuration chosen, its endpoints set up, its data interface put
+/// in the setting with the bulk endpoints, its packet filter set (an
+/// adapter that refuses keeps its own, which ECM says passes at least
+/// what is sent to it and broadcasts), and the bulk IN and notification
+/// endpoints asked for their first piece.
+///
+/// An NCM adapter (usbnet-2) is asked for its NTB parameters first,
+/// while its data interface is still off (NCM10 6.2): checked
+/// (`net::ntb_parameters`), then 16-bit blocks asked for if it offers
+/// 32-bit ones too, and the largest block this driver takes set if its
+/// own is larger. One that will not is not driven: it could send blocks
+/// larger than the buffer.
+fn set_up_network<B: Bus>(controller: &mut Controller<B>, slot: u8, ecm: crate::net::Ecm) -> Result<Network, &'static str> {
+    if ecm.protocol == crate::net::Protocol::Rndis {
+        return set_up_rndis(controller, slot, ecm);
+    }
+    const ADDRESS_STRING: u16 = 2 + 12 * 2;
+    let n = controller
+        .control(slot, descriptor::get_string(ecm.address_string, ADDRESS_STRING), &[])
+        .map_err(|_| "the adapter would not give its address")?;
+    let address = crate::net::address(controller.control_data(n)).map_err(crate::net::BadAddress::describe)?;
+    controller
+        .control(slot, descriptor::set_configuration(ecm.configuration), &[])
+        .map_err(|_| "the device would not take its configuration")?;
+    let (out_dci, in_dci, notify_dci) = controller.configure_bulk_and_notify(slot, ecm.bulk_out, ecm.bulk_in, ecm.notify)?;
+    let framing = match ecm.protocol {
+        crate::net::Protocol::Ncm { capabilities } => crate::net::Framing::Ncm(set_up_ntb(controller, slot, ecm.control, capabilities)?),
+        crate::net::Protocol::Ecm | crate::net::Protocol::Rndis => crate::net::Framing::Ecm,
+    };
+    controller
+        .control(slot, descriptor::set_interface(ecm.data, ecm.alternate), &[])
+        .map_err(|_| "the adapter would not turn its data interface on")?;
+    let _ = controller.control(slot, descriptor::class_to_interface(crate::net::SET_ETHERNET_PACKET_FILTER, crate::net::FILTER, ecm.control), &[]);
+    controller.queue_in(slot, in_dci, crate::net::PIECE)?;
+    if let Some((_, packet, _)) = ecm.notify {
+        controller.queue_in(slot, notify_dci, usize::from(packet & 0x7FF).min(REPORT_MAX))?;
+    }
+    Ok(Network { slot, ecm, framing, out_dci, in_dci, notify_dci, address })
+}
+
+/// An RNDIS adapter (usbnet-3): configured, its endpoints set up (its
+/// data interface has one setting: nothing to turn on), then initialized,
+/// its address asked for and checked, its packet filter set - each
+/// message's answer checked (`crate::rndis`: an allow-list), and a
+/// device that will not, or whose answers are not ones taken, not driven.
+fn set_up_rndis<B: Bus>(controller: &mut Controller<B>, slot: u8, ecm: crate::net::Ecm) -> Result<Network, &'static str> {
+    use crate::rndis;
+    controller
+        .control(slot, descriptor::set_configuration(ecm.configuration), &[])
+        .map_err(|_| "the device would not take its configuration")?;
+    let (out_dci, in_dci, notify_dci) = controller.configure_bulk_and_notify(slot, ecm.bulk_out, ecm.bulk_in, ecm.notify)?;
+    let n = rndis_call(controller, slot, ecm.control, &rndis::initialize(1), rndis::initialize_answer, 1)?;
+    let _limits = rndis::initialized(controller.control_data(n)).map_err(crate::net::Refusal::describe)?;
+    let n = rndis_call(controller, slot, ecm.control, &rndis::query_address(2), rndis::query_answer, 2)?;
+    let address = rndis::queried_address(controller.control_data(n))?;
+    // Without its filter an RNDIS device passes nothing (QEMU's does
+    // not): one that refuses is not driven.
+    let n = rndis_call(controller, slot, ecm.control, &rndis::set_filter(3), rndis::set_answer, 3)?;
+    rndis::set_done(controller.control_data(n))?;
+    controller.queue_in(slot, in_dci, crate::net::PIECE)?;
+    if let Some((_, packet, _)) = ecm.notify {
+        controller.queue_in(slot, notify_dci, usize::from(packet & 0x7FF).min(REPORT_MAX))?;
+    }
+    Ok(Network { slot, ecm, framing: crate::net::Framing::Rndis, out_dci, in_dci, notify_dci, address })
+}
+
+/// What an RNDIS adapter's waiting messages said (`rndis_responses`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RndisNews {
+    /// The link's last state said, if any was.
+    pub link: Option<bool>,
+    /// Why it must be dropped, if it must.
+    pub drop: Option<&'static str>,
+}
+
+/// The most messages fetched for one RESPONSE_AVAILABLE: a device that
+/// keeps saying it has more is not let keep the bus busy.
+const RNDIS_FETCHES: usize = 4;
+
+/// An RNDIS adapter said, on its interrupt endpoint, that a message is
+/// waiting (usbnet-3): the messages fetched (until it has none, at most
+/// RNDIS_FETCHES), its keepalives answered, and what they said - only
+/// what `rndis::said` takes. A device that halts or resets itself is to
+/// be dropped; so is one that will not take a keepalive's answer.
+pub fn rndis_responses<B: Bus>(controller: &mut Controller<B>, network: &Network) -> RndisNews {
+    use crate::rndis::{self, Said};
+    let (slot, control) = (network.slot, network.ecm.control);
+    let mut news = RndisNews::default();
+    for _ in 0..RNDIS_FETCHES {
+        let Ok(n) = controller.control(slot, descriptor::class_from_interface(rndis::GET_ENCAPSULATED_RESPONSE, control, rndis::RESPONSE_MAX), &[]) else {
+            news.drop = Some("it would not give its message");
+            return news;
+        };
+        match rndis::said(controller.control_data(n)) {
+            Said::Nothing if n < 8 => return news,
+            Said::Nothing => {}
+            Said::Link(up) => news.link = Some(up),
+            Said::KeepAlive(request) => {
+                let answer = rndis::keepalive_answer(request);
+                let setup = descriptor::class_to_interface_data(rndis::SEND_ENCAPSULATED_COMMAND, control, answer.len() as u16);
+                if controller.control(slot, setup, &answer).is_err() {
+                    news.drop = Some("it would not take a keepalive's answer");
+                    return news;
+                }
+            }
+            Said::Drop(why) => {
+                news.drop = Some(why);
+                return news;
+            }
+        }
+    }
+    news
+}
+
+/// One RNDIS message sent, and its completion fetched (asked for again,
+/// a little apart, while the device has none yet - or another message):
+/// the completion's length, in the control data. A device that halts
+/// or resets itself meanwhile is not driven.
+fn rndis_call<B: Bus>(
+    controller: &mut Controller<B>,
+    slot: u8,
+    control: u8,
+    message: &[u8],
+    sort: for<'a> fn(&'a [u8], u32) -> crate::rndis::Answer<'a>,
+    request: u32,
+) -> Result<usize, &'static str> {
+    use crate::rndis::{self, Answer};
+    controller
+        .control(slot, descriptor::class_to_interface_data(rndis::SEND_ENCAPSULATED_COMMAND, control, message.len() as u16), message)
+        .map_err(|_| "the adapter would not take an RNDIS message")?;
+    for _ in 0..rndis::RESPONSE_TRIES {
+        let n = controller
+            .control(slot, descriptor::class_from_interface(rndis::GET_ENCAPSULATED_RESPONSE, control, rndis::RESPONSE_MAX), &[])
+            .map_err(|_| "the adapter would not answer an RNDIS message")?;
+        match sort(controller.control_data(n), request) {
+            Answer::Completion(m) => return Ok(m.len()),
+            Answer::Halted => return Err("it halted itself while being set up"),
+            Answer::Again => controller.pause_for(rndis::RESPONSE_PAUSE),
+        }
+    }
+    Err("the adapter did not answer an RNDIS message")
+}
+
+/// An NCM adapter's blocks agreed (usbnet-2): see `set_up_network`.
+fn set_up_ntb<B: Bus>(controller: &mut Controller<B>, slot: u8, control: u8, capabilities: u8) -> Result<crate::net::NtbLayout, &'static str> {
+    use crate::net;
+    let n = controller
+        .control(slot, descriptor::class_from_interface(net::GET_NTB_PARAMETERS, control, net::NTB_PARAMETERS_LENGTH), &[])
+        .map_err(|_| "the adapter would not give its NTB parameters")?;
+    let setup = net::ntb_parameters(controller.control_data(n), capabilities).map_err(net::Refusal::describe)?;
+    if setup.set_format {
+        controller
+            .control(slot, descriptor::class_to_interface(net::SET_NTB_FORMAT, 0, control), &[])
+            .map_err(|_| "the adapter would not take 16-bit NTBs")?;
+    }
+    if let Some((data, length)) = setup.input_size {
+        controller
+            .control(slot, descriptor::class_to_interface_data(net::SET_NTB_INPUT_SIZE, control, length), &data[..usize::from(length)])
+            .map_err(|_| "the adapter would not take this driver's largest NTB")?;
+    }
+    Ok(setup.layout)
 }
 
 /// A hub (K2, journal entry 260): configured, the controller told it is
@@ -367,6 +702,35 @@ pub fn hub_port_change<B: Bus>(controller: &mut Controller<B>, hub: &Attached, p
         }
     }
     Ok((status & descriptor::PORT_CONNECTED != 0, change & 1 != 0))
+}
+
+/// Suspends the device on port `port` of `hub` (hub-suspend-1, K83): a
+/// USB 2 hub's port by PORT_SUSPEND, a USB 3 hub's link put into U3.
+/// Only when a device is there, the port enabled and not suspended
+/// already (on USB 3: its link in U0). Whether the hub then says it is
+/// suspended. Its change bits are not touched: the hub's own report
+/// says a resume or an unplugging.
+pub fn suspend_below<B: Bus>(controller: &mut Controller<B>, hub: &Attached, port: u8) -> Result<bool, &'static str> {
+    let usb3 = matches!(hub.speed, Speed::Super);
+    let suspended = |status: u16| {
+        if usb3 {
+            (status & descriptor::PORT_LINK_MASK) >> descriptor::PORT_LINK_SHIFT == crate::suspend::U3 as u16
+        } else {
+            status & descriptor::PORT_SUSPENDED != 0
+        }
+    };
+    let (status, _) = hub_port_status(controller, hub.slot, port)?;
+    let in_u0 = !usb3 || status & descriptor::PORT_LINK_MASK == 0;
+    if status & descriptor::PORT_CONNECTED == 0 || status & descriptor::PORT_ENABLED == 0 || suspended(status) || !in_u0 {
+        return Ok(false);
+    }
+    let request = if usb3 {
+        descriptor::hub_port_link_state(port, crate::suspend::U3 as u8)
+    } else {
+        descriptor::hub_port_feature(true, port, descriptor::PORT_SUSPEND)
+    };
+    controller.control(hub.slot, request, &[]).map_err(|_| "the hub would not suspend the port")?;
+    Ok(suspended(hub_port_status(controller, hub.slot, port)?.0))
 }
 
 /// The status of a hub's port: (status, what changed).

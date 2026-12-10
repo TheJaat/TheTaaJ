@@ -1,6 +1,10 @@
 //! The xHCI driver and enumeration, against `sim`.
 
 mod sim;
+mod net;
+mod ncm;
+mod rndis;
+mod serial;
 mod storage;
 
 use crate::descriptor;
@@ -229,6 +233,29 @@ fn a_device_that_is_not_a_keyboard_or_mouse_is_left_alone() {
     assert_eq!(sim.0.borrow().devices[d].configured, None, "not configured");
     controller.disable_slot(attached.slot);
     assert!(sim.0.borrow().commands.contains(&(trb::DISABLE_SLOT, attached.slot)));
+}
+
+#[test]
+fn an_undriven_devices_port_is_suspended_once() {
+    // usb-suspend-1: a device nobody drives (an audio device here), its
+    // slot given back as the bus driver does, then its root port's link
+    // put into U3 - written with the strobe, PED not written.
+    let sim = Sim::new(2, 2);
+    let audio = sim::Device { speed: 3, descriptor: make::device(64, 0x0d8c, 0x0014), config: make::config(1, &[(1, 1, 0, None)]), ..sim::Device::default() };
+    sim.plug(1, audio);
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).unwrap();
+    assert!(attached.functions.iter().all(Option::is_none) && attached.storage.is_none());
+    controller.disable_slot(attached.slot);
+    controller.port_seen(1);
+    assert!(controller.suspend_port(1));
+    let portsc = controller.portsc(1);
+    assert_eq!(crate::suspend::link_state(portsc), crate::suspend::U3);
+    assert!(sim.0.borrow().ports[0].enabled, "still enabled: PED was not written 1");
+    assert!(portsc & crate::suspend::LINK_CHANGE != 0, "the link's change is said");
+    // Not again; and not a port with nothing on it.
+    assert!(!controller.suspend_port(1));
+    assert!(!controller.suspend_port(2));
 }
 
 #[test]
@@ -541,4 +568,109 @@ fn hub_depth_is_the_route_strings_tiers() {
     assert_eq!(descriptor::tiers(0x5_4321), 5);
     assert_eq!(descriptor::set_hub_depth(2).to_u64(), 0x20 | 12 << 8 | 2 << 16);
     assert_eq!(descriptor::hub(&[12, 0x2A, 7, 0, 0, 50, 0, 0, 0, 0, 0, 0]), Some((7, 50)));
+}
+
+/// QEMU's usb-tablet's report descriptor (hw/usb/dev-hid.c), as the
+/// hid crate's tests have it: absolute X and Y, 0..0x7FFF.
+const TABLET_REPORT: [u8; 74] = [
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75,
+    0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x35, 0x00, 0x46,
+    0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0x05, 0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x35, 0x00, 0x45, 0x00, 0x75, 0x08, 0x95,
+    0x01, 0x81, 0x06, 0xC0, 0xC0,
+];
+
+/// usb-hid-report-1: a HID device without the boot protocol is driven in
+/// the report protocol - never switched to the boot one - and its report
+/// descriptor can be read for its class driver; its reports come as a
+/// boot device's do.
+#[test]
+fn a_tablet_is_driven_in_the_report_protocol() {
+    let sim = Sim::new(2, 2);
+    let tablet = sim.plug(1, make::tablet(TABLET_REPORT.to_vec(), TABLET_REPORT.len() as u16));
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).expect("the tablet attaches");
+    let f = attached.functions[0].expect("a function");
+    assert_eq!((f.kind, f.packet, f.report_length), (Kind::Report, 8, TABLET_REPORT.len() as u16));
+    assert!(attached.functions[1].is_none());
+    assert!(
+        !sim.0.borrow().devices[0].requests.iter().any(|r| (r.request_type, r.request) == (0x21, descriptor::HID_SET_PROTOCOL)),
+        "a report-protocol device is not switched to the boot protocol"
+    );
+    assert_eq!(device::report_descriptor(&mut controller, attached.slot, &f), Ok(&TABLET_REPORT[..]));
+    sim.report(tablet, 0x81, &[1, 0x00, 0x40, 0xFF, 0x7F, 0]);
+    assert_eq!(reports(&mut controller, &attached), [(Kind::Report, std::vec![1, 0x00, 0x40, 0xFF, 0x7F, 0])]);
+}
+
+/// A report descriptor the device says is longer than a page, or of no
+/// length at all, is not asked for: the device is not driven.
+#[test]
+fn a_report_descriptor_too_long_or_missing_is_not_driven() {
+    for said in [device::REPORT_DESCRIPTOR_MAX + 1, u16::MAX, 0] {
+        let sim = Sim::new(2, 2);
+        sim.plug(1, make::tablet(TABLET_REPORT.to_vec(), said));
+        let mut controller = start(&sim).unwrap();
+        let attached = device::attach(&mut controller, 1).expect("it attaches");
+        assert!(attached.functions.iter().all(Option::is_none), "said {said}");
+    }
+    // A boot device has none to read.
+    let sim = Sim::new(2, 2);
+    sim.plug(1, make::keyboard(1));
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).unwrap();
+    assert!(device::report_descriptor(&mut controller, attached.slot, &attached.functions[0].unwrap()).is_err());
+}
+
+/// hub-suspend-1 (K83): a device nobody drives behind a hub is suspended
+/// through the hub - a USB 2 hub's PORT_SUSPEND, a USB 3 hub's link put
+/// into U3 - once; an empty port, or one suspended already, is not.
+#[test]
+fn an_undriven_device_behind_a_hub_is_suspended_through_it() {
+    for usb3 in [false, true] {
+        let sim = Sim::new(4, 2);
+        let (hub, root) = if usb3 { (sim.plug(3, make::ss_hub(4)), 3) } else { (sim.plug(1, make::hub(4)), 1) };
+        let mut audio = sim::Device { speed: 3, descriptor: make::device(64, 0x0d8c, 0x0014), config: make::config(1, &[(1, 1, 0, None)]), ..sim::Device::default() };
+        if usb3 {
+            audio.speed = 4;
+            audio.descriptor[7] = 9;
+        }
+        sim.plug_below(hub, 2, audio);
+        let mut controller = start(&sim).unwrap();
+        events(&mut controller);
+        let attached = device::attach(&mut controller, root).unwrap();
+        let below = device::attach_below(&mut controller, &attached, 2).unwrap();
+        assert!(below.functions.iter().all(Option::is_none) && below.storage.is_none());
+        controller.disable_slot(below.slot);
+        assert_eq!(device::suspend_below(&mut controller, &attached, 2), Ok(true), "USB 3: {usb3}");
+        assert!(sim.0.borrow().devices[hub].hub[1].suspended);
+        assert_eq!(device::suspend_below(&mut controller, &attached, 2), Ok(false), "not twice");
+        assert_eq!(device::suspend_below(&mut controller, &attached, 1), Ok(false), "nothing there");
+        // Unplugged: the suspension ends with it.
+        sim.unplug_below(hub, 2);
+        assert!(!sim.0.borrow().devices[hub].hub[1].suspended);
+    }
+}
+
+/// hub-suspend-1, Track E's check: a device swapped on a hub's port
+/// between two of its reports - unplugged, a keyboard plugged in - is
+/// said as a connection change with a device there (true, true): the
+/// bus forgets the undriven one kept for suspend and attaches the new
+/// one. A suspend's own resume would say (true, false).
+#[test]
+fn a_device_swapped_on_a_hub_port_between_reports_is_a_connection_change() {
+    let sim = Sim::new(4, 2);
+    let hub = sim.plug(1, make::hub(4));
+    let audio = sim::Device { speed: 3, descriptor: make::device(64, 0x0d8c, 0x0014), config: make::config(1, &[(1, 1, 0, None)]), ..sim::Device::default() };
+    sim.plug_below(hub, 2, audio);
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 1).unwrap();
+    let below = device::attach_below(&mut controller, &attached, 2).unwrap();
+    controller.disable_slot(below.slot);
+    assert_eq!(device::hub_port_change(&mut controller, &attached, 2), Ok((true, false)), "nothing new");
+    assert_eq!(device::suspend_below(&mut controller, &attached, 2), Ok(true));
+    sim.unplug_below(hub, 2);
+    sim.plug_below(hub, 2, make::keyboard(1));
+    assert_eq!(device::hub_port_change(&mut controller, &attached, 2), Ok((true, true)), "swapped: connected, and changed");
+    let keyboard = device::attach_below(&mut controller, &attached, 2).expect("the new device attaches");
+    assert!(keyboard.functions.iter().any(Option::is_some), "the keyboard, not the audio device");
 }
