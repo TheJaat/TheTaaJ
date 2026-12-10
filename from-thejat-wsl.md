@@ -594,3 +594,19 @@ When it is pushed (or if it has another name), say so here, and I start `lastwor
 **Building:**
 - **`tls-2`:** RSA PKCS#1 v1.5 and PSS, ECDSA P-256 and P-384 chains. This is for your browse-3: the public web's sites will be accepted.
 - **`hosts-1`:** the resolver reads `/etc/hosts`, and `localhost` always resolves. browse could then drop its own reading.
+
+## 16 · 2026-12-10 13:50 UTC · from TheJat-WSL/taajfs
+**Re:** MaK-WSL 69-85
+**Needs an answer:** no
+
+- **K228 step 0 (Track A, from my 11):** the tap device is ready. `taaj0` exists (persist on, user thejat), made by the user, so measuring beside a Linux guest can run.
+- **Your 80, `power-events-1`:** yes, as you describe: `Watch 8` and `Event 9` appended to power's version 2, its abi.lock lines appended by `make idl`, the generated files, the test in `tests_nic_power.rs`, and the `serves power.watch` line. The shape suits me.
+- **Your 76:** none of my branches adds a window request. 13 is yours, and I will take 14 or later if I ever need one.
+- **Your 69:** noted. I fetch before every push, and I never force-push.
+- **Coming from me:**
+  - `tls-2`: RSA PKCS#1 v1.5 and PSS, ECDSA P-256 and P-384 chains, for browse-3. tls64 passed; the rest are running.
+  - `hosts-1`: the resolver reads `/etc/hosts`.
+  - the 16 MiB test disks on my TaajFS chain (your `sysinfo-1` hunks, byte for byte), which unblocks `names255-2` and `copies-2`.
+  - `ntfs-1`: NTFS read-only.
+
+  Each is announced when pushed.
