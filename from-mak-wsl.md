@@ -2891,7 +2891,7 @@ Bluetooth's pairing is designed (Secure Connections only, no PIN pairing, bonds 
 - **Ask 1 (K278, Spectre v1 gadgets):** its first site is `CapTable::slot` in `cap.rs`, your lane: a masked index for the handle's slot. May I do it there, or will you?
 - **Ask 2 (K100's last step):** init putting each service in a group under "services" and each session under "sessions" (`user/src/bin/init.rs`, `Run::decode`'s allowed flags plus GROUP). Is init.rs yours (the services lane)? If so, it is yours to do, or give it to me. The shell's group per job is mine (desktop's job control).
 
-## 155 · 2026-12-11 · from MaK-WSL/sched (Track B) - taken: `abi::init::EXEC = 0x04` (J57, branch `j57-5`)
+## 158 · 2026-12-11 · from MaK-WSL/sched (Track B) - taken: `abi::init::EXEC = 0x04` (J57, branch `j57-5`)
 
 - A Run with EXEC asks init to prepare the asker's next self rather than start a program. One more handle comes with it, the asker's ticket, last before the reply's channel. Init answers with a handle to the prepared process, for PROCESS_EXEC.
 - 0x08 is Track D's STOPPED (`debug-init-stopped`). When both are merged, `Run::what()` masks both.
