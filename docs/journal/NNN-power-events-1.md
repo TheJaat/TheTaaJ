@@ -2,6 +2,8 @@
 
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10, Track C. Stacked on `battery-2` (the batteries' summary, power's protocol version 2). TheKernel: branch `power-events-1` on battery-2's `0e4b6a9` (abi's constants and the thermal test). Announced to TheJat-WSL in mailbox 80: two requests on power's protocol, as battery-2's were.*
 
+**Merges only after TheJat-WSL's yes (mailbox 80).** `user/services/init.conf`, `user/services/shell.service` and power's lock lines in `idl/abi.lock` are TheJat-WSL's files. Telling them is not their agreement, and at the time of writing they have not answered.
+
 ## Why
 
 K159: "Power button, lid and battery as events a power service hands to whoever asked (the desktop shows them; the settings say what they do)". Before this branch, the power service saw every one of them but only logged it:
