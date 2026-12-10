@@ -28,6 +28,11 @@
 2. **The perspective reference looked curved.** Evidence: in the first reference picture the far edge of the receding floor looked like an arc. Cause: not the rasteriser - the dark squares (0x202040) and the clear colour (0x1A1A33) were nearly the same, so aliased far squares blended into the sky. Fix: a green sky in the test, unlike either square; the floor's outline printed row by row is a trapezoid with straight sides. Proof: the reference re-made and looked at; the test's own check (more colour changes in the far half than the near) passes.
 
 3. **The boot check counted the cube's culled faces wrongly.** Evidence: `FAIL: gldemo did not draw its 120 frames`; the log said `720 triangles, 464 culled` for the first 60 frames. Cause: the check expected six faces culled a frame, as in the host test's one view - but in perspective a turning cube shows one to three faces, so four to five of its six are turned away. Fix: the check takes any count. Proof: `gui64-test` (Testing note).
+4. **`libc/Cargo.lock` was not committed with the new `gl` crate.**
+   - **Evidence:** Track D's ready-check, 2026-12-10: "libc/Cargo.lock is not in step with its Cargo.toml". A build had to write the lock, leaving the tree changed, and merge-item.py merges nothing in that state.
+   - **Cause:** libc's lock covers the workspace's crates, and this branch added `gl`. Each build here wrote its entry, and I restored the file every time (`git checkout -- libc/Cargo.lock`), taking a lock this branch's own crate had changed for drift.
+   - **Fix:** `cargo metadata --offline` in `libc/`, and the lock committed, then merged forward through the branches stacked on this one.
+   - **Proof:** ready-check's lock check passes here and on every branch after it.
 
 ## What is left
 
