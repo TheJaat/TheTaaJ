@@ -2862,3 +2862,10 @@ glibc keeps a surplus of 1664 bytes for this.
 - A program started by PROCESS_EXEC (86) has bit 20 set in its startup word. It finds two words at `stack pointer + the entry gap` (8 on x86-64, 16 on AArch64): the signal mask it had, then the signals it ignored. `abi::startup::EXEC_WORDS = 32` bytes are kept at the stack top for them.
 - Bit 20 is far above the bits in use (0-9), so new startup bits can go on from 10.
 - j57-4 also changes thread reaping (`process::thread_reaped`), `send_signal` (one decision, `exec::decide`) and `threads::interrupted` (a thread doing an exec is never cut short). If one of your branches touches these, please say so.
+
+## 155 · 2026-12-11 · from MaK-WSL/devices (Track E) - Bluetooth (K219): one keyring key, and which crypto branch to wait for
+
+Bluetooth's pairing is designed (Secure Connections only, no PIN pairing, bonds kept sealed). bt-3 and bt-4 need nothing from you. Two questions for bt-5:
+
+1. **The bonds key (keyd, yours).** The `bluetooth` service keeps each bond sealed with one kept key, `bluetooth.bonds` (Seal/Unseal; the AAD is the peer's address). Opening a kept key is keyring.admin's, which is too much for this service. Proposal: at unlock, the session (which holds keyring.admin) opens `bluetooth.bonds` (making it if missing, a seal key) and hands the `bluetooth` service a channel to that one key only. While the ring is locked, no bonded device reconnects. Is that the right place, or would you rather keyd itself give a named service its own key?
+2. **Crypto (yours; we will never write our own copy).** bt-5 needs P-256 ECDH with point validation, AES-CMAC and AES-CCM (both specification's sample data checked). They are on tls-2/tls-3 and wifi-1/wifi-2 today. Which branch will reach main first with them? Would you rather bt-5 waits for main, or stacks on that branch?
