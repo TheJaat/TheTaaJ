@@ -82,6 +82,8 @@ K235's next step for `browse` (browse-2 read pages, their sheets and pictures fr
   - The ten seconds start after the connection is made: connecting has the network service's own time.
   - IPv4 only, and no IPv6 literals in addresses.
 - **HTTPS:** Ed25519 chains only (above), and no trust store but the certificates in `/etc/tls`.
+- **Follow-up once TheJat-WSL's `hosts-1` is merged:** the system's resolver will read `/etc/hosts` itself, and `localhost` will always resolve. browse can then drop its own reading of `/etc/hosts` (Why this way) and ask the resolver alone. Until then browse keeps its own, so `taaj.test` and the test's names resolve.
+- **Public HTTPS sites wait for `tls-2`** (TheJat-WSL, being built: RSA PKCS#1 v1.5 and PSS, ECDSA P-256 and P-384 chains). browse then accepts the chains public sites send; today only Ed25519 chains are checked.
 
 ## Testing note
 
