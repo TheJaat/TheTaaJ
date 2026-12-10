@@ -16,7 +16,8 @@
 //! the older PCHs (`e1000_validate_nvm_checksum_ich8lan`); this driver
 //! refuses such a card instead.
 
-use crate::Bus;
+use crate::{desc, layout, reg as legacy, Bus, Card, Dma, RX_DESCRIPTORS, TX_DESCRIPTORS, BUFFER};
+use core::sync::atomic::{fence, Ordering};
 
 /// The PCH families, as Linux's `board_pch_*` (netdev.c's table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +200,10 @@ pub enum Refusal {
     Ulp,
     /// The NVM's PHY configuration names a page this driver cannot reach.
     PhyPage(u32),
+    /// RAR 0, loaded from the NVM by the reset, is not a valid address
+    /// (all zeros, or a group address): what it holds. Linux refuses
+    /// the card too ("Invalid MAC Address"); none is invented here.
+    Address([u8; 6]),
 }
 
 impl core::fmt::Display for Refusal {
@@ -213,6 +218,7 @@ impl core::fmt::Display for Refusal {
             Refusal::PhyBlocked => write!(f, "the Management Engine blocks the PHY's reset - not forced, not driven"),
             Refusal::PhyUnreachable => write!(f, "its PHY does not answer, after SMBus mode and a LANPHYPC power cycle - not driven"),
             Refusal::Ulp => write!(f, "the Management Engine did not take the PHY out of ULP in 2.5 s"),
+            Refusal::Address(a) => write!(f, "its address from the NVM, {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, is not a valid one (zero, or a group address) - not driven, none invented", a[0], a[1], a[2], a[3], a[4], a[5]),
             Refusal::PhyPage(page) => write!(f, "its NVM configures PHY page {page}, which this driver cannot reach - not driven"),
             Refusal::ChecksumNeverMade(sum) => write!(f, "NVM rule \"valid bit\": NVM_COMPAT says the checksum was never made, and words 0-0x3f add up to {sum:#06x}, not {NVM_SUM:#06x}; Linux would write the NVM to fix that, this driver never does - not driven, please report it"),
         }
@@ -1395,3 +1401,123 @@ impl<B: Bus> Start<'_, B> {
 
 #[cfg(test)]
 mod tests;
+
+/// The PHY id an I217-type PHY gives, its revision masked off (Linux's
+/// `I217_E_PHY_ID`: every I219's PHY gives it).
+pub const I217_E_PHY_ID: u32 = 0x0154_00A0;
+
+/// Linux's `e1000_read_mac_addr_generic` (nvm.c; the ICH family has no
+/// read_mac_addr of its own): the address is RAR 0, which the reset
+/// loaded from the NVM. Refused unless `is_valid_ether_addr` would
+/// take it: not all zeros, not a group address.
+pub fn address<B: Bus>(bus: &mut B) -> Result<[u8; 6], Refusal> {
+    let low = bus.read(legacy::RAL0).to_le_bytes();
+    let high = bus.read(legacy::RAH0).to_le_bytes();
+    let address = [low[0], low[1], low[2], low[3], high[0], high[1]];
+    if address == [0; 6] || address[0] & 1 != 0 {
+        return Err(Refusal::Address(address));
+    }
+    Ok(address)
+}
+
+/// An I219 started, in Linux's order (`e1000_probe`, then `e1000e_reset`
+/// as `e1000_open` does it):
+///
+///   1. the NVM read and its checksum checked - only read, before any
+///      write to the card (Linux checks it after its first reset; read
+///      only either way, so first here: a bad NVM refuses an untouched
+///      card);
+///   2. the PHY's start (`e1000_init_phy_workarounds_pchlan`, in
+///      `e1000_init_phy_params_pchlan`), then its type from its id;
+///   3. the MAC's reset (`reset_hw`, in the probe);
+///   4. the address from RAR 0, refused if invalid;
+///   5. the whole reset (`e1000e_reset`).
+///
+/// Returns the address, and what Linux would only have warned about.
+pub fn start<B: Bus>(bus: &mut B, pch: Pch, rings: &mut impl Rings) -> Result<([u8; 6], Notes), Refusal> {
+    read_nvm(bus)?;
+    let mut start = Start { bus, pch, phy: Phy::new(pch), notes: Notes::default(), i217: false };
+    start.phy_workarounds()?;
+    start.i217 = start.notes.phy_id & 0xFFFF_FFF0 == I217_E_PHY_ID;
+    start.reset_mac()?;
+    let address = address(start.bus)?;
+    start.reset(rings, address)?;
+    Ok((address, start.notes))
+}
+
+/// The rings, for the start: the transmit ring in `dma`, as `Card` lays
+/// it out, and the PCI configuration word that says a flush is needed.
+pub struct DmaRings<'a, F: FnMut() -> u16> {
+    pub dma: &'a mut Dma,
+    pub hang_state: F,
+}
+
+impl<F: FnMut() -> u16> Rings for DmaRings<'_, F> {
+    fn hang_state(&mut self) -> u16 {
+        (self.hang_state)()
+    }
+
+    /// Linux's `e1000_flush_tx_ring` descriptor: its buffer is the ring
+    /// itself (any memory the card may read), 512 bytes, FCS inserted.
+    fn put_flush_descriptor(&mut self, at: u32) -> u32 {
+        let at = at as usize % TX_DESCRIPTORS;
+        let offset = layout::TX_RING + at * desc::SIZE;
+        let ring = self.dma.physical(layout::TX_RING);
+        self.dma.write_bytes(offset, &ring.to_le_bytes());
+        self.dma.write_bytes(offset + 8, &(mac::TXD_CMD_IFCS | mac::FLUSH_LENGTH).to_le_bytes());
+        self.dma.write_bytes(offset + 12, &[0; 4]);
+        fence(Ordering::SeqCst);
+        ((at + 1) % TX_DESCRIPTORS) as u32
+    }
+}
+
+/// The collision threshold and distance Linux's `e1000_configure_tx`
+/// and `e1000e_config_collision_dist_generic` set: 15, and 63 (full
+/// duplex); and their fields' masks; and RTLC (late collisions resent).
+const TCTL_CT_MASK: u32 = 0xFF << 4;
+const TCTL_COLD_MASK: u32 = 0x3FF << 12;
+const TCTL_RTLC: u32 = 0x0100_0000;
+const TCTL_CT_15_COLD_63: u32 = (15 << 4) | (63 << 12);
+
+/// The rings of an I219 that `start` has reset and set up: the
+/// legacy `Card::start`'s steps 4 and 5 - the same rings, buffers,
+/// descriptors and receive control - without its step 1 (its reset is
+/// not the I219's: no flag, no PHY), step 2 (the address is given), or
+/// step 3 (`init_hw` set link and the MTA). Two things as Linux's
+/// e1000e does them instead: TIPG is not written (the I219's own
+/// default), and TCTL is read and changed (`e1000_configure_tx`).
+/// `Card::start` itself is not touched (K5: the QEMU path unchanged).
+pub fn rings<B: Bus>(bus: B, dma: Dma, address: [u8; 6]) -> Result<Card<B>, &'static str> {
+    if dma.size < layout::NEEDED || !dma.physical.is_multiple_of(layout::PAGE as u64) {
+        return Err("too little DMA memory, or not page-aligned");
+    }
+    let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, segmenting: false, address };
+    for n in 0..RX_DESCRIPTORS {
+        let at = layout::RX_RING + n * desc::SIZE;
+        let buffer = card.dma.physical(layout::RX_BUFFERS + n * BUFFER);
+        card.dma.write_bytes(at, &buffer.to_le_bytes());
+        card.dma.write_bytes(at + 8, &[0; 8]);
+    }
+    for n in 0..TX_DESCRIPTORS {
+        card.dma.write_bytes(layout::TX_RING + n * desc::SIZE, &[0; 16]);
+    }
+    fence(Ordering::SeqCst);
+    let bus = &mut card.bus;
+    let rx = card.dma.physical(layout::RX_RING);
+    bus.write(legacy::RDBAL, rx as u32);
+    bus.write(legacy::RDBAH, (rx >> 32) as u32);
+    bus.write(legacy::RDLEN, (RX_DESCRIPTORS * desc::SIZE) as u32);
+    bus.write(legacy::RDH, 0);
+    bus.write(legacy::RDT, (RX_DESCRIPTORS - 1) as u32);
+    bus.write(legacy::RXCSUM, legacy::RXCSUM_IPOFLD | legacy::RXCSUM_TUOFLD);
+    bus.write(legacy::RCTL, legacy::RCTL_EN | legacy::RCTL_BAM | legacy::RCTL_SECRC);
+    let tx = card.dma.physical(layout::TX_RING);
+    bus.write(legacy::TDBAL, tx as u32);
+    bus.write(legacy::TDBAH, (tx >> 32) as u32);
+    bus.write(legacy::TDLEN, (TX_DESCRIPTORS * desc::SIZE) as u32);
+    bus.write(legacy::TDH, 0);
+    bus.write(legacy::TDT, 0);
+    let tctl = bus.read(legacy::TCTL) & !(TCTL_CT_MASK | TCTL_COLD_MASK);
+    bus.write(legacy::TCTL, tctl | legacy::TCTL_EN | legacy::TCTL_PSP | TCTL_RTLC | TCTL_CT_15_COLD_63);
+    Ok(card)
+}

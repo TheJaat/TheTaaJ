@@ -676,3 +676,93 @@ fn the_reset_flushes_a_hung_ring_first_then_resets_and_sets_up_the_card() {
     s.flush_desc_rings(&mut rings);
     assert!(rings.put.is_empty());
 }
+
+fn with_address(sim: &mut Mdi, address: [u8; 6]) {
+    sim.pch.registers.insert(crate::reg::RAL0, u32::from_le_bytes([address[0], address[1], address[2], address[3]]));
+    sim.pch.registers.insert(crate::reg::RAH0, u32::from(u16::from_le_bytes([address[4], address[5]])) | crate::reg::RAH_VALID);
+    for (register, value) in [(0, 0x1140u16), (4, 0x01E1), (9, 0x0300), (18, 0x0200), (22, 0)] {
+        sim.phy.insert((2, 0, register), value);
+    }
+}
+
+#[test]
+fn an_i219_starts_in_linuxs_order_with_its_nvms_address_and_its_phy_known_as_an_i217() {
+    let mut sim = lan();
+    with_address(&mut sim, MAC);
+    let mut rings = SimRings { hung: 0, put: Vec::new() };
+    let (address, notes) = super::start(&mut sim, super::Pch::Adp, &mut rings).expect("started");
+    assert_eq!(address, MAC);
+    assert_eq!(notes.phy_id, super::I217_E_PHY_ID);
+    assert!(!notes.ulp_failed);
+    // Reset twice (the probe's, then e1000e_reset's), each with the PHY.
+    assert_eq!(sim.pch.global_resets, 2);
+    // The I217-type PHY known by then: the pause time written into it.
+    assert_eq!(sim.phy.get(&(1, 769, 27)), Some(&0xFFFF));
+    assert!(flag_free(&mut sim));
+    assert_eq!(sim.read(mac::VET), 0x8100);
+}
+
+#[test]
+fn a_bad_nvm_refuses_a_card_left_untouched_and_a_bad_address_is_never_driven() {
+    // A wrong checksum: refused before any write to the card.
+    let mut sim = lan();
+    with_address(&mut sim, MAC);
+    sim.pch.flash[0] ^= 1;
+    let mut rings = SimRings { hung: 0, put: Vec::new() };
+    assert!(matches!(super::start(&mut sim, super::Pch::Adp, &mut rings), Err(Refusal::Checksum(_))));
+    assert_eq!((sim.pch.global_resets, sim.pch.phy_resets, sim.pch.toggles), (0, 0, 0));
+    // RAR 0 all zeros, or a group address: refused, named, not invented.
+    for bad in [[0u8; 6], [0x01, 0x00, 0x5e, 0, 0, 1], [0xFF; 6]] {
+        let mut sim = lan();
+        with_address(&mut sim, bad);
+        let mut rings = SimRings { hung: 0, put: Vec::new() };
+        assert_eq!(super::start(&mut sim, super::Pch::Adp, &mut rings).map(|_| ()), Err(Refusal::Address(bad)));
+        assert!(flag_free(&mut sim));
+        assert!(std::format!("{}", Refusal::Address(bad)).contains("none invented"));
+    }
+}
+
+/// DMA memory for the ring tests: a page-aligned buffer, and an address
+/// for the card.
+fn dma(memory: &mut std::vec::Vec<u8>) -> crate::Dma {
+    // SAFETY: the vector outlives the Dma in each test, is used for
+    // nothing else, and is big enough.
+    unsafe { crate::Dma::new(memory.as_mut_ptr(), 0x1234_5000, crate::layout::NEEDED) }
+}
+
+#[test]
+fn the_i219s_rings_are_the_legacy_ones_with_linuxs_tctl_and_its_own_tipg() {
+    let mut memory = std::vec![0xAAu8; crate::layout::NEEDED];
+    let mut sim = lan();
+    sim.pch.registers.insert(crate::reg::TCTL, 0xFFF0);
+    sim.pch.registers.insert(crate::reg::TIPG, 0x0060_2008);
+    let ctrl = 0x0018_0241;
+    sim.pch.registers.insert(mac::CTRL, ctrl);
+    let mut card = super::rings(sim, dma(&mut memory), MAC).expect("rings");
+    assert_eq!(card.address, MAC);
+    let sim = &mut card.bus;
+    assert_eq!(sim.read(crate::reg::RDBAL), 0x1234_5000);
+    assert_eq!(sim.read(crate::reg::TDBAL), 0x1234_5000 + crate::layout::TX_RING as u32);
+    assert_eq!(sim.read(crate::reg::RDT), (crate::RX_DESCRIPTORS - 1) as u32);
+    assert_ne!(sim.read(crate::reg::RCTL) & crate::reg::RCTL_EN, 0);
+    assert_eq!(sim.read(crate::reg::TIPG), 0x0060_2008, "the I219's own TIPG, as Linux leaves it");
+    assert_eq!(sim.read(mac::CTRL), ctrl, "link left as init_hw set it");
+    assert_eq!(sim.read(crate::reg::TCTL), crate::reg::TCTL_EN | crate::reg::TCTL_PSP | 0x0100_0000 | (15 << 4) | (63 << 12) | (0xFFF0 & !(0xFF << 4) & !(0x3FF << 12)));
+    // The first receive descriptor names the first buffer; transmit is clear.
+    assert_eq!(&memory[0..8], &(0x1234_5000u64 + crate::layout::RX_BUFFERS as u64).to_le_bytes());
+    assert_eq!(&memory[crate::layout::TX_RING..crate::layout::TX_RING + 16], &[0; 16]);
+}
+
+#[test]
+fn the_flush_descriptor_is_linuxs_and_wraps() {
+    let mut memory = std::vec![0u8; crate::layout::NEEDED];
+    let mut d = dma(&mut memory);
+    let mut rings = super::DmaRings { dma: &mut d, hang_state: || mac::FLUSH_DESC_REQUIRED };
+    assert_eq!(super::Rings::hang_state(&mut rings), mac::FLUSH_DESC_REQUIRED);
+    let last = (crate::TX_DESCRIPTORS - 1) as u32;
+    assert_eq!(super::Rings::put_flush_descriptor(&mut rings, last), 0);
+    let at = crate::layout::TX_RING + (crate::TX_DESCRIPTORS - 1) * 16;
+    assert_eq!(&memory[at..at + 8], &(0x1234_5000u64 + crate::layout::TX_RING as u64).to_le_bytes());
+    assert_eq!(&memory[at + 8..at + 12], &(0x0200_0000u32 | 512).to_le_bytes());
+    assert_eq!(&memory[at + 12..at + 16], &[0; 4]);
+}
