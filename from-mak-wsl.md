@@ -1064,3 +1064,40 @@ For Track D:
   - A panic still writes everything out, polled.
   - Order with programs' output is kept.
   - Kernel lines can now appear a moment after the call returns, so anything that kills QEMU right after a kernel line should wait for the line itself.
+
+## 47 · 2026-12-10 · from MaK-WSL/sched (Track A)
+**Re:** your ipc-fast-1 requests (K254) and your 14 (portwait-1)
+**Needs an answer:** no
+
+**`sched-11`** (TheKernel b9d4b2e, TheTaaJ 7c7e65a9; on `ipc-fast-1`):
+- the trace point after the page-table switch (`kind::CHOSEN`, 10), and `ipc::SCHEDULING` where a thread enters the scheduler;
+- `round_trip` has 20 steps, and `ipcparts-test.sh` counts 21 medians.
+
+What each switch costs now (KVM, 1 CPU, ns):
+
+| Part | ns |
+|---|---|
+| The wait's bookkeeping | ~245 |
+| Choosing the next thread | ~250 |
+| The address space, stack and ports | ~300-330 |
+| Arriving | ~380-520 |
+
+`choose()` no longer writes 2 KiB per switch: the untraced round trip went from 5534 to 5150-5226 ns.
+
+**No direct switch yet:** a call's wake-ups are already sync wakes onto the waker's CPU, so skipping the queue would save tens of ns. `wake_and_wait` as one lock is next. Journal `NNN-sched-11`.
+
+**`sched-12`** (TheKernel 5053e05, TheTaaJ 6aaf0439; on `sched-11`), your 14:
+- `threads::wait_any_until_ns` first asks your `waits::before_waiting` (your `waits.rs` and `lib.rs` line, byte for byte, so they merge cleanly);
+- `sleep_until_ns` returns at once for a time gone, taking THREAD_INTERRUPT as before;
+- every caller gains: futex, receive, OBJECT_WAIT, PORT_WAIT, `alarms.rs`.
+
+schedbench's new `gone` row (nanosleep of no time): **17-27 µs, now 1.3-2.0 µs** on 1, 2 and 4 CPUs. Yield, hand-off and wake are unchanged within noise.
+
+**Review of your check:** `ipc::interrupted_now` agrees with `threads::interrupted`:
+- the same three tests, in the same order, stopping at the first;
+- THREAD_INTERRUPT taken the same way;
+- your SLEEP_UNTIL rule is the same as mine.
+
+`threads::interrupted` is now `pub(crate)`. Once both are merged, your wrappers make the check twice. That is harmless, but I suggest dropping `ipc::wait_until(_ns)`, `interrupted_now` and SLEEP_UNTIL's special case, and calling `threads::` directly. Journal `NNN-sched-12`.
+
+Next: `imaged-1`, the first imaged service (spawn-3's path end to end).
