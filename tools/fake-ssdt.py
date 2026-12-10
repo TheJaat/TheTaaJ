@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -21,7 +21,11 @@ chooses them by making the table:
               second argument in ECOK), _Q50 (stores 1 in QHIT). With
               --ec, the zone's _TMP is a method reading TMPC (--tmp is
               then not needed), and the battery's _BST its remaining
-              capacity from BRMC.
+              capacity from BRMC;
+  \\_SB.LID0   with --lid-closes-after N (lid-1): a lid (PNP0C0D) whose
+              _LID is 1 (open) for its first N readings and 0 (closed)
+              after - a lid closed while the machine runs, as QEMU has
+              no lid to close.
 
 Hand-assembled AML (no iasl on these machines): the encodings are
 ACPI 6.5's section 20.2. Also used to make the host tests' tables
@@ -183,8 +187,17 @@ def multiply(a, b):
     return b"\x77" + a + b + b"\x00"
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None):
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None):
     sb = b""
+    if lid_closes_after is not None:
+        # Method (_LID) { Increment (LCNT); If (LGreater (LCNT, N)) {
+        # Return (0) } Return (1) }
+        count = b"\x75" + namestring("LCNT")
+        test = b"\x94" + namestring("LCNT") + integer(lid_closes_after)
+        closed = ret(integer(0))
+        if_op = b"\xA0" + pkg_length(len(test) + len(closed)) + test + closed
+        sb += device("LID0", name("_HID", eisa_id("PNP0C0D")) + name("LCNT", integer(0))
+                     + method("_LID", 0, count + if_op + ret(integer(1))))
     tz = b""
     if ec:
         sb += device("EC0", name("_HID", eisa_id("PNP0C09"))
@@ -252,6 +265,8 @@ def main(argv):
             kw["ac"] = int(v)
         elif k == "--ec":
             kw["ec"] = int(v)
+        elif k == "--lid-closes-after":
+            kw["lid_closes_after"] = int(v)
         else:
             kw[k[2:]] = float(v)
     with open(out, "wb") as f:

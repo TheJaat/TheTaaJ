@@ -22,3 +22,8 @@ it (TMPC at byte 0, BRMC at bytes 2-3), as a laptop's do. The host test
 answers through a simulated EC:
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-ec.aml --ec 1 --crt 100 --psv 60 --ac0 40 --battery 1,30000,45000,10000 --ac 0
+
+For `acpi_lid` (lid-1): a lid open for its first 3 readings of `_LID`,
+closed after:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-lid-closing.aml --lid-closes-after 3

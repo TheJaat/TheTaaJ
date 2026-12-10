@@ -154,7 +154,7 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
 /// stand first. (echo, cd, pwd, exit and source are the language's
 /// builtins, sh.rs's, since J82.)
 const OWN_COMMANDS: &[&str] =
-    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "profile"];
+    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "profile", "lid"];
 /// The largest script `source` and `.` read - and the most a `read`
 /// takes in from a file at once.
 const SCRIPT_MAX: u64 = 64 * 1024;
@@ -242,6 +242,7 @@ const HELP: &[(&str, &str)] = &[
     ("clear", "clear   clear the screen\n"),
     ("uptime", "uptime   the time since the machine started\n"),
     ("profile", "profile [saver|balanced|performance|auto]  the power profile (K246)\n"),
+    ("lid", "lid [nothing|suspend|hibernate|off]  what closing the lid does (K17)\n"),
     ("mem", "mem   the memory: in use, free, the kernel's\n"),
     ("ps", "ps   the processes\n"),
     ("> >> <", "COMMAND > FILE, >> FILE, < FILE   output into FILE, added to it; input from it\n  (with no input given, a program reads what is typed; Ctrl+D ends it)\n"),
@@ -1049,6 +1050,7 @@ impl Shell {
             "clear" => self.screen_only(b"\x0c"),
             "uptime" => self.uptime(),
             "profile" => self.profile(rest.trim()),
+            "lid" => self.lid(rest.trim()),
             "terminal" => self.open_terminal(),
             "stty" => match arguments {
                 [word] if word == "size" => self.terminal_size(),
@@ -1545,6 +1547,24 @@ impl Shell {
         };
         let ask = if off { abi::power::ASK_OFF } else { abi::power::ASK_RESET };
         if taaj::send(power, ask, &[]).is_err() {
+            return self.write(b"cannot reach init\n");
+        }
+        let mut reply = [0u8; 128];
+        if let Ok((n, _)) = taaj::receive(power, &mut reply, &mut []) {
+            self.write(&reply[..n]);
+            self.write(b"\n");
+        }
+    }
+
+    /// `lid [ACTION]` (lid-1): what closing the lid does - shown, or set.
+    /// The setting is the power service's; asked through init, on the
+    /// channel `poweroff` uses, which passes it on and the answer back.
+    fn lid(&self, word: &str) {
+        let Some(power) = self.power else {
+            return self.write(b"cannot reach init\n");
+        };
+        let ask = if word.is_empty() { alloc::string::String::from("lid") } else { alloc::format!("lid {word}") };
+        if taaj::send(power, ask.as_bytes(), &[]).is_err() {
             return self.write(b"cannot reach init\n");
         }
         let mut reply = [0u8; 128];

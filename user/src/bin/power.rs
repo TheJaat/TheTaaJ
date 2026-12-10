@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_battery, acpi_ec, acpi_gpe, acpi_thermal};
+use devices::{acpi_battery, acpi_ec, acpi_gpe, acpi_lid, acpi_thermal};
 use taaj::{println, Handle};
 
 extern crate alloc;
@@ -109,6 +109,10 @@ struct Firmware {
     /// is then only the fallback, and says so when it finds one.
     ec_by_sci: bool,
     fallback_said: bool,
+    /// The lids (lid-1), each with its last reading, and what a close
+    /// does (`lid ACTION`).
+    lids: alloc::vec::Vec<(alloc::string::String, acpi_lid::Watch)>,
+    lid_action: acpi_lid::Action,
 }
 
 /// Byte ports: the EC's two (ec-1, as `acpi_ec` drives them) and the GPE
@@ -170,6 +174,7 @@ impl Firmware {
         let batteries = acpi_battery::batteries(&mut aml, &mut machine);
         let adapters = acpi_battery::adapters(&mut aml, &mut machine);
         let (gpes, ec_by_sci) = Self::enable_gpes(&mut aml, &mut machine, ec.as_deref(), blocks);
+        let lids = acpi_lid::lids(&mut aml, &mut machine).into_iter().map(|l| (l, acpi_lid::Watch::default())).collect();
         Some(Firmware {
             aml,
             zones,
@@ -184,6 +189,8 @@ impl Firmware {
             gpes,
             ec_by_sci,
             fallback_said: false,
+            lids,
+            lid_action: acpi_lid::Action::DEFAULT,
         })
     }
 
@@ -226,7 +233,7 @@ impl Firmware {
     /// After an SCI (gpe-1): the GPEs that fired, each handled - its
     /// method run, or the EC queried - edge ones cleared before, level
     /// ones after (acpi_gpe). True if any fired.
-    fn on_sci(&mut self) -> bool {
+    fn on_sci(&mut self, requests: Handle) -> bool {
         let fired = self.gpes.take(&mut self.machine.ports, taaj::ticks());
         for f in &fired {
             match &f.handler {
@@ -240,6 +247,8 @@ impl Firmware {
         for n in self.gpes.finish(&mut self.machine.ports, &fired) {
             println!("[power] GPE {n:#04x}: fired {} times in a second - a storm: disabled", acpi_gpe::STORM);
         }
+        // A lid's change comes as a Notify from what just ran: read now.
+        self.look_at_lids(requests);
         !fired.is_empty()
     }
 
@@ -316,7 +325,42 @@ impl Firmware {
 
     /// Anything to read every LOOK_TICKS.
     fn watching(&self) -> bool {
-        !self.zones.is_empty() || !self.batteries.is_empty() || !self.adapters.is_empty() || self.ec.is_some()
+        !self.zones.is_empty() || !self.batteries.is_empty() || !self.adapters.is_empty() || self.ec.is_some() || !self.lids.is_empty()
+    }
+
+    /// What `lid` says the setting is, and what it does on this machine.
+    fn lid_setting(&self) -> alloc::string::String {
+        use acpi_lid::Action;
+        let what = match self.lid_action {
+            Action::Nothing => "nothing is done",
+            // K18: no S3 or s2idle yet. When there is, "suspend" does it
+            // where the machine can and stays "nothing" where it cannot.
+            Action::Suspend => "this machine cannot suspend yet (K18): nothing is done",
+            Action::Hibernate => "hibernating is not reachable from power yet (lid-1's journal): nothing is done",
+            Action::SwitchOff => "the machine is switched off, through init",
+        };
+        alloc::format!("on close: {} - {what}", self.lid_action.word())
+    }
+
+    /// The lids (lid-1): each read; a change said, and a close acted on
+    /// as the setting says. After every SCI and every LOOK_TICKS.
+    fn look_at_lids(&mut self, requests: Handle) {
+        for n in 0..self.lids.len() {
+            let path = self.lids[n].0.clone();
+            let now = acpi_lid::open(&mut self.aml, &path, &mut self.machine);
+            let first = self.lids[n].1.open.is_none() && now.is_some();
+            match self.lids[n].1.step(now, self.lid_action) {
+                _ if first => println!("[power] lid {path}: {}; {}", if now == Some(true) { "open" } else { "closed" }, self.lid_setting()),
+                None => {}
+                Some(acpi_lid::Change::Opened) => println!("[power] lid {path}: opened"),
+                Some(acpi_lid::Change::Closed(action)) => {
+                    println!("[power] lid {path}: closed; {}", self.lid_setting());
+                    if action == acpi_lid::Action::SwitchOff {
+                        let _ = taaj::send(requests, &[power::BUTTON], &[]);
+                    }
+                }
+            }
+        }
     }
 
     /// The batteries and adapters read (battery-1): a battery's state
@@ -378,6 +422,7 @@ impl Firmware {
     fn look(&mut self, requests: Handle, system: Option<Handle>) {
         use acpi_thermal::{celsius, Action};
         self.query_ec(true);
+        self.look_at_lids(requests);
         self.look_at_batteries(system);
         let first = !self.looked;
         self.looked = true;
@@ -613,7 +658,7 @@ fn main() -> i64 {
     }
     // Told init of a press: once is enough - it is switching off.
     let mut told = false;
-    let mut message = [0u8; 8];
+    let mut message = [0u8; 32];
     let mut next_look = taaj::ticks();
     loop {
         // The thermal zones (thermal-1), the batteries and adapters
@@ -639,7 +684,7 @@ fn main() -> i64 {
                         told = taaj::send(requests, &[power::BUTTON], &[]).is_ok();
                     }
                     if let Some(f) = firmware.as_mut() {
-                        f.on_sci();
+                        f.on_sci(requests);
                     }
                     continue;
                 }
@@ -660,6 +705,26 @@ fn main() -> i64 {
         let Ok((n, _)) = taaj::receive(requests, &mut message, &mut []) else {
             return 0; // init has gone: nobody can ask any more
         };
+        // `lid [ACTION]` (lid-1), from the shell through init: shown or
+        // set; answered on the same channel, which init passes back.
+        if let Some(rest) = message[..n].strip_prefix(b"lid") {
+            let word = core::str::from_utf8(rest).unwrap_or("").trim();
+            let answer = match (firmware.as_mut(), word) {
+                (Some(f), _) if f.lids.is_empty() => alloc::string::String::from("lid: this machine has no lid"),
+                (None, _) => alloc::string::String::from("lid: this machine has no lid"),
+                (Some(f), "") => alloc::format!("lid: {}", f.lid_setting()),
+                (Some(f), word) => match acpi_lid::Action::parse(word) {
+                    Some(action) => {
+                        f.lid_action = action;
+                        println!("[power] lid: the setting is now {}", action.word());
+                        alloc::format!("lid: {}", f.lid_setting())
+                    }
+                    None => alloc::string::String::from("usage: lid [nothing|suspend|hibernate|off]"),
+                },
+            };
+            let _ = taaj::send(requests, answer.as_bytes(), &[]);
+            continue;
+        }
         let why = act(&way, if n == 1 { message[0] } else { 0 });
         println!("[power] could not: {why}");
         let _ = taaj::send(requests, why.as_bytes(), &[]);

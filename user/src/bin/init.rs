@@ -1790,6 +1790,14 @@ fn main() -> i64 {
             for &handle in &handles[..count] {
                 let _ = taaj::close(handle);
             }
+            // `lid [ACTION]` (lid-1): the lid's setting is power's - passed
+            // on, and its answer passed back (below, on power's channel).
+            if asked[..n].starts_with(b"lid") {
+                if !services.iter().any(|s| s.name == "power" && !s.given_up) || taaj::send(power_ask, &asked[..n], &[]).is_err() {
+                    let _ = taaj::send(off_in, b"lid: power is not running", &[]);
+                }
+                continue;
+            }
             let action = match &asked[..n] {
                 ask if ask == abi::power::ASK_OFF => abi::power::OFF,
                 ask if ask == abi::power::ASK_RESET => abi::power::RESET,
@@ -1816,11 +1824,20 @@ fn main() -> i64 {
             continue;
         }
         if index == power_index {
-            // Unasked, power says only one thing: the button (K15). It is
-            // switched off as `poweroff` would - if power is there to
+            // Unasked, power says only one thing: the button (K15); and
+            // it answers `lid` (lid-1), passed on to the shell. The button
+            // is switched off as `poweroff` would - if power is there to
             // finish it.
-            let mut said = [0u8; 16];
-            let pressed = matches!(taaj::receive(power_ask, &mut said, &mut []), Ok((1, _)) if said[0] == abi::power::BUTTON);
+            let mut said = [0u8; 128];
+            let got = taaj::receive(power_ask, &mut said, &mut []);
+            // Its answer to `lid` (lid-1): back to the shell that asked.
+            if let Ok((n, _)) = got {
+                if said[..n].starts_with(b"lid") || said[..n].starts_with(b"usage: lid") {
+                    let _ = taaj::send(off_in, &said[..n], &[]);
+                    continue;
+                }
+            }
+            let pressed = matches!(got, Ok((1, _)) if said[0] == abi::power::BUTTON);
             if pressed {
                 println!("[init] the power button was pressed: switching off");
                 // As `poweroff` does, the disk told to finish its writes
