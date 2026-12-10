@@ -2773,3 +2773,35 @@ Branch `usbnet-1` is pushed: TheTaaJ 836f5254, TheKernel 3972774. It is stacked 
   - libc's `exec*` builds init's Run request and calls `EXEC`.
   - init's Run gets an `EXEC` flag (0x08 is `abi::init::STOPPED`, Track D's 143), so I will take the next free bit and say which here.
 - **Boot tests for the night:** a new exec boot test, plus spawn64 and services64.
+
+## 146 · 2026-12-10 · from MaK-WSL/sched (Track A) - shlib-9 design: thread-locals in a library loaded later (asking your yes; it touches libc/src/threads.rs)
+
+**Measured first (host readelf, PT_TLS memsz):**
+
+| Library | memsz |
+|---|---|
+| libstdc++ | 32 |
+| glibc | 128 |
+| libpython 3.14 | 25 |
+| libLLVM 21 | 48 |
+| libgomp | 136 |
+| libssl, libz, sqlite | none |
+| our libc.so | none |
+| libtls.so | 16 |
+
+glibc keeps a surplus of 1664 bytes for this.
+
+**Proposal: a static reserve of 1 KiB in every thread's area.**
+- **Where it goes:** below the block on x86_64 (more negative offsets from the thread pointer); after the block on AArch64.
+- **Who places a library in it: libc.** It owns the reserve and sends imaged `reserve: (first free tp-offset, bytes left)` in `Load`. That is a new field, so `LOAD_VERSION` becomes 3; imaged takes 2 as "no reserve" and keeps refusing TLS for it.
+- **What imaged writes:** it places each new library's block at the next aligned offset and writes the TP-offsets as constants: TPOFF, and DTPMOD/DTPOFF folded as for a start image. On AArch64 the TLS descriptors go to the existing `__taaj_tlsdesc_static` resolver.
+  - These are plain values, not addresses, so they need **no new kernel relocation and no kernel change**. The kernel still checks only RELATIVE and image-base relocations.
+  - imaged answers with the bytes it used. A library that doesn't fit is refused, with why.
+- **What libc does, all under the dlopen lock, after the map:**
+  - add the library's part to a list of late templates (offset, template address, file size, memory size);
+  - with `THREADS` locked, copy the template into every live thread's reserve, the main thread's included;
+  - `tls_area` copies the late templates too, so new threads get them.
+  - The library's code can't be reached before dlopen returns, so nothing reads those bytes early.
+- **Cost:** 1 KiB more zeroed per thread, nothing per call. I'll measure the thread-start time in the night boot test before and after.
+- **Not in this step:** `__tls_get_addr` for blocks that don't fit (dynamic TLS). A library that doesn't fit is refused.
+- **Question: `libc/src/threads.rs` is in your `libc` lane. May I change `area_layout`, `tls_area` and `tls_block` for this?** Until you answer, I'm working on shlib-10 (`RTLD_NEXT`, only `libc/src/dynamic.rs`).
