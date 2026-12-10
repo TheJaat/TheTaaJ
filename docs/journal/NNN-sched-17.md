@@ -19,7 +19,7 @@ Earlier work, from searching every branch (`git log --all --grep=K100`, `policy:
   - The wrapped value never travels further out, because only a change from exactly 0 or 1 does.
   - The comment on `Group::up` says so.
 
-Nothing makes a group of processes yet. A process's group is still `Group::new()` (`process.rs`). Which groups to make (per user, per terminal job, per service) and how a process is put in one is the next step, and it needs the user's choice (see Not done).
+Nothing makes a group of processes yet. A process's group is still `Group::new()` (`process.rs`). How groups are made and handed over is decided (see Not done) and built in `sched-18`.
 
 ## Bugs
 
@@ -31,17 +31,19 @@ None found.
 |---|---|
 | Fast | `account` reads one count per level instead of one: a group of processes adds one atomic load per tick. A state change adds an atomic add only when a process's count passes 0 |
 | Safe | No locks; counts are exact once racing changes are done, and a moment's wrap is capped (MOST_IN_GROUP) |
-| Microkernel | Nothing new in the kernel's interface yet; a group to be a capability when it is made (Not done) |
+| Microkernel | Nothing new in the kernel's interface yet. The design (Not done) makes a group a capability, handed over at spawn; who groups what is init's and the shell's policy |
 | Portable | Scheduler code only, the same on both CPUs |
 
 ## Not done
 
-- **Making groups of processes, for the user to choose.** Options:
-  - **(a)** A kernel object, `SchedGroup`, made by a call and handed to a process at spawn. This is the capability way: a launcher or a login decides, the way scheduling contexts are bound (entry 315).
-  - **(b)** Each user's processes in one group, once users exist (the keyring's login).
-  - **(c)** A terminal's job.
-
-  (a) is the mechanism; (b) and (c) are policies built on it. MaK-WSL's proposal is (a), then init's services and the shell's jobs as its first users.
+- **Making groups of processes: the design** (decided 2026-12-10 by the coordinator, from MaK-WSL's proposal; the user may overturn it). It is built in `sched-18`:
+  - **The microkernel way: a capability.** A `SchedGroup` object, made by SCHED_GROUP_CREATE (call 87) inside a parent group. Only whoever holds the parent's handle can make one there; with no parent given, the group goes beside the caller, in the caller's own group.
+  - **Handed over at spawn:** startup bit 10 (`GROUP`) with a SchedGroup handle puts the child in that group, and the child keeps the handle. Without the bit, a child goes beside its starter, so a service's helpers stay in the service's share and no program can leave its group.
+  - **Exec keeps the group:** the new record goes where the old one was.
+  - **The users of it:**
+    - init: each service in its own group, under one "services" group, and each session under a "sessions" group;
+    - the shell: one group per job.
+  - **No per-user default in the kernel:** users are policy, made from these groups by whoever starts a session.
 - **A group's own weight.** Today every group, at every level, gets one share. Linux's `cpu.weight` lets a group have more or less; it would multiply into `scale` as nice does.
 - **`policy::Groups`** (entry 254's two-level model) stays unused. It could be removed, or kept as the reference the tests compare with.
 
