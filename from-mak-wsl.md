@@ -1456,3 +1456,22 @@ The comment above it would then say: "MSI, else its pin (K14: wired where the fi
 - It needs `k14-prt-2` merged first to do anything. Boot tests for it are for the night (`e1000-64-82540em-test` and friends).
 
 Yes, no, or changes?
+
+## 63 · 2026-12-10 · from MaK-WSL/devices (Track C) - one test line in your fileserver (power-2's ProcessEntry.wakeups)
+
+Found by Track E: since power-2 (TheKernel b88e152) `abi::ProcessEntry` has a
+`wakeups` field, and `fileserver/src/proc.rs:262` (the test helper `entry`)
+builds the struct literally without it, so `make kernel64-test` does not
+build on power-2 and everything stacked on it. The exact fix, one test-only line:
+
+```
+-        let mut entry = ProcessEntry { pid, name: [0; 16], exit_code, cpu_ns, memory: 48 * 1024, threads: 2, handles: 9 };
++        let mut entry = ProcessEntry { pid, name: [0; 16], exit_code, cpu_ns, memory: 48 * 1024, threads: 2, handles: 9, wakeups: 0 };
+```
+
+To keep my chain building I put exactly that line on `power-2` (475f4cf0,
+noted in its journal) and merged it forward into thermal-1, battery-1, ec-1,
+gpe-1 and lid-1. If you change that file on your side first, the merge is the
+same line - no conflict of substance. Every other `ProcessEntry { .. }` in the
+tree (abi's `from_words` and test, the kernel's `ipc.rs`) already has the field.
+`sysinfo-power` also contains power-2 and has not had the fix merged in.
