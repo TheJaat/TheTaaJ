@@ -1412,6 +1412,7 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | The passphrase | A salted SHA-256, never the passphrase itself | Storing it: anyone reading the display's memory would learn it |
 | The clock | UTC | Local time: time zones are libc's, and the display is not a libc program |
 | Notifications' fonts | The built-in ones only (entry 243) | The disk's fonts: the display would have to wait for the file service while it draws |
+| Searching the menu (desktop-12) | In the display: the rows show what was found, and a row goes back to its program there | In the window manager: it would need the program names and the typed letters, and the display already has both. Rows changing size or number: the manager decides clicks by row, so the rows stay as they are |
 
 ### See it work
 
@@ -1975,6 +1976,14 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 - **Who decides:** the window manager, as it decides every delivery. The desktop answers a hover with `Response::hover`, apart from `deliver`, and the manager answers with `Decision::Hover`. They are not sent while the menu is open over the windows, nor while a button pressed outside every window is held.
 - **One a frame:** the display holds the last hover of a batch and sends it once the batch is read. A press or a release sends the held move first, so a program sees moves and buttons in the order they came.
 - **Kept:** the flag is in the window's kept state (byte 13's second bit), so a display started again keeps sending the moves. A new window manager is told it after each window's `Existing`.
+
+**Searching the menu** (desktop-12, K233). With the panel's menu open (a click on "TheTaaJ", or Ctrl+Escape), typing narrows its programs.
+- **Typing:** letters, and digits after the first letter, search the programs. Backspace takes one back. Up and Down move the chosen row, going round from the last to the first, and Enter starts the chosen program. A digit typed first still chooses that row, and Escape closes the menu as before.
+- **The order** (`gui::launcher`, tested on the host): names that start with what was typed come first, then those with a word that starts with it, then those that have it anywhere, then those that have its letters in order with others between ("fm" finds fileman). Ties keep the menu's order, and case is ignored.
+- **Drawing:** each row shows a program found, the chosen row outlined, and rows with nothing found left empty. The menu's button shows "Search: cal_", or "Type to search" before anything is typed.
+- **Who does what:** the window manager keeps the menu's rows as they were and decides clicks, digits and Enter by row (Enter goes to it as `Choose`). The display turns the row back into the program it shows, so a click, a digit and Enter always start what the row says.
+- **Cleared when the menu opens, not when it closes:** the manager closes the menu before it says which row was chosen.
+- **The screen reader** says each change: the chosen program and its place ("calc, 1 of 2"), or "nothing found for zz".
 
 ### Why this way
 

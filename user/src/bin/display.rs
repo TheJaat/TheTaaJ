@@ -644,6 +644,11 @@ struct Server {
     /// (a press, a release) sends it first, so the program sees the moves
     /// and the buttons in the order they came.
     hover: Option<(Id, i32, i32)>,
+    /// The panel menu's search (K233): what was typed while it is open,
+    /// and the row chosen. Cleared when the menu opens - not when it
+    /// closes, because the window manager closes it before it says which
+    /// row was chosen (`Decision::Launch`), and the row is read here.
+    search: gui::launcher::Search,
     /// The screen reader (K127): on or off. What it says goes to the
     /// terminal, which has the voice (`Event::Speak`).
     reader: bool,
@@ -684,6 +689,7 @@ const NOTICE_HEIGHT: u32 = 36;
 /// The keys the server keeps for the system (K125, K127), by code.
 const KEY_ESCAPE: u16 = 1;
 const KEY_TAB: u16 = 15;
+const KEY_BACKSPACE: u16 = 14;
 const KEY_L: u16 = 38;
 const KEY_P: u16 = 25;
 const KEY_S: u16 = 31;
@@ -966,6 +972,36 @@ impl Server {
                 self.tell_wm(WmReport::Shortcut(shortcut));
             }
             return true;
+        }
+        // The menu open (K233): letters search its programs, Up and Down
+        // choose among what was found, Enter starts the chosen one -
+        // through the window manager, as a digit does (`Choose`), so it
+        // closes the menu as ever. Not with Ctrl or Alt held: those are
+        // the system's keys still (Ctrl+Escape, Alt+Tab). A digit first,
+        // Escape and the rest go on as before.
+        if self.desktop.menu_open() && down && self.modifiers & (CONTROL | ALT) == 0 {
+            let count = self.search.results(&LAUNCHERS).len();
+            let changed = match code {
+                KEY_UP => self.search.step(-1, count),
+                KEY_DOWN => self.search.step(1, count),
+                KEY_BACKSPACE => self.search.backspace(),
+                KEY_ENTER | KEY_KEYPAD_ENTER => {
+                    if pressed && count > 0 {
+                        let row = self.search.selected(count) as u8;
+                        println!("[display] key for the window manager: {:?}", Shortcut::Choose(row));
+                        self.tell_wm(WmReport::Shortcut(Shortcut::Choose(row)));
+                    }
+                    return true;
+                }
+                _ => match bytes {
+                    Some(&[byte]) => self.search.type_char(byte),
+                    _ => false,
+                },
+            };
+            if changed {
+                self.menu_searched();
+                return true;
+            }
         }
         let shortcut = match code {
             KEY_TAB if held(ALT) => Some(Shortcut::Cycle),
@@ -1401,6 +1437,26 @@ impl Server {
             }
             None => println!("[display] menu: start {name} - but there is no terminal to ask"),
         }
+    }
+
+    /// The menu's search changed (K233): its rows and the search line
+    /// drawn again, the log told (the tests read it), and the reader
+    /// says the chosen program and how many were found - or that none
+    /// was.
+    fn menu_searched(&mut self) {
+        self.damage.add(self.desktop.menu_area());
+        self.damage.add(self.desktop.menu_button());
+        let found = self.search.results(&LAUNCHERS);
+        let query = core::str::from_utf8(self.search.query()).unwrap_or("");
+        let names: Vec<&str> = found.iter().map(|&n| LAUNCHERS[n]).collect();
+        let chosen = found.get(self.search.selected(found.len())).map(|&n| LAUNCHERS[n]);
+        println!("[display] menu search \"{query}\": {} - chosen {}", if names.is_empty() { String::from("nothing") } else { names.join(", ") }, chosen.unwrap_or("none"));
+        let said = match chosen {
+            Some(name) => format!("{name}, {} of {}", self.search.selected(found.len()) + 1, found.len()),
+            None if query.is_empty() => String::from("search cleared"),
+            None => format!("nothing found for {query}"),
+        };
+        self.say(&said);
     }
 
     /// Ctrl+Shift+C (K120), or Ctrl+Shift+X (`cut`, J49): window `id` is
@@ -1958,6 +2014,7 @@ impl Server {
             Decision::Menu { open } => {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
                 if open {
+                    self.search.clear();
                     // Its entries with the digit that starts each.
                     let mut said = String::from("Menu.");
                     for (n, name) in LAUNCHERS.iter().enumerate() {
@@ -1969,8 +2026,13 @@ impl Server {
                 }
                 self.desktop.set_menu(open)
             }
+            // A row of the menu: the program it shows, which the search
+            // may have changed (K233) - a row that shows nothing, nothing.
             Decision::Launch { entry } => {
-                self.launch(entry);
+                match self.search.program(&LAUNCHERS, usize::from(entry)) {
+                    Some(program) => self.launch(program as u8),
+                    None => println!("[display] menu: row {} shows no program", entry + 1),
+                }
                 return;
             }
             Decision::KeyMode { on } => {
@@ -2129,7 +2191,7 @@ impl Server {
             return;
         }
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -2176,10 +2238,45 @@ impl Server {
                         let width = region.text(clock.x - area.x, y - area.y, &text, TEXT_SCALE, backdrop.navy);
                         region.text(clock.x + width as i32 + 6 - area.x, y + 8 - area.y, b"UTC", 1, backdrop.navy);
                     }
-                    // The menu (K119), over the windows.
-                    for (n, entry) in desktop.menu() {
-                        if !entry.clip(&area).is_empty() {
-                            draw_menu_entry(&mut region, entry, n, LAUNCHERS.get(n).map_or(&b""[..], |name| name.as_bytes()), theme, -area.x, -area.y);
+                    // The menu (K119), over the windows: in each row the
+                    // program the search found there (K233), all of them
+                    // in order when nothing is typed; the chosen row
+                    // outlined, a row that shows nothing left empty.
+                    if desktop.menu_open() {
+                        let found = search.results(&LAUNCHERS);
+                        let chosen = search.selected(found.len());
+                        for (n, entry) in desktop.menu() {
+                            if entry.clip(&area).is_empty() {
+                                continue;
+                            }
+                            match found.get(n) {
+                                Some(&program) => {
+                                    draw_menu_entry(&mut region, entry, n, LAUNCHERS[program].as_bytes(), theme, -area.x, -area.y);
+                                    if n == chosen {
+                                        let r = entry.offset(-area.x, -area.y);
+                                        for edge in [Rect::new(r.x, r.y, r.width, 2), Rect::new(r.x, r.y + r.height as i32 - 2, r.width, 2), Rect::new(r.x, r.y, 2, r.height), Rect::new(r.x + r.width as i32 - 2, r.y, 2, r.height)] {
+                                            region.fill(edge, theme.title_focused);
+                                        }
+                                    }
+                                }
+                                None => region.fill(entry.offset(-area.x, -area.y), theme.title_text),
+                            }
+                        }
+                        // The search line, where the menu's button is: what
+                        // was typed, or that typing searches.
+                        let button = desktop.menu_button();
+                        if !button.clip(&area).is_empty() {
+                            let b = button.offset(-area.x, -area.y);
+                            region.fill(b, theme.title_text);
+                            let query = search.query();
+                            let mut line = alloc::vec::Vec::with_capacity(8 + query.len() + 1);
+                            line.extend_from_slice(if query.is_empty() { b"Type to search" } else { b"Search: " });
+                            line.extend_from_slice(query);
+                            if !query.is_empty() {
+                                line.push(b'_');
+                            }
+                            let y = b.y + (b.height as i32 - 8 * TEXT_SCALE as i32) / 2;
+                            region.text(b.x + 8, y, &line, TEXT_SCALE, theme.title_focused);
                         }
                     }
                     // The notifications (K126), over everything, newest
@@ -2450,6 +2547,7 @@ fn main() -> i64 {
         pointer_at: (width as i32 / 2, height as i32 / 2),
         settings: Vec::new(),
         hover: None,
+        search: gui::launcher::Search::new(),
         reader: false,
         ime: None,
         ime_on: false,
