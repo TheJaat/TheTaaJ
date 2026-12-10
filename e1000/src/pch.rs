@@ -612,6 +612,21 @@ pub mod mac {
     pub const FFLT_DBG: usize = 0x05F04;
     pub const FFLT_DBG_DONT_GATE_WAKE_DMA_CLK: u32 = 0x1000;
     pub const FCRTV_PCH: usize = 0x05F40;
+    pub const VET: usize = 0x00038;
+    pub const PBA: usize = 0x01000;
+    pub const RXDCTL0: usize = 0x02828;
+    pub const RXDCTL_THRESH_UNIT_DESC: u32 = 0x0100_0000;
+    pub const WUC: usize = 0x05800;
+    pub const CTRL_EXT_DRV_LOAD: u32 = 0x1000_0000;
+    pub const FEXTNVM11: usize = 0x05BBC;
+    pub const FEXTNVM11_DISABLE_MULR_FIX: u32 = 0x2000;
+    /// PCI configuration space: the descriptor rings' hang state, and
+    /// the bit that says a flush is needed.
+    pub const PCICFG_DESC_RING_STATUS: u16 = 0xE4;
+    pub const FLUSH_DESC_REQUIRED: u16 = 0x100;
+    /// The flush descriptor's command: insert the FCS; and its length.
+    pub const TXD_CMD_IFCS: u32 = 0x0200_0000;
+    pub const FLUSH_LENGTH: u32 = 512;
     pub const H2ME: usize = 0x05B50;
     pub const H2ME_ULP: u32 = 0x0800;
     pub const H2ME_ENFORCE_SETTINGS: u32 = 0x1000;
@@ -711,6 +726,18 @@ pub fn nvm_word<B: Bus>(bus: &mut B, offset: u32) -> Result<u16, Refusal> {
     let at = valid_bank(bus, size)? * size + offset;
     let dword = read_flash_dword(bus, at & !1)?;
     Ok(if at % 2 == 0 { dword as u16 } else { (dword >> 16) as u16 })
+}
+
+/// What the ring flush needs from the program, which owns the rings
+/// and the PCI configuration space (Linux's `e1000_flush_desc_rings`).
+pub trait Rings {
+    /// PCI configuration word `PCICFG_DESC_RING_STATUS`.
+    fn hang_state(&mut self) -> u16;
+    /// Writes Linux's flush descriptor at index `at` of the transmit
+    /// ring - buffer the ring's own DMA address, lower word
+    /// `TXD_CMD_IFCS | FLUSH_LENGTH`, upper 0 - with a write barrier
+    /// after it; returns the next index (wrapping).
+    fn put_flush_descriptor(&mut self, at: u32) -> u32;
 }
 
 /// What the PHY's start found that Linux only warns about.
@@ -1075,6 +1102,62 @@ impl<B: Bus> Start<'_, B> {
         self.bus.write(mac::FCRTL, 0x5048 | mac::FCRTL_XONE);
         self.bus.write(mac::FCRTH, 0x5C20);
         Ok(())
+    }
+
+    /// Linux's `e1000e_reset` for the PCH2 and later at an MTU of 1500,
+    /// the parts that touch the card: PBA 26 KB for receive, the rings
+    /// flushed if the hardware asks (`e1000_flush_desc_rings`, the SPT
+    /// and later - every I219 here), `reset_mac`, DRV_LOAD (the ME told
+    /// the driver has the card: every LPT and later board has AMT with
+    /// CTRL_EXT's bit), WUC 0, `init_hw`, VET 0x8100. A failure of
+    /// `init_hw` is returned (Linux logs "Hardware Error" and goes on;
+    /// the program does the same with what it is told).
+    /// Not done: EEE advertisement (later, agreed), and powering the PHY
+    /// down when the interface is not up (the program starts it up).
+    pub fn reset(&mut self, rings: &mut impl Rings, address: [u8; 6]) -> Result<(), Refusal> {
+        self.bus.write(mac::PBA, 26);
+        self.flush_desc_rings(rings);
+        self.reset_mac()?;
+        let ctrl_ext = self.bus.read(mac::CTRL_EXT);
+        self.bus.write(mac::CTRL_EXT, ctrl_ext | mac::CTRL_EXT_DRV_LOAD);
+        self.bus.write(mac::WUC, 0);
+        let result = self.init_hw(address);
+        self.bus.write(mac::VET, 0x8100);
+        result
+    }
+
+    /// Linux's `e1000_flush_desc_rings`, with `e1000_flush_tx_ring` and
+    /// `e1000_flush_rx_ring`: on the SPT and later, a ring the hardware
+    /// says is hung is flushed before the reset, or the reset can hang.
+    fn flush_desc_rings(&mut self, rings: &mut impl Rings) {
+        let nvm11 = self.bus.read(mac::FEXTNVM11);
+        self.bus.write(mac::FEXTNVM11, nvm11 | mac::FEXTNVM11_DISABLE_MULR_FIX);
+        let tdlen = self.bus.read(crate::reg::TDLEN);
+        if rings.hang_state() & mac::FLUSH_DESC_REQUIRED == 0 || tdlen == 0 {
+            return;
+        }
+        // e1000_flush_tx_ring: one descriptor sent.
+        let tctl = self.bus.read(mac::TCTL);
+        self.bus.write(mac::TCTL, tctl | crate::reg::TCTL_EN);
+        let tdt = self.bus.read(crate::reg::TDT);
+        let next = rings.put_flush_descriptor(tdt);
+        self.bus.write(crate::reg::TDT, next);
+        delay(self.bus, 1);
+        if rings.hang_state() & mac::FLUSH_DESC_REQUIRED == 0 {
+            return;
+        }
+        // e1000_flush_rx_ring: receive off, the thresholds set (prefetch
+        // 31, host 1, counted in descriptors), receive on a moment, off.
+        let rctl = self.bus.read(mac::RCTL);
+        self.bus.write(mac::RCTL, rctl & !crate::reg::RCTL_EN);
+        flush(self.bus);
+        delay(self.bus, 1);
+        let rxdctl = (self.bus.read(mac::RXDCTL0) & 0xFFFF_C000) | 0x1F | (1 << 8) | mac::RXDCTL_THRESH_UNIT_DESC;
+        self.bus.write(mac::RXDCTL0, rxdctl);
+        self.bus.write(mac::RCTL, rctl | crate::reg::RCTL_EN);
+        flush(self.bus);
+        delay(self.bus, 1);
+        self.bus.write(mac::RCTL, rctl & !crate::reg::RCTL_EN);
     }
 
     /// Linux's `e1000_disable_ulp_lpt_lp`: the PHY out of Ultra Low Power.

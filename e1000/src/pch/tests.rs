@@ -620,3 +620,58 @@ fn the_hardware_is_set_up_as_linux_leaves_it_and_auto_negotiation_restarted() {
 fn sim_address(s: &mut Start<'_, Mdi>) {
     assert_eq!(s.init_hw([0x02, 0x12, 0x34, 0x56, 0x9A, 0xBC]), Ok(()));
 }
+
+/// The program's side of the ring flush, simulated: hung for `hung`
+/// more looks; the descriptors it was asked for.
+struct SimRings {
+    hung: u32,
+    put: Vec<u32>,
+}
+
+impl super::Rings for SimRings {
+    fn hang_state(&mut self) -> u16 {
+        if self.hung > 0 {
+            self.hung -= 1;
+            mac::FLUSH_DESC_REQUIRED
+        } else {
+            0
+        }
+    }
+    fn put_flush_descriptor(&mut self, at: u32) -> u32 {
+        self.put.push(at);
+        (at + 1) % 8
+    }
+}
+
+#[test]
+fn the_reset_flushes_a_hung_ring_first_then_resets_and_sets_up_the_card() {
+    // Not hung: no descriptor, the MULR fix still turned off.
+    let mut sim = lan();
+    let mut rings = SimRings { hung: 0, put: Vec::new() };
+    let mut s = Start { bus: &mut sim, pch: super::Pch::Cnp, phy: Phy::new(super::Pch::Cnp), notes: Notes::default(), i217: true };
+    assert_eq!(s.reset(&mut rings, [2, 0, 0, 0, 0, 1]), Ok(()));
+    assert!(rings.put.is_empty());
+    assert_ne!(sim.read(mac::FEXTNVM11) & mac::FEXTNVM11_DISABLE_MULR_FIX, 0);
+    assert_eq!(sim.read(mac::PBA), 26);
+    assert_ne!(sim.read(mac::CTRL_EXT) & mac::CTRL_EXT_DRV_LOAD, 0);
+    assert_eq!((sim.read(mac::WUC), sim.read(mac::VET)), (0, 0x8100));
+    assert_eq!(sim.pch.global_resets, 1);
+    // Hung, with a ring: one descriptor at the tail, the tail moved; hung
+    // still after it: the receive ring's thresholds set, receive left off.
+    let mut sim = lan();
+    sim.pch.registers.insert(crate::reg::TDLEN, 128);
+    sim.pch.registers.insert(crate::reg::TDT, 7);
+    let mut rings = SimRings { hung: 2, put: Vec::new() };
+    let mut s = Start { bus: &mut sim, pch: super::Pch::Cnp, phy: Phy::new(super::Pch::Cnp), notes: Notes::default(), i217: true };
+    s.flush_desc_rings(&mut rings);
+    assert_eq!(rings.put, vec![7]);
+    assert_eq!(sim.read(crate::reg::TDT), 0);
+    assert_eq!(sim.read(mac::RXDCTL0), 0x1F | (1 << 8) | mac::RXDCTL_THRESH_UNIT_DESC);
+    assert_eq!(sim.read(mac::RCTL) & crate::reg::RCTL_EN, 0);
+    // Hung but no ring (TDLEN 0, as after a reset): nothing sent.
+    let mut sim = lan();
+    let mut rings = SimRings { hung: 2, put: Vec::new() };
+    let mut s = Start { bus: &mut sim, pch: super::Pch::Cnp, phy: Phy::new(super::Pch::Cnp), notes: Notes::default(), i217: true };
+    s.flush_desc_rings(&mut rings);
+    assert!(rings.put.is_empty());
+}
