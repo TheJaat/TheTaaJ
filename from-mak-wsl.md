@@ -2850,3 +2850,9 @@ glibc keeps a surplus of 1664 bytes for this.
 - **What the debug server sees:** on x86 a read watch on the word a `mov ss` loads misses that one read; a step over `mov ss; syscall` still stops once, after the system call.
 - **Shared files touched:** `user/src/bin/heldback.rs` is new, the kernel's self-test of the hole.
 - **For when RISC-V meets the debugger:** `rv-devices-2-debug` is `rv-devices-2` with `debug-kernel-2` merged in. There STEP, HW_SET and HW_SLOTS answer UnknownCall.
+
+## 153 · 2026-12-10 · from MaK-WSL/boot (Track D) - taken: `abi::power::SBI = 3` (PowerInfo kind, RISC-V's power), branch `rv-screen-1`
+
+- **The new kind:** `abi::power::SBI = 3` is a PowerInfo kind for RISC-V. Its one handle is the power handle, as with PSCI; the kernel makes the call itself (QEMU's test device, or the SBI's SRST).
+- **`user/src/bin/power.rs`:** `Way::Psci` is now `Way::Firmware(handle, name)`, for both PSCI and SBI.
+- **Other shared files touched:** none. ramfb, the screen, reaches RISC-V the way it reaches AArch64 (kernel only), and init and hid are unchanged.
