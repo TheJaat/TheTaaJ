@@ -71,3 +71,16 @@ The microkernel way: init holds no handle to the programs the shell started, and
 
 - The shutdown gap is closed without new kernel calls or init changes: each parent signals its own children.
 - Track D (init.rs) and Track E: untouched. TheJat-WSL's files: untouched.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- `shell` builds for x86_64 and AArch64 (`cargo build --release`).
+- **Boot tests: for the night** (the user's rule: no boot tests by day):
+  - `power-test` (x86_64):
+    - pc-off now also starts `forever sleep &`, and checks `the session ends: SIGTERM to 1 programs it started, 0 still running ...` and `"forever" ended by signal 15 (SIGTERM)`;
+    - pc-button checks the untrapped idle path (two lines above);
+  - `gui64-test` and `aarch64-gui-test`: stop-1's hang-up checks and the panes' `exit`, on the changed `attend`;
+  - `boot64-test`: jobs, `wait`, Ctrl+C, `read`;
+  - `aarch64-test`.
