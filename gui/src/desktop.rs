@@ -81,6 +81,20 @@ pub const WINDOWS_MAX: usize = 32;
 pub const BORDER: u32 = 1;
 /// The title bar's height.
 pub const TITLE_HEIGHT: u32 = 22;
+
+/// How far a window's shadow reaches past its frame, right and down
+/// (K231). The display draws it; the desktop only knows its size, so
+/// that every change to a frame damages its shadow too - a window moved
+/// away leaves no shadow behind, a window raised casts it over the one
+/// it now lies above. Not part of the frame: the shadow takes no clicks
+/// and places nothing (cascading, snapping and maximising go by frames).
+pub const SHADOW: u32 = 8;
+
+/// A frame and its shadow: what changes on the screen when the frame
+/// does (`Window::outer`, for a frame no longer the window's).
+pub fn with_shadow(frame: Rect) -> Rect {
+    Rect::new(frame.x, frame.y, frame.width + SHADOW, frame.height + SHADOW)
+}
 /// The close box: a square, this wide, near the title bar's right end.
 pub const CLOSE_SIZE: u32 = 14;
 /// How much of a title bar must stay on the screen, across: a window
@@ -228,6 +242,12 @@ impl Window {
             self.content.width + 2 * BORDER,
             self.content.height + TITLE_HEIGHT + 2 * BORDER,
         )
+    }
+
+    /// The frame and its shadow (K231): what to draw again when the
+    /// frame appears, moves, goes or changes place in the stack.
+    pub fn outer(&self) -> Rect {
+        with_shadow(self.frame())
     }
 
     /// Not drawn and not under the pointer: minimised (K40), or on
@@ -599,7 +619,7 @@ impl Desktop {
         self.windows[self.count] = Some(window);
         self.count += 1;
         let mut response = Response::default();
-        response.damage.add(window.frame());
+        response.damage.add(window.outer());
         response.damage.add(self.task_bar());
         self.give_focus(id, &mut response);
         response
@@ -614,7 +634,7 @@ impl Desktop {
         self.windows.copy_within(index + 1..self.count, index);
         self.count -= 1;
         self.windows[self.count] = None;
-        response.damage.add(window.frame());
+        response.damage.add(window.outer());
         if self.drag.is_some_and(|drag| drag.id == id) {
             self.drag = None;
         }
@@ -786,9 +806,9 @@ impl Desktop {
         if (window.content.width, window.content.height) == (width, height) || width == 0 || height == 0 {
             return response;
         }
-        response.damage.add(window.frame());
+        response.damage.add(window.outer());
         window.content = Rect::new(window.content.x, window.content.y, width, height);
-        response.damage.add(window.frame());
+        response.damage.add(window.outer());
         response
     }
 
@@ -804,7 +824,7 @@ impl Desktop {
         }
         window.minimised = true;
         let frame = window.frame();
-        response.damage.add(frame);
+        response.damage.add(with_shadow(frame));
         response.damage.add(self.task_bar());
         response.minimised = Some(id);
         if self.drag.is_some_and(|drag| drag.id == id) {
@@ -827,7 +847,7 @@ impl Desktop {
             return response;
         }
         window.minimised = false;
-        response.damage.add(window.frame());
+        response.damage.add(window.outer());
         response.damage.add(self.task_bar());
         response.restored = Some(id);
         self.raise(id, &mut response);
@@ -1139,7 +1159,7 @@ impl Desktop {
         window.desk = to;
         window.away = to != current;
         let frame = window.frame();
-        response.damage.add(frame);
+        response.damage.add(with_shadow(frame));
         response.damage.add(self.task_bar());
         if self.drag.is_some_and(|drag| drag.id == id) {
             self.drag = None;
@@ -1168,7 +1188,7 @@ impl Desktop {
         self.windows.copy_within(index + 1..self.count, index);
         self.windows[self.count - 1] = window;
         if let Some(window) = window {
-            response.damage.add(window.frame());
+            response.damage.add(window.outer());
         }
     }
 
@@ -1207,8 +1227,8 @@ impl Desktop {
             return;
         }
         window.content = window.content.offset(dx, dy);
-        response.damage.add(frame);
-        response.damage.add(window.frame());
+        response.damage.add(with_shadow(frame));
+        response.damage.add(window.outer());
     }
 }
 
@@ -1452,8 +1472,10 @@ mod tests {
         assert_eq!(w.title_bar(), Rect::new(101, 51, 200, 22));
         assert_eq!(w.close_box(), Some(Rect::new(101 + 200 - 14 - 4, 55, 14, 14)));
         assert_eq!(w.title(), b"counter");
-        // Opening draws it, and gives it the focus.
-        assert_eq!(response.damage.rects()[0], w.frame());
+        // Opening draws it - its shadow too, 8 more right and down
+        // (K231) - and gives it the focus.
+        assert_eq!(w.outer(), Rect::new(100, 50, 210, 132));
+        assert_eq!(response.damage.rects()[0], w.outer());
         assert_eq!(response.focus, Some((None, id)));
         assert_eq!(d.focus(), Some(id));
         // The parts.
@@ -1521,7 +1543,7 @@ mod tests {
         assert_eq!(down.focus, Some((Some(front), back)));
         assert_eq!(d.stack().last().unwrap().id, back);
         // All of it drawn again (it is on top now), and both title bars.
-        assert!(down.damage.rects().contains(&d.window(back).unwrap().frame()));
+        assert!(down.damage.rects().contains(&d.window(back).unwrap().outer()));
         assert!(down.damage.rects().contains(&d.window(front).unwrap().title_bar()));
         // The release goes to it too.
         assert_eq!(up.deliver, Some((back, 120 - content.x, 200 - content.y, 0)));
@@ -1566,8 +1588,9 @@ mod tests {
         let r = d.pointer(310, 205, LEFT);
         let after = d.window(id).unwrap().frame();
         assert_eq!((after.x, after.y), (300, 200));
-        // Both where it was and where it is are drawn.
-        assert_eq!(r.damage.rects(), &[before, after]);
+        // Both where it was and where it is are drawn, each with its
+        // shadow (K231).
+        assert_eq!(r.damage.rects(), &[with_shadow(before), with_shadow(after)]);
         assert_eq!(r.moved, None);
         // Let go: the drag ends, and says where.
         let up = d.pointer(310, 205, 0);
@@ -1627,7 +1650,7 @@ mod tests {
         let r = d.close(a);
         assert_eq!(r.focus, None);
         // Where it was, and the task bar (K40), its button gone.
-        assert_eq!(r.damage.rects(), &[Rect::new(0, 100, 102, 124), d.task_bar()]);
+        assert_eq!(r.damage.rects(), &[Rect::new(0, 100, 102 + SHADOW, 124 + SHADOW), d.task_bar()]);
         // Closing the focused one: the one now on top gets it.
         let r = d.close(c);
         assert_eq!(r.focus, Some((None, b)));

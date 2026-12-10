@@ -71,7 +71,7 @@ use abi::rights::{READ, TRANSFER};
 use abi::FramebufferInfo;
 use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
-use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
+use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, SHADOW, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::glyphs::Glyphs;
 use gui::screen::Layout as Monitors;
 use gui::protocol::{Event, Notice, Open, Request};
@@ -2075,14 +2075,17 @@ impl Server {
         // notifications (K119, K126).
         let over = (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty());
-        let top = self.desktop.stack().rev().find(|window| !window.hidden() && !window.frame().clip(&area).is_empty()).copied().filter(|_| !over);
+        // By frame and shadow (K231): a window whose shadow alone falls
+        // in the area is the top one there too, and its content does
+        // not cover the area - so it is all drawn, the shadow with it.
+        let top = self.desktop.stack().rev().find(|window| !window.hidden() && !window.outer().clip(&area).is_empty()).copied().filter(|_| !over);
         let notice_rects: [Rect; NOTICES] = core::array::from_fn(|n| self.notice_rect(n));
         if self.trusted.active() {
             self.compose_trusted(area);
             return;
         }
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -2106,8 +2109,13 @@ impl Server {
                     }
                     for window in desktop.stack() {
                         // Put away (K40): not drawn.
-                        if window.hidden() || window.frame().clip(&area).is_empty() {
+                        if window.hidden() || window.outer().clip(&area).is_empty() {
                             continue;
+                        }
+                        // Its shadow first, over the windows below (K231);
+                        // none in high contrast, where nothing is shaded.
+                        if !*contrast {
+                            draw_shadow(&mut region, window.frame(), format, -area.x, -area.y);
                         }
                         draw_frame(&mut region, window, focus == Some(window.id), theme, -area.x, -area.y);
                         if let Some(image) = content_of(window.id) {
@@ -2161,6 +2169,53 @@ impl Server {
         // To the screen: as it is, or each pixel a square (K124).
         let back = self.back.image();
         self.screen.present(&back, area);
+    }
+}
+
+/// How dark a shadow is where it is darkest, of 255 (K231): a hint of
+/// depth on dark and light themes alike, never hiding what is under it.
+const SHADOW_DARKEST: u32 = 96;
+/// How far the shadow's core sits right of and below the frame; it then
+/// fades over the rest of `SHADOW` - light from above left, as the
+/// title bar's highlight and the buttons' edges already assume.
+const SHADOW_OFFSET: i32 = 3;
+
+/// Draws a window's shadow (K231) - the display's own, not the
+/// toolkit's: programs draw no frames, so none draws a shadow: the frame's shape moved right and
+/// down by `SHADOW_OFFSET`, its edge fading to nothing at `SHADOW` from
+/// the frame - only outside the frame, which is drawn over it next. A
+/// mix towards black, each pixel by its distance from the core (the
+/// square of it, so no square root: the fade is a little faster than a
+/// blur's, and as smooth to the eye). Within `desktop::with_shadow`
+/// (the desktop damages that much on every change to the frame).
+fn draw_shadow(surface: &mut Surface, frame: Rect, format: &Format, dx: i32, dy: i32) {
+    let f = frame.offset(dx, dy);
+    let s = SHADOW as i32;
+    let fade = s - SHADOW_OFFSET;
+    let (right, bottom) = (f.x + f.width as i32, f.y + f.height as i32);
+    let black = format.pixel(0, 0, 0);
+    // The core: the frame moved; its distance in x and in y.
+    let (core_x, core_y) = (f.x + SHADOW_OFFSET, f.y + SHADOW_OFFSET);
+    let away = |at: i32, start: i32, end: i32| if at < start { start - at } else if at >= end { at - end + 1 } else { 0 };
+    // Two bands, no pixel twice: right of the frame (the corner too),
+    // and under it.
+    let bands = [Rect::new(right, f.y, SHADOW, f.height + SHADOW), Rect::new(f.x, bottom, f.width, SHADOW)];
+    for band in bands {
+        let band = band.clip(&surface.bounds());
+        for y in band.y..band.y + band.height as i32 {
+            let ay = away(y, core_y, bottom + SHADOW_OFFSET);
+            for x in band.x..band.x + band.width as i32 {
+                let ax = away(x, core_x, right + SHADOW_OFFSET);
+                let d2 = ax * ax + ay * ay;
+                if d2 >= fade * fade {
+                    continue;
+                }
+                let alpha = SHADOW_DARKEST * (fade * fade - d2) as u32 / (fade * fade) as u32;
+                if let Some(under) = surface.get(x, y) {
+                    surface.put(x, y, format.mix(under, black, alpha as u8));
+                }
+            }
+        }
     }
 }
 

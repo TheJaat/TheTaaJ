@@ -1959,6 +1959,15 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 
 **A light theme** (desktop-4, K231): `Theme::light`, dark text on pale panels with the amber title bar kept, switched while running by `abi::display::THEME` (0 dark, 1 light) - from any window's `Request::Setting`, as the settings window sends the others. The display redraws its frames, panel and a pale desktop, and tells every window `Event::Light`, as it tells them `Contrast`. High contrast wins over both (`Theme::chosen`), and each program keeps both choices (`Looks`), so turning high contrast off goes back to whichever of light and dark was chosen. A host test holds every theme to WCAG's 4.5:1 for its text; it found the dark theme's unfocused title at 4.38:1, now 4.88:1.
 
+**Window shadows** (desktop-10, K231). Each window casts a soft shadow, right of and below its frame, over the windows and the desktop beneath it.
+- **The shape:** the frame's shape moved 3 pixels right and down, fading to nothing 8 pixels out (`SHADOW`).
+- **How it is drawn:** each pixel is mixed towards black by its distance from that core, at most 96 of 255. The fade uses the square of the distance, so no square root is taken.
+- **When it is drawn:** the display draws it while composing, just before the window's frame, so the window lies on it. There is none in high contrast.
+- **What it costs:** two bands of 8 pixels a window, only where a damaged rectangle reaches.
+- **Damage covers it.** The desktop damages `Window::outer()`, the frame and its shadow, wherever it damaged the frame: opening, moving, closing, minimising, raising. So a window dragged away leaves no shadow behind, and one raised casts its shadow over the window it now lies above.
+- **The composing shortcut** finds the top window by the same rectangle. A window whose shadow alone reaches a damaged rectangle never lets a lower window's content be copied there as if nothing lay over it.
+- **The shadow is not part of the frame:** it takes no clicks, and cascading, snapping and maximising place frames as before.
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |

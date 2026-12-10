@@ -18,7 +18,7 @@ use taaj::{eprintln, println};
 
 taaj::program!(main);
 
-use taaj::wav::{header, Format};
+use taaj::wav::header;
 
 /// Where the reading is.
 enum State {
