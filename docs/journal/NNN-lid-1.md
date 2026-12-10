@@ -50,10 +50,6 @@
 
 None found by day; the boot test is tonight's.
 
-## Testing note
-
-`thermal64-test` gains boot 6, about 70 s: the lid closes after about a minute, so `lid off` can be typed before it does.
-
 ## What is still missing
 
 - **Suspend (K18).** When S3 or s2idle exists, `Action::Suspend` calls it where the machine supports it (`_S3` in the DSDT, or s2idle). The default is already right for that.
@@ -61,3 +57,7 @@ None found by day; the boot test is tonight's.
 - **An outside screen.** Linux ignores a close while an external display is the only screen in use, and so should TheTaaJ. Knowing that is not easy today: the display service does not tell internal from external outputs (no EDID or connector type is read), and `power` cannot ask it. A follow-up, once the display knows its connectors.
 - **The setting is not kept** across a restart of `power` or the machine: see "The setting" above.
 - **Notify is not routed:** `power` reads the lids after every SCI rather than when the firmware notifies the lid. That works, at the cost of one `_LID` evaluation per SCI.
+
+## Testing note
+
+`thermal64-test` gains boot 6, about 70 s: the lid closes after about a minute, so `lid off` can be typed before it does.
