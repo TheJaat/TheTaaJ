@@ -125,6 +125,7 @@ fn nvm(kib: u32, bank: u32, address: [u8; 6]) -> Pch {
     words[1] = u16::from_le_bytes([address[2], address[3]]);
     words[2] = u16::from_le_bytes([address[4], address[5]]);
     words[0x13] = 0x8000 | 0x0123; // the signature: valid
+    words[NVM_COMPAT] = NVM_COMPAT_VALID_CSUM;
     words[0x3F] = NVM_SUM.wrapping_sub(words[..0x3F].iter().fold(0u16, |s, &w| s.wrapping_add(w)));
     let base = (bank * kib * 1024 / 2) as usize;
     for (i, w) in words.iter().enumerate() {
@@ -205,6 +206,15 @@ fn the_nvm_is_read_from_its_valid_bank_and_its_checksum_checked() {
     let mut pch = nvm(32, 0, MAC);
     pch.flash[0x10] ^= 1;
     assert!(matches!(read_nvm(&mut pch), Err(Refusal::Checksum(sum)) if sum != NVM_SUM));
+    // A wrong checksum in an image that says it never had one: the
+    // "valid bit" rule, named as such (Linux would write the NVM).
+    let mut pch = nvm(32, 0, MAC);
+    pch.flash[2 * NVM_COMPAT] &= !1;
+    assert!(matches!(read_nvm(&mut pch), Err(Refusal::ChecksumNeverMade(_))));
+    assert!(std::format!("{}", read_nvm(&mut pch).unwrap_err()).contains("rule \"valid bit\""));
+    // The three rules each say which they are.
+    assert!(std::format!("{}", Refusal::Checksum(1)).contains("rule \"checksum\""));
+    assert!(std::format!("{}", Refusal::NoValidBank).contains("rule \"no bank\""));
     // No valid bank: refused (Linux would try bank 0).
     let mut pch = nvm(32, 0, MAC);
     pch.flash[0x27] = 0x40;

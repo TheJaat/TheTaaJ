@@ -140,6 +140,10 @@ pub mod reg {
 pub const NVM_WORDS: usize = 0x40;
 /// What they add up to in a good image (NVM_SUM).
 pub const NVM_SUM: u16 = 0xBABA;
+/// The word whose bit 0 says the image's checksum was made (NVM_COMPAT,
+/// NVM_COMPAT_VALID_CSUM): clear in an OEM's image that never had one.
+pub const NVM_COMPAT: usize = 0x03;
+pub const NVM_COMPAT_VALID_CSUM: u16 = 0x0001;
 /// The word whose high byte says whether a bank is valid
 /// (E1000_ICH_NVM_SIG_WORD), and how (..._VALID_SIG_MASK, ..._SIG_VALUE).
 const NVM_SIG_WORD: u32 = 0x13;
@@ -179,6 +183,11 @@ pub enum Refusal {
     NoValidBank,
     /// The first 64 words do not add up to NVM_SUM: what they add up to.
     Checksum(u16),
+    /// As Checksum, in an image whose NVM_COMPAT says its checksum was
+    /// never made (an OEM's): what Linux, before the TGP, "fixes" by
+    /// writing the bit and a new checksum into the NVM. Never written
+    /// here: refused, and reported.
+    ChecksumNeverMade(u16),
 }
 
 impl core::fmt::Display for Refusal {
@@ -188,8 +197,9 @@ impl core::fmt::Display for Refusal {
             Refusal::FlashDescriptor => write!(f, "the flash descriptor is not valid: its NVM cannot be read - not driven"),
             Refusal::FlashBusy => write!(f, "the flash stayed busy - not driven"),
             Refusal::FlashError => write!(f, "reading its NVM from the flash failed - not driven"),
-            Refusal::NoValidBank => write!(f, "neither bank of its NVM is valid - not driven"),
-            Refusal::Checksum(sum) => write!(f, "its NVM's checksum is wrong ({sum:#06x}, not {NVM_SUM:#06x}) - not driven, and the NVM left as it is"),
+            Refusal::NoValidBank => write!(f, "NVM rule \"no bank\": neither bank's signature word (0x13) says valid - not driven"),
+            Refusal::Checksum(sum) => write!(f, "NVM rule \"checksum\": words 0-0x3f add up to {sum:#06x}, not {NVM_SUM:#06x} - not driven, the NVM left as it is"),
+            Refusal::ChecksumNeverMade(sum) => write!(f, "NVM rule \"valid bit\": NVM_COMPAT says the checksum was never made, and words 0-0x3f add up to {sum:#06x}, not {NVM_SUM:#06x}; Linux would write the NVM to fix that, this driver never does - not driven, please report it"),
         }
     }
 }
@@ -358,7 +368,9 @@ pub fn read_nvm<B: Bus>(bus: &mut B) -> Result<[u16; NVM_WORDS], Refusal> {
     }
     let sum = words.iter().fold(0u16, |sum, &word| sum.wrapping_add(word));
     if sum != NVM_SUM {
-        return Err(Refusal::Checksum(sum));
+        // Which rule: Linux's `e1000_validate_nvm_checksum_ich8lan` looks
+        // at the valid bit first; here it only names the refusal.
+        return Err(if words[NVM_COMPAT] & NVM_COMPAT_VALID_CSUM == 0 { Refusal::ChecksumNeverMade(sum) } else { Refusal::Checksum(sum) });
     }
     Ok(words)
 }
