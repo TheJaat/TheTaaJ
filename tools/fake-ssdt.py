@@ -244,6 +244,11 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
             # firmware allows only from the second state down (as on
             # battery).
             cpu += name("_PCT", pct()) + name("_PSS", pss_states()) + method("_PPC", 0, ret(integer(1)))
+            # cpu-notify-1: Method (NTFY, 1) { Notify (\_SB.CPX0, Arg0) }
+            # - what a firmware's GPE or _Qxx method does when the
+            # processor's _PPC (0x80) or _CST (0x81) changed; the host
+            # test runs it.
+            cpu += method("NTFY", 1, b"\x86" + namestring("\\_SB.CPX0") + ARG0)
         sb += device("CPX0", cpu)
     if device_power:
         # devpower-2: a PCI function's ACPI companion (_ADR 5.0) with
