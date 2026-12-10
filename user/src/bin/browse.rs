@@ -5,18 +5,25 @@
 //! directory is the site's root, so `/about/` from `/www/index.html` is
 //! `/www/about/index.html`, and nothing above the root can be named.
 //!
-//! Keys: the arrows, Page Up/Down, Home and End scroll; Tab moves to the
+//! Keys: Up, Down, Page Up/Down, Home and End scroll; Tab moves to the
 //! next link (Shift+Tab is not read yet: the toolkit's key reader has no
-//! back-tab); Enter follows it; Backspace goes back. A click on a link
+//! back-tab); Enter follows it; Backspace or Left goes back, Right
+//! forward again (browse-2: Alt is not read either). A click on a link
 //! follows it; the wheel scrolls. A link off the machine (`https:`)
 //! is not followed: fetching waits for K228's HTTP from the network
 //! service (`tlsget` fetches; a page's fetcher is that, behind a
 //! channel the browser is handed - docs/browser.md).
 //!
+//! Style and pictures (browse-2): the page's linked style sheets (read
+//! from the site, as its links are) and its own `<style>`s and `style`
+//! attributes, in the `html` crate's CSS subset; its pictures, PNG and
+//! JPEG, read and decoded here (the `image` crate), at most PICTURES_MAX
+//! a page, each at most PICTURE_MAX bytes, set at their size and drawn
+//! fitted to it. A picture that cannot be read shows its `alt` text.
+//!
 //! What a browser process may reach is what this one has: its window
-//! and a read-only view of the files. No CSS, scripts or pictures yet
-//! (an image shows its alternative text): NetSurf's engine, ported, is
-//! the step after this one.
+//! and a read-only view of the files. No scripts: NetSurf's engine,
+//! ported, is the step after this one.
 
 #![no_std]
 #![no_main]
@@ -31,8 +38,11 @@ use gfx::Rect;
 use gui::protocol::Event;
 use gui::text::{Key, Keys};
 use gui::toolkit::{Theme, GLYPH_WIDTH, TEXT_SCALE};
-use html::layout::{line_height, Ink, BODY};
-use html::{layout, resolve, Document, Item, Layout};
+use alloc::collections::BTreeMap;
+use html::css::Sheet;
+use html::layout::{layout_with, line_height, Ink, BODY};
+use html::{resolve, Document, Item, Layout};
+use image::{Limits, Picture};
 use taaj::eprintln;
 use taaj::files::Files;
 use taaj::window::{Window, MESSAGE};
@@ -43,6 +53,9 @@ const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
 /// The largest page read.
 const PAGE_MAX: usize = 1 << 20;
+/// The most pictures read for one page, and the largest file of one.
+const PICTURES_MAX: usize = 16;
+const PICTURE_MAX: usize = 2 << 20;
 
 macro_rules! log {
     ($($arg:tt)*) => {{
@@ -75,16 +88,26 @@ struct Browser {
     /// The link chosen by Tab, if any.
     chosen: Option<usize>,
     back: Vec<String>,
+    /// Pages gone back from, for Right (browse-2); emptied by a link
+    /// followed, as a browser's is.
+    forward: Vec<String>,
     glyphs: Option<gui::glyphs::Glyphs>,
+    /// The page's style: its linked sheets, then its own.
+    sheet: Sheet,
+    /// Its pictures, by `src` as written, decoded.
+    pictures: BTreeMap<String, Picture>,
+    /// Each `Item::Image` of the layout fitted to its size, by the
+    /// item's index.
+    fitted: BTreeMap<usize, Picture>,
 }
 
 impl Browser {
-    fn read(files: &Files, path: &str) -> Result<String, &'static str> {
+    fn bytes(files: &Files, path: &str, most: usize) -> Result<Vec<u8>, &'static str> {
         let mut bytes = Vec::new();
         let mut big = false;
         files
             .read(path, |piece| {
-                if bytes.len() + piece.len() > PAGE_MAX {
+                if bytes.len() + piece.len() > most {
                     big = true;
                 } else {
                     bytes.extend_from_slice(piece);
@@ -92,8 +115,13 @@ impl Browser {
             })
             .map_err(|e| e.describe())?;
         if big {
-            return Err("more than a megabyte");
+            return Err("too big");
         }
+        Ok(bytes)
+    }
+
+    fn read(files: &Files, path: &str) -> Result<String, &'static str> {
+        let bytes = Self::bytes(files, path, PAGE_MAX).map_err(|why| if why == "too big" { "more than a megabyte" } else { why })?;
         // Not UTF-8: each byte as Latin-1, as browsers read a page with
         // no charset that is not.
         Ok(match String::from_utf8(bytes) {
@@ -116,6 +144,8 @@ impl Browser {
         self.document = Document::parse(&text);
         let parsed = taaj::monotonic_ns();
         self.page = String::from(path);
+        self.style_and_pictures();
+        let styled = taaj::monotonic_ns();
         self.relayout();
         let laid = taaj::monotonic_ns();
         self.scroll = 0;
@@ -124,7 +154,7 @@ impl Browser {
         self.window.set_title(title.as_bytes());
         self.draw();
         log!(
-            "{path}: \"{title}\", {} bytes, {} nodes, {} words, {} links, {} pixels tall at {}; read {} us, parsed {} us, laid out {} us, drawn {} us",
+            "{path}: \"{title}\", {} bytes, {} nodes, {} words, {} links, {} pixels tall at {}; read {} us, parsed {} us, styled {} us, laid out {} us, drawn {} us",
             text.len(),
             self.document.nodes.len(),
             self.layout.words,
@@ -133,14 +163,66 @@ impl Browser {
             self.window.width(),
             (read - start) / 1000,
             (parsed - read) / 1000,
-            (laid - parsed) / 1000,
+            (styled - parsed) / 1000,
+            (laid - styled) / 1000,
             (taaj::monotonic_ns() - laid) / 1000
         );
         true
     }
 
+    /// The page's style sheets and pictures, read from the site as its
+    /// links are (`resolve`): nothing off the machine, nothing above the
+    /// site's root.
+    fn style_and_pictures(&mut self) {
+        self.sheet = Sheet::default();
+        let mut linked = 0;
+        for href in Sheet::linked(&self.document) {
+            let Some(path) = resolve(&self.root, &self.page, &href) else { continue };
+            match Self::read(&self.files, &path) {
+                Ok(text) => {
+                    self.sheet.add(&text);
+                    linked += 1;
+                }
+                Err(why) => log!("style sheet {path}: {why}"),
+            }
+        }
+        self.sheet.add_styles(&self.document);
+        self.pictures.clear();
+        let sources: Vec<String> = (0..self.document.nodes.len()).filter(|&id| self.document.name(id) == Some("img")).filter_map(|id| self.document.attribute(id, "src").map(String::from)).collect();
+        for src in sources {
+            if self.pictures.contains_key(&src) {
+                continue;
+            }
+            if self.pictures.len() == PICTURES_MAX {
+                log!("more than {PICTURES_MAX} pictures: the rest show their alt text");
+                break;
+            }
+            let Some(path) = resolve(&self.root, &self.page, &src) else { continue };
+            let limits = Limits { side: 4096, pixels: 4096 * 4096 };
+            match Self::bytes(&self.files, &path, PICTURE_MAX).and_then(|bytes| image::decode(&bytes, limits).map_err(|_| "not a picture it can read")) {
+                Ok(picture) => {
+                    log!("picture {path}: {}x{}", picture.width, picture.height);
+                    self.pictures.insert(src, picture);
+                }
+                Err(why) => log!("picture {path}: {why}"),
+            }
+        }
+        log!("{}: {} style sheet(s) linked, {} CSS rules in all, {} picture(s)", self.page, linked, self.sheet.len(), self.pictures.len());
+    }
+
     fn relayout(&mut self) {
-        self.layout = layout(&self.document, self.window.width(), &measure);
+        let pictures = &self.pictures;
+        let size = |src: &str| pictures.get(src).map(|p| (p.width, p.height));
+        self.layout = layout_with(&self.document, self.window.width(), &measure, &size, &self.sheet);
+        // Each picture fitted to its place once, not at every draw.
+        self.fitted.clear();
+        for (n, item) in self.layout.items.iter().enumerate() {
+            if let Item::Image { src, width, height, .. } = item {
+                if let Some(picture) = self.pictures.get(src.as_str()) {
+                    self.fitted.insert(n, picture.fitted(*width, *height));
+                }
+            }
+        }
     }
 
     fn colour(&self, ink: Ink) -> u32 {
@@ -162,35 +244,57 @@ impl Browser {
         let scroll = self.scroll;
         // The chosen link's boxes, under its text.
         let chosen: Vec<(i32, i32, u32, u32)> = self.chosen.map(|n| self.layout.links[n].boxes.clone()).unwrap_or_default();
-        let items: Vec<(Item, u32)> = self.layout.items.iter().filter(|item| {
-            let y = match item {
-                Item::Text { y, .. } | Item::Rule { y, .. } => *y - scroll,
+        // What shows: anything that reaches into the window.
+        let items: Vec<(usize, Item, u32)> = self.layout.items.iter().enumerate().filter(|(_, item)| {
+            let (top, tall) = match item {
+                Item::Text { y, .. } | Item::Rule { y, .. } => (*y, 64),
+                Item::Box { y, height, .. } | Item::Image { y, height, .. } => (*y, *height as i32),
             };
-            y > -64 && y < height as i32
-        }).map(|item| {
-            let ink = if let Item::Text { ink, .. } = item { *ink } else { Ink::Link };
-            (item.clone(), self.colour(ink))
+            top - scroll + tall > 0 && top - scroll < height as i32
+        }).map(|(n, item)| {
+            // The page's CSS colour over the ink's.
+            let colour = match item {
+                Item::Text { color: Some(rgb), .. } | Item::Box { color: rgb, .. } => format.pixel((rgb >> 16) as u8, (rgb >> 8) as u8, *rgb as u8),
+                Item::Text { ink, .. } => self.colour(*ink),
+                _ => self.colour(Ink::Link),
+            };
+            (n, item.clone(), colour)
         }).collect();
         let mut glyphs = self.glyphs.take();
         let mut surface = self.window.surface();
         surface.fill(bounds, panel);
+        // Backgrounds first, then the chosen link's, then the rest.
+        for (_, item, colour) in &items {
+            if let Item::Box { x, y, width, height, .. } = item {
+                surface.fill(Rect::new(*x, *y - scroll, *width, *height), *colour);
+            }
+        }
         for (x, y, w, h) in chosen {
             surface.fill(Rect::new(x - 2, y - scroll - 1, w + 4, h + 2), chosen_colour);
         }
-        for (item, colour) in items {
+        for (n, item, colour) in items {
             match item {
-                Item::Text { x, y, text, scale, .. } => {
-                    if text.is_ascii() {
-                        surface.text(x, y - scroll + scale as i32, text.as_bytes(), scale, colour);
-                    } else {
-                        let cells = text.chars().count();
-                        gui::widgets::text_line(&mut surface, x, y - scroll + TEXT_SCALE as i32, &text, cells, colour, &mut glyphs, &format);
+                Item::Text { x, y, text, scale, bold, .. } => {
+                    // Bold: drawn again a pixel to the right.
+                    for dx in 0..=i32::from(bold) {
+                        if text.is_ascii() {
+                            surface.text(x + dx, y - scroll + scale as i32, text.as_bytes(), scale, colour);
+                        } else {
+                            let cells = text.chars().count();
+                            gui::widgets::text_line(&mut surface, x + dx, y - scroll + TEXT_SCALE as i32, &text, cells, colour, &mut glyphs, &format);
+                        }
                     }
                 }
                 Item::Rule { x, y, width } => {
                     // A link's underline, or a rule: in the link's colour.
                     surface.fill(Rect::new(x, y - scroll, width, 1), colour);
                 }
+                Item::Image { x, y, .. } => {
+                    if let Some(picture) = self.fitted.get(&n) {
+                        taaj::app::draw_picture(&mut surface, &format, x, y - scroll, picture, panel);
+                    }
+                }
+                Item::Box { .. } => {}
             }
         }
         self.glyphs = glyphs;
@@ -231,6 +335,7 @@ impl Browser {
                 log!("following {href} to {path}");
                 if self.open(&path) {
                     self.back.push(from);
+                    self.forward.clear();
                 }
             }
             None => log!("{href} is off this machine: fetching waits for the network service's HTTP (K228)"),
@@ -267,7 +372,23 @@ fn main() -> i64 {
     let files = files.moved_to("/");
     let empty = Document::parse("");
     let layout = html::layout(&empty, WIDTH, &measure);
-    let mut browser = Browser { window, theme, files, root, page: String::new(), document: empty, layout, scroll: 0, chosen: None, back: Vec::new(), glyphs };
+    let mut browser = Browser {
+        window,
+        theme,
+        files,
+        root,
+        page: String::new(),
+        document: empty,
+        layout,
+        scroll: 0,
+        chosen: None,
+        back: Vec::new(),
+        forward: Vec::new(),
+        glyphs,
+        sheet: Sheet::default(),
+        pictures: BTreeMap::new(),
+        fitted: BTreeMap::new(),
+    };
     log!("window {} open, {}x{}; the site's root is {}", browser.window.id(), WIDTH, HEIGHT, if browser.root.is_empty() { "/" } else { &browser.root });
     if !browser.open(&path) {
         return 1;
@@ -301,10 +422,22 @@ fn main() -> i64 {
                                 browser.follow(n);
                             }
                         }
-                        Some(Key::Backspace) => {
+                        Some(Key::Backspace | Key::Left) => {
                             if let Some(back) = browser.back.pop() {
                                 log!("back to {back}");
-                                browser.open(&back);
+                                let from = browser.page.clone();
+                                if browser.open(&back) {
+                                    browser.forward.push(from);
+                                }
+                            }
+                        }
+                        Some(Key::Right) => {
+                            if let Some(on) = browser.forward.pop() {
+                                log!("forward to {on}");
+                                let from = browser.page.clone();
+                                if browser.open(&on) {
+                                    browser.back.push(from);
+                                }
                             }
                         }
                         Some(Key::Char('q')) => {
@@ -341,3 +474,4 @@ fn main() -> i64 {
         }
     }
 }
+

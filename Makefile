@@ -695,9 +695,9 @@ DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever give
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
 SITE_DIR     = user/www
-SITE_FILES   = index.html style.css about/index.html
+SITE_FILES   = index.html style.css about/index.html look/index.html look/look.css look/tile.png look/photo.jpg
 define put-site
-	@$(TFSTOOL_RS) mkdir $(1) www > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(1) www/about > /dev/null 2>&1; true
+	@$(TFSTOOL_RS) mkdir $(1) www > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(1) www/about > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(1) www/look > /dev/null 2>&1; true
 	@for file in $(SITE_FILES); do \
 	    $(TFSTOOL_RS) rm $(1) www/$$file > /dev/null 2>&1; \
 	    $(TFSTOOL_RS) put $(1) www/$$file $(SITE_DIR)/$$file > /dev/null || exit 1; \

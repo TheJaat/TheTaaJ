@@ -107,7 +107,7 @@ TheTaaJ's capabilities make its sandbox the ordinary case, not an add-on:
 
 ## Before the port: TheTaaJ's own reader (browse-1)
 
-`html` and `browse` (2026-12-09) read HTML and lay it out with no CSS: the system's own pages (the site, help) need no 300k-line engine, and the port's layout can be compared with a known one. They do not replace step 1: a page with style sheets is NetSurf's.
+`html` and `browse` (2026-12-09) read HTML and lay it out: the system's own pages (the site, help) need no 300k-line engine, and the port's layout can be compared with a known one. browse-2 added a CSS subset - type, class, id and descendant selectors; colour, background, font size and weight, margins and padding, display and width - and PNG and JPEG pictures through the `image` crate, with back and forward (docs/journal, browse-2). They do not replace step 1: floats, positioning, flex, custom properties and the rest of CSS are NetSurf's.
 
 ## Order of work (each its own branch, documented as ever)
 

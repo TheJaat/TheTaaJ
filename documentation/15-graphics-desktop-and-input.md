@@ -2631,7 +2631,7 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 
 ## Web pages, in brief
 
-`html` (browse-1, K235) reads HTML as the standard's tokenizer and tree builder do for the common cases, and lays it out in blocks and lines at a width with a browser's default style; `browse FILE.html` shows a local page in a window, follows links inside its site (keys or clicks) and goes back. No CSS, scripts or pictures yet, and no HTTP until the network service has it (K228); the browser itself is NetSurf's engine, ported ([docs/browser.md](../docs/browser.md)). Read more: [NNN HTML read and laid out](../docs/journal/NNN-browse-1.md).
+`html` (browse-1, K235) reads HTML as the standard's tokenizer and tree builder do for the common cases, and lays it out in blocks and lines at a width with a browser's default style; `browse FILE.html` shows a local page in a window, follows links inside its site (keys or clicks) and goes back. No scripts yet (browse-1 had no CSS or pictures either), and no HTTP until the network service has it (K228); the browser itself is NetSurf's engine, ported ([docs/browser.md](../docs/browser.md)). browse-2 adds the page's own style - its linked sheets and `<style>`s in a CSS subset (type, class, id and descendant selectors; colour, background, font size and weight, margin, padding, display, width), the cascade's specificity and order - and its PNG and JPEG pictures, set inline at their size; Left and Right go back and forward. Read more: [NNN HTML read and laid out](../docs/journal/NNN-browse-1.md), [NNN a CSS subset and pictures](../docs/journal/NNN-browse-2.md).
 
 ## A clock and a calendar, in brief
 
@@ -2685,6 +2685,7 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - **Pointer acceleration**: fast mouse motion moved further than its counts.
 - **ramfb**: QEMU's simplest screen: RAM shown as pixels.
 - **Rasterising**: turning a glyph's outline into pixels at a size.
+- **Cascade (CSS)**: how the rules that match an element are ordered: the more specific selector wins (ids, then classes, then types), then the later; an element's own `style` over all.
 - **Grid (widget)**: cells of text in rows and columns, one selected; the arrows move between them.
 - **Stopwatch and timer**: a stopwatch counts up while it runs, adding up its runs; a timer counts down from a length and is done once, when nothing is left.
 - **Scanout**: one of a GPU's display outputs, showing a rectangle of a resource.

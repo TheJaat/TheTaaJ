@@ -1,0 +1,4 @@
+/* The look page's linked sheet (browse-2): read before the page's own. */
+body { color: #202020 }
+.banner { background: #1e5a3c; color: white; padding: 12px; margin: 0 0 8px 0 }
+.banner h1 { font-size: 24px; margin: 0 }

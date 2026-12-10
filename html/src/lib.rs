@@ -2,8 +2,9 @@
 //! `browse` program shows a local page with. `token` reads the text into
 //! tags and text, `dom` builds the tree as the HTML standard does for
 //! the common cases, `layout` sets it in blocks and lines at a width.
-//! No CSS, no scripts, no pictures yet: docs/browser.md says where each
-//! comes from - NetSurf's engine, ported, is the step after this, and
+//! `css` (browse-2) reads a CSS subset and gives each element its
+//! style; pictures are sized by the caller. No scripts: docs/browser.md
+//! says where the rest comes from - NetSurf's engine, ported, is the step after this, and
 //! this crate stays as the system's own small reader (its help pages,
 //! the tests) and as the measure a port is compared against.
 //! No machine in it: tested on the host with the site's own pages.
@@ -12,12 +13,13 @@
 
 extern crate alloc;
 
+pub mod css;
 pub mod dom;
 pub mod layout;
 pub mod token;
 
 pub use dom::Document;
-pub use layout::{layout, Item, Layout, Link};
+pub use layout::{layout, layout_with, Item, Layout, Link};
 
 /// Where a link goes from a page: `href` against the page's path
 /// (`/www/about/index.html`), within a site whose root is `root`
