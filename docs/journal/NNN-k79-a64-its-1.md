@@ -26,6 +26,7 @@ The instruction was to stop at a clean step if it grew past one evening. It didn
   - **`lpis_on(redistributor, properties)`:** sets up any redistributor. All of them share the one configuration table, and each gets a 64 KiB pending table of its own. It refuses a redistributor without LPIs, or one whose LPIs are already on.
   - **`init_its`** uses it for the boot CPU, and maps collection 0 through the new `Its::map_collection`. That function names the redistributor by address or by processor number, as GITS_TYPER.PTA says, then sends a SYNC.
   - **`its_cpu_up(cpu)`,** from each CPU's `init_here` (version 3): that CPU's LPI tables, and its collection mapped. A failure is said (`[irq] ITS: CPU n takes no LPIs (...)`), and that CPU's events go to the boot CPU.
+  - **CPUs past the 16th** (the coordinator's add) get no collection. That is said once, at the first of them: `[irq] ITS: CPU 16 and those after it have no collection (only 16 are kept): messages homed on them go to the boot CPU`. A 32-CPU machine doesn't quietly pile everything on CPU 0.
   - **`Its::map(device, home)`:** the event's MAPTI names `collection_for(home)`. The event's home and its current collection are kept per device. INV and SYNC go to that collection's redistributor.
   - **`Its::rehome()`:** every event not in the collection it should be in now is moved by `move_sequence`. It is called by `cpu_back`, `cpu_leaving`, `before_suspend` and `after_resume`, after the shared interrupts have moved.
   - **`disable_lpi`** sends INVALL and SYNC to every mapped collection: the LPI may be in any of them.
@@ -56,4 +57,5 @@ None found in this step.
 
 - On a GICv3 (`aarch64-its-test`, `build/aarch64/pci-its.log.nvme`, or as the Makefile names it), each MSI-X entry's line says `[irq] message interrupt 8192 (ITS), entry 0: raised on CPU 0`, then 8193 on CPU 1, and so on.
 - `[irq] ITS: CPU n takes no LPIs (why)` means that CPU's redistributor or collection couldn't be set up. Its devices' messages still work, on the boot CPU.
+- `[irq] ITS: CPU 16 and those after it have no collection ...`, once, on a machine of more than 16 CPUs: their MSI-X entries' messages go to the boot CPU. That is expected, not a fault. Raise `its::COLLECTIONS` (at most 32) if it matters.
 - `[irq] ITS: events not moved: (why)` means the ITS refused a MOVI or SYNC when a CPU left or came back.
