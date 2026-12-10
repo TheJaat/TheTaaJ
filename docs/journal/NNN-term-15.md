@@ -68,7 +68,7 @@ None found.
 
 ## For the coordinator
 
-- Merge after `term-14` (and so after `term-13`, which waits for TheJat-WSL's yes on settingsd's write: mailbox 88). TheKernel's commit (gui-test) first.
+- Merge after `term-14` (and so after `term-13`: TheJat-WSL's yes, mailbox 18). TheKernel's commit (gui-test) first.
 
 ## Testing note
 

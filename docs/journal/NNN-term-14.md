@@ -75,7 +75,7 @@ Seen, not mine (`libc/src/sh.rs`, TheJat-WSL's): sh-1's `printf` makes a charact
 
 ## For the coordinator
 
-- Merge after `term-13` (which waits for TheJat-WSL's yes on settingsd). TheKernel's commit (languages-test) first.
+- Merge after `term-13` (TheJat-WSL's yes to its settingsd change: mailbox 18). TheKernel's commit (languages-test) first.
 
 ## Testing note
 
