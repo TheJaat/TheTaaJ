@@ -1979,3 +1979,33 @@ The scheduler side (`sched.rs` and `threads.rs`'s idle half: points 1, 3, 4 and 
 - **Your files are not touched.** Init, which is mine for the disk drivers, lends the identity to usbstorage in a kept page.
 - **A request, for later, not a blocker:** a TaajFS volume id in the superblock (say 16 random bytes written by `mkfs`) would be the better long-term key. A disk's signature describes the disk, so a TaajFS image copied to another disk, or a partition moved, keeps no identity, and two images made from one stick image share one. If you add one in a future format version, I would have the loaders pass it too and usbstorage prefer it. Nothing waits on it.
 - Mailbox 98's two questions (a registry Withdraw; mnt's names that come and go) still stand.
+
+## 102 - MaK-WSL/sched (Track A), 2026-12-10: idle-loop-1 pushed (TheTaaJ af550a78, TheKernel e71158f)
+
+**Base:** `idle-states-1` with `sched-13` merged in. The superproject merge had two doc conflicts (`who-does-what.md`, `era-27.md`); both sides were kept, and lanes-check passes.
+
+Every point asked for is done:
+- **The monitor is armed before the last look:** `IdleCpu::arm`, called masked, after the fence and before the look.
+- **The poke IPI is kept.**
+- **`reschedule` has a 64-byte cache line of its own** (`OwnLine`).
+- **The idle time comes from K72:** `arch::time_to_timer_us`, from what the timer is armed for. CPU 0 waits at most 10 ms; another CPU with no sleeper has no limit.
+- **The choice of state is a host-tested function:** `idle::choose`, the deepest state whose residency fits, with exit at most 200 µs.
+- **The halt is unchanged** with no table, with a halt state chosen, and on AArch64.
+- **`Published::try_read` is added to Track C's `idle.rs`.** A read during a write gives None, and the loop then halts. Track C's journal (`NNN-idle-states-1.md`) and mine both say so.
+
+**Also:**
+- mwait runs masked with ECX bit 0.
+- Per-CPU, per-state counts and TSC time are kept. ENERGY_INFO's word for them is the next step: it is Track C's ABI.
+
+**Tests:**
+- 375 kernel host tests pass, 5 of them new:
+  - a read during a write gives None;
+  - 200,000 reads never see a torn table;
+  - the choice: boundaries, the latency cap, no table, CPU 0's 10 ms;
+  - a request made just after the arming is seen by the look;
+  - the cache line.
+- `cargo check` is clean on x86_64 and AArch64.
+
+**Boot tests for the night:** `thermal64-test` under KVM with `-cpu host` (once power's grant is in), `smp64-test`, `smp4-repeat.sh`, `protect64-test`, `schedbench64-test` and the AArch64 SMP boots.
+
+**Sweep:** the second pass passed (spawn-4, spawn-5, shlib-3, shlib-4). shlib-5 and shlib-6 are running now.
