@@ -6,7 +6,10 @@
 //! runs until its window is closed, or `gldemo [scene] FRAMES` draws
 //! that many and ends, saying how long a frame took - the numbers in
 //! K230's journal entries. All of it on the CPU; the GPU's path is
-//! docs/gl.md. One program for both, not two: the second would carry
+//! docs/gl.md. `gldemo text [ROUNDS]` (hardfloat-1) opens no window: it
+//! rasterises TrueType glyphs (ttf, as the desktop draws text) and says
+//! how long a glyph took - floating point, as the 3-D is, so the two
+//! measure what hard float changed. One program for all three, not three: the second would carry
 //! the same `gl` again on every disk (APP_PROGRAMS).
 
 #![no_std]
@@ -90,8 +93,35 @@ impl Demo {
     }
 }
 
+/// The cost of a glyph: the 27 Hebrew letters of the embedded DejaVu
+/// Sans (the font has no Latin; any outlines measure the rasteriser) at
+/// 9 to 14 pixels, the desktop's way (`Render::DEFAULT`: hinted,
+/// darkened), `rounds` times; the best round, the least disturbed.
+fn text(rounds: u64) -> i64 {
+    let Some(font) = ttf::Font::parse(ttf::embedded::SANS) else {
+        log!("text: the embedded font did not parse");
+        return 1;
+    };
+    let glyphs: alloc::vec::Vec<u16> = ('\u{5D0}'..='\u{5EA}').filter_map(|c| font.glyph(c)).collect();
+    let (mut best, mut pixels) = (u64::MAX, 0usize);
+    for _ in 0..rounds.max(1) {
+        let start = taaj::monotonic_ns();
+        for size in 9..=14 {
+            for &glyph in &glyphs {
+                pixels += ttf::rasterise_with(&font, glyph, size, ttf::Render::DEFAULT).map_or(0, |g| g.coverage.len());
+            }
+        }
+        best = best.min((taaj::monotonic_ns() - start) / (6 * glyphs.len() as u64).max(1));
+    }
+    log!("text: {} glyphs at 9-14 px, {} rounds: {best} ns a glyph ({pixels} pixels)", glyphs.len() * 6, rounds.max(1));
+    0
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
+    if arguments.first().is_some_and(|a| a.as_str() == "text") {
+        return text(arguments.get(1).and_then(|n| n.parse().ok()).unwrap_or(20));
+    }
     let scene = arguments.first().is_some_and(|a| a.as_str() == "scene");
     let frames: Option<u64> = arguments.get(usize::from(scene)).and_then(|n| n.parse().ok());
     let mut window = match Window::open(b"gldemo", WIDTH, HEIGHT) {

@@ -222,6 +222,7 @@ dependencies = [
  "syslog",
  "taajfs",
  "tls",
+ "ttf",
  "usb",
  "virtio",
 ]

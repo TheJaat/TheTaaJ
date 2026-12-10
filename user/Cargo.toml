@@ -29,6 +29,8 @@ console = { path = "../console" }
 speech = { path = "../speech" }
 # The software rasteriser (K230), for gldemo.
 gl = { path = "../gl" }
+# hardfloat-1: gldemo text times TrueType glyphs (soft float against hard).
+ttf = { path = "../ttf" }
 # HTML read and laid out (K235), for browse.
 html = { path = "../html" }
 script = { path = "../script" }
