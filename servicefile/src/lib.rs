@@ -46,6 +46,9 @@
 //!   is done before it is stopped at shutdown (K149).
 //! - `stop never`: left running at shutdown (the service that switches
 //!   the power off).
+//! - `stop after SECONDS`: when it is stopped, the time it has between
+//!   SIGTERM and SIGKILL to save what it holds (stop-1); 0 to 30, 3 if
+//!   not said. 0 is SIGKILL at once.
 //!
 //! `grant`, `serves`, `watch` and `finish` may end with `if FACT` or
 //! `unless FACT`: the line counts only then.
@@ -224,7 +227,15 @@ pub struct Service<'a> {
     pub finish: Vec<FinishStep<'a>>,
     /// Left running at shutdown.
     pub stays: bool,
+    /// Seconds between SIGTERM and SIGKILL when it is stopped (stop-1).
+    pub stop_grace: u64,
 }
+
+/// `stop after`'s default: time to save a file or two, short enough that
+/// a shutdown that waits on a service that ignores SIGTERM is not long.
+pub const STOP_GRACE_DEFAULT: u64 = 3;
+/// `stop after`'s most.
+pub const STOP_GRACE_MAX: u64 = 30;
 
 impl<'a> Service<'a> {
     /// Whether it runs, given what holds.
@@ -341,6 +352,7 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
         restart_window: 30,
         finish: Vec::new(),
         stays: false,
+        stop_grace: STOP_GRACE_DEFAULT,
     };
     let mut program = false;
     for (line, words) in lines(text) {
@@ -410,7 +422,14 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
             }
             "stop" => match words[..] {
                 [_, "never"] => service.stays = true,
-                _ => return Err(fail("stop never")),
+                [_, "after", seconds] => {
+                    let seconds = number(seconds).map_err(fail)?;
+                    if seconds > STOP_GRACE_MAX {
+                        return Err(fail("stop after: 0 to 30 seconds"));
+                    }
+                    service.stop_grace = seconds;
+                }
+                _ => return Err(fail("stop never, or stop after SECONDS")),
             },
             _ => return Err(fail("not a line a service file has")),
         }
