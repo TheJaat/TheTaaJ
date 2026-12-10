@@ -24,7 +24,8 @@ TheKernel:
   - the fault words for reasons 0x20 to 0x27, and `Fault.interrupt`, the entry index (FI 63:48).
   - `iommu-3` moved `Access`, `Tables`, `map_page` and `leaf` to `iotables`; they are not brought back.
 - `pci.rs` (host-tested, from `vtd-ir-1`): `interrupt_source`, the walk up through the bridges - Express ports pass the function's own id; a PCIe-to-PCI bridge makes the alias (secondary bus, 00.0), the outermost alias winning as in Linux's `pci_for_each_dma_alias`; a reverse or conventional bridge lends its own id; `Err` with the reason when it cannot decide (a bus no bridge leads to, a bridge of a kind it does not know, a loop).
-- `iommu/intel.rs` - new here, the per-unit part:
+- `vtd.rs`'s new `remap` module (host-tested), the per-unit decisions kept out of the registers so several units can be tested on the host (QEMU has one): `claim` (named, all the rest, or not), `unit_of_io_apic`, `unit_of_device` (a source's function: its own, or an alias's first bus, 00.0), `check` (all or none: `Refusal::{NoUnit, CannotRemap, NoQueue, IoApicUnnamed, DeviceWithoutUnit}`) and `switch_all` (units switched on in order; if one does not, those before it are switched off again).
+- `iommu/intel.rs` - new here, the per-unit part, using `vtd::remap` for every decision:
   - Each unit's remapping state is a `Remap` in a static (`REMAP`) by the unit's slot: its registers, its scope (the same `claim` rule as its DMA), its I/O APICs, its invalidation queue, its table and the entries given. It is kept out of `Intel`, which the shared code holds under its own lock, so a driver asking for an interrupt entry does not wait on the DMA tables. Lock order: the shared state's, then `REMAP`, never the other way (`Intel::invalidate` takes `REMAP` under the shared lock; nothing under `REMAP` takes the shared one).
   - `prepare_remapping(io_apic_ids, sources)`: remapping is used only if `intremap=off` is not set, every unit in use has ECAP.IR and ECAP.QI, every I/O APIC is named by some unit's scope, and every PCI function has a unit (its source's function claimed - by name, by a bridge's buses, or by the "all the rest" unit). Otherwise it says which and why (`[iommu] the unit at 0x... cannot remap interrupts`, `no unit's DMAR scope names I/O APIC 2`, `0x0300: no unit translates it`) and remapping stays off on every unit. Then each unit gets its queue (QIE), its empty table (SIRTP) and a first interrupt-entry invalidation.
   - `interrupt_entry(io_apic, source, apic, vector, level)`: the entry goes in the table of the unit the interrupt passes through - for an I/O APIC input, the unit whose scope names that I/O APIC; for a device, the unit that translates it (for an alias, the function the alias names: the bridge's secondary bus, 00.0). An identical entry is reused, so a driver started again does not use up the table.
@@ -49,10 +50,10 @@ The coordinator's decision: `iommu-2`'s form (bit 0 of the address DMA_MAP retur
 
 ## How I checked it
 
-- `cargo test --lib --target x86_64-unknown-linux-gnu` in `kernel/kernel64`: 359 passed (`vtd-ir-1`'s 9 among them: the alias walk's four, the DMAR's I/O APIC scope and flag, IRTE, remappable message and redirection, queue descriptors, interrupt faults).
+- `cargo test --lib --target x86_64-unknown-linux-gnu` in `kernel/kernel64`: 360 passed (`vtd-ir-1`'s 9 among them: the alias walk's four, the DMAR's I/O APIC scope and flag, IRTE, remappable message and redirection, queue descriptors, interrupt faults). New: `several_units_each_get_their_own_sources` - three fake units (one with a named NVMe and a bridge's buses, one for all the rest naming I/O APIC 0, one naming I/O APIC 1): each device, alias and I/O APIC goes to the right unit; one unit without IR (or without QI) refuses remapping for all; an I/O APIC no unit names, a device no unit translates, no unit at all - each refused; `switch_all` with the third unit refusing leaves none on.
 - `cargo check --release` of the kernel for `x86_64-unknown-none` and `aarch64-unknown-none-softfloat` (the user programs it embeds replaced by empty files, as only the kernel's own code was being checked): no errors, no warnings. A deliberate type error in `iommu/intel.rs` was reported, so the check does reach the new code.
 - `bash -n` on `iommu-test.sh`.
-- The per-unit choice (`claim`, `unit_of`) is in the kernel binary, not the host-tested library; it is the same rule as the DMA claim `iommu-3` boot-tested.
+- The per-unit choice and the all-or-none switch are host-tested with several fake units (above); only the register writes around them are not.
 
 ## Boot tests: for the night
 
@@ -64,7 +65,7 @@ The coordinator's decision: `iommu-2`'s form (bit 0 of the address DMA_MAP retur
 
 ## Limits
 
-- QEMU's q35 has one VT-d unit, so several units' tables are not boot-tested; the rule that chooses a unit is the DMA claim's, which is.
+- QEMU's q35 has one VT-d unit, so several units' tables are not boot-tested; the choice of unit and the all-or-none switch are host-tested with three fake units.
 - Functions behind a bridge to conventional PCI are checked by bus range (SVT 10), not exactly: those on the same conventional bus could use each other's entries, as they could reach each other on the bus anyway.
 - A second root bus has a bus no bridge leads to: remapping stays off there, and the log says so. Reading the root buses from ACPI would allow it: a later step.
 - xAPIC destinations only (EIME 0): APIC ids above 255 cannot be named.
@@ -83,7 +84,7 @@ Copied from this entry's "How I checked it" and "Boot tests: for the night", so 
 
 Host tests and builds, done:
 
-- `cargo test --lib --target x86_64-unknown-linux-gnu` in `kernel/kernel64`: 359 passed (the DMAR's I/O APIC scope and flag, IRTE with SVT 01 and 10, remappable MSI and RTE, queue descriptors, interrupt faults, the bridge alias walk).
+- `cargo test --lib --target x86_64-unknown-linux-gnu` in `kernel/kernel64`: 360 passed (several fake units: assignment, all-or-none refusals, the switch rolled back; the DMAR's I/O APIC scope and flag, IRTE with SVT 01 and 10, remappable MSI and RTE, queue descriptors, interrupt faults, the bridge alias walk).
 - `cargo check --release` of the kernel for x86_64 and AArch64: no errors, no warnings.
 - `bash -n` on `iommu-test.sh`.
 
