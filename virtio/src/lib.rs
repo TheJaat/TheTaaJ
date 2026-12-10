@@ -384,9 +384,19 @@ pub mod input {
         Mouse,
         /// Says where it is.
         Tablet,
+        /// Says where each finger is (multitouch, Linux's protocol B:
+        /// ABS_MT_SLOT, ABS_MT_POSITION_X and _Y) - QEMU's
+        /// virtio-multitouch.
+        Touchscreen,
         /// Nothing this system uses.
         Other,
     }
+
+    /// A touchscreen's axes (Linux's numbers): the slot a finger's
+    /// events are about, and where it is.
+    pub const ABS_MT_SLOT: u16 = 0x2F;
+    pub const ABS_MT_POSITION_X: u16 = 0x35;
+    pub const ABS_MT_POSITION_Y: u16 = 0x36;
 
     /// The kind, from the answers to "which keys?", "which relative
     /// axes?" and "which absolute axes?". A keyboard has an 'A'; a
@@ -394,6 +404,15 @@ pub mod input {
     pub fn kind(keys: &[u8], relative: &[u8], absolute: &[u8]) -> Kind {
         if has_bit(keys, KEY_A) {
             Kind::Keyboard
+        } else if [ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y].iter().all(|&axis| has_bit(absolute, axis)) {
+            // Before the tablet: a touchscreen may say ABS_X and ABS_Y
+            // too (the first finger, for old readers); its fingers are
+            // what counts. Only with slots (protocol B), which is what
+            // `input::touch::Slots` reads: a protocol-A device - every
+            // finger's position with no slot - would be one finger
+            // jumping between them, so it stays a tablet (its ABS_X and
+            // ABS_Y), or is nothing this system uses.
+            Kind::Touchscreen
         } else if has_bit(absolute, 0) && has_bit(absolute, 1) {
             Kind::Tablet
         } else if has_bit(relative, 0) && has_bit(relative, 1) {
@@ -690,6 +709,21 @@ mod tests {
         assert_eq!(kind(&buttons, &[], &[0b11]), Kind::Tablet);
         assert_eq!(kind(&buttons, &[0b01], &[0b10]), Kind::Other);
         assert_eq!(kind(&[], &[], &[]), Kind::Other);
+        // A touchscreen (touch-2): slots and both MT axes - even with
+        // ABS_X and ABS_Y, and before a tablet. Without slots (protocol
+        // A) it is the tablet its ABS_X and ABS_Y make it, or nothing.
+        let axes = |bits: &[u16]| {
+            let mut a = [0u8; 8];
+            for &bit in bits {
+                a[usize::from(bit / 8)] |= 1 << (bit % 8);
+            }
+            a
+        };
+        assert_eq!(kind(&buttons, &[], &axes(&[ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y])), Kind::Touchscreen);
+        assert_eq!(kind(&buttons, &[], &axes(&[0, 1, ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y])), Kind::Touchscreen);
+        assert_eq!(kind(&buttons, &[], &axes(&[0, 1, ABS_MT_POSITION_X, ABS_MT_POSITION_Y])), Kind::Tablet);
+        assert_eq!(kind(&buttons, &[], &axes(&[ABS_MT_POSITION_X, ABS_MT_POSITION_Y])), Kind::Other);
+        assert_eq!(kind(&buttons, &[], &axes(&[ABS_MT_SLOT, ABS_MT_POSITION_X])), Kind::Other);
         assert_eq!(abs_range(&[0, 0, 0, 0, 0xFF, 0x7F, 0, 0, 9, 9]), Some((0, 32767)));
         assert_eq!(abs_range(&[0xFF, 0xFF, 0xFF, 0xFF, 1, 0, 0, 0]), Some((-1, 1)));
         assert_eq!(abs_range(&[1, 2, 3]), None);

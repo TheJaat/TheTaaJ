@@ -39,6 +39,7 @@
 use abi::display::Pointer;
 use abi::MmioDeviceInfo;
 use input::pointer::{Events, Report};
+use input::touch::Slots;
 use input::{evdev, terminal_bytes, Decoder};
 use taaj::{keys, println, Error, Handle};
 use virtio::input::{self as vinput, Kind, EVENT_SIZE};
@@ -72,6 +73,9 @@ struct Device {
     kind: Kind,
     keys: Decoder,
     pointer: Events,
+    /// A touchscreen's fingers, made into the display's frames
+    /// (`abi::display::Touch`, K232).
+    touch: Option<Slots>,
 }
 
 /// A register of a device's, by its offset.
@@ -192,6 +196,8 @@ impl Device {
                 vinput::abs_range(&answer[..size]).unwrap_or((0, 0))
             };
             let (x_range, y_range) = (range(0), range(1));
+            let touch = (kind == Kind::Touchscreen)
+                .then(|| Slots::new(range(vinput::ABS_MT_POSITION_X as u8), range(vinput::ABS_MT_POSITION_Y as u8)));
             let mut name = [0u8; vinput::ANSWER_MAX];
             let length = ask(registers, vinput::SELECT_NAME, 0, &mut name);
             // Some devices count the zero that ends the name; it is not
@@ -230,6 +236,7 @@ impl Device {
                 kind,
                 keys: Decoder::new(),
                 pointer: Events::new(x_range, y_range),
+                touch,
             };
             for n in 0..BUFFERS_MAX.min(usize::from(size)) {
                 device.offer(n);
@@ -244,6 +251,7 @@ impl Device {
                 Kind::Keyboard => "keyboard",
                 Kind::Mouse => "mouse",
                 Kind::Tablet => "tablet",
+                Kind::Touchscreen => "touchscreen",
                 Kind::Other => "device of no kind this driver uses",
             };
             println!(
@@ -322,6 +330,16 @@ impl Device {
                     // never (K?-lost-key).
                     out.bytes(text.as_bytes());
                 }
+            }
+            return;
+        }
+        // A touchscreen's fingers: a frame at each report, to the display,
+        // which makes the gestures (`gui::gesture`) - no pointer reports
+        // of its own from here.
+        if let Some(slots) = &mut self.touch {
+            if let Some(frame) = slots.feed(kind, code, value) {
+                let (message, length) = frame.to_message();
+                let _ = taaj::send(pointer_out, &message[..length], &[]);
             }
             return;
         }

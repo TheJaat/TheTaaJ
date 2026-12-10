@@ -2770,6 +2770,10 @@ endif
 # the PS/2 mouse, on AArch64 with a virtio tablet.
 GUI64_LOG   = $(BUILD_DIR)/gui64.log
 GUI_A64_LOG = $(BUILD_DIR)/aarch64/gui.log
+# A touchscreen (touch-2, K232): QEMU's virtio multitouch device on
+# AArch64, fingers sent through QMP - a tap, a long press, two fingers
+# scrolling, a drag - made into clicks and the wheel by the display.
+TOUCH_A64_LOG = $(BUILD_DIR)/aarch64/touch.log
 
 # The desktop benchmark (K114): one composition of the screen, a window
 # dragged a pixel at a time, and key to screen with four busy programs -
@@ -2811,6 +2815,16 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(GUI_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@$(KERNEL64_DIR)/scripts/gui-test.sh aarch64 $(KERNEL_A64_IMAGE) $(GUI_A64_LOG).disk $(GUI_A64_LOG)
 	@echo "aarch64-gui-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+aarch64-touch-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(TOUCH_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/touch-test.sh $(KERNEL_A64_IMAGE) $(TOUCH_A64_LOG).disk $(TOUCH_A64_LOG)
+	@echo "aarch64-touch-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -3831,6 +3845,7 @@ TEST64_PARTS = \
 	aarch64-screen-test \
 	gui64-test \
 	aarch64-gui-test \
+	aarch64-touch-test \
 	browse64-test \
 	deskbench64-test \
 	edit64-test \
