@@ -7,7 +7,7 @@ KERNEL_DIR = kernel
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -690,6 +690,13 @@ export MKISO = $(CURDIR)/tools/mkiso/target/release/mkiso
 PKGTOOL         = tools/pkgtool/target/release/pkgtool
 SIGNING_KEY     = $(BUILD_DIR)/signing
 PACKAGE_VERSION = 0.1.0
+# What `sysinfo` and the settings window's About page say they were
+# built from (K227): the commits of TheTaaJ and TheKernel, and the day.
+# Read with option_env! in those two programs only (taaj::build!), so a
+# new commit relinks them and nothing else; "unknown" outside git.
+export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
+export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
+export TAAJ_BUILD_DATE := $(shell date -u +%Y-%m-%d)
 DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo netbench netfilter timesync service poisoned askoff survive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
@@ -719,6 +726,11 @@ DISK_PROGRAMS += pagecheck swapcheck
 DISK_PROGRAMS += keyring keycheck
 # Attributes (J111): a file's named, typed values.
 DISK_PROGRAMS += attr
+# What the system is and runs on (K227): its release, build, CPU,
+# machine, firmware, memory and uptime.
+DISK_PROGRAMS += sysinfo
+# The PCI devices and the programs driving them (K227).
+DISK_PROGRAMS += lsdev
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -728,7 +740,7 @@ $(TFSTOOL_RS) mkdir $(1) bin > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) $(2) > /dev
 endef
 # make-test-disk-from DISK USER_BIN C_BIN [BLOCKS]: the programs are those
 # compiled for one CPU or the other; everything else is the same. The
-# programs go in /bin (J55). 12 MiB, TEST_DISK_BLOCKS: at 4 MiB the boot test's
+# programs go in /bin (J55). 12 MiB (16 MiB since sysinfo-1), TEST_DISK_BLOCKS: at 4 MiB the boot test's
 # session left 9 blocks of 1024 once libc had regex (the test-disk-8m
 # journal entry), and every C program carries libc; at 8 MiB what is put
 # on it took 1931 of 2048 blocks, and after K117 (every program that
@@ -739,7 +751,13 @@ endef
 # (make-http-disk) are HTTP_DISK_BLOCKS - at 2048 they started with 37
 # blocks free, the crash reports and logs a test writes filled them, and
 # fs ended in the middle of a download (the fix-kill64 journal entry).
-TEST_DISK_BLOCKS = 3072
+# 16 MiB since 2026-12-09 (sysinfo-1, agreed with TheJat-WSL in the
+# mailbox): that night's branches add programs to every test disk -
+# sysinfo and lsdev here, volume and temp on others - and 12 MiB had
+# about 260 blocks free once its files were on, near TEST_DISK_MIN_FREE.
+# The ahci, nvme, usb and aarch64-pci tests check the size the drivers
+# read (32768 sectors, 16 MiB) and moved with it.
+TEST_DISK_BLOCKS = 4096
 # The three boot tests' disks (boot64, boot64-uefi, aarch64's: the long
 # session of TEST_KEYS, which writes the most): 16 MiB. At 12 MiB, in the
 # night test of 2026-12-05, main's boot test started with 325 blocks free
@@ -749,7 +767,8 @@ TEST_DISK_BLOCKS = 3072
 # aarch64-std) use it too: they put rusthello (1.1 MiB) on a disk that
 # already holds every program, and with shell-3's the x86 one had too
 # little room left ("put: no free blocks"). The other tests' disks stay
-# 12 MiB: the ahci, nvme, usb and aarch64-pci tests check that size.
+# 16 MiB now, as TEST_DISK_BLOCKS: the ahci, nvme, usb and aarch64-pci
+# tests check that size.
 # EXPECT_DISK's size line is worked out from this.
 BOOT_TEST_DISK_BLOCKS = 4096
 # The disks the loader and kernel are put on as /boot (`put-boot`:
@@ -1157,6 +1176,29 @@ run64-stick: stick64
 run64-stick-uefi: stick64
 	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -bios $(OVMF) -serial stdio $(RUN_STICK_ARGS) $(RUN_NET)
 
+# Where a boot's time goes (K23, K259): the PC's boot to the shell, by
+# BIOS and by UEFI, three boots each, every line stamped by the host,
+# and the milestones' medians - loader, kernel, self-tests, boot done,
+# desktop, services, shell; then UEFI again with selftest=quick, as a
+# boot for use would be. A measurement, not a test: nothing is
+# checked, so it is not in test64. BOOT_TIMELINE_ARGS adds the tool's
+# options (--accel tcg, --runs 5).
+.PHONY: boot-timeline
+BOOT_TIMELINE_DISK = $(BUILD_DIR)/boot-timeline.disk
+BOOT_TIMELINE_DIR  = $(BUILD_DIR)/boot-timeline
+boot-timeline: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(BOOT_TIMELINE_DISK),$(BOOT_TEST_DISK_BLOCKS))
+	python3 tools/boot-timeline.py $(ISO64_IMG) --disk $(BOOT_TIMELINE_DISK) --runs 3 --quiet $(BOOT_TIMELINE_ARGS)
+	python3 tools/boot-timeline.py $(ISO64_IMG) --disk $(BOOT_TIMELINE_DISK) --runs 3 --quiet --uefi $(BOOT_TIMELINE_ARGS)
+	@# And a boot for use (K259): the same kernel given selftest=quick by
+	@# a menu.cfg with no wait, on a copy of the ISO (as uefi-menu-test
+	@# makes its own) - the tests' ISO has no menu.
+	@rm -rf $(BOOT_TIMELINE_DIR) && mkdir -p $(BOOT_TIMELINE_DIR)/iso && cp -r $(ISO64_DIR)/. $(BOOT_TIMELINE_DIR)/iso/
+	@printf '# boot-timeline: a boot for use\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | selftest=quick\n' > $(BOOT_TIMELINE_DIR)/menu.cfg
+	@mcopy -o -i $(BOOT_TIMELINE_DIR)/iso/efiboot.img $(BOOT_TIMELINE_DIR)/menu.cfg ::/kernel/menu.cfg
+	@tools/mkiso/target/release/mkiso -b stage1.bin -e efiboot.img -o $(BOOT_TIMELINE_DIR)/quick.iso $(BOOT_TIMELINE_DIR)/iso > /dev/null
+	python3 tools/boot-timeline.py $(BOOT_TIMELINE_DIR)/quick.iso --disk $(BOOT_TIMELINE_DISK) --runs 3 --quiet --uefi $(BOOT_TIMELINE_ARGS)
+
 # Boots the 64-bit kernel headless and checks what it printed. A start on
 # the "boot every architecture on every commit" rule from the roadmap.
 # The x86_64 boot tests type the cprimes limit for this machine's
@@ -1336,6 +1378,16 @@ top64-test: iso64 cprogs64 tfstool-rs
 	@echo "top64-test passed"
 
 
+# `sysinfo` and `lsdev` (K227): what the system is and runs on, and the
+# PCI devices with their drivers - by BIOS (SMBIOS found by the kernel)
+# and by UEFI (SMBIOS passed by the loader); scripts/sysinfo-test.sh.
+SYSINFO64_LOG = $(BUILD_DIR)/sysinfo64.log
+sysinfo64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SYSINFO64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/sysinfo-test.sh x86_64 $(ISO64_IMG) $(SYSINFO64_LOG).disk $(SYSINFO64_LOG)
+	@$(KERNEL64_DIR)/scripts/sysinfo-test.sh x86_64 $(ISO64_IMG) $(SYSINFO64_LOG).disk $(SYSINFO64_LOG).uefi $(OVMF)
+	@echo "sysinfo64-test passed"
+
 # Tracing (K139): `trace` records the kernel's events on every CPU for a
 # span, and shows them (scripts/trace-test.sh).
 TRACE64_LOG = $(BUILD_DIR)/trace64.log
@@ -1395,6 +1447,38 @@ ifneq ($(HAVE_CLANG),yes)
 endif
 	@$(KERNEL64_DIR)/scripts/secureboot-test.sh x86_64 $(ISO64_DIR) $(BUILD_DIR) $(KERNEL_KEY).pub
 	@echo "secureboot64-test passed"
+
+# The last boot's crash, kept by the firmware (K224): the UEFI variable
+# TaajCrash, planted by the loader (crashrec=plant) and written by the
+# kernel through SetVariable (crashrec=write), each handed to the next
+# boot's kernel once and deleted (scripts/crashrec-test.sh).
+crashrec64-test: iso64
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the UEFI loader needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@$(KERNEL64_DIR)/scripts/crashrec-test.sh x86_64 $(ISO64_DIR) $(BUILD_DIR)
+	@echo "crashrec64-test passed"
+
+# Every way the kernel stops leaves its last words in the firmware (K224,
+# crash-words-2): a CPU exception (fault-ud) and init's end (fault-init),
+# written as the kernel halts (scripts/crashstop-test.sh).
+crashstop64-test: iso64 $(KERNEL_SIGN)
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the UEFI loader needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@KERNEL_SIGN=$(KERNEL_SIGN) KERNEL_KEY=$(KERNEL_KEY) $(KERNEL64_DIR)/scripts/crashstop-test.sh $(ISO64_DIR) $(BUILD_DIR)
+	@echo "crashstop64-test passed"
+
+# A panic's last words, kept by the firmware (K224, the kernel's half):
+# a kernel built to panic writes them into TaajCrash; after a warm reset
+# they are logged once, after a power cut the firmware's are; then the
+# variable is gone (scripts/crashwords-test.sh).
+crashwords64-test: iso64 $(KERNEL_SIGN)
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the UEFI loader needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@KERNEL_SIGN=$(KERNEL_SIGN) KERNEL_KEY=$(KERNEL_KEY) $(KERNEL64_DIR)/scripts/crashwords-test.sh $(ISO64_DIR) $(BUILD_DIR)
+	@echo "crashwords64-test passed"
 
 # A relocatable kernel (K135): the UEFI loader puts the kernel where the
 # firmware has room, and at a random place with "place=random" - booted
@@ -2237,6 +2321,19 @@ endif
 # The same on AArch64 (K107): AAVMF's Secure Boot firmware, with the same
 # test key, and swtpm's TPM on virt's memory-mapped interface
 # (scripts/secureboot-test.sh aarch64).
+# The last boot's crash on AArch64 (K224): planted by the loader, handed
+# over in /chosen's taaj,crash-record, deleted; written by the kernel
+# itself through SetVariable (/chosen's taaj,efi-runtime, crash-rec-2) at
+# boot (crashrec=write) and as a fault-null kernel stops
+# (scripts/crashrec-test.sh).
+aarch64-crashrec-test: aarch64-esp $(KERNEL_SIGN)
+ifeq ($(HAVE_A64_UEFI),yes)
+	@OBJCOPY=$(LLVM_OBJCOPY) KERNEL_SIGN=$(KERNEL_SIGN) KERNEL_KEY=$(KERNEL_KEY) $(KERNEL64_DIR)/scripts/crashrec-test.sh aarch64 $(A64_ESP_IMG) $(BUILD_DIR)
+	@echo "aarch64-crashrec-test passed"
+else
+	@echo "NOTE: aarch64-crashrec-test skipped - it needs clang, lld and QEMU's firmware (sudo apt install clang lld qemu-efi-aarch64)"
+endif
+
 aarch64-secureboot-test: aarch64-esp
 ifeq ($(HAVE_A64_UEFI),yes)
 	@$(KERNEL64_DIR)/scripts/secureboot-test.sh aarch64 $(A64_ESP_IMG) $(BUILD_DIR) $(KERNEL_KEY).pub
@@ -3331,6 +3428,17 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+SYSINFO_A64_LOG = $(BUILD_DIR)/aarch64/sysinfo.log
+aarch64-sysinfo-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SYSINFO_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/sysinfo-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SYSINFO_A64_LOG).disk $(SYSINFO_A64_LOG)
+	@echo "aarch64-sysinfo-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 TRACE_A64_LOG = $(BUILD_DIR)/aarch64/trace.log
 aarch64-trace-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -3667,6 +3775,9 @@ TEST64_PARTS = \
 	boot64-uefi-test \
 	uefi-menu64-test \
 	secureboot64-test \
+	crashrec64-test \
+	crashwords64-test \
+	crashstop64-test \
 	la57-64-test \
 	uefi-place64-test \
 	ahci64-test \
@@ -3682,6 +3793,8 @@ TEST64_PARTS = \
 	aarch64-log-test \
 	top64-test \
 	aarch64-top-test \
+	sysinfo64-test \
+	aarch64-sysinfo-test \
 	trace64-test \
 	aarch64-trace-test \
 	profile64-test \
@@ -3719,6 +3832,7 @@ TEST64_PARTS = \
 	aarch64-uefi-test \
 	aarch64-menu-test \
 	aarch64-secureboot-test \
+	aarch64-crashrec-test \
 	net64-test \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
