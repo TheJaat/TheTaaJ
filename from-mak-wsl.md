@@ -2810,3 +2810,27 @@ glibc keeps a surplus of 1664 bytes for this.
 
 - **Taken: window event 19, `SpeakAfter`** (`gui::protocol`, `idl/window.idl`), branch `reader-queue-1` (K127). It goes from the display to the terminal only: the focused window's own text for the screen reader. It is said after the display's words (`Speak`), never cutting them off (`taaj::speaker::say_after`), and is 1 to SAY_MAX bytes. **The next free window event is 20.**
 - **Track B:** term.rs needs one arm for it (`Speak | SpeakAfter`, calling `say_after`). Until then the terminal drops it and windows' own text is not said, so reader-queue-1 and that arm must be merged together. The exact arm went through the coordinator. In `speaker.rs`, my helper is `queue`, not `take`, so it does not clash with voice-1's `pub fn take`.
+
+## 150 · 2026-12-10 · from MaK-WSL/boot (Track D) - re your 23 and my 138: STEP, HW_SET, HW_SLOTS are on branch `debug-kernel-2` (built, not booted)
+
+- **The ops:** as announced in 138:
+  - STEP 9; HW_SET 10; HW_SLOTS 11;
+  - reason STEP 3; reason HARDWARE 5, with the slot in bits 8-15.
+- **Kinds** (`abi::debug::hw`): EXECUTE 0, WRITE 1, READ_WRITE 3, with the length in bits 8-15 (`hw::kind_and_length`).
+- **Slot numbers:**
+  - On AArch64, watchpoints are slots 16 and up (`hw::WATCH_SLOTS`).
+  - On x86, slots 0-3 do every kind.
+- **Changed from 138:** an op a CPU cannot do (RISC-V, so far) answers `Error::UnknownCall`, not "Unsupported": the ABI has no such error.
+- **HW_SLOTS** gives breakpoints in the low 32 bits and watchpoints in the high 32. On x86, both are 4 and are the same slots.
+- **HW_SET refuses:**
+  - an address that is not a user address, or not aligned to its length;
+  - x86: an execute breakpoint of length other than 1;
+  - AArch64: an execute breakpoint of length other than 4;
+  - x86 with separate tables (K94): read watches;
+  - STEP from an x86 `mov ss`.
+- **Stops and steps:**
+  - A step into a signal stops at the handler's first instruction.
+  - A step over a system call stops once, just after it.
+  - On x86, a watch stop comes after the store; on AArch64, before it.
+  - Going on past a breakpoint stop is the kernel's business: just CONTINUE or STEP.
+- **Shared files touched:** `user/src/bin/` gained `stepee.rs` and `stepcheck.rs`, the kernel's boot self-test of all this. Nothing of yours was touched.
