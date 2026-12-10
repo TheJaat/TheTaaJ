@@ -55,8 +55,10 @@ pub struct Mounted {
 /// Where the sticks come from (mnt: the registry and the disks).
 pub trait Sticks {
     /// The volume of the stick in `slot`, if one is there now and holds
-    /// a volume this knows.
-    fn arrive(&mut self, slot: usize) -> Option<Mounted>;
+    /// a volume this knows. `listing`: asked for by a listing of the root,
+    /// which looks at every slot - an implementation may look less often
+    /// then (mnt: once a second) than for a path into the slot itself.
+    fn arrive(&mut self, slot: usize, listing: bool) -> Option<Mounted>;
     /// Whether the stick mounted in `slot` is there still.
     fn present(&mut self, slot: usize) -> bool;
     /// The stick in `slot` is gone: its mount was dropped.
@@ -98,9 +100,9 @@ impl<K: Sticks> Mounts<K> {
     }
 
     /// The stick in `slot` looked for, if not mounted.
-    fn look(&mut self, slot: usize) {
+    fn look(&mut self, slot: usize, listing: bool) {
         if self.slots[slot].is_none() {
-            self.slots[slot] = self.sticks.arrive(slot);
+            self.slots[slot] = self.sticks.arrive(slot, listing);
         }
     }
 
@@ -117,7 +119,7 @@ impl<K: Sticks> Mounts<K> {
             if self.slots[slot].is_some() && !self.sticks.present(slot) {
                 self.drop_slot(slot);
             }
-            self.look(slot);
+            self.look(slot, true);
         }
     }
 
@@ -125,7 +127,7 @@ impl<K: Sticks> Mounts<K> {
         let (name, rest) = first(path);
         match slot_of(name) {
             Some(slot) => {
-                self.look(slot);
+                self.look(slot, false);
                 if self.slots[slot].is_some() { Target::Stick(slot, rest) } else { Target::Base }
             }
             None => Target::Base,
@@ -453,7 +455,7 @@ mod tests {
     }
 
     impl Sticks for TestSticks {
-        fn arrive(&mut self, slot: usize) -> Option<Mounted> {
+        fn arrive(&mut self, slot: usize, _listing: bool) -> Option<Mounted> {
             let files = self.0.borrow().in_slot[slot].clone()?;
             let mut store = RamStore::new();
             for (name, data) in files {

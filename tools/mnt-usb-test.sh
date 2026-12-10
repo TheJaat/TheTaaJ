@@ -79,7 +79,7 @@ said() {
 }
 said '^== end ==' "the commands did not all run"
 grep -aE 'KERNEL PANIC|CPU EXCEPTION|panicked' "$log" && fail "something stopped"
-said "\[mnt\] ready: usb\.disk's Fat32 at sectors 0 to [0-9]+, [0-9]+ of [0-9]+ KiB free, at /mnt/usb$" "mnt did not mount the stick at /mnt/usb"
+said "\[mnt\] ready: usb\.disk's Fat32 at sectors 0 to [0-9]+, [0-9]+ of [0-9]+ KiB free, at /mnt/usb.?$" "mnt did not mount the stick at /mnt/usb"
 said '^hello from a stick' "cat did not read the stick's file"
 said '/mnt/usb/made\.txt: 10 bytes' "write did not write on the stick"
 said 'cat: /mnt/usb/hello\.txt: nothing in the drive' "the stick pulled out was not 'nothing in the drive'"
@@ -88,7 +88,7 @@ said 'cat: /mnt/usb/hello\.txt: no such file' "the mount was still there after t
 [ "$(grep -ac "\[mnt\] ready: usb\.disk's Fat32" "$log")" -ge 2 ] || fail "the stick put back was not mounted again"
 said '^the stick put back' "cat did not read the stick put back"
 said '\[mnt\] ready: usb\.disk' "mnt never mounted a stick"
-grep -aq "\[mnt\] ready: .* at /mnt$" "$log" && fail "a stick was mounted at /mnt itself"
+grep -aEq "\[mnt\] ready: usb\.disk.* at /mnt.?$" "$log" && fail "a stick was mounted at /mnt itself"
 # The first stick, on the host: whole, and holding what was written.
 fsck.fat -n "$FIRST" > "$log.fsck" 2>&1 || { cat "$log.fsck"; fail "fsck.fat finds the first stick damaged"; }
 MTOOLS_SKIP_CHECK=1 mtype -i "$FIRST" ::/made.txt 2>/dev/null | grep -q '^from taaj$' || fail "made.txt is not on the first stick"

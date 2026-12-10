@@ -365,6 +365,10 @@ fn stick_name(slot: usize) -> String {
 /// is taken out.
 struct UsbSticks {
     services: Option<Services>,
+    /// When each empty slot was last looked for by a listing (ticks):
+    /// a listing looks at most once a second, as each look the registry
+    /// does not find, it logs.
+    looked: [Option<u64>; SLOTS],
     mounted: [Option<Handle>; SLOTS],
     unknown: [Option<Handle>; SLOTS],
 }
@@ -380,7 +384,7 @@ fn in_drive(handle: Handle) -> bool {
 }
 
 impl Sticks for UsbSticks {
-    fn arrive(&mut self, slot: usize) -> Option<Mounted> {
+    fn arrive(&mut self, slot: usize, listing: bool) -> Option<Mounted> {
         if let Some(handle) = self.unknown[slot] {
             if in_drive(handle) {
                 return None;
@@ -388,6 +392,11 @@ impl Sticks for UsbSticks {
             let _ = taaj::close(handle);
             self.unknown[slot] = None;
         }
+        let now = taaj::ticks();
+        if listing && self.looked[slot].is_some_and(|then| now.saturating_sub(then) < abi::TICKS_PER_SECOND) {
+            return None;
+        }
+        self.looked[slot] = Some(now);
         let services = self.services.as_ref()?;
         let name = stick_name(slot);
         let look = format!("{name}.look");
@@ -465,7 +474,7 @@ fn main() -> i64 {
     });
     // USB sticks, at /mnt/usb, /mnt/usb.2 ...: looked for as they are
     // asked for (mnt is a service; there is no "each run" to look in).
-    let sticks = UsbSticks { services, mounted: [None; SLOTS], unknown: [None; SLOTS] };
+    let sticks = UsbSticks { services, looked: [None; SLOTS], mounted: [None; SLOTS], unknown: [None; SLOTS] };
     let mut mounts = Mounts::new(base, sticks);
     serve::serve("mnt", &mut mounts, requests, look)
 }
