@@ -902,9 +902,13 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         } else if service.scrub.is_some() {
             Status::Busy
         } else {
-            match store.scrub_start() {
+            // (How long the start takes is a pause like a step's: said.)
+            let began = taaj::monotonic_ns();
+            let started = store.scrub_start();
+            let took = taaj::monotonic_ns().saturating_sub(began) / 1000;
+            match started {
                 Ok(()) => {
-                    println!("[{name}] scrubbing: each metadata block read with its copy");
+                    println!("[{name}] scrubbing: each metadata block read with its copy (the start took {took} us)");
                     service.scrub = Some(Scrubbing { answer: answer(handles[0], &[]), steps: 0, longest: 0, began: taaj::monotonic_ns() });
                     return Served::Nothing;
                 }

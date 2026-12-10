@@ -388,7 +388,14 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         let Some(mut scrub) = self.scrub.take() else {
             return Err(Status::BadRequest);
         };
-        let done = self.volume.scrub_step(&mut scrub, budget).map_err(status)?;
+        let done = match self.volume.scrub_step(&mut scrub, budget) {
+            Ok(done) => done,
+            Err(error) => {
+                // Over: commits stop telling it what they free.
+                self.volume.scrub_stop();
+                return Err(status(error));
+            }
+        };
         if !done {
             self.scrub = Some(scrub);
             return Ok(None);
