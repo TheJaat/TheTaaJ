@@ -284,9 +284,66 @@ impl Taken {
     }
 }
 
+/// A driver's options from the kernel's command line (nvme-apst-1): the
+/// words that begin with its name and a dot, such as `nvme.apst=off`,
+/// sent to it as one message `options <word> <word>...` before its
+/// description. Written into `out`; its length, or 0 when the line has
+/// none for this driver (then nothing is sent). Words that do not fit
+/// are left out whole.
+pub fn driver_options(line: &str, driver: &str, out: &mut [u8]) -> usize {
+    const HEAD: &[u8] = b"options";
+    if out.len() < HEAD.len() {
+        return 0;
+    }
+    out[..HEAD.len()].copy_from_slice(HEAD);
+    let mut n = HEAD.len();
+    for word in line.split(' ') {
+        let ours = word.strip_prefix(driver).is_some_and(|rest| rest.starts_with('.') && rest.len() > 1);
+        if !ours || n + 1 + word.len() > out.len() {
+            continue;
+        }
+        out[n] = b' ';
+        out[n + 1..n + 1 + word.len()].copy_from_slice(word.as_bytes());
+        n += 1 + word.len();
+    }
+    if n == HEAD.len() {
+        0
+    } else {
+        n
+    }
+}
+
+/// The words of an `options` message, None for any other message.
+pub fn options_words(message: &[u8]) -> Option<&str> {
+    let rest = message.strip_prefix(b"options")?;
+    if !(rest.is_empty() || rest.starts_with(b" ")) {
+        return None;
+    }
+    core::str::from_utf8(rest).ok().map(str::trim)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_driver_gets_only_its_own_words_from_the_command_line() {
+        let mut out = [0u8; 64];
+        let n = driver_options("recovery nvme.apst=off slot=a nvmex.y=1 nvme. ahci.lpm=off nvme.other=2", "nvme", &mut out);
+        assert_eq!(&out[..n], b"options nvme.apst=off nvme.other=2");
+        assert_eq!(options_words(&out[..n]), Some("nvme.apst=off nvme.other=2"));
+        assert_eq!(driver_options("recovery slot=b", "nvme", &mut out), 0);
+        assert_eq!(driver_options("", "nvme", &mut out), 0);
+        // A word that does not fit is left out whole.
+        let mut small = [0u8; 24];
+        let n = driver_options("nvme.apst=off nvme.something=long", "nvme", &mut small);
+        assert_eq!(&small[..n], b"options nvme.apst=off");
+        // Not options: a description, or a word that only begins so.
+        assert_eq!(options_words(b"optionsx"), None);
+        assert_eq!(options_words(b"pci..."), None);
+        assert_eq!(options_words(b"options"), Some(""));
+    }
+
 
     fn pci(vendor: u16, device: u16, class: (u8, u8, u8)) -> Pci {
         Pci { vendor, device, class: class.0, subclass: class.1, interface: class.2 }

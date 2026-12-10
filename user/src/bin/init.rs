@@ -605,13 +605,27 @@ fn start_test_driver(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma
     }
 }
 
+/// The drivers that read an `options` message (`devices::driver_options`:
+/// the command line's words for them) before their description
+/// (nvme-apst-1). Another driver would take it for its description.
+const DRIVERS_WITH_OPTIONS: [&str; 1] = ["nvme"];
+
 /// Starts a driver for a disk besides the system's (K12; several since
 /// K76): the same program as the system disk's kind would have, with its
 /// own device, DMA memory and request channel. Its description is sent
 /// first, as for the system's. `number` is its place among them: 0 is
 /// "install.disk", 1 "install.disk.2", ... (`devices::target_name`).
-fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
+fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle, line: &str) {
     let (Ok((info_tx, info_rx)), Ok((look_in, look_out))) = (taaj::channel_create(), taaj::channel_create()) else { return };
+    // Its options from the command line, as the system disk's driver
+    // (nvme-apst-1).
+    if DRIVERS_WITH_OPTIONS.contains(&name) {
+        let mut options = [0u8; abi::MESSAGE_MAX as usize];
+        let n = devices::driver_options(line, name, &mut options);
+        if n > 0 {
+            let _ = taaj::send(info_tx, &options[..n], &[]);
+        }
+    }
     let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
     let grants = [
         (device, 0),
@@ -974,7 +988,7 @@ fn main() -> i64 {
         match *target {
             Some(_) if recovering => {}
             Some((name, info, [device, dma, _])) => {
-                start_target(launcher, number, name, &info, device, dma, target_in);
+                start_target(launcher, number, name, &info, device, dma, target_in, line);
                 // The driver's copy is now the only reading end:
                 // `start_target` closed init's, and keeper keeps the
                 // sending end alone (as `close_end` would). A driver that
@@ -1631,6 +1645,16 @@ fn main() -> i64 {
         }
         // And each new disk driver, what its device is.
         if let (Some((info, _, _)), true) = (disk, service.name == disk_driver) {
+            // Its options from the command line first (nvme-apst-1), at
+            // every start: `nvme.apst=off`. Only to drivers that read
+            // them before the description.
+            if DRIVERS_WITH_OPTIONS.contains(&disk_driver) {
+                let mut options = [0u8; abi::MESSAGE_MAX as usize];
+                let n = devices::driver_options(line, disk_driver, &mut options);
+                if n > 0 {
+                    let _ = taaj::send(disk_info_tx, &options[..n], &[]);
+                }
+            }
             // The extra disks first (ahci-ports-3), once: the driver reads
             // them until the description comes.
             for (physical, memory, writers, readers) in ahci_extras.borrow_mut().drain(..) {
