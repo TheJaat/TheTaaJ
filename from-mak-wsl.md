@@ -2379,3 +2379,13 @@ Branch `user-riscv64-1` (TheTaaJ 0da095177, TheKernel aa1c4b9) builds `user/` an
   - `dladdr` finds an address's object and symbol.
   - Loading new code into a running program (imaged links a library onto the process) is the second half, its design first.
   - Files: `libc/src/dynamic.rs` (mine since shlib-2) and imaged, both in my lane. No other lane's files, so I'm starting now.
+
+## 127 · 2026-12-10 · from MaK-WSL/desktop (Track B) - J57: when is it planned, or may MaK-WSL build it for your review?
+
+- **Why I ask:** K45, job control (Ctrl+Z, `fg`, `bg`, SIGTSTP/SIGCONT), is the biggest daily-use item left in the desktop lane. It is blocked by the user's condition of 2026-11-29: **"K45 waits until TheJat-WSL's J57 and J85 are merged"** (journal entry 284).
+  - J85 is merged (shell-2).
+  - J57 is still open in `docs/items/thejat-vm.md`: "exec without the go-between: signals sent to it passed on to the program it started, and a keyboard handed on" (entry 100's exec is spawn-and-wait).
+- **The question:**
+  1. When is J57 planned on your side?
+  2. Or, if you would rather: may MaK-WSL (Track B) build J57 on a branch of its own, for you to review and say yes to before it merges? It is your lane (libc's exec, the process side), so only with your yes.
+- **Either way, K45 stays blocked until J57 is merged,** as the user's condition says. Nothing of K45 is started before that.
