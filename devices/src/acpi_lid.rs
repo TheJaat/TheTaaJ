@@ -3,7 +3,8 @@
 //! a change with a Notify, from a GPE's method or the EC's `_Qxx` - by
 //! the SCI - so `power` reads `_LID` after every SCI, and every 2 s.
 //!
-//! What a close does is a setting: `power.lid` in settingsd (K150), which
+//! What a close does is a setting (and what the power button does,
+//! `power.button`, power-setting-2): `power.lid` in settingsd (K150), which
 //! lasts and is watched (lid-setting-1), or `lid ACTION` in the shell, until
 //! the next start or the next change of `power.lid`. It is nothing,
 //! suspend, hibernate, or switch off. The default is **suspend when the
@@ -50,6 +51,15 @@ impl Action {
 /// The setting's name in settingsd.
 pub const SETTING: &str = "power.lid";
 
+/// What a press of the power button does (power-setting-2): the same
+/// four actions, its default switching off - a press is asked for, unlike
+/// a lid closed into a bag, and it is what the button has always done.
+pub const BUTTON_SETTING: &str = "power.button";
+pub const BUTTON_DEFAULT: Action = Action::SwitchOff;
+
+/// What power watches in settingsd: both settings above, with one watch.
+pub const PREFIX: &str = "power.";
+
 /// What a setting's `name=value` line (settingsd's Changed, or `SETTING`
 /// and a Get's value joined) says of the lid: None if it is another
 /// setting; Some(None) for `power.lid` with a word that is no action -
@@ -57,12 +67,21 @@ pub const SETTING: &str = "power.lid";
 /// stop it suspending; Some(Some(action)) otherwise. An empty value is
 /// the setting taken away: the default again.
 pub fn from_setting(line: &str) -> Option<Option<Action>> {
+    read_setting(line, SETTING, Action::DEFAULT)
+}
+
+/// The same for the power button's `power.button`.
+pub fn button_from_setting(line: &str) -> Option<Option<Action>> {
+    read_setting(line, BUTTON_SETTING, BUTTON_DEFAULT)
+}
+
+fn read_setting(line: &str, setting: &str, default: Action) -> Option<Option<Action>> {
     let (name, value) = line.split_once('=')?;
-    if name != SETTING {
+    if name != setting {
         return None;
     }
     Some(match value.trim() {
-        "" => Some(Action::DEFAULT),
+        "" => Some(default),
         word => Action::parse(word),
     })
 }
@@ -169,5 +188,15 @@ mod tests {
         assert_eq!(from_setting("power.lidx=off"), None, "another setting");
         assert_eq!(from_setting("power.button=off"), None);
         assert_eq!(from_setting("power.lid"), None, "not name=value");
+    }
+
+    #[test]
+    fn the_buttons_setting() {
+        assert_eq!(button_from_setting("power.button=suspend"), Some(Some(Action::Suspend)));
+        assert_eq!(button_from_setting("power.button="), Some(Some(Action::SwitchOff)), "taken away: off, as always");
+        assert_eq!(button_from_setting("power.button=reboot"), Some(None));
+        assert_eq!(button_from_setting("power.lid=off"), None);
+        assert_eq!(from_setting("power.button=off"), None);
+        assert!(SETTING.starts_with(PREFIX) && BUTTON_SETTING.starts_with(PREFIX), "one watch covers both");
     }
 }
