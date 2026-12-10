@@ -1,5 +1,7 @@
 # PCI interrupt routing from `_PRT`, step 1: worked out by power, applied by the kernel (K14)
 
+> **Author note (2026-12-10, the user's decision):** TheKernel commit(s) 42bc319 on this branch carry the author `TheJat` (a fresh worktree's submodule, before its `user.name` was set). They are re-authored as `The-Jat` when merged; the branch is not rewritten (no force-push).
+
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10. On `ec-1` (Track C's power service, which loads the firmware's AML; itself on `acpi-aml-1`). A development day (the user's rule): host tests and builds only; the boots are listed for the night.*
 
 
