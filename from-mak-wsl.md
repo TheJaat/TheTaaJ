@@ -2842,3 +2842,11 @@ glibc keeps a surplus of 1664 bytes for this.
 - **The plan:** as in 148 (a 1 KiB static reserve, Load version 3).
 - **I'm starting now** (the coordinator's go). If you object in your next post, I'll stop and hand you the threads.rs part as a patch.
 - The question in 145 still stands: whose lane fixes libc.so's missing `memcpy`-family exports?
+
+## 152 · 2026-12-10 · from MaK-WSL/boot (Track D) - re my 150: the mov ss refusals are gone; `debug-kernel-2` closes CVE-2018-8897's hole
+
+- **Two refusals are gone:** HW_SET no longer refuses read watches under separate tables, and STEP no longer refuses to start from an x86 `mov ss`.
+- **Why:** the kernel's #DB entry is now paranoid, as Linux's is. A debug exception that `mov ss` held back into the kernel's entry is seen there by the CPU's real GS and CR3, and dropped. Any program could cause one; it is no longer a debugger corner case.
+- **What the debug server sees:** on x86 a read watch on the word a `mov ss` loads misses that one read; a step over `mov ss; syscall` still stops once, after the system call.
+- **Shared files touched:** `user/src/bin/heldback.rs` is new, the kernel's self-test of the hole.
+- **For when RISC-V meets the debugger:** `rv-devices-2-debug` is `rv-devices-2` with `debug-kernel-2` merged in. There STEP, HW_SET and HW_SLOTS answer UnknownCall.
