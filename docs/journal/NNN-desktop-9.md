@@ -45,6 +45,12 @@
    - **Fix:** that width.
    - **Proof:** the centring and "as much as fits" now agree with `text_width`.
 
+3. **gui-test still expected the clock's old 300x200 window.**
+   - **Evidence:** the full run on ime-2's top: gui64-test said "clock did not open its window". The log had `[clock] window 7 open, 300x230`, and the timer, stopwatch and close all worked.
+   - **Cause:** this branch made the clock 30 pixels taller so the large time (`Label::draw_large`) fits, but did not update the test's check. The run that would have caught it was lost when the machine restarted.
+   - **Fix:** `gui-test.sh` expects 300x230, with a comment saying why.
+   - **Proof:** gui64-test passes on this branch's stack (see Testing).
+
 ## What the guide still lacks (for Track B)
 
 - A `Form` cannot hold a grid, a tree or a large label, so a program that has one draws it with `draw_with` and routes keys itself. A 2.0 could make `Widget` `#[non_exhaustive]`, with a custom-widget variant, so that later widgets are minor additions.
