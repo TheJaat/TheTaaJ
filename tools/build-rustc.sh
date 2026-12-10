@@ -84,6 +84,23 @@ DEST=$ROOT/host-tools/rustc-$VERSION
 PORT=$ROOT/ports/rustc
 HOST_LLVM=$ROOT/host-tools/llvm-23.1.5
 
+# The libraries rustc for TheTaaJ is linked with (step c), as one hash.
+# x.py's cargo is given them only by -L, and cargo does not see such a
+# library change: a new libc.a (hardfloat-1 built its Rust half hard
+# float) would have left rustc linked with the old one, silently. So the
+# hash rustc was linked with is kept beside it (LINKED_WITH), a different
+# one makes step d link rustc again, and `check-libs` (rustc64-test, the
+# Makefile) refuses a rustc linked with other libraries than the build's.
+LINKED_WITH=$DEST/build/taaj-rustc-linked-with
+libs_hash() {
+    cat "$ROOT/build/c/libc.a" "$ROOT/build/cxx/x86_64/libc++.a" "$ROOT"/build/cxx/x86_64/obj/unwind/*.o | sha256sum | cut -d' ' -f1
+}
+if [ "${1:-}" = check-libs ]; then
+    [ -f "$LINKED_WITH" ] && [ "$(cat "$LINKED_WITH")" = "$(libs_hash)" ] && exit 0
+    echo "build-rustc: $DEST/build/x86_64-unknown-taaj/stage2/bin/rustc was not linked with this build's libc.a, libc++.a and libunwind (no record, or another hash in $LINKED_WITH): make rustc64 links it again" >&2
+    exit 1
+fi
+
 mkdir -p "$ROOT/host-tools"
 if [ ! -f "$TARBALL" ]; then
     echo "build-rustc: downloading rustc-$VERSION-src.tar.xz (260 MB)..."
@@ -155,7 +172,7 @@ if [ "$1" = x.py ]; then
     shift
     exec env -u CC_x86_64-unknown-linux-gnu -u CXX_x86_64-unknown-linux-gnu ./x.py "$@"
 fi
-[ "$1" = x86_64 ] || { echo "usage: build-rustc.sh [x86_64 | x.py ARGS...]" >&2; exit 2; }
+[ "$1" = x86_64 ] || { echo "usage: build-rustc.sh [x86_64 | x.py ARGS... | check-libs]" >&2; exit 2; }
 TARGET=x86_64-unknown-taaj
 for need in "$HOST_LLVM/bin/clang" "$ROOT/build/c/libc.a" "$ROOT/build/cxx/x86_64/libc++.a"; do
     [ -e "$need" ] || { echo "build-rustc: no $need (make host-llvm cxx64 first)" >&2; exit 1; }
@@ -207,7 +224,20 @@ cp "$ROOT/build/c/libc.a" "$ROOT/build/cxx/x86_64/libc++.a" "$ROOT/user/cxx.ld" 
 "$HOST_LLVM/bin/llvm-ar" rcs "$LIB/libunwind.a" "$ROOT"/build/cxx/x86_64/obj/unwind/*.o
 for l in m rt pthread; do "$HOST_LLVM/bin/llvm-ar" rc "$LIB/lib$l.a"; done
 
-# d. rustc for TheTaaJ.
+# d. rustc for TheTaaJ. Linked with other libraries than last time (or
+# with no record of it): cargo's own linked program and its stage 2 copy
+# go first, so cargo must link rustc again - it would think them fresh.
+# Each is removed by its whole path under this tree.
+hash=$(libs_hash)
+if [ ! -f "$LINKED_WITH" ] || [ "$(cat "$LINKED_WITH")" != "$hash" ]; then
+    rm -f "$LINKED_WITH" \
+          "$DEST/build/x86_64-unknown-linux-gnu/stage2-rustc/$TARGET/release/rustc-main" \
+          "$DEST/build/$TARGET/stage2/bin/rustc"
+fi
 echo "build-rustc: rustc for $TARGET..."
 xpy build/taaj-step-d.log build --stage 2 compiler/rustc --host "$TARGET" --target "$TARGET" --warnings warn
+# Linked again, or x.py failed above: never an old rustc kept.
+[ -x "$DEST/build/$TARGET/stage2/bin/rustc" ] \
+    || { echo "build-rustc: x.py made no $DEST/build/$TARGET/stage2/bin/rustc" >&2; exit 1; }
+echo "$hash" > "$LINKED_WITH"
 echo "build-rustc: $DEST/build/$TARGET/stage2/bin/rustc"

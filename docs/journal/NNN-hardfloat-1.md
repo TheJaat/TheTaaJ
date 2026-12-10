@@ -76,8 +76,18 @@ So each check fails on the kernel it is there for, and passes on the real one.
 - **C and C++ programs:** linked again on every build.
 - **TCC:** `build-tcc.sh` rebuilds when libc.a is newer; its output was SysV hard float already.
 - **`rusthello`** (Rust std, `ports/rust/*-taaj.json`, hard float already): cargo does not see libc.a change, so the rule now removes cargo's copy when libc.a is newer, and it is linked again.
-- **Not relinked:** on-target rustc and the LLVM port rebuild only when their own inputs change. Until then their binaries keep the soft-float libc.a they were linked with. Each such binary is still one libc.a throughout, with one float ABI at every call, only slower in libc's Rust parts.
-- **No prebuilt object** is committed, and every user-space object is built from source. There are no shared libraries yet (K216).
+- **The LLVM port** (clang, ld.lld, llc for TheTaaJ): `tools/build-llvm.py` links each tool again when a file its link command names is newer, and `libc.a` is one (`TAAJ_LLVM_LINK`). Checked for this branch; nothing to add.
+- **The on-target rustc** (`rustc64`): x.py's cargo is given `libc.a` only by `-L` and would have kept the old link. `tools/build-rustc.sh` now:
+  - keeps the hash of the libraries rustc was linked with (`libc.a`, `libc++.a`, libunwind) in `build/taaj-rustc-linked-with`;
+  - on a different hash, or no record, removes cargo's linked `rustc-main` and its stage 2 copy before step d, so cargo must link rustc again, and stops if x.py then makes none;
+  - with `check-libs`, which `rustc64-test` runs first, refuses a rustc linked with other libraries than the build's.
+  So the night's build links rustc again, once, and a mismatch can no longer pass unnoticed.
+- **No prebuilt object** is committed, and every user-space object is built from source.
+
+**Nothing can join a soft-float side and a hard-float side:**
+- **No shared library or loaded object exists.** Every program is one static file, loaded whole by the kernel. libc's `dlopen` opens only the program itself and `dlsym` finds nothing (`libc/src/dynamic.rs`); there is no dynamic linker.
+- **shlib-1 (K216, not merged)** so far adds only the prepared-image request (`idl/imaged.idl`), not shared objects. When it builds them, they must be built for `USER_TARGET` and `USER_A64_TARGET` with this `libc.a`. ELF has no float-ABI flag on either CPU, so nothing at load time could tell the two apart: the one build is the guarantee. That lane was told (mailbox).
+- **The kernel ABI passes no floats.** `kernel/abi` has no `f32` or `f64`. System calls take and return integers and addresses; messages are bytes. The kernel saves user FP state but never reads it as numbers. A signal frame carries no FP state from the kernel either: libc's trampoline saves it.
 
 ### Measured
 
@@ -119,7 +129,12 @@ The soft-float ipcbench table, for the night's comparison:
    - **Cause:** found reading every link of libc.a for this branch.
    - **Fix:** the rule removes cargo's copy when libc.a is newer than the program (Makefile, `rust-hello`).
    - **Proof:** for the night's sweep (`std64-test`, `aarch64-std-test`).
-3. **The first scratch kernel could not prove the switch check.**
+3. **The on-target rustc would have kept the soft-float libc.a.**
+   - **Evidence:** `build-rustc.sh` copies `libc.a` into `taaj-lib/x86_64` and x.py's cargo links rustc against it by `-L` only, so cargo's freshness check never sees a new `libc.a`. Found on the coordinator's question before pushing.
+   - **Cause:** the same as bug 2, in x.py's build.
+   - **Fix:** the linked-with record, the relink and `check-libs` (What was done).
+   - **Proof:** `build-rustc.sh check-libs` in this tree, which has no rustc record, refuses with the message. The relink itself runs for the night (`rustc64-test`).
+4. **The first scratch kernel could not prove the switch check.**
    - **Evidence:** on scratch 1, every boot stopped at check 1, so check 2 never ran.
    - **Cause:** a kernel that loads nothing also gives new threads nothing clean.
    - **Fix:** scratch 2 gives new threads a clean state in the trampoline and skips only the switch's save and load.
@@ -130,7 +145,6 @@ The soft-float ipcbench table, for the night's comparison:
 - **`RUSTC_BOOTSTRAP=1`** lets the stable 1.100.0 use `-Zbuild-std` and a JSON target. It is the price of keeping the pinned compiler, against moving every program to a nightly. Running cargo in `user/` or `libc/` by hand needs it too (the configs say so).
 - **The build builds core and alloc** for each target, once per target directory: about 13 s.
 - **Baseline SSE2 only:** programs do not use AVX even where the CPU has it. A program could choose at run time; nothing does yet.
-- **Not relinked:** on-target rustc and the LLVM port keep the old libc.a until their own next build (What was done).
 - **libc's comment is stale:** `libc/src/system.rs` still says the Rust half returns floats "in a general register". The integer-bits interface is still right. The file is TheJat-WSL's, and they were told (mailbox).
 
 ## Testing

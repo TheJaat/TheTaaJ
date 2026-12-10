@@ -3704,6 +3704,7 @@ else
 endif
 
 rustc64-test: iso64 cprogs64 tfstool-rs rustc64
+	@tools/build-rustc.sh check-libs
 	$(call make-test-disk,$(RUSTC64_LOG).disk,81920)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/rustc-test.sh $(ISO64_IMG) $(RUSTC64_LOG).disk $(RUSTC64_LOG) $(RUSTC_TAAJ)
 	@echo "rustc64-test passed"
