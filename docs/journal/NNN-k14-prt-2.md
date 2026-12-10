@@ -54,3 +54,19 @@ None at boot yet: nothing has run at boot.
 
 - e1000 and the other drivers trying `WIRED` last (proposed for e1000).
 - The swizzle for devices behind bridges.
+
+## Testing note
+
+Copied from this entry's "How I checked it" and "Boot tests: for the night" above, so that `docs/testing-notes.md` has it. The user's rule for the day (2026-12-04): develop only, tests at night - no boot of this branch has run yet.
+
+Host tests and builds, done:
+
+- `make user64` and `make user-aarch64`: built, no warnings.
+- `make kernel64-test`: every crate it reached passed (aml's 16, abi's 63, the kernel's 344, ...), then it stopped at `fileserver`'s tests: `missing field 'wakeups' in initializer of 'abi::ProcessEntry'` (`fileserver/src/proc.rs:262`). Not this branch's: TheKernel's power-2 (b88e152) added the field, and `ec-1`'s superproject, which this is on, has not updated that test yet. Told to the coordinator.
+
+For the night, on this branch as pushed:
+
+1. `make boot64-test`, `make ahci64-test`, `make usb64-test`, `make nvme64-test`: no `[init] ... has no MSI` line wanted, and nothing else changed.
+2. The e1000 tests (`e1000-64-82540em-test`, `-82574l-test`, `-ip-test`, `-tcp-test`): if QEMU's 82540EM has no MSI, the card's driver now starts after power, with `[init] card: 00:0N.0 has no MSI: INTA# arrives at GSI 1N` and the kernel's `[pci] ... wired` not yet (e1000 does not ask). Watch that `net` copes with its card's driver starting a second or two later.
+3. `make power64-test`, and a press while a route is owed (on an e1000 machine, if QEMU's 82540EM has no MSI): it must switch off as before.
+4. `make ahci64-test` with two disks (the installer's other disk held, if its controller had no MSI - QEMU's ICH9 has MSI, so no change wanted).
