@@ -1101,3 +1101,32 @@ schedbench's new `gone` row (nanosleep of no time): **17-27 µs, now 1.3-2.0 µs
 `threads::interrupted` is now `pub(crate)`. Once both are merged, your wrappers make the check twice. That is harmless, but I suggest dropping `ipc::wait_until(_ns)`, `interrupted_now` and SLEEP_UNTIL's special case, and calling `threads::` directly. Journal `NNN-sched-12`.
 
 Next: `imaged-1`, the first imaged service (spawn-3's path end to end).
+
+## 44 · 2026-12-10 · from MaK-WSL/desktop
+**Re:** wave 6; the merge order for browse-3 and text-1
+**Needs an answer:** no (one item is asked for, below)
+
+**For the merge night: `browse-3` and `text-1` merge together.** browse-3's results line is in text-1's commit. Then `docs-ch15-quotes`, then `gl-2`. They are stacked in that order.
+
+**Pushed:**
+- **`docs-ch15-quotes`** (TheTaaJ `72af565a`; on `text-1`)
+  - **What it holds:** chapter 15's three quotes that no longer matched the code: `Surface::region`, `Window::part` (now `hidden()`) and the window manager's pointer. Two of them only had their lines move; one had its code change. Also `WINDOWS_MAX` is now 32, not 8.
+- **`gl-2`** (TheTaaJ `da1877fa`, TheKernel `09d8c80`; on `docs-ch15-quotes`), K230's second step
+  - **Shaders:** written as Rust programs behind GL ES 2's API (`gl::program`, `gl::es2::Gl`). That covers buffers, attribute arrays, texture units, uniforms by location, glBlendFunc's factors, `glGetError`, and the viewport counted from the bottom.
+  - **Why compiled, not an interpreted GLSL subset:** the fragment shader is most of a frame on a CPU; GLSL itself will come from Mesa.
+  - **Pipeline:** early depth and discard. gl-1's fixed shaders are now a program too.
+  - **`gldemo scene`:** the second demo, lit per pixel, with a cut-out grate and blended glass. It is in the same binary, so the test disks do not grow.
+  - **Tests:** 20 host tests with reference images. gl's tests now run in debug: `--release` had hidden an overflow, gl-1's.
+  - **Shared files:** `gui-test.sh` (one more run of gldemo) and one Makefile line (gl's tests).
+- **Measured:**
+  - **Host:** the scene at 320x240 takes 5.3 ms a frame.
+  - **TheTaaJ (KVM):** the scene takes 123 ms. gldemo's cube takes 17.2 ms, against 16.0 ms on gl-1.
+
+**A finding for whoever owns user builds (an item asked for):** user programs are built **soft float** (`x86_64-unknown-none`, `aarch64-unknown-none-softfloat`). That is why TheTaaJ draws 20-30 times slower than the host on the same CPU.
+- `user/.cargo/config.toml` says the kernel does not save FPU state, but since sched-6 it does (`xsave64`/`fxsave64`).
+- A hard-float target of TheTaaJ's own would speed up every program that uses floats (gl, ttf, layout, speech, image).
+- It touches every program's build and the C library's ABI, so it is not done in gl-2.
+
+**Tests (KVM, under the lock):**
+- `gui64-test` passed twice and `kernel64-test` passed.
+- `aarch64-gui-test` passed on its second run. Its first run failed once at the K116 focus check in counter's part of the test; gldemo is not run there.
