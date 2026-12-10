@@ -154,7 +154,7 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
 /// stand first. (echo, cd, pwd, exit and source are the language's
 /// builtins, sh.rs's, since J82.)
 const OWN_COMMANDS: &[&str] =
-    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "profile", "lid"];
+    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "profile", "lid", "suspend"];
 /// The largest script `source` and `.` read - and the most a `read`
 /// takes in from a file at once.
 const SCRIPT_MAX: u64 = 64 * 1024;
@@ -243,6 +243,7 @@ const HELP: &[(&str, &str)] = &[
     ("uptime", "uptime   the time since the machine started\n"),
     ("profile", "profile [saver|balanced|performance|auto]  the power profile (K246)\n"),
     ("lid", "lid [nothing|suspend|hibernate|off]  what closing the lid does (K17)\n"),
+    ("suspend", "suspend          suspend to RAM (ACPI S3) until woken (K18)\n"),
     ("mem", "mem   the memory: in use, free, the kernel's\n"),
     ("ps", "ps   the processes\n"),
     ("> >> <", "COMMAND > FILE, >> FILE, < FILE   output into FILE, added to it; input from it\n  (with no input given, a program reads what is typed; Ctrl+D ends it)\n"),
@@ -1051,6 +1052,7 @@ impl Shell {
             "uptime" => self.uptime(),
             "profile" => self.profile(rest.trim()),
             "lid" => self.lid(rest.trim()),
+            "suspend" => self.ask_power(abi::power::ASK_SUSPEND),
             "terminal" => self.open_terminal(),
             "stty" => match arguments {
                 [word] if word == "size" => self.terminal_size(),
@@ -1546,6 +1548,23 @@ impl Shell {
             return self.write(b"cannot reach init\n");
         };
         let ask = if off { abi::power::ASK_OFF } else { abi::power::ASK_RESET };
+        if taaj::send(power, ask, &[]).is_err() {
+            return self.write(b"cannot reach init\n");
+        }
+        let mut reply = [0u8; 128];
+        if let Ok((n, _)) = taaj::receive(power, &mut reply, &mut []) {
+            self.write(&reply[..n]);
+            self.write(b"\n");
+        }
+    }
+
+    /// `suspend` (suspend-1): asked of power through init, as `lid` is;
+    /// the answer comes once the machine is back (or at once, if it
+    /// cannot suspend).
+    fn ask_power(&self, ask: &[u8]) {
+        let Some(power) = self.power else {
+            return self.write(b"cannot reach init\n");
+        };
         if taaj::send(power, ask, &[]).is_err() {
             return self.write(b"cannot reach init\n");
         }

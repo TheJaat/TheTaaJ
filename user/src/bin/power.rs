@@ -113,6 +113,12 @@ struct Firmware {
     /// does (`lid ACTION`).
     lids: alloc::vec::Vec<(alloc::string::String, acpi_lid::Watch)>,
     lid_action: acpi_lid::Action,
+    /// Set by a lid's close when the setting is suspend (suspend-1):
+    /// the main loop, which holds the way to S3, does it.
+    wants_suspend: bool,
+    /// Whether this machine can suspend: S3's sleep types and the
+    /// kernel's handle for it both came (suspend-1). For `lid`'s text.
+    can_suspend: bool,
 }
 
 /// Byte ports: the EC's two (ec-1, as `acpi_ec` drives them) and the GPE
@@ -191,6 +197,8 @@ impl Firmware {
             fallback_said: false,
             lids,
             lid_action: acpi_lid::Action::DEFAULT,
+            wants_suspend: false,
+            can_suspend: false,
         })
     }
 
@@ -333,10 +341,13 @@ impl Firmware {
         use acpi_lid::Action;
         let what = match self.lid_action {
             Action::Nothing => "nothing is done",
-            // K18: no S3 or s2idle yet. When there is, "suspend" does it
-            // where the machine can and stays "nothing" where it cannot.
-            Action::Suspend => "this machine cannot suspend yet (K18): nothing is done",
-            Action::Hibernate => "hibernating is not reachable from power yet (lid-1's journal): nothing is done",
+            // suspend-1: S3 where the machine has it (the DSDT's \_S3,
+            // the FACS); where it has not, "nothing".
+            Action::Suspend if self.can_suspend => "the machine is suspended to RAM (ACPI S3)",
+            Action::Suspend => "this machine cannot suspend (no \\_S3, or no FACS): nothing is done",
+            // Asked of init, which needs a passphrase for the image
+            // (suspend-1's journal: the user's decision).
+            Action::Hibernate => "init is asked to hibernate (it cannot yet without a passphrase: nothing is done)",
             Action::SwitchOff => "the machine is switched off, through init",
         };
         alloc::format!("on close: {} - {what}", self.lid_action.word())
@@ -355,8 +366,15 @@ impl Firmware {
                 Some(acpi_lid::Change::Opened) => println!("[power] lid {path}: opened"),
                 Some(acpi_lid::Change::Closed(action)) => {
                     println!("[power] lid {path}: closed; {}", self.lid_setting());
-                    if action == acpi_lid::Action::SwitchOff {
-                        let _ = taaj::send(requests, &[power::BUTTON], &[]);
+                    match action {
+                        acpi_lid::Action::SwitchOff => {
+                            let _ = taaj::send(requests, &[power::BUTTON], &[]);
+                        }
+                        acpi_lid::Action::Suspend => self.wants_suspend = self.can_suspend,
+                        acpi_lid::Action::Hibernate => {
+                            let _ = taaj::send(requests, &[power::HIBERNATE], &[]);
+                        }
+                        acpi_lid::Action::Nothing => {}
                     }
                 }
             }
@@ -468,7 +486,7 @@ impl Firmware {
     }
 }
 
-fn start(described: Handle) -> Result<(Way, Option<Firmware>), &'static str> {
+fn start(described: Handle) -> Result<(Way, Option<Firmware>, Option<(u8, u8)>), &'static str> {
     let mut message = [0u8; 64];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let (n, count) = taaj::receive(described, &mut message, &mut handles).map_err(|_| "no description from init")?;
@@ -477,13 +495,13 @@ fn start(described: Handle) -> Result<(Way, Option<Firmware>), &'static str> {
         return Err("a description without its handles");
     }
     match info.kind {
-        power::PSCI => Ok((Way::Psci(handles[0]), None)),
+        power::PSCI => Ok((Way::Psci(handles[0]), None, None)),
         power::ACPI => acpi_start(&info, &handles[..count]),
         _ => Err("a kind of power control this program does not know"),
     }
 }
 
-fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmware>), &'static str> {
+fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmware>, Option<(u8, u8)>), &'static str> {
     // The ports: every handle after the tables' - but the SCI's line,
     // the last, if it came.
     let (ports, sci) = match info.sci {
@@ -520,6 +538,9 @@ fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmw
         }
         None => Err("the DSDT could not be read"),
     };
+    // S3's (suspend-1), if the DSDT has \_S3 (QEMU's q35 only with
+    // `-global ICH9-LPC.disable_s3=0`).
+    let s3 = all.get(..dsdt_length).and_then(|dsdt| acpi::sleep_type(dsdt, 3).ok());
     let mut at = dsdt_length;
     for _ in 0..info.ssdts {
         let length = all.get(at + 4..at + 8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
@@ -541,7 +562,73 @@ fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmw
     }
     let firmware = Firmware::load(&tables, ec_ports, blocks);
     let button = sci.and_then(|line| arm_button(info, &controls).map(|events| (events, line)));
-    Ok((Way::Acpi(controls, types, button), firmware))
+    Ok((Way::Acpi(controls, types, button), firmware, s3))
+}
+
+/// Suspends the machine to RAM (K18, suspend-1): `\_PTS(3)`, the
+/// kernel's SUSPEND with S3's sleep types - and, back, what the sleep
+/// lost put back: ACPI mode and the power button, `\_WAK(3)`, the GPEs,
+/// the EC's state; then init told (abi::power::WOKE), which restarts
+/// the drivers. Returns what to say: done, or why not.
+fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u8, u8))>, requests: Handle) -> alloc::string::String {
+    let Some((handle, types)) = sleep else {
+        return alloc::string::String::from("suspend: this machine cannot (no \\_S3, or no FACS)");
+    };
+    let mut firmware = firmware;
+    let three = [aml::Object::Integer(3)];
+    if let Some(f) = firmware.as_deref_mut() {
+        if f.aml.get("\\_PTS").is_some() {
+            if let Err(error) = f.aml.evaluate("\\_PTS", &three, &mut f.machine) {
+                println!("[power] suspend: \\_PTS(3) failed ({error:?}) - going on");
+            }
+        }
+    }
+    println!("[power] suspend: to S3 (sleep type {}/{})", types.0, types.1);
+    taaj::sleep(SAID);
+    let slept = match taaj::suspend(handle, types) {
+        Ok(slept) => slept,
+        Err(error) => {
+            // Not asleep: the firmware is told the machine is awake.
+            if let Some(f) = firmware.as_deref_mut() {
+                let _ = f.aml.evaluate("\\_WAK", &three, &mut f.machine);
+            }
+            return alloc::format!("suspend: the kernel did not ({error:?})");
+        }
+    };
+    println!("[power] suspend: awake after {slept} s");
+    #[cfg(target_arch = "x86_64")]
+    if let Way::Acpi(controls, _, button) = way {
+        // The chipset was reset: ACPI mode and the button again.
+        match acpi::enable_acpi_mode(&mut Ports, controls) {
+            Ok(()) => {
+                if let Some((events, _)) = button {
+                    acpi::arm_power_button(&mut Ports, events);
+                }
+            }
+            Err(why) => println!("[power] suspend: after the wake, {why}"),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = way;
+    if let Some(f) = firmware {
+        if f.aml.get("\\_WAK").is_some() {
+            if let Err(error) = f.aml.evaluate("\\_WAK", &three, &mut f.machine) {
+                println!("[power] suspend: \\_WAK(3) failed ({error:?})");
+            }
+        }
+        let gpes = f.gpes.rearm(&mut f.machine.ports);
+        // The EC was reset with the rest: its handshake state and any
+        // count of timeouts start again.
+        if let Some(ec) = f.machine.ec.as_mut() {
+            *ec = acpi_ec::Ec::new(ec.data, ec.command);
+        }
+        f.ec_dead_said = false;
+        println!("[power] suspend: ACPI mode, the button, {gpes} GPEs and the EC put back");
+        // The lid was opened (or the button pressed): read now.
+        f.look_at_lids(requests);
+    }
+    let _ = taaj::send(requests, &[power::WOKE], &[]);
+    alloc::format!("suspend: slept {slept} s, and back")
 }
 
 /// K15: ACPI mode, so that the button raises the SCI and does not go
@@ -615,7 +702,7 @@ fn main() -> i64 {
     // The system's handle (thermal-1): the profile held at the saver
     // for passive cooling - and the power source (battery-1).
     let system = taaj::startup_handle(2);
-    let (way, mut firmware) = match start(described) {
+    let (way, mut firmware, s3) = match start(described) {
         Ok(started) => started,
         Err(why) => {
             println!("[power] {why} - cannot switch off or reset");
@@ -649,6 +736,29 @@ fn main() -> i64 {
         }
         Way::Psci(_) => println!("[power] PSCI: SYSTEM_OFF and SYSTEM_RESET; ready"),
     }
+    // S3's handle (suspend-1): a second message on the description
+    // channel, after the first, when the kernel found a FACS. Init
+    // sends both before this runs - so a short wait is enough.
+    let mut sleep_handle = None;
+    if matches!(way, Way::Acpi(..)) && matches!(taaj::object_wait_until(&[described], taaj::ticks() + 10), Ok(Some(0))) {
+        let mut said = [0u8; 8];
+        let mut handles = [0u64; 1];
+        if let Ok((n, 1)) = taaj::receive(described, &mut said, &mut handles) {
+            if &said[..n] == b"sleep" {
+                sleep_handle = Some(handles[0]);
+            }
+        }
+    }
+    let sleep = sleep_handle.zip(s3);
+    match (sleep_handle, s3) {
+        (Some(_), Some((a, b))) => println!("[power] suspend: S3 is sleep type {a}/{b} (\\_S3)"),
+        (None, Some(_)) => println!("[power] suspend: the DSDT has \\_S3, but the kernel found no FACS - no S3"),
+        (_, None) if matches!(way, Way::Acpi(..)) => println!("[power] suspend: no \\_S3 in the DSDT - this machine does not offer S3"),
+        _ => {}
+    }
+    if let Some(f) = firmware.as_mut() {
+        f.can_suspend = sleep.is_some();
+    }
     let mut button = match &way {
         Way::Acpi(_, _, Some((events, line))) => Some((*events, *line)),
         _ => None,
@@ -669,6 +779,15 @@ fn main() -> i64 {
                 f.look(requests, system);
             }
             next_look = taaj::ticks() + LOOK_TICKS;
+        }
+        // A lid closed with the setting at suspend (suspend-1).
+        if firmware.as_ref().is_some_and(|f| f.wants_suspend) {
+            if let Some(f) = firmware.as_mut() {
+                f.wants_suspend = false;
+            }
+            let said = suspend(&way, firmware.as_mut(), sleep, requests);
+            println!("[power] {said}");
+            continue;
         }
         let deadline = if watching { next_look } else { u64::MAX };
         if let Some((events, line)) = button {
@@ -723,6 +842,13 @@ fn main() -> i64 {
                 },
             };
             let _ = taaj::send(requests, answer.as_bytes(), &[]);
+            continue;
+        }
+        // `suspend` (suspend-1), from the shell through init: answered
+        // when back - or at once, if it cannot.
+        if &message[..n] == power::ASK_SUSPEND {
+            let said = suspend(&way, firmware.as_mut(), sleep, requests);
+            let _ = taaj::send(requests, said.as_bytes(), &[]);
             continue;
         }
         let why = act(&way, if n == 1 { message[0] } else { 0 });

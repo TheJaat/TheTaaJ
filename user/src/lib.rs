@@ -1190,6 +1190,16 @@ pub fn power(handle: Handle, action: u8) -> Result<(), Error> {
     abi::decode(syscall(call::POWER, handle, u64::from(action), 0)).map(|_| ())
 }
 
+/// SUSPEND (K18, suspend-1): the machine to ACPI S3 with the sleep
+/// types `types` (PM1a's, PM1b's), on the power handle init passes in
+/// its "sleep" message. Returns the seconds slept once it is back.
+pub fn suspend(handle: Handle, types: (u8, u8)) -> Result<u64, Error> {
+    let mut slept = 0u64;
+    let packed = u64::from(types.0) | u64::from(types.1) << 8;
+    abi::decode(syscall(call::SUSPEND, handle, packed, (&raw mut slept) as u64))?;
+    Ok(slept)
+}
+
 /// The size of a memory object, in bytes.
 pub fn memory_size(memory: Handle) -> Result<u64, Error> {
     abi::decode(syscall(call::MEMORY_SIZE, memory, 0, 0))

@@ -194,6 +194,15 @@ impl Gpes {
         fired
     }
 
+    /// After S3 (suspend-1): the blocks lost their enables, and what
+    /// fired while asleep is stale - all cleared and disabled, then each
+    /// GPE with a handler enabled again. A storm's GPE stays off: it has
+    /// no handler any more.
+    pub fn rearm(&self, p: &mut dyn Ports) -> usize {
+        self.reset(p);
+        self.handlers.keys().filter(|&&n| self.set_enabled(p, n, true)).count()
+    }
+
     /// After the methods have run: each level one cleared; a GPE that
     /// has fired STORM times in STORM_TICKS disabled. The GPEs disabled
     /// now.
@@ -375,6 +384,28 @@ mod tests {
         assert_eq!(fired, vec![Fired { number: 0x0F, handler: Handler::Ec }]);
         assert_eq!(sim.log, vec![("clear", 3), ("clear", 0x0F)]);
         assert_eq!(sim.enable[0] & (1 << 3), 0, "the stray one disabled");
+    }
+
+    #[test]
+    fn after_a_sleep_the_handled_ones_are_enabled_again_and_a_storm_stays_off() {
+        let mut sim = Sim::new();
+        let mut g = gpes();
+        g.install(&mut sim, 0x02, Handler::Method("\\_GPE._E02".into(), Kind::Edge));
+        g.install(&mut sim, 0x0F, Handler::Ec);
+        g.install(&mut sim, 0x0A, Handler::Method("\\_GPE._L0A".into(), Kind::Level));
+        // 0x0A storms: STORM firings in a window.
+        for t in 0..STORM {
+            sim.raise(0x0A);
+            let fired = g.take(&mut sim, u64::from(t));
+            g.finish(&mut sim, &fired);
+        }
+        assert!(!g.handlers.contains_key(&0x0A));
+        // S3: the enables lost, a stale status left.
+        sim.enable = [0, 0];
+        sim.status = [0x04, 0x00];
+        assert_eq!(g.rearm(&mut sim), 2);
+        assert_eq!(sim.enable, [1 << 2, 1 << 7], "0x02 and 0x0F on; 0x0A off");
+        assert_eq!(sim.status, [0, 0], "the stale status cleared");
     }
 
     #[test]
