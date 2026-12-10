@@ -34,7 +34,7 @@ None. This item was left not done by term-17.
   - nothing from another host, from no `file://`, from no path, from a cut or bad escape, from `%00`, or from one too long;
   - `%0A` decodes, for the terminal's check to refuse.
 - `term` built for x86_64 and AArch64, with no warnings.
-- **Boot check, written now and run on the next test night** (`gui-test`'s third boot): `cat osc7`, a file saying `file:///docs` and then another machine's directory.
+- **Boot check, written now and run on the next test night** (`gui-test`'s third boot): `cat osc7`, a file saying `file:///docs` and then another machine's directory. The keys wait for the terminal's log line (`see:` reads the log, not the screen).
   - The log must say `program said its directory (5 bytes)`.
   - It must not say a directory was refused: another host's never reaches the check.
 - Boot tests: for the night (`gui-test`).
@@ -56,7 +56,7 @@ None. This item was left not done by term-17.
   - nothing from another host, from no `file://`, from no path, from a cut or bad escape, from `%00`, or from one too long;
   - `%0A` decodes, for the terminal's check to refuse.
 - `term` built for x86_64 and AArch64, with no warnings.
-- **Boot check, written now and run on the next test night** (`gui-test`'s third boot): `cat osc7`, a file saying `file:///docs` and then another machine's directory.
+- **Boot check, written now and run on the next test night** (`gui-test`'s third boot): `cat osc7`, a file saying `file:///docs` and then another machine's directory. The keys wait for the terminal's log line (`see:` reads the log, not the screen).
   - The log must say `program said its directory (5 bytes)`.
   - It must not say a directory was refused: another host's never reaches the check.
 - Boot tests: for the night (`gui-test`).
