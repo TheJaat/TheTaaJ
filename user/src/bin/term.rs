@@ -1790,6 +1790,20 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             *title = (!set.is_empty()).then(|| alloc::string::String::from(set));
                             repaint |= tabs.len() > 1;
                         }
+                        // Where its program said it is (term-23, OSC 7):
+                        // recorded as the pane's directory - kept for the
+                        // next start's layout, as the shell's own is
+                        // (term-18) - if `directory_of` takes it. Never
+                        // logged: a path may be private.
+                        if let Some(said) = grid.take_directory() {
+                            match abi::stream::directory_of(said) {
+                                Some(path) => {
+                                    *directory = Some(String::from(path));
+                                    println!("[term] window {}: pane {p}'s program said its directory ({} bytes)", window.id(), path.len());
+                                }
+                                None => println!("[term] window {}: pane {p}'s program said a directory that is not one: not kept", window.id()),
+                            }
+                        }
                         // The clipboard, if its program asked (OSC 52).
                         if let Some(request) = grid.take_clipboard() {
                             clipboard_request(&window, p, request);

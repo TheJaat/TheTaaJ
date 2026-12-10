@@ -179,8 +179,9 @@ const DIRECT_PROBES: usize = 32;
 /// at the grid's end. 4 (term-19): the rows' wrap marks, and the
 /// history's flag for a line that goes on. 5 (term-21): the main
 /// screen's size while the alternate one is shown. 6 (term-22): the
-/// terminal's own colours, for OSC 10 and 11's answers.
-pub const LAYOUT: u32 = 0x5447_0006;
+/// terminal's own colours, for OSC 10 and 11's answers. 7 (term-23):
+/// the directory a program said (OSC 7).
+pub const LAYOUT: u32 = 0x5447_0007;
 
 /// One of a cell's two colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -362,6 +363,9 @@ pub const OSC_CLIPBOARD_MAX: usize = 9 * 1024;
 /// A title's most: characters, and their bytes.
 pub const TITLE_CHARS: usize = 64;
 pub const TITLE_BYTES: usize = 4 * TITLE_CHARS;
+/// The longest directory OSC 7 may say (term-23): `abi::stream::
+/// DIRECTORY_MAX`, which the terminal checks it against.
+pub const DIRECTORY_BYTES: usize = 240;
 
 // The modes (`Grid::modes`).
 /// The alternate screen is shown (1049): the main one is kept aside.
@@ -723,6 +727,13 @@ pub struct Grid {
     title: [u8; TITLE_BYTES],
     title_length: u32,
     title_new: u32,
+    /// The directory a program said it is in (term-23, OSC 7), decoded
+    /// from its `file://` address, not yet taken by the terminal (which
+    /// checks it: `abi::stream::directory_of`); `directory_new` 1 when
+    /// there is one.
+    directory: [u8; DIRECTORY_BYTES],
+    directory_length: u32,
+    directory_new: u32,
     /// What a program asked of the clipboard (OSC 52) since
     /// `take_clipboard`: CLIP_* and, for CLIP_SET, the bytes.
     clip: [u8; OSC_CLIPBOARD_MAX],
@@ -748,6 +759,38 @@ pub enum ClipboardRequest<'a> {
     TooLong,
     /// Not base64.
     Bad,
+}
+
+/// OSC 7's address (term-23) - `file://HOST/PATH` - as this machine's
+/// path, %-decoded into `out`: its length. None for another host's, a
+/// path that is not absolute, a bad %-escape, a NUL, or one longer than
+/// DIRECTORY_BYTES. What else a path may not hold is the terminal's to
+/// check (`abi::stream::directory_of`: no control characters, UTF-8).
+pub fn local_directory(address: &[u8], out: &mut [u8; DIRECTORY_BYTES]) -> Option<usize> {
+    let rest = address.strip_prefix(b"file://")?;
+    let at = rest.iter().position(|&b| b == b'/')?;
+    let (host, path) = rest.split_at(at);
+    if !(host.is_empty() || host.eq_ignore_ascii_case(b"localhost")) {
+        return None;
+    }
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let (mut n, mut i) = (0, 0);
+    while i < path.len() {
+        let byte = if path[i] == b'%' {
+            let byte = hex(*path.get(i + 1)?)? << 4 | hex(*path.get(i + 2)?)?;
+            i += 3;
+            byte
+        } else {
+            i += 1;
+            path[i - 1]
+        };
+        if byte == 0 || n == DIRECTORY_BYTES {
+            return None;
+        }
+        out[n] = byte;
+        n += 1;
+    }
+    Some(n)
 }
 
 /// A title as a program wrote it (OSC 0, 2), made safe to show (term-17):
@@ -866,6 +909,9 @@ impl Grid {
             osc_length: 0,
             osc_overflow: 0,
             title: [0; TITLE_BYTES],
+            directory: [0; DIRECTORY_BYTES],
+            directory_length: 0,
+            directory_new: 0,
             title_length: 0,
             title_new: 0,
             clip: [0; OSC_CLIPBOARD_MAX],
@@ -899,6 +945,7 @@ impl Grid {
         self.layout = LAYOUT;
         (self.escape, self.count, self.private, self.intermediate) = (GROUND, 0, 0, 0);
         (self.osc_length, self.osc_overflow, self.title_length, self.title_new, self.clip_length, self.clip_state) = (0, 0, 0, 0, 0, CLIP_NONE);
+        self.directory_new = 0;
         self.main_cursor = [0; 3];
         self.main_size = [0; 2];
         (self.wrapped, self.main_wrapped) = ([0; MAX_ROWS], [0; MAX_ROWS]);
@@ -971,6 +1018,8 @@ impl Grid {
             // Nor a clipboard request (term-17): the new shell's program
             // did not make it.
             (self.osc_length, self.osc_overflow, self.title_new, self.clip_state) = (0, 0, 0, CLIP_NONE);
+            // Nor a directory said by a program that is gone (term-23).
+            self.directory_new = 0;
             if self.top >= self.bottom || self.bottom as usize >= rows {
                 (self.top, self.bottom) = (0, (rows - 1) as u32);
             }
@@ -1146,6 +1195,15 @@ impl Grid {
                     self.reply_colour(4, Some(index), palette(index));
                 }
             }
+            // Where the program is (term-23): `file://HOST/PATH`, the path
+            // %-encoded. Only this machine's - no host, or "localhost" -
+            // is kept, decoded, for the terminal to check and record.
+            b"7" => {
+                if let Some(n) = local_directory(rest, &mut self.directory) {
+                    self.directory_length = n as u32;
+                    self.directory_new = 1;
+                }
+            }
             b"52" => {
                 // "Pc;Pd": which clipboards (any: there is one), the data.
                 let Some(at) = rest.iter().position(|&b| b == b';') else { return };
@@ -1168,6 +1226,15 @@ impl Grid {
             }
             _ => {}
         }
+    }
+
+    /// The directory a program said (term-23, OSC 7), if one since the
+    /// last call: decoded bytes, for the terminal to check.
+    pub fn take_directory(&mut self) -> Option<&[u8]> {
+        if core::mem::replace(&mut self.directory_new, 0) == 0 {
+            return None;
+        }
+        Some(&self.directory[..(self.directory_length as usize).min(DIRECTORY_BYTES)])
     }
 
     /// The title a program set (term-17, OSC 0 or 2), if it set one since
@@ -2544,6 +2611,28 @@ mod tests {
         let mut out = [0u8; REPLIES_MAX];
         let n = g.take_replies(&mut out);
         out[..n].to_vec()
+    }
+
+    #[test]
+    fn a_program_s_directory_is_taken_only_as_this_machine_s_path() {
+        let mut g = grid(20, 5);
+        assert_eq!(g.take_directory(), None);
+        write(&mut g, "\x1b]7;file:///home/a%20b\x07");
+        assert_eq!(g.take_directory(), Some(&b"/home/a b"[..]));
+        assert_eq!(g.take_directory(), None, "taken once");
+        write(&mut g, "\x1b]7;file://localhost/etc\x1b\\");
+        assert_eq!(g.take_directory(), Some(&b"/etc"[..]));
+        // Not this machine's, not an address, not a path, a bad escape,
+        // a NUL, too long: nothing.
+        let long = std::format!("\x1b]7;file:///{}\x07", "a".repeat(DIRECTORY_BYTES));
+        for said in ["\x1b]7;file://elsewhere/etc\x07", "\x1b]7;/etc\x07", "\x1b]7;file://\x07", "\x1b]7;file:///a%2\x07", "\x1b]7;file:///a%zz\x07", "\x1b]7;file:///a%00b\x07", long.as_str()] {
+            write(&mut g, said);
+            assert_eq!(g.take_directory(), None, "{said:?}");
+        }
+        // Control characters decode, for the terminal's check to refuse
+        // (abi::stream::directory_of): the grid does not judge them.
+        write(&mut g, "\x1b]7;file:///a%0Ab\x07");
+        assert_eq!(g.take_directory(), Some(&b"/a\nb"[..]));
     }
 
     #[test]
