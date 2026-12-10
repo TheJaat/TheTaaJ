@@ -68,3 +68,10 @@ aarch64-lossy-test failed desktop-3 twice in the night, each time in a different
 - retry: all three GETs were served whole by httpd's count, but the third reached the host cut off at 868,299 of 1,048,576 bytes. That points to the close while data is still unacknowledged, under 10% loss.
 
 The same test passed 3 of 3 in TheTaaJ-sched on main, on desktop-3 alone, and on the night tree's exact merge commit (`5e94275d`, TheKernel `b31d27f`). So it is a flaky test of TCP, not desktop-3's fault. The logs are kept in `~/diag/lossy-20261208/` on MaK-WSL.
+
+## Testing note
+
+How each fix was checked (the Bugs section above has the evidence):
+- `NETWORK_FAILED` (`tools/night-test.py`): checked in Python against the compiled pattern. It matches the night's exact message, "Connection to github.com closed by remote host.", and does not match "Permission denied (publickey)", where the runner must stop at once.
+- `tools/touched-parts.py`'s fourth reason: run on shell-4b's original change (only `libc/src/sh.rs` and `sh_system.rs`), it chooses pipe64-test and aarch64-pipe-test, whose `pipe-test.sh` types `sh`. On a change to `httpd` it chooses kill64-test, lossy64-test, aarch64-lossy-test, http64-test and aarch64-http-test.
+- The night runner: the next night run uses this copy (`~/.cache/taaj-night/night-test.py`). A dropped ssh connection should give "the network failed ... again in 60 s" and a retry, not a traceback.
