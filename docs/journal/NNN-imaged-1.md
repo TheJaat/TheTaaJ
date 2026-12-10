@@ -8,7 +8,7 @@ The coordinator, for K216: the first `imaged` service, so that spawn-3's path ru
 
 ## What was done
 
-- **`imaged`** (`user/src/bin/imaged/main.rs`): a service started by init (`user/services/imaged.service`, `init.conf` after swapd), serving "imaged". It holds nothing but its requests: no files, no other service.
+- **`imaged`** (`user/src/bin/imaged.rs`): a service started by init (`user/services/imaged.service`, `init.conf` after swapd), serving "imaged". It holds nothing but its requests: no files, no other service.
   - It reads only the program it is handed, mapped read-only.
   - It answers Prepare (`idl/imaged.idl`) on the answer channel that came with the request, and Version.
   - Its buffers fit any message a channel can carry. A message too big for them would otherwise stay first in the queue for good, and every asker would wait behind it.
@@ -38,6 +38,15 @@ The coordinator, for K216: the first `imaged` service, so that spawn-3's path ru
 
 ## Bugs
 
+1. **imaged64-test's first run failed on its own size check**: "imaged did not prepare a sealed image of chello-interp, 122352 bytes". imaged had answered "an image of 122880 bytes, sealed". A memory object is a whole number of pages, so the image is the program's size rounded up to a page, as libc's sealed file is. Every other check of that run passed, and the log showed the whole path working:
+   - "not dynamic" for chello;
+   - the image prepared and started: "Hello from C", "interp 0";
+   - chello-pie refused: "posix_spawn: imaged refused /chello-pie: a position-independent program ...", then "sh: chello-pie: not a program", "pie 126".
+   
+   Fixed in the test: the image must be at least the program's size, and less than a 64 KiB page more.
+2. **aarch64-imaged-test did not build**: the AArch64 kernel includes `user/target/aarch64-.../imaged`, and `user-aarch64` builds only `user/src/bin/*.rs` (USER_A64_BINS). imaged was `user/src/bin/imaged/main.rs`. Fixed: imaged is `user/src/bin/imaged.rs`, its `plan.rs` beside it in `imaged/`.
+3. **boot64-test failed** on the shell's names: its expected list (`EXPECT_NAMES`) ended at `packages`, and the shell now `uses imaged` too. Fixed in the Makefile: `packages imaged`.
+
 ## The goals
 
 | Goal | Kept? How |
@@ -54,5 +63,28 @@ The coordinator, for K216: the first `imaged` service, so that spawn-3's path ru
 - shlib-2: linking ahead of time (DT_NEEDED, relocations, `libc.so`), so that what is refused now gets an image.
 - A cache of images keyed by the program object's contents (§3a): one image a start, now.
 - imaged restarted by init when it ends (a `watch` line): the asker's 200 ms patience covers a missing imaged meanwhile.
+- The book (`documentation/08-services-and-supervision.md`) copies init.conf's list: imaged is not in it. That is for the book's owner, with the other lines it lacks.
 
 ## How it was checked
+
+Host tests and builds, in the day (the user's rule since 2026-12-04: boot tests run at night):
+- `make libc-test`: passed, with `imaged-plan-test`'s 9 (its own 4, and libc's 5 it compiles in);
+- `make user64 user-aarch64 kernel-aarch64 iso64`: built, with no warnings (both kernels with imaged in them).
+
+Booted before the rule reached this track:
+- `imaged64-test`'s first run: every step's output was right, and only the size check failed (bug 1, fixed);
+- `aarch64-imaged-test`: did not build (bug 2, fixed);
+- `boot64-test`: failed on the names list (bug 3, fixed).
+
+**Boot tests: for the night**, on this branch: `imaged64-test`, `aarch64-imaged-test`, `boot64-test`, `boot64-uefi-test`, `pipe64-test`, `aarch64-pipe-test`, `aarch64-test`.
+
+## Testing note
+
+- `make imaged64-test` and `make aarch64-imaged-test`: "imaged64-test passed", "aarch64-imaged-test passed".
+- The log has, after `== asked ==`:
+  - `imagedask: chello: not dynamic`;
+  - `imagedask: chello-interp: an image of N bytes, sealed`;
+  - `imagedask: chello-pie: refused: a position-independent program ...`.
+- After `== spawned ==`:
+  - `[imaged] prepared /chello-interp`, then "Hello from C" and `interp 0`;
+  - `posix_spawn: imaged refused /chello-pie: ...`, then `pie 126`.

@@ -23,6 +23,9 @@
 
 extern crate alloc;
 
+// A file of its own, beside this one: the AArch64 build takes only
+// user/src/bin/*.rs (USER_A64_BINS), so imaged is one file there too.
+#[path = "imaged/plan.rs"]
 mod plan;
 
 use plan::Plan;
