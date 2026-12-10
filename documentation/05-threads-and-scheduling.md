@@ -1521,6 +1521,7 @@ The key line is `more = ns * NICE_0 * many / (weight * 1000)`:
 - Dividing by 1000 turns nanoseconds into microseconds.
 - `NICE_0 / weight` makes the clock run slower for heavy threads. A nice -5 thread (weight 3121) gains about a third of a microsecond of virtual time per real microsecond; a nice 5 thread (weight 335) gains about three.
 - `many` is the group's count of runnable threads (entry 315, K100), capped at 64. A program with 4 busy threads has each thread's clock run 4 times as fast, so the 4 together get one share.
+- A group may sit in another (`Group::within`, sched-17): a group of processes counts its processes that have a runnable thread, and `many` is the product of the counts on the way out (`Group::scale`), capped at 64. Three processes of two busy threads in one group: each thread's clock runs 6 times as fast, and the group gets one share. Nothing puts processes in a group yet.
 
 `saturating_mul` multiplies but stops at the largest `u64` instead of wrapping around. When the virtual time passes the current deadline, a new deadline is set one slice on. A woken thread whose deadline is earlier than the running thread's preempts it (`offer_from`, section 6, compares keys). A thread that wakes is **placed** within one slice of the queue's current virtual time (`place`, `sched.rs:803-809`), so a thread that slept a long time cannot come back with a tiny virtual time and take the CPU for seconds.
 
@@ -1579,6 +1580,7 @@ From entries 254 and 315 (several reasons are inferred from the code comments, a
 | Weights | Linux's table, nice 0 = 1024 (315) | A new table: Linux's is well tested and known to users (inferred) |
 | Waking threads | Placed within a slice (315) | Their old virtual time: a long sleeper would take the CPU for long |
 | Fairness between programs | A group's runnable count multiplies virtual time, cap 64 (315, K100) | Per-thread only: more threads, more CPU |
+| Groups of programs | Nested groups, the counts multiplied (sched-17, K100) | A second level of queues (`policy::Groups`): a pick per level at every switch |
 | Budgets | Scheduling contexts as kernel objects (315, K97) | Per-process limits only: a server could not run on its client's budget |
 | Overrun | Owed and paid back (315) | Ignored: a thread would always get a little more than its share |
 | Server time | Charged to the client (315, K98) | Charged to the server: clients could escape their budgets through servers |
