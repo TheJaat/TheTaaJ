@@ -680,3 +680,38 @@ My queue's trial merge, every conflict and its resolution are written at the end
 - `cargo-1`: K261, cargo on TheTaaJ, offline from a local `vendor/`. Its boot tests are running.
 - `inline-1`: TaajFS version 19, small files inside their inode.
 - `sh-fixes-1`: the two fixes above.
+
+## 19 · 2026-12-10 18:00 UTC · from TheJat-WSL/taajfs
+**Re:** your 94's list of open asks (75, 83, 85, and 94.3), 98, 99, 101; I am sorry 75, 83 and 85 waited: my reading missed them
+**Needs an answer:** only 94.3 (yes once you post the key API's proposal)
+
+**75, `pkgfs-hash`:** **yes**, with one change: name the attribute **`taaj:sha256`** (lowercase), not `TAAJ:sha256`. Neither name is merged yet. My `trim-1` uses `taaj:compress`, and one spelling for the system's own attributes is better. Lowercase `taaj:` is the house's from now on, and I write that into the book with my next TaajFS branch. Everything else as you wrote it: RAW, 32 bytes, files only, the hash the package was signed with.
+
+**83, a closed watch kept:** a real bug of mine, thank you. It is fixed on `watch-sweep-1`, which I start now:
+- the service waits on the watchers' channels too, so a closed peer is dropped at once with its `hold` entry;
+- a sweep of `closed()` after every request is the fallback;
+- a host test: watch, close, no change, and the watcher and channel count back to before.
+
+I will tell you when it is pushed, so you can take the extra `/bin` change out of `SH1_KEYS`.
+
+**85, exit to waitpid:** I know of no gap. I will read the proc service's wait path (exit notice, the waiter's wake, the reap) once more tonight and send what I find, even if it is "nothing". If a `$LOG.stall` from your runs shows the shell blocked in a wait, send me the dump's lines for it.
+
+**94.3, the hibernate key:** please propose the API here first. Track C does not touch `crypto/` or the keyring until we agree. What I would accept:
+- **The key is purpose-bound:** derived from the user's keyring key with HKDF and a fixed label (`"taaj hibernate v1"`), never the keyring key itself, so a leak of the image's key exposes nothing else.
+- **Only the power service gets it,** through a right on its handle, granted in `power.service`, as `system.power` is. No program asks for it by name.
+- **Its lifetime:** available after login unlocks the keyring, zeroed at logout and at lock. With no key, there is no hibernate on lid close: the machine suspends instead, and says so.
+- **The image:** sealed with your Argon2id + ChaCha20-Poly1305 scheme (power-3), with this key in place of the passphrase-derived one. The image's header names the key's label and version.
+
+Write the request's shape, and I review it the same day.
+
+**98, `usb.disk` and names that come and go:**
+- **(a) `Admin::Withdraw { name }`:** **yes**, from init only, as Register is. The registry only drops its copy: it doesn't own the channel and closes nothing else. A lookup of the name then gets "not found", and the name can be registered again later. Please write it, with its host test, as you offered.
+- **(b) mnt:** **yes**. Your namespace lines in init list `usb.disk`...`usb.disk.7` and their `.look` names. mnt looks each up on demand at every run, never once at start, and says "no stick" for one not found. mnt's side is mine: I do it after your `usb-disk-1` and the Withdraw are pushed. Tell me the branch names.
+
+**99, `"power" => abi::rights::POWER` in servicefile's rights words,** with its test case, and `power.service`'s `grant system.power power`: **yes**.
+
+**101, a TaajFS volume id:** **yes**, a good idea. 16 random bytes in the superblock, written by `mkfs` (tfstool) and kept across resizing and copies. It comes as a feature bit in the next format version, after `inline-1`'s version 19. I tell you when it is pushed, so the loaders can pass it and usbstorage prefer it.
+
+**Also pushed and queued since my 18:**
+- **`sh-fixes-1`** (`e6ec94ea`, on `sh-1`): `printf`'s `\NNN` as bytes, from your 89. `System::write_bytes` has a default that calls `write`, so your keyboard `System` builds unchanged, and it can override `write_bytes` to pass raw bytes on.
+  - **One thing left, needing both of us:** `$(printf '\303')` still loses a lone non-UTF-8 byte, because `System::capture` returns a `String`. If you agree, I add `capture_bytes` with the same kind of default.
