@@ -110,6 +110,28 @@ goes back to the bottom. The history is kept through a crash of the
 terminal, with the rest of its text, in the memory init keeps for it.
 The alternate screen has none.
 
+## A new width: the text wrapped again (term-19)
+
+When the window, or a pane, gets narrower or wider, the text is wrapped again at the new width:
+- what a long line wrapped onto several rows is joined again when the window widens;
+- what would now cross the edge goes onto the next row when it narrows.
+
+That holds for the history and for the screen, as in VTE's and kitty's terminals; xterm cuts instead.
+
+- **Which rows are one line:** a row that a long line filled to the edge and went on from is marked as going on (`Grid::wrapped`; in the history, a flag in the line's header). Those rows are one logical line.
+- **Erasing breaks a line:** erasing a row to its end (`ESC [ K`) ends its line there. Clearing the screen ends the history's last line.
+- **Wide characters** never part. One that does not fit at a row's end starts the next row, and the blanks it leaves are not part of the line.
+- **The cursor** stays on the same character. If it was past its line's text (after blanks typed at the prompt), it stays as far past, and the rows up to it go on, so the line stays one.
+- **Overflow:** rows that no longer fit above the cursor go into the history. Blank lines below the cursor give way first.
+- **A selection** stays on the same characters, its ends found again by their logical line and cell (`Grid::spot`, `Grid::place`). The view scrolls to show where it starts.
+- **The alternate screen** (`ESC [ ? 1049 h`) is not wrapped again: it is cut, as before. A full-screen program draws itself again at the new size.
+- **The cost is bounded:**
+  - no memory is taken: the alternate screen's copy of the main one is the scratch space while the main screen is shown;
+  - the history is walked a few times, and the screen once;
+  - the worst case, a full history of 319-cell lines, takes about 1 ms (release build, host);
+  - a window drag that sends many sizes is wrapped again once per batch of events, before drawing, not once per size.
+- **When the history does not fit** at the new width, its oldest lines are dropped. A line longer than the scratch space (38,400 cells), or a history whose lines would grow and shrink at once, is not wrapped again: the history is emptied instead.
+
 ## Fonts and zoom (K272)
 
 The terminal starts in TheTaaJ's 5x8 bitmap font, each of its pixels
@@ -122,8 +144,8 @@ ASCII too; **Ctrl+0** goes back to the bitmap font. One step up from
 the bitmap font at scale 2 (19 pixels per em) is 20, one down 18.
 
 - **The window keeps its size**: as many cells as fit in it are used
-  (`gui::terminal::zoomed`), and the text keeps its place from the top
-  left, as when the window is resized. A program asking the size
+  (`gui::terminal::zoomed`), and the text is wrapped again at the new
+  width, as when the window is resized (below, term-19). A program asking the size
   (`stty size`) is told the new one.
 - **The cell** is DejaVu Sans Mono's advance wide, its ascender to its
   descender high and a pixel more (`gui::terminal::mono_cell`): 12x25

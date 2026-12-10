@@ -19,6 +19,9 @@
 
 #![cfg_attr(not(test), no_std)]
 
+mod reflow;
+pub use reflow::Spot;
+
 pub mod font {
     /// Glyph size in pixels.
     pub const WIDTH: usize = 5;
@@ -174,7 +177,7 @@ const DIRECT_PROBES: usize = 32;
 ///
 /// 3 (term-17): the OSC string, the title and the clipboard's request
 /// at the grid's end.
-pub const LAYOUT: u32 = 0x5447_0003;
+pub const LAYOUT: u32 = 0x5447_0004;
 
 /// One of a cell's two colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -445,11 +448,19 @@ impl History {
         self.end = ((start + need) % HISTORY_WORDS) as u32;
     }
 
+    /// The newest line marked as going on in the next (term-19).
+    fn mark_newest(&mut self) {
+        if self.len() > 0 {
+            let start = self.starts[(self.first as usize + self.len() - 1) % HISTORY_LINES] as usize % HISTORY_WORDS;
+            self.words[start] |= reflow::CONTINUES;
+        }
+    }
+
     /// Every look of every line changed by `change` (term-7).
     fn map_attrs(&mut self, mut change: impl FnMut(u32) -> u32) {
         for back in 1..=self.len() {
             let start = self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_WORDS;
-            let n = (self.words[start] as usize).min(MAX_COLUMNS);
+            let n = ((self.words[start] & reflow::LENGTH) as usize).min(MAX_COLUMNS);
             for column in 0..n {
                 let at = (start + 2 + 2 * column) % HISTORY_WORDS;
                 self.words[at] = change(self.words[at]);
@@ -464,7 +475,7 @@ impl History {
             return 0;
         }
         let start = self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_WORDS;
-        (self.words[start] as usize).min(MAX_COLUMNS)
+        ((self.words[start] & reflow::LENGTH) as usize).min(MAX_COLUMNS)
     }
 
     /// A cell of the line `back` lines up (1 the newest), as stored: a
@@ -474,7 +485,7 @@ impl History {
             return (BLANK, 0);
         }
         let start = self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_WORDS;
-        let n = (self.words[start] as usize).min(MAX_COLUMNS);
+        let n = ((self.words[start] & reflow::LENGTH) as usize).min(MAX_COLUMNS);
         if column >= n {
             return (BLANK, 0);
         }
@@ -641,8 +652,16 @@ pub struct Grid {
     count: u32,
     private: u32,
     intermediate: u32,
+    /// Each screen row that a long line went on from, into the next
+    /// (term-19): its cells of text plus one (fewer than the row's when
+    /// a wide character did not fit at its end and started the next),
+    /// else 0. What `reflow` joins again when the width changes.
+    wrapped: [u32; MAX_ROWS],
+    /// The main screen's, while the alternate one is shown.
+    main_wrapped: [u32; MAX_ROWS],
     /// The main screen while the alternate one is shown (1049): its
-    /// cells, their looks, and its cursor (column, row, pen).
+    /// cells, their looks, and its cursor (column, row, pen). Free
+    /// otherwise: `reflow`'s scratch space (term-19).
     main_cells: [[u32; MAX_COLUMNS]; MAX_ROWS],
     main_attrs: [[u32; MAX_COLUMNS]; MAX_ROWS],
     main_cursor: [u32; 3],
@@ -797,6 +816,8 @@ impl Grid {
             count: 0,
             private: 0,
             intermediate: 0,
+            wrapped: [0; MAX_ROWS],
+            main_wrapped: [0; MAX_ROWS],
             main_cells: [[0; MAX_COLUMNS]; MAX_ROWS],
             main_attrs: [[0; MAX_COLUMNS]; MAX_ROWS],
             main_cursor: [0; 3],
@@ -844,6 +865,7 @@ impl Grid {
         (self.escape, self.count, self.private, self.intermediate) = (GROUND, 0, 0, 0);
         (self.osc_length, self.osc_overflow, self.title_length, self.title_new, self.clip_length, self.clip_state) = (0, 0, 0, 0, 0, CLIP_NONE);
         self.main_cursor = [0; 3];
+        (self.wrapped, self.main_wrapped) = ([0; MAX_ROWS], [0; MAX_ROWS]);
         self.history.clear();
     }
 
@@ -923,6 +945,9 @@ impl Grid {
             if !self.history.sound() {
                 self.history.clear();
             }
+            for wrapped in self.wrapped.iter_mut().chain(self.main_wrapped.iter_mut()) {
+                *wrapped = (*wrapped).min(columns as u32 + 1);
+            }
         }
         sound
     }
@@ -934,9 +959,21 @@ impl Grid {
     /// that the cursor's line is still the last one shown, as a terminal
     /// does. Cells that come into view are blank. The scrolling region
     /// is the whole screen again.
+    ///
+    /// A new width on the main screen (term-19): every line wrapped again
+    /// at it instead (`reflow`) - the history's and the screen's - with
+    /// the cursor on the same character. The alternate screen is a
+    /// program's, which draws it again at the new size.
     pub fn resize(&mut self, columns: usize, rows: usize) {
         let columns = columns.clamp(1, MAX_COLUMNS);
         let rows = rows.clamp(1, MAX_ROWS);
+        if columns != self.columns && !self.alternate() && self.reflow_fits() {
+            self.reflow(columns, rows);
+            (self.columns, self.rows) = (columns, rows);
+            (self.top, self.bottom) = (0, (rows - 1) as u32);
+            self.last = (NOWHERE, NOWHERE);
+            return;
+        }
         if self.row >= rows {
             let up = self.row + 1 - rows;
             self.scroll_up(0, self.rows - 1, up, true);
@@ -952,7 +989,12 @@ impl Grid {
             for row in self.rows..rows {
                 self.cells[row] = [BLANK; MAX_COLUMNS];
                 self.attrs[row] = [0; MAX_COLUMNS];
+                self.wrapped[row] = 0;
             }
+        }
+        if columns < self.columns {
+            // Cut, not wrapped (the alternate screen): no row goes on.
+            self.wrapped = [0; MAX_ROWS];
         }
         self.column = self.column.min(columns);
         (self.columns, self.rows) = (columns, rows);
@@ -1690,6 +1732,9 @@ impl Grid {
                         if p == 3 {
                             self.history.clear();
                         }
+                        // The screen's first line no longer goes on from
+                        // the history's last (term-19).
+                        self.history.end_newest();
                         (0, rows)
                     }
                 };
@@ -1834,6 +1879,7 @@ impl Grid {
         self.main_cells.copy_from_slice(&self.cells);
         self.main_attrs.copy_from_slice(&self.attrs);
         self.main_cursor = [self.column.min(self.columns - 1) as u32, self.row as u32, self.pen];
+        (self.main_wrapped, self.wrapped) = (self.wrapped, [0; MAX_ROWS]);
         self.modes |= ALTERNATE;
         for row in 0..MAX_ROWS {
             self.cells[row] = [BLANK; MAX_COLUMNS];
@@ -1850,6 +1896,7 @@ impl Grid {
         // frees them when the table is next full.
         self.cells.copy_from_slice(&self.main_cells);
         self.attrs.copy_from_slice(&self.main_attrs);
+        self.wrapped = self.main_wrapped;
         let [column, row, pen] = self.main_cursor;
         self.column = (column as usize).min(self.columns - 1);
         self.row = (row as usize).min(self.rows - 1);
@@ -1943,6 +1990,10 @@ impl Grid {
         }
         self.clear(from, row);
         self.clear(to - 1, row);
+        if to >= self.columns {
+            // Its end erased: the row no longer goes on (term-19).
+            self.wrapped[row] = 0;
+        }
         let attr = self.erase_attr();
         for column in from..to {
             self.free(self.cells[row][column]);
@@ -1997,6 +2048,7 @@ impl Grid {
         }
         self.cells.copy_within(top + n..bottom + 1, top);
         self.attrs.copy_within(top + n..bottom + 1, top);
+        self.wrapped.copy_within(top + n..bottom + 1, top);
         self.blank_rows(bottom + 1 - n, bottom + 1);
         self.moved(top, bottom, -(n as isize));
     }
@@ -2013,6 +2065,7 @@ impl Grid {
         }
         self.cells.copy_within(top..bottom + 1 - n, top + n);
         self.attrs.copy_within(top..bottom + 1 - n, top + n);
+        self.wrapped.copy_within(top..bottom + 1 - n, top + n);
         self.blank_rows(top, top + n);
         self.moved(top, bottom, n as isize);
     }
@@ -2020,6 +2073,7 @@ impl Grid {
     fn blank_rows(&mut self, from: usize, to: usize) {
         let attr = self.erase_attr();
         for row in from..to {
+            self.wrapped[row] = 0;
             self.cells[row] = [BLANK; MAX_COLUMNS];
             self.attrs[row] = [attr; MAX_COLUMNS];
         }
@@ -2041,12 +2095,18 @@ impl Grid {
     /// dropped) and looks, up to its last cell that is not a plain blank.
     fn keep_line(&mut self, row: usize) {
         let (cells, attrs, marks) = (&self.cells[row], &self.attrs[row], &self.marks);
-        let mut n = self.columns;
-        while n > 0 && cells[n - 1] == BLANK && attrs[n - 1] == 0 {
+        // A row that goes on in the next keeps its blanks: they are text
+        // in the middle of its line (term-19).
+        let more = self.wrapped[row] != 0;
+        let mut n = if more { (self.wrapped[row] as usize - 1).min(self.columns) } else { self.columns };
+        while !more && n > 0 && cells[n - 1] == BLANK && attrs[n - 1] == 0 {
             n -= 1;
         }
         let base = |v: u32| if v & MARKED != 0 && v != WIDE { marks[((v & !MARKED) as usize) % MARK_ENTRIES][0] } else { v };
         self.history.push(n, |k| (base(cells[k]), attrs[k]));
+        if more {
+            self.history.mark_newest();
+        }
     }
 
     /// `n` blanks in at `column`, what was there moved right (and off the
@@ -2110,6 +2170,9 @@ impl Grid {
         if self.modes & NO_WRAP != 0 {
             self.column = self.column.min(self.columns.saturating_sub(width.max(1)));
         }
+        // Where the row's text ends if it wraps here (term-19): before any
+        // blanks a wide character leaves when it does not fit.
+        let text_end = self.column;
         // A wide character that would not fit: on the next line.
         if width == 2 && self.column + 1 >= self.columns && self.columns >= 2 && self.modes & NO_WRAP == 0 {
             while self.column < self.columns {
@@ -2121,7 +2184,8 @@ impl Grid {
             }
         }
         if self.column >= self.columns {
-            // Wrap.
+            // Wrap: this row goes on in the next (term-19).
+            self.wrapped[self.row] = (text_end.min(self.columns) + 1) as u32;
             self.column = 0;
             self.linefeed(damage);
         }
@@ -2233,23 +2297,31 @@ mod tests {
         write(&mut g, "one\ntwo\nthree\nfour");
         g.resize(3, 2);
         assert_eq!(g.size(), (3, 2));
-        // The last two lines, cut to three columns; the cursor on the last.
-        assert_eq!((row_text(&g, 0), row_text(&g, 1)), ("thr".into(), "fou".into()));
-        assert_eq!(g.cursor(), (3, 1));
-        // Writing goes on at the cursor, wrapping at the new width.
+        // Wrapped again (term-19): "four" is "fou" and "r", the cursor
+        // after the r; what no longer fits above went into the history.
+        assert_eq!((row_text(&g, 0), row_text(&g, 1)), ("fou".into(), "r".into()));
+        assert_eq!(g.cursor(), (1, 1));
+        assert_eq!(g.history_len(), 4, "one, two, thr, ee: nothing lost");
+        // Writing goes on at the cursor.
         write(&mut g, "x");
-        assert_eq!(row_text(&g, 1), "x");
+        assert_eq!(row_text(&g, 1), "rx");
     }
 
     #[test]
-    fn a_bigger_grid_shows_blanks_where_nothing_was() {
+    fn a_bigger_grid_joins_what_it_had_wrapped() {
         let mut g = grid(10, 2);
         write(&mut g, "abcdefghij");
         g.resize(4, 2);
+        // term-19: wrapped at 4, the first row into the history.
+        assert_eq!((row_text(&g, 0), row_text(&g, 1)), ("efgh".into(), "ij".into()));
+        assert_eq!(g.cursor(), (2, 1));
         g.resize(10, 4);
-        // What was hidden across is gone: blank, not the old letters.
-        assert_eq!(row_text(&g, 0), "abcd");
+        // Joined again, from the history too; the cursor at the edge,
+        // about to wrap, as before.
+        assert_eq!(row_text(&g, 0), "abcdefghij");
         assert_eq!((row_text(&g, 2), row_text(&g, 3)), (String::new(), String::new()));
+        assert_eq!(g.history_len(), 0);
+        assert_eq!(g.cursor(), (10, 0));
         assert_eq!(g.size(), (10, 4));
         // Clamped, as `new`.
         g.resize(0, 10_000);

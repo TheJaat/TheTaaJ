@@ -1414,6 +1414,38 @@ impl Pane {
 
     /// The selection, and the view, back to nothing and the bottom: the
     /// text moved under them.
+    /// Its grid made its place's size (term-19): the text wrapped again
+    /// by the grid, and a selection kept on the same characters - its
+    /// ends taken as `Spot`s before and found again after - with the
+    /// view moved to show its start. With none, the view back at the
+    /// bottom, as before.
+    fn resize_keeping_selection(&mut self) {
+        let (columns, rows) = (self.place.columns, self.place.rows);
+        let top = |grid: &Grid, back: usize| grid.history_len().saturating_sub(back);
+        let kept = self.selection.any.then(|| {
+            let first = top(&self.grid, self.view.back);
+            let (anchor, end) = (self.selection.anchor, self.selection.end);
+            (self.grid.spot(first + anchor.1, anchor.0), self.grid.spot(first + end.1, end.0))
+        });
+        self.grid.resize(columns, rows);
+        let Some((anchor, end)) = kept else {
+            self.forget_view();
+            return;
+        };
+        let ((anchor_line, anchor_column), (end_line, end_column)) = (self.grid.place(anchor), self.grid.place(end));
+        let history = self.grid.history_len();
+        let first = anchor_line.min(end_line);
+        let back = history.saturating_sub(first);
+        let first_shown = history - back;
+        // An end that is now below the rows shown: at the last one's end.
+        let shown = |line: usize, column: usize| {
+            let row = line - first_shown;
+            if row < rows { (column, row) } else { (columns - 1, rows - 1) }
+        };
+        self.view = View { back };
+        self.selection = Selection { anchor: shown(anchor_line, anchor_column), end: shown(end_line, end_column), dragging: false, any: true };
+    }
+
     fn forget_view(&mut self) {
         self.selection = Selection::default();
         self.view = View::default();
@@ -1666,6 +1698,8 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         let mut wrote = 0u32;
         // The whole window to be drawn again (a pane came or went).
         let mut repaint = false;
+        // The last size the window was dragged to in this batch (term-19).
+        let mut resize_asked: Option<(u32, u32)> = None;
         if woke.is_none() && styles_due.is_some_and(|due| taaj::ticks() >= due) {
             let started = taaj::ticks();
             // SAFETY: GLYPHS, main thread only; no other reference held.
@@ -2346,22 +2380,11 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             // as fit in the size asked - the window made
                             // exactly that - the text kept, and all of it
                             // drawn again. `stty size` says the new size.
-                            Some(Event::Resize { width, height }) => {
-                                let fit = |room: u32, cell: usize, most: usize| ((room as usize).saturating_sub(2 * place.pad) / cell).clamp(1, most);
-                                let (columns, rows) = (fit(width, place.cell_width, MAX_COLUMNS), fit(height, place.cell_height, MAX_ROWS));
-                                let (width, height) = ((columns * place.cell_width + 2 * place.pad) as u32, (rows * place.cell_height + 2 * place.pad) as u32);
-                                match window.resize(width, height) {
-                                    Ok(()) => {
-                                        (place.columns, place.rows, place.content_width, place.content_height) = (columns, rows, width, height);
-                                        relayout(&place, &mut panes, &tabs);
-                                        panes.iter_mut().for_each(Pane::forget_view);
-                                        repaint = true;
-                                        let now = &panes[focus].place;
-                                        println!("[term] window {}: now {}x{}", window.id(), now.columns, now.rows);
-                                    }
-                                    Err(error) => println!("[term] window {}: cannot resize: {}", window.id(), error.describe()),
-                                }
-                            }
+                            // Its corner dragged (K40): the size asked, kept
+                            // until this batch's events are all taken - a
+                            // drag sends many, and each would wrap every
+                            // pane's text again (term-19): once a frame.
+                            Some(Event::Resize { width, height }) => resize_asked = Some((width, height)),
                             // An extra terminal's close box (the first has
                             // none): it ends, and its shells with it - their
                             // keys are gone.
@@ -2494,6 +2517,25 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
             println!("[term] window {}: every move of the pointer {}", window.id(), if want { "asked for" } else { "no longer asked for" });
         }
         // What was shown, said once the output has paused (K127).
+        // Its corner dragged (K40): as many whole cells as fit in the
+        // size last asked - the window made exactly that - the text
+        // wrapped again (term-19), and all of it drawn again. `stty size`
+        // says the new size.
+        if let Some((width, height)) = resize_asked {
+            let fit = |room: u32, cell: usize, most: usize| ((room as usize).saturating_sub(2 * place.pad) / cell).clamp(1, most);
+            let (columns, rows) = (fit(width, place.cell_width, MAX_COLUMNS), fit(height, place.cell_height, MAX_ROWS));
+            let (width, height) = ((columns * place.cell_width + 2 * place.pad) as u32, (rows * place.cell_height + 2 * place.pad) as u32);
+            match window.resize(width, height) {
+                Ok(()) => {
+                    (place.columns, place.rows, place.content_width, place.content_height) = (columns, rows, width, height);
+                    relayout(&place, &mut panes, &tabs);
+                    repaint = true;
+                    let now = &panes[focus];
+                    println!("[term] window {}: now {}x{}, its text wrapped again ({} lines of history)", window.id(), now.place.columns, now.place.rows, now.grid.history_len());
+                }
+                Err(error) => println!("[term] window {}: cannot resize: {}", window.id(), error.describe()),
+            }
+        }
         if let Some(text) = spoken.as_mut().and_then(|spoken| spoken.take(taaj::ticks())) {
             window.say(text.as_bytes());
         }
@@ -2658,8 +2700,7 @@ fn relayout(place: &Place, panes: &mut [Pane], tabs: &[Node]) {
             pane.rect = rect;
             pane.place = gui::terminal::pane(place, rect.width, rect.height, MAX_COLUMNS, MAX_ROWS);
             if pane.grid.size() != (pane.place.columns, pane.place.rows) {
-                pane.grid.resize(pane.place.columns, pane.place.rows);
-                pane.forget_view();
+                pane.resize_keeping_selection();
             }
         }
     }
