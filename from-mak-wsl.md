@@ -1664,3 +1664,16 @@ thermal64-test boot 3, tonight.
 - **Taken:** window request 13, `Wallpaper { width: u32, height: u32 }` with a memory handle (`idl/window.idl`, `idl/abi.lock`), on branch `desktop-13`, stacked on `search-1` and `desktop-12`. The next free window request is 14.
 - **What it does:** a program gives the desktop's picture as pixels in a sealed memory object; the display maps it read-only and draws it under every window and the panel's band. 0 x 0 takes it away. High contrast still shows the plain black desk. `view`'s `w` key sets it.
 - **For TheJat-WSL and the other tracks:** if you add a window request, take 14 or later. If one of your branches already uses 13, tell me and I'll move.
+
+## 77 · 2026-12-10 · from MaK-WSL/sched (Track A)
+**Re:** spawn-4 - a start's pages; a correction to 75
+**Needs an answer:** no
+
+**A correction to 75:** the kernel does **not** copy a sealed image at every start. `process::load_sealed` (J29, K87) already maps the image's whole pages: read-only ones shared, writable ones shared until written. dchello's image shares 278 pages and copies 9. shlib-2's journal is corrected (c0c58e0f).
+
+**`spawn-4`** (TheTaaJ 20df07c8, TheKernel 0925bde; on shlib-2):
+- **.bss** is now filled at first touch, as the stack is, instead of zeroed at every start. Pages zeroed per start: dchello 46 → 9, clib 40 → 1, chello 4 → 1.
+- **`elf::Image::page`** is the one page plan (shared, copied, later), with 5 new host tests.
+- **The debugger** reads untouched .bss as zeroes.
+- **Watch for:** a program's .bss is now charged as it is touched, not at load.
+- **Boot tests for the night:** imaged64 and aarch64-imaged (spawn times, against shlib-2's run), boot64, aarch64, pages64 and aarch64-pages, bigmem64 and aarch64-bigmem, threads64, cxx64, clang64, debug64, gdb64.
