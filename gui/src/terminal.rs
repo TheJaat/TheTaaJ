@@ -94,6 +94,58 @@ pub enum Face {
 /// which an 80-column line still fits a 1920-wide screen.
 pub const ZOOM_SIZES: [u32; 13] = [10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 48];
 
+/// The setting the zoom is kept in (term-13), in the machine's settings
+/// (K150's settingsd, /etc/settings): `bitmap`, or DejaVu Sans Mono's
+/// size in pixels per em - so a terminal started again, not only one
+/// restarted after a crash, comes up as it was left.
+pub const ZOOM_SETTING: &str = "terminal.zoom";
+
+/// What a setting holding no zoom says.
+pub const ZOOM_BITMAP: &str = "bitmap";
+
+/// `face` as ZOOM_SETTING's value.
+pub fn zoom_setting(face: Face) -> alloc::string::String {
+    match face {
+        Face::Bitmap => alloc::string::String::from(ZOOM_BITMAP),
+        Face::Vector(size) => alloc::format!("{size}"),
+    }
+}
+
+/// How a kept zoom was read (term-13).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ZoomRead {
+    /// As written.
+    Kept(Face),
+    /// A size past ZOOM_SIZES's ends, brought to the nearer end.
+    Clamped(Face),
+    /// Not a zoom at all: the bitmap font, the default, instead.
+    Refused(&'static str),
+}
+
+/// ZOOM_SETTING's value read back (term-13). The file is anyone's who
+/// can change settings, or a disk's after a crash: whatever it holds
+/// gives a face, never a panic - a size within ZOOM_SIZES's ends as it
+/// is, one past them clamped (so a zoom cannot make a cell too small to
+/// read, or too big for a line to fit), and anything else refused.
+pub fn read_zoom(text: &str) -> ZoomRead {
+    let text = text.trim();
+    if text == ZOOM_BITMAP {
+        return ZoomRead::Kept(Face::Bitmap);
+    }
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return ZoomRead::Refused("not `bitmap` or a size in pixels per em");
+    }
+    let (least, most) = (ZOOM_SIZES[0], ZOOM_SIZES[ZOOM_SIZES.len() - 1]);
+    // Digits too many for a u32 are a size past the top.
+    let size = text.parse::<u32>().unwrap_or(u32::MAX);
+    let clamped = size.clamp(least, most);
+    if clamped == size {
+        ZoomRead::Kept(Face::Vector(size))
+    } else {
+        ZoomRead::Clamped(Face::Vector(clamped))
+    }
+}
+
 /// The bitmap font's size at `scale`, as a TrueType size: its capitals
 /// are 7 font pixels tall and DejaVu's 0.729 em (as `glyphs::Glyphs`).
 fn bitmap_em(scale: usize) -> u32 {
@@ -880,6 +932,34 @@ mod tests {
         assert_eq!(word_at(&line, 2), None, "a blank");
         assert_eq!(word_at(&line, 22), Some((20, 23)));
         assert_eq!(word_at(&line, 99), None);
+    }
+
+    #[test]
+    fn a_kept_zoom_is_read_whatever_the_file_holds() {
+        // term-13: the setting is untrusted - every value gives a face.
+        assert_eq!(read_zoom("bitmap"), ZoomRead::Kept(Face::Bitmap));
+        assert_eq!(read_zoom("20"), ZoomRead::Kept(Face::Vector(20)));
+        assert_eq!(read_zoom(" 13\n"), ZoomRead::Kept(Face::Vector(13)), "between the steps: kept, Ctrl+plus goes on from it");
+        assert_eq!(read_zoom("10"), ZoomRead::Kept(Face::Vector(10)));
+        assert_eq!(read_zoom("48"), ZoomRead::Kept(Face::Vector(48)));
+        assert_eq!(read_zoom("9"), ZoomRead::Clamped(Face::Vector(10)));
+        assert_eq!(read_zoom("0"), ZoomRead::Clamped(Face::Vector(10)));
+        assert_eq!(read_zoom("49"), ZoomRead::Clamped(Face::Vector(48)));
+        assert_eq!(read_zoom("99999999999999999999999"), ZoomRead::Clamped(Face::Vector(48)));
+        for bad in ["", " ", "-3", "+20", "20px", "2 0", "0x14", "Bitmap", "20.5", "\u{1b}[31m", "ß"] {
+            assert!(matches!(read_zoom(bad), ZoomRead::Refused(_)), "{bad:?}");
+        }
+        // What is written reads back as itself.
+        for face in core::iter::once(Face::Bitmap).chain(ZOOM_SIZES.iter().map(|&size| Face::Vector(size))) {
+            assert_eq!(read_zoom(&zoom_setting(face)), ZoomRead::Kept(face));
+        }
+        // Every clamped or kept size makes a sane place.
+        let place = place(1024, 768, 5, 8, 160, 60).unwrap();
+        for text in ["0", "10", "48", "4294967295"] {
+            let (ZoomRead::Kept(face) | ZoomRead::Clamped(face)) = read_zoom(text) else { panic!() };
+            let zoomed = zoomed(&place, face, (5, 8), 160, 60);
+            assert!(zoomed.columns >= 1 && zoomed.rows >= 1 && zoomed.columns <= 160 && zoomed.rows <= 60);
+        }
     }
 
     #[test]

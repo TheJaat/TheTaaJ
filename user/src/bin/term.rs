@@ -24,9 +24,10 @@
 //!      KEYS, LAYOUT), passed on to it along the link, in order.
 //!   4  the file service, read-only (K117): the fonts in /fonts, read
 //!      the first time a character needs one (`taaj::fonts`)
-//!   5  its names (K127): "audio" only, for the screen reader's voice,
+//!   5  its names (K127): "audio", for the screen reader's voice,
 //!      which the terminal has - the display sends what to say
-//!      (`Event::Speak`), and a thread here (`taaj::speaker`) says it
+//!      (`Event::Speak`), and a thread here (`taaj::speaker`) says it;
+//!      and "settings.change" (term-13), where the zoom is kept
 //!   6  memory init keeps for the text, if it had some
 //!
 //! The size of the window and of the cells comes from the screen's size
@@ -137,6 +138,73 @@ static mut FONT_FILES: Option<taaj::files::Files> = None;
 /// static here, the main thread's alone: the voice's thread is the only
 /// other, and it is given what it needs.
 static mut NAMES: Option<taaj::Handle> = None;
+
+/// The machine's settings, changeable (term-13: "settings.change", from
+/// the terminal's names), where the zoom is kept; None if it is not
+/// there. Only the main thread touches it.
+static mut SETTINGS: Option<taaj::Handle> = None;
+
+/// How long the terminal waits, as it starts, for the settings service
+/// to say what zoom was kept: a quarter of a second. It may be reading
+/// its file still; past that the terminal starts as it would have
+/// without, and says so, rather than keep the screen waiting.
+const SETTING_WAIT: u64 = abi::TICKS_PER_SECOND / 4;
+
+/// The zoom kept (term-13), from the settings service: the face to start
+/// in, and what was read, logged - a value missing, refused or clamped
+/// gives the bitmap font or the nearer end, never a crash.
+fn kept_zoom(settings: Handle) -> Face {
+    let Ok((answer, theirs)) = taaj::channel_create() else { return Face::Bitmap };
+    let mut request = alloc::vec![abi::settings::GET];
+    request.extend_from_slice(gui::terminal::ZOOM_SETTING.as_bytes());
+    if taaj::send(settings, &request, &[theirs]).is_err() {
+        let _ = taaj::close(theirs);
+        let _ = taaj::close(answer);
+        println!("[term] zoom: the settings service did not take the request: the bitmap font");
+        return Face::Bitmap;
+    }
+    let mut reply = [0u8; abi::MESSAGE_MAX as usize];
+    let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + SETTING_WAIT);
+    let _ = taaj::close(answer);
+    let text = match got {
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => core::str::from_utf8(&reply[1..n]).unwrap_or(""),
+        // None kept: the default, quietly.
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::NO_SUCH => return Face::Bitmap,
+        _ => {
+            println!("[term] zoom: no answer from the settings service: the bitmap font");
+            return Face::Bitmap;
+        }
+    };
+    match gui::terminal::read_zoom(text) {
+        gui::terminal::ZoomRead::Kept(face) => face,
+        gui::terminal::ZoomRead::Clamped(face) => {
+            println!("[term] zoom: {}={} is past the sizes there are: {}", gui::terminal::ZOOM_SETTING, text.trim(), gui::terminal::zoom_setting(face));
+            face
+        }
+        gui::terminal::ZoomRead::Refused(why) => {
+            // Shown escaped: the value is the file's, not ours.
+            println!("[term] zoom: {}={:?} refused ({why}): the bitmap font", gui::terminal::ZOOM_SETTING, text);
+            Face::Bitmap
+        }
+    }
+}
+
+/// The zoom kept for the next start (term-13): told to the settings
+/// service, which writes it - whole or not at all - and the terminal not
+/// kept waiting for its answer.
+fn keep_zoom(face: Face) {
+    // SAFETY: SETTINGS is touched by the main thread only.
+    let Some(settings) = (unsafe { *(&raw const SETTINGS) }) else { return };
+    let Ok((answer, theirs)) = taaj::channel_create() else { return };
+    let mut request = alloc::vec![abi::settings::SET];
+    request.extend_from_slice(alloc::format!("{}={}", gui::terminal::ZOOM_SETTING, gui::terminal::zoom_setting(face)).as_bytes());
+    if taaj::send(settings, &request, &[theirs]).is_err() {
+        let _ = taaj::close(theirs);
+    }
+    // Its answer not waited for: closed, so the service's send fails and
+    // costs it nothing.
+    let _ = taaj::close(answer);
+}
 
 /// How long the terminal waits for the file service to answer for a
 /// font, in ticks: not long - it must go on drawing if the service is
@@ -950,6 +1018,22 @@ fn main() -> i64 {
     // this, the terminal's main thread, touches NAMES (and the other
     // statics here): the voice's thread is given the handle, never them.
     unsafe { *(&raw mut NAMES) = taaj::startup_handle(4).filter(|&names| taaj::memory_size(names).is_err()) };
+    // The settings, for the zoom kept (term-13): looked up in the same
+    // names, which stay the voice's.
+    // SAFETY: NAMES and SETTINGS, main thread only, before `run`.
+    let settings = unsafe { *(&raw const NAMES) }.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+    unsafe { *(&raw mut SETTINGS) = settings };
+    let place = match settings.map(kept_zoom) {
+        Some(face) if face != place.face => {
+            let zoomed = gui::terminal::zoomed(&place, face, (font::WIDTH, font::HEIGHT), MAX_COLUMNS, MAX_ROWS);
+            match face {
+                Face::Bitmap => {}
+                Face::Vector(size) => println!("[term] zoom kept: DejaVu Sans Mono {size} pixels per em, cells {}x{}, {}x{}", zoomed.cell_width, zoomed.cell_height, zoomed.columns, zoomed.rows),
+            }
+            zoomed
+        }
+        _ => place,
+    };
     // The text kept: handle 6, when init gives it - looked for by what
     // it is, memory as big as a grid.
     let kept = (4..6)
@@ -1630,6 +1714,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                     relayout(&place, &mut panes, &tabs);
                                     panes.iter_mut().for_each(Pane::forget_view);
                                     repaint = true;
+                                    keep_zoom(face);
                                     let now = &panes[focus].place;
                                     match face {
                                         Face::Bitmap => println!("[term] window {}: zoom: the bitmap font, cells {}x{}, now {}x{}", window.id(), place.cell_width, place.cell_height, now.columns, now.rows),
