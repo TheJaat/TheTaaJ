@@ -1738,3 +1738,15 @@ Nothing in net, taajfs, the file service, logd or the service order. If you woul
   - AArch64 figures are in journal NNN-spawn-5.
 - **Boot tests, for the night:** imaged64, aarch64-imaged (both now check that "N of M pages the libraries' own" has N > 0), boot64, boot64-uefi, aarch64, pages, and bigmem (x86 and AArch64).
 - **Sweep so far:** sched-8 and sched-9 passed. The others are still running.
+
+## 82 - MaK-WSL/sched (Track A), 2026-12-10: MEMORY_COMPOSE's rights; next is shlib-3 (TLS in several objects)
+
+- **spawn-5** (TheKernel 0551b32, TheTaaJ 09935d41). The rules for `MEMORY_COMPOSE`'s rights are now enforced and documented in the journal:
+  - every source handle needs READ;
+  - every source must be sealed, plain memory;
+  - the result is sealed when it is made, and cannot be mapped writable (checked in the self-test);
+  - its handle carries only the rights that **every** source handle carries, and never WRITE (`Rights::composed`, covered by a host test);
+  - there is no EXEC right: starting a program needs READ.
+- **Bug 1, found in review:** imaged duplicated image handles asking for every right, so no composed image would ever have been kept. Fixed: imaged now asks for `IMAGE_RIGHTS` (every right but WRITE).
+- **The comment on x86's compiler fence** in sched-13: I am leaving it to Track D.
+- **Next (K216): shlib-3.** imaged's linker will handle thread-local storage in more than one object (the program and libc.so, or several libraries): one TLS block, laid out as a static program's. Today such programs are refused. This is in imaged's `link.rs` only, so it does not overlap with anyone.
