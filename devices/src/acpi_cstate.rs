@@ -113,6 +113,47 @@ pub fn read(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<Re
     })
 }
 
+/// What the kernel is handed (K157, idle-states-1): abi::idle's table,
+/// from a processor's states in their order. Only a halt and Intel's
+/// mwait go: a port read's state (System I/O), one whose register this
+/// does not know, and one that needs bus-master avoidance (a chipset
+/// port, ARB_DIS) are left out, each with why. The least stay worth a
+/// state is three times its exit latency, as `_CST` gives none; at most
+/// abi::idle::ENTRIES_MAX, the shallowest first.
+pub fn kernel_table(states: &[CState]) -> (Vec<u8>, Vec<String>) {
+    use abi::idle::{ENTRIES_MAX, KIND_HALT, KIND_MWAIT};
+    let mut table = Vec::new();
+    let mut dropped = Vec::new();
+    let mut taken = 0;
+    for s in states {
+        let (kind, hint) = match s.how {
+            How::Halt => (KIND_HALT, 0),
+            How::Mwait { bus_master_avoidance: true, .. } => {
+                dropped.push(format!("C{}: needs bus-master avoidance (a chipset port)", s.kind));
+                continue;
+            }
+            How::Mwait { hint, .. } => (KIND_MWAIT, hint),
+            How::Io { port } => {
+                dropped.push(format!("C{}: entered by reading port {port:#x} - not the kernel's to do", s.kind));
+                continue;
+            }
+            How::Unknown { space } => {
+                dropped.push(format!("C{}: an unknown register (space {space:#x})", s.kind));
+                continue;
+            }
+        };
+        if taken == ENTRIES_MAX {
+            dropped.push(format!("C{}: more than {ENTRIES_MAX} states", s.kind));
+            continue;
+        }
+        for word in [kind, hint, s.latency_us, s.latency_us.saturating_mul(3)] {
+            table.extend_from_slice(&word.to_le_bytes());
+        }
+        taken += 1;
+    }
+    (table, dropped)
+}
+
 /// One line, for the log: `C1 halt, 1 us, 1000 mW; C2 mwait 0x10 ...`.
 pub fn describe(states: &[CState]) -> String {
     let mut line = String::new();
@@ -190,6 +231,25 @@ mod tests {
         assert!(processors(&mut aml, &mut Nothing).is_empty());
         aml.load(include_bytes!("../testdata/ssdt-lid-closing.aml"), &mut Nothing).unwrap();
         assert!(read(&mut aml, "\\_SB_.LID0", &mut Nothing).is_none(), "no _CST: None, not an error");
+    }
+
+    #[test]
+    fn the_kernels_table_has_no_port_reads() {
+        let mut aml = Interpreter::new();
+        aml.load(CSTATES, &mut Nothing).unwrap();
+        let states = read(&mut aml, "\\_SB_.CPX0", &mut Nothing).unwrap().unwrap();
+        let (table, dropped) = kernel_table(&states);
+        let words: Vec<u32> = table.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(words, [abi::idle::KIND_HALT, 0, 1, 3, abi::idle::KIND_MWAIT, 0x10, 50, 150]);
+        assert_eq!(dropped, ["C3: entered by reading port 0x415 - not the kernel's to do"]);
+        let bm = CState { kind: 3, latency_us: 100, power_mw: 1, how: How::Mwait { hint: 0x20, coordinated: false, bus_master_avoidance: true } };
+        let odd = CState { kind: 2, latency_us: 9, power_mw: 1, how: How::Unknown { space: 0 } };
+        let (table, dropped) = kernel_table(&[states[0], states[0], states[0], states[0], states[0], bm, odd]);
+        assert_eq!(table.len(), abi::idle::ENTRIES_MAX * abi::idle::ENTRY_BYTES);
+        assert_eq!(dropped.len(), 3);
+        assert!(dropped[0].contains("more than 4"));
+        assert!(dropped[1].contains("bus-master"));
+        assert!(dropped[2].contains("unknown register"));
     }
 
     #[test]

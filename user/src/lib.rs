@@ -927,6 +927,15 @@ pub fn energy_info(system: Handle, profile: u64) -> Result<[u64; abi::energy::WO
     Ok(words)
 }
 
+/// The idle states every CPU may enter (K157, idle-states-1): `table`,
+/// abi::idle's entries, on the system handle with rights::POWER (the
+/// power service's "system.power"). The entries taken; InvalidArgument
+/// if the kernel refused the table (its log says why).
+pub fn idle_states(system: Handle, table: &[u8]) -> Result<u64, Error> {
+    let count = (table.len() / abi::idle::ENTRY_BYTES) as u64;
+    abi::decode(syscall5(call::IDLE_STATES, system, abi::idle::ALL_CPUS, table.as_ptr() as u64, count, 0))
+}
+
 /// A consistent copy of memory (K245): a new memory object, in
 /// kernel64::hibernate's layout - for `hibernate`.
 pub fn hibernate_snapshot(system: Handle) -> Result<Handle, Error> {
