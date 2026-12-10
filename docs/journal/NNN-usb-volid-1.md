@@ -114,10 +114,19 @@ A stick bearing the volume id is never given a name of its own while the system'
 
 So the test passes before and after `volid-1` merges.
 
-## Part 2b: to come
+## Part 2b: the UEFI loaders (x86 and AArch64)
 
-- The UEFI loader (x86): `BootDiskOfImage` finds the partition it came from. The volume id needs the *whole disk's* Block I/O: the loaded image's device path cut before its hard-drive node, then `LocateDevicePath` and `ReadBlocks`.
-- AArch64: the same, and the `taaj,boot-volume` property.
+The UEFI loader comes from a partition (the EFI system partition). The firmware's Block I/O for that partition reaches only that partition, so the volume id needs the *whole disk's* Block I/O:
+- `BootDiskWholeDiskPath` (`bootdisk.h`, pure, host-tested) copies the loader's device path up to its first hard-drive node and puts an end node after it. A path with no hard-drive node (a whole disk, a CD), a broken node, or too little room gives 0.
+- `VolumeIdOfImage` (`uefi/common.h`, both loaders):
+  - `LocateDevicePath(BlockIo)` on that path. It must match the whole path, so the handle is the disk itself and not a partition matched part way;
+  - the disk must be present, not a logical partition, with 512-byte blocks;
+  - its first two blocks are read, then `BootDiskVolumeIdOfDisk` reads through `ReadBlocks`, a block at a time into a page-aligned buffer (any `IoAlign`). Reads only.
+- `efi.h` gains `EFI_BLOCK_IO_PROTOCOL` / `EFI_BLOCK_IO_MEDIA`, and `LocateDevicePath`'s type.
+- **x86** (`main.c`, `FindBootDisk`): `BootVolumeIdLength`/`BootVolumeId` filled.
+- **AArch64** (`aarch64.c`): `/chosen`'s new `taaj,boot-volume` property, 16 bytes, after `taaj,boot-disk`. Its name is added to the strings, and the new tree's capacity is counted with it. The kernel reads it with `bootinfo::volume_from_property`: exactly 16 bytes, not all zeros.
+
+`stick-test` now expects the volume id on both machines (BIOS and UEFI) when the stick has one.
 
 ## Bugs
 
@@ -151,8 +160,15 @@ None found in this branch's code so far.
 - **`volume-id.py`:** on a Python-made image it reads slot 1's id (the higher generation), and slot 0's once slot 1's CRC is broken.
 - **Builds:** `cargo check` for the kernel (x86_64 and AArch64) and for every user program (both CPUs): clean. Stage 2 built. The UEFI loader (x86) built with `-Werror`, using a stand-in key header and the repository's monocypher; that build is the one TheTaaJ's Makefile runs.
 
+## How I checked part 2b
+
+- **Stage 2's host tests:** 325 checks, 0 failed. New: the device path cut before its hard-drive node (PCI, USB, hard drive, file, end); too little room; a node past the limit; a CD's node; a node shorter than 4.
+- **The kernel's host tests:** `the_boot_disk_in_chosen_is_read_back` now also reads `taaj,boot-volume` back through the tree, and checks that 15 bytes or zeros are refused.
+- **Builds:** both UEFI loaders (`BOOTX64.EFI` with `-Werror`, and `make aarch64`) built, with a stand-in key header. Kernel `cargo check` for both CPUs: clean.
+- Not seen yet: real firmware's `LocateDevicePath` on OVMF and AAVMF. That is the night's `stick64-test` (UEFI machine).
+
 ## Testing note
 
-Host tests, done: stage 2's (319 checks), the kernel's `bootinfo`, `usb`'s 45, and `volume-id.py` by hand. Boot tests, for the night:
+Host tests, done: stage 2's (325 checks), the kernel's `bootinfo`, `usb`'s 45, and `volume-id.py` by hand. Boot tests, for the night:
 - `make stick64-test`: until `volid-1` merges, the stick has no id and is chosen by its MBR signature as before. After it, the BIOS machine is chosen by the volume id.
 - `make usb64-test`: the record's new bytes; usbstorage's choice with no id.
