@@ -1190,7 +1190,8 @@ An honest gap from entry 317's bug 1: QEMU 10's DMAR names each function in the 
 | Domains | One per PCI function, empty until memory is given | One shared domain: a device could reach another's memory |
 | Address of a device's own DMA memory | One to one, the physical address | New device addresses: every driver would have to change |
 | A driver's own pages for its device | `DMA_MAP`, from a 16 MiB-4 GiB window, held while the handle is open (K80) | Always copying: the copy stays for drivers that have not moved yet (blk, nvme, ahci) |
-| Machines with several units, AMD-Vi, SMMU, interrupt remapping | Not handled yet (entry 317's "still missing") | — |
+| AArch64 | Arm's SMMUv3, stage 1, behind the same functions (`iommu_smmu.rs`, branch `smmu-1`) | Stage 2: optional in the architecture, in QEMU only since 8.1 and only when asked for |
+| Machines with several units, AMD-Vi, interrupt remapping | Not handled yet (entry 317's "still missing") | — |
 
 ### See it work
 

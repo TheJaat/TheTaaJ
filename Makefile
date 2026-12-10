@@ -2408,6 +2408,20 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# AArch64's IOMMU (K27): an SMMUv3 in front of the PCI Express bus, the
+# disk on NVMe and QEMU's edu device behind it, on GICv2 (v2m) and GICv3
+# (ITS) - what iommu64-test checks on the PC (scripts/aarch64-iommu-test.sh).
+IOMMU_A64_LOG = $(BUILD_DIR)/aarch64/iommu.log
+aarch64-iommu-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(IOMMU_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/aarch64-iommu-test.sh $(KERNEL_A64_IMAGE) $(IOMMU_A64_LOG).disk $(IOMMU_A64_LOG)
+	@echo "aarch64-iommu-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 # The same three, and the e1000e card, on a bridge whose devices do not
 # see the CPUs' caches (K206): the tree without its "dma-coherent"; the
 # kernel maps each driver's DMA memory uncached.
@@ -3754,6 +3768,7 @@ TEST64_PARTS = \
 	aarch64-pci-test \
 	aarch64-noncoherent-test \
 	aarch64-its-test \
+	aarch64-iommu-test \
 	swap64-test \
 	keyring64-test \
 	aarch64-keyring-test \
