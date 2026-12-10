@@ -435,7 +435,7 @@ fn lan() -> Mdi {
 }
 
 fn start(sim: &mut Mdi, pch: super::Pch) -> (Result<(), Refusal>, Notes) {
-    let mut start = Start { bus: sim, phy: Phy::new(pch), notes: Notes::default(), i217: false };
+    let mut start = Start { bus: sim, pch, phy: Phy::new(pch), notes: Notes::default(), i217: false };
     let result = start.phy_workarounds();
     (result, start.notes)
 }
@@ -544,7 +544,7 @@ fn the_nvm_configures_the_phy_read_only_and_an_unreachable_page_refuses() {
     put(&mut sim2, 0x42, 0x1);
     put(&mut sim2, 0x43, 18);
     sim2.phy.insert((1, 0, 26), 0);
-    let mut s = Start { bus: &mut sim2, phy: Phy::new(super::Pch::Spt), notes: Notes::default(), i217: false };
+    let mut s = Start { bus: &mut sim2, pch: super::Pch::Spt, phy: Phy::new(super::Pch::Spt), notes: Notes::default(), i217: false };
     assert_eq!(s.phy_reset(), Err(Refusal::PhyPage(5)));
     assert!(flag_free(&mut sim2));
 }
@@ -552,7 +552,7 @@ fn the_nvm_configures_the_phy_read_only_and_an_unreachable_page_refuses() {
 #[test]
 fn the_mac_is_reset_with_the_flag_held_and_the_phy_too_unless_the_me_blocks_it() {
     let mut sim = lan();
-    let mut s = Start { bus: &mut sim, phy: Phy::new(super::Pch::Adp), notes: Notes::default(), i217: false };
+    let mut s = Start { bus: &mut sim, pch: super::Pch::Adp, phy: Phy::new(super::Pch::Adp), notes: Notes::default(), i217: false };
     assert_eq!(s.reset_mac(), Ok(()));
     assert_eq!((sim.pch.global_resets, sim.pch.phy_resets), (1, 1));
     assert!(flag_free(&mut sim));
@@ -564,13 +564,59 @@ fn the_mac_is_reset_with_the_flag_held_and_the_phy_too_unless_the_me_blocks_it()
     // The ME blocks the PHY's reset: the MAC alone.
     let mut sim = lan();
     sim.pch.fwsm = Some(0);
-    let mut s = Start { bus: &mut sim, phy: Phy::new(super::Pch::Adp), notes: Notes::default(), i217: false };
+    let mut s = Start { bus: &mut sim, pch: super::Pch::Adp, phy: Phy::new(super::Pch::Adp), notes: Notes::default(), i217: false };
     assert_eq!(s.reset_mac(), Ok(()));
     assert_eq!((sim.pch.global_resets, sim.pch.phy_resets), (1, 0));
     // The ME keeps the flag: no reset at all.
     let mut sim = lan();
     sim.pch.me_holds = true;
-    let mut s = Start { bus: &mut sim, phy: Phy::new(super::Pch::Adp), notes: Notes::default(), i217: false };
+    let mut s = Start { bus: &mut sim, pch: super::Pch::Adp, phy: Phy::new(super::Pch::Adp), notes: Notes::default(), i217: false };
     assert!(matches!(s.reset_mac(), Err(Refusal::Semaphore { .. })));
     assert_eq!(sim.pch.global_resets, 0);
+}
+
+#[test]
+fn the_hardware_is_set_up_as_linux_leaves_it_and_auto_negotiation_restarted() {
+    let mut sim = lan();
+    for (register, value) in [(0, 0x1140u16), (4, 0x01E1), (9, 0x0300), (18, 0x0200), (22, 0)] {
+        sim.phy.insert((2, 0, register), value);
+    }
+    sim.pch.registers.insert(mac::GCR, 0x0000_003F);
+    let mut s = Start { bus: &mut sim, pch: super::Pch::Tgp, phy: Phy::new(super::Pch::Tgp), notes: Notes::default(), i217: true };
+    sim_address(&mut s);
+    assert_eq!(sim.read(crate::reg::RAL0), 0x5634_1202);
+    assert_eq!(sim.read(crate::reg::RAH0), 0x0000_BC9A | crate::reg::RAH_VALID);
+    assert_eq!(sim.read(crate::reg::MTA + 4), 0);
+    assert!(flag_free(&mut sim));
+    // The PHY: CRS on transmit and downshift, automatic MDI-X and
+    // master/slave, every speed but 1000 half with both pause bits,
+    // auto-negotiation on and restarted.
+    assert_eq!(sim.phy[&(2, 0, 22)], 0x8C00);
+    assert_eq!(sim.phy[&(2, 0, 18)], 0x0400);
+    assert_eq!(sim.phy[&(2, 0, 4)], 0x0DE1);
+    assert_eq!(sim.phy[&(2, 0, 9)], 0x0200);
+    assert_eq!(sim.phy[&(2, 0, 0)], 0x1140 | 0x1000 | 0x0200);
+    assert_eq!(sim.phy.get(&(1, 769, 27)), Some(&0xFFFF), "the pause time in an I217-type PHY");
+    // The MAC.
+    assert_eq!(sim.read(mac::CTRL) & (mac::CTRL_SLU | mac::CTRL_FRCSPD | mac::CTRL_FRCDPX | mac::CTRL_MEHE), mac::CTRL_SLU | mac::CTRL_MEHE);
+    assert_eq!(sim.read(mac::FCRTL), 0x5048 | mac::FCRTL_XONE);
+    assert_eq!(sim.read(mac::FCRTH), 0x5C20);
+    assert_eq!(sim.read(mac::FCTTV), 0xFFFF);
+    assert_eq!(sim.read(mac::TXDCTL0), (1 << 22) | 0x0101_001F);
+    assert_eq!(sim.read(mac::TARC1), (1 << 24) | (1 << 26) | (1 << 28) | (1 << 30));
+    assert_eq!(sim.read(mac::GCR), !mac::GCR_NO_SNOOP_ALL, "Linux's value, bit for bit");
+    assert_ne!(sim.read(mac::FFLT_DBG) & mac::FFLT_DBG_DONT_GATE_WAKE_DMA_CLK, 0);
+    assert_ne!(sim.read(mac::CTRL_EXT) & mac::CTRL_EXT_RO_DIS, 0);
+    // The ME blocking the PHY: the PHY left alone, the MAC still set up.
+    let mut sim = lan();
+    sim.pch.fwsm = Some(0);
+    let mut s = Start { bus: &mut sim, pch: super::Pch::Spt, phy: Phy::new(super::Pch::Spt), notes: Notes::default(), i217: true };
+    sim_address(&mut s);
+    assert!(sim.phy.get(&(1, 769, 27)).is_none());
+    assert_eq!(sim.read(mac::FFLT_DBG), 0, "TGP's setting only on the TGP and later");
+    assert_ne!(sim.read(mac::CTRL_EXT) & mac::CTRL_EXT_RO_DIS, 0);
+}
+
+fn sim_address(s: &mut Start<'_, Mdi>) {
+    assert_eq!(s.init_hw([0x02, 0x12, 0x34, 0x56, 0x9A, 0xBC]), Ok(()));
 }

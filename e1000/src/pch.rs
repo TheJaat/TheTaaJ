@@ -582,6 +582,36 @@ pub mod mac {
     pub const TCTL_PSP: u32 = 0x0008;
     pub const KABGTXD: usize = 0x03004;
     pub const KABGTXD_BGSQLBIAS: u32 = 0x0005_0000;
+    pub const CTRL_SLU: u32 = 0x0040;
+    pub const CTRL_FRCSPD: u32 = 0x0800;
+    pub const CTRL_FRCDPX: u32 = 0x1000;
+    pub const CTRL_MEHE: u32 = 0x0008_0000;
+    pub const CTRL_EXT_RO_DIS: u32 = 0x0002_0000;
+    pub const CTRL_EXT_PHYPDEN: u32 = 0x0010_0000;
+    pub const FCTTV: usize = 0x00170;
+    pub const PBECCSTS: usize = 0x0100C;
+    pub const PBECCSTS_ECC_ENABLE: u32 = 0x0001_0000;
+    pub const FCRTL: usize = 0x02160;
+    pub const FCRTL_XONE: u32 = 0x8000_0000;
+    pub const FCRTH: usize = 0x02168;
+    pub const TXDCTL0: usize = 0x03828;
+    pub const TXDCTL1: usize = 0x03928;
+    pub const TXDCTL_PTHRESH: u32 = 0x0000_003F;
+    pub const TXDCTL_WTHRESH: u32 = 0x003F_0000;
+    pub const TXDCTL_FULL_TX_DESC_WB: u32 = 0x0101_0000;
+    pub const TXDCTL_MAX_TX_DESC_PREFETCH: u32 = 0x0100_001F;
+    pub const TARC0: usize = 0x03840;
+    pub const TARC1: usize = 0x03940;
+    pub const TCTL_MULR: u32 = 0x1000_0000;
+    pub const RFCTL: usize = 0x05008;
+    pub const RFCTL_NFSW_DIS: u32 = 0x0040;
+    pub const RFCTL_NFSR_DIS: u32 = 0x0080;
+    /// PCIe control: its no-snoop bits (PCIE_NO_SNOOP_ALL, the low six).
+    pub const GCR: usize = 0x05B00;
+    pub const GCR_NO_SNOOP_ALL: u32 = 0x3F;
+    pub const FFLT_DBG: usize = 0x05F04;
+    pub const FFLT_DBG_DONT_GATE_WAKE_DMA_CLK: u32 = 0x1000;
+    pub const FCRTV_PCH: usize = 0x05F40;
     pub const H2ME: usize = 0x05B50;
     pub const H2ME_ULP: u32 = 0x0800;
     pub const H2ME_ENFORCE_SETTINGS: u32 = 0x1000;
@@ -623,6 +653,33 @@ pub mod phy_reg {
     pub const HV_SMB_ADDR_FREQ_MASK: u16 = 0x1100;
     pub const HV_SMB_ADDR_FREQ_LOW_SHIFT: u32 = 8;
     pub const HV_SMB_ADDR_FREQ_HIGH_SHIFT: u32 = 12;
+    /// The MII registers (page 0): control, status, advertisement, and
+    /// 1000BASE-T control.
+    pub const MII_BMCR: u32 = 0;
+    pub const BMCR_ANENABLE: u16 = 0x1000;
+    pub const BMCR_ANRESTART: u16 = 0x0200;
+    pub const MII_BMSR: u32 = 1;
+    pub const BMSR_LSTATUS: u16 = 0x0004;
+    pub const MII_ADVERTISE: u32 = 4;
+    pub const ADVERTISE_10HALF: u16 = 0x0020;
+    pub const ADVERTISE_10FULL: u16 = 0x0040;
+    pub const ADVERTISE_100HALF: u16 = 0x0080;
+    pub const ADVERTISE_100FULL: u16 = 0x0100;
+    pub const ADVERTISE_PAUSE_CAP: u16 = 0x0400;
+    pub const ADVERTISE_PAUSE_ASYM: u16 = 0x0800;
+    pub const MII_CTRL1000: u32 = 9;
+    pub const ADVERTISE_1000HALF: u16 = 0x0100;
+    pub const ADVERTISE_1000FULL: u16 = 0x0200;
+    pub const CTL1000_ENABLE_MASTER: u16 = 0x1000;
+    /// The 82577-style PHY's configuration and second control register.
+    pub const I82577_CFG_REG: u32 = 22;
+    pub const I82577_CFG_ASSERT_CRS_ON_TX: u16 = 1 << 15;
+    pub const I82577_CFG_ENABLE_DOWNSHIFT: u16 = 3 << 10;
+    pub const I82577_PHY_CTRL_2: u32 = 18;
+    pub const I82577_PHY_CTRL2_MDIX_CFG_MASK: u16 = 0x0600;
+    pub const I82577_PHY_CTRL2_AUTO_MDI_MDIX: u16 = 0x0400;
+    /// The flow control pause time, in the PHY too (on an I217-type PHY).
+    pub const FC_PAUSE_TIME: u32 = reg(769, 27);
     pub const HV_OEM_BITS: u32 = reg(768, 25);
     pub const HV_OEM_BITS_LPLU: u16 = 0x0004;
     pub const HV_OEM_BITS_GBE_DIS: u16 = 0x0040;
@@ -774,6 +831,7 @@ impl Phy {
 /// resets and configuration it calls, in Linux v6.12's order.
 pub struct Start<'a, B: Bus> {
     pub bus: &'a mut B,
+    pub pch: Pch,
     pub phy: Phy,
     pub notes: Notes,
     /// Linux's `phy.type == e1000_phy_i217`: known once the PHY's id is
@@ -884,6 +942,138 @@ impl<B: Bus> Start<'_, B> {
         let _ = self.bus.read(mac::ICR);
         let kabgtxd = self.bus.read(mac::KABGTXD);
         self.bus.write(mac::KABGTXD, kabgtxd | mac::KABGTXD_BGSQLBIAS);
+        Ok(())
+    }
+
+    /// One PHY register, with the flag taken and given back around it
+    /// (Linux's `e1e_rphy`).
+    fn read_phy(&mut self, offset: u32) -> Result<u16, Refusal> {
+        let mut flag = acquire(self.bus)?;
+        self.phy.read(&mut flag, offset).map_err(|_| Refusal::PhyUnreachable)
+    }
+
+    /// `e1e_wphy`.
+    fn write_phy(&mut self, offset: u32, data: u16) -> Result<(), Refusal> {
+        let mut flag = acquire(self.bus)?;
+        self.phy.write(&mut flag, offset, data).map_err(|_| Refusal::PhyUnreachable)
+    }
+
+    /// Linux's `e1000_init_hw_ich8lan` with `e1000e_reset`'s flow control
+    /// values for the PCH2 and later at an MTU of 1500 (pause and refresh
+    /// 0xFFFF, high water 0x5C20, low 0x5048, XON sent, full flow
+    /// control): the card ready for its rings, `address` in RAR 0.
+    /// Not done: the identification LED (`id_led_init`, for ethtool's
+    /// "identify"; its failure is not fatal in Linux either).
+    pub fn init_hw(&mut self, address: [u8; 6]) -> Result<(), Refusal> {
+        self.initialize_hw_bits();
+        // e1000e_init_rx_addrs: RAR 0 the card's address, the rest
+        // cleared (the legacy rings' code writes RAR 0 again, the same).
+        let low = u32::from_le_bytes([address[0], address[1], address[2], address[3]]);
+        let high = u32::from(u16::from_le_bytes([address[4], address[5]])) | crate::reg::RAH_VALID;
+        self.bus.write(crate::reg::RAL0, low);
+        self.bus.write(crate::reg::RAH0, high);
+        // The MTA zeroed.
+        for i in 0..crate::reg::MTA_WORDS {
+            self.bus.write(crate::reg::MTA + 4 * i, 0);
+        }
+        // Link and flow control. Its result is what init_hw returns, but
+        // what follows is done either way, as in Linux.
+        let link = self.setup_link();
+        for txdctl in [mac::TXDCTL0, mac::TXDCTL1] {
+            let mut value = self.bus.read(txdctl);
+            value = (value & !mac::TXDCTL_WTHRESH) | mac::TXDCTL_FULL_TX_DESC_WB;
+            value = (value & !mac::TXDCTL_PTHRESH) | mac::TXDCTL_MAX_TX_DESC_PREFETCH;
+            self.bus.write(txdctl, value);
+        }
+        // e1000e_set_pcie_no_snoop(hw, ~PCIE_NO_SNOOP_ALL): the six
+        // no-snoop bits cleared (every DMA snooped) - and, as Linux's
+        // code does, every other bit of GCR set by the same `|=`. Kept
+        // exactly: it is the value every I219 under Linux runs with.
+        let gcr = self.bus.read(mac::GCR);
+        self.bus.write(mac::GCR, (gcr & !mac::GCR_NO_SNOOP_ALL) | !mac::GCR_NO_SNOOP_ALL);
+        if matches!(self.pch, Pch::Tgp | Pch::Adp | Pch::Mtp) {
+            // TGP's packet loss: the DMA clock not gated.
+            let fflt = self.bus.read(mac::FFLT_DBG);
+            self.bus.write(mac::FFLT_DBG, fflt | mac::FFLT_DBG_DONT_GATE_WAKE_DMA_CLK);
+        }
+        let ctrl_ext = self.bus.read(mac::CTRL_EXT);
+        self.bus.write(mac::CTRL_EXT, ctrl_ext | mac::CTRL_EXT_RO_DIS);
+        // The statistics cleared by reading them: the legacy code's
+        // counters are read as they are needed; nothing here relies on
+        // them starting at 0. (Linux's e1000_clear_hw_cntrs_ich8lan.)
+        link
+    }
+
+    /// Linux's `e1000_initialize_hw_bits_ich8lan`, the LPT and later.
+    fn initialize_hw_bits(&mut self) {
+        let bus = &mut *self.bus;
+        let set = |bus: &mut B, register: usize, bits: u32| {
+            let value = bus.read(register);
+            bus.write(register, value | bits);
+        };
+        set(bus, mac::CTRL_EXT, (1 << 22) | mac::CTRL_EXT_PHYPDEN);
+        set(bus, mac::TXDCTL0, 1 << 22);
+        set(bus, mac::TXDCTL1, 1 << 22);
+        set(bus, mac::TARC0, (1 << 23) | (1 << 24) | (1 << 26) | (1 << 27));
+        let mut tarc1 = bus.read(mac::TARC1);
+        if bus.read(mac::TCTL) & mac::TCTL_MULR != 0 {
+            tarc1 &= !(1 << 28);
+        } else {
+            tarc1 |= 1 << 28;
+        }
+        bus.write(mac::TARC1, tarc1 | (1 << 24) | (1 << 26) | (1 << 30));
+        set(bus, mac::RFCTL, mac::RFCTL_NFSW_DIS | mac::RFCTL_NFSR_DIS);
+        set(bus, mac::PBECCSTS, mac::PBECCSTS_ECC_ENABLE);
+        set(bus, mac::CTRL, mac::CTRL_MEHE);
+    }
+
+    /// Linux's `e1000_setup_link_ich8lan` (full flow control), with
+    /// `e1000_setup_copper_link_pch_lpt`, `e1000_copper_link_setup_82577`,
+    /// `e1000_set_master_slave_mode` (automatic), `e1000e_setup_copper_link`
+    /// (auto-negotiation: `e1000_copper_link_autoneg`,
+    /// `e1000_phy_setup_autoneg`, every speed but 1000 half) and
+    /// `e1000e_set_fc_watermarks`. Link is not waited for: whether it
+    /// came up is asked later, as Linux does.
+    fn setup_link(&mut self) -> Result<(), Refusal> {
+        if reset_blocked(self.bus) {
+            return Ok(());
+        }
+        // e1000_setup_copper_link_pch_lpt.
+        let ctrl = self.bus.read(mac::CTRL);
+        self.bus.write(mac::CTRL, (ctrl | mac::CTRL_SLU) & !(mac::CTRL_FRCSPD | mac::CTRL_FRCDPX));
+        // e1000_copper_link_setup_82577: CRS on transmit, downshift,
+        // automatic MDI/MDI-X, master or slave automatic.
+        let cfg = self.read_phy(phy_reg::I82577_CFG_REG)?;
+        self.write_phy(phy_reg::I82577_CFG_REG, cfg | phy_reg::I82577_CFG_ASSERT_CRS_ON_TX | phy_reg::I82577_CFG_ENABLE_DOWNSHIFT)?;
+        let ctrl2 = self.read_phy(phy_reg::I82577_PHY_CTRL_2)?;
+        self.write_phy(phy_reg::I82577_PHY_CTRL_2, (ctrl2 & !phy_reg::I82577_PHY_CTRL2_MDIX_CFG_MASK) | phy_reg::I82577_PHY_CTRL2_AUTO_MDI_MDIX)?;
+        let ms = self.read_phy(phy_reg::MII_CTRL1000)?;
+        self.write_phy(phy_reg::MII_CTRL1000, ms & !phy_reg::CTL1000_ENABLE_MASTER)?;
+        // e1000_phy_setup_autoneg: 10 and 100 both ways, 1000 full, and
+        // both pause bits (full flow control).
+        let mut advertise = self.read_phy(phy_reg::MII_ADVERTISE)?;
+        let mut ctrl1000 = self.read_phy(phy_reg::MII_CTRL1000)?;
+        advertise &= !(phy_reg::ADVERTISE_100FULL | phy_reg::ADVERTISE_100HALF | phy_reg::ADVERTISE_10FULL | phy_reg::ADVERTISE_10HALF);
+        ctrl1000 &= !(phy_reg::ADVERTISE_1000HALF | phy_reg::ADVERTISE_1000FULL);
+        advertise |= phy_reg::ADVERTISE_10HALF | phy_reg::ADVERTISE_10FULL | phy_reg::ADVERTISE_100HALF | phy_reg::ADVERTISE_100FULL;
+        ctrl1000 |= phy_reg::ADVERTISE_1000FULL;
+        advertise |= phy_reg::ADVERTISE_PAUSE_ASYM | phy_reg::ADVERTISE_PAUSE_CAP;
+        self.write_phy(phy_reg::MII_ADVERTISE, advertise)?;
+        self.write_phy(phy_reg::MII_CTRL1000, ctrl1000)?;
+        // Auto-negotiation enabled and restarted.
+        let bmcr = self.read_phy(phy_reg::MII_BMCR)?;
+        self.write_phy(phy_reg::MII_BMCR, bmcr | phy_reg::BMCR_ANENABLE | phy_reg::BMCR_ANRESTART)?;
+        // (e1000e_phy_has_link_generic's short look, and what follows a
+        // link already up, are left to the legacy code's link checks.)
+        // Flow control: the pause time in the MAC, the refresh time and
+        // (an I217-type PHY) the pause time in the PHY, the watermarks.
+        self.bus.write(mac::FCTTV, 0xFFFF);
+        if self.i217 {
+            self.bus.write(mac::FCRTV_PCH, 0xFFFF);
+            self.write_phy(phy_reg::FC_PAUSE_TIME, 0xFFFF)?;
+        }
+        self.bus.write(mac::FCRTL, 0x5048 | mac::FCRTL_XONE);
+        self.bus.write(mac::FCRTH, 0x5C20);
         Ok(())
     }
 
