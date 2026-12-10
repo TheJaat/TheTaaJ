@@ -2393,7 +2393,19 @@ A volume whose journal needs recovery is refused: what its blocks hold is not wh
 
 The tests make volumes with Linux's own `mkfs.ext4 -d` (no root needed) in seven shapes: ext4 as mkfs makes it, without checksums or 64bit, with inline data, with meta_bg and TEA's hash, with the legacy hash, ext3, and ext2. They read each back against the tree it was made from, and flip random bytes in small ones, which must give errors, never a panic. `make ext4check` runs them and `tools/ext4-check.sh`. `make mnt64-test` then boots a volume in a Linux partition (MBR type 0x83) and reads it at `/mnt`.
 
-NTFS, read only, is J119's next step.
+### Since entry NNN: NTFS, read
+
+Windows' own disks, and the external disks and sticks people carry from it, are NTFS. A crate of its own, `ntfs`, reads them for `mnt`. In NTFS everything is a file, its table of files ($MFT) too, and everything about a file is an **attribute** in its 1 KiB record. The crate reads:
+- **records**, each checked by its update sequence: the last two bytes of every 512 are saved aside and replaced by a number, so a write cut in the middle shows. A torn record is an error naming its byte. A file too big for one record has an **attribute list**, naming the other records its attributes are in;
+- a file's bytes: in its record (resident), or in **runs** of clusters, sparse runs reading as zeros. **Compressed** files come in units of 16 clusters, which hold LZNT1 chunks; every length and back reference is checked before it is used;
+- **directories**: the B+ tree of an index root and its index blocks. A listing walks it in order; a lookup goes down it one node a level, comparing names as NTFS orders them, through the volume's own $UpCase table. DOS 8.3 names are hidden, and a file's other names are its hard links;
+- **links**: Windows' symbolic links and ntfs-3g's own, when the target is a plain relative path. A junction, an absolute link and an encrypted file are listed, and opening one says why it is not read.
+
+Two states are refused, because what the disk holds is not what Windows last wrote: a Windows **hibernated** on it (or shut down with fast startup, which is a hibernation), and a **log** with changes not yet made. A volume only marked dirty is read, and `mnt` says chkdsk is wanted.
+
+The tests make volumes with `mkntfs` and fill them through `ntfs-3g`, by FUSE, with no root needed. They use clusters of 512 bytes, 4 KiB and 64 KiB, with compressed and sparse files, 3000 names in one directory, hard links, links of both kinds and a junction. Random byte flips must give errors, never a panic. `make ntfscheck` runs them and `tools/ntfs-check.sh`, which compares free clusters with `ntfsinfo` too. `make mnt64-test` boots a volume in a partition of type 0x07, the type exFAT shares, which `mnt` tells apart by the boot sector.
+
+With this, all four systems J119 names are read: FAT, exFAT, ext4 and NTFS.
 
 ### Read more
 
@@ -2403,6 +2415,7 @@ NTFS, read only, is J119's next step.
 - Entry NNN, exfat-2: exFAT at /mnt, read only ([the journal's list](../docs/journal/README.md))
 - Entry NNN, exfat-3: exFAT written ([the journal's list](../docs/journal/README.md))
 - Entry NNN, ext4-1: ext4, read only ([the journal's list](../docs/journal/README.md))
+- Entry NNN, ntfs-1: NTFS, read only ([the journal's list](../docs/journal/README.md))
 
 ---
 
