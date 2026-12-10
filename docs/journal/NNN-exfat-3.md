@@ -122,7 +122,13 @@ No cut leaves a set naming a cluster the bitmap says is free, or bytes that were
 - `cd fileserver && cargo test`: 96 passed, 5 of them new (written exFAT).
 - `make fatcheck`: `exfat-check: 207 checks, fsck.exfat and dump.exfat agree (49 volumes of the tests', 6 of mkfs.exfat's, 5 written; 60 cut off, 18 of them mended by fsck.exfat -y)`.
 - `python3 tools/coverage.py fat fileserver`: fat 95.5% (floor 93), fileserver 90.3% (floor 88).
-- @@BOOTS@@
+- `make mnt64-test`: passed on its first run. The FAT boots are as before. Then exFAT:
+  - `mnt-exfat: fsck.exfat finds exfatmake's volume clean`.
+  - The written boot typed `write`, `mkdir`, two `cp` (one of 78,000 bytes), `mv` across directories, a rename in place and `rm` on `/mnt`. It ended with `mnt-exfat: whole: written by the machine, clean by fsck.exfat, read back as written`: fsck.exfat finds the volume clean, its dirty flag is clear, and fattool reads back every file as written (the 78,000-byte copy byte for byte).
+  - The dirty boot gave `[mnt] install.disk's exFAT volume is read only: it was not put away cleanly ...`, then `mnt-exfat: dirty: read only, and said why; read, every change refused, the disk unchanged`.
+- `make aarch64-mnt-test`: passed, the same three lines on AArch64.
+- `make boot64-test`, `make aarch64-test`: passed (touched-parts' choice, with the two mnt tests and fatcheck).
+- `tools/lanes-check.py`: OK. `tools/ready-check.py` finds only the stacked journals: this entry, exfat-1's and exfat-2's, and lanes-1's and spawn-1's from the base.
 
 ## Not done
 
