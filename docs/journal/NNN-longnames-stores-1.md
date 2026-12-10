@@ -68,7 +68,11 @@ names255-2 made the file protocol's version 2: names of 255 bytes, paths of 4095
 - `make fatcheck`: `fat-check: 40 checks, mtools and fsck.fat agree`; `exfat-check: 261 checks, fsck.exfat and dump.exfat agree (... 5 written; 87 cut off, 19 of them mended by fsck.exfat -y)`.
 - `make ext4check`: 21279 checks. `make ntfscheck`: 6120 checks.
 - `make idl-check`: passes.
-- @@BOOTS@@
+- `make mnt64-test`: passed on its second run (Bug 5 the first). FAT's two boots, exFAT's written one, ext4's and NTFS's each read the file of a 100-byte name; on FAT and exFAT one was made, renamed and removed, and mtools and fattool found it so.
+- `make aarch64-mnt-test`: passed, the same on AArch64.
+- `make longnames64-test`: passed - names255-2's own, unchanged by NameTooLong (clong's 256 bytes are refused by libc before a request).
+- touched-parts' others, one at a time under the lock, all passed: boot64, aarch64, ahci64, nvme64, ab64, usb64, aarch64-pci, aarch64-noncoherent, aarch64-its, discard64, trimdisk64, pipe64, aarch64-pipe, query64 and live64 (most of them names255-2's merge's: trim, discard, query, live).
+- `tools/lanes-check.py`: OK.
 
 ## Not done
 
