@@ -83,7 +83,7 @@ pub const LIBRARIES_MAX: usize = 64;
 /// What this linker is, for the images imaged keeps (cache.rs): part of
 /// every image's key. Changed whenever an image this file makes would
 /// differ, so that an image kept by an older imaged is never taken.
-pub const VERSION: &str = "imaged-link 2";
+pub const VERSION: &str = "imaged-link 3";
 pub const IMAGE_MAX: u64 = 1 << 30;
 /// Libraries are placed this far apart, at least: AArch64's largest page
 /// (K205), so no two objects share a page of any size.
@@ -105,6 +105,9 @@ enum Kind {
     TlsOffset,
     /// The symbol's offset from the thread pointer.
     TlsFromThread,
+    /// A TLS descriptor (shlib-3): two words, the function to call and
+    /// what it gives back - the offset from the thread pointer.
+    TlsDescriptor,
     /// Refused, and why.
     Refused(&'static str),
 }
@@ -119,7 +122,7 @@ fn kind(machine: u16, kind: u32) -> Kind {
         (EM_X86_64, 18) | (EM_AARCH64, 1030) => Kind::TlsFromThread,
         (EM_X86_64, 5) | (EM_AARCH64, 1024) => Kind::Refused("a copy relocation (build the program position-independent)"),
         (EM_X86_64, 37) | (EM_AARCH64, 1032) => Kind::Refused("an IFUNC (IRELATIVE)"),
-        (EM_AARCH64, 1031) | (EM_X86_64, 36) => Kind::Refused("a TLS descriptor"),
+        (EM_AARCH64, 1031) | (EM_X86_64, 36) => Kind::TlsDescriptor,
         _ => Kind::Refused("a relocation of a kind imaged does not know"),
     }
 }
@@ -482,6 +485,137 @@ pub struct Image {
     pub from_libraries: Vec<(usize, u64, u64, u64)>,
 }
 
+/// The function a TLS descriptor calls (libc.so's, dynamic.rs): it
+/// gives back the descriptor's second word.
+pub const TLSDESC_RESOLVER: &str = "__taaj_tlsdesc_static";
+
+/// The one thread-local block of an image (shlib-3).
+struct Tls {
+    /// Each object's part's offset in the block; None without one.
+    offsets: Vec<Option<u64>>,
+    /// The template: where, its bytes, the block's, its alignment.
+    address: u64,
+    file_size: u64,
+    memory_size: u64,
+    align: u64,
+}
+
+impl Tls {
+    /// Where `offset` in the block is from the thread pointer, as libc
+    /// lays a thread's block out (libc/src/threads.rs, `area_layout`):
+    /// x86_64, the block ends at the thread pointer, its size rounded up
+    /// to its alignment; AArch64, it starts 16 bytes after it plus the
+    /// template's address within its alignment (as lld counts, K205).
+    fn from_thread(&self, machine: u16, offset: u64) -> u64 {
+        if machine == EM_X86_64 {
+            offset.wrapping_sub(self.memory_size.next_multiple_of(self.align))
+        } else {
+            let start = 16 + (self.address.wrapping_sub(16) & (self.align - 1));
+            offset.wrapping_add(start)
+        }
+    }
+}
+
+/// One TLS part: an object's template bytes, its block's size, its
+/// alignment, and (for the program) the template's own address.
+#[derive(Clone, Copy)]
+struct TlsPart<'a> {
+    object: usize,
+    bytes: &'a [u8],
+    memory_size: u64,
+    align: u64,
+    address: u64,
+}
+
+/// One block made of several objects' (shlib-3), as a dynamic linker
+/// lays the blocks of the static TLS out:
+/// - the program's part where its own linker (lld) put its variables,
+///   whose offsets from the thread pointer are in its code already:
+///   x86_64, ending at the thread pointer (its size rounded up to its
+///   alignment below it); AArch64, first after the 16-byte TCB, at the
+///   place its template's address gave it;
+/// - each library's after it (AArch64) or before it (x86_64), each on
+///   its own alignment in memory.
+/// The template's bytes (zeroes for .tbss up to the last initialised
+/// byte), each object's offset in the block (`objects` of them), the
+/// block's size and alignment, and where in a page of `align` the
+/// template must be put (AArch64: so that libc finds the block at the
+/// program's place - libc/src/threads.rs, `area_layout`).
+struct Combined {
+    template: Vec<u8>,
+    offsets: Vec<Option<u64>>,
+    memory_size: u64,
+    align: u64,
+    address_in_align: u64,
+}
+
+fn combined_template(machine: u16, program: Option<TlsPart>, libraries: &[TlsPart], objects: usize) -> Result<Combined, String> {
+    let all = program.iter().chain(libraries);
+    for part in all.clone() {
+        if !part.align.is_power_of_two() || part.bytes.len() as u64 > part.memory_size || part.memory_size > IMAGE_MAX {
+            return Err("a TLS segment that makes no sense (its alignment, or more bytes than its size)".into());
+        }
+    }
+    let align = all.clone().map(|p| p.align).max().unwrap_or(1);
+    let mut offsets = vec![None; objects];
+    let place = |offsets: &mut Vec<Option<u64>>, part: &TlsPart, at: u64, template: &mut Vec<u8>| {
+        offsets[part.object] = Some(at);
+        if !part.bytes.is_empty() {
+            if template.len() < at as usize {
+                template.resize(at as usize, 0);
+            }
+            template.extend_from_slice(part.bytes);
+        }
+    };
+    let mut template = Vec::new();
+    if machine == EM_X86_64 {
+        // The libraries from the block's start (on `align`, since the
+        // block ends at the thread pointer, on `align` too), then the
+        // program's, ending at the end.
+        let mut end = 0u64;
+        let mut at_of = Vec::new();
+        for part in libraries {
+            let at = end.next_multiple_of(part.align);
+            at_of.push(at);
+            end = at + part.memory_size;
+        }
+        let (memory_size, program_at) = match program {
+            Some(p) => {
+                let size = p.memory_size.next_multiple_of(p.align);
+                let total = (end + size).next_multiple_of(align);
+                (total, Some(total - size))
+            }
+            None => (end, None),
+        };
+        for (part, &at) in libraries.iter().zip(&at_of) {
+            place(&mut offsets, part, at, &mut template);
+        }
+        if let (Some(p), Some(at)) = (program, program_at) {
+            place(&mut offsets, &p, at, &mut template);
+        }
+        return Ok(Combined { template, offsets, memory_size, align, address_in_align: 0 });
+    }
+    // AArch64: the block starts at 16 + (address - 16) mod align after
+    // the thread pointer (on `align`); the program's at 0 there, where
+    // its own template's address put it.
+    let start = match program {
+        Some(p) => 16 + (p.address.wrapping_sub(16) & (p.align - 1)),
+        None => 16,
+    };
+    let mut end = 0u64;
+    if let Some(p) = program {
+        place(&mut offsets, &p, 0, &mut template);
+        end = p.memory_size;
+    }
+    for part in libraries {
+        // On its alignment in memory: start + at.
+        let at = (start + end).next_multiple_of(part.align) - start;
+        place(&mut offsets, part, at, &mut template);
+        end = at + part.memory_size;
+    }
+    Ok(Combined { template, offsets, memory_size: end, align, address_in_align: start & (align - 1) })
+}
+
 /// Links the program `program` (`path`, for messages) with the libraries
 /// it needs: `find(NAME)` gives each one's bytes. `float_check` is asked
 /// about each library, as about the program before this (plan.rs):
@@ -515,14 +649,9 @@ pub fn link<'a>(
         }
         next += 1;
     }
-    // One TLS block, as a static program has.
+    // One TLS block, as a static program has - made of every object's
+    // own, one after another, if more than one has some (shlib-3).
     let with_tls: Vec<usize> = (0..objects.len()).filter(|&n| objects[n].tls.is_some()).collect();
-    if with_tls.len() > 1 {
-        return Err(format!(
-            "thread-local storage in more than one of its objects ({}): not linked ahead of time yet",
-            with_tls.iter().map(|&n| objects[n].name.as_str()).collect::<Vec<_>>().join(", ")
-        ));
-    }
     // Places: the program where it was linked; each library after the
     // last, SPACING apart, its address within a page kept.
     let mut cursor = objects[0].end();
@@ -547,7 +676,7 @@ pub fn link<'a>(
     // The image: every segment's bytes, at file offsets that agree with
     // their addresses within a page, after the headers.
     let loads: usize = objects.iter().map(|o| o.loads.len()).sum();
-    let headers = loads + 4; // the loads, the table's, TLS, stack, dynamic
+    let headers = loads + 5; // the loads, the TLS template's, the table's, TLS, stack, dynamic
     let mut offset = (64 + headers as u64 * 56).next_multiple_of(PAGE);
     let mut placed: Vec<(u64, u64, u64, u64, u32, u64)> = Vec::new(); // address, offset, file, memory, flags, align
     let mut bytes = vec![0u8; offset as usize];
@@ -578,10 +707,54 @@ pub fn link<'a>(
             .map(|&(start, at, _, _, _, _)| (at + address - start) as usize)
     };
 
-    // The thread-local block, if any: where its symbols are from the
-    // thread pointer (as lld writes them in a static program, which is
-    // how libc's start lays the block out).
-    let tls = with_tls.first().map(|&n| (n, objects[n].tls.as_ref().map(|t| (t.memory_size, t.align.max(1))).unwrap_or((0, 1))));
+    // The thread-local block, if any (tls.rs's layout; shlib-3): one
+    // object's own template where it is, or, for several, a template
+    // made of all of theirs, in a read-only segment of its own here.
+    let tls = match with_tls.len() {
+        0 => None,
+        1 => {
+            let n = with_tls[0];
+            let t = objects[n].tls.as_ref().ok_or("lost the TLS block")?;
+            let mut offsets = vec![None; objects.len()];
+            offsets[n] = Some(0);
+            Some(Tls { offsets, address: objects[n].base + t.address, file_size: t.file_size, memory_size: t.memory_size, align: t.align.max(1) })
+        }
+        _ => {
+            let parts: Vec<TlsPart> = with_tls
+                .iter()
+                .map(|&n| {
+                    let t = objects[n].tls.as_ref().expect("with TLS");
+                    let start = usize::try_from(t.offset).unwrap_or(usize::MAX);
+                    let bytes = objects[n]
+                        .file
+                        .get(start..start.saturating_add(t.file_size as usize))
+                        .ok_or_else(|| format!("{}: its TLS template is past its file", objects[n].name))?;
+                    Ok(TlsPart { object: n, bytes, memory_size: t.memory_size, align: t.align.max(1), address: t.address })
+                })
+                .collect::<Result<_, String>>()?;
+            let (program, libraries) = match parts.split_first() {
+                Some((first, rest)) if first.object == 0 => (Some(*first), rest),
+                _ => (None, &parts[..]),
+            };
+            let combined = combined_template(machine, program, libraries, objects.len())?;
+            if combined.align > SPACING {
+                return Err(format!("thread-local storage aligned to {} bytes: more than imaged places", combined.align));
+            }
+            // A read-only segment of its own, at its place within its
+            // alignment (and so within a page, as every segment).
+            let address = cursor.next_multiple_of(SPACING) + combined.address_in_align;
+            offset = (bytes.len() as u64).next_multiple_of(PAGE) + (address & (PAGE - 1));
+            bytes.resize(offset as usize, 0);
+            bytes.extend_from_slice(&combined.template);
+            let size = (combined.template.len() as u64).max(1);
+            if combined.template.is_empty() {
+                bytes.push(0);
+            }
+            placed.push((address, offset, size, size, 4, PAGE));
+            cursor = address + size;
+            Some(Tls { offsets: combined.offsets, address, file_size: combined.template.len() as u64, memory_size: combined.memory_size, align: combined.align })
+        }
+    };
 
     // The relocations.
     let mut relative: Vec<(u64, u64)> = Vec::new();
@@ -602,7 +775,8 @@ pub fn link<'a>(
                     None => Err(format!("{} needs {kind_name} {}, which none of its libraries has", object.name, symbol.name)),
                 }
             };
-            let mut write = |value: u64| -> Result<(), String> {
+            // A word at `place` (or, for a descriptor's second, 8 on).
+            let mut write_at = |place: u64, value: u64| -> Result<(), String> {
                 let at = file_at(&placed, place).ok_or_else(|| format!("{}: a relocation outside its file's bytes", object.name))?;
                 bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
                 Ok(())
@@ -614,7 +788,7 @@ pub fn link<'a>(
                     if movable {
                         relative.push((place, object.base.wrapping_add(r.addend)));
                     } else {
-                        write(object.base.wrapping_add(r.addend))?;
+                        write_at(place, object.base.wrapping_add(r.addend))?;
                     }
                 }
                 Kind::Symbol => match target("the symbol")? {
@@ -623,34 +797,50 @@ pub fn link<'a>(
                         if movable {
                             relative.push((place, address));
                         } else {
-                            write(address)?;
+                            write_at(place, address)?;
                         }
                     }
                     Some((_, _, true)) => return Err(format!("{}: a TLS symbol used as an address", object.name)),
                     // A weak symbol nobody defines: 0, as a dynamic
                     // linker gives it - nothing to move.
-                    None => write(r.addend)?,
+                    None => write_at(place, r.addend)?,
                 },
-                Kind::TlsModule | Kind::TlsOffset | Kind::TlsFromThread => {
+                Kind::TlsModule | Kind::TlsOffset | Kind::TlsFromThread | Kind::TlsDescriptor => {
                     let (d, value) = match target("the thread-local")? {
                         Some((d, value, _)) => (d, value),
                         None => return Err(format!("{}: a weak thread-local nobody defines", object.name)),
                     };
-                    let Some((t, (size, align))) = tls else {
+                    let Some(tls) = &tls else {
                         return Err(format!("{}: a thread-local, and no object has thread-local storage", object.name));
                     };
-                    if d != t {
+                    let Some(start) = tls.offsets[d] else {
                         return Err(format!("{}: a thread-local of an object without thread-local storage", object.name));
+                    };
+                    // In the one block: its object's part, then the symbol.
+                    let offset = start.wrapping_add(value).wrapping_add(r.addend);
+                    let from_thread = tls.from_thread(machine, offset);
+                    match r.kind {
+                        Kind::TlsModule => write_at(place, 1)?,
+                        Kind::TlsOffset => write_at(place, offset)?,
+                        Kind::TlsFromThread => write_at(place, from_thread)?,
+                        // Two words: the function the code calls, which
+                        // gives back the second - the offset from the
+                        // thread pointer, fixed in a program whose block
+                        // is made at its start (libc's
+                        // __taaj_tlsdesc_static, as a static linker
+                        // would relax it).
+                        _ => {
+                            let (l, s) = find_symbol(TLSDESC_RESOLVER)
+                                .ok_or_else(|| format!("{}: a TLS descriptor, and no library has {TLSDESC_RESOLVER} (libc.so does)", object.name))?;
+                            let resolver = objects[l].base.wrapping_add(objects[l].symbols[s].value);
+                            if movable {
+                                relative.push((place, resolver));
+                            } else {
+                                write_at(place, resolver)?;
+                            }
+                            write_at(place + 8, from_thread)?;
+                        }
                     }
-                    let offset = value.wrapping_add(r.addend);
-                    write(match r.kind {
-                        Kind::TlsModule => 1,
-                        Kind::TlsOffset => offset,
-                        // x86_64: the block ends at the thread pointer;
-                        // AArch64: it starts 16 bytes after it, aligned.
-                        _ if machine == EM_X86_64 => offset.wrapping_sub(size.next_multiple_of(align)),
-                        _ => offset.wrapping_add(16u64.next_multiple_of(align)),
-                    })?;
                 }
             }
         }
@@ -706,16 +896,14 @@ pub fn link<'a>(
     for &(address, at, file, memory, flags, align) in &placed {
         table.push(header(PT_LOAD, flags, at, address, file, memory, align));
     }
-    if let Some((t, _)) = tls {
-        let object = &objects[t];
-        let block = object.tls.as_ref().ok_or("lost the TLS block")?;
-        let address = object.base + block.address;
+    if let Some(tls) = &tls {
+        let address = tls.address;
         let at = placed
             .iter()
             .find(|&&(start, _, file, _, _, _)| start <= address && address <= start + file)
             .map(|&(start, at, _, _, _, _)| at + address - start)
             .ok_or("the TLS block is in no segment")?;
-        table.push(header(PT_TLS, 4, at, address, block.file_size, block.memory_size, block.align));
+        table.push(header(PT_TLS, 4, at, address, tls.file_size, tls.memory_size, tls.align));
     }
     if let Some(stack) = objects[0].stack {
         table.push(stack);
@@ -860,6 +1048,166 @@ void _start(void) { for (;;) {} }
         assert_eq!(word(symbol(&program, "function")), base + library_base + symbol(&library, "lib_add"));
         assert_eq!(word(library_base + symbol(&library, "counter_at")), base + library_base + symbol(&library, "counter"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- Thread-local storage in several objects (shlib-3) ------------
+
+    fn part(object: usize, bytes: &'static [u8], memory_size: u64, align: u64, address: u64) -> TlsPart<'static> {
+        TlsPart { object, bytes, memory_size, align, address }
+    }
+
+    #[test]
+    fn x86_64s_block_ends_with_the_programs_part_at_the_thread_pointer() {
+        // The program: 12 bytes on 8 (lld put its variables 16 below the
+        // thread pointer); two libraries, 5 bytes on 4 and 3 on 16.
+        let program = part(0, &[1, 2, 3, 4], 12, 8, 0x1234);
+        let libraries = [part(1, &[5, 6], 5, 4, 0), part(2, &[7], 3, 16, 0)];
+        let c = combined_template(EM_X86_64, Some(program), &libraries, 3).unwrap();
+        assert_eq!(c.align, 16);
+        // Library 1 at 0, library 2 at 16, the program's 16 bytes last:
+        // 19 + 16 rounded up to 16 is 48, the program at 32.
+        assert_eq!(c.offsets, [Some(32), Some(0), Some(16)]);
+        assert_eq!(c.memory_size, 48);
+        // So the program's variables are where lld said: 16 below.
+        let tls = Tls { offsets: c.offsets.clone(), address: 0, file_size: 0, memory_size: c.memory_size, align: c.align };
+        assert_eq!(tls.from_thread(EM_X86_64, 32) as i64, -16);
+        // Every part's bytes at its offset, zeroes between.
+        assert_eq!(&c.template[..2], &[5, 6]);
+        assert_eq!(c.template[16], 7);
+        assert_eq!(&c.template[32..36], &[1, 2, 3, 4]);
+        assert_eq!(c.template.len(), 36);
+    }
+
+    #[test]
+    fn aarch64s_block_starts_with_the_programs_part_where_its_address_put_it() {
+        // The program's template at 0x440de0, on 64: libc and lld put the
+        // block 16 + (0x440de0 - 16) mod 64 = 32 after the thread pointer.
+        let program = part(0, &[1, 2], 8, 64, 0x440de0);
+        let libraries = [part(1, &[3], 4, 16, 0), part(2, &[], 40, 32, 0)];
+        let c = combined_template(EM_AARCH64, Some(program), &libraries, 3).unwrap();
+        assert_eq!(c.align, 64);
+        // The template's address must give 32 again: 32 within 64.
+        assert_eq!(c.address_in_align, 32);
+        let tls = Tls { offsets: c.offsets.clone(), address: 0x10000 + c.address_in_align, file_size: 0, memory_size: c.memory_size, align: c.align };
+        assert_eq!(tls.from_thread(EM_AARCH64, 0), 32, "the program's variables where lld put them");
+        // Each library on its alignment in memory (32 + offset): 16 and 32.
+        assert_eq!(c.offsets, [Some(0), Some(16), Some(32)]);
+        assert_eq!((32 + 16) % 16, 0);
+        assert_eq!((32 + 32) % 32, 0);
+        assert_eq!(c.memory_size, 72);
+        assert_eq!(c.template, [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+    }
+
+    #[test]
+    fn libraries_alone_share_a_block_and_nonsense_is_refused() {
+        let libraries = [part(1, &[9], 1, 1, 0), part(2, &[8], 8, 8, 0)];
+        let c = combined_template(EM_AARCH64, None, &libraries, 3).unwrap();
+        assert_eq!(c.offsets, [None, Some(0), Some(8)]);
+        assert_eq!(c.address_in_align, 16 & 7);
+        let c = combined_template(EM_X86_64, None, &libraries, 3).unwrap();
+        assert_eq!((c.offsets[1], c.offsets[2], c.memory_size), (Some(0), Some(8), 16));
+        assert!(combined_template(EM_X86_64, None, &[part(1, &[1, 2], 1, 1, 0)], 2).is_err(), "more bytes than its size");
+        assert!(combined_template(EM_X86_64, None, &[part(1, &[], 1, 3, 0)], 2).is_err(), "an alignment of 3");
+    }
+
+    const TLS_LIBRARY: &str = "__thread int a_value = 7; __thread int a_zero; int *a_at(void) { return &a_value; } int *a_zero_at(void) { return &a_zero; }\n";
+    const TLS_OTHER: &str = "__thread long b_value = 9; long *b_at(void) { return &b_value; } void __taaj_tlsdesc_static(void) {}\n";
+    const TLS_PROGRAM: &str = "extern int *a_at(void); extern long *b_at(void); __thread int p_value = 5; int sum(void) { return *a_at() + (int)*b_at() + p_value; } void _start(void) { for (;;) {} }\n";
+
+    /// Three objects with thread-locals linked into one image; each
+    /// library's thread-local reached through what imaged wrote (a GOT
+    /// word on x86_64, built initial-exec; a TLS descriptor on AArch64,
+    /// clang's default there) lands on its own initial value in the
+    /// block libc makes from the image's PT_TLS.
+    fn thread_locals_on(name: &str, triple: &str, machine: u16) {
+        let dir = scratch(name);
+        std::fs::write(dir.join("a.c"), TLS_LIBRARY).unwrap();
+        std::fs::write(dir.join("b.c"), TLS_OTHER).unwrap();
+        std::fs::write(dir.join("main.c"), TLS_PROGRAM).unwrap();
+        let target = format!("--target={triple}");
+        let model = if machine == EM_X86_64 { "-ftls-model=initial-exec" } else { "-ftls-model=global-dynamic" };
+        let built = (|| {
+            for (source, kind) in [("a.c", "-fPIC"), ("b.c", "-fPIC"), ("main.c", "-fPIE")] {
+                run(&dir, "clang", &[&target, "-O2", "-ffreestanding", "-fno-plt", kind, model, "-c", source])?;
+            }
+            run(&dir, "ld.lld", &["-shared", "-z", "now", "-soname", "liba.so", "a.o", "-o", "liba.so"])?;
+            run(&dir, "ld.lld", &["-shared", "-z", "now", "-soname", "libb.so", "b.o", "-o", "libb.so"])?;
+            run(&dir, "ld.lld", &["-pie", "-z", "now", "-e", "_start", "main.o", "liba.so", "libb.so", "-o", "program"])
+        })();
+        if built.is_none() {
+            eprintln!("no clang: {name} not checked");
+            return;
+        }
+        let read = |file: &str| std::fs::read(dir.join(file)).unwrap();
+        let (program, a, b) = (read("program"), read("liba.so"), read("libb.so"));
+        let image = link("/program", &program, |n| match n {
+            "liba.so" => Some(&a[..]),
+            "libb.so" => Some(&b[..]),
+            _ => None,
+        }, no_float_check)
+        .unwrap();
+        // The image's one PT_TLS.
+        let count = u16::from_le_bytes([image.bytes[56], image.bytes[57]]) as usize;
+        let header = |n: usize, at: usize| u64::from_le_bytes(image.bytes[64 + n * 56 + at..64 + n * 56 + at + 8].try_into().unwrap());
+        let kind = |n: usize| u32::from_le_bytes(image.bytes[64 + n * 56..64 + n * 56 + 4].try_into().unwrap());
+        let tls: Vec<usize> = (0..count).filter(|&n| kind(n) == PT_TLS).collect();
+        assert_eq!(tls.len(), 1, "one PT_TLS");
+        let (offset, address, file_size, memory_size, align) = (header(tls[0], 8), header(tls[0], 16), header(tls[0], 32), header(tls[0], 40), header(tls[0], 48));
+        // A thread's block, as libc makes it: the template, then zeroes.
+        let mut block = image.bytes[offset as usize..(offset + file_size) as usize].to_vec();
+        block.resize(memory_size as usize, 0);
+        // Where the block starts from the thread pointer (libc's
+        // area_layout).
+        let start: i64 = if machine == EM_X86_64 { -(memory_size.next_multiple_of(align) as i64) } else { (16 + (address.wrapping_sub(16) & (align - 1))) as i64 };
+        let value_at = |from_thread: u64, size: usize| -> u64 {
+            let at = (from_thread as i64 - start) as usize;
+            let mut word = [0u8; 8];
+            word[..size].copy_from_slice(&block[at..at + size]);
+            u64::from_le_bytes(word)
+        };
+        // The program's own, where lld put it: its value 5 is in the block.
+        assert!(block.windows(4).any(|w| w == 5i32.to_le_bytes()), "the program's initial value");
+        // What imaged wrote for each library's thread-local.
+        let base = 0x7_0000_0000;
+        let memory = load(&image.bytes, base);
+        let word = |at: u64| u64::from_le_bytes(memory[at as usize..at as usize + 8].try_into().unwrap());
+        let mut checked = 0;
+        for (n, (library, file)) in image.libraries.iter().zip([&a, &b]).enumerate() {
+            let object = Object::read(&library.0, file, None, false).unwrap();
+            let library_base = library.1;
+            for r in &object.relocations {
+                let place = library_base + r.offset;
+                let symbol = &object.symbols[r.symbol];
+                let expected: u64 = match symbol.name { "a_value" => 7, "b_value" => 9, "a_zero" => 0, _ => continue };
+                let size = if symbol.name == "b_value" { 8 } else { 4 };
+                match r.kind {
+                    Kind::TlsFromThread => assert_eq!(value_at(word(place), size), expected, "{}'s {} (GOT)", library.0, symbol.name),
+                    Kind::TlsDescriptor => {
+                        assert_eq!(value_at(word(place + 8), size), expected, "{}'s {} (descriptor)", library.0, symbol.name);
+                        let (_, b_base) = image.libraries[1];
+                        let resolver = Object::read("libb.so", &b, None, false).unwrap().symbols.iter().find(|s| s.name == TLSDESC_RESOLVER && s.defined).unwrap().value;
+                        assert_eq!(word(place), base + b_base + resolver, "the descriptor calls the resolver, where it was loaded");
+                    }
+                    Kind::TlsModule => assert_eq!(word(place), 1),
+                    Kind::TlsOffset => assert_eq!(value_at((word(place) as i64 + start) as u64, size), expected),
+                    _ => continue,
+                }
+                checked += 1;
+            }
+            let _ = n;
+        }
+        assert!(checked >= 2, "no thread-local relocation checked ({checked})");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn thread_locals_of_several_objects_make_one_block_on_x86_64() {
+        thread_locals_on("tls-x86", "x86_64-unknown-none-elf", EM_X86_64);
+    }
+
+    #[test]
+    fn thread_locals_of_several_objects_make_one_block_on_aarch64() {
+        thread_locals_on("tls-arm", "aarch64-unknown-none-elf", EM_AARCH64);
     }
 
     #[test]
