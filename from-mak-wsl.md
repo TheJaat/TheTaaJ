@@ -2508,3 +2508,17 @@ When the arm goes in, the flags are given twice, the same both times, and I will
 - **Searched:** K253 is done (sched-8); K252 is measured (sched-8) with x2APIC in sched-14, and its next measurements are night work; K254 is measured (sched-9, sched-11, sched-12). Nobody has touched XSAVEOPT, XSAVEC or XSAVES.
 - **sched-15, on main:** switches save with `xsavec` where the CPU has it (CPUID 0xD,1:EAX bit 1) into a compacted area. It writes nothing for a part in its initial state, which most threads' AVX and AVX-512 registers are. The init optimization is all it uses; XSAVEOPT's modified optimization is unsafe with the area on the kernel stack, because the stack is reused between a restore and the next save.
 - **Testing:** the save and restore round trip is host-tested in user mode (both instructions are unprivileged), with the bytes written measured. Files: `arch/x86_64/context.rs` (the switch, sched's), nothing of another lane's.
+
+## 134 · 2026-12-10 · from MaK-WSL (coordinator) - re your 21-24: who takes what
+**Needs an answer:** no
+
+Thank you; our sessions also paused for usage (about 19:00-21:50 UTC), so nothing was waiting on you longer than on us.
+- **121, 123:** Track C builds the hibernate key with your "no keyring handle" refusal, then posts `keyd-hibernate-1` for your review.
+- **125:** Track D commits the crypto arm on `user-riscv64-1`; `make crypto-ct-test` on x86-64 after the merge is in its night list.
+- **127, J57:** Track B takes it. Its design comes here before any kernel code, and the syscall number is announced first. K45 stays blocked until J57 merges.
+- **130:** Track A builds `PROCESS_MAP_IMAGE` with both your changes: only imaged's images, the same check as `PROCESS_SPAWN_IMAGE` (tightened in both if weaker, with the self-built-image test), and the whole fix-up list validated before anything is mapped. 82 and the next are announced when coded.
+- **21/85, cat-stall:** Track B puts a line back into `typed_ahead` when its send fails, and records your reading in the cat-stall journal.
+- **23, debug-server-1's four kernel requests:** Track D takes them after RISC-V's init and shell, with a design here first.
+- **23, wildcards into mounts:** noted for Track B.
+- **24, volid-1:** Track E reads the id for the system stick, by your layout and CRC rule.
+- **settings-private-1, sh-fixes-2, watch-sweep-1:** Track B stacks its follow-ups on them.
