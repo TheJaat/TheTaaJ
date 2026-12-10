@@ -127,6 +127,8 @@ pub enum Error {
     InUse(u32),
     /// The change would take the owner past its quota (J117).
     Quota(u32),
+    /// A scrub (J116) on a volume whose metadata has no copies.
+    NoCopies,
 }
 
 impl fmt::Display for Error {
@@ -151,6 +153,7 @@ impl fmt::Display for Error {
             Error::Query(why) => write!(f, "not a query: {why}"),
             Error::NotIndexed => f.write_str("no index answers the query"),
             Error::Quota(owner) => write!(f, "owner {owner} would be past its quota"),
+            Error::NoCopies => f.write_str("the volume's metadata has no copies (tfstool copies)"),
             Error::InUse(count) => write!(f, "{count} blocks at or past the new end are in use: a volume is made smaller only over free blocks"),
             Error::Checksum(block) => write!(f, "volume is damaged: block {block} is not what was written there (its checksum does not match)"),
         }
@@ -533,6 +536,48 @@ struct FreeMap {
     copies: bool,
 }
 
+/// What a scrub lists while it walks the tree (J116): the pointers read
+/// through, and the blocks marked as metadata.
+#[derive(Default)]
+struct Recording {
+    pointers: Vec<Ptr>,
+    meta: Vec<u32>,
+}
+
+/// What a scrub found and did (J116), so far or in all.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ScrubCounts {
+    /// Metadata blocks read with their copies: pairs.
+    pub pairs: u64,
+    /// Pairs of which one was not what was written, and is now - written
+    /// again from the other.
+    pub mended: u64,
+    /// Pairs of which neither is what was written: lost, as on a volume
+    /// without copies (`check` says what they held).
+    pub lost: u64,
+    /// Pairs whose check is not known - a block an older version wrote,
+    /// under a parent that carries none - that differ: neither can be
+    /// believed over the other, so neither is written.
+    pub unknown: u64,
+}
+
+/// A scrub under way (`Volume::scrub_start`, `scrub_step`): the metadata
+/// to read, each block with the check its pointer carries, and how far
+/// it has got - by block number, so that the list made again after a
+/// commit goes on where it was.
+pub struct Scrub {
+    generation: u32,
+    list: Vec<Ptr>,
+    next: u32,
+    counts: ScrubCounts,
+}
+
+impl Scrub {
+    pub fn counts(&self) -> ScrubCounts {
+        self.counts
+    }
+}
+
 /// The blocks chunk `chunk` of a map covers: the first, and how many -
 /// in version 8's layout (`eight`) or the older one.
 fn chunk_range(eight: bool, chunk: usize) -> (usize, usize) {
@@ -827,6 +872,9 @@ pub struct Volume<D: BlockDevice> {
     /// again only when that directory changes - a snapshot taken or
     /// deleted - since a snapshot itself never does.
     pinned: Option<(Ptr, Bitmap)>,
+    /// While a scrub lists the metadata (J116, `scrub_start`): every
+    /// pointer read through, and every block marked as metadata.
+    recording: Option<Recording>,
     /// Whether the blocks commits free are told to the device (J117,
     /// `set_discard`), and those the last commit freed: told at the next
     /// commit, if still free then.
@@ -944,6 +992,7 @@ impl<D: BlockDevice> Volume<D> {
             repairing: false,
             own_indexes: None,
             pinned: None,
+            recording: None,
             discarding: false,
             freed: Vec::new(),
             quotas: None,
@@ -996,6 +1045,9 @@ impl<D: BlockDevice> Volume<D> {
     /// block has no copy: the block there is another, and its check is
     /// not this one's.)
     fn read_checked(&mut self, (number, check): Ptr) -> Result<Block> {
+        if let Some(recording) = self.recording.as_mut() {
+            recording.pointers.push((number, check));
+        }
         let primary = self.read(number).and_then(|block| verify(number, check, &block).map(|()| block));
         match primary {
             Err(error) if self.sb.copies() && check != 0 && number < self.sb.total_blocks => {
@@ -1456,6 +1508,115 @@ impl<D: BlockDevice> Volume<D> {
         Ok(&self.pinned.as_ref().expect("pinned just now").1)
     }
 
+    // ---- scrub (J116) ------------------------------------------------
+
+    /// Starts a scrub: every metadata block of the committed tree, of
+    /// its snapshots and of the free map, to be read from the medium with
+    /// its copy, and the bad one of a pair written again from the good
+    /// one (`scrub_step`). NoCopies on a volume whose blocks have none.
+    pub fn scrub_start(&mut self) -> Result<Scrub> {
+        if !self.sb.copies() {
+            return Err(Error::NoCopies);
+        }
+        let list = self.metadata_list()?;
+        Ok(Scrub { generation: self.sb.generation, list, next: 0, counts: ScrubCounts::default() })
+    }
+
+    /// Up to `budget` more pairs of the scrub. True when it is done. A
+    /// commit since the last step (another generation) frees blocks and
+    /// writes new ones: the list is made again, from the committed tree
+    /// as it is now, and the scrub goes on from the block number it had
+    /// reached - a block written since is new, and was written with its
+    /// copy. Only blocks the tree marks as metadata are on the list: a
+    /// data block has no copy, and what is at its copy's place is another
+    /// block, which a "mend" would overwrite.
+    ///
+    /// A mend writes the bytes the pointer's check already names, in
+    /// place: nothing that points to the block changes, and a power cut
+    /// while writing leaves the other one of the pair whole.
+    pub fn scrub_step(&mut self, scrub: &mut Scrub, budget: usize) -> Result<bool> {
+        if !self.sb.copies() {
+            return Err(Error::NoCopies);
+        }
+        if self.sb.generation != scrub.generation {
+            scrub.list = self.metadata_list()?;
+            scrub.generation = self.sb.generation;
+        }
+        let start = scrub.list.partition_point(|&(number, _)| number < scrub.next);
+        let total = self.sb.total_blocks;
+        let mut wrote = false;
+        let mut done = start;
+        for &(number, check) in scrub.list[start..].iter().take(budget) {
+            let copy = copy_of(total, number);
+            let mut first = empty_block();
+            let mut second = empty_block();
+            let first_read = self.device.read_medium(number, &mut first).is_ok();
+            let second_read = self.device.read_medium(copy, &mut second).is_ok();
+            scrub.counts.pairs += 1;
+            scrub.next = number + 1;
+            done += 1;
+            if check == 0 {
+                if !(first_read && second_read && first == second) {
+                    scrub.counts.unknown += 1;
+                }
+                continue;
+            }
+            match (first_read && block_check(&first) == check, second_read && block_check(&second) == check) {
+                (true, true) => {}
+                (true, false) => {
+                    self.device.write_block(copy, &first)?;
+                    scrub.counts.mended += 1;
+                    wrote = true;
+                }
+                (false, true) => {
+                    self.device.write_block(number, &second)?;
+                    scrub.counts.mended += 1;
+                    wrote = true;
+                }
+                (false, false) => scrub.counts.lost += 1,
+            }
+        }
+        if wrote {
+            self.flush()?;
+        }
+        Ok(done >= scrub.list.len())
+    }
+
+    /// Every metadata block the committed tree and its snapshots reach,
+    /// and the free map's own, in order, each with the check its pointer
+    /// carries (0: none known) - found by the walk that builds the free
+    /// map (`mark_tree`), on a bitmap of its own, recording as it goes.
+    fn metadata_list(&mut self) -> Result<Vec<Ptr>> {
+        let saved = core::mem::replace(&mut self.used, Bitmap::new(self.sb.total_blocks as usize));
+        let saved_count = core::mem::replace(&mut self.used_count, 0);
+        let saved_newest = self.newest;
+        self.recording = Some(Recording::default());
+        let result = self.mark_tree(self.committed_root());
+        let recording = self.recording.take().unwrap_or_default();
+        self.used = saved;
+        self.used_count = saved_count;
+        self.newest = saved_newest;
+        result?;
+        let mut checks: BTreeMap<u32, u32> = recording.meta.into_iter().map(|number| (number, 0)).collect();
+        for (number, check) in recording.pointers {
+            if let Some(known) = checks.get_mut(&number) {
+                if check != 0 {
+                    *known = check;
+                }
+            }
+        }
+        if let Some(map) = self.map.as_ref().filter(|map| map.copies) {
+            checks.insert(map.index, self.sb.map_check);
+            for &(number, check, _) in &map.chunks {
+                checks.insert(number, check);
+            }
+            for &(number, check) in &map.groups {
+                checks.insert(number, check);
+            }
+        }
+        Ok(checks.into_iter().collect())
+    }
+
     /// The blocks only the tree at `old_root` reaches, and those only the
     /// one at `new_root` does (`changed_blocks`), less those a snapshot
     /// still reaches. None when the free map must be walked instead:
@@ -1636,6 +1797,9 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Marks metadata block `number` used, and its copy (`copies`).
     fn mark_meta(&mut self, number: u32) -> Result<()> {
+        if let Some(recording) = self.recording.as_mut() {
+            recording.meta.push(number);
+        }
         self.mark_used(number)?;
         if self.copies {
             self.mark_used(copy_of(self.sb.total_blocks, number))?;
@@ -3101,6 +3265,10 @@ impl<D: BlockDevice> Volume<D> {
         let mut index = Vec::new();
         if inode.attributes.0 != 0 {
             index.push(inode.attributes.0);
+            // Marked by number, not read: its check comes from here.
+            if let Some(recording) = self.recording.as_mut() {
+                recording.pointers.push(inode.attributes);
+            }
         }
         if inode.kind == TYPE_SYMLINK {
             return Ok((index, Vec::new()));
@@ -10340,6 +10508,142 @@ mod tests {
         assert_eq!((v.free_blocks(), v.superblock().version), (free, version));
         v.put("after", b"still writable").unwrap();
         clean(v);
+    }
+
+
+    // ---- the scrub (J116, copies-2) ---------------------------------------
+
+    /// The blocks `with_copies` damages for a scrub: a directory block,
+    /// an inode, an index block, an attribute block, the free map's index
+    /// - and the copy of another directory's block.
+    fn scrub_damage(v: &mut Volume<MemDevice>) -> Vec<u32> {
+        let total = v.superblock().total_blocks;
+        let dir = v.lookup("d").unwrap().inode;
+        let inode_block = v.lookup("big").unwrap().inode;
+        let inode = v.read_inode((inode_block, 0)).unwrap();
+        let (index, _) = v.file_layout(&inode).unwrap();
+        let attributes = inode.attributes.0;
+        let index_block = *index.iter().find(|&&b| b != attributes).unwrap();
+        let map_index = v.map.as_ref().unwrap().index;
+        let damaged = vec![dir, inode_block, index_block, attributes, map_index];
+        for &number in &damaged {
+            flip(v, number);
+        }
+        let other = v.lookup("").unwrap().inode;
+        flip(v, copy_of(total, other));
+        let mut all = damaged;
+        all.push(other);
+        all
+    }
+
+    fn scrub_all(v: &mut Volume<MemDevice>, budget: usize) -> ScrubCounts {
+        let mut scrub = v.scrub_start().unwrap();
+        while !v.scrub_step(&mut scrub, budget).unwrap() {}
+        scrub.counts()
+    }
+
+    #[test]
+    fn a_scrub_mends_each_bad_block_or_copy_from_the_other() {
+        let mut v = with_copies();
+        let total = v.superblock().total_blocks;
+        let damaged = scrub_damage(&mut v);
+        let counts = scrub_all(&mut v, usize::MAX);
+        assert_eq!((counts.mended, counts.lost, counts.unknown), (6, 0, 0), "{counts:?}");
+        assert!(counts.pairs > 20, "{counts:?}");
+        for &number in &damaged {
+            assert_eq!(v.device.blocks[number as usize], v.device.blocks[copy_of(total, number) as usize], "block {number}");
+        }
+        // Nothing left to mend, and nothing a check would say.
+        let again = scrub_all(&mut v, usize::MAX);
+        assert_eq!((again.pairs, again.mended), (counts.pairs, 0));
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "big"), bytes(30 * BLOCK_SIZE + 5, 7));
+    }
+
+    #[test]
+    fn a_scrub_in_small_steps_does_what_one_step_does() {
+        let mut one = with_copies();
+        let mut small = with_copies();
+        scrub_damage(&mut one);
+        scrub_damage(&mut small);
+        assert_eq!(one.device.blocks, small.device.blocks);
+        let all = scrub_all(&mut one, usize::MAX);
+        let mut steps = 0;
+        let mut scrub = small.scrub_start().unwrap();
+        while !small.scrub_step(&mut scrub, 3).unwrap() {
+            steps += 1;
+        }
+        assert!(steps > 5, "{steps} steps");
+        assert_eq!(scrub.counts(), all);
+        assert_eq!(one.device.blocks, small.device.blocks);
+    }
+
+    #[test]
+    fn a_scrub_goes_on_across_commits_and_never_writes_a_data_block() {
+        let mut v = with_copies();
+        let total = v.superblock().total_blocks;
+        let mut scrub = v.scrub_start().unwrap();
+        assert!(!v.scrub_step(&mut scrub, 2).unwrap());
+        // Commits between steps: blocks freed, given out again (data and
+        // metadata), a file grown and one gone.
+        v.put("new", &bytes(5 * BLOCK_SIZE, 4)).unwrap();
+        v.delete("d/f9").unwrap();
+        v.put("big", &bytes(3 * BLOCK_SIZE, 8)).unwrap();
+        // A block the commits left as it was, past where the steps have
+        // got: damaged now, and found by the list made again.
+        let now = v.metadata_list().unwrap();
+        let late = now.iter().rev().find(|p| p.0 >= scrub.next && scrub.list.contains(p)).unwrap().0;
+        flip(&mut v, late);
+        while !v.scrub_step(&mut scrub, 4).unwrap() {
+            v.put("more", b"m").unwrap();
+        }
+        let counts = scrub.counts();
+        assert_eq!((counts.mended, counts.lost, counts.unknown), (1, 0, 0), "{counts:?}");
+        assert_eq!(v.device.blocks[late as usize], v.device.blocks[copy_of(total, late) as usize]);
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "new"), bytes(5 * BLOCK_SIZE, 4));
+        assert_eq!(read(&mut v, "big"), bytes(3 * BLOCK_SIZE, 8));
+        // Files no step should have touched: every data block as it was.
+        for i in 10..20 {
+            assert_eq!(read(&mut v, &format!("d/f{i}")), bytes(100 + i, i as u8));
+        }
+    }
+
+    #[test]
+    fn a_power_cut_while_a_scrub_mends_leaves_one_good_block_of_each_pair() {
+        let mut v = with_copies();
+        scrub_damage(&mut v);
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let mut scrub = v.scrub_start().unwrap();
+            let finished = loop {
+                match v.scrub_step(&mut scrub, 2) {
+                    Ok(true) => break true,
+                    Ok(false) => {}
+                    Err(_) => break false,
+                }
+            };
+            let mut device = v.into_device();
+            device.writes_left = None;
+            // Read whole through the copies, and a later scrub finishes
+            // the job: every pair mended, none lost.
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(read(&mut v, "big"), bytes(30 * BLOCK_SIZE + 5, 7), "after {writes_allowed} writes");
+            let rest = scrub_all(&mut v, usize::MAX);
+            assert_eq!((rest.lost, rest.unknown), (0, 0), "after {writes_allowed} writes: {rest:?}");
+            clean(v);
+            if finished {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_without_copies_is_not_scrubbed() {
+        let mut v = checked();
+        assert!(matches!(v.scrub_start(), Err(Error::NoCopies)));
     }
 
 

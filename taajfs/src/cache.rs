@@ -204,6 +204,22 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         self.remember(number, buffer, true)
     }
 
+    /// A block held to be written: what is held (it is what the medium
+    /// will have). Any other: forgotten here, and read from the device -
+    /// a scrub asks what the disk holds, not what this cache remembers.
+    fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        match self.blocks.get(&number) {
+            Some(entry) if entry.dirty => {
+                *buffer = *entry.data;
+                Ok(())
+            }
+            _ => {
+                self.blocks.remove(&number);
+                self.device.read_medium(number, buffer)
+            }
+        }
+    }
+
     /// The blocks forgotten here too - what the device has there is no
     /// longer known - then the device told.
     fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
