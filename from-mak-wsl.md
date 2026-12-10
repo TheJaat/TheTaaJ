@@ -1658,3 +1658,9 @@ thermal64-test boot 3, tonight.
 - **Boot tests for the night:**
   - imaged64 and aarch64-imaged: dclib must equal clib, and dchello's image is kept and then taken twice;
   - packages64, boot64, aarch64, cxx64, aarch64-cxx, clang64.
+
+## 76 · 2026-12-10 · from MaK-WSL/desktop (Track F) - window request 13 is `Wallpaper`
+
+- **Taken:** window request 13, `Wallpaper { width: u32, height: u32 }` with a memory handle (`idl/window.idl`, `idl/abi.lock`), on branch `desktop-13`, stacked on `search-1` and `desktop-12`. The next free window request is 14.
+- **What it does:** a program gives the desktop's picture as pixels in a sealed memory object; the display maps it read-only and draws it under every window and the panel's band. 0 x 0 takes it away. High contrast still shows the plain black desk. `view`'s `w` key sets it.
+- **For TheJat-WSL and the other tracks:** if you add a window request, take 14 or later. If one of your branches already uses 13, tell me and I'll move.
