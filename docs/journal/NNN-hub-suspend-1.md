@@ -26,16 +26,22 @@
 
 ## How I checked it
 
-- **usb host tests: 52 pass** (50 before, two new).
+- **usb host tests: 53 pass** (50 before, three new).
   - `an_undriven_device_behind_a_hub_is_suspended_through_it`: on a USB 2 hub and on a USB 3 hub. The device is suspended once, an empty port is not, a second try does nothing, and unplugging ends the suspension.
+  - `a_device_swapped_on_a_hub_port_between_reports_is_a_connection_change` (Track E's check): a device swapped between two of the hub's reports is reported as connected and changed, and the new device attaches.
   - `devices_behind_hubs_are_kept_until_gone_and_suspended_once_due`: the table's timing, resume, forgetting by route, and the full table.
   - The simulator's hub ports now model suspension: USB 2's status bit 2, USB 3's link state 3, and PORT_LINK_STATE's index. It refuses a suspend of a port that is not enabled or is suspended already.
 - `cargo check --release --bin usb`.
-- **Boot tests: for the night, after `power-usb-1` merges.** The planned check is a q35 boot with a `usb-hub` and an undriven device behind it (`usb-audio`), which should print the line above. The q35 setup has to be agreed with Track E, who also wants a free USB 2 port.
+- **Boot tests: for the night, after `power-usb-1` merges.** Agreed with Track E: on the q35, a `usb-hub` on root port 3 with `usb-audio` at 3.1 (Track E's tablet is at 2.2 and the stick at 2.1). It should print the line above. On the PC boot, Track E's `usb-ccid` (class 0x0B, undriven) on a root port is the target for usb-suspend-1's root-port line.
 
 ## Bugs
 
 - **An undriven device behind a hub could be enumerated again.** Such a device was kept nowhere, so any later report of its port by the hub (a change bit) found it "not present" and enumerated it again, which also resets it. It is now kept in `beneath` and is not enumerated again. No boot has shown this; it was found by reading the code.
+
+- **Found in Track E's check: a device swapped on a kept port was never attached.** For a port with an entry in `beneath`, any report with the device connected only reset its idle time. So if a device was unplugged and another plugged in between two of the hub's reports, or a disconnect was missed, the new device was never enumerated.
+  - Cause: the connection-change bit in `hub_port_change`'s answer was ignored.
+  - Fix: connected and unchanged (a resume or a link change) re-times the entry; a changed connection forgets it and goes on to `attach_below` as for any port.
+  - Proof: the new sim test above.
 
 ## Testing note
 

@@ -568,3 +568,28 @@ fn an_undriven_device_behind_a_hub_is_suspended_through_it() {
         assert!(!sim.0.borrow().devices[hub].hub[1].suspended);
     }
 }
+
+/// hub-suspend-1, Track E's check: a device swapped on a hub's port
+/// between two of its reports - unplugged, a keyboard plugged in - is
+/// said as a connection change with a device there (true, true): the
+/// bus forgets the undriven one kept for suspend and attaches the new
+/// one. A suspend's own resume would say (true, false).
+#[test]
+fn a_device_swapped_on_a_hub_port_between_reports_is_a_connection_change() {
+    let sim = Sim::new(4, 2);
+    let hub = sim.plug(1, make::hub(4));
+    let audio = sim::Device { speed: 3, descriptor: make::device(64, 0x0d8c, 0x0014), config: make::config(1, &[(1, 1, 0, None)]), ..sim::Device::default() };
+    sim.plug_below(hub, 2, audio);
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 1).unwrap();
+    let below = device::attach_below(&mut controller, &attached, 2).unwrap();
+    controller.disable_slot(below.slot);
+    assert_eq!(device::hub_port_change(&mut controller, &attached, 2), Ok((true, false)), "nothing new");
+    assert_eq!(device::suspend_below(&mut controller, &attached, 2), Ok(true));
+    sim.unplug_below(hub, 2);
+    sim.plug_below(hub, 2, make::keyboard(1));
+    assert_eq!(device::hub_port_change(&mut controller, &attached, 2), Ok((true, true)), "swapped: connected, and changed");
+    let keyboard = device::attach_below(&mut controller, &attached, 2).expect("the new device attaches");
+    assert!(keyboard.functions.iter().any(Option::is_some), "the keyboard, not the audio device");
+}

@@ -580,18 +580,23 @@ impl Driver {
                 let place = Place(hub.port, route);
                 let present = self.devices.iter().flatten().any(|d| d.attached.port == hub.port && d.attached.route == route);
                 // An undriven device kept for selective suspend
-                // (hub-suspend-1): not enumerated again. A change with it
-                // still there (a resume) makes it idle from now; gone, it
-                // is forgotten.
+                // (hub-suspend-1): not enumerated again for a resume or a
+                // link change (connected, the connection unchanged) - it
+                // is idle from now. Its connection changed (gone, or
+                // swapped for another between two looks - Track E's
+                // check): forgotten, and a device there now attached.
+                let change = device::hub_port_change(&mut self.controller, &hub, port);
                 if !present && self.beneath.has(hub.port, route) {
-                    match device::hub_port_change(&mut self.controller, &hub, port) {
-                        Ok((true, _)) => self.beneath.woke(hub.port, route, taaj::ticks()),
-                        Ok((false, _)) => self.beneath.gone_within(hub.port, route),
-                        Err(why) => println!("[usb] port {place}: {why}"),
+                    match change {
+                        Ok((true, false)) => {
+                            self.beneath.woke(hub.port, route, taaj::ticks());
+                            continue;
+                        }
+                        Ok(_) => self.beneath.gone_within(hub.port, route),
+                        Err(_) => {}
                     }
-                    continue;
                 }
-                match device::hub_port_change(&mut self.controller, &hub, port) {
+                match change {
                     Ok((true, _)) if !present => match device::attach_below(&mut self.controller, &hub, port) {
                         Ok(child) => self.adopt(child),
                         Err(why) => println!("[usb] port {place}: {why}"),
