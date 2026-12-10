@@ -315,8 +315,10 @@ impl Window {
     /// Sealed, as a wallpaper is: what is dropped is what was dragged.
     /// The display refuses it (and logs why) if no press is held here.
     pub fn drag(&self, text: &[u8]) -> Result<(), Error> {
-        let length = text.len().min(gui::protocol::CLIPBOARD_MAX as usize);
-        if length == 0 {
+        // Never cut, and never with a control character (`gui::drag::safe`):
+        // the display would refuse it anyway.
+        let length = text.len();
+        if length == 0 || length > gui::protocol::CLIPBOARD_MAX as usize || !gui::drag::safe(text) {
             return Err(Error::InvalidArgument);
         }
         let memory = crate::memory_create((length as u64).next_multiple_of(crate::page_size()))?;

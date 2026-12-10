@@ -2011,6 +2011,7 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 - **Shown by the pointer:** a label with the text's first line, at most 28 characters, below and right of the arrow, kept on the screen (`gui::drag::label`, `label_rect`).
 - **Let go over another window's content:** that window is sent the text as `Event::Paste`, as a Ctrl+Shift+V would send it, and its focus doesn't change. The window under the pointer is found in the display's copy of the desktop, as the wheel's is.
 - **Let go elsewhere** (the desk, a frame, the same window) **or Escape:** nothing is dropped, and the log says why.
+- **Never a control character:** a drag whose text holds one is never started and never taken (`gui::drag::safe`). That covers a newline, a tab, an escape, DELETE, the C1 codes, and text that isn't UTF-8. A terminal turns a pasted newline into Enter, so a file named with a newline and a command, dropped on a shell, would run the command. The text is refused whole, not cleaned. The drop's message is built by the same function as Ctrl+Shift+V's paste (`gui::drag::as_paste`).
 - **fileman** drags a row's file as its full path. Let go over a terminal, the path is typed at the prompt; over `edit`, it goes in at the cursor.
 - **The screen reader** says "dragging ..." and "dropped on ...", or "nothing dropped".
 

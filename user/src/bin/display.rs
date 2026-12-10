@@ -1587,7 +1587,7 @@ impl Server {
             return;
         };
         let (Some(client), Ok(copy)) = (self.client(id), taaj::duplicate(clipboard.memory, READ | TRANSFER)) else { return };
-        client.send_with(Event::Paste(clipboard.length), copy);
+        client.send_with(gui::drag::as_paste(clipboard.length), copy);
         println!("[display] pasted {} bytes into window {id}", clipboard.length);
     }
 
@@ -1942,21 +1942,24 @@ impl Server {
     /// CLIPBOARD_MAX - else closed, and why logged.
     fn dragged(&mut self, id: Id, length: u32, handles: &[Handle]) {
         let fits = |memory: Handle| length <= gui::protocol::CLIPBOARD_MAX && taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(length));
+        // The whole text read once: no control character anywhere in it
+        // (`gui::drag::safe` - a dropped newline would be an Enter in a
+        // shell), and the label from its start. The memory is sealed by
+        // `Window::drag`, but this side checks what it maps, whoever made
+        // it. None: not to be taken.
+        let looked = |memory: Handle| -> Option<Vec<u8>> {
+            let base = taaj::memory_map(memory, false).ok()?;
+            // SAFETY: a read-only mapping of the object, which holds at
+            // least `length` bytes (`fits`, checked first); unmapped
+            // before this returns.
+            let text = unsafe { core::slice::from_raw_parts(base.cast_const(), length as usize) };
+            let label = gui::drag::safe(text).then(|| gui::drag::label(text));
+            let _ = taaj::memory_unmap(base);
+            label
+        };
         let why = match *handles {
-            [memory] if self.pressed == Some(id) && self.drag.is_none() && fits(memory) => {
-                // The label: the text's first line, read once here.
-                let label = match taaj::memory_map(memory, false) {
-                    Ok(base) => {
-                        // SAFETY: a read-only mapping of the object, which
-                        // holds at least `length` bytes (checked above);
-                        // unmapped before anything else maps it here.
-                        let text = unsafe { core::slice::from_raw_parts(base.cast_const(), (length as usize).min(256)) };
-                        let label = gui::drag::label(text);
-                        let _ = taaj::memory_unmap(base);
-                        label
-                    }
-                    Err(_) => Vec::from(&b"?"[..]),
-                };
+            [memory] if self.pressed == Some(id) && self.drag.is_none() && fits(memory) && looked(memory).is_some() => {
+                let label = looked(memory).unwrap_or_default();
                 let rect = self.drag_rect(label.len(), self.pointer_at);
                 self.damage.add(rect);
                 let shown = String::from_utf8_lossy(&label).into_owned();
@@ -1967,7 +1970,8 @@ impl Server {
             }
             [_] if self.pressed != Some(id) => "no press of the user's is held in it",
             [_] if self.drag.is_some() => "a drag is under way already",
-            [_] => "its text does not fit",
+            [memory] if !fits(memory) => "its text does not fit",
+            [_] => "its text has a control character, which a terminal would take as a key",
             _ => "it brought no text",
         };
         for &handle in handles {
@@ -1988,8 +1992,10 @@ impl Server {
         let from = drag.from;
         match self.desktop.at(x, y) {
             Some((to, Part::Content)) if to != from && self.client(to).is_some() => {
+                // Exactly a paste's message (`gui::drag::as_paste`), so the
+                // window takes it as it takes Ctrl+Shift+V.
                 if let Some(client) = self.client(to) {
-                    client.send_with(Event::Paste(drag.length), drag.memory);
+                    client.send_with(gui::drag::as_paste(drag.length), drag.memory);
                 }
                 let title = self.title(to);
                 let title = core::str::from_utf8(title.as_bytes()).unwrap_or("?");

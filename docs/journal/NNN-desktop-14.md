@@ -30,6 +30,19 @@ K233 (working with windows) left drag and drop (desktop-4's journal). Its note t
    - **Fix:** closing a window ends its press and cancels a drag it started (`close`), logged as `[display] drag from window N: its window closed, nothing dropped`.
    - **Proof:** by reading, and the build. A boot step for it is the night's (Limits).
 
+2. **A dropped name could have run a command** (the coordinator's review, 2026-12-10).
+   - **Evidence:** a drop is a paste, and `term` pastes through its line discipline, which turns each newline into an Enter (`Discipline::paste`). A file named `a` + newline + `rm -r ~`, dragged from fileman onto a shell, would have typed its first line and run its second. An escape in a name would have reached a program as a control sequence. `term` has no bracketed paste yet that could mark the text as pasted.
+   - **Cause:** the drag took any text, as the clipboard does.
+   - **Fix:** a drag with a control character anywhere in its text is never started, and never taken. That covers C0 (newline, carriage return, tab, escape), DELETE, C1 (U+0080 to U+009F, a one-character CSI among them), and text that isn't UTF-8. One check, `gui::drag::safe`, used three times:
+     - `Window::drag` refuses to send it;
+     - fileman doesn't start a drag of such a path, and logs why;
+     - the display maps the whole text and refuses it, logged as `a drag refused - its text has a control character`, whoever sent it. This is the check that counts.
+
+     The text is refused whole, not cleaned: what would arrive would not be the name the user dragged.
+   - **The same path as a paste:** the drop and Ctrl+Shift+V's paste now both build their message with `gui::drag::as_paste`. A program takes them one way: through `term`'s line discipline today, and through its bracketed paste once it has one (Track B's).
+   - **Proof:** `text_with_a_control_character_is_never_dragged` (names with spaces and accents taken; newline, carriage return, escape, tab, DELETE, Ctrl+C, U+009B and bytes that aren't UTF-8 refused) and `a_drop_is_the_same_message_as_a_paste` (the same bytes) pass, among `gui`'s 172.
+   - **Left for Track B:** Ctrl+Shift+V's paste has the same newline-is-Enter path for text that was copied, not dragged. Bracketed paste (mode 2004) in `term` and the shell would mark both as pasted.
+
 ## Limits
 
 - **Text only.** A file is dragged as its path, which every program that takes a paste understands. Dropping a file into another program as the file itself (a copy, a move) needs fileman to take drops and a kind with the text. That is a later step.
@@ -40,7 +53,7 @@ K233 (working with windows) left drag and drop (desktop-4's journal). Its note t
 ## Testing note
 
 - **Host:**
-  - `cd gui && cargo test`: 170 + 4 passed, including `gui::drag`'s 3 tests (a shaky click stays a click; the label is the first line, cut and drawable; the label stays on the screen) and the protocol's round trips with `Drag(1)` and `Drag(CLIPBOARD_MAX)`, with 0 and past CLIPBOARD_MAX refused both ways.
+  - `cd gui && cargo test`: 172 + 4 passed, including `gui::drag`'s 5 tests (two for bug 2) (a shaky click stays a click; the label is the first line, cut and drawable; the label stays on the screen; a control character is never dragged; a drop is a paste's message) and the protocol's round trips with `Drag(1)` and `Drag(CLIPBOARD_MAX)`, with 0 and past CLIPBOARD_MAX refused both ways.
   - `make idl`, `make idl-check`: passed.
   - `cd protocols && cargo test`: 41 passed, `window_requests_are_gui_s` with its 20 cases.
   - `make unsafe-check`: passed. It builds the x86_64 and AArch64 programs. The display's new `unsafe` (reading the label from the mapping) has its SAFETY comment.
