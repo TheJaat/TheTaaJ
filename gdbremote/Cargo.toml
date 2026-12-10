@@ -1,0 +1,8 @@
+[package]
+name = "gdbremote"
+version = "0.1.0"
+edition = "2021"
+description = "gdb's remote serial protocol, the target's side (K262): packets, the commands gdb and lldb send, software single-stepping - over a Debugee, so all of it is tested on the host; debugserver puts TheTaaJ's debugging calls under it"
+publish = false
+
+[dependencies]

@@ -1,0 +1,374 @@
+use super::*;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+
+const CODE: u64 = 0x40_0000;
+const STACK: u64 = 0x7000;
+
+/// A pretend program: code (nops) at CODE, a stack at STACK. Running, it
+/// goes forward from pc to the first breakpoint instruction and stops
+/// there with pc after it (as the CPU reports `int3`); with none ahead,
+/// it ends with `code`.
+struct Pretend {
+    arch: Arch,
+    code: Vec<u8>,
+    stack: [u8; 64],
+    registers: Registers,
+    running: bool,
+    /// Runs on until ^C, whatever is ahead.
+    forever: bool,
+    interrupted: bool,
+    exit: i64,
+    killed: bool,
+    resumed: usize,
+}
+
+impl Pretend {
+    fn new(arch: Arch) -> Pretend {
+        let mut registers = Registers { pc: CODE, sp: STACK, flags: 0x246, ..Registers::default() };
+        for (n, value) in registers.general.iter_mut().enumerate() {
+            *value = 0x1000 + n as u64;
+        }
+        let code = match arch {
+            Arch::X86_64 => alloc::vec![0x90; 0x100],
+            Arch::Aarch64 => [0x1f, 0x20, 0x03, 0xd5].repeat(0x40),
+        };
+        Pretend { arch, code, stack: [0; 64], registers, running: false, forever: false, interrupted: false, exit: 42, killed: false, resumed: 0 }
+    }
+
+    fn memory(&mut self, address: u64, length: usize) -> Option<&mut [u8]> {
+        let (base, bytes): (u64, &mut [u8]) = if address >= STACK && address < STACK + 64 { (STACK, &mut self.stack) } else { (CODE, &mut self.code) };
+        let start = usize::try_from(address.checked_sub(base)?).ok()?;
+        bytes.get_mut(start..start.checked_add(length)?)
+    }
+}
+
+impl Debugee for Pretend {
+    fn arch(&self) -> Arch {
+        self.arch
+    }
+    fn pid(&self) -> u64 {
+        0x31
+    }
+    fn path(&self) -> &str {
+        "/bin/hello"
+    }
+    fn registers(&mut self) -> Option<Registers> {
+        (!self.running).then_some(self.registers)
+    }
+    fn set_registers(&mut self, registers: &Registers) -> bool {
+        self.registers = *registers;
+        !self.running
+    }
+    fn read(&mut self, address: u64, out: &mut [u8]) -> bool {
+        match self.memory(address, out.len()) {
+            Some(bytes) => {
+                out.copy_from_slice(bytes);
+                true
+            }
+            None => false,
+        }
+    }
+    fn write(&mut self, address: u64, data: &[u8]) -> bool {
+        match self.memory(address, data.len()) {
+            Some(bytes) => {
+                bytes.copy_from_slice(data);
+                true
+            }
+            None => false,
+        }
+    }
+    fn resume(&mut self) -> bool {
+        self.running = true;
+        self.resumed += 1;
+        true
+    }
+    fn interrupt(&mut self) -> bool {
+        self.interrupted = true;
+        true
+    }
+    fn wait(&mut self) -> Option<Stopped> {
+        if !self.running {
+            return None;
+        }
+        if self.forever {
+            if !self.interrupted {
+                return None;
+            }
+            self.running = false;
+            return Some(Stopped::At { breakpoint: None });
+        }
+        self.running = false;
+        let instruction = self.arch.breakpoint();
+        let step = match self.arch {
+            Arch::X86_64 => 1,
+            Arch::Aarch64 => 4,
+        };
+        let mut at = usize::try_from(self.registers.pc - CODE).unwrap_or(usize::MAX);
+        while at + instruction.len() <= self.code.len() {
+            if self.code[at..].starts_with(instruction) {
+                let address = CODE + at as u64;
+                // x86: the pc after the int3; AArch64: at the brk.
+                self.registers.pc = address + if self.arch == Arch::X86_64 { 1 } else { 0 };
+                return Some(Stopped::At { breakpoint: Some(address) });
+            }
+            at += step;
+        }
+        Some(Stopped::Exited(self.exit))
+    }
+    fn kill(&mut self) {
+        self.killed = true;
+    }
+}
+
+/// A pretend connection: what gdb sends, a piece at a time; what came
+/// back.
+struct Wire {
+    input: VecDeque<Vec<u8>>,
+    output: Vec<u8>,
+    /// Closed when the input runs out.
+    close: bool,
+}
+
+impl Link for Wire {
+    fn receive(&mut self, buffer: &mut [u8]) -> Result<usize, Closed> {
+        match self.input.pop_front() {
+            Some(bytes) => {
+                buffer[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            None if self.close => Err(Closed),
+            None => Ok(0),
+        }
+    }
+    fn send(&mut self, bytes: &[u8]) -> Result<(), Closed> {
+        self.output.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+fn answer(server: &mut Server<Pretend>, packet: &str) -> String {
+    match server.handle(packet.as_bytes()) {
+        Reply::Packet(reply) => String::from_utf8(reply).unwrap(),
+        other => panic!("{packet}: {other:?}"),
+    }
+}
+
+/// Runs the program from the server (after a c or s) to its stop reply.
+fn run_to_stop(server: &mut Server<Pretend>) -> String {
+    let stop = server.debugee.wait().expect("a stop");
+    String::from_utf8(server.stopped(stop)).unwrap()
+}
+
+#[test]
+fn what_gdb_asks_first() {
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    let supported = answer(&mut server, "qSupported:multiprocess+;swbreak+;hwbreak+");
+    assert!(supported.starts_with("PacketSize=1000;") && supported.contains("swbreak+") && supported.contains("QStartNoAckMode+"), "{supported}");
+    assert_eq!(answer(&mut server, "?"), "T05thread:1;");
+    assert_eq!(answer(&mut server, "qC"), "QC1");
+    assert_eq!(answer(&mut server, "qfThreadInfo"), "m1");
+    assert_eq!(answer(&mut server, "qsThreadInfo"), "l");
+    assert_eq!(answer(&mut server, "qAttached"), "0");
+    assert_eq!(answer(&mut server, "Hg0"), "OK");
+    assert_eq!(answer(&mut server, "vMustReplyEmpty"), "");
+    assert_eq!(answer(&mut server, "qTStatus"), "");
+    assert_eq!(answer(&mut server, "vCont?"), "vCont;c;C;s;S");
+    // target.xml, whole and in pieces.
+    let whole = answer(&mut server, "qXfer:features:read:target.xml:0,1000");
+    assert!(whole.starts_with("l<?xml") && whole.contains("<architecture>i386:x86-64</architecture>"), "{whole}");
+    let first = answer(&mut server, "qXfer:features:read:target.xml:0,10");
+    assert_eq!(first, alloc::format!("m{}", &whole[1..17]));
+    assert_eq!(answer(&mut server, "qXfer:features:read:target.xml:ffff,10"), "l");
+    assert_eq!(answer(&mut server, "qXfer:exec-file:read:31:0,1000"), "l/bin/hello");
+    assert_eq!(answer(&mut server, "qProcessInfo"), "pid:31;triple:7838365f36342d756e6b6e6f776e2d7461616a;ptrsize:8;endian:little;");
+}
+
+#[test]
+fn registers_in_gdbs_order() {
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    let g = answer(&mut server, "g");
+    // 17 of 8 bytes, 7 of 4: 164 bytes.
+    assert_eq!(g.len(), 164 * 2);
+    assert_eq!(&g[..16], "0010000000000000", "rax");
+    assert_eq!(&g[7 * 16..8 * 16], "0070000000000000", "rsp, gdb's 7th");
+    assert_eq!(&g[8 * 16..9 * 16], "0710000000000000", "r8: the Context's 8th");
+    assert_eq!(&g[16 * 16..17 * 16], "0000400000000000", "rip");
+    assert_eq!(&g[17 * 16..17 * 16 + 8], "46020000", "eflags, 4 bytes");
+    assert_eq!(answer(&mut server, "p7"), "0070000000000000");
+    assert_eq!(answer(&mut server, "p12"), "00000000", "a segment: 0");
+    assert_eq!(answer(&mut server, "p18"), "x".repeat(20), "st0: unavailable");
+    assert_eq!(answer(&mut server, "p28"), "x".repeat(32), "xmm0 (gdb's 40: p takes hex)");
+    assert_eq!(answer(&mut server, "p38"), "x".repeat(8), "mxcsr (56)");
+    assert_eq!(answer(&mut server, "p39"), "E01", "past what is known");
+    // P and G.
+    assert_eq!(answer(&mut server, "P0=8877665544332211"), "OK");
+    assert_eq!(server.debugee.registers.general[0], 0x1122_3344_5566_7788);
+    assert_eq!(answer(&mut server, "P18=00000000000000000000"), "E01", "st0 cannot be set");
+    let mut changed = g.clone();
+    changed.replace_range(7 * 16..8 * 16, "00f0000000000000");
+    assert_eq!(answer(&mut server, &alloc::format!("G{changed}")), "OK");
+    assert_eq!(server.debugee.registers.sp, 0xf000);
+    assert_eq!(answer(&mut server, &alloc::format!("G{}", &changed[..100])), "E01", "too short");
+    // AArch64: x0-x30, sp, pc, cpsr.
+    let mut server = Server::new(Pretend::new(Arch::Aarch64));
+    let g = answer(&mut server, "g");
+    assert_eq!(g.len(), (33 * 8 + 4) * 2);
+    assert_eq!(&g[31 * 16..32 * 16], "0070000000000000", "sp");
+    assert_eq!(&g[32 * 16..33 * 16], "0000400000000000", "pc");
+    assert_eq!(answer(&mut server, "p22"), "x".repeat(32), "v0");
+    assert!(answer(&mut server, "qXfer:features:read:target.xml:0,1000").contains("<architecture>aarch64</architecture>"));
+}
+
+#[test]
+fn memory_with_breakpoints_shadowed() {
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(answer(&mut server, "m400000,4"), "90909090");
+    assert_eq!(answer(&mut server, "Z0,400002,1"), "OK");
+    assert_eq!(server.debugee.code[2], 0xcc, "the int3 is in the code");
+    assert_eq!(answer(&mut server, "m400000,4"), "90909090", "gdb sees the original");
+    // A write over the breakpoint: the original changes, the int3 stays.
+    assert_eq!(answer(&mut server, "M400001,3:414243"), "OK");
+    assert_eq!(server.debugee.code[1..4], [0x41, 0xcc, 0x43]);
+    assert_eq!(answer(&mut server, "m400001,3"), "414243");
+    assert_eq!(answer(&mut server, "X400004,2:}]a"), "OK", "binary, escaped");
+    assert_eq!(server.debugee.code[4..6], [0x7d, b'a']);
+    assert_eq!(answer(&mut server, "X400004,0:"), "OK", "gdb's probe");
+    // Removed: the written byte comes back, not the first one.
+    assert_eq!(answer(&mut server, "z0,400002,1"), "OK");
+    assert_eq!(server.debugee.code[2], 0x42);
+    assert_eq!(answer(&mut server, "z0,400002,1"), "E01", "not there");
+    assert_eq!(answer(&mut server, "m500000,4"), "E01", "no memory there");
+    assert_eq!(answer(&mut server, "Z1,400002,1"), "", "hardware breakpoints: not supported");
+    assert_eq!(answer(&mut server, "Z2,7000,8"), "", "watchpoints: not supported");
+}
+
+#[test]
+fn continue_to_a_breakpoint_then_step_then_finish() {
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(answer(&mut server, "Z0,400010,1"), "OK");
+    assert_eq!(server.handle(b"c"), Reply::Resumed);
+    assert_eq!(run_to_stop(&mut server), "T05thread:1;swbreak:;");
+    assert_eq!(server.debugee.registers.pc, 0x400010, "put back on the int3's address");
+    assert_eq!(answer(&mut server, "?"), "T05thread:1;swbreak:;");
+    // gdb takes its breakpoint out to step off it, as it does.
+    assert_eq!(answer(&mut server, "z0,400010,1"), "OK");
+    assert_eq!(server.handle(b"s"), Reply::Resumed);
+    assert_eq!(server.debugee.code[0x11], 0xcc, "a step's breakpoint after the nop");
+    assert_eq!(run_to_stop(&mut server), "T05thread:1;");
+    assert_eq!(server.debugee.registers.pc, 0x400011);
+    assert_eq!(server.debugee.code[0x11], 0x90, "and taken away");
+    assert!(server.breakpoints.is_empty());
+    // vCont's step too.
+    assert_eq!(server.handle(b"vCont;s:1;c"), Reply::Resumed);
+    assert_eq!(run_to_stop(&mut server), "T05thread:1;");
+    assert_eq!(server.debugee.registers.pc, 0x400012);
+    // c ADDRESS: from there; to the end.
+    assert_eq!(server.handle(b"c400020"), Reply::Resumed);
+    assert_eq!(run_to_stop(&mut server), "W2a");
+    // An exit code that is no byte: as killed.
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    server.debugee.exit = -9;
+    assert_eq!(server.handle(b"c"), Reply::Resumed);
+    assert_eq!(run_to_stop(&mut server), "X09");
+}
+
+#[test]
+fn a_step_follows_a_jump_and_a_return() {
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    // jmp +0x20 at the start: the step's breakpoint is at its target.
+    server.debugee.code[..2].copy_from_slice(&[0xeb, 0x20]);
+    assert_eq!(server.handle(b"s"), Reply::Resumed);
+    assert_eq!(server.debugee.code[0x22], 0xcc);
+    assert_eq!(server.debugee.code[0x02], 0x90, "not after the jmp");
+    assert_eq!(run_to_stop(&mut server), "T05thread:1;");
+    assert_eq!(server.debugee.registers.pc, 0x400022);
+    // ret: to the address on the stack.
+    server.debugee.code[0x22] = 0xc3;
+    server.debugee.stack[..8].copy_from_slice(&0x400030u64.to_le_bytes());
+    assert_eq!(server.handle(b"s"), Reply::Resumed);
+    assert_eq!(run_to_stop(&mut server), "T05thread:1;");
+    assert_eq!(server.debugee.registers.pc, 0x400030);
+    // An instruction a step cannot follow: refused, nothing changed.
+    server.debugee.code[0x30..0x32].copy_from_slice(&[0xcd, 0x80]);
+    assert_eq!(answer(&mut server, "s"), "E01");
+    assert_eq!(server.debugee.resumed, 2);
+    // AArch64: b .+16.
+    let mut server = Server::new(Pretend::new(Arch::Aarch64));
+    server.debugee.code[..4].copy_from_slice(&0x1400_0004u32.to_le_bytes());
+    assert_eq!(server.handle(b"s"), Reply::Resumed);
+    assert_eq!(run_to_stop(&mut server), "T05thread:1;");
+    assert_eq!(server.debugee.registers.pc, 0x400010);
+}
+
+#[test]
+fn bad_packets_are_errors_never_panics() {
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    for packet in [
+        "m", "m400000", "mzz,1", "m400000,", "m400000,801", "m,4", "m400000,ffffffffffffffffff", "M400000,2:zz", "M400000,2:4142ff", "M400000,2", "X400000,2:}",
+        "X400000,3:ab", "Z0", "Z0,", "Z0,400000", "Z0,zz,1", "z0,1", "p", "pzz", "P", "P0", "P0=12", "Pzz=00", "G", "G12", "Gzz", "c zz", "czz", "sq",
+        "vCont;x", "vCont;", "qXfer:features:read:target.xml:", "qXfer:features:read:target.xml:zz,1", "qXfer:exec-file:read:", "\u{7f}",
+    ] {
+        match server.handle(packet.as_bytes()) {
+            Reply::Packet(reply) => assert!(reply == b"E01" || reply.is_empty(), "{packet}: {:?}", String::from_utf8_lossy(&reply)),
+            other => panic!("{packet}: {other:?}"),
+        }
+    }
+    // Anything at all, at random: an answer, never a panic.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    for _ in 0..20000 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let length = (seed % 24) as usize;
+        const ALPHABET: &[u8] = b"mMXZzpPgGcsvqH0123456789abcdef,:;=}x";
+        let packet: Vec<u8> = (0..length).map(|n| ALPHABET[((seed >> (n % 8 * 8)) as usize + n) % ALPHABET.len()]).collect();
+        let _ = server.handle(&packet);
+        server.running = false;
+        server.debugee.running = false;
+    }
+}
+
+#[test]
+fn a_whole_session_over_the_wire() {
+    let packets: [&[u8]; 8] = [b"+$qSupported:swbreak+#8b", b"$QStartNoAckMode#b0", b"$Z0,400004,1#3b", b"$c#63", b"$?#3f", b"$Z0,400008,1#3f", b"$D#44", b"$g#67"];
+    let mut wire = Wire { input: packets.iter().map(|p| p.to_vec()).collect(), output: Vec::new(), close: true };
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(server.serve(&mut wire), Outcome::Detached);
+    let out = String::from_utf8_lossy(&wire.output);
+    // Acked until QStartNoAckMode's answer; then no more acks.
+    assert!(out.starts_with("+$PacketSize=1000;"), "{out}");
+    assert!(out.contains("+$OK#9a$OK#9a"), "QStartNoAckMode acked, Z0 not: {out}");
+    assert!(out.contains("$T05thread:1;swbreak:;#"), "{out}");
+    assert!(out.ends_with("$OK#9a"), "detached: {out}");
+    // Detached: breakpoints out, the program going on.
+    assert_eq!(server.debugee.code[4], 0x90);
+    assert_eq!(server.debugee.code[8], 0x90);
+    assert!(server.debugee.running && !server.debugee.killed);
+}
+
+#[test]
+fn interrupts_resends_kills_and_hangups() {
+    // ^C while running: stopped, SIGINT.
+    let mut wire = Wire { input: VecDeque::from([b"$c#63".to_vec(), alloc::vec![], b"\x03".to_vec(), alloc::vec![], b"$k#6b".to_vec()]), output: Vec::new(), close: false };
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    server.debugee.forever = true;
+    assert_eq!(server.serve(&mut wire), Outcome::Killed);
+    assert!(String::from_utf8_lossy(&wire.output).contains("$T02thread:1;#"), "{}", String::from_utf8_lossy(&wire.output));
+    assert!(server.debugee.killed);
+    // A bad checksum is answered "-"; a "-" gets the last packet again.
+    let mut wire = Wire { input: VecDeque::from([b"$?#00".to_vec(), b"$?#3f".to_vec(), b"-".to_vec()]), output: Vec::new(), close: true };
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(server.serve(&mut wire), Outcome::Closed);
+    assert_eq!(String::from_utf8_lossy(&wire.output), "-+$T05thread:1;#d7$T05thread:1;#d7");
+    // The connection gone: the program is killed.
+    assert!(server.debugee.killed);
+    // The program ends while running: W, and the session ends.
+    let mut wire = Wire { input: VecDeque::from([b"$c#63".to_vec()]), output: Vec::new(), close: false };
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(server.serve(&mut wire), Outcome::Exited(42));
+    assert!(String::from_utf8_lossy(&wire.output).ends_with("$W2a#ea"));
+    // vKill.
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(server.handle(b"vKill;31"), Reply::End(Some(b"OK".to_vec()), Outcome::Killed));
+}
