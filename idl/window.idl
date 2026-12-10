@@ -62,6 +62,11 @@ request Wallpaper 13
     height: u32
     handle memory
 
+# Program to server, while the user's press in its window is held: a drag (K233) of `length` bytes of text (1 to CLIPBOARD_MAX) in the memory object. Let go over another window's content, that window is sent the text as a Paste; let go elsewhere, or Escape, and nothing is dropped.
+request Drag 14
+    length: u32
+    handle memory
+
 # Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
 reply Open
     kind: u8

@@ -20,6 +20,7 @@
 #define WINDOW_OP_CARET 11
 #define WINDOW_OP_MOTION 12
 #define WINDOW_OP_WALLPAPER 13
+#define WINDOW_OP_DRAG 14
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -183,6 +184,17 @@ static inline size_t window_wallpaper_encode(unsigned char *out, size_t room, ui
     if (!taaj_put_u32(out, room, &at, width))
         return 0;
     if (!taaj_put_u32(out, room, &at, height))
+        return 0;
+    return at;
+}
+
+/* Program to server, while the user's press in its window is held: a drag (K233) of `length` bytes of text (1 to CLIPBOARD_MAX) in the memory object. Let go over another window's content, that window is sent the text as a Paste; let go elsewhere, or Escape, and nothing is dropped. Handles: memory. Its length, or 0 if it does not fit. */
+static inline size_t window_drag_encode(unsigned char *out, size_t room, uint32_t length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 14))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, length))
         return 0;
     return at;
 }

@@ -21,6 +21,7 @@ pub const OP_COMMIT: u8 = 10;
 pub const OP_CARET: u8 = 11;
 pub const OP_MOTION: u8 = 12;
 pub const OP_WALLPAPER: u8 = 13;
+pub const OP_DRAG: u8 = 14;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -449,6 +450,37 @@ impl Wallpaper {
         let width = get_u32(message, &mut at)?;
         let height = get_u32(message, &mut at)?;
         (at == message.len()).then_some(Wallpaper { width, height })
+    }
+}
+
+/// Program to server, while the user's press in its window is held: a drag (K233) of `length` bytes of text (1 to CLIPBOARD_MAX) in the memory object. Let go over another window's content, that window is sent the text as a Paste; let go elsewhere, or Escape, and nothing is dropped.
+///
+/// Its handles, in order: memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drag {
+    pub length: u32,
+}
+
+impl Drag {
+    pub const OP: u8 = 14;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.length)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let length = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Drag { length })
     }
 }
 
@@ -1049,6 +1081,7 @@ pub enum Request<'a> {
     Caret(Caret),
     Motion(Motion),
     Wallpaper(Wallpaper),
+    Drag(Drag),
 }
 
 impl<'a> Request<'a> {
@@ -1069,6 +1102,7 @@ impl<'a> Request<'a> {
             Caret::OP => Caret::decode(message).map(Request::Caret),
             Motion::OP => Motion::decode(message).map(Request::Motion),
             Wallpaper::OP => Wallpaper::decode(message).map(Request::Wallpaper),
+            Drag::OP => Drag::decode(message).map(Request::Drag),
             _ => None,
         }
     }
@@ -1148,6 +1182,11 @@ mod written_tests {
         assert_eq!(Wallpaper::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Wallpaper(sent)));
         assert_eq!(Wallpaper::decode(&out[..n + 1]), None);
+        let sent = Drag { length: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Drag::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Drag(sent)));
+        assert_eq!(Drag::decode(&out[..n + 1]), None);
         let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Open::decode(&out[..n]), Some(sent));

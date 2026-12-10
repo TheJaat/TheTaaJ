@@ -146,6 +146,17 @@ Program to server: the desktop's picture (K231), width x height pixels in the sc
 
 Handles, in order: memory.
 
+## Drag (request 14)
+
+Program to server, while the user's press in its window is held: a drag (K233) of `length` bytes of text (1 to CLIPBOARD_MAX) in the memory object. Let go over another window's content, that window is sent the text as a Paste; let go elsewhere, or Escape, and nothing is dropped.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 14 |
+| 1 | length | u32 |
+
+Handles, in order: memory.
+
 ## Open (a reply)
 
 Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.

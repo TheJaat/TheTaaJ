@@ -4,7 +4,9 @@
 //! text, a directory's count. Enter (or a click on the selected row)
 //! goes into a directory, Backspace back up; Delete removes the file
 //! selected, asked first in a dialog. The right button opens a menu
-//! (Open, Remove) where it is pressed. Each entry has an icon (K122): a
+//! (Open, Remove) where it is pressed. A row dragged with the left
+//! button (K233) drags its file's full path: let go over a terminal or
+//! an editor, the path is typed there. Each entry has an icon (K122): a
 //! folder, a picture (a .png or .jpg), a file - PNGs built in, from
 //! `user/icons` (made by `tools/make-icons.py`).
 
@@ -82,9 +84,53 @@ struct FileMan {
     icons: [Option<Picture>; 3],
     dialog: Option<(Dialog, String)>,
     menu: Option<Menu>,
+    /// The left button's press (K233): where, and whether it may still
+    /// become a drag (pressed on the list, not tried yet).
+    press: Option<((i32, i32), bool)>,
+    /// A drag of a row's path is under way: the moves are the display's
+    /// until the release.
+    dragging: bool,
 }
 
 impl FileMan {
+    /// The pointer, but for the right button's menu: the form's, and a
+    /// drag (K233) once a press on the list has moved
+    /// `gui::drag::THRESHOLD` pixels - the selected row's path, never
+    /// "..". Tried once a press.
+    fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> FormEvent {
+        if buttons & 1 == 0 {
+            self.press = None;
+            self.dragging = false;
+            return self.form.pointer(x, y, buttons);
+        }
+        if self.dragging {
+            return FormEvent::Nothing;
+        }
+        let event = self.form.pointer(x, y, buttons);
+        match self.press {
+            None => {
+                let on_list = self.form.list(LIST).is_some_and(|list| list.rect.contains(x, y));
+                self.press = Some(((x, y), on_list));
+            }
+            Some((from, true)) if gui::drag::far_enough(from, (x, y)) => {
+                self.press = Some((from, false));
+                let row = self.form.list(LIST).and_then(List::selected);
+                if let Some((name, _, _)) = row.and_then(|at| self.entries.get(at)).filter(|(name, _, _)| name != "..") {
+                    let path = self.full(name);
+                    match self.app.window.drag(path.as_bytes()) {
+                        Ok(()) => {
+                            log!("dragging {path}");
+                            self.dragging = true;
+                        }
+                        Err(error) => log!("{path} not dragged: {error:?}"),
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+        event
+    }
+
     fn full(&self, name: &str) -> String {
         if name == ".." {
             let parent = self.path.trim_end_matches('/').rsplit_once('/').map_or("/", |(parent, _)| if parent.is_empty() { "/" } else { parent });
@@ -258,7 +304,7 @@ fn main() -> i64 {
         Widget::List(list),
         Widget::Label { rect: right[0], text: String::new() },
     ]);
-    let mut man = FileMan { app, files, form: Form::new(widgets), path: start, entries: Vec::new(), preview: right[1], picture: None, icons: [None, None, None], dialog: None, menu: None };
+    let mut man = FileMan { app, files, form: Form::new(widgets), path: start, entries: Vec::new(), preview: right[1], picture: None, icons: [None, None, None], dialog: None, menu: None, press: None, dragging: false };
     man.icons = [icon("folder", FOLDER_PNG), icon("picture", PICTURE_PNG), icon("file", FILE_PNG)];
     let sizes: Vec<String> = man.icons.iter().flatten().map(|p| alloc::format!("{}x{}", p.width, p.height)).collect();
     log!("icons from PNGs: {} decoded ({})", sizes.len(), sizes.join(", "));
@@ -335,7 +381,7 @@ fn main() -> i64 {
                 let shift = man.app.shift;
                 man.form.key(key, shift)
             }
-            AppEvent::Pointer { x, y, buttons } => man.form.pointer(x, y, buttons),
+            AppEvent::Pointer { x, y, buttons } => man.pointer(x, y, buttons),
             AppEvent::Wheel { clicks, .. } => {
                 if let Some(list) = man.form.list_mut(LIST) {
                     list.wheel(i32::from(clicks));

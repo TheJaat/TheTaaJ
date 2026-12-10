@@ -401,6 +401,7 @@ const COMMIT: u8 = 10;
 const CARET: u8 = 11;
 const MOTION: u8 = 12;
 const WALLPAPER: u8 = 13;
+const DRAG: u8 = 14;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -473,6 +474,11 @@ pub enum Request<'a> {
     /// the server to cover the desk under the panel's band. 0 x 0: none,
     /// the theme's background again. Each side 1 to SIZE_MAX, or both 0.
     Wallpaper { width: u32, height: u32 },
+    /// A drag (K233): `length` bytes of text, 1 to CLIPBOARD_MAX, in the
+    /// memory object sent with it - taken only while the user's press in
+    /// this window is held. Let go over another window's content, that
+    /// window gets the text as `Event::Paste`.
+    Drag(u32),
 }
 
 /// A wallpaper's sides as `Request::Wallpaper` takes them: both 0 (none),
@@ -560,6 +566,13 @@ impl<'a> Request<'a> {
                 writer.bytes(&width.to_le_bytes())?;
                 writer.bytes(&height.to_le_bytes())?;
             }
+            Request::Drag(length) => {
+                if !(1..=CLIPBOARD_MAX).contains(&length) {
+                    return None;
+                }
+                writer.byte(DRAG)?;
+                writer.bytes(&length.to_le_bytes())?;
+            }
         }
         Some(writer.length)
     }
@@ -593,6 +606,10 @@ impl<'a> Request<'a> {
                 let width = u32::from_le_bytes(rest[0..4].try_into().ok()?);
                 let height = u32::from_le_bytes(rest[4..8].try_into().ok()?);
                 wallpaper_sides(width, height).then_some(Request::Wallpaper { width, height })
+            }
+            (DRAG, 4) => {
+                let length = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                (1..=CLIPBOARD_MAX).contains(&length).then_some(Request::Drag(length))
             }
             _ => None,
         }
@@ -756,7 +773,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
@@ -770,6 +787,11 @@ mod tests {
         assert_eq!(Request::decode(&bytes), None);
         bytes[1] = 7;
         assert_eq!(Request::decode(&bytes), Some(Request::Wallpaper { width: 7, height: 5 }));
+        // A drag carries 1 to CLIPBOARD_MAX bytes.
+        assert_eq!(Request::Drag(0).encode(&mut out), None);
+        assert_eq!(Request::Drag(CLIPBOARD_MAX + 1).encode(&mut out), None);
+        assert_eq!(Request::decode(&[DRAG, 0, 0, 0, 0]), None);
+        assert_eq!(Request::decode(&[DRAG, 9, 0, 0]), None);
         assert_eq!(Request::Damage(Rect::new(-1, 0, 5, 5)).encode(&mut out), None);
         assert_eq!(Request::Damage(Rect::new(0, 0, SIZE_MAX + 1, 5)).encode(&mut out), None);
         assert_eq!(Request::Damage(Rect::new(0, 0, u32::MAX, 5)).encode(&mut out), None);

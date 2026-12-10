@@ -308,6 +308,35 @@ impl Window {
         result
     }
 
+    /// Starts a drag (K233) of `text`, while the user's press in this
+    /// window is held and has moved (`gui::drag::far_enough`): the
+    /// display shows it by the pointer, and where the press is let go,
+    /// over another window's content, that window is sent it as a paste.
+    /// Sealed, as a wallpaper is: what is dropped is what was dragged.
+    /// The display refuses it (and logs why) if no press is held here.
+    pub fn drag(&self, text: &[u8]) -> Result<(), Error> {
+        let length = text.len().min(gui::protocol::CLIPBOARD_MAX as usize);
+        if length == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let memory = crate::memory_create((length as u64).next_multiple_of(crate::page_size()))?;
+        let result = (|| {
+            let base = crate::memory_map(memory, true)?;
+            // SAFETY: a fresh mapping of at least `length` bytes.
+            unsafe { base.copy_from_nonoverlapping(text.as_ptr(), length) };
+            let _ = crate::memory_unmap(base);
+            crate::memory_seal(memory)?;
+            let given = crate::duplicate(memory, READ | DUPLICATE | TRANSFER)?;
+            let mut message = [0u8; 8];
+            let n = Request::Drag(length as u32).encode(&mut message).ok_or(Error::InvalidArgument)?;
+            crate::send(self.channel, &message[..n], &[given]).inspect_err(|_| {
+                let _ = crate::close(given);
+            })
+        })();
+        let _ = crate::close(memory);
+        result
+    }
+
     /// Makes `pixels` (`width` x `height`, in the screen's format, as a
     /// window's are) the desktop's picture (K231), or with `None` takes it
     /// away. The pixels go in a memory object of their own, sealed: the

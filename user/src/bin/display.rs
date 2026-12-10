@@ -560,6 +560,15 @@ struct Clipboard {
     length: u32,
 }
 
+/// A drag under way (K233): the program's text, sealed, and the label
+/// shown by the pointer. Dropped as a paste where the press is let go.
+struct Dragged {
+    from: Id,
+    memory: Handle,
+    length: u32,
+    label: Vec<u8>,
+}
+
 /// A send's result, as `Held` wants it.
 fn sent(result: Result<(), Error>) -> Sent {
     match result {
@@ -634,6 +643,11 @@ struct Server {
     early_length: usize,
     /// What was copied last (K120), if anything.
     clipboard: Option<Clipboard>,
+    /// The window the held press's pointer reports go to (`Deliver` with
+    /// buttons), until the release (buttons 0): the one window that may
+    /// start a drag (K233) - the user's own press, never a program's.
+    pressed: Option<Id>,
+    drag: Option<Dragged>,
     /// The window asked for its selection (Ctrl+Shift+C) and not yet
     /// answered: only it may fill the clipboard, and only once - text
     /// moves on the user's keys, never at a program's wish.
@@ -797,6 +811,14 @@ impl Server {
             self.send_hover();
             if let Some(client) = self.client(id) {
                 client.send(Event::Pointer { x, y, buttons });
+            }
+            // The press held, or let go: a drag under way is dropped where
+            // it is let go (K233).
+            if buttons == 0 {
+                self.pressed = None;
+                self.drop_drag();
+            } else {
+                self.pressed = Some(id);
             }
         }
         if let Some((from, to)) = response.focus {
@@ -977,6 +999,12 @@ impl Server {
                 let outcome = self.trusted.key(byte);
                 self.trusted_said(outcome);
             }
+            return true;
+        }
+        // Escape while dragging (K233): the drag's, not the focused
+        // window's - nothing is dropped when the press is let go.
+        if pressed && code == KEY_ESCAPE && self.drag.is_some() {
+            self.cancel_drag();
             return true;
         }
         // Ctrl+Space: the input method on or off (K234).
@@ -1711,6 +1739,10 @@ impl Server {
                 self.set_wallpaper(id, width, height, handles);
                 return true;
             }
+            Some(Request::Drag(length)) => {
+                self.dragged(id, length, handles);
+                return true;
+            }
             _ => {}
         }
         for &handle in handles {
@@ -1731,7 +1763,7 @@ impl Server {
                     self.key_times.wrote(count);
                 }
             }
-            Some(Request::Copied(_) | Request::Resized { .. } | Request::Wallpaper { .. }) => {} // above
+            Some(Request::Copied(_) | Request::Resized { .. } | Request::Wallpaper { .. } | Request::Drag(_)) => {} // above
             // An input method's window (K234): one at a time.
             Some(Request::InputMethod) => match self.ime.filter(|&ime| ime != id && self.client(ime).is_some()) {
                 Some(other) => println!("[display] window {id} wants to be the input method: window {other} is"),
@@ -1865,6 +1897,89 @@ impl Server {
         self.keep_window(id);
     }
 
+    /// Where the drag's label is for the pointer at `pointer`.
+    fn drag_rect(&self, label: usize, pointer: (i32, i32)) -> Rect {
+        gui::drag::label_rect(pointer, label, (GLYPH_WIDTH + 1) * TEXT_SCALE, 8 * TEXT_SCALE + 10, self.desktop.screen())
+    }
+
+    /// A program starts a drag (K233): taken only from the window the
+    /// user's held press goes to, one drag at a time, its text within
+    /// CLIPBOARD_MAX - else closed, and why logged.
+    fn dragged(&mut self, id: Id, length: u32, handles: &[Handle]) {
+        let fits = |memory: Handle| length <= gui::protocol::CLIPBOARD_MAX && taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(length));
+        let why = match *handles {
+            [memory] if self.pressed == Some(id) && self.drag.is_none() && fits(memory) => {
+                // The label: the text's first line, read once here.
+                let label = match taaj::memory_map(memory, false) {
+                    Ok(base) => {
+                        // SAFETY: a read-only mapping of the object, which
+                        // holds at least `length` bytes (checked above);
+                        // unmapped before anything else maps it here.
+                        let text = unsafe { core::slice::from_raw_parts(base.cast_const(), (length as usize).min(256)) };
+                        let label = gui::drag::label(text);
+                        let _ = taaj::memory_unmap(base);
+                        label
+                    }
+                    Err(_) => Vec::from(&b"?"[..]),
+                };
+                let rect = self.drag_rect(label.len(), self.pointer_at);
+                self.damage.add(rect);
+                let shown = String::from_utf8_lossy(&label).into_owned();
+                println!("[display] window {id} drags {length} bytes: \"{shown}\"");
+                self.say(&format!("dragging {shown}"));
+                self.drag = Some(Dragged { from: id, memory, length, label });
+                return;
+            }
+            [_] if self.pressed != Some(id) => "no press of the user's is held in it",
+            [_] if self.drag.is_some() => "a drag is under way already",
+            [_] => "its text does not fit",
+            _ => "it brought no text",
+        };
+        for &handle in handles {
+            let _ = taaj::close(handle);
+        }
+        println!("[display] window {id}: a drag refused - {why}");
+    }
+
+    /// The press let go (K233): the drag's text, if one is under way, to
+    /// the window whose content is under the pointer - not the one it
+    /// came from - as a paste. The window under it is found in this
+    /// server's copy of the desktop, as the wheel's is.
+    fn drop_drag(&mut self) {
+        let Some(drag) = self.drag.take() else { return };
+        let rect = self.drag_rect(drag.label.len(), self.pointer_at);
+        self.damage.add(rect);
+        let (x, y) = self.pointer_at;
+        let from = drag.from;
+        match self.desktop.at(x, y) {
+            Some((to, Part::Content)) if to != from && self.client(to).is_some() => {
+                if let Some(client) = self.client(to) {
+                    client.send_with(Event::Paste(drag.length), drag.memory);
+                }
+                let title = self.title(to);
+                let title = core::str::from_utf8(title.as_bytes()).unwrap_or("?");
+                println!("[display] dropped {} bytes from window {from} on window {to} \"{title}\"", drag.length);
+                self.say(&format!("dropped on {title}"));
+            }
+            over => {
+                let _ = taaj::close(drag.memory);
+                let place = if over.is_some_and(|(to, _)| to == from) { "its own window" } else { "no other window's content" };
+                println!("[display] drag from window {from}: let go over {place}, nothing dropped");
+                self.say("nothing dropped");
+            }
+        }
+    }
+
+    /// Escape while dragging (K233): nothing is dropped.
+    fn cancel_drag(&mut self) {
+        let Some(drag) = self.drag.take() else { return };
+        let rect = self.drag_rect(drag.label.len(), self.pointer_at);
+        self.damage.add(rect);
+        let _ = taaj::close(drag.memory);
+        println!("[display] drag from window {}: cancelled by Escape", drag.from);
+        self.say("drag cancelled");
+    }
+
     /// A program's picture for the desktop (K231), or with 0 x 0 none:
     /// the theme's background again. Any window may set it - it is drawn
     /// under every window and the panel's band, and the system's own
@@ -1992,6 +2107,18 @@ impl Server {
         let _ = taaj::close(client.memory);
         let _ = taaj::close(client.channel);
         println!("[display] window {} closed", client.id);
+        // Its press, and a drag it started (K233), end with it: the
+        // manager may never send their release, and a later click's
+        // release must not drop this window's text.
+        if self.pressed == Some(client.id) {
+            self.pressed = None;
+        }
+        if let Some(drag) = self.drag.take_if(|drag| drag.from == client.id) {
+            let rect = self.drag_rect(drag.label.len(), self.pointer_at);
+            self.damage.add(rect);
+            let _ = taaj::close(drag.memory);
+            println!("[display] drag from window {}: its window closed, nothing dropped", drag.from);
+        }
         if let Some(hold) = &self.hold {
             hold.forget(&kept_name(client.id));
         }
@@ -2263,8 +2390,11 @@ impl Server {
         // covers all of it, nothing else can show there - copy just that.
         // Not where something lies over the windows: the menu, the
         // notifications (K119, K126).
+        // The drag's label (K233), over everything but the system's screens.
+        let drag_label = self.drag.as_ref().map(|drag| (self.drag_rect(drag.label.len(), self.pointer_at), drag.label.clone()));
         let over = (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
-            || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty());
+            || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty())
+            || drag_label.as_ref().is_some_and(|(rect, _)| !rect.clip(&area).is_empty());
         // By frame and shadow (K231): a window whose shadow alone falls
         // in the area is the top one there too, and its content does
         // not cover the area - so it is all drawn, the shadow with it.
@@ -2382,6 +2512,10 @@ impl Server {
                         // waits for the disk while it draws - a notice in
                         // Chinese or an Indian script shows boxes.
                         gui::widgets::text_line(&mut region, x, y, text, fits, theme.title_focused, glyphs, format);
+                    }
+                    if let Some((rect, label)) = drag_label.as_ref().filter(|(rect, _)| !rect.clip(&area).is_empty()) {
+                        draw_notice_box(&mut region, *rect, theme, -area.x, -area.y);
+                        region.text(rect.x + 8 - area.x, rect.y + 5 - area.y, label, TEXT_SCALE, theme.title_focused);
                     }
                 }
             }
@@ -2613,6 +2747,8 @@ fn main() -> i64 {
         early_keys: [0; EARLY_KEYS],
         early_length: 0,
         clipboard: None,
+        pressed: None,
+        drag: None,
         copy_asked: None,
         damage: Damage::default(),
         key_times: KeyTimes::new(),
@@ -2961,7 +3097,14 @@ impl Server {
         if let Some(report) = Report::from_message(message) {
             mouse.take(report, width, height);
             batch.moved = true;
+            let before = self.pointer_at;
             self.pointer_at = (mouse.x, mouse.y);
+            // The drag's label follows the pointer (K233).
+            if let Some(chars) = self.drag.as_ref().map(|drag| drag.label.len()).filter(|_| before != self.pointer_at) {
+                let (old, new) = (self.drag_rect(chars, before), self.drag_rect(chars, self.pointer_at));
+                self.damage.add(old);
+                self.damage.add(new);
+            }
             // The system's screen up (K125): the pointer is nobody's.
             if self.trusted.active() {
                 return;

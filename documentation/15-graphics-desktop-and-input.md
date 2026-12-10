@@ -1415,6 +1415,7 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | Searching the menu (desktop-12) | In the display: the rows show what was found, and a row goes back to its program there | In the window manager: it would need the program names and the typed letters, and the display already has both. Rows changing size or number: the manager decides clicks by row, so the rows stay as they are |
 | Searching files (search-1) | A program of its own, listing the disk once at its start and narrowing in memory | In the display: it would wait on the disk while it draws. Asking the file service at each key: a listing of the whole disk for every letter. An index kept up to date by the file service: a service's change for a first step; the walk is bounded instead |
 | A wallpaper (desktop-13) | A program decodes the picture and gives its pixels in a sealed memory object, which the display maps and draws from | The display reading the file: it never waits on the disk. A copy in the display: 9 MB of its own memory for a screen's picture. Stretched to the desk: faces made wide or tall. Fitted with bars: the gradient showing round it |
+| Drag and drop (desktop-14) | Started by the program while the user's press in its window is held; dropped by the display as a paste to the window under the pointer, found in its copy of the desktop | Started by the display on any press: it can't tell a drag of a file from a text selection or a scroll, only the program can. A new event for drops: every program that takes a paste (terminals, edit, fields) takes a drop at once. The window manager finding the target: one more message each way for something the display can see, as it does for the wheel |
 
 ### See it work
 
@@ -2003,6 +2004,14 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 - **High contrast wins:** with it on, the desk stays plain black.
 - **Taking it away:** 0 x 0 (`Window::wallpaper(None)`), which `view`'s `W` and `search`'s "wallpaper none" send. The theme's gradient comes back.
 - **Any window may set it.** It is drawn under every window and the band. The system's own screen (Ctrl+Alt+Delete, K125) and the lock draw their own backgrounds over everything, so a wallpaper can't pose as them.
+
+**Drag and drop** (desktop-14, K233). Text dragged from one window and let go over another arrives there as a paste.
+- **Started by the program, on the user's own press:** a program asks for a drag (`Window::drag`, window request 14, `Drag(length)` with a sealed memory object). It does so once the left button, held in its window, has moved 8 pixels (`gui::drag::far_enough`), so that a shaky click stays a click. The display takes it only from the window its held press goes to (the one `Deliver` reports go to until the release). A program can't start a drag without the user's press, and a second drag waits for the first to end.
+- **Shown by the pointer:** a label with the text's first line, at most 28 characters, below and right of the arrow, kept on the screen (`gui::drag::label`, `label_rect`).
+- **Let go over another window's content:** that window is sent the text as `Event::Paste`, as a Ctrl+Shift+V would send it, and its focus doesn't change. The window under the pointer is found in the display's copy of the desktop, as the wheel's is.
+- **Let go elsewhere** (the desk, a frame, the same window) **or Escape:** nothing is dropped, and the log says why.
+- **fileman** drags a row's file as its full path. Let go over a terminal, the path is typed at the prompt; over `edit`, it goes in at the cursor.
+- **The screen reader** says "dragging ..." and "dropped on ...", or "nothing dropped".
 
 ### Why this way
 
