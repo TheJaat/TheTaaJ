@@ -37,6 +37,8 @@ All branches were searched first (entry `boot-8`'s lesson): nobody had begun it.
 
 The test has failed by then; none of this changes its result. `$LOG.stall` is removed with the log at the next boot, like `$LOG.cpus`.
 
+**Its size, and the night runner:** text from QEMU's monitor only, no memory: a few KiB for four CPUs. `tools/night-test.py` keeps it with the other logs: `keep_first_logs` copies every file under `build/` with `.log` in its name, up to 16 MiB, except disk images and pictures. So `serial64.log.stall` and `.cpus` are kept, but not the `.ppm`.
+
 The SysRq and NMI parts need `debug-1`. Without it, the key is a key nobody asked for, and the NMI does whatever the kernel on `main` does with one. Tonight's repeated boots should therefore run on a tree with `debug-1` merged in (below).
 
 ## Merges
