@@ -78,8 +78,9 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             11..=14 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, and indexes of them",
             15 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, and snapshots",
             16 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block",
+            18 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas and compressed files",
             17 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block if its features say so",
-            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas and compressed files",
+            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files and small files in their inodes",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
         if live.version >= taajfs::format::VERSION_LIMITS {
@@ -92,6 +93,9 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             }
             if live.features() & taajfs::format::FEATURE_COMPRESSION != 0 {
                 said.push("compressed files");
+            }
+            if live.features() & taajfs::format::FEATURE_INLINE != 0 {
+                said.push("small files in their inodes");
             }
             let said = if said.is_empty() { "none".to_string() } else { said.join(", ") };
             writeln!(out, "features: {said}")?;
@@ -211,7 +215,7 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
             let pad = "  ".repeat(depth);
             writeln!(
                 out,
-                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}{}{}",
+                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}{}{}{}",
                 entry.name_lossy(),
                 entry.inode,
                 entry.size,
@@ -232,6 +236,8 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
                 } else {
                     String::new()
                 },
+                // A file in its inode (version 19): no blocks, its bytes there.
+                if inode.inline.is_some() { "  (inline)" } else { "" },
                 if inode.is_valid() { "" } else { "   [BAD INODE MAGIC]" }
             )
         }

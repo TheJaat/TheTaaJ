@@ -2260,7 +2260,8 @@ mod tests {
         assert_eq!(records.len(), 1);
         let (owner, [block_limit, file_limit, blocks, files]) = records[0];
         assert_eq!((owner, block_limit, file_limit), (0, 1000, 0));
-        assert!(blocks >= 2 && files >= 1, "{blocks} blocks, {files} files");
+        // (3000 bytes: in its inode, on a volume of 19 - the inode alone.)
+        assert!(blocks >= 1 && files >= 1, "{blocks} blocks, {files} files");
         // An owner with nothing: zeros. All: each with a limit or use.
         assert_eq!(protocol::quota_records(&admin(&mut store, rw, true, protocol::QUOTA_GET, 77, &[]).1).next(), Some((77, [0; 4])));
         admin(&mut store, rw, true, protocol::QUOTA_SET, 5, &limits(9, 9));

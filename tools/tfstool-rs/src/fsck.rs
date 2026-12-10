@@ -36,6 +36,7 @@ fn label(problem: &Problem) -> &'static str {
         Kind::Copy(_) => "copy",
         Kind::Mend(_) => "mended from its copy",
         Kind::Quotas => "quotas",
+        Kind::Inline => "inline length",
     }
 }
 

@@ -157,8 +157,12 @@ pub const VERSION_LIMITS: u32 = 17;
 /// saying one of them is not valid; code of 17 refuses the volume by
 /// its version first.
 pub const VERSION_QUOTAS: u32 = 18;
+/// Version 19 (inline-1, J115's plan item 3): a small file's bytes kept
+/// in its inode (`FEATURE_INLINE`), as ext4's inline_data. Code of 18
+/// would read such a file as holes; it refuses the volume by its version.
+pub const VERSION_INLINE: u32 = 19;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_QUOTAS;
+pub const VERSION_NEWEST: u32 = VERSION_INLINE;
 /// A version-17 feature (`Superblock::features`): every metadata block
 /// has its copy, as on every volume of version 16.
 pub const FEATURE_COPIES: u32 = 1;
@@ -168,12 +172,17 @@ pub const FEATURE_QUOTAS: u32 = 2;
 /// for them (COMPRESS_ATTRIBUTE).
 pub const FEATURE_COMPRESSION: u32 = 4;
 /// The features this code knows: a volume saying any other is refused.
-pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION;
+pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE;
+/// A version-19 feature: files of at most INLINE_MAX bytes kept in their
+/// inode (inline-1).
+pub const FEATURE_INLINE: u32 = 8;
 
 /// The features a volume of `version` may say.
 pub const fn features_of(version: u32) -> u32 {
-    if version >= VERSION_QUOTAS {
+    if version >= VERSION_INLINE {
         FEATURES_KNOWN
+    } else if version >= VERSION_QUOTAS {
+        FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION
     } else if version >= VERSION_LIMITS {
         FEATURE_COPIES
     } else {
@@ -379,6 +388,14 @@ pub const INODE8_ATTRIBUTES_AT: usize = 72;
 pub const INODE8_POINTERS: usize = (BLOCK_SIZE - INODE8_HEADER) / POINTER;
 /// The longest symbolic link: what fits after the header.
 pub const SYMLINK_MAX: usize = BLOCK_SIZE - INODE8_HEADER;
+/// The most bytes a file keeps in its inode (version 19, inline-1): the
+/// room after the header, where a bigger file's pointers go and a
+/// symbolic link's target - 4016 bytes.
+pub const INLINE_MAX: usize = BLOCK_SIZE - INODE8_HEADER;
+/// The depth an inline file's inode says (its high byte): no pointers,
+/// no blocks - its bytes after the header. No other inode has a depth
+/// past 2.
+pub const INLINE_DEPTH: u16 = 0xFF00;
 /// A version-8 index block: nothing but pointers, 341 of them. Its
 /// parent's pointer checks it.
 pub const INDEX8_POINTERS: usize = BLOCK_SIZE / POINTER;
@@ -1225,6 +1242,9 @@ pub struct Inode {
     /// Version 10: the file's attribute block and its check; (0, 0)
     /// when it has no attributes.
     pub attributes: (u32, u32),
+    /// A file's bytes, kept in the inode (version 19, inline-1): at most
+    /// INLINE_MAX of them, and no blocks. None: its bytes are in blocks.
+    pub inline: Option<Vec<u8>>,
 }
 
 impl Inode {
@@ -1232,8 +1252,10 @@ impl Inode {
     /// J117): its owner, and blocks - its inode, its attribute block, and
     /// its length in blocks (a hole counted as a block; index blocks, 1
     /// in 341, not) - and one file. A symbolic link: its inode alone.
+    ///
+    /// An inline file (version 19) uses no data block: its inode alone.
     pub fn charge(&self) -> (u32, u64) {
-        let data = if self.kind == TYPE_SYMLINK { 0 } else { self.size.div_ceil(BLOCK_SIZE as u64) };
+        let data = if self.kind == TYPE_SYMLINK || self.inline.is_some() { 0 } else { self.size.div_ceil(BLOCK_SIZE as u64) };
         (self.meta.owner, 1 + u64::from(self.attributes.0 != 0) + data)
     }
 
@@ -1253,6 +1275,7 @@ impl Inode {
             links: 1,
             target: Vec::new(),
             attributes: (0, 0),
+            inline: None,
         }
     }
 
@@ -1279,6 +1302,7 @@ impl Inode {
             links: 1,
             target: Vec::new(),
             attributes: (0, 0),
+            inline: None,
         }
     }
 
@@ -1382,6 +1406,13 @@ impl Inode {
             inode.target = block[INODE8_HEADER..INODE8_HEADER + length].to_vec();
             return inode;
         }
+        // An inline file (version 19): its bytes, as many as the room
+        // holds - a size past it is damage `check` finds.
+        if depth == INLINE_DEPTH {
+            let length = (size as usize).min(INLINE_MAX);
+            inode.inline = Some(block[INODE8_HEADER..INODE8_HEADER + length].to_vec());
+            return inode;
+        }
         // Damage - a count its pointers cannot reach, a depth past 2 -
         // reads as many pointers as fit, and the volume finds the rest
         // missing.
@@ -1409,6 +1440,12 @@ impl Inode {
         if self.kind == TYPE_SYMLINK {
             assert!(self.target.len() <= SYMLINK_MAX, "a symbolic link's target too long");
             block[INODE8_HEADER..INODE8_HEADER + self.target.len()].copy_from_slice(&self.target);
+            return block;
+        }
+        if let Some(data) = &self.inline {
+            assert!(data.len() <= INLINE_MAX && self.blocks.is_empty() && self.block_count == 0, "an inline file overfilled");
+            put_u32(&mut block, 68, u32::from(INLINE_DEPTH) << 16 | u32::from(self.links));
+            block[INODE8_HEADER..INODE8_HEADER + data.len()].copy_from_slice(data);
             return block;
         }
         assert!(self.blocks.len() <= INODE8_POINTERS && self.checks.len() == self.blocks.len(), "inode overfilled");
