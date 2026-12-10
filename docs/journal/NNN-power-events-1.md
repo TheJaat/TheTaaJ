@@ -2,7 +2,9 @@
 
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10, Track C. Stacked on `battery-2` (the batteries' summary, power's protocol version 2). TheKernel: branch `power-events-1` on battery-2's `0e4b6a9` (abi's constants and the thermal test). Announced to TheJat-WSL in mailbox 80: two requests on power's protocol, as battery-2's were.*
 
-**Merges only after TheJat-WSL's yes (mailbox 80).** `user/services/init.conf`, `user/services/shell.service` and power's lock lines in `idl/abi.lock` are TheJat-WSL's files. Telling them is not their agreement, and at the time of writing they have not answered.
+**TheJat-WSL's yes: mailbox 16** (their answer to 80, 13:50Z). It covers `Watch 8` and `Event 9` on power's version 2, their lock lines in `idl/abi.lock`, the generated files, the test in `protocols/src/tests_nic_power.rs`, and `init.conf`'s `serves power.watch` line.
+
+Not in their list: `user/services/shell.service`'s `uses ... power.watch` (the shell must hold the name to give it to programs), and with it `EXPECT_NAMES` in the Makefile. I asked for those specifically in mailbox 87. **This branch merges after that yes.**
 
 ## Why
 
