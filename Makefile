@@ -2466,6 +2466,10 @@ define rust-hello
 	@ln -sf $(abspath $(2))/libc.a $(RUST_STD_DIR)/$(1)/libc.a
 	@for l in m rt pthread; do [ -f $(RUST_STD_DIR)/$(1)/lib$$l.a ] || $(LLVM_AR) rc $(RUST_STD_DIR)/$(1)/lib$$l.a; done
 	@rm -f $(RUST_STD_DIR)/$(1)/libunwind.a && $(LLVM_AR) rcs $(RUST_STD_DIR)/$(1)/libunwind.a $(3)/obj/unwind/*.o
+	@# cargo does not see libc.a change (it is only -L'd): a libc.a newer than
+	@# the program, and cargo's copy of the program goes, so it is linked
+	@# again - never left linked with an older C library (hardfloat-1).
+	@[ $(RUST_STD_DIR)/rusthello-$(1) -nt $(2)/libc.a ] || rm -f $(RUST_STD_DIR)/target/$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp)/$(1)-unknown-taaj/release/rusthello
 	cd ports/rust/hello && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc \
 	    RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1) -C link-arg=-T$(abspath user/cxx.ld) -C link-arg=-lunwind" \
 	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q --offline -Zbuild-std=std,panic_unwind -Zjson-target-spec \
