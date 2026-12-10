@@ -1,8 +1,9 @@
 # The toolkit's stable interface (K275): gui/tests/toolkit_api.rs. Written by
 # TOOLKIT_LOCK=write cargo test --test toolkit_api - never by hand.
-version 1.0
+version 1.1
 app: App.pub format: Format
 app: App.pub glyphs: Option<Glyphs>
+app: App.pub looks: Looks
 app: App.pub reader: bool
 app: App.pub shift: bool
 app: App.pub theme: Theme
@@ -49,6 +50,8 @@ toolkit: Button::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Press
 toolkit: Button::pub fn pressed(&self) -> bool
 toolkit: Label.pub rect: Rect
 toolkit: Label::pub fn draw(&self, surface: &mut Surface, text: &[u8], theme: &Theme)
+toolkit: Looks.pub contrast: bool
+toolkit: Looks.pub light: bool
 toolkit: Press.Changed
 toolkit: Press.Clicked
 toolkit: Press.None
@@ -60,6 +63,7 @@ toolkit: pub fn text_height() -> u32
 toolkit: pub fn text_width(text: &[u8]) -> u32
 toolkit: pub struct Button
 toolkit: pub struct Label
+toolkit: pub struct Looks
 toolkit: pub struct Theme
 widgets: BarOutcome.Chosen { menu: usize, entry: usize }
 widgets: BarOutcome.Nothing

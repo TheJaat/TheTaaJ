@@ -74,6 +74,7 @@ Writing the lock refuses a version that does not fit the change.
 | Version | What changed |
 |---|---|
 | 1.0 | The first stable interface (K275, `toolkit-1`). |
+| 1.1 | Added: `toolkit::Looks` and `App::looks` (the light theme), made by desktop-4 and merged into `toolkit-1` with desktop-5 after the lock was written. desktop-9 adds more under the same 1.1, and its row says both. |
 
 ## Later
 

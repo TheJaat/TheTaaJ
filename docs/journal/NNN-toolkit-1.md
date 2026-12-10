@@ -43,6 +43,14 @@ An application for TheTaaJ is built on `gui::widgets`, `gui::toolkit` and `taaj:
 - **Fix.** An empty lock takes the interface as it is.
 - **Proof.** The lock written, then `cargo test --test toolkit_api` passes: 4 tests.
 
+### 2. The lock did not know desktop-4's `Looks` (found by the kernel64-test sweep, 2026-12-10)
+
+- **Evidence.** `make kernel64-test` on this branch's tip (816c3469) failed in `gui`'s `toolkit_api`: "added - the minor version must go up (now 1.0): `App.pub looks: Looks`, `Looks.pub contrast`, `Looks.pub light`, `pub struct Looks`".
+- **Cause.** The lock was written (634af93f) before this branch merged desktop-5 (d4d46ca8), which brought desktop-4's `toolkit::Looks` and `App::looks`. The test after the merge was run only on what the merge was for (APP_PROGRAMS), not the whole `kernel64-test`.
+- **Fix.** The version is 1.1 and the lock is written again, as the lock's own rule asks for an addition. The app guide's history has the row. desktop-9 (Track F), which every later branch of mine carries, already says 1.1 and lists `Looks` in its row, so the two agree when they meet.
+- **Proof.** `cargo test` in `gui/`: `toolkit_api` 4 of 4, and the library's 140.
+- **Not merged forward:** every later branch carrying `toolkit-1` (term-8, term-11 to term-15, shell-9 to shell-14) has desktop-9's 1.1 lock, which already includes `Looks`, and passes. A merge of this fix into them would only conflict on the lock and the guide's row, and their side is the one to keep.
+
 ## How I checked it
 
 - **`cargo test --test toolkit_api` in `gui/`**: 4 tests - the interface matches its lock; it is read whole (a free function, a method, a field, a variant with fields, an enum of `gui::text`, and what is left out); each kind of change needs its version; braces in strings and characters do not count.

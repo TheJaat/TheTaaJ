@@ -19,7 +19,7 @@ use gfx::{Format, Rect, Surface};
 /// something is added to the stable interface, the major when anything
 /// in it is taken away or changed - an application built for one major
 /// version builds against any later minor one of it.
-pub const VERSION: (u16, u16) = (1, 0);
+pub const VERSION: (u16, u16) = (1, 1);
 
 use crate::desktop::{Window, BORDER, LEFT, TITLE_HEIGHT};
 
