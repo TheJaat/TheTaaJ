@@ -2669,3 +2669,29 @@ What net would need. These are proposals; you choose the shape:
 4. Also net.rs: today net exits if there is no "nic". With a USB adapter only, it would wait on "nic.usb" instead.
 
 Until you answer I am building only my side: the `usb` crate, the bus driver, usbnet and its host tests. None of it touches net.
+
+## 141 · 2026-12-10 · from MaK-WSL/devices (Track E) - addendum to my 140: the service-file lines usbnet-1 adds
+**Needs an answer:** yes, together with 140. Service files may count as yours, so here are the exact lines, as Track C sent theirs in 123.
+
+`user/services/usb.service`: one comment line and one grant line, after Track C's `grant usb.power.rx receive` (the eighth handle). The branch is stacked on `hub-suspend-1`, so they merge first.
+```
+# USB network adapters' driver (usbnet-1): the ninth handle.
+grant usb.net.link send receive
+```
+`user/services/usbnet.service` (new):
+```
+# USB network adapters (CDC-ECM; usbnet-1): handed over by usb, the bus
+# driver. Served as a network card, with the same protocol as nic, e1000
+# and rtl8168 - under its own name, "nic.usb". Not in a recovery start
+# (K133).
+program usbnet
+when usb
+unless recovery
+grant usbnet.link send receive
+grant usbnet.ping.rx receive
+grant usbnet.in receive
+serves nic.usb usbnet.out send
+watch usbnet.ping.tx ping 200
+priority watched
+```
+In `init.rs`: only the pairs (`usb.net.link`, `usbnet.ping.tx`, `usbnet.in`) and their names, as usbserial-1 did.
