@@ -1200,6 +1200,24 @@ pub fn suspend(handle: Handle, types: (u8, u8)) -> Result<u64, Error> {
     Ok(slept)
 }
 
+/// The power events (K159): a channel the power service tells
+/// `protocols::power::Event`s on - first the state as it is (each lid,
+/// the source, the batteries' charge), then each change: the button,
+/// a lid, the source, the charge by steps of 5 and at the low levels,
+/// suspend and wake, a thermal trip. Asked on "power.watch", which the
+/// program's manifest must use; None without it. Closing the handle
+/// ends the watch.
+pub fn power_watch() -> Option<Handle> {
+    let watch = services()?.lookup("power.watch").ok()?;
+    let (ours, theirs) = channel_create().ok()?;
+    if send(watch, &[abi::power::WATCH], &[theirs]).is_err() {
+        let _ = close(ours);
+        let _ = close(theirs);
+        return None;
+    }
+    Some(ours)
+}
+
 /// The size of a memory object, in bytes.
 pub fn memory_size(memory: Handle) -> Result<u64, Error> {
     abi::decode(syscall(call::MEMORY_SIZE, memory, 0, 0))

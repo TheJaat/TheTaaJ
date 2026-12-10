@@ -209,8 +209,9 @@ fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
 }
 /// The most handles init waits on at once: the kernel's limit.
 const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
-/// Init's own in that wait: its requests, power, init.services, init.power.
-const WATCHED_OWN: usize = 4;
+/// Init's own in that wait: its requests, power, init.services,
+/// init.power, power.watch (K159).
+const WATCHED_OWN: usize = 5;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
@@ -1074,6 +1075,11 @@ fn main() -> i64 {
     // they cannot be done, answered - here alone. The shell keeps it for
     // its own `poweroff` and `reboot`, and gives it to no program.
     let Ok((off_in, off_out)) = keeper.pair("off.in") else { return 2 };
+    // "power.watch" (K159): any program given it sends WATCH with a
+    // channel of its own, which init passes on to power - told the power
+    // events from then on. Only WATCH is taken here: switching off stays
+    // init.power's, the shell's alone.
+    let Ok((watch_in, watch_out)) = keeper.pair("watch.in") else { return 2 };
     // The settings' two channels (K150): to read and watch, and to change
     // too; and the audit log's (K113): records in, and reading them.
     let Ok((settings_in, settings_out)) = keeper.pair("settings.in") else { return 2 };
@@ -1189,7 +1195,7 @@ fn main() -> i64 {
     // HIBERNATE_SNAPSHOT copies all of it, keys included): only a
     // manifest that says `uses system.debug` gets it.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
-    let named: [(&str, Handle); 110] = [
+    let named: [(&str, Handle); 111] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1204,6 +1210,7 @@ fn main() -> i64 {
         ("shell.requests", shell_requests),
         ("services.out", services_out),
         ("off.out", off_out),
+        ("watch.out", watch_out),
         ("settings.in", settings_in),
         ("settings.out", settings_out),
         ("settings.change.in", settings_change_in),
@@ -1779,6 +1786,10 @@ fn main() -> i64 {
         count += 1;
         watched[count] = off_in;
         let off_index = count;
+        // And "power.watch" (K159).
+        count += 1;
+        watched[count] = watch_in;
+        let watch_index = count;
         // And each service's hold (K146).
         let holds_from = count + 1;
         for (n, service) in services.iter().enumerate() {
@@ -1800,6 +1811,22 @@ fn main() -> i64 {
         };
         if index == processes {
             serve_request(launcher, requests);
+            continue;
+        }
+        if index == watch_index {
+            // WATCH (K159) with its one handle, passed on to power as it
+            // is; anything else, or power not there, and the handle is
+            // closed - the program sees its channel close.
+            let mut asked = [0u8; 8];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            let Ok((n, count)) = taaj::receive(watch_in, &mut asked, &mut handles) else { continue };
+            let running = services.iter().any(|s| s.name == "power" && !s.given_up);
+            if n == 1 && asked[0] == abi::power::WATCH && count == 1 && running && taaj::send(power_ask, &[abi::power::WATCH], &handles[..1]).is_ok() {
+                continue;
+            }
+            for &handle in &handles[..count] {
+                let _ = taaj::close(handle);
+            }
             continue;
         }
         if index == off_index {

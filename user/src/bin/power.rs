@@ -122,6 +122,16 @@ struct Firmware {
     /// Whether this machine can suspend: S3's sleep types and the
     /// kernel's handle for it both came (suspend-1). For `lid`'s text.
     can_suspend: bool,
+    /// What is to be told to the watchers (K159), in order: (kind,
+    /// value, text). The main loop, which holds them, tells it after
+    /// each look, SCI and suspend.
+    told: alloc::vec::Vec<(u8, u32, alloc::string::String)>,
+    /// The batteries as last told (K159): changes are told against it.
+    summary: Option<acpi_battery::Summary>,
+    /// What a look found init must do (switch off: a lid closed, a zone
+    /// critical; hibernate), sent after the watchers are told - so that
+    /// a watcher hears "lid closed" before init starts switching off.
+    to_init: alloc::vec::Vec<u8>,
 }
 
 /// Byte ports: the EC's two (ec-1, as `acpi_ec` drives them) and the GPE
@@ -208,6 +218,9 @@ impl Firmware {
             lid_action: acpi_lid::Action::DEFAULT,
             wants_suspend: false,
             can_suspend: false,
+            told: alloc::vec::Vec::new(),
+            summary: None,
+            to_init: alloc::vec::Vec::new(),
         })
     }
 
@@ -250,7 +263,7 @@ impl Firmware {
     /// After an SCI (gpe-1): the GPEs that fired, each handled - its
     /// method run, or the EC queried - edge ones cleared before, level
     /// ones after (acpi_gpe). True if any fired.
-    fn on_sci(&mut self, requests: Handle) -> bool {
+    fn on_sci(&mut self) -> bool {
         let fired = self.gpes.take(&mut self.machine.ports, taaj::ticks());
         for f in &fired {
             match &f.handler {
@@ -265,7 +278,7 @@ impl Firmware {
             println!("[power] GPE {n:#04x}: fired {} times in a second - a storm: disabled", acpi_gpe::STORM);
         }
         // A lid's change comes as a Notify from what just ran: read now.
-        self.look_at_lids(requests);
+        self.look_at_lids();
         !fired.is_empty()
     }
 
@@ -364,24 +377,33 @@ impl Firmware {
 
     /// The lids (lid-1): each read; a change said, and a close acted on
     /// as the setting says. After every SCI and every LOOK_TICKS.
-    fn look_at_lids(&mut self, requests: Handle) {
+    fn look_at_lids(&mut self) {
         for n in 0..self.lids.len() {
             let path = self.lids[n].0.clone();
             let now = acpi_lid::open(&mut self.aml, &path, &mut self.machine);
             let first = self.lids[n].1.open.is_none() && now.is_some();
             match self.lids[n].1.step(now, self.lid_action) {
-                _ if first => println!("[power] lid {path}: {}; {}", if now == Some(true) { "open" } else { "closed" }, self.lid_setting()),
+                _ if first => {
+                    println!("[power] lid {path}: {}; {}", if now == Some(true) { "open" } else { "closed" }, self.lid_setting());
+                    // K159: the first reading told as it is, for a
+                    // watcher that came before it.
+                    self.told.push((power::EVENT_LID, u32::from(now == Some(true)), alloc::format!("lid {path}: {}", if now == Some(true) { "open" } else { "closed" })));
+                }
                 None => {}
-                Some(acpi_lid::Change::Opened) => println!("[power] lid {path}: opened"),
+                Some(acpi_lid::Change::Opened) => {
+                    println!("[power] lid {path}: opened");
+                    self.told.push((power::EVENT_LID, 1, alloc::format!("lid {path}: opened")));
+                }
                 Some(acpi_lid::Change::Closed(action)) => {
                     println!("[power] lid {path}: closed; {}", self.lid_setting());
+                    self.told.push((power::EVENT_LID, 0, alloc::format!("lid {path}: closed; {}", self.lid_setting())));
                     match action {
                         acpi_lid::Action::SwitchOff => {
-                            let _ = taaj::send(requests, &[power::BUTTON], &[]);
+                            self.to_init.push(power::BUTTON);
                         }
                         acpi_lid::Action::Suspend => self.wants_suspend = self.can_suspend,
                         acpi_lid::Action::Hibernate => {
-                            let _ = taaj::send(requests, &[power::HIBERNATE], &[]);
+                            self.to_init.push(power::HIBERNATE);
                         }
                         acpi_lid::Action::Nothing => {}
                     }
@@ -440,16 +462,42 @@ impl Firmware {
             );
             self.on_battery = now;
         }
+        // K159: the source and the charge, as changes, to the watchers.
+        let summary = acpi_battery::summary(&self.seen, self.on_battery);
+        for (kind, value) in acpi_battery::changes(self.summary.as_ref(), &summary) {
+            self.told.push((kind, value, event_text(kind, value, &summary)));
+        }
+        self.summary = Some(summary);
+    }
+
+    /// The state as it is (K159), for a new watcher: each lid, the
+    /// source and the charge, where known.
+    fn state(&self) -> alloc::vec::Vec<(u8, u32, alloc::string::String)> {
+        let mut state = alloc::vec::Vec::new();
+        for (path, watch) in &self.lids {
+            if let Some(open) = watch.open {
+                state.push((power::EVENT_LID, u32::from(open), alloc::format!("lid {path}: {}", if open { "open" } else { "closed" })));
+            }
+        }
+        if let Some(summary) = &self.summary {
+            if summary.source != 0 {
+                state.push((power::EVENT_SOURCE, u32::from(summary.source), event_text(power::EVENT_SOURCE, u32::from(summary.source), summary)));
+            }
+            if summary.percent != 255 {
+                state.push((power::EVENT_BATTERY, u32::from(summary.percent), event_text(power::EVENT_BATTERY, u32::from(summary.percent), summary)));
+            }
+        }
+        state
     }
 
     /// Each zone read, and what it calls for done: fans through their
     /// power resources, passive cooling through the kernel's profile
     /// (the saver held), and at `_CRT` init told to switch off - as the
     /// power button does, so the system stops cleanly.
-    fn look(&mut self, requests: Handle, system: Option<Handle>) {
+    fn look(&mut self, system: Option<Handle>) {
         use acpi_thermal::{celsius, Action};
         self.query_ec(true);
-        self.look_at_lids(requests);
+        self.look_at_lids();
         self.look_at_batteries(system);
         let first = !self.looked;
         self.looked = true;
@@ -473,9 +521,11 @@ impl Firmware {
                 match action {
                     Action::SwitchOff => {
                         println!("[power] thermal: {path} at {} °C, at or over its critical {} °C - switching off, through init", celsius(t), zone.critical.map(celsius).unwrap_or_default());
-                        let _ = taaj::send(requests, &[power::BUTTON], &[]);
+                        self.told.push((power::EVENT_THERMAL, tenths(t), alloc::format!("thermal: {path} at {} °C, critical - switching off", celsius(t))));
+                        self.to_init.push(power::BUTTON);
                     }
                     Action::Slow(on) => {
+                        self.told.push((power::EVENT_THERMAL, tenths(t), alloc::format!("thermal: {path} at {} °C - passive cooling {}", celsius(t), if on { "on" } else { "off" })));
                         let what = if on { abi::energy::THERMAL_SLOW } else { abi::energy::THERMAL_NORMAL };
                         let done = system.is_some_and(|s| taaj::energy_info(s, what).is_ok());
                         println!(
@@ -490,6 +540,82 @@ impl Firmware {
                         Err(error) => println!("[power] thermal: fan {device} could not be switched {} ({error:?})", if on { "on" } else { "off" }),
                     },
                 }
+            }
+        }
+    }
+}
+
+/// A temperature in ACPI's tenths of a kelvin as EVENT_THERMAL's
+/// value: tenths of a degree Celsius, 0 for any below freezing (a
+/// watcher is told of heat, never of cold).
+fn tenths(dk: u64) -> u32 {
+    dk.saturating_sub(2732).min(u64::from(u32::MAX)) as u32
+}
+
+/// The line a source or charge event is shown as.
+fn event_text(kind: u8, value: u32, summary: &acpi_battery::Summary) -> alloc::string::String {
+    match kind {
+        power::EVENT_SOURCE if value == 2 => alloc::string::String::from("power: on battery"),
+        power::EVENT_SOURCE => alloc::string::String::from("power: on mains"),
+        _ => {
+            let on_battery = summary.source == 2;
+            let level = if !on_battery {
+                ""
+            } else if value <= u32::from(power::BATTERY_CRITICAL) {
+                " - critical: save your work"
+            } else if value <= u32::from(power::BATTERY_LOW) {
+                " - low"
+            } else {
+                ""
+            };
+            alloc::format!("battery: {value}%{level}")
+        }
+    }
+}
+
+/// The programs watching (K159): each a channel power tells EVENTs on,
+/// passed by init from "power.watch". A watcher whose end is closed is
+/// forgotten; one whose queue is full (it does not read) misses that
+/// event and is kept - power never waits for a watcher.
+struct Watchers(alloc::vec::Vec<Handle>);
+
+/// The most watchers: a desktop, a few applets, the tests.
+const WATCHERS_MAX: usize = 16;
+
+impl Watchers {
+    fn tell(&mut self, kind: u8, value: u32, text: &str) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut out = [0u8; 256];
+        // The text cut to fit (on a character's boundary).
+        let mut text = text;
+        while text.len() > out.len() - 6 {
+            let mut end = text.len() - 1;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text = &text[..end];
+        }
+        let Some(n) = (protocols::power::Event { kind, value, text }).encode(&mut out) else { return };
+        self.0.retain(|&watcher| match taaj::send(watcher, &out[..n], &[]) {
+            Ok(()) | Err(taaj::Error::QueueFull) => true,
+            Err(_) => {
+                let _ = taaj::close(watcher);
+                false
+            }
+        });
+    }
+
+    /// What the firmware's looks found, told in order; then what they
+    /// found init must do, sent to init.
+    fn tell_all(&mut self, firmware: Option<&mut Firmware>, requests: Handle) {
+        if let Some(f) = firmware {
+            for (kind, value, text) in core::mem::take(&mut f.told) {
+                self.tell(kind, value, &text);
+            }
+            for message in core::mem::take(&mut f.to_init) {
+                let _ = taaj::send(requests, &[message], &[]);
             }
         }
     }
@@ -593,6 +719,24 @@ fn say_done(when: &str, done: &acpi_power::Done) {
 /// lost put back: ACPI mode and the power button, `\_WAK(3)`, the GPEs,
 /// the EC's state; then init told (abi::power::WOKE), which restarts
 /// the drivers. Returns what to say: done, or why not.
+/// `suspend` with the watchers told (K159): before, that the machine is
+/// about to sleep - told, not waited for: no watcher can hold a suspend
+/// back; after, what the wake found (a lid opened) and that it is back,
+/// or that it did not sleep. Nothing is told where it cannot suspend at
+/// all.
+fn suspended(way: &Way, mut firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u8, u8))>, requests: Handle, watchers: &mut Watchers) -> alloc::string::String {
+    if sleep.is_some() {
+        watchers.tell(power::EVENT_SUSPENDING, 0, "suspending to RAM");
+    }
+    let said = suspend(way, firmware.as_deref_mut(), sleep, requests);
+    if sleep.is_some() {
+        let back = said.starts_with("suspend: slept");
+        watchers.tell(power::EVENT_WOKE, u32::from(back), &said);
+        watchers.tell_all(firmware, requests);
+    }
+    said
+}
+
 fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u8, u8))>, requests: Handle) -> alloc::string::String {
     let Some((handle, types)) = sleep else {
         return alloc::string::String::from("suspend: this machine cannot (no \\_S3, or no FACS)");
@@ -663,7 +807,7 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
         f.ec_dead_said = false;
         println!("[power] suspend: ACPI mode, the button, {gpes} GPEs and the EC put back");
         // The lid was opened (or the button pressed): read now.
-        f.look_at_lids(requests);
+        f.look_at_lids();
     }
     let _ = taaj::send(requests, &[power::WOKE], &[]);
     alloc::format!("suspend: slept {slept} s, and back")
@@ -807,6 +951,7 @@ fn main() -> i64 {
     // Told init of a press: once is enough - it is switching off.
     let mut told = false;
     let mut message = [0u8; 32];
+    let mut watchers = Watchers(alloc::vec::Vec::new());
     let mut next_look = taaj::ticks();
     loop {
         // The thermal zones (thermal-1), the batteries and adapters
@@ -814,8 +959,9 @@ fn main() -> i64 {
         let watching = firmware.as_ref().is_some_and(Firmware::watching);
         if watching && taaj::ticks() >= next_look {
             if let Some(f) = firmware.as_mut() {
-                f.look(requests, system);
+                f.look(system);
             }
+            watchers.tell_all(firmware.as_mut(), requests);
             next_look = taaj::ticks() + LOOK_TICKS;
         }
         // A lid closed with the setting at suspend (suspend-1).
@@ -823,7 +969,7 @@ fn main() -> i64 {
             if let Some(f) = firmware.as_mut() {
                 f.wants_suspend = false;
             }
-            let said = suspend(&way, firmware.as_mut(), sleep, requests);
+            let said = suspended(&way, firmware.as_mut(), sleep, requests, &mut watchers);
             println!("[power] {said}");
             continue;
         }
@@ -838,11 +984,13 @@ fn main() -> i64 {
                     // and the GPEs (gpe-1) - each looked at.
                     if pressed(&events) && !told {
                         println!("[power] the power button was pressed - telling init");
+                        watchers.tell(power::EVENT_BUTTON, 0, "the power button was pressed: switching off");
                         told = taaj::send(requests, &[power::BUTTON], &[]).is_ok();
                     }
                     if let Some(f) = firmware.as_mut() {
-                        f.on_sci(requests);
+                        f.on_sci();
                     }
+                    watchers.tell_all(firmware.as_mut(), requests);
                     continue;
                 }
                 Ok(Some(_)) => {}
@@ -859,9 +1007,35 @@ fn main() -> i64 {
         if button.is_none() && watching && matches!(taaj::object_wait_until(&[requests], deadline), Ok(None)) {
             continue;
         }
-        let Ok((n, _)) = taaj::receive(requests, &mut message, &mut []) else {
+        let mut handles = [0u64; 1];
+        let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else {
             return 0; // init has gone: nobody can ask any more
         };
+        // WATCH (K159), from a program on "power.watch", passed on by
+        // init with the program's channel: told the state now, then each
+        // change. No answer: the events are the answer.
+        if n == 1 && message[0] == power::WATCH && count == 1 {
+            if watchers.0.len() >= WATCHERS_MAX {
+                println!("[power] a watcher refused: {WATCHERS_MAX} already");
+                let _ = taaj::close(handles[0]);
+                continue;
+            }
+            watchers.0.push(handles[0]);
+            println!("[power] a watcher added ({} now)", watchers.0.len());
+            let state = firmware.as_ref().map(Firmware::state).unwrap_or_default();
+            let mut new = Watchers(alloc::vec![handles[0]]);
+            for (kind, value, text) in &state {
+                new.tell(*kind, *value, text);
+            }
+            if new.0.is_empty() {
+                // Gone already: forgotten (its handle was closed by tell).
+                watchers.0.pop();
+            }
+            continue;
+        }
+        if count > 0 {
+            let _ = taaj::close(handles[0]);
+        }
         // `lid [ACTION]` (lid-1), from the shell through init: shown or
         // set; answered on the same channel, which init passes back.
         if let Some(rest) = message[..n].strip_prefix(b"lid") {
@@ -906,7 +1080,7 @@ fn main() -> i64 {
         // `suspend` (suspend-1), from the shell through init: answered
         // when back - or at once, if it cannot.
         if &message[..n] == power::ASK_SUSPEND {
-            let said = suspend(&way, firmware.as_mut(), sleep, requests);
+            let said = suspended(&way, firmware.as_mut(), sleep, requests, &mut watchers);
             let _ = taaj::send(requests, said.as_bytes(), &[]);
             continue;
         }

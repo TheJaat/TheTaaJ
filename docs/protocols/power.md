@@ -117,3 +117,24 @@ From power to init, the answer to Battery (battery-2), which init passes to the 
 | 5 | rate_mw | u32 |
 | 9 | minutes | u32 |
 
+## Watch (request 8)
+
+From a program on "power.watch" (K159), passed on by init to power as it is: told Event on `events` from now until it is closed - first the state as it is (each lid, the source, the batteries), then each change.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 8 |
+
+Handles, in order: events.
+
+## Event (request 9)
+
+From power to a watcher (K159). `kind`: 1 the power button pressed, 2 a lid (value 1 open, 0 closed), 3 the power source (value 1 mains, 2 the battery), 4 the batteries' charge (value the percent: at each step of 5, and at once at 10 and 5 on battery), 5 about to suspend, 6 back from suspend (value 1) or a suspend that did not happen (value 0), 7 a thermal zone at a trip point (value tenths of a degree Celsius). `text`: a line to show.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 9 |
+| 1 | kind | u8 |
+| 2 | value | u32 |
+| 6 | text | text |
+

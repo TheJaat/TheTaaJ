@@ -14,6 +14,8 @@
 #define POWER_OP_WOKE 5
 #define POWER_OP_BATTERY 6
 #define POWER_OP_BATTERIES 7
+#define POWER_OP_WATCH 8
+#define POWER_OP_EVENT 9
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t power_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -159,6 +161,30 @@ static inline size_t power_batteries_encode(unsigned char *out, size_t room, uin
     if (!taaj_put_u32(out, room, &at, rate_mw))
         return 0;
     if (!taaj_put_u32(out, room, &at, minutes))
+        return 0;
+    return at;
+}
+
+/* From a program on "power.watch" (K159), passed on by init to power as it is: told Event on `events` from now until it is closed - first the state as it is (each lid, the source, the batteries), then each change. Handles: events. Its length, or 0 if it does not fit. */
+static inline size_t power_watch_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 8))
+        return 0;
+    return at;
+}
+
+/* From power to a watcher (K159). `kind`: 1 the power button pressed, 2 a lid (value 1 open, 0 closed), 3 the power source (value 1 mains, 2 the battery), 4 the batteries' charge (value the percent: at each step of 5, and at once at 10 and 5 on battery), 5 about to suspend, 6 back from suspend (value 1) or a suspend that did not happen (value 0), 7 a thermal zone at a trip point (value tenths of a degree Celsius). `text`: a line to show. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_event_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t value, const void *text, size_t text_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 9))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, value))
+        return 0;
+    if (!taaj_put_text(out, room, &at, text, text_length))
         return 0;
     return at;
 }
