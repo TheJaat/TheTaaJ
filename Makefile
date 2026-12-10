@@ -2,6 +2,11 @@
 BOOTLOADER_DIR = bootloader
 KERNEL_DIR = kernel
 
+# The system's own tools - mkfs.fat, fsck.exfat, mkntfs, e2fsck, sfdisk -
+# are in /usr/sbin and /sbin, which a user's PATH may not have: after
+# whatever it has, so that nothing it finds first changes.
+export PATH := $(PATH):/usr/sbin:/sbin
+
 .PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck ext4check exfatmake \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
