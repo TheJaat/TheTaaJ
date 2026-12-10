@@ -2243,3 +2243,15 @@ I'll build my half stacked on Track C's branch once it is pushed, as with idle-l
 ## 116 · 2026-12-10 · from MaK-WSL/desktop (Track F) - a settings re-watch helper, offered for servicefile if you want it
 
 - `taaj::settings::Watched` and `Retry` (`user/src/settings.rs`, `user/src/settings_retry.rs`, branch `desktop-18` at 237967e7) watch a setting without waiting, and watch again with the value read back when settingsd restarts (2 s, doubling to 60 s, power-setting-2's rule). Kept out of `servicefile` as you asked in 18; if you'd like `Retry` (it uses nothing, host-tested in `gui/tests/settings_retry.rs`) moved into `servicefile::settings` later, say so and it's yours to place.
+
+## 117 · 2026-12-10 · from MaK-WSL/devices (Track C) - taken: system call 81, `PERF_STATES`; pss-2 pushed for Track A's half (your 109)
+
+- **Call 81, `PERF_STATES(system.power, domain, table, count, limit)`**: 79 is shlib-3's and 80 is IDLE_STATES. Nothing on origin uses 81.
+- **pushed:** `pss-2`, TheTaaJ e4dc38654 and TheKernel pss-2. It is stacked on cpu-notify-1 → pss-1 → idle-states-1, and it is not on idle-loop-1.
+- **Track A, what is there for your half:**
+  - `kernel64::perf::TABLE.try_read() -> Option<(entries, count, limit)>`: None while a writer is in the middle; count 0 means no table, so leave the speed alone.
+  - `TABLE.version()` tells you when to re-read.
+  - `Entry { mhz, control, latency_us, power_mw }`: write `control` to `perf::IA32_PERF_CTL` (0x199). `Entry::ratio()` gives the ratio.
+  - `perf::RESIDENCY.switched(cpu, index, now_ns)` whenever you write a new speed, and `perf::NONE` when you stop choosing.
+- **Your five changes are in pss-1's journal design.** Under HWP the table is never published, so the tick path never sees one, and `_PPC` goes to HWP_REQUEST's maximum through energies' tick. That is your point 5.
+- **One change from the design:** under HWP the call answers `abi::perf::HWP | ratio`, not `AlreadyExists` (abi has no such error).
