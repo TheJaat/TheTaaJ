@@ -54,7 +54,7 @@
 use abi::{block, MmioDeviceInfo, PciDeviceInfo};
 use taaj::block_service::{self, Queued, DEPTH_MAX};
 use taaj::port::{in16, in32, out16, out32, out8};
-use taaj::{println, Handle};
+use taaj::{println, Error, Handle};
 use virtio::modern::{self, Given, Mapped, Registers, Structures, Wanted};
 use virtio::{legacy, mmio, Buffer, Layout, Queue};
 
@@ -163,6 +163,17 @@ struct Disk {
     /// while it is in flight.
     depth: usize,
     heads: [Option<u16>; DEPTH_MAX],
+    /// K80: whether the device's DMA goes through the IOMMU - only when
+    /// ACCESS_PLATFORM was agreed (`virtio::modern::through_iommu`);
+    /// else it uses physical addresses, and a client's memory mapped by
+    /// the IOMMU would not be where the device writes.
+    iommu: bool,
+    /// The device's handle, for DMA_MAP; 0: never asked (no IOMMU in the
+    /// way, or the kernel said there is none).
+    lend_to: Handle,
+    /// Whether a DMA_MAP has worked (after one, NotFound means only
+    /// that the device's addresses are full for now).
+    lent_before: bool,
 }
 
 impl Disk {
@@ -221,6 +232,9 @@ impl Disk {
                 modern: false,
                 depth: 1,
                 heads: [None; DEPTH_MAX],
+                iommu: false,
+                lend_to: 0,
+                lent_before: false,
             })
         }
     }
@@ -279,6 +293,9 @@ impl Disk {
                         modern: true,
                         depth: 1,
                         heads: [None; DEPTH_MAX],
+                        iommu: false,
+                        lend_to: 0,
+                        lent_before: false,
                     });
                 }
                 _ => return Err("a version of the register interface not known here"),
@@ -319,6 +336,9 @@ impl Disk {
                 modern: false,
                 depth: 1,
                 heads: [None; DEPTH_MAX],
+                iommu: false,
+                lend_to: 0,
+                lent_before: false,
             })
         }
     }
@@ -356,7 +376,11 @@ impl Disk {
         // zeroed, so that it never sees an old ring.
         // SAFETY: the DMA memory, mapped here, QUEUE_AREA bytes and more.
         unsafe { memory.write_bytes(0, QUEUE_AREA) };
-        let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY);
+        // ACCESS_PLATFORM too, if offered (K80): the device's DMA then
+        // goes through the IOMMU, which maps the DMA memory one to one
+        // (the same addresses as without), and clients' memory where
+        // DMA_MAP says.
+        let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY) | modern::FEATURE_ACCESS_PLATFORM;
         let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: interrupt.map(|_| 0) };
         let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
         let accepted = modern::start(&mut modern::Pci(common), wanted, &[queue], &mut given)?;
@@ -384,7 +408,47 @@ impl Disk {
             modern: true,
             depth: 1,
             heads: [None; DEPTH_MAX],
+            iommu: modern::through_iommu(accepted),
+            lend_to: 0,
+            lent_before: false,
         })
+    }
+}
+
+impl Disk {
+    /// `count` sectors (1 to SECTORS_MAX) between the disk and `data`
+    /// in the device's addresses - the slot's buffer, or (K80) a
+    /// client's memory mapped through the IOMMU - as one request to the
+    /// device: started, and finished later (`finished`).
+    fn submit(&mut self, slot: usize, write: bool, sector: u64, count: u32, data: u64) -> u8 {
+        if slot >= self.depth || self.heads[slot].is_some() {
+            return block::IO_ERROR; // cannot be: the service keeps the slots
+        }
+        let kind = if write { virtio::block::WRITE } else { virtio::block::READ };
+        let header = virtio::block::header(kind, sector, self.modern);
+        let place = HEADER + slot * SLOT_HEADER;
+        let status = place + virtio::block::HEADER_SIZE;
+        // SAFETY: inside the DMA memory, the slot's own header and status,
+        // not the device's while the slot is free. Volatile: the device
+        // reads them behind the compiler's back.
+        unsafe {
+            for (n, &byte) in header.iter().enumerate() {
+                self.memory.add(place + n).write_volatile(byte);
+            }
+            self.memory.add(status).write_volatile(0xFF);
+        }
+        let at = |offset: usize| self.physical + offset as u64;
+        let buffers = [
+            Buffer { physical: at(place), length: virtio::block::HEADER_SIZE as u32, device_writes: false },
+            Buffer { physical: data, length: count * block::SECTOR as u32, device_writes: !write },
+            Buffer { physical: at(status), length: 1, device_writes: true },
+        ];
+        let Some(head) = self.queue.submit(&buffers) else {
+            return block::IO_ERROR; // cannot be: `depth_for` left room
+        };
+        self.heads[slot] = Some(head);
+        self.transport.notify();
+        block::OK
     }
 }
 
@@ -415,34 +479,38 @@ impl Queued for Disk {
     /// out of `slot`'s data, as one request to the device: started, and
     /// finished later (`finished`).
     fn start(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> u8 {
-        if slot >= self.depth || self.heads[slot].is_some() {
-            return block::IO_ERROR; // cannot be: the service keeps the slots
+        let data = self.physical + (DATA + slot * DATA_MAX) as u64;
+        self.submit(slot, write, sector, count, data)
+    }
+    /// K80: as `start`, but the data is the client's memory, mapped for
+    /// the device through the IOMMU - read-write for a read, read-only
+    /// for a write. Only when the device's DMA goes through the IOMMU
+    /// (`iommu`); else None, and copied.
+    fn start_lent(&mut self, slot: usize, write: bool, sector: u64, count: u32, lent: Handle) -> Option<Result<Handle, u8>> {
+        if self.lend_to == 0 || !self.iommu {
+            return None;
         }
-        let kind = if write { virtio::block::WRITE } else { virtio::block::READ };
-        let header = virtio::block::header(kind, sector, self.modern);
-        let place = HEADER + slot * SLOT_HEADER;
-        let status = place + virtio::block::HEADER_SIZE;
-        // SAFETY: inside the DMA memory, the slot's own header and status,
-        // not the device's while the slot is free. Volatile: the device
-        // reads them behind the compiler's back.
-        unsafe {
-            for (n, &byte) in header.iter().enumerate() {
-                self.memory.add(place + n).write_volatile(byte);
+        let mapped = if write { taaj::device::dma_map_read_only(self.lend_to, lent, 0) } else { taaj::device::dma_map(self.lend_to, lent, 0) };
+        let (mapping, address) = match mapped {
+            Ok(mapped) => mapped,
+            Err(Error::NotFound) if !self.lent_before => {
+                println!("[blk] no IOMMU after all: clients' memory is copied through the DMA memory");
+                self.lend_to = 0;
+                return None;
             }
-            self.memory.add(status).write_volatile(0xFF);
-        }
-        let at = |offset: usize| self.physical + offset as u64;
-        let buffers = [
-            Buffer { physical: at(place), length: virtio::block::HEADER_SIZE as u32, device_writes: false },
-            Buffer { physical: at(DATA + slot * DATA_MAX), length: count * block::SECTOR as u32, device_writes: !write },
-            Buffer { physical: at(status), length: 1, device_writes: true },
-        ];
-        let Some(head) = self.queue.submit(&buffers) else {
-            return block::IO_ERROR; // cannot be: `depth_for` left room
+            Err(_) => return None,
         };
-        self.heads[slot] = Some(head);
-        self.transport.notify();
-        block::OK
+        if !self.lent_before {
+            println!("[blk] clients' memory mapped for the device (IOMMU): reads and writes with no copy");
+            self.lent_before = true;
+        }
+        Some(match self.submit(slot, write, sector, count, address) {
+            block::OK => Ok(mapping),
+            status => {
+                let _ = taaj::close(mapping);
+                Err(status)
+            }
+        })
     }
 
     /// A request the device has given back: its slot, and how it went.
@@ -739,6 +807,14 @@ fn main() -> i64 {
     // and every request's buffers synced around each request.
     if taaj::device::sync_queues(handle, dma, disk.memory, disk.physical, &mut [&mut disk.queue]) {
         println!("[blk] its DMA does not see the caches: memory synced around every request (K164)");
+    } else if disk.iommu {
+        // K80: clients' memory mapped for the device (no copy) only when
+        // its DMA goes through the IOMMU. (Not with syncing: a client's
+        // memory would need it too.)
+        disk.lend_to = handle;
+        println!("[blk] the device's DMA goes through the IOMMU (ACCESS_PLATFORM): clients' memory may be mapped for it");
+    } else if disk.modern {
+        println!("[blk] the device's DMA bypasses any IOMMU (no ACCESS_PLATFORM): clients' memory is copied");
     }
 
     block_service::serve_queued(&mut disk, "blk", writers, readers)

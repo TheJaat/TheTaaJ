@@ -39,6 +39,18 @@ pub const PCI_DEVICE_INPUT: u16 = 0x1052;
 
 /// The feature every modern driver must accept, and only a modern one.
 pub const FEATURE_VERSION_1: u64 = 1 << 32;
+/// VIRTIO_F_ACCESS_PLATFORM (K80): the device's DMA goes through the
+/// platform's IOMMU, as any PCI device's does. Not negotiated, a virtio
+/// device uses physical addresses and bypasses the IOMMU - QEMU's does,
+/// unless made with `iommu_platform=on` - so only when it is may a
+/// driver hand the device addresses that the IOMMU maps (DMA_MAP).
+pub const FEATURE_ACCESS_PLATFORM: u64 = 1 << 33;
+
+/// Whether the features `start` agreed on send the device's DMA
+/// through the IOMMU (FEATURE_ACCESS_PLATFORM).
+pub const fn through_iommu(accepted: u64) -> bool {
+    accepted & FEATURE_ACCESS_PLATFORM != 0
+}
 
 /// The status bit a modern driver sets once it has chosen features; the
 /// device clears it if it does not take them.
@@ -616,6 +628,27 @@ mod tests {
         assert_eq!(device.enabled, [true, true]);
         assert_eq!(given[1].notify_off, 3);
         assert!(Layout::legacy(given[0].layout.size).total <= 0x8000);
+    }
+
+    #[test]
+    fn access_platform_is_agreed_only_when_offered_and_wanted() {
+        let queue = [Wanted { index: 0, physical: 0x20_0000, room: 0x8000, vector: None }];
+        let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
+        // Offered (QEMU's iommu_platform=on) and wanted: agreed, and the
+        // device told so (bit 1 of the second half).
+        let mut pci = Pci(Device { offered: device().offered | FEATURE_ACCESS_PLATFORM, ..device() });
+        let accepted = start(&mut pci, 1 << 9 | FEATURE_ACCESS_PLATFORM, &queue, &mut given).unwrap();
+        assert!(through_iommu(accepted), "through the IOMMU");
+        assert_eq!(pci.0.accepted >> 32 & 2, 2);
+        // Wanted, not offered (iommu_platform off): not agreed - the
+        // device bypasses the IOMMU, and the driver must copy.
+        let mut pci = Pci(device());
+        let accepted = start(&mut pci, 1 << 9 | FEATURE_ACCESS_PLATFORM, &queue, &mut given).unwrap();
+        assert!(!through_iommu(accepted), "physical addresses");
+        assert_eq!(pci.0.accepted & FEATURE_ACCESS_PLATFORM, 0);
+        // Offered, not wanted: not agreed either.
+        let mut pci = Pci(Device { offered: device().offered | FEATURE_ACCESS_PLATFORM, ..device() });
+        assert!(!through_iommu(start(&mut pci, 1 << 9, &queue, &mut given).unwrap()));
     }
 
     #[test]

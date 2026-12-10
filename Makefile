@@ -1217,6 +1217,17 @@ endif
 	@DISK_ON=ahci OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU_AHCI64_LOG).disk $(IOMMU_AHCI64_LOG)
 	@echo "iommu-ahci64-test passed"
 
+# And on a modern virtio-blk with iommu_platform=on (K80: VIRTIO_F_ACCESS_
+# PLATFORM agreed, its DMA through the IOMMU, clients' memory mapped).
+IOMMU_BLK64_LOG = $(BUILD_DIR)/iommu-blk64.log
+iommu-blk64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(IOMMU_BLK64_LOG).disk)
+	@DISK_ON=blk OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU_BLK64_LOG).disk $(IOMMU_BLK64_LOG)
+	@echo "iommu-blk64-test passed"
+
 # The installer (K12) and where an installed system's kernel lives (K134,
 # the EFI system partition): a PC booted from the ISO with its test disk
 # (and /boot on it) and an empty NVMe disk of 64 MiB; `install` writes a
@@ -3684,6 +3695,7 @@ TEST64_PARTS = \
 	nvme64-test \
 	iommu64-test \
 	iommu-ahci64-test \
+	iommu-blk64-test \
 	install64-test \
 	ab64-test \
 	audio64-test \
