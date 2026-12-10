@@ -7,13 +7,25 @@
 //! answered by it, the data in a buffer `usb` gave this program - DMA
 //! memory the controller reaches, and nothing else of the controller's.
 //!
-//! Every stick is started: named, sized, said to be ready. The first is
-//! the disk - when init has no other, the disk's requests come here
-//! (`taaj::block_service`, as blk, ahci and nvme serve them) and become
-//! READs and WRITEs; fs reads TaajFS from the stick. With no stick in,
-//! every request is answered "nothing in the drive". The others are
-//! started and named, and not served: the system has one disk channel
-//! for a stick, for now.
+//! Every stick is started: named, sized, said to be ready. When init has
+//! no other disk, one stick is the system's disk: the disk's requests
+//! come here (`taaj::block_service`, as blk, ahci and nvme serve them)
+//! and become READs and WRITEs; fs reads TaajFS from the stick. Which
+//! stick is chosen by what it is (`usb::disks::choose`: its make and
+//! unit serial number, else its place), never by the order sticks are
+//! found in: with several and nothing to tell them apart, none is - and
+//! the log says why. With no stick in, every request is answered
+//! "nothing in the drive".
+//!
+//! Every other stick is a disk of its own (K78's rest): named `usb.disk`,
+//! `usb.disk.2`, ... (`usb::disks::Names`), its requests served as the
+//! system disk's are, on a channel that may write and one that only
+//! reads. Pulled out, what it was asked and had not answered is answered
+//! "nothing in the drive", its channels are closed (a client's later
+//! request fails at once) and its name withdrawn; put back, it is named
+//! again. How a name reaches clients is `Publisher`'s: until the
+//! registry can add and withdraw a name (asked of the services lane),
+//! it is said in the log and not published.
 //!
 //! A bug here costs this program a restart (init's) - the keyboard, on
 //! the same controller, types on. Started again, it says `Hello` and the
@@ -32,6 +44,7 @@
 use taaj::block_service::{self, Served};
 use taaj::{println, Error, Handle};
 use usb::class::{Device, Message, Place, What, MESSAGE_MAX};
+use usb::disks::{self, Choice, Identity, Names, NAMES};
 use usb::storage::{self, Storage, Transport};
 use usb::xhci::{Failure, Speed};
 
@@ -161,11 +174,64 @@ struct Stick {
     storage: Storage,
 }
 
+impl Stick {
+    fn identity(&self) -> Identity {
+        Identity {
+            vendor: self.device.vendor,
+            product: self.device.product,
+            serial: self.storage.serial,
+            serial_length: self.storage.serial_length,
+            port: self.device.port,
+            route: self.device.route,
+        }
+    }
+
+    fn place(&self) -> Place {
+        Place(self.device.port, self.device.route)
+    }
+}
+
+/// How a stick's name reaches clients: its two request channels (the
+/// receiving ends, the one that may write first) once the name is
+/// registered, or why not; and the name withdrawn. The registry has no
+/// way yet for a driver's name to come and go (asked of the services
+/// lane, mailbox 98): `NotYet` says so, and the stick is named in the
+/// log only. When it has, a publisher asks init and nothing else here
+/// changes.
+trait Publisher {
+    fn publish(&mut self, n: usize) -> Result<(Handle, Handle), &'static str>;
+    fn withdraw(&mut self, n: usize);
+}
+
+struct NotYet;
+
+impl Publisher for NotYet {
+    fn publish(&mut self, _n: usize) -> Result<(Handle, Handle), &'static str> {
+        Err("not published: the registry cannot add a driver's name yet")
+    }
+    fn withdraw(&mut self, _n: usize) {}
+}
+
+/// A named stick's channels, while published: (may write, only reads).
+type Channels = [Option<Handle>; 2];
+
 struct Driver {
     bus: Bus,
     sticks: [Option<Stick>; STICKS],
-    /// The stick that is the disk (its index in `sticks`).
+    /// The stick that is the system's disk (its index in `sticks`).
     disk: Option<usize>,
+    /// init gave the system disk's channels: one stick is to be it.
+    system: bool,
+    /// The stick that was the system's disk, this life: found again by
+    /// it when put back, or when usb starts again.
+    wanted: Option<Identity>,
+    /// Several sticks could have been the system's disk: said once.
+    ambiguous: bool,
+    names: Names,
+    served: [Channels; NAMES],
+    publisher: NotYet,
+    /// The stick `block_service::Device` answers for, during a request.
+    target: Option<usize>,
 }
 
 /// A name as INQUIRY gives it: ASCII, padded with spaces.
@@ -184,6 +250,17 @@ impl Driver {
                 self.bus.restarted = false;
                 if self.disk.take().is_some() {
                     println!("[usbstorage] the disk is gone (usb started again)");
+                }
+                // Every named stick gone with it.
+                let freed: [Option<usize>; NAMES] = {
+                    let mut freed = [None; NAMES];
+                    for (k, n) in self.names.clear().enumerate() {
+                        freed[k] = Some(n);
+                    }
+                    freed
+                };
+                for n in freed.into_iter().flatten() {
+                    self.gone(n);
                 }
                 let Some(memory) = handle else {
                     println!("[usbstorage] usb gave no buffer");
@@ -216,20 +293,17 @@ impl Driver {
                     println!("[usbstorage] port {place}: more sticks than {STICKS} - not driven");
                     return;
                 };
-                let is_disk = self.disk.is_none();
                 println!(
-                    "[usbstorage] port {place}: disk \"{} {}\" ({vendor:04x}:{product:04x}, {speed}), {} sectors ({} MiB){} ready{}",
+                    "[usbstorage] port {place}: disk \"{} {}\" ({vendor:04x}:{product:04x}, {speed}), {} sectors ({} MiB){} ready",
                     trimmed(&storage.vendor),
                     trimmed(&storage.product),
                     storage.sectors,
                     storage.sectors / 2048,
                     if storage.read_only { ", read-only" } else { "" },
-                    if is_disk { "" } else { " - another stick, not the disk" }
                 );
+                // Which it is - the system's disk or one of its own - is
+                // `settle`'s, once usb has said everything it had.
                 self.sticks[free] = Some(Stick { device, storage });
-                if is_disk {
-                    self.disk = Some(free);
-                }
             }
             Message::Detached { slot } => {
                 close_all(handle.as_slice());
@@ -237,12 +311,97 @@ impl Driver {
                     let Some(stick) = self.sticks[n].take_if(|s| s.device.slot == slot) else { continue };
                     if self.disk == Some(n) {
                         self.disk = None;
-                        println!("[usbstorage] port {}: the disk is gone", Place(stick.device.port, stick.device.route));
+                        println!("[usbstorage] port {}: the disk is gone", stick.place());
+                    }
+                    if let Some(name) = self.names.take_back(slot) {
+                        println!("[usbstorage] port {}: pulled out - {} withdrawn", stick.place(), disks::name(name));
+                        self.gone(name);
                     }
                 }
             }
             _ => close_all(handle.as_slice()),
         }
+    }
+
+    /// After what usb said: the system's disk chosen, if one is to be and
+    /// is not yet; every other stick named.
+    fn settle(&mut self) {
+        if self.system && self.disk.is_none() {
+            let mut ids = [None; STICKS];
+            for (n, stick) in self.sticks.iter().enumerate() {
+                // A stick already named is not the system's disk.
+                ids[n] = stick.as_ref().filter(|s| self.names.of(s.device.slot).is_none()).map(Stick::identity);
+            }
+            match disks::choose(&ids, self.wanted.as_ref()) {
+                Choice::Stick(n) => {
+                    self.disk = Some(n);
+                    self.ambiguous = false;
+                    let stick = self.sticks[n].as_ref().expect("chosen among those in");
+                    self.wanted = Some(stick.identity());
+                    println!("[usbstorage] port {}: the system's disk", stick.place());
+                }
+                Choice::Ambiguous => {
+                    if !self.ambiguous {
+                        println!("[usbstorage] more than one stick could be the system's disk, and nothing tells them apart - none is served as it");
+                        self.ambiguous = true;
+                    }
+                    // Nor named: one of them may be the system's disk.
+                    return;
+                }
+                Choice::Nothing => {
+                    // The system's disk not (yet, or no longer) in: the
+                    // others wait to be named until it is chosen - one
+                    // of them may be it.
+                    if self.wanted.is_none() {
+                        return;
+                    }
+                }
+            }
+        }
+        for n in 0..STICKS {
+            if self.disk == Some(n) {
+                continue;
+            }
+            let Some(stick) = &self.sticks[n] else { continue };
+            let slot = stick.device.slot;
+            if self.names.of(slot).is_some() {
+                continue;
+            }
+            // The system's disk, put back after another was named in its
+            // place, is never named: `wanted` is it.
+            if self.wanted.is_some_and(|w| w.same_stick(&stick.identity())) {
+                continue;
+            }
+            let place = stick.place();
+            let Some(name) = self.names.give(slot) else {
+                println!("[usbstorage] port {place}: more sticks than names ({NAMES}) - not served");
+                continue;
+            };
+            match self.publisher.publish(name) {
+                Ok((writes, reads)) => {
+                    self.served[name] = [Some(writes), Some(reads)];
+                    println!("[usbstorage] port {place}: served as {} and {}", disks::name(name), disks::look_name(name));
+                }
+                Err(why) => println!("[usbstorage] port {place}: {} - {why}", disks::name(name)),
+            }
+        }
+    }
+
+    /// Named stick `name` is gone: what its clients had asked and not
+    /// been answered gets "nothing in the drive", its channels are
+    /// closed (a later request fails at once) and its name withdrawn.
+    fn gone(&mut self, name: usize) {
+        self.target = None; // `present` is false: every answer NO_MEDIUM
+        for which in 0..2 {
+            let Some(channel) = self.served[name][which].take() else { continue };
+            while let Ok(Some(_)) = taaj::object_wait_until(&[channel], taaj::ticks()) {
+                if !matches!(block_service::serve_one(self, "usbstorage", channel, which == 0), Served::Answered) {
+                    break;
+                }
+            }
+            let _ = taaj::close(channel);
+        }
+        self.publisher.withdraw(name);
     }
 
     /// What came during requests, now.
@@ -256,16 +415,22 @@ impl Driver {
     }
 
     fn disk_mut(&mut self) -> Option<(&mut Bus, &mut Stick)> {
-        let n = self.disk?;
+        let n = self.target?;
         Some((&mut self.bus, self.sticks[n].as_mut()?))
     }
 
     fn disk(&self) -> Option<&Storage> {
-        Some(&self.sticks[self.disk?].as_ref()?.storage)
+        Some(&self.sticks[self.target?].as_ref()?.storage)
+    }
+
+    /// The stick named `name` (its index in `sticks`).
+    fn named(&self, name: usize) -> Option<usize> {
+        self.sticks.iter().position(|s| s.as_ref().is_some_and(|s| self.names.of(s.device.slot) == Some(name)))
     }
 }
 
-/// The first stick, as the block service sees a disk.
+/// A stick - the system's disk, or one named - as the block service sees
+/// a disk: `target` says which, for the request being served.
 impl block_service::Device for Driver {
     fn sectors(&self) -> u64 {
         self.disk().map_or(0, |s| s.sectors)
@@ -348,7 +513,19 @@ fn main() -> i64 {
         return 2;
     }
     let bus = Bus { link, buffer: core::ptr::null_mut(), seq: 0, pending: [const { None }; PENDING], restarted: false };
-    let mut driver = Driver { bus, sticks: [const { None }; STICKS], disk: None };
+    let system = disk_channels.iter().any(Option::is_some);
+    let mut driver = Driver {
+        bus,
+        sticks: [const { None }; STICKS],
+        disk: None,
+        system,
+        wanted: None,
+        ambiguous: false,
+        names: Names::new(),
+        served: [[None; 2]; NAMES],
+        publisher: NotYet,
+        target: None,
+    };
     // Until Welcome, what comes was meant for this program's last life.
     let mut welcomed = false;
 
@@ -356,6 +533,10 @@ fn main() -> i64 {
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     loop {
         driver.pending();
+        // Sticks that came or went during a request: placed now.
+        if welcomed {
+            driver.settle();
+        }
         let mut waiting = [link, 0, 0, 0];
         let mut length = 1;
         let ping_at = length;
@@ -377,10 +558,27 @@ fn main() -> i64 {
                 length += 1;
             }
         }
-        match taaj::object_wait(&waiting[..length]) {
+        // The named sticks' channels.
+        let named_at = length;
+        let mut named_which = [(0usize, 0usize); 2 * NAMES];
+        let mut waiting_all = [0u64; 4 + 2 * NAMES];
+        waiting_all[..length].copy_from_slice(&waiting[..length]);
+        if welcomed {
+            for name in 0..NAMES {
+                for which in 0..2 {
+                    if let Some(channel) = driver.served[name][which] {
+                        named_which[length - named_at] = (name, which);
+                        waiting_all[length] = channel;
+                        length += 1;
+                    }
+                }
+            }
+        }
+        match taaj::object_wait(&waiting_all[..length]) {
             // Everything usb has said, before any disk request: a
             // Welcome's sticks right after it.
-            Ok(0) => while let Some(got) = next_from(link, &mut message, &mut handles) {
+            Ok(0) => {
+                while let Some(got) = next_from(link, &mut message, &mut handles) {
                 match got {
                 Ok((n, given)) => {
                     let m = Message::decode(&message[..n]);
@@ -397,12 +595,39 @@ fn main() -> i64 {
                 Err(Error::PeerClosed) => return 0,
                 Err(_) => return 3,
                 }
-            },
+                }
+                // Everything usb had said, taken in: which stick is the
+                // system's disk, and names for the others.
+                if welcomed {
+                    driver.settle();
+                }
+            }
+            Ok(n) if n >= named_at => {
+                let (name, which) = named_which[n - named_at];
+                let Some(channel) = driver.served[name][which] else { continue };
+                driver.target = driver.named(name);
+                // 0 may write; 1 only reads.
+                let served = block_service::serve_one(&mut driver, "usbstorage", channel, which == 0);
+                driver.target = None;
+                match served {
+                    Served::Answered => {}
+                    // No sender left (the registry dropped it): the
+                    // channel closed, the name kept for the log.
+                    Served::Closed => {
+                        let _ = taaj::close(channel);
+                        driver.served[name][which] = None;
+                    }
+                    Served::Failed => return 6,
+                }
+            }
             Ok(n) if n >= disk_at => {
                 let which = disk_which[n - disk_at];
                 let Some(channel) = disk_channels[which] else { continue };
+                driver.target = driver.disk;
                 // 2 may write; 3 only reads.
-                match block_service::serve_one(&mut driver, "usbstorage", channel, which == 0) {
+                let served = block_service::serve_one(&mut driver, "usbstorage", channel, which == 0);
+                driver.target = None;
+                match served {
                     Served::Answered => {}
                     Served::Closed => {
                         let _ = taaj::close(channel);

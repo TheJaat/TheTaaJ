@@ -25,17 +25,39 @@ The coordinator's decision (2026-12-10): two ways, in order - first this fallbac
 - `usb::disks::choose(sticks, wanted)`: the stick matching `wanted` (the one that was the system's disk before, this boot) if exactly one does; with nothing wanted, the only stick if there is one. Two matching, or several and nothing to tell them by: `Ambiguous` - no system disk, and the driver says why. Never the first found.
 - The simulator's stick answers page 0x80 (`  TAAJ0001 `, padded) or refuses it.
 
+## Part 3: usbstorage - the system's disk by identity, the others named, a stick leaving
+
+TheTaaJ, `user/src/bin/usbstorage.rs`:
+
+- **Which stick is the system's disk.** Only when init gave the disk's channels (no other disk). A stick is no longer made the disk as it is attached: once usb has said everything it had (its Welcome and the sticks behind it, and after any request), `settle` asks `usb::disks::choose` among the sticks not named. One stick, or the one matching the stick that was the disk this life (`wanted`): it is, and the log says `[usbstorage] port N: the system's disk`. Several and nothing to tell them apart: none is - `more than one stick could be the system's disk, and nothing tells them apart - none is served as it`, said once - and none is named either, as one of them may be it. The system's stick put back after being pulled out is the disk again, never named.
+- **Every other stick is named** (`usb::disks::Names`): `usb.disk`, then `usb.disk.2`, ... and served - `block_service::serve_one` on its two channels, with `target` saying which stick the request is for (it was always "the disk").
+- **How the name reaches clients** is `Publisher`'s: `publish(n)` gives the two receiving ends once the name is registered, `withdraw(n)` takes it away. The registry has no way yet for a driver's name to come and go (mailbox 98 asks the services lane for a Withdraw and for mnt's namespace); until then `NotYet` refuses, and the log says `[usbstorage] port N: usb.disk - not published: the registry cannot add a driver's name yet`. When the registry can, a publisher that asks init replaces it and nothing else here changes.
+- **A stick pulled out** (`Detached`, or usb starting again - every slot gone): `gone(name)` answers every request already on its channels "nothing in the drive" (`present` is false with no target, and `block_service` answers NO_MEDIUM), closes both channels - a client's later request fails at once, `PeerClosed`, and never waits - and withdraws the name: `[usbstorage] port N: pulled out - usb.disk withdrawn`. Put back, or another stick plugged in: the lowest free name again.
+- The "another stick, not the disk" line is gone: a stick's place is said by `settle`'s lines.
+
+TheKernel, `scripts/usb-test.sh`:
+
+- The PC with a virtio disk and two sticks: both started, named `usb.disk` and `usb.disk.2`, and neither taken for the system's disk.
+- The sole stick (no other disk): `the system's disk`, and never also named `usb.disk`.
+- New boot, `hotstick`: a controller with nothing on it; a stick plugged in through QEMU's monitor (`device_add`) - named `usb.disk`; pulled out (`device_del`) - `pulled out - usb.disk withdrawn`; another plugged in - `usb.disk` again; the shell still answers, and nothing (usbstorage, fs, the kernel) stopped.
+
 ## Open: how a name reaches the registry
 
-Only init registers names (registry's admin channel, `Admin::Register`), and there is no withdrawal; a client's namespace (mnt's: `install.disk`, `install.disk.2`, `install.disk.3`) is fixed when init makes it. So a stick that comes and goes needs init (a request from usbstorage, then a register or a withdrawal), the registry (a withdrawal), and mnt's namespace (`usb.disk*`). Those are not the devices lane's files; asked of the coordinator before part 2.
+Only init registers names (registry's admin channel, `Admin::Register`), and there is no withdrawal; a client's namespace (mnt's: `install.disk`, `install.disk.2`, `install.disk.3`) is fixed when init makes it. So a stick that comes and goes needs init (a request from usbstorage, then a register or a withdrawal), the registry (a withdrawal), and mnt's namespace (`usb.disk*`). Those are not the devices lane's files. The coordinator (2026-12-10): init.rs is ours for the disk drivers; the registry and mnt's namespace are TheJat-WSL's - asked in mailbox 98 (a registry Withdraw, and mnt's namespace with names that come and go), with an offer to write them. Meanwhile part 3 sits behind `Publisher`.
 
 ## How I checked it
+
+- `cargo check --release --bin usbstorage` for `x86_64-unknown-none` and `aarch64-unknown-none-softfloat`: clean. `bash -n` on `usb-test.sh`.
+- The remove path's rules (a name withdrawn and given again, the system stick never named) are host-tested in `usb::disks`; answering a gone stick's requests is `block_service`'s existing NO_MEDIUM for a device not present; the channels' closing is boot-tested (`hotstick`).
 
 - `cargo test` in `usb`: 39 passed. Part 2: `the_system_stick_is_found_by_what_it_is_never_by_order` (one stick; two with nothing known - neither; the wanted one in either order and in another port; gone - not the other; one serial number twice - neither; no serial number - by place; other makes) and `a_stick_is_configured_named_and_sized` now wants the serial page asked last and its padding trimmed. Part 1: 1 new (`sticks_get_the_lowest_free_name_and_give_it_back_when_pulled_out`: the lowest free name, the same name to the same stick, a pulled-out stick's name withdrawn and the other's kept, a stick put back given the lowest free name, all seven held and an eighth refused, every name freed when usb starts again).
 
 ## Boot tests: for the night
 
-None yet: parts 1 and 2 are not called by the driver (no night test tonight in any case: the coordinator, 2026-12-10).
+(No night test on 2026-12-10: the coordinator. For the next one.)
+
+1. `make usb64-test` (usb-test.sh): the PC's two sticks named `usb.disk` and `usb.disk.2`, neither the system's disk; the sole stick the system's disk and not named; the new `hotstick` boot - named, pulled out and withdrawn, another named, nothing stopped.
+2. `make stick64-test` (stick-test.sh): the stick as the system's disk, as before.
 
 ## Bugs
 
@@ -43,4 +65,9 @@ None found in part 1.
 
 ## Testing note
 
-Host tests, done: `cargo test` in `usb`, 39 passed (new: the names table; the system stick by identity; the unit serial number read). Boot tests: none yet.
+Host tests and builds, done: `cargo test` in `usb`, 39 passed (new: the names table, including a stick pulled out and put back; the system stick by identity; the unit serial number read); `cargo check --release --bin usbstorage` for x86_64 and AArch64, clean; `bash -n` on `usb-test.sh`.
+
+For the next night test, on this branch as pushed:
+
+1. `make usb64-test`: two sticks named, neither the system's; the sole stick the system's and not named; the `hotstick` boot - named, pulled out and withdrawn, named again, nothing stopped.
+2. `make stick64-test`: as before. Boot tests: none yet.
