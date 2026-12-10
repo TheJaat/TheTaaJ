@@ -41,6 +41,22 @@ TheKernel, `scripts/usb-test.sh`:
 - The sole stick (no other disk): `the system's disk`, and never also named `usb.disk`.
 - New boot, `hotstick`: a controller with nothing on it; a stick plugged in through QEMU's monitor (`device_add`) - named `usb.disk`; pulled out (`device_del`) - `pulled out - usb.disk withdrawn`; another plugged in - `usb.disk` again; the shell still answers, and nothing (usbstorage, fs, the kernel) stopped.
 
+## Part 5: the registry's Withdraw, and mnt's namespace (written here at TheJat-WSL's yes)
+
+TheJat-WSL's answer (their mailbox 19, to mailbox 98, 2026-12-10):
+- (a) write `Admin::Withdraw { name }`, from init only, as Register is. The registry only drops its copy and closes nothing; a lookup then gets "not found"; the name can be registered again later. With its host test.
+- (b) mnt is theirs, but the namespace lines are written here: mnt will look each name up on demand and say "no stick".
+
+- `idl/registry.idl`: request `Withdraw` 7, `name: text`, no handle. `protocols/` (Rust, C header), `docs/protocols/registry.md` and `idl/abi.lock` were written out by `tools/idl generate`. `idl check` passes: an added request, no released layout changed. The C header compiles.
+- `registry/src/protocol.rs`: `WITHDRAW` and `Admin::Withdraw`, `[7][name]`, the name checked as Register's. The module comment says who sends it and what it does and does not close. The layout test holds it to the idl's bytes.
+- `registry/src/table.rs`: `Table::withdraw(name)` hands back the handle the table held, for the caller to close (its copy only), or None. Namespaces keep the name, so a lookup finds it "not registered", as for a service not yet started, and `list` leaves it out. Registering it again makes it findable.
+- `user/src/bin/registry.rs`: WITHDRAW comes on the admin channel with no handle. The registry closes its copy and logs `[registry] NAME withdrawn`. A WITHDRAW with a handle is not one: the handle is closed.
+- `user/services/mnt.service`: `uses usb.disk` ... `usb.disk.7` and their `.look` names (the message is 233 bytes; the registry takes 64 names a namespace).
+
+Host tests: `a_withdrawal_comes_back_as_it_went` (protocol) and `a_withdrawn_name_is_not_found_and_can_come_back` (table: the copy handed back, not found meanwhile, the namespace keeping the name, nothing else touched, twice is nothing, registered again and found).
+
+Still to do (part 6): init registering a stick's names when usbstorage asks, and withdrawing them; `NotYet` in usbstorage replaced by it.
+
 ## Open: how a name reaches the registry
 
 Only init registers names (registry's admin channel, `Admin::Register`), and there is no withdrawal; a client's namespace (mnt's: `install.disk`, `install.disk.2`, `install.disk.3`) is fixed when init makes it. So a stick that comes and goes needs init (a request from usbstorage, then a register or a withdrawal), the registry (a withdrawal), and mnt's namespace (`usb.disk*`). Those are not the devices lane's files. The coordinator (2026-12-10): init.rs is ours for the disk drivers; the registry and mnt's namespace are TheJat-WSL's - asked in mailbox 98 (a registry Withdraw, and mnt's namespace with names that come and go), with an offer to write them. Meanwhile part 3 sits behind `Publisher`.
@@ -65,7 +81,7 @@ None found in part 1.
 
 ## Testing note
 
-Host tests and builds, done: `cargo test` in `usb`, 39 passed (new: the names table, including a stick pulled out and put back; the system stick by identity; the unit serial number read); `cargo check --release --bin usbstorage` for x86_64 and AArch64, clean; `bash -n` on `usb-test.sh`.
+Host tests and builds, done: `cargo test` in `registry` 25 passed (2 new: Withdraw), `protocols` 41, `servicefile` 11; `idl check`; `cargo test` in `usb`, 39 passed (new: the names table, including a stick pulled out and put back; the system stick by identity; the unit serial number read); `cargo check --release --bin usbstorage` for x86_64 and AArch64, clean; `bash -n` on `usb-test.sh`.
 
 For the next night test, on this branch as pushed:
 

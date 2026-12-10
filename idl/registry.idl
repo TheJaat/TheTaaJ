@@ -1,4 +1,4 @@
-# The service registry: who answers to which name, and who may ask. init tells it, on its admin channel, what each name is and each client's namespace; a client asks on its own channel, where only its names exist. Every request but Register and Namespace comes with a channel for the answer.
+# The service registry: who answers to which name, and who may ask. init tells it, on its admin channel, what each name is and each client's namespace; a client asks on its own channel, where only its names exist. Every request but Register, Namespace and Withdraw comes with a channel for the answer.
 protocol registry 1
 
 # init's: a name, the handle that comes with it, and the rights a client's copy gets.
@@ -29,6 +29,10 @@ request Crash 5
 request Narrow 6
     names: words
     handle answer
+
+# init's: the name means nothing from now on - its service went (a USB stick pulled out). The registry drops its copy of the handle and closes nothing else: what clients were given stays theirs, and closes when the service closes its end. A lookup then finds nothing; the name may be registered again.
+request Withdraw 7
+    name: text
 
 # What Lookup and Narrow are answered: 0 OK, 1 NOT_FOUND, 2 BAD_REQUEST, with a handle if OK.
 reply Answer

@@ -1,4 +1,4 @@
-/* The `registry` protocol, version 1. The service registry: who answers to which name, and who may ask. init tells it, on its admin channel, what each name is and each client's namespace; a client asks on its own channel, where only its names exist. Every request but Register and Namespace comes with a channel for the answer.
+/* The `registry` protocol, version 1. The service registry: who answers to which name, and who may ask. init tells it, on its admin channel, what each name is and each client's namespace; a client asks on its own channel, where only its names exist. Every request but Register, Namespace and Withdraw comes with a channel for the answer.
  * Written by tools/idl from idl/registry.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_REGISTRY_H
 #define TAAJ_PROTOCOL_REGISTRY_H
@@ -13,6 +13,7 @@
 #define REGISTRY_OP_LIST 4
 #define REGISTRY_OP_CRASH 5
 #define REGISTRY_OP_NARROW 6
+#define REGISTRY_OP_WITHDRAW 7
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t registry_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -85,6 +86,17 @@ static inline size_t registry_narrow_encode(unsigned char *out, size_t room, con
     if (!taaj_put_u8(out, room, &at, 6))
         return 0;
     if (!taaj_put_words(out, room, &at, names, names_length))
+        return 0;
+    return at;
+}
+
+/* init's: the name means nothing from now on - its service went (a USB stick pulled out). The registry drops its copy of the handle and closes nothing else: what clients were given stays theirs, and closes when the service closes its end. A lookup then finds nothing; the name may be registered again. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t registry_withdraw_encode(unsigned char *out, size_t room, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 7))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
         return 0;
     return at;
 }

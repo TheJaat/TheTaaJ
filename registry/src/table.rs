@@ -93,6 +93,16 @@ impl<H> Table<H> {
         Ok(None)
     }
 
+    /// `name` means nothing from now on (WITHDRAW): its handle, which
+    /// the table no longer holds - for the caller to close, its copy
+    /// only - or None if nothing was registered under it. Namespaces
+    /// keep the name: a lookup finds it not registered, as before the
+    /// service started, and registering it again makes it findable.
+    pub fn withdraw(&mut self, name: &str) -> Option<H> {
+        let at = self.services.iter().position(|service| service.name == name)?;
+        Some(self.services.remove(at).handle)
+    }
+
     /// Adds a namespace: a client's channel, and the names that exist
     /// on it. `Ok(Some(old))` if there was a namespace with this label:
     /// it is replaced, and its channel is no longer held.
@@ -370,5 +380,31 @@ mod tests {
         }
         assert_eq!(table.add_namespace("one-more", &[], 999), Err(999));
         assert_eq!(table.add_namespace("n0", &["s1"], 500), Ok(Some(0)));
+    }
+
+    /// K78: a stick's name withdrawn when it is pulled out, and given
+    /// again when it is put back. The table hands the old handle back
+    /// (for the registry to close its copy), clients' namespaces keep
+    /// the name, and a lookup finds it not registered meanwhile.
+    #[test]
+    fn a_withdrawn_name_is_not_found_and_can_come_back() {
+        let mut table = Table::new();
+        table.register("usb.disk", 10, 0x3).unwrap();
+        table.register("files", 20, 0x3).unwrap();
+        table.add_namespace("mnt", &["usb.disk", "files"], 99).unwrap();
+        assert_eq!(table.lookup(0, "usb.disk"), Ok((&10, 0x3)));
+        assert_eq!(table.withdraw("usb.disk"), Some(10), "the copy handed back, to close");
+        assert_eq!(table.lookup(0, "usb.disk"), Err(Miss::NotRegistered));
+        // The namespace keeps the name (not "not in the namespace"), and
+        // lists only what can be found now, as for a service not started.
+        assert_ne!(table.lookup(0, "usb.disk"), Err(Miss::NotInNamespace));
+        assert_eq!(table.list(0), ["files"]);
+        assert_eq!(table.lookup(0, "files"), Ok((&20, 0x3)), "nothing else touched");
+        assert_eq!(table.withdraw("usb.disk"), None, "withdrawn twice: nothing");
+        assert_eq!(table.withdraw("never"), None);
+        assert_eq!(table.service_count(), 1);
+        // Put back: registered again, found again - a new handle.
+        assert_eq!(table.register("usb.disk", 11, 0x1), Ok(None));
+        assert_eq!(table.lookup(0, "usb.disk"), Ok((&11, 0x1)));
     }
 }

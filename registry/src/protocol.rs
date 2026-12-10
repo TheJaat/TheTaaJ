@@ -6,6 +6,17 @@
 //!   [NAMESPACE] [label] 0 [name] 0 ...      + the receiving end of a
 //!                                             client's channel
 //!
+//! and one with no handle:
+//!
+//!   [WITHDRAW] [name]                       the name means nothing now
+//!
+//! WITHDRAW is for a service that went - a USB stick pulled out (K78):
+//! the registry drops its copy of the handle and closes nothing else.
+//! What clients were given stays theirs, and sees the channel closed
+//! when the service closes its end. A lookup then finds nothing; the
+//! name may be registered again (the stick put back). Only init sends
+//! it, as only init registers: it comes on the admin channel.
+//!
 //! `rights` are the rights a client gets on its copy of the handle.
 //! `label` says whose namespace it is - "shell" - for the log only.
 //! Registering a name again replaces the handle; a namespace with a
@@ -40,6 +51,7 @@ pub const LOOKUP: u8 = 3;
 pub const LIST: u8 = 4;
 pub const CRASH: u8 = 5;
 pub const NARROW: u8 = 6;
+pub const WITHDRAW: u8 = 7;
 
 /// A reply's first byte.
 pub const OK: u8 = 0;
@@ -65,6 +77,7 @@ pub fn valid_name(name: &str) -> bool {
 pub enum Admin<'a> {
     Register { name: &'a str, rights: u32 },
     Namespace { label: &'a str, names: Vec<&'a str> },
+    Withdraw { name: &'a str },
 }
 
 impl<'a> Admin<'a> {
@@ -92,6 +105,15 @@ impl<'a> Admin<'a> {
                 let words = core::iter::once(*label).chain(names.iter().copied());
                 abi::arguments::encode(words, &mut out[1..]).map(|length| length + 1)
             }
+            Admin::Withdraw { name } => {
+                let length = 1 + name.len();
+                if !valid_name(name) || out.len() < length {
+                    return None;
+                }
+                out[0] = WITHDRAW;
+                out[1..length].copy_from_slice(name.as_bytes());
+                Some(length)
+            }
         }
     }
 
@@ -111,6 +133,7 @@ impl<'a> Admin<'a> {
                 let label = words.next()?;
                 Some(Admin::Namespace { label, names: words.collect() })
             }
+            WITHDRAW => Some(Admin::Withdraw { name: name(rest)? }),
             _ => None,
         }
     }
@@ -208,6 +231,10 @@ mod tests {
         let m = idl::Narrow { names: b"ls\0files\0files.look\0" }.encode(&mut written).unwrap();
         assert_eq!(&hand[..n], &written[..m]);
         assert_eq!((REGISTER, NAMESPACE, LOOKUP, LIST, CRASH, NARROW), (idl::OP_REGISTER, idl::OP_NAMESPACE, idl::OP_LOOKUP, idl::OP_LIST, idl::OP_CRASH, idl::OP_NARROW));
+        let n = Admin::Withdraw { name: "usb.disk.2" }.encode(&mut hand).unwrap();
+        let m = idl::Withdraw { name: "usb.disk.2" }.encode(&mut written).unwrap();
+        assert_eq!(&hand[..n], &written[..m]);
+        assert_eq!(WITHDRAW, idl::OP_WITHDRAW);
     }
 
     #[test]
@@ -227,6 +254,19 @@ mod tests {
         let length = message.encode(&mut out).unwrap();
         assert_eq!(length, 5 + "files.look".len());
         assert_eq!(Admin::decode(&out[..length]), Some(message));
+    }
+
+    #[test]
+    fn a_withdrawal_comes_back_as_it_went() {
+        let mut out = [0u8; 64];
+        let message = Admin::Withdraw { name: "usb.disk" };
+        let length = message.encode(&mut out).unwrap();
+        assert_eq!(&out[..length], b"\x07usb.disk");
+        assert_eq!(Admin::decode(&out[..length]), Some(message));
+        assert_eq!(Admin::Withdraw { name: "USB" }.encode(&mut out), None);
+        assert_eq!(Admin::Withdraw { name: "usb.disk" }.encode(&mut out[..4]), None);
+        assert_eq!(Admin::decode(&[WITHDRAW]), None, "no name");
+        assert_eq!(Admin::decode(&[WITHDRAW, b'A']), None);
     }
 
     #[test]
