@@ -730,9 +730,13 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
             // held there is no commit to share: answered now, without the
             // look - a system call, 17 us under KVM (smallfiles-2). The
             // next ones are the next group's, served as soon.
-            // (Nor while only files made are held: they are not
-            // committed now - smallfiles-3.)
-            if !service.must_commit || !service.store.holds_changes() {
+            // (Nor where this group has nothing of its own to commit:
+            // only reads - whatever the store says it may hold, /dev and
+            // memory saying yes - or only files made while they may wait
+            // (etc/fs-defer). A change, or a file made while they may
+            // not, looks - smallfiles-3.)
+            let commits = service.must_commit || (service.made && !service.defer);
+            if !commits || !service.store.holds_changes() {
                 break;
             }
             let more = taaj::port_wait(port, &mut keys, Some(taaj::ticks()));
