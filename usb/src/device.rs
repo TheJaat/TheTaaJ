@@ -88,6 +88,22 @@ pub struct Attached {
     /// bulk endpoints ready - for `usbserial`, the class driver. Its kind
     /// and its bulk IN packet size with it.
     pub serial: Option<(Pipes, crate::serial::Flavour, u16)>,
+    /// A network adapter (CDC-ECM, `net`; usbnet-1): configured, its data
+    /// interface in the setting with the bulk endpoints, its address read
+    /// and checked, its bulk IN (and notifications) asked for their first
+    /// piece - for `usbnet`, the class driver.
+    pub network: Option<Network>,
+}
+
+/// A network adapter, set up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Network {
+    pub ecm: crate::net::Ecm,
+    pub out_dci: u8,
+    pub in_dci: u8,
+    /// Its notification endpoint's DCI; 0 if it has none.
+    pub notify_dci: u8,
+    pub address: [u8; 6],
 }
 
 impl Attached {
@@ -167,6 +183,16 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
     let total = descriptor::configuration_length(controller.control_data(n)).ok_or("the configuration descriptor is not one")?;
     let n = read(controller, descriptor::CONFIGURATION, total.min(4096))?;
     let config = descriptor::configuration(controller.control_data(n)).ok_or("the configuration descriptor is not one")?;
+    // A network adapter (usbnet-1): in this configuration, or - an
+    // adapter with several, RNDIS's first, as QEMU's usb-net and many
+    // phones have - in another.
+    let mut ecm = crate::net::ecm(controller.control_data(n));
+    for index in 1..device.configurations.min(NETWORK_CONFIGURATIONS) {
+        if ecm.is_some() {
+            break;
+        }
+        ecm = other_configuration(controller, slot, index).and_then(|n| crate::net::ecm(controller.control_data(n)));
+    }
 
     let mut attached = Attached {
         slot,
@@ -182,10 +208,22 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
         storage: None,
         storage_problem: None,
         serial: None,
+        network: None,
     };
     if device.class == descriptor::CLASS_HUB || attached.class == descriptor::CLASS_HUB {
         let status = config.interfaces.iter().flatten().find(|i| i.class == descriptor::CLASS_HUB).and_then(|i| i.interrupt_in);
         (attached.hub_ports, attached.hub_status) = set_up_hub(controller, slot, config.value, status, (speed, route))?;
+        return Ok(attached);
+    }
+    if let Some(found) = ecm {
+        // A network adapter: set up here, as a stick is, and handed to
+        // `usbnet`. One that is refused - its descriptors or its address
+        // not what ECM says - is not driven, and the log says why.
+        attached.class = crate::net::CLASS_CDC;
+        match found.map_err(crate::net::Refusal::describe).and_then(|ecm| set_up_network(controller, slot, ecm)) {
+            Ok(network) => attached.network = Some(network),
+            Err(why) => attached.storage_problem = Some(why),
+        }
         return Ok(attached);
     }
     if let Some(found) = crate::serial::adapter(device.vendor, device.product, &config) {
@@ -309,6 +347,45 @@ fn set_up_serial<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration
     }
     let pipes = Pipes { slot, interface: interface.number, out_dci, in_dci, out_address: out.0, in_address: inward.0 };
     Ok((pipes, found.flavour, inward.1 & 0x7FF))
+}
+
+/// The most configurations looked through for a network adapter.
+const NETWORK_CONFIGURATIONS: u8 = 4;
+
+/// Configuration `index` (not the first) read whole into the control
+/// data; its length, or None if it cannot be.
+fn other_configuration<B: Bus>(controller: &mut Controller<B>, slot: u8, index: u8) -> Option<usize> {
+    let n = controller.control(slot, descriptor::get_descriptor_at(descriptor::CONFIGURATION, index, 9), &[]).ok()?;
+    let total = descriptor::configuration_length(controller.control_data(n))?;
+    controller.control(slot, descriptor::get_descriptor_at(descriptor::CONFIGURATION, index, total.min(4096)), &[]).ok()
+}
+
+/// A network adapter (usbnet-1): its address read and checked first - an
+/// adapter whose address is refused is not configured at all - then its
+/// configuration chosen, its endpoints set up, its data interface put
+/// in the setting with the bulk endpoints, its packet filter set (an
+/// adapter that refuses keeps its own, which ECM says passes at least
+/// what is sent to it and broadcasts), and the bulk IN and notification
+/// endpoints asked for their first piece.
+fn set_up_network<B: Bus>(controller: &mut Controller<B>, slot: u8, ecm: crate::net::Ecm) -> Result<Network, &'static str> {
+    const ADDRESS_STRING: u16 = 2 + 12 * 2;
+    let n = controller
+        .control(slot, descriptor::get_string(ecm.address_string, ADDRESS_STRING), &[])
+        .map_err(|_| "the adapter would not give its address")?;
+    let address = crate::net::address(controller.control_data(n)).map_err(crate::net::BadAddress::describe)?;
+    controller
+        .control(slot, descriptor::set_configuration(ecm.configuration), &[])
+        .map_err(|_| "the device would not take its configuration")?;
+    let (out_dci, in_dci, notify_dci) = controller.configure_bulk_and_notify(slot, ecm.bulk_out, ecm.bulk_in, ecm.notify)?;
+    controller
+        .control(slot, descriptor::set_interface(ecm.data, ecm.alternate), &[])
+        .map_err(|_| "the adapter would not turn its data interface on")?;
+    let _ = controller.control(slot, descriptor::class_to_interface(crate::net::SET_ETHERNET_PACKET_FILTER, crate::net::FILTER, ecm.control), &[]);
+    controller.queue_in(slot, in_dci, crate::net::PIECE)?;
+    if let Some((_, packet, _)) = ecm.notify {
+        controller.queue_in(slot, notify_dci, usize::from(packet & 0x7FF).min(REPORT_MAX))?;
+    }
+    Ok(Network { ecm, out_dci, in_dci, notify_dci, address })
 }
 
 /// A hub (K2, journal entry 260): configured, the controller told it is

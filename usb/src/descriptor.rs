@@ -21,10 +21,12 @@ pub const DEVICE: u8 = 1;
 pub const CONFIGURATION: u8 = 2;
 pub const INTERFACE: u8 = 4;
 pub const ENDPOINT: u8 = 5;
+pub const STRING: u8 = 3;
 
 /// Standard requests.
 pub const GET_DESCRIPTOR: u8 = 6;
 pub const SET_CONFIGURATION: u8 = 9;
+pub const SET_INTERFACE: u8 = 11;
 pub const CLEAR_FEATURE: u8 = 1;
 /// CLEAR_FEATURE's feature for an endpoint: its halt (stall).
 pub const ENDPOINT_HALT: u16 = 0;
@@ -54,6 +56,30 @@ pub const STORAGE_BULK_ONLY: u8 = 0x50;
 /// "Give me descriptor `kind`, `length` bytes of it."
 pub const fn get_descriptor(kind: u8, length: u16) -> Setup {
     Setup { request_type: 0x80, request: GET_DESCRIPTOR, value: (kind as u16) << 8, index: 0, length }
+}
+
+/// The `index`-th descriptor of `kind`: a device with several
+/// configurations (an ECM adapter's is often its second, after RNDIS's;
+/// usbnet-1).
+pub const fn get_descriptor_at(kind: u8, index: u8, length: u16) -> Setup {
+    Setup { request_type: 0x80, request: GET_DESCRIPTOR, value: (kind as u16) << 8 | index as u16, index: 0, length }
+}
+
+/// String descriptor `index`, in US English (0x0409) - the language
+/// every device that has strings has.
+pub const fn get_string(index: u8, length: u16) -> Setup {
+    Setup { request_type: 0x80, request: GET_DESCRIPTOR, value: (STRING as u16) << 8 | index as u16, index: 0x0409, length }
+}
+
+/// Puts `interface` in its alternate setting `setting` (an ECM data
+/// interface's setting 1: the one with the bulk endpoints).
+pub const fn set_interface(interface: u8, setting: u8) -> Setup {
+    Setup { request_type: 0x01, request: SET_INTERFACE, value: setting as u16, index: interface as u16, length: 0 }
+}
+
+/// A class request with no data, to `interface` (ECM's packet filter).
+pub const fn class_to_interface(request: u8, value: u16, interface: u8) -> Setup {
+    Setup { request_type: 0x21, request, value, index: interface as u16, length: 0 }
 }
 
 pub const fn set_configuration(value: u8) -> Setup {

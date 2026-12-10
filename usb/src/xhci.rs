@@ -199,10 +199,34 @@ pub mod layout {
         DEVICES + (slot as usize - 1) * DEVICE_PAGES * PAGE
     }
     /// The endpoint page: up to two endpoints, each a ring of 32 TRBs
-    /// (512 bytes) and a buffer of 1 KiB.
+    /// (512 bytes) and a buffer of 1 KiB; and a third, for a network
+    /// adapter's notifications (usbnet-1), in the room the first two
+    /// rings leave - a ring after the first, a buffer of 512 bytes after
+    /// the second.
     pub const ENDPOINT_RING: usize = 0x000;
     pub const ENDPOINT_BUFFER: usize = 0x800;
     pub const ENDPOINT_SPAN: usize = 0x400;
+    pub const THIRD_RING: usize = 0x200;
+    pub const THIRD_BUFFER: usize = 0x600;
+    pub const THIRD_BUFFER_SIZE: usize = 0x200;
+    /// Endpoint n's ring and buffer (offset, size) in slot `slot`'s
+    /// endpoint page.
+    pub const fn endpoint_ring(slot: u8, n: usize) -> usize {
+        let page = device(slot) + 3 * PAGE;
+        if n < 2 {
+            page + ENDPOINT_RING + n * ENDPOINT_SPAN
+        } else {
+            page + THIRD_RING
+        }
+    }
+    pub const fn endpoint_buffer(slot: u8, n: usize) -> (usize, usize) {
+        let page = device(slot) + 3 * PAGE;
+        if n < 2 {
+            (page + ENDPOINT_BUFFER + n * ENDPOINT_SPAN, ENDPOINT_SPAN)
+        } else {
+            (page + THIRD_BUFFER, THIRD_BUFFER_SIZE)
+        }
+    }
     /// After the devices: the scratchpad pages the controller asks for.
     pub const fn scratchpads(slots: u8) -> usize {
         device(slots + 1)
@@ -532,8 +556,9 @@ struct Slot {
     speed: Speed,
     ep0_packet: u16,
     control: Ring,
-    /// Endpoints beyond 0: their DCI and ring (at most two).
-    endpoints: [Option<(u8, Ring)>; 2],
+    /// Endpoints beyond 0: their DCI and ring (at most three: a network
+    /// adapter's bulk pair and its notifications).
+    endpoints: [Option<(u8, Ring)>; 3],
     /// The highest DCI configured.
     last_dci: u8,
     /// Endpoints the controller has halted after an error (bit n: DCI
@@ -936,7 +961,7 @@ impl<B: Bus> Controller<B> {
             speed,
             ep0_packet: speed.default_packet(),
             control,
-            endpoints: [None; 2],
+            endpoints: [None; 3],
             last_dci: 1,
             halted: 0,
         });
@@ -1071,7 +1096,7 @@ impl<B: Bus> Controller<B> {
         let mut add = 0b1; // the slot context
         for (n, &(address, _, _)) in endpoints.iter().take(2).enumerate() {
             let dci = 2 * (address & 0x0F) + 1; // an IN endpoint
-            let ring = Ring::new(layout::device(slot) + 3 * layout::PAGE + layout::ENDPOINT_RING + n * layout::ENDPOINT_SPAN, ENDPOINT_RING_TRBS);
+            let ring = Ring::new(layout::endpoint_ring(slot, n), ENDPOINT_RING_TRBS);
             s.endpoints[n] = Some((dci, ring));
             s.last_dci = s.last_dci.max(dci);
             dcis[n] = dci;
@@ -1105,8 +1130,9 @@ impl<B: Bus> Controller<B> {
             return Err("no such endpoint");
         };
         let Some((_, ring)) = s.endpoints[n].as_mut() else { return Err("no such endpoint") };
-        let buffer = self.dma.physical(layout::device(slot) + 3 * layout::PAGE + layout::ENDPOINT_BUFFER + n * layout::ENDPOINT_SPAN);
-        let length = length.min(layout::ENDPOINT_SPAN) as u32;
+        let (at, size) = layout::endpoint_buffer(slot, n);
+        let buffer = self.dma.physical(at);
+        let length = length.min(size) as u32;
         ring.push(&mut self.dma, buffer, length, trb::NORMAL << 10 | trb::SHORT_EVENT | trb::DONE_EVENT);
         self.slots[usize::from(slot) - 1] = Some(s);
         self.ring_doorbell(slot, dci);
@@ -1120,8 +1146,8 @@ impl<B: Bus> Controller<B> {
             .slot(slot)
             .and_then(|s| s.endpoints.iter().position(|e| matches!(e, Some((d, _)) if *d == dci)))
             .unwrap_or(0);
-        let at = layout::device(slot) + 3 * layout::PAGE + layout::ENDPOINT_BUFFER + n * layout::ENDPOINT_SPAN;
-        self.dma.bytes(at, length.min(layout::ENDPOINT_SPAN))
+        let (at, size) = layout::endpoint_buffer(slot, n);
+        self.dma.bytes(at, length.min(size))
     }
 
     /// Sends `data` out of bulk endpoint `dci` from that endpoint's own
@@ -1131,12 +1157,42 @@ impl<B: Bus> Controller<B> {
         let Some(n) = self.slot(slot).and_then(|s| s.endpoints.iter().position(|e| matches!(e, Some((d, _)) if *d == dci))) else {
             return Err(Failure::Code(0));
         };
-        if dci & 1 != 0 || data.len() > layout::ENDPOINT_SPAN {
+        let (at, size) = layout::endpoint_buffer(slot, n);
+        if dci & 1 != 0 || data.len() > size {
             return Err(Failure::Code(0));
         }
-        let at = layout::device(slot) + 3 * layout::PAGE + layout::ENDPOINT_BUFFER + n * layout::ENDPOINT_SPAN;
+        if data.is_empty() {
+            return self.bulk_zero(slot, dci, at);
+        }
         self.dma.bytes_mut(at, data.len()).copy_from_slice(data);
         self.bulk(slot, dci, at, data.len())
+    }
+
+    /// A zero-length packet out of bulk OUT endpoint `dci`: one TRB of
+    /// no bytes (`bulk_at` gives none for a length of 0).
+    fn bulk_zero(&mut self, slot: u8, dci: u8, buffer: usize) -> Result<usize, Failure> {
+        let Some(mut s) = self.slot(slot).copied() else { return Err(Failure::Code(0)) };
+        let Some((_, ring)) = s.endpoints.iter_mut().flatten().find(|(d, _)| *d == dci) else {
+            return Err(Failure::Code(0));
+        };
+        let physical = self.dma.physical(buffer);
+        let at = ring.push(&mut self.dma, physical, 0, trb::NORMAL << 10 | trb::DONE_EVENT);
+        self.slots[usize::from(slot) - 1] = Some(s);
+        self.ring_doorbell(slot, dci);
+        match self.wait_for_within(BULK_WAIT, |e| matches!(e, Event::Transfer { trb, .. } if *trb == at)) {
+            Ok(Event::Transfer { code: code::SUCCESS, .. }) => Ok(0),
+            Ok(Event::Transfer { code, .. }) => {
+                if let Some(s) = self.slots.get_mut(usize::from(slot) - 1).and_then(Option::as_mut) {
+                    s.halted |= 1 << dci;
+                }
+                Err(Failure::Code(code))
+            }
+            Ok(_) => Err(Failure::TimedOut),
+            Err(failure) => {
+                self.recover_as(slot, dci, false);
+                Err(failure)
+            }
+        }
     }
 
     /// After a failed transfer on an endpoint: make it usable again.
@@ -1175,38 +1231,77 @@ impl<B: Bus> Controller<B> {
     /// size each), with one Configure Endpoint command. Returns their
     /// DCIs, OUT first.
     pub fn configure_bulk(&mut self, slot: u8, out: (u8, u16), inward: (u8, u16)) -> Result<(u8, u8), &'static str> {
+        self.configure_bulk_and_notify(slot, out, inward, None).map(|(out, inward, _)| (out, inward))
+    }
+
+    /// As `configure_bulk`, and an interrupt IN endpoint beside them
+    /// (address, packet size, bInterval): a network adapter's
+    /// notifications (usbnet-1), the third endpoint. Returns the three
+    /// DCIs (the third 0 if there is none). Two endpoints at one DCI - a
+    /// device that says so - are refused.
+    pub fn configure_bulk_and_notify(&mut self, slot: u8, out: (u8, u16), inward: (u8, u16), notify: Option<(u8, u16, u8)>) -> Result<(u8, u8, u8), &'static str> {
         let Some(mut s) = self.slot(slot).copied() else { return Err("no such slot") };
         let out_dci = 2 * (out.0 & 0x0F);
         let in_dci = 2 * (inward.0 & 0x0F) + 1;
         if out_dci == 0 || in_dci == 1 {
             return Err("a bulk endpoint numbered 0");
         }
-        let page = layout::device(slot) + 3 * layout::PAGE;
-        let rings = [
-            (out_dci, Ring::new(page + layout::ENDPOINT_RING, ENDPOINT_RING_TRBS), ep::BULK_OUT, out.1),
-            (in_dci, Ring::new(page + layout::ENDPOINT_RING + layout::ENDPOINT_SPAN, ENDPOINT_RING_TRBS), ep::BULK_IN, inward.1),
+        let notify_dci = notify.map_or(0, |(address, _, _)| 2 * (address & 0x0F) + 1);
+        if notify_dci == 1 || notify_dci == in_dci {
+            return Err("the notification endpoint is numbered 0, or is the bulk IN one");
+        }
+        let mut rings = [
+            Some((out_dci, Ring::new(layout::endpoint_ring(slot, 0), ENDPOINT_RING_TRBS), ep::BULK_OUT, out.1, 0)),
+            Some((in_dci, Ring::new(layout::endpoint_ring(slot, 1), ENDPOINT_RING_TRBS), ep::BULK_IN, inward.1, 0)),
+            None,
         ];
+        if let Some((_, packet, interval)) = notify {
+            rings[2] = Some((notify_dci, Ring::new(layout::endpoint_ring(slot, 2), ENDPOINT_RING_TRBS), ep::INTERRUPT_IN, packet, interval));
+        }
         let mut add = 0b1;
-        for (n, &(dci, ring, _, _)) in rings.iter().enumerate() {
+        for (n, &(dci, ring, _, _, _)) in rings.iter().flatten().enumerate() {
             s.endpoints[n] = Some((dci, ring));
             s.last_dci = s.last_dci.max(dci);
             add |= 1 << dci;
         }
         self.slots[usize::from(slot) - 1] = Some(s);
         self.input_slot_and_ep0(slot, add);
-        for &(dci, ring, kind, packet) in &rings {
+        for &(dci, ring, kind, packet, interval) in rings.iter().flatten() {
             let ctx = self.input(slot, 1 + usize::from(dci));
+            let packet = u32::from(packet & 0x7FF);
             // Three retries on error; the type; no bursts; the packet size.
-            self.dma.write32(ctx + 4, 3 << 1 | kind << 3 | u32::from(packet & 0x7FF) << 16);
+            self.dma.write32(ctx + 4, 3 << 1 | kind << 3 | packet << 16);
             let dequeue = ring.dequeue_for_controller(&self.dma);
             self.dma.write64(ctx + 8, dequeue);
-            // The average TRB length the spec suggests for bulk.
-            self.dma.write32(ctx + 16, 3072);
+            if kind == ep::INTERRUPT_IN {
+                self.dma.write32(ctx, u32::from(xhci_interval(s.speed, interval)) << 16);
+                // Average TRB length, and the most one interval moves.
+                self.dma.write32(ctx + 16, packet | packet << 16);
+            } else {
+                // The average TRB length the spec suggests for bulk.
+                self.dma.write32(ctx + 16, 3072);
+            }
         }
         let input = self.dma.physical(self.input(slot, 0));
         self.command(input, trb::CONFIGURE_ENDPOINT << 10 | u32::from(slot) << 24)
             .map_err(|_| "the controller would not configure the endpoints")?;
-        Ok((out_dci, in_dci))
+        Ok((out_dci, in_dci, notify_dci))
+    }
+
+    /// Sends one Ethernet frame out of a network adapter's bulk OUT
+    /// endpoint `dci` (usbnet-1), from the endpoint's own buffer, a piece
+    /// at a time (each a whole number of packets but the last) - then a
+    /// zero-length packet if the frame filled its last packet, which is
+    /// how the adapter knows it has ended (`net::zero_length_after`).
+    pub fn bulk_out_frame(&mut self, slot: u8, dci: u8, frame: &[u8], packet: u16) -> Result<usize, Failure> {
+        let mut sent = 0;
+        for piece in frame.chunks(layout::ENDPOINT_SPAN) {
+            sent += self.bulk_out_bytes(slot, dci, piece)?;
+        }
+        if crate::net::zero_length_after(frame.len(), packet) {
+            self.bulk_out_bytes(slot, dci, &[])?;
+        }
+        Ok(sent)
     }
 
     /// Moves `length` bytes at `offset` in the DMA memory over bulk
