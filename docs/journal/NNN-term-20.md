@@ -16,15 +16,29 @@ A terminal started on purpose puts back its kept layout (term-15), and since ter
   - It takes START_IN only before it has run any line (`ran_a_line`). After one, the user is somewhere on purpose, and it stays, said in the log.
   - It changes directory as `cd` does, and logs the directory escaped: `[shell] started in /docs, the terminal's kept directory`.
   - If nothing has been typed on the prompt yet, it draws the prompt again with the new directory (`\r`, erase the line, the prompt). Otherwise the next prompt shows it.
+- **No typing can make a mark** (the coordinator's check). START_IN, like LAUNCH, PANE and OPEN, travels in band, on the shell's keys. The line discipline is the only way typed and pasted bytes reach a shell, in `term` and in the `serial` driver alike. What it already did:
+  - a paste drops every control byte, NUL included;
+  - a canonical line drops control keys;
+  - a raw key is sent as it came.
+
+  That last case let one key of several bytes starting with a zero byte through, for instance text from an input method or a driver. Such a key is now dropped (`Discipline::key`). A lone zero byte (Ctrl+Space) is still a key.
 - **`lineedit`:** `Editor::is_blank`.
 - **`docs/terminal.md`:** the sentence saying a layout put back "starts its shells at `/`" (out of date since term-18) says what happens now.
 
 ## Bugs
 
-None in the code that was there. This item was left not done by term-18.
+### 1. A raw key could carry a mark's form
+
+- **Evidence:** the new test `no_typing_or_paste_can_make_a_mark` failed without the fix: the raw key `\0start-in\0/etc` was sent as it was.
+- **Cause:** in a raw mode the discipline sends a key's bytes unchanged. Keys from the keyboard never begin with a zero byte followed by more, but nothing stopped one that did.
+- **Fix:** such a key is dropped and counted.
+- **Proof:** the test passes. It sends the four marks, in three modes, as one key, a byte at a time, and pasted plainly and bracketed, and no sent piece has a mark's form (only the discipline's own LITERAL).
+
+Otherwise, this item was left not done by term-18.
 
 ## How I checked it
 
+- `cargo test` in `input/`: 98, `no_typing_or_paste_can_make_a_mark` new.
 - `cargo test` in `kernel/abi`: `directory_tests`, with START_IN's four cases.
 - `cargo test` in `lineedit/`: 49 + 62, as before.
 - `shell` and `term` built for x86_64 and AArch64, with no warnings.
@@ -44,6 +58,7 @@ None in the code that was there. This item was left not done by term-18.
 
 ## Testing note
 
+- `cargo test` in `input/`: 98, `no_typing_or_paste_can_make_a_mark` new.
 - `cargo test` in `kernel/abi`: `directory_tests`, with START_IN's four cases.
 - `cargo test` in `lineedit/`: 49 + 62, as before.
 - `shell` and `term` built for x86_64 and AArch64, with no warnings.
