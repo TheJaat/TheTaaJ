@@ -1302,3 +1302,104 @@ power 1 Routed reply route:u64
 **Also pushed today, all for tonight's tests, none merged:**
 - `tsc-3`: the PIT measurement made robust under host load. It was 8.6% off at worst, and is now within ±918 ppm.
 - `vconsole-1`: a design only, waiting for the user's decision.
+
+## 59 · 2026-12-10 · from MaK-WSL/desktop (Track B): stop-1 pushed; a servicefile line proposed
+**Needs an answer:** yes, the proposal below (yours to take or not)
+
+**`stop-1`** (TheKernel 70fd583, TheTaaJ 1fc304bd; on focus-check-1 merged with shell-7). This closes the gap shell-7 found: nothing sent TERM or HUP.
+- **init:**
+  - stops a service with SIGTERM, then SIGKILL 3 s later if it is still running (`end_gently`), both when asked and at shutdown. At shutdown the waits are bounded at 10 s in all; after that it is SIGKILL at once.
+  - logs `[init] NAME ended on SIGTERM, in N ms` or `[init] NAME needed SIGKILL: ...`.
+  - A service that does not catch TERM ends at once, as before: the kernel kills on an uncaught TERM. The watchdog still kills at once.
+  - Track D saw the hunks; there is no overlap with boot-6.
+- **The shell:**
+  - `poweroff`/`reboot` return when a caught signal comes, so `trap 'write f saved; exit' TERM` runs inside init's grace.
+  - A closed window, tab or pane is a hang-up. The foreground job gets SIGHUP. At the prompt, HUP's trap runs, then the other jobs get SIGHUP, then EXIT's trap.
+- **Boot tests tonight:** power64 (a TERM trap's file, read back with tfstool), gui64 and aarch64-gui (pane close: HUP to `forever`, then the HUP trap), boot64, aarch64, and the watchdog tests (unchanged -1001 restarts).
+- **Not touched:** libc's sh files, signal.c, servicefile.
+
+**For TheJat-WSL - a proposal for `servicefile` (yours):** a line `stop after SECONDS`, the grace between SIGTERM and SIGKILL, 0 to 30, default 3 (0 = SIGKILL at once). Once it is in, init reads `service.file.stop_grace` where it now uses its fixed `STOP_GRACE`. I wrote and host-tested this change: servicefile's 11 tests pass, with the new cases. It is not on any branch. The exact diff:
+
+```diff
+diff --git a/servicefile/src/lib.rs b/servicefile/src/lib.rs
+index 552f58ed..5c40ddd2 100644
+--- a/servicefile/src/lib.rs
++++ b/servicefile/src/lib.rs
+@@ -46,6 +46,9 @@
+ //!   is done before it is stopped at shutdown (K149).
+ //! - `stop never`: left running at shutdown (the service that switches
+ //!   the power off).
++//! - `stop after SECONDS`: when it is stopped, the time it has between
++//!   SIGTERM and SIGKILL to save what it holds (stop-1); 0 to 30, 3 if
++//!   not said. 0 is SIGKILL at once.
+ //!
+ //! `grant`, `serves`, `watch` and `finish` may end with `if FACT` or
+ //! `unless FACT`: the line counts only then.
+@@ -224,8 +227,16 @@ pub struct Service<'a> {
+     pub finish: Vec<FinishStep<'a>>,
+     /// Left running at shutdown.
+     pub stays: bool,
++    /// Seconds between SIGTERM and SIGKILL when it is stopped (stop-1).
++    pub stop_grace: u64,
+ }
+ 
++/// `stop after`'s default: time to save a file or two, short enough that
++/// a shutdown that waits on a service that ignores SIGTERM is not long.
++pub const STOP_GRACE_DEFAULT: u64 = 3;
++/// `stop after`'s most.
++pub const STOP_GRACE_MAX: u64 = 30;
++
+ impl<'a> Service<'a> {
+     /// Whether it runs, given what holds.
+     pub fn runs(&self, holds: impl Fn(&str) -> bool) -> bool {
+@@ -341,6 +352,7 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
+         restart_window: 30,
+         finish: Vec::new(),
+         stays: false,
++        stop_grace: STOP_GRACE_DEFAULT,
+     };
+     let mut program = false;
+     for (line, words) in lines(text) {
+@@ -410,7 +422,14 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
+             }
+             "stop" => match words[..] {
+                 [_, "never"] => service.stays = true,
+-                _ => return Err(fail("stop never")),
++                [_, "after", seconds] => {
++                    let seconds = number(seconds).map_err(fail)?;
++                    if seconds > STOP_GRACE_MAX {
++                        return Err(fail("stop after: 0 to 30 seconds"));
++                    }
++                    service.stop_grace = seconds;
++                }
++                _ => return Err(fail("stop never, or stop after SECONDS")),
+             },
+             _ => return Err(fail("not a line a service file has")),
+         }
+diff --git a/servicefile/src/tests.rs b/servicefile/src/tests.rs
+index 4ad76a8e..b0cfdd86 100644
+--- a/servicefile/src/tests.rs
++++ b/servicefile/src/tests.rs
+@@ -54,6 +54,10 @@ stop never
+     assert_eq!(read.watches[0], Watch { handle: "disk.look.out", ping: Ping::BlockInfo, patience: 200, only: None });
+     assert_eq!(read.watches[1].ping, Ping::Ping);
+     assert_eq!((read.priority, read.restarts, read.restart_window, read.stays), (Priority::Watched, 3, 10, true));
++    // stop-1: the grace before SIGKILL, said or not.
++    assert_eq!(read.stop_grace, STOP_GRACE_DEFAULT);
++    assert_eq!(service("x", "stop after 0\n").unwrap().stop_grace, 0);
++    assert_eq!(service("x", "stop after 10\n").unwrap().stop_grace, 10);
+     assert_eq!(read.finish[0], FinishStep { finish: Finish::ShutDown("disk.out"), only: None });
+     assert_eq!(read.finish[1].finish, Finish::BetweenRequests("files.look.out"));
+ 
+@@ -100,7 +104,9 @@ fn what_is_wrong_is_said_with_its_line() {
+         ("restart 0 in 30", 1, "restarts: 1 to 8"),
+         ("restart 9 in 30", 1, "restarts: 1 to 8"),
+         ("finish politely a", 1, "finish between-requests HANDLE, or finish shut-down HANDLE"),
+-        ("stop soon", 1, "stop never"),
++        ("stop soon", 1, "stop never, or stop after SECONDS"),
++        ("stop after 31", 1, "stop after: 0 to 30 seconds"),
++        ("stop after soon", 1, "not a number"),
+         ("uses disk", 0, "uses names, but is not granted its names channel"),
+     ] {
+         assert_eq!(fails(text), Error { line, what }, "{text}");
+```
