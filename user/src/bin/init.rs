@@ -955,6 +955,17 @@ fn main() -> i64 {
     // driver, unused. A missing disk: its channel is closed, and the
     // installer is told at once.
     let mut target_outs = [0; devices::TARGETS];
+    // A system disk on SATA (ahci-ports-3, K9): the controller may hold
+    // more disks than the first - a PC's chipset has one controller with
+    // several ports. Every installer's name no other disk took is offered
+    // to its driver, with DMA memory of its own: the driver serves a disk
+    // on each port it finds, and closes what it has no disk for (the
+    // installer is then told at once that nobody is there). Offered on
+    // the driver's first start only: init keeps no reading end, so that
+    // a closed one stays closed - a restarted driver serves the system
+    // disk alone.
+    let system_ahci = matches!(disk, Some((Device::Pci(info), _, _)) if (info.class, info.subclass) == (ahci::CLASS, ahci::SUBCLASS));
+    let mut ahci_extras: alloc::vec::Vec<(u64, Handle, Handle, Handle)> = alloc::vec::Vec::new();
     for (number, target) in target_disks.iter().enumerate() {
         let kept = ["target.in", "target.in.2", "target.in.3"][number];
         let Ok((target_in, target_out)) = keeper.pair(kept) else { return 2 };
@@ -975,12 +986,31 @@ fn main() -> i64 {
                 // init stopped mnt for not answering (K76's).
                 keeper.keep(kept, &[1], &[target_out]);
             }
+            None if system_ahci && recovering => {}
+            None if system_ahci => {
+                let dma = disk.and_then(|(_, [device, _, _], _)| {
+                    let key = ["ahci.extra.dma", "ahci.extra.dma.2", "ahci.extra.dma.3"][number];
+                    device_dma(&keeper, key, device, "ahci")
+                });
+                match (dma, taaj::channel_create()) {
+                    (Some((memory, physical, _)), Ok((look_in, look_out))) => {
+                        // look_out stays open, as start_target's: the
+                        // driver's read-only channel is not closed under it.
+                        let _ = look_out;
+                        ahci_extras.push((physical, memory, target_in, look_in));
+                        keeper.keep(kept, &[1], &[target_out]);
+                        println!("[init] \"{}\" offered to ahci, for a further disk on its controller", devices::target_name(number));
+                    }
+                    _ => keeper.close_end(kept, (target_in, target_out), 0),
+                }
+            }
             None => {
                 keeper.close_end(kept, (target_in, target_out), 0);
             }
         }
     }
     let [target_out, target_out_2, target_out_3] = target_outs;
+    let ahci_extras = core::cell::RefCell::new(ahci_extras);
     // The sound card's driver (K47): started once, here, and not
     // watched - like the GPU's, a driver nothing else waits on. Its
     // requests come on `audio_in`; programs reach it by the name
@@ -1601,6 +1631,16 @@ fn main() -> i64 {
         }
         // And each new disk driver, what its device is.
         if let (Some((info, _, _)), true) = (disk, service.name == disk_driver) {
+            // The extra disks first (ahci-ports-3), once: the driver reads
+            // them until the description comes.
+            for (physical, memory, writers, readers) in ahci_extras.borrow_mut().drain(..) {
+                let handles = [memory, writers, readers];
+                if taaj::send(disk_info_tx, &physical.to_le_bytes(), &handles).is_err() {
+                    for handle in handles {
+                        let _ = taaj::close(handle);
+                    }
+                }
+            }
             match info {
                 Device::Pci(info) => taaj::send(disk_info_tx, &info.to_bytes(), &[])?,
                 Device::Mmio(info) => taaj::send(disk_info_tx, &info.to_bytes(), &[])?,

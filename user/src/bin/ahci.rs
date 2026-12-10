@@ -286,7 +286,8 @@ impl core::fmt::Display for Depth {
 
 fn main() -> i64 {
     // The device's handle (K75: its registers and interrupt are asked
-    // of it), its DMA memory (init's), its description, and requests.
+    // of it), its DMA memory (init's), its description (and the extra
+    // disks', ahci-ports-3), and requests.
     let (Some(handle), Some(dma), Some(device), Some(writers), Some(readers)) = (
         taaj::startup_handle(0),
         taaj::startup_handle(1),
@@ -298,10 +299,28 @@ fn main() -> i64 {
         return 1;
     };
 
+    // The description - after init's extra disks, if it offers any
+    // (ahci-ports-3): a message each of the DMA memory's physical address
+    // (8 bytes, little-endian) with its handle, writers and readers, for
+    // each more disk it would name. They come first, so that all of them
+    // are here when the description is.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    let described = match taaj::receive(device, &mut message, &mut []) {
-        Ok((n, _)) => &message[..n],
-        Err(_) => &[],
+    let mut extras: alloc::vec::Vec<(Handle, u64, Handle, Handle)> = alloc::vec::Vec::new();
+    let described = loop {
+        let mut handles = [0u64; 3];
+        match taaj::receive(device, &mut message, &mut handles) {
+            Ok((8, 3)) if extras.len() < DISKS_MAX - 1 => {
+                let physical = u64::from_le_bytes(message[..8].try_into().unwrap_or([0; 8]));
+                extras.push((handles[0], physical, handles[1], handles[2]));
+            }
+            Ok((_, 3)) => {
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+            }
+            Ok((n, _)) => break &message[..n],
+            Err(_) => break &[][..],
+        }
     };
     let Some(mut info) = PciDeviceInfo::from_bytes(described) else {
         println!("[ahci] no usable device description");
@@ -315,17 +334,6 @@ fn main() -> i64 {
             return 2;
         }
     };
-    // Extra disks (ahci-ports-2): after the five handles above, init's
-    // (DMA memory, writers, readers) for each more disk it would name -
-    // none on a machine with one SATA disk, and then all is as before.
-    let mut extras = alloc::vec::Vec::new();
-    while extras.len() < DISKS_MAX - 1 {
-        let at = 5 + 3 * extras.len() as u64;
-        match (taaj::startup_handle(at), taaj::startup_handle(at + 1), taaj::startup_handle(at + 2)) {
-            (Some(dma), Some(writers), Some(readers)) => extras.push((dma, writers, readers)),
-            _ => break,
-        }
-    }
     let Ok(mapped) = registers_of(&info, registers) else { return 2 };
     let first = match dma_of(dma, info.dma_physical, Some(info.dma_size as usize)) {
         Ok(first) => first,
@@ -338,18 +346,6 @@ fn main() -> i64 {
         };
         return block_service::serve_queued(&mut sata, "ahci", writers, readers);
     }
-    // The extras' DMA memories' physical addresses: init's second message
-    // on the description's channel, 8 bytes (little-endian) each, in
-    // the extras' order. An extra without one is not used.
-    let mut told = [0u8; 8 * (DISKS_MAX - 1)];
-    let physical: alloc::vec::Vec<u64> = match taaj::receive_until(device, &mut told, &mut [], taaj::ticks() + abi::TICKS_PER_SECOND) {
-        Ok((n, _)) => told[..n].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]))).collect(),
-        Err(_) => alloc::vec::Vec::new(),
-    };
-    if physical.len() < extras.len() {
-        println!("[ahci] init gave {} extra disks' channels but {} DMA addresses: only those used", extras.len(), physical.len());
-    }
-    let extras: alloc::vec::Vec<(Handle, u64, Handle, Handle)> = extras.iter().zip(&physical).map(|(&(dma, w, r), &p)| (dma, p, w, r)).collect();
     several(&info, mapped, first, interrupt, (writers, readers), &extras)
 }
 
@@ -367,7 +363,7 @@ fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt
     }
     let found = ahci::disk_ports(&mut look, &first);
     let ports: alloc::vec::Vec<usize> = (0..32).filter(|n| found & 1 << n != 0).collect();
-    println!("[ahci] {} disks on the controller (ports {:?}); {} more channels from init", ports.len(), ports, extras.len());
+    println!("[ahci] the controller's disks: ports {:?}; {} more channels from init", ports, extras.len());
     let Some(&port) = ports.first() else {
         println!("[ahci] the controller would not start: no disk is attached");
         return 5;
