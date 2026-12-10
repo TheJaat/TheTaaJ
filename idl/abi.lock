@@ -226,3 +226,4 @@ window 1 InputMethod 9
 window 1 Commit 10 text:bytes
 window 1 Caret 11 x:u16 y:u16 height:u16
 window 1 InputMethodOn reply kind:u8 on:u8
+window 1 Motion 12 on:u8

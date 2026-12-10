@@ -165,6 +165,12 @@ pub struct Window {
     /// current one: then it is not drawn, as a minimised one.
     pub desk: u8,
     pub away: bool,
+    /// Its program asked for every move of the pointer over its content
+    /// (`Request::Motion`), not only those from a press to the release:
+    /// a terminal whose program asked for xterm's mode 1003, a drawing
+    /// program's hover. Off unless asked for, so that ordinary windows
+    /// are not sent a message for every pixel the pointer crosses.
+    pub motion: bool,
     title: [u8; TITLE_MAX],
     title_length: usize,
 }
@@ -194,6 +200,10 @@ pub struct Kept<'a> {
     pub y: i32,
     pub closable: bool,
     pub minimised: bool,
+    /// Asked for the pointer's every move (`Window::motion`): byte 13's
+    /// second bit, beside `minimised` in its first - the layout as it
+    /// was, a display that kept no motion reading 0 there.
+    pub motion: bool,
     pub title: &'a [u8],
 }
 
@@ -209,7 +219,8 @@ impl<'a> Kept<'a> {
             x: i32::from_le_bytes([data[4], data[5], data[6], data[7]]),
             y: i32::from_le_bytes([data[8], data[9], data[10], data[11]]),
             closable: data[12] != 0,
-            minimised: data[13] != 0,
+            minimised: data[13] & 1 != 0,
+            motion: data[13] & 2 != 0,
             title: &data[14..],
         })
     }
@@ -225,7 +236,7 @@ impl Window {
         data.extend_from_slice(&frame.x.to_le_bytes());
         data.extend_from_slice(&frame.y.to_le_bytes());
         data.push(u8::from(self.closable));
-        data.push(u8::from(self.minimised));
+        data.push(u8::from(self.minimised) | u8::from(self.motion) << 1);
         data.extend_from_slice(self.title());
         data
     }
@@ -429,6 +440,11 @@ pub struct Response {
     /// The report is for this window's program: where, in its content's
     /// coordinates, and the buttons.
     pub deliver: Option<(Id, i32, i32, u8)>,
+    /// The pointer moved, no button held, over the content of a window
+    /// that asked for every move (`Window::motion`): where, in its
+    /// content's coordinates. Apart from `deliver` so that the server may
+    /// send only the last of a frame's moves.
+    pub hover: Option<(Id, i32, i32)>,
     /// The focus moved: from (None if no window had it), to.
     pub focus: Option<(Option<Id>, Id)>,
     /// The focus left this window for none (K233: a desktop switched to
@@ -612,6 +628,7 @@ impl Desktop {
             maximised: None,
             desk: self.desk,
             away: false,
+            motion: false,
             title: [0; TITLE_MAX],
             title_length: 0,
         };
@@ -909,6 +926,16 @@ impl Desktop {
         }
     }
 
+    /// Whether window `id` is sent every move of the pointer over it
+    /// (`Window::motion`), as its program asked.
+    pub fn set_motion(&mut self, id: Id, on: bool) {
+        if let Some(index) = self.index(id) {
+            if let Some(window) = self.windows[index].as_mut() {
+                window.motion = on;
+            }
+        }
+    }
+
     /// The top window under (x, y), and which part of it.
     pub fn at(&self, x: i32, y: i32) -> Option<(Id, Part)> {
         self.stack().rev().find_map(|window| window.part(x, y).map(|part| (window.id, part)))
@@ -978,6 +1005,18 @@ impl Desktop {
             return response;
         }
         if pressed == 0 {
+            // No button held: a move, sent to the window under the
+            // pointer if it asked for every move - not while the menu is
+            // open over the windows, and not over its frame. (A button
+            // held without a press here began outside any window: its
+            // moves are nobody's, as before.)
+            if buttons == 0 && !self.menu_open {
+                if let Some((id, Part::Content)) = self.at(x, y) {
+                    if let Some(window) = self.window(id).filter(|window| window.motion) {
+                        response.hover = Some((id, x - window.content.x, y - window.content.y));
+                    }
+                }
+            }
             return response;
         }
         // The menu (K119): open, any press closes it - on an entry,
@@ -1278,13 +1317,64 @@ mod tests {
     }
 
     #[test]
+    fn moves_with_no_button_go_only_to_windows_that_asked() {
+        let mut d = desktop();
+        let (plain, _) = d.open(b"plain", 200, 100, true, Some((100, 100))).unwrap();
+        let (hover, _) = d.open(b"hover", 200, 100, true, Some((500, 100))).unwrap();
+        let content = d.window(hover).unwrap().content;
+        // Nobody asked: a move over either is nobody's, as before.
+        assert_eq!(d.pointer(content.x + 10, content.y + 20, 0).hover, None);
+        d.set_motion(hover, true);
+        // Over its content: sent, in the content's coordinates.
+        let r = d.pointer(content.x + 10, content.y + 20, 0);
+        assert_eq!(r.hover, Some((hover, 10, 20)));
+        assert_eq!(r.deliver, None);
+        assert!(r.damage.is_empty(), "a hover draws nothing");
+        // Over its title bar, over the other window, over the desktop: no.
+        let bar = d.window(hover).unwrap().title_bar();
+        assert_eq!(d.pointer(bar.x + 5, bar.y + 5, 0).hover, None);
+        let other = d.window(plain).unwrap().content;
+        assert_eq!(d.pointer(other.x + 5, other.y + 5, 0).hover, None);
+        assert_eq!(d.pointer(900, 600, 0).hover, None);
+        // A press and the moves to its release are the grab's, as ever,
+        // through `deliver` - whoever asked for motion.
+        let down = d.pointer(content.x + 1, content.y + 1, LEFT);
+        assert_eq!((down.deliver, down.hover), (Some((hover, 1, 1, LEFT)), None));
+        let drag = d.pointer(content.x + 3, content.y + 1, LEFT);
+        assert_eq!((drag.deliver, drag.hover), (Some((hover, 3, 1, LEFT)), None));
+        let up = d.pointer(content.x + 3, content.y + 1, 0);
+        assert_eq!((up.deliver, up.hover), (Some((hover, 3, 1, 0)), None));
+        // Then moves again as hovers.
+        assert_eq!(d.pointer(content.x + 4, content.y + 2, 0).hover, Some((hover, 4, 2)));
+        // A button held from a press outside every window: nobody's.
+        d.pointer(900, 600, LEFT);
+        assert_eq!(d.pointer(content.x + 4, content.y + 2, LEFT).hover, None);
+        d.pointer(content.x + 4, content.y + 2, 0);
+        // The menu open over the windows: no hovers beneath it.
+        d.set_menu_entries(3);
+        d.set_menu(true);
+        assert!(d.menu_open());
+        assert_eq!(d.pointer(content.x + 5, content.y + 2, 0).hover, None);
+        d.set_menu(false);
+        // Turned off: nothing.
+        d.set_motion(hover, false);
+        assert_eq!(d.pointer(content.x + 6, content.y + 2, 0).hover, None);
+    }
+
+    #[test]
     fn a_kept_window_reads_back_as_it_was() {
         let mut d = desktop();
         let (id, _) = d.open(b"counter", 240, 120, true, Some((-30, 400))).unwrap();
         d.minimise(id);
         let data = d.window(id).unwrap().kept();
         let kept = Kept::read(&data).unwrap();
-        assert_eq!(kept, Kept { width: 240, height: 120, x: -30, y: 400, closable: true, minimised: true, title: b"counter" });
+        assert_eq!(kept, Kept { width: 240, height: 120, x: -30, y: 400, closable: true, minimised: true, motion: false, title: b"counter" });
+        // Asking for every move is kept too, beside minimised.
+        d.set_motion(id, true);
+        let data = d.window(id).unwrap().kept();
+        assert_eq!(Kept::read(&data).map(|kept| (kept.minimised, kept.motion)), Some((true, true)));
+        d.set_motion(id, false);
+        let data = d.window(id).unwrap().kept();
         // Put back where it was, on another desktop, under its number.
         let mut again = desktop();
         again.open_as(id, kept.title, kept.width, kept.height, kept.closable, Some((kept.x, kept.y))).unwrap();

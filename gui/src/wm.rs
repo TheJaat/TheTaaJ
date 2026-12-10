@@ -40,6 +40,7 @@ const CRASH: u8 = 6;
 const EXISTING: u8 = 7;
 const SIZED: u8 = 8;
 const SHORTCUT: u8 = 9;
+const MOTION: u8 = 10;
 
 const HELLO: u8 = 1;
 const PLACE: u8 = 2;
@@ -56,6 +57,7 @@ const LAUNCH: u8 = 12;
 const KEY_MODE: u8 = 13;
 const DESK: u8 = 14;
 const SEND_TO_DESK: u8 = 15;
+const HOVER: u8 = 16;
 
 /// From the window server to the window manager.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -91,6 +93,10 @@ pub enum Report {
     /// A test: the manager crashes (the shell's `display crash wm`), to
     /// show that the screen stays and a new manager finds it as it was.
     Crash,
+    /// A window's program asked for every move of the pointer over its
+    /// content, or no longer (`Window::motion`) - told to a new manager
+    /// after the window's `Existing`.
+    Motion { id: Id, on: bool },
 }
 
 /// The keys the server keeps for the system (K127), and what they ask.
@@ -182,6 +188,10 @@ pub enum Decision {
     Desk { desk: u8 },
     /// This window goes to virtual desktop `desk` (K233).
     SendToDesk { id: Id, desk: u8 },
+    /// A move with no button held, for a window that asked for every
+    /// move (`Window::motion`), in its content's coordinates: apart from
+    /// `Deliver`, so that the server sends only a frame's last.
+    Hover { id: Id, x: i32, y: i32 },
 }
 
 /// The window manager's mind: its `Desktop`, and what each report from
@@ -216,6 +226,7 @@ impl Manager {
             Report::Shortcut(shortcut) => self.shortcut(shortcut, &mut decisions),
             // The program's to do (it panics); nothing to decide.
             Report::Crash => {}
+            Report::Motion { id, on } => self.desktop.set_motion(id, on),
             Report::Opened { id, width, height, closable, at } => {
                 // On top, with the focus - the server shows it so at once;
                 // where it goes is the manager's to say.
@@ -275,6 +286,9 @@ impl Manager {
                 }
                 if let Some((id, x, y, buttons)) = response.deliver {
                     decisions.push(Decision::Deliver { id, x, y, buttons });
+                }
+                if let Some((id, x, y)) = response.hover {
+                    decisions.push(Decision::Hover { id, x, y });
                 }
                 if let Some((id, x, y)) = response.moved {
                     decisions.push(Decision::Moved { id, x, y });
@@ -546,6 +560,7 @@ impl Report {
                 writer.byte(SHORTCUT).byte(kind).byte(n)
             }
             Report::Crash => writer.byte(CRASH),
+            Report::Motion { id, on } => writer.byte(MOTION).u32(id).byte(u8::from(on)),
         };
         writer.length
     }
@@ -592,6 +607,11 @@ impl Report {
                 })
             }
             CRASH => Report::Crash,
+            MOTION => match (reader.u32()?, reader.byte()?) {
+                (id, 0) => Report::Motion { id, on: false },
+                (id, 1) => Report::Motion { id, on: true },
+                _ => return None,
+            },
             _ => return None,
         };
         reader.end(report)
@@ -618,6 +638,7 @@ impl Decision {
             Decision::KeyMode { on } => writer.byte(KEY_MODE).byte(u8::from(on)),
             Decision::Desk { desk } => writer.byte(DESK).byte(desk),
             Decision::SendToDesk { id, desk } => writer.byte(SEND_TO_DESK).u32(id).byte(desk),
+            Decision::Hover { id, x, y } => writer.byte(HOVER).u32(id).i32(x).i32(y),
         };
         writer.length
     }
@@ -648,6 +669,7 @@ impl Decision {
             },
             DESK => Decision::Desk { desk: reader.byte()? },
             SEND_TO_DESK => Decision::SendToDesk { id: reader.u32()?, desk: reader.byte()? },
+            HOVER => Decision::Hover { id: reader.u32()?, x: reader.i32()?, y: reader.i32()? },
             _ => return None,
         };
         reader.end(decision)
@@ -695,6 +717,8 @@ mod tests {
             Report::Shortcut(Shortcut::Choose(3)),
             Report::Shortcut(Shortcut::Dismiss),
             Report::Crash,
+            Report::Motion { id: 3, on: true },
+            Report::Motion { id: 3, on: false },
         ] {
             assert_eq!(report_again(report), Some(report));
         }
@@ -716,6 +740,7 @@ mod tests {
             Decision::Menu { open: true },
             Decision::Menu { open: false },
             Decision::Launch { entry: 1 },
+            Decision::Hover { id: 2, x: -1, y: 74 },
         ] {
             assert_eq!(decision_again(decision), Some(decision));
         }
@@ -736,6 +761,20 @@ mod tests {
         assert_eq!(decisions, vec![Decision::Place { id: 2, x: 200, y: 150 }, Decision::Focus { id: 2 }]);
         let decisions = manager.report(Report::Opened { id: 1, width: 984, height: 632, closable: false, at: Some((19, 80)) });
         assert_eq!(decisions, vec![Decision::Place { id: 1, x: 19, y: 80 }, Decision::Focus { id: 1 }]);
+    }
+
+    #[test]
+    fn a_window_that_asked_is_sent_moves_with_no_button() {
+        let mut manager = screen();
+        manager.report(Report::Opened { id: 2, width: 240, height: 110, closable: true, at: Some((100, 100)) });
+        // Content at (101, 123): a move over it decides nothing yet.
+        assert!(manager.report(Report::Pointer { x: 150, y: 150, buttons: 0 }).is_empty());
+        assert!(manager.report(Report::Motion { id: 2, on: true }).is_empty());
+        assert_eq!(manager.report(Report::Pointer { x: 150, y: 150, buttons: 0 }), vec![Decision::Hover { id: 2, x: 49, y: 27 }]);
+        // Off the window: nothing.
+        assert!(manager.report(Report::Pointer { x: 900, y: 700, buttons: 0 }).is_empty());
+        assert!(manager.report(Report::Motion { id: 2, on: false }).is_empty());
+        assert!(manager.report(Report::Pointer { x: 150, y: 150, buttons: 0 }).is_empty());
     }
 
     #[test]

@@ -18,6 +18,7 @@
 #define WINDOW_OP_INPUT_METHOD 9
 #define WINDOW_OP_COMMIT 10
 #define WINDOW_OP_CARET 11
+#define WINDOW_OP_MOTION 12
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -157,6 +158,17 @@ static inline size_t window_caret_encode(unsigned char *out, size_t room, uint16
     if (!taaj_put_u16(out, room, &at, y))
         return 0;
     if (!taaj_put_u16(out, room, &at, height))
+        return 0;
+    return at;
+}
+
+/* Program to server: `on` 1 - send this window every move of the pointer over its content as a Pointer event (buttons 0 when none are held), at most one a frame; 0 - only the moves from a press to its release, as every window starts. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_motion_encode(unsigned char *out, size_t room, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 12))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, on))
         return 0;
     return at;
 }

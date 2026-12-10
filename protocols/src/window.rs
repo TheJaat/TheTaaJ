@@ -19,6 +19,7 @@ pub const OP_SAY: u8 = 8;
 pub const OP_INPUT_METHOD: u8 = 9;
 pub const OP_COMMIT: u8 = 10;
 pub const OP_CARET: u8 = 11;
+pub const OP_MOTION: u8 = 12;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -384,6 +385,35 @@ impl Caret {
         let y = get_u16(message, &mut at)?;
         let height = get_u16(message, &mut at)?;
         (at == message.len()).then_some(Caret { x, y, height })
+    }
+}
+
+/// Program to server: `on` 1 - send this window every move of the pointer over its content as a Pointer event (buttons 0 when none are held), at most one a frame; 0 - only the moves from a press to its release, as every window starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Motion {
+    pub on: u8,
+}
+
+impl Motion {
+    pub const OP: u8 = 12;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Motion { on })
     }
 }
 
@@ -982,6 +1012,7 @@ pub enum Request<'a> {
     InputMethod(InputMethod),
     Commit(Commit<'a>),
     Caret(Caret),
+    Motion(Motion),
 }
 
 impl<'a> Request<'a> {
@@ -1000,6 +1031,7 @@ impl<'a> Request<'a> {
             InputMethod::OP => InputMethod::decode(message).map(Request::InputMethod),
             Commit::OP => Commit::decode(message).map(Request::Commit),
             Caret::OP => Caret::decode(message).map(Request::Caret),
+            Motion::OP => Motion::decode(message).map(Request::Motion),
             _ => None,
         }
     }
@@ -1069,6 +1101,11 @@ mod written_tests {
         assert_eq!(Caret::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Caret(sent)));
         assert_eq!(Caret::decode(&out[..n + 1]), None);
+        let sent = Motion { on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Motion::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Motion(sent)));
+        assert_eq!(Motion::decode(&out[..n + 1]), None);
         let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Open::decode(&out[..n]), Some(sent));

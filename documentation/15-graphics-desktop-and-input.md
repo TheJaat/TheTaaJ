@@ -961,6 +961,7 @@ The order of the `if`s matters: the small boxes are tested before the title bar 
 | Pixel format | The screen's, told in OPENED | A fixed format converted by the server: a conversion per pixel per frame |
 | Focus | Click to focus | Focus follows the mouse: the rest of a word goes elsewhere when the mouse is nudged |
 | A press that leaves its window | Still its window's until all buttons are up (a grab) | To whatever is under the pointer: dragging a scroll bar would stop when the pointer leaves by a pixel |
+| Moves with no button held (desktop-11) | Only to a window that asked (`Request::Motion`), over its content, the last of a frame | To every window under the pointer: a message for every pixel crossed, to programs that ignore them; every move, uncoalesced: a fast mouse floods a busy program's channel |
 | How many windows | 8 | More: the server waits on every window's channel at once, and the kernel's limit is 32 handles per wait |
 | The terminal | First a window drawn by the server from its own grid (entry 067); since entry 175 a program of its own, `term` | Kept in the server: a bug in the console would take the whole screen down |
 
@@ -1967,6 +1968,13 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 - **Damage covers it.** The desktop damages `Window::outer()`, the frame and its shadow, wherever it damaged the frame: opening, moving, closing, minimising, raising. So a window dragged away leaves no shadow behind, and one raised casts its shadow over the window it now lies above.
 - **The composing shortcut** finds the top window by the same rectangle. A window whose shadow alone reaches a damaged rectangle never lets a lower window's content be copied there as if nothing lay over it.
 - **The shadow is not part of the frame:** it takes no clicks, and cascading, snapping and maximising place frames as before.
+
+**Moves with no button held** (desktop-11). Until now a window heard of the pointer only from a press in it until all buttons were up: the grab. A terminal whose program asks for xterm's any-motion mode (1003), or a drawing program's hover, needs the moves in between too.
+- **Opting in:** a window asks with `Request::Motion(true)` (`taaj::window::Window::motion`). Every window starts with it off, so ordinary windows are not sent a message for every pixel the pointer crosses.
+- **What it gets:** the moves over its content, never its frame, as the same `Event::Pointer` it already reads, with `buttons` 0. A program that asked needs nothing new to read them.
+- **Who decides:** the window manager, as it decides every delivery. The desktop answers a hover with `Response::hover`, apart from `deliver`, and the manager answers with `Decision::Hover`. They are not sent while the menu is open over the windows, nor while a button pressed outside every window is held.
+- **One a frame:** the display holds the last hover of a batch and sends it once the batch is read. A press or a release sends the held move first, so a program sees moves and buttons in the order they came.
+- **Kept:** the flag is in the window's kept state (byte 13's second bit), so a display started again keeps sending the moves. A new window manager is told it after each window's `Existing`.
 
 ### Why this way
 

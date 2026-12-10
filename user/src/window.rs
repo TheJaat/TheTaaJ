@@ -383,6 +383,18 @@ impl Window {
         }
     }
 
+    /// Every move of the pointer over the window (true), as
+    /// `Event::Pointer` with buttons 0 when none are held - or only those
+    /// from a press to its release (false), as a window starts. The moves
+    /// come at most one a frame. For a terminal whose program asked for
+    /// any-motion reporting (xterm's mode 1003), a hover.
+    pub fn motion(&self, on: bool) {
+        let mut message = [0u8; 4];
+        if let Some(n) = Request::Motion(on).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
     /// One of the user's settings (K121's `settings`): `kind` is the
     /// display's message for it (`abi::display::ACCEL`...), `value` its
     /// value.
