@@ -1953,7 +1953,7 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 
 **The screen reader** (Ctrl+Alt+S or `display reader on`) came later, in entry 352, with a small speech synthesiser of TheTaaJ's own. The display decides what is said (the window that gets the focus, the menu, notifications, the system's screen) and sends it to the terminal, which has the voice (`Event::Speak`). It needs a sound card (`make run64 RUN_SOUND=pa`). Entry 284 had recorded that it waited for a voice.
 
-**A light theme** (desktop-4, K231): `Theme::light`, dark text on pale panels with the amber title bar kept, switched while running by `abi::display::THEME` (0 dark, 1 light) - from any window's `Request::Setting`, as the settings window sends the others. The display redraws its frames, panel and a pale desktop, and tells every window `Event::Light`, as it tells them `Contrast`. High contrast wins over both (`Theme::chosen`), and each program keeps both choices (`Looks`), so turning high contrast off goes back to whichever of light and dark was chosen. A host test holds every theme to WCAG's 4.5:1 for its text; it found the dark theme's unfocused title at 4.38:1, now 4.88:1.
+**A light theme** (desktop-4, K231): `Theme::light`, dark text on pale panels with the amber title bar kept, switched while running by `abi::display::THEME` (0 dark, 1 light) - from any window's `Request::Setting`; the settings window has a row for it, "Theme: dark / light" (theme-1). The display redraws its frames, panel and a pale desktop, and tells every window `Event::Light`, as it tells them `Contrast`. High contrast wins over both (`Theme::chosen`), and each program keeps both choices (`Looks`), so turning high contrast off goes back to whichever of light and dark was chosen. A host test holds every theme to WCAG's 4.5:1 for its text; it found the dark theme's unfocused title at 4.38:1, now 4.88:1.
 
 ### Why this way
 
@@ -2065,7 +2065,7 @@ pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect> {
 | Program | What it does |
 |---|---|
 | `calc` | A calculator: buttons or keys; Enter or = works out the sum with the usual precedence (`gui::calc`, 64-bit floating point, twelve significant digits) |
-| `settings` | The pointer's speed, high contrast, the magnifier, the keyboard's layout, each sent to the display as `Request::Setting` (preferences, any window may ask) |
+| `settings` | The pointer's speed, high contrast, the theme (dark or light), the magnifier, the keyboard's layout, each sent to the display as `Request::Setting` (preferences, any window may ask) |
 | `view FILE` | A PNG or JPEG fitted to the screen; `+` at its own size, the arrows to move, `-` back |
 | `fileman [DIR]` | Entries with icons, a preview of the selected one; Enter goes in, Backspace up, Delete removes after a dialog asks |
 | `counter` | The first window program (entry 067): a count and two buttons |
