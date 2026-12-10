@@ -324,6 +324,8 @@ struct Service<'a, S: Store> {
     /// an empty file - and every request on an open file's channel, which
     /// is how `fsync` asks for what is held to be committed.
     must_commit: bool,
+    /// This group made a file with OPEN (`Opened::Made`).
+    made: bool,
     store: &'a mut S,
     nodes: Nodes,
     /// The root open to change: requests on it may change files.
@@ -389,6 +391,16 @@ struct Times {
     current: [u64; STEPS],
     /// Per operation: how many, and each step's nanoseconds.
     kinds: Vec<(u8, u64, [u64; STEPS])>,
+    /// Per operation (in the order of `kinds`): how many were answered
+    /// before what was held was committed (smallfiles-3).
+    early: Vec<u64>,
+    /// The current request was answered so.
+    answered_early: bool,
+    /// Per operation (in the order of `kinds`): the block cache's reads
+    /// that went to the disk while serving it.
+    misses: Vec<u64>,
+    /// The cache's misses when the current request began.
+    missed: u64,
     count: u64,
 }
 
@@ -412,7 +424,7 @@ const CLOSED: u8 = 0xFF;
 
 impl Times {
     fn new(on: bool) -> Times {
-        Times { on, op: 0, mark: 0, current: [0; STEPS], kinds: Vec::new(), count: 0 }
+        Times { on, op: 0, mark: 0, current: [0; STEPS], kinds: Vec::new(), early: Vec::new(), answered_early: false, misses: Vec::new(), missed: 0, count: 0 }
     }
 
     /// The clock starts: a step begins now.
@@ -434,10 +446,13 @@ impl Times {
 
     /// One request done (after its TOP step): counted, and every
     /// TIMES_EVERY a line per kind, then counted again from nothing.
-    fn done(&mut self, name: &str) {
+    /// `missed`: the store's cache misses so far.
+    fn done(&mut self, name: &str, missed: Option<u64>) {
         if !self.on {
             return;
         }
+        let missed = missed.unwrap_or(0);
+        let new_misses = missed.saturating_sub(core::mem::replace(&mut self.missed, missed));
         let (op, current) = (self.op, core::mem::replace(&mut self.current, [0; STEPS]));
         if current.iter().all(|&spent| spent == 0) {
             // Not a request: the first lap, or a wake for nothing.
@@ -447,10 +462,16 @@ impl Times {
             Some(index) => index,
             None => {
                 self.kinds.push((op, 0, [0; STEPS]));
+                self.early.push(0);
+                self.misses.push(0);
                 self.kinds.len() - 1
             }
         };
         self.kinds[index].1 += 1;
+        if core::mem::take(&mut self.answered_early) {
+            self.early[index] += 1;
+        }
+        self.misses[index] += new_misses;
         for (total, spent) in self.kinds[index].2.iter_mut().zip(current) {
             *total += spent;
         }
@@ -458,7 +479,10 @@ impl Times {
         if self.count < TIMES_EVERY {
             return;
         }
-        for (op, count, steps) in self.kinds.drain(..) {
+        println!("[{name}] times: {} KiB of memory in use; the heap's free list {} blocks long", taaj::memory_used() / 1024, taaj::heap_free_blocks());
+        let early = core::mem::take(&mut self.early);
+        let misses = core::mem::take(&mut self.misses);
+        for (((op, count, steps), early), misses) in self.kinds.drain(..).zip(early).zip(misses) {
             if count == 0 {
                 continue;
             }
@@ -468,7 +492,8 @@ impl Times {
                 line.push_str(&alloc::format!(" {} {}.{}", STEP_NAMES[step], tenths / 10, tenths % 10));
                 line.push(if step + 1 < STEPS { ',' } else { ' ' });
             }
-            println!("{line}us each");
+            let tenths = misses * 10 / count;
+            println!("{line}us each; {early} answered before a commit of what was held; {}.{} disk reads each", tenths / 10, tenths % 10);
         }
         self.count = 0;
     }
@@ -530,6 +555,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         name,
         times,
         must_commit: false,
+        made: false,
         store,
         nodes,
         requests,
@@ -631,7 +657,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         }
         // (The top of the loop is counted to the request before.)
         service.times.lap(TOP);
-        service.times.done(name);
+        service.times.done(name, service.store.cache_counts().map(|(_, misses)| misses));
         let mut from = match taaj::port_wait(port, &mut keys, deferred) {
             Ok(Some(_)) => keys[0],
             Ok(None) => {
@@ -658,6 +684,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         // The group: this request, and every one already waiting.
         service.store.hold();
         service.must_commit = false;
+        service.made = false;
         let mut stall = None;
         let mut end = None;
         let mut served = 0;
@@ -700,7 +727,11 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         // file, or when DEFER_TICKS have passed - POSIX promises no more
         // of a file made until fsync, and Linux keeps no more without one.
         // A crash before loses an empty file nobody wrote to.
-        if !service.must_commit && service.store.holds_changes() && stall.is_none() && end.is_none() {
+        // (Only where a file was made, now or before and still held: a
+        // store that holds nothing, or says it might - /dev, memory -
+        // answers as before.)
+        if !service.must_commit && (service.made || deferred.is_some()) && service.store.holds_changes() && stall.is_none() && end.is_none() {
+            service.times.answered_early = true;
             service.times.lap(COMMIT);
             for answer in answers.drain(..) {
                 answer.send();
@@ -942,8 +973,10 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     if count == 2 && message[0] == protocol::OPEN {
         let (length, opened) = nodes.open(store, node, &message[..n], reply);
         // A file emptied is a change to what was there: committed first.
-        if nodes.last_opened == Opened::Emptied {
-            service.must_commit = true;
+        match nodes.last_opened {
+            Opened::Emptied => service.must_commit = true,
+            Opened::Made => service.made = true,
+            Opened::Unchanged => {}
         }
         match opened {
             Some(opened) => {

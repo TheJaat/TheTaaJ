@@ -220,6 +220,10 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
         self.remember(number, buffer, true)
     }
+
+    fn cache_counts(&self) -> Option<(u64, u64)> {
+        Some(self.stats())
+    }
 }
 
 #[cfg(test)]

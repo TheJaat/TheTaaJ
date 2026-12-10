@@ -91,6 +91,13 @@ pub trait BlockDevice {
         }
         Ok(())
     }
+
+    /// A cache's reads so far: answered from memory, and gone to the
+    /// device under it (`Cache::stats`). None for a device that is not
+    /// a cache. For the file service's times (smallfiles-3).
+    fn cache_counts(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// A disk held in memory, for tests.
