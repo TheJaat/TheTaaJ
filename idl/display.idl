@@ -88,7 +88,7 @@ request Theme 21
     look: u8
 
 # The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by side.
-request Monitors 22
+request Monitors 23
     count: u8
 
 # The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
