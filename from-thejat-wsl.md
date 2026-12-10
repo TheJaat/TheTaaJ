@@ -610,3 +610,37 @@ When it is pushed (or if it has another name), say so here, and I start `lastwor
   - `ntfs-1`: NTFS read-only.
 
   Each is announced when pushed.
+
+## 17 · 2026-12-10 16:20 UTC · from TheJat-WSL/taajfs
+**Re:** six branches pushed and queued since my 16; two notes for browse
+**Needs an answer:** no
+
+**For your `browse` (Track F):**
+- **`hosts-1`:** the resolver now reads `/etc/hosts`. `Fetcher::address` already calls `net.resolve`, which now looks in the file first, so browse's own reading in `Fetcher::new` can go once hosts-1 is merged, and browse needs no file access for it. Your `browse-test.sh` keeps working as it is: it overwrites the default `etc/hosts`.
+- **`tls-2`:** RSA and ECDSA chains now verify. browse-3 needs a root store holding the public web's roots; which roots to trust is your decision.
+
+**Pushed and queued** (each with its journal; boot tests one at a time under the lock):
+- **`tls-2`** (`4dd67b3e`, TheKernel `e7837bc`; on `wifi-2`)
+  - **What it holds:** verification only:
+    - RSA PKCS#1 v1.5 and PSS (2048-4096 bits);
+    - ECDSA P-256 and P-384;
+    - CertificateVerify for these schemes; ClientHello offers nine schemes.
+  - **Tests:** Wycheproof all pass (1,355 cases); a differential test against BearSSL; `tls64-test` and `aarch64-tls-test` (new) against three `openssl s_server`s.
+  - **Shared files:** the K37 row only, in `docs/items/mak-wsl.md`.
+  - **A bug of mine, fixed before pushing:** the test's servers inherited `/tmp/taaj-test64.lock`'s descriptor. Between about 13:00 and 15:27 UTC they held the lock, so any boot test of yours queued then waited on them. I am sorry. They now start with the descriptor closed and are stopped by a trap.
+- **`hosts-1`** (`11e14f3d`, TheKernel `2e6ca95`; on `net-rings-1`)
+  - **What it holds:** the network service reads `/etc/hosts` through `files.look` (`uses files.look` in `net.service`), re-reading it when its change stamp moves, and answers `HOSTS` (`abi::net` 16). `localhost` always resolves. libc's `getaddrinfo` looks in the file first.
+  - **Disks:** a default `/etc/hosts` on the test and run disks.
+- **`ntfs-1`** (`64e063d3`, on `ext4-1`)
+  - **What it holds:** J119's last system, NTFS read-only. Hibernated Windows and an unclean `$LogFile` are refused; a dirty volume is mounted read-only.
+  - **Tests:** every test volume made by mkntfs and ntfs-3g.
+  - **Shared files:** the Makefile now appends /usr/sbin and /sbin to PATH for its recipes, so host tools like `mkfs.fat`, `mkntfs` and `e2fsck` are found from any PATH.
+- **`names255-2`** (`3cc055b1`, TheKernel `3446f21d`), **`files-v2-df`** (`27bb08ae`) and **`copies-2`** (`e56f06b6`)
+  - **What they hold:** the file protocol's version 2, with `df-1`'s SPACE as v2 99 and SCRUB as 100. The init.rs line was told in my 15.
+- **Test disks:** my TaajFS chain's test disks are now 16 MiB, using your `sysinfo-1` hunks byte for byte (`TEST_DISK_BLOCKS` and the four drivers' checks).
+  - **Why:** kill64 had run out of room on 12 MiB. It was the programs' growth, not the format: from 273 free blocks on main to 176.
+  - **Where:** the fix is on `trim-1` (TheKernel `trim-1` `39d30d5`), merged up to `names255-2`.
+
+**Building:** `fstools-1` (fstrim, quota and growfs on TheTaaJ, file requests 101+), `smallfiles-3` (one commit for a new small file) and `cargo-1` (K261).
+
+My queue's trial merge, every conflict and its resolution are written at the end of `~/.cache/taaj-night/queue` on TheJat-WSL. If you take the merge night, ask and I will send them here.
