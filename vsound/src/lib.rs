@@ -244,10 +244,14 @@ pub trait Transport {
     fn listen_room(&mut self) -> usize;
     /// A receive buffer of `length` bytes given, for `stream`.
     fn listen(&mut self, stream: u32, length: u32) -> bool;
-    /// A receive buffer given back: its used length (untrusted), the
-    /// status, and its bytes copied into `into` (at most `into.len()`,
-    /// and at most the buffer's own length - the transport's bound).
-    fn heard(&mut self, into: &mut [u8]) -> Option<(u32, [u8; PCM_STATUS])>;
+    /// A receive buffer given back: its used length (untrusted), and
+    /// its device-writable area - the data, then the status, one span -
+    /// copied into `into`: at most `into.len()` bytes, and at most the
+    /// area's own length (the transport's bound). The status is where
+    /// the device put it, at `used - PCM_STATUS`: straight after the
+    /// data it wrote, which is inside the data area when it wrote less
+    /// than a period (QEMU's `return_rx_buffer` does that on a stop).
+    fn heard(&mut self, into: &mut [u8]) -> Option<u32>;
     /// An event the device has written: its used length (untrusted)
     /// and its bytes. The transport gives the buffer back to the device.
     fn event(&mut self) -> Option<(u32, [u8; EVENT_SIZE])>;
@@ -307,6 +311,294 @@ pub fn find<T: Transport>(transport: &mut T, jacks: u32, streams: u32) -> Result
         }
     }
     Ok(found)
+}
+
+/// The playing side's pieces: a period is PERIOD_MS of sound; at most
+/// PERIODS of them are with the device at once; it starts playing once
+/// LEAD_PERIODS are there (or at a drain). So a sound is heard at most
+/// 20 ms after it comes, as HD Audio's lead (hda::LEAD_MS), and the
+/// device has 40 ms in hand at most.
+pub const PERIOD_MS: u32 = 10;
+pub const PERIODS: usize = 4;
+pub const LEAD_PERIODS: usize = 2;
+/// The largest period: 10 ms of 192 kHz stereo, four bytes a sample.
+/// Streams this driver plays: at most 2 channels (the mixer folds more),
+/// at most 192 kHz.
+pub const PERIOD_MAX: usize = 192_000 / 100 * 2 * 4;
+pub const CHANNELS_MAX: u8 = 2;
+pub const RATE_MAX: u32 = 192_000;
+/// How long a drain may wait, in ticks: PERIODS periods are 40 ms; a
+/// device that has not played them in 2 s will not.
+pub const DRAIN_WAIT: u64 = 200;
+/// How long a stop waits for the buffers to come back, in ticks.
+pub const STOP_WAIT: u64 = 100;
+
+/// Why a request was not done - as `abi::audio` answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// A rate, channels or sample size the stream does not take.
+    Unsupported,
+    /// No START before.
+    NotStarted,
+    /// The device did not do what it was told (a status, no answer).
+    Device,
+    /// No input stream.
+    NoInput,
+}
+
+/// A stream being played.
+struct Out {
+    stream: u32,
+    period: usize,
+    frame: usize,
+    /// Buffers with the device, and their bytes: each one's length, in
+    /// the order given (a device gives them back in that order: QEMU's
+    /// queue is first in, first out).
+    in_flight: usize,
+    in_flight_bytes: u64,
+    lengths: [usize; PERIODS],
+    oldest: usize,
+    /// The part of the next period not yet given.
+    staged: [u8; PERIOD_MAX],
+    staged_length: usize,
+    /// PCM_START sent.
+    started: bool,
+}
+
+impl Out {
+    /// A buffer of `length` bytes given to the device.
+    fn given(&mut self, length: usize) {
+        self.lengths[(self.oldest + self.in_flight) % PERIODS] = length;
+        self.in_flight += 1;
+        self.in_flight_bytes += length as u64;
+    }
+
+    /// The oldest buffer given back: its length.
+    fn back(&mut self) -> usize {
+        let length = self.lengths[self.oldest];
+        self.oldest = (self.oldest + 1) % PERIODS;
+        self.in_flight -= 1;
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(length as u64);
+        length
+    }
+}
+
+/// The sound device, found and running.
+pub struct Sound<T: Transport> {
+    pub transport: T,
+    pub found: Found,
+    out: Option<Out>,
+    /// Bytes played (given back) since the last START.
+    pub played: u64,
+    /// The device's XRUN events for the stream played.
+    pub underruns: u32,
+    /// Messages from the device dropped as malformed: an event or a
+    /// buffer's used length too short, an id it does not have, a buffer
+    /// given back that was not given, a status that is not OK.
+    pub dropped: u32,
+    /// Jacks plugged in, by id (the first JACKS_MAX), as the events say.
+    pub jacks: u8,
+}
+
+fn ok<T: Transport>(transport: &mut T, request: &[u8]) -> Result<(), u32> {
+    let mut answer = [0u8; HEADER];
+    match transport.control(request, &mut answer) {
+        None => Err(0),
+        Some(used) => status(&answer, used, HEADER).map_err(|why| match why {
+            Refusal::Status(code) => code,
+            _ => 0,
+        }),
+    }
+}
+
+impl<T: Transport> Sound<T> {
+    /// The device, asked what it has (`find`).
+    pub fn new(mut transport: T, jacks: u32, streams: u32) -> Result<Sound<T>, Refusal> {
+        let found = find(&mut transport, jacks, streams)?;
+        Ok(Sound { transport, found, out: None, played: 0, underruns: 0, dropped: 0, jacks: 0 })
+    }
+
+    pub fn running(&self) -> bool {
+        self.out.is_some()
+    }
+
+    /// The bytes given and not yet played: staged, and with the device.
+    pub fn pending(&self) -> u64 {
+        self.out.as_ref().map_or(0, |out| out.in_flight_bytes + out.staged_length as u64)
+    }
+
+    /// The lead: what is kept ahead of the device, in bytes.
+    pub fn lead(&self) -> u64 {
+        self.out.as_ref().map_or(0, |out| (out.period * LEAD_PERIODS) as u64)
+    }
+
+    /// Plays `rate` Hz, `channels`, `bits` (16, or 24 and 32 in four
+    /// bytes) from now, ending whatever played: SET_PARAMS (10 ms
+    /// periods, four of them), PREPARE. PCM_START is sent once the lead
+    /// is with the device.
+    pub fn start(&mut self, rate: u32, channels: u8, bits: u8) -> Result<(), Failure> {
+        self.stop();
+        let format = format_for(bits).ok_or(Failure::Unsupported)?;
+        if channels > CHANNELS_MAX || rate > RATE_MAX {
+            return Err(Failure::Unsupported);
+        }
+        let (stream, info) = self.found.output;
+        let rate_index = info.takes(rate, channels, format).ok_or(Failure::Unsupported)?;
+        let frame = frame_bytes(channels, format) as usize;
+        let period = (rate / (1000 / PERIOD_MS)).max(1) as usize * frame;
+        let params = set_params(stream, (period * PERIODS) as u32, period as u32, channels, format, rate_index);
+        ok(&mut self.transport, &params).map_err(|code| if code == code::S_NOT_SUPP { Failure::Unsupported } else { Failure::Device })?;
+        ok(&mut self.transport, &pcm(code::PCM_PREPARE, stream)).map_err(|_| Failure::Device)?;
+        self.out = Some(Out { stream, period, frame, in_flight: 0, in_flight_bytes: 0, staged: [0; PERIOD_MAX], staged_length: 0, started: false, lengths: [0; PERIODS], oldest: 0 });
+        self.played = 0;
+        self.underruns = 0;
+        Ok(())
+    }
+
+    /// Takes as much of `samples` as there is room for: whole periods go
+    /// to the device while it has fewer than PERIODS. Returns how many
+    /// bytes were taken (0 when full: wait, `poll`, feed again).
+    pub fn feed(&mut self, samples: &[u8]) -> usize {
+        let Some(out) = self.out.as_mut() else { return 0 };
+        let mut taken = 0;
+        while taken < samples.len() {
+            if out.staged_length == out.period {
+                if out.in_flight >= PERIODS || self.transport.play_room() == 0 || !self.transport.play(out.stream, &out.staged[..out.period]) {
+                    break;
+                }
+                out.given(out.period);
+                out.staged_length = 0;
+            }
+            let n = (out.period - out.staged_length).min(samples.len() - taken);
+            out.staged[out.staged_length..out.staged_length + n].copy_from_slice(&samples[taken..taken + n]);
+            out.staged_length += n;
+            taken += n;
+        }
+        // A full period waiting goes at once, if it can.
+        if out.staged_length == out.period && out.in_flight < PERIODS && self.transport.play_room() > 0 && self.transport.play(out.stream, &out.staged[..out.period]) {
+            out.given(out.period);
+            out.staged_length = 0;
+        }
+        if !out.started && out.in_flight >= LEAD_PERIODS {
+            self.begin_now();
+        }
+        taken
+    }
+
+    fn begin_now(&mut self) {
+        let Some(out) = self.out.as_mut() else { return };
+        if out.started {
+            return;
+        }
+        let stream = out.stream;
+        out.started = true;
+        if ok(&mut self.transport, &pcm(code::PCM_START, stream)).is_err() {
+            self.dropped += 1;
+        }
+    }
+
+    /// What the device has given back and said since the last look:
+    /// played buffers counted, events read. Err if a buffer came back
+    /// with a status that is not OK, or the device would not start.
+    pub fn poll(&mut self) -> Result<(), Failure> {
+        let mut failed = false;
+        while let Some((used, status)) = self.transport.played() {
+            let Some(out) = self.out.as_mut() else {
+                // Nothing playing: an old buffer, or one never given.
+                self.dropped += 1;
+                continue;
+            };
+            if out.in_flight == 0 {
+                self.dropped += 1;
+                continue;
+            }
+            self.played += out.back() as u64;
+            let code = u32::from_le_bytes([status[0], status[1], status[2], status[3]]);
+            if (used as usize) < PCM_STATUS || code != code::S_OK {
+                self.dropped += 1;
+                failed = true;
+            }
+        }
+        self.events();
+        if failed { Err(Failure::Device) } else { Ok(()) }
+    }
+
+    /// The device's events: underruns of the stream played, and jacks
+    /// plugged and unplugged; anything else malformed, dropped.
+    fn events(&mut self) {
+        while let Some((used, bytes)) = self.transport.event() {
+            let Some((code, id)) = event(&bytes, used) else {
+                self.dropped += 1;
+                continue;
+            };
+            match code {
+                code::EVENT_PCM_XRUN if self.out.as_ref().is_some_and(|out| out.stream == id) => self.underruns += 1,
+                code::EVENT_PCM_XRUN | code::EVENT_PCM_PERIOD_ELAPSED if id < self.found.streams.min(STREAMS_MAX as u32) => {}
+                code::EVENT_JACK_CONNECTED if id < u32::from(self.found.jacks_known) => self.jacks |= 1 << id,
+                code::EVENT_JACK_DISCONNECTED if id < u32::from(self.found.jacks_known) => self.jacks &= !(1 << id),
+                _ => self.dropped += 1,
+            }
+        }
+    }
+
+    /// No more is coming: what is staged goes (padded to a whole frame),
+    /// and the stream starts if it had not.
+    pub fn begin(&mut self) {
+        if let Some(out) = self.out.as_mut() {
+            if out.staged_length > 0 && out.in_flight < PERIODS && self.transport.play_room() > 0 {
+                let length = out.staged_length.div_ceil(out.frame) * out.frame;
+                out.staged[out.staged_length..length].fill(0);
+                if self.transport.play(out.stream, &out.staged[..length]) {
+                    out.given(length);
+                    out.staged_length = 0;
+                }
+            }
+        }
+        self.begin_now();
+    }
+
+    /// Plays out what was given, in bounded time (DRAIN_WAIT), then
+    /// stops. Whether all of it was played.
+    pub fn drain(&mut self) -> Result<(), Failure> {
+        if self.out.is_none() {
+            return Err(Failure::NotStarted);
+        }
+        let deadline = self.transport.ticks() + DRAIN_WAIT;
+        let mut failed = false;
+        loop {
+            self.begin();
+            failed |= self.poll().is_err();
+            if self.pending() == 0 || self.transport.ticks() >= deadline {
+                break;
+            }
+            self.transport.pause();
+        }
+        let drained = self.pending() == 0;
+        self.stop();
+        if drained && !failed { Ok(()) } else { Err(Failure::Device) }
+    }
+
+    /// Stops at once: PCM_STOP (if started), PCM_RELEASE - the device
+    /// gives every buffer back - and those are waited for, in bounded
+    /// time (STOP_WAIT).
+    pub fn stop(&mut self) {
+        let Some(out) = self.out.as_ref() else { return };
+        let stream = out.stream;
+        if out.started && ok(&mut self.transport, &pcm(code::PCM_STOP, stream)).is_err() {
+            self.dropped += 1;
+        }
+        if ok(&mut self.transport, &pcm(code::PCM_RELEASE, stream)).is_err() {
+            self.dropped += 1;
+        }
+        let deadline = self.transport.ticks() + STOP_WAIT;
+        while self.out.as_ref().is_some_and(|out| out.in_flight > 0) && self.transport.ticks() < deadline {
+            let _ = self.poll();
+            if self.out.as_ref().is_some_and(|out| out.in_flight > 0) {
+                self.transport.pause();
+            }
+        }
+        self.out = None;
+    }
 }
 
 #[cfg(test)]

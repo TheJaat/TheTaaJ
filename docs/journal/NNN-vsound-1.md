@@ -39,9 +39,34 @@ The search found no virtio-snd work on any branch. sound-5 to sound-8 are unmerg
   - The output is the first output stream that plays 16-bit stereo or mono at 48 or 44.1 kHz, which is what the mixer asks for. The input is the first input stream that does the same.
   - No such output refuses with `NoOutput`.
 
+### Step 1, second part: playing
+
+- **What QEMU's device does with buffers** (hw/audio/virtio-snd.c v10.2.0, read for this):
+  - A transmit buffer comes back, with used length 8 and status OK, once its audio backend has taken the bytes. Buffers given before PCM_START wait.
+  - After a stop, buffers come back unplayed, still with status OK. RELEASE gives every buffer back.
+  - A malformed buffer comes back with BAD_MSG.
+  - **A receive buffer's status goes straight after the data written, at `used - 8`.** When a buffer comes back short, as on a stop, that is inside the data area, not in a status place of its own.
+    - So `Transport::heard` gives the device-writable area as one span, and the driver reads the status where the device put it (the recording part).
+- **`Sound`:** `start`, `feed`, `poll`, `begin`, `drain`, `stop`, `pending` and `lead`, matching `hda::Player`, so the program serves `abi::audio` as `audio.rs` does.
+  - **Periods and lead:**
+    - Periods of 10 ms; at most 4 with the device (40 ms); PCM_START once 2 are there (a 20 ms lead, as HD Audio's `hda::LEAD_MS`) or at a drain.
+    - At most 2 channels and 192 kHz, so the largest period is 15 360 bytes (`PERIOD_MAX`). The mixer folds more channels to two.
+  - **A START** stops what is playing first (STOP, RELEASE), as `abi::audio`'s START ends whatever played. Then SET_PARAMS and PREPARE.
+  - It's refused with `Unsupported`, before the device is asked anything, when the stream's info doesn't take the rate, channels or format. The device's own NOT_SUPP is `Unsupported` too; any other status is `Device`.
+  - **A drain** sends what's staged, padded with silence to a whole frame, starts the stream if it hadn't started, and waits at most 2 s (`DRAIN_WAIT`). Then it stops.
+  - **A stop** sends STOP if started, then RELEASE, and waits at most 1 s for the buffers to come back.
+- **Untrusted, on this side:**
+  - Each buffer given back is counted against the oldest one given (their lengths are kept in order). A buffer back when none was given is dropped (`dropped`); a count never underflows.
+  - A used length under 8 or a status that isn't OK fails `poll` (the program answers DEVICE).
+  - **Events:**
+    - XRUN counts only for the stream played;
+    - XRUN and PERIOD_ELAPSED for any stream the device has are ignored;
+    - JACK_CONNECTED and JACK_DISCONNECTED are kept only for jacks the start asked about;
+    - anything else, short or unknown, is dropped.
+
 ## How I checked it
 
-`cd vsound && cargo test`: 4 tests pass, against a simulated device.
+`cd vsound && cargo test`: 10 tests pass, against a simulated device.
 
 - **The simulated device is QEMU's, from its source** (hw/audio/virtio-snd.c, v10.2.0, read for this):
   - two streams, the first half outputs and the rest inputs;
@@ -58,6 +83,12 @@ The search found no virtio-snd work on any branch. sound-5 to sound-8 are unmerg
   - A failed JACK_INFO is no refusal.
 - **`random_answers_never_panic_and_a_chosen_output_really_plays`:** 20 000 random PCM_INFO answers and used lengths. No panic, and every output chosen (some hundreds) really plays.
 - **`requests_are_laid_out_as_the_specification_says`:** byte for byte.
+- **`a_second_of_sound_is_played_whole_in_order_a_lead_ahead`:** 1 s of 48 kHz stereo arrives at the device byte for byte, in order, once. The requests are SET_PARAMS, PREPARE, START, STOP, RELEASE; the counts end at 0.
+- **`nothing_starts_before_the_lead_and_a_short_sound_starts_at_its_drain`:** one period doesn't start the stream and two do. A 3 ms sound of odd length is padded to a whole frame and played at its drain.
+- **`a_device_that_never_plays_holds_at_most_four_periods_and_the_drain_gives_up_in_time`:** four periods with the device and one staged, then no more is taken. The drain fails within its bound, and RELEASE empties the queue.
+- **`what_the_device_gives_back_is_checked_and_a_lie_never_underflows`:** a used length of 3 or IO_ERR fails. Ten buffers back for one given: nine dropped, nothing counted twice.
+- **`events_are_read_by_their_ids_and_bad_ones_dropped`:** each kind of event, plus 50 000 random ones: no panic, no jack outside the known ones.
+- **`what_the_stream_cannot_take_is_refused_before_the_device_is_asked`:** 3 channels, 8 bits, an unknown rate and 384 kHz are refused with no request sent. The device's NOT_SUPP, IO_ERR and BAD_MSG map as above. 24 bits at 192 kHz uses the largest period. A START while playing stops the old stream first.
 - **Boot tests:** for the night.
 
 ## Bugs
