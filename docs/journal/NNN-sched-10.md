@@ -80,3 +80,22 @@ Under the lock, on this branch. The first three passed before the machine restar
   - four busy programs got 1997-1999 ms each of 2 s;
   - a wake with every CPU busy: median 22 us, worst 816 us.
 - **`make aarch64-test`** passed, every boot. No self-test said it was slow.
+
+## Testing note
+
+Copied from this entry's "How it was checked" above, so that `docs/testing-notes.md` has it:
+
+Under the lock, on this branch. The first three passed before the machine restarted at ~23:32 UTC (their logs, in `/tmp`, were lost); the rest ran after it.
+
+- **`make kernel64-test`** passed, with the scheduler's 66 tests (3 new: NUMA, energy saving; the hyper-thread two from `sched-9`) and `topology`'s 4.
+- **`make smp64-test`** passed.
+- **`make schedbench64-test`** (1, 2, 4 CPUs) passed.
+- **Hyper-threads:** `QEMU_ARGS="-smp 4,sockets=1,cores=2,threads=2" SCHEDBENCH_CPUS=4 SCHEDBENCH_CORES=2` passed. Yield 361 ns, busy wake to the same CPU/another/another idle 5/33/95 us.
+- **NUMA**, a new check (`SCHEDBENCH_NODES`), two nodes of 256 MiB with CPUs 0-1 and 2-3, passed. The kernel said `[smp] NUMA: 2 nodes, 4 of 4 CPUs placed (0 MiB on node 0, 255 MiB on node 0, 256 MiB on node 1)`. Yield 373 ns; wake-to-run 52/130/185 us.
+- **16 CPUs** (`SCHEDBENCH_CPUS=16`, K258) passed:
+  - yield 362 ns; hand-off 9868 ns;
+  - wake-to-run 55/123/137 us;
+  - arithmetic speed-up 3.96x on 4 threads and 5.01x on 8. The host was running other tests at the time;
+  - four busy programs got 1997-1999 ms each of 2 s;
+  - a wake with every CPU busy: median 22 us, worst 816 us.
+- **`make aarch64-test`** passed, every boot. No self-test said it was slow.
