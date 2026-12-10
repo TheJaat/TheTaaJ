@@ -538,3 +538,33 @@ fn hub_depth_is_the_route_strings_tiers() {
     assert_eq!(descriptor::set_hub_depth(2).to_u64(), 0x20 | 12 << 8 | 2 << 16);
     assert_eq!(descriptor::hub(&[12, 0x2A, 7, 0, 0, 50, 0, 0, 0, 0, 0, 0]), Some((7, 50)));
 }
+
+/// hub-suspend-1 (K83): a device nobody drives behind a hub is suspended
+/// through the hub - a USB 2 hub's PORT_SUSPEND, a USB 3 hub's link put
+/// into U3 - once; an empty port, or one suspended already, is not.
+#[test]
+fn an_undriven_device_behind_a_hub_is_suspended_through_it() {
+    for usb3 in [false, true] {
+        let sim = Sim::new(4, 2);
+        let (hub, root) = if usb3 { (sim.plug(3, make::ss_hub(4)), 3) } else { (sim.plug(1, make::hub(4)), 1) };
+        let mut audio = sim::Device { speed: 3, descriptor: make::device(64, 0x0d8c, 0x0014), config: make::config(1, &[(1, 1, 0, None)]), ..sim::Device::default() };
+        if usb3 {
+            audio.speed = 4;
+            audio.descriptor[7] = 9;
+        }
+        sim.plug_below(hub, 2, audio);
+        let mut controller = start(&sim).unwrap();
+        events(&mut controller);
+        let attached = device::attach(&mut controller, root).unwrap();
+        let below = device::attach_below(&mut controller, &attached, 2).unwrap();
+        assert!(below.functions.iter().all(Option::is_none) && below.storage.is_none());
+        controller.disable_slot(below.slot);
+        assert_eq!(device::suspend_below(&mut controller, &attached, 2), Ok(true), "USB 3: {usb3}");
+        assert!(sim.0.borrow().devices[hub].hub[1].suspended);
+        assert_eq!(device::suspend_below(&mut controller, &attached, 2), Ok(false), "not twice");
+        assert_eq!(device::suspend_below(&mut controller, &attached, 1), Ok(false), "nothing there");
+        // Unplugged: the suspension ends with it.
+        sim.unplug_below(hub, 2);
+        assert!(!sim.0.borrow().devices[hub].hub[1].suspended);
+    }
+}

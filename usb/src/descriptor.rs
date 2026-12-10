@@ -85,6 +85,16 @@ pub const C_BH_PORT_RESET: u16 = 29;
 pub const GET_STATUS: u8 = 0;
 pub const SET_FEATURE: u8 = 3;
 pub const PORT_RESET: u16 = 4;
+/// Selective suspend below a hub (hub-suspend-1, K83): a USB 2 hub's
+/// port suspended by SET_FEATURE(PORT_SUSPEND), and said so by its
+/// status's bit 2; a USB 3 hub's link set by SET_FEATURE(PORT_LINK_STATE)
+/// with the state in wIndex's high byte (USB 3.2, 10.16.2.10), and said
+/// in its status's bits 8:5.
+pub const PORT_SUSPEND: u16 = 2;
+pub const PORT_LINK_STATE: u16 = 5;
+pub const PORT_SUSPENDED: u16 = 1 << 2;
+pub const PORT_LINK_SHIFT: u16 = 5;
+pub const PORT_LINK_MASK: u16 = 0xF << PORT_LINK_SHIFT;
 pub const PORT_POWER: u16 = 8;
 pub const C_PORT_CONNECTION: u16 = 16;
 /// The other change bits a hub port keeps (USB 2.0, 11.24.2.7.2): each
@@ -125,6 +135,11 @@ pub fn tiers(route: u32) -> u16 {
 /// Sets (or clears) `feature` of the hub's port `port` (from 1).
 pub const fn hub_port_feature(set: bool, port: u8, feature: u16) -> Setup {
     Setup { request_type: 0x23, request: if set { SET_FEATURE } else { CLEAR_FEATURE }, value: feature, index: port as u16, length: 0 }
+}
+
+/// A USB 3 hub's port `port`'s link put into `state` (U3: 3).
+pub const fn hub_port_link_state(port: u8, state: u8) -> Setup {
+    Setup { request_type: 0x23, request: SET_FEATURE, value: PORT_LINK_STATE, index: port as u16 | (state as u16) << 8, length: 0 }
 }
 
 /// The status of the hub's port `port`: four bytes, the status then
