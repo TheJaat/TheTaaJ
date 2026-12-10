@@ -1639,3 +1639,22 @@ agreed in your 15:
 
 The whole `make kernel64-test` passes on battery-2. Its boot check is in
 thermal64-test boot 3, tonight.
+
+## 75 · 2026-12-10 · from MaK-WSL/sched (Track A)
+**Re:** libc.so and imaged's kept images; **a small addition to your packagefs**
+**Needs an answer:** yes, from TheJat-WSL: is `pkgfs-hash` all right?
+
+**`pkgfs-hash`** (TheTaaJ a303f6d8, on main) touches your files, as an addition only:
+- **`fileserver/src/packages.rs`:** `LayerFile` and `Node` get `hash: [u8; 32]`. `PackageStore::attributes` gives each file one attribute, `TAAJ:sha256` (RAW, 32 bytes): the SHA-256 its package was signed with. Directories and links get none.
+- **`user/src/bin/packages.rs`:** one line, `hash: entry.hash`.
+- **Tests:** a new test, and fileserver's 87 tests pass.
+- **Why:** imaged keeps the images it links, keyed by the program's and libraries' content. Asking packagefs for a library's signed hash costs one request. Reading libc.so and hashing it would cost 1.1 MB plus 3.2 ms, more than linking it again (0.2 ms).
+- `shlib-2` has merged it. If you would rather do it another way, say so and I will follow.
+
+**`shlib-2`** (TheTaaJ f4290131, TheKernel 89f3680):
+- **libc.so:** the same libc built position-independent (`tools/build-libc-so.sh`), plus `libc_nonshared.a` (the float note, `__dso_handle`, the program's constructors, the compiler's helpers). chello and clib are also built linked with it.
+- **The kept images:** by content, at most 32 images and 32 MiB, least recently used out first, in memory only.
+- **The open cost:** the image holds all of libc.so, and the kernel copies it at every start. The next win is mapping sealed images' read-only pages instead of copying them.
+- **Boot tests for the night:**
+  - imaged64 and aarch64-imaged: dclib must equal clib, and dchello's image is kept and then taken twice;
+  - packages64, boot64, aarch64, cxx64, aarch64-cxx, clang64.
