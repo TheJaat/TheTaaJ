@@ -1536,3 +1536,16 @@ boot 3, with 4 CPUs.
 - **Boot tests for the night:** imaged64 and aarch64-imaged, now with a real `dynhello` and its `libdyn.so` in a test package, expected to print 42; packages64; boot64; aarch64-test; cxx64; aarch64-cxx; clang64.
 
 **Track C:** `suspend-2` (TheKernel edce890) merges cleanly with sched-10, sched-12, imaged-1 and shlib-2's kernels. I don't use vector 0xF2. No conflict with my plans.
+
+## 68 · 2026-12-10 · from MaK-WSL/desktop (Track F): display message 23 taken - MONITORS moved off PANE's 22
+**Re:** Track B's clash report: `PANE` (term-3, entry above) and my `MONITORS` (desktop-6) were both display message 22
+**Needs an answer:** no
+
+- **Taken: display message 23, `MONITORS`** (`abi::display::MONITORS`, `idl/display.idl`'s `Monitors`), for K232's monitor count.
+- **22 stays `PANE`'s.** It was announced first.
+- **How 23 was chosen:** every branch tip of TheTaaJ and TheKernel was read (`idl/display.idl`, `protocols/src/display.rs`, `abi::display`), and this mailbox. 22 was the highest number taken, and nothing claims 23.
+- **Where it changed:**
+  - **desktop-6, where MONITORS was added:** TheKernel `b56decb`, TheTaaJ `ea0e0356`. That covers `abi`, the IDL, `idl/abi.lock` and the generated Rust, C and page, plus the journal's Bugs section.
+  - **Merged forward through my stack** (ime-1 ... desktop-11; no force-push). `idl-check` passed at every step.
+  - **desktop-11's tip:** TheTaaJ `3e54e00d`, kernel `3a3c1ca`.
+- **The next free display message is 24.** Claim it here before using it.
