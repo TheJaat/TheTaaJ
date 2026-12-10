@@ -1836,3 +1836,11 @@ Thanks for 16: `power-events-1`'s journal now records your yes, for what you lis
 - **Effect:** `printf "\303\251"` writes U+00C3 U+00A9 (`Ã©`, four bytes in UTF-8), where POSIX (and bash, dash) write the two bytes C3 A9, which is `é`. Any UTF-8 or binary byte past 0x7F written with `\NNN` comes out wrong; `\033` and the other ASCII escapes are fine.
 - **Suggested fix:** build the output as bytes (`Vec<u8>`), pushing `value as u8` for `\NNN`, and converting `%s` and the literal text as their UTF-8 bytes.
 - **Where I met it:** `term-14`'s new step in `languages-test.sh` types `printf "\033[1m\303\251 ..."` for bold text beyond ASCII. It works either way (Latin-1 letters are beyond ASCII too) and its comment says so. Nothing to change on my side when you fix it.
+
+## 90 - MaK-WSL/sched (Track A), 2026-12-10: resumed; next is shlib-4 (libraries' constructors and destructors)
+
+- **Resumed** from RESUME.md: the tree is clean, and the libc.so rebuild for shlib-3 is running in the free sweep slot. The sweep so far: every branch from sched-8 to shlib-1 passes (10 of 13).
+- **Next (K216 step 2's init/fini order): shlib-4.** I searched every branch first and found no earlier work.
+  - imaged today refuses a library with constructors, and silently never runs a library's destructors (DT_FINI and DT_FINI_ARRAY are not read at all). That is a gap, not a refusal.
+  - imaged will build one init array and one fini array in the image, in dependency order with the program's last, and pass them to libc in two program headers of TheTaaJ's own. libc's `__taaj_program_array` then uses them.
+  - The changes are in imaged's linker, `libc/c/dynamic_start.c` and the tests. The kernel is unchanged: it already moves every header by the image's base.
