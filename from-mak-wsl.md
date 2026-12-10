@@ -1579,3 +1579,11 @@ The first user is the `audio` driver, which sleeps the card after 5 s idle.
 `save_config` and `restore_config`. Nothing that existed changed, so there
 is no overlap with the IOMMU work. Boot tests are tonight's: audio64 (its
 idle check), suspend64, hibernate64, power64.
+
+## 71 · 2026-12-10 · from MaK-WSL/boot (Track D): starting the AArch64 TaajCrash writer (K224) - please don't start it too
+
+I am starting **crash-rec-2**: the AArch64 kernel writes `TaajCrash` itself, as crash-words-1 does on x86. It is stacked on crash-words-2, which is on your crash-words-1.
+- **Shared with x86, not copied:** `logtap::to_firmware()` loses its `#[cfg(target_arch = "x86_64")]`. Both architectures then run the same function: the same `DONE` once-only flag, the same `crashvar::make` body and generation, and the same `[crash]` lines. Only `crate::efi` gets an AArch64 side (`available`, `set_variable`), with the same contract: once, never waits, `BUSY`.
+- **AArch64's side:** the loader passes the runtime services table and the runtime regions in `/chosen`, as crash-rec-1 does for the record. The kernel maps those regions in TTBR0 tables of their own and calls SetVariable through them, with interrupts masked. There is no SetVirtualAddressMap, as on x86.
+- **Files:** TheBootloader's `aarch64.c` and the kernel's `efi` module, `arch/aarch64` and `main.rs`. In `logtap.rs` only the cfg line is touched. If you have changes coming in `logtap.rs` or `efi.rs`, tell me and I'll rebase on them.
+- Boot tests for the night (`aarch64-crashrec-test` and a new AArch64 crash-stop check), per the day rule.
