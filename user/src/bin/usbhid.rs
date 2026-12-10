@@ -37,9 +37,9 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use hid::report::{self as hid_report, Descriptor, Pointing};
+use hid::report::{self as hid_report, Descriptor, Frames, Pointing};
 
-use abi::display::Pointer;
+use abi::display::{Pointer, Touch};
 use input::pointer::Report;
 use input::usb::{boot_mouse, BootKeyboard, Repeat};
 use input::{evdev, terminal_bytes, Decoder};
@@ -53,6 +53,8 @@ const FUNCTIONS: usize = 32;
 
 // The display's absolute range is the hid crate's.
 const _: () = assert!(hid_report::ABSOLUTE_MAX == abi::display::ABSOLUTE_MAX);
+// And a touchscreen's frame holds as many fingers as the display's.
+const _: () = assert!(hid_report::FRAME_FINGERS == abi::display::TOUCH_MAX);
 
 /// A keyboard or a mouse of a device the bus handed over.
 struct Function {
@@ -61,6 +63,8 @@ struct Function {
     keyboard: Option<(BootKeyboard, Decoder, Repeat)>,
     /// A report-protocol device's descriptor, read, and what it is.
     described: Option<(Box<Descriptor>, Pointing)>,
+    /// A touchscreen's fingers, collected into frames (usb-touch-1).
+    frames: Option<Box<Frames>>,
 }
 
 /// A report descriptor lent by usb: `length` bytes at the start of the
@@ -128,11 +132,14 @@ impl Driver {
                 // usb's, which comes before the hand-over).
                 let kind = match (keyboard, &described) {
                     (true, _) => "keys",
+                    (false, Some((_, Pointing::Touchscreen))) => "fingers",
                     (false, Some((_, Pointing::Absolute))) => "positions",
                     (false, _) => "movements",
                 };
                 println!("[usbhid] port {place}: {kind} from {:04x}:{:04x}", device.vendor, device.product);
+                let frames = matches!(described, Some((_, Pointing::Touchscreen))).then(|| Box::new(Frames::new()));
                 let function = Function {
+                    frames,
                     slot: device.slot,
                     dci,
                     keyboard: keyboard.then(|| (BootKeyboard::new(), Decoder::new(), Repeat::new())),
@@ -154,6 +161,21 @@ impl Driver {
                 let Some(function) = self.functions.iter_mut().flatten().find(|f| f.slot == slot && f.dci == dci) else { return };
                 let data = &data[..usize::from(length)];
                 if let Some((descriptor, pointing)) = &function.described {
+                    // A touchscreen: its fingers, as frames, to the
+                    // display - which makes clicks, drags and the wheel
+                    // of them (gui::gesture), as it does for virtio's.
+                    // No POINTER messages: the display moves the pointer.
+                    if let (Pointing::Touchscreen, Some(frames)) = (pointing, function.frames.as_mut()) {
+                        if let Some(frame) = hid_report::touchscreen(descriptor, data).and_then(|t| frames.feed(&t)) {
+                            let mut touch = Touch::default();
+                            for &(number, x, y) in frame.fingers() {
+                                touch.push(number, x, y);
+                            }
+                            let (message, n) = touch.to_message();
+                            let _ = taaj::send(self.pointer_out, &message[..n], &[]);
+                        }
+                        return;
+                    }
                     let message = match pointing {
                         Pointing::Absolute => hid_report::absolute(descriptor, data)
                             .map(|a| Pointer { absolute: true, x: a.x, y: a.y, buttons: a.buttons, wheel: a.wheel.clamp(-128, 127) as i8 }),

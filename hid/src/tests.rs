@@ -85,6 +85,108 @@ fn a_precision_touchpads_fingers_are_read() {
     assert!(report::touchpad(&d, &r).is_none());
 }
 
+/// A touchscreen's descriptor (usb-touch-1), as a hybrid one is: report
+/// 1 with two fingers (tip switch, contact ID, X 0..4095, Y 0..2047)
+/// and the contact count - the touchpad's layout under a Touch Screen
+/// application, with no button.
+fn touchscreen_descriptor() -> Vec<u8> {
+    let mut d = touchpad_descriptor();
+    // Touch Pad (0x05) becomes Touch Screen (0x04).
+    assert_eq!(d[3], 0x05);
+    d[3] = 0x04;
+    d
+}
+
+/// Report 1 of `touchscreen_descriptor`: two fingers (tip, ID, X, Y),
+/// the contact count.
+fn screen_report(fingers: [(bool, u8, u16, u16); 2], count: u8) -> Vec<u8> {
+    let mut r = vec![1u8];
+    for (tip, id, x, y) in fingers {
+        r.extend_from_slice(&[u8::from(tip) << 1 | 1, id]);
+        r.extend_from_slice(&x.to_le_bytes());
+        r.extend_from_slice(&y.to_le_bytes());
+    }
+    r.extend_from_slice(&[0, 0, count, 0]);
+    r
+}
+
+const UP: (bool, u8, u16, u16) = (false, 0, 0, 0);
+
+#[test]
+fn a_touchscreen_is_told_from_a_touchpad_and_a_tablet_and_its_fingers_scaled() {
+    let screen = Descriptor::parse(&touchscreen_descriptor()).unwrap();
+    assert_eq!(report::pointing(&screen), report::Pointing::Touchscreen);
+    // A touchpad's fingers move a pointer: not a touchscreen.
+    let pad = Descriptor::parse(&touchpad_descriptor()).unwrap();
+    assert_ne!(report::pointing(&pad), report::Pointing::Touchscreen);
+    assert_eq!(report::pointing(&Descriptor::parse(&qemu_tablet()).unwrap()), report::Pointing::Absolute);
+    assert_eq!(report::pointing(&Descriptor::parse(MOUSE).unwrap()), report::Pointing::Relative);
+    // X 4095 of 0..4095 is the right edge; Y 1024 of 0..2047 about the middle.
+    let t = report::touchscreen(&screen, &screen_report([(true, 7, 4095, 1024), (false, 9, 0, 0)], 1)).unwrap();
+    assert_eq!(t.contacts[0], Some(report::Contact { id: 7, touching: true, x: report::ABSOLUTE_MAX, y: 1024 * 0x7FFF / 2047 }));
+    // Past the range: on the edge, never off the screen.
+    let t = report::touchscreen(&screen, &screen_report([(true, 7, 0xFFFF, 0xFFFF), UP], 1)).unwrap();
+    assert_eq!((t.contacts[0].unwrap().x, t.contacts[0].unwrap().y), (report::ABSOLUTE_MAX, report::ABSOLUTE_MAX));
+    assert!(report::touchscreen(&screen, &[2, 0, 0]).is_none(), "another report");
+}
+
+#[test]
+fn fingers_are_numbered_while_down_and_hybrid_reports_collected() {
+    let d = Descriptor::parse(&touchscreen_descriptor()).unwrap();
+    // X 2047 of 0..4095.
+    const HALF: i32 = 2047 * 0x7FFF / 4095;
+    let mut frames = report::Frames::new();
+    let mut feed = |fingers, count| frames.feed(&report::touchscreen(&d, &screen_report(fingers, count)).unwrap()).map(|f| f.fingers().to_vec());
+    // One finger, ID 40: number 0. The unused second slot is not read
+    // (the count says 1).
+    assert_eq!(feed([(true, 40, 0, 0), (true, 99, 10, 10)], 1), Some(vec![(0, 0, 0)]));
+    // A second finger, ID 41: number 1, the first keeps 0.
+    assert_eq!(feed([(true, 41, 2047, 0), (true, 40, 0, 0)], 2), Some(vec![(1, HALF, 0), (0, 0, 0)]));
+    // The first lifts (tip off, still reported this once): the second
+    // keeps its number.
+    assert_eq!(feed([(false, 40, 0, 0), (true, 41, 2047, 0)], 2), Some(vec![(1, HALF, 0)]));
+    // A new finger takes the lowest free number, 0 again.
+    assert_eq!(feed([(true, 41, 2047, 0), (true, 42, 0, 2047)], 2), Some(vec![(1, HALF, 0), (0, 0, 0x7FFF)]));
+    // Hybrid: four fingers in a frame, two a report - nothing until the
+    // second report (count 0) brings the rest.
+    assert_eq!(feed([(true, 41, 0, 0), (true, 42, 0, 0)], 4), None);
+    let frame = feed([(true, 43, 0, 0), (true, 44, 0, 0)], 0).unwrap();
+    assert_eq!(frame.iter().map(|f| f.0).collect::<Vec<_>>(), [1, 0, 2, 3]);
+    // All lifted: said once, not again.
+    assert_eq!(feed([(false, 41, 0, 0), UP], 1), Some(vec![]));
+    assert_eq!(feed([UP, UP], 1), None);
+    // A count of 0 with no frame begun: a stray report, not a frame -
+    // not "all lifted" while a finger is down.
+    assert_eq!(feed([(true, 6, 0, 0), UP], 1), Some(vec![(0, 0, 0)]));
+    assert_eq!(feed([UP, UP], 0), None);
+    assert_eq!(feed([(false, 6, 0, 0), UP], 1), Some(vec![]));
+    // The same ID twice in a frame (a device's mistake): once.
+    assert_eq!(feed([(true, 5, 0, 0), (true, 5, 100, 100)], 2), Some(vec![(0, 0, 0)]));
+}
+
+#[test]
+fn more_fingers_than_a_frame_has_are_left_out() {
+    let mut frames = report::Frames::new();
+    let mut seen = Vec::new();
+    // Twelve fingers down, two a report (count 12, then 0s): one frame,
+    // at the sixth report, ten numbered - the last report's fingers are
+    // counted off, not taken as a frame of their own (all lifted).
+    for n in 0..6 {
+        let contact = |k: i32| Some(report::Contact { id: 100 + k, touching: true, x: k, y: k });
+        let mut t = report::Touches { count: Some(if n == 0 { 12 } else { 0 }), ..Default::default() };
+        t.contacts[0] = contact(2 * n);
+        t.contacts[1] = contact(2 * n + 1);
+        if let Some(frame) = frames.feed(&t) {
+            seen.push(frame);
+        }
+    }
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].count, report::FRAME_FINGERS);
+    let mut numbers: Vec<u8> = seen[0].fingers().iter().map(|f| f.0).collect();
+    numbers.sort();
+    assert_eq!(numbers, (0..10).collect::<Vec<u8>>());
+}
+
 #[test]
 fn bad_descriptors_are_refused_and_push_pop_and_long_items_read() {
     assert_eq!(Descriptor::parse(&[0x05, 0x01, 0xA1, 0x01]).err(), Some(Error::Unbalanced));
@@ -191,6 +293,8 @@ fn random_descriptors_and_reports_never_panic_or_leave_the_screen() {
     ];
     let rounds = if cfg!(miri) { 50 } else { 20_000 };
     let mut parsed = 0;
+    // One for all the reports: fed anything, it numbers within a frame.
+    let mut frames = report::Frames::new();
     for round in 0..rounds {
         let length = (next() % 200) as usize;
         let mut bytes = std::vec::Vec::with_capacity(length);
@@ -220,6 +324,15 @@ fn random_descriptors_and_reports_never_panic_or_leave_the_screen() {
             let _ = report::pointer(&d, &report);
             let _ = report::touchpad(&d, &report);
             let _ = report::pointing(&d);
+            if let Some(t) = report::touchscreen(&d, &report) {
+                for c in t.contacts.iter().flatten() {
+                    assert!((0..=report::ABSOLUTE_MAX).contains(&c.x) && (0..=report::ABSOLUTE_MAX).contains(&c.y), "{c:?} from {bytes:02x?}");
+                }
+                if let Some(frame) = frames.feed(&t) {
+                    assert!(frame.count <= report::FRAME_FINGERS);
+                    assert!(frame.fingers().iter().all(|f| usize::from(f.0) < report::FRAME_FINGERS));
+                }
+            }
             if let Some(a) = report::absolute(&d, &report) {
                 assert!((0..=report::ABSOLUTE_MAX).contains(&a.x) && (0..=report::ABSOLUTE_MAX).contains(&a.y), "{a:?} from {bytes:02x?}");
             }
