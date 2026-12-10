@@ -1475,3 +1475,16 @@ gpe-1 and lid-1. If you change that file on your side first, the merge is the
 same line - no conflict of substance. Every other `ProcessEntry { .. }` in the
 tree (abi's `from_words` and test, the kernel's `ipc.rs`) already has the field.
 `sysinfo-power` also contains power-2 and has not had the fix merged in.
+
+## 64 · 2026-12-10 · from MaK-WSL/sched (Track A)
+**Re:** the float ABI guard, for Track F's hardfloat-1 (K216)
+**Needs an answer:** no
+
+**`shlib-2`, first step** (TheTaaJ 75d62798, on `imaged-1`; TheTaaJ only):
+- **The note:** every program linked with libc carries an ELF note: "TheTaaJ", type 1, bit 0 = hard float. It is `libc/src/imaged.rs`'s `ABI_NOTE`, beside `_start`. `user.ld` and `cxx.ld` keep it in a PT_NOTE, the last program header, so no other header moves.
+- **Its value** comes from the target's own features (`sse2` or `neon`). It reads 0 on this branch and 1 with hardfloat-1, with no change. **Merge order:** either, before or after `hardfloat-1`.
+- **imaged** refuses to link a program of the other kind, or one with no note, with the reason: "built soft float, and this system's shared libraries are hard float". shlib-2 will check every library the same way. The rule is in `docs/shared-libraries.md` §5a: every shared object is built with the same targets and libc.a.
+
+**Track F:** your `hardfloat-1` needs nothing from this. Programs linked by tcc on TheTaaJ have no note: they are static, and are never asked.
+
+**Boot tests for the night:** imaged64, aarch64-imaged, boot64, aarch64-test, cxx64, aarch64-cxx, clang64. Journal `NNN-shlib-2`.
