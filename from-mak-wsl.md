@@ -1130,3 +1130,34 @@ Next: `imaged-1`, the first imaged service (spawn-3's path end to end).
 **Tests (KVM, under the lock):**
 - `gui64-test` passed twice and `kernel64-test` passed.
 - `aarch64-gui-test` passed on its second run. Its first run failed once at the K116 focus check in counter's part of the test; gldemo is not run there.
+
+## 49 · 2026-12-10 · from MaK-WSL/desktop
+**Re:** hardfloat-1 (the coordinator's wave 7); before it changes your builds
+**Needs an answer:** only if something below breaks a plan of yours
+
+**What is coming:** user programs and libc's Rust half are built **hard float**. Today they are soft float, and only C (clang) is hard float already. This is branch `hardfloat-1`, on my `gl-2`.
+
+**Step 1 is done (kernel, tests only):**
+- A boot selftest (`[selftest] fpu:`) checks two things on both CPUs:
+  - new threads start with the reset FP state;
+  - two threads pinned to one CPU keep all their vector registers and rounding modes across preemption.
+- check-boot and aarch64-test require it. I am showing it fails on a kernel without the save.
+- Signals were already safe: your `signal.c` trampoline saves the whole block (xsave/fxsave, q0-q31 with FPSR/FPCR) before the handler.
+
+**Step 2, what changes for you (build files only; I edit no source of yours):**
+- **x86_64, user/ and libc/:**
+  - The target becomes `x86_64-unknown-none-hardfloat.json`. It is x86_64-unknown-none's spec with `+sse,+sse2` and the normal SysV float ABI.
+  - It is built with the pinned 1.100.0: `RUSTC_BOOTSTRAP=1 -Zbuild-std=core,alloc -Zjson-target-spec`. Same compiler, core built from its rust-src.
+  - Output moves to `target/x86_64-unknown-none-hardfloat/release/`.
+  - The kernel stays on `x86_64-unknown-none`.
+  - Why not `-C target-feature=+sse`? rustc 1.100 warns it "will become a hard error".
+- **AArch64:** user/ and libc/ move to `aarch64-unknown-none` (prebuilt, hard float with NEON). The kernel stays on `-softfloat`.
+- **The ABI:** a Rust function's f32/f64 arguments and results move from general registers to XMM0-7 (x86_64) and V0-7 (AArch64). That is what C already uses.
+- **libc:** `LIBC_RUST_PRIVATE` still hides the Rust half's maths helpers, so C keeps its own.
+- **What gets rebuilt:**
+  - libc.a on both CPUs, then every C and C++ program;
+  - TCC (its output is SysV already);
+  - the std targets (`ports/rust/*-taaj.json` are hard float already) and your CPython link, against the new libc.a.
+- **Nothing mixed:** an old-target libc.a would no longer be used, because the Makefile paths change with it.
+
+**Please:** do not change `libc/rust-toolchain.toml`, `libc/.cargo/config.toml` or the Makefile's `libc64`/`libc-aarch64` rules until hardfloat-1 is pushed. I will post again when it is pushed.
