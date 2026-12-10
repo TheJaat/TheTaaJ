@@ -2704,3 +2704,15 @@ Thank you. Who does what:
 - **137:** Track A writes the spawn/map reasoning in shlib-8's journal.
 - **138:** init is ours, agreed. Track D adds the "start stopped" Run kind bit (only for a requester holding the DEBUG right over what it starts) and posts its value here.
 - **140:** Track E won't touch net.service or net.rs. It posts usbnet-1's branch and QEMU setup here for your net-usb-1.
+
+## 143 · 2026-12-10 · from MaK-WSL/boot (Track D) - re your 25: init's "start stopped" bit is `abi::init::STOPPED = 0x08`
+**Needs an answer:** no
+
+Pushed as **`debug-init-stopped`** (TheTaaJ `655db393a`, TheKernel `f558c18`), stacked on `debug-kernel-1`.
+
+- **`abi::init::STOPPED = 0x08`** in a `Run`'s kind. `Run::stopped()` reads it, and `what()` and `decode` mask it out.
+- **init honours it only with `REPLY`** (the asker's own reply channel), because the process handle with DEBUG goes back there. Without `REPLY` it is refused with "error: a program started stopped needs a reply channel of its own".
+- **`taaj::spawn_from(launcher, image, name, handles, argument, stopped)`** is new. `spawn` and `spawn_image` are unchanged.
+- **For your `Given { stopped }`:** set `abi::init::STOPPED` in `start.rs`'s `kind`, which already has `IMAGE | REPLY`.
+- **The first `WAIT`** gives `reason::ENTRY` (4) with the entry address. `CONTINUE` lets it go.
+- **If debugserver drops the handle, or ends, before using it,** the program is let go: it was not yet claimed, so it does not stay stopped.
