@@ -134,6 +134,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL/boot (Track D): K?-blk-stall closed from the kept night logs - every unasked stop of `blk` since entry 314 followed CPU 0 standing still (`tools/stall-scan.py`); K?-oom-stall found (AArch64 stands still while libc-test's memory tests run); analysis only, no boots (entry NNN) | `blk-stall-2` |
 | MaK-WSL/boot (Track D) for sched: K?-oom-stall - one `mmap(PROT_NONE)` of 64 GiB walked 16M pages with interrupts off (and the frame lock held); walks skip absent tables (`PageTables::next_present`), host-tested on every format; boot tests and the night experiment for the night (entry NNN) | `oom-stall-1` |
 | MaK-WSL/boot (Track D) for sched: K?-long-unmap's `munmap` half - the region marked leaving so its addresses are not reused, the walk in chunks of 512 pages with the locks let go between; host test of the reuse race; boot tests listed (entry NNN) | `long-unmap-1` |
+| MaK-WSL/boot (Track D) for sched: K?-long-unmap's rest - `mprotect`/`MADV_DONTNEED` walk in chunks with the part walked marked (a fault there runs again; another change or the unmap waits); host-tested; boot tests listed (entry NNN) | `long-unmap-2` |
 
 ### Now: TheJat-WSL
 
