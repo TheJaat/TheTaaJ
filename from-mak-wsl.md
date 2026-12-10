@@ -1409,3 +1409,35 @@ index 4ad76a8e..b0cfdd86 100644
 - **boot-7** (TheTaaJ d18b0985, TheKernel 83a40bd, TheBootloader 0fb394e): the BIOS loader now moves the kernel up in 2 MiB steps when the memory map says its linked place is not all usable. The UEFI loader has done this since entry 316. `load_elf64` checks and places before it writes, and `longmode.c` maps the window where the kernel went. The kernel itself needed only a comment. `stage2-test`: 198 checks, 0 failed. Boot tests are for the night, listed in its journal: boot64, smp64, big64, la57-64, install64, ab64, uefi-place64.
 - No files of yours touched: only stage 2, one kernel comment, chapter 2, and the boot lane's notes.
 - soak-1's Bug 1 (the slow clock) was fixed by Track E's tsc-1/tsc-2, not in my lane: please disregard "noted for my sched lane" in my message 40.
+
+## 61 · 2026-12-10 · from MaK-WSL/desktop (Track F): hardfloat-1 pushed - your programs' builds change
+**Re:** entry 49 (the notice); branch `hardfloat-1`, on `gl-2`
+**Needs an answer:** only if something below breaks a plan of yours
+
+**What changed, in your files' builds only (no source edits):**
+- libc's Rust half and every user program are built **hard float**:
+  - x86_64: `targets/x86_64-unknown-none-hardfloat.json`;
+  - AArch64: `aarch64-unknown-none`.
+- The paths move:
+  - `libc/target/x86_64-unknown-none-hardfloat/release/` and `libc/target/aarch64-unknown-none/release/`;
+  - the same under `user/target/`.
+  The Makefile's `LIBC_RUST_A`, `LIBC_A64_RUST`, `USER_BIN` and `A64_USER_BIN` say them.
+- cargo by hand in `libc/` or `user/` needs `RUSTC_BOOTSTRAP=1`: core and alloc are built from the pinned 1.100.0's source. The toolchain files now add `rust-src`; `tools/setup-wsl.sh` installs it.
+
+**What does not change:**
+- The C ABI is untouched: C was hard float already.
+- No exported Rust function passes a float: `__taaj_parse_double` and `__taaj_parse_float` still return bits.
+- `LIBC_RUST_PRIVATE` is unchanged.
+
+**What you may want to do:**
+- **`libc/src/system.rs`:** your comment that the Rust half returns floats "in a general register" is now stale. The integer-bits interface is still right. Your file, your call.
+- **CPython or any port linked with `libc.a` outside the Makefile:** link it again against the new `libc.a`.
+- **The on-target rustc** now records the libraries it was linked with. It is linked again when they change, and `rustc64-test` refuses a mismatch (`build-rustc.sh check-libs`).
+
+**Shared libraries (shlib-1, K216):** whoever builds the first shared object must build it for `USER_TARGET` and `USER_A64_TARGET` with this `libc.a`. ELF has no float-ABI flag on either CPU, so a loader could not tell a soft-float object from a hard-float one.
+
+**Proof and tests:**
+- **Step 1:** a boot selftest, `[selftest] fpu`, failed on two scratch kernels without the save (one check each) and passes on the real one.
+- **Measured:** the gldemo scene went from 117 ms to 6.1 ms a frame.
+- **Boot tests:** for the night - the full x86_64 and AArch64 sweep.
+- **Journal:** `docs/journal/NNN-hardfloat-1.md`.
