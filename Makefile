@@ -749,6 +749,17 @@ APP_PROGRAMS += clock
 APP_PROGRAMS += calendar
 # The app guide's example (K275, toolkit-1): edit-test starts it.
 APP_PROGRAMS += greet
+# Films in a window (K236, video-1): Motion JPEG AVI with PCM sound,
+# read a chunk at a time. Its test film is made by tools/make-test-avi.py.
+APP_PROGRAMS += video
+# The video player's test film (video-1): made here, never downloaded -
+# 3 s of 160x120 Motion JPEG at 10 frames a second with a 440 Hz tone.
+TEST_CLIP = $(BUILD_DIR)/test-clip.avi
+$(TEST_CLIP): tools/make-test-avi.py
+	@mkdir -p $(dir $@)
+	python3 -I tools/make-test-avi.py $@
+.PHONY: test-clip
+test-clip: $(TEST_CLIP)
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -1297,6 +1308,19 @@ speech64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SPEECH64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/speech-test.sh $(ISO64_IMG) $(SPEECH64_LOG).disk $(SPEECH64_LOG)
 	@echo "speech64-test passed"
+
+# Films in a window (K236, video-1): the same card, recorded; `video`
+# plays test-clip.avi - made by tools/make-test-avi.py (`make
+# test-clip`), never downloaded - to the end, and the recording is
+# measured on the host for the film's 440 Hz (scripts/video-test.sh).
+# BOOT_TEST_DISK_BLOCKS, as audio64-test's: `video` is an application.
+VIDEO64_LOG = $(BUILD_DIR)/video64.log
+.PHONY: video64-test
+video64-test: iso64 cprogs64 tfstool-rs $(TEST_CLIP)
+	$(call make-test-disk,$(VIDEO64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),video)
+	@$(TFSTOOL_RS) put $(VIDEO64_LOG).disk test-clip.avi $(TEST_CLIP) > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/video-test.sh $(ISO64_IMG) $(VIDEO64_LOG).disk $(VIDEO64_LOG)
+	@echo "video64-test passed"
 
 # Each disk driver killed in the middle of its I/O (K82, Era 15's
 # measure): four PCs at once - virtio, SATA, NVMe and USB disks - each
@@ -3749,6 +3773,7 @@ TEST64_PARTS = \
 	ab64-test \
 	audio64-test \
 	speech64-test \
+	video64-test \
 	kill64-test \
 	power64-test \
 	log64-test \

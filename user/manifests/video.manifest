@@ -1,0 +1,9 @@
+# video (K236, video-1): films in a window - its window, the sound card,
+# and the file it plays, which it may not change (as player).
+uses windows
+uses audio
+uses files from files.look
+uses tmp from tmp.look
+uses mnt from mnt.look
+uses dev
+uses proc

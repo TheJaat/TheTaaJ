@@ -69,6 +69,12 @@ seed() { # seed TARGET DIR
         ext=$1; [ "$ext" = jpeg ] && ext=jpg
         cp "$ROOT"/image/testdata/*."$ext" "$2"/ 2>/dev/null
         ;;
+    avi)
+        # Films the video player's test makes (video-1): with sound and
+        # an index, and without either - small, so the fuzzer is quick.
+        python3 -I "$ROOT/tools/make-test-avi.py" "$2/sound.avi" --width 16 --height 16 --fps 10 --seconds 0.3 > /dev/null
+        python3 -I "$ROOT/tools/make-test-avi.py" "$2/silent.avi" --width 24 --height 8 --fps 25 --seconds 0.2 --no-sound --no-index > /dev/null
+        ;;
     devicetree)
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt.dtb" -cpu cortex-a57 -nographic > /dev/null 2>&1
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt-smp4.dtb" -cpu cortex-a57 -smp 4 -m 1G -nographic > /dev/null 2>&1

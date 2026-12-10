@@ -1424,6 +1424,7 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | Touchscreens (touch-1) | The drivers say only where fingers are (one frame form for every touchscreen); the display reads gestures from them in one place and makes pointer reports, taken as a mouse's | Gestures in each driver: virtio's and USB's touchscreens would behave differently, and the thresholds would be in two places. A pointer path of its own for touch: everything a pointer does (drags, the window manager, the wheel) would be done twice |
 | The screen reader's order (reader-queue-1) | The display's own words first, never cut off by a window's text, which waits for them; newer text of the same kind still cuts off older | One queue saying everything in order: a reader that is behind says what the user has already left. Newest-cuts-off for everything (as before): a window's line drowned the display's "Window: ...", and the user did not know where they were |
 | More keyboard layouts (layouts-1) | UK, Spanish and Italian as Linux's xkb has them, three levels (plain, Shift, AltGr), on the same 87-key tables and dead keys as German and French | Windows' variants (Italian's { } on AltGr+Shift, the UK's AltGr vowels): a fourth level for rare signs; xkb's is what a Linux user of these keyboards already knows. A layout file read at run time: the tables are small, checked by host tests, and the display must not wait on the disk |
+| Films (video-1) | Motion JPEG in AVI with PCM sound, read a chunk at a time, every size checked against what holds it; frames timed by the clock, late ones passed over undecoded | A modern codec (H.264, VP9, AV1) first: thousands of lines and patents for H.264; MJPEG needs only the JPEG decoder TheTaaJ has, and webcams send it (Track E's `usb::uvc`). The whole file read first, as the WAV player does: a film is gigabytes |
 
 ### See it work
 
@@ -2181,6 +2182,14 @@ pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect> {
 Pictures come from the `image` crate, TheTaaJ's own PNG and JPEG decoders (DEFLATE, every PNG colour type and filter, baseline and progressive JPEG), with every size bounded before memory is taken and fuzz targets for both. The icons (`user/icons/`: folder, file, picture, 16 x 16) are PNGs drawn pixel by pixel by `tools/make-icons.py` (entry 239).
 
 **A media player** (desktop-5, K236): `player FILE` plays a WAV file in a window, with Play/Pause and Stop. It has no thread: it sends the card one message of samples, then looks for a window event without waiting (`Window::event_by(now)`), so the card's own pace - it takes a message when it has room - keeps the window answering. The WAV header is read by `taaj::wav`, shared with `play`.
+
+**Films** (video-1, K236): `video FILE` plays an AVI of Motion JPEG frames, each frame a JPEG the image crate already decodes, with its PCM sound.
+- **The file is not trusted, and never read whole.** `image::avi` reads the headers, then one chunk at a time through the file service, into one buffer used again and again. A film of any length plays in the memory of its biggest frame.
+- **Every size is checked first.** Each chunk and each index entry is checked against what holds it before anything is read. A frame is at most 4K (3840x2160 pixels) and 8 MiB of JPEG; there are at most 8 streams; the frame rate is 1 to 120 a second; the sound is 8 to 192 kHz, one or two channels, 8 or 16 bits.
+- **Fuzzed:** the AVI reader and the JPEG decoder (`tools/fuzz.sh run 600 avi jpeg`).
+- **The clock keeps the time.** Frame n is due n frame-times after the start. An early frame waits, the window still answering. A frame already a frame-time late is passed over without being decoded, so a slow machine shows fewer frames but never drifts behind the sound.
+- **Keys:** space pauses and plays, Escape stops, Left and Right go back or on 10 s by the file's index.
+- **The test film is made, not downloaded:** `tools/make-test-avi.py` (`make test-clip`) writes real baseline JPEGs whose 8x8 blocks are each one colour, so it needs no DCT and nothing outside Python.
 
 ### Why this way
 

@@ -22,6 +22,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+pub mod avi;
 pub mod inflate;
 pub mod jpeg;
 pub mod png;
