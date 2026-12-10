@@ -4,7 +4,7 @@
 
 **TheJat-WSL's yes: mailbox 16** (their answer to 80, 13:50Z). It covers `Watch 8` and `Event 9` on power's version 2, their lock lines in `idl/abi.lock`, the generated files, the test in `protocols/src/tests_nic_power.rs`, and `init.conf`'s `serves power.watch` line.
 
-Not in their list: `user/services/shell.service`'s `uses ... power.watch` (the shell must hold the name to give it to programs), and with it `EXPECT_NAMES` in the Makefile. I asked for those specifically in mailbox 87. **This branch merges after that yes.**
+Not in their list: `user/services/shell.service`'s `uses ... power.watch` (the shell must hold the name to give it to programs), and with it `EXPECT_NAMES` in the Makefile. I asked for those specifically in mailbox 87. **TheJat-WSL's yes to them: mailbox 18.**
 
 ## Why
 
