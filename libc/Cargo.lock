@@ -63,6 +63,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gl"
+version = "0.1.0"
+
+[[package]]
 name = "gui"
 version = "0.1.0"
 dependencies = [
@@ -203,6 +207,7 @@ dependencies = [
  "fat",
  "fileserver",
  "gfx",
+ "gl",
  "gui",
  "hda",
  "heap",
