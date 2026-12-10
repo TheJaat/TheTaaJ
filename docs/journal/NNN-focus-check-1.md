@@ -97,3 +97,16 @@ A check that fails one run in a few costs a merge night a rerun each time.
 ## For the coordinator
 
 - No work item. K116's check made sound; the flake desktop-3, gl-2 and term-4 each met is fixed. The merge night can take this branch before any branch that runs gui-test.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- The cause was read from the code (`qemu-boot.sh`'s and `qmp-type.py`'s `see:`) and from the logs: term-4's `build/aarch64/gui.log`, desktop-3's journal bug 2 and gl-2's journal.
+- `bash -n` on qemu-boot.sh and gui-test.sh, and `py_compile` on qmp-type.py: clean.
+- `next:`'s look past an offset, checked by hand: `tail -c +$((mark + 1))` on a file that holds the text only before `mark` finds nothing; text appended after it is found.
+- **Boot tests: for the night** (the user's rule: tests run at night):
+  - `gui64-test` 5 times and `aarch64-gui-test` 5 times, on this branch's top;
+  - `edit64-test` and `aarch64-edit-test` once each (edit-test's three waits);
+  - `boot64-test` and `aarch64-test` once each (the Makefile's `TERMINAL_KEYS`, `serial-type.py`, `typed_line.py`);
+  - every run must pass. Any `qmp-type: never saw ... after the last key` or `qemu-boot: never saw ... after the last key` line in the logs is a wait that timed out, and is to be looked at even when the run passes.
