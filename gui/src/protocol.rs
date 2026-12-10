@@ -400,6 +400,7 @@ const INPUT_METHOD: u8 = 9;
 const COMMIT: u8 = 10;
 const CARET: u8 = 11;
 const MOTION: u8 = 12;
+const WALLPAPER: u8 = 13;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -467,6 +468,17 @@ pub enum Request<'a> {
     /// for xterm's any-motion mode (1003), a drawing program's hover.
     /// The moves are sent at most one a frame: the last.
     Motion(bool),
+    /// The desktop's picture (K231): `width` x `height` pixels in the
+    /// screen's format, in the memory object sent with it, stretched by
+    /// the server to cover the desk under the panel's band. 0 x 0: none,
+    /// the theme's background again. Each side 1 to SIZE_MAX, or both 0.
+    Wallpaper { width: u32, height: u32 },
+}
+
+/// A wallpaper's sides as `Request::Wallpaper` takes them: both 0 (none),
+/// or both 1 to SIZE_MAX.
+fn wallpaper_sides(width: u32, height: u32) -> bool {
+    (width, height) == (0, 0) || ((1..=SIZE_MAX).contains(&width) && (1..=SIZE_MAX).contains(&height))
 }
 
 impl<'a> Request<'a> {
@@ -540,6 +552,14 @@ impl<'a> Request<'a> {
                 writer.byte(MOTION)?;
                 writer.byte(u8::from(on))?;
             }
+            Request::Wallpaper { width, height } => {
+                if !wallpaper_sides(width, height) {
+                    return None;
+                }
+                writer.byte(WALLPAPER)?;
+                writer.bytes(&width.to_le_bytes())?;
+                writer.bytes(&height.to_le_bytes())?;
+            }
         }
         Some(writer.length)
     }
@@ -569,6 +589,11 @@ impl<'a> Request<'a> {
                 Some(Request::Caret { x: field(0), y: field(1), height: field(2) })
             }
             (MOTION, 1) if rest[0] <= 1 => Some(Request::Motion(rest[0] == 1)),
+            (WALLPAPER, 8) => {
+                let width = u32::from_le_bytes(rest[0..4].try_into().ok()?);
+                let height = u32::from_le_bytes(rest[4..8].try_into().ok()?);
+                wallpaper_sides(width, height).then_some(Request::Wallpaper { width, height })
+            }
             _ => None,
         }
     }
@@ -731,13 +756,20 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false)] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
         // Motion is 0 or 1, nothing else.
         assert_eq!(Request::decode(&[MOTION, 2]), None);
         assert_eq!(Request::decode(&[MOTION]), None);
+        // A wallpaper is both sides or neither, each at most SIZE_MAX.
+        assert_eq!(Request::Wallpaper { width: 0, height: 10 }.encode(&mut out), None);
+        assert_eq!(Request::Wallpaper { width: SIZE_MAX + 1, height: 10 }.encode(&mut out), None);
+        let mut bytes = [WALLPAPER, 0, 0, 0, 0, 5, 0, 0, 0];
+        assert_eq!(Request::decode(&bytes), None);
+        bytes[1] = 7;
+        assert_eq!(Request::decode(&bytes), Some(Request::Wallpaper { width: 7, height: 5 }));
         assert_eq!(Request::Damage(Rect::new(-1, 0, 5, 5)).encode(&mut out), None);
         assert_eq!(Request::Damage(Rect::new(0, 0, SIZE_MAX + 1, 5)).encode(&mut out), None);
         assert_eq!(Request::Damage(Rect::new(0, 0, u32::MAX, 5)).encode(&mut out), None);

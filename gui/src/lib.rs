@@ -39,6 +39,7 @@ pub mod terminal;
 pub mod text;
 pub mod toolkit;
 pub mod trusted;
+pub mod wallpaper;
 pub mod widgets;
 pub mod wm;
 pub mod clock;

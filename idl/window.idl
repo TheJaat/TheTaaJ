@@ -56,6 +56,12 @@ request Caret 11
 request Motion 12
     on: u8
 
+# Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither.
+request Wallpaper 13
+    width: u32
+    height: u32
+    handle memory
+
 # Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
 reply Open
     kind: u8

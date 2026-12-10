@@ -1,7 +1,8 @@
 //! view FILE - a picture in a window (K121): a PNG or a JPEG (`image`,
 //! K122), made as small as fits the screen, its proportions kept; `+`
 //! shows it at its own size, the arrows move round it, `-` fits it again.
-//! Given the files to read, not to change.
+//! `w` makes it the desktop's picture (K231), made no bigger than
+//! `WALL_MOST` first. Given the files to read, not to change.
 
 #![no_std]
 #![no_main]
@@ -23,6 +24,10 @@ taaj::program!(main);
 /// The biggest window it opens, and the smallest.
 const MOST: (u32, u32) = (800, 560);
 const LEAST: (u32, u32) = (200, 120);
+/// The biggest wallpaper it gives: a screen's worth, so that a camera's
+/// 24-megapixel picture costs a 9 MB memory object, not 96 MB. The
+/// display stretches it to cover a bigger desk.
+const WALL_MOST: (u32, u32) = (1920, 1200);
 /// The biggest file it reads.
 const FILE_MAX: u64 = 16 << 20;
 
@@ -66,6 +71,13 @@ fn draw(app: &mut App, picture: &Picture, left: u32, top: u32) {
         }
     }
     app.window.damage(bounds);
+}
+
+/// `picture` in the screen's pixels, its transparent parts over black:
+/// the wallpaper's, which has nothing under it.
+fn wallpaper_pixels(picture: &Picture, format: &gfx::Format) -> Vec<u32> {
+    let black = format.pixel(0, 0, 0);
+    picture.pixels.iter().map(|&[r, g, b, a]| format.mix(black, format.pixel(r, g, b), a)).collect()
 }
 
 fn main() -> i64 {
@@ -118,6 +130,15 @@ fn main() -> i64 {
                         _ => *top = (*top + step).min(max_top),
                     }
                 }
+            }
+            AppEvent::Key(Key::Char('w')) => {
+                let wall = picture.fitted(WALL_MOST.0, WALL_MOST.1);
+                let pixels = wallpaper_pixels(&wall, &app.format);
+                match app.window.wallpaper(Some((wall.width, wall.height, &pixels))) {
+                    Ok(()) => log!("{name}: the wallpaper, at {}x{}", wall.width, wall.height),
+                    Err(error) => log!("{name}: not the wallpaper: {error:?}"),
+                }
+                app.say("the wallpaper");
             }
             AppEvent::Close | AppEvent::Escape | AppEvent::Key(Key::Char('q')) => {
                 log!("closed");

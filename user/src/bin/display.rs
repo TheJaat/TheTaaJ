@@ -398,6 +398,28 @@ struct Backdrop {
     contrast: bool,
     /// The light theme (K231): a pale gradient. High contrast wins.
     light: bool,
+    /// The desk's width: the wallpaper covers it, band to foot.
+    width: u32,
+    /// The desktop's picture (K231), if a program gave one. High
+    /// contrast wins over it: the plain black desk stays.
+    wall: Option<Wall>,
+}
+
+/// A wallpaper: the giving program's pixels, in a sealed memory object
+/// (`Window::wallpaper`), mapped read-only - drawn from in place, not
+/// copied, so it costs the display no memory of its own.
+struct Wall {
+    memory: Handle,
+    pixels: *const u32,
+    width: u32,
+    height: u32,
+}
+
+impl Drop for Wall {
+    fn drop(&mut self) {
+        let _ = taaj::memory_unmap(self.pixels.cast_mut().cast());
+        let _ = taaj::close(self.memory);
+    }
 }
 
 impl Backdrop {
@@ -418,8 +440,30 @@ impl Backdrop {
     /// Draws the part of the desktop inside `area` (screen coordinates)
     /// on `region`, whose (0, 0) is `area`'s corner.
     fn draw(&self, region: &mut Surface, area: Rect) {
+        // The wallpaper from the band's end down; the band, and all of it
+        // in high contrast, as ever.
+        let desk = (self.width, self.height.saturating_sub(self.band_end));
+        let wall = self.wall.as_ref().filter(|_| !self.contrast).and_then(|wall| Some((wall, gui::wallpaper::cover((wall.width, wall.height), desk)?)));
+        // Each column's picture column, worked out once, not each row.
+        let columns: Vec<usize> = match wall {
+            Some((_, (sx, _, sw, _))) if area.y as u32 + area.height > self.band_end => (0..area.width).map(|column| gui::wallpaper::source(area.x as u32 + column, desk.0, (sx, sw)) as usize).collect(),
+            _ => Vec::new(),
+        };
         for row in 0..area.height {
-            region.fill(Rect::new(0, row as i32, area.width, 1), self.colour(area.y as u32 + row));
+            let y = area.y as u32 + row;
+            match wall {
+                Some((wall, (_, sy, _, sh))) if y >= self.band_end => {
+                    let from = gui::wallpaper::source(y - self.band_end, desk.1, (sy, sh)) as usize * wall.width as usize;
+                    for (column, &x) in columns.iter().enumerate() {
+                        // SAFETY: `cover` and `source` keep (x, y) inside
+                        // the picture, whose memory was checked to hold
+                        // width x height pixels when it was taken.
+                        let pixel = unsafe { *wall.pixels.add(from + x) };
+                        region.put(column as i32, row as i32, pixel);
+                    }
+                }
+                _ => region.fill(Rect::new(0, row as i32, area.width, 1), self.colour(y)),
+            }
         }
         if (area.y as u32) < self.band_end {
             region.text(self.title_x - area.x, self.title_y - area.y, b"TheTaaJ", self.title_scale, self.navy);
@@ -1313,6 +1357,7 @@ impl Server {
         self.back = back;
         self.desktop.set_screen(desk_width, desk_height);
         self.backdrop.height = desk_height;
+        self.backdrop.width = desk_width;
         self.backdrop.band_end = gui::terminal::band_end(desk_height);
         mouse.x = mouse.x.clamp(0, desk_width as i32 - 1);
         mouse.y = mouse.y.clamp(0, desk_height as i32 - 1);
@@ -1662,6 +1707,10 @@ impl Server {
                 self.resized(slot, width, height, handles);
                 return true;
             }
+            Some(Request::Wallpaper { width, height }) => {
+                self.set_wallpaper(id, width, height, handles);
+                return true;
+            }
             _ => {}
         }
         for &handle in handles {
@@ -1682,7 +1731,7 @@ impl Server {
                     self.key_times.wrote(count);
                 }
             }
-            Some(Request::Copied(_) | Request::Resized { .. }) => {} // above
+            Some(Request::Copied(_) | Request::Resized { .. } | Request::Wallpaper { .. }) => {} // above
             // An input method's window (K234): one at a time.
             Some(Request::InputMethod) => match self.ime.filter(|&ime| ime != id && self.client(ime).is_some()) {
                 Some(other) => println!("[display] window {id} wants to be the input method: window {other} is"),
@@ -1814,6 +1863,41 @@ impl Server {
         self.apply(response);
         // Its new pixels, kept in place of the old (K204).
         self.keep_window(id);
+    }
+
+    /// A program's picture for the desktop (K231), or with 0 x 0 none:
+    /// the theme's background again. Any window may set it - it is drawn
+    /// under every window and the panel's band, and the system's own
+    /// screen (K125) and the lock draw over it, so it can't pose as them.
+    /// A picture that can't be used leaves the old one.
+    fn set_wallpaper(&mut self, id: Id, width: u32, height: u32, handles: &[Handle]) {
+        let memory = match *handles {
+            [memory] => memory,
+            _ => {
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                println!("[display] window {id}: a wallpaper without its pixels, refused");
+                return;
+            }
+        };
+        if (width, height) == (0, 0) {
+            let _ = taaj::close(memory);
+            self.backdrop.wall = None;
+            println!("[display] wallpaper: none, from window {id}");
+        } else {
+            let big_enough = taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4);
+            let Some(pixels) = big_enough.then(|| taaj::memory_map(memory, false).ok()).flatten() else {
+                let _ = taaj::close(memory);
+                println!("[display] window {id}: its wallpaper's pixels cannot be used");
+                return;
+            };
+            // The old one unmapped and closed (Wall's drop).
+            self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height });
+            println!("[display] wallpaper {width}x{height}, from window {id}");
+        }
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
     }
 
     /// Leaves a program's window in the hold (K204), in place of what was
@@ -2500,6 +2584,8 @@ fn main() -> i64 {
         format,
         contrast: false,
         light: false,
+        width,
+        wall: None,
     };
 
     // Where the terminal's window goes: worked out from the screen's

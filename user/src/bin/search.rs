@@ -91,8 +91,14 @@ macro_rules! log {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Found {
     Setting(usize),
+    /// "wallpaper none": the desktop's picture taken away (K231) - not a
+    /// `Request::Setting`, so not in SETTINGS.
+    NoWallpaper,
     File(usize),
 }
+
+/// The words for taking the wallpaper away (`view`'s `w` gives one).
+const NO_WALLPAPER: &str = "wallpaper none";
 
 struct Search {
     app: App,
@@ -127,8 +133,9 @@ impl Search {
         let query = self.query();
         self.found.clear();
         if !query.is_empty() {
-            let labels: Vec<&str> = SETTINGS.iter().map(|(label, ..)| *label).collect();
-            self.found.extend(ranked(&labels, query.as_bytes()).into_iter().map(Found::Setting));
+            let mut labels: Vec<&str> = SETTINGS.iter().map(|(label, ..)| *label).collect();
+            labels.push(NO_WALLPAPER);
+            self.found.extend(ranked(&labels, query.as_bytes()).into_iter().map(|n| if n == SETTINGS.len() { Found::NoWallpaper } else { Found::Setting(n) }));
             self.found.extend(ranked(&self.names, query.as_bytes()).into_iter().map(Found::File));
         }
         let total = self.found.len();
@@ -160,6 +167,7 @@ impl Search {
     fn label(&self, found: Found) -> String {
         match found {
             Found::Setting(n) => alloc::format!("setting: {}", SETTINGS[n].0),
+            Found::NoWallpaper => alloc::format!("setting: {NO_WALLPAPER}"),
             Found::File(n) => {
                 let (path, dir) = &self.disk[n];
                 if *dir { alloc::format!("{path}/") } else { path.clone() }
@@ -176,6 +184,12 @@ impl Search {
                 self.app.window.setting(kind, value);
                 log!("setting: {label}");
                 self.app.say(label);
+                false
+            }
+            Found::NoWallpaper => {
+                let done = self.app.window.wallpaper(None);
+                log!("setting: {NO_WALLPAPER}{}", if done.is_ok() { "" } else { " - not sent" });
+                self.app.say(NO_WALLPAPER);
                 false
             }
             Found::File(n) => {

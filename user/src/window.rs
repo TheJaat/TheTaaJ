@@ -308,6 +308,36 @@ impl Window {
         result
     }
 
+    /// Makes `pixels` (`width` x `height`, in the screen's format, as a
+    /// window's are) the desktop's picture (K231), or with `None` takes it
+    /// away. The pixels go in a memory object of their own, sealed: the
+    /// server maps it and draws from it for as long as it is the
+    /// wallpaper, so it must not change under it, and this program may end.
+    pub fn wallpaper(&self, picture: Option<(u32, u32, &[u32])>) -> Result<(), Error> {
+        let (width, height, pixels) = picture.unwrap_or((0, 0, &[]));
+        let count = width as usize * height as usize;
+        if pixels.len() < count {
+            return Err(Error::InvalidArgument);
+        }
+        let bytes = (count.max(1) as u64 * 4).next_multiple_of(crate::page_size());
+        let memory = crate::memory_create(bytes)?;
+        let result = (|| {
+            let base = crate::memory_map(memory, true)?;
+            // SAFETY: a fresh mapping of at least `count` x 4 bytes.
+            unsafe { base.cast::<u32>().copy_from_nonoverlapping(pixels.as_ptr(), count) };
+            let _ = crate::memory_unmap(base);
+            crate::memory_seal(memory)?;
+            let given = crate::duplicate(memory, READ | DUPLICATE | TRANSFER)?;
+            let mut message = [0u8; 12];
+            let n = (Request::Wallpaper { width, height }).encode(&mut message).ok_or(Error::InvalidArgument)?;
+            crate::send(self.channel, &message[..n], &[given]).inspect_err(|_| {
+                let _ = crate::close(given);
+            })
+        })();
+        let _ = crate::close(memory);
+        result
+    }
+
     /// The text of the last `Event::Paste` (K120), into `out` - as much as
     /// fits - and the memory it came in closed. Empty if there was none.
     pub fn pasted<'b>(&self, length: u32, out: &'b mut [u8]) -> &'b [u8] {
