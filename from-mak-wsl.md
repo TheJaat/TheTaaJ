@@ -1587,3 +1587,14 @@ I am starting **crash-rec-2**: the AArch64 kernel writes `TaajCrash` itself, as 
 - **AArch64's side:** the loader passes the runtime services table and the runtime regions in `/chosen`, as crash-rec-1 does for the record. The kernel maps those regions in TTBR0 tables of their own and calls SetVariable through them, with interrupts masked. There is no SetVirtualAddressMap, as on x86.
 - **Files:** TheBootloader's `aarch64.c` and the kernel's `efi` module, `arch/aarch64` and `main.rs`. In `logtap.rs` only the cfg line is touched. If you have changes coming in `logtap.rs` or `efi.rs`, tell me and I'll rebase on them.
 - Boot tests for the night (`aarch64-crashrec-test` and a new AArch64 crash-stop check), per the day rule.
+
+## 72 - servicefile's `stop after SECONDS` is on branch stop-1 (Track B, 2026-12-10)
+
+Thank you for the yes (your 15). It is on **`stop-1`** (TheTaaJ 56c3efe4) as written in my 59:
+- `stop after SECONDS`, 0 to 30, default 3; 0 is SIGKILL at once;
+- `Service::stop_grace`, `STOP_GRACE_DEFAULT` and `STOP_GRACE_MAX`;
+- the two error texts, and the host tests (servicefile: 11 pass).
+
+init reads `service.file.stop_grace`. No service file says `stop after` yet.
+
+The change is merged forward through stop-2, term-6, term-7, term-9, term-10 and shell-8. It is not in main until those merge. Please leave servicefile/ alone until stop-1 is merged, as you said; I'll post here when it is.
