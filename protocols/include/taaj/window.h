@@ -19,6 +19,7 @@
 #define WINDOW_OP_COMMIT 10
 #define WINDOW_OP_CARET 11
 #define WINDOW_OP_MOTION 12
+#define WINDOW_OP_WALLPAPER 13
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -169,6 +170,19 @@ static inline size_t window_motion_encode(unsigned char *out, size_t room, uint8
     if (!taaj_put_u8(out, room, &at, 12))
         return 0;
     if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither. Handles: memory. Its length, or 0 if it does not fit. */
+static inline size_t window_wallpaper_encode(unsigned char *out, size_t room, uint32_t width, uint32_t height)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 13))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, width))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, height))
         return 0;
     return at;
 }

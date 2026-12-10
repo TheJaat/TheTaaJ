@@ -134,6 +134,18 @@ Program to server: `on` 1 - send this window every move of the pointer over its 
 | 0 | (what it is) | u8 = 12 |
 | 1 | on | u8 |
 
+## Wallpaper (request 13)
+
+Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 13 |
+| 1 | width | u32 |
+| 5 | height | u32 |
+
+Handles, in order: memory.
+
 ## Open (a reply)
 
 Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
