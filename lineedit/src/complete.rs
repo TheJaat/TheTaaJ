@@ -236,10 +236,48 @@ fn ends_command(c: char) -> bool {
     matches!(c, ';' | '|' | '&' | '(')
 }
 
+/// `before` as `context` reads it (shell-11): quotes and escapes taken
+/// out, and what they kept from the language - blanks, operators, `=`,
+/// `<`, `>`, and `$` inside '...' - made a plain letter, so that `cd 'my
+/// d` is one argument and `'a;b'` ends no command. A `$` in "..." is
+/// still a variable's.
+fn unquoted(before: &str) -> String {
+    let mut out = String::new();
+    let mut open: Option<char> = None;
+    let mut escaped = false;
+    for c in before.chars() {
+        let kept = if escaped {
+            escaped = false;
+            true
+        } else {
+            match (open, c) {
+                (None, '\\') | (Some('"'), '\\') => {
+                    escaped = true;
+                    continue;
+                }
+                (None, '\'' | '"') => {
+                    open = Some(c);
+                    continue;
+                }
+                (Some(q), c) if c == q => {
+                    open = None;
+                    continue;
+                }
+                (None, _) => false,
+                (Some(q), c) => !(q == '"' && c == '$'),
+            }
+        };
+        let acts = c.is_whitespace() || ends_command(c) || matches!(c, '<' | '>' | '=' | '$' | ')');
+        out.push(if kept && acts { 'x' } else { c });
+    }
+    out
+}
+
 /// The context of the word that ends at the end of `before` - the line
 /// up to the cursor. Quotes are not looked at, as `Editor::word` does
 /// not (a word with a quote in it is completed as typed).
 pub fn context(before: &str) -> Context {
+    let before = &unquoted(before);
     // The current command: after the last character that ends one.
     let command = before.rsplit(ends_command).next().unwrap_or("");
     let word_start = command.rfind(|c: char| c == ' ' || c == '\t' || c == '<' || c == '>').map_or(0, |at| at + 1);
@@ -401,6 +439,19 @@ mod tests {
         assert_eq!(context("ls >n"), Context::File);
         assert_eq!(context("cat < notes.txt "), Context::Argument { program: "cat".into(), position: 1, first: None }, "a redirection and its file are not counted");
         assert_eq!(context("service 2>err list n"), Context::Argument { program: "service".into(), position: 2, first: Some("list".into()) });
+    }
+
+    #[test]
+    fn the_context_reads_quotes() {
+        // shell-11: a quoted blank or operator is the word's.
+        assert_eq!(context("cd 'my d"), Context::Argument { program: "cd".into(), position: 1, first: None });
+        assert_eq!(context("echo 'a;b"), Context::Argument { program: "echo".into(), position: 1, first: None });
+        assert_eq!(context("echo 'a b' \"c d\" e\\ f "), Context::Argument { program: "echo".into(), position: 4, first: Some("axb".into()) });
+        assert_eq!(context("'ls"), Context::Command);
+        assert_eq!(context("'pkg' add "), Context::Argument { program: "pkg".into(), position: 2, first: Some("add".into()) });
+        assert_eq!(context("echo \"$HO"), Context::Variable, "a $ in \"...\" is a variable's");
+        assert_eq!(context("echo '$HO"), Context::Argument { program: "echo".into(), position: 1, first: None }, "in '...' it is not");
+        assert_eq!(context("cat '<' "), Context::Argument { program: "cat".into(), position: 2, first: Some("x".into()) }, "a quoted < is no redirection");
     }
 
     #[test]

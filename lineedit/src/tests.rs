@@ -356,6 +356,82 @@ fn tab_lists_options_with_what_they_do() {
     assert!(!out.contains(&0x1b), "{out:?}");
 }
 
+/// What the host's sh makes of `words` (shell-11): each word printed on
+/// a line of its own, run with nothing in the environment to expand.
+fn sh_words(words: &str) -> String {
+    let dir = std::env::temp_dir().join(alloc::format!("lineedit-tab-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let out = std::process::Command::new("sh").arg("-c").arg(alloc::format!("printf '%s|' {words}")).current_dir(&dir).env_clear().output().expect("the host's sh");
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "something ran: {words}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn a_name_tab_puts_in_is_inert_whatever_it_holds() {
+    // shell-11: each name completed after `cat ` + what was typed, the
+    // line then read by the host's sh: it must give the name, whole, and
+    // run nothing (sh_words checks its directory is still empty).
+    let names = ["$(rm x)", "a'b", "a\"b", "`touch y`", "a;touch z", "a b", "*", "a\\b", "#c", "~d", "x=1", "a&b|c>d"];
+    for name in names {
+        // The name's first character typed by hand too - when it is a
+        // plain one: a `$` or a backquote typed by the user is theirs.
+        let first = &name[..1];
+        let by_hand = if first.chars().all(|c| c.is_alphanumeric()) { first } else { "" };
+        for typed in ["", "'", "\"", by_hand] {
+            let mut t = Typing::new(200);
+            t.keys(b"cat ");
+            t.keys_with(typed.as_bytes(), &[]);
+            t.keys_with(b"\t", &[name]);
+            let line = t.line();
+            assert!(line.ends_with(' '), "{typed:?} {name:?}: completed whole: {line:?}");
+            assert_eq!(sh_words(&line[4..]), alloc::format!("{name}|"), "{typed:?} then Tab on {name:?} gave {line:?}");
+        }
+    }
+    // Inside '...', a ' closes, is escaped and reopens.
+    let mut t = Typing::new(80);
+    t.keys_with(b"cat 'x\t", &["x'y"]);
+    assert_eq!(t.line(), "cat 'x'\\''y' ");
+    // Inside "...", $ ` " \ escaped.
+    let mut t = Typing::new(80);
+    t.keys_with(b"cat \"a\t", &["a$b`c\"d\\e"]);
+    assert_eq!(t.line(), "cat \"a\\$b\\`c\\\"d\\\\e\" ");
+    // Nothing special: as it is, as before.
+    let mut t = Typing::new(80);
+    t.keys_with(b"cat no\t", &["notes.txt"]);
+    assert_eq!(t.line(), "cat notes.txt ");
+    // A quoted word is completed from what it means: 'my fi is my fi.
+    let mut t = Typing::new(80);
+    t.keys_with(b"cat 'my fi\t", &["my file", "other"]);
+    assert_eq!(t.line(), "cat 'my file' ");
+    // A part common to several: put in quoted, closed; Tab again goes on.
+    let mut t = Typing::new(80);
+    t.keys_with(b"cat my\t", &["my file one", "my file two"]);
+    assert_eq!(t.line(), "cat my' file '");
+    t.keys_with(b"o\t", &["my file one", "my file two"]);
+    assert_eq!(t.line(), "cat my' file 'one ");
+    // A variable from the shell's names: its braces as they are.
+    let mut t = Typing::new(80);
+    t.keys_with(b"echo \"$HO\t", &["$HOME"]);
+    assert_eq!(t.line(), "echo \"$HOME\" ");
+    let mut t = Typing::new(80);
+    t.keys_with(b"echo ${P\t", &["${PS1}"]);
+    assert_eq!(t.line(), "echo ${PS1} ");
+}
+
+#[test]
+fn a_name_with_a_control_character_is_never_completed() {
+    // shell-11: refused, not shown escaped - no quoting makes a newline in
+    // a typed line safe, and an escape would act on the terminal. The
+    // shell logs how many were left out.
+    let mut t = Typing::new(80);
+    t.keys_with(b"cat x\t", &["x\ny"]);
+    assert_eq!(t.line(), "cat x", "nothing put in");
+    t.keys_with(b"\t\t", &["x\x1b[2Jy", "x\ny"]);
+    assert_eq!(t.listed, 0, "nor listed");
+    t.keys_with(b"\t", &["x\x1b[2Jy", "xz"]);
+    assert_eq!(t.line(), "cat xz ", "the other one completed");
+}
+
 #[test]
 fn the_word_for_tab_and_whether_it_names_a_command() {
     let word = |typed: &[u8]| {

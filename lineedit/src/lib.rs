@@ -596,6 +596,76 @@ fn scan_word(line: &[char], at: &mut usize) -> Word {
     word
 }
 
+/// Whether `text` holds a control character (a newline, an escape):
+/// such a name is never completed (shell-11).
+fn has_control(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+/// What the language acts on outside quotes (shell-11): blanks,
+/// operators, quotes and escapes, expansions, globs, and `=` (an
+/// assignment, at a command's place). `#` and `~` only at a word's start.
+fn special(c: char, at_start: bool) -> bool {
+    " \t'\"\\;|&<>()$`*?[]=".contains(c) || (at_start && (c == '#' || c == '~'))
+}
+
+/// `added` - the rest of a name Tab completes - made inert where it goes
+/// (shell-11): inside '...' a `'` closes, is escaped and reopens (`'\''`);
+/// inside "..." `$`, backquote, `"` and `\` are escaped; outside quotes,
+/// anything special puts it in '...' (`'\''` for a `'` in it), which
+/// nothing in the language looks into. `start`: it starts the word.
+/// `variable`: a `$NAME` Tab offered from the shell's own names, put in
+/// as it is (its `{` and `}` are the expansion's). `whole`: the last of
+/// the name, so an open quote is closed after it.
+fn quote_for(added: &[char], open: Option<char>, start: bool, variable: bool, whole: bool) -> Vec<char> {
+    let mut out = Vec::new();
+    if variable && added.iter().all(|&c| c.is_ascii_alphanumeric() || c == '_' || c == '{' || c == '}') {
+        out.extend_from_slice(added);
+        if let (Some(q), true) = (open, whole) {
+            out.push(q);
+        }
+        return out;
+    }
+    match open {
+        Some('\'') => {
+            for &c in added {
+                if c == '\'' {
+                    out.extend_from_slice(&['\'', '\\', '\'', '\'']);
+                } else {
+                    out.push(c);
+                }
+            }
+            if whole {
+                out.push('\'');
+            }
+        }
+        Some(_) => {
+            for &c in added {
+                if matches!(c, '$' | '`' | '"' | '\\') {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            if whole {
+                out.push('"');
+            }
+        }
+        None if added.iter().enumerate().any(|(n, &c)| special(c, start && n == 0)) => {
+            out.push('\'');
+            for &c in added {
+                if c == '\'' {
+                    out.extend_from_slice(&['\'', '\\', '\'', '\'']);
+                } else {
+                    out.push(c);
+                }
+            }
+            out.push('\'');
+        }
+        None => out.extend_from_slice(added),
+    }
+    out
+}
+
 /// A word's quoted parts in `STRING`, an open quote's mark `OPEN_QUOTE`.
 fn mark_strings(styles: &mut [u8], word: &Word) {
     for &(start, end) in &word.strings {
@@ -1173,6 +1243,32 @@ impl Editor {
         self.line[..self.cursor].iter().collect()
     }
 
+    /// The word the cursor ends, as the language reads it (shell-11):
+    /// its text without quotes or escapes, and the quote open at the
+    /// cursor (`'` or `"`), if one is. Blanks and operators inside quotes
+    /// are the word's.
+    pub fn word_value(&self) -> (String, Option<char>) {
+        let mut value = String::new();
+        let mut open = None;
+        let mut escaped = false;
+        for &c in &self.line[..self.cursor] {
+            if escaped {
+                value.push(c);
+                escaped = false;
+                continue;
+            }
+            match (open, c) {
+                (None, '\\') => escaped = true,
+                (None, '\'' | '"') => open = Some(c),
+                (None, c) if separates(c) => value.clear(),
+                (Some('"'), '\\') => escaped = true,
+                (Some(q), c) if c == q => open = None,
+                (_, c) => value.push(c),
+            }
+        }
+        (value, open)
+    }
+
     pub fn word(&self) -> (String, bool) {
         let mut start = self.cursor;
         while start > 0 && !separates(self.line[start - 1]) {
@@ -1196,17 +1292,27 @@ impl Editor {
     /// descriptions): a list with any of these in it is one word a row,
     /// its note after it, cut to the screen's width, as fish and zsh
     /// show options; without, the words in rows as before.
+    ///
+    /// The word is read as the language reads it (shell-11, `word_value`):
+    /// `'my fi` is `my fi`. What is added is made inert whatever it holds
+    /// (`quote_for`): inside '...' and "..." as those quotes need, outside
+    /// them in '...' if it holds anything the language would act on. A
+    /// name with a control character (a newline among them) is never put
+    /// in the line nor shown in the list: no quoting makes a newline in a
+    /// typed line safe, and an escape would act on the terminal.
     pub fn complete_noted(&mut self, words: &[String], notes: &[(String, String)], out: &mut Vec<u8>) -> bool {
-        let (word, _) = self.word();
+        let (word, open) = self.word_value();
         let typed = word.chars().count();
-        let words: Vec<Vec<char>> = words.iter().filter(|w| w.starts_with(word.as_str())).map(|w| w.chars().collect()).collect();
+        let words: Vec<Vec<char>> = words.iter().filter(|w| w.starts_with(word.as_str()) && !has_control(w)).map(|w| w.chars().collect()).collect();
         let Some(first) = words.first() else { return false };
         let mut common = first.len();
         for other in &words[1..] {
             common = common.min(first.iter().zip(other).take_while(|(a, b)| a == b).count());
         }
-        let mut adding: Vec<char> = first[typed.min(common)..common].to_vec();
-        if words.len() == 1 && first.last() != Some(&'/') {
+        let raw: Vec<char> = first[typed.min(common)..common].to_vec();
+        let whole = words.len() == 1 && first.last() != Some(&'/');
+        let mut adding = quote_for(&raw, open, typed == 0, word.starts_with('$'), whole);
+        if whole {
             adding.push(' ');
         }
         if !adding.is_empty() {

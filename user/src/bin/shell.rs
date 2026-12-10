@@ -3954,12 +3954,22 @@ fn main() -> i64 {
                     match step {
                         lineedit::Step::Going => {}
                         lineedit::Step::Complete => {
-                            let (word, _) = shell.editor.borrow().word();
+                            // The word as the language reads it (shell-11):
+                            // `'my fi` is `my fi`.
+                            let (word, _) = shell.editor.borrow().word_value();
                             let before = shell.editor.borrow().before_cursor();
                             let context = lineedit::complete::context(&before);
                             // With what each option does, where its
                             // description says (shell-9).
                             let (words, notes) = lineedit::complete::candidates_noted(&context, &word, &mut Completing { shell: &shell, language: &mut language });
+                            // A name with a control character is never
+                            // completed (the editor leaves it out): said
+                            // here, so a file that cannot be reached by
+                            // Tab is not a mystery.
+                            let hidden = words.iter().filter(|w| w.chars().any(char::is_control)).count();
+                            if hidden > 0 {
+                                println!("[shell] Tab: {hidden} names with a control character left out (a newline or an escape cannot be typed safely)");
+                            }
                             let mut out = Vec::new();
                             let listed = shell.editor.borrow_mut().complete_noted(&words, &notes, &mut out);
                             shell.screen_only(&out);
