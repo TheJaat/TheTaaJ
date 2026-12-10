@@ -32,6 +32,7 @@ pub mod animation;
 pub mod calc;
 pub mod desktop;
 pub mod drag;
+pub mod gesture;
 pub mod glyphs;
 pub mod launcher;
 pub mod protocol;

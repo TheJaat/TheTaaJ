@@ -1421,6 +1421,7 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | Window animations (desktop-18) | Drawing only, from the clock: each frame shows the moment it is drawn at, 150 ms in all, frames skipped when the display is busy; off with reduce motion or high contrast | Moving the window step by step: it would take clicks at places it is only passing through, and a busy display would fall behind. Longer or bouncing animations: they hold the eye, and some people are made unwell by motion |
 | Korean input (ime-3) | The two-set layout, the syllable being typed composed and each finished one committed at once, worked out from the keys each time | A dictionary (hanja): rare in today's Korean, a later step. Composing a whole word before committing, as pinyin does: Korean is written syllable by syllable, and text that appears only at the space feels slow. Keeping the syllable built as state: worked out from the keys, Backspace takes back exactly the last jamo with no state to undo |
 | Japanese input (ime-4) | Romaji to kana by a table and the n and doubled-consonant rules, the kana committed (hiragana, or katakana by F7 or Ctrl+K) | Kanji now: a dictionary of readings to kanji is large (SKK's or Mozc's), a later step. Kana keys (the JIS kana layout): few type on it, and it needs a Japanese keyboard's extra keys |
+| Touchscreens (touch-1) | The drivers say only where fingers are (one frame form for every touchscreen); the display reads gestures from them in one place and makes pointer reports, taken as a mouse's | Gestures in each driver: virtio's and USB's touchscreens would behave differently, and the thresholds would be in two places. A pointer path of its own for touch: everything a pointer does (drags, the window manager, the wheel) would be done twice |
 
 ### See it work
 
@@ -2610,6 +2611,43 @@ The fourth method (ime-4) is Japanese kana typed in romaji: `ime kana &` (or `im
 ### Read more
 
 - [NNN Input methods: Chinese typed as pinyin](../docs/journal/NNN-ime-1.md)
+
+## Touchscreens
+
+### The idea
+
+A touchscreen says where fingers are, not what they mean. A tap is a click, a finger dragged is a drag, a finger held still asks for the context menu, two fingers scroll. Something has to read the fingers' paths and decide which of these they are: that is reading **gestures**.
+
+### An analogy
+
+A conductor's baton: the orchestra does not play the baton's position, but what its movement means - a beat, a pause, louder.
+
+### How TheTaaJ does it
+
+- **One form for every touchscreen** (`abi::display::Touch`, display message 26): every finger down now, as a frame - its number and where it is, on the absolute pointer's 0 to 0x7FFF. A finger missing from the next frame has lifted; an empty frame ends the touch. virtio's multitouch events (Linux's protocol B) become these frames in `input::touch`; a USB touchscreen's reports will too.
+- **The gestures, in one place** (`gui::gesture`, host-tested on recorded finger sequences):
+  - one finger moves the pointer; a tap is a left click where it touched;
+  - a finger moved more than 12 pixels drags, the button down where it touched;
+  - a finger held still 600 ms is a right click;
+  - two fingers scroll, a wheel click each 40 pixels, the content following the fingers.
+
+  The thresholds are one `Thresholds` value.
+- **No second pointer path:** the gestures make pointer reports, and the display takes them as it takes a mouse's. Drags, the window manager and the wheel work by touch with nothing added.
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where gestures are read | The display, once | Each driver: two touchscreens would behave differently |
+| What a long press is | A right click, after 600 ms held within the slop | Nothing: a touchscreen would have no context menu |
+
+### See it work
+
+Once the drivers send frames (Track E's part of K232): QEMU's `-device virtio-multitouch-pci`, a tap on a button, and the log's `[display] left button at`.
+
+### Read more
+
+- [NNN touch-1: a touchscreen's gestures](../docs/journal/NNN-touch-1.md)
 
 ## Measuring the desktop
 

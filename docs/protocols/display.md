@@ -217,6 +217,15 @@ Reduce motion (K231): 1 the windows' animations off, 0 on again. High contrast t
 | 0 | (what it is) | u8 = 24 |
 | 1 | on | u8 |
 
+## Touch (request 26)
+
+From a touchscreen's driver (K232): every finger on the screen now, five bytes each - its number (the same while it is down), x and y as u16 on 0 to 0x7FFF - at most TOUCH_MAX (10); none, the touch has ended. What the fingers mean is the display's (gui::gesture).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 26 |
+| 1 | contacts | bytes |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

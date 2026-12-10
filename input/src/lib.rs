@@ -30,6 +30,7 @@ pub mod kana;
 pub mod keyboard;
 pub mod pointer;
 pub mod serial;
+pub mod touch;
 pub mod usb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
