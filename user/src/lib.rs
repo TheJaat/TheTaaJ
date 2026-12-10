@@ -789,9 +789,10 @@ pub fn prepare_exec(launcher: Handle, image: Handle, name: &str, handles: &[(Han
 
 /// Becomes the prepared process (J57, PROCESS_EXEC): returns only if
 /// refused, the prepared process given up - `prepared` is gone either
-/// way. `blocked` is the signal mask the new program starts with.
-pub fn process_exec(prepared: Handle, blocked: u64) -> Error {
-    match abi::decode(syscall(call::PROCESS_EXEC, prepared, blocked, 0)) {
+/// way. `blocked` is the signal mask the new program starts with, `kept`
+/// the signals the caller's library kept pending itself.
+pub fn process_exec(prepared: Handle, blocked: u64, kept: u64) -> Error {
+    match abi::decode(syscall(call::PROCESS_EXEC, prepared, blocked, kept)) {
         Ok(_) => Error::InvalidArgument, // never: success does not return
         Err(error) => error,
     }

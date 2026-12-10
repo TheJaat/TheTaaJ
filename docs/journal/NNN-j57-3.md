@@ -73,6 +73,7 @@ Otherwise none found in this step. j57-2's three races (Track A's review) were f
 ## For the coordinator
 
 - Merge after `j57-2`. TheKernel: `j57-3`.
+- **With Track A's `sched-18` (scheduler groups):** whichever of j57-3 and sched-18 merges second adds, in `process::prepare` before the main thread is made, `loaded.set_sched_group(requester.sched_group().sibling())`, so that the exec's new record is in the requester's group family. (Written here on `j57-5`, the top of the stack, which merges with it.)
 - `spawn_from` and `load_from` are on every program start, so this needs the full night test.
 
 ## Testing note

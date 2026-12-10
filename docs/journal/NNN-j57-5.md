@@ -49,16 +49,30 @@ J57's last step: programs can now use the exec of j57-3 and j57-4. Until now, li
 - **`_start`:** with `abi::startup::EXEC` set, it reads the two words the kernel left at the top of its stack and calls `__taaj_signal_inherit(mask, ignored)` (signal.c). That sets SIG_IGN for the ignored signals and the mask, then tells the kernel. It runs after the stack protector's guard is set (signal.c is C) and before constructors and `main`.
 - **`abi::startup::EXEC`'s doc** now says where the words are: `EXEC_WORDS` below the page boundary above the entry stack pointer.
 
+### Signals across the exec, as POSIX says (the coordinator's decision)
+
+The coordinator answered this step's question: follow POSIX, in the kernel.
+1. **The mask from the swap.** The new record holds the old program's mask (`signals_held`, never SIGKILL) from the moment of the swap. Before this, the mask only reached the new program when `_start` ran, which left a window. The stack words stay, so that libc knows its state. The hold ends when the program first says where its signals go (SIGNAL_SETUP with an entry). From then on, libc keeps the mask, as for any program: what it blocks it catches, and keeps in its own pending set.
+2. **Blocked pending signals stay pending.** That covers the kernel's own pending bits, signals sent during the window, and **libc's own pending set** (signals that were blocked when they came, which libc keeps in user memory and an exec would lose). That set is PROCESS_EXEC's new third argument, `kept` (`__taaj_signal_kept`), decided at the swap with the rest. Unblocked pending signals take their default at the swap, as before: an end, or dropped. An ignored signal is dropped even if blocked.
+3. **Never a jump to an entry of 0.** `take_signal` gives a signal that becomes deliverable while the record has no entry its default action at that moment: the end on this way back, or nothing.
+4. **`signal_waiting`** counts only deliverable signals, so a held one does not cut every wait short.
+
+The rules are pure functions in `kernel64::exec` (`decide` with `held`, `deliverable`, `take`), used by `decide_signal`, `take_signal` and `signal_waiting`. Three host tests run a model record through an exec:
+- `a_blocked_signal_survives_an_exec_and_comes_once_unblocked_with_a_handler`: a blocked SIGTERM is kept; it is held while there is no entry; a second one is not an end; after setup it is delivered once.
+- `an_unblocked_signal_with_no_handler_ends_or_is_dropped_at_the_exec`: SIGTERM ends the program; SIGCHLD is dropped; an ignored and blocked signal is dropped.
+- `a_signal_is_never_delivered_to_an_entry_of_0`.
+
 ### The boot test (`cexec`, in the C programs' test)
 
 - `libc/programs/cexec.c`, with `user/manifests/cexec.manifest` (files and init).
-- It makes a pipe and marks its read end close-on-exec, blocks SIGUSR1 and ignores SIGUSR2.
+- It makes a pipe and marks its read end close-on-exec, blocks SIGUSR1 and raises it (so it is pending in libc), and ignores SIGUSR2.
 - It tries `execv("/no-such-program")`: the result must be -1 with ENOENT, and everything as it was (both ends open, the mask, the ignored signal, the pid).
 - It then execs itself as `cexec after PID READ WRITE CHECKS FAILED`. The new program checks:
   - the same pid;
   - the close-on-exec end closed (EBADF);
   - the other end open;
-  - SIGUSR1 still blocked and SIGUSR2 still ignored (`raise` of it returns).
+  - SIGUSR1 still blocked and SIGUSR2 still ignored (`raise` of it returns);
+  - SIGUSR1 still pending (`sigpending`). Once a handler is set and it is unblocked, it is delivered exactly once, and nothing is left pending.
 - It prints "cexec: N checks, all passed", which `EXPECT_C` waits for. `cexec` is added to `C_PROGRAMS` and typed in `C_KEYS` after `clib smash`.
 - docs/c-programs.md now describes the exec, and clib.c's comment points to cexec.
 
@@ -69,7 +83,7 @@ None found in this step. While writing it I found one risk and avoided it: calli
 ## How I checked it
 
 - `cargo test` in `kernel/abi`: 64 pass, among them the two exec-order tests above.
-- `cargo test --lib` in `kernel/kernel64`: 344 pass.
+- `cargo test --lib` in `kernel/kernel64`: 347 pass, among them the three signal tests above.
 - The kernel checks for x86_64 and AArch64 with no warnings (with empty program stand-ins, removed afterwards).
 - libc's Rust part builds for x86_64 and AArch64. `make cprogs64 C_PROGRAMS=cexec` builds libc.a and links cexec (`signal.c` with the project's `-Wall -Wextra -Werror`).
 - `init` builds for x86_64 and AArch64; `shell` builds with the new manifest.
@@ -77,7 +91,6 @@ None found in this step. While writing it I found one risk and avoided it: calli
 
 ## Not done
 
-- **POSIX keeps blocked pending signals across an exec;** here, under Track A's rule (j57-4), a carried pending bit is decided by the new program's handlers, which are none. So a blocked SIGTERM pending at the exec ends the new program. There is also a short window between the swap and `_start`'s `__taaj_signal_inherit` in which a signal blocked by the old program does its default. Both could be closed by having the kernel keep bits pending (not delivered) while the new record has no handler entry yet. That is a question for Track A.
 - **`fork`** is still ENOSYS.
 - **A keyboard as standard input** is still not handed on by an exec (as by `posix_spawn`). The new program starts with no input, as entry 100's did.
 - **The J57 row in docs/items/thejat-vm.md** is TheJat-VM's table: it is theirs to mark done.
@@ -87,8 +100,9 @@ None found in this step. While writing it I found one risk and avoided it: calli
 
 - Merge after `j57-4`. TheKernel: `j57-5`.
 - Changes the C programs' boot test (`C_PROGRAMS`, `C_KEYS`, `EXPECT_C`): one new program on the disk, typed after `clib smash`.
+- PROCESS_EXEC now takes three arguments (`prepared, blocked, kept`); nothing else calls it yet.
 - Every libc exec now goes through init's EXEC path. `posix_spawn`, `system` and `popen` are unchanged apart from a `false` argument.
 
 ## Testing note
 
-- `cargo test` in `kernel/abi`: 64 pass (the exec order: close-on-exec by the swap, a failed exec leaves the caller whole). `cargo test --lib` in `kernel/kernel64`: 344 pass. The kernel checks for x86_64 and AArch64. libc, init and the shell build for both. Boot tests: for the night (boot64's C programs now run cexec).
+- `cargo test` in `kernel/abi`: 64 pass (the exec order: close-on-exec by the swap, a failed exec leaves the caller whole). `cargo test --lib` in `kernel/kernel64`: 347 pass (signals across the exec: a blocked one kept and delivered once, an unblocked one ends or is dropped, never an entry of 0). The kernel checks for x86_64 and AArch64. libc, init and the shell build for both. Boot tests: for the night (boot64's C programs now run cexec).

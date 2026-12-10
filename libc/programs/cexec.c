@@ -7,10 +7,12 @@
  *                  says how many checks (both halves') passed
  *
  * Before the exec: a pipe, its read end marked close-on-exec; SIGUSR1
- * blocked; SIGUSR2 ignored. A failed exec (no such program) must leave
- * all of that as it was. After it: the same pid, the close-on-exec end
- * closed (by the kernel, at the swap), the other end open, SIGUSR1
- * still blocked and SIGUSR2 still ignored.
+ * blocked, and raised, so pending; SIGUSR2 ignored. A failed exec (no
+ * such program) must leave all of that as it was. After it: the same
+ * pid, the close-on-exec end closed (by the kernel, at the swap), the
+ * other end open, SIGUSR2 still ignored, SIGUSR1 still blocked and
+ * still pending (POSIX) - and, once handled and unblocked, delivered
+ * exactly once.
  *
  * The boot test (EXPECT_C) waits for "cexec: N checks, all passed". */
 
@@ -23,6 +25,19 @@
 #include <unistd.h>
 
 static int checks, failed;
+static volatile sig_atomic_t usr1;
+
+static void on_usr1(int signal)
+{
+    (void)signal;
+    usr1++;
+}
+
+static int pending(int signal)
+{
+    sigset_t now;
+    return sigpending(&now) == 0 && sigismember(&now, signal) == 1;
+}
 
 static void check(int ok, const char *what)
 {
@@ -58,6 +73,14 @@ static int after(char **argv)
     check(blocked(SIGUSR1), "after the exec: SIGUSR1 still blocked");
     check(ignored(SIGUSR2), "after the exec: SIGUSR2 still ignored");
     check(raise(SIGUSR2) == 0, "after the exec: an ignored signal is ignored");
+    check(pending(SIGUSR1), "after the exec: SIGUSR1 still pending");
+    check(usr1 == 0 && signal(SIGUSR1, on_usr1) != SIG_ERR, "a handler for SIGUSR1");
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    check(sigprocmask(SIG_UNBLOCK, &mask, NULL) == 0, "SIGUSR1 unblocked");
+    check(usr1 == 1, "after the exec: the pending SIGUSR1 delivered once");
+    check(!pending(SIGUSR1), "after the exec: nothing left pending");
     if (failed == 0)
         printf("cexec: %d checks, all passed\n", checks);
     else
@@ -79,6 +102,7 @@ int main(int argc, char **argv)
     sigaddset(&mask, SIGUSR1);
     check(sigprocmask(SIG_BLOCK, &mask, NULL) == 0, "SIGUSR1 blocked");
     check(signal(SIGUSR2, SIG_IGN) != SIG_ERR, "SIGUSR2 ignored");
+    check(raise(SIGUSR1) == 0 && pending(SIGUSR1), "SIGUSR1 raised while blocked: pending");
 
     /* A failed exec: -1, and everything as it was. */
     char *none[] = {"no-such-program", NULL};
@@ -87,6 +111,7 @@ int main(int argc, char **argv)
     check(fcntl(ends[0], F_GETFD) == FD_CLOEXEC, "a failed exec: the close-on-exec end still open");
     check(fcntl(ends[1], F_GETFD) == 0, "a failed exec: the other end still open");
     check(blocked(SIGUSR1), "a failed exec: SIGUSR1 still blocked");
+    check(pending(SIGUSR1), "a failed exec: SIGUSR1 still pending");
     check(ignored(SIGUSR2), "a failed exec: SIGUSR2 still ignored");
     check(getpid() == pid, "a failed exec: the same pid");
 

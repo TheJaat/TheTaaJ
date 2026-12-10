@@ -124,10 +124,20 @@ uint64_t __taaj_signal_blocked(void)
     return load(&blocked);
 }
 
-/* A program started by an exec (J57, abi::startup::EXEC) takes the mask
+/* The signals kept here, pending (blocked when they came): an exec hands
+ * them to the kernel, which keeps them pending for the program after. */
+uint64_t __taaj_signal_kept(void)
+{
+    return load(&pending);
+}
+
+/* A program started by an exec (J57, abi::startup::EXEC) learns the mask
  * and the ignored signals of the program before, as Unix's exec leaves
  * them - caught ones are back to their default, which the kernel did
- * already. Called by _start (lib.rs) before anything else runs. */
+ * already. The kernel has held the masked signals pending since the
+ * swap; telling it where signals go ends that hold, and from then this
+ * file keeps them (a blocked signal is caught, and waits in `pending`).
+ * Called by _start (lib.rs) before the program's code runs. */
 void __taaj_signal_inherit(uint64_t mask, uint64_t ignored)
 {
     for (int signal = 1; signal < NSIG; signal++)

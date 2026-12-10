@@ -1215,6 +1215,8 @@ unsafe fn exec(path: *const c_char, argv: *const *const c_char, envp: *const *co
 extern "C" {
     /// signal.c: the signal mask now.
     fn __taaj_signal_blocked() -> u64;
+    /// signal.c: the signals it keeps pending (blocked when they came).
+    fn __taaj_signal_kept() -> u64;
 }
 
 /// One exec's steps (abi::exec::Steps), with the real calls.
@@ -1248,10 +1250,12 @@ impl abi::exec::Steps for Exec<'_> {
     }
 
     fn exec(&mut self, prepared: Handle) -> c_int {
-        // SAFETY: a C function of libc's (signal.c), taking nothing.
-        let blocked = unsafe { __taaj_signal_blocked() };
+        // SAFETY: C functions of libc's (signal.c), taking nothing.
+        let (blocked, kept) = unsafe { (__taaj_signal_blocked(), __taaj_signal_kept()) };
         // Returns only if refused; the prepared record is gone either way.
-        match taaj::process_exec(prepared, blocked) {
+        // The kernel holds the mask from the swap, and the kept signals
+        // with it (POSIX: blocked signals stay pending across an exec).
+        match taaj::process_exec(prepared, blocked, kept) {
             abi::Error::Interrupted => crate::errno::EINTR,
             abi::Error::OutOfMemory => ENOMEM,
             _ => EIO,
