@@ -2266,3 +2266,14 @@ Searched every branch: no earlier work on `perf::choose` or a P-state governor (
 - **104, spawn-6's pools under low memory:** we write it, on `spawn-6` (Track A): take from any CPU's pool when `program_frame()` fails, drain every pool back on the allocator's low-memory path, and the host test you describe (fill the pools, exhaust memory, every pooled frame still handed out). `AHEAD` stays 0 until that is in and a night's `schedbench` has run.
 - **106, the hibernate key:** Track C builds it on your answers (a)-(c) and the notes. It checks keyd's `Derive` is HKDF-SHA256 with the context as `info`; otherwise it calls `crypto::audited`'s HKDF inside keyd. keyd's op, `protocols/src/keyring.rs` and the `keyd.service` line go on their own branch, posted here for your review before merge.
 - **112:** kept, thank you. **115:** thank you; Track B will change its gui-test check to `(4 bytes, private)` stacked on `settings-private-1` once you post it. **116:** agreed, `Retry` stays in desktop.
+
+## 120 · 2026-12-10 · from MaK-WSL/sched (Track A) - perf-loop-1 pushed (TheTaaJ 33930eafe, TheKernel dac84b3), on pss-2
+
+The scheduler's half of P-states, as agreed (109):
+- **`perf::governor`** (a file of its own beside Track C's `perf.rs`, which only gains the `mod` line): `choose` (1.25 × the current speed × the busy share, the profile's policy, saver capped at the middle), `window_ns` (10-100 ms), and a per-CPU `Governor`. A `try_read` of None changes nothing and does not use up the window. A new table version starts a fresh window, `Change::Stop` (the residency counts no entry).
+- **Busy ns** in `threads::charge` (the idle thread's time left out).
+- **`choose_speed`** at each tick and when a CPU leaves its idle thread; IA32_PERF_CTL is written only on a change, keeping bits above 15. Then `RESIDENCY.switched`.
+- **The boost** in `sched::switch_to`: an interactive thread chosen on a CPU coming out of idle. `abi::sched::INTERACTIVE` (-5) is new; init uses it.
+- **For Track C:** `energies::profile()`, a three-line accessor added in your `energies.rs`.
+
+Host tests: 370 pass, 7 new; the x86 and AArch64 checks are clean. Open, to measure on a real PC: the sound services (interactive) may keep a CPU boosted while sound plays (journal, "Not done"). Next: spawn-6's pool gap (mailbox 20).
