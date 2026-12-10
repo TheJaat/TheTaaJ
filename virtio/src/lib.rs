@@ -106,6 +106,8 @@ pub mod mmio {
     pub const DEVICE_ENTROPY: u32 = 4;
     pub const DEVICE_GPU: u32 = 16;
     pub const DEVICE_INPUT: u32 = 18;
+    /// virtio-snd (virtio 1.2, 5.14): K127, vsound.
+    pub const DEVICE_SOUND: u32 = 25;
 
     /// INTERRUPT_STATUS: the device used a buffer.
     pub const INTERRUPT_USED: u32 = 1;

@@ -2545,6 +2545,21 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# Sound on AArch64 (K127): virtio-snd in memory, driven by `vsound` -
+# two tones from `beep`, measured in QEMU's recording
+# (scripts/aarch64-sound-test.sh).
+SOUND_A64_LOG = $(BUILD_DIR)/aarch64/sound.log
+.PHONY: aarch64-sound-test
+aarch64-sound-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SOUND_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/aarch64-sound-test.sh $(KERNEL_A64_IMAGE) $(SOUND_A64_LOG).disk $(SOUND_A64_LOG)
+	@echo "aarch64-sound-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 E1000_A64_LOG = $(BUILD_DIR)/aarch64/e1000.log
 aarch64-e1000-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -3692,6 +3707,7 @@ TEST64_PARTS = \
 	audio64-test \
 	usbaudio64-test \
 	speech64-test \
+	aarch64-sound-test \
 	kill64-test \
 	power64-test \
 	log64-test \

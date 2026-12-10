@@ -1,6 +1,6 @@
 # Sound through virtio-snd: AArch64's voice (vsound-1)
 
-*Journal entry #NNN · MaK-WSL/devices, 2026-12-10, Track C. Stacked on `sound-8`, so that it has the latest `abi::audio` (sound-7's record bits). TheKernel: unchanged from sound-8's.*
+*Journal entry #NNN · MaK-WSL/devices, 2026-12-10, Track C. Stacked on `sound-8`, so that it has the latest `abi::audio` (sound-7's record bits). TheKernel: branch `vsound-1` (step 2: the AArch64 built-in list, and the boot test's script).*
 
 ## Why
 
@@ -84,6 +84,37 @@ The search found no virtio-snd work on any branch. sound-5 to sound-8 are unmerg
 - **The `abi::audio` side:** RECORD_STOP returns the bytes recorded and lost. A stop sends STOP and RELEASE and waits at most 1 s for the buffers; what comes back then isn't kept.
 - **The crate now uses `alloc`**, for the staging period and the ring, so a program's stack doesn't hold 80 KiB. `audio.rs` uses `alloc` already.
 
+### Step 2: the program, its device row, init, the kernel's list, a boot test
+
+- **`user/src/bin/vsound.rs`:** the crate's `Transport`, over four `virtio::Queue`s in the DMA memory. It serves `abi::audio` exactly as `audio` does, so the mixer can't tell them apart.
+  - **The modern interface only** (`modern::start`, no features: virtio-snd defines none). A version 1 device is refused with "the legacy interface: virtio-snd has only the modern one". QEMU offers this device only with `-global virtio-mmio.force-legacy=false`.
+  - **The DMA layout** (41 pages, asserted against the devices row):
+    - four queue areas of 8 KiB;
+    - a request, an answer and eight event buffers;
+    - four transmit slots of 16 KiB: the header, a period's data, and the status at the slot's end;
+    - four receive slots: the header, then data and status as one writable span. QEMU writes the status straight after the data, wherever the data ends.
+  - **Untrusted input:**
+    - A descriptor taken back is mapped to its slot only if that slot is busy; anything else is skipped.
+    - A control request not answered in 50 ticks marks the control queue lost, so a late answer is never taken for a later request's.
+    - Every length goes to the crate, which checks it.
+    - Registers are reached only through `Mapped`, which is bounds-checked. The DMA memory is reached only through `put` and `get`, which assert their bounds.
+  - **The serve loop** mirrors `audio`'s. It waits on the requests and the interrupt, and looks at the device every tick while playing or recording. SAMPLES is answered when the device has room for the next piece, which paces the mixer.
+  - **Its log lines:**
+    - `[vsound] virtio sound: N stream(s), N jack(s) (N plugged in); out: stream N, ...`
+    - `[vsound] playing: ...`
+    - `[vsound] played N bytes (N ms), N underrun(s), N message(s) from the device dropped`
+    - `[vsound] recording: ...` and `[vsound] recorded N bytes, N lost`
+- **`devices`:** the row `vsound` (Kind::Audio, `Match::Mmio(DEVICE_SOUND)`, 41 pages), with tests. `virtio::mmio::DEVICE_SOUND = 25`.
+- **`init`:** `audio_device` holds a `Device` (PCI or MMIO). A Kind::Audio device in memory takes the same slot as HD Audio: the first sound card found wins. `start_audio` sends the description and starts `audio` or `vsound` to match, with the same grants and the audio priority. The mixer is then started on it as before.
+- **TheKernel:** `VSOUND` in the AArch64 built-in list. **RISC-V:** once Track D's rv branches merge, its list gets the same line, `("vsound", VSOUND)`, with the static's `cfg` widened. Nothing in vsound is AArch64-only: the device, the registers and the DMA are all virtio-mmio's, through the shared crates.
+- **`aarch64-sound-test`** (new, in TEST64_PARTS):
+  - QEMU's `virt` with `virtio-sound-device` recording to a WAV file, and the disk made modern by the same `force-legacy=false`;
+  - `beep` and `beep 1000 300` are typed;
+  - the log must show vsound finding its output, playing, and "0 underrun(s), 0 message(s) ... dropped";
+  - `wav-tones.py` must find 440 Hz for 500 ms and 1000 Hz for 300 ms in the recording.
+  - It doesn't check recording: QEMU's `wav` audio driver has no input, so the input stream would never give anything back. Recording is host-tested.
+- **Not here:** reporting `Queue::lies()` and `broken()` (virtio-used-1, a separate branch from main). Once both are merged, vsound's transport calls `taaj::device::check_queue` after each take, as `blk`, `nic`, `hid` and `gpu` do.
+
 ## How I checked it
 
 `cd vsound && cargo test`: 14 tests pass, against a simulated device.
@@ -124,7 +155,13 @@ The search found no virtio-snd work on any branch. sound-5 to sound-8 are unmerg
   - A failed START: `Device`, not recording.
   - Playing and recording at once.
 - **Bug in my own test, found by running it:** the random case wrote its status past the area for used lengths over a period plus its status. The driver was right; the test now writes a status only where it fits.
-- **Boot tests:** for the night.
+- **Step 2:**
+  - `vsound`, `init` and `mixer` build for x86_64 and AArch64 with no warnings;
+  - clippy's unsafe-block lints pass on vsound for AArch64;
+  - `cd devices && cargo test` passes;
+  - `make kernel-aarch64` builds with vsound in its list (1 min 53 s);
+  - `sh -n` passes on the new script, and `make -n aarch64-sound-test` gives the commands expected.
+- **Boot tests:** for the night: `aarch64-sound-test` (new), `aarch64-test`, `aarch64-keys-test`, `audio64-test`. The new test hasn't been booted yet: the day is for development (the user's rule).
 
 ## Bugs
 
@@ -132,4 +169,9 @@ None found in this step.
 
 ## Testing note
 
-No log lines yet: the program comes in a later step.
+- `make aarch64-sound-test` writes these logs:
+  - `build/aarch64/sound.log`: `[vsound] virtio sound: 2 stream(s), 0 jack(s) (0 plugged in); out: stream 0, 16 and 32-bit` (QEMU's defaults), `[vsound] playing: ...`, `beep: 440 Hz for 500 ms, played`, and `[vsound] played N bytes (N ms), 0 underrun(s), 0 message(s) from the device dropped`;
+  - `build/aarch64/sound.log.wav`: QEMU's recording; play it on the host to hear the two tones;
+  - `build/aarch64/sound.log.tones`: what `wav-tones.py` found.
+- If it fails with "vsound did not find the device's output stream", look for `[vsound] the device would not start: ...` in the log. "the legacy interface" there means `force-legacy=false` was lost from the QEMU line.
+- By hand: `make run-aarch64 RUN_A64="-global virtio-mmio.force-legacy=false -audiodev pa,id=snd0 -device virtio-sound-device,audiodev=snd0"` (PulseAudio, which WSLg has), then `beep` or `say Hello`.

@@ -579,11 +579,22 @@ fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
     }
 }
 
-/// Starts the sound card's driver (K47) on its device: its description
+/// Starts the sound card's driver on its device: `audio` for HD Audio
+/// on PCI (K47), `vsound` for virtio-snd in memory (K127, AArch64's and
+/// RISC-V's `virt`) - both serve `abi::audio` alike. Its description
 /// first, then the driver, which serves `requests` from then on.
-fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
+fn start_audio(launcher: Handle, card: &Device, device: Handle, dma: Handle, requests: Handle) {
     let Ok((info_tx, info_rx)) = taaj::channel_create() else { return };
-    let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+    let driver = match card {
+        Device::Pci(info) => {
+            let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+            "audio"
+        }
+        Device::Mmio(info) => {
+            let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+            "vsound"
+        }
+    };
     let grants = [
         (device, 0),
         (dma, READ | WRITE),
@@ -596,8 +607,8 @@ fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Hand
     // drivers) - a program being loaded took the CPU for longer, and
     // audio64-test heard gaps in its mixed beeps in two test64 runs of
     // 2026-12-04. So they run before everything (AUDIO_PRIORITY).
-    match start(launcher, "audio", &grants, 0) {
-        Ok(process) => give_audio_priority("audio", process),
+    match start(launcher, driver, &grants, 0) {
+        Ok(process) => give_audio_priority(driver, process),
         Err(_) => println!("[init] the sound card's driver would not start"),
     }
     // The driver has its copies; init's are not needed.
@@ -768,8 +779,9 @@ fn main() -> i64 {
     // handles. Its driver is started once, for the installer.
     // The disks besides the system's, in the order found (K12, K76).
     let mut target_disks: [Option<(&str, PciDeviceInfo, [Handle; 3])>; devices::TARGETS] = [None; devices::TARGETS];
-    // An HD Audio controller (K47): the first one.
-    let mut audio_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // A sound card: the first one - an HD Audio controller on PCI (K47),
+    // or virtio-snd in memory (K127).
+    let mut audio_device: Option<(Device, [Handle; 3], usize)> = None;
     // A device only tests have (K27, K80: QEMU's edu): its driver runs
     // its checks and says how they went.
     let mut test_device: Option<(PciDeviceInfo, [Handle; 3])> = None;
@@ -851,7 +863,7 @@ fn main() -> i64 {
                                 usb_controller = Some((info, kept, 2));
                             }
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
-                            (devices::Kind::Audio, _) => audio_device = Some((info, kept, 2)),
+                            (devices::Kind::Audio, _) => audio_device = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Test, _) => test_device = Some((info, kept)),
                             // Inputs arrive in memory (AArch64), not on PCI.
                             (devices::Kind::Input, _) => {}
@@ -907,6 +919,7 @@ fn main() -> i64 {
                             (devices::Kind::Card, Some(0)) => card = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Card, _) => card2 = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Input, Some(slot)) => inputs[slot] = Some((info, kept, 2)),
+                            (devices::Kind::Audio, _) => audio_device = Some((Device::Mmio(info), kept, 2)),
                             _ => {}
                         }
                         used = true;
