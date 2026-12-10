@@ -120,7 +120,7 @@ Where the kernel still says `cfg(target_arch)` outside `arch/`, by file (counts 
 | `libc/c/signal.c` | `__taaj_signal_entry`: saving the floating-point registers around a handler |
 | `libc/c/fp128.c` | AArch64's 128-bit `long double`, which has no instructions (x86_64's is the 80-bit x87 one) |
 | `libc/c/float.c`, `libc/src/system.rs` | `ldexpl`'s formats; `uname`'s machine name |
-| `Makefile` | Per CPU: the Rust target (`x86_64-unknown-none`, `aarch64-unknown-none-softfloat`), `TAAJ_CFLAGS` and `TAAJ_A64_CFLAGS`, the image (an ISO with TheBootloader; a flat `Image`), QEMU's machine and the test parts (`*64-test`; `aarch64-*-test`) |
+| `Makefile` | Per CPU: the Rust targets - the kernel's (`x86_64-unknown-none`, `aarch64-unknown-none-softfloat`: soft float) and the programs' (`USER_TARGET`, `USER_A64_TARGET`: hard float, hardfloat-1; a new CPU's programs want its hard-float target), `TAAJ_CFLAGS` and `TAAJ_A64_CFLAGS`, the image (an ISO with TheBootloader; a flat `Image`), QEMU's machine and the test parts (`*64-test`; `aarch64-*-test`) |
 | `kernel/kernel64/linker.ld`, `linker-aarch64.ld` | The kernel's layout: where it is linked (`KERNEL_WINDOW`), its sections, the boot stack's guard page |
 | The toolchain (`toolchain/`, `tools/build-llvm.py`) | LLVM, Rust's `std` and the C++ library built for the CPU (K166) |
 

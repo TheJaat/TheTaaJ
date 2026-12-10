@@ -17,6 +17,9 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 
 A64=aarch64-unknown-none-softfloat
+# user/ and libc/: hard float (hardfloat-1) - their own targets, built
+# from source with the pinned rustc, which needs RUSTC_BOOTSTRAP=1.
+USER_A64=aarch64-unknown-none
 # One Rust for all of them, the one the kernel, user/ and libc/ pin: the
 # host crates otherwise get the machine's default, which differs between
 # machines, and may have no clippy.
@@ -34,14 +37,16 @@ lint() { # lint DIR [cargo arguments]: one crate, one target
     fi
 }
 
-for dir in kernel/kernel64 libc; do
-    lint "$dir"
-    lint "$dir" --target "$A64"
-done
+lint kernel/kernel64
+lint kernel/kernel64 --target "$A64"
+export RUSTC_BOOTSTRAP=1
+lint libc
+lint libc --target "$USER_A64"
 # user/ for AArch64: only the programs built for it (the Makefile's
 # USER_A64_BINS) - the PC's port programs are not.
 lint user
-lint user --target "$A64" $(for bin in ${USER_A64_BINS:?run it as make unsafe-check}; do printf -- '--bin %s ' "$bin"; done)
+lint user --target "$USER_A64" $(for bin in ${USER_A64_BINS:?run it as make unsafe-check}; do printf -- '--bin %s ' "$bin"; done)
+unset RUSTC_BOOTSTRAP
 # The crypto crate with its C names (K176) and the audited libraries (K177): their pointers are its unsafe.
 lint crypto --features c,audited
 for dir in kernel/abi heap virtio taajfs fileserver net tls pkg gui gfx input lineedit console ahci nvme usb e1000 registry acpi; do

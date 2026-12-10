@@ -23,10 +23,14 @@
 
 pub mod discipline;
 pub mod evdev;
+pub mod hangul;
 pub mod held;
+pub mod ime;
+pub mod kana;
 pub mod keyboard;
 pub mod pointer;
 pub mod serial;
+pub mod touch;
 pub mod usb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,33 +64,56 @@ pub struct KeyEvent {
     pub pressed: bool,
 }
 
-/// US layout, scancodes 0x00-0x39, without and with Shift. 0 = not a
-/// character key.
-const PLAIN: &[u8; 0x3A] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
-const SHIFTED: &[u8; 0x3A] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
-/// Dvorak (K116), on the same keys: the letters and the punctuation
-/// moved, the digits, Escape, Enter and the space where they were.
-/// ASCII only, as the terminal's font is (K43 is a font beyond it).
-const DVORAK_PLAIN: &[u8; 0x3A] = b"\0\x1b1234567890[]\x08\t',.pyfgcrl/=\n\0aoeuidhtns-`\0\\;qjkxbmwvz\0*\0 ";
-const DVORAK_SHIFTED: &[u8; 0x3A] = b"\0\x1b!@#$%^&*(){}\x08\t\"<>PYFGCRL?+\n\0AOEUIDHTNS_~\0|:QJKXBMWVZ\0*\0 ";
+/// The layouts' tables (K116, K234): for each set-1 scancode from 0x00
+/// to 0x56 - the last the ISO keyboards' extra key beside the left
+/// Shift - the character it makes, as a string of exactly `TABLE` chars.
+/// `\0` where the key makes none. Without and with Shift, and, for the
+/// layouts that have one, with AltGr (the right Alt).
+///
+/// A dead key (K234) is a combining mark (U+0300 grave, U+0301 acute,
+/// U+0302 circumflex, U+0303 tilde, U+0308 diaeresis): it makes nothing
+/// itself, but marks the next letter - `compose`.
+///
+/// Found by walking the string (`chars().nth`): under a hundred steps a
+/// key press, at a person's typing speed - not worth a second copy of
+/// every table as arrays.
+const TABLE: usize = 0x57;
+const US_PLAIN: &str = "\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+const US_SHIFTED: &str = "\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+const DVORAK_PLAIN: &str = "\0\x1b1234567890[]\x08\t',.pyfgcrl/=\n\0aoeuidhtns-`\0\\;qjkxbmwvz\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+const DVORAK_SHIFTED: &str = "\0\x1b!@#$%^&*(){}\x08\t\"<>PYFGCRL?+\n\0AOEUIDHTNS_~\0|:QJKXBMWVZ\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+const DE_PLAIN: &str = "\0\x1b1234567890ß\u{0301}\x08\tqwertzuiopü+\n\0asdfghjklöä\u{0302}\0#yxcvbnm,.-\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
+const DE_SHIFTED: &str = "\0\x1b!\"§$%&/()=?\u{0300}\x08\tQWERTZUIOPÜ*\n\0ASDFGHJKLÖÄ°\0'YXCVBNM;:_\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
+const DE_ALTGR: &str = "\0\0\0²³\0\0\0{[]}\\\0\0\0@\0€\0\0\0\0\0\0\0\0~\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0µ\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
+const FR_PLAIN: &str = "\0\x1b&é\"'(-è_çà)=\x08\tazertyuiop\u{0302}$\n\0qsdfghjklmù²\0*wxcvbn,;:!\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
+const FR_SHIFTED: &str = "\0\x1b1234567890°+\x08\tAZERTYUIOP\u{0308}£\n\0QSDFGHJKLM%\0\0µWXCVBN?./§\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
+const FR_ALTGR: &str = "\0\0\0\u{0303}#{[|\u{0300}\\^@]}\0\0\0\0€\0\0\0\0\0\0\0\0¤\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
-/// Which character each key makes (K116): chosen in user space, by the
-/// display (`display layout NAME`), not built into a driver.
+/// Which character each key makes (K116, K234): chosen in user space, by
+/// the display (`display layout NAME`), not built into a driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Layout {
     #[default]
     Us,
     Dvorak,
+    /// German, QWERTZ: umlauts and ß on their keys, AltGr's @ € { [ ] }
+    /// \\ ~ | µ, dead ´ ` ^.
+    De,
+    /// French, AZERTY: é è ç à ù on their keys, the digits with Shift,
+    /// AltGr's ~ # { [ | ` \\ ^ @ ] } €, dead ^ ¨ (and ~ ` on AltGr).
+    Fr,
 }
 
 impl Layout {
-    pub const ALL: [Layout; 2] = [Layout::Us, Layout::Dvorak];
+    pub const ALL: [Layout; 4] = [Layout::Us, Layout::Dvorak, Layout::De, Layout::Fr];
 
     /// Its name, as `display layout` takes it.
     pub fn name(self) -> &'static str {
         match self {
             Layout::Us => "us",
             Layout::Dvorak => "dvorak",
+            Layout::De => "de",
+            Layout::Fr => "fr",
         }
     }
 
@@ -94,12 +121,41 @@ impl Layout {
         Layout::ALL.into_iter().find(|layout| layout.name().as_bytes() == name)
     }
 
-    fn tables(self) -> (&'static [u8; 0x3A], &'static [u8; 0x3A]) {
+    /// Plain, shifted, and AltGr's - None where the right Alt is Alt.
+    fn tables(self) -> (&'static str, &'static str, Option<&'static str>) {
         match self {
-            Layout::Us => (PLAIN, SHIFTED),
-            Layout::Dvorak => (DVORAK_PLAIN, DVORAK_SHIFTED),
+            Layout::Us => (US_PLAIN, US_SHIFTED, None),
+            Layout::Dvorak => (DVORAK_PLAIN, DVORAK_SHIFTED, None),
+            Layout::De => (DE_PLAIN, DE_SHIFTED, Some(DE_ALTGR)),
+            Layout::Fr => (FR_PLAIN, FR_SHIFTED, Some(FR_ALTGR)),
         }
     }
+
+    /// Whether the right Alt is AltGr, a third layer of characters,
+    /// rather than a second Alt.
+    pub fn has_altgr(self) -> bool {
+        self.tables().2.is_some()
+    }
+}
+
+/// Whether `c` is a dead key's mark (K234).
+fn is_dead(c: char) -> bool {
+    matches!(c, '\u{0300}' | '\u{0301}' | '\u{0302}' | '\u{0303}' | '\u{0308}')
+}
+
+/// A dead key's mark on `base` (K234): the precomposed letter, the
+/// accent alone for a space, None if the two do not combine.
+pub fn compose(mark: char, base: char) -> Option<char> {
+    const PAIRS: [(char, &str, &str); 5] = [
+        ('\u{0301}', "aeiouyAEIOUY ", "áéíóúýÁÉÍÓÚÝ´"),
+        ('\u{0300}', "aeiouAEIOU ", "àèìòùÀÈÌÒÙ`"),
+        ('\u{0302}', "aeiouAEIOU ", "âêîôûÂÊÎÔÛ^"),
+        ('\u{0308}', "aeiouyAEIOU ", "äëïöüÿÄËÏÖÜ¨"),
+        ('\u{0303}', "anoANO ", "ãñõÃÑÕ~"),
+    ];
+    let (_, bases, results) = PAIRS.iter().find(|(m, _, _)| *m == mark)?;
+    let at = bases.chars().position(|b| b == base)?;
+    results.chars().nth(at)
 }
 
 #[derive(Default)]
@@ -113,6 +169,10 @@ pub struct Decoder {
     control: bool,
     alt: bool,
     caps_lock: bool,
+    /// The right Alt, on a layout where it is AltGr (K234).
+    alt_gr: bool,
+    /// A dead key's mark, waiting for the next character (K234).
+    dead: Option<char>,
     layout: Layout,
 }
 
@@ -126,6 +186,8 @@ impl Decoder {
             control: false,
             alt: false,
             caps_lock: false,
+            alt_gr: false,
+            dead: None,
             layout: Layout::Us,
         }
     }
@@ -133,6 +195,8 @@ impl Decoder {
     /// The layout characters are made with from now on (K116).
     pub fn set_layout(&mut self, layout: Layout) {
         self.layout = layout;
+        self.alt_gr = false;
+        self.dead = None;
     }
 
     pub fn layout(&self) -> Layout {
@@ -184,6 +248,9 @@ impl Decoder {
                 0x52 => Key::Insert,
                 0x53 => Key::Delete,
                 0x35 => Key::Char('/'), // keypad /
+                // The left and right Super keys and the menu key (K233):
+                // nothing for a terminal, their codes for the display.
+                0x5B..=0x5D => Key::Unknown(code),
                 // 0x2A/0x37 are halves of Print Screen's "fake shift"
                 // sequence; ignore them rather than report Shift.
                 _ => return None,
@@ -212,6 +279,9 @@ impl Decoder {
             (Key::Shift, 0x2A) => self.left_shift = pressed,
             (Key::Shift, _) => self.right_shift = pressed,
             (Key::Control, _) => self.control = pressed,
+            // The right Alt, where the layout has AltGr: a layer of
+            // characters, not Alt - AltGr+Q is '@', not ESC q.
+            (Key::Alt, _) if extended && self.layout.has_altgr() => self.alt_gr = pressed,
             (Key::Alt, _) => self.alt = pressed,
             (Key::CapsLock, _) if pressed => self.caps_lock = !self.caps_lock,
             _ => {}
@@ -219,18 +289,43 @@ impl Decoder {
         Some(KeyEvent { key, pressed })
     }
 
-    fn character(&self, code: u8) -> Option<char> {
+    fn character(&mut self, code: u8) -> Option<char> {
         let index = code as usize;
-        let (plain_table, shifted_table) = self.layout.tables();
-        let plain = *plain_table.get(index)?;
-        if plain == 0 || plain.is_ascii_control() {
+        if index >= TABLE {
+            return None;
+        }
+        let (plain_table, shifted_table, altgr_table) = self.layout.tables();
+        let plain = plain_table.chars().nth(index)?;
+        if plain == '\0' || plain.is_ascii_control() {
             return None; // Escape, Backspace, Tab, Enter are handled above
         }
         let shift = self.left_shift || self.right_shift;
-        // Caps Lock flips the case of letters only - not digits or symbols.
-        let use_shifted = if plain.is_ascii_alphabetic() { shift != self.caps_lock } else { shift };
-        let byte = if use_shifted { shifted_table[index] } else { plain };
-        Some(byte as char)
+        let shifted = shifted_table.chars().nth(index).unwrap_or('\0');
+        let c = match altgr_table.filter(|_| self.alt_gr) {
+            Some(table) => table.chars().nth(index).filter(|&c| c != '\0')?,
+            None => {
+                // Caps Lock flips the case of letters only - not digits,
+                // symbols, or a French é whose Shift is 2.
+                let letter = plain.is_alphabetic() && plain.to_uppercase().eq(core::iter::once(shifted));
+                let use_shifted = if letter { shift != self.caps_lock } else { shift };
+                if use_shifted { shifted } else { plain }
+            }
+        };
+        if c == '\0' {
+            return None;
+        }
+        // Dead keys (K234): a mark waits; the next character takes it -
+        // a letter it combines with becomes one character, a space
+        // makes the accent alone, anything else comes as it is (the
+        // mark dropped). A second dead key replaces the first.
+        if is_dead(c) {
+            self.dead = Some(c);
+            return None;
+        }
+        match self.dead.take() {
+            Some(mark) => Some(compose(mark, c).unwrap_or(c)),
+            None => Some(c),
+        }
     }
 }
 
@@ -253,6 +348,13 @@ impl TerminalBytes {
         &self.bytes[..self.length]
     }
 }
+
+/// `ESC [ n ~` for F1 to F12 (`terminal_bytes`): the gaps at 16 and 22 are
+/// the VT220's.
+pub const FUNCTION_KEYS: [&[u8]; 12] = [
+    b"\x1b[11~", b"\x1b[12~", b"\x1b[13~", b"\x1b[14~", b"\x1b[15~", b"\x1b[17~",
+    b"\x1b[18~", b"\x1b[19~", b"\x1b[20~", b"\x1b[21~", b"\x1b[23~", b"\x1b[24~",
+];
 
 /// What a terminal sends when this key is pressed - the stream programs
 /// on Unix-like systems have read for fifty years:
@@ -312,6 +414,13 @@ pub fn terminal_bytes(event: KeyEvent, control: bool, alt: bool) -> Option<Termi
         Key::Delete => b"\x1b[3~",
         Key::PageUp => b"\x1b[5~",
         Key::PageDown => b"\x1b[6~",
+        // The function keys, so that a window can have them (an input
+        // method's F7 is katakana, as in Windows' IME). All twelve are
+        // `ESC [ n ~`, the form every reader here already takes apart and
+        // drops when it does not know the number: F5-F12 as xterm sends
+        // them, F1-F4 as the VT220 and rxvt do (11-14), not xterm's
+        // `ESC O P`, which the line editor would read as Escape then "OP".
+        Key::Function(n @ 1..=12) => FUNCTION_KEYS[n as usize - 1],
         _ => return None,
     };
     Some(TerminalBytes::new(sequence))
@@ -418,6 +527,10 @@ mod tests {
         assert_eq!(bytes(Key::Up, false), Some(b"\x1b[A".to_vec()));
         assert_eq!(bytes(Key::PageDown, false), Some(b"\x1b[6~".to_vec()));
         assert_eq!(bytes(Key::Shift, false), None);
+        assert_eq!(bytes(Key::Function(1), false), Some(b"\x1b[11~".to_vec()));
+        assert_eq!(bytes(Key::Function(7), false), Some(b"\x1b[18~".to_vec()));
+        assert_eq!(bytes(Key::Function(12), false), Some(b"\x1b[24~".to_vec()));
+        assert_eq!(bytes(Key::Function(13), false), None);
         assert_eq!(terminal_bytes(KeyEvent { key: Key::Char('h'), pressed: false }, false, false), None);
     }
 
@@ -452,5 +565,88 @@ mod tests {
         d.feed(0xE0);
         d.feed(0x38);
         assert!(d.alt_held());
+    }
+
+    #[test]
+    fn every_layout_s_tables_cover_every_key() {
+        for layout in Layout::ALL {
+            let (plain, shifted, altgr) = layout.tables();
+            for table in [Some(plain), Some(shifted), altgr].into_iter().flatten() {
+                assert_eq!(table.chars().count(), TABLE, "{}", layout.name());
+            }
+        }
+        // US and Dvorak as they were: the ISO key and the right Alt's
+        // layer none, the right Alt an Alt.
+        assert!(!Layout::Us.has_altgr() && !Layout::Dvorak.has_altgr());
+        let mut d = Decoder::new();
+        press(&mut d, &[0xE0, 0x38]);
+        assert!(d.alt_held());
+    }
+
+    /// Types `codes` on `layout`, each a press and a release; `0xE0` and
+    /// a code that follows it are fed as one extended key.
+    fn typed_on(layout: Layout, codes: &[u8]) -> String {
+        let mut d = Decoder::new();
+        d.set_layout(layout);
+        typed(&mut d, codes)
+    }
+
+    #[test]
+    fn german_is_qwertz_with_umlauts_altgr_and_dead_keys() {
+        // z and y swapped; ü ö ä ß on their keys.
+        assert_eq!(typed_on(Layout::De, &[0x15, 0x2C, 0x1A, 0x27, 0x28, 0x0C]), "zyüöäß");
+        let mut d = Decoder::new();
+        d.set_layout(Layout::De);
+        // Shift: the digits' row as German keyboards have it.
+        d.feed(0x2A);
+        assert_eq!(typed(&mut d, &[0x02, 0x03, 0x04, 0x08, 0x1A]), "!\"§/Ü");
+        d.feed(0xAA);
+        // AltGr (the right Alt): @ on Q, € on E, braces on 7 and 0. Not
+        // Alt: no ESC before them.
+        press(&mut d, &[0xE0, 0x38]);
+        assert!(!d.alt_held());
+        assert_eq!(typed(&mut d, &[0x10, 0x12, 0x08, 0x0B, 0x56]), "@€{}|");
+        press(&mut d, &[0xE0, 0xB8]);
+        assert_eq!(typed(&mut d, &[0x10]), "q");
+        // Dead keys: ^ then e is ê; ´ then e is é; ´ then space is ´;
+        // ^ then x is x, the mark dropped.
+        assert_eq!(typed(&mut d, &[0x29, 0x12, 0x0D, 0x12, 0x0D, 0x39, 0x29, 0x2D]), "êé´x");
+    }
+
+    #[test]
+    fn french_is_azerty_with_its_digits_on_shift() {
+        assert_eq!(typed_on(Layout::Fr, &[0x10, 0x11, 0x1E, 0x2C, 0x27, 0x32]), "azqwm,");
+        // The digits' row: é è ç à on their keys (ù beside M), the
+        // digits with Shift.
+        assert_eq!(typed_on(Layout::Fr, &[0x03, 0x08, 0x0A, 0x0B, 0x28]), "éèçàù");
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Fr);
+        d.feed(0x2A);
+        assert_eq!(typed(&mut d, &[0x02, 0x03, 0x0B]), "120");
+        d.feed(0xAA);
+        // Caps Lock: letters upper case, é stays é (its Shift is 2).
+        press(&mut d, &[0x3A, 0xBA]);
+        assert_eq!(typed(&mut d, &[0x10, 0x03]), "Aé");
+        press(&mut d, &[0x3A, 0xBA]);
+        // Dead ^ (the key right of P) and ¨ (with Shift): ê, ï.
+        assert_eq!(typed(&mut d, &[0x1A, 0x12]), "ê");
+        d.feed(0x2A);
+        d.feed(0x1A);
+        d.feed(0x9A);
+        d.feed(0xAA);
+        assert_eq!(typed(&mut d, &[0x17]), "ï");
+        // AltGr: @ on 0, € on E.
+        press(&mut d, &[0xE0, 0x38]);
+        assert_eq!(typed(&mut d, &[0x0B, 0x12]), "@€");
+    }
+
+    #[test]
+    fn marks_compose_with_the_letters_they_go_on() {
+        assert_eq!(compose('\u{0301}', 'e'), Some('é'));
+        assert_eq!(compose('\u{0300}', 'A'), Some('À'));
+        assert_eq!(compose('\u{0303}', 'n'), Some('ñ'));
+        assert_eq!(compose('\u{0308}', ' '), Some('¨'));
+        assert_eq!(compose('\u{0302}', 'x'), None);
+        assert_eq!(compose('x', 'e'), None);
     }
 }

@@ -22,6 +22,8 @@ pub mod net;
 pub mod nic;
 pub mod nic_service;
 pub mod services;
+pub mod settings;
+pub mod settings_retry;
 // A voice: text said through the sound card, on a thread (K127).
 pub mod speaker;
 pub mod start;
@@ -31,6 +33,7 @@ pub mod sync;
 pub mod pool;
 pub mod thread;
 pub mod window;
+pub mod wav;
 /// What every application with a window does (K121).
 pub mod app;
 

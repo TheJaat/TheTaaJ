@@ -28,9 +28,13 @@
 
 extern crate alloc;
 
+pub mod animation;
 pub mod calc;
 pub mod desktop;
+pub mod drag;
+pub mod gesture;
 pub mod glyphs;
+pub mod launcher;
 pub mod protocol;
 pub mod screen;
 pub mod spoken;
@@ -38,5 +42,7 @@ pub mod terminal;
 pub mod text;
 pub mod toolkit;
 pub mod trusted;
+pub mod wallpaper;
 pub mod widgets;
 pub mod wm;
+pub mod clock;

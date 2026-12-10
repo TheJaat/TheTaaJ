@@ -219,3 +219,16 @@ files 1 Attrs 26 name:text8 number:u64 data:bytes &answer
 files 1 AttrRead 27 name:text8 number:u64 data:bytes &answer
 files 1 AttrWrite 28 name:text8 number:u64 data:bytes &answer
 files 1 AttrRemove 29 name:text8 number:u64 data:bytes &answer
+display 1 Theme 21 look:u8
+window 1 Light reply kind:u8 on:u8
+display 1 Monitors 23 count:u8
+display 1 ReduceMotion 24 on:u8
+window 1 InputMethod 9
+window 1 Commit 10 text:bytes
+window 1 Caret 11 x:u16 y:u16 height:u16
+window 1 InputMethodOn reply kind:u8 on:u8
+window 1 Motion 12 on:u8
+window 1 Wallpaper 13 width:u32 height:u32 &memory
+window 1 Drag 14 length:u32 &memory
+window 1 Opacity 15 opacity:u8
+display 1 Touch 26 contacts:bytes

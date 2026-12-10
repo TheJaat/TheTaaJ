@@ -1,0 +1,106 @@
+//! The Devanagari input method's words, shaped (ime-2): what it commits
+//! for the Latin letters typed must be the very characters the shaping
+//! reference has (tests/shaping.txt, HarfBuzz's output for the disk's
+//! Noto Sans Devanagari), and shape to the same glyphs - the conjuncts
+//! formed through its viramas (स्त, न्द, क्ष, त्र), the i sign moved before
+//! its consonant cluster - as HarfBuzz shapes them.
+
+use input::ime::{devanagari, Ime, Method, Outcome, COMMIT_MAX};
+use input::Key;
+use ttf::shape::shape;
+use ttf::Font;
+
+const REFERENCE: &str = include_str!("shaping.txt");
+
+fn reference(word: &str) -> String {
+    REFERENCE
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .find(|f| f[0] == "NotoSansDevanagari-Regular.ttf" && f[1] == word)
+        .map(|f| format!("{}\t{}", f[2], f[3]))
+        .unwrap_or_else(|| panic!("{word} is not in the reference"))
+}
+
+fn typed(latin: &str) -> String {
+    let mut ime = Ime::new(Method::Devanagari);
+    for c in latin.chars() {
+        assert_eq!(ime.key(Key::Char(c)), Outcome::Shown);
+    }
+    assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+    let committed = String::from_utf8(ime.committed().to_vec()).unwrap();
+    committed.strip_suffix(' ').unwrap().to_string()
+}
+
+#[test]
+fn the_methods_words_shape_as_harfbuzz_shapes_them() {
+    let data = std::fs::read(format!("{}/../fonts/disk/NotoSansDevanagari-Regular.ttf", env!("CARGO_MANIFEST_DIR"))).expect("the disk's fonts");
+    let font = Font::parse(&data).unwrap();
+    for (latin, word) in [("namaste", "नमस्ते"), ("hindI", "हिन्दी"), ("kShatriya", "क्षत्रिय")] {
+        let committed = typed(latin);
+        assert_eq!(committed, word, "{latin}");
+        let chars: Vec<char> = committed.chars().collect();
+        let shaped = shape(&font, &chars);
+        let got = format!("{}\t{}", shaped.glyphs.iter().map(|g| format!("{}@{},{}", g.glyph, g.x, g.y)).collect::<Vec<_>>().join(" "), shaped.advance);
+        assert_eq!(got, reference(word), "{latin} ({word}) shaped");
+        // Fewer glyphs than characters: the viramas made conjuncts and
+        // half forms, not visible halants; no glyph is missing (0).
+        assert!(shaped.glyphs.len() < chars.len(), "{word}: {} glyphs for {} characters", shaped.glyphs.len(), chars.len());
+        assert!(shaped.glyphs.iter().all(|g| g.glyph != 0), "{word}: a missing glyph");
+    }
+    // The buffer the method writes into is as big as any commit.
+    let mut out = [0u8; COMMIT_MAX];
+    assert!(devanagari(&"kSh".repeat(8), &mut out) <= COMMIT_MAX);
+}
+
+/// Korean typed on the two-set layout (ime-3): every syllable a common
+/// sentence commits is in the disk's CJK font (KS X 1001's 2350, cut by
+/// tools/make-fonts.py), as are the lone jamo shown while one is typed.
+#[test]
+fn the_hangul_methods_words_are_in_the_disks_font() {
+    let data = std::fs::read(format!("{}/../fonts/disk/NotoSansCJK-Regular.ttf", env!("CARGO_MANIFEST_DIR"))).expect("the disk's fonts");
+    let font = Font::parse(&data).unwrap();
+    let mut ime = Ime::new(Method::Hangul);
+    let mut text = String::new();
+    // What reaches the window: each commit, and each key passed on
+    // (a space after "." has nothing composed before it).
+    for c in "dkssudgktpdy. gksrnrdjfh Tmqslek! rkatkgkqslek ".chars() {
+        match ime.key(Key::Char(c)) {
+            Outcome::Commit { .. } => text.push_str(std::str::from_utf8(ime.committed()).unwrap()),
+            Outcome::Pass => text.push(c),
+            _ => {}
+        }
+    }
+    assert_eq!(text, "안녕하세요. 한국어로 씁니다! 감사합니다 ");
+    for c in text.chars().filter(|c| !c.is_ascii()) {
+        assert!(font.glyph(c).is_some_and(|g| g != 0), "{c} is not in the font");
+    }
+    // Every lone jamo the layout types, shown while a syllable is typed.
+    for key in (b'a'..=b'z').chain(*b"QWERTOP") {
+        let jamo = input::hangul::jamo(key).unwrap();
+        assert!(font.glyph(jamo).is_some_and(|g| g != 0), "{jamo} is not in the font");
+    }
+}
+
+/// Japanese kana typed in romaji (ime-4): a sentence's kana, in hiragana
+/// and katakana, are in the disk's CJK font (it has U+3000 to U+30FF).
+#[test]
+fn the_kana_methods_words_are_in_the_disks_font() {
+    let data = std::fs::read(format!("{}/../fonts/disk/NotoSansCJK-Regular.ttf", env!("CARGO_MANIFEST_DIR"))).expect("the disk's fonts");
+    let font = Font::parse(&data).unwrap();
+    let mut ime = Ime::new(Method::Kana);
+    let mut text = String::new();
+    for key in "watashihanihongowobenkyoushiteimasu. ".chars().map(Key::Char).chain("ko-hi-".chars().map(Key::Char)).chain([Key::Unknown(0x0b)]) {
+        if let Outcome::Commit { .. } = ime.key(key) {
+            text.push_str(std::str::from_utf8(ime.committed()).unwrap());
+        }
+    }
+    assert_eq!(text, "わたしはにほんごをべんきょうしています。コーヒー");
+    for c in text.chars() {
+        assert!(font.glyph(c).is_some_and(|g| g != 0), "{c} is not in the font");
+    }
+    // Every kana the method can type, in both scripts.
+    for c in ('\u{3041}'..='\u{3096}').chain('\u{30A1}'..='\u{30F6}').chain(['ー', '。', '、', '「', '」']) {
+        assert!(font.glyph(c).is_some_and(|g| g != 0), "{c} is not in the font");
+    }
+}

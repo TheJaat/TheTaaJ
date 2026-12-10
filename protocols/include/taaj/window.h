@@ -15,6 +15,13 @@
 #define WINDOW_OP_ATTENTION 6
 #define WINDOW_OP_SETTING 7
 #define WINDOW_OP_SAY 8
+#define WINDOW_OP_INPUT_METHOD 9
+#define WINDOW_OP_COMMIT 10
+#define WINDOW_OP_CARET 11
+#define WINDOW_OP_MOTION 12
+#define WINDOW_OP_WALLPAPER 13
+#define WINDOW_OP_DRAG 14
+#define WINDOW_OP_OPACITY 15
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -119,6 +126,87 @@ static inline size_t window_say_encode(unsigned char *out, size_t room, const vo
     if (!taaj_put_u8(out, room, &at, 8))
         return 0;
     if (!taaj_put_bytes(out, room, &at, text, text_length))
+        return 0;
+    return at;
+}
+
+/* Program to server: this window is an input method's (K234) - never focused; while on, the keys meant for the focused window come to it. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_input_method_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 9))
+        return 0;
+    return at;
+}
+
+/* Program to server, from the input method's window: text, 1 to TITLE_MAX bytes of UTF-8, typed into the window the keys were meant for (K234). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_commit_encode(unsigned char *out, size_t room, const void *text, size_t text_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 10))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, text, text_length))
+        return 0;
+    return at;
+}
+
+/* Program to server: where the window's caret is, in its pixels - an input method's window goes under it (K234). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_caret_encode(unsigned char *out, size_t room, uint16_t x, uint16_t y, uint16_t height)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 11))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, x))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, y))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, height))
+        return 0;
+    return at;
+}
+
+/* Program to server: `on` 1 - send this window every move of the pointer over its content as a Pointer event (buttons 0 when none are held), at most one a frame; 0 - only the moves from a press to its release, as every window starts. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_motion_encode(unsigned char *out, size_t room, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 12))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither. Handles: memory. Its length, or 0 if it does not fit. */
+static inline size_t window_wallpaper_encode(unsigned char *out, size_t room, uint32_t width, uint32_t height)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 13))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, width))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, height))
+        return 0;
+    return at;
+}
+
+/* Program to server, while the user's press in its window is held: a drag (K233) of `length` bytes of text (1 to CLIPBOARD_MAX) in the memory object. Let go over another window's content, that window is sent the text as a Paste; let go elsewhere, or Escape, and nothing is dropped. Handles: memory. Its length, or 0 if it does not fit. */
+static inline size_t window_drag_encode(unsigned char *out, size_t room, uint32_t length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 14))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, length))
+        return 0;
+    return at;
+}
+
+/* Program to server: how opaque the window's content is (K231), 255 solid (as every window starts); less, what is behind shows through. The server takes the nearest step of 8 below 255, never below 135; the title bar and border stay solid. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_opacity_encode(unsigned char *out, size_t room, uint8_t opacity)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 15))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, opacity))
         return 0;
     return at;
 }
@@ -229,7 +317,7 @@ static inline size_t window_close_encode(unsigned char *out, size_t room, uint8_
     return at;
 }
 
-/* Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT). Handles: none. Its length, or 0 if it does not fit. */
+/* Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT, 8 SUPER). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t window_key_code_encode(unsigned char *out, size_t room, uint8_t kind, uint16_t code, uint8_t down, uint8_t modifiers)
 {
     size_t at = 0;
@@ -341,6 +429,28 @@ static inline size_t window_speak_encode(unsigned char *out, size_t room, uint8_
     if (!taaj_put_u8(out, room, &at, kind))
         return 0;
     if (!taaj_put_bytes(out, room, &at, text, text_length))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 17 (LIGHT), the light theme 1 on, 0 off (K231) - high contrast, when on, still wins. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_light_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* Server to program, to the input method's window only: kind 18, the input method 1 on, 0 off (K234). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_input_method_on_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, on))
         return 0;
     return at;
 }

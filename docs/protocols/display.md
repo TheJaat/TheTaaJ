@@ -190,6 +190,42 @@ The screen reader (K127): 1 on, 0 off.
 | 0 | (what it is) | u8 = 18 |
 | 1 | on | u8 |
 
+## Theme (request 21)
+
+The theme (K231): 0 dark, 1 light. High contrast, when on, wins over both. (19 is desktop-3's display crash test, 20 power-1's Blank.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 21 |
+| 1 | look | u8 |
+
+## Monitors (request 23)
+
+The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by side.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 23 |
+| 1 | count | u8 |
+
+## ReduceMotion (request 24)
+
+Reduce motion (K231): 1 the windows' animations off, 0 on again. High contrast turns them off too.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 24 |
+| 1 | on | u8 |
+
+## Touch (request 26)
+
+From a touchscreen's driver (K232): every finger on the screen now, five bytes each - its number (the same while it is down), x and y as u16 on 0 to 0x7FFF - at most TOUCH_MAX (10); none, the touch has ended. What the fingers mean is the display's (gui::gesture).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 26 |
+| 1 | contacts | bytes |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

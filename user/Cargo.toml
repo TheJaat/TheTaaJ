@@ -27,6 +27,12 @@ image = { path = "../image" }
 console = { path = "../console" }
 # The voice: text to speech, for the screen reader (K127).
 speech = { path = "../speech" }
+# The software rasteriser (K230), for gldemo.
+gl = { path = "../gl" }
+# hardfloat-1: gldemo text times TrueType glyphs (soft float against hard).
+ttf = { path = "../ttf" }
+# HTML read and laid out (K235), for browse.
+html = { path = "../html" }
 script = { path = "../script" }
 heap = { path = "../heap" }
 fileserver = { path = "../fileserver" }

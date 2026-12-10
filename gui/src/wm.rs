@@ -40,6 +40,7 @@ const CRASH: u8 = 6;
 const EXISTING: u8 = 7;
 const SIZED: u8 = 8;
 const SHORTCUT: u8 = 9;
+const MOTION: u8 = 10;
 
 const HELLO: u8 = 1;
 const PLACE: u8 = 2;
@@ -54,6 +55,9 @@ const RESIZE: u8 = 10;
 const MENU: u8 = 11;
 const LAUNCH: u8 = 12;
 const KEY_MODE: u8 = 13;
+const DESK: u8 = 14;
+const SEND_TO_DESK: u8 = 15;
+const HOVER: u8 = 16;
 
 /// From the window server to the window manager.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,7 +70,7 @@ pub enum Report {
     /// new manager, bottom first: it is taken as it is, and nothing is
     /// decided about it (as `Opened` was at first, the focus moved to
     /// each in turn - bug 1).
-    Existing { id: Id, width: u32, height: u32, closable: bool, x: i32, y: i32, minimised: bool },
+    Existing { id: Id, width: u32, height: u32, closable: bool, x: i32, y: i32, minimised: bool, desk: u8 },
     /// A window's program answered a resize (K40): its content is now
     /// this size - the one asked, or near it.
     Sized { id: Id, width: u32, height: u32 },
@@ -81,14 +85,18 @@ pub enum Report {
     /// or is about to tell a new manager the windows it has - and how
     /// many windows the cascade has placed, so that the next goes where
     /// it would have (K40's bug 1), and how many entries the panel's
-    /// menu has (K119).
-    Reset { width: u32, height: u32, cascaded: u32, menu: u8 },
+    /// menu has (K119), and which virtual desktop is shown (K233).
+    Reset { width: u32, height: u32, cascaded: u32, menu: u8, desk: u8 },
     /// A key the server keeps for the system (K127): everything the
     /// pointer does to the windows has a key too.
     Shortcut(Shortcut),
     /// A test: the manager crashes (the shell's `display crash wm`), to
     /// show that the screen stays and a new manager finds it as it was.
     Crash,
+    /// A window's program asked for every move of the pointer over its
+    /// content, or no longer (`Window::motion`) - told to a new manager
+    /// after the window's `Existing`.
+    Motion { id: Id, on: bool },
 }
 
 /// The keys the server keeps for the system (K127), and what they ask.
@@ -119,6 +127,18 @@ pub enum Shortcut {
     Step(i8, i8),
     /// Enter (true: done) or Escape (false: put back).
     EndKeys(bool),
+    /// The next or the previous virtual desktop, round (K233):
+    /// Ctrl+Alt+Right (1) or Left (-1).
+    Desk(i8),
+    /// ... with the window that has the focus carried along:
+    /// Ctrl+Alt+Shift+Right or Left.
+    CarryToDesk(i8),
+    /// The window with the focus snapped (K233): Super+Left or Right, a
+    /// half; Super+Up, all the room below the panel.
+    Snap(crate::desktop::Snap),
+    /// Super+Down: a snapped or maximised window put back where it was;
+    /// any other, put away.
+    Unsnap,
 }
 
 /// How far an arrow moves a window, or changes its size (K127).
@@ -170,6 +190,14 @@ pub enum Decision {
     /// Moving or resizing by keys began, or ended (K127): while it is
     /// on, the server gives the manager the arrows, Enter and Escape.
     KeyMode { on: bool },
+    /// Virtual desktop `desk` is shown (K233).
+    Desk { desk: u8 },
+    /// This window goes to virtual desktop `desk` (K233).
+    SendToDesk { id: Id, desk: u8 },
+    /// A move with no button held, for a window that asked for every
+    /// move (`Window::motion`), in its content's coordinates: apart from
+    /// `Deliver`, so that the server sends only a frame's last.
+    Hover { id: Id, x: i32, y: i32 },
 }
 
 /// The window manager's mind: its `Desktop`, and what each report from
@@ -195,14 +223,16 @@ impl Manager {
     pub fn report(&mut self, report: Report) -> Vec<Decision> {
         let mut decisions = Vec::new();
         match report {
-            Report::Reset { width, height, cascaded, menu } => {
+            Report::Reset { width, height, cascaded, menu, desk } => {
                 self.desktop = Desktop::new(width, height);
                 self.desktop.set_cascaded(cascaded);
                 self.desktop.set_menu_entries(usize::from(menu));
+                self.desktop.switch_desk(desk);
             }
             Report::Shortcut(shortcut) => self.shortcut(shortcut, &mut decisions),
             // The program's to do (it panics); nothing to decide.
             Report::Crash => {}
+            Report::Motion { id, on } => self.desktop.set_motion(id, on),
             Report::Opened { id, width, height, closable, at } => {
                 // On top, with the focus - the server shows it so at once;
                 // where it goes is the manager's to say.
@@ -214,11 +244,12 @@ impl Manager {
                     decisions.push(Decision::Focus { id });
                 }
             }
-            Report::Existing { id, width, height, closable, x, y, minimised } => {
+            Report::Existing { id, width, height, closable, x, y, minimised, desk } => {
                 let _ = self.desktop.open_as(id, b"", width, height, closable, Some((x, y)));
                 if minimised {
                     self.desktop.minimise(id);
                 }
+                self.desktop.send_to_desk(id, desk);
             }
             Report::Sized { id, width, height } => {
                 self.desktop.set_size(id, width, height);
@@ -261,6 +292,9 @@ impl Manager {
                 }
                 if let Some((id, x, y, buttons)) = response.deliver {
                     decisions.push(Decision::Deliver { id, x, y, buttons });
+                }
+                if let Some((id, x, y)) = response.hover {
+                    decisions.push(Decision::Hover { id, x, y });
                 }
                 if let Some((id, x, y)) = response.moved {
                     decisions.push(Decision::Moved { id, x, y });
@@ -385,6 +419,50 @@ impl Manager {
                     }
                 }
             }
+            Shortcut::Desk(step) | Shortcut::CarryToDesk(step) => {
+                // Not while a window is moved by keys: it would be left
+                // behind on the desktop it was on, still being moved.
+                if self.keys.is_some() {
+                    return;
+                }
+                let desks = i32::from(crate::desktop::DESKS);
+                let to = (i32::from(self.desktop.desk()) + i32::from(step)).rem_euclid(desks) as u8;
+                let carried = focus.filter(|_| matches!(shortcut, Shortcut::CarryToDesk(_)));
+                if let Some(id) = carried {
+                    self.desktop.send_to_desk(id, to);
+                    decisions.push(Decision::SendToDesk { id, desk: to });
+                }
+                let response = self.desktop.switch_desk(to);
+                decisions.push(Decision::Desk { desk: to });
+                if let Some(id) = carried {
+                    self.desktop.bring_to_top(id);
+                    self.desktop.focus_on(id);
+                    decisions.push(Decision::Raise { id });
+                    decisions.push(Decision::Focus { id });
+                } else if let Some((_, to)) = response.focus {
+                    decisions.push(Decision::Focus { id: to });
+                }
+            }
+            // Not while a window is moved or resized by keys: that mode
+            // has the window, and puts it back on Escape.
+            Shortcut::Snap(snap) => {
+                let Some(id) = focus.filter(|_| self.keys.is_none()) else { return };
+                let response = self.desktop.snap(id, snap);
+                if let Some((id, x, y)) = response.moved {
+                    decisions.push(Decision::Place { id, x, y });
+                }
+                if let Some((id, width, height)) = response.resize {
+                    decisions.push(Decision::Resize { id, width, height });
+                }
+            }
+            Shortcut::Unsnap => {
+                let Some(id) = focus.filter(|_| self.keys.is_none()) else { return };
+                if self.desktop.window(id).is_some_and(|window| window.maximised.is_some()) {
+                    self.maximise(id, decisions);
+                } else {
+                    self.shortcut(Shortcut::Minimise, decisions);
+                }
+            }
             Shortcut::EndKeys(done) => {
                 let Some(mode) = self.keys.take() else { return };
                 decisions.push(Decision::KeyMode { on: false });
@@ -479,14 +557,14 @@ impl Report {
                     None => writer.byte(0),
                 }
             }
-            Report::Existing { id, width, height, closable, x, y, minimised } => {
-                writer.byte(EXISTING).u32(id).u32(width).u32(height).byte(u8::from(closable)).i32(x).i32(y).byte(u8::from(minimised))
+            Report::Existing { id, width, height, closable, x, y, minimised, desk } => {
+                writer.byte(EXISTING).u32(id).u32(width).u32(height).byte(u8::from(closable)).i32(x).i32(y).byte(u8::from(minimised)).byte(desk)
             }
             Report::Sized { id, width, height } => writer.byte(SIZED).u32(id).u32(width).u32(height),
             Report::Closed { id } => writer.byte(CLOSED).u32(id),
             Report::Focused { id } => writer.byte(FOCUSED).u32(id),
             Report::Pointer { x, y, buttons } => writer.byte(POINTER).i32(x).i32(y).byte(buttons),
-            Report::Reset { width, height, cascaded, menu } => writer.byte(RESET).u32(width).u32(height).u32(cascaded).byte(menu),
+            Report::Reset { width, height, cascaded, menu, desk } => writer.byte(RESET).u32(width).u32(height).u32(cascaded).byte(menu).byte(desk),
             Report::Shortcut(shortcut) => {
                 let (kind, n) = match shortcut {
                     Shortcut::Cycle => (1, 0),
@@ -501,10 +579,16 @@ impl Report {
                     // Each way's step, -1, 0 or 1, kept in two bits.
                     Shortcut::Step(dx, dy) => (10, ((dx + 1) as u8) | (((dy + 1) as u8) << 2)),
                     Shortcut::EndKeys(done) => (11, u8::from(done)),
+                    // The step, -1 or 1, as 0 or 2.
+                    Shortcut::Desk(step) => (12, (step.signum() + 1) as u8),
+                    Shortcut::CarryToDesk(step) => (13, (step.signum() + 1) as u8),
+                    Shortcut::Snap(snap) => (14, snap.index()),
+                    Shortcut::Unsnap => (15, 0),
                 };
                 writer.byte(SHORTCUT).byte(kind).byte(n)
             }
             Report::Crash => writer.byte(CRASH),
+            Report::Motion { id, on } => writer.byte(MOTION).u32(id).byte(u8::from(on)),
         };
         writer.length
     }
@@ -524,13 +608,13 @@ impl Report {
             EXISTING => {
                 let (id, width, height, closable) = (reader.u32()?, reader.u32()?, reader.u32()?, reader.byte()?);
                 let (x, y) = (reader.i32()?, reader.i32()?);
-                Report::Existing { id, width, height, closable: closable != 0, x, y, minimised: reader.byte()? != 0 }
+                Report::Existing { id, width, height, closable: closable != 0, x, y, minimised: reader.byte()? != 0, desk: reader.byte()? }
             }
             SIZED => Report::Sized { id: reader.u32()?, width: reader.u32()?, height: reader.u32()? },
             CLOSED => Report::Closed { id: reader.u32()? },
             FOCUSED => Report::Focused { id: reader.u32()? },
             POINTER => Report::Pointer { x: reader.i32()?, y: reader.i32()?, buttons: reader.byte()? },
-            RESET => Report::Reset { width: reader.u32()?, height: reader.u32()?, cascaded: reader.u32()?, menu: reader.byte()? },
+            RESET => Report::Reset { width: reader.u32()?, height: reader.u32()?, cascaded: reader.u32()?, menu: reader.byte()?, desk: reader.byte()? },
             SHORTCUT => {
                 let (kind, n) = (reader.byte()?, reader.byte()?);
                 Report::Shortcut(match (kind, n) {
@@ -545,10 +629,19 @@ impl Report {
                     (9, 0) => Shortcut::KeyResize,
                     (10, n) if n & 3 <= 2 && (n >> 2) <= 2 => Shortcut::Step((n & 3) as i8 - 1, (n >> 2) as i8 - 1),
                     (11, n @ 0..=1) => Shortcut::EndKeys(n == 1),
+                    (12, n @ (0 | 2)) => Shortcut::Desk(n as i8 - 1),
+                    (13, n @ (0 | 2)) => Shortcut::CarryToDesk(n as i8 - 1),
+                    (14, n) => Shortcut::Snap(crate::desktop::Snap::from_index(n)?),
+                    (15, 0) => Shortcut::Unsnap,
                     _ => return None,
                 })
             }
             CRASH => Report::Crash,
+            MOTION => match (reader.u32()?, reader.byte()?) {
+                (id, 0) => Report::Motion { id, on: false },
+                (id, 1) => Report::Motion { id, on: true },
+                _ => return None,
+            },
             _ => return None,
         };
         reader.end(report)
@@ -573,6 +666,9 @@ impl Decision {
             Decision::Menu { open } => writer.byte(MENU).byte(u8::from(open)),
             Decision::Launch { entry } => writer.byte(LAUNCH).byte(entry),
             Decision::KeyMode { on } => writer.byte(KEY_MODE).byte(u8::from(on)),
+            Decision::Desk { desk } => writer.byte(DESK).byte(desk),
+            Decision::SendToDesk { id, desk } => writer.byte(SEND_TO_DESK).u32(id).byte(desk),
+            Decision::Hover { id, x, y } => writer.byte(HOVER).u32(id).i32(x).i32(y),
         };
         writer.length
     }
@@ -601,6 +697,9 @@ impl Decision {
                 1 => Decision::KeyMode { on: true },
                 _ => return None,
             },
+            DESK => Decision::Desk { desk: reader.byte()? },
+            SEND_TO_DESK => Decision::SendToDesk { id: reader.u32()?, desk: reader.byte()? },
+            HOVER => Decision::Hover { id: reader.u32()?, x: reader.i32()?, y: reader.i32()? },
             _ => return None,
         };
         reader.end(decision)
@@ -629,13 +728,21 @@ mod tests {
             Report::Opened { id: 3, width: 780, height: 412, closable: true, at: None },
             Report::Opened { id: 1, width: 984, height: 632, closable: false, at: Some((19, 80)) },
             Report::Opened { id: 7, width: 1, height: 1, closable: true, at: Some((-40, -5)) },
-            Report::Existing { id: 5, width: 780, height: 412, closable: true, x: -3, y: 40, minimised: true },
+            Report::Existing { id: 5, width: 780, height: 412, closable: true, x: -3, y: 40, minimised: true, desk: 0 },
             Report::Sized { id: 2, width: 300, height: 150 },
             Report::Closed { id: 2 },
             Report::Focused { id: 4 },
             Report::Pointer { x: 600, y: -3, buttons: 5 },
-            Report::Reset { width: 1024, height: 768, cascaded: 0, menu: 2 },
+            Report::Reset { width: 1024, height: 768, cascaded: 0, menu: 2, desk: 0 },
             Report::Shortcut(Shortcut::Cycle),
+            Report::Shortcut(Shortcut::Desk(1)),
+            Report::Shortcut(Shortcut::Desk(-1)),
+            Report::Shortcut(Shortcut::CarryToDesk(-1)),
+            Report::Shortcut(Shortcut::Snap(crate::desktop::Snap::Left)),
+            Report::Shortcut(Shortcut::Snap(crate::desktop::Snap::Full)),
+            Report::Shortcut(Shortcut::Unsnap),
+            Report::Existing { id: 6, width: 100, height: 50, closable: true, x: 0, y: 48, minimised: false, desk: 3 },
+            Report::Reset { width: 800, height: 600, cascaded: 2, menu: 1, desk: 2 },
             Report::Shortcut(Shortcut::Maximise),
             Report::Shortcut(Shortcut::Minimise),
             Report::Shortcut(Shortcut::Close),
@@ -643,6 +750,8 @@ mod tests {
             Report::Shortcut(Shortcut::Choose(3)),
             Report::Shortcut(Shortcut::Dismiss),
             Report::Crash,
+            Report::Motion { id: 3, on: true },
+            Report::Motion { id: 3, on: false },
         ] {
             assert_eq!(report_again(report), Some(report));
         }
@@ -664,6 +773,7 @@ mod tests {
             Decision::Menu { open: true },
             Decision::Menu { open: false },
             Decision::Launch { entry: 1 },
+            Decision::Hover { id: 2, x: -1, y: 74 },
         ] {
             assert_eq!(decision_again(decision), Some(decision));
         }
@@ -672,7 +782,7 @@ mod tests {
     fn screen() -> Manager {
         let mut manager = Manager::new();
         // Two entries in the menu: terminal and counter, say.
-        assert!(manager.report(Report::Reset { width: 1024, height: 768, cascaded: 0, menu: 2 }).is_empty());
+        assert!(manager.report(Report::Reset { width: 1024, height: 768, cascaded: 0, menu: 2, desk: 0 }).is_empty());
         manager
     }
 
@@ -684,6 +794,20 @@ mod tests {
         assert_eq!(decisions, vec![Decision::Place { id: 2, x: 200, y: 150 }, Decision::Focus { id: 2 }]);
         let decisions = manager.report(Report::Opened { id: 1, width: 984, height: 632, closable: false, at: Some((19, 80)) });
         assert_eq!(decisions, vec![Decision::Place { id: 1, x: 19, y: 80 }, Decision::Focus { id: 1 }]);
+    }
+
+    #[test]
+    fn a_window_that_asked_is_sent_moves_with_no_button() {
+        let mut manager = screen();
+        manager.report(Report::Opened { id: 2, width: 240, height: 110, closable: true, at: Some((100, 100)) });
+        // Content at (101, 123): a move over it decides nothing yet.
+        assert!(manager.report(Report::Pointer { x: 150, y: 150, buttons: 0 }).is_empty());
+        assert!(manager.report(Report::Motion { id: 2, on: true }).is_empty());
+        assert_eq!(manager.report(Report::Pointer { x: 150, y: 150, buttons: 0 }), vec![Decision::Hover { id: 2, x: 49, y: 27 }]);
+        // Off the window: nothing.
+        assert!(manager.report(Report::Pointer { x: 900, y: 700, buttons: 0 }).is_empty());
+        assert!(manager.report(Report::Motion { id: 2, on: false }).is_empty());
+        assert!(manager.report(Report::Pointer { x: 150, y: 150, buttons: 0 }).is_empty());
     }
 
     #[test]
@@ -748,7 +872,7 @@ mod tests {
         let mut manager = Manager::new();
         // The server had placed one window by the cascade, at (200, 150):
         // the next goes one step on, as the server shows it.
-        manager.report(Report::Reset { width: 1024, height: 768, cascaded: 1, menu: 2 });
+        manager.report(Report::Reset { width: 1024, height: 768, cascaded: 1, menu: 2, desk: 0 });
         let decisions = manager.report(Report::Opened { id: 3, width: 780, height: 412, closable: true, at: None });
         assert_eq!(decisions[0], Decision::Place { id: 3, x: 232, y: 182 });
     }
@@ -767,8 +891,8 @@ mod tests {
         let mut manager = screen();
         // Bottom first, where they are, then the focus - and nothing
         // decided about any of it.
-        assert!(manager.report(Report::Existing { id: 1, width: 984, height: 632, closable: false, x: 519, y: 330, minimised: false }).is_empty());
-        assert!(manager.report(Report::Existing { id: 3, width: 240, height: 110, closable: true, x: 40, y: 40, minimised: true }).is_empty());
+        assert!(manager.report(Report::Existing { id: 1, width: 984, height: 632, closable: false, x: 519, y: 330, minimised: false, desk: 0 }).is_empty());
+        assert!(manager.report(Report::Existing { id: 3, width: 240, height: 110, closable: true, x: 40, y: 40, minimised: true, desk: 0 }).is_empty());
         assert!(manager.desktop().window(3).unwrap().minimised);
         assert!(manager.report(Report::Focused { id: 1 }).is_empty());
         let stack: Vec<Id> = manager.desktop().stack().map(|window| window.id).collect();
@@ -776,7 +900,7 @@ mod tests {
         assert_eq!(manager.desktop().focus(), Some(1));
         assert_eq!(manager.desktop().window(1).unwrap().frame().x, 519);
         // A reset forgets them.
-        manager.report(Report::Reset { width: 1024, height: 768, cascaded: 0, menu: 2 });
+        manager.report(Report::Reset { width: 1024, height: 768, cascaded: 0, menu: 2, desk: 0 });
         assert_eq!(manager.desktop().stack().count(), 0);
     }
 
@@ -786,7 +910,7 @@ mod tests {
         assert_eq!(Report::decode(&[99]), None);
         // Cut short, or with bytes over.
         assert_eq!(Report::decode(&[CLOSED, 1, 0]), None);
-        assert_eq!(Report::decode(&[RESET, 0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 2, 0]), None);
+        assert_eq!(Report::decode(&[RESET, 0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 2, 0, 0]), None);
         assert_eq!(Decision::decode(&[PLACE, 1, 0, 0, 0]), None);
         // Opened's "where" is 0 or 1.
         let mut out = [0u8; MESSAGE_MAX];
@@ -874,9 +998,39 @@ mod tests {
     }
 
     #[test]
+    fn super_and_the_arrows_snap_maximise_and_put_back() {
+        use crate::desktop::Snap;
+        let mut manager = terminal_and_counter();
+        let before = *manager.desktop().window(2).unwrap();
+        // Super+Left: counter (the focus) on the left half.
+        let (x, y, width, height) = manager.desktop().snap_place(Snap::Left);
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Snap(Snap::Left))), vec![Decision::Place { id: 2, x, y }, Decision::Resize { id: 2, width, height }]);
+        manager.report(Report::Sized { id: 2, width, height });
+        // Super+Up: all the room below the panel, the screen's width.
+        let (x, y, width, height) = manager.desktop().snap_place(Snap::Full);
+        assert_eq!((x, y, width, height), (0, 48, 1022, 696));
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Snap(Snap::Full))), vec![Decision::Place { id: 2, x, y }, Decision::Resize { id: 2, width, height }]);
+        manager.report(Report::Sized { id: 2, width, height });
+        // Super+Down: back where it was before the first snap, its size.
+        let frame = before.frame();
+        assert_eq!(
+            manager.report(Report::Shortcut(Shortcut::Unsnap)),
+            vec![Decision::Place { id: 2, x: frame.x, y: frame.y }, Decision::Resize { id: 2, width: before.content.width, height: before.content.height }]
+        );
+        manager.report(Report::Sized { id: 2, width: before.content.width, height: before.content.height });
+        // Super+Down again, not snapped: put away, the focus to the terminal.
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Unsnap)), vec![Decision::Minimise { id: 2 }, Decision::Focus { id: 1 }]);
+        // Not while moving by keys.
+        manager.report(Report::Shortcut(Shortcut::KeyMove));
+        assert!(manager.report(Report::Shortcut(Shortcut::Snap(Snap::Right))).is_empty());
+    }
+
+    #[test]
     fn broken_shortcuts_and_menus_are_refused() {
-        assert_eq!(Report::decode(&[SHORTCUT, 12, 0]), None);
+        assert_eq!(Report::decode(&[SHORTCUT, 99, 0]), None);
         assert_eq!(Report::decode(&[SHORTCUT, 1, 4]), None, "Cycle takes no number");
+        assert_eq!(Report::decode(&[SHORTCUT, 14, 7]), None, "no seventh snap");
+        assert_eq!(Report::decode(&[SHORTCUT, 15, 1]), None, "Unsnap takes no number");
         assert_eq!(Decision::decode(&[MENU, 2]), None);
     }
 
@@ -949,5 +1103,35 @@ mod tests {
             assert_eq!(decision_again(decision), Some(decision));
         }
         assert_eq!(Decision::decode(&[KEY_MODE, 2]), None);
+    }
+
+    #[test]
+    fn desks_are_switched_and_windows_carried_there() {
+        for decision in [Decision::Desk { desk: 3 }, Decision::SendToDesk { id: 9, desk: 1 }] {
+            assert_eq!(decision_again(decision), Some(decision));
+        }
+        assert_eq!(Report::decode(&[SHORTCUT, 12, 1]), None, "a desktop step is -1 or 1");
+        let mut manager = Manager::new();
+        manager.report(Report::Reset { width: 1024, height: 768, cascaded: 0, menu: 2, desk: 0 });
+        manager.report(Report::Opened { id: 1, width: 400, height: 300, closable: true, at: None });
+        manager.report(Report::Opened { id: 2, width: 200, height: 100, closable: true, at: None });
+        // Ctrl+Alt+Left from the first: round to the last, empty.
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Desk(-1))), vec![Decision::Desk { desk: 3 }]);
+        assert_eq!(manager.desktop().focus(), None);
+        // Back: the focus to the top window there.
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Desk(1))), vec![Decision::Desk { desk: 0 }, Decision::Focus { id: 2 }]);
+        // Window 2 carried to desktop 1: it keeps the focus, on top.
+        assert_eq!(
+            manager.report(Report::Shortcut(Shortcut::CarryToDesk(1))),
+            vec![Decision::SendToDesk { id: 2, desk: 1 }, Decision::Desk { desk: 1 }, Decision::Raise { id: 2 }, Decision::Focus { id: 2 }]
+        );
+        assert_eq!(manager.desktop().tasks().map(|(id, _)| id).collect::<Vec<_>>(), vec![2]);
+        // A new manager told of a window on desktop 1, desktop 1 shown.
+        let mut again = Manager::new();
+        again.report(Report::Reset { width: 1024, height: 768, cascaded: 0, menu: 2, desk: 1 });
+        again.report(Report::Existing { id: 1, width: 400, height: 300, closable: true, x: 40, y: 60, minimised: false, desk: 0 });
+        again.report(Report::Existing { id: 2, width: 200, height: 100, closable: true, x: 80, y: 90, minimised: false, desk: 1 });
+        assert_eq!(again.desktop().tasks().map(|(id, _)| id).collect::<Vec<_>>(), vec![2]);
+        assert!(again.desktop().window(1).unwrap().away);
     }
 }

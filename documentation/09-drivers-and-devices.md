@@ -2420,7 +2420,7 @@ A device gets at most 2 MiB of DMA memory (`DMA_PAGES_MAX`, 512 pages), which ho
 |---|---|---|
 | Which screen | The firmware's framebuffer if there is one; the virtio GPU otherwise | — |
 | Flushes | Joined into one rectangle, one fenced flush in flight | A flush per change: the host would be asked faster than it shows |
-| Handing the flush channel to the display | Attached to the screen's INFO message | A ninth startup handle: a program starts with at most eight (`abi::SPAWN_HANDLES_MAX`), bug 1 of entry 235 |
+| Handing the flush channel to the display | Attached to the screen's INFO message | A ninth startup handle: a program then started with at most eight (`abi::SPAWN_HANDLES_MAX`, bug 1 of entry 235; sixteen since K204, `desktop-3`) |
 | Bigger screens | Not yet: 2 MiB per device | Raising the limit is "the kernel's and the `memory` lane's to allow" (entry 235) |
 
 ### See it work

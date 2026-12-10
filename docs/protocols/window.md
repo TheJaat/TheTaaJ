@@ -97,6 +97,75 @@ Program to server: text for the screen reader to say (K127), 1 to SAY_MAX bytes 
 | 0 | (what it is) | u8 = 8 |
 | 1 | text | bytes |
 
+## InputMethod (request 9)
+
+Program to server: this window is an input method's (K234) - never focused; while on, the keys meant for the focused window come to it.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 9 |
+
+## Commit (request 10)
+
+Program to server, from the input method's window: text, 1 to TITLE_MAX bytes of UTF-8, typed into the window the keys were meant for (K234).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 10 |
+| 1 | text | bytes |
+
+## Caret (request 11)
+
+Program to server: where the window's caret is, in its pixels - an input method's window goes under it (K234).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 11 |
+| 1 | x | u16 |
+| 3 | y | u16 |
+| 5 | height | u16 |
+
+## Motion (request 12)
+
+Program to server: `on` 1 - send this window every move of the pointer over its content as a Pointer event (buttons 0 when none are held), at most one a frame; 0 - only the moves from a press to its release, as every window starts.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 12 |
+| 1 | on | u8 |
+
+## Wallpaper (request 13)
+
+Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 13 |
+| 1 | width | u32 |
+| 5 | height | u32 |
+
+Handles, in order: memory.
+
+## Drag (request 14)
+
+Program to server, while the user's press in its window is held: a drag (K233) of `length` bytes of text (1 to CLIPBOARD_MAX) in the memory object. Let go over another window's content, that window is sent the text as a Paste; let go elsewhere, or Escape, and nothing is dropped.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 14 |
+| 1 | length | u32 |
+
+Handles, in order: memory.
+
+## Opacity (request 15)
+
+Program to server: how opaque the window's content is (K231), 255 solid (as every window starts); less, what is behind shows through. The server takes the nearest step of 8 below 255, never below 135; the title bar and border stay solid.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 15 |
+| 1 | opacity | u8 |
+
 ## Open (a reply)
 
 Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
@@ -182,7 +251,7 @@ Server to program: kind 6 (CLOSE), its close box was clicked.
 
 ## KeyCode (a reply)
 
-Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT).
+Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT, 8 SUPER).
 
 | Byte | Field | Type |
 |---|---|---|
@@ -274,4 +343,22 @@ Server to program, to the terminal only: kind 16 (SPEAK), what the screen reader
 |---|---|---|
 | 0 | kind | u8 |
 | 1 | text | bytes |
+
+## Light (a reply)
+
+Server to program: kind 17 (LIGHT), the light theme 1 on, 0 off (K231) - high contrast, when on, still wins.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | on | u8 |
+
+## InputMethodOn (a reply)
+
+Server to program, to the input method's window only: kind 18, the input method 1 on, 0 off (K234).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | on | u8 |
 

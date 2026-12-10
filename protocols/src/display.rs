@@ -26,6 +26,10 @@ pub const OP_ACCEL: u8 = 15;
 pub const OP_CONTRAST: u8 = 16;
 pub const OP_ZOOM: u8 = 17;
 pub const OP_READER: u8 = 18;
+pub const OP_THEME: u8 = 21;
+pub const OP_MONITORS: u8 = 23;
+pub const OP_REDUCE_MOTION: u8 = 24;
+pub const OP_TOUCH: u8 = 26;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -604,6 +608,122 @@ impl Reader {
     }
 }
 
+/// The theme (K231): 0 dark, 1 light. High contrast, when on, wins over both. (19 is desktop-3's display crash test, 20 power-1's Blank.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    pub look: u8,
+}
+
+impl Theme {
+    pub const OP: u8 = 21;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.look)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let look = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Theme { look })
+    }
+}
+
+/// The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Monitors {
+    pub count: u8,
+}
+
+impl Monitors {
+    pub const OP: u8 = 23;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.count)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let count = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Monitors { count })
+    }
+}
+
+/// Reduce motion (K231): 1 the windows' animations off, 0 on again. High contrast turns them off too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReduceMotion {
+    pub on: u8,
+}
+
+impl ReduceMotion {
+    pub const OP: u8 = 24;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(ReduceMotion { on })
+    }
+}
+
+/// From a touchscreen's driver (K232): every finger on the screen now, five bytes each - its number (the same while it is down), x and y as u16 on 0 to 0x7FFF - at most TOUCH_MAX (10); none, the touch has ended. What the fingers mean is the display's (gui::gesture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Touch<'a> {
+    pub contacts: &'a [u8],
+}
+
+impl<'a> Touch<'a> {
+    pub const OP: u8 = 26;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes(out, &mut at, self.contacts)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let contacts = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Touch { contacts })
+    }
+}
+
 /// The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeAnswer {
@@ -656,6 +776,10 @@ pub enum Request<'a> {
     Contrast(Contrast),
     Zoom(Zoom),
     Reader(Reader),
+    Theme(Theme),
+    Monitors(Monitors),
+    ReduceMotion(ReduceMotion),
+    Touch(Touch<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -681,6 +805,10 @@ impl<'a> Request<'a> {
             Contrast::OP => Contrast::decode(message).map(Request::Contrast),
             Zoom::OP => Zoom::decode(message).map(Request::Zoom),
             Reader::OP => Reader::decode(message).map(Request::Reader),
+            Theme::OP => Theme::decode(message).map(Request::Theme),
+            Monitors::OP => Monitors::decode(message).map(Request::Monitors),
+            ReduceMotion::OP => ReduceMotion::decode(message).map(Request::ReduceMotion),
+            Touch::OP => Touch::decode(message).map(Request::Touch),
             _ => None,
         }
     }
@@ -786,6 +914,25 @@ mod written_tests {
         assert_eq!(Reader::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Reader(sent)));
         assert_eq!(Reader::decode(&out[..n + 1]), None);
+        let sent = Theme { look: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Theme::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Theme(sent)));
+        assert_eq!(Theme::decode(&out[..n + 1]), None);
+        let sent = Monitors { count: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Monitors::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Monitors(sent)));
+        assert_eq!(Monitors::decode(&out[..n + 1]), None);
+        let sent = ReduceMotion { on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ReduceMotion::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::ReduceMotion(sent)));
+        assert_eq!(ReduceMotion::decode(&out[..n + 1]), None);
+        let sent = Touch { contacts: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Touch::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Touch(sent)));
         let sent = SizeAnswer { kind: 7, columns: 0x1234, rows: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SizeAnswer::decode(&out[..n]), Some(sent));

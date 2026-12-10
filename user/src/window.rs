@@ -137,7 +137,9 @@ impl Window {
         let (ours, theirs) = crate::channel_create()?;
         window.channel = ours;
         // The server gets a copy it can only read.
-        let seen = match crate::duplicate(memory, READ | TRANSFER) {
+        // DUPLICATE: so that the server can leave a copy in its hold
+        // (K204) - still only to read.
+        let seen = match crate::duplicate(memory, READ | DUPLICATE | TRANSFER) {
             Ok(seen) => seen,
             Err(error) => {
                 let _ = crate::close(theirs);
@@ -224,7 +226,9 @@ impl Window {
                 return Err(error.into());
             }
         };
-        let seen = match crate::duplicate(memory, READ | TRANSFER) {
+        // DUPLICATE: so that the server can leave a copy in its hold
+        // (K204) - still only to read.
+        let seen = match crate::duplicate(memory, READ | DUPLICATE | TRANSFER) {
             Ok(seen) => seen,
             Err(error) => {
                 let _ = crate::memory_unmap(pixels.cast());
@@ -304,6 +308,67 @@ impl Window {
         result
     }
 
+    /// Starts a drag (K233) of `text`, while the user's press in this
+    /// window is held and has moved (`gui::drag::far_enough`): the
+    /// display shows it by the pointer, and where the press is let go,
+    /// over another window's content, that window is sent it as a paste.
+    /// Sealed, as a wallpaper is: what is dropped is what was dragged.
+    /// The display refuses it (and logs why) if no press is held here.
+    pub fn drag(&self, text: &[u8]) -> Result<(), Error> {
+        // Never cut, and never with a control character (`gui::drag::safe`):
+        // the display would refuse it anyway.
+        let length = text.len();
+        if length == 0 || length > gui::protocol::CLIPBOARD_MAX as usize || !gui::drag::safe(text) {
+            return Err(Error::InvalidArgument);
+        }
+        let memory = crate::memory_create((length as u64).next_multiple_of(crate::page_size()))?;
+        let result = (|| {
+            let base = crate::memory_map(memory, true)?;
+            // SAFETY: a fresh mapping of at least `length` bytes.
+            unsafe { base.copy_from_nonoverlapping(text.as_ptr(), length) };
+            let _ = crate::memory_unmap(base);
+            crate::memory_seal(memory)?;
+            let given = crate::duplicate(memory, READ | DUPLICATE | TRANSFER)?;
+            let mut message = [0u8; 8];
+            let n = Request::Drag(length as u32).encode(&mut message).ok_or(Error::InvalidArgument)?;
+            crate::send(self.channel, &message[..n], &[given]).inspect_err(|_| {
+                let _ = crate::close(given);
+            })
+        })();
+        let _ = crate::close(memory);
+        result
+    }
+
+    /// Makes `pixels` (`width` x `height`, in the screen's format, as a
+    /// window's are) the desktop's picture (K231), or with `None` takes it
+    /// away. The pixels go in a memory object of their own, sealed: the
+    /// server maps it and draws from it for as long as it is the
+    /// wallpaper, so it must not change under it, and this program may end.
+    pub fn wallpaper(&self, picture: Option<(u32, u32, &[u32])>) -> Result<(), Error> {
+        let (width, height, pixels) = picture.unwrap_or((0, 0, &[]));
+        let count = width as usize * height as usize;
+        if pixels.len() < count {
+            return Err(Error::InvalidArgument);
+        }
+        let bytes = (count.max(1) as u64 * 4).next_multiple_of(crate::page_size());
+        let memory = crate::memory_create(bytes)?;
+        let result = (|| {
+            let base = crate::memory_map(memory, true)?;
+            // SAFETY: a fresh mapping of at least `count` x 4 bytes.
+            unsafe { base.cast::<u32>().copy_from_nonoverlapping(pixels.as_ptr(), count) };
+            let _ = crate::memory_unmap(base);
+            crate::memory_seal(memory)?;
+            let given = crate::duplicate(memory, READ | DUPLICATE | TRANSFER)?;
+            let mut message = [0u8; 12];
+            let n = (Request::Wallpaper { width, height }).encode(&mut message).ok_or(Error::InvalidArgument)?;
+            crate::send(self.channel, &message[..n], &[given]).inspect_err(|_| {
+                let _ = crate::close(given);
+            })
+        })();
+        let _ = crate::close(memory);
+        result
+    }
+
     /// The text of the last `Event::Paste` (K120), into `out` - as much as
     /// fits - and the memory it came in closed. Empty if there was none.
     pub fn pasted<'b>(&self, length: u32, out: &'b mut [u8]) -> &'b [u8] {
@@ -339,6 +404,66 @@ impl Window {
         }
         let mut message = [0u8; gui::protocol::SAY_MAX + 1];
         if let Some(n) = Request::Say(&text[..end]).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// This window is the input method's (K234): never focused; while
+    /// the user has it on, the keys meant for the window with the focus
+    /// come to it (`Event::InputMethod`).
+    pub fn input_method(&self) {
+        let mut message = [0u8; 2];
+        if let Some(n) = Request::InputMethod.encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// Text the input method typed (K234), into the window its keys were
+    /// meant for - in pieces of at most TITLE_MAX bytes, whole characters.
+    pub fn commit(&self, text: &[u8]) {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut end = rest.len().min(gui::protocol::TITLE_MAX);
+            while end > 0 && end < rest.len() && (rest[end] & 0xC0) == 0x80 {
+                end -= 1;
+            }
+            let mut message = [0u8; gui::protocol::TITLE_MAX + 1];
+            if let Some(n) = Request::Commit(&rest[..end]).encode(&mut message) {
+                let _ = crate::send(self.channel, &message[..n], &[]);
+            }
+            rest = &rest[end..];
+        }
+    }
+
+    /// Where the caret is, in the window's pixels (K234): an input
+    /// method's window is put under it.
+    pub fn caret(&self, x: u16, y: u16, height: u16) {
+        let mut message = [0u8; 8];
+        if let Some(n) = (Request::Caret { x, y, height }).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// Every move of the pointer over the window (true), as
+    /// `Event::Pointer` with buttons 0 when none are held - or only those
+    /// from a press to its release (false), as a window starts. The moves
+    /// come at most one a frame. For a terminal whose program asked for
+    /// any-motion reporting (xterm's mode 1003), a hover.
+    pub fn motion(&self, on: bool) {
+        let mut message = [0u8; 4];
+        if let Some(n) = Request::Motion(on).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// How opaque the window's content is (K231): 255 solid, as a window
+    /// starts; less, and the windows and desk behind show through. The
+    /// display takes the nearest of its steps and never goes below a
+    /// little over half (`gui::desktop::opacity`); the title bar and
+    /// border stay solid.
+    pub fn opacity(&self, opacity: u8) {
+        let mut message = [0u8; 4];
+        if let Some(n) = Request::Opacity(opacity).encode(&mut message) {
             let _ = crate::send(self.channel, &message[..n], &[]);
         }
     }

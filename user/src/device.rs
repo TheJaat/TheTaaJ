@@ -59,6 +59,21 @@ pub fn dma_map(handle: Handle, memory: Handle, bits: u64) -> Result<(Handle, u64
     Ok((mapping, inout))
 }
 
+/// A display controller's screens (K232): `pages` pages in one memory
+/// object - one buffer to the CPU - made of runs of contiguous memory,
+/// each written to `runs` as (physical address, bytes); how many. Only a
+/// GPU may (NotFound for others), at most
+/// `abi::device::SCREENS_PAGES_MAX`.
+pub fn dma_pieces(handle: Handle, pages: u64, runs: &mut [(u64, u64); op::PIECES_MAX]) -> Result<(Handle, usize), Error> {
+    let mut words = [0u64; 1 + 2 * op::PIECES_MAX];
+    let memory = device(handle, op::DMA_PIECES, pages, words.as_mut_ptr() as u64)?;
+    let count = (words[0] as usize).min(op::PIECES_MAX);
+    for (n, run) in runs.iter_mut().enumerate().take(count) {
+        *run = (words[1 + 2 * n], words[2 + 2 * n] * crate::page_size());
+    }
+    Ok((memory, count))
+}
+
 /// `pages` pages of contiguous memory for the device to DMA to, and
 /// their physical address.
 pub fn dma(handle: Handle, pages: u64) -> Result<(Handle, u64), Error> {

@@ -41,6 +41,20 @@
 //!     panel - moved there, its program asked for that size - and a
 //!     second press puts it back where it was, as big as it was.
 //!
+//! Working with windows (K233, desktop-4):
+//!
+//!   - a window dragged by its title bar and let go with the pointer at
+//!     the screen's left or right edge fills that half below the panel -
+//!     at the edge's top or bottom quarter, that quarter of the screen;
+//!     let go at the panel's foot, it is maximised. Its place and size
+//!     before are kept as a maximised window's are: its maximise box
+//!     puts it back;
+//!   - four virtual desktops (`DESKS`): every window is on one, and only
+//!     the current one's windows are drawn, under the pointer, on the
+//!     task bar and in Alt+Tab's round. The display switches with
+//!     Ctrl+Alt+Left/Right and moves the focused window along with
+//!     Ctrl+Alt+Shift+Left/Right.
+//!
 //! The panel (K119, K125): the band at the top of the screen, which no
 //! window covers - a window is kept below the task bar's foot, however
 //! it is dragged or placed - so the system's own controls are always
@@ -58,12 +72,29 @@ use gfx::Rect;
 
 use crate::protocol::TITLE_MAX;
 
-/// The most windows at once.
-pub const WINDOWS_MAX: usize = 8;
+/// The most windows at once. Was 8: a ninth program found "no room for
+/// another window" (the user's list of gaps, 2026-12-08). Each costs
+/// the server a slot, a mapping of its pixels and a handle waited on
+/// (6 of its own + 32, well inside WAIT_HANDLES_MAX's 256).
+pub const WINDOWS_MAX: usize = 32;
 /// The frame's border, all round, in pixels.
 pub const BORDER: u32 = 1;
 /// The title bar's height.
 pub const TITLE_HEIGHT: u32 = 22;
+
+/// How far a window's shadow reaches past its frame, right and down
+/// (K231). The display draws it; the desktop only knows its size, so
+/// that every change to a frame damages its shadow too - a window moved
+/// away leaves no shadow behind, a window raised casts it over the one
+/// it now lies above. Not part of the frame: the shadow takes no clicks
+/// and places nothing (cascading, snapping and maximising go by frames).
+pub const SHADOW: u32 = 8;
+
+/// A frame and its shadow: what changes on the screen when the frame
+/// does (`Window::outer`, for a frame no longer the window's).
+pub fn with_shadow(frame: Rect) -> Rect {
+    Rect::new(frame.x, frame.y, frame.width + SHADOW, frame.height + SHADOW)
+}
 /// The close box: a square, this wide, near the title bar's right end.
 pub const CLOSE_SIZE: u32 = 14;
 /// How much of a title bar must stay on the screen, across: a window
@@ -92,6 +123,56 @@ pub const GRIP: u32 = 12;
 pub const MIN_WIDTH: u32 = 64;
 pub const MIN_HEIGHT: u32 = 32;
 
+/// Virtual desktops (K233): how many.
+pub const DESKS: u8 = 4;
+
+/// How translucent a window may be (K231), in steps of OPACITY_STEP from
+/// opaque (255): 15 steps at most, so the least is 135 of 255 - a little
+/// over half. Never less: a window the user can hardly see, laid over
+/// another program's, could take the clicks and keys meant for that one
+/// (what web pages call clickjacking). Steps, not every value, so that
+/// four bits of `Kept` hold it exactly across a display's restart.
+pub const OPACITY_STEP: u8 = 8;
+pub const OPACITY_STEPS: u8 = 15;
+
+/// The opacity a window gets when its program asks for `asked` (255
+/// opaque): the nearest step, and never below the least.
+pub fn opacity(asked: u8) -> u8 {
+    255 - OPACITY_STEP * opacity_steps(asked)
+}
+
+/// How many steps below opaque `asked` is, rounded, at most OPACITY_STEPS.
+fn opacity_steps(asked: u8) -> u8 {
+    ((255 - asked).saturating_add(OPACITY_STEP / 2) / OPACITY_STEP).min(OPACITY_STEPS)
+}
+/// How near the screen's left or right edge (or the panel's foot) the
+/// pointer must be, when a drag ends, to snap the window (K233).
+pub const SNAP_EDGE: i32 = 8;
+
+/// Where a window snaps to (K233): a half or a quarter of the room
+/// below the panel, or all of it (Super+Up).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Snap {
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Full,
+}
+
+impl Snap {
+    /// Its number on the window manager's channel.
+    pub fn index(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_index(n: u8) -> Option<Snap> {
+        [Snap::Left, Snap::Right, Snap::TopLeft, Snap::TopRight, Snap::BottomLeft, Snap::BottomRight, Snap::Full].get(usize::from(n)).copied()
+    }
+}
+
 /// The left button: the one that raises, drags and closes.
 pub const LEFT: u8 = 1;
 
@@ -109,9 +190,25 @@ pub struct Window {
     /// Put away by its minimise box (K40): not drawn, not under the
     /// pointer; its task bar button brings it back.
     pub minimised: bool,
-    /// Maximised (K119): its frame's corner and its content's size
-    /// before, to go back to.
+    /// Maximised (K119) or snapped (K233): its frame's corner and its
+    /// content's size before, to go back to.
     pub maximised: Option<(i32, i32, u32, u32)>,
+    /// The virtual desktop it is on (K233), and whether that is not the
+    /// current one: then it is not drawn, as a minimised one.
+    pub desk: u8,
+    pub away: bool,
+    /// Its program asked for every move of the pointer over its content
+    /// (`Request::Motion`), not only those from a press to the release:
+    /// a terminal whose program asked for xterm's mode 1003, a drawing
+    /// program's hover. Off unless asked for, so that ordinary windows
+    /// are not sent a message for every pixel the pointer crosses.
+    pub motion: bool,
+    /// How much of what is behind its content shows through (K231): 255
+    /// none, as every window starts; less, as its program asked
+    /// (`Request::Opacity`), one of `opacity`'s steps. Only the content:
+    /// the title bar and border stay solid, so that whose window it is
+    /// is always plain.
+    pub opacity: u8,
     title: [u8; TITLE_MAX],
     title_length: usize,
 }
@@ -128,7 +225,68 @@ pub enum Part {
     Border,
 }
 
+/// What a window server keeps of a window besides its channel and its
+/// pixels, so that one started again puts it back as it was (K204): its
+/// size, where its frame is, whether it may be closed and is put away,
+/// and its title. `Window::kept` writes it, `Kept::read` reads it back:
+/// little-endian, as every protocol here (K163).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Kept<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub closable: bool,
+    pub minimised: bool,
+    /// Asked for the pointer's every move (`Window::motion`): byte 13's
+    /// second bit, beside `minimised` in its first - the layout as it
+    /// was, a display that kept no motion reading 0 there.
+    pub motion: bool,
+    /// Its virtual desktop (K233): byte 13's third and fourth bits - a
+    /// display that kept no desk reading 0 there, the first. One past
+    /// DESKS is read as the first.
+    pub desk: u8,
+    /// Its opacity (K231): byte 13's top four bits, the steps below
+    /// opaque - a display that kept none reading 0 there, opaque.
+    pub opacity: u8,
+    pub title: &'a [u8],
+}
+
+impl<'a> Kept<'a> {
+    /// None if `data` is not what `Window::kept` writes.
+    pub fn read(data: &'a [u8]) -> Option<Kept<'a>> {
+        if data.len() < 14 || data.len() > 14 + TITLE_MAX {
+            return None;
+        }
+        Some(Kept {
+            width: u32::from(u16::from_le_bytes([data[0], data[1]])),
+            height: u32::from(u16::from_le_bytes([data[2], data[3]])),
+            x: i32::from_le_bytes([data[4], data[5], data[6], data[7]]),
+            y: i32::from_le_bytes([data[8], data[9], data[10], data[11]]),
+            closable: data[12] != 0,
+            minimised: data[13] & 1 != 0,
+            motion: data[13] & 2 != 0,
+            desk: Some((data[13] >> 2) & 3).filter(|&desk| desk < DESKS).unwrap_or(0),
+            opacity: 255 - OPACITY_STEP * (data[13] >> 4).min(OPACITY_STEPS),
+            title: &data[14..],
+        })
+    }
+}
+
 impl Window {
+    /// What a window server keeps of this window (`Kept`).
+    pub fn kept(&self) -> alloc::vec::Vec<u8> {
+        let frame = self.frame();
+        let mut data = alloc::vec::Vec::with_capacity(14 + TITLE_MAX);
+        data.extend_from_slice(&(self.content.width as u16).to_le_bytes());
+        data.extend_from_slice(&(self.content.height as u16).to_le_bytes());
+        data.extend_from_slice(&frame.x.to_le_bytes());
+        data.extend_from_slice(&frame.y.to_le_bytes());
+        data.push(u8::from(self.closable));
+        data.push(u8::from(self.minimised) | u8::from(self.motion) << 1 | (self.desk & 3) << 2 | opacity_steps(self.opacity) << 4);
+        data.extend_from_slice(self.title());
+        data
+    }
     pub fn title(&self) -> &[u8] {
         &self.title[..self.title_length]
     }
@@ -142,6 +300,18 @@ impl Window {
             self.content.width + 2 * BORDER,
             self.content.height + TITLE_HEIGHT + 2 * BORDER,
         )
+    }
+
+    /// The frame and its shadow (K231): what to draw again when the
+    /// frame appears, moves, goes or changes place in the stack.
+    pub fn outer(&self) -> Rect {
+        with_shadow(self.frame())
+    }
+
+    /// Not drawn and not under the pointer: minimised (K40), or on
+    /// another virtual desktop (K233).
+    pub fn hidden(&self) -> bool {
+        self.minimised || self.away
     }
 
     /// The title bar: as wide as the content, above it.
@@ -196,7 +366,7 @@ impl Window {
     /// Which part of the window (x, y) is on, if any - none of a
     /// minimised one.
     pub fn part(&self, x: i32, y: i32) -> Option<Part> {
-        if self.minimised {
+        if self.hidden() {
             None
         } else if self.minimise_box().is_some_and(|minimise| minimise.contains(x, y)) {
             Some(Part::Minimise)
@@ -224,24 +394,77 @@ impl Window {
     }
 }
 
-/// Up to four rectangles of the screen to draw again. More are merged
-/// into one that holds them all: drawing a little too much is right,
-/// drawing too little is not.
+/// Up to four rectangles of the screen to draw again. One inside
+/// another adds nothing. A fifth joins the two - of the five - whose
+/// union wastes the fewest pixels (gpu-2): drawing a little too much is
+/// right, drawing too little is not, but joining all five into one
+/// could redraw the whole screen for an arrow at one corner and a clock
+/// at the other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Damage {
     rects: [Rect; 4],
     count: usize,
 }
 
+/// A rectangle's pixels, as u64 (no overflow for any u32 sizes).
+fn area(r: &Rect) -> u64 {
+    u64::from(r.width) * u64::from(r.height)
+}
+
+/// Whether `inner` lies wholly inside `outer`.
+fn covers(outer: &Rect, inner: &Rect) -> bool {
+    let end = |r: &Rect| (i64::from(r.x) + i64::from(r.width), i64::from(r.y) + i64::from(r.height));
+    let ((or, ob), (ir, ib)) = (end(outer), end(inner));
+    inner.x >= outer.x && inner.y >= outer.y && ir <= or && ib <= ob
+}
+
 impl Damage {
     pub fn add(&mut self, rect: Rect) {
-        if rect.is_empty() {
+        if rect.is_empty() || self.rects().iter().any(|had| covers(had, &rect)) {
             return;
         }
+        let mut kept = 0;
+        for i in 0..self.count {
+            if !covers(&rect, &self.rects[i]) {
+                self.rects[kept] = self.rects[i];
+                kept += 1;
+            }
+        }
+        self.count = kept;
+        // Overlapping so much that the union costs no more than the two
+        // apart (a dragged window's old and new frames): joined, not
+        // composed twice.
+        if let Some(i) = self.rects().iter().position(|had| area(&had.union(&rect)) <= area(had) + area(&rect)) {
+            let joined = self.rects[i].union(&rect);
+            self.rects.copy_within(i + 1..self.count, i);
+            self.count -= 1;
+            return self.add(joined);
+        }
         if self.count == self.rects.len() {
-            let all = self.rects.iter().fold(Rect::default(), |all, r| all.union(r));
-            self.rects[0] = all;
-            self.count = 1;
+            let mut all = [Rect::default(); 5];
+            all[..4].copy_from_slice(&self.rects);
+            all[4] = rect;
+            let waste = |a: &Rect, b: &Rect| area(&a.union(b)).saturating_sub(area(a) + area(b));
+            let mut best = (0, 1, u64::MAX);
+            for i in 0..all.len() {
+                for j in i + 1..all.len() {
+                    let w = waste(&all[i], &all[j]);
+                    if w < best.2 {
+                        best = (i, j, w);
+                    }
+                }
+            }
+            let (i, j, _) = best;
+            let joined = all[i].union(&all[j]);
+            self.count = 0;
+            for (n, r) in all.iter().enumerate() {
+                if n != i && n != j {
+                    self.rects[self.count] = *r;
+                    self.count += 1;
+                }
+            }
+            // The joined pair may now cover some of the others.
+            return self.add(joined);
         }
         self.rects[self.count] = rect;
         self.count += 1;
@@ -264,8 +487,16 @@ pub struct Response {
     /// The report is for this window's program: where, in its content's
     /// coordinates, and the buttons.
     pub deliver: Option<(Id, i32, i32, u8)>,
+    /// The pointer moved, no button held, over the content of a window
+    /// that asked for every move (`Window::motion`): where, in its
+    /// content's coordinates. Apart from `deliver` so that the server may
+    /// send only the last of a frame's moves.
+    pub hover: Option<(Id, i32, i32)>,
     /// The focus moved: from (None if no window had it), to.
     pub focus: Option<(Option<Id>, Id)>,
+    /// The focus left this window for none (K233: a desktop switched to
+    /// has no window): its program is told it lost the keys.
+    pub blurred: Option<Id>,
     /// A drag ended: the window, and its frame's top-left corner now.
     pub moved: Option<(Id, i32, i32)>,
     /// This window's close box was clicked.
@@ -343,6 +574,8 @@ pub struct Desktop {
     /// is open.
     menu_entries: usize,
     menu_open: bool,
+    /// The current virtual desktop (K233).
+    desk: u8,
 }
 
 impl Desktop {
@@ -361,6 +594,7 @@ impl Desktop {
             resizing: None,
             menu_entries: 0,
             menu_open: false,
+            desk: 0,
         }
     }
 
@@ -439,6 +673,10 @@ impl Desktop {
             closable,
             minimised: false,
             maximised: None,
+            desk: self.desk,
+            away: false,
+            motion: false,
+            opacity: 255,
             title: [0; TITLE_MAX],
             title_length: 0,
         };
@@ -446,7 +684,7 @@ impl Desktop {
         self.windows[self.count] = Some(window);
         self.count += 1;
         let mut response = Response::default();
-        response.damage.add(window.frame());
+        response.damage.add(window.outer());
         response.damage.add(self.task_bar());
         self.give_focus(id, &mut response);
         response
@@ -461,7 +699,7 @@ impl Desktop {
         self.windows.copy_within(index + 1..self.count, index);
         self.count -= 1;
         self.windows[self.count] = None;
-        response.damage.add(window.frame());
+        response.damage.add(window.outer());
         if self.drag.is_some_and(|drag| drag.id == id) {
             self.drag = None;
         }
@@ -485,9 +723,9 @@ impl Desktop {
         response
     }
 
-    /// The top window that is not minimised.
+    /// The top window that is shown: not minimised, on this desktop.
     fn top_shown(&self) -> Option<Id> {
-        self.stack().rev().find(|window| !window.minimised).map(|window| window.id)
+        self.stack().rev().find(|window| !window.hidden()).map(|window| window.id)
     }
 
     /// The panel's foot (K125): no window goes above it - the band's
@@ -581,7 +819,8 @@ impl Desktop {
     /// The window after the focused one, by number, round to the first
     /// (Alt+Tab, K127) - minimised ones too: it is brought back.
     pub fn next_window(&self) -> Option<Id> {
-        let mut ids: alloc::vec::Vec<Id> = self.stack().map(|window| window.id).collect();
+        // This desktop's (K233): the others' are a desktop switch away.
+        let mut ids: alloc::vec::Vec<Id> = self.stack().filter(|window| !window.away).map(|window| window.id).collect();
         ids.sort_unstable();
         let after = self.focus.and_then(|focus| ids.iter().position(|&id| id == focus)).map_or(0, |at| at + 1);
         ids.get(after % ids.len().max(1)).copied()
@@ -605,14 +844,21 @@ impl Desktop {
     /// (their numbers), as wide as TASK_WIDTH or as fit.
     pub fn tasks(&self) -> impl Iterator<Item = (Id, Rect)> + '_ {
         let bar = self.task_bar();
+        // This desktop's windows (K233).
         let mut ids = [0 as Id; WINDOWS_MAX];
-        for (slot, window) in ids.iter_mut().zip(self.stack()) {
-            *slot = window.id;
+        let mut shown = 0;
+        for window in self.stack().filter(|window| !window.away) {
+            ids[shown] = window.id;
+            shown += 1;
         }
-        ids[..self.count].sort_unstable();
-        let count = self.count as u32;
-        let width = if count == 0 { 0 } else { TASK_WIDTH.min(bar.width.saturating_sub(TASK_GAP * (count - 1)) / count) };
-        (0..self.count).map(move |n| (ids[n], Rect::new(bar.x + (n as u32 * (width + TASK_GAP)) as i32, bar.y, width, bar.height)))
+        ids[..shown].sort_unstable();
+        let count = shown as u32;
+        // The gaps narrow as the buttons grow many: 32 windows' gaps of
+        // TASK_GAP would take most of the bar (248 of a 1024 screen's
+        // ~600 pixels), leaving buttons a few pixels wide.
+        let gap = if count == 0 { TASK_GAP } else { TASK_GAP.min(bar.width / (4 * count)) };
+        let width = if count == 0 { 0 } else { TASK_WIDTH.min(bar.width.saturating_sub(gap * (count - 1)) / count) };
+        (0..shown).map(move |n| (ids[n], Rect::new(bar.x + (n as u32 * (width + gap)) as i32, bar.y, width, bar.height)))
     }
 
     /// A window's content is now `width` x `height` (K40): its program
@@ -625,9 +871,9 @@ impl Desktop {
         if (window.content.width, window.content.height) == (width, height) || width == 0 || height == 0 {
             return response;
         }
-        response.damage.add(window.frame());
+        response.damage.add(window.outer());
         window.content = Rect::new(window.content.x, window.content.y, width, height);
-        response.damage.add(window.frame());
+        response.damage.add(window.outer());
         response
     }
 
@@ -643,7 +889,7 @@ impl Desktop {
         }
         window.minimised = true;
         let frame = window.frame();
-        response.damage.add(frame);
+        response.damage.add(with_shadow(frame));
         response.damage.add(self.task_bar());
         response.minimised = Some(id);
         if self.drag.is_some_and(|drag| drag.id == id) {
@@ -666,7 +912,7 @@ impl Desktop {
             return response;
         }
         window.minimised = false;
-        response.damage.add(window.frame());
+        response.damage.add(window.outer());
         response.damage.add(self.task_bar());
         response.restored = Some(id);
         self.raise(id, &mut response);
@@ -712,6 +958,46 @@ impl Desktop {
         self.screen
     }
 
+    /// The desktop's new size (K232: a monitor turned on or off). A
+    /// window left wholly outside it is brought back to its edge; the
+    /// rest stay where they are.
+    pub fn set_screen(&mut self, width: u32, height: u32) {
+        self.screen = Rect::new(0, 0, width, height);
+        for window in self.windows.iter_mut().flatten() {
+            let frame = window.frame();
+            if frame.x >= width as i32 {
+                window.content.x -= frame.x - (width as i32 - frame.width as i32).max(0);
+            }
+            if frame.y >= height as i32 {
+                window.content.y -= frame.y - (height as i32 - frame.height as i32).max(0);
+            }
+        }
+    }
+
+    /// Whether window `id` is sent every move of the pointer over it
+    /// (`Window::motion`), as its program asked.
+    /// Sets a window's opacity (K231) to the step nearest `asked`
+    /// (`opacity`); whether it changed - what is behind it to be drawn
+    /// again.
+    pub fn set_opacity(&mut self, id: Id, asked: u8) -> bool {
+        let opacity = opacity(asked);
+        match self.index(id).and_then(|index| self.windows[index].as_mut()) {
+            Some(window) if window.opacity != opacity => {
+                window.opacity = opacity;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn set_motion(&mut self, id: Id, on: bool) {
+        if let Some(index) = self.index(id) {
+            if let Some(window) = self.windows[index].as_mut() {
+                window.motion = on;
+            }
+        }
+    }
+
     /// The top window under (x, y), and which part of it.
     pub fn at(&self, x: i32, y: i32) -> Option<(Id, Part)> {
         self.stack().rev().find_map(|window| window.part(x, y).map(|part| (window.id, part)))
@@ -729,6 +1015,18 @@ impl Desktop {
                 self.move_window(drag.id, x - drag.dx, y - drag.dy, &mut response);
             } else {
                 self.drag = None;
+                // Let go at an edge (K233): snapped, or maximised at the
+                // panel's foot - as its maximise box would.
+                // In the panel itself: a window's title bar can come no
+                // higher than its foot, so only a pointer that went on
+                // up asks this - not one let go at a title bar's top.
+                let at_top = y < self.panel_foot() as i32;
+                if let Some(snap) = self.snap_at(x, y) {
+                    return self.snap(drag.id, snap);
+                }
+                if at_top && self.window(drag.id).is_some_and(|window| window.maximised.is_none()) {
+                    response.maximise = Some(drag.id);
+                }
                 if let Some(window) = self.window(drag.id) {
                     let frame = window.frame();
                     response.moved = Some((drag.id, frame.x, frame.y));
@@ -769,6 +1067,18 @@ impl Desktop {
             return response;
         }
         if pressed == 0 {
+            // No button held: a move, sent to the window under the
+            // pointer if it asked for every move - not while the menu is
+            // open over the windows, and not over its frame. (A button
+            // held without a press here began outside any window: its
+            // moves are nobody's, as before.)
+            if buttons == 0 && !self.menu_open {
+                if let Some((id, Part::Content)) = self.at(x, y) {
+                    if let Some(window) = self.window(id).filter(|window| window.motion) {
+                        response.hover = Some((id, x - window.content.x, y - window.content.y));
+                    }
+                }
+            }
             return response;
         }
         // The menu (K119): open, any press closes it - on an entry,
@@ -828,6 +1138,148 @@ impl Desktop {
         response
     }
 
+    /// Which snap, if any, the pointer at (x, y) asks for when a drag
+    /// ends there (K233): at the left or right edge, a half - a quarter
+    /// in the edge's top or bottom quarter of the room below the panel.
+    pub fn snap_at(&self, x: i32, y: i32) -> Option<Snap> {
+        let right = self.screen.x + self.screen.width as i32;
+        // A pointer is kept on the screen; one reported off it is not a
+        // user's at an edge.
+        if x < self.screen.x || x >= right || y < self.screen.y || y >= self.screen.y + self.screen.height as i32 {
+            return None;
+        }
+        let left = x <= self.screen.x + SNAP_EDGE;
+        if !left && x < right - SNAP_EDGE {
+            return None;
+        }
+        let top = self.panel_foot() as i32;
+        let room = (self.screen.height as i32 - top).max(1);
+        let quarter = room / 4;
+        Some(match (left, y < top + quarter, y >= top + room - quarter) {
+            (true, true, _) => Snap::TopLeft,
+            (true, _, true) => Snap::BottomLeft,
+            (true, _, _) => Snap::Left,
+            (false, true, _) => Snap::TopRight,
+            (false, _, true) => Snap::BottomRight,
+            (false, _, _) => Snap::Right,
+        })
+    }
+
+    /// The frame's corner and the content's size a window snapped to
+    /// `snap` gets (K233).
+    pub fn snap_place(&self, snap: Snap) -> (i32, i32, u32, u32) {
+        let top = self.panel_foot();
+        let room_height = self.screen.height.saturating_sub(top);
+        let half_width = self.screen.width / 2;
+        if snap == Snap::Full {
+            let content_width = self.screen.width.saturating_sub(2 * BORDER).max(MIN_WIDTH);
+            let content_height = room_height.saturating_sub(TITLE_HEIGHT + 2 * BORDER).max(MIN_HEIGHT);
+            return (self.screen.x, top as i32, content_width, content_height);
+        }
+        let (column, height, row) = match snap {
+            Snap::Full => unreachable!("above"),
+            Snap::Left => (0, room_height, 0),
+            Snap::Right => (1, room_height, 0),
+            Snap::TopLeft => (0, room_height / 2, 0),
+            Snap::TopRight => (1, room_height / 2, 0),
+            Snap::BottomLeft => (0, room_height / 2, 1),
+            Snap::BottomRight => (1, room_height / 2, 1),
+        };
+        let x = self.screen.x + (column * half_width) as i32;
+        let y = (top + row * (room_height / 2)) as i32;
+        // The right half takes the odd pixel of an odd width.
+        let width = if column == 1 { self.screen.width - half_width } else { half_width };
+        let content_width = width.saturating_sub(2 * BORDER).max(MIN_WIDTH);
+        let content_height = height.saturating_sub(TITLE_HEIGHT + 2 * BORDER).max(MIN_HEIGHT);
+        (x, y, content_width, content_height)
+    }
+
+    /// Snaps a window (K233): moved to the half or quarter, its program
+    /// asked for its size (`resize`, as the maximise box does). Its
+    /// place and size before are kept, once: snapping a snapped window
+    /// again keeps the first, and its maximise box goes back to them.
+    pub fn snap(&mut self, id: Id, snap: Snap) -> Response {
+        let mut response = Response::default();
+        let (x, y, width, height) = self.snap_place(snap);
+        let Some(index) = self.index(id) else { return response };
+        let window = self.windows[index].as_mut().expect("inside the count");
+        let frame = window.frame();
+        if window.maximised.is_none() {
+            window.maximised = Some((frame.x, frame.y, window.content.width, window.content.height));
+        }
+        self.move_window(id, x, y, &mut response);
+        if let Some(window) = self.window(id) {
+            let frame = window.frame();
+            response.moved = Some((id, frame.x, frame.y));
+            if (window.content.width, window.content.height) != (width, height) {
+                response.resize = Some((id, width, height));
+            }
+        }
+        response
+    }
+
+    /// The current virtual desktop (K233).
+    pub fn desk(&self) -> u8 {
+        self.desk
+    }
+
+    /// Switches to virtual desktop `to` (K233; past the last, nothing):
+    /// the screen below the panel and the task bar drawn again, the
+    /// focus to the top window there - or to none, its program told.
+    pub fn switch_desk(&mut self, to: u8) -> Response {
+        let mut response = Response::default();
+        if to >= DESKS || to == self.desk {
+            return response;
+        }
+        self.desk = to;
+        // A drag or a grab does not cross desktops.
+        self.drag = None;
+        self.grab = None;
+        self.resizing = None;
+        self.closing = None;
+        for window in self.windows[..self.count].iter_mut().flatten() {
+            window.away = window.desk != to;
+        }
+        let top = self.panel_foot();
+        response.damage.add(Rect::new(self.screen.x, top as i32, self.screen.width, self.screen.height.saturating_sub(top)));
+        response.damage.add(self.task_bar());
+        match self.top_shown() {
+            Some(id) => self.give_focus(id, &mut response),
+            None => {
+                response.blurred = self.focus.take();
+            }
+        }
+        response
+    }
+
+    /// Moves a window to virtual desktop `to` (K233): gone from this
+    /// one's screen and task bar if `to` is another; the focus, if it
+    /// had it, to the top window left.
+    pub fn send_to_desk(&mut self, id: Id, to: u8) -> Response {
+        let mut response = Response::default();
+        let current = self.desk;
+        let Some(index) = self.index(id) else { return response };
+        let window = self.windows[index].as_mut().expect("inside the count");
+        if to >= DESKS || window.desk == to {
+            return response;
+        }
+        window.desk = to;
+        window.away = to != current;
+        let frame = window.frame();
+        response.damage.add(with_shadow(frame));
+        response.damage.add(self.task_bar());
+        if self.drag.is_some_and(|drag| drag.id == id) {
+            self.drag = None;
+        }
+        if self.focus == Some(id) && to != current {
+            match self.top_shown() {
+                Some(top) => self.give_focus(top, &mut response),
+                None => response.blurred = self.focus.take(),
+            }
+        }
+        response
+    }
+
     fn index(&self, id: Id) -> Option<usize> {
         self.windows[..self.count].iter().position(|window| window.is_some_and(|w| w.id == id))
     }
@@ -843,7 +1295,7 @@ impl Desktop {
         self.windows.copy_within(index + 1..self.count, index);
         self.windows[self.count - 1] = window;
         if let Some(window) = window {
-            response.damage.add(window.frame());
+            response.damage.add(window.outer());
         }
     }
 
@@ -882,8 +1334,8 @@ impl Desktop {
             return;
         }
         window.content = window.content.offset(dx, dy);
-        response.damage.add(frame);
-        response.damage.add(window.frame());
+        response.damage.add(with_shadow(frame));
+        response.damage.add(window.outer());
     }
 }
 
@@ -918,6 +1370,119 @@ mod tests {
     }
 
     #[test]
+    fn a_window_left_outside_a_smaller_desktop_comes_back_to_its_edge() {
+        // Two 1024-wide monitors, a window on the second; the second
+        // turned off.
+        let mut d = Desktop::new(2048, 768);
+        let (id, _) = d.open(b"counter", 240, 110, true, Some((1500, 300))).unwrap();
+        let (near, _) = d.open(b"near", 240, 110, true, Some((900, 300))).unwrap();
+        d.set_screen(1024, 768);
+        assert_eq!(d.screen(), Rect::new(0, 0, 1024, 768));
+        let frame = d.window(id).unwrap().frame();
+        assert_eq!((frame.x + frame.width as i32, frame.y), (1024, 300), "against the right edge, as high as it was");
+        // One half on the first stays where it was.
+        assert_eq!(d.window(near).unwrap().frame().x, 900);
+    }
+
+    #[test]
+    fn moves_with_no_button_go_only_to_windows_that_asked() {
+        let mut d = desktop();
+        let (plain, _) = d.open(b"plain", 200, 100, true, Some((100, 100))).unwrap();
+        let (hover, _) = d.open(b"hover", 200, 100, true, Some((500, 100))).unwrap();
+        let content = d.window(hover).unwrap().content;
+        // Nobody asked: a move over either is nobody's, as before.
+        assert_eq!(d.pointer(content.x + 10, content.y + 20, 0).hover, None);
+        d.set_motion(hover, true);
+        // Over its content: sent, in the content's coordinates.
+        let r = d.pointer(content.x + 10, content.y + 20, 0);
+        assert_eq!(r.hover, Some((hover, 10, 20)));
+        assert_eq!(r.deliver, None);
+        assert!(r.damage.is_empty(), "a hover draws nothing");
+        // Over its title bar, over the other window, over the desktop: no.
+        let bar = d.window(hover).unwrap().title_bar();
+        assert_eq!(d.pointer(bar.x + 5, bar.y + 5, 0).hover, None);
+        let other = d.window(plain).unwrap().content;
+        assert_eq!(d.pointer(other.x + 5, other.y + 5, 0).hover, None);
+        assert_eq!(d.pointer(900, 600, 0).hover, None);
+        // A press and the moves to its release are the grab's, as ever,
+        // through `deliver` - whoever asked for motion.
+        let down = d.pointer(content.x + 1, content.y + 1, LEFT);
+        assert_eq!((down.deliver, down.hover), (Some((hover, 1, 1, LEFT)), None));
+        let drag = d.pointer(content.x + 3, content.y + 1, LEFT);
+        assert_eq!((drag.deliver, drag.hover), (Some((hover, 3, 1, LEFT)), None));
+        let up = d.pointer(content.x + 3, content.y + 1, 0);
+        assert_eq!((up.deliver, up.hover), (Some((hover, 3, 1, 0)), None));
+        // Then moves again as hovers.
+        assert_eq!(d.pointer(content.x + 4, content.y + 2, 0).hover, Some((hover, 4, 2)));
+        // A button held from a press outside every window: nobody's.
+        d.pointer(900, 600, LEFT);
+        assert_eq!(d.pointer(content.x + 4, content.y + 2, LEFT).hover, None);
+        d.pointer(content.x + 4, content.y + 2, 0);
+        // The menu open over the windows: no hovers beneath it.
+        d.set_menu_entries(3);
+        d.set_menu(true);
+        assert!(d.menu_open());
+        assert_eq!(d.pointer(content.x + 5, content.y + 2, 0).hover, None);
+        d.set_menu(false);
+        // Turned off: nothing.
+        d.set_motion(hover, false);
+        assert_eq!(d.pointer(content.x + 6, content.y + 2, 0).hover, None);
+    }
+
+    #[test]
+    fn opacity_comes_in_steps_and_never_below_the_least() {
+        assert_eq!(opacity(255), 255);
+        assert_eq!(opacity(252), 255, "rounded to the nearest step");
+        assert_eq!(opacity(251), 247);
+        assert_eq!(opacity(200), 199);
+        assert_eq!(opacity(135), 135);
+        assert_eq!(opacity(0), 255 - OPACITY_STEP * OPACITY_STEPS, "never all but gone");
+        for asked in 0..=255u8 {
+            let got = opacity(asked);
+            assert!(got >= 135 && (255 - got) % OPACITY_STEP == 0);
+            assert_eq!(opacity(got), got);
+        }
+    }
+
+    #[test]
+    fn a_kept_window_reads_back_as_it_was() {
+        let mut d = desktop();
+        let (id, _) = d.open(b"counter", 240, 120, true, Some((-30, 400))).unwrap();
+        d.minimise(id);
+        let data = d.window(id).unwrap().kept();
+        let kept = Kept::read(&data).unwrap();
+        assert_eq!(kept, Kept { width: 240, height: 120, x: -30, y: 400, closable: true, minimised: true, motion: false, desk: 0, opacity: 255, title: b"counter" });
+        // Asking for every move is kept too, beside minimised.
+        d.set_motion(id, true);
+        let data = d.window(id).unwrap().kept();
+        assert_eq!(Kept::read(&data).map(|kept| (kept.minimised, kept.motion)), Some((true, true)));
+        d.set_motion(id, false);
+        // Its virtual desktop too (K233), beside them, the others kept.
+        d.send_to_desk(id, 3);
+        let moved = d.window(id).unwrap().kept();
+        assert_eq!(Kept::read(&moved).map(|kept| (kept.minimised, kept.motion, kept.desk)), Some((true, false, 3)));
+        // What a display before desks wrote reads as the first desk.
+        let mut old = moved.clone();
+        old[13] &= 3;
+        assert_eq!(Kept::read(&old).map(|kept| kept.desk), Some(0));
+        // Its opacity (K231) in the top four bits, exactly, the rest kept.
+        assert!(d.set_opacity(id, 200));
+        assert!(!d.set_opacity(id, 199), "the same step: nothing to draw");
+        let clear = d.window(id).unwrap().kept();
+        assert_eq!(Kept::read(&clear).map(|kept| (kept.minimised, kept.desk, kept.opacity)), Some((true, 3, d.window(id).unwrap().opacity)));
+        assert!(d.set_opacity(id, 255));
+        let data = d.window(id).unwrap().kept();
+        // Put back where it was, on another desktop, under its number.
+        let mut again = desktop();
+        again.open_as(id, kept.title, kept.width, kept.height, kept.closable, Some((kept.x, kept.y))).unwrap();
+        let frame = again.window(id).unwrap().frame();
+        assert_eq!((frame.x, frame.y), (-30, 400));
+        // Too short, or a title too long: not a kept window.
+        assert_eq!(Kept::read(&data[..13]), None);
+        assert_eq!(Kept::read(&[0; 14 + TITLE_MAX + 1]), None);
+    }
+
+    #[test]
     fn many_windows_share_the_task_bar() {
         let mut d = desktop();
         for n in 0..WINDOWS_MAX {
@@ -927,6 +1492,12 @@ mod tests {
         assert_eq!(tasks.len(), WINDOWS_MAX);
         let bar = d.task_bar();
         assert!(tasks.iter().all(|rect| rect.width < TASK_WIDTH && rect.x + rect.width as i32 <= bar.x + bar.width as i32));
+        // Wide enough to press, and apart: the gaps narrowed, not the
+        // buttons to nothing (32 windows on a 1024-pixel screen).
+        assert!(tasks.iter().all(|rect| rect.width >= 10), "{tasks:?}");
+        assert!(tasks.windows(2).all(|pair| pair[0].x + pair[0].width as i32 <= pair[1].x));
+        // And one more is refused.
+        assert_eq!(d.open(b"w", 50, 50, true, None).map(|(id, _)| id), Err(Refusal::Full));
     }
 
     #[test]
@@ -1088,8 +1659,10 @@ mod tests {
         assert_eq!(w.title_bar(), Rect::new(101, 51, 200, 22));
         assert_eq!(w.close_box(), Some(Rect::new(101 + 200 - 14 - 4, 55, 14, 14)));
         assert_eq!(w.title(), b"counter");
-        // Opening draws it, and gives it the focus.
-        assert_eq!(response.damage.rects()[0], w.frame());
+        // Opening draws it - its shadow too, 8 more right and down
+        // (K231) - and gives it the focus.
+        assert_eq!(w.outer(), Rect::new(100, 50, 210, 132));
+        assert_eq!(response.damage.rects()[0], w.outer());
         assert_eq!(response.focus, Some((None, id)));
         assert_eq!(d.focus(), Some(id));
         // The parts.
@@ -1157,7 +1730,7 @@ mod tests {
         assert_eq!(down.focus, Some((Some(front), back)));
         assert_eq!(d.stack().last().unwrap().id, back);
         // All of it drawn again (it is on top now), and both title bars.
-        assert!(down.damage.rects().contains(&d.window(back).unwrap().frame()));
+        assert!(down.damage.rects().contains(&d.window(back).unwrap().outer()));
         assert!(down.damage.rects().contains(&d.window(front).unwrap().title_bar()));
         // The release goes to it too.
         assert_eq!(up.deliver, Some((back, 120 - content.x, 200 - content.y, 0)));
@@ -1202,8 +1775,9 @@ mod tests {
         let r = d.pointer(310, 205, LEFT);
         let after = d.window(id).unwrap().frame();
         assert_eq!((after.x, after.y), (300, 200));
-        // Both where it was and where it is are drawn.
-        assert_eq!(r.damage.rects(), &[before, after]);
+        // Both where it was and where it is are drawn, each with its
+        // shadow (K231).
+        assert_eq!(r.damage.rects(), &[with_shadow(before), with_shadow(after)]);
         assert_eq!(r.moved, None);
         // Let go: the drag ends, and says where.
         let up = d.pointer(310, 205, 0);
@@ -1263,7 +1837,7 @@ mod tests {
         let r = d.close(a);
         assert_eq!(r.focus, None);
         // Where it was, and the task bar (K40), its button gone.
-        assert_eq!(r.damage.rects(), &[Rect::new(0, 100, 102, 124), d.task_bar()]);
+        assert_eq!(r.damage.rects(), &[Rect::new(0, 100, 102 + SHADOW, 124 + SHADOW), d.task_bar()]);
         // Closing the focused one: the one now on top gets it.
         let r = d.close(c);
         assert_eq!(r.focus, Some((None, b)));
@@ -1304,7 +1878,7 @@ mod tests {
     }
 
     #[test]
-    fn damage_beyond_four_rectangles_becomes_one_that_holds_them() {
+    fn damage_beyond_four_rectangles_joins_the_cheapest_pair() {
         let mut damage = Damage::default();
         damage.add(Rect::default()); // empty: nothing
         assert!(damage.is_empty());
@@ -1312,7 +1886,109 @@ mod tests {
             damage.add(Rect::new(n * 10, 0, 5, 5));
         }
         assert_eq!(damage.rects().len(), 4);
+        // A fifth far away: the first two squares (5 pixels apart) are
+        // joined - not all five into one 101x101 rectangle.
         damage.add(Rect::new(100, 100, 1, 1));
-        assert_eq!(damage.rects(), &[Rect::new(0, 0, 35, 5), Rect::new(100, 100, 1, 1)]);
+        assert_eq!(damage.rects(), &[Rect::new(20, 0, 5, 5), Rect::new(30, 0, 5, 5), Rect::new(100, 100, 1, 1), Rect::new(0, 0, 15, 5)]);
+        // Inside one already there: nothing. Covering some: they go.
+        damage.add(Rect::new(1, 1, 2, 2));
+        assert_eq!(damage.rects().len(), 4);
+        damage.add(Rect::new(0, 0, 40, 5));
+        assert_eq!(damage.rects(), &[Rect::new(100, 100, 1, 1), Rect::new(0, 0, 40, 5)]);
+        // The arrow at one corner of a 1024x768 screen, the clock at the
+        // other, three windows' changes: never the whole screen.
+        let mut damage = Damage::default();
+        for r in [Rect::new(0, 0, 16, 16), Rect::new(964, 748, 60, 20), Rect::new(300, 300, 40, 10), Rect::new(310, 312, 40, 10), Rect::new(600, 100, 8, 16)] {
+            damage.add(r);
+        }
+        let drawn: u64 = damage.rects().iter().map(area).sum();
+        assert!(drawn < 3000, "{drawn} pixels drawn for 2464 changed");
+    }
+
+    #[test]
+    fn a_window_let_go_at_an_edge_snaps_there() {
+        let (mut d, _terminal, counter) = terminal_and_counter();
+        let top = d.panel_foot() as i32;
+        let room = 768 - top as u32;
+        // Where the pointer asks for which.
+        assert_eq!(d.snap_at(500, 400), None);
+        assert_eq!(d.snap_at(5000, 400), None); // off the screen
+        assert_eq!(d.snap_at(0, 400), Some(Snap::Left));
+        assert_eq!(d.snap_at(1023, 400), Some(Snap::Right));
+        assert_eq!(d.snap_at(3, top + 5), Some(Snap::TopLeft));
+        assert_eq!(d.snap_at(1020, 767), Some(Snap::BottomRight));
+        assert_eq!(d.snap_place(Snap::Left), (0, top, 512 - 2, room - TITLE_HEIGHT - 2));
+        assert_eq!(d.snap_place(Snap::BottomRight), (512, top + (room / 2) as i32, 512 - 2, room / 2 - TITLE_HEIGHT - 2));
+        // Counter's title bar dragged to the left edge and let go.
+        let before = *d.window(counter).unwrap();
+        let frame = before.frame();
+        let (x, y) = (frame.x + 30, frame.y + 10);
+        d.pointer(x, y, LEFT);
+        d.pointer(0, 400, LEFT);
+        let r = d.pointer(0, 400, 0);
+        assert_eq!(r.moved, Some((counter, 0, top)));
+        assert_eq!(r.resize, Some((counter, 510, room - TITLE_HEIGHT - 2)));
+        // Its program answers with that size.
+        d.set_size(counter, 510, room - TITLE_HEIGHT - 2);
+        // Where it was when the drag began is not kept - where it was
+        // dragged to, the moment before it snapped, is: its maximise
+        // box puts it back there, at its old size.
+        let kept = d.window(counter).unwrap().maximised.unwrap();
+        assert_eq!((kept.2, kept.3), (before.content.width, before.content.height));
+        let back = d.toggle_maximise(counter);
+        assert_eq!(back.resize, Some((counter, before.content.width, before.content.height)));
+        assert!(d.window(counter).unwrap().maximised.is_none());
+    }
+
+    #[test]
+    fn a_window_let_go_in_the_panel_is_maximised() {
+        let (mut d, _terminal, counter) = terminal_and_counter();
+        let frame = d.window(counter).unwrap().frame();
+        d.pointer(frame.x + 30, frame.y + 10, LEFT);
+        d.pointer(400, 2, LEFT);
+        let r = d.pointer(400, 2, 0);
+        assert_eq!(r.maximise, Some(counter));
+        // Let go lower, on the screen: an ordinary move.
+        let (mut d, _terminal, counter) = terminal_and_counter();
+        let frame = d.window(counter).unwrap().frame();
+        d.pointer(frame.x + 30, frame.y + 10, LEFT);
+        let r = d.pointer(frame.x + 60, frame.y + 40, 0);
+        assert_eq!((r.maximise, r.resize), (None, None));
+    }
+
+    #[test]
+    fn virtual_desktops_show_only_their_own_windows() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        assert_eq!(d.desk(), 0);
+        // Counter, focused, sent to desktop 1: gone from this one's
+        // screen, task bar and Alt+Tab; the focus to the terminal.
+        let r = d.send_to_desk(counter, 1);
+        assert_eq!(r.focus, Some((Some(counter), terminal)));
+        let c = *d.window(counter).unwrap();
+        assert!(c.away && c.hidden() && !c.minimised);
+        assert_eq!(d.at(c.content.x + 5, c.content.y + 5).map(|(id, _)| id), Some(terminal));
+        assert_eq!(d.tasks().map(|(id, _)| id).collect::<alloc::vec::Vec<_>>(), [terminal]);
+        assert_eq!(d.next_window(), Some(terminal));
+        // Desktop 1: counter there, with the focus; the terminal away.
+        let r = d.switch_desk(1);
+        assert_eq!(r.focus, Some((Some(terminal), counter)));
+        assert!(d.window(terminal).unwrap().away && !d.window(counter).unwrap().away);
+        assert_eq!(d.tasks().map(|(id, _)| id).collect::<alloc::vec::Vec<_>>(), [counter]);
+        // Desktop 2, empty: the focus to none, its program told.
+        let r = d.switch_desk(2);
+        assert_eq!((r.focus, r.blurred, d.focus()), (None, Some(counter), None));
+        assert_eq!(d.tasks().count(), 0);
+        assert_eq!(d.next_window(), None);
+        // A window opened here is on desktop 2.
+        let (third, _) = d.open(b"calc", 200, 100, true, None).unwrap();
+        assert_eq!((d.window(third).unwrap().desk, d.focus()), (2, Some(third)));
+        // Past the last, or the same: nothing.
+        assert_eq!(d.switch_desk(DESKS), Response::default());
+        assert_eq!(d.switch_desk(2), Response::default());
+        assert_eq!(d.send_to_desk(third, DESKS), Response::default());
+        // Back to 0: only the terminal shown.
+        d.switch_desk(0);
+        assert_eq!(d.tasks().map(|(id, _)| id).collect::<alloc::vec::Vec<_>>(), [terminal]);
+        assert_eq!(d.focus(), Some(terminal));
     }
 }

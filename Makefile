@@ -244,7 +244,13 @@ HAVE_CC     := $(shell command -v clang >/dev/null && command -v ld.lld >/dev/nu
 LIBC_DIR     = libc
 # The library is made in two halves: the Rust half by cargo, and the
 # half written in C (libc/c: printf) by Clang, added to a copy of it.
-LIBC_RUST_A  = $(LIBC_DIR)/target/x86_64-unknown-none/release/libc.a
+# Both halves hard float (hardfloat-1): the Rust half's target is
+# targets/x86_64-unknown-none-hardfloat.json (user/.cargo/config.toml
+# says why), built from source with the pinned rustc, which needs
+# RUSTC_BOOTSTRAP=1 (USER_CARGO).
+USER_TARGET  = x86_64-unknown-none-hardfloat
+USER_CARGO   = RUSTC_BOOTSTRAP=1 cargo
+LIBC_RUST_A  = $(LIBC_DIR)/target/$(USER_TARGET)/release/libc.a
 C_BIN        = $(BUILD_DIR)/c
 # cwords is standard C and nothing else, so the same file is also
 # compiled for this machine, with this machine's compiler and library.
@@ -679,7 +685,7 @@ TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(E
 # text and for a file of 50 messages - more than a channel holds, so
 # both ends have to wait for each other - which must arrive exact;
 # and what must not run, or must not write.
-USER_BIN     = user/target/x86_64-unknown-none/release
+USER_BIN     = user/target/$(USER_TARGET)/release
 TFSTOOL_RS   = tools/tfstool-rs/target/release/tfstool
 # TheTaaJ's own ISO writer (J24), for every image (and the scripts that
 # make their own): an absolute path, as the scripts run elsewhere.
@@ -695,9 +701,9 @@ DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever give
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
 SITE_DIR     = user/www
-SITE_FILES   = index.html style.css about/index.html
+SITE_FILES   = index.html style.css about/index.html look/index.html look/look.css look/tile.png look/photo.jpg
 define put-site
-	@$(TFSTOOL_RS) mkdir $(1) www > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(1) www/about > /dev/null 2>&1; true
+	@$(TFSTOOL_RS) mkdir $(1) www > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(1) www/about > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(1) www/look > /dev/null 2>&1; true
 	@for file in $(SITE_FILES); do \
 	    $(TFSTOOL_RS) rm $(1) www/$$file > /dev/null 2>&1; \
 	    $(TFSTOOL_RS) put $(1) www/$$file $(SITE_DIR)/$$file > /dev/null || exit 1; \
@@ -719,6 +725,30 @@ DISK_PROGRAMS += pagecheck swapcheck
 DISK_PROGRAMS += keyring keycheck
 # Attributes (J111): a file's named, typed values.
 DISK_PROGRAMS += attr
+# The applications (K236): on the run disks, and on the test disks of
+# the tests that use them (make-test-disk's third argument), not on
+# every 12 MiB test disk - each draws text, so each carries the shaper
+# and Unicode's tables (~0.5 MB): with the media player on all of them
+# they had 148 blocks free, below TEST_DISK_MIN_FREE (desktop-5's
+# journal entry, bug 1). One line each.
+# The media player (K236's first application): a WAV file in a window.
+APP_PROGRAMS += player
+# The input method (K234): pinyin composed in a window of its own, and
+# typed into the window with the focus.
+APP_PROGRAMS += ime
+# The software rasteriser's demo (K230): a turning cube, drawn on the CPU.
+APP_PROGRAMS += gldemo
+# Files and settings found by name, in a window (K233): what the panel
+# menu's search must not look for itself - the display never waits on the disk.
+APP_PROGRAMS += search
+# A reader of local web pages (K235's first step): HTML laid out in a window.
+APP_PROGRAMS += browse
+# The time, a stopwatch and a timer (K236), on the toolkit.
+APP_PROGRAMS += clock
+# A month at a time (K236), on the toolkit.
+APP_PROGRAMS += calendar
+# The app guide's example (K275, toolkit-1): edit-test starts it.
+APP_PROGRAMS += greet
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -726,7 +756,7 @@ DISK_PROGRAMS += attr
 define put-program
 $(TFSTOOL_RS) mkdir $(1) bin > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) $(2) > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) bin/$(2) > /dev/null 2>&1; $(TFSTOOL_RS) put $(1) bin/$(2) $(3) > /dev/null
 endef
-# make-test-disk-from DISK USER_BIN C_BIN [BLOCKS]: the programs are those
+# make-test-disk-from DISK USER_BIN C_BIN [BLOCKS] [APPS]: APPS (some of APP_PROGRAMS) go on too; the programs are those
 # compiled for one CPU or the other; everything else is the same. The
 # programs go in /bin (J55). 12 MiB, TEST_DISK_BLOCKS: at 4 MiB the boot test's
 # session left 9 blocks of 1024 once libc had regex (the test-disk-8m
@@ -786,7 +816,7 @@ define make-test-disk-from
 	@# manifest, signed with this tree's key and installed - each
 	@# recorded in var/packages.
 	@rm -rf $(1).packages
-	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(2) --manifests user/manifests $(DISK_PROGRAMS)
+	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(2) --manifests user/manifests $(DISK_PROGRAMS) $(5)
 	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(3) --manifests user/manifests $(C_PROGRAMS)
 	@$(PKGTOOL) install $(1) --trust $(SIGNING_KEY).pub $(1).packages/*.pkg > /dev/null
 	@rm -rf $(1).packages
@@ -816,8 +846,9 @@ define put-boot
 	    && $(TFSTOOL_RS) put $(1) boot/stage2.bin $(STAGE2_BIN) > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) tools/disk-room.sh $(1) $(TEST_DISK_MIN_FREE)
 endef
+# make-test-disk DISK [BLOCKS] [APPS]: APPS, some of APP_PROGRAMS.
 define make-test-disk
-	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN),$(2))
+	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN),$(2),$(3))
 endef
 # The disks with the web site on them (make-http-disk): 16 MiB.
 HTTP_DISK_BLOCKS = 4096
@@ -871,7 +902,7 @@ RUN_DISK_BOOT ?= no
 run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 tfstool-rs $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
-	@for program in $(DISK_PROGRAMS); do \
+	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
 	    $(call put-program,$(RUN_DISK),$$program,$(USER_BIN)/$$program) || exit 1; \
 	done
 	@for program in $(C_PROGRAMS); do \
@@ -945,7 +976,7 @@ OVMF         = /usr/share/ovmf/OVMF.fd
 # User programs come first: the kernel embeds them (kernel/kernel64/src/programs.rs).
 user64:
 	@echo "Building the user programs..."
-	cd user && cargo build --release
+	cd user && $(USER_CARGO) build --release
 
 # libc.a is built again only when something it is made of is newer than
 # its last build (FILE.stamp): the Rust half (cargo decides that), the C
@@ -964,7 +995,7 @@ replace-if-changed = if cmp -s $(1).new $(1); then rm -f $(1).new; else mv -f $(
 # and copy build/c/name to the disk with tfstool put.
 libc64:
 	@echo "Building the C library..."
-	cd $(LIBC_DIR) && cargo build --release
+	cd $(LIBC_DIR) && $(USER_CARGO) build --release
 ifeq ($(HAVE_CC),yes)
 	@if $(call libc-stale,$(LIBC_A),$(LIBC_RUST_A)); then \
 	    mkdir -p $(C_BIN)/lib/libm $(C_BIN)/lib/musl && \
@@ -1249,7 +1280,10 @@ endif
 AUDIO64_LOG = $(BUILD_DIR)/audio64.log
 .PHONY: audio64-test
 audio64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(AUDIO64_LOG).disk)
+	@# 16 MiB, BOOT_TEST_DISK_BLOCKS: the media player (an application,
+	@# APP_PROGRAMS) left the 12 MiB disk 148 blocks free, below
+	@# TEST_DISK_MIN_FREE (desktop-5's journal entry, bug 1).
+	$(call make-test-disk,$(AUDIO64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),player)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/audio-test.sh $(ISO64_IMG) $(AUDIO64_LOG).disk $(AUDIO64_LOG)
 	@echo "audio64-test passed"
 
@@ -1664,6 +1698,9 @@ kernel64-test:
 	cd image && cargo test --release
 	cd gui && cargo test
 	cd speech && cargo test --release
+	@# gl in debug, overflow checked: --release hid an overflow (gl-2, bug 1).
+	cd gl && cargo test
+	cd html && cargo test
 	$(MAKE) libc-test
 
 # Constant time, checked (K179). crypto-ct-test: the conditional branches
@@ -1958,6 +1995,10 @@ gdb64-test: build-bootloader user64 mkiso
 # board's firmware would. The image is made from the ELF file by
 # llvm-objcopy (the PC's objcopy does not know AArch64 files).
 KERNEL_A64_TARGET = aarch64-unknown-none-softfloat
+# The programs and libc: hard float (hardfloat-1); the kernel soft, as on
+# the PC - it never touches the FP registers, so it need not save them
+# on entry, only on a switch.
+USER_A64_TARGET   = aarch64-unknown-none
 KERNEL_A64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_A64_TARGET)/release/kernel64
 KERNEL_A64_IMAGE  = $(BUILD_DIR)/aarch64/Image
 # llvm-objcopy, or the newest llvm-objcopy-NN: some systems install it
@@ -1973,7 +2014,7 @@ HAVE_A64     := $(shell command -v qemu-system-aarch64 >/dev/null && [ -n "$(LLV
 USER_A64_BINS := $(filter-out kbd port gs,$(patsubst user/src/bin/%.rs,%,$(wildcard user/src/bin/*.rs)))
 
 user-aarch64:
-	cd user && cargo build --release --target $(KERNEL_A64_TARGET) $(addprefix --bin ,$(USER_A64_BINS))
+	cd user && $(USER_CARGO) build --release --target $(USER_A64_TARGET) $(addprefix --bin ,$(USER_A64_BINS))
 
 # The C library and four C programs, for AArch64: the same sources and
 # the same two halves as libc64 and cprogs64, with the other CPU's
@@ -1982,7 +2023,7 @@ user-aarch64:
 # underneath it. Until AArch64 has a disk the programs are built into
 # its kernel (the c-programs feature) and run by a self-test.
 C_A64_BIN      = $(BUILD_DIR)/c-aarch64
-LIBC_A64_RUST  = $(LIBC_DIR)/target/$(KERNEL_A64_TARGET)/release/libc.a
+LIBC_A64_RUST  = $(LIBC_DIR)/target/$(USER_A64_TARGET)/release/libc.a
 C_A64_PROGRAMS = $(C_PROGRAMS)
 # As TAAJ_CFLAGS. There is no red zone to switch off on this CPU; the
 # floating-point and vector registers are saved per thread here too.
@@ -1998,7 +2039,7 @@ TAAJ_A64_SEGMENTS = --defsym=TAAJ_SEGMENT_SPACING=0x10000
 TAAJ_A64_LDFLAGS = $(TAAJ_LDFLAGS) -z max-page-size=4096 $(TAAJ_A64_SEGMENTS)
 cprogs-aarch64:
 ifeq ($(HAVE_CC),yes)
-	cd $(LIBC_DIR) && cargo build --release --target $(KERNEL_A64_TARGET)
+	cd $(LIBC_DIR) && $(USER_CARGO) build --release --target $(USER_A64_TARGET)
 	@if $(call libc-stale,$(C_A64_BIN)/libc.a,$(LIBC_A64_RUST)); then \
 	    mkdir -p $(C_A64_BIN)/lib/libm/ld128 $(C_A64_BIN)/lib/musl && \
 	    for part in $(LIBC_C_A64); do \
@@ -2037,7 +2078,7 @@ kernel-aarch64: user-aarch64 cprogs-aarch64
 
 # The disk the AArch64 boot test attaches: as the PC's, with the
 # programs compiled for the other CPU.
-A64_USER_BIN  = user/target/$(KERNEL_A64_TARGET)/release
+A64_USER_BIN  = user/target/$(USER_A64_TARGET)/release
 A64_TEST_DISK = $(BUILD_DIR)/aarch64/keys.disk
 aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -2052,7 +2093,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
 	    && echo "Made a new disk: $(RUN_A64_DISK)"; }
-	@for program in $(DISK_PROGRAMS); do \
+	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
 	    $(call put-program,$(RUN_A64_DISK),$$program,$(A64_USER_BIN)/$$program) || exit 1; \
 	done
 	@for program in $(C_PROGRAMS); do \
@@ -2429,6 +2470,10 @@ define rust-hello
 	@ln -sf $(abspath $(2))/libc.a $(RUST_STD_DIR)/$(1)/libc.a
 	@for l in m rt pthread; do [ -f $(RUST_STD_DIR)/$(1)/lib$$l.a ] || $(LLVM_AR) rc $(RUST_STD_DIR)/$(1)/lib$$l.a; done
 	@rm -f $(RUST_STD_DIR)/$(1)/libunwind.a && $(LLVM_AR) rcs $(RUST_STD_DIR)/$(1)/libunwind.a $(3)/obj/unwind/*.o
+	@# cargo does not see libc.a change (it is only -L'd): a libc.a newer than
+	@# the program, and cargo's copy of the program goes, so it is linked
+	@# again - never left linked with an older C library (hardfloat-1).
+	@[ $(RUST_STD_DIR)/rusthello-$(1) -nt $(2)/libc.a ] || rm -f $(RUST_STD_DIR)/target/$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp)/$(1)-unknown-taaj/release/rusthello
 	cd ports/rust/hello && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc \
 	    RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1) -C link-arg=-T$(abspath user/cxx.ld) -C link-arg=-lunwind" \
 	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q --offline -Zbuild-std=std,panic_unwind -Zjson-target-spec \
@@ -2738,9 +2783,28 @@ deskbench64-test: iso64 cprogs64 tfstool-rs
 	@echo "deskbench64-test passed"
 
 gui64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(GUI64_LOG).disk)
+	@# 16 MiB, BOOT_TEST_DISK_BLOCKS: the input method, gldemo and browse
+	@# (APP_PROGRAMS, about 0.5 MB each but gldemo) and the site's pages
+	@# go on this disk; the 12 MiB one had about 260 blocks free before
+	@# them (desktop-5's journal entry, bug 1).
+	$(call make-test-disk,$(GUI64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),ime gldemo browse clock calendar)
+	$(call put-site,$(GUI64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
+
+# The browser on the web (browse-3): `browse` fetching pages, a sheet, a
+# picture and a form's answer from a server on this host (browse-host.py,
+# over QEMU's own network), following a redirect to a chunked page, and
+# refusing a body too big, an answer too slow and a redirect loop; then
+# a page over HTTPS from openssl s_server, its chain checked up to the
+# tls crate's test root (put in /etc/tls by the script, with taaj.test in
+# /etc/hosts). x86_64 only: the AArch64 machine's display and network
+# are tested on their own (aarch64-gui-test, aarch64-http-test).
+BROWSE64_LOG = $(BUILD_DIR)/browse64.log
+browse64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(BROWSE64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),browse)
+	@$(KERNEL64_DIR)/scripts/browse-test.sh $(ISO64_IMG) $(BROWSE64_LOG).disk $(BROWSE64_LOG) $(SITE_DIR)
+	@echo "browse64-test passed"
 
 aarch64-gui-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -2759,14 +2823,22 @@ EDIT64_LOG   = $(BUILD_DIR)/edit64.log
 EDIT_A64_LOG = $(BUILD_DIR)/aarch64/edit.log
 
 edit64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(EDIT64_LOG).disk)
+	@# 16 MiB, BOOT_TEST_DISK_BLOCKS: with greet (an application,
+	@# APP_PROGRAMS) the 12 MiB disk had 141 blocks free beside term-3's
+	@# and shell-6's programs, below TEST_DISK_MIN_FREE (toolkit-1's
+	@# journal entry, bug 3).
+	$(call make-test-disk,$(EDIT64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),greet)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/edit-test.sh x86_64 $(ISO64_IMG) $(EDIT64_LOG).disk $(EDIT64_LOG)
 	@echo "edit64-test passed"
 
 aarch64-edit-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(EDIT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@# 16 MiB, BOOT_TEST_DISK_BLOCKS: with greet (an application,
+	@# APP_PROGRAMS) the 12 MiB disk had 141 blocks free beside term-3's
+	@# and shell-6's programs, below TEST_DISK_MIN_FREE (toolkit-1's
+	@# journal entry, bug 3).
+	$(call make-test-disk-from,$(EDIT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS),greet)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/edit-test.sh aarch64 $(KERNEL_A64_IMAGE) $(EDIT_A64_LOG).disk $(EDIT_A64_LOG)
 	@echo "aarch64-edit-test passed"
 else
@@ -3073,7 +3145,7 @@ aarch64-bigmem-test: kernel-aarch64 user-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@clang $(TAAJ_A64_CFLAGS) -c $(BIGMEM_C) -o $(C_A64_BIN)/bigmem.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/bigmem.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/bigmem
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/bigmem-test.sh aarch64 $(KERNEL_A64_IMAGE) $(BIGMEM_A64_LOG).disk $(BIGMEM_A64_LOG) $(C_A64_BIN)/bigmem user/target/$(KERNEL_A64_TARGET)/release/bigobj
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/bigmem-test.sh aarch64 $(KERNEL_A64_IMAGE) $(BIGMEM_A64_LOG).disk $(BIGMEM_A64_LOG) $(C_A64_BIN)/bigmem $(A64_USER_BIN)/bigobj
 	@echo "aarch64-bigmem-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 bigmem boot is not run"
@@ -3089,13 +3161,13 @@ endif
 FUZZ64_LOG    = $(BUILD_DIR)/fuzz64.log
 FUZZ_A64_LOG  = $(BUILD_DIR)/aarch64/fuzz.log
 fuzz64-test: iso64 user64 tfstool-rs
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fuzz-test.sh x86_64 $(ISO64_IMG) $(FUZZ64_LOG).disk $(FUZZ64_LOG) user/target/x86_64-unknown-none/release/fuzz
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fuzz-test.sh x86_64 $(ISO64_IMG) $(FUZZ64_LOG).disk $(FUZZ64_LOG) $(USER_BIN)/fuzz
 	@echo "fuzz64-test passed"
 
 aarch64-fuzz-test: kernel-aarch64 user-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fuzz-test.sh aarch64 $(KERNEL_A64_IMAGE) $(FUZZ_A64_LOG).disk $(FUZZ_A64_LOG) user/target/$(KERNEL_A64_TARGET)/release/fuzz
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fuzz-test.sh aarch64 $(KERNEL_A64_IMAGE) $(FUZZ_A64_LOG).disk $(FUZZ_A64_LOG) $(A64_USER_BIN)/fuzz
 	@echo "aarch64-fuzz-test passed"
 else
 	@echo "NOTE: aarch64-fuzz-test skipped - it needs qemu-system-aarch64"
@@ -3296,7 +3368,7 @@ aarch64-times-test: kernel-aarch64 user-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@clang $(TAAJ_A64_CFLAGS) -c $(TIMES_C) -o $(C_A64_BIN)/times.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/times.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/times
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/times-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TIMES_A64_LOG).disk $(TIMES_A64_LOG) $(C_A64_BIN)/times user/target/$(KERNEL_A64_TARGET)/release/ls
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/times-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TIMES_A64_LOG).disk $(TIMES_A64_LOG) $(C_A64_BIN)/times $(A64_USER_BIN)/ls
 	@echo "aarch64-times-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 times boot is not run"
@@ -3636,6 +3708,7 @@ else
 endif
 
 rustc64-test: iso64 cprogs64 tfstool-rs rustc64
+	@tools/build-rustc.sh check-libs
 	$(call make-test-disk,$(RUSTC64_LOG).disk,81920)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/rustc-test.sh $(ISO64_IMG) $(RUSTC64_LOG).disk $(RUSTC64_LOG) $(RUSTC_TAAJ)
 	@echo "rustc64-test passed"
@@ -3759,6 +3832,7 @@ TEST64_PARTS = \
 	aarch64-screen-test \
 	gui64-test \
 	aarch64-gui-test \
+	browse64-test \
 	deskbench64-test \
 	edit64-test \
 	aarch64-edit-test \
