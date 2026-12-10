@@ -68,7 +68,7 @@ const CACHE_BYTES: u64 = 32 << 20;
 /// The attribute of a file in /system that says its SHA-256, as its
 /// package was signed with it - if packagefs gives it (cache.rs). Then
 /// a library is not read to know whether a kept image still holds it.
-const SIGNED_HASH: &str = "TAAJ:sha256";
+const SIGNED_HASH: &str = "taaj:sha256";
 /// The libraries kept, checked, for the next link (System::checked).
 const LIBRARY_BYTES: usize = 8 << 20;
 /// The rights of the handles to an image imaged hands out: every one
@@ -221,7 +221,7 @@ struct System {
 
 impl System {
     /// What /system says library `name`'s SHA-256 is: the hash its
-    /// package was signed with (packagefs's "TAAJ:sha256"). None if it
+    /// package was signed with (packagefs's "taaj:sha256"). None if it
     /// does not say - and then no image of it is kept: knowing the hash
     /// otherwise means reading and hashing the library at every start,
     /// which costs more than linking it again (the journal's numbers).
