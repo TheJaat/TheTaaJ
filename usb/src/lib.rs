@@ -43,6 +43,7 @@
 pub mod class;
 pub mod descriptor;
 pub mod device;
+pub mod disks;
 pub mod storage;
 pub mod xhci;
 

@@ -514,3 +514,37 @@ fn hub_depth_is_the_route_strings_tiers() {
     assert_eq!(descriptor::set_hub_depth(2).to_u64(), 0x20 | 12 << 8 | 2 << 16);
     assert_eq!(descriptor::hub(&[12, 0x2A, 7, 0, 0, 50, 0, 0, 0, 0, 0, 0]), Some((7, 50)));
 }
+
+mod disks {
+    use crate::disks::{look_name, name, Names, NAMES};
+
+    #[test]
+    fn sticks_get_the_lowest_free_name_and_give_it_back_when_pulled_out() {
+        let mut names = Names::new();
+        assert_eq!(names.give(3), Some(0));
+        assert_eq!(name(0), "usb.disk");
+        assert_eq!(look_name(0), "usb.disk.look");
+        assert_eq!(names.give(5), Some(1));
+        assert_eq!(name(1), "usb.disk.2");
+        assert_eq!(names.give(3), Some(0), "the same stick asking again keeps its name");
+        // The first pulled out: its name withdrawn, the second keeps its own.
+        assert_eq!(names.take_back(3), Some(0));
+        assert_eq!(names.of(3), None);
+        assert_eq!(names.of(5), Some(1));
+        assert_eq!(names.take_back(3), None, "gone twice: nothing more to withdraw");
+        // Put back (any slot): the lowest free name again.
+        assert_eq!(names.give(9), Some(0));
+        // Full: no name, and nothing taken from another.
+        for slot in 20..20 + NAMES as u8 - 2 {
+            assert!(names.give(slot).is_some());
+        }
+        assert_eq!(names.give(40), None);
+        assert_eq!(names.of(9), Some(0));
+        // usb started again: every name given up.
+        let mut freed: std::vec::Vec<usize> = names.clear().collect();
+        freed.sort();
+        assert_eq!(freed, (0..NAMES).collect::<std::vec::Vec<_>>());
+        assert_eq!(names, Names::new());
+        assert_eq!(name(NAMES - 1), "usb.disk.7");
+    }
+}
