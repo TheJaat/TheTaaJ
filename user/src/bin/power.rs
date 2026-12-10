@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_battery, acpi_ec, acpi_gpe, acpi_lid, acpi_thermal};
+use devices::{acpi_battery, acpi_ec, acpi_gpe, acpi_lid, acpi_power, acpi_thermal};
 use taaj::{println, Handle};
 
 extern crate alloc;
@@ -113,6 +113,9 @@ struct Firmware {
     /// does (`lid ACTION`).
     lids: alloc::vec::Vec<(alloc::string::String, acpi_lid::Watch)>,
     lid_action: acpi_lid::Action,
+    /// Devices with power methods or a wake GPE (devpower-2): to D3 and
+    /// their wake armed before a sleep, back to D0 after.
+    powered: alloc::vec::Vec<acpi_power::Powered>,
     /// Set by a lid's close when the setting is suspend (suspend-1):
     /// the main loop, which holds the way to S3, does it.
     wants_suspend: bool,
@@ -181,6 +184,11 @@ impl Firmware {
         let adapters = acpi_battery::adapters(&mut aml, &mut machine);
         let (gpes, ec_by_sci) = Self::enable_gpes(&mut aml, &mut machine, ec.as_deref(), blocks);
         let lids = acpi_lid::lids(&mut aml, &mut machine).into_iter().map(|l| (l, acpi_lid::Watch::default())).collect();
+        let powered = acpi_power::devices(&mut aml, &mut machine);
+        if !powered.is_empty() {
+            let wakes = acpi_power::wake_gpes(&powered, 3);
+            println!("[power] ACPI: {} devices with power methods or a wake GPE; waking from S3 by GPE {:x?}", powered.len(), wakes);
+        }
         Some(Firmware {
             aml,
             zones,
@@ -196,6 +204,7 @@ impl Firmware {
             ec_by_sci,
             fallback_said: false,
             lids,
+            powered,
             lid_action: acpi_lid::Action::DEFAULT,
             wants_suspend: false,
             can_suspend: false,
@@ -565,6 +574,20 @@ fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmw
     Ok((Way::Acpi(controls, types, button), firmware, s3))
 }
 
+/// What the devices' power methods did (devpower-2): a line, with any
+/// that failed named.
+fn say_done(when: &str, done: &acpi_power::Done) {
+    if done.is_empty() {
+        return;
+    }
+    let failed: alloc::vec::Vec<alloc::string::String> = done.iter().filter_map(|(path, m, e)| e.as_ref().map(|e| alloc::format!("{path}.{m} ({e:?})"))).collect();
+    if failed.is_empty() {
+        println!("[power] suspend: {when}, {} device power methods run", done.len());
+    } else {
+        println!("[power] suspend: {when}, {} device power methods run; failed: {}", done.len(), failed.join(", "));
+    }
+}
+
 /// Suspends the machine to RAM (K18, suspend-1): `\_PTS(3)`, the
 /// kernel's SUSPEND with S3's sleep types - and, back, what the sleep
 /// lost put back: ACPI mode and the power button, `\_WAK(3)`, the GPEs,
@@ -577,6 +600,16 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
     let mut firmware = firmware;
     let three = [aml::Object::Integer(3)];
     if let Some(f) = firmware.as_deref_mut() {
+        // The devices first (devpower-2): to D3, those that wake told
+        // so and their GPEs enabled - the lid's, the button's - then
+        // \_PTS.
+        let done = acpi_power::to_sleep(&mut f.aml, &mut f.machine, &f.powered, 3);
+        say_done("before the sleep", &done);
+        let wakes = acpi_power::wake_gpes(&f.powered, 3);
+        let armed = wakes.iter().filter(|&&n| f.gpes.set_enabled(&mut f.machine.ports, n, true)).count();
+        if !wakes.is_empty() {
+            println!("[power] suspend: {armed} of {} wake GPEs enabled", wakes.len());
+        }
         if f.aml.get("\\_PTS").is_some() {
             if let Err(error) = f.aml.evaluate("\\_PTS", &three, &mut f.machine) {
                 println!("[power] suspend: \\_PTS(3) failed ({error:?}) - going on");
@@ -591,6 +624,9 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
             // Not asleep: the firmware is told the machine is awake.
             if let Some(f) = firmware.as_deref_mut() {
                 let _ = f.aml.evaluate("\\_WAK", &three, &mut f.machine);
+                let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered);
+                say_done("not asleep after all", &done);
+                f.gpes.rearm(&mut f.machine.ports);
             }
             return alloc::format!("suspend: the kernel did not ({error:?})");
         }
@@ -617,6 +653,8 @@ fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u
             }
         }
         let gpes = f.gpes.rearm(&mut f.machine.ports);
+        let done = acpi_power::to_wake(&mut f.aml, &mut f.machine, &f.powered);
+        say_done("after the wake", &done);
         // The EC was reset with the rest: its handshake state and any
         // count of timeouts start again.
         if let Some(ec) = f.machine.ec.as_mut() {
