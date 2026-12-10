@@ -2469,7 +2469,7 @@ K216 step 5's first half:
 - **RTLD_GLOBAL** (or a later dlopen of it with RTLD_GLOBAL, which promotes it, as glibc does): its objects join the global scope for `dlsym(RTLD_DEFAULT)` and for later late images.
 - **RTLD_LOCAL** (the default): reached only through its handle (itself, then its dependencies), and by libraries that need it.
 - References already bound are never changed, in the program or in earlier libraries. A symbol a later GLOBAL library defines does not interpose on them, as in glibc for already-relocated objects.
-- **RTLD_NOLOAD:** a handle only if the library is already present, else null. **RTLD_NEXT** comes with this step: a `dlsym` shim that passes its return address, searching the objects after the caller's in the global scope.
+- **RTLD_NOLOAD:** a handle only if the library is already present, else null. **RTLD_NEXT** comes after (shlib-10): a `dlsym` shim that passes its return address, searching the objects after the caller's in the global scope.
 
 **6. Failure leaves the process unchanged.**
 - Everything checkable is checked in imaged before anything is mapped: finding, signature, ELF checks, every symbol resolved, TLS refused. A failure there is a reply with a reason, and dlerror gives it.
