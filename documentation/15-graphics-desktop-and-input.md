@@ -91,7 +91,7 @@ pub fn ramfb_config(address: u64, width: u32, height: u32, stride: u32) -> [u8; 
 
 **Drawing with no machine in it: `gfx`.** Every drawing routine is in the `gfx` crate, which knows pixels and nothing else, so it is tested on the host against a `Vec<u32>`. First, the pixel format:
 
-`gfx/src/lib.rs:39-58`
+`gfx/src/lib.rs:41-60`
 
 ```rust
 impl Format {
@@ -478,7 +478,7 @@ impl Mouse {
 
 **The arrow** is a 12 x 19 picture in `gfx` (black outline, white inside), drawn with save-under:
 
-`gfx/src/lib.rs:452-485`
+`gfx/src/lib.rs:506-539`
 
 ```rust
     /// Draws it with its tip at (x, y), first saving what it covers.
@@ -1144,7 +1144,7 @@ Resizing is like asking a painter for the same picture on a bigger canvas: the g
 
 **Minimise and the task bar (entry 213).** A minimised window is not drawn and not under the pointer (`part` returns `None` for it, as seen above). The task bar sits in the band at the top of the screen, a button for every window in the order they opened. A press on a button follows three rules:
 
-`gui/src/desktop.rs:785-800`
+`gui/src/desktop.rs:974-989`
 
 ```rust
         // The task bar (K40), in the band, which no window covers (K125).
@@ -1198,7 +1198,7 @@ A minimised window comes back on top with the focus; the window on top with the 
 
 **Moving and resizing by keys (entry 239).** Alt+F7 starts moving the window with the keys, Alt+F8 resizing it. The manager keeps the mode (`KeyMode`: which window, which way, where it began) and tells the server `KeyMode { on: true }`; while it is on, the server gives the manager the arrows, Enter, keypad Enter and Escape, and no other key reaches a window. Each arrow is a 16-pixel step. Ending the mode:
 
-`gui/src/wm.rs:388-408`
+`gui/src/wm.rs:426-446`
 
 ```rust
             Shortcut::EndKeys(done) => {
@@ -1900,7 +1900,7 @@ The magnifier is a reading glass moved over a newspaper: what is under the glass
 
 A window that opens while contrast is on gets `Contrast(true)` right after `Opened`, so it never draws in the usual colours first. The toolkit's applications swap their theme and draw everything again; `edit` and `counter` do the same; the terminal turns its background black but keeps its text 0xE0E8F0 (pale grey-blue), because the boot tests find the terminal's text by that colour. The high-contrast theme itself:
 
-`gui/src/toolkit.rs:74-94`
+`gui/src/toolkit.rs:126-146`
 
 ```rust
     /// High contrast (K127): black, white and yellow - every text at
@@ -1991,7 +1991,7 @@ A toolkit is a box of standard building bricks: every house built from them has 
 
 The first toolkit (entry 067, `gui::toolkit`) had a `Theme`, a window frame, a `Label` and a `Button`. A button's click rule: pressed over it, and let go over it. Its first version counted a press that began beside the button and was let go on it; the host test `a_button_clicks_only_if_let_go_over_it` caught that before anything booted:
 
-`gui/src/toolkit.rs:281-300`
+`gui/src/toolkit.rs:358-377`
 
 ```rust
     /// The pointer at (x, y) - the window's coordinates - with `buttons`.
@@ -2117,7 +2117,7 @@ The undo list is a ledger of every change with how to reverse it: "wrote 'hello'
 
 **Keys from bytes.** `gui::text::Keys` is a small state machine: `ESC [` sequences become arrows and page keys, and UTF-8 lead bytes collect their continuation bytes:
 
-`gui/src/text.rs:123-163`
+`gui/src/text.rs:131-171`
 
 ```rust
     fn ground(&mut self, byte: u8) -> Option<Key> {
@@ -2167,7 +2167,7 @@ The undo list is a ledger of every change with how to reverse it: "wrote 'hello'
 
 **Undo and redo (entry 228).** Every change goes through two primitives, put text in and take text out, each recorded as a `Change`:
 
-`gui/src/text.rs:198-212`
+`gui/src/text.rs:206-220`
 
 ```rust
 /// One change to the text, kept to be undone (J49): text put in at
@@ -2189,7 +2189,7 @@ struct Change {
 
 A letter typed right after another, where it ended, joins the last change, so Ctrl+Z takes back a word; a space ends a word:
 
-`gui/src/text.rs:857-873`
+`gui/src/text.rs:865-881`
 
 ```rust
     fn type_char(&mut self, c: char, typing: bool) {
@@ -2213,7 +2213,7 @@ A letter typed right after another, where it ended, joins the last change, so Ct
 
 Undo pops changes, applying each backwards, and continues while a change was marked `with_previous` (a selection typed over is two changes undone as one):
 
-`gui/src/text.rs:917-934`
+`gui/src/text.rs:925-942`
 
 ```rust
     fn undo_one(&mut self) {
@@ -2285,7 +2285,7 @@ Shaping is like a calligrapher copying a word: the letters on the list are the s
 
 **Entry 228** kept ASCII in the bitmap font (so every picture the tests compare stayed the same) and drew everything else with TrueType glyphs. The new crate `ttf` reads the font's tables (`head`, `maxp`, `cmap`, `loca`, `glyf`, `hhea`, `hmtx`) with every read checked: a broken font is a missing glyph, never a panic. The rasteriser uses the accumulation method of Raph Levien's font-rs: each edge adds the exact area it leaves in each pixel it crosses, and a running sum turns those into coverage. The sum runs through the whole bitmap, not row by row:
 
-`ttf/src/lib.rs:666-678`
+`ttf/src/lib.rs:892-904`
 
 ```rust
     /// The sum runs on through the whole bitmap, not row by row: what an
@@ -2302,6 +2302,8 @@ Shaping is like a calligrapher copying a word: the letters on the list are the s
             .collect()
     }
 ```
+
+**text-1 (K231)** draws the small sizes better, as FreeType, Skia and macOS draw theirs. `rasterise_with` takes a `Render`: **light hinting** puts the small letters' height and the capitals' on whole pixels (FreeType's autohinter's rule: the round letters' overshoot rounded up from three eighths of a pixel, the glyph scaled by as much, the flat tops rounded at that scale; only up and down, so widths and shapes stay); **stem darkening** widens strokes sideways by up to 0.3 px below 18 px; **subpixel** rendering gives three coverages a pixel through FreeType's LCD filter, off by default. And `gfx` now mixes a glyph's edges in **linear light** (`Format::mix_light`, through sRGB's curve as tables): a half-covered pixel of white on black is sRGB 188, half the light, not 128. The desktop draws with hinting and darkening (`Render::DEFAULT`); `rasterise` still draws the plain outline. Against FreeType's own drawing of a line at 9 to 14 px, hinting brings TheTaaJ's within 2.1 to 2.8 255ths a pixel (plain: 2.3 to 7.9), at a quarter more time a glyph, paid once (glyphs are kept). Read more: [NNN small text drawn better](../docs/journal/NNN-text-1.md).
 
 `.iter().map(...).collect()` builds a new `Vec<u8>` from the areas. The closure captures `sum` mutably, so each value adds to the running total. Entry 228's first glyphs had full rows through an 'o''s hole because the sum restarted on each row: what an edge leaves past a row's end belongs to the next row's first pixel. The test `an_o_has_a_hole` checks it. Glyphs are drawn with `Surface::coverage`, mixing with `Format::mix`. The fonts carried inside programs are subsets of DejaVu Sans Mono and DejaVu Sans (`fonts/`, with their licence), small enough for the kernel's image (the whole fonts made a big-image test fail through UEFI: entry 228's bug 3). The terminal's grid now holds whole characters, one per cell, with U+FFFD for broken UTF-8.
 
@@ -2389,7 +2391,7 @@ The result was checked against HarfBuzz 15 for 150 words across the scripts (`tt
 
 `gui::glyphs::line` lays out a line for drawing: Arabic joined, clusters found, levels computed and the clusters reordered, brackets mirrored at odd levels. Most text takes a short way: if every character is below U+0300, each is one cell, unchanged:
 
-`gui/src/glyphs.rs:156-205`
+`gui/src/glyphs.rs:159-208`
 
 ```rust
 /// `text` laid out (see `Line`): its clusters, Arabic joined, in the
