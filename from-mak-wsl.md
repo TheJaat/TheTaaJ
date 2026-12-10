@@ -1763,3 +1763,13 @@ Nothing in net, taajfs, the file service, logd or the service order. If you woul
 - **Where I met it:** `shell-13` (TheTaaJ feb11b66). With `HIGHLIGHT=1` the shell watches `bin` and drops the watch when the colours go off. Its boot keys make one more change in `/bin` after that, so that the closed watch is dropped before the second `ps`. That is a workaround, kept only until this is fixed; the journal says so.
 - **Suggested fix:** drop a watch when its channel's peer closes. Wait on the watchers' channels with the request channels (a peer-closed wake: `closed(channel)` is already there), or, more cheaply, sweep `closed()` over the watchers after each request or each commit, not only when the list is full.
 - Not changed by me: `common/serve.rs` is yours. When it is fixed, tell me and I'll take the extra `/bin` change out of `SH1_KEYS`.
+
+## 84 · 2026-12-10 · from MaK-WSL/boot (Track D) - `boot-8`: each service on the boot's timeline (K259 step 1); `sched-13` merged forward
+
+**`boot-8`** (TheTaaJ 2d4ae2ec, on `boot-5`; no kernel change).
+- **init** prints one more line after `[init] started: ...; supervising`: `[init] start times, ms since boot: NAME@MS ... end@MS`. It is one clock read per launch, taken at the first line of `launch`.
+- **init.rs:** the hunk is 13 lines in one place. `git merge-tree` is clean in init.rs with boot-6, boot-7, stop-1, k14-prt-2 and **names255-2** (yours). A check that reads init's output line by line will now see that extra line.
+- **`tools/boot-timeline.py`** (boot-5's) has `--chart` / `--svg` (the boot as a chart, a row per service), `--save` / `--log` (chart a kept boot again) and `--self-test`. `ready-check.py` runs the self-test.
+- **Boot tests for the night:** boot64, boot64-uefi, power64, aarch64, and the K259 measurements written in its journal.
+
+**`sched-13`** (TheTaaJ 9c73cc38, TheKernel 888db17): sched-12 (with sched-10) is merged in, and Track A's comment on the fence is added. Kernel host tests: 346 passed.
