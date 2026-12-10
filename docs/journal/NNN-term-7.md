@@ -38,7 +38,7 @@ Measured with `size_of::<Grid>()` on the host, before (stop-2's `console`) and a
 |---|---|---|---|
 | A grid (one pane, with its 1000 lines of history) | 1,470,688 bytes | 1,487,088 bytes | +16,400 (+1.1%) |
 | What a terminal draws from (`Shown`) | | +4 bytes | |
-| init's kept memory (2 MiB), left after the first grid | 626,464 bytes | 610,064 bytes | still more than the 196,864 the panes' store needs (checked at compile time) |
+| init's kept memory (2 MiB), left after the first grid | 626,432 bytes | 610,048 bytes | still more than the 196,864 the panes' store needs (checked at compile time) |
 
 A u64 look would have added 307,200 bytes for the screen and the alternate screen, and half again for the history (three words a cell instead of two, about 393,216 bytes for the same 1000 lines). That is about +700 KB a pane, +47%. It would also have left too little of init's 2 MiB for the panes' store unless `KEPT_SIZE` (TheKernel's abi) grew.
 
