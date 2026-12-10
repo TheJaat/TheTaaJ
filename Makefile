@@ -2180,7 +2180,7 @@ HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n 
 # The programs first: the kernel embeds its first ones (programs.rs) -
 # only those, so that every machine's build of the RISC-V kernel stays
 # short (`make user-riscv64` builds them all).
-RV64_FIRST_BINS = hello peek cli memro spin heapcheck regs
+RV64_FIRST_BINS = hello peek cli memro spin heapcheck regs echod echoc fs fscheck forever blk blkcheck
 kernel-riscv64:
 	@$(call rv64-crypto-fresh,user)
 	cd user && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(RV64_FIRST_BINS))
