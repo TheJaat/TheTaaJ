@@ -2,7 +2,8 @@
 //! sequences: each frame as a driver sends it, and the pointer reports
 //! that must come of it.
 
-use gui::gesture::{Finger, Gestures, Pointing, Thresholds, LEFT, RIGHT, THRESHOLDS};
+use gui::gesture::{on_desktop, Finger, Gestures, Pointing, Thresholds, LEFT, RIGHT, THRESHOLDS};
+use gui::screen;
 
 /// A recording: frames at their times (ms), and the clock looked at
 /// (a tick) at others.
@@ -122,4 +123,27 @@ fn the_thresholds_are_taken_from_one_place() {
     gestures.frame(10, &[(0, 90, 0)], &mut |p| out.push(p));
     gestures.tick(50, &mut |p| out.push(p));
     assert_eq!(out, [at(0, 0, 0), at(0, 0, RIGHT), at(0, 0, 0)]);
+}
+
+#[test]
+fn the_thresholds_are_the_same_under_the_finger_at_any_dpi() {
+    const RANGE: i32 = 0x7FFF;
+    // A 4K screen at scale 2 and a full-HD one at scale 1: the same
+    // desktop, so the same touch lands on the same desktop pixel, and
+    // a slop's worth of finger is a slop's worth of desktop on both.
+    let full_hd = screen::desktop(1920, 1080);
+    let uhd = screen::desktop(3840, 2160);
+    assert_eq!(full_hd, uhd);
+    for (x, y) in [(0u16, 0u16), (0x4000, 0x2000), (0x7FFF, 0x7FFF)] {
+        assert_eq!(on_desktop(x, y, full_hd, RANGE), on_desktop(x, y, uhd, RANGE));
+    }
+    // The edges: the first pixel and the last; past the range, the last.
+    assert_eq!(on_desktop(0, 0, full_hd, RANGE), (0, 0));
+    assert_eq!(on_desktop(0x7FFF, 0x7FFF, full_hd, RANGE), (1919, 1079));
+    assert_eq!(on_desktop(0xFFFF, 0xFFFF, full_hd, RANGE), (1919, 1079));
+    // The slop in finger travel (a fraction of the screen's width) is
+    // the same fraction on both: 13 desktop pixels is past it on both.
+    let step = ((THRESHOLDS.slop + 1) as i64 * i64::from(RANGE) / 1919) as u16 + 1;
+    let moved = |desktop| on_desktop(step, 0, desktop, RANGE).0 - on_desktop(0, 0, desktop, RANGE).0;
+    assert!(moved(full_hd) > THRESHOLDS.slop && moved(uhd) > THRESHOLDS.slop);
 }

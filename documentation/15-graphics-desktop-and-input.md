@@ -2631,7 +2631,7 @@ A conductor's baton: the orchestra does not play the baton's position, but what 
   - a finger held still 600 ms is a right click;
   - two fingers scroll, a wheel click each 40 pixels, the content following the fingers.
 
-  The thresholds are one `Thresholds` value.
+  The thresholds are one `Thresholds` value. They are in the desktop's pixels, which the screens' scale has already made (`gesture::on_desktop`), so they are the same under the finger on a 4K screen at scale 2 as on a full-HD one.
 - **No second pointer path:** the gestures make pointer reports, and the display takes them as it takes a mouse's. Drags, the window manager and the wheel work by touch with nothing added.
 
 ### Why this way

@@ -45,6 +45,21 @@ pub struct Thresholds {
 
 pub const THRESHOLDS: Thresholds = Thresholds { slop: 12, long_press_ms: 600, scroll: 40 };
 
+/// Where a finger is on the desktop: `x` and `y` on 0..=`range` across
+/// the screens (the absolute pointer's range, as a touchscreen's driver
+/// gives them), in the desktop's pixels - `desktop` is its size, which
+/// is the screens' size divided by their scale (`gui::screen`). So the
+/// thresholds, in the desktop's pixels, are the same size under the
+/// finger on a 4K screen at scale 2 as on a full-HD one at scale 1:
+/// high-DPI needs nothing more here.
+pub fn on_desktop(x: u16, y: u16, desktop: (u32, u32), range: i32) -> (i32, i32) {
+    let along = |v: u16, size: u32| {
+        let last = i64::from(size.max(1)) - 1;
+        (i64::from(v).min(i64::from(range)) * last / i64::from(range.max(1))) as i32
+    };
+    (along(x, desktop.0), along(y, desktop.1))
+}
+
 /// The left and right buttons' bits, as in a pointer report.
 pub const LEFT: u8 = 1;
 pub const RIGHT: u8 = 2;

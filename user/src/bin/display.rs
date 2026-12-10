@@ -75,7 +75,7 @@ use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
 use gui::animation::{self, Animations, Kind};
 use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, SHADOW, TITLE_HEIGHT, WINDOWS_MAX};
-use gui::gesture::{Gestures, Pointing};
+use gui::gesture::{self, Gestures, Pointing};
 use gui::glyphs::Glyphs;
 use gui::screen::Layout as Monitors;
 use gui::protocol::{Event, Notice, Open, Request};
@@ -3497,12 +3497,13 @@ impl Server {
     /// A touchscreen's frame: its fingers in pixels (the absolute
     /// pointer's scaling), through the gestures, then their reports.
     fn touch(&mut self, touch: &Touch, mouse: &mut Mouse, batch: &mut Batch) {
-        let (width, height) = self.screen.desktop();
-        let (right, bottom) = (i64::from(width) - 1, i64::from(height) - 1);
+        // In the desktop's pixels, already divided by the screens' scale:
+        // the gestures' thresholds are the same under the finger at any
+        // DPI (`gesture::on_desktop`).
+        let desktop = self.screen.desktop();
         let mut fingers = [(0u8, 0i32, 0i32); TOUCH_MAX];
         for (finger, contact) in fingers.iter_mut().zip(touch.contacts()) {
-            let x = (i64::from(contact.x) * right / i64::from(ABSOLUTE_MAX)) as i32;
-            let y = (i64::from(contact.y) * bottom / i64::from(ABSOLUTE_MAX)) as i32;
+            let (x, y) = gesture::on_desktop(contact.x, contact.y, desktop, ABSOLUTE_MAX);
             *finger = (contact.id, x, y);
         }
         let mut reports = Reports::default();
