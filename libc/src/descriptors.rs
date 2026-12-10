@@ -186,8 +186,9 @@ impl State {
         state
     }
 
-    /// The descriptors beyond 0, 1 and 2 whoever started this program
-    /// handed down (abi::startup::DESCRIPTORS, abi::descriptors): a
+    /// The descriptors from 2 on whoever started this program handed
+    /// down (abi::startup::DESCRIPTORS, abi::descriptors) - 2 when it is
+    /// a pipe or a file, not the screen (spawn.rs `standard_for`): a
     /// file as its channel, with its name, place and flags; a pipe's
     /// end, or another stream, as the channel itself. The parent filled the channel and
     /// closed its end before this program started, so reading stops at
@@ -208,7 +209,7 @@ impl State {
                 }
                 continue;
             }
-            let slot = entry.as_ref().map(|entry| usize::from(entry.descriptor())).filter(|&slot| (3..OPEN_MAX).contains(&slot));
+            let slot = entry.as_ref().map(|entry| usize::from(entry.descriptor())).filter(|&slot| (2..OPEN_MAX).contains(&slot));
             let (Some(entry), Some(slot)) = (entry, slot) else {
                 // Not one this library can use: dropped, its handle closed.
                 if let Some(handle) = handle {

@@ -823,7 +823,16 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
             match (*fd, made, source) {
                 (0, made, _) => standard.input = made.map(|(handle, _)| handle),
                 (1, made, _) => standard.output = made.map(|(handle, _)| handle),
-                (2, made, _) => standard.error = made.map(|(handle, _)| handle),
+                // Standard error: this program's own (the screen), or its
+                // stdout (2>&1), as the new program's stderr, as before. A pipe or a file goes
+                // as descriptor 2 in the descriptors channel, as 3 and up
+                // do: the taaj crate's stderr is the screen only, so a
+                // pipe given there would never be written as a stream
+                // (K261: cargo reads rustc's warnings from a pipe).
+                (2, made, Source::Error | Source::Output | Source::Input) => standard.error = made.map(|(handle, _)| handle),
+                (2, Some((handle, reads)), _) => {
+                    standard.rest.push((2, if reads { Given::Read(handle) } else { Given::Write(handle) }))
+                }
                 (fd, Some((handle, reads)), _) => {
                     standard.rest.push((fd as u8, if reads { Given::Read(handle) } else { Given::Write(handle) }))
                 }
@@ -1024,6 +1033,22 @@ fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<O
 /// The request to init, with the image and the handles handed down
 /// (abi::init); init's reply comes on a channel of this request's own
 /// (abi::init::REPLY), so that it is not some other program's.
+/// A process name the kernel takes (abi::PROGRAM_NAME_MAX bytes at
+/// most): `name` if it fits; else its last component, cut on a
+/// character's edge if that is still too long.
+fn process_name(name: &str) -> &str {
+    let most = abi::PROGRAM_NAME_MAX as usize;
+    if name.len() <= most {
+        return name;
+    }
+    let last = name.trim_end_matches('/').rsplit('/').next().unwrap_or(name);
+    let mut end = last.len().min(most);
+    while !last.is_char_boundary(end) {
+        end -= 1;
+    }
+    &last[..end]
+}
+
 fn ask_init(
     file: &str,
     directory: &str,
@@ -1133,6 +1158,12 @@ fn ask_init(
     let whole = alloc::format!("/{file}");
     // The kernel's log (K111): passed on only if this program may write it.
     let kind = if taaj::may_log() { kind | abi::init::LOG } else { kind };
+    // The name the process goes by (logs, listings): what it was started
+    // by, at most abi::PROGRAM_NAME_MAX bytes, which the kernel holds to.
+    // A longer one - a deep path: cargo runs its tests by theirs (K261) -
+    // is its file's own name, cut there if need be. Which file it is goes
+    // apart, in `file`.
+    let name = process_name(name);
     let request = abi::init::Run { kind, flags, name, directory, file: &whole, arguments };
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(size) = request.encode(&mut message) else {

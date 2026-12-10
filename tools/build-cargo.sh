@@ -29,7 +29,7 @@ RELEASE=$ROOT/host-tools/rustc-1.100.0
 STAGE1=$RELEASE/build/x86_64-unknown-linux-gnu/stage1
 TARGET=x86_64-unknown-taaj
 LLVM=$ROOT/host-tools/llvm-23.1.5/bin
-CRATES="tempfile-3.27.0 gix-index-0.53.0 getrandom-0.3.4 getrandom-0.2.17 filetime-0.2.29 curl-sys-0.4.90+curl-8.21.0 socket2-0.6.4 gix-prompt-0.15.1"
+CRATES="tempfile-3.27.0 gix-index-0.53.0 getrandom-0.3.4 getrandom-0.2.17 filetime-0.2.29 curl-sys-0.4.90+curl-8.21.0 socket2-0.6.4 gix-prompt-0.15.1 jobserver-0.1.34"
 
 [ -x "$STAGE1/bin/rustc" ] && [ -d "$STAGE1/lib/rustlib/$TARGET/lib" ] \
     || { echo "build-cargo: no rustc 1.100.0 with std for $TARGET in $RELEASE (tools/build-rustc.sh x86_64)" >&2; exit 1; }
@@ -75,6 +75,10 @@ cp "$ROOT/build/c/libc.a" "$ROOT/user/cxx.ld" "$OUT/lib/"
 rm -f "$OUT/lib/libunwind.a"
 "$LLVM/llvm-ar" rcs "$OUT/lib/libunwind.a" "$ROOT"/build/cxx/x86_64/obj/unwind/*.o
 for l in m rt pthread; do rm -f "$OUT/lib/lib$l.a"; "$LLVM/llvm-ar" rc "$OUT/lib/lib$l.a"; done
+# cargo tracks its sources, not the libraries it is linked with: a new C
+# library makes it link again.
+BUILT=$OUT/target/$TARGET/release/cargo
+[ ! -f "$BUILT" ] || [ ! "$ROOT/build/c/libc.a" -nt "$BUILT" ] || rm -f "$BUILT"
 # The release's vendored crates, and nothing from the network.
 cat > "$OUT/home/config.toml" <<EOF
 [source.crates-io]

@@ -698,6 +698,26 @@
  pub(crate) mod imp {
      use std::{
          fs::File,
+--- a/patched/jobserver-0.1.34/src/unix.rs
++++ b/patched/jobserver-0.1.34/src/unix.rs
+@@ -357,6 +357,17 @@
+         // integers through `string_arg` above.
+         let read = self.read.as_raw_fd();
+         let write = self.write.as_raw_fd();
++        // TheTaaJ (ports/cargo): no fork, so no pre_exec - std starts the
++        // program with posix_spawn only when there is none. The two ends
++        // are made inheritable here instead, in this process, for every
++        // program it starts (as make's are).
++        #[cfg(target_os = "taaj")]
++        {
++            let _ = cmd;
++            drop(set_cloexec(read, false));
++            drop(set_cloexec(write, false));
++        }
++        #[cfg(not(target_os = "taaj"))]
+         unsafe {
+             cmd.pre_exec(move || {
+                 set_cloexec(read, false)?;
 --- a/patched/socket2-0.6.4/src/sys/unix.rs
 +++ b/patched/socket2-0.6.4/src/sys/unix.rs
 @@ -397,6 +397,8 @@
@@ -817,7 +837,16 @@
  dependencies = [
   "gix-command",
   "gix-config-value",
-@@ -2867,9 +2855,7 @@
+@@ -2826,8 +2814,6 @@
+ [[package]]
+ name = "jobserver"
+ version = "0.1.34"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "9afb3de4395d6b3e67a780b6de64b51c978ecf11cb9a462c66be7d4ca9039d33"
+ dependencies = [
+  "getrandom 0.3.4",
+  "libc",
+@@ -2867,9 +2853,7 @@
  
  [[package]]
  name = "libc"
@@ -828,7 +857,7 @@
  
  [[package]]
  name = "libgit2-sys"
-@@ -4382,8 +4368,6 @@
+@@ -4382,8 +4366,6 @@
  [[package]]
  name = "socket2"
  version = "0.6.4"
@@ -837,7 +866,7 @@
  dependencies = [
   "libc",
   "windows-sys 0.61.2",
-@@ -4504,14 +4488,12 @@
+@@ -4504,14 +4486,12 @@
  [[package]]
  name = "tempfile"
  version = "3.27.0"
@@ -845,8 +874,7 @@
 -checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
  dependencies = [
   "fastrand",
-- "getrandom 0.4.3",
-+ "getrandom 0.3.4",
+  "getrandom 0.4.3",
   "once_cell",
   "rustix",
 - "windows-sys 0.61.2",
@@ -913,7 +941,7 @@
  [target.'cfg(not(windows))'.dependencies]
  openssl = { workspace = true, optional = true }
  openssl-src = { workspace = true, optional = true }
-@@ -293,6 +303,28 @@
+@@ -293,6 +303,30 @@
  # when using Cargo as a library. By default, it is 'http-transport-curl'.
  http-transport-curl = ["gix/blocking-http-transport-curl"]
  http-transport-reqwest = ["gix/blocking-http-transport-reqwest"]
@@ -942,6 +970,42 @@
 +socket2 = { path = "../patched/socket2-0.6.4" }
 +# gix-prompt: no terminal prompts on TheTaaJ (rustix's termios).
 +gix-prompt = { path = "../patched/gix-prompt-0.15.1" }
++# jobserver: its pipe made inheritable without pre_exec (no fork on TheTaaJ).
++jobserver = { path = "../patched/jobserver-0.1.34" }
+--- a/src/src/compiler/build_context/target_info.rs
++++ b/src/src/compiler/build_context/target_info.rs
+@@ -703,6 +703,14 @@
+         (line.contains("unsupported crate type") || line.contains("unknown crate type"))
+             && line.contains(&format!("crate type `{}`", crate_type))
+     });
++    // TheTaaJ (ports/cargo): no dynamic libraries there, so rustc drops
++    // these three - and says so on its standard error, which a rustc
++    // linked with a C library from before K261's (fd 2 a pipe, libc's
++    // spawn.rs) cannot hand back. Only when nothing came back.
++    #[cfg(target_os = "taaj")]
++    let not_supported = not_supported
++        || (error.trim().is_empty()
++            && matches!(crate_type, CrateType::Dylib | CrateType::Cdylib | CrateType::ProcMacro));
+     if not_supported {
+         return Ok(None);
+     }
+--- a/src/src/context/mod.rs
++++ b/src/src/context/mod.rs
+@@ -2159,8 +2159,12 @@
+ }
+ 
+ pub fn homedir(cwd: &Path) -> Option<PathBuf> {
+-    ::home::cargo_home_with_cwd(cwd)
+-        .ok()
++    let home = ::home::cargo_home_with_cwd(cwd).ok();
++    // TheTaaJ (ports/cargo): it has no users, so no home but $HOME - and
++    // with no $HOME, the root, as its shell's `cd` takes it: /.cargo.
++    #[cfg(target_os = "taaj")]
++    let home = home.or_else(|| Some(PathBuf::from("/.cargo")));
++    home
+         // https://github.com/rust-lang/cargo/issues/15981
+         // This is so everything shares one spelling and
+         // isn't incorrectly seen as distinct.
 --- a/src/src/sources/git/utils.rs
 +++ b/src/src/sources/git/utils.rs
 @@ -1587,9 +1587,13 @@
@@ -958,3 +1022,18 @@
  }
  
  /// Attempts to `git gc` a repository.
+--- a/src/src/workspace/profiles.rs
++++ b/src/src/workspace/profiles.rs
+@@ -78,6 +78,12 @@
+                 .incremental
+                 .or_else(|| is_ci().then_some(false)),
+         };
++        // TheTaaJ (ports/cargo): rustc's incremental compilation locks its
++        // session directory, and TheTaaJ's files keep no locks (ENOLCK) -
++        // off unless asked for (CARGO_INCREMENTAL, build.incremental), as
++        // on CI.
++        #[cfg(target_os = "taaj")]
++        let incremental = incremental.or(Some(false));
+         let mut profiles = merge_config_profiles(ws, requested_profile)?;
+         let rustc_host = ws.gctx().load_global_rustc(Some(ws))?.host;
+ 
