@@ -8,9 +8,14 @@
 //! asks `Sticks::arrive` for it (mnt: the registry, then the disk's
 //! volume). A stick pulled out is found by its next request: whatever
 //! fails on it, if `Sticks::present` says it is gone, is answered
-//! NoMedium ("nothing in the drive") and its mount goes; a listing of the
-//! root checks every stick first, so a gone one is not listed. Put back,
-//! it is mounted again at the next request that looks for it.
+//! NoMedium ("nothing in the drive") and its mount goes - and every
+//! request into its mount point after that is answered so too, as an
+//! empty drive's, until a listing of the root has shown it gone or a
+//! stick is there again. (A client may ask twice for one thing - the
+//! file client's READ first looks for links - and the second answer must
+//! not be "no such file".) A listing of the root checks every stick
+//! first, so a gone one is not listed. Put back, it is mounted again at
+//! the next request that looks for it.
 //!
 //! A stick only to be read (only its `.look` name, or its write-protect
 //! switch) refuses every change with ReadOnly. A change from one volume
@@ -69,12 +74,17 @@ pub trait Sticks {
 enum Target<'a> {
     Base,
     Stick(usize, &'a str),
+    /// A stick's mount point, its stick pulled out.
+    Empty,
 }
 
 pub struct Mounts<K: Sticks> {
     base: Box<dyn Store>,
     sticks: K,
     slots: [Option<Mounted>; SLOTS],
+    /// Slots whose stick was found gone by a request: "nothing in the
+    /// drive" until a listing or a stick.
+    emptied: [bool; SLOTS],
 }
 
 fn first(path: &str) -> (&str, &str) {
@@ -87,7 +97,7 @@ fn first(path: &str) -> (&str, &str) {
 
 impl<K: Sticks> Mounts<K> {
     pub fn new(base: Box<dyn Store>, sticks: K) -> Mounts<K> {
-        Mounts { base, sticks, slots: Default::default() }
+        Mounts { base, sticks, slots: Default::default(), emptied: [false; SLOTS] }
     }
 
     /// The slots mounted now.
@@ -103,6 +113,9 @@ impl<K: Sticks> Mounts<K> {
     fn look(&mut self, slot: usize, listing: bool) {
         if self.slots[slot].is_none() {
             self.slots[slot] = self.sticks.arrive(slot, listing);
+            if self.slots[slot].is_some() {
+                self.emptied[slot] = false;
+            }
         }
     }
 
@@ -115,6 +128,8 @@ impl<K: Sticks> Mounts<K> {
     /// Every slot made what it is now: gone sticks dropped, new ones
     /// mounted.
     fn refresh(&mut self) {
+        // Shown gone now: no longer "nothing in the drive".
+        self.emptied = [false; SLOTS];
         for slot in 0..SLOTS {
             if self.slots[slot].is_some() && !self.sticks.present(slot) {
                 self.drop_slot(slot);
@@ -128,7 +143,13 @@ impl<K: Sticks> Mounts<K> {
         match slot_of(name) {
             Some(slot) => {
                 self.look(slot, false);
-                if self.slots[slot].is_some() { Target::Stick(slot, rest) } else { Target::Base }
+                if self.slots[slot].is_some() {
+                    Target::Stick(slot, rest)
+                } else if self.emptied[slot] {
+                    Target::Empty
+                } else {
+                    Target::Base
+                }
             }
             None => Target::Base,
         }
@@ -140,6 +161,7 @@ impl<K: Sticks> Mounts<K> {
     fn on<T>(&mut self, path: &str, change: bool, f: impl FnOnce(&mut dyn Store, &str) -> Result<T, Status>) -> Result<T, Status> {
         match self.target(path) {
             Target::Base => f(self.base.as_mut(), path),
+            Target::Empty => Err(Status::NoMedium),
             Target::Stick(slot, rest) => {
                 let mounted = self.slots[slot].as_mut().expect("target() mounted it");
                 if change && mounted.read_only {
@@ -160,6 +182,7 @@ impl<K: Sticks> Mounts<K> {
             Err(status) if status != Status::NotFound && !self.sticks.present(slot) => {
                 let _ = status;
                 self.drop_slot(slot);
+                self.emptied[slot] = true;
                 Err(Status::NoMedium)
             }
             other => other,
@@ -171,6 +194,7 @@ impl<K: Sticks> Mounts<K> {
     fn both(&mut self, from: &str, to: &str) -> Result<Option<usize>, Status> {
         let a = match self.target(from) {
             Target::Base => None,
+            Target::Empty => return Err(Status::NoMedium),
             Target::Stick(slot, rest) => {
                 if rest.is_empty() {
                     return Err(Status::MountPoint);
@@ -180,6 +204,7 @@ impl<K: Sticks> Mounts<K> {
         };
         let b = match self.target(to) {
             Target::Base => None,
+            Target::Empty => return Err(Status::NoMedium),
             Target::Stick(slot, rest) => {
                 if rest.is_empty() {
                     return Err(Status::MountPoint);
@@ -249,7 +274,7 @@ impl<K: Sticks> Store for Mounts<K> {
     fn metadata(&mut self, path: &str) -> Result<FileMeta, Status> {
         let read_only = match self.target(path) {
             Target::Stick(slot, _) => self.slots[slot].as_ref().is_some_and(|m| m.read_only),
-            Target::Base => false,
+            Target::Base | Target::Empty => false,
         };
         let mut meta = self.on(path, false, |s, rest| s.metadata(rest))?;
         if read_only {
@@ -295,6 +320,7 @@ impl<K: Sticks> Store for Mounts<K> {
     fn find_link(&mut self, path: &str, last: bool) -> Option<(usize, Vec<u8>)> {
         match self.target(path) {
             Target::Base => self.base.find_link(path, last),
+            Target::Empty => None,
             Target::Stick(slot, rest) => {
                 // Where in `path` the stick's own path starts.
                 let at = path.len() - rest.len();
@@ -533,8 +559,14 @@ mod tests {
         assert_eq!(read(&mut m, "usb/a"), Err(Status::NoMedium));
         assert_eq!(world.borrow().left, [0]);
         assert_eq!(m.mounted(), Vec::<usize>::new());
-        assert_eq!(read(&mut m, "usb/a"), Err(Status::NotFound));
+        // Asked again (the file client looks for links, then reads): an
+        // empty drive still, not "no such file".
+        assert_eq!(read(&mut m, "usb/a"), Err(Status::NoMedium));
+        assert_eq!(m.stat("usb"), Err(Status::NoMedium));
+        assert_eq!(m.rename("usb/a", "usb/b"), Err(Status::NoMedium));
+        // A listing shows it gone; then the mount point is no more.
         assert_eq!(names(&mut m, ""), ["hello.txt"]);
+        assert_eq!(read(&mut m, "usb/a"), Err(Status::NotFound));
         // Put back: mounted again.
         world.borrow_mut().in_slot[0] = Some(vec![("a", b"back")]);
         assert_eq!(read(&mut m, "usb/a"), Ok(b"back".to_vec()));
