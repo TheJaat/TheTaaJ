@@ -19,9 +19,10 @@ Earlier work, from searching every branch: none beyond sched-17 and entry 315. C
   - It makes a group inside `parent`, a SchedGroup handle.
   - With `parent` 0, the group goes beside the caller, in the group the caller is in: at the top for init, which is in no group.
   - It needs no right beyond holding the parent. A group never gets more than its parent's share, so making one only splits what its maker could already have.
-- **`abi::startup::GROUP` (bit 10)** is a startup handle, after DESCRIPTORS's. The bit is added to `startup::HANDLES`, and no existing index moves.
-  - `spawn_from` checks the handle at GROUP's index before anything changes: it must be a SchedGroup (WrongType otherwise).
-  - The child's process group is made inside it. The child keeps the handle, to make groups for its own children.
+- **`abi::startup::GROUP` (bit 10)** hands the child its group: the child is made in it and keeps the handle, to make groups for its own children. **The handle is the last one handed over, whatever the other flags.**
+  - It is *not* one of `startup::HANDLES`. A service started with plain grants (flags 0) would otherwise have found its grants moved one place along (bug 2).
+  - `spawn_from` checks that handle before anything changes: it must be a SchedGroup (WrongType otherwise).
+- **`abi::init::GROUP` (0x08, a `Run` kind bit)**, so a program that asks init to start one (the shell, `taaj::start`) can hand over a group. Its handle comes after the descriptors' and before the reply's. `Run::decode` and `what()` know it, and `has_group()` reads it.
 - **Without GROUP, a child goes beside its starter** (`Group::sibling`), counted in the starter's group. So a service's helpers stay in the service's share, and no program leaves its group by starting another.
   - Processes started by init (at the top) stay at the top, as before. So until init uses groups, nothing changes in what runs.
 - **A process's group can be set until its first thread** (`Loaded::set_sched_group`; `Process::sched_group` is now behind an `IrqLock`).
@@ -32,11 +33,17 @@ Earlier work, from searching every branch: none beyond sched-17 and entry 315. C
 
 ## Bugs
 
-- **A lock order that would have deadlocked** (caught while writing, never run).
+- **1. A lock order that would have deadlocked** (caught while writing, never run).
   - **Evidence:** the first `set_sched_group` took the group's lock, then the thread list's to assert there was no thread yet. `create_thread` takes them the other way round: the list, then the group's inside `try_spawn_in`.
   - **Cause:** the two locks were taken nested, in the opposite order to `create_thread`.
   - **Fix:** take them one after the other.
   - **Proof:** the code, and the comment there that says why; no boot reached it.
+
+- **2. GROUP's handle placed by index would have moved services' grants** (found writing sched-20's init part, before any boot).
+  - **Evidence:** init starts most services with flags 0 and their grants as plain handles 1..n. With GROUP in `HANDLES`, `startup::index(GROUP, GROUP)` is 0, so the group would have had to come first and every grant would have moved one place.
+  - **Cause:** GROUP was made a flag-ordered startup handle, like STDOUT's, but services' grants are not flag-ordered.
+  - **Fix:** GROUP's handle is the last one handed over, and GROUP is out of `HANDLES`.
+  - **Proof:** `a_run_with_a_group_is_still_a_program` (abi) checks that DESCRIPTORS's index is unchanged and that GROUP has none.
 
 ## The goals
 
@@ -60,7 +67,7 @@ Earlier work, from searching every branch: none beyond sched-17 and entry 315. C
 ## Testing note
 
 Host, in the day:
-- `cargo test --lib` (kernel64, the host): 337 passed, including `a_child_handed_no_group_goes_beside_its_starter`. `cd kernel/abi && cargo test`: 62 passed.
+- `cargo test --lib` (kernel64, the host): 337 passed, including `a_child_handed_no_group_goes_beside_its_starter`. `cd kernel/abi && cargo test`: 63 passed (with `a_run_with_a_group_is_still_a_program`); `protocols`: 41 passed.
 - `cargo check --release` of kernel64 for x86_64 and AArch64: clean. `user`: `cargo check` clean.
 
 **Boot tests for the night:**
