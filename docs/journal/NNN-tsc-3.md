@@ -2,6 +2,9 @@
 
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10. On `tsc-2` (and `tsc-1` under it). The finding came from tsc-2's own boots.*
 
+
+> **Merge tsc-2 and tsc-3 together, never tsc-2 alone** (2026-12-10). Under host load tsc-2's PIT measurement can be 8.6% off (-86025 ppm in tsc-3's runs with every host CPU busy). Under KVM tsc-2 uses kvmclock's rate and only logs the PIT beside it, but its 1000 ppm check then fails the boot. Without kvmclock, the PIT's rate is the clock's until the CMOS clock refines it. tsc-3 fixes the measurement.
+
 ## Why
 
 tsc-2's boots under KVM log, beside kvmclock's rate, what the PIT measured. One boot, run while the test lock's other boots were going, had the PIT **790 ppm** off kvmclock. tsc-1's check allows 1000 ppm, and the bound stays (the coordinator's decision). Where no rate is stated, the PIT's measurement *is* the rate until the CMOS clock refines it (tsc-2).
