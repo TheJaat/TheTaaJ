@@ -1170,6 +1170,9 @@ fn lock_request<T>(fd: c_int, size: bool, ask: impl FnOnce(taaj::Handle, u64, u6
     result.map_err(|error| match error {
         // The descriptor closed while it waited.
         FileError::Unreachable(Error::PeerClosed) => EBADF,
+        // A signal's handler ran while it waited (locks-2): the wait was
+        // given up, and the service dropped it.
+        FileError::Unreachable(Error::Interrupted) => crate::errno::EINTR,
         FileError::Refused(taaj::files::Status::BadRequest) => EINVAL,
         // A write lock on a file open only to read (POSIX's EBADF).
         FileError::Refused(taaj::files::Status::ReadOnly) => EBADF,
@@ -1184,10 +1187,23 @@ fn lock_request<T>(fd: c_int, size: bool, ask: impl FnOnce(taaj::Handle, u64, u6
 /// closed. 0, or -1 with EWOULDBLOCK, EDEADLK, EINVAL, EBADF.
 #[no_mangle]
 pub extern "C" fn __taaj_flock(fd: c_int, operation: c_int) -> c_int {
-    match lock_request(fd, false, |channel, _, _| taaj::files::flock_on(channel, operation as u64)) {
+    match lock_request(fd, false, |channel, _, _| taaj::files::flock_on(channel, operation as u64, &mut handler_ran())) {
         Ok(()) => 0,
         Err(code) => fail(code),
     }
+}
+
+extern "C" {
+    fn __taaj_handlers_run() -> core::ffi::c_ulong;
+}
+
+/// For a lock's wait (locks-2): whether a signal's handler has run since
+/// the wait began - POSIX's EINTR. A signal that only came, blocked, and
+/// was kept pending (signal.c) interrupts the wait too, but it waits on.
+fn handler_ran() -> impl FnMut() -> bool {
+    // SAFETY: signal.c's counter, read atomically there.
+    let before = unsafe { __taaj_handlers_run() };
+    move || unsafe { __taaj_handlers_run() } != before
 }
 
 /// This program's key for fcntl's locks (fileserver's `locks`): 64 random
@@ -1261,7 +1277,7 @@ fn record_lock(fd: c_int, command: c_int, lock: *mut Flock) -> c_int {
             F_SETLK => wire::SET,
             _ => wire::SET_WAIT,
         };
-        taaj::files::lock_on(channel, wire_command, kind, start as u64, count as u64, Some(process_key()))
+        taaj::files::lock_on(channel, wire_command, kind, start as u64, count as u64, Some(process_key()), &mut handler_ran())
     });
     match answer {
         Ok(None) if command == F_GETLK => {

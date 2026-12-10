@@ -1707,6 +1707,14 @@ static int lock_child(const char *what)
         write(1, lockf(fd, F_TEST, 0) == -1 && errno == EACCES ? "e" : "o", 1);
         return 0;
     }
+    if (strcmp(what, "hold-both") == 0) {
+        /* Holds the file both ways, says so, and keeps it 3 s. */
+        if (flock(fd, LOCK_EX) == 0 && record(fd, F_SETLK, F_WRLCK, 0, 1, NULL) == 0)
+            write(1, "l", 1);
+        struct timespec three = {3, 0};
+        nanosleep(&three, NULL);
+        return 0;
+    }
     if (strcmp(what, "hold") == 0) {
         /* Holds bytes 0..9, says so, and ends without letting go. */
         if (record(fd, F_SETLK, F_WRLCK, 0, 10, NULL) == 0)
@@ -1773,6 +1781,13 @@ static const char *ask_child(const char *what, long start, long length)
     waitpid(child, &status, 0);
     close(output);
     return line;
+}
+
+static volatile int lock_alarms;
+static void lock_alarm(int signal)
+{
+    (void)signal;
+    lock_alarms++;
 }
 
 static long milliseconds_now(void)
@@ -1887,6 +1902,29 @@ static void locks(void)
         waitpid(child, &status, 0);
         close(output);
         check(record(other, F_SETLK, F_UNLCK, 0, 0, NULL) == 0, "the parent lets go of everything");
+
+        /* A signal's handler cuts a wait short (EINTR, locks-2), and the
+         * wait is dropped, never granted: the lock is free to the next. */
+        child = start_lock_child("hold-both", &output);
+        said = 0;
+        check(read(output, &said, 1) == 1 && said == 'l', "a child holds the file, both ways");
+        signal(SIGALRM, lock_alarm);
+        lock_alarms = 0;
+        alarm(1);
+        errno = 0;
+        long asked = milliseconds_now();
+        check(record(other, F_SETLKW, F_WRLCK, 0, 1, NULL) == -1 && errno == EINTR && lock_alarms == 1
+                  && milliseconds_now() - asked >= 800,
+              "F_SETLKW: a signal's handler cuts the wait short, EINTR");
+        alarm(1);
+        errno = 0;
+        check(flock(other, LOCK_EX) == -1 && errno == EINTR && lock_alarms == 2, "flock: the same");
+        signal(SIGALRM, SIG_DFL);
+        waitpid(child, &status, 0);
+        close(output);
+        check(strncmp(ask_child("probe", 0, 1), "U ", 2) == 0, "the child ended: the parent's waits were never granted");
+        check(strcmp(ask_child("try", 0, 1), "locked\n") == 0, "the lock is free to the next to take it");
+        check(flock(other, LOCK_EX | LOCK_NB) == 0 && flock(other, LOCK_UN) == 0, "and the flock too");
 
         child = start_lock_child("hold", &output);
         said = 0;

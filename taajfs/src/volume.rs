@@ -2551,6 +2551,19 @@ impl<D: BlockDevice> Volume<D> {
         self.find(&dirs, leaf)?.as_ref().map(|e| FileInfo::from(e).in_directory(&dirs)).ok_or(Error::NotFound)
     }
 
+    /// The number in the inode table of the file `path` names, if it has
+    /// more than one name (J109): the same for each of its names, and
+    /// for as long as it has them - its inode's block moves with every
+    /// change, copy-on-write, so that is no name for it. None for a file
+    /// with one name, which its path names well enough (locks-1: two names
+    /// of one file share their locks).
+    pub fn link_number(&mut self, path: &str) -> Result<Option<u32>> {
+        let mut dirs = components(path)?;
+        let Some(leaf) = dirs.pop() else { return Ok(None) };
+        let entry = self.find_name(&dirs, leaf)?.ok_or(Error::NotFound)?;
+        Ok((entry.kind == TYPE_LINKED).then_some(entry.inode))
+    }
+
     /// What `path` is (J76): its kind, size, owner, group, mode, times,
     /// stamp and links - from its inode, or a directory's first block.
     pub fn metadata(&mut self, path: &str) -> Result<Metadata> {

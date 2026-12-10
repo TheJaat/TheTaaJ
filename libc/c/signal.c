@@ -494,6 +494,15 @@ int sigwait(const sigset_t *set, int *signal)
     }
 }
 
+/* How many handlers have run: a wait that a signal interrupts asks
+ * whether a handler ran - then EINTR - or only a blocked signal came,
+ * kept pending - then it waits on (libc/src/descriptors.rs: a lock's
+ * wait, locks-2). */
+unsigned long __taaj_handlers_run(void)
+{
+    return __atomic_load_n(&handled, __ATOMIC_SEQ_CST);
+}
+
 /* ppoll and pselect's part: `mask` set (if not null), and 1 with EINTR
  * if a pending signal it lets through ran its handler then - the wait
  * then is not made; else 0, and `was` the mask to put back. */
