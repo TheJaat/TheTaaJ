@@ -216,6 +216,10 @@ pub struct Kept<'a> {
     /// second bit, beside `minimised` in its first - the layout as it
     /// was, a display that kept no motion reading 0 there.
     pub motion: bool,
+    /// Its virtual desktop (K233): byte 13's third and fourth bits - a
+    /// display that kept no desk reading 0 there, the first. One past
+    /// DESKS is read as the first.
+    pub desk: u8,
     pub title: &'a [u8],
 }
 
@@ -233,6 +237,7 @@ impl<'a> Kept<'a> {
             closable: data[12] != 0,
             minimised: data[13] & 1 != 0,
             motion: data[13] & 2 != 0,
+            desk: Some((data[13] >> 2) & 3).filter(|&desk| desk < DESKS).unwrap_or(0),
             title: &data[14..],
         })
     }
@@ -248,7 +253,7 @@ impl Window {
         data.extend_from_slice(&frame.x.to_le_bytes());
         data.extend_from_slice(&frame.y.to_le_bytes());
         data.push(u8::from(self.closable));
-        data.push(u8::from(self.minimised) | u8::from(self.motion) << 1);
+        data.push(u8::from(self.minimised) | u8::from(self.motion) << 1 | (self.desk & 3) << 2);
         data.extend_from_slice(self.title());
         data
     }
@@ -1386,12 +1391,20 @@ mod tests {
         d.minimise(id);
         let data = d.window(id).unwrap().kept();
         let kept = Kept::read(&data).unwrap();
-        assert_eq!(kept, Kept { width: 240, height: 120, x: -30, y: 400, closable: true, minimised: true, motion: false, title: b"counter" });
+        assert_eq!(kept, Kept { width: 240, height: 120, x: -30, y: 400, closable: true, minimised: true, motion: false, desk: 0, title: b"counter" });
         // Asking for every move is kept too, beside minimised.
         d.set_motion(id, true);
         let data = d.window(id).unwrap().kept();
         assert_eq!(Kept::read(&data).map(|kept| (kept.minimised, kept.motion)), Some((true, true)));
         d.set_motion(id, false);
+        // Its virtual desktop too (K233), beside them, the others kept.
+        d.send_to_desk(id, 3);
+        let moved = d.window(id).unwrap().kept();
+        assert_eq!(Kept::read(&moved).map(|kept| (kept.minimised, kept.motion, kept.desk)), Some((true, false, 3)));
+        // What a display before desks wrote reads as the first desk.
+        let mut old = moved.clone();
+        old[13] &= 3;
+        assert_eq!(Kept::read(&old).map(|kept| kept.desk), Some(0));
         let data = d.window(id).unwrap().kept();
         // Put back where it was, on another desktop, under its number.
         let mut again = desktop();

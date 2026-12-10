@@ -405,6 +405,10 @@ struct Backdrop {
     wall: Option<Wall>,
 }
 
+/// The hold's name for the wallpaper (K204): not "window.", so that
+/// `restore_windows` never takes it for a window.
+const WALLPAPER_KEPT: &str = "wallpaper";
+
 /// A wallpaper: the giving program's pixels, in a sealed memory object
 /// (`Window::wallpaper`), mapped read-only - drawn from in place, not
 /// copied, so it costs the display no memory of its own.
@@ -2040,6 +2044,9 @@ impl Server {
         if (width, height) == (0, 0) {
             let _ = taaj::close(memory);
             self.backdrop.wall = None;
+            if let Some(hold) = &self.hold {
+                hold.forget(WALLPAPER_KEPT);
+            }
             println!("[display] wallpaper: none, from window {id}");
         } else {
             let big_enough = taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4);
@@ -2052,6 +2059,52 @@ impl Server {
             self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height });
             println!("[display] wallpaper {width}x{height}, from window {id}");
         }
+        self.keep_wallpaper();
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// Leaves the wallpaper in the hold (K204, K231): its sides and its
+    /// memory, so that a display started again shows it - the program
+    /// that gave it may have ended long before.
+    fn keep_wallpaper(&self) {
+        let (Some(hold), Some(wall)) = (&self.hold, &self.backdrop.wall) else { return };
+        let mut data = [0u8; 8];
+        data[..4].copy_from_slice(&wall.width.to_le_bytes());
+        data[4..].copy_from_slice(&wall.height.to_le_bytes());
+        hold.keep(WALLPAPER_KEPT, &data, &[wall.memory]);
+    }
+
+    /// The wallpaper a display before this one kept, back - checked as a
+    /// program's is (sides, memory size); one that can't be used is let
+    /// go, and the theme's background shows.
+    fn restore_wallpaper(&mut self) {
+        let Some(hold) = &self.hold else { return };
+        let Some((data, handles)) = hold.take(WALLPAPER_KEPT) else { return };
+        let sides = match data.as_slice() {
+            &[a, b, c, d, e, f, g, h] => Some((u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))),
+            _ => None,
+        };
+        let pixels = match (sides, handles.as_slice()) {
+            (Some((width, height)), &[memory])
+                if (1..=gui::protocol::SIZE_MAX).contains(&width)
+                    && (1..=gui::protocol::SIZE_MAX).contains(&height)
+                    && taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4) =>
+            {
+                taaj::memory_map(memory, false).ok().map(|pixels| (width, height, memory, pixels))
+            }
+            _ => None,
+        };
+        let Some((width, height, memory, pixels)) = pixels else {
+            hold.forget(WALLPAPER_KEPT);
+            for handle in handles {
+                let _ = taaj::close(handle);
+            }
+            println!("[display] the kept wallpaper cannot be used: let go");
+            return;
+        };
+        self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height });
+        println!("[display] wallpaper {width}x{height} kept across the restart");
         let screen = self.desktop.screen();
         self.damage.add(screen);
     }
@@ -2088,7 +2141,7 @@ impl Server {
                     let _ = taaj::close(handle);
                 }
             };
-            let (Some(id), Some(gui::desktop::Kept { width, height, x, y, closable, minimised, motion, title }), &[channel, memory]) =
+            let (Some(id), Some(gui::desktop::Kept { width, height, x, y, closable, minimised, motion, desk, title }), &[channel, memory]) =
                 (name.strip_prefix("window.").and_then(|n| n.parse::<Id>().ok()), gui::desktop::Kept::read(&data), handles.as_slice())
             else {
                 give_up(hold, &handles);
@@ -2115,6 +2168,10 @@ impl Server {
             if minimised {
                 self.desktop.minimise(id);
             }
+            // Back on its own virtual desktop (K233), not the one shown.
+            if desk != self.desktop.desk() {
+                self.desktop.send_to_desk(id, desk);
+            }
             self.desktop.set_motion(id, motion);
             let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None };
             // Paint again: a program draws everything when its colours
@@ -2123,7 +2180,7 @@ impl Server {
             client.send(Event::Contrast(false));
             self.clients[slot] = Some(client);
             let frame = self.desktop.window(id).map(|window| window.frame()).unwrap_or_default();
-            self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised, desk: self.desktop.desk() });
+            self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised, desk });
             if motion {
                 self.tell_wm(WmReport::Motion { id, on: true });
             }
@@ -2303,7 +2360,11 @@ impl Server {
             }
             Decision::SendToDesk { id, desk } => {
                 println!("[display] window {id} to desktop {}", desk + 1);
-                self.desktop.send_to_desk(id, desk)
+                let response = self.desktop.send_to_desk(id, desk);
+                // Its desk kept (K204): a display started again puts it
+                // back there.
+                self.keep_window(id);
+                response
             }
             // Its program is asked to draw at that size (K40); the window
             // takes it when the program answers (`resized`).
@@ -2826,6 +2887,7 @@ fn main() -> i64 {
     server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8, desk: 0 });
     // The windows the display before this one kept (K204).
     server.restore_windows();
+    server.restore_wallpaper();
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
     if layout.monitors().len() > 1 {
         print!("[display] {} monitors:", layout.monitors().len());

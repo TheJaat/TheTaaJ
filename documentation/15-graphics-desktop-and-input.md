@@ -1981,6 +1981,8 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 - **One a frame:** the display holds the last hover of a batch and sends it once the batch is read. A press or a release sends the held move first, so a program sees moves and buttons in the order they came.
 - **Kept:** the flag is in the window's kept state (byte 13's second bit), so a display started again keeps sending the moves. A new window manager is told it after each window's `Existing`.
 
+**Kept windows keep their desktop** (desktop-16, K233). A window kept across a display restart (K204) comes back on its own virtual desktop, not the one shown. Its kept bytes carry it in byte 13's third and fourth bits, beside minimised and motion, and a display before desks wrote 0 there, the first. Sending a window to another desktop keeps it again.
+
 **Searching the menu** (desktop-12, K233). With the panel's menu open (a click on "TheTaaJ", or Ctrl+Escape), typing narrows its programs.
 - **Typing:** letters, and digits after the first letter, search the programs. Backspace takes one back. Up and Down move the chosen row, going round from the last to the first, and Enter starts the chosen program. A digit typed first still chooses that row, and Escape closes the menu as before.
 - **The order** (`gui::launcher`, tested on the host): names that start with what was typed come first, then those with a word that starts with it, then those that have it anywhere, then those that have its letters in order with others between ("fm" finds fileman). Ties keep the menu's order, and case is ignored.
@@ -2005,6 +2007,7 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 - **High contrast wins:** with it on, the desk stays plain black.
 - **Taking it away:** 0 x 0 (`Window::wallpaper(None)`), which `view`'s `W` and `search`'s "wallpaper none" send. The theme's gradient comes back.
 - **Any window may set it.** It is drawn under every window and the band. The system's own screen (Ctrl+Alt+Delete, K125) and the lock draw their own backgrounds over everything, so a wallpaper can't pose as them.
+- **Kept across a display restart** (desktop-16): the wallpaper's sides and memory are left in the display's hold (K204) under `wallpaper`. A display started again maps them and shows the picture, even if the program that gave it has ended. Taken away, it is forgotten there too.
 
 **Drag and drop** (desktop-14, K233). Text dragged from one window and let go over another arrives there as a paste.
 - **Started by the program, on the user's own press:** a program asks for a drag (`Window::drag`, window request 14, `Drag(length)` with a sealed memory object). It does so once the left button, held in its window, has moved 8 pixels (`gui::drag::far_enough`), so that a shaky click stays a click. The display takes it only from the window its held press goes to (the one `Deliver` reports go to until the release). A program can't start a drag without the user's press, and a second drag waits for the first to end.
