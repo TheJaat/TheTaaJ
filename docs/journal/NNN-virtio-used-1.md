@@ -2,6 +2,10 @@
 
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10, Track C. From `main` (c0a3b1f37). TheKernel: unchanged.*
 
+## Merge order
+
+From main, alone: it can go in at any time. **`vsound-2`** (vsound-1 with this branch merged in) makes vsound call `check_queue` too, so it goes in after both. Order: virtio-used-1 whenever it's ready; sound-8, vsound-1, then vsound-2.
+
 ## Why
 
 I found it while writing `vsound`'s transport (vsound-1), where the coordinator's condition is that everything the device says is untrusted. `Queue::take_used`, which every virtio driver uses (`blk`, `nic`, `hid`, `gpu`, and `vsound` to come), trusted the used ring, and the device writes that ring.
