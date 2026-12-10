@@ -19,7 +19,7 @@ A plain `grep "blk has not answered"` over the night runner's kept logs (`~/.cac
 tools/stall-scan.py --since 20261203
 ```
 
-Its whole output for the runs of 2026-12-03 to 2026-12-08 (13 runs, about 1500 logs) is below, shortened. TheJat-WSL's tls-2 servers held the test64 lock on 2026-12-10, 13:00-15:27Z (mailbox 17); no kept log is from that day, so nothing here is in that window.
+Its whole output for the runs of 2026-12-03 to 2026-12-08 (16 run directories) is below, shortened. TheJat-WSL's tls-2 servers held the test64 lock on 2026-12-10, 13:00-15:27Z (mailbox 17); no kept log is from that day, so nothing here is in that window.
 
 ## What was found
 
@@ -43,17 +43,18 @@ What remains is two other things, neither `blk`'s:
 
 **2. A program using up memory stops an AArch64 machine (5 of 7) - new: K?-oom-stall.** libc-test's four memory tests (`malloc-brk-fail`, `malloc-oom`, `pthread_create-oom`, `setenv-oom`) wait for memory to run out. While they run:
 
-| | AArch64 `conformance/aarch64.log`, 45 kept | x86_64 `conformance/x86_64.log`, 6 kept |
+| | AArch64 `conformance/aarch64.log`, 38 kept | x86_64 `conformance/x86_64.log`, 38 kept |
 |---|---|---|
-| Gaps of 1 s or more | 0 to 53 per boot; 31 of 45 boots had some | 0 to 9 (any length) |
-| Of those, during the four memory tests | **all but one** (622 of 623) | all |
+| Gaps of 1 s or more | 537 in all, up to 53 in one boot; 26 of 38 boots had some | 3 in all |
+| Of those, during the four memory tests | **536 of 537** | 3 of 3 |
+| Shorter gaps (250 ms - 1 s) during them | (not counted) | 384 of 389 of any length, up to 104 in one boot |
 | `blk` stopped | 5 boots | none |
 
 The machine alone stands still (0-3 others silent), so it is the guest, or QEMU emulating it - not the host. Entry 197 (conformance) saw this first, as "one program's memory took the disk driver down", and ran those tests last so that they hide nothing. The new line says more: it is not `blk` that starves, it is CPU 0 that takes no interrupt for seconds. Candidates, not yet tested:
 - a lock with interrupts off held while frames are looked for or reclaimed (`pressure`, `swapd`'s path, the frame allocator's slow path) - entry 286 found one such, the zeroing in `MemoryObject::new`;
 - TCG: QEMU stops every virtual CPU for a broadcast TLB flush (entry 285); a program faulting page after page as memory runs out may cause many.
 
-The x86_64 numbers say it is mostly AArch64's. Who takes it: the memory lane's (TheJat-WSL's) or sched's - to be agreed; listed in the sched lane for now, since it is how K?-blk-stall ends.
+x86_64 (under KVM here) stands still too during the same tests, but for under a second nearly always - below init's 2 s - so it is not AArch64's alone; AArch64's are longer. Who takes it: the memory lane's (TheJat-WSL's) or sched's - to be agreed; listed in the sched lane for now, since it is how K?-blk-stall ends.
 
 **3. Not explained: `fsbench`'s stop with a gap of only 490 ms.** In that boot init stopped every service at once (tmp, mnt, dev, proc, auditd, settingsd, blk...), yet CPU 0's longest gap was 490 ms. The host stalled other machines at that time; init's watchdog counts the host's time (entry 285's "What is still missing"), and the tick may not see a stall of the whole QEMU process if its virtual clock stopped too. Left as an observation.
 
