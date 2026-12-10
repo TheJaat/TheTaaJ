@@ -841,7 +841,7 @@ A CPU that is not busy can run slower and save power; one that is busy should ru
 - **The load is time.** `threads::charge` adds the nanoseconds each CPU spent on threads other than its idle thread. A tick sample would not do: under tickless idle, an idle CPU ticks only when it is busy.
 - **The rule** is Linux's schedutil: 1.25 × the speed the CPU ran at × its busy share, then the slowest entry at least that fast. The power profile chooses the policy: performance is always the fastest allowed, saver never goes past the middle entry, and balanced uses the rule.
 - **Once per window** (10 ms to 100 ms), at the tick or when the CPU leaves its idle thread. IA32_PERF_CTL is written only when the entry changes.
-- **The boost.** When an interactive thread (`abi::sched::INTERACTIVE`) is chosen on a CPU coming out of idle, that CPU goes to the fastest allowed entry for one window, so typing never waits for the rule to climb.
+- **The boost.** When an interactive thread (`abi::sched::INTERACTIVE`) is chosen on a CPU coming out of idle, that CPU goes to the fastest allowed entry for one window, so typing never waits for the rule to climb. A thread chosen out of idle again within 100 ms of its last time does not boost. A periodic waker, such as the sound services, would otherwise hold the CPU fast while sound plays.
 - The table is read with `try_read`, never waiting on its writer. With no table (QEMU, KVM, HWP, AArch64), nothing changes.
 
 ### Why this way

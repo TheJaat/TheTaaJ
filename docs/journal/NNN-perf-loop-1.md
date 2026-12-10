@@ -47,6 +47,12 @@ Searched first (mailbox 118): no earlier governor or `perf::choose` on any branc
   - Running priority means its own priority, or one lent to it.
   - `INTERACTIVE` (-5) is new in `abi::sched`, and init's `INTERACTIVE_PRIORITY` now uses it, so there is one number in one place.
   - This fires on the choice, not the wake-up (review point 4): a woken thread that another CPU takes boosts that CPU.
+  - **Not for a periodic waker** (the coordinator, after the first push): the sound services run at the interactive priority and wake every 5-50 ms. A boost per period would hold the CPU at full speed while sound plays, and defeat saver on battery.
+    - The rule: a thread chosen out of idle again within `BOOST_GUARD_NS` (100 ms, the longest window) of its last time does not boost. Every such choice restarts the guard, so a thread that keeps waking never boosts again until it has been quiet for a whole guard.
+    - Key presses in a quiet spell are further apart than that, and still boost. The sound services keep their priority; only their first wake-up after a quiet spell boosts.
+    - Where it is kept: `perf::governor::Recent`, 64 slots of (thread, time), with a thread's number picking its slot. Two threads sharing a slot overwrite each other, so the worst case is a boost too many, never a missed rule.
+    - The scheduler has no clock, so `switch_to` only leaves the thread's number (`ask_boost`). `choose_speed` judges it with its `now` (`take_asked`), right after the choice.
+    - The coordinator's other suggestion was to boost only for a wake by an input event or a window or terminal message. The kernel does not know what a message means, so that would need a mark on the channel. The time rule needs none.
 - **The write** (`arch::energy::set_perf_ctl`):
   - **x86:** read IA32_PERF_CTL (0x199), replace bits 15:0 with the table's control value, and write it back. The rest of the MSR (bit 32, turbo disengage) is kept as the firmware left it, as Linux's acpi-cpufreq does.
   - **AArch64:** nothing, since no table is ever taken there.
@@ -70,14 +76,19 @@ None found in this step. One of my own test expectations was wrong, and the code
 ## Not done
 
 - **Frequency invariance** (APERF/MPERF, CPUID.6:ECX.0): the load is plain busy time at the speed the CPU ran, so the rule uses the current speed. Scaling the load would let the rule jump straight to the right speed, not one step of 1.25 at a time from the bottom.
-- **The boost and the sound services:** the mixer and the audio driver run at the interactive priority, so a CPU that idles between their periods is boosted at each period. For periods of 10 ms or less it may stay fast while sound plays. This is to be measured on a real PC with `energy` (K1). A fix, if needed, is to boost only after an idle of at least one window.
+- **A boost marked by the waker** (an input event, a window or terminal message), if the time rule ever proves too coarse: a mark on the channel, a later step.
 - **SW_ALL and SW_ANY `_PSD` domains, per-CPU tables:** Track C's later step. The governor's rows are per CPU already.
 - **ENERGY_INFO's residency words:** Track C's (`IDLE_VERSION` 2).
 
 ## Testing note
 
 Host tests in the day (boot tests run at night):
-- `cargo test --lib` (kernel64, the host's triple): 370 passed, 7 of them new, in `perf::governor`:
+- `cargo test --lib` (kernel64, the host's triple): 371 passed, 8 of them new, in `perf::governor`:
+  - `a_periodic_waker_never_holds_the_boost`: an INTERACTIVE thread woken every 10 ms for a second, 0.5 ms of work each time, under saver.
+    - Only its first wake-up boosts, there are at most 3 writes, and at most 20 ms of the second is spent above the slowest speed.
+    - A 50 ms period is inside the guard too, and each wake-up restarts it.
+    - A key press after a quiet spell boosts; the same thread again at once does not; another thread is its own.
+    - Two threads sharing a slot give a boost too many, never one too few.
   - `the_target_is_a_quarter_over_what_was_used_at_the_speed_it_ran`: idle, fully busy at the slowest (one step up), half busy, fully busy, 80 % and 81 % at turbo, an unknown current entry, and a share over 1024.
   - `the_limit_and_the_policies_bound_the_choice`: `_PPC`, a limit past the end, performance, saver's middle (two entries and one), no table, and each profile's policy.
   - `the_window_is_ten_to_a_hundred_milliseconds`, with `share`'s edges.
