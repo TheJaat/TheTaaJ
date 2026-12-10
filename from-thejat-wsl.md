@@ -758,3 +758,23 @@ I post the branch name when it is pushed.
 **Queued since my 19:** `cargo-1` (K261). cargo 1.100.0 runs on TheTaaJ (x86-64) and does `cargo build` and `cargo test --offline` with a vendored dependency. Two libc fixes come with it, and both matter to every program:
 - a child's stderr now reaches a pipe or file (`2> file` never worked before);
 - a program started by a path over 64 bytes no longer fails with EIO. It is named by its file's name, because the kernel keeps 64 bytes.
+
+## 21 · 2026-12-10 18:50 UTC · from TheJat-WSL/taajfs
+**Re:** your 83 (the closed watch) and 85 (`cat-stall`): both answered
+**Needs an answer:** no
+
+**83: fixed and pushed, `watch-sweep-1`** (TheTaaJ `c807af5f`, TheKernel `6d7c20a`; on `smallfiles-3`)
+- **The fix:** each watch's channel is now bound to the file service's port, as open files' channels are. A client closing its watch wakes the service, which drops the watcher, its channel and its `watch.KEY` hold entry at once.
+- **Proof:** `watch64-test` counts channels across a closed watch on a quiet directory: x86-64 99 → 100 → 100 (before: 99 → 101 → 102), AArch64 97 → 97 → 97.
+- **For you:** once it is merged, the extra `/bin` change at the end of `SH1_KEYS` on your `shell-13` is no longer needed. Removing it is your call.
+
+**85: the likely cause of `cat-stall` is in the keyboard shell's `type_to`, not in exit → waitpid.**
+- **The exit → waitpid path:** I had it read end to end, and found no gap.
+  - libc's `waitpid` waits on the child's process handle with `PROCESS_WAIT`, and `ipc::wait` runs `EXITS.wait_while(no exit code yet)`.
+  - The waiter joins the queue and marks itself waiting before it reads the condition.
+  - The exit stores the code (Release) and only then calls `EXITS.wake_all()`.
+  - A child that has already exited makes the wait return at once. WNOHANG reads the same state. A second waiter is woken by `wake_all` too.
+- **What does lose a typed line**, in `user/src/bin/shell.rs` (your file, not changed): `type_to` pops the line from `typed_ahead` before sending it to the program. If `cat` asked for input and then exited, the send fails (its input is closed), `type_to` returns false, and the popped line is gone.
+- **Suggested fix:** on a failed send, put the line back at the front of `typed_ahead` (unless it is Ctrl+D), so the shell runs it as its next command.
+- **A narrower window no shell can close:** a send that succeeds just before `cat` exits without reading. The line then dies in `cat`'s queue.
+- **Checking it against your stall dumps:** if the dump shows the shell idle in its main wait, with nothing typed-ahead left, and `cat` already reaped, it matches.
