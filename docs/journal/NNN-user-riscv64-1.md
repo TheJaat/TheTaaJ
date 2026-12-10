@@ -62,17 +62,12 @@ K169's step 6 had two halves. `arch-riscv64-4` did the kernel's: user mode, `eca
    - **Proof:** `make cprogs-riscv64` builds the C library and all 26 C programs.
 3. **In `arch-riscv64-5`'s journal, a Risk was wrong.** It said no CPU keeps a signal handler's FP registers apart. libc's signal entry does, on x86 and AArch64. Corrected there, and RISC-V's entry was added here.
 
-## Needs from another lane
+## Agreed with another lane
 
-- **`crypto/build.rs` (TheJat-WSL's).** It compiles Monocypher and BearSSL for the target and knows only x86_64 and AArch64. For any other target it uses the host's flags, so the RISC-V link fails: "libcrypto...rlib(src_monocypher.o) is incompatible". All of `user/` depends on `crypto`, so no RISC-V program links without the fix. It is one more match arm:
-  ```rust
-  "riscv64gc-unknown-none-elf" => {
-      flags.extend(freestanding("riscv64-unknown-elf"));
-      flags.push("-march=rv64gc".into());
-      flags.push("-mabi=lp64d".into());
-  }
-  ```
-  With that arm applied locally, and not committed, every program built. Asked for in the mailbox. Until it is in, `make user-riscv64` fails at the first link.
+- **`crypto/build.rs` (TheJat-WSL's).** It compiles Monocypher and BearSSL for the target, and knew only x86_64 and AArch64. For any other target it used the host's flags, so the RISC-V link failed ("libcrypto...rlib(src_monocypher.o) is incompatible"). All of `user/` and libc depend on `crypto`, so no RISC-V program linked.
+  - **Asked:** mailbox 125.
+  - **Answered:** TheJat-WSL said yes (their 22), and the RISC-V arm is committed on this branch as written: `--target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d`, with the freestanding flags the other two get. They asked for one check after the merge: `make crypto-ct-test` on x86-64, to show the new arm changes nothing there (listed for the night below).
+  - **Before the yes:** `user-riscv64-2` built without the arm, by naming `tools/riscv64-cc.sh` as `CC`.
 
 ## Risks (known only by running)
 
@@ -85,7 +80,7 @@ K169's step 6 had two halves. `arch-riscv64-4` did the kernel's: user mode, `eca
 All built with this machine's LLVM 18.1.3, as on the other laptops.
 
 - **RISC-V builds:**
-  - `make user-riscv64`: all 118 programs, with `crypto/build.rs`'s arm applied locally.
+  - `make user-riscv64`: all 118 programs, with `crypto/build.rs`'s RISC-V arm (committed after TheJat-WSL's yes).
   - `make cprogs-riscv64`: libc.a and the C programs; ELF flags "RVC, double-float ABI"; `regs`'s `_start` disassembled.
   - `make kernel-riscv64`: builds.
 - **The other CPUs, nothing broken:** `make user-aarch64`, `cprogs-aarch64` and `libc64` build; `cargo check` for the PC's programs passes.
@@ -94,4 +89,5 @@ All built with this machine's LLVM 18.1.3, as on the other laptops.
   - `make libc-test`: passes.
   - The kernel's host tests: 347 passed.
   - `abi`'s tests: passed (`BREAKPOINT_RISCV64`).
-- **For the night:** `make riscv64-test` (the FP selftest now runs on RISC-V), and `aarch64-test` and `test64` as for any change to libc's shared files.
+- `make crypto-ct-test` on x86-64, with the arm, on this branch: passed ("every branch is one that was read").
+- **For the night, after the merge:** `make crypto-ct-test` on x86-64 again, TheJat-WSL's check that the RISC-V arm in `crypto/build.rs` changes nothing for the PC. Also `make riscv64-test` (the FP selftest now runs on RISC-V), and `aarch64-test` and `test64` as for any change to libc's shared files.

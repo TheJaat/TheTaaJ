@@ -77,6 +77,13 @@ fn main() {
             flags.push("-mno-red-zone".into());
         }
         "aarch64-unknown-none-softfloat" | "aarch64-unknown-none" => flags.extend(freestanding("aarch64-unknown-none-elf")),
+        // RISC-V 64 (K169, user-riscv64-1): hard float, as the programs
+        // (rv64gc, lp64d).
+        "riscv64gc-unknown-none-elf" => {
+            flags.extend(freestanding("riscv64-unknown-elf"));
+            flags.push("-march=rv64gc".into());
+            flags.push("-mabi=lp64d".into());
+        }
         // The host, for the tests.
         _ => flags.push("-fPIC".into()),
     }
