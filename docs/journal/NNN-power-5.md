@@ -53,6 +53,12 @@ The image's drivers waited for devices that would never answer. init's watchdog 
 
 1. **The test looked for the wrong name.** *Evidence:* the first run failed at "init did not restart the disk's driver", yet the log says `hibernate: restarted after the resume: blk fs e1000 net`. *Cause:* init names the disk's service after the program that drives it (`blk`, `ahci` or `nvme`: `$disk` in `disk.service`), not `disk`. *Fix:* the pattern accepts the three. *Proof:* the second run passed.
 
+**Found by the kernel64-test sweep (Track C, 2026-12-10): the file service's test did not compile.**
+- **Evidence:** `make kernel64-test` stopped at `error[E0063]: missing field 'wakeups' in initializer of 'abi::ProcessEntry'` (fileserver's lib test).
+- **Cause:** this branch's kernel has power-2's `ProcessEntry::wakeups`, but its TheTaaJ was not stacked on power-2, so it lacked power-2's matching test line.
+- **Fix:** that one test-only line (power-2's 475f4cf0f; TheJat-WSL's file, their yes in mailbox 63).
+- **Proof:** the sweep's rerun of this branch.
+
 ## What is still missing
 
 - **Two CPUs.** The snapshot and the restore need one CPU. Resuming with more means:
@@ -62,12 +68,6 @@ The image's drivers waited for devices that would never answer. init's watchdog 
   Not done tonight: it needs the AP start path to accept a saved context, and the scheduler's (Track A's) agreement on how a parked CPU's run queue is handed back. Until then, `hibernate` says "more than one CPU runs" and does nothing.
 - **Devices that init does not start as services**, such as the sound card (started by init itself, K47), are not restarted. No device of `hibernate64-test`'s machine is one.
 - **The file system's view across a restart is the disk's,** which is what the restarted file service reads. Writes the image's file service had cached and not yet written are lost. That is an acceptable rule for a resume after power-off, and Linux has it too unless the image's caches were synced, as `hibernate image` could do first (a next step).
-
-**Found by the kernel64-test sweep (Track C, 2026-12-10): the file service's test did not compile.**
-- **Evidence:** `make kernel64-test` stopped at `error[E0063]: missing field 'wakeups' in initializer of 'abi::ProcessEntry'` (fileserver's lib test).
-- **Cause:** this branch's kernel has power-2's `ProcessEntry::wakeups`, but its TheTaaJ was not stacked on power-2, so it lacked power-2's matching test line.
-- **Fix:** that one test-only line (power-2's 475f4cf0f; TheJat-WSL's file, their yes in mailbox 63).
-- **Proof:** the sweep's rerun of this branch.
 
 ## Testing note
 
