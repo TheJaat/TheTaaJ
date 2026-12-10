@@ -44,6 +44,42 @@ struct Sim {
     /// Every command sent: index, argument, transfer mode.
     log: Vec<(u8, u32, u16)>,
     time: u64,
+    /// An eMMC in the slot instead of an SD card (devices-sd-2).
+    emmc: Option<Emmc>,
+}
+
+/// An eMMC: its EXT_CSD, CSD version, what it does with CMD6.
+struct Emmc {
+    ext_csd: [u8; BLOCK],
+    /// The CSD's SPEC_VERS: 4 and up have an EXT_CSD.
+    spec_vers: u64,
+    /// Its OCR's access mode: sectors (over 2 GiB) or bytes.
+    sector_mode: bool,
+    /// It ignores a CMD6 that clears PARTITION_ACCESS (stays on a boot
+    /// partition).
+    stuck_partition: bool,
+    /// The last SWITCH was refused: said in the next status.
+    switch_error: bool,
+    /// Every CMD6: access, byte, value.
+    switches: Vec<(u8, usize, u8)>,
+}
+
+/// The block number the simulator gives the EXT_CSD's read.
+const EXT_CSD_BLOCK: u64 = u64::MAX;
+
+impl Emmc {
+    /// An eMMC 5.1 of `sectors` (sector-addressed when over 2 GiB),
+    /// high speed at 52 MHz, on its user area.
+    fn new(sectors: u64) -> Emmc {
+        let mut ext_csd = [0u8; BLOCK];
+        ext_csd[mmc::REV] = 8;
+        ext_csd[mmc::DEVICE_TYPE] = 0b0011; // 26 and 52 MHz
+        let sector_mode = sectors > mmc::SECTORS_2_GIB;
+        if sector_mode {
+            ext_csd[mmc::SEC_COUNT..mmc::SEC_COUNT + 4].copy_from_slice(&(sectors as u32).to_le_bytes());
+        }
+        Emmc { ext_csd, spec_vers: 4, sector_mode, stuck_partition: false, switch_error: false, switches: Vec::new() }
+    }
 }
 
 /// Puts `value` at bits `low`.. of a 136-bit response, as the controller
@@ -90,6 +126,7 @@ impl Sim {
             size: memory.words.len() * 8,
             log: Vec::new(),
             time: 0,
+            emmc: None,
         };
         sim.set32(reg::CAPABILITIES, QEMU_CAPABILITIES);
         sim.set16(reg::VERSION, 1); // 2.00, as QEMU's default
@@ -126,6 +163,16 @@ impl Sim {
     fn csd(&self) -> [u32; 4] {
         // Bits 127-8 of the CSD, put into the four registers at bit - 8.
         let mut bits = [0u32; 4];
+        if let Some(emmc) = &self.emmc {
+            // MMC's CSD: structure 1.2 (3), SPEC_VERS; SD 1.0's size
+            // fields, 0xFFF past 2 GiB.
+            put(&mut bits, 126, 2, 3);
+            put(&mut bits, 122, 4, emmc.spec_vers);
+            put(&mut bits, 80, 4, 9);
+            put(&mut bits, 47, 3, 7);
+            put(&mut bits, 62, 12, if emmc.sector_mode { 0xFFF } else { self.blocks / 512 - 1 });
+            return bits;
+        }
         if self.high_capacity {
             put(&mut bits, 126, 2, 1);
             put(&mut bits, 48, 22, self.blocks / 1024 - 1);
@@ -148,6 +195,9 @@ impl Sim {
         let response = command & 0b11;
         let data = command & reg::DATA_PRESENT != 0;
         let mut answer = self.status();
+        if self.emmc.is_some() {
+            return self.emmc_command(index, argument, response, data, mode);
+        }
         match (app, index) {
             (_, cmd::GO_IDLE) => {
                 assert_eq!(response, reg::RESPONSE_NONE);
@@ -259,7 +309,135 @@ impl Sim {
     }
 
     fn block(&self, block: u64) -> [u8; BLOCK] {
+        if block == EXT_CSD_BLOCK {
+            return self.emmc.as_ref().expect("the EXT_CSD of an SD card").ext_csd;
+        }
+        if let Some(emmc) = &self.emmc {
+            assert_eq!(emmc.ext_csd[mmc::PARTITION_CONFIG] & mmc::PARTITION_ACCESS, 0, "data moved on a partition not the user area");
+        }
         self.blocks_on_card.get(&block).copied().unwrap_or([0; BLOCK])
+    }
+
+    /// An eMMC's answers (JESD84-B51): CMD8 and APP_CMD unanswered in
+    /// the idle state, CMD1 busy a few times, the address given by CMD3,
+    /// the EXT_CSD by CMD8 once selected, CMD6 for the EXT_CSD's bytes.
+    fn emmc_command(&mut self, index: u8, argument: u32, response: u16, data: bool, mode: u16) {
+        let mut answer = self.status();
+        match index {
+            cmd::GO_IDLE => {
+                self.selected = false;
+                self.rca = 0;
+            }
+            cmd::SEND_IF_COND | cmd::APP_CMD | cmd::SD_SEND_OP_COND if !self.selected => return self.fail(reg::COMMAND_TIMEOUT),
+            mmc::SEND_OP_COND => {
+                assert_eq!(argument & mmc::OCR_VOLTAGES, mmc::OCR_VOLTAGES);
+                answer = 0x00FF_8080;
+                if self.busy_polls > 0 {
+                    self.busy_polls -= 1;
+                } else {
+                    answer |= cmd::OCR_READY;
+                    if self.emmc.as_ref().unwrap().sector_mode {
+                        answer |= mmc::OCR_SECTOR;
+                    }
+                }
+            }
+            cmd::ALL_SEND_CID => {
+                // Maker 0x15, product name "8GTF4R" (MMC: six characters).
+                let mut bits = [0u32; 4];
+                put(&mut bits, 120, 8, 0x15);
+                put(&mut bits, 56, 48, u64::from_be_bytes(*b"\0\08GTF4R"));
+                for (n, word) in bits.iter().enumerate() {
+                    self.set32(reg::RESPONSE + 4 * n, *word);
+                }
+                return self.raise(reg::COMMAND_COMPLETE);
+            }
+            mmc::SET_RELATIVE_ADDR => {
+                assert_ne!(argument >> 16, 0, "address 0 deselects");
+                self.rca = (argument >> 16) as u16;
+            }
+            cmd::SEND_CSD => {
+                assert_eq!(argument, u32::from(self.rca) << 16);
+                for (n, word) in self.csd().iter().enumerate() {
+                    self.set32(reg::RESPONSE + 4 * n, *word);
+                }
+                return self.raise(reg::COMMAND_COMPLETE);
+            }
+            cmd::SELECT_CARD => {
+                assert_eq!(response, reg::RESPONSE_48_BUSY);
+                self.selected = true;
+            }
+            mmc::SEND_EXT_CSD => {
+                assert!(data && self.selected, "CMD8 for the EXT_CSD without data, or not selected");
+                assert!(self.emmc.as_ref().unwrap().spec_vers >= 4, "the EXT_CSD of an MMC before 4.0");
+                assert_eq!(mode & reg::MODE_MULTIPLE, 0);
+                self.set32(reg::RESPONSE, answer);
+                self.raise(reg::COMMAND_COMPLETE);
+                if mode & reg::MODE_DMA != 0 {
+                    return self.adma(false, EXT_CSD_BLOCK, 1);
+                }
+                let buffer = self.block(EXT_CSD_BLOCK);
+                self.pio = Some(Pio { write: false, block: EXT_CSD_BLOCK, left: 1, word: 0, buffer });
+                return self.raise(reg::BUFFER_READ_READY);
+            }
+            mmc::SWITCH => {
+                assert_eq!(response, reg::RESPONSE_48_BUSY);
+                let access = (argument >> 24 & 0b11) as u8;
+                let byte = (argument >> 16 & 0xFF) as usize;
+                let value = (argument >> 8) as u8;
+                let emmc = self.emmc.as_mut().unwrap();
+                emmc.switches.push((access, byte, value));
+                assert!(switch_allowed(access, byte, value), "a SWITCH the driver must never send: {access} {byte} {value:#x}");
+                let stuck = emmc.stuck_partition && byte == mmc::PARTITION_CONFIG;
+                if !stuck {
+                    let old = emmc.ext_csd[byte];
+                    emmc.ext_csd[byte] = match access {
+                        mmc::WRITE_BYTE => value,
+                        mmc::SET_BITS => old | value,
+                        _ => old & !value,
+                    };
+                }
+                if byte == mmc::BUS_WIDTH {
+                    self.width4 = value == mmc::BUS_WIDTH_4;
+                }
+                self.busy = 2;
+            }
+            cmd::SEND_STATUS => {
+                assert_eq!(argument, u32::from(self.rca) << 16);
+                if std::mem::take(&mut self.emmc.as_mut().unwrap().switch_error) {
+                    answer |= mmc::SWITCH_ERROR;
+                }
+            }
+            cmd::SET_BLOCKLEN => {
+                assert!(!self.high_capacity, "CMD16 to a sector-addressed eMMC");
+                self.block_length = argument as usize;
+            }
+            cmd::READ_SINGLE | cmd::READ_MULTIPLE | cmd::WRITE_SINGLE | cmd::WRITE_MULTIPLE => {
+                // As an SD card's (the same commands, the same addressing
+                // by mode).
+                self.emmc_data(index, argument, mode);
+                return;
+            }
+            other => panic!("unexpected eMMC command {other}"),
+        }
+        self.set32(reg::RESPONSE, answer);
+        self.raise(reg::COMMAND_COMPLETE);
+    }
+
+    fn emmc_data(&mut self, index: u8, argument: u32, mode: u16) {
+        assert!(self.selected && self.width4 && self.block_length == BLOCK);
+        let write = matches!(index, cmd::WRITE_SINGLE | cmd::WRITE_MULTIPLE);
+        let multiple = matches!(index, cmd::READ_MULTIPLE | cmd::WRITE_MULTIPLE);
+        let block = if self.high_capacity { u64::from(argument) } else { u64::from(argument) / BLOCK as u64 };
+        let count = if multiple { u32::from(self.get16(reg::BLOCK_COUNT)) } else { 1 };
+        let answer = self.status();
+        self.set32(reg::RESPONSE, answer);
+        self.raise(reg::COMMAND_COMPLETE);
+        if mode & reg::MODE_DMA != 0 {
+            return self.adma(write, block, count);
+        }
+        let buffer = self.block(block);
+        self.pio = Some(Pio { write, block, left: count, word: 0, buffer });
+        self.raise(if write { reg::BUFFER_WRITE_READY } else { reg::BUFFER_READ_READY });
     }
 
     /// A byte of the DMA memory at a bus address.
@@ -343,7 +521,7 @@ impl Sim {
         pio.word += 1;
         if pio.word == BLOCK / 4 {
             pio.left -= 1;
-            pio.block += 1;
+            pio.block = pio.block.wrapping_add(1); // the EXT_CSD's is the last
             pio.word = 0;
             if pio.left == 0 {
                 self.raise(reg::TRANSFER_COMPLETE);
@@ -522,7 +700,7 @@ fn a_high_capacity_card_starts_with_the_specifications_sequence() {
     assert_eq!(controller.card.blocks, 8 << 21);
     assert!(controller.card.high_capacity && controller.card.version2);
     assert_eq!(controller.card.rca, 0xB368);
-    assert_eq!(&controller.card.name(), b"EB1QT");
+    assert_eq!(controller.card.name(), (*b"EB1QT ", 5));
     assert_eq!(controller.card.maker(), 0x1b);
     assert_eq!(controller.transfer, Transfer::Adma);
     // 52 MHz / (2 x 2): never faster than 25 MHz.
@@ -713,4 +891,181 @@ fn an_adma_descriptor_is_attributes_length_address() {
     assert_eq!(descriptor(0x1000, reg::ADMA_MAX, false), [0x21, 0, 0, 0, 0x00, 0x10, 0, 0]);
     assert_eq!(layout::descriptors(128 * 1024), 2);
     assert_eq!(layout::descriptors(512), 1);
+}
+
+/// An eMMC in the slot: the simulator set up as one of `sectors`.
+fn emmc(sim: &mut Sim, sectors: u64, set: impl FnOnce(&mut Emmc)) {
+    let mut e = Emmc::new(sectors);
+    set(&mut e);
+    sim.high_capacity = e.sector_mode;
+    sim.blocks = sectors;
+    // A sector-addressed one's blocks are 512 bytes, fixed; a
+    // byte-addressed one is told by CMD16.
+    sim.block_length = if e.sector_mode { BLOCK } else { 0 };
+    sim.emmc = Some(e);
+}
+
+fn switches(controller: &mut Controller<Sim>) -> Vec<(u8, usize, u8)> {
+    controller.host().emmc.as_ref().unwrap().switches.clone()
+}
+
+#[test]
+fn an_emmc_starts_the_mmc_way_on_its_user_area_with_four_lines_at_52_mhz() {
+    let mut memory = Memory::new(0x8000_0000);
+    let mut controller = start(|sim| emmc(sim, 15_269_888, |_| {}), &mut memory).unwrap();
+    let card = controller.card;
+    assert!(card.mmc && card.high_capacity);
+    assert_eq!((card.blocks, card.ext_csd_rev, card.lines, card.rca), (15_269_888, 8, 4, mmc::RCA));
+    assert_eq!(card.name(), (*b"8GTF4R", 6));
+    assert_eq!(card.maker(), 0x15);
+    // CMD8 and APP_CMD unanswered: no SD card. Then CMD0, CMD1 four
+    // times (busy three), CMD2, CMD3, CMD9, CMD7, the EXT_CSD (CMD8),
+    // four lines and high speed - each SWITCH followed by its status.
+    assert_eq!(indexes(&mut controller), [0, 8, 55, 0, 1, 1, 1, 1, 2, 3, 9, 7, 8, 6, 13, 6, 13]);
+    assert_eq!(switches(&mut controller), [(mmc::WRITE_BYTE, mmc::BUS_WIDTH, 1), (mmc::WRITE_BYTE, mmc::HS_TIMING, 1)]);
+    assert_eq!(controller.clock_khz, 52_000);
+    assert_ne!(controller.host().regs[reg::HOST_CONTROL] & reg::HIGH_SPEED, 0);
+    // Its blocks, read and written, in sectors.
+    data(&mut controller, BLOCK).copy_from_slice(&pattern(9));
+    controller.write(15_269_887, 1).unwrap();
+    data(&mut controller, BLOCK).fill(0);
+    controller.read(15_269_887, 1).unwrap();
+    assert_eq!(data(&mut controller, BLOCK), &pattern(9)[..]);
+}
+
+#[test]
+fn a_small_emmc_is_addressed_in_bytes_sized_by_its_csd_and_without_high_speed_runs_at_26_mhz() {
+    let mut memory = Memory::new(0x8000_0000);
+    let mut controller = start(
+        |sim| {
+            emmc(sim, 1 << 20, |e| e.ext_csd[mmc::DEVICE_TYPE] = 0b01);
+            sim.set32(reg::CAPABILITIES, QEMU_CAPABILITIES & !reg::ADMA2); // through the buffer port
+        },
+        &mut memory,
+    )
+    .unwrap();
+    assert!(controller.card.mmc && !controller.card.high_capacity);
+    assert_eq!(controller.card.blocks, 1 << 20);
+    assert_eq!(controller.transfer, Transfer::Pio);
+    assert_eq!(switches(&mut controller), [(mmc::WRITE_BYTE, mmc::BUS_WIDTH, 1)]);
+    assert!(indexes(&mut controller).contains(&cmd::SET_BLOCKLEN));
+    assert_eq!(controller.clock_khz, 26_000);
+    data(&mut controller, 2 * BLOCK)[..BLOCK].copy_from_slice(&pattern(1));
+    data(&mut controller, 2 * BLOCK)[BLOCK..].copy_from_slice(&pattern(2));
+    controller.write(1000, 2).unwrap();
+    assert_eq!(controller.host().blocks_on_card[&1001], pattern(2));
+}
+
+#[test]
+fn an_emmc_left_on_a_boot_partition_is_sent_back_to_its_user_area_with_its_boot_settings_kept() {
+    let mut memory = Memory::new(0x8000_0000);
+    // Boot enabled from partition 1, acknowledged, partition 1 accessed.
+    let mut controller = start(|sim| emmc(sim, 15_269_888, |e| e.ext_csd[mmc::PARTITION_CONFIG] = 0b0100_1001), &mut memory).unwrap();
+    assert_eq!(switches(&mut controller)[0], (mmc::CLEAR_BITS, mmc::PARTITION_CONFIG, mmc::PARTITION_ACCESS));
+    assert_eq!(controller.host().emmc.as_ref().unwrap().ext_csd[mmc::PARTITION_CONFIG], 0b0100_1000);
+    controller.read(0, 1).unwrap();
+}
+
+#[test]
+fn an_emmc_that_stays_on_a_boot_partition_is_not_used() {
+    let mut memory = Memory::new(0x8000_0000);
+    let failure = start(
+        |sim| {
+            emmc(sim, 15_269_888, |e| {
+                e.ext_csd[mmc::PARTITION_CONFIG] = 0b011; // the RPMB
+                e.stuck_partition = true;
+            })
+        },
+        &mut memory,
+    );
+    assert_eq!(failure.err(), Some(Failure::NotUserArea(3)));
+}
+
+#[test]
+fn an_ext_csd_that_cannot_be_true_is_refused() {
+    let with = |sectors: u32| {
+        let mut ext_csd = [0u8; BLOCK];
+        ext_csd[mmc::SEC_COUNT..mmc::SEC_COUNT + 4].copy_from_slice(&sectors.to_le_bytes());
+        ext_csd
+    };
+    let bad = |r: Result<u64, Failure>| matches!(r, Err(Failure::BadExtCsd(_)));
+    // Sector-addressed: SEC_COUNT 0, all ones, or 2 GiB and under.
+    assert!(bad(ext_csd_blocks(&with(0), true, 0)));
+    assert!(bad(ext_csd_blocks(&with(u32::MAX), true, 0)));
+    assert!(bad(ext_csd_blocks(&with(1 << 22), true, 0)));
+    assert!(bad(ext_csd_blocks(&with(1), true, 0)));
+    assert_eq!(ext_csd_blocks(&with((1 << 22) + 1), true, 0), Ok((1 << 22) + 1));
+    assert_eq!(ext_csd_blocks(&with(u32::MAX - 1), true, 0), Ok(u64::from(u32::MAX - 1)));
+    // Byte-addressed: the CSD's size, 2 GiB at most and not nothing;
+    // SEC_COUNT not believed over it.
+    assert_eq!(ext_csd_blocks(&with(u32::MAX), false, 1 << 20), Ok(1 << 20));
+    assert!(bad(ext_csd_blocks(&with(0), false, 0)));
+    assert!(bad(ext_csd_blocks(&with(0), false, (1 << 22) + 1)));
+    // And a device that says such things does not start.
+    for sectors in [0u32, u32::MAX, 1 << 21] {
+        let mut memory = Memory::new(0x8000_0000);
+        let failure = start(
+            |sim| {
+                emmc(sim, 15_269_888, |e| {
+                    e.ext_csd[mmc::SEC_COUNT..mmc::SEC_COUNT + 4].copy_from_slice(&sectors.to_le_bytes());
+                })
+            },
+            &mut memory,
+        );
+        assert!(matches!(failure.err(), Some(Failure::BadExtCsd(_))), "SEC_COUNT {sectors}");
+    }
+}
+
+#[test]
+fn only_the_bus_width_high_speed_and_the_user_area_are_ever_switched() {
+    // Of every CMD6 there could be, five.
+    let mut allowed = Vec::new();
+    for access in 0..4u8 {
+        for index in 0..BLOCK {
+            for value in 0..=255u8 {
+                if switch_allowed(access, index, value) {
+                    allowed.push((access, index, value));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        allowed,
+        [
+            (mmc::CLEAR_BITS, mmc::PARTITION_CONFIG, mmc::PARTITION_ACCESS),
+            (mmc::WRITE_BYTE, mmc::BUS_WIDTH, 0),
+            (mmc::WRITE_BYTE, mmc::BUS_WIDTH, 1),
+            (mmc::WRITE_BYTE, mmc::HS_TIMING, 0),
+            (mmc::WRITE_BYTE, mmc::HS_TIMING, 1),
+        ]
+    );
+    // Among those refused: the boot and user write protection (173, 171),
+    // partitioning and its one-time "completed" (155, 143-154), the boot
+    // settings written whole (179), and HS200 (185 = 2).
+    for (access, index, value) in [(3, 173, 1), (3, 171, 1), (3, 155, 1), (1, 155, 1), (3, 143, 1), (3, 179, 0), (1, 179, 1), (3, 185, 2)] {
+        assert!(!switch_allowed(access, index, value), "{access} {index} {value}");
+    }
+}
+
+#[test]
+fn an_mmc_before_4_0_has_no_ext_csd_and_one_line() {
+    let mut memory = Memory::new(0x8000_0000);
+    let mut controller = start(|sim| emmc(sim, 1 << 18, |e| e.spec_vers = 3), &mut memory).unwrap();
+    assert_eq!((controller.card.blocks, controller.card.lines, controller.card.ext_csd_rev), (1 << 18, 1, 0));
+    assert!(!indexes(&mut controller).contains(&mmc::SWITCH));
+    // 52 MHz / (2 x 2): never faster than 20.
+    assert_eq!(controller.clock_khz, 13_000);
+}
+
+#[test]
+fn a_refused_switch_is_a_failure() {
+    let mut memory = Memory::new(0x8000_0000);
+    // The device says SWITCH_ERROR after the bus width.
+    let failure = start(
+        |sim| {
+            emmc(sim, 15_269_888, |e| e.switch_error = true);
+        },
+        &mut memory,
+    );
+    assert!(matches!(failure.err(), Some(Failure::Card { index: mmc::SWITCH, .. })));
 }

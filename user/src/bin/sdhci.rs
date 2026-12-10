@@ -177,19 +177,34 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         5
     })?;
     let card = controller.card;
-    let name = card.name();
+    let (name, length) = card.name();
+    // An eMMC (devices-sd-2): its EXT_CSD's revision; only its user
+    // area is used.
+    struct Kind(sdhci::Card);
+    impl core::fmt::Display for Kind {
+        fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+            match (self.0.mmc, self.0.ext_csd_rev) {
+                (false, _) => f.write_str(if self.0.version2 { "SD 2.0+" } else { "SD 1.x" }),
+                (true, 0) => f.write_str("MMC before 4.0"),
+                (true, rev) => write!(f, "eMMC (EXT_CSD revision {rev}), user area"),
+            }
+        }
+    }
+    let kind = Kind(card);
     println!(
-        "[sdhci] SD host controller {}.00 at {:02x}:{:02x}.{}: card {} (maker {:#04x}), SD {}, {} sectors ({} MiB), {} kHz, 4 lines, {}{}",
+        "[sdhci] SD host controller {}.00 at {:02x}:{:02x}.{}: card {} (maker {:#04x}), {}, {} sectors ({} MiB), {} kHz, {} line{}, {}{}",
         controller.version + 1,
         info.bus,
         info.device,
         info.function,
-        core::str::from_utf8(&name).unwrap_or("?"),
+        core::str::from_utf8(&name[..length]).unwrap_or("?"),
         card.maker(),
-        if card.version2 { "2.0+" } else { "1.x" },
+        kind,
         card.blocks,
         card.blocks / 2048,
         controller.clock_khz,
+        card.lines,
+        if card.lines == 1 { "" } else { "s" },
         match controller.transfer {
             Transfer::Adma => "ADMA2",
             Transfer::Pio => "PIO",

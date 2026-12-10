@@ -57,9 +57,25 @@
 //! and card (`tests`). The program that drives a real one
 //! (`user/src/bin/sdhci.rs`) supplies the mapping and the waiting.
 //!
+//! eMMC (devices-sd-2): the soldered-on storage of small laptops and
+//! boards, behind the same controller, speaking JEDEC's MMC protocol
+//! (JESD84-B51). It does not answer SD's ACMD41, so when that gets no
+//! answer the start goes MMC's way (`Controller::identify_mmc`): CMD1
+//! until ready (and whether it is addressed in sectors), CMD2, CMD3 with
+//! the address chosen here, CMD9, CMD7, then - for MMC 4.0 and later -
+//! its EXT_CSD (CMD8, 512 bytes): the size, the partition being
+//! accessed, the speeds it has. Only the user data area is ever used:
+//! the boot partitions and the RPMB (firmware and keys, on many
+//! machines) are never switched to. CMD6 (SWITCH) changes EXT_CSD bytes,
+//! and some of them are one-time-programmable or write-protect a part
+//! of the device for good: so `switch_allowed` lets through only the
+//! bus width, high-speed timing, and clearing PARTITION_ACCESS back to
+//! the user area - nothing else is ever sent. The EXT_CSD is the
+//! device's own word and read as untrusted (`ext_csd_blocks`).
+//!
 //! Not yet (K220, written as "left" in its journal entry): UHS-I (1.8 V
-//! signalling, tuning: 104 MB/s instead of 12.5), high speed (50 MHz,
-//! CMD6), more than one slot, eMMC (a different start: CMD1), and USB
+//! signalling, tuning: 104 MB/s instead of 12.5), SD's high speed (50
+//! MHz, CMD6), eMMC's 8 data lines and HS200, more than one slot, and USB
 //! card readers (they are USB sticks to `usbstorage`, K78, already).
 
 #![cfg_attr(not(test), no_std)]
@@ -152,6 +168,9 @@ pub mod reg {
 
     // Host control 1.
     pub const WIDTH_4: u8 = 1 << 1;
+    /// High speed: data and command driven on the clock's rising edge,
+    /// for clocks over 25 MHz (eMMC's 52 MHz).
+    pub const HIGH_SPEED: u8 = 1 << 2;
     pub const DMA_MASK: u8 = 0b11 << 3;
     pub const DMA_ADMA2_32: u8 = 0b10 << 3;
 
@@ -232,6 +251,116 @@ pub mod cmd {
 
     /// Card status (an R1 answer): the bits that are errors.
     pub const STATUS_ERRORS: u32 = 0xFDF9_0008;
+}
+
+/// eMMC's commands and EXT_CSD (JESD84-B51), where they differ from SD's.
+pub mod mmc {
+    /// CMD1: the operating conditions; repeated until ready (R3).
+    pub const SEND_OP_COND: u8 = 1;
+    /// CMD3: the host gives the device its address (R1).
+    pub const SET_RELATIVE_ADDR: u8 = 3;
+    /// CMD6: change one byte of the EXT_CSD (R1b).
+    pub const SWITCH: u8 = 6;
+    /// CMD8: the EXT_CSD, 512 bytes (R1, data).
+    pub const SEND_EXT_CSD: u8 = 8;
+
+    /// CMD1's argument: 2.7-3.6 V (OCR bits 15-23), and "I address in
+    /// sectors" (access mode, bits 30-29: 10).
+    pub const OCR_VOLTAGES: u32 = 0x00FF_8000;
+    pub const OCR_SECTOR: u32 = 0b10 << 29;
+    pub const OCR_ACCESS: u32 = 0b11 << 29;
+    /// The address given to the device: any but 0 (0 deselects).
+    pub const RCA: u16 = 1;
+
+    /// The CSD's SPEC_VERS (bits 125-122): 4 and up have an EXT_CSD.
+    pub const SPEC_VERS_EXT_CSD: u64 = 4;
+
+    // EXT_CSD's bytes.
+    /// PARTITION_CONFIG: bits 2-0 the partition accessed (0: the user
+    /// area; 1, 2 the boot partitions; 3 the RPMB; 4-7 general purpose).
+    pub const PARTITION_CONFIG: usize = 179;
+    pub const PARTITION_ACCESS: u8 = 0b111;
+    /// BUS_WIDTH: 0 one line, 1 four, 2 eight.
+    pub const BUS_WIDTH: usize = 183;
+    pub const BUS_WIDTH_4: u8 = 1;
+    /// HS_TIMING: 1 high speed (52 MHz).
+    pub const HS_TIMING: usize = 185;
+    /// EXT_CSD_REV: 8 for eMMC 5.1.
+    pub const REV: usize = 192;
+    /// DEVICE_TYPE: bit 1, high speed at 52 MHz.
+    pub const DEVICE_TYPE: usize = 196;
+    pub const TYPE_HS_52: u8 = 1 << 1;
+    /// SEC_COUNT: the user area's size in 512-byte sectors, 4 bytes, the
+    /// low first (sector-addressed devices only).
+    pub const SEC_COUNT: usize = 212;
+
+    /// CMD6's access modes (argument bits 25-24).
+    pub const SET_BITS: u8 = 0b01;
+    pub const CLEAR_BITS: u8 = 0b10;
+    pub const WRITE_BYTE: u8 = 0b11;
+    /// In the status after a SWITCH: it was refused.
+    pub const SWITCH_ERROR: u32 = 1 << 7;
+
+    /// Sector addressing is for devices over 2 GiB; byte addressing for
+    /// 2 GiB and under (JESD84-B51, 6.6.2 and 7.4.2): 2 GiB in sectors.
+    pub const SECTORS_2_GIB: u64 = 1 << 22;
+    /// SEC_COUNT is 32 bits: all of them set is no size but an erased or
+    /// unwritten register.
+    pub const SEC_COUNT_ABSURD: u64 = u32::MAX as u64;
+
+    /// CMD6's argument: the access mode, the byte, its value (command
+    /// set 0).
+    pub const fn switch_argument(access: u8, index: usize, value: u8) -> u32 {
+        (access as u32) << 24 | (index as u32 & 0xFF) << 16 | (value as u32) << 8
+    }
+}
+
+/// The only EXT_CSD changes this driver ever asks for: four data lines
+/// (or back to one), high-speed timing (or back), and PARTITION_ACCESS
+/// cleared - back to the user area - with the boot settings beside it
+/// left as they are. Everything else is refused before it is sent: many
+/// EXT_CSD bytes are one-time-programmable (partitioning, boot write
+/// protection, the RPMB's key) or write-protect the device for good.
+pub fn switch_allowed(access: u8, index: usize, value: u8) -> bool {
+    matches!(
+        (access, index, value),
+        (mmc::WRITE_BYTE, mmc::BUS_WIDTH, 0 | mmc::BUS_WIDTH_4)
+            | (mmc::WRITE_BYTE, mmc::HS_TIMING, 0 | 1)
+            | (mmc::CLEAR_BITS, mmc::PARTITION_CONFIG, mmc::PARTITION_ACCESS)
+    )
+}
+
+/// The user area's size in 512-byte blocks, from what the device said:
+/// its EXT_CSD's SEC_COUNT for a sector-addressed device, its CSD's for
+/// a byte-addressed one - each checked against the other's claim and
+/// against the capacity class the addressing mode means. The EXT_CSD is
+/// the device's word, not the truth: a zero, an all-ones, or a size
+/// that does not match how the device is addressed is refused.
+pub fn ext_csd_blocks(ext_csd: &[u8; BLOCK], sector_mode: bool, csd_blocks: u64) -> Result<u64, Failure> {
+    let at = mmc::SEC_COUNT;
+    let sec_count = u64::from(u32::from_le_bytes([ext_csd[at], ext_csd[at + 1], ext_csd[at + 2], ext_csd[at + 3]]));
+    if sector_mode {
+        if sec_count == 0 {
+            return Err(Failure::BadExtCsd("SEC_COUNT is 0"));
+        }
+        if sec_count >= mmc::SEC_COUNT_ABSURD {
+            return Err(Failure::BadExtCsd("SEC_COUNT is all ones"));
+        }
+        if sec_count <= mmc::SECTORS_2_GIB {
+            return Err(Failure::BadExtCsd("addressed in sectors, but 2 GiB or less"));
+        }
+        Ok(sec_count)
+    } else {
+        csd_blocks_mmc(csd_blocks)
+    }
+}
+
+/// A byte-addressed device's size from its CSD: 2 GiB at most, and not 0.
+fn csd_blocks_mmc(blocks: u64) -> Result<u64, Failure> {
+    if blocks == 0 || blocks > mmc::SECTORS_2_GIB {
+        return Err(Failure::BadExtCsd("addressed in bytes, but its CSD says over 2 GiB or nothing"));
+    }
+    Ok(blocks)
 }
 
 /// The memory the controller reads its descriptors from and moves the
@@ -327,6 +456,12 @@ pub enum Failure {
     Card { index: u8, status: u32 },
     /// The card's CSD is of no version this driver knows.
     UnknownCsd(u8),
+    /// An eMMC's EXT_CSD (or CSD) says something impossible: what.
+    BadExtCsd(&'static str),
+    /// An EXT_CSD change this driver never makes was asked for.
+    SwitchRefused { index: usize },
+    /// An eMMC is not on its user area and would not go back to it.
+    NotUserArea(u8),
 }
 
 impl core::fmt::Display for Failure {
@@ -341,6 +476,9 @@ impl core::fmt::Display for Failure {
             Failure::Command { index, error, adma } => write!(f, "CMD{index} failed: error status {error:#06x}, ADMA {adma:#04x}"),
             Failure::Card { index, status } => write!(f, "CMD{index}: the card says {status:#010x}"),
             Failure::UnknownCsd(version) => write!(f, "the card's CSD is version {version}, unknown"),
+            Failure::BadExtCsd(why) => write!(f, "the eMMC's EXT_CSD is not believed: {why}"),
+            Failure::SwitchRefused { index } => write!(f, "EXT_CSD byte {index} is never changed here"),
+            Failure::NotUserArea(partition) => write!(f, "the eMMC is on partition {partition}, not its user area, and stays there"),
         }
     }
 }
@@ -365,20 +503,30 @@ pub struct Card {
     /// Its address on the bus (CMD3's answer).
     pub rca: u16,
     /// The CID, as the controller holds it (bits 127-8): the maker
-    /// (bits 127-120), the product's name (103-64) and its serial.
+    /// (bits 127-120), the product's name (SD: 103-64; MMC: 103-56) and
+    /// its serial.
     pub cid: [u32; 4],
+    /// An eMMC (or MMC card), not an SD card.
+    pub mmc: bool,
+    /// An eMMC's EXT_CSD_REV (0: none, MMC before 4.0).
+    pub ext_csd_rev: u8,
+    /// Data lines in use: 1 or 4.
+    pub lines: u8,
 }
 
 impl Card {
-    /// The product's name: five ASCII characters of the CID.
-    pub fn name(&self) -> [u8; 5] {
-        let bits = response_bits(&self.cid, 64, 40);
-        let mut name = [0u8; 5];
-        for (n, byte) in name.iter_mut().enumerate() {
-            let c = (bits >> (8 * (4 - n))) as u8;
+    /// The product's name: five ASCII characters of the CID (an MMC's
+    /// six), and how many.
+    pub fn name(&self) -> ([u8; 6], usize) {
+        let length = if self.mmc { 6 } else { 5 };
+        let low = if self.mmc { 56 } else { 64 };
+        let bits = response_bits(&self.cid, low, 8 * length as u32);
+        let mut name = [b' '; 6];
+        for (n, byte) in name[..length].iter_mut().enumerate() {
+            let c = (bits >> (8 * (length - 1 - n))) as u8;
             *byte = if c.is_ascii_graphic() || c == b' ' { c } else { b'?' };
         }
-        name
+        (name, length)
     }
 
     /// The maker's number (assigned by the SD Association).
@@ -466,7 +614,7 @@ impl Command {
         let checks = match self.response {
             reg::RESPONSE_NONE => 0,
             reg::RESPONSE_136 => reg::CHECK_CRC,
-            _ if self.index == cmd::SD_SEND_OP_COND => 0,
+            _ if self.index == cmd::SD_SEND_OP_COND || self.index == mmc::SEND_OP_COND => 0,
             _ => reg::CHECK_CRC | reg::CHECK_INDEX,
         };
         u16::from(self.index) << 8 | if data { reg::DATA_PRESENT } else { 0 } | checks | self.response
@@ -537,15 +685,15 @@ impl<H: Host> Controller<H> {
             dma,
             version,
             transfer,
-            card: Card { blocks: 0, high_capacity: false, version2: false, rca: 0, cid: [0; 4] },
+            card: Card { blocks: 0, high_capacity: false, version2: false, rca: 0, cid: [0; 4], mmc: false, ext_csd_rev: 0, lines: 1 },
             clock_khz: 0,
             write_protected: false,
             data_max,
             base_clock,
         };
         controller.clock(400_000)?;
-        controller.identify()?;
-        controller.clock(25_000_000)?;
+        let target = controller.identify()?;
+        controller.clock(target)?;
         let mut control = controller.host.read8(reg::HOST_CONTROL) & !reg::DMA_MASK;
         if adma {
             control |= reg::DMA_ADMA2_32;
@@ -575,8 +723,9 @@ impl<H: Host> Controller<H> {
         Ok(())
     }
 
-    /// The card's start, from GO_IDLE to four data lines.
-    fn identify(&mut self) -> Result<(), Failure> {
+    /// The card's start, from GO_IDLE to four data lines; the clock it
+    /// may then run at.
+    fn identify(&mut self) -> Result<u64, Failure> {
         self.command(Command { index: cmd::GO_IDLE, argument: 0, response: reg::RESPONSE_NONE })?;
         // SD 2.0's CMD8: the card echoes the voltage and the pattern. An
         // older card gives no answer, which is no error.
@@ -591,8 +740,20 @@ impl<H: Host> Controller<H> {
         };
         let asked = cmd::OCR_3V3 | if self.card.version2 { cmd::OCR_HCS } else { 0 };
         let start = self.host.ticks();
+        let mut first = true;
         let ocr = loop {
-            let ocr = self.app_command(Command { index: cmd::SD_SEND_OP_COND, argument: asked, response: reg::RESPONSE_48 })?;
+            let ocr = match self.app_command(Command { index: cmd::SD_SEND_OP_COND, argument: asked, response: reg::RESPONSE_48 }) {
+                Ok(ocr) => ocr,
+                // No answer to ACMD41 the first time (APP_CMD or ACMD41
+                // itself): no SD card - an eMMC, which answers neither in
+                // its idle state. (An SD card that stops answering half
+                // way is a failure, not an eMMC.)
+                Err(Failure::Command { error, .. }) if error & reg::COMMAND_TIMEOUT != 0 && !self.card.version2 && first => {
+                    return self.identify_mmc();
+                }
+                Err(failure) => return Err(failure),
+            };
+            first = false;
             if ocr & cmd::OCR_READY != 0 {
                 break ocr;
             }
@@ -615,8 +776,115 @@ impl<H: Host> Controller<H> {
         self.app_command(Command { index: cmd::SET_BUS_WIDTH, argument: 2, response: reg::RESPONSE_48 })?;
         let control = self.host.read8(reg::HOST_CONTROL);
         self.host.write8(reg::HOST_CONTROL, control | reg::WIDTH_4);
+        self.card.lines = 4;
         if !self.card.high_capacity {
             self.checked(Command { index: cmd::SET_BLOCKLEN, argument: BLOCK as u32, response: reg::RESPONSE_48 })?;
+        }
+        Ok(25_000_000)
+    }
+
+    /// An eMMC's start (JESD84-B51, 6.4): CMD0, CMD1 until ready, CMD2,
+    /// CMD3, CMD9, CMD7; then its EXT_CSD read, checked, the user area
+    /// made sure of, four lines and high speed if it has them. The clock
+    /// it may then run at.
+    fn identify_mmc(&mut self) -> Result<u64, Failure> {
+        reset(&mut self.host, reg::RESET_COMMAND)?;
+        self.card.mmc = true;
+        self.command(Command { index: cmd::GO_IDLE, argument: 0, response: reg::RESPONSE_NONE })?;
+        let start = self.host.ticks();
+        let ocr = loop {
+            let ocr = self.command(Command { index: mmc::SEND_OP_COND, argument: mmc::OCR_VOLTAGES | mmc::OCR_SECTOR, response: reg::RESPONSE_48 })?;
+            if ocr & cmd::OCR_READY != 0 {
+                break ocr;
+            }
+            if self.host.ticks() - start > READY_WAIT {
+                return Err(Failure::TimedOut("the eMMC's start (CMD1)"));
+            }
+            self.host.pause();
+        };
+        let sector_mode = ocr & mmc::OCR_ACCESS == mmc::OCR_SECTOR;
+        self.card.high_capacity = sector_mode;
+        self.command(Command { index: cmd::ALL_SEND_CID, argument: 0, response: reg::RESPONSE_136 })?;
+        self.card.cid = self.response136();
+        self.card.rca = mmc::RCA;
+        let address = u32::from(self.card.rca) << 16;
+        self.checked(Command { index: mmc::SET_RELATIVE_ADDR, argument: address, response: reg::RESPONSE_48 })?;
+        self.command(Command { index: cmd::SEND_CSD, argument: address, response: reg::RESPONSE_136 })?;
+        let csd = self.response136();
+        let spec_vers = response_bits(&csd, 122, 4);
+        // An MMC CSD's size fields are SD 1.0's; past 2 GiB they say
+        // 0xFFF and the EXT_CSD has the size.
+        let csd_size = {
+            let size = response_bits(&csd, 62, 12);
+            let mult = response_bits(&csd, 47, 3);
+            let block_length = response_bits(&csd, 80, 4);
+            ((size + 1) << (mult + 2) << block_length) / BLOCK as u64
+        };
+        self.checked(Command { index: cmd::SELECT_CARD, argument: address, response: reg::RESPONSE_48_BUSY })?;
+        self.wait_not_busy()?;
+        if spec_vers < mmc::SPEC_VERS_EXT_CSD {
+            // An MMC card before 4.0: no EXT_CSD, one line, 20 MHz, at
+            // most 2 GiB (byte addressing).
+            if sector_mode {
+                return Err(Failure::BadExtCsd("addressed in sectors, but no EXT_CSD"));
+            }
+            self.card.blocks = csd_blocks_mmc(csd_size)?;
+            self.checked(Command { index: cmd::SET_BLOCKLEN, argument: BLOCK as u32, response: reg::RESPONSE_48 })?;
+            return Ok(20_000_000);
+        }
+        let ext_csd = self.read_ext_csd()?;
+        self.card.ext_csd_rev = ext_csd[mmc::REV];
+        self.card.blocks = ext_csd_blocks(&ext_csd, sector_mode, csd_size)?;
+        // The user area, never a boot partition or the RPMB: firmware
+        // left elsewhere is sent back by clearing PARTITION_ACCESS only.
+        let partition = ext_csd[mmc::PARTITION_CONFIG] & mmc::PARTITION_ACCESS;
+        if partition != 0 {
+            self.switch(mmc::CLEAR_BITS, mmc::PARTITION_CONFIG, mmc::PARTITION_ACCESS)?;
+            let again = self.read_ext_csd()?;
+            if again[mmc::PARTITION_CONFIG] & mmc::PARTITION_ACCESS != 0 {
+                return Err(Failure::NotUserArea(again[mmc::PARTITION_CONFIG] & mmc::PARTITION_ACCESS));
+            }
+        }
+        if !sector_mode {
+            self.checked(Command { index: cmd::SET_BLOCKLEN, argument: BLOCK as u32, response: reg::RESPONSE_48 })?;
+        }
+        // Four lines: every eMMC has them (eight too, not used yet).
+        self.switch(mmc::WRITE_BYTE, mmc::BUS_WIDTH, mmc::BUS_WIDTH_4)?;
+        let control = self.host.read8(reg::HOST_CONTROL);
+        self.host.write8(reg::HOST_CONTROL, control | reg::WIDTH_4);
+        self.card.lines = 4;
+        if ext_csd[mmc::DEVICE_TYPE] & mmc::TYPE_HS_52 != 0 {
+            self.switch(mmc::WRITE_BYTE, mmc::HS_TIMING, 1)?;
+            let control = self.host.read8(reg::HOST_CONTROL);
+            self.host.write8(reg::HOST_CONTROL, control | reg::HIGH_SPEED);
+            return Ok(52_000_000);
+        }
+        Ok(26_000_000)
+    }
+
+    /// The eMMC's EXT_CSD: one 512-byte block, through the data buffer.
+    fn read_ext_csd(&mut self) -> Result<[u8; BLOCK], Failure> {
+        self.move_data(false, mmc::SEND_EXT_CSD, 0, 1)?;
+        let mut ext_csd = [0u8; BLOCK];
+        for (n, byte) in ext_csd.iter_mut().enumerate() {
+            // SAFETY: DATA + BLOCK is inside the mapping (checked at the
+            // start); the transfer is over.
+            *byte = unsafe { self.dma.base.add(layout::DATA + n).read_volatile() };
+        }
+        Ok(ext_csd)
+    }
+
+    /// CMD6: one EXT_CSD byte changed - only those `switch_allowed`
+    /// lets through - then the device's word that it took it.
+    fn switch(&mut self, access: u8, index: usize, value: u8) -> Result<(), Failure> {
+        if !switch_allowed(access, index, value) {
+            return Err(Failure::SwitchRefused { index });
+        }
+        self.checked(Command { index: mmc::SWITCH, argument: mmc::switch_argument(access, index, value), response: reg::RESPONSE_48_BUSY })?;
+        self.wait_not_busy()?;
+        let status = self.checked(Command { index: cmd::SEND_STATUS, argument: u32::from(self.card.rca) << 16, response: reg::RESPONSE_48 })?;
+        if status & mmc::SWITCH_ERROR != 0 {
+            return Err(Failure::Card { index: mmc::SWITCH, status });
         }
         Ok(())
     }
@@ -739,7 +1007,6 @@ impl<H: Host> Controller<H> {
     fn transfer(&mut self, write: bool, block: u64, count: u32) -> Result<(), Failure> {
         assert!(count >= 1 && count <= self.blocks_max(), "{count} blocks at once");
         assert!(block + u64::from(count) <= self.card.blocks, "past the card's end");
-        let bytes = count as usize * BLOCK;
         let multiple = count > 1;
         let index = match (write, multiple) {
             (false, false) => cmd::READ_SINGLE,
@@ -750,6 +1017,13 @@ impl<H: Host> Controller<H> {
         // A standard-capacity card is addressed in bytes, and is at most
         // 2 GiB: the address fits.
         let argument = if self.card.high_capacity { block as u32 } else { (block * BLOCK as u64) as u32 };
+        self.move_data(write, index, argument, count)
+    }
+
+    /// A command that moves `count` blocks through the data buffer.
+    fn move_data(&mut self, write: bool, index: u8, argument: u32, count: u32) -> Result<(), Failure> {
+        let bytes = count as usize * BLOCK;
+        let multiple = count > 1;
         let mut mode = if write { 0 } else { reg::MODE_READ };
         if multiple {
             mode |= reg::MODE_MULTIPLE | reg::MODE_BLOCK_COUNT | reg::MODE_AUTO_CMD12;
