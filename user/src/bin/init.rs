@@ -608,7 +608,7 @@ fn start_test_driver(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma
 /// The drivers that read an `options` message (`devices::driver_options`:
 /// the command line's words for them) before their description
 /// (nvme-apst-1). Another driver would take it for its description.
-const DRIVERS_WITH_OPTIONS: [&str; 1] = ["nvme"];
+const DRIVERS_WITH_OPTIONS: [&str; 2] = ["nvme", "ahci"];
 
 /// Starts a driver for a disk besides the system's (K12; several since
 /// K76): the same program as the system disk's kind would have, with its

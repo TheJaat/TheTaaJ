@@ -144,6 +144,9 @@ impl Queued for Sata {
 
     fn finished(&mut self) -> Option<(usize, u8)> {
         let (slot, result) = self.disk.poll()?;
+        if self.disk.lpm_dropped() {
+            println!("[ahci] port {}: a link error with link power management on - the link is kept awake from now on", self.disk.port());
+        }
         let (write, sector, count) = self.flight[slot];
         let what = if write { "write" } else { "read" };
         Some((slot, status(format_args!("{what} of sector {sector} (+{count})"), result)))
@@ -227,6 +230,52 @@ fn dma_of(dma: Handle, physical: u64, size: Option<usize>) -> Result<Dma, i64> {
 
 /// A disk started on `port` (None: the first with a disk), said in the
 /// log as before.
+/// `ahci.lpm=` from the command line (ahci-alpm-1): 0 as given by
+/// default, 1 off, 2 force - set once in `main`, read by every disk's
+/// `start`.
+static LPM_OPTION: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn lpm_option() -> ahci::lpm::Option<'static> {
+    match LPM_OPTION.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => ahci::lpm::Option::Off,
+        2 => ahci::lpm::Option::Force,
+        _ => ahci::lpm::Option::Default,
+    }
+}
+
+/// Link power management for a disk just started (ahci-alpm-1, K83),
+/// and the log line saying which applied.
+fn start_lpm(disk: &mut ahci::Disk<Registers>) {
+    use ahci::lpm::{Off, Plan};
+    let port = disk.port();
+    let plan = disk.lpm_plan(lpm_option());
+    match plan {
+        Plan::Off(Off::ByOption) => println!("[ahci] port {port}: link power management off (ahci.lpm=off on the command line)"),
+        Plan::Off(Off::External) => println!("[ahci] port {port}: link power management off - a hot-plug or external port"),
+        Plan::Off(Off::HostHasNone) => println!("[ahci] port {port}: link power management: the controller has no partial or slumber state"),
+        Plan::Off(Off::NothingToUse) => println!("[ahci] port {port}: link power management: neither HIPM nor DIPM can be used"),
+        Plan::Off(Off::Quirk(q)) => println!(
+            "[ahci] port {port}: link power management off - \"{}\" is known to fail with it (Linux's quirk list); ahci.lpm=force turns it on",
+            q.model
+        ),
+        Plan::On { hipm, dipm, ipm, forced } => {
+            if let Some(q) = forced {
+                println!("[ahci] port {port}: link power management forced on (ahci.lpm=force), though \"{}\" is known to fail with it", q.model);
+            }
+            match disk.enable_lpm(plan) {
+                Ok(()) => println!(
+                    "[ahci] port {port}: link power management on (Linux's med_power_with_dipm): HIPM {}, DIPM {}, partial {}, slumber {}",
+                    if hipm { "on" } else { "off" },
+                    if dipm { "on" } else { "off" },
+                    if ipm & ahci::port::SCTL_IPM_NO_PARTIAL == 0 { "allowed" } else { "not" },
+                    if ipm & ahci::port::SCTL_IPM_NO_SLUMBER == 0 { "allowed" } else { "not" },
+                ),
+                Err(failure) => println!("[ahci] port {port}: link power management: the disk refused DIPM ({failure:?}) - the link kept awake"),
+            }
+        }
+    }
+}
+
 fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interrupt: Option<Handle>, port: Option<usize>) -> Result<Sata, i64> {
     let hba = Registers { base, size, interrupt };
     let disk = ahci::Disk::start_on(hba, dma, interrupt.is_some(), port).map_err(|why| {
@@ -256,6 +305,8 @@ fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interru
             _ => "polled",
         }
     );
+    let mut disk = disk;
+    start_lpm(&mut disk);
     Ok(Sata { disk, interrupt, bell: false, flight: [(false, 0, 0); DEPTH_MAX] })
 }
 
@@ -317,6 +368,21 @@ fn main() -> i64 {
                 for handle in handles {
                     let _ = taaj::close(handle);
                 }
+            }
+            // Its options from the command line (ahci-alpm-1): before
+            // the description, with no handles.
+            Ok((n, 0)) if devices::options_words(&message[..n]).is_some() => {
+                let words = devices::options_words(&message[..n]).unwrap_or("");
+                let option = match ahci::lpm::option(words) {
+                    ahci::lpm::Option::Off => 1,
+                    ahci::lpm::Option::Force => 2,
+                    ahci::lpm::Option::Unknown(word) => {
+                        println!("[ahci] \"ahci.lpm={word}\" is not known (off or force) - ignored");
+                        0
+                    }
+                    ahci::lpm::Option::Default => 0,
+                };
+                LPM_OPTION.store(option, core::sync::atomic::Ordering::Relaxed);
             }
             Ok((n, _)) => break &message[..n],
             Err(_) => break &[][..],

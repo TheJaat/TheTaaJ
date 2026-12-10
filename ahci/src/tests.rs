@@ -121,6 +121,8 @@ struct State {
     held: Vec<Queued>,
     /// The most queued commands that were in flight at once.
     most_queued: u32,
+    /// SET FEATURES received (ahci-alpm-1): (features, count).
+    features: Vec<(u8, u8)>,
 }
 
 /// A queued command the disk has taken and not finished.
@@ -233,6 +235,11 @@ impl State {
             }
             ata::STANDBY_IMMEDIATE => {
                 assert!(!write && bytes == 0, "STANDBY IMMEDIATE moves no data");
+                None
+            }
+            ata::SET_FEATURES => {
+                assert!(!write && bytes == 0, "SET FEATURES moves no data");
+                self.features.push((fis[3], fis[12]));
                 None
             }
             ata::IDENTIFY => {
@@ -1171,4 +1178,147 @@ fn every_disk_is_found_on_ports_no_firmware_set_up() {
     // And `start` alone still takes the first.
     let (sim, first, _) = two_disk_machine(true);
     assert_eq!(Disk::start(sim, first, false).unwrap().port(), 0);
+}
+
+// ahci-alpm-1: link power management.
+
+/// A laptop's SATA SSD: HIPM and DIPM, firmware "EXT06L0Q", `model`.
+fn lpm_identify(model: &str, firmware: &str) -> Vec<u8> {
+    let mut data = identify_data(DISK_SECTORS, true, model);
+    data[2 * 76..2 * 76 + 2].copy_from_slice(&(1u16 << 9 | 1 << 2).to_le_bytes());
+    data[2 * 78..2 * 78 + 2].copy_from_slice(&(1u16 << 3).to_le_bytes());
+    let mut text = [b' '; 8];
+    text[..firmware.len()].copy_from_slice(firmware.as_bytes());
+    for n in 0..4 {
+        data[2 * (23 + n)..2 * (23 + n) + 2].copy_from_slice(&u16::from_be_bytes([text[2 * n], text[2 * n + 1]]).to_le_bytes());
+    }
+    data
+}
+
+const LAPTOP_CAP: u32 = hba::CAP_SALP | hba::CAP_PSC | hba::CAP_SSC;
+
+fn laptop_machine(model: &str, firmware: &str) -> Sim {
+    let sim = machine(Some(0));
+    {
+        let mut s = sim.0.borrow_mut();
+        s.global[reg(hba::CAP)] |= LAPTOP_CAP;
+        s.identify = lpm_identify(model, firmware);
+    }
+    sim
+}
+
+#[test]
+fn identify_says_hipm_dipm_and_the_firmware() {
+    let identity = identify(&lpm_identify("Samsung SSD 860 EVO 500GB", "RVT04B6Q").try_into().unwrap()).unwrap();
+    assert!(identity.hipm && identity.dipm);
+    assert_eq!(identity.firmware(), "RVT04B6Q");
+    // QEMU's: word 78 empty, word 76 without HIPM.
+    let identity = identify(&identify_data(DISK_SECTORS, true, "QEMU HARDDISK").try_into().unwrap()).unwrap();
+    assert!(!identity.hipm && !identity.dipm);
+    assert_eq!(identity.firmware(), "");
+}
+
+#[test]
+fn the_lpm_quirks_match_as_linux_globs_do() {
+    assert!(lpm::glob("CT*0BX*00SSD1", "CT500BX100SSD1"));
+    assert!(lpm::glob("Crucial_CT512MX100*", "Crucial_CT512MX100SSD1"));
+    assert!(lpm::glob("SAMSUNG SSD PM830 mSATA *", "SAMSUNG SSD PM830 mSATA 256GB"));
+    assert!(!lpm::glob("CT*0BX*00SSD1", "CT500MX500SSD1"));
+    assert!(!lpm::glob("ADATA SU650", "ADATA SU650X"));
+    assert!(lpm::glob("a?c", "abc") && !lpm::glob("a?c", "ac"));
+    let quirk = |model, firmware| lpm::quirk(&identify(&lpm_identify(model, firmware).try_into().unwrap()).unwrap()).map(|q| q.model);
+    assert_eq!(quirk("ADATA SU680", "anything"), Some("ADATA SU680"));
+    // Only with the firmware Linux names.
+    assert_eq!(quirk("ADATA SU650", "XD0R3C0F"), Some("ADATA SU650"));
+    assert_eq!(quirk("ADATA SU650", "XD0R3C0G"), None);
+    assert_eq!(quirk("Samsung SSD 860 EVO 500GB", "RVT04B6Q"), None);
+}
+
+#[test]
+fn the_plan_is_linux_med_power_with_dipm() {
+    let laptop = identify(&lpm_identify("Samsung SSD 860 EVO 500GB", "RVT04B6Q").try_into().unwrap()).unwrap();
+    let plan = |cap, cap2, cmd, identity: &Identity, option| lpm::plan(cap, cap2, cmd, identity, option);
+    use lpm::{Off, Option as O, Plan};
+    // Everything: HIPM, DIPM, partial and slumber allowed, DevSleep not.
+    assert_eq!(plan(LAPTOP_CAP, 0, 0, &laptop, O::Default), Plan::On { hipm: true, dipm: true, ipm: port::SCTL_IPM_NO_DEVSLEEP, forced: None });
+    // With DevSleep in the HBA, SControl allows it (Linux does; nothing asks for it).
+    assert_eq!(plan(LAPTOP_CAP, hba::CAP2_SDS, 0, &laptop, O::Default), Plan::On { hipm: true, dipm: true, ipm: 0, forced: None });
+    // Partial only: no DIPM, no slumber.
+    assert_eq!(
+        plan(hba::CAP_SALP | hba::CAP_PSC, 0, 0, &laptop, O::Default),
+        Plan::On { hipm: true, dipm: false, ipm: port::SCTL_IPM_NO_SLUMBER | port::SCTL_IPM_NO_DEVSLEEP, forced: None }
+    );
+    // No SALP: DIPM alone.
+    assert_eq!(plan(hba::CAP_PSC | hba::CAP_SSC, 0, 0, &laptop, O::Default), Plan::On { hipm: false, dipm: true, ipm: port::SCTL_IPM_NO_DEVSLEEP, forced: None });
+    // QEMU's HBA.
+    assert_eq!(plan(0, 0, 0, &laptop, O::Default), Plan::Off(Off::HostHasNone));
+    // An external or hot-plug port; the switch; a disk with neither.
+    assert_eq!(plan(LAPTOP_CAP, 0, port::CMD_ESP, &laptop, O::Default), Plan::Off(Off::External));
+    assert_eq!(plan(LAPTOP_CAP, 0, port::CMD_HPCP, &laptop, O::Default), Plan::Off(Off::External));
+    assert_eq!(plan(LAPTOP_CAP, 0, 0, &laptop, O::Off), Plan::Off(Off::ByOption));
+    let plain = identify(&identify_data(DISK_SECTORS, true, "QEMU HARDDISK").try_into().unwrap()).unwrap();
+    assert_eq!(plan(LAPTOP_CAP, 0, 0, &plain, O::Default), Plan::Off(Off::NothingToUse));
+    // A quirk, and forcing past it.
+    let bad = identify(&lpm_identify("PNY CS900 1TB SSD", "x").try_into().unwrap()).unwrap();
+    let q = lpm::quirk(&bad).unwrap();
+    assert_eq!(plan(LAPTOP_CAP, 0, 0, &bad, O::Default), Plan::Off(Off::Quirk(q)));
+    assert_eq!(plan(LAPTOP_CAP, 0, 0, &bad, O::Unknown("x")), Plan::Off(Off::Quirk(q)));
+    assert_eq!(plan(LAPTOP_CAP, 0, 0, &bad, O::Force), Plan::On { hipm: true, dipm: true, ipm: port::SCTL_IPM_NO_DEVSLEEP, forced: Some(q) });
+    // The option, the last word counting.
+    assert_eq!(lpm::option(""), O::Default);
+    assert_eq!(lpm::option("ahci.lpm=off"), O::Off);
+    assert_eq!(lpm::option("ahci.lpm=off ahci.lpm=force"), O::Force);
+    assert_eq!(lpm::option("ahci.lpm=min"), O::Unknown("min"));
+}
+
+#[test]
+fn lpm_is_set_up_in_linux_order() {
+    let sim = laptop_machine("Samsung SSD 860 EVO 500GB", "RVT04B6Q");
+    let mut disk = start(&sim, false).unwrap();
+    let plan = disk.lpm_plan(lpm::Option::Default);
+    disk.enable_lpm(plan).unwrap();
+    assert!(disk.lpm_on());
+    let s = sim.0.borrow();
+    // DIPM off first, then on - after the HBA's side.
+    assert_eq!(s.features, vec![(ata::SATA_DISABLE, ata::SATA_DIPM), (ata::SATA_ENABLE, ata::SATA_DIPM)]);
+    assert_eq!(s.ports[0][reg(port::SCTL)] & port::SCTL_IPM_MASK, port::SCTL_IPM_NO_DEVSLEEP);
+    assert_ne!(s.ports[0][reg(port::CMD)] & port::CMD_ALPE, 0);
+    assert_eq!(s.ports[0][reg(port::CMD)] & port::CMD_ASP, 0, "partial, as Linux's medium policy leaves ASP");
+}
+
+#[test]
+fn a_link_error_keeps_the_link_awake_from_then_on() {
+    let sim = laptop_machine("Samsung SSD 860 EVO 500GB", "RVT04B6Q");
+    let mut disk = start(&sim, false).unwrap();
+    let plan = disk.lpm_plan(lpm::Option::Default);
+    disk.enable_lpm(plan).unwrap();
+    // A disk's refusal is not a link error: LPM stays.
+    sim.0.borrow_mut().fail_next = Some(0x04);
+    assert!(disk.transfer(false, 1, 1).is_err());
+    assert!(disk.lpm_on() && !disk.lpm_dropped());
+    // A command that never ends is.
+    sim.0.borrow_mut().hang_next = true;
+    assert_eq!(disk.transfer(false, 1, 1), Err(Failure::TimedOut));
+    assert!(!disk.lpm_on());
+    assert!(disk.lpm_dropped());
+    assert!(!disk.lpm_dropped(), "said once");
+    {
+        let s = sim.0.borrow();
+        assert_eq!(s.ports[0][reg(port::CMD)] & (port::CMD_ALPE | port::CMD_ASP), 0);
+        assert_eq!(s.ports[0][reg(port::SCTL)] & port::SCTL_IPM_MASK, port::SCTL_IPM_MASK, "every transition disallowed");
+    }
+    // The next command is preceded by DIPM off on the disk, and works.
+    disk.transfer(false, 2, 1).unwrap();
+    let s = sim.0.borrow();
+    assert_eq!(s.features.last(), Some(&(ata::SATA_DISABLE, ata::SATA_DIPM)));
+    assert_eq!(s.done.last().map(|d| d.0), Some(ata::READ_DMA_EXT));
+}
+
+#[test]
+fn qemus_controller_gets_no_lpm() {
+    let sim = machine(Some(0));
+    let mut disk = start(&sim, false).unwrap();
+    assert_eq!(disk.lpm_plan(lpm::Option::Default), lpm::Plan::Off(lpm::Off::HostHasNone));
+    disk.enable_lpm(lpm::Plan::Off(lpm::Off::HostHasNone)).unwrap();
+    assert!(sim.0.borrow().features.is_empty());
 }

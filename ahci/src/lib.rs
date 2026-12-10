@@ -93,6 +93,14 @@ pub mod hba {
     pub const CAP_SNCQ: u32 = 1 << 30;
     /// CAP: staggered spin-up - each disk is spun up by the driver.
     pub const CAP_SSS: u32 = 1 << 27;
+    /// CAP: aggressive link power management - the HBA takes an idle
+    /// link to partial or slumber itself (PxCMD.ALPE) (ahci-alpm-1).
+    pub const CAP_SALP: u32 = 1 << 26;
+    /// CAP: the links can go to slumber, and to partial.
+    pub const CAP_SSC: u32 = 1 << 14;
+    pub const CAP_PSC: u32 = 1 << 13;
+    /// CAP2: DevSleep.
+    pub const CAP2_SDS: u32 = 1 << 3;
     pub const GHC_HR: u32 = 1 << 0;
     pub const GHC_IE: u32 = 1 << 1;
     pub const GHC_AE: u32 = 1 << 31;
@@ -160,6 +168,26 @@ pub mod port {
     pub const CMD_FRE: u32 = 1 << 4;
     pub const CMD_FR: u32 = 1 << 14;
     pub const CMD_CR: u32 = 1 << 15;
+    /// The port is hot-pluggable (HPCP) or external (ESP): no link power
+    /// management on it - AHCI 1.3.1's 7.3.1, a removal is missed in it.
+    pub const CMD_HPCP: u32 = 1 << 18;
+    pub const CMD_ESP: u32 = 1 << 21;
+    /// Aggressive link power management on (ALPE), to slumber rather
+    /// than partial (ASP); and the interface's state to ask (ICC, bits
+    /// 31:28) - 1 is "active", to wake the link.
+    pub const CMD_ALPE: u32 = 1 << 26;
+    pub const CMD_ASP: u32 = 1 << 27;
+    pub const CMD_ICC_MASK: u32 = 0xF << 28;
+    pub const CMD_ICC_ACTIVE: u32 = 1 << 28;
+    /// SCTL's IPM field (bits 11:8): transitions NOT allowed - 1 partial,
+    /// 2 slumber, 4 DevSleep.
+    pub const SCTL_IPM_MASK: u32 = 0x7 << 8;
+    pub const SCTL_IPM_NO_PARTIAL: u32 = 1 << 8;
+    pub const SCTL_IPM_NO_SLUMBER: u32 = 2 << 8;
+    pub const SCTL_IPM_NO_DEVSLEEP: u32 = 4 << 8;
+    /// SERR's DIAG.N: the PHY's ready state changed - which a link going
+    /// to sleep and back does.
+    pub const SERR_PHYRDY_CHANGE: u32 = 1 << 16;
 
     /// IS: the disk answered (register FIS), a PIO transfer was set up,
     /// a DMA one, "set device bits", a PRD with its interrupt bit done.
@@ -227,6 +255,13 @@ pub mod ata {
     /// The disk to standby now: its cache written, a spinning disk's
     /// heads parked and its platters stopped (K8, before power-off).
     pub const STANDBY_IMMEDIATE: u8 = 0xE0;
+    /// SET FEATURES (ahci-alpm-1): features 0x10 enables a SATA feature,
+    /// 0x90 disables one; the count says which - 3 is DIPM (the disk
+    /// asking for partial or slumber itself).
+    pub const SET_FEATURES: u8 = 0xEF;
+    pub const SATA_ENABLE: u8 = 0x10;
+    pub const SATA_DISABLE: u8 = 0x90;
+    pub const SATA_DIPM: u8 = 0x03;
     /// The queued reads and writes (NCQ, K9): 48-bit sector numbers, the
     /// sector count in the features register and the slot's tag in the
     /// count register's bits 7:3.
@@ -411,14 +446,26 @@ pub struct Identity {
     pub lba48: bool,
     /// How many queued commands (NCQ) it takes at once; 0 if none.
     pub queue_depth: u32,
+    /// Link power management (ahci-alpm-1): it accepts the host's
+    /// requests to sleep the link (HIPM, word 76 bit 9), and can ask
+    /// itself (DIPM, word 78 bit 3).
+    pub hipm: bool,
+    pub dipm: bool,
     model: [u8; 40],
     model_length: usize,
+    firmware: [u8; 8],
+    firmware_length: usize,
 }
 
 impl Identity {
     /// The model name, as the disk spells it: "QEMU HARDDISK".
     pub fn model(&self) -> &str {
         core::str::from_utf8(&self.model[..self.model_length]).unwrap_or("?")
+    }
+
+    /// Its firmware revision (words 23-26): "2.5+".
+    pub fn firmware(&self) -> &str {
+        core::str::from_utf8(&self.firmware[..self.firmware_length]).unwrap_or("?")
     }
 
     /// The commands to read and write with, and the most sectors one
@@ -484,7 +531,189 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
     if !model[..model_length].iter().all(printable) {
         return Err("the disk's name is not text");
     }
-    Ok(Identity { sectors, lba48, queue_depth, model, model_length })
+    // The firmware revision, as the model: words 23-26. Not checked to
+    // be text - it is only matched (the LPM quirks) and said.
+    let mut firmware = [0u8; 8];
+    for n in 0..4 {
+        let [high, low] = word(23 + n).to_be_bytes();
+        firmware[2 * n] = high;
+        firmware[2 * n + 1] = low;
+    }
+    let firmware_length = firmware.iter().rposition(|&b| b != b' ' && b != 0).map_or(0, |n| n + 1);
+    if !firmware[..firmware_length].iter().all(printable) {
+        firmware = [0; 8];
+    }
+    let firmware_length = if firmware == [0; 8] { 0 } else { firmware_length };
+    // HIPM and DIPM (ahci-alpm-1), as Linux's ata_id_has_hipm/dipm: a
+    // word of 0 or all ones is not filled in.
+    let filled = |w: u16| w != 0 && w != 0xFFFF;
+    let hipm = filled(sata) && sata & (1 << 9) != 0;
+    let dipm = filled(word(78)) && word(78) & (1 << 3) != 0;
+    Ok(Identity { sectors, lba48, queue_depth, hipm, dipm, model, model_length, firmware, firmware_length })
+}
+
+/// Link power management (ahci-alpm-1, K83): a SATA link idle long
+/// enough goes to partial (wakes in ~10 us) or slumber (~10 ms), asked
+/// by the HBA (HIPM: PxCMD.ALPE) or by the disk (DIPM: SET FEATURES).
+/// The policy is Linux's default for laptops, `med_power_with_dipm`
+/// (CONFIG_SATA_MOBILE_LPM_POLICY=3): HIPM where the HBA and the disk
+/// have it, DIPM where the HBA has both partial and slumber, every
+/// state the HBA has allowed in SControl - DevSleep never asked for.
+/// Taken from Linux's drivers/ata (libata-eh.c `ata_eh_link_set_lpm`,
+/// libahci.c `ahci_set_lpm`, libata-sata.c `sata_link_scr_lpm`, ahci.c
+/// `ahci_update_initial_lpm_policy`), torvalds/linux 15e8f9651c20.
+pub mod lpm {
+    use super::{hba, port, Identity};
+
+    /// `ahci.lpm=` on the kernel's command line: `off` (Linux:
+    /// `ahci.mobile_lpm_policy=1`, max_power), or `force` - on despite a
+    /// quirk. Anything else: as if absent, given back to be said.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Option<'a> {
+        Default,
+        Off,
+        Force,
+        Unknown(&'a str),
+    }
+
+    pub fn option(options: &str) -> Option<'_> {
+        match options.split(' ').filter_map(|w| w.strip_prefix("ahci.lpm=")).last() {
+            None => Option::Default,
+            Some("off") => Option::Off,
+            Some("force") => Option::Force,
+            Some(other) => Option::Unknown(other),
+        }
+    }
+
+    /// A disk Linux knows to fail with LPM (ATA_QUIRK_NOLPM): its model
+    /// and, if given, firmware, as globs (`*` any run, `?` one).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Quirk {
+        pub model: &'static str,
+        pub firmware: core::option::Option<&'static str>,
+    }
+
+    /// Every ATA_QUIRK_NOLPM entry of `__ata_dev_quirks` in Linux's
+    /// drivers/ata/libata-core.c at torvalds/linux 15e8f9651c20. Not
+    /// here: ATA_QUIRK_WD_BROKEN_LPM (WD SATA-1 disks, which needs the
+    /// generation from word 76) and ATA_QUIRK_NO_LPM_ON_ATI_AND_AMD
+    /// (keyed by the HBA's maker): `ahci.lpm=off` for those.
+    pub const QUIRKS: &[Quirk] = &[
+        Quirk { model: "ADATA SU650", firmware: Some("XD0R3C0F") },
+        Quirk { model: "ADATA SU680", firmware: None },
+        Quirk { model: "ST1000DM010-2EP102", firmware: None },
+        Quirk { model: "ST2000DM008-2FR102", firmware: None },
+        Quirk { model: "ST1000LM024 HN-M101MBB", firmware: None },
+        Quirk { model: "PIONEER BD-RW   BDR-207M", firmware: None },
+        Quirk { model: "PIONEER BD-RW   BDR-205", firmware: None },
+        Quirk { model: "CT*0BX*00SSD1", firmware: None },
+        Quirk { model: "Crucial_CT512MX100*", firmware: None },
+        Quirk { model: "Crucial_CT480M500*", firmware: None },
+        Quirk { model: "Crucial_CT960M500*", firmware: None },
+        Quirk { model: "R3SL240G", firmware: None },
+        Quirk { model: "Apacer AS340*", firmware: None },
+        Quirk { model: "PNY CS900 1TB SSD", firmware: None },
+        Quirk { model: "MD619HXCLDE3TC", firmware: Some("TCVAID") },
+        Quirk { model: "MD619GXCLDE3TC", firmware: Some("TCV35D") },
+        Quirk { model: "SAMSUNG MZMPC128HBFU-000MV", firmware: Some("CXM14M1Q") },
+        Quirk { model: "SAMSUNG SSD PM830 mSATA *", firmware: Some("CXM13D1Q") },
+        Quirk { model: "SAMSUNG MZ7TD256HAFV-000L9", firmware: None },
+        Quirk { model: "SAMSUNG MZ7TE512HMHP-000L1", firmware: Some("EXT06L0Q") },
+        Quirk { model: "WDC WD100EFGX-68CPLN0", firmware: None },
+        Quirk { model: "WDC WD102KFBX-68M95N0", firmware: None },
+        Quirk { model: "WDC WD141KFGX-68FH9N0", firmware: None },
+        Quirk { model: "WD Green 2.5 480GB", firmware: None },
+    ];
+
+    /// `*` and `?` globs, as Linux's glob_match for these entries.
+    pub fn glob(pattern: &str, text: &str) -> bool {
+        let (p, t) = (pattern.as_bytes(), text.as_bytes());
+        let (mut i, mut j) = (0, 0);
+        let mut star: core::option::Option<(usize, usize)> = None;
+        while j < t.len() {
+            if i < p.len() && (p[i] == b'?' || p[i] == t[j]) {
+                i += 1;
+                j += 1;
+            } else if i < p.len() && p[i] == b'*' {
+                star = Some((i, j));
+                i += 1;
+            } else if let Some((si, sj)) = star {
+                i = si + 1;
+                j = sj + 1;
+                star = Some((si, sj + 1));
+            } else {
+                return false;
+            }
+        }
+        p[i..].iter().all(|&c| c == b'*')
+    }
+
+    pub fn quirk(identity: &Identity) -> core::option::Option<&'static Quirk> {
+        QUIRKS
+            .iter()
+            .find(|q| glob(q.model, identity.model()) && q.firmware.is_none_or(|f| glob(f, identity.firmware())))
+    }
+
+    /// Why the link stays awake.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Off {
+        /// `ahci.lpm=off`.
+        ByOption,
+        /// A hot-plug or external port.
+        External,
+        /// The HBA has neither partial nor slumber (QEMU's).
+        HostHasNone,
+        /// Neither HIPM (HBA and disk) nor DIPM (disk, and the HBA with
+        /// both states) can be used.
+        NothingToUse,
+        Quirk(&'static Quirk),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Plan {
+        Off(Off),
+        /// ALPE on (HIPM); DIPM enabled on the disk; SControl's IPM bits
+        /// (the transitions not allowed); and the quirk overridden.
+        On { hipm: bool, dipm: bool, ipm: u32, forced: core::option::Option<&'static Quirk> },
+    }
+
+    /// The plan for one port: the HBA's CAP and CAP2, the port's PxCMD,
+    /// the disk's IDENTIFY, and the option.
+    pub fn plan(cap: u32, cap2: u32, command: u32, identity: &Identity, option: Option) -> Plan {
+        let quirk = quirk(identity);
+        if option == Option::Off {
+            return Plan::Off(Off::ByOption);
+        }
+        if command & (port::CMD_HPCP | port::CMD_ESP) != 0 {
+            return Plan::Off(Off::External);
+        }
+        let (partial, slumber, devsleep) = (cap & hba::CAP_PSC != 0, cap & hba::CAP_SSC != 0, cap2 & hba::CAP2_SDS != 0);
+        if !partial && !slumber && !devsleep {
+            return Plan::Off(Off::HostHasNone);
+        }
+        let forced = match (quirk, option) {
+            (Some(q), Option::Force) => Some(q),
+            (Some(q), _) => return Plan::Off(Off::Quirk(q)),
+            (None, _) => None,
+        };
+        let hipm = cap & hba::CAP_SALP != 0 && identity.hipm;
+        // "If no Partial or no Slumber, we cannot support DIPM."
+        let dipm = partial && slumber && identity.dipm;
+        if !hipm && !dipm {
+            return Plan::Off(Off::NothingToUse);
+        }
+        let mut ipm = 0;
+        if !partial {
+            ipm |= port::SCTL_IPM_NO_PARTIAL;
+        }
+        if !slumber {
+            ipm |= port::SCTL_IPM_NO_SLUMBER;
+        }
+        if !devsleep {
+            ipm |= port::SCTL_IPM_NO_DEVSLEEP;
+        }
+        Plan::On { hipm, dipm, ipm, forced }
+    }
 }
 
 /// The controller as the driver reaches it: its registers (offsets into
@@ -601,6 +830,13 @@ pub struct Disk<H: Hba> {
     /// What `start` found, for a log line.
     pub version: (u32, u32, u32),
     pub ports: u32,
+    /// Link power management (ahci-alpm-1): on, with DIPM or not; it was
+    /// switched off after a link error, not yet said (`lpm_dropped`); a
+    /// SET FEATURES to disable DIPM still to send, when nothing is in
+    /// flight.
+    lpm: core::option::Option<bool>,
+    lpm_dropped: bool,
+    dipm_to_disable: bool,
 }
 
 impl<H: Hba> Disk<H> {
@@ -695,7 +931,17 @@ impl<H: Hba> Disk<H> {
             hba.write(at(port::IE), 0);
         }
 
-        let unknown = Identity { sectors: 0, lba48: false, queue_depth: 0, model: [0; 40], model_length: 0 };
+        let unknown = Identity {
+            sectors: 0,
+            lba48: false,
+            queue_depth: 0,
+            hipm: false,
+            dipm: false,
+            model: [0; 40],
+            model_length: 0,
+            firmware: [0; 8],
+            firmware_length: 0,
+        };
         let mut disk = Disk {
             hba,
             data_max: dma.size - layout::DATA,
@@ -710,6 +956,9 @@ impl<H: Hba> Disk<H> {
             failure: Failure::TimedOut,
             version: hba::version(0),
             ports: hba::ports(cap),
+            lpm: None,
+            lpm_dropped: false,
+            dipm_to_disable: false,
         };
         disk.version = hba::version(disk.hba.read(hba::VS));
         disk.issue(ata::IDENTIFY, 0, 0, SECTOR as u32, false).map_err(|_| "the disk did not answer IDENTIFY")?;
@@ -796,6 +1045,91 @@ impl<H: Hba> Disk<H> {
         self.issue(ata::STANDBY_IMMEDIATE, 0, 0, 0, false)
     }
 
+    /// The link power plan for this disk's port (`lpm::plan`), from the
+    /// HBA's registers and the disk's IDENTIFY.
+    pub fn lpm_plan(&mut self, option: lpm::Option) -> lpm::Plan {
+        let (cap, cap2) = (self.hba.read(hba::CAP), self.hba.read(hba::CAP2));
+        let command = self.hba.read(port::register(self.port, port::CMD));
+        lpm::plan(cap, cap2, command, &self.identity, option)
+    }
+
+    /// Carries a plan out, in Linux's order: DIPM off on the disk, then
+    /// SControl's allowed states (and SError's PhyRdy change cleared),
+    /// then ALPE, then DIPM on. Only with nothing in flight (at the
+    /// driver's start). On a failure, the link is put back awake.
+    pub fn enable_lpm(&mut self, plan: lpm::Plan) -> Result<(), Failure> {
+        let lpm::Plan::On { hipm, dipm, ipm, .. } = plan else { return Ok(()) };
+        let n = self.port;
+        let at = move |offset| port::register(n, offset);
+        if self.identity.dipm {
+            self.set_feature(ata::SATA_DISABLE, ata::SATA_DIPM)?;
+        }
+        let control = self.hba.read(at(port::SCTL)) & !port::SCTL_IPM_MASK;
+        self.hba.write(at(port::SCTL), control | ipm);
+        self.hba.write(at(port::SERR), port::SERR_PHYRDY_CHANGE);
+        if hipm {
+            let command = self.hba.read(at(port::CMD));
+            self.hba.write(at(port::CMD), command | port::CMD_ALPE);
+        }
+        self.lpm = Some(dipm);
+        if dipm {
+            if let Err(failure) = self.set_feature(ata::SATA_ENABLE, ata::SATA_DIPM) {
+                self.link_awake();
+                self.lpm = None;
+                return Err(failure);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether link power management was switched off since the last
+    /// asking, after a link error (`look`): for the driver's log.
+    pub fn lpm_dropped(&mut self) -> bool {
+        core::mem::take(&mut self.lpm_dropped)
+    }
+
+    /// Whether link power management is on.
+    pub fn lpm_on(&self) -> bool {
+        self.lpm.is_some()
+    }
+
+    /// The link kept awake (Linux's max_power): ALPE and ASP off, the
+    /// interface asked to be active, every transition disallowed in
+    /// SControl, and 10 ms for it to come out of a sleep. DIPM is the
+    /// disk's: a SET FEATURES, sent by `begin` or `issue` when nothing is
+    /// in flight.
+    fn link_awake(&mut self) {
+        let n = self.port;
+        let at = move |offset| port::register(n, offset);
+        let command = self.hba.read(at(port::CMD)) & !(port::CMD_ALPE | port::CMD_ASP | port::CMD_ICC_MASK);
+        self.hba.write(at(port::CMD), command | port::CMD_ICC_ACTIVE);
+        let control = self.hba.read(at(port::SCTL));
+        self.hba.write(at(port::SCTL), control | port::SCTL_IPM_MASK);
+        let start = self.hba.ticks();
+        let _ = wait_for(&mut self.hba, 2, |hba| hba.ticks() > start);
+        if self.lpm == Some(true) {
+            self.dipm_to_disable = true;
+        }
+        self.lpm = None;
+    }
+
+    /// SET FEATURES with `features` and `count` (DIPM on or off).
+    fn set_feature(&mut self, features: u8, count: u8) -> Result<(), Failure> {
+        let mut fis = command_fis(ata::SET_FEATURES, 0, u32::from(count), false);
+        fis[3] = features;
+        self.issue_fis(&fis, 0, false)
+    }
+
+    /// A DIPM disable owed since a link error: sent before the next
+    /// command, with nothing in flight. Its failure is not the next
+    /// command's: the link is awake either way.
+    fn settle_lpm(&mut self) {
+        if self.dipm_to_disable && self.in_flight == 0 && self.failing == 0 {
+            self.dipm_to_disable = false;
+            let _ = self.set_feature(ata::SATA_DISABLE, ata::SATA_DIPM);
+        }
+    }
+
     /// Starts moving `count` sectors from `sector` on between the disk
     /// and slot `n`'s data buffer, and returns: `poll` says when it is
     /// done. The slot must be free and below `depth`; the caller checks
@@ -803,6 +1137,7 @@ impl<H: Hba> Disk<H> {
     pub fn begin(&mut self, n: usize, write: bool, sector: u64, count: u32) {
         assert!(n < self.depth && self.in_flight & 1 << n == 0, "slot {n} is not free");
         assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
+        self.settle_lpm();
         let bytes = count * SECTOR as u32;
         if self.queued {
             self.send(n, &queued_fis(write, sector, count, n as u8), bytes, write);
@@ -869,6 +1204,16 @@ impl<H: Hba> Disk<H> {
         self.in_flight &= !going;
         self.failing = going;
         self.failure = failure;
+        // A link error (ahci-alpm-1): a command that never ended, or the
+        // HBA's interface or bus errors - not the disk refusing one. With
+        // link power management on, it may be the cause (some disks drop
+        // the link coming out of slumber): the link is kept awake from
+        // now on, as Linux's EH falls back to max_power.
+        let link_error = failure == Failure::TimedOut || status & (port::IS_IFS | port::IS_INFS | port::IS_HBFS | port::IS_HBDS) != 0;
+        if link_error && self.lpm.is_some() {
+            self.link_awake();
+            self.lpm_dropped = true;
+        }
         self.recover();
     }
 
@@ -905,9 +1250,14 @@ impl<H: Hba> Disk<H> {
     /// Puts one command in slot 0, issues it and waits for its end. Not
     /// a queued command: only with nothing in flight.
     fn issue(&mut self, command: u8, lba: u64, count: u32, bytes: u32, write: bool) -> Result<(), Failure> {
-        assert!(self.in_flight == 0 && self.failing == 0, "a command sent with others in flight");
+        self.settle_lpm();
         let fis = command_fis(command, lba, count, self.identity.lba48 || command == ata::IDENTIFY);
-        self.send(0, &fis, bytes, write);
+        self.issue_fis(&fis, bytes, write)
+    }
+
+    fn issue_fis(&mut self, fis: &[u8; 20], bytes: u32, write: bool) -> Result<(), Failure> {
+        assert!(self.in_flight == 0 && self.failing == 0, "a command sent with others in flight");
+        self.send(0, fis, bytes, write);
         loop {
             if let Some((_, result)) = self.poll() {
                 return result;
