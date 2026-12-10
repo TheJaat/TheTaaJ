@@ -60,7 +60,7 @@ The coordinator called it a security bug: a malicious or buggy device, or a host
     - a used length larger than the buffer: believed by every reader.
   - **Cause:** the queue kept its free list and chains in the descriptor table, shared with the device, and read them back.
   - **Fix:** the driver-private shadow, and the two checks above.
-  - **Proof:** the five tests above. The old code fails the first (it panics or frees wrongly) and the third (it walks the scribbled links).
+  - **Proof:** the five tests above, against the new code. They weren't run against the old code: they use `lies()` and `broken()`, which it doesn't have. What the old code would do is read from its source above, not measured.
 
 ## Testing note
 
