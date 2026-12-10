@@ -70,7 +70,15 @@ Host tests in the day (boot tests run at night):
 - `cargo check` of libc (x86_64 and AArch64): clean.
 
 **Boot tests for the night:**
-- `imaged64-test` and `aarch64-imaged-test`: the images are linked by "imaged-link 3".
+- `imaged64-test` and `aarch64-imaged-test`: the images are linked by "imaged-link 3". These boots also run the new **`dyntls`** (`libc/programs/dyntls.c`), linked with **`libtls.so`** (`libc/programs/libtls.c`) and libc.so.
+  - `tools/build-libc-so.sh` builds the test libraries named in `LIBC_SO_LIBRARIES` (the Makefile sets `tls`), and links each program with them `--as-needed`, so dchello and dclib still name only libc.so.
+  - libtls.so is built the way a library is: x86_64's general dynamic model (DTPMOD64 and DTPOFF64, calls to `__tls_get_addr`) and AArch64's descriptors. dyntls's own reference into it is initial-exec (TPOFF64).
+  - dyntls checks:
+    - both thread-locals' initial values, and the library's `.tbss`;
+    - the library's address of its thread-local against the program's;
+    - its code changing it;
+    - a new thread starting from the initial values, and its changes staying its own.
+  - The test wants "dyntls: thread-locals right", and "[imaged] linked /dyntls with libtls.so, libc.so".
+  - On the host, libtls.so and dyntls build and link with today's flags. Linking against the libc.so built before this branch fails, as it should, on the missing `__tls_get_addr`.
 - `ground64-test` and `aarch64-ground-test`: thread-locals in static programs, whose layout is libc's and unchanged.
 - `thread64-test` and `aarch64-thread-test`.
-- Not yet run on TheTaaJ: a dynamic program with a thread-local in a library. Adding one to `imaged-test.sh` (a `libtls.so` beside `libdyn.so`) is the next step.
