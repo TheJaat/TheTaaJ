@@ -18,7 +18,10 @@
   - `mprotect` gives each touched page its new flags;
   - `MADV_DONTNEED` takes each page out.
   - Then the TLB shootdown and, for `MADV_DONTNEED`, the frames freed and uncharged, as before. Last, `end_walk`.
-- **A fault in the marked part returns `Fault::Filled`:** the instruction runs again. By then the page is settled, or will be at a later try, and the thread is preemptible between tries. Not `NotOurs`: the program did nothing wrong.
+- **A fault in the marked part gives up the CPU, then returns `Fault::Filled`:** the instruction runs again. `fault_in` checks the mark under the `mappings` lock, lets the lock go, and calls `threads::yield_now()` - the same yield `begin_walk` uses - before returning.
+  - Why the yield: on one CPU, a toucher that only retried would spin its whole time slice while the walker waited to run. Yielding hands the CPU to the walker (or anyone else ready) at once; if none is ready, the toucher simply runs again.
+  - Why it is safe: the fault path may already wait - `paged_fault` sleeps until a pager supplies the page (`threads::sleep`) - and no lock is held at the yield.
+  - Not `NotOurs`: the program did nothing wrong.
   - A fault outside the marked part is filled as always.
   - Only the fault handlers call `fault_in` (x86 `idt.rs`, AArch64 `vectors.rs`); both treat `Filled` as "run it again".
 - **`munmap` of a reservation with a walk under way waits** (yield and try again) until the walk ends. So the region is never removed, and its addresses never reused, under a walk.
@@ -46,7 +49,7 @@ Locks: still mappings-then-tables wherever both are held; the walk takes only th
 
 ## What is still missing
 
-- **A thread that touches a page while it is being changed retries until the walk passes it.** On one CPU, that is until the walker's chunk ends and the scheduler runs the toucher again: a busy wait, not a sleep. A wait queue per reservation would be better if it shows in measurements; not done without them.
+- **A thread that touches a page while it is being changed yields and retries until the walk passes it** - not a sleep on a wait queue. With other threads ready, it costs one fault per turn. A wait queue per reservation only if measurements show the retries.
 - **No measurement under emulation yet** of the longest interrupts-off stretch before and after. Night experiment: `bigmem`'s 1.5 GiB, touched, then `mprotect` and `MADV_DONTNEED` over it, counting `[clock] CPU 0 had no tick`, main against this branch.
 
 ## Testing note
