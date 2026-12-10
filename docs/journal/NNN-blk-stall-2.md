@@ -19,7 +19,7 @@ A plain `grep "blk has not answered"` over the night runner's kept logs (`~/.cac
 tools/stall-scan.py --since 20261203
 ```
 
-Its whole output for the runs of 2026-12-03 to 2026-12-08 (16 run directories) is below, shortened. TheJat-WSL's tls-2 servers held the test64 lock on 2026-12-10, 13:00-15:27Z (mailbox 17); no kept log is from that day, so nothing here is in that window.
+Its output for the runs of 2026-12-03 to 2026-12-08 (16 run directories) is the first table below. TheJat-WSL's tls-2 servers held the test64 lock on 2026-12-10, 13:00-15:27Z (mailbox 17); no kept log is from that day, so nothing here is in that window.
 
 ## What was found
 
@@ -65,6 +65,8 @@ x86_64 (under KVM here) stands still too during the same tests, but for under a 
 - Fix: only "disk stall" and "[blk] asked to stall" count (`tools/stall-scan.py` says why in its docstring).
 - Proof: the 7 logs above, each read by hand: no disk stall asked in any.
 - Lesson: a filter that makes a question go away gets checked against a case it should still find.
+
+**2. My first push of this journal had the conformance counts estimated, not counted** ("45 kept", "622 of 623"). Evidence: counted afterwards, 38 boots each and 536 of 537. Fix: the table now has the counted numbers, and x86_64's row its own count. Lesson: no number in a journal that a command did not print.
 
 ## What is still missing
 
