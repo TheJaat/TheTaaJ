@@ -276,7 +276,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     // flight at once.
     let dma = unsafe { Dma::new(memory, info.dma_physical, info.dma_size as usize) };
     let vectors = if interrupt.is_some() { queues } else { 0 };
-    let disk = nvme::Disk::start_queues(bus, dma, vectors, queues).map_err(|why| {
+    let mut disk = nvme::Disk::start_queues(bus, dma, vectors, queues).map_err(|why| {
         println!("[nvme] the controller would not start: {why}");
         5
     })?;
@@ -305,6 +305,15 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
             _ => "polled",
         }
     );
+    // Its idle power states (nvme-apst-1, K83): the controller goes to
+    // them by itself when idle, if it offers APST - a laptop SSD saves
+    // most of its idle power so. QEMU's offers none.
+    match disk.enable_apst(nvme::APST_LATENCY_MAX_US) {
+        Ok(Some(table)) => println!("[nvme] APST: {}", nvme::ApstWords(&table, disk.controller.power_state_count)),
+        Ok(None) if disk.controller.apst => println!("[nvme] APST: no idle state wakes within {} ms: not used", nvme::APST_LATENCY_MAX_US / 1000),
+        Ok(None) => println!("[nvme] APST: not offered by the controller ({} power state(s))", disk.controller.power_state_count),
+        Err(why) => println!("[nvme] APST: {why} - the disk works without"),
+    }
     // Queues the controller did not allow: their lines stay unused.
     let more_count = more_count.min(disk.queues() - 1);
     Ok(Nvme { disk, interrupt, more, more_count, done: [None; DEPTH_MAX] })

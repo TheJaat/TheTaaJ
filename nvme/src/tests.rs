@@ -148,6 +148,12 @@ struct State {
     /// but kept, up to this tail, until `release_reversed`.
     hold_io: bool,
     held_tail: Option<u32>,
+    /// nvme-apst-1: whether it offers APST, its power states (max power,
+    /// not operational, entry and exit latency), and the APST table it
+    /// was given, if any.
+    apsta: bool,
+    power_states: Vec<PowerState>,
+    apst_given: Option<Vec<u64>>,
 }
 
 #[derive(Clone)]
@@ -273,6 +279,17 @@ impl State {
                             page[24..24 + self.model.len()].copy_from_slice(self.model.as_bytes());
                             page[77] = self.mdts;
                             page[516..520].copy_from_slice(&4u32.to_le_bytes());
+                            if !self.power_states.is_empty() {
+                                page[263] = (self.power_states.len() - 1) as u8;
+                            }
+                            page[265] = u8::from(self.apsta);
+                            for (n, ps) in self.power_states.iter().enumerate() {
+                                let at = 2048 + 32 * n;
+                                page[at..at + 2].copy_from_slice(&ps.max_power.to_le_bytes());
+                                page[at + 3] = if ps.non_operational { 0b10 } else { 0 };
+                                page[at + 4..at + 8].copy_from_slice(&ps.entry_us.to_le_bytes());
+                                page[at + 8..at + 12].copy_from_slice(&ps.exit_us.to_le_bytes());
+                            }
                         }
                         admin::CNS_NAMESPACE => {
                             let active = self.namespaces.clone().unwrap_or(vec![1]);
@@ -295,6 +312,15 @@ impl State {
                     }
                     assert_eq!(prp1 % layout::PAGE as u64, 0, "IDENTIFY's answer goes to a page");
                     self.at(prp1, 4096).copy_from_slice(&page);
+                    0
+                }
+                admin::SET_FEATURES if c[10] & 0xFF == admin::FEATURE_APST => {
+                    if !self.apsta {
+                        return 0x02; // invalid field
+                    }
+                    assert_eq!(c[11] & 1, 1, "APSTE: on");
+                    let table: Vec<u64> = self.at(prp1, 256).chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+                    self.apst_given = Some(table);
                     0
                 }
                 admin::SET_FEATURES => {
@@ -1063,4 +1089,84 @@ fn a_reset_makes_every_queue_again() {
         done += 1;
     }
     assert_eq!(done, 4);
+}
+
+/// nvme-apst-1: a laptop SSD's power states, as a Samsung 970's say -
+/// three operational, then PS3 (0.21 ms in, 1.2 ms out) and PS4 (2 ms in,
+/// 8 ms out), both not operational.
+fn laptop_states() -> Vec<PowerState> {
+    let op = |max_power| PowerState { max_power, non_operational: false, entry_us: 0, exit_us: 0 };
+    vec![
+        op(620),
+        op(430),
+        op(210),
+        PowerState { max_power: 4, non_operational: true, entry_us: 210, exit_us: 1200 },
+        PowerState { max_power: 1, non_operational: true, entry_us: 2000, exit_us: 8000 },
+    ]
+}
+
+#[test]
+fn the_apst_table_goes_to_the_shallowest_idle_state_quick_enough() {
+    let states = laptop_states();
+    let table = apst_table(&states, APST_LATENCY_MAX_US).unwrap();
+    // PS3: (210 + 1200) / 20 = 70.5, so 71 ms; PS4: 10000 / 20 = 500 ms.
+    let to = |state: u64, ms: u64| state << 3 | ms << 8;
+    assert_eq!(&table[..5], &[to(3, 71), to(3, 71), to(3, 71), to(4, 500), 0]);
+    assert!(table[5..].iter().all(|&e| e == 0));
+    assert_eq!(ApstWords(&table, 5).to_string(), "PS0-PS2 to PS3 after 71 ms; PS3 to PS4 after 500 ms");
+
+    // PS4 wakes too slowly for 5 ms: PS3 is the deepest.
+    let table = apst_table(&states, 5000).unwrap();
+    assert_eq!(&table[..5], &[to(3, 71), to(3, 71), to(3, 71), 0, 0]);
+    assert_eq!(ApstWords(&table, 5).to_string(), "PS0-PS2 to PS3 after 71 ms");
+
+    // Nothing quick enough, or no idle state at all: no table.
+    assert_eq!(apst_table(&states, 1000), None);
+    assert_eq!(apst_table(&states[..3], APST_LATENCY_MAX_US), None);
+    assert_eq!(apst_table(&[], APST_LATENCY_MAX_US), None);
+
+    // A huge latency: the idle time is capped at 24 bits.
+    let slow = [PowerState { non_operational: true, entry_us: u32::MAX, exit_us: 0, max_power: 0 }];
+    let op = [PowerState::default(), slow[0]];
+    assert_eq!(apst_table(&op, APST_LATENCY_MAX_US).unwrap()[0] >> 8, (1 << 24) - 1);
+}
+
+#[test]
+fn apst_is_read_from_identify_and_given_to_the_controller() {
+    let sim = machine();
+    {
+        let mut s = sim.0.borrow_mut();
+        s.apsta = true;
+        s.power_states = laptop_states();
+    }
+    let mut disk = start(&sim, false).unwrap();
+    assert!(disk.controller.apst);
+    assert_eq!(disk.controller.power_state_count, 5);
+    assert_eq!(&disk.controller.power_states[..5], &laptop_states()[..]);
+    let table = disk.enable_apst(APST_LATENCY_MAX_US).unwrap().unwrap();
+    assert_eq!(sim.0.borrow().apst_given.as_deref(), Some(&table[..]));
+    // And the disk still works after.
+    disk.transfer(false, 3, 1).unwrap();
+    // A reset forgets features: the table is given again.
+    sim.0.borrow_mut().apst_given = None;
+    disk.reset().unwrap();
+    assert_eq!(sim.0.borrow().apst_given.as_deref(), Some(&table[..]));
+    disk.transfer(false, 4, 1).unwrap();
+}
+
+#[test]
+fn without_apst_nothing_is_asked() {
+    // QEMU's: no APSTA, one power state.
+    let sim = machine();
+    let mut disk = start(&sim, false).unwrap();
+    assert!(!disk.controller.apst);
+    assert_eq!(disk.controller.power_state_count, 1);
+    assert_eq!(disk.enable_apst(APST_LATENCY_MAX_US), Ok(None));
+    assert_eq!(sim.0.borrow().apst_given, None);
+    // States, but no APSTA: not asked either.
+    let sim = machine();
+    sim.0.borrow_mut().power_states = laptop_states();
+    let mut disk = start(&sim, false).unwrap();
+    assert_eq!(disk.enable_apst(APST_LATENCY_MAX_US), Ok(None));
+    assert_eq!(sim.0.borrow().apst_given, None);
 }
