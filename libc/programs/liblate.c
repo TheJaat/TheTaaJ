@@ -17,6 +17,7 @@ extern int dlopentest_value;
 extern int dep_constructed;
 extern int dep_add(int);
 extern int strcmp(const char *, const char *);
+extern void *dlsym(void *, const char *);
 
 int late_constructed;
 int late_saw_dep;
@@ -35,6 +36,13 @@ __attribute__((constructor)) static void construct(void)
 int late_add(int x)
 {
     return dep_add(x) + *late_value;
+}
+
+/* dlsym(RTLD_NEXT, "dep_add") from here (shlib-10): loaded local, the
+ * next definition after liblate.so in its own scope is liblatedep.so's. */
+void *late_next(const char *name)
+{
+    return dlsym((void *)-1l, name);
 }
 
 static long call(long number, long a, long b)
