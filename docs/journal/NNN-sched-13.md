@@ -81,6 +81,10 @@ Run alone, then with all of the kernel's host tests: 338 passed.
 
 `git merge-tree` of this branch's kernel (933c16d) with each of the three is clean in every file this branch changes. With `sched-10` there is one conflict, in `kernel64/scripts/schedbench-test.sh`: it is between `sched-12` and `sched-10` themselves, and this branch does not touch that file.
 
+**Merged forward (2026-12-10, after Track A's review, mailbox 79):** `sched-12`, with `sched-10` merged into it (TheKernel 3e52e39, TheTaaJ 8b0f9e9b), is merged into this branch. The kernel merged cleanly; in TheTaaJ only the kernel pointer conflicted, and it was set to the merge (then 888db17). After it, the kernel's host tests passed (346), and both kernels built. One warning on x86, `set_energy_saving` never used, comes from `sched-10`, not from this branch.
+
+**Track A's remark:** the order "mask, then look" rests on `idle_round`'s `compiler_fence` alone, as far as the compiler goes, because `disable_interrupts` is `nomem` asm on both CPUs. A comment there now says so (TheKernel 888db17).
+
 ## Bugs
 
 1. **An idle CPU could halt claimed, and stay out of the scheduler** (the interleaving above). Evidence: the two `{0, 1, 3}` failures (entries 283, 315) match its effect exactly, and the host test shows the old loop's order losing the CPU. Cause: the idle loop's last look came before a point where an interrupt could run `schedule`, whose `tell_idle_cpus` drops the CPU's own poke. Fix: the look made with interrupts masked, immediately before a halt that keeps them masked (`idle_round`, `halt_masked`). Proof: the host test; whether it was *the* cause of the two failures is for the night (below).

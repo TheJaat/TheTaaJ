@@ -51,6 +51,13 @@ After both merge, the early answer is made twice on `portwait-1`'s paths: once i
 - A sleep whose time has come now costs **13-15 times less**: 1.3-2.0 µs, against 17-27. What is left is the system call and `nanosleep`'s own work in libc.
 - What waits for real (yield, hand-off, wake-ups) is unchanged, within the host's noise. The first pair's hand-off on 1 CPU (3254 then 6427 ns) and its yield (728 then 1206 ns) moved together, and yield touches no wait at all. In the second pair they were 5067 and 5105.
 
+## Merged with sched-10 (2026-12-10)
+
+sched-10 and sched-12 both added checks at the same place in `kernel/kernel64/scripts/schedbench-test.sh` (found by Track D). sched-10 is merged into sched-12 (TheKernel 3e52e39), keeping both:
+- sched-12's spawn steps (the "spawn steps: find, read, call" pattern and its failure check, which also covers sched-10's "create|spawn failed");
+- sched-10's real-time check (K253) and its topology and NUMA checks (K256).
+Nothing else conflicted. After the merge: `cargo test --lib sched` on the host, 66 passed; `cargo check` of the kernel clean but for one warning that sched-10 has alone too (`threads::set_energy_saving` not called yet). The merge brings sched-8, sched-9 and sched-10's journals with it, so this branch now has several NNN files until those are merged (as any stacked branch). sched-13, on sched-12, needs this merged forward.
+
 ## Bugs
 
 1. **schedbench's new `gone` row gave "99" for the 99th centile** in the first pair of runs: the script took the second number in "median, 99% N", which is the 99 itself. Fixed: it takes the third. Found by reading the raw lines (`schedbench: gone 1315 ns median, 99% 56931 ns`).
