@@ -265,6 +265,13 @@ Every time the log grows, the countdown `left` starts again. So "20 seconds" mea
 
 The **gate** is a classic way to avoid **deadlock** when taking several locks: if two processes each need four slots and each grabs two, both wait forever. Requiring a single extra lock (the gate) around the *taking* means only one process takes slots at a time; it either gets all it needs or waits holding nothing but the gate, and slots are given back without the gate, so the waiter is never waiting on itself. `flock` locks are released by the operating system when the process ends, however it ends - a crashed test cannot leave a slot taken.
 
+**When a typed line never runs** (`cat-stall-1`, K?-cat-stall). A boot that stops answering - the shell never back after a line, the serial line silent - left only its log, which ends where everything stopped and says nothing about why. Twice in about twenty boots the PC's `boot64-test` stalled after `cat long` like that (journal entry 317), and nothing could be told from the log. Now, when `has_run` gives up on the last line typed, `qemu-boot.sh` keeps evidence before QEMU is killed:
+- `$LOG.cpus`: where each CPU is (RIP, RSP, CS), twice, a second apart. A CPU at the same place both times is stuck there.
+- `$LOG.stall`: every register of every CPU (RFLAGS says whether it takes interrupts, CR3 whose memory it is in), the PIC, the count of each interrupt, and each CPU's local APIC (`info lapic`) - an interrupt waiting, or masked. A few KiB of text; the night runner keeps it with the other `.log` files.
+- Then it asks the kernel for its own state dump (K222): Ctrl+Alt+SysRq, which the keyboard's driver passes on, and, if no `[dump] done` comes within 2 s, an NMI, which reaches even a CPU spinning with interrupts off. The dump - every CPU's backtrace and every thread's state - goes to the serial log.
+
+The test has failed by then, and none of this changes its verdict.
+
 **Checking a boot.** After `boot64-test`'s typed session, `check-boot.sh` reads the log: the self-tests passed, each program's expected lines appeared, `ps` before and after shows no leak (chapter [18](18-observability-and-debugging.md), section 11), the screenshot has no more ink than expected, and `cprimes` counted primes as the host did.
 
 ### Why this way
@@ -277,6 +284,7 @@ The **gate** is a classic way to avoid **deadlock** when taking several locks: i
 | A line that powers off | Done when QEMU is gone | Waiting for its "ran" line: it never comes, and cost 10 s and a false "did not run" (comment in `has_run`) |
 | Many boots at once | Slots per emulated CPU, taken through a gate | No limit: emulators short of CPU fail timed checks (entry 117; `boot-slots.sh`) |
 | Where a slot wait is counted | From QEMU's start, not before | Counting the wait for a slot as the boot's time: a boot under load timed out before it began (entry 267) |
+| A boot that stops answering | Its CPUs' registers, interrupt controllers and the kernel's state dump kept before QEMU is killed (cat-stall-1) | The log alone: it ends where everything stopped, and two stalls left nothing to go by (entry 317) |
 
 ### See it work
 
