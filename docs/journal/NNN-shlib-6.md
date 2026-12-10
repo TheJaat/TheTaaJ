@@ -72,7 +72,7 @@ Host tests in the day (boot tests run at night):
   - each object's every header;
   - each one's `.eh_frame_hdr` found at `dlpi_addr + p_vaddr`, byte for byte as in its file.
 - libc: `cargo check` for x86_64 and AArch64. dyntls compiles for both with `-Wall`.
-- **Pending:** rebuilding libc.so with the new `dl_iterate_phdr`, and linking the new dyntls against it on both CPUs. The coordinator: push what is host-tested, and do not wait for a free build slot. It is checked in the next free slot and noted here.
+- **libc.so rebuilt, done** (2026-12-10, 18:53-18:54, in the sweep worktree at this branch's tip 9780cfb31, `make libc-shared64 libc-shared-aarch64` under a sweep lock; log `libc-so-shlib6.log`): libc.so with the new `dl_iterate_phdr` built for both CPUs (1120304 bytes x86_64, 1153568 AArch64), and dyntls linked against it on both (it needs libtls.so and libc.so). No errors, no warnings. Whether dyntls's `dl_iterate_phdr` checks pass is for the night's `imaged64-test`.
 
 **Boot tests for the night:**
 - `imaged64-test` and `aarch64-imaged-test`: dyntls now also checks `dl_iterate_phdr`. It wants three objects, named "", "libtls.so" and "libc.so", and each object's loaded segments must hold its own code (`main`, `lib_bump`, `printf`), as an unwinder finds a function's object. Otherwise it says WRONG, and the test's "thread-locals right" check fails.
