@@ -246,8 +246,25 @@ pub fn palette(contrast: bool, light: bool) -> Palette {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Node {
     Pane(usize),
-    Split { below: bool, first: alloc::boxed::Box<Node>, second: alloc::boxed::Box<Node> },
+    /// `share`: the first half's part, in per cent (term-11: moved by
+    /// Alt+Shift and an arrow, or by dragging the line); `SHARE_EVEN` when
+    /// split.
+    Split { below: bool, share: u8, first: alloc::boxed::Box<Node>, second: alloc::boxed::Box<Node> },
 }
+
+/// A new split's halves: even.
+pub const SHARE_EVEN: u8 = 50;
+/// A share kept to this range when moved, so that each half has some of
+/// the part however the window is resized later; the panes' own least
+/// size (`PANE_COLUMNS_MIN`, `PANE_ROWS_MIN`) is kept by `arrange`.
+pub const SHARE_MIN: u8 = 1;
+pub const SHARE_MAX: u8 = 99;
+/// The least a pane is given when a split's line is moved (term-11):
+/// columns and rows of cells, as `arrange` keeps them. A pane narrower
+/// than a short prompt is no use, and none is ever 0 cells: `refit` gives
+/// at least one, and a program's screen of 0 columns would divide by 0.
+pub const PANE_COLUMNS_MIN: usize = 8;
+pub const PANE_ROWS_MIN: usize = 2;
 
 /// Where a split puts its halves, and the line between them (a rect of
 /// the gap's middle: `GAP_LINE` wide).
@@ -258,6 +275,67 @@ pub struct Arranged {
     pub panes: alloc::vec::Vec<(usize, gfx::Rect)>,
     /// The lines between halves, as rects one pixel thick at their middle.
     pub lines: alloc::vec::Vec<gfx::Rect>,
+    /// Each split of the tab shown, numbered as `Node::set_share` takes
+    /// them (term-11): where its line can be moved to.
+    pub splits: alloc::vec::Vec<Divider>,
+}
+
+/// A split's line, as a drag or a key moves it (term-11).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Divider {
+    /// The split's number: in order, each before its halves' splits.
+    pub split: usize,
+    pub below: bool,
+    /// The part the split shares out.
+    pub area: gfx::Rect,
+    /// The line: one pixel thick, as `lines`.
+    pub line: gfx::Rect,
+    /// The first half's least and most size along the split, in pixels,
+    /// so that every pane on both sides keeps its least size. `least >
+    /// most` when the part is too small for both: the line does not move.
+    pub least: u32,
+    pub most: u32,
+}
+
+impl Divider {
+    /// The share that puts the first half's size at `size` pixels (kept
+    /// to `least..=most`), and the size that gives: None if the line
+    /// cannot move.
+    pub fn share_for(&self, size: i64) -> Option<(u8, u32)> {
+        if self.least > self.most {
+            return None;
+        }
+        let length = i64::from(if self.below { self.area.height } else { self.area.width }).max(1);
+        let size = size.clamp(i64::from(self.least), i64::from(self.most));
+        // Rounded to the nearest per cent, then the size that share gives
+        // brought back into range (the rounding may cross a limit).
+        let share = ((size * 100 + length / 2) / length).clamp(i64::from(SHARE_MIN), i64::from(SHARE_MAX)) as u8;
+        Some((share, split_at(length as u32, share, self.least, self.most)))
+    }
+
+    /// The first half's size now, in pixels.
+    pub fn size(&self) -> u32 {
+        if self.below { (self.line.y - self.area.y) as u32 } else { (self.line.x - self.area.x) as u32 }
+    }
+
+    /// Whether (`x`, `y`) is within `grab` pixels of the line.
+    pub fn near(&self, x: i32, y: i32, grab: i32) -> bool {
+        let l = self.line;
+        if self.below {
+            x >= l.x && x < l.x + l.width as i32 && (y - l.y).abs() <= grab
+        } else {
+            y >= l.y && y < l.y + l.height as i32 && (x - l.x).abs() <= grab
+        }
+    }
+}
+
+/// The first half's size of a part `length` pixels long, split at
+/// `share` per cent, kept to `least..=most` when that range is not empty.
+fn split_at(length: u32, share: u8, least: u32, most: u32) -> u32 {
+    // Rounded, as `share_for` rounds: a size made a share and back is
+    // within half a per cent of where it was.
+    let size = ((u64::from(length) * u64::from(share) + 50) / 100) as u32;
+    if least > most { size } else { size.clamp(least, most) }
 }
 
 impl Node {
@@ -295,7 +373,7 @@ impl Node {
     pub fn split(&mut self, pane: usize, new: usize, below: bool) -> bool {
         match self {
             Node::Pane(p) if *p == pane => {
-                *self = Node::Split { below, first: alloc::boxed::Box::new(Node::Pane(pane)), second: alloc::boxed::Box::new(Node::Pane(new)) };
+                *self = Node::Split { below, share: SHARE_EVEN, first: alloc::boxed::Box::new(Node::Pane(pane)), second: alloc::boxed::Box::new(Node::Pane(new)) };
                 true
             }
             Node::Pane(_) => false,
@@ -310,8 +388,8 @@ impl Node {
         let kept = match self {
             Node::Pane(p) if p == pane => return None,
             Node::Pane(p) => Node::Pane(p),
-            Node::Split { below, first, second } => match ((*first).without_inner(pane), (*second).without_inner(pane)) {
-                (Some(a), Some(b)) => Node::Split { below, first: alloc::boxed::Box::new(a), second: alloc::boxed::Box::new(b) },
+            Node::Split { below, share, first, second } => match ((*first).without_inner(pane), (*second).without_inner(pane)) {
+                (Some(a), Some(b)) => Node::Split { below, share, first: alloc::boxed::Box::new(a), second: alloc::boxed::Box::new(b) },
                 (Some(one), None) | (None, Some(one)) => one,
                 (None, None) => return None,
             },
@@ -323,8 +401,8 @@ impl Node {
         match self {
             Node::Pane(p) if p == pane => None,
             Node::Pane(p) => Some(Node::Pane(p)),
-            Node::Split { below, first, second } => match ((*first).without_inner(pane), (*second).without_inner(pane)) {
-                (Some(a), Some(b)) => Some(Node::Split { below, first: alloc::boxed::Box::new(a), second: alloc::boxed::Box::new(b) }),
+            Node::Split { below, share, first, second } => match ((*first).without_inner(pane), (*second).without_inner(pane)) {
+                (Some(a), Some(b)) => Some(Node::Split { below, share, first: alloc::boxed::Box::new(a), second: alloc::boxed::Box::new(b) }),
                 (Some(one), None) | (None, Some(one)) => Some(one),
                 (None, None) => None,
             },
@@ -336,8 +414,8 @@ impl Node {
     pub fn only_below(self, count: usize) -> Option<Node> {
         match self {
             Node::Pane(p) => (p < count).then_some(Node::Pane(p)),
-            Node::Split { below, first, second } => match (first.only_below(count), second.only_below(count)) {
-                (Some(a), Some(b)) => Some(Node::Split { below, first: alloc::boxed::Box::new(a), second: alloc::boxed::Box::new(b) }),
+            Node::Split { below, share, first, second } => match (first.only_below(count), second.only_below(count)) {
+                (Some(a), Some(b)) => Some(Node::Split { below, share, first: alloc::boxed::Box::new(a), second: alloc::boxed::Box::new(b) }),
                 (Some(one), None) | (None, Some(one)) => Some(one),
                 (None, None) => None,
             },
@@ -348,29 +426,109 @@ impl Node {
     pub fn renumbered(self, removed: usize) -> Node {
         match self {
             Node::Pane(p) => Node::Pane(if p > removed { p - 1 } else { p }),
-            Node::Split { below, first, second } => {
-                Node::Split { below, first: alloc::boxed::Box::new(first.renumbered(removed)), second: alloc::boxed::Box::new(second.renumbered(removed)) }
+            Node::Split { below, share, first, second } => {
+                Node::Split { below, share, first: alloc::boxed::Box::new(first.renumbered(removed)), second: alloc::boxed::Box::new(second.renumbered(removed)) }
             }
         }
     }
 
-    /// Each pane's part of `area`: a split's halves each half of it (the
-    /// second takes what rounding leaves over).
-    fn place(&self, area: gfx::Rect, panes: &mut alloc::vec::Vec<(usize, gfx::Rect)>, lines: &mut alloc::vec::Vec<gfx::Rect>) {
+    /// The least size of this part, in pixels, when each pane is to keep
+    /// `least` (term-11): panes beside each other add their widths, ones
+    /// below each other their heights.
+    fn least(&self, least: (u32, u32)) -> (u32, u32) {
         match self {
-            Node::Pane(p) => panes.push((*p, area)),
-            Node::Split { below: false, first, second } => {
-                let half = area.width / 2;
-                first.place(gfx::Rect::new(area.x, area.y, half, area.height), panes, lines);
-                second.place(gfx::Rect::new(area.x + half as i32, area.y, area.width - half, area.height), panes, lines);
-                lines.push(gfx::Rect::new(area.x + half as i32, area.y, 1, area.height));
+            Node::Pane(_) => least,
+            Node::Split { below, first, second, .. } => {
+                let (a, b) = (first.least(least), second.least(least));
+                if *below { (a.0.max(b.0), a.1 + b.1) } else { (a.0 + b.0, a.1.max(b.1)) }
             }
-            Node::Split { below: true, first, second } => {
-                let half = area.height / 2;
-                first.place(gfx::Rect::new(area.x, area.y, area.width, half), panes, lines);
-                second.place(gfx::Rect::new(area.x, area.y + half as i32, area.width, area.height - half), panes, lines);
-                lines.push(gfx::Rect::new(area.x, area.y + half as i32, area.width, 1));
+        }
+    }
+
+    /// Each pane's part of `area`: a split's first half its share of it,
+    /// kept so that every pane on both sides has `least` where the part
+    /// is big enough (the second takes what is left over). `next` numbers
+    /// the splits, each before its halves'.
+    fn place(&self, area: gfx::Rect, least: (u32, u32), next: &mut usize, arranged: &mut Arranged) {
+        match self {
+            Node::Pane(p) => arranged.panes.push((*p, area)),
+            Node::Split { below, share, first, second } => {
+                let split = *next;
+                *next += 1;
+                let (a, b) = (first.least(least), second.least(least));
+                let (length, a, b) = if *below { (area.height, a.1, b.1) } else { (area.width, a.0, b.0) };
+                let (low, high) = (a, length.saturating_sub(b));
+                let size = split_at(length, *share, low, high);
+                let (one, two, line) = if *below {
+                    let y = area.y + size as i32;
+                    (gfx::Rect::new(area.x, area.y, area.width, size), gfx::Rect::new(area.x, y, area.width, area.height - size), gfx::Rect::new(area.x, y, area.width, 1))
+                } else {
+                    let x = area.x + size as i32;
+                    (gfx::Rect::new(area.x, area.y, size, area.height), gfx::Rect::new(x, area.y, area.width - size, area.height), gfx::Rect::new(x, area.y, 1, area.height))
+                };
+                arranged.splits.push(Divider { split, below: *below, area, line, least: low, most: high });
+                first.place(one, least, next, arranged);
+                second.place(two, least, next, arranged);
+                arranged.lines.push(line);
             }
+        }
+    }
+
+    /// Split number `split` (as `Arranged::splits` numbers them) given
+    /// `share`. False if there is no such split.
+    pub fn set_share(&mut self, split: usize, share: u8) -> bool {
+        self.set_share_at(&mut 0, split, share.clamp(SHARE_MIN, SHARE_MAX))
+    }
+
+    fn set_share_at(&mut self, next: &mut usize, split: usize, to: u8) -> bool {
+        match self {
+            Node::Pane(_) => false,
+            Node::Split { share, first, second, .. } => {
+                if *next == split {
+                    *share = to;
+                    return true;
+                }
+                *next += 1;
+                first.set_share_at(next, split, to) || second.set_share_at(next, split, to)
+            }
+        }
+    }
+
+    /// The split whose line Alt+Shift and an arrow moves for `pane`
+    /// (term-11): the innermost one holding it whose halves are beside
+    /// each other (`below` false) or one below the other - the line
+    /// nearest to the pane that way. None if there is none.
+    pub fn split_of(&self, pane: usize, below: bool) -> Option<usize> {
+        self.split_of_at(&mut 0, pane, below)
+    }
+
+    fn split_of_at(&self, next: &mut usize, pane: usize, below: bool) -> Option<usize> {
+        match self {
+            Node::Pane(_) => None,
+            Node::Split { below: kind, first, second, .. } => {
+                let here = *next;
+                *next += 1;
+                let inner = if first.contains(pane) {
+                    first.split_of_at(next, pane, below)
+                } else {
+                    // The first half's splits counted before the second's.
+                    *next += first.splits();
+                    if !second.contains(pane) {
+                        *next += second.splits();
+                        return None;
+                    }
+                    second.split_of_at(next, pane, below)
+                };
+                inner.or((*kind == below).then_some(here))
+            }
+        }
+    }
+
+    /// How many splits this part holds.
+    fn splits(&self) -> usize {
+        match self {
+            Node::Pane(_) => 0,
+            Node::Split { first, second, .. } => 1 + first.splits() + second.splits(),
         }
     }
 
@@ -383,8 +541,17 @@ impl Node {
                 out.push(b'P');
                 out.push(*p as u8);
             }
-            Node::Split { below, first, second } => {
+            // An even split as it always was (`B`, `U`); a moved one in
+            // lower case with its share after it (term-11), so that a
+            // shape kept before term-11 still reads.
+            Node::Split { below, share, first, second } if *share == SHARE_EVEN => {
                 out.push(if *below { b'U' } else { b'B' });
+                first.encode(out);
+                second.encode(out);
+            }
+            Node::Split { below, share, first, second } => {
+                out.push(if *below { b'u' } else { b'b' });
+                out.push(*share);
                 first.encode(out);
                 second.encode(out);
             }
@@ -403,10 +570,18 @@ impl Node {
         }
         match *bytes.first()? {
             b'P' => Some((Node::Pane(*bytes.get(1)? as usize), 2)),
-            kind @ (b'B' | b'U') => {
-                let (first, a) = Node::decode_at(&bytes[1..], depth + 1)?;
-                let (second, b) = Node::decode_at(&bytes[1 + a..], depth + 1)?;
-                Some((Node::Split { below: kind == b'U', first: alloc::boxed::Box::new(first), second: alloc::boxed::Box::new(second) }, 1 + a + b))
+            kind @ (b'B' | b'U' | b'b' | b'u') => {
+                let (share, head) = match kind {
+                    b'b' | b'u' => (*bytes.get(1)?, 2),
+                    _ => (SHARE_EVEN, 1),
+                };
+                if !(SHARE_MIN..=SHARE_MAX).contains(&share) {
+                    return None;
+                }
+                let (first, a) = Node::decode_at(&bytes[head..], depth + 1)?;
+                let (second, b) = Node::decode_at(&bytes[head + a..], depth + 1)?;
+                let below = kind.eq_ignore_ascii_case(&b'U');
+                Some((Node::Split { below, share, first: alloc::boxed::Box::new(first), second: alloc::boxed::Box::new(second) }, head + a + b))
             }
             _ => None,
         }
@@ -422,10 +597,11 @@ pub fn arrange(place: &Place, tabs: usize, tab: &Node) -> Arranged {
     let (width, height) = (place.content_width, place.content_height);
     let bar = (tabs > 1).then(|| gfx::Rect::new(0, 0, width, (place.cell_height + place.pad) as u32));
     let top = bar.map_or(0, |bar| bar.height);
-    let mut panes = alloc::vec::Vec::new();
-    let mut lines = alloc::vec::Vec::new();
-    tab.place(gfx::Rect::new(0, top as i32, width, height.saturating_sub(top)), &mut panes, &mut lines);
-    Arranged { bar, panes, lines }
+    let mut arranged = Arranged { bar, panes: alloc::vec::Vec::new(), lines: alloc::vec::Vec::new(), splits: alloc::vec::Vec::new() };
+    // A pane's least: its cells and the pad round them (`pane`).
+    let least = ((PANE_COLUMNS_MIN * place.cell_width + 2 * place.pad) as u32, (PANE_ROWS_MIN * place.cell_height + 2 * place.pad) as u32);
+    tab.place(gfx::Rect::new(0, top as i32, width, height.saturating_sub(top)), least, &mut 0, &mut arranged);
+    arranged
 }
 
 /// `place`'s cells in a pane of `width` x `height` pixels (K271): its
@@ -547,7 +723,7 @@ mod tests {
         // Closing the top right: the bottom right takes its place, and is
         // numbered one less.
         let tab = tab.without(1).unwrap();
-        assert_eq!(tab, Node::Split { below: false, first: alloc::boxed::Box::new(Node::Pane(0)), second: alloc::boxed::Box::new(Node::Pane(1)) });
+        assert_eq!(tab, Node::Split { below: false, share: SHARE_EVEN, first: alloc::boxed::Box::new(Node::Pane(0)), second: alloc::boxed::Box::new(Node::Pane(1)) });
         assert_eq!(tab.clone().without(0), Some(Node::Pane(0)), "the other half, renumbered");
         assert_eq!(Node::Pane(3).without(3), None);
         assert_eq!(Node::Pane(3).without(1), Some(Node::Pane(2)));
@@ -575,7 +751,7 @@ mod tests {
         tab.split(0, 1, false);
         tab.split(1, 2, true);
         assert_eq!(tab.clone().only_below(3), Some(tab.clone()));
-        assert_eq!(tab.clone().only_below(2), Some(Node::Split { below: false, first: alloc::boxed::Box::new(Node::Pane(0)), second: alloc::boxed::Box::new(Node::Pane(1)) }));
+        assert_eq!(tab.clone().only_below(2), Some(Node::Split { below: false, share: SHARE_EVEN, first: alloc::boxed::Box::new(Node::Pane(0)), second: alloc::boxed::Box::new(Node::Pane(1)) }));
         assert_eq!(Node::Pane(3).only_below(3), None);
     }
 
@@ -613,6 +789,85 @@ mod tests {
         let half = pane(&place, 492, 606, 320, 120);
         assert_eq!((half.columns, half.rows), ((492 - 12) / 12, (606 - 12) / 20));
         assert_eq!(pane(&place, 1, 1, 320, 120).columns, 1);
+    }
+
+    #[test]
+    fn a_splits_line_moves_and_every_pane_keeps_its_least() {
+        // Cells 12 x 20 with a pad of 6: a pane's least is 8 columns and
+        // 2 rows with its pad, 108 x 52 pixels.
+        let place = place_on(1024, 768).unwrap();
+        let (least_w, least_h) = ((PANE_COLUMNS_MIN * 12 + 12) as u32, (PANE_ROWS_MIN * 20 + 12) as u32);
+        // 0 | (1 above 2): split 0 beside, split 1 below.
+        let mut tab = Node::Pane(0);
+        tab.split(0, 1, false);
+        tab.split(1, 2, true);
+        assert_eq!(tab.split_of(0, false), Some(0));
+        assert_eq!(tab.split_of(2, false), Some(0), "pane 2's only line across is the outer one");
+        assert_eq!(tab.split_of(2, true), Some(1));
+        assert_eq!(tab.split_of(0, true), None, "pane 0 has no line above or below it");
+        assert_eq!(tab.split_of(7, false), None);
+        let arranged = arrange(&place, 1, &tab);
+        assert_eq!(arranged.splits.len(), 2);
+        let outer = arranged.splits[0];
+        assert_eq!((outer.split, outer.below, outer.size(), outer.least, outer.most), (0, false, 492, least_w, 984 - least_w));
+        // A share a quarter of the way: the first half a quarter wide.
+        assert!(tab.set_share(0, 25));
+        assert_eq!(arrange(&place, 1, &tab).panes[0].1.width, 246);
+        // Moved too far either way, by a drag: kept to the least, never 0.
+        let (share, size) = outer.share_for(-500).unwrap();
+        assert_eq!(size, least_w);
+        assert!(tab.set_share(0, share));
+        let arranged = arrange(&place, 1, &tab);
+        assert!(arranged.panes.iter().all(|(_, r)| r.width >= least_w && r.height >= least_h), "{:?}", arranged.panes);
+        assert_eq!(pane(&place, arranged.panes[0].1.width, arranged.panes[0].1.height, 320, 120).columns, PANE_COLUMNS_MIN);
+        let (share, size) = outer.share_for(5000).unwrap();
+        assert!(size <= 984 - least_w && size + 984 / 100 >= 984 - least_w, "{size}: as far as a whole per cent goes");
+        assert!(tab.set_share(0, share));
+        let arranged = arrange(&place, 1, &tab);
+        assert_eq!(arranged.panes[0].1.width, size, "the size it said");
+        assert!(arranged.panes.iter().all(|(_, r)| r.width >= least_w), "{:?}", arranged.panes);
+        assert_eq!(arranged.panes.iter().filter(|(p, _)| *p != 2).map(|(_, r)| r.width).sum::<u32>(), 984, "nothing lost");
+        // A share stored past the least (as a crash's kept shape, or a
+        // window made smaller since) is still kept to it by `arrange`.
+        assert!(tab.set_share(1, SHARE_MAX));
+        let arranged = arrange(&place, 1, &tab);
+        assert_eq!(arranged.panes[2].1.height, least_h, "the lower half keeps two rows");
+        // Nested beside: the outer line keeps room for both inner panes.
+        let mut row = Node::Pane(0);
+        row.split(0, 1, false);
+        row.split(1, 2, false);
+        assert_eq!(arrange(&place, 1, &row).splits[0].most, 984 - 2 * least_w);
+        // A part too small for both halves: the line does not move.
+        let tiny = Place { content_width: 150, ..place };
+        let d = arrange(&tiny, 1, &row).splits[0];
+        assert!(d.least > d.most);
+        assert_eq!(d.share_for(10), None);
+        assert!(!tab.set_share(9, 30), "no such split");
+    }
+
+    #[test]
+    fn a_moved_split_is_kept_as_bytes_and_an_even_one_as_before() {
+        let mut tab = Node::Pane(1);
+        tab.split(1, 2, true);
+        tab.split(2, 3, false);
+        tab.set_share(1, 30);
+        let mut bytes = alloc::vec::Vec::new();
+        tab.encode(&mut bytes);
+        assert_eq!(bytes, b"UP\x01b\x1eP\x02P\x03");
+        assert_eq!(Node::decode(&bytes), Some(tab));
+        assert_eq!(Node::decode(b"b\x00P\x01P\x02"), None, "a share of 0");
+        assert_eq!(Node::decode(b"u\x64P\x01P\x02"), None, "a share of 100");
+        assert_eq!(Node::decode(b"bP\x01P\x02"), None, "no share");
+    }
+
+    #[test]
+    fn a_line_is_grabbed_near_it() {
+        let place = place_on(1024, 768).unwrap();
+        let mut tab = Node::Pane(0);
+        tab.split(0, 1, false);
+        let d = arrange(&place, 1, &tab).splits[0];
+        assert!(d.near(492, 100, 4) && d.near(488, 100, 4) && d.near(496, 0, 4));
+        assert!(!d.near(487, 100, 4) && !d.near(492, 632, 4));
     }
 
     #[test]

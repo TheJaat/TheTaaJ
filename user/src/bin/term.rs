@@ -1267,6 +1267,8 @@ struct Pointer {
     word: bool,
     /// The press is the program's (mouse reports, K273), not a selection.
     reported: bool,
+    /// The press took a split's line (term-11): the drag moves it.
+    divider: Option<gui::terminal::Divider>,
 }
 
 /// Two clicks this close in time (ticks, 10 ms each) on one cell are a
@@ -1605,6 +1607,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             }
                         }
                         let ctrl_shift = gui::protocol::CONTROL | gui::protocol::SHIFT;
+                        let alt_shift = gui::protocol::ALT | gui::protocol::SHIFT;
                         let only = |held: u8, bits: u8| held & (gui::protocol::CONTROL | gui::protocol::SHIFT | gui::protocol::ALT) == bits;
                         match event {
                             _ if swallowed => {}
@@ -1687,6 +1690,32 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                     focus = p;
                                     repaint = true;
                                     println!("[term] window {}: pane {p} has the keys ({direction:?})", window.id());
+                                }
+                                swallow = true;
+                            }
+                            // Alt+Shift and an arrow (term-11, K271): the
+                            // line nearest the pane with the keys that way
+                            // moved a twentieth of its part (a cell at
+                            // least), as Windows Terminal's keys do. Not
+                            // Ctrl+Alt+Shift: the display's, carrying a
+                            // window to the next desk (display.rs).
+                            Some(Event::KeyCode { code: code @ (KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN), down: true, modifiers: held }) if only(held, alt_shift) => {
+                                let below = matches!(code, KEY_UP | KEY_DOWN);
+                                let arranged = gui::terminal::arrange(&place, tabs.len(), &tabs[current]);
+                                let line = tabs[current].split_of(focus, below).and_then(|split| arranged.splits.iter().find(|d| d.split == split).copied());
+                                if let Some(d) = line {
+                                    let (length, cell) = if below { (d.area.height, place.cell_height) } else { (d.area.width, place.cell_width) };
+                                    let step = (i64::from(length) / 20).max(cell as i64);
+                                    let to = i64::from(d.size()) + if matches!(code, KEY_RIGHT | KEY_DOWN) { step } else { -step };
+                                    match d.share_for(to).filter(|&(_, size)| size != d.size()) {
+                                        Some((share, size)) => {
+                                            tabs[current].set_share(d.split, share);
+                                            relayout(&place, &mut panes, &tabs);
+                                            repaint = true;
+                                            println!("[term] window {}: split {} moved to {size} of {length} pixels ({share}%)", window.id(), d.split);
+                                        }
+                                        None => println!("[term] window {}: split {} at its end: each pane keeps {} columns and {} rows", window.id(), d.split, gui::terminal::PANE_COLUMNS_MIN, gui::terminal::PANE_ROWS_MIN),
+                                    }
                                 }
                                 swallow = true;
                             }
@@ -1824,8 +1853,33 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 // A press: on the tabs' bar, a tab chosen;
                                 // in a pane, the pane given the keys and
                                 // the rest of the drag.
-                                if pointer.buttons == 0 && buttons != 0 {
-                                    let bar = gui::terminal::arrange(&place, tabs.len(), &tabs[current]).bar;
+                                // A press on the line between two panes
+                                // (term-11): the drag moves it. Within a
+                                // pad of it, where no cell is.
+                                let arranged = gui::terminal::arrange(&place, tabs.len(), &tabs[current]);
+                                if pointer.buttons == 0 && buttons & 1 != 0 {
+                                    pointer.divider = arranged.splits.iter().rev().find(|d| d.near(x, y, place.pad.max(1) as i32)).copied();
+                                }
+                                if let Some(divider) = pointer.divider {
+                                    // Kept to every pane's least
+                                    // (`Divider::share_for`); laid out again
+                                    // only when the line moves a pixel.
+                                    let size = i64::from(if divider.below { y - divider.area.y } else { x - divider.area.x });
+                                    let now = arranged.splits.iter().find(|d| d.split == divider.split).map(|d| d.size());
+                                    if let Some((share, _)) = divider.share_for(size).filter(|&(_, moved)| Some(moved) != now) {
+                                        tabs[current].set_share(divider.split, share);
+                                        relayout(&place, &mut panes, &tabs);
+                                        repaint = true;
+                                    }
+                                    if buttons == 0 {
+                                        if let Some(d) = gui::terminal::arrange(&place, tabs.len(), &tabs[current]).splits.iter().find(|d| d.split == divider.split) {
+                                            let length = if d.below { d.area.height } else { d.area.width };
+                                            println!("[term] window {}: split {} dragged to {} of {length} pixels", window.id(), d.split, d.size());
+                                        }
+                                        pointer.divider = None;
+                                    }
+                                } else if pointer.buttons == 0 && buttons != 0 {
+                                    let bar = arranged.bar;
                                     if let Some(bar) = bar.filter(|bar| bar.contains(x, y)) {
                                         let tab = ((x - bar.x).max(0) as usize).saturating_sub(place.pad) / (TAB_CELLS * place.cell_width);
                                         if tab < tabs.len() && tab != current {
