@@ -2,6 +2,9 @@
 
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10. From `main`; stands alone. The cost was found by Track A (MaK-WSL/sched): a kernel console line cost its caller ~0.1 ms under KVM, ~3 ms with lines queued.*
 
+
+> **Author name, to fix at merge (2026-12-10):** this branch's TheKernel commit(s) 98d4cab and 71087c2 carry the author `TheJat`, not `The-Jat` (rule 3). The worktree's fresh submodule clone had no local `user.name`, so it used the global one. The email is the usual one. Not force-pushed: whether to re-author them at merge or to rewrite the branch is the user's decision. All six such commits: 98d4cab, 71087c2 (console-fast-1), a9f8649 (tsc-2), 29709f0 (tsc-3), 42bc319 (k14-prt-1), eef0ad7 (k80-nvme-1).
+
 ## Why
 
 Every `kprintln!` wrote its line to COM1 by polling, with interrupts off: a status read and an `out` per byte. Under KVM each one is an exit to QEMU. Before writing, it also wrote out all queued program output, polled. A kernel line therefore cost its caller its own length in exits, plus everything queued ahead of it.
