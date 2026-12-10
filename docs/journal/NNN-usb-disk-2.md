@@ -26,7 +26,9 @@ TheBootloader:
 - Stage 2 (BIOS):
   - `bios_disk.c`'s `read_disk_start` reads the boot disk's first two sectors (one int 13h call, retried once), only from a disk of 512-byte sectors. A CD's first sectors are the hybrid image's system area, whose MBR describes a stick, not the CD.
   - `longmode.c`'s `FillBootDisk` hands the identity to BootInfo.
-- The UEFI loader (`main.c`): `FindBootDisk`, from the loaded image's device handle's device path. The AArch64 loader (`aarch64.c`) fills no BootInfo of this kind: AArch64's kernel is described by its device tree.
+- The UEFI loaders: `common.h`'s `BootDiskOfImage`, from the loaded image's device handle's device path, used by both.
+  - The PC's (`main.c`, `FindBootDisk`) puts it in BootInfo.
+  - AArch64's (`aarch64.c`) has no BootInfo: its kernel reads a device tree. So, as the coordinator asked (2026-12-10, part 4b), it goes in `/chosen` as `taaj,boot-disk`, 18 bytes: the kind, the length, the 16 bytes of BootInfo's three fields. It is made before ExitBootServices (the firmware is asked for the device path) and written after `taaj,efi-runtime`. Its name joins the strings added, and room for it is in the new tree's capacity.
 - `tests/bootdisk_test.c` (new) in the stage 2 host tests:
   - MBR and GPT disks, zeroes, no 55 AA, a protective MBR without a header;
   - stage 2's read through the simulated BIOS: a stick, a CD (none), a first sector that fails (none);
@@ -58,6 +60,8 @@ TheKernel:
 - `abi`: `BOOT_DISK_SIZE` (18), `BOOT_DISK_MBR`, `BOOT_DISK_GPT`.
 - `kernel64/src/bootinfo.rs`: `boot_disk()`, read past the 136 bytes as `crash_record()` reads its fields, only when `Size` says the loader wrote them; a kind and length that disagree, or zeroes: None. `BootDisk` displays as `MBR signature 0x12345678` (fdisk's number) or `GPT disk` and the GUID's bytes.
 - `kernel64/src/main.rs`: `  boot disk      MBR signature 0x...` in the boot log, and the `bootdisk` message to init, before the devices. The boot channel has no limit (`ipc::boot_channel`).
+  - AArch64: `/chosen`'s `taaj,boot-disk` is read as `taaj,crash-record` and `taaj,efi-runtime` are. `BootDisk::from_bytes` (shared with the PC's checks through `BootDisk::new`) accepts only 18 bytes, a kind and length that agree, an identity that is not all zero, and zeroes after it. It is logged the same way, and `start_init` sends init the same `bootdisk` message.
+  - Host tests: `bootinfo::tests::the_boot_disk_property_is_read_as_the_loader_writes_it` (the bytes, their display, back to bytes, and nine ways of not being one); `devicetree::tests::the_boot_disk_in_chosen_is_read_back` (a /chosen built as the loader writes it, the 18 bytes padded to 20, read back through the tree, and the property after it still found).
 - `scripts/stick-test.sh`: on both the BIOS and the UEFI stick boots, the kernel logs the stick image's own signature (read from the image with `od`), usbstorage was lent it, and the stick was chosen as bearing it.
 
 ## Bugs
@@ -77,7 +81,9 @@ Found while building it: the worktree's `make` was not the LLVM 18 wrapper's (it
 - `cargo test` in `usb`: 41 passed. New: `the_boot_disk_is_read_off_a_stick_as_the_loaders_read_it` and `the_system_stick_is_the_one_bearing_the_boot_disk` (wherever it is; not in, nothing; unreadable, never; a dd copy, ambiguous).
 - `cargo test` in `servicefile`: 11 passed.
 - `cargo check --release --bin usbstorage --bin init` for x86_64 and AArch64: clean.
-- `cargo check` of the kernel: clean. A deliberate type error showed that the check reaches the code.
+- `cargo check` of the kernel for x86_64 and AArch64: clean. A deliberate type error showed that the check reaches the code.
+- The kernel's host tests (`cargo test --lib`): 354 passed, 2 new.
+- `BOOTX64.EFI` and `BOOTAA64.EFI` build with `-Werror`.
 - `bash -n` on `stick-test.sh`.
 
 No boots today: development only, by the coordinator.
@@ -92,3 +98,4 @@ For the next night test, on this branch as pushed, after `crash-rec-2` and `usb-
 2. `make usb64-test`: unchanged from `usb-disk-1`. Its machines boot from a CD, so the boot disk is not known and the identity rule is used.
 3. `make stage2-test`: the boot disk checks with the real ISO.
 4. Every boot test, since BootInfo grew (200 bytes) and init has one more kept page and named handle.
+5. The AArch64 UEFI boots (`aarch64-uefi-test`, `aarch64-menu-test`): unchanged. Their ESP is a FAT file system on the whole virtio disk, with no partition table, so the firmware's path has no hard drive node and no `taaj,boot-disk` is put. Booting AArch64 from a partitioned stick would show it; no test does that yet.
