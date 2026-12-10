@@ -1,6 +1,7 @@
 //! The xHCI driver and enumeration, against `sim`.
 
 mod sim;
+mod serial;
 mod storage;
 
 use crate::descriptor;
