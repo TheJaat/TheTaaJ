@@ -73,7 +73,7 @@ The coordinator asked for two things before shlib-2 links anything:
   - At most 32 images and 32 MiB; past either, the least recently used are closed.
   - In memory only.
   - The asker gets a duplicate of the sealed image's handle; imaged keeps the original.
-- **The libraries' hashes come from the packages** (branch `pkgfs-hash`, merged here). packagefs gives every file in /system the attribute `TAAJ:sha256`: the hash its package was signed with. So imaged never reads or hashes a library to answer the cache. When it does read one, to link it, it checks the bytes against that hash once.
+- **The libraries' hashes come from the packages** (branch `pkgfs-hash`, merged here). packagefs gives every file in /system the attribute `taaj:sha256`: the hash its package was signed with. So imaged never reads or hashes a library to answer the cache. When it does read one, to link it, it checks the bytes against that hash once.
   - The libraries it has checked are kept, up to 8 MiB, so the next program linked with libc.so neither reads it again nor hashes it again.
   - A library whose package gives no hash is linked as before, and no image of it is kept. Without the hash, the question would cost more than linking again (the numbers below).
   - `pkgfs-hash` changes TheJat-WSL's files (`fileserver/src/packages.rs`, `user/src/bin/packages.rs`), as an addition only, asked for in the mailbox.
