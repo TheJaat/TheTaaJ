@@ -1120,9 +1120,16 @@ impl<H: Hba> Disk<H> {
         sector % per == 0 && u64::from(count) % per == 0
     }
 
-    /// A moment's wait, as the HBA's own (between `poll`s).
-    pub fn pause(&mut self) {
-        self.hba.pause();
+    /// Waits until nothing is in flight, giving each command that ends
+    /// to `each` - before `write_unaligned`, so that no queued command
+    /// to the same disk sector can come between its read and its write.
+    pub fn finish_all(&mut self, mut each: impl FnMut(usize, Result<(), Failure>)) {
+        while !self.idle() {
+            match self.poll() {
+                Some((slot, result)) => each(slot, result),
+                None => self.hba.pause(),
+            }
+        }
     }
 
     /// Nothing in flight, and nothing ended that `poll` has not said.

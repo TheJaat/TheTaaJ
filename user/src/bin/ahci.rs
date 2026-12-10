@@ -177,11 +177,16 @@ impl Queued for Sata {
         if write && !self.disk.aligned(sector, count) {
             // A write not on a 4Kn disk's sectors' edges (ahci-4kn-1):
             // read back around it and written whole, start to finish -
-            // so what is in flight ends first, kept for `finished`.
-            while !self.disk.idle() {
-                match self.disk.poll() {
-                    Some((other, result)) => self.keep(other, result),
-                    None => self.disk.pause(),
+            // so what is in flight ends first, kept for `finished`. No
+            // other command starts until it is written: this returns
+            // only then, and the service starts nothing meanwhile - a
+            // queued write to the same disk sector between the read and
+            // the write would be lost.
+            let mut ended = [None; DEPTH_MAX];
+            self.disk.finish_all(|other, result| ended[other] = Some(result));
+            for (other, result) in ended.into_iter().enumerate() {
+                if let Some(result) = result {
+                    self.keep(other, result);
                 }
             }
             let result = self.disk.write_unaligned(slot, sector, count);

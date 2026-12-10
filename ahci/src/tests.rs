@@ -1590,3 +1590,28 @@ fn an_unaligned_write_is_never_queued() {
     let mut disk = start(&sim, false).unwrap();
     disk.begin(1, true, 3, 1);
 }
+
+#[test]
+fn writes_into_one_4kn_sector_one_after_another_lose_nothing() {
+    // The coordinator's check: a read-back-and-write lets nothing in
+    // between. A queued aligned write to the disk's sector 0 ends first
+    // (`finish_all`); then two overlapping writes inside it, each read
+    // back and written whole; every byte is the last one written.
+    let sim = kn_machine(4);
+    let mut disk = start(&sim, false).unwrap();
+    let mut expected = sim.0.borrow().disk.clone();
+    let whole: Vec<u8> = (0..8 * SECTOR).map(|i| (i % 253) as u8).collect();
+    slot_data(&mut disk, 1, whole.len()).copy_from_slice(&whole);
+    expected[..whole.len()].copy_from_slice(&whole);
+    disk.begin(1, true, 0, 8);
+    let mut ended = Vec::new();
+    disk.finish_all(|slot, result| ended.push((slot, result)));
+    assert_eq!(ended, [(1, Ok(()))]);
+    for (sector, count, byte) in [(1u64, 3u32, 0xA5u8), (2, 4, 0x5A)] {
+        let data = vec![byte; count as usize * SECTOR];
+        slot_data(&mut disk, 2, data.len()).copy_from_slice(&data);
+        expected[sector as usize * SECTOR..(sector as usize + count as usize) * SECTOR].copy_from_slice(&data);
+        disk.write_unaligned(2, sector, count).unwrap();
+    }
+    assert!(sim.0.borrow().disk == expected, "every byte the last written");
+}
