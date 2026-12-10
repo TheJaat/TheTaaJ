@@ -51,3 +51,31 @@ Branch `k80-ahci-1`, on `k80-nvme-2`. MaK-WSL/devices, 2026-12-10. TheKernel: th
 ## Bugs
 
 None found: nothing has run at boot yet.
+
+## Testing note
+
+Copied from this entry's "How I checked it" and "Boot tests: for the night" above, so that `docs/testing-notes.md` has it. The user's rule for the day (2026-12-04): develop only, tests at night - no boot of this branch has run yet.
+
+Host tests and builds, done:
+
+- `cd ahci && cargo test`: 29 passed, 2 new:
+  - `a_lent_prd_entry_is_refused_past_its_limits` covers:
+    - exactly 4 MiB, accepted with its count stored as `PRD_MAX - 1`;
+    - 4 MiB + 2, refused;
+    - an odd address, refused;
+    - an even address that is not a page's start, accepted;
+    - an odd count, and a count of zero, both refused;
+    - an address above 4 GiB, accepted with both halves set.
+  - `a_lent_run_is_read_into_and_written_from_and_the_slot_buffer_is_untouched` uses NCQ:
+    - a read lands in the lent run, and the slot's own buffer is untouched;
+    - a write is made from the lent run;
+    - an odd lent address is refused with nothing sent;
+    - the slot's own buffer works again afterwards.
+- `make user64`: built, no warnings.
+- `bash -n` on `iommu-test.sh`.
+
+For the night, on this branch as pushed:
+
+1. `make iommu-ahci64-test` (new): the `[ahci]` line, disk check and files through AHCI and the IOMMU, edu as in `iommu64-test`, and exactly two refusals.
+2. `make iommu64-test`: unchanged from `k80-nvme-2`.
+3. `make ahci64-test`: `[ahci] no IOMMU: ...` once, nothing else changed.
