@@ -51,6 +51,12 @@ A minimise's outline (an 800 x 600 frame into a button): 0.01 ms median, 0.4 to 
 
 ## Bugs
 
+0. **search offered only two of the four keyboard layouts** (found while adding its reduce-motion words).
+   - **Evidence:** `search`'s SETTINGS had "keyboard us" and "keyboard dvorak", but `input::Layout::ALL` has four since desktop-5 (German, French).
+   - **Cause:** search-1 was written from settings' older list.
+   - **Fix:** "keyboard de" and "keyboard fr" added (places 2 and 3 in `Layout::ALL`, as the display's LAYOUT setting reads them).
+   - **Proof:** `make user64` builds it; the places checked against `Layout::ALL` by eye.
+
 1. **A fading window would have been copied solid** (found while writing, before any build).
    - **Evidence:** `compose`'s shortcut copies the top window's content when it covers the whole damaged rectangle. A fading window's own damage is exactly its content, so every frame of the fade would have taken the shortcut and shown it solid from the first frame.
    - **Cause:** desktop-17 kept the shortcut for solid windows only, but a solid window fading in is not solid while it fades.
