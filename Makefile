@@ -732,7 +732,7 @@ $(TFSTOOL_RS) mkdir $(1) bin > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) $(2) > /dev
 endef
 # make-test-disk-from DISK USER_BIN C_BIN [BLOCKS]: the programs are those
 # compiled for one CPU or the other; everything else is the same. The
-# programs go in /bin (J55). 12 MiB, TEST_DISK_BLOCKS: at 4 MiB the boot test's
+# programs go in /bin (J55). 12 MiB (16 MiB since sysinfo-1), TEST_DISK_BLOCKS: at 4 MiB the boot test's
 # session left 9 blocks of 1024 once libc had regex (the test-disk-8m
 # journal entry), and every C program carries libc; at 8 MiB what is put
 # on it took 1931 of 2048 blocks, and after K117 (every program that
@@ -743,7 +743,13 @@ endef
 # (make-http-disk) are HTTP_DISK_BLOCKS - at 2048 they started with 37
 # blocks free, the crash reports and logs a test writes filled them, and
 # fs ended in the middle of a download (the fix-kill64 journal entry).
-TEST_DISK_BLOCKS = 3072
+# 16 MiB since 2026-12-09 (sysinfo-1, agreed with TheJat-WSL in the
+# mailbox): that night's branches add programs to every test disk -
+# sysinfo and lsdev here, volume and temp on others - and 12 MiB had
+# about 260 blocks free once its files were on, near TEST_DISK_MIN_FREE.
+# The ahci, nvme, usb and aarch64-pci tests check the size the drivers
+# read (32768 sectors, 16 MiB) and moved with it.
+TEST_DISK_BLOCKS = 4096
 # The three boot tests' disks (boot64, boot64-uefi, aarch64's: the long
 # session of TEST_KEYS, which writes the most): 16 MiB. At 12 MiB, in the
 # night test of 2026-12-05, main's boot test started with 325 blocks free
@@ -753,7 +759,8 @@ TEST_DISK_BLOCKS = 3072
 # aarch64-std) use it too: they put rusthello (1.1 MiB) on a disk that
 # already holds every program, and with shell-3's the x86 one had too
 # little room left ("put: no free blocks"). The other tests' disks stay
-# 12 MiB: the ahci, nvme, usb and aarch64-pci tests check that size.
+# 16 MiB now, as TEST_DISK_BLOCKS: the ahci, nvme, usb and aarch64-pci
+# tests check that size.
 # EXPECT_DISK's size line is worked out from this.
 BOOT_TEST_DISK_BLOCKS = 4096
 # The disks the loader and kernel are put on as /boot (`put-boot`:
