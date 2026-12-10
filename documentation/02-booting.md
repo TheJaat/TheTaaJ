@@ -1741,6 +1741,30 @@ entry TheTaaJ | \kernel\kernel.elf | selftest=quick
 
 `make boot-timeline` measures where a boot's time goes (`tools/boot-timeline.py`): the loader, the kernel's first line, the last self-test, `boot done`, the desktop's first frame, init's services and the shell, BIOS and UEFI, three boots each, and a UEFI boot with `selftest=quick`.
 
+**Each service on the timeline, as a chart (`boot-8`, K259 step 1).** The milestones say when init had started everything, not how long each service took. So init now stamps each launch: one read of the system's clock (`taaj::monotonic_ns`) as the first thing `launch` does, and one at the end. After its `[init] started: ...; supervising` line it prints them all in one more line:
+
+```
+[init] start times, ms since boot: registry@760.0 fs@790.5 logd@830.0 shell@850.0 end@950.0
+```
+
+A launch's length is the gap to the next stamp: the process made, and the service's first answer where init waits for one. That clock starts with the kernel, so `boot-timeline.py` puts it on QEMU's time at the kernel's first line, `Hello from TheTaaJ!`. `--chart` then draws the boot as `systemd-analyze plot` does, a row each:
+
+```
+the boot as a chart (start and length in s; init's launches by its own clock):
+  firmware and loader            0.000   0.950  ########################
+  kernel                         0.950   0.700                          ##################
+  init starts registry           1.710   0.030                                              #
+  init starts fs                 1.740   0.040                                               #
+  ...
+  shell                          2.300   0.000                                                              |
+```
+
+- `--svg FILE` draws the same chart as a picture.
+- `--save FILE` keeps a boot's stamped lines, and `--log FILE` charts them again later without booting.
+- `--self-test` checks the reading of init's line and the chart on a made-up boot, with no QEMU. `tools/ready-check.py` runs it, so a change to init's line shows up the same day.
+
+(The numbers above are the self-test's made-up boot, not a measurement.)
+
 **On AArch64** (entry 294), the kernel gets no `TaajBootInfo`, only a **device tree**: a data structure describing the hardware, which every AArch64 kernel reads. A command line goes where every AArch64 kernel looks for one, the tree's `/chosen` node, property `bootargs`. The AArch64 loader uses the same `menu.h`:
 
 `bootloader/src/boot/uefi/aarch64.c:1-22`
