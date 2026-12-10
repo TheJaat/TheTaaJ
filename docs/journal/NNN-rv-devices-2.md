@@ -44,10 +44,14 @@ RISC-V is only on this stack, so the merge was done ahead of time on branch `rv-
 - **RISC-V's `enter_user`:** takes `step` and asserts that it is false.
 - **stepee:** has a RISC-V `_start` that only exits with 0.
 - **The two conflicts in TheKernel:**
-  - `abi`'s `SPAWN_HANDLES_MAX` (16, from main) kept, next to `SPAWN_STOPPED`;
+  - `abi`'s `SPAWN_HANDLES_MAX` kept at this branch's 16, next to `SPAWN_STOPPED`. (Corrected after the push: the 16 is not main's, which still has 8. It comes from desktop-3, TheKernel 1a88c67, which this stack carries; see "This stack's base" below.)
   - `selftest.rs`'s exports: `debugger` added to them, and `disk` kept for AArch64 and RISC-V.
 - **The conflict in TheTaaJ:** who-does-what gets this branch's table plus the three debug rows.
 - **All three kernels were built on it.**
+
+**This stack's base:** the RISC-V stack (`rv-devices-1`, `rv-devices-2`, `rv-devices-2-debug`) is built on `hardfloat-1`, because RISC-V programs are hard-float (lp64d). In TheKernel, `hardfloat-1` is 45 commits over main. Among them are desktop-3's (`SPAWN_HANDLES_MAX` 16), the other desktop branches, gl, browse, ime and desktop-6's MONITORS merges.
+- So this stack merges only after `hardfloat-1` and what it carries.
+- The three debug branches are not affected: `git merge-base --is-ancestor 1a88c67` says none of them contains desktop-3. Each is main plus its own commits (1, 2 and 4 commits over f077e10).
 
 **How to merge:** merge `rv-devices-2-debug` in place of `rv-devices-2`, after the three debug branches, or after either side reaches main first. What is left is the merge itself, with no hand edits.
 
