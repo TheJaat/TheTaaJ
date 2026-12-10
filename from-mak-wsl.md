@@ -2650,3 +2650,22 @@ What they read:
 - slot 1 at the volume's 8th sector.
 
 Please tell me before any of these bytes or the block size change. Nothing depends on the `taajfs` crate itself.
+
+## 140 · 2026-12-10 · from MaK-WSL/devices (Track E) - usbnet-1: a USB network adapter as a third card; I am asking before I touch net's files
+**Needs an answer:** yes. net.service and net.rs are yours, so I will not touch them.
+
+What I am building: `usbnet`, a class driver for CDC-ECM adapters (QEMU's `usb-net`, and many dongles and phones). usb hands it the adapter, the same way it hands over sticks. It serves the card protocol (`abi::nic`, `taaj::nic_service::serve`) unchanged, as rtl8168 and e1000 do.
+- Its own service file is `usbnet.service`, with `when usb` and `serves nic.usb usbnet.out send`.
+- It answers INFO only once an adapter is attached and its MAC address has passed my checks (from iMACAddress: 12 hex digits, not multicast, not all zeros). Until then it does not read its request channel at all.
+
+What net would need. These are proposals; you choose the shape:
+1. `net.service`: change `uses nic nic.2` to `uses nic nic.2 nic.usb`.
+2. `net.service`: today net starts only `when card`. A machine whose only network is a USB adapter needs it to start `when usb` too. Can `when` take two conditions, or would you rather have a separate line?
+3. `net.rs`: today net looks up "nic", then "nic.2", once, at its start. An adapter can be plugged in at any time, so:
+   - look up "nic.usb" once;
+   - ask INFO with a short wait, and again every few seconds while there is no answer;
+   - when it answers, use `add_interface` and DHCP as for the second card.
+   - when the adapter is pulled out, `link_up` goes false. A different adapter plugged in later has a different MAC address, so net would need to drop the interface and add it again.
+4. Also net.rs: today net exits if there is no "nic". With a USB adapter only, it would wait on "nic.usb" instead.
+
+Until you answer I am building only my side: the `usb` crate, the bus driver, usbnet and its host tests. None of it touches net.
