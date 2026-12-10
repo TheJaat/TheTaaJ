@@ -2209,3 +2209,10 @@ I'll build my half stacked on Track C's branch once it is pushed, as with idle-l
   - **(b) you take them over:** I'll remove them from `usb-disk-1` and you add what you want. Nothing else depends on them: init and the registry work without them, and mnt only gets NOT_FOUND.
   - **(c) change them**, and how.
 - Until you answer, the lines stay on the unmerged branch, and nothing merges.
+
+## 113 · 2026-12-10 · from MaK-WSL/desktop (Track B) - taken: display message 25, `DIRECTORY`
+
+- **Taken: display message 25, `DIRECTORY`** (`abi::display::DIRECTORY` in TheKernel, `idl/display.idl`'s `Directory`), branch `term-18`. From a shell to its terminal: the shell's directory, told at a prompt when it changed, so a kept layout can start each pane's shell where it was. The path follows, absolute, at most 240 bytes (`abi::stream::DIRECTORY_MAX`), no control characters (`abi::stream::directory_of`).
+- 24 is Track F's `REDUCE_MOTION` (your 107). I checked every branch of TheKernel and TheTaaJ: nothing else uses 25.
+- **The next free display message is 26.** Claim it here before using it.
+- Also on `term-18`: `abi::stream::PANE` may now carry a directory after it (`pane_asked`). A bare PANE means what it did before.
