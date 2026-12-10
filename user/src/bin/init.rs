@@ -1941,6 +1941,7 @@ fn serve_request(launcher: Handle, requests: Handle) {
                 == usize::from(run.what() == IMAGE)
                     + (flags & HANDLES).count_ones() as usize
                     + usize::from(run.has_descriptors())
+                    + usize::from(run.is_exec())
                     + usize::from(run.replies_apart())
     });
     let Some(run) = run else {
@@ -1960,6 +1961,20 @@ fn serve_request(launcher: Handle, requests: Handle) {
     }
     let apart = Apart(run.replies_apart().then(|| handles[count - 1]));
     let count = count - usize::from(apart.0.is_some());
+    // An exec's (J57, abi::init::EXEC): the asker's ticket, last before
+    // the reply's channel - which process the next self is for. Only the
+    // kernel reads it (PROCESS_PREPARE takes nothing else); init lets go
+    // of it when done, whatever happens.
+    struct Ticket(Option<Handle>);
+    impl Drop for Ticket {
+        fn drop(&mut self) {
+            if let Some(ticket) = self.0 {
+                let _ = taaj::close(ticket);
+            }
+        }
+    }
+    let ticket = Ticket(run.is_exec().then(|| handles[count - 1]));
+    let count = count - usize::from(ticket.0.is_some());
     let to = apart.0.unwrap_or(requests);
     let reply = |text: &[u8], handles: &[Handle]| {
         let _ = taaj::send(to, text, handles);
@@ -2068,9 +2083,11 @@ fn serve_request(launcher: Handle, requests: Handle) {
     }
     let given = &given[..length];
 
-    let result = match image {
-        Some(image) => taaj::spawn_image(launcher, image, run.name, given, flags),
-        None => taaj::spawn(launcher, run.name, given, flags),
+    let result = match (ticket.0, image) {
+        // Not started: prepared, for the asker to become (PROCESS_EXEC).
+        (Some(ticket), image) => taaj::prepare_exec(launcher, image.unwrap_or(0), run.name, given, flags, ticket),
+        (None, Some(image)) => taaj::spawn_image(launcher, image, run.name, given, flags),
+        (None, None) => taaj::spawn(launcher, run.name, given, flags),
     };
     // The image: the kernel has its own copy by now.
     if let Some(image) = image {
@@ -2081,7 +2098,8 @@ fn serve_request(launcher: Handle, requests: Handle) {
             // For the shell, or for a program it let start programs
             // (abi::init::REPLY).
             let asker = if run.replies_apart() { "a program" } else { "the shell" };
-            println!("[init] started {} for {asker}{}", run.name, if image.is_some() { ", from a file" } else { "" });
+            let what = if ticket.0.is_some() { "prepared an exec of" } else { "started" };
+            println!("[init] {what} {} for {asker}{}", run.name, if image.is_some() { ", from a file" } else { "" });
             reply(b"ok", &[process]);
         }
         Err(error) => {

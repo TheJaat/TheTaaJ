@@ -763,6 +763,40 @@ pub fn spawn_image(
     abi::decode(syscall(call::PROCESS_SPAWN_IMAGE, launcher, image, request.as_ptr() as u64))
 }
 
+/// This process's ticket for an exec (J57, PROCESS_PREPARE with no
+/// arguments): a handle that names it to init, sent with its request.
+pub fn exec_ticket() -> Result<Handle, Error> {
+    abi::decode(syscall(call::PROCESS_PREPARE, 0, 0, 0))
+}
+
+/// init's half of an exec (J57): prepares the next self of the process
+/// `ticket` names, from `image` (0: the built-in program `name`), as
+/// `spawn_image` starts a program - `handles` leave, the image and the
+/// ticket stay. A handle to the prepared process, for the asker.
+pub fn prepare_exec(launcher: Handle, image: Handle, name: &str, handles: &[(Handle, u32)], argument: u64, ticket: Handle) -> Result<Handle, Error> {
+    let mut pairs = [0u64; 2 * abi::SPAWN_HANDLES_MAX as usize];
+    if handles.len() > abi::SPAWN_HANDLES_MAX as usize {
+        return Err(Error::InvalidArgument);
+    }
+    for (n, &(handle, rights)) in handles.iter().enumerate() {
+        pairs[2 * n] = handle;
+        pairs[2 * n + 1] = u64::from(rights);
+    }
+    let request: [u64; abi::EXEC_REQUEST_WORDS] =
+        [name.as_ptr() as u64, name.len() as u64, pairs.as_ptr() as u64, handles.len() as u64, argument, ticket];
+    abi::decode(syscall(call::PROCESS_PREPARE, launcher, image, request.as_ptr() as u64))
+}
+
+/// Becomes the prepared process (J57, PROCESS_EXEC): returns only if
+/// refused, the prepared process given up - `prepared` is gone either
+/// way. `blocked` is the signal mask the new program starts with.
+pub fn process_exec(prepared: Handle, blocked: u64) -> Error {
+    match abi::decode(syscall(call::PROCESS_EXEC, prepared, blocked, 0)) {
+        Ok(_) => Error::InvalidArgument, // never: success does not return
+        Err(error) => error,
+    }
+}
+
 /// Waits until any of `handles` is ready (a channel to receive from, a
 /// process that ended, a pending interrupt); returns its index.
 pub fn object_wait(handles: &[Handle]) -> Result<usize, Error> {
