@@ -42,7 +42,7 @@ Bold and italic text (SGR 1 and 3, K269) was the regular face drawn twice or sla
    - Fix: the tatweel is looked up in the face the letter was drawn in (`self.font(n)`).
    - Proof: by reading; Arabic in bold has no host test yet.
 
-Seen, not mine (`libc/src/sh.rs`, TheJat-WSL's): sh-1's `printf` makes a character of each octal escape (`\303` gives U+00C3), where POSIX makes a byte. So `printf "\303\251"` prints `Ã©`, not `é`. The languages test's new step works either way and says so. Told to the coordinator.
+Seen, not mine (`libc/src/sh.rs`, TheJat-WSL's): sh-1's `printf` makes a character of each octal escape (`\303` gives U+00C3), where POSIX makes a byte. So `printf "\303\251"` prints `Ã©`, not `é`. The languages test's new step works either way and says so. Told to TheJat-WSL in mailbox 89.
 
 ## How I checked it
 
