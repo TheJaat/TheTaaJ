@@ -18,9 +18,16 @@
   - Only keyd's end, `keyring.hibernate.in`, is a named handle a service file can grant.
   - The sending end has no name: no service file can ask for it, and the registry never has it. Init alone holds it; `hibernate-key-1` hands a copy to the one `hibernate` run init starts.
 
+## TheJat-WSL's review (mailbox 25): yes, and one addition
+
+- **The only derivation from the master key.** `hibernate_key`'s doc comment now says it must remain the only `derive` from the master key. The master key also seals the kept keys, and a second derivation could collide with this one's info. A future one needs a Kind of its own, or a fixed prefix the label can't begin with.
+  - That derivation is now a private helper, `derive_from_master`, called once.
+  - A test (`the_hibernate_key_is_the_only_key_derived_from_the_master_key`) counts, in the crate's code without comments: one `derive` straight from the master key, none under another name, one call of the helper. A second derivation fails it, so it can only come in with that count changed on purpose, in review.
+- **Their advice for later, not a condition:** if the ring's format is touched again, derive a sealing subkey from the master key and seal the kept keys with that, so that each key has one use.
+
 ## How I checked it
 
-- **keyring: 14 tests pass**, one of them new: `the_hibernate_key_comes_from_the_master_key_and_the_salt_only_while_unlocked`. It checks that the key is the same each time and for the same ring opened again, differs with the salt, is refused while locked or for a wrong salt length, and is exactly `derive(master, seal, label ‖ salt)`.
+- **keyring: 15 tests pass**, two of them new (the second is the count above): `the_hibernate_key_comes_from_the_master_key_and_the_salt_only_while_unlocked`. It checks that the key is the same each time and for the same ring opened again, differs with the salt, is refused while locked or for a wrong salt length, and is exactly `derive(master, seal, label ‖ salt)`.
 - `make idl-check`; `cargo check --release --bin keyd --bin init`.
 - **Boot tests: for the night**, with `hibernate-key-1`'s keyring path.
 

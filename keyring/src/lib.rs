@@ -448,6 +448,14 @@ impl Ring {
     /// so the same salt gives the same key while the ring is the same,
     /// and nothing else derives it (keyd's Derive works on keys handed
     /// out, never on the master key). Refused while locked.
+    ///
+    /// This must stay the only key derived from the master key
+    /// (`derive_from_master`'s one caller; a test counts them). The
+    /// master key's other use is sealing the kept keys, and a second
+    /// derivation could collide with this one's info. A future one needs
+    /// a Kind of its own, or a fixed prefix that `HIBERNATE_LABEL` can't
+    /// begin with - and then that test's count is changed on purpose,
+    /// in review (TheJat-WSL's, mailbox 25).
     pub fn hibernate_key<S: Suite>(&self, salt: &[u8]) -> Result<Secret, Error> {
         if salt.len() != HIBERNATE_SALT {
             return Err(Error::Length);
@@ -455,7 +463,13 @@ impl Ring {
         let mut context = [0u8; HIBERNATE_LABEL.len() + HIBERNATE_SALT];
         context[..HIBERNATE_LABEL.len()].copy_from_slice(HIBERNATE_LABEL);
         context[HIBERNATE_LABEL.len()..].copy_from_slice(salt);
-        derive::<S>(self.master()?, Kind::Seal, &context)
+        self.derive_from_master::<S>(Kind::Seal, &context)
+    }
+
+    /// `derive` from the master key: private, called once - by
+    /// `hibernate_key` (see there).
+    fn derive_from_master<S: Suite>(&self, kind: Kind, context: &[u8]) -> Result<Secret, Error> {
+        derive::<S>(self.master()?, kind, context)
     }
 
     /// The master key forgotten (wiped).
