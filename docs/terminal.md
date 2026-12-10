@@ -142,7 +142,9 @@ the bitmap font at scale 2 (19 pixels per em) is 20, one down 18.
 **Ctrl+Shift+F** opens a bar over the bottom row: what is typed there
 is looked for in the screen and the whole history, from the newest
 line back, ASCII's letters whatever their case. The match is shown
-selected (Ctrl+Shift+C copies it), the view moved to it.
+selected (Ctrl+Shift+C copies it), the view moved to it. Every other
+match in sight is highlighted, dark on yellow, while the bar is open
+(term-10; inverted in high contrast, which has no colours).
 
 | Key | |
 |---|---|

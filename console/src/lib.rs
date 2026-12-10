@@ -1151,6 +1151,24 @@ impl Grid {
         (back, line + back - history)
     }
 
+    /// Every place `needle` starts on line `line` (`lines`), as `find`
+    /// matches it (term-10, K274: every match shown while searching):
+    /// each column given to `found`, in order; matches may overlap ("aa"
+    /// in "aaa" twice). No memory taken: the kernel's console uses this
+    /// crate too.
+    pub fn matches_on(&self, needle: &[char], line: usize, mut found: impl FnMut(usize)) {
+        let columns = self.columns;
+        if needle.is_empty() || needle.len() > columns || line >= self.lines() {
+            return;
+        }
+        let same = |a: char, b: char| a == b || a.to_ascii_lowercase() == b.to_ascii_lowercase();
+        for column in 0..=columns - needle.len() {
+            if needle.iter().enumerate().all(|(k, &c)| same(self.line_at(line, column + k), c)) {
+                found(column);
+            }
+        }
+    }
+
     /// Where `needle` is next found (K274): the line (`lines`) and column
     /// it starts at, searching from just before `from` towards the
     /// oldest text (`older`), or from just after it towards the newest -
@@ -2245,6 +2263,22 @@ mod tests {
         // Any word in a slot is a colour.
         g.direct = [u32::MAX; DIRECT_COLOURS];
         let _ = (g.foreground(Attr(DIRECT | 5)), g.background(Attr(u32::MAX)));
+    }
+
+    #[test]
+    fn every_match_on_a_line_term_10() {
+        let mut g = grid(12, 3);
+        write(&mut g, "Aa aaa\r\nno");
+        let needle: Vec<char> = "aa".chars().collect();
+        let mut at = Vec::new();
+        g.matches_on(&needle, g.lines() - 3, |c| at.push(c));
+        assert_eq!(at, [0, 3, 4], "any case, overlapping");
+        at.clear();
+        g.matches_on(&needle, g.lines() - 2, |c| at.push(c));
+        assert!(at.is_empty());
+        g.matches_on(&needle, 99, |c| at.push(c));
+        g.matches_on(&[], 0, |c| at.push(c));
+        assert!(at.is_empty(), "no line, no needle: nothing");
     }
 
     #[test]

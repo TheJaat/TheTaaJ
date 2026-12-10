@@ -87,8 +87,9 @@ struct Shown {
     cells: [[u32; MAX_COLUMNS]; MAX_ROWS],
     /// The look each cell is drawn with (K269): its `Attr`'s number.
     attrs: [[u32; MAX_COLUMNS]; MAX_ROWS],
-    /// Whether each cell is drawn selected - inverted (K120).
-    selected: [[bool; MAX_COLUMNS]; MAX_ROWS],
+    /// How each cell is drawn marked (`Mark`'s number): selected -
+    /// inverted (K120) - or a match of the search (term-10).
+    selected: [[u8; MAX_COLUMNS]; MAX_ROWS],
     cursor: (usize, usize),
     /// A row drawn whole, as text beyond ASCII is (K117): a fingerprint
     /// of what it showed - its characters and marks, its selection, the
@@ -101,7 +102,7 @@ struct Shown {
 
 /// All zeros, so that it takes no room in the program's file: `paint`
 /// forgets it (the cursor nowhere) before anything is drawn.
-static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], attrs: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[false; MAX_COLUMNS]; MAX_ROWS], cursor: (0, 0), rows: [0; MAX_ROWS], generation: 0 };
+static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], attrs: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[0; MAX_COLUMNS]; MAX_ROWS], cursor: (0, 0), rows: [0; MAX_ROWS], generation: 0 };
 
 impl Shown {
     /// Row `row` as if never drawn: the next sync draws it whole (it had
@@ -117,7 +118,7 @@ impl Shown {
     fn forget(&mut self) {
         self.cells = [[0; MAX_COLUMNS]; MAX_ROWS];
         self.attrs = [[0; MAX_COLUMNS]; MAX_ROWS];
-        self.selected = [[false; MAX_COLUMNS]; MAX_ROWS];
+        self.selected = [[0; MAX_COLUMNS]; MAX_ROWS];
         self.cursor = (usize::MAX, usize::MAX);
         self.rows = [0; MAX_ROWS];
     }
@@ -217,6 +218,64 @@ struct Colours {
     /// only inverse is kept, as it is how a program shows a selection or
     /// a status line.
     contrast: bool,
+    /// A match of the search that is not the one found (term-10): dark
+    /// ink on yellow, as browsers and editors show them.
+    found_ink: u32,
+    found_paper: u32,
+}
+
+/// How a cell is marked when it is drawn (term-10).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mark {
+    None = 0,
+    /// Selected (K120), or the match the search found: inverted.
+    Selected = 1,
+    /// Another match of the search in sight (K274): highlighted.
+    Match = 2,
+}
+
+/// The search's matches in sight (term-10): each a row and its cells
+/// `start..end`. Empty with no search open.
+#[derive(Default)]
+struct Matches {
+    cells: Vec<(usize, usize, usize)>,
+}
+
+impl Matches {
+    /// Every match of `search`'s query on the rows `view` shows.
+    fn of(grid: &Grid, view: View, search: Option<&Search>) -> Matches {
+        let mut cells = Vec::new();
+        let Some(search) = search.filter(|search| !search.query.is_empty()) else { return Matches { cells } };
+        let (_, rows) = grid.size();
+        // Row r of view `back` shows line history - back + r.
+        let first = grid.history_len() - view.back.min(grid.history_len());
+        for row in 0..rows {
+            grid.matches_on(&search.query, first + row, |column| cells.push((row, column, column + search.query.len())));
+        }
+        Matches { cells }
+    }
+
+    fn contains(&self, column: usize, row: usize) -> bool {
+        self.cells.iter().any(|&(r, start, end)| r == row && (start..end).contains(&column))
+    }
+}
+
+/// What marks the cells: the selection, and the search's matches.
+struct Marks<'a> {
+    selection: &'a Selection,
+    matches: &'a Matches,
+}
+
+impl Marks<'_> {
+    fn at(&self, column: usize, row: usize) -> Mark {
+        if self.selection.contains(column, row) {
+            Mark::Selected
+        } else if self.matches.contains(column, row) {
+            Mark::Match
+        } else {
+            Mark::None
+        }
+    }
 }
 
 impl Colours {
@@ -225,7 +284,8 @@ impl Colours {
     fn new(format: Format, looks: Looks) -> Colours {
         let palette = gui::terminal::palette(looks.contrast, looks.light);
         let (t, b) = (palette.text, palette.background);
-        Colours { text: format.pixel(t.0, t.1, t.2), background: format.pixel(b.0, b.1, b.2), palette, format, contrast: looks.contrast }
+        let (found_ink, found_paper) = (format.pixel(0, 0, 0), format.pixel(255, 230, 80));
+        Colours { text: format.pixel(t.0, t.1, t.2), background: format.pixel(b.0, b.1, b.2), palette, format, contrast: looks.contrast, found_ink, found_paper }
     }
 
     /// A cell's ink and paper (K269): its colours - or the terminal's own,
@@ -233,7 +293,13 @@ impl Colours {
     /// and swapped again if it is selected.
     /// `grid` reads a 24-bit colour from its slot (term-7); with none,
     /// the terminal's own colours.
-    fn of(&self, grid: Option<&Grid>, attr: Attr, selected: bool) -> (u32, u32) {
+    /// A match of the search (term-10) is dark on yellow - in high
+    /// contrast, inverted as a selection is: no colours there.
+    fn of(&self, grid: Option<&Grid>, attr: Attr, mark: Mark) -> (u32, u32) {
+        if mark == Mark::Match && !self.contrast {
+            return (self.found_ink, self.found_paper);
+        }
+        let selected = mark != Mark::None;
         let (ink, paper) = if self.contrast {
             (self.text, self.background)
         } else {
@@ -418,9 +484,9 @@ fn cell_at(place: &Place, grid: &Grid, x: i32, y: i32) -> (usize, usize) {
 /// Redraws one cell in its colours and style (K269), with the cursor's
 /// underline if it is there - and inverted if it is `selected`.
 #[allow(clippy::too_many_arguments)]
-fn cell(surface: &mut Surface, place: &Place, colours: &Colours, grid: Option<&Grid>, column: usize, row: usize, c: char, attr: Attr, cursor: bool, selected: bool) {
+fn cell(surface: &mut Surface, place: &Place, colours: &Colours, grid: Option<&Grid>, column: usize, row: usize, c: char, attr: Attr, cursor: bool, mark: Mark) {
     let (x0, y0) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
-    let (ink, paper) = colours.of(grid, attr, selected);
+    let (ink, paper) = colours.of(grid, attr, mark);
     surface.fill(Rect::new(x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), paper);
     // Beyond ASCII (K43) - and everything, in the TrueType face (K272):
     // a TrueType glyph, bold and italic made from it; the bitmap font's
@@ -508,7 +574,7 @@ fn bitmap(surface: &mut Surface, place: &Place, x0: usize, y0: usize, ascii: u8,
 /// Brings the pixels in line with the grid as `view` shows it: draws the
 /// cells that differ from what is shown, and moves the cursor. Returns
 /// the rectangle (in the window's pixels) holding every cell drawn.
-fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, view: View, shown: &mut Shown, selection: &Selection) -> Rect {
+fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, view: View, shown: &mut Shown, marks: &Marks) -> Rect {
     let (columns, rows) = grid.size();
     // The cursor where the program left it - not drawn if it hid it, nor
     // while the view is up in the history (K270): there it is below.
@@ -524,9 +590,9 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
         // Beyond ASCII (K117): the row drawn whole, if it is not as it
         // was - its clusters shaped, in the order they are shown.
         if !grid.shown_row_is_plain(view.back, row) {
-            let print = fingerprint(grid, view, row, (cursor.1 == row).then_some(cursor.0), selection);
+            let print = fingerprint(grid, view, row, (cursor.1 == row).then_some(cursor.0), marks);
             if shown.rows[row] != print {
-                draw_row(surface, place, colours, grid, view, row, (cursor.1 == row).then_some(cursor.0), selection);
+                draw_row(surface, place, colours, grid, view, row, (cursor.1 == row).then_some(cursor.0), marks);
                 shown.rows[row] = print;
                 // Not what a cell-at-a-time drawing would leave: when the
                 // row is plain again, every cell of it is drawn.
@@ -546,12 +612,12 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
             // A cell is stale if its character changed, or its look
             // (K269), or if the cursor arrived or left, or the selection
             // did (K120).
-            let selected = selection.contains(column, row);
-            if shown.cells[row][column] != c as u32 || shown.attrs[row][column] != attr.0 || (here == cursor) != (here == shown.cursor) || shown.selected[row][column] != selected {
-                cell(surface, place, colours, Some(grid), column, row, c, attr, here == cursor, selected);
+            let mark = marks.at(column, row);
+            if shown.cells[row][column] != c as u32 || shown.attrs[row][column] != attr.0 || (here == cursor) != (here == shown.cursor) || shown.selected[row][column] != mark as u8 {
+                cell(surface, place, colours, Some(grid), column, row, c, attr, here == cursor, mark);
                 shown.cells[row][column] = c as u32;
                 shown.attrs[row][column] = attr.0;
-                shown.selected[row][column] = selected;
+                shown.selected[row][column] = mark as u8;
                 let (x, y) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
                 changed = changed.union(&Rect::new(x as i32, y as i32, place.cell_width as u32, place.cell_height as u32));
             }
@@ -563,7 +629,7 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
 
 /// What a row beyond ASCII shows, as a number that changes when any of
 /// it does (FNV-1a): never 0, which is "drawn a cell at a time".
-fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<usize>, selection: &Selection) -> u64 {
+fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<usize>, marks: &Marks) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut add = |v: u64| {
         hash ^= v;
@@ -577,7 +643,7 @@ fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<usize>, selec
             cell => cell.chars().for_each(|c| add(c as u64)),
         }
         add(u64::from(attr.0) << 8 | 0x2_0000_0000_0000);
-        add(u64::from(selection.contains(column, row)) << 40 | 0x1_0000_0000);
+        add((marks.at(column, row) as u64) << 40 | 0x1_0000_0000);
     }
     add(cursor.map_or(u64::MAX, |c| c as u64));
     hash | 1
@@ -590,7 +656,7 @@ fn fingerprint(grid: &Grid, view: View, row: usize, cursor: Option<usize>, selec
 /// cluster it is on. Each cluster in the colours of its first cell
 /// (K269); the styles are the bitmap font's alone.
 #[allow(clippy::too_many_arguments)]
-fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, view: View, row: usize, cursor: Option<usize>, selection: &Selection) {
+fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, view: View, row: usize, cursor: Option<usize>, marks: &Marks) {
     let (columns, _) = grid.size();
     // Drawn through the row's own part of the window: a glyph taller than
     // the cell (Arabic's lam and alef reach a pixel above it) is cut at
@@ -624,7 +690,12 @@ fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, 
         }
     }
     let line = gui::glyphs::line(&chars);
-    let selected = |item: &gui::glyphs::Item| (0..item.cells).any(|k| selection.contains(cells[item.start] + k, row));
+    // A cluster selected if any of its cells is; else a match if any is.
+    let selected = |item: &gui::glyphs::Item| (0..item.cells).map(|k| marks.at(cells[item.start] + k, row)).min_by_key(|&mark| match mark {
+        Mark::Selected => 0,
+        Mark::Match => 1,
+        Mark::None => 2,
+    }).unwrap_or(Mark::None);
     // A cluster's look: its first cell's (K269).
     let look = |item: &gui::glyphs::Item| colours.of(Some(grid), grid.shown(view.back, cells[item.start], row).1, selected(item));
     for item in &line.items {
@@ -634,7 +705,7 @@ fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, 
         }
     }
     for column in line.cells..columns {
-        let (_, paper) = colours.of(Some(grid), grid.shown(view.back, column, row).1, selection.contains(column, row));
+        let (_, paper) = colours.of(Some(grid), grid.shown(view.back, column, row).1, marks.at(column, row));
         if paper != colours.background {
             surface.fill(Rect::new(x_of(column) as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), paper);
         }
@@ -662,7 +733,7 @@ fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, 
         let on = (at < columns).then(|| line.items.iter().find(|i| i.cell == at)).flatten();
         let ink = match on {
             Some(item) => look(item).0,
-            None => colours.of(Some(grid), grid.shown(view.back, at.min(columns - 1), row).1, selection.contains(at, row)).0,
+            None => colours.of(Some(grid), grid.shown(view.back, at.min(columns - 1), row).1, marks.at(at, row)).0,
         };
         match place.face {
             Face::Bitmap => bitmap(surface, place, x_of(at.min(columns - 1)), y0, b' ', Attr(0), true, ink),
@@ -722,7 +793,7 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pan
             for (k, c) in name.chars().take(TAB_CELLS).enumerate() {
                 let column = n * TAB_CELLS + k;
                 if column < place.columns {
-                    cell(&mut surface, place, colours, None, column, 0, c, Attr(look), false, false);
+                    cell(&mut surface, place, colours, None, column, 0, c, Attr(look), false, Mark::None);
                 }
             }
         }
@@ -2142,7 +2213,11 @@ fn relayout(place: &Place, panes: &mut [Pane], tabs: &[Node]) {
 fn sync_pane(surface: &mut Surface, colours: &Colours, pane: &mut Pane) -> Rect {
     let rect = pane.rect;
     let (mut part, _) = surface.region(rect);
-    let mut changed = sync(&mut part, &pane.place, colours, &pane.grid, pane.view, &mut pane.shown, &pane.selection);
+    // Every match of the search in sight (term-10), highlighted; the one
+    // found is the selection, inverted.
+    let matches = Matches::of(&pane.grid, pane.view, pane.search.as_ref());
+    let marks = Marks { selection: &pane.selection, matches: &matches };
+    let mut changed = sync(&mut part, &pane.place, colours, &pane.grid, pane.view, &mut pane.shown, &marks);
     if let Some(open) = &pane.search {
         changed = changed.union(&bar(&mut part, &pane.place, colours, open));
         pane.shown.forget_row(pane.place.rows - 1);
@@ -2173,7 +2248,9 @@ fn find(search: &mut Search, grid: &Grid, view: &mut View, selection: &mut Selec
             *selection = Selection { anchor: (column, row), end: (end, row), dragging: false, any: true };
             search.found = Some((line, column));
             search.missed = false;
-            println!("[term] found \"{}\": line {line} of {}, column {column}", search.query.iter().collect::<alloc::string::String>(), grid.lines());
+            // How many are highlighted with it (term-10), for the tests.
+            let in_sight = Matches::of(grid, *view, Some(search)).cells.len();
+            println!("[term] found \"{}\": line {line} of {}, column {column}, {in_sight} in sight", search.query.iter().collect::<alloc::string::String>(), grid.lines());
         }
         None => {
             search.missed = true;
@@ -2193,7 +2270,7 @@ fn bar(surface: &mut Surface, place: &Place, colours: &Colours, search: &Search)
     for column in 0..place.columns {
         let c = text.get(column).copied().unwrap_or(' ');
         // The cursor at the query's end.
-        cell(surface, place, colours, None, column, row, c, Attr(console::INVERSE), column == 6 + search.query.len(), false);
+        cell(surface, place, colours, None, column, row, c, Attr(console::INVERSE), column == 6 + search.query.len(), Mark::None);
     }
     Rect::new(place.pad as i32, (place.pad + row * place.cell_height) as i32, (place.columns * place.cell_width) as u32, place.cell_height as u32)
 }
