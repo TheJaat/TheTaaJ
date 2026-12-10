@@ -2,6 +2,9 @@
 
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10. On `ec-1` (Track C's power service, which loads the firmware's AML; itself on `acpi-aml-1`). A development day (the user's rule): host tests and builds only; the boots are listed for the night.*
 
+
+> **Author name, to fix at merge (2026-12-10):** this branch's TheKernel commit(s) 42bc319 carry the author `TheJat`, not `The-Jat` (rule 3). The worktree's fresh submodule clone had no local `user.name`, so it used the global one. The email is the usual one. Not force-pushed: whether to re-author them at merge or to rewrite the branch is the user's decision. All six such commits: 98d4cab, 71087c2 (console-fast-1), a9f8649 (tsc-2), 29709f0 (tsc-3), 42bc319 (k14-prt-1), eef0ad7 (k80-nvme-1).
+
 ## Why
 
 A PCI function that has no MSI or MSI-X interrupts on one of four pins, INTA#-INTD#. Where each slot's pins arrive is the board's wiring, and only the firmware describes it: a root bridge's `_PRT`, in AML. Until now the kernel handed out MSI-X and MSI only (K75). A driver whose device has neither polls: QEMU's classic e1000, and on real PCs older cards and some onboard controllers.
@@ -88,3 +91,20 @@ None found: nothing has run at boot yet.
 - Bridges without their own `_PRT` (the swizzle is written; the chain to the root is not known to init).
 - `_PRS`/`_SRS` (choosing a link's interrupt where the firmware leaves it unset): QEMU's and most boards' links come set.
 - AArch64 with ACPI (its PCI devices use MSI through the ITS).
+
+## Testing note
+
+Copied from this entry's "How I checked it" and "Boot tests: for the night" above, so that `docs/testing-notes.md` has it. The user's rule for the day (2026-12-04): develop only, tests at night - no boot of this branch has run yet.
+
+Host tests and builds, done:
+
+- `cd aml && cargo test`: 16 passed (3 new). `cd kernel/abi && cargo test --lib`: 63 passed (1 new).
+- `make iso64` (the PC's kernel, power, everything) and `make kernel-aarch64`: built, no warnings.
+- `make idl-check`: passed.
+
+For the night, on this branch as pushed:
+
+1. `make boot64-test` and `make thermal64-test` (Track C's power service at boot). Wanted: power's new line, `[power] ACPI: \_SB_.PCI0 (bus 0) routes 128 PCI pins to GSIs 16-23 (_PRT)`, and nothing else changed.
+2. `make aarch64-test`: no change wanted (the `virt` board's power service is PSCI's).
+
+No boot can use the route yet: that is step 2.
