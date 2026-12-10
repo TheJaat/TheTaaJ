@@ -51,11 +51,48 @@ A check that fails one run in a few costs a merge night a rerun each time.
 - `next:`'s look past an offset, checked by hand: `tail -c +$((mark + 1))` on a file that holds the text only before `mark` finds nothing; text appended after it is found.
 - **Boot tests: for the night** (the user's rule: tests run at night):
   - `gui64-test` 5 times and `aarch64-gui-test` 5 times, on this branch's top;
+  - `edit64-test` and `aarch64-edit-test` once each (edit-test's three waits);
+  - `boot64-test` and `aarch64-test` once each (the Makefile's `TERMINAL_KEYS`, `serial-type.py`, `typed_line.py`);
   - every run must pass. Any `qmp-type: never saw ... after the last key` or `qemu-boot: never saw ... after the last key` line in the logs is a wait that timed out, and is to be looked at even when the run passes.
+
+## The audit of every `see:` (asked by the coordinator)
+
+**Method.** For each test script and the Makefile's key lists, I took the `see:` waits in order and checked them against a real log of that test (`build/gui64.log`, `aarch64/gui.log`, `edit64.log`, `aarch64/edit.log`, `screen64.log`, `aarch64/screen.log`, `languages64.log`, `speech64.log`, `trace64.log`, `crash64.log`, `serial64.log`). A wait is *stale-matchable* if its text is already in the log before the point where the previous wait was met: it then returns at once, before the key it follows has done anything. The script is `see-order.py`, in Track B's scratch, not committed. 228 waits were checked; 48 of their texts were in no log I had (tests not run in this tree), and those were read by hand.
+
+**Switched to `next:`**, each directly after the key it waits on:
+- gui-test:
+  - `key code 42 up` after Shift (Shift+= printed one before);
+  - both `wheel` waits (the second matched the first);
+  - `window 2 resized` after the grip's drag (the maximise and restore printed it);
+  - `focus: window 1` and `closed by its close box` after the panel's counter (an earlier counter printed both);
+  - `menu opened` and `menu closed` after Ctrl+Esc (the panel's click printed them);
+  - `[counter] window` (×2);
+  - `[counter] has the focus`;
+  - `window 1: high contrast on/off`;
+  - `[shell] a new pane`;
+  - `tab 1 of 2`, `tab 2 of 2` and `pane 2 opened`;
+  - `pane below this one` and `pane 3 opened`;
+  - `window 1: light theme on/off`;
+  - `focus: window 6` and `[counter] key +`.
+- edit-test:
+  - `asked again` after the second click (the first Ctrl+Q asked);
+  - `to line 3` after Shift+End (`went to a line` printed one);
+  - `menu bar opened`, which now directly follows F10 (it was after Esc, and matched the first F10's line).
+- Makefile `TERMINAL_KEYS` (boot64, both architectures): `tab 2 of 2` after Ctrl+PgDn. "pane 1 opened, ... in tab 2 of 2" printed it first, so the Ctrl+Shift+W after it could come before the switch.
+
+**Left as `see:`, with the reason:**
+- **The first time its text appears**, so no older line can match: every other wait in gui, edit, screen, languages, speech, trace and crash, and the Makefile's other key lists. For example, `[counter] window` for the first counter, `the file service is there`, `adopted`, `reading 3 keys` (each once in serial64.log), and `[shell] ready` at each test's start (the log is new).
+- **A new log of its own**: screen-test's second boot (`see:[display],pointer,acceleration,0`, `see:left,button`). Its log is new, so the first boot's lines are not in it.
+- **"Has appeared at some point" checks** (`said`, `grep`): not waits, and unchanged.
+- **`see~~:` waits** (languages, speech, stall) are on text said once.
+
+**Senders.** `next:` is in all three: `qemu-boot.sh` (x86_64 boots), `qmp-type.py` (AArch64 gui, edit and screen tests) and `serial-type.py` (AArch64 serial boots). `typed_line.py` skips it when working out each Enter's line.
+
+**Found on the way, not changed.** `typed_line.py` skips `see:` but not `see~~:`, so a line with a `see~~:` wait is taken as "not plain text", and its Enter waits for any `[shell] ran` instead of its own. That is harmless as it is, and changing it would change what those tests wait for. It is noted here for the next test branch.
 
 ## Not done
 
-- Other tests' `see:` waits on repeated text were not audited: only gui-test's. A wide audit could change `see:` itself to look only after the last key, but many waits rely on text printed while earlier keys were still being typed, so changing it would need every test run again.
+- `see:` itself is not changed to look only after the last key: many waits rely on text printed while earlier keys were still being typed (a line's output, then a wait), so that change would need every test run again.
 
 ## For the coordinator
 

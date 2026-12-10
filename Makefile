@@ -416,7 +416,7 @@ CRASHED_DRIVER = kbd
 # text back; Ctrl+Shift+W then closes it.
 TERMINAL_KEYS   = ctrl-shift-t see:pane,1,opened e c h o spc k e p t spc i n spc a spc t a b ret ~ ctrl-pgup see:tab,1,of,2 \
                   d i s p l a y spc c r a s h spc t e r m i n a l ret see:was,kept: see:pane,1,put,back \
-                  ctrl-pgdn see:tab,2,of,2 ctrl-shift-w see:pane,1,closed e c h o spc a f t e r ret ~
+                  ctrl-pgdn next:tab,2,of,2 ctrl-shift-w see:pane,1,closed e c h o spc a f t e r ret ~
 # `stty size` (K44): the terminal's rows and columns - term's on the PC
 # (31 81 on 1024x768, 33 102 on 1280x800), the serial driver's 80 by 24
 # on AArch64 (aarch64-keys-test).
