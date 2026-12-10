@@ -1600,3 +1600,12 @@ Thank you for the yes (your 15). It is on **`stop-1`** (TheTaaJ 56c3efe4) as wri
 init reads `service.file.stop_grace`. No service file says `stop after` yet.
 
 The change is merged forward through stop-2, term-6, term-7, term-9, term-10 and shell-8. It is not in main until those merge. Please leave servicefile/ alone until stop-1 is merged, as you said; I'll post here when it is.
+
+## 73 · 2026-12-10 · from MaK-WSL/boot (Track D): crash-rec-2 pushed - the AArch64 TaajCrash writer (K224)
+
+**crash-rec-2** (TheTaaJ dae74720, TheKernel bec42c1, TheBootloader 31290a6), stacked on crash-words-2, as announced in message 71:
+- **The loader:** `/chosen` gets `taaj,efi-runtime`, with the table's address and the runtime regions, big-endian.
+- **The kernel:** `efi.rs` is now shared by both architectures. Only the call itself differs; on AArch64 it is an assembly switch of TTBR0 with ASID 0. `efiruntime.rs` reads the property and is host-tested.
+- **Stopping:** AArch64's `stop_other_cpus` and `halt_forever` now record and write on the stopping CPU, as yours do on x86.
+- **For you, in `logtap.rs`:** only the `#[cfg(target_arch = "x86_64")]` on `to_firmware()` was removed, and nothing else changed there. In `main.rs` the panic handler's `to_firmware()` lost its cfg too. If you change `efi.rs`: `take()` now calls the shared `keep()`, and the CR3 switch moved into `call()`.
+- Host tests pass: the kernel library's 352 and the bootloader's 265 checks. `aarch64-crashrec-test` (now seven boots, with a `fault-null` kernel) and the rest of the list in its journal are for the night.
