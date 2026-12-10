@@ -121,6 +121,19 @@ impl Machine {
         }
     }
 
+    /// The baseboard's maker and name (SMBIOS type 2), if the firmware
+    /// says them: on a PC often the real maker, where `product` is the
+    /// brand's.
+    pub fn board(&self) -> Option<String> {
+        let (vendor, name) = (self.get("board.vendor"), self.get("board.name"));
+        match (vendor.is_empty(), name.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some(String::from(vendor)),
+            (true, false) => Some(String::from(name)),
+            (false, false) => Some(alloc::format!("{vendor} {name}")),
+        }
+    }
+
     /// The firmware: vendor, version and date.
     pub fn firmware(&self) -> String {
         let parts: Vec<&str> = ["firmware.vendor", "firmware.version", "firmware.date"].iter().map(|key| self.get(key)).filter(|v| !v.is_empty()).collect();

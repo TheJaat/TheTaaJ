@@ -38,6 +38,9 @@ fn main() -> i64 {
     println!("  commits      TheTaaJ {}, TheKernel {}", build.commit, build.kernel_commit);
     println!("  booted by    {}", machine.loader());
     println!("Machine        {}", machine.product());
+    if let Some(board) = machine.board() {
+        println!("  board        {}", board);
+    }
     println!("  firmware     {}", machine.firmware());
     println!("CPU            {}", machine.cpu());
     println!("  cores        {}", machine.cores());

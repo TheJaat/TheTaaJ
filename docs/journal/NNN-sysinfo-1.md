@@ -50,6 +50,20 @@ Under the test lock, on MaK-WSL (KVM), in this branch (which holds `boot-5` too)
 2. **`sysinfo64-test` expected QEMU's machine to be "Standard PC"** - its first run: `FAIL: sysinfo did not give SMBIOS's maker and product`, while the log had `Machine QEMU Ubuntu 26.04 PC (i440FX + PIIX, 1996)`. Ubuntu's QEMU names the product after the host's release, and its OVMF calls itself `Ubuntu distribution of EDK II`. Not a fault in the kernel: the table was found and read both ways. The checks now look for `QEMU ... PC` and `EDK II` anywhere in the vendor, so another host's QEMU passes too. Proof: both logs pass every check, then the test's rerun (below).
 3. **`lsdev` cut "virtio (Red Hat) disk controller"** to 30 characters (`disk controll`, seen in the same log). The column is 34 wide now.
 
+## The baseboard, and tables that lie (2026-12-10, development only)
+
+Asked for by Track C, for Linux's driver quirks keyed by machine (`board_vendor`, `board_name` in Linux's DMI matching), and because this code reads firmware data inside the kernel.
+
+- **Type 2, the baseboard**: `smbios::Machine` has `board_vendor` and `board_name` (strings 4 and 5 of the first type 2), `machine_info` gives them as `board.vendor` and `board.name` (abi/src/machine.rs lists the keys), and `sysinfo` shows `  board        VENDOR NAME` under `Machine` when the firmware says them (`taaj::machine::Machine::board`).
+- **What a table cannot make the parser do.** It was already safe, and is now written down and tested. Every index is checked. A structure's length runs past the table, or is below the 4-byte header: reading stops. Strings without their zeros end at the table's end. Each step moves on at least 6 bytes, so the loop ends within `len / 6 + 1` steps, and SMBIOS has no pointers, so there are no cycles. One change: **a string is kept to `STRING_MAX` = 64 bytes**. Before, one whose zero was missing in a 64 KiB table became a 64 KiB string in every reader's text, past `MACHINE_INFO_MAX` (8 KiB).
+- **New host tests** (`smbios`: 4 before, 8 now):
+  - `a_structure_longer_than_the_table`: a length of 255 in a short table, and a length of 0 after a good structure.
+  - `unterminated_and_overlong_strings`: the table ends inside a string; a 60,000-byte string is kept to 64.
+  - `many_structures_and_no_end`: a 64 KiB table of type 2s with no type 127, the first one kept; 4 KiB of zeros and of 0xFF.
+  - `fuzzed_tables_and_entry_points`: 20,000 damaged copies of the sample table and tables of noise, with bytes changed, the first length byte changed, and cut anywhere. No panic, every string within its limit. Also 20,000 noise and damaged entry points (never a table longer than `TABLE_MAX`), and a 64 KiB noise area searched.
+  - `reads_the_structures` checks the board too.
+- **The boot test**: `sysinfo64-test` gives QEMU a baseboard (`-smbios type=2,manufacturer=TaajTestBoards,product=TB-1`) in both its boots and checks `  board        TaajTestBoards TB-1`. Not booted tonight (development only). If QEMU's SeaBIOS or OVMF did not pass a type 2 given this way, that check would be the one to fail. This is a risk known only by booting.
+
 ## What is left
 
 - `df`: a request for a volume's free and used space in the file service - TheJat-WSL's (`fileserver/`, `taajfs/`).
@@ -66,6 +80,7 @@ Start: `make run64`
 |---|---|
 | `sysinfo` | `TheTaaJ 0.6 (x86_64), built` the day; the commits; `booted by TheTaaJBoot (BIOS)`; `Machine QEMU Standard PC ...`; `firmware SeaBIOS, ...`; the CPU, its cores and caches; memory, uptime, the disk's controller `driven by blk` |
 | `lsdev` | one line per PCI function, `00:00.0  8086:1237  Intel host bridge  -` first; the disk, network card and display with their drivers; `N PCI functions, M with a driver running` |
+| `sysinfo` with QEMU's `-smbios type=2,manufacturer=M,product=P` | `  board        M P` under `Machine` |
 | `settings`, then "About this system" | the same in the window; "Back" returns to the settings |
 
 Automated: `make sysinfo64-test` (BIOS and UEFI), `make aarch64-sysinfo-test`; `cargo test` in `kernel/abi` (machine) and `make kernel64-test` (smbios); `make ahci64-test nvme64-test usb64-test aarch64-pci-test` for the 16 MiB disks.
