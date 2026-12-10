@@ -24,12 +24,16 @@ Now, in `start`:
 - **Evidence.** In term-4's run 3, both gui tests failed the check `the pane's shell's exit did not close it (K271)`. Pane 1's shell exited, and no `pane 1's shell has ended` line followed.
 - **Cause.** `start` gave every program `Self::delegate(self.screen)` as standard error, including the shells for new panes. A pane shell started by another pane's shell (the focused one, `panes[focus].shell_keys` in term.rs) thereby kept that pane's screen channel open after its own shell ended. term-3's test only ever ended a pane that had started nothing, so this never showed.
 - **Fix.** Standard error chosen by grant, as above, with a comment saying why.
-- **Proof.** gui64-test and aarch64-gui-test, with `exit` in pane 1 again: `pane 1's shell has ended - its pane closes`, then Ctrl+Shift+W closes the last pane (`pane 1 closed`). Both checks are in the test.
+- **Proof (for the night).** gui64-test and aarch64-gui-test, with `exit` in pane 1 again: `pane 1's shell has ended - its pane closes`, then Ctrl+Shift+W closes the last pane (`pane 1 closed`). Both checks are in the test.
 
 ## How I checked it
 
-- gui64-test and aarch64-gui-test, under the lock (results below).
-- boot64-test: the shell's `start` is on every program's path.
+- `make iso64` builds clean for x86_64.
+- **Boot tests: for the night** (the user's rule: tests run at night). These were queued and then cancelled before they got the lock:
+  - `gui64-test` and `aarch64-gui-test`: the new `exit` in pane 1, then Ctrl+Shift+W;
+  - `boot64-test`: `start` is on every program's path;
+  - `aarch64-test`.
+- The fix is in the evidence's terms: term-4's run 3 shows shell 73 exiting while its pane stays open. With 74 holding its own screen as standard error, nothing of 73's screen is left open.
 
 ## Not done
 
