@@ -60,7 +60,7 @@ ime-1 made the input method's framework and its first method, pinyin. This is th
 - One input method at a time: the display keeps the first that asks (ime-1's design), so a second needs the first ended. Switching methods within one program is for later.
 - No nukta letters but f (फ़) and z (ज़), and no candrabindu: ITRANS's rarer spellings.
 
-## Testing
+## Testing note
 
 - Host: `cd input && cargo test` (93), `cd ttf && cargo test --test ime_words`.
 - Boots: see Testing notes.
