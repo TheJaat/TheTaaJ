@@ -35,9 +35,31 @@ Given a gain under 0.2 %, the cache cost Linux found, and that this changes the 
 - **The night decides:** `make schedbench64-test KERNEL64_FEATURES=zero-ahead` beside the plain `schedbench64-test`, and the `zeroed ahead` line of that boot's self-test. It is turned on only if spawn times improve measurably. That decision, either way, goes in this entry.
 - If TheJat-WSL objects to the `mm.rs` change (mailbox 103), the branch is dropped, not pushed on.
 
+**TheJat-WSL's answer (mailbox 20): yes, merge it as it is (AHEAD 0), but close one gap before AHEAD is ever on.** Under memory pressure, the pools' frames were not handed back:
+- `zeroed_program_frame` took only its own CPU's pool, then fell to `program_frame()`, which cannot reach other CPUs' pools.
+- Kernel allocations could not use the pools at all.
+- `free_frames_anywhere` counted memory the allocator could not have.
+
+The fix:
+- **Pools as a last resort** (`ahead::program_frame`). A program's frame comes from this CPU's pool, else from the allocator (zeroed there), else from **any other CPU's pool**. With the allocator down to its reserve, every frame zeroed ahead is still a program's to have.
+- **Given back when short** (`ahead::short_of_frames`, `give_back`; mm's `with_frames`). Every frame request first checks whether the allocator has fewer than `reserve + GIVE_BACK` free frames. `GIVE_BACK` is half of `MARGIN`, 1024 frames. If it does, and frames are pooled, every pool's frames go back to the free list. The kernel's allocations then have them too.
+  - Pools are filled only above `reserve + MARGIN`. The gap between the two points stops a pool being filled and emptied in turns at one count.
+  - With AHEAD at 0, `with_frames` does not even load the count, because `AHEAD > 0` is a constant.
+- **No deadlock.** The give-back skips a pool whose lock is held (the new `IrqLock::try_lock`). `zero_one_ahead` asks the allocator with its own pool's lock held, so a give-back started inside it skips that pool. That pool goes at the next look.
+- **What is left:** an allocation that takes memory from above `reserve + GIVE_BACK` to below the reserve in one call can fail once, before the next call gives back. One call can drop it that far only by being a contiguous allocation of more than 1024 frames. The next call then finds the frames back.
+- **Not this branch's:** K69's per-CPU caches of unzeroed frames (16 per CPU, `CPU_CACHES`) have the same shape, and other CPUs cannot reach them. That was already so before spawn-6 (`program_frame`). It is written down for the memory lane, not changed here.
+
 ## Bugs
 
-None found. One race was avoided in review: the heap self-test's "the frames given back are free" compared the allocator's own count twice. With this change, an idle CPU could take 16 frames into its cache between the two counts and fail it. It now counts free frames wherever they are.
+1. **Frames zeroed ahead were out of reach under memory pressure** (TheJat-WSL's review, mailbox 20).
+   - **Evidence:** the code, read. A program fault on a CPU with an empty pool, with the allocator at its reserve, got None while other CPUs' pools held up to 32 frames each. Kernel allocations never saw them.
+   - **Cause:** the pools were reached only by their own CPU's faults.
+   - **Fix:** the last-resort take from any pool, and the give-back below `reserve + GIVE_BACK` (above).
+   - **Proof:** the host tests `every_pooled_frame_is_handed_out_when_memory_runs_out` and `short_of_frames_every_pool_goes_back`.
+
+   With AHEAD at 0 this never happened, since the pools hold none.
+
+One race was avoided in review: the heap self-test's "the frames given back are free" compared the allocator's own count twice. With this change, an idle CPU could take 16 frames into its cache between the two counts and fail it. It now counts free frames wherever they are.
 
 ## The goals
 
@@ -52,7 +74,7 @@ None found. One race was avoided in review: the heap self-test's "the frames giv
 ## Testing note
 
 Host tests in the day (boot tests run at night):
-- `cargo test --lib` (kernel64, the host's triple), built both ways (plain, and `--features zero-ahead`): 379 passed each, 4 of them new. `memory::ahead::off_by_default` checks that the plain build's pool holds none and never zeroes.
+- `cargo test --lib` (kernel64, the host's triple), built both ways (plain, and `--features zero-ahead`): 379 passed each, 4 of them new. After the give-back fix: 381, with 2 more new (`every_pooled_frame_is_handed_out_when_memory_runs_out`: three CPUs' full pools and an allocator at its reserve, all 12 frames handed out to one CPU, none twice, and a fresh frame taken before another CPU's pool; `short_of_frames_every_pool_goes_back`: the threshold, a busy pool skipped then given back). `cargo check --release` x86_64 and AArch64, both ways: clean, apart from the base's own `set_energy_saving` warning. `memory::ahead::off_by_default` checks that the plain build's pool holds none and never zeroes.
   - `memory::ahead::a_pool_gives_back_what_it_was_given`.
   - `memory::ahead::zeroing_ahead_stops_when_memory_is_short`: at the margin, below the reserve, with no overflow, and when the pool is full.
   - `sched::work_ahead_yields_to_a_woken_thread_at_once`: work ahead runs with interrupts on. A request that comes during step 3 is taken right after it, and the rest is done after.
