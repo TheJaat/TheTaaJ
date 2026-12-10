@@ -1,0 +1,367 @@
+//! Intel's I219, the Ethernet of PCs since 2015 (K5): an e1000 whose MAC
+//! is in the chipset (the PCH) and whose PHY is a chip of its own beside
+//! it. Its rings and descriptors are e1000's legacy ones - `Card` drives
+//! them - but before them comes what Linux's e1000e does for the PCH
+//! families: this module.
+//!
+//! Every step here follows Linux v6.12, `drivers/net/ethernet/intel/
+//! e1000e/` (`ich8lan.c`, `ich8lan.h`, `hw.h`, `netdev.c`); each function
+//! names the one it follows. Nothing here has run on hardware: QEMU has
+//! no I219, so it is tested against `tests`' simulated PCH only.
+//!
+//! This step (i219-1, step 1): which I219 a device is, the semaphore
+//! shared with the Management Engine, and the NVM - read only, from the
+//! flash through the MAC's registers, its checksum checked. Nothing is
+//! ever written to the NVM: Linux "fixes" an OEM image's checksum bit on
+//! the older PCHs (`e1000_validate_nvm_checksum_ich8lan`); this driver
+//! refuses such a card instead.
+
+use crate::Bus;
+
+/// The PCH families, as Linux's `board_pch_*` (netdev.c's table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pch {
+    /// Sunrise Point (Skylake, Kaby Lake), Lewisburg; some Comet Lake.
+    Spt,
+    /// Cannon Point, Ice Lake, Comet Lake.
+    Cnp,
+    /// Tiger Lake.
+    Tgp,
+    /// Alder Lake, Raptor Lake.
+    Adp,
+    /// Meteor Lake, and Linux's later ones on its MTP board (Lunar Lake,
+    /// Arrow Lake, Panther Lake, Nova Lake).
+    Mtp,
+}
+
+/// Every I219 Linux v6.12 knows: (PCI device number, model, family).
+/// Made from `hw.h`'s E1000_DEV_ID_PCH_*_I219_* numbers and `netdev.c`'s
+/// `e1000_pci_tbl` boards by a script, not typed: the comment on each is
+/// its name in `hw.h`.
+pub const I219: [(u16, &str, Pch); 55] = [
+    (0x156f, "I219-LM", Pch::Spt), // PCH_SPT_I219_LM
+    (0x1570, "I219-V", Pch::Spt), // PCH_SPT_I219_V
+    (0x15b7, "I219-LM", Pch::Spt), // PCH_SPT_I219_LM2
+    (0x15b8, "I219-V", Pch::Spt), // PCH_SPT_I219_V2
+    (0x15b9, "I219-LM", Pch::Spt), // PCH_LBG_I219_LM3
+    (0x15d7, "I219-LM", Pch::Spt), // PCH_SPT_I219_LM4
+    (0x15d8, "I219-V", Pch::Spt), // PCH_SPT_I219_V4
+    (0x15e3, "I219-LM", Pch::Spt), // PCH_SPT_I219_LM5
+    (0x15d6, "I219-V", Pch::Spt), // PCH_SPT_I219_V5
+    (0x15bd, "I219-LM", Pch::Cnp), // PCH_CNP_I219_LM6
+    (0x15be, "I219-V", Pch::Cnp), // PCH_CNP_I219_V6
+    (0x15bb, "I219-LM", Pch::Cnp), // PCH_CNP_I219_LM7
+    (0x15bc, "I219-V", Pch::Cnp), // PCH_CNP_I219_V7
+    (0x15df, "I219-LM", Pch::Cnp), // PCH_ICP_I219_LM8
+    (0x15e0, "I219-V", Pch::Cnp), // PCH_ICP_I219_V8
+    (0x15e1, "I219-LM", Pch::Cnp), // PCH_ICP_I219_LM9
+    (0x15e2, "I219-V", Pch::Cnp), // PCH_ICP_I219_V9
+    (0x0d4e, "I219-LM", Pch::Cnp), // PCH_CMP_I219_LM10
+    (0x0d4f, "I219-V", Pch::Cnp), // PCH_CMP_I219_V10
+    (0x0d4c, "I219-LM", Pch::Cnp), // PCH_CMP_I219_LM11
+    (0x0d4d, "I219-V", Pch::Cnp), // PCH_CMP_I219_V11
+    (0x0d53, "I219-LM", Pch::Spt), // PCH_CMP_I219_LM12
+    (0x0d55, "I219-V", Pch::Spt), // PCH_CMP_I219_V12
+    (0x15fb, "I219-LM", Pch::Tgp), // PCH_TGP_I219_LM13
+    (0x15fc, "I219-V", Pch::Tgp), // PCH_TGP_I219_V13
+    (0x15f9, "I219-LM", Pch::Tgp), // PCH_TGP_I219_LM14
+    (0x15fa, "I219-V", Pch::Tgp), // PCH_TGP_I219_V14
+    (0x15f4, "I219-LM", Pch::Tgp), // PCH_TGP_I219_LM15
+    (0x15f5, "I219-V", Pch::Tgp), // PCH_TGP_I219_V15
+    (0x0dc5, "I219-LM", Pch::Adp), // PCH_RPL_I219_LM23
+    (0x0dc6, "I219-V", Pch::Adp), // PCH_RPL_I219_V23
+    (0x1a1e, "I219-LM", Pch::Adp), // PCH_ADP_I219_LM16
+    (0x1a1f, "I219-V", Pch::Adp), // PCH_ADP_I219_V16
+    (0x1a1c, "I219-LM", Pch::Adp), // PCH_ADP_I219_LM17
+    (0x1a1d, "I219-V", Pch::Adp), // PCH_ADP_I219_V17
+    (0x0dc7, "I219-LM", Pch::Adp), // PCH_RPL_I219_LM22
+    (0x0dc8, "I219-V", Pch::Adp), // PCH_RPL_I219_V22
+    (0x550c, "I219-LM", Pch::Adp), // PCH_ADP_I219_LM19
+    (0x550d, "I219-V", Pch::Adp), // PCH_ADP_I219_V19
+    (0x550a, "I219-LM", Pch::Mtp), // PCH_MTP_I219_LM18
+    (0x550b, "I219-V", Pch::Mtp), // PCH_MTP_I219_V18
+    (0x550e, "I219-LM", Pch::Mtp), // PCH_LNP_I219_LM20
+    (0x550f, "I219-V", Pch::Mtp), // PCH_LNP_I219_V20
+    (0x5510, "I219-LM", Pch::Mtp), // PCH_LNP_I219_LM21
+    (0x5511, "I219-V", Pch::Mtp), // PCH_LNP_I219_V21
+    (0x57a0, "I219-LM", Pch::Mtp), // PCH_ARL_I219_LM24
+    (0x57a1, "I219-V", Pch::Mtp), // PCH_ARL_I219_V24
+    (0x57b3, "I219-LM", Pch::Mtp), // PCH_PTP_I219_LM25
+    (0x57b4, "I219-V", Pch::Mtp), // PCH_PTP_I219_V25
+    (0x57b5, "I219-LM", Pch::Mtp), // PCH_PTP_I219_LM26
+    (0x57b6, "I219-V", Pch::Mtp), // PCH_PTP_I219_V26
+    (0x57b7, "I219-LM", Pch::Mtp), // PCH_PTP_I219_LM27
+    (0x57b8, "I219-V", Pch::Mtp), // PCH_PTP_I219_V27
+    (0x57b9, "I219-LM", Pch::Mtp), // PCH_NVL_I219_LM29
+    (0x57ba, "I219-V", Pch::Mtp), // PCH_NVL_I219_V29
+];
+
+/// The I219 with this PCI number, if it is one: its model and family.
+pub fn i219(vendor: u16, device: u16) -> Option<(&'static str, Pch)> {
+    I219.iter().find(|&&(id, _, _)| vendor == crate::VENDOR && id == device).map(|&(_, model, pch)| (model, pch))
+}
+
+/// The registers this module uses: offsets into BAR 0 (Linux's `regs.h`,
+/// `ich8lan.h`, `defines.h`).
+pub mod reg {
+    /// Extended configuration control: SWFLAG is the software half of
+    /// the semaphore shared with the Management Engine's firmware.
+    pub const EXTCNF_CTRL: usize = 0x00F00;
+    pub const EXTCNF_CTRL_SWFLAG: u32 = 0x20;
+    /// The firmware's semaphore and mode: only said, when the flag is
+    /// not given up.
+    pub const FWSM: usize = 0x05B54;
+    /// The straps: the NVM's size (bits 5:1, in 4 KiB less one).
+    pub const STRAP: usize = 0x0000C;
+    /// From the SPT on the GbE flash region is reached through these,
+    /// in the MAC's own registers (E1000_FLASH_BASE_ADDR), 32 bits wide
+    /// only: HSFSTS in the low half of its word, HSFCTL in the high.
+    pub const FLASH: usize = 0xE000;
+    pub const HSFSTS: usize = FLASH + 0x0004;
+    pub const FADDR: usize = FLASH + 0x0008;
+    pub const FDATA0: usize = FLASH + 0x0010;
+    /// HSFSTS: cycle done, cycle error, direct access error (the three
+    /// written as 1 to clear), cycle in progress, descriptor valid.
+    pub const FLCDONE: u32 = 1 << 0;
+    pub const FLCERR: u32 = 1 << 1;
+    pub const DAEL: u32 = 1 << 2;
+    pub const FLCINPROG: u32 = 1 << 5;
+    pub const FLDESVALID: u32 = 1 << 14;
+    /// HSFCTL: go, the cycle (bits 2:1, read is 0) and the byte count
+    /// less one (bits 9:8).
+    pub const FLCGO: u32 = 1 << 0;
+    pub const FLCYCLE_MASK: u32 = 3 << 1;
+    pub const FLDBCOUNT_MASK: u32 = 3 << 8;
+    pub const FLDBCOUNT_DWORD: u32 = 3 << 8;
+}
+
+/// The NVM words this driver reads: the first 64, those the checksum
+/// covers (NVM_CHECKSUM_REG is the last of them).
+pub const NVM_WORDS: usize = 0x40;
+/// What they add up to in a good image (NVM_SUM).
+pub const NVM_SUM: u16 = 0xBABA;
+/// The word whose high byte says whether a bank is valid
+/// (E1000_ICH_NVM_SIG_WORD), and how (..._VALID_SIG_MASK, ..._SIG_VALUE).
+const NVM_SIG_WORD: u32 = 0x13;
+const NVM_VALID_SIG_MASK: u32 = 0xC0;
+const NVM_SIG_VALUE: u32 = 0x80;
+/// How often a flash cycle that failed is tried again
+/// (ICH_FLASH_CYCLE_REPEAT_COUNT: once, and this many more).
+const FLASH_REPEAT: u32 = 10;
+
+/// How long the semaphore is waited for, in ticks (100 a second): the
+/// software flag to be free (PHY_CFG_TIMEOUT, 100 ms), then to stick
+/// once set (SW_FLAG_TIMEOUT, 1 s).
+pub const FLAG_FREE_WAIT: u64 = 10;
+pub const FLAG_TAKEN_WAIT: u64 = 100;
+/// How long a flash cycle may take, in ticks. Linux waits up to 10 s
+/// (ICH_FLASH_READ_COMMAND_TIMEOUT microseconds); a read of four bytes
+/// takes microseconds, so 1 s is ample, and a start never hangs 10.
+pub const FLASH_WAIT: u64 = 100;
+
+/// Why an I219 is not driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The software flag stayed set, or never stuck: the Management
+    /// Engine (or a driver before) holds the PHY. FWSM as read then.
+    /// Not forced: taking it from the ME can wedge it, and its remote
+    /// management with it.
+    Semaphore { fwsm: u32 },
+    /// The flash descriptor is not valid: the NVM cannot be read the
+    /// way Linux reads it.
+    FlashDescriptor,
+    /// A flash cycle was still running after FLASH_WAIT.
+    FlashBusy,
+    /// A flash read failed, FLASH_REPEAT + 1 times.
+    FlashError,
+    /// Neither bank of the NVM says it is valid. (Linux reads bank 0
+    /// then; its checksum would decide. Refused here at once.)
+    NoValidBank,
+    /// The first 64 words do not add up to NVM_SUM: what they add up to.
+    Checksum(u16),
+}
+
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match *self {
+            Refusal::Semaphore { fwsm } => write!(f, "the Management Engine did not give up the PHY's semaphore (FWSM {fwsm:#010x}) - not forced, not driven"),
+            Refusal::FlashDescriptor => write!(f, "the flash descriptor is not valid: its NVM cannot be read - not driven"),
+            Refusal::FlashBusy => write!(f, "the flash stayed busy - not driven"),
+            Refusal::FlashError => write!(f, "reading its NVM from the flash failed - not driven"),
+            Refusal::NoValidBank => write!(f, "neither bank of its NVM is valid - not driven"),
+            Refusal::Checksum(sum) => write!(f, "its NVM's checksum is wrong ({sum:#06x}, not {NVM_SUM:#06x}) - not driven, and the NVM left as it is"),
+        }
+    }
+}
+
+/// Waits until `done` says so, or `ticks` have gone: whether it did.
+fn wait<B: Bus>(bus: &mut B, ticks: u64, mut done: impl FnMut(&mut B) -> bool) -> bool {
+    let deadline = bus.ticks() + ticks;
+    loop {
+        if done(bus) {
+            return true;
+        }
+        if bus.ticks() >= deadline {
+            return false;
+        }
+        bus.pause();
+    }
+}
+
+/// The semaphore shared with the Management Engine, held: given back
+/// when dropped - on every path, an early return or an error included.
+pub struct SwFlag<'a, B: Bus> {
+    bus: &'a mut B,
+}
+
+impl<B: Bus> SwFlag<'_, B> {
+    /// The card, while the flag is held.
+    pub fn bus(&mut self) -> &mut B {
+        self.bus
+    }
+}
+
+/// Takes the software flag (Linux's `e1000_acquire_swflag_ich8lan`):
+/// waits for it to be free, sets it, and waits for it to stick - the
+/// firmware holding its own half keeps it from sticking. Each wait is
+/// bounded; at the end of the second the flag is cleared again before
+/// the refusal.
+pub fn acquire<B: Bus>(bus: &mut B) -> Result<SwFlag<'_, B>, Refusal> {
+    let mut extcnf = 0;
+    if !wait(bus, FLAG_FREE_WAIT, |bus| {
+        extcnf = bus.read(reg::EXTCNF_CTRL);
+        extcnf & reg::EXTCNF_CTRL_SWFLAG == 0
+    }) {
+        // "SW has already locked the resource": not ours to clear.
+        return Err(Refusal::Semaphore { fwsm: bus.read(reg::FWSM) });
+    }
+    bus.write(reg::EXTCNF_CTRL, extcnf | reg::EXTCNF_CTRL_SWFLAG);
+    if !wait(bus, FLAG_TAKEN_WAIT, |bus| bus.read(reg::EXTCNF_CTRL) & reg::EXTCNF_CTRL_SWFLAG != 0) {
+        // "FW or HW has it": our half taken back, as Linux does.
+        let fwsm = bus.read(reg::FWSM);
+        let extcnf = bus.read(reg::EXTCNF_CTRL);
+        bus.write(reg::EXTCNF_CTRL, extcnf & !reg::EXTCNF_CTRL_SWFLAG);
+        return Err(Refusal::Semaphore { fwsm });
+    }
+    Ok(SwFlag { bus })
+}
+
+/// Linux's `e1000_release_swflag_ich8lan`: cleared if it is still set.
+impl<B: Bus> Drop for SwFlag<'_, B> {
+    fn drop(&mut self) {
+        let extcnf = self.bus.read(reg::EXTCNF_CTRL);
+        if extcnf & reg::EXTCNF_CTRL_SWFLAG != 0 {
+            self.bus.write(reg::EXTCNF_CTRL, extcnf & !reg::EXTCNF_CTRL_SWFLAG);
+        }
+    }
+}
+
+/// HSFSTS, the low half of its word.
+fn flash_status<B: Bus>(bus: &mut B) -> u32 {
+    bus.read(reg::HSFSTS) & 0xFFFF
+}
+
+/// Linux's `e1000_flash_cycle_init_ich8lan`, the SPT's way (32-bit
+/// writes, HSFCTL's half left 0): the errors cleared, and the cycle-done
+/// bit set once no cycle is running.
+fn flash_cycle_init<B: Bus>(bus: &mut B) -> Result<(), Refusal> {
+    let mut status = flash_status(bus);
+    if status & reg::FLDESVALID == 0 {
+        return Err(Refusal::FlashDescriptor);
+    }
+    status |= reg::FLCERR | reg::DAEL;
+    bus.write(reg::HSFSTS, status & 0xFFFF);
+    if status & reg::FLCINPROG != 0 {
+        if !wait(bus, FLASH_WAIT, |bus| {
+            status = flash_status(bus);
+            status & reg::FLCINPROG == 0
+        }) {
+            return Err(Refusal::FlashBusy);
+        }
+    }
+    status |= reg::FLCDONE;
+    bus.write(reg::HSFSTS, status & 0xFFFF);
+    Ok(())
+}
+
+/// Linux's `e1000_flash_cycle_ich8lan`: go, then wait for done. Whether
+/// it ended without an error.
+fn flash_cycle<B: Bus>(bus: &mut B) -> bool {
+    let control = (bus.read(reg::HSFSTS) >> 16) | reg::FLCGO;
+    bus.write(reg::HSFSTS, control << 16);
+    let mut status = 0;
+    wait(bus, FLASH_WAIT, |bus| {
+        status = flash_status(bus);
+        status & reg::FLCDONE != 0
+    });
+    status & reg::FLCDONE != 0 && status & reg::FLCERR == 0
+}
+
+/// Linux's `e1000_read_flash_dword_ich8lan` and `..._data32_ich8lan`:
+/// the dword at word `offset` of the flash region. A read cycle only -
+/// this module has no other.
+pub fn read_flash_dword<B: Bus>(bus: &mut B, offset: u32) -> Result<u32, Refusal> {
+    // Words to bytes; the region's base is 0 from the SPT on.
+    let address = (offset << 1) & 0x00FF_FFFF;
+    let mut tries = 0;
+    loop {
+        flash_cycle_init(bus)?;
+        let control = ((bus.read(reg::HSFSTS) >> 16) & !(reg::FLDBCOUNT_MASK | reg::FLCYCLE_MASK)) | reg::FLDBCOUNT_DWORD;
+        bus.write(reg::HSFSTS, control << 16);
+        bus.write(reg::FADDR, address);
+        if flash_cycle(bus) {
+            return Ok(bus.read(reg::FDATA0));
+        }
+        // An error: tried again, a few times. Never done: given up.
+        let status = flash_status(bus);
+        if status & reg::FLCERR == 0 && status & reg::FLCDONE == 0 {
+            return Err(Refusal::FlashBusy);
+        }
+        tries += 1;
+        if tries > FLASH_REPEAT {
+            return Err(Refusal::FlashError);
+        }
+    }
+}
+
+/// A bank's size, in words, from the straps (`e1000_init_nvm_params_
+/// ich8lan`, the SPT's way): the NVM is two banks.
+pub fn bank_words<B: Bus>(bus: &mut B) -> u32 {
+    let bytes = (((bus.read(reg::STRAP) >> 1) & 0x1F) + 1) * 4096;
+    bytes / 2 / 2
+}
+
+/// Linux's `e1000_valid_nvm_bank_detect_ich8lan`, the SPT's way: the
+/// bank whose signature word says valid, 0 before 1.
+pub fn valid_bank<B: Bus>(bus: &mut B, bank_words: u32) -> Result<u32, Refusal> {
+    for bank in 0..2 {
+        let dword = read_flash_dword(bus, NVM_SIG_WORD + bank * bank_words)?;
+        if ((dword >> 8) & 0xFF) & NVM_VALID_SIG_MASK == NVM_SIG_VALUE {
+            return Ok(bank);
+        }
+    }
+    Err(Refusal::NoValidBank)
+}
+
+/// The NVM's first NVM_WORDS words, from its valid bank, two at a time
+/// (`e1000_read_nvm_spt`), their checksum checked
+/// (`e1000e_validate_nvm_checksum_generic`). Read only: a bad checksum
+/// refuses the card, and nothing is written back.
+pub fn read_nvm<B: Bus>(bus: &mut B) -> Result<[u16; NVM_WORDS], Refusal> {
+    let size = bank_words(bus);
+    let base = valid_bank(bus, size)? * size;
+    let mut words = [0u16; NVM_WORDS];
+    for i in (0..NVM_WORDS).step_by(2) {
+        let dword = read_flash_dword(bus, base + i as u32)?;
+        words[i] = dword as u16;
+        words[i + 1] = (dword >> 16) as u16;
+    }
+    let sum = words.iter().fold(0u16, |sum, &word| sum.wrapping_add(word));
+    if sum != NVM_SUM {
+        return Err(Refusal::Checksum(sum));
+    }
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests;

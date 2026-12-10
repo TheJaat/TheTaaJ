@@ -47,6 +47,9 @@ use core::sync::atomic::{fence, Ordering};
 #[cfg(test)]
 mod tests;
 
+/// The I219's start (K5): the PCH families' semaphore and NVM.
+pub mod pch;
+
 /// Intel's PCI vendor number.
 pub const VENDOR: u16 = 0x8086;
 

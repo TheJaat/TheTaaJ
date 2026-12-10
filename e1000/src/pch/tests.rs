@@ -1,0 +1,242 @@
+//! The PCH's start, against a simulated I219: its semaphore with a
+//! Management Engine that may hold it, and its flash controller (the
+//! SPT's, in the MAC's registers) in front of an NVM image. The
+//! simulator panics if a cycle other than a read is ever started, or a
+//! write reaches the flash: the driver must never write the NVM.
+
+use super::*;
+use std::collections::HashMap;
+use std::vec::Vec;
+
+#[derive(Default)]
+struct Pch {
+    registers: HashMap<usize, u32>,
+    flash: Vec<u8>,
+    time: u64,
+    /// The ME holds its half: the software flag never sticks.
+    me_holds: bool,
+    /// Someone set the software flag and never cleared it.
+    left_set: bool,
+    descriptor_invalid: bool,
+    /// Cycles that end in an error before one works; u32::MAX: all do.
+    failing_cycles: u32,
+    /// Cycles never end.
+    hung: bool,
+    /// A cycle was running when the driver came (ends after `busy` ticks).
+    busy_until: u64,
+    cycles: u32,
+    flag_writes: Vec<u32>,
+}
+
+impl Bus for Pch {
+    fn read(&mut self, register: usize) -> u32 {
+        match register {
+            reg::EXTCNF_CTRL => {
+                let mut value = *self.registers.get(&register).unwrap_or(&0);
+                if self.left_set {
+                    value |= reg::EXTCNF_CTRL_SWFLAG;
+                }
+                value
+            }
+            reg::FWSM => 0x0000_8043,
+            reg::HSFSTS => {
+                let mut status = *self.registers.get(&register).unwrap_or(&0) & 0xFFFF_0000 | self.status();
+                if self.time < self.busy_until {
+                    status |= reg::FLCINPROG;
+                }
+                status
+            }
+            _ => *self.registers.get(&register).unwrap_or(&0),
+        }
+    }
+
+    fn write(&mut self, register: usize, value: u32) {
+        match register {
+            reg::EXTCNF_CTRL => {
+                self.flag_writes.push(value);
+                let value = if self.me_holds { value & !reg::EXTCNF_CTRL_SWFLAG } else { value };
+                self.registers.insert(register, value);
+            }
+            reg::HSFSTS => {
+                // The low half: status, its three error and done bits
+                // written as 1 to clear. The high half: control.
+                let low = value & 0xFFFF;
+                let mut status = self.status();
+                status &= !(low & (reg::FLCDONE | reg::FLCERR | reg::DAEL));
+                let control = value >> 16;
+                assert_eq!(control & reg::FLCYCLE_MASK, 0, "a flash cycle other than a read: {control:#x}");
+                if control & reg::FLCGO != 0 {
+                    status = self.cycle(status);
+                }
+                self.registers.insert(register, (control & !reg::FLCGO) << 16 | status);
+            }
+            reg::FDATA0 => panic!("a write to the flash's data register"),
+            _ => {
+                self.registers.insert(register, value);
+            }
+        }
+    }
+
+    fn pause(&mut self) {
+        self.time += 1;
+    }
+
+    fn ticks(&mut self) -> u64 {
+        self.time
+    }
+}
+
+impl Pch {
+    fn status(&self) -> u32 {
+        let mut status = *self.registers.get(&reg::HSFSTS).unwrap_or(&0) & 0xFFFF;
+        if !self.descriptor_invalid {
+            status |= reg::FLDESVALID;
+        } else {
+            status &= !reg::FLDESVALID;
+        }
+        status
+    }
+
+    fn cycle(&mut self, status: u32) -> u32 {
+        self.cycles += 1;
+        let control = *self.registers.get(&reg::HSFSTS).unwrap_or(&0) >> 16;
+        assert_eq!(control & reg::FLDBCOUNT_MASK, reg::FLDBCOUNT_DWORD, "four bytes at a time");
+        if self.hung {
+            return status & !reg::FLCDONE;
+        }
+        if self.failing_cycles > 0 {
+            self.failing_cycles = self.failing_cycles.saturating_sub(if self.failing_cycles == u32::MAX { 0 } else { 1 });
+            return status | reg::FLCDONE | reg::FLCERR;
+        }
+        let at = *self.registers.get(&reg::FADDR).unwrap() as usize;
+        let bytes: [u8; 4] = self.flash[at..at + 4].try_into().unwrap();
+        self.registers.insert(reg::FDATA0, u32::from_le_bytes(bytes));
+        status | reg::FLCDONE
+    }
+}
+
+/// An NVM of `kib` KiB (both banks), the image in `bank`, the other
+/// bank's signature invalid; its checksum right.
+fn nvm(kib: u32, bank: u32, address: [u8; 6]) -> Pch {
+    let mut pch = Pch { flash: std::vec![0xFF; (kib * 1024) as usize], ..Pch::default() };
+    pch.registers.insert(reg::STRAP, ((kib / 4) - 1) << 1);
+    let mut words = [0u16; NVM_WORDS];
+    words[0] = u16::from_le_bytes([address[0], address[1]]);
+    words[1] = u16::from_le_bytes([address[2], address[3]]);
+    words[2] = u16::from_le_bytes([address[4], address[5]]);
+    words[0x13] = 0x8000 | 0x0123; // the signature: valid
+    words[0x3F] = NVM_SUM.wrapping_sub(words[..0x3F].iter().fold(0u16, |s, &w| s.wrapping_add(w)));
+    let base = (bank * kib * 1024 / 2) as usize;
+    for (i, w) in words.iter().enumerate() {
+        pch.flash[base + 2 * i..base + 2 * i + 2].copy_from_slice(&w.to_le_bytes());
+    }
+    // The other bank: no signature.
+    let other = ((1 - bank) * kib * 1024 / 2) as usize;
+    pch.flash[other + 0x26..other + 0x28].copy_from_slice(&0x0000u16.to_le_bytes());
+    pch
+}
+
+const MAC: [u8; 6] = [0x00, 0x1b, 0x21, 0xaa, 0xbb, 0xcc];
+
+#[test]
+fn every_i219_is_known_by_its_number_and_nothing_else_is() {
+    assert_eq!(i219(0x8086, 0x15b8), Some(("I219-V", super::Pch::Spt)));
+    assert_eq!(i219(0x8086, 0x0d4e), Some(("I219-LM", super::Pch::Cnp)));
+    assert_eq!(i219(0x8086, 0x0d53), Some(("I219-LM", super::Pch::Spt)), "Comet Lake's LM12 is on Linux's SPT board");
+    assert_eq!(i219(0x8086, 0x550a), Some(("I219-LM", super::Pch::Mtp)));
+    assert_eq!(i219(0x10ec, 0x15b8), None);
+    // The legacy cards are not I219s, and no I219 is a legacy model.
+    for (id, _) in crate::MODELS {
+        assert_eq!(i219(0x8086, id), None);
+    }
+    for (id, _, _) in I219 {
+        assert_eq!(crate::model(0x8086, id), None);
+    }
+    let mut ids: Vec<u16> = I219.iter().map(|&(id, _, _)| id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), I219.len(), "each number once");
+}
+
+#[test]
+fn the_flag_is_taken_and_given_back_on_every_path() {
+    let mut pch = Pch::default();
+    {
+        let mut flag = acquire(&mut pch).unwrap();
+        assert_ne!(flag.bus().read(reg::EXTCNF_CTRL) & reg::EXTCNF_CTRL_SWFLAG, 0, "held");
+    }
+    assert_eq!(pch.read(reg::EXTCNF_CTRL) & reg::EXTCNF_CTRL_SWFLAG, 0, "given back when dropped");
+    // An early return with it held gives it back too.
+    fn early(pch: &mut Pch) -> Result<(), Refusal> {
+        let _flag = acquire(pch)?;
+        Err(Refusal::FlashError)
+    }
+    assert_eq!(early(&mut pch), Err(Refusal::FlashError));
+    assert_eq!(pch.read(reg::EXTCNF_CTRL) & reg::EXTCNF_CTRL_SWFLAG, 0);
+}
+
+#[test]
+fn a_flag_the_me_keeps_is_refused_in_bounded_time_never_forced() {
+    let mut pch = Pch { me_holds: true, ..Pch::default() };
+    assert_eq!(acquire(&mut pch).map(|_| ()), Err(Refusal::Semaphore { fwsm: 0x0000_8043 }));
+    assert!(pch.time <= FLAG_FREE_WAIT + FLAG_TAKEN_WAIT + 2, "bounded: {} ticks", pch.time);
+    // Set once, then cleared: never written set again.
+    assert_eq!(pch.flag_writes.iter().filter(|&&w| w & reg::EXTCNF_CTRL_SWFLAG != 0).count(), 1);
+    assert_eq!(pch.flag_writes.last().unwrap() & reg::EXTCNF_CTRL_SWFLAG, 0, "our half taken back");
+
+    // Left set by someone: waited for, then refused - and not cleared,
+    // since it is not ours.
+    let mut pch = Pch { left_set: true, ..Pch::default() };
+    assert!(matches!(acquire(&mut pch).map(|_| ()), Err(Refusal::Semaphore { .. })));
+    assert!(pch.time <= FLAG_FREE_WAIT + 1);
+    assert!(pch.flag_writes.is_empty(), "nothing written");
+}
+
+#[test]
+fn the_nvm_is_read_from_its_valid_bank_and_its_checksum_checked() {
+    for bank in [0, 1] {
+        let mut pch = nvm(64, bank, MAC);
+        let words = read_nvm(&mut pch).unwrap();
+        assert_eq!(words[0].to_le_bytes(), [MAC[0], MAC[1]]);
+        assert_eq!(words[2].to_le_bytes(), [MAC[4], MAC[5]]);
+        assert_eq!(bank_words(&mut pch), 64 * 1024 / 4);
+    }
+    // A wrong checksum: refused, and what it adds up to said.
+    let mut pch = nvm(32, 0, MAC);
+    pch.flash[0x10] ^= 1;
+    assert!(matches!(read_nvm(&mut pch), Err(Refusal::Checksum(sum)) if sum != NVM_SUM));
+    // No valid bank: refused (Linux would try bank 0).
+    let mut pch = nvm(32, 0, MAC);
+    pch.flash[0x27] = 0x40;
+    assert_eq!(read_nvm(&mut pch), Err(Refusal::NoValidBank));
+}
+
+#[test]
+fn a_flash_that_fails_is_tried_again_then_refused_never_waited_for_forever() {
+    // Two errors, then it works.
+    let mut pch = nvm(32, 0, MAC);
+    pch.failing_cycles = 2;
+    assert!(read_nvm(&mut pch).is_ok());
+    // Errors every time: given up after the repeats.
+    let mut pch = nvm(32, 0, MAC);
+    pch.failing_cycles = u32::MAX;
+    assert_eq!(read_nvm(&mut pch), Err(Refusal::FlashError));
+    assert_eq!(pch.cycles, FLASH_REPEAT + 1);
+    // A cycle that never ends.
+    let mut pch = nvm(32, 0, MAC);
+    pch.hung = true;
+    assert_eq!(read_nvm(&mut pch), Err(Refusal::FlashBusy));
+    assert!(pch.time <= FLASH_WAIT + 2);
+    // A cycle running when it came: waited for, then the read goes on.
+    let mut pch = nvm(32, 0, MAC);
+    pch.busy_until = 5;
+    assert!(read_nvm(&mut pch).is_ok());
+    // ... and one that never ends before it.
+    let mut pch = nvm(32, 0, MAC);
+    pch.busy_until = u64::MAX;
+    assert_eq!(read_nvm(&mut pch), Err(Refusal::FlashBusy));
+    // No valid descriptor.
+    let mut pch = nvm(32, 0, MAC);
+    pch.descriptor_invalid = true;
+    assert_eq!(read_nvm(&mut pch), Err(Refusal::FlashDescriptor));
+}
