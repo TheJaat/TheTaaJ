@@ -52,13 +52,10 @@ taaj::program!(main);
 // The PL011's registers, as byte offsets; each 32 bits.
 const DATA: usize = 0x00;
 const FLAGS: usize = 0x18;
-const INTERRUPT_MASK: usize = 0x38;
 const INTERRUPT_CLEAR: usize = 0x44;
 
 /// Flag: nothing has arrived that has not been read.
 const RECEIVE_EMPTY: u32 = 1 << 4;
-/// Interrupt: the receive queue has filled to its mark.
-const RECEIVED: u32 = 1 << 4;
 /// Interrupt: bytes have sat in the receive queue for a while without
 /// reaching the mark. Without this one a single typed letter would
 /// wait for more to arrive.
@@ -140,13 +137,16 @@ fn main() -> i64 {
             return 2;
         }
     };
-    // Interrupts for bytes arriving, and for nothing else: the kernel
-    // set the line up (speed, queues) and still sends on it.
+    // The kernel set the line up (speed, queues) and still sends on it
+    // - by the port's transmit interrupt (K22). So the interrupt mask
+    // is the kernel's alone: it lets in bytes arriving each time this
+    // driver waits on the line, and keeps them out from when they come
+    // until it waits again. Never written here: one write would undo
+    // the kernel's transmit half.
     // (Only the timeout is ever cleared by hand: the other clears
     // itself when the queue has been read empty, and must stay up
     // while it has not.)
     port.write(INTERRUPT_CLEAR, RECEIVE_TIMEOUT);
-    port.write(INTERRUPT_MASK, RECEIVED | RECEIVE_TIMEOUT);
     println!("[serial] serial port ready: keys in, text out (driver in user mode, process {})", taaj::process_id());
 
     // How often the port's interrupt was taken. Said once, a little
