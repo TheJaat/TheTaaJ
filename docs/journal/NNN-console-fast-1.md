@@ -61,3 +61,25 @@ Notes on the numbers:
   - **The debugcon port (0xE9)** costs one exit per byte too, so it was not added: it would only save the status reads.
 - **Lock contention with the interrupt:** the interrupt holds the console lock while it fills the FIFO, so a line on another CPU can wait up to ~100 µs. Taking the bytes under the lock and writing them after would remove that wait. But then a polled writer could slip in between, and the order could be lost.
 - **"Lost" interrupts asked again:** after this change the selftest's serial line reports 5-6 "lost ones asked again" (0 before). These are mostly not lost: the idle loop sees bytes waiting and the FIFO empty in the moment before a pending interrupt arrives, and asks again (two register writes). This is harmless, and the line still went out whole.
+
+## Testing note
+
+Copied from this entry's "How I checked it" and "Tests" above, so that `docs/testing-notes.md` has it:
+
+KVM, this PC, three boots each, `tools/boot-timeline.py build/image64.iso --accel kvm`, under the test lock. The "before" numbers come from the same selftest with the fix set aside.
+
+| | a kernel line, on its own | behind 2 KiB queued | polled (72 bytes) | boot to `[shell] ready` |
+|---|---|---|---|---|
+| before | 917, 886, 897 µs | 847, 880, 871 µs | 1024, 1021, 1061 µs | 6.25, 6.17, 6.26 s |
+| after | 0, 21, 44 µs | 0, 0, 0 µs | 710, 963, 1273 µs | 6.22, 6.23, 6.25 s |
+
+Notes on the numbers:
+
+- **The caller's cost** fell from ~0.9 ms to under 50 µs. The remaining tens of µs are waits for the console lock while the interrupt, on another CPU, fills the FIFO (up to 16 `out`s).
+- **Behind a queue**, a line costs its caller nothing. The first measurement, with interrupts left on, saw 24 ms once: the polled flush of the queue.
+- **Boot time is unchanged.** The bytes still cost the same once written; they are written by the interrupt instead of the caller.
+- **The polled path** is noisy and about as before: one status read per FIFO instead of per byte did not show.
+- Regression tests: see "Tests" below.
+
+- KVM, under the test lock: `make boot64-test smp64-test fault64-test crash64-test log64-test` passed. `crash64-test` is the panic's last words, found in the next boot's log. `fault64-test` is every fault's report on the serial port and the screen.
+- TCG, as The-Jat runs: `make boot64-test TAAJ_ACCEL=tcg` passed.
