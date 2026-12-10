@@ -15,6 +15,8 @@
 //!   Ctrl+L                      go to a line (asked in a dialog)
 //!   Ctrl+R                      replace (edit-1): what, with what, then
 //!                               each match - Replace, Stop, or All
+//!                               (find and replace: lower case matches
+//!                               any case, a capital exactly - edit-2)
 //!   F10, or a click on a title  the menu bar: File, Edit, Search (K118)
 //!   Ctrl+W                      wrap long lines, or cut them
 //!   Escape                      drop the question, or the selection

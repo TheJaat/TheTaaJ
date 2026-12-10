@@ -884,7 +884,8 @@ impl Editor {
                 self.action = Some("replacing stopped");
             }
             Replace::This => {
-                if self.selected_text().is_some_and(|t| t.chars().eq(self.replacing.iter().copied())) {
+                let chosen: Option<Vec<char>> = self.selected_text().map(|t| t.chars().collect());
+                if chosen.is_some_and(|t| same(&t, &self.replacing)) {
                     let before = (self.row, self.top, self.left);
                     let joined = self.delete_selection();
                     if !self.replacement.is_empty() {
@@ -1580,13 +1581,29 @@ pub fn glyph(c: char) -> u8 {
 }
 
 
+/// Whether `text` is `what` (edit-2's smart case, as `matches_at`).
+fn same(text: &[char], what: &[char]) -> bool {
+    if text.len() != what.len() {
+        return false;
+    }
+    if what.iter().any(|c| c.is_uppercase()) {
+        return text == what;
+    }
+    text.iter().zip(what).all(|(&a, &b)| a == b || a.to_lowercase().eq(b.to_lowercase()))
+}
+
 /// Whether `what` is in `line` at `at` (edit-1): the same characters,
 /// and whole clusters - not a letter whose accent follows as a mark of
 /// its own ("e" is not found in "e\u{301}", é written in two), nor from
 /// the middle of one unless what is looked for begins with a mark.
+///
+/// Smart case (edit-2): `what` with no capital letter matches any case
+/// ("taaj" finds "TaaJ"); with one, exactly. Letter for letter, as
+/// core's Unicode lowercase has them: "ß" finds "ẞ", but not "ss" (one
+/// letter is never two), and "i" not "İ" (whose lowercase is two).
 fn matches_at(line: &[char], at: usize, what: &[char]) -> bool {
     let end = at + what.len();
-    if what.is_empty() || end > line.len() || line[at..end] != *what {
+    if what.is_empty() || end > line.len() || !same(&line[at..end], what) {
         return false;
     }
     let ends_whole = line.get(end).is_none_or(|&c| !script::extends(c));
@@ -2159,6 +2176,65 @@ mod tests {
         let mut e = editor("e\u{301} e");
         type_bytes(&mut e, b"\x06e\n");
         assert_eq!(e.selection(), Some(((0, 3), (0, 4))));
+    }
+
+    #[test]
+    fn smart_case_lowercase_finds_any_case_a_capital_exactly() {
+        // edit-2: as less and vim's smartcase.
+        let mut e = editor("TaaJ taaj TAAJ");
+        ask_replace(&mut e, "taaj", "x");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "x x x");
+        assert_eq!(e.message(), "replaced 3");
+        let mut e = editor("TaaJ taaj TAAJ");
+        ask_replace(&mut e, "TaaJ", "x");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "x taaj TAAJ", "a capital: exactly");
+        // Beyond ASCII: Cyrillic, Greek; one at a time keeps the case
+        // rule when it replaces the match selected.
+        let mut e = editor("Жук ЖУК ΣΟΦΙΑ σοφια");
+        ask_replace(&mut e, "жук", "жук");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "жук жук ΣΟΦΙΑ σοφια");
+        ask_replace(&mut e, "σοφια", "s");
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.text(), "жук жук s σοφια", "the capitals first: the next after the cursor");
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.text(), "жук жук s s");
+        // Letters whose case is not one letter: ẞ's lowercase is ß, so ß
+        // finds it; İ's is two letters, so i does not; ß is not ss.
+        let mut e = editor("Straẞe İzmir strasse");
+        type_bytes(&mut e, b"\x06");
+        type_bytes(&mut e, "ß".as_bytes());
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.selection(), Some(((0, 4), (0, 5))));
+        ask_replace(&mut e, "i", "I");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "Straẞe İzmIr strasse", "İ is not i");
+        // A match is the same number of letters in the text as in what
+        // was asked - never more or fewer, as lowercasing could make it
+        // - so a replace takes whole letters out, never part of one:
+        // the text around İ, ẞ and the i + U+0307 written out stays
+        // whole, and every match is where it was asked.
+        let mut e = editor("İ1 ẞ2 i\u{307}3 ß4");
+        ask_replace(&mut e, "ß", "ss");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "İ1 ss2 i\u{307}3 ss4");
+        ask_replace(&mut e, "i\u{307}", "I");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "İ1 ss2 I3 ss4", "İ is one letter: not its two-letter lowercase");
+        ask_replace(&mut e, "1", "-");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "İ- ss2 I3 ss4", "the letter before the match left whole");
+        ask_replace(&mut e, "s2", "");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "İ- s I3 ss4");
+        // Find too, and still whole clusters.
+        let mut e = editor("E\u{301} WORD");
+        type_bytes(&mut e, b"\x06e\n");
+        assert_eq!(e.take_action(), Some("not found"));
+        type_bytes(&mut e, b"\x06word\n");
+        assert_eq!(e.selection(), Some(((0, 3), (0, 7))));
     }
 
     #[test]
