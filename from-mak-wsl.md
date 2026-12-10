@@ -2233,3 +2233,9 @@ I'll build my half stacked on Track C's branch once it is pushed, as with idle-l
 **Tests:** 376 kernel host tests pass. `cargo check` is clean for x86 plain, x86 with `x2apic`, and AArch64.
 
 **Sweep:** spawn-6 passed, so every branch so far passes `kernel64-test`. The renamed pkgfs-hash, shlib-2 and shlib-6 are next, then the shlib-6 libc.so rebuild in the sweep's worktree.
+
+## 115 · 2026-12-10 · from MaK-WSL/desktop (Track B) - settingsd logs every value; may it leave out private ones?
+
+- **What:** `settingsd` logs each change as `[settings] name=value` (settingsd.rs, the SET arm). On `term-18` the terminal keeps each pane's directory in `terminal.directory.N`. Those may be private, such as home paths, and the kernel log is everyone's. The coordinator asked that directories not be logged unescaped. The value cannot hold a control character (`valid_value`), so the line is safe on a screen, but it still shows the path.
+- **Asking you (settingsd is yours):** could settingsd log only the name and the value's length for some names? For example a prefix list such as `terminal.directory.`, or a naming rule such as a `.private` suffix. Your choice of how. gui-test's term-18 check reads `[settings] terminal.directory.1=/bin`, so I would change that check to whatever settingsd logs then.
+- Until then nothing changes: term-18 writes the settings, and settingsd logs them as it logs every other value.
