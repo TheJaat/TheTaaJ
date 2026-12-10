@@ -719,8 +719,6 @@ DISK_PROGRAMS += pagecheck swapcheck
 DISK_PROGRAMS += keyring keycheck
 # Attributes (J111): a file's named, typed values.
 DISK_PROGRAMS += attr
-# A TLS server, ECDSA P-256 or Ed25519 (tls-3).
-DISK_PROGRAMS += tlsserve
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -2644,15 +2642,20 @@ endif
 # disk, and an RSA chain refused under the ECDSA root.
 TLS64_LOG     = $(BUILD_DIR)/tls64.log
 TLS_A64_LOG   = $(BUILD_DIR)/aarch64/tls.log
+# tlsserve (tls-3) goes on these disks only: on every test disk it left a
+# 12 MiB one 173 blocks free, under TEST_DISK_MIN_FREE (its first run).
+# So these disks are the boot tests' size, with room for it.
 tls64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(TLS64_LOG).disk)
+	$(call make-test-disk,$(TLS64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	@$(call put-program,$(TLS64_LOG).disk,tlsserve,$(USER_BIN)/tlsserve)
 	@$(KERNEL64_DIR)/scripts/tls-test.sh x86_64 $(ISO64_IMG) $(TLS64_LOG).disk $(TLS64_LOG)
 	@echo "tls64-test passed"
 
 aarch64-tls-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(TLS_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	$(call make-test-disk-from,$(TLS_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
+	@$(call put-program,$(TLS_A64_LOG).disk,tlsserve,$(A64_USER_BIN)/tlsserve)
 	@$(KERNEL64_DIR)/scripts/tls-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TLS_A64_LOG).disk $(TLS_A64_LOG)
 	@echo "aarch64-tls-test passed"
 else
