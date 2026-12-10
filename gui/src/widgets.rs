@@ -1328,7 +1328,7 @@ impl Tree {
     }
 }
 
-/// A grid of cells (toolkit 1.1, desktop-9): `columns` x `rows` of text,
+/// A grid of cells (toolkit 1.2, desktop-9): `columns` x `rows` of text,
 /// each cell the same size, one of them selected - a calendar's days, a
 /// palette, a board. Not one of a `Form`'s widgets (a new `Widget`
 /// would change the stable enum): the program draws it beside its form

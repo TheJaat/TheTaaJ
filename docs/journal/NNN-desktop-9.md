@@ -1,4 +1,4 @@
-# desktop-9: the toolkit's gaps filled - a grid, a large label, attention and notices, a timed wait (toolkit 1.1); clock and calendar on them (K236, K275)
+# desktop-9: the toolkit's gaps filled - a grid, a large label, attention and notices, a timed wait (toolkit 1.2); clock and calendar on them (K236, K275)
 
 `desktop-7` built `clock` and `calendar` before Track B's toolkit guide (`toolkit-1`, K275) was pushed. It listed what the toolkit lacked for them: a timed wait, attention through `App`, a grid widget, and a large-text label. Here they are, on top of `toolkit-1` (TheTaaJ 816c3469, TheKernel 62a0191, merged into `desktop-8`), as the guide's rules say: all additions, so the toolkit's version goes from **1.0 to 1.1**, the lock is written again, and the guide's history has the line.
 
@@ -50,6 +50,17 @@
    - **Cause:** this branch made the clock 30 pixels taller so the large time (`Label::draw_large`) fits, but did not update the test's check. The run that would have caught it was lost when the machine restarted.
    - **Fix:** `gui-test.sh` expects 300x230, with a comment saying why.
    - **Proof:** gui64-test passes on this branch's stack (see Testing).
+
+4. **Two different toolkit interfaces were both called 1.1.** Found by Track B, 2026-12-10.
+   - **Evidence:** `toolkit-1`'s lock, written again after the sweep, is 1.1 with `Looks` and `App::looks` added. This branch's lock was also 1.1, with those and `Grid`, `GridOutcome`, `Label::draw_large`, `App::attention`, `App::notify`, `App::draw_with` and `App::next_until` added. A program written against `toolkit-1`'s 1.1 and one against this branch's would both say 1.1 and want different things.
+   - **Cause:** both branches raised the version from 1.0 at the same time, each for its own additions. Neither had the other's last lock.
+   - **Fix:** `toolkit-1` merged in. Its 1.1 stays as it is, and this branch's additions are 1.2:
+     - `VERSION` is (1, 2);
+     - the lock is written by `TOOLKIT_LOCK=write` from `toolkit-1`'s 1.1 lock, so it holds exactly the items it held before, under 1.2;
+     - the app guide's history has a 1.1 row (`toolkit-1`'s) and a 1.2 row (this branch's);
+     - the "toolkit 1.1" notes in `widgets.rs`, `toolkit.rs`, `app.rs` and `clock.rs` say 1.2.
+   - **Proof:** `cd gui && cargo test`: 151 + 4 passed, the lock check among them. The lock's items are the same as before, line for line, apart from the version.
+   - **Later branches** (desktop-10 and on) carry this branch's older commit. They don't change the lock, `VERSION` or the guide's table, so each takes 1.2 when merged after this one, in the merge night's order.
 
 ## What the guide still lacks (for Track B)
 

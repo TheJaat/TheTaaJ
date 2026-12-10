@@ -76,7 +76,8 @@ Writing the lock refuses a version that does not fit the change.
 | Version | What changed |
 |---|---|
 | 1.0 | The first stable interface (K275, `toolkit-1`). |
-| 1.1 | Added (desktop-9, for K236's `clock` and `calendar`): `widgets::Grid` and `GridOutcome` (cells of text, one selected, one marked; drawn beside a form, not in it); `toolkit::Label::draw_large`; `App::attention`, `App::notify`, `App::draw_with` (a form, then what the program draws over it) and `App::next_until` (an event or a deadline). Also `toolkit::Looks` and `App::looks`, made by desktop-4/desktop-5 before the lock knew them. |
+| 1.1 | Added: `toolkit::Looks` and `App::looks` (the light theme), made by desktop-4 and merged into `toolkit-1` with desktop-5 after the lock was written. |
+| 1.2 | Added (desktop-9, for K236's `clock` and `calendar`): `widgets::Grid` and `GridOutcome` (cells of text, one selected, one marked; drawn beside a form, not in it); `toolkit::Label::draw_large`; `App::attention`, `App::notify`, `App::draw_with` (a form, then what the program draws over it) and `App::next_until` (an event or a deadline). First written as a second 1.1, with other contents than `toolkit-1`'s - two different interfaces must not share a version, so this is 1.2 (Track B found it, 2026-12-10). |
 
 ## Later
 
