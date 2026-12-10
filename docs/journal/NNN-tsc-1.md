@@ -37,7 +37,7 @@ TheTaaJ's x86_64 clock counts TSC cycles at a rate learnt at boot (`apic::calibr
   | after (tsc-1) | 2918654870 Hz | +87 ppm | -59, -92, -82 |
 
   The error is seven times smaller, and the drift column follows the rate as soak-1 found. This KVM does not pass CPUID 0x15 to the guest under the repository's `-cpu`, so the PIT path was the one used. Where a source states the rate it is exact.
-- Boot: BOOT_RESULT
+- Boot: `make boot64-test smp64-test` (KVM, under the test lock) passed, with the new check. The three boots measured 2918534071, 2918812667 and 2918852267 Hz: +46, +141 and +155 ppm from the host's 2918.4 MHz. Before this change, soak-1 measured 270 ppm high at best.
 
 ## Bugs
 
