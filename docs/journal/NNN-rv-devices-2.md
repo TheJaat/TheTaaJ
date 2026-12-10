@@ -33,6 +33,24 @@
 
 None found in this step.
 
+## Merging with the debugger (`rv-devices-2-debug`)
+
+`debug-kernel-2` (on `debug-init-stopped`, on `debug-kernel-1`) changes what every CPU's kernel must give it:
+- `UserFrame::set_step`;
+- a `step` argument to `enter_user`.
+
+RISC-V is only on this stack, so the merge was done ahead of time on branch `rv-devices-2-debug`: `rv-devices-2` with `debug-kernel-2` merged in.
+- **RISC-V's frame:** `set_step` is a no-op. STEP answers UnknownCall on RISC-V, so nothing asks for a step.
+- **RISC-V's `enter_user`:** takes `step` and asserts that it is false.
+- **stepee:** has a RISC-V `_start` that only exits with 0.
+- **The two conflicts in TheKernel:**
+  - `abi`'s `SPAWN_HANDLES_MAX` (16, from main) kept, next to `SPAWN_STOPPED`;
+  - `selftest.rs`'s exports: `debugger` added to them, and `disk` kept for AArch64 and RISC-V.
+- **The conflict in TheTaaJ:** who-does-what gets this branch's table plus the three debug rows.
+- **All three kernels were built on it.**
+
+**How to merge:** merge `rv-devices-2-debug` in place of `rv-devices-2`, after the three debug branches, or after either side reaches main first. What is left is the merge itself, with no hand edits.
+
 ## Risks (known only by booting)
 
 - **First on RISC-V:** init, keeper, the services and the shell. Each has been built for RISC-V since `user-riscv64-1`, but none has run.

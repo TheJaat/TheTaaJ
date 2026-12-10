@@ -2151,6 +2151,18 @@ fn serve_request(launcher: Handle, requests: Handle) {
         IMAGE => (Some(handles[0]), &handles[1..count]),
         _ => (None, &handles[..count]),
     };
+    // Started stopped (abi::init::STOPPED, for a debugger: K262) only
+    // for an asker with a reply channel of its own - the process handle,
+    // with DEBUG, goes back there and nowhere else, so that the asker is
+    // who holds the right over what it started, and can let it go.
+    if run.stopped() && apart.0.is_none() {
+        close(passed);
+        if let Some(image) = image {
+            close(&[image]);
+        }
+        reply(b"error: a program started stopped needs a reply channel of its own", &[]);
+        return;
+    }
     if run.what() == BUILT_IN && !RUNNABLE.contains(&run.name) {
         close(passed);
         reply(b"error: no such program, on the disk or built in", &[]);
@@ -2252,8 +2264,8 @@ fn serve_request(launcher: Handle, requests: Handle) {
     let given = &given[..length];
 
     let result = match image {
-        Some(image) => taaj::spawn_image(launcher, image, run.name, given, flags),
-        None => taaj::spawn(launcher, run.name, given, flags),
+        Some(image) => taaj::spawn_from(launcher, Some(image), run.name, given, flags, run.stopped()),
+        None => taaj::spawn_from(launcher, None, run.name, given, flags, run.stopped()),
     };
     // The image: the kernel has its own copy by now.
     if let Some(image) = image {
@@ -2264,8 +2276,17 @@ fn serve_request(launcher: Handle, requests: Handle) {
             // For the shell, or for a program it let start programs
             // (abi::init::REPLY).
             let asker = if run.replies_apart() { "a program" } else { "the shell" };
-            println!("[init] started {} for {asker}{}", run.name, if image.is_some() { ", from a file" } else { "" });
-            reply(b"ok", &[process]);
+            println!(
+                "[init] started {} for {asker}{}{}",
+                run.name,
+                if image.is_some() { ", from a file" } else { "" },
+                if run.stopped() { ", stopped at its entry" } else { "" }
+            );
+            // Not sent (the asker gone): closed here, not kept - a program
+            // started stopped then goes on, as its debugger let go of it.
+            if taaj::send(to, b"ok", &[process]).is_err() {
+                close(&[process]);
+            }
         }
         Err(error) => {
             // Not started: its handles are still here.
