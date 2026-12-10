@@ -1,0 +1,10 @@
+# USB serial adapters (usbserial-1): handed over by usb, the bus driver.
+# A cable anyone can plug in, so it is treated as an untrusted keyboard:
+# it gets the system log, written out, and nothing it sends is read as
+# input - not until the console has login rules (K108); then only with
+# `usbserial=input` on the command line, and with the same rules as COM1.
+when usb
+grant usbserial.link send receive
+grant usbserial.ping.rx receive
+grant log.memory read
+watch usbserial.ping.tx ping 200

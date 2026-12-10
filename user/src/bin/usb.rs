@@ -13,7 +13,10 @@
 //!   - sticks (SCSI over the Bulk-Only Transport) to `usbstorage`,
 //!     configured, with a buffer of DMA memory of their own: the bulk
 //!     transfers and the two control requests the class needs are asked
-//!     of this program, checked against what was handed out, and done.
+//!     of this program, checked against what was handed out, and done;
+//!   - serial adapters (FTDI, CDC-ACM) to `usbserial`, configured and set
+//!     to 115200 8N1 here: what it writes comes as `SerialOut`, sent from
+//!     this program's own memory - nothing shared, nothing read back.
 //!
 //! So a bug in a class driver costs it a restart, not the bus and every
 //! other device on it: when `usbstorage` stopped answering (`disk
@@ -32,8 +35,11 @@
 //!   3  the channel to usbhid (send and receive)
 //!   4  the channel to usbstorage (send and receive)
 //!   5  pings from init (abi::PING)
-//!   6  the controller's interrupt (MSI or MSI-X), if it has one - else
-//!      polled
+//!   6  the channel to usbserial (send and receive) - without it,
+//!      adapters are not driven
+//!
+//! (The controller's interrupt is asked of its handle, K75: no longer
+//! a startup handle.)
 
 #![no_std]
 #![no_main]
@@ -106,6 +112,7 @@ struct InUse {
 enum ClassOf {
     Hid,
     Storage,
+    Serial,
 }
 
 /// The buffer handed to usbstorage for its sticks' commands: DMA memory
@@ -121,6 +128,8 @@ struct Driver {
     devices: [Option<InUse>; xhci::SLOTS as usize],
     hid: Handle,
     storage: Handle,
+    /// usbserial's channel, if init gave one.
+    serial: Option<Handle>,
     buffer: Option<Buffer>,
     /// Ports whose device was looked at and is not driven (a hub, a
     /// pointer without the boot protocol, ...), one bit each: left
@@ -149,6 +158,7 @@ impl Driver {
         match class {
             ClassOf::Hid => self.hid,
             ClassOf::Storage => self.storage,
+            ClassOf::Serial => self.serial.unwrap_or(0),
         }
     }
 
@@ -191,6 +201,11 @@ impl Driver {
                     self.tell(ClassOf::Storage, Message::Attached(device(What::Stick(pipes))), &[]);
                 }
             }
+            ClassOf::Serial => {
+                if let Some((pipes, flavour, packet)) = attached.serial {
+                    self.tell(ClassOf::Serial, Message::Attached(device(What::Serial { pipes, flavour, packet })), &[]);
+                }
+            }
         }
     }
 
@@ -212,6 +227,11 @@ impl Driver {
         for in_use in self.devices.iter().flatten() {
             self.hand_over(&in_use.attached, class);
         }
+    }
+
+    /// The adapter in `slot`, if usbserial was handed one there.
+    fn adapter(&self, slot: u8) -> Option<Pipes> {
+        self.devices.get(usize::from(slot).wrapping_sub(1))?.as_ref()?.attached.serial.map(|(pipes, _, _)| pipes)
     }
 
     /// The stick in `slot`, if usbstorage was handed one there.
@@ -240,6 +260,18 @@ impl Driver {
                 };
                 (seq, result)
             }
+            // Output only: an adapter is never read (usbserial drops
+            // what is typed until the console's login rules exist).
+            (ClassOf::Serial, Message::SerialOut { seq, slot, length, data }) => {
+                let result = match self.adapter(slot) {
+                    Some(pipes) => {
+                        let n = usize::from(length).min(class::SERIAL_OUT_MAX);
+                        self.controller.bulk_out_bytes(slot, pipes.out_dci, &data[..n]).map(|n| n as u32)
+                    }
+                    None => Err(refused(slot, "an adapter that is not its own")),
+                };
+                (seq, result)
+            }
             (ClassOf::Storage, Message::Reset { seq, slot }) => {
                 let result = match self.stick(slot) {
                     Some(pipes) => storage::reset_on(&mut self.controller, &pipes).map(|()| 0),
@@ -256,7 +288,8 @@ impl Driver {
 /// A request a class driver had no business asking: said, and answered
 /// as a transfer that failed.
 fn refused(slot: u8, what: &str) -> Failure {
-    println!("[usb] usbstorage asked for {what} (slot {slot}) - refused");
+    let who = if what.starts_with("an adapter") { "usbserial" } else { "usbstorage" };
+    println!("[usb] {who} asked for {what} (slot {slot}) - refused");
     Failure::Code(0)
 }
 
@@ -316,6 +349,12 @@ impl Driver {
             self.hand_over(&attached, ClassOf::Storage);
             return;
         }
+        if attached.serial.is_some() && self.serial.is_some() {
+            println!("[usb] port {port}: a serial adapter ({vendor:04x}:{product:04x}, {speed}) - to usbserial");
+            self.devices[slot] = Some(InUse { attached, errors: 0 });
+            self.hand_over(&attached, ClassOf::Serial);
+            return;
+        }
         if attached.functions.iter().all(Option::is_none) {
             match attached.storage_problem {
                 Some(why) => println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, mass storage - not driven: {why}"),
@@ -368,6 +407,8 @@ impl Driver {
         self.controller.disable_slot(slot);
         if attached.storage.is_some() {
             self.tell(ClassOf::Storage, Message::Detached { slot }, &[]);
+        } else if attached.serial.is_some() {
+            self.tell(ClassOf::Serial, Message::Detached { slot }, &[]);
         } else if attached.functions.iter().any(Option::is_some) {
             self.tell(ClassOf::Hid, Message::Detached { slot }, &[]);
         }
@@ -532,6 +573,7 @@ fn main() -> i64 {
         return 1;
     };
     let mut pings = taaj::startup_handle(5);
+    let serial = taaj::startup_handle(6);
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -583,6 +625,7 @@ fn main() -> i64 {
         devices: [const { None }; xhci::SLOTS as usize],
         hid,
         storage: storage_link,
+        serial,
         buffer,
         not_driven: [0; 4],
     };
@@ -591,6 +634,9 @@ fn main() -> i64 {
     // One starting now says Hello and is welcomed in turn.
     driver.welcome(ClassOf::Hid, 0);
     driver.welcome(ClassOf::Storage, 0);
+    if serial.is_some() {
+        driver.welcome(ClassOf::Serial, 0);
+    }
 
     // What is plugged in already. A controller may say so with a port
     // event for each once it runs, or may not (QEMU's drops the events
@@ -610,8 +656,9 @@ fn main() -> i64 {
 
         // The controller, the class drivers, or init's pings; a polled
         // controller every tick.
-        let mut waiting = [hid, storage_link, 0, 0];
-        let mut length = 2;
+        let mut waiting = [hid, storage_link, serial.unwrap_or(0), 0, 0];
+        let mut length = if serial.is_some() { 3 } else { 2 };
+        let classes = length;
         let ping_at = length;
         if let Some(channel) = pings {
             waiting[length] = channel;
@@ -626,8 +673,12 @@ fn main() -> i64 {
             Some(_) => taaj::object_wait(&waiting[..length]).map(Some),
         };
         match ready {
-            Ok(Some(n)) if n < 2 => {
-                let (class, channel) = if n == 0 { (ClassOf::Hid, hid) } else { (ClassOf::Storage, storage_link) };
+            Ok(Some(n)) if n < classes => {
+                let (class, channel) = match n {
+                    0 => (ClassOf::Hid, hid),
+                    1 => (ClassOf::Storage, storage_link),
+                    _ => (ClassOf::Serial, waiting[2]),
+                };
                 match taaj::receive(channel, &mut message, &mut handles) {
                     Ok((got, given)) => {
                         for &handle in &handles[..given] {

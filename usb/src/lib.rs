@@ -43,6 +43,7 @@
 pub mod class;
 pub mod descriptor;
 pub mod device;
+pub mod serial;
 pub mod storage;
 pub mod uvc;
 pub mod xhci;

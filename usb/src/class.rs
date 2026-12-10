@@ -51,6 +51,10 @@ pub enum What {
     Mouse { dci: u8, packet: u16 },
     /// A stick: its bulk pipes, configured.
     Stick(Pipes),
+    /// A serial adapter (`serial`): its bulk pipes, configured and set to
+    /// 115200 8N1 by the bus; its kind (FTDI's packets carry status
+    /// bytes) and its bulk IN packet size.
+    Serial { pipes: Pipes, flavour: crate::serial::Flavour, packet: u16 },
 }
 
 /// A device, as the bus hands it over.
@@ -79,7 +83,13 @@ pub enum Message {
     Reset { seq: u32, slot: u8 },
     /// The answer to the request `seq`: the bytes moved, or why not.
     Done { seq: u32, result: Result<u32, Failure> },
+    /// usbserial's: `length` bytes out of the adapter in `slot` (one bulk
+    /// OUT, from the bus driver's own memory - no buffer is shared).
+    SerialOut { seq: u32, slot: u8, length: u8, data: [u8; SERIAL_OUT_MAX] },
 }
+
+/// The most bytes one `SerialOut` carries: what fits beside its header.
+pub const SERIAL_OUT_MAX: usize = MESSAGE_MAX - 7;
 
 const HELLO: u8 = 1;
 const WELCOME: u8 = 2;
@@ -90,10 +100,13 @@ const BULK: u8 = 6;
 const CLEAR_STALL: u8 = 7;
 const RESET: u8 = 8;
 const DONE: u8 = 9;
+const SERIAL_OUT: u8 = 10;
 
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
 const STICK: u8 = 3;
+const SERIAL_FTDI: u8 = 4;
+const SERIAL_CDC_ACM: u8 = 5;
 
 /// `Done`'s result: the bytes moved, a completion code, or -1 for "no
 /// answer in time".
@@ -141,6 +154,16 @@ impl Message {
                             put.u8(b);
                         }
                     }
+                    What::Serial { pipes: p, flavour, packet } => {
+                        put.u8(match flavour {
+                            crate::serial::Flavour::Ftdi => SERIAL_FTDI,
+                            crate::serial::Flavour::CdcAcm => SERIAL_CDC_ACM,
+                        });
+                        for b in [p.interface, p.out_dci, p.in_dci, p.out_address, p.in_address] {
+                            put.u8(b);
+                        }
+                        put.u16(packet);
+                    }
                 }
             }
             Message::Detached { slot } => {
@@ -162,6 +185,14 @@ impl Message {
                 put.u8(dci);
                 put.u32(at);
                 put.u32(length);
+            }
+            Message::SerialOut { seq, slot, length, data } => {
+                put.u8(SERIAL_OUT);
+                put.u32(seq);
+                put.u8(slot);
+                let n = usize::from(length).min(SERIAL_OUT_MAX);
+                put.u8(n as u8);
+                put.bytes(&data[..n]);
             }
             Message::ClearStall { seq, slot, dci } => {
                 put.u8(CLEAR_STALL);
@@ -216,6 +247,18 @@ impl Message {
                         out_address: *b.get(16)?,
                         in_address: *b.get(17)?,
                     }),
+                    kind @ (SERIAL_FTDI | SERIAL_CDC_ACM) => What::Serial {
+                        pipes: Pipes {
+                            slot,
+                            interface: *b.get(13)?,
+                            out_dci: *b.get(14)?,
+                            in_dci: *b.get(15)?,
+                            out_address: *b.get(16)?,
+                            in_address: *b.get(17)?,
+                        },
+                        flavour: if kind == SERIAL_FTDI { crate::serial::Flavour::Ftdi } else { crate::serial::Flavour::CdcAcm },
+                        packet: u16_at(b, 18)?,
+                    },
                     _ => return None,
                 };
                 Message::Attached(Device { slot, port, route, speed, vendor, product, what })
@@ -232,6 +275,16 @@ impl Message {
                 Message::Report { slot, dci, length, data }
             }
             BULK => Message::Bulk { seq: u32_at(b, 1)?, slot: *b.get(5)?, dci: *b.get(6)?, at: u32_at(b, 7)?, length: u32_at(b, 11)? },
+            SERIAL_OUT => {
+                let (seq, slot, length) = (u32_at(b, 1)?, *b.get(5)?, *b.get(6)?);
+                let n = usize::from(length);
+                if n > SERIAL_OUT_MAX || b.len() != 7 + n {
+                    return None;
+                }
+                let mut data = [0u8; SERIAL_OUT_MAX];
+                data[..n].copy_from_slice(&b[7..]);
+                Message::SerialOut { seq, slot, length, data }
+            }
             CLEAR_STALL => Message::ClearStall { seq: u32_at(b, 1)?, slot: *b.get(5)?, dci: *b.get(6)? },
             RESET => Message::Reset { seq: u32_at(b, 1)?, slot: *b.get(5)? },
             DONE => {
@@ -323,6 +376,8 @@ mod tests {
             Message::Attached(device(What::Keyboard { dci: 3, packet: 8 })),
             Message::Attached(device(What::Mouse { dci: 5, packet: 4 })),
             Message::Attached(device(What::Stick(pipes))),
+            Message::Attached(device(What::Serial { pipes, flavour: crate::serial::Flavour::Ftdi, packet: 64 })),
+            Message::Attached(device(What::Serial { pipes, flavour: crate::serial::Flavour::CdcAcm, packet: 512 })),
             Message::Detached { slot: 7 },
             Message::Report { slot: 7, dci: 3, length: 8, data },
             Message::Report { slot: 1, dci: 3, length: 0, data: [0; REPORT_MAX] },
@@ -332,6 +387,12 @@ mod tests {
             Message::Done { seq: 11, result: Ok(13) },
             Message::Done { seq: 12, result: Err(Failure::Code(6)) },
             Message::Done { seq: 13, result: Err(Failure::TimedOut) },
+            Message::SerialOut { seq: 14, slot: 7, length: 5, data: {
+                let mut d = [0u8; SERIAL_OUT_MAX];
+                d[..5].copy_from_slice(b"hello");
+                d
+            } },
+            Message::SerialOut { seq: 15, slot: 1, length: SERIAL_OUT_MAX as u8, data: [b'x'; SERIAL_OUT_MAX] },
         ] {
             round(m);
         }
@@ -342,6 +403,9 @@ mod tests {
         assert_eq!(Message::decode(&[]), None);
         assert_eq!(Message::decode(&[0]), None);
         assert_eq!(Message::decode(&[200, 1, 2, 3]), None);
+        // A serial write longer than one can be, or cut short.
+        assert_eq!(Message::decode(&[SERIAL_OUT, 0, 0, 0, 0, 1, SERIAL_OUT_MAX as u8 + 1]), None);
+        assert_eq!(Message::decode(&[SERIAL_OUT, 0, 0, 0, 0, 1, 3, b'a']), None);
         // A report longer than a report can be.
         assert_eq!(Message::decode(&[REPORT, 1, 3, REPORT_MAX as u8 + 1]), None);
         // A device of no kind.

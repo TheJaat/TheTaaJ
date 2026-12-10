@@ -61,6 +61,12 @@ pub struct Device {
     pub hub: Vec<HubPort>,
     /// A USB 3 hub's depth, once SET_HUB_DEPTH told it (K2).
     pub hub_depth: Option<u16>,
+    /// A serial adapter (usbserial): it takes FTDI's vendor requests and
+    /// CDC's line requests; one told to refuse a request stalls it.
+    pub serial: bool,
+    pub serial_refuses: Option<u8>,
+    /// What a serial adapter sent out on its line.
+    pub line: Vec<u8>,
 }
 
 /// One port of a simulated hub.
@@ -681,6 +687,12 @@ impl State {
                 d.disk.as_mut()?.reset();
                 Some(Vec::new())
             }
+            // A serial adapter's set-up: FTDI's vendor requests, CDC's
+            // SET_LINE_CODING and SET_CONTROL_LINE_STATE.
+            (0x40, 0..=4) | (0x21, 0x20 | 0x22) if d.serial => {
+                assert!(d.configured.is_some(), "an adapter set up before SET_CONFIGURATION");
+                (d.serial_refuses != Some(setup.request)).then(Vec::new)
+            }
             // A hub's (K2): its descriptor, its ports' features, status.
             // A USB 2 hub's descriptor, or a USB 3 hub's (K2): each only
             // its own kind - the other is a stall.
@@ -793,7 +805,11 @@ impl State {
             assert!(buffer / 0x10000 == (buffer + length as u64 - 1) / 0x10000, "a TRB crossing a 64 KiB boundary");
             if dci.is_multiple_of(2) {
                 let bytes = self.at(buffer, length).to_vec();
-                self.devices[device].disk.as_mut().unwrap().receive(&bytes);
+                match self.devices[device].disk.as_mut() {
+                    Some(disk) => disk.receive(&bytes),
+                    // A serial adapter: what went out on its line.
+                    None => self.devices[device].line.extend_from_slice(&bytes),
+                }
                 if control & trb::DONE_EVENT != 0 {
                     self.complete_transfer(at, 1, 0, slot, dci);
                 }
@@ -858,6 +874,9 @@ impl State {
                     if dci == 1 {
                         self.control(slot);
                     } else if self.devices[self.slots[&slot].device].disk.is_some() {
+                        self.bulk(slot, dci);
+                    } else if self.devices[self.slots[&slot].device].serial && dci.is_multiple_of(2) {
+                        // An adapter's output; its input is never asked for here.
                         self.bulk(slot, dci);
                     } else {
                         self.pump();
@@ -1249,6 +1268,34 @@ pub mod make {
 
     /// A USB stick of `sectors` sectors: one interface, mass storage /
     /// SCSI / Bulk-Only, bulk IN 0x81 and bulk OUT 0x02, 512-byte packets.
+    /// QEMU's usb-serial: an FTDI FT232R, one vendor-specific
+    /// interface, bulk IN 0x81 and OUT 0x02 of 64 bytes.
+    pub fn ftdi() -> super::Device {
+        let mut c = std::vec![9, 2, 0, 0, 1, 1, 0, 0x80, 100];
+        c.extend_from_slice(&[9, 4, 0, 0, 2, 0xFF, 0xFF, 0xFF, 0]);
+        c.extend_from_slice(&[7, 5, 0x81, 2, 64, 0, 0]);
+        c.extend_from_slice(&[7, 5, 0x02, 2, 64, 0, 0]);
+        let total = (c.len() as u16).to_le_bytes();
+        c[2] = total[0];
+        c[3] = total[1];
+        super::Device { speed: 1, descriptor: device(8, 0x0403, 0x6001), config: c, serial: true, ..super::Device::default() }
+    }
+
+    /// A CDC-ACM adapter: the control interface (with its interrupt
+    /// endpoint) and the data interface.
+    pub fn acm() -> super::Device {
+        let mut c = std::vec![9, 2, 0, 0, 2, 1, 0, 0x80, 100];
+        c.extend_from_slice(&[9, 4, 0, 0, 1, 2, 2, 1, 0]);
+        c.extend_from_slice(&[7, 5, 0x83, 3, 8, 0, 16]);
+        c.extend_from_slice(&[9, 4, 1, 0, 2, 0x0A, 0, 0, 0]);
+        c.extend_from_slice(&[7, 5, 0x81, 2, 0x00, 0x02, 0]);
+        c.extend_from_slice(&[7, 5, 0x02, 2, 0x00, 0x02, 0]);
+        let total = (c.len() as u16).to_le_bytes();
+        c[2] = total[0];
+        c[3] = total[1];
+        super::Device { speed: 3, descriptor: device(64, 0x2E8A, 0x000A), config: c, serial: true, ..super::Device::default() }
+    }
+
     pub fn stick(sectors: u64) -> super::Device {
         let mut c = std::vec![9, 2, 0, 0, 1, 1, 0, 0x80, 100];
         c.extend_from_slice(&[9, 4, 0, 0, 2, 8, 6, 0x50, 0]);

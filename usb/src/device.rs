@@ -76,6 +76,10 @@ pub struct Attached {
     pub storage: Option<Pipes>,
     /// A mass storage device that is not driven: why.
     pub storage_problem: Option<&'static str>,
+    /// A serial adapter (`serial`): configured, set to 115200 8N1, its
+    /// bulk endpoints ready - for `usbserial`, the class driver. Its kind
+    /// and its bulk IN packet size with it.
+    pub serial: Option<(Pipes, crate::serial::Flavour, u16)>,
 }
 
 impl Attached {
@@ -152,10 +156,20 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
         functions: [None; 2],
         storage: None,
         storage_problem: None,
+        serial: None,
     };
     if device.class == descriptor::CLASS_HUB || attached.class == descriptor::CLASS_HUB {
         let status = config.interfaces.iter().flatten().find(|i| i.class == descriptor::CLASS_HUB).and_then(|i| i.interrupt_in);
         (attached.hub_ports, attached.hub_status) = set_up_hub(controller, slot, config.value, status, (speed, route))?;
+        return Ok(attached);
+    }
+    if let Some(found) = crate::serial::adapter(device.vendor, device.product, &config) {
+        // A serial adapter: set up here, as a stick is, and handed to
+        // `usbserial`. One that will not be set up is not driven.
+        match set_up_serial(controller, slot, config.value, &found) {
+            Ok(serial) => attached.serial = Some(serial),
+            Err(why) => attached.storage_problem = Some(why),
+        }
         return Ok(attached);
     }
     let wanted = boot_functions(&config);
@@ -237,6 +251,26 @@ fn set_up_storage<B: Bus>(controller: &mut Controller<B>, slot: u8, configuratio
         .map_err(|_| "the device would not take its configuration")?;
     let (out_dci, in_dci) = controller.configure_bulk(slot, out, inward)?;
     Ok(Pipes { slot, interface: interface.number, out_dci, in_dci, out_address: out.0, in_address: inward.0 })
+}
+
+/// A serial adapter (`serial`): configured, its bulk endpoints set up,
+/// and told 115200 8N1 with the requests `serial::setup` gives - the
+/// class driver never names a control request.
+fn set_up_serial<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8, found: &crate::serial::Found) -> Result<(Pipes, crate::serial::Flavour, u16), &'static str> {
+    let interface = found.data;
+    let (Some(inward), Some(out)) = (interface.bulk_in, interface.bulk_out) else {
+        return Err("no bulk endpoints");
+    };
+    controller
+        .control(slot, descriptor::set_configuration(configuration), &[])
+        .map_err(|_| "the device would not take its configuration")?;
+    let (out_dci, in_dci) = controller.configure_bulk(slot, out, inward)?;
+    let coding = crate::serial::line_coding();
+    for step in crate::serial::setup(found).into_iter().flatten() {
+        controller.control(slot, step, &coding).map_err(|_| "the adapter would not take its line settings")?;
+    }
+    let pipes = Pipes { slot, interface: interface.number, out_dci, in_dci, out_address: out.0, in_address: inward.0 };
+    Ok((pipes, found.flavour, inward.1 & 0x7FF))
 }
 
 /// A hub (K2, journal entry 260): configured, the controller told it is
