@@ -1002,6 +1002,8 @@ mod tests {
         assert!(text.starts_with("1:"), "{text}");
         assert_eq!(read_layout(&text, 4), Ok((tabs.clone(), 1)));
         assert_eq!(read_layout(&layout_setting(&[Node::Pane(0)], 0, 256).unwrap(), 4), Ok((alloc::vec![Node::Pane(0)], 0)));
+        // Two tabs, the second shown: what gui-test looks for.
+        assert_eq!(layout_setting(&[Node::Pane(0), Node::Pane(1)], 1, 256).as_deref(), Some("1:5000,5001"));
         // Too long for a setting: not kept.
         assert_eq!(layout_setting(&tabs, 1, 8), None);
         // Fewer panes allowed than it names.

@@ -150,31 +150,59 @@ static mut SETTINGS: Option<taaj::Handle> = None;
 /// without, and says so, rather than keep the screen waiting.
 const SETTING_WAIT: u64 = abi::TICKS_PER_SECOND / 4;
 
-/// The zoom kept (term-13), from the settings service: the face to start
-/// in, and what was read, logged - a value missing, refused or clamped
-/// gives the bitmap font or the nearer end, never a crash.
-fn kept_zoom(settings: Handle) -> Face {
-    let Ok((answer, theirs)) = taaj::channel_create() else { return Face::Bitmap };
+/// A setting, from the settings service (term-13, 15): Ok(None) if none
+/// is kept, Err if the service did not answer within SETTING_WAIT.
+fn setting(settings: Handle, name: &str) -> Result<Option<alloc::string::String>, &'static str> {
+    let (answer, theirs) = taaj::channel_create().map_err(|_| "no channel")?;
     let mut request = alloc::vec![abi::settings::GET];
-    request.extend_from_slice(gui::terminal::ZOOM_SETTING.as_bytes());
+    request.extend_from_slice(name.as_bytes());
     if taaj::send(settings, &request, &[theirs]).is_err() {
         let _ = taaj::close(theirs);
         let _ = taaj::close(answer);
-        println!("[term] zoom: the settings service did not take the request: the bitmap font");
-        return Face::Bitmap;
+        return Err("the settings service did not take the request");
     }
     let mut reply = [0u8; abi::MESSAGE_MAX as usize];
     let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + SETTING_WAIT);
     let _ = taaj::close(answer);
-    let text = match got {
-        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => core::str::from_utf8(&reply[1..n]).unwrap_or(""),
+    match got {
+        // Not UTF-8 is as good as nothing: the readers refuse it.
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => Ok(Some(alloc::string::String::from(core::str::from_utf8(&reply[1..n]).unwrap_or("\u{fffd}")))),
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::NO_SUCH => Ok(None),
+        _ => Err("no answer from the settings service"),
+    }
+}
+
+/// A setting changed (term-13, 15): told to the settings service, which
+/// writes it - whole or not at all - and the terminal not kept waiting
+/// for its answer.
+fn set_setting(name: &str, value: &str) {
+    // SAFETY: SETTINGS is touched by the main thread only.
+    let Some(settings) = (unsafe { *(&raw const SETTINGS) }) else { return };
+    let Ok((answer, theirs)) = taaj::channel_create() else { return };
+    let mut request = alloc::vec![abi::settings::SET];
+    request.extend_from_slice(alloc::format!("{name}={value}").as_bytes());
+    if taaj::send(settings, &request, &[theirs]).is_err() {
+        let _ = taaj::close(theirs);
+    }
+    // Its answer not waited for: closed, so the service's send fails and
+    // costs it nothing.
+    let _ = taaj::close(answer);
+}
+
+/// The zoom kept (term-13), from the settings service: the face to start
+/// in, and what was read, logged - a value missing, refused or clamped
+/// gives the bitmap font or the nearer end, never a crash.
+fn kept_zoom(settings: Handle) -> Face {
+    let text = match setting(settings, gui::terminal::ZOOM_SETTING) {
+        Ok(Some(text)) => text,
         // None kept: the default, quietly.
-        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::NO_SUCH => return Face::Bitmap,
-        _ => {
-            println!("[term] zoom: no answer from the settings service: the bitmap font");
+        Ok(None) => return Face::Bitmap,
+        Err(why) => {
+            println!("[term] zoom: {why}: the bitmap font");
             return Face::Bitmap;
         }
     };
+    let text = text.as_str();
     match gui::terminal::read_zoom(text) {
         gui::terminal::ZoomRead::Kept(face) => face,
         gui::terminal::ZoomRead::Clamped(face) => {
@@ -189,21 +217,31 @@ fn kept_zoom(settings: Handle) -> Face {
     }
 }
 
-/// The zoom kept for the next start (term-13): told to the settings
-/// service, which writes it - whole or not at all - and the terminal not
-/// kept waiting for its answer.
-fn keep_zoom(face: Face) {
-    // SAFETY: SETTINGS is touched by the main thread only.
-    let Some(settings) = (unsafe { *(&raw const SETTINGS) }) else { return };
-    let Ok((answer, theirs)) = taaj::channel_create() else { return };
-    let mut request = alloc::vec![abi::settings::SET];
-    request.extend_from_slice(alloc::format!("{}={}", gui::terminal::ZOOM_SETTING, gui::terminal::zoom_setting(face)).as_bytes());
-    if taaj::send(settings, &request, &[theirs]).is_err() {
-        let _ = taaj::close(theirs);
+/// The panes' layout kept (term-15), for a terminal started on purpose:
+/// None for one pane, nothing kept, or a value refused (logged, never a
+/// crash) - the terminal then opens with one pane, as before.
+fn kept_layout(settings: Handle) -> Option<(Vec<Node>, usize)> {
+    let text = match setting(settings, gui::terminal::LAYOUT_SETTING) {
+        Ok(Some(text)) => text,
+        Ok(None) => return None,
+        Err(why) => {
+            println!("[term] layout: {why}: one pane");
+            return None;
+        }
+    };
+    match gui::terminal::read_layout(&text, PANES_MAX) {
+        Ok((tabs, current)) if tabs.iter().map(|tab| tab.panes().len()).sum::<usize>() > 1 => Some((tabs, current)),
+        Ok(_) => None,
+        Err(why) => {
+            println!("[term] layout: {}={:?} refused ({why}): one pane", gui::terminal::LAYOUT_SETTING, text);
+            None
+        }
     }
-    // Its answer not waited for: closed, so the service's send fails and
-    // costs it nothing.
-    let _ = taaj::close(answer);
+}
+
+/// The zoom kept for the next start (term-13).
+fn keep_zoom(face: Face) {
+    set_setting(gui::terminal::ZOOM_SETTING, &gui::terminal::zoom_setting(face));
 }
 
 /// How long the terminal waits for the file service to answer for a
@@ -978,7 +1016,7 @@ fn main() -> i64 {
         // SAFETY: the only reference to GRID, taken once; one thread.
         let grid = unsafe { (&raw mut GRID).as_mut() }.expect("a static is never null");
         grid.reset(place.columns, place.rows);
-        return run(None, shell_keys, text, place, grid, false, None);
+        return run(None, shell_keys, text, place, grid, false, None, None);
     }
     let (Some(link), Some(shell_keys), Some(text)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
         println!("[term] started without its handles");
@@ -1104,7 +1142,11 @@ fn main() -> i64 {
         }
         store
     });
-    run(Some(link), shell_keys, text, place, grid, restarted, store.map(|store| Kept { store }))
+    // The panes' layout kept in the settings (term-15): for a terminal
+    // started on purpose only - one restarted after a crash has its own,
+    // with the text, in init's memory (term-4).
+    let layout = if restarted { None } else { settings.and_then(kept_layout) };
+    run(Some(link), shell_keys, text, place, grid, restarted, store.map(|store| Kept { store }), layout)
 }
 
 /// Where the other panes' text starts in init's kept memory: after the
@@ -1346,6 +1388,10 @@ enum Want {
     /// A pane that was there before the terminal crashed (term-4): its
     /// text kept (`Kept`), its tab's shape put back when it comes.
     Restore,
+    /// A pane of the layout kept in the settings (term-15), for a
+    /// terminal started again on purpose: a tab of its own until all have
+    /// come, then the kept shapes.
+    Layout,
 }
 
 /// How many cells wide each tab's name is on the tabs' bar.
@@ -1377,7 +1423,8 @@ const DOUBLE_CLICK: u64 = 50;
 /// The terminal at work: its window opened, and then the shells' text
 /// drawn and the keys passed on, for as long as it runs. `link` is the
 /// first terminal's to the display; an extra one has none.
-fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &'static mut Grid, restarted: bool, mut kept: Option<Kept>) -> i64 {
+#[allow(clippy::too_many_arguments)]
+fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &'static mut Grid, restarted: bool, mut kept: Option<Kept>, layout: Option<(Vec<Node>, usize)>) -> i64 {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(mut window) = open(link, &place) else { return 3 };
     let format: Format = window.format();
@@ -1432,6 +1479,28 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         }
         println!("[term] {count} more panes were kept through the crash: a new shell asked for each");
     }
+    // Or the layout kept in the settings (term-15): a new shell asked for
+    // each pane past the first; the kept shapes taken when all have come.
+    let mut laying = 0;
+    let mut layout = if kept_panes.is_none() { layout } else { None };
+    if let Some((tabs, _)) = &layout {
+        let count: usize = tabs.iter().map(|tab| tab.panes().len()).sum();
+        for _ in 1..count {
+            if taaj::send(shell_keys, abi::stream::PANE, &[]).is_ok() {
+                wanted.push_back(Want::Layout);
+                laying += 1;
+            }
+        }
+        println!("[term] the layout kept in the settings has {count} panes in {} tabs: a new shell asked for each", tabs.len());
+    }
+    // The layout last told to the settings: told again only when it
+    // changes, and not while the kept one is still being put back.
+    // With none kept, one pane is what is kept: a terminal that is never
+    // split writes nothing to the settings.
+    let mut layout_kept = match &layout {
+        Some((tabs, current)) => gui::terminal::layout_setting(tabs, *current, abi::settings::VALUE_MAX),
+        None => gui::terminal::layout_setting(&[Node::Pane(0)], 0, abi::settings::VALUE_MAX),
+    };
     // Held aside while restoring, so nothing writes over it; `kept`
     // itself only when there is something to restore - `if`, not
     // `Option::and`, whose argument (a `take`) is evaluated either way
@@ -1487,6 +1556,19 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         // and the shape (panes, tabs, the tab shown) whenever it changed
         // since the last time: a key that splits, closes or switches makes
         // no output, so `taken` below never hears of it.
+        // The layout for the next start (term-15), when it changed: not
+        // while the kept one is still coming back, nor if it is too long
+        // to be a setting (then the last one stays).
+        // The console's only: another terminal's window (`run` without a
+        // link) keeps nothing, or it would write over the console's.
+        if link.is_some() && laying == 0 && restoring == 0 {
+            if let Some(now) = gui::terminal::layout_setting(&tabs, current, abi::settings::VALUE_MAX) {
+                if layout_kept.as_deref() != Some(now.as_str()) {
+                    set_setting(gui::terminal::LAYOUT_SETTING, &now);
+                    layout_kept = Some(now);
+                }
+            }
+        }
         if kept.is_some() && (panes.len(), current, &tabs) != (kept_shape.0, kept_shape.1, &kept_shape.2) {
             kept_dirty = true;
         }
@@ -1646,7 +1728,17 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                         kept = kept_panes.take();
                                     }
                                 }
-                                if let Want::Restore = want {
+                                if let Want::Layout = want {
+                                    laying -= 1;
+                                    if laying == 0 {
+                                        if let Some((kept_tabs, kept_current)) = layout.take() {
+                                            tabs = kept_tabs;
+                                            current = kept_current.min(tabs.len() - 1);
+                                            println!("[term] window {}: the kept layout put back: {} panes in {} tabs", window.id(), panes.len(), tabs.len());
+                                        }
+                                    }
+                                }
+                                if matches!(want, Want::Restore) || (matches!(want, Want::Layout) && laying == 0) {
                                     // The keys stay where they were: the
                                     // first pane's, of the tab shown.
                                     focus = tabs[current].first();
