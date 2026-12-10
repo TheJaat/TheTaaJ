@@ -213,8 +213,13 @@ it did not open) is not part of it.
 
 A new tab's or pane's shell **starts in the directory of the shell it
 was opened from** - the one with the keys (shell-16), as any shell
-started from a shell does. A layout put back after a restart starts
-its shells at `/`.
+started from a shell does. A layout put back at a start on purpose
+(term-15) starts each pane's shell in the directory it was in when the
+terminal last ran (`terminal.directory.N` in the settings, term-18).
+The first pane's shell was started before the terminal read its
+settings, so it is told afterwards (`\0start-in\0` and the directory,
+`abi::stream::START_IN`, term-20): it goes there only if it has run no
+line yet, and draws its prompt again if nothing has been typed on it.
 
 `exit` in a pane's shell closes the pane; the last pane of a tab closes
 the tab. The tabs' bar, across the top, is there only with more than one

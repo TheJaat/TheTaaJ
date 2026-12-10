@@ -1562,6 +1562,18 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     let mut layout = if kept_panes.is_none() { layout } else { None };
     if let Some((tabs, _)) = &layout {
         let count: usize = tabs.iter().map(|tab| tab.panes().len()).sum();
+        // The first pane's directory (term-20): its shell was started
+        // before the settings were read, so it is told now - first, so
+        // that a pane asked for below with no directory of its own
+        // starts there too. The shell goes there only if it has run no
+        // line yet.
+        if let Some(Some(directory)) = directories.first() {
+            let mut told = Vec::from(abi::stream::START_IN);
+            told.extend_from_slice(directory.as_bytes());
+            if taaj::send(shell_keys, &told, &[]).is_ok() {
+                println!("[term] the first pane's shell told its kept directory");
+            }
+        }
         for pane in 1..count {
             // Its directory after the mark (term-18), if one was kept.
             let mut asked = Vec::from(abi::stream::PANE);

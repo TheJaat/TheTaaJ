@@ -895,6 +895,12 @@ impl Editor {
         self.decoder = Decoder::default();
     }
 
+    /// Whether nothing has been typed on the line (term-20: a prompt
+    /// with nothing typed can be drawn again, its directory changed).
+    pub fn is_blank(&self) -> bool {
+        self.line.is_empty()
+    }
+
     /// The line typed so far (the cursor anywhere in it), taken: for a
     /// whole line that arrives as one piece - the panel's menu asking
     /// for a program - which is run with it.

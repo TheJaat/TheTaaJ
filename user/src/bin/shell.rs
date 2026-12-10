@@ -291,6 +291,13 @@ struct Shell {
     /// The directory last told to the terminal (term-18,
     /// display::DIRECTORY): told again only when it changes.
     told_directory: RefCell<Option<String>>,
+    /// Whether a line has been run (term-20): until then the terminal
+    /// may tell the first pane's shell where its kept layout had it
+    /// (`abi::stream::START_IN`).
+    ran_a_line: Cell<bool>,
+    /// The terminal moved this shell before its first line (START_IN):
+    /// the prompt, drawn with the old directory, is drawn again.
+    moved_at_start: Cell<bool>,
     screen: Option<Handle>,
     init: Option<Handle>,
     /// Switching off and resetting (K28): this shell's alone, never given
@@ -816,6 +823,8 @@ impl Shell {
     /// terminal asked for every key, unshown - the editor shows them.
     /// `more`: the next line of a command not finished (PS2).
     fn begin_line(&self, language: &mut sh::Shell<Keyboard>, more: bool) {
+        // A move told before this prompt is in it (term-20).
+        self.moved_at_start.set(false);
         let prompt = self.prompt(language, more);
         // Every key, unshown - and a paste between ESC [ 200 ~ and
         // ESC [ 201 ~ (term-16), so the editor puts its line ends in the
@@ -2654,7 +2663,14 @@ impl Shell {
                     // program started at once (no line: edit-3).
                     // And a new tab's or pane's shell (K271), started at once.
                     Ok((n, _)) if is_marked(&input[..n]) => {
-                        let Some(line) = self.marked_line(&input[..n]) else { continue };
+                        let Some(line) = self.marked_line(&input[..n]) else {
+                            // Moved at the prompt (term-20): no key, but
+                            // the prompt is to be drawn again.
+                            if until == Until::Key && self.moved_at_start.get() {
+                                return Ok(Attended::Key(0));
+                            }
+                            continue;
+                        };
                         if until == Until::Key && line.len() <= input.len() {
                             input[..line.len()].copy_from_slice(line.as_bytes());
                             return Ok(Attended::Key(line.len()));
@@ -3879,6 +3895,23 @@ impl Shell {
     /// (K274), a path Ctrl+clicked, whose program is started here at
     /// once, never as a line (edit-3: `open_clicked`).
     fn marked_line(&self, piece: &[u8]) -> Option<String> {
+        // The first pane's kept directory (term-20), told by the terminal
+        // after the shell started: taken only before any line has run -
+        // after one, the user is somewhere on purpose.
+        if piece.starts_with(abi::stream::START_IN) {
+            match abi::stream::start_in(piece) {
+                Some(directory) if !self.ran_a_line.get() => match self.chdir(directory) {
+                    Ok(()) => {
+                        println!("[shell] started in {}, the terminal's kept directory", directory.escape_debug());
+                        self.moved_at_start.set(true);
+                    }
+                    Err(why) => println!("[shell] the terminal's kept directory {}: {why} - staying", directory.escape_debug()),
+                },
+                Some(_) => println!("[shell] the terminal's kept directory came after a line was run: staying"),
+                None => {}
+            }
+            return None;
+        }
         // A new pane's shell (K271): no line - started here, now, even
         // while a program has the keys.
         if let Some(directory) = abi::stream::pane_asked(piece) {
@@ -4029,6 +4062,8 @@ fn main() -> i64 {
         keys,
         typed_ahead: RefCell::new(VecDeque::new()),
         told_directory: RefCell::new(None),
+        ran_a_line: Cell::new(false),
+        moved_at_start: Cell::new(false),
         screen: if extra { own_screen } else { service("display") },
         init: service("init"),
         power: service("init.power"),
@@ -4172,6 +4207,15 @@ fn main() -> i64 {
             Err(_) => return 1,
         };
         match &input[..n] {
+            // The terminal moved this shell before its first line
+            // (term-20): the prompt drawn again with the new directory -
+            // over the old one, if nothing has been typed on it yet.
+            [] => {
+                if shell.moved_at_start.replace(false) && shell.editor.borrow().is_blank() {
+                    shell.screen_only(b"\r\x1b[2K");
+                    shell.begin_line(&mut language, false);
+                }
+            }
             CTRL_C => {
                 // A trapped SIGINT (`trap CMD INT`) runs at the next line.
                 if shell.int_trap.get() == IntTrap::Catch {
@@ -4254,6 +4298,7 @@ fn run_typed(shell: &Shell, language: &mut sh::Shell<Keyboard>, mut text: String
         end -= 1;
     }
     text.truncate(end);
+    shell.ran_a_line.set(true);
     // A command not finished on its line (K266): kept, and PS2 for the
     // next. Up to CONTINUED_MAX: past that it is run, and its error said.
     let mut whole = core::mem::take(&mut *shell.continued.borrow_mut());
@@ -4339,7 +4384,7 @@ fn run_line(shell: &Shell, language: &mut sh::Shell<Keyboard>, text: &str) {
 /// Whether a piece of keys is a terminal's mark, not typing: the panel's
 /// LAUNCH (K119), a path to OPEN (K274), a PANE asked for (K271).
 fn is_marked(piece: &[u8]) -> bool {
-    abi::stream::launched(piece).is_some() || abi::stream::opened(piece).is_some() || abi::stream::pane_asked(piece).is_some()
+    abi::stream::launched(piece).is_some() || abi::stream::opened(piece).is_some() || abi::stream::pane_asked(piece).is_some() || piece.starts_with(abi::stream::START_IN)
 }
 
 /// Where Tab's words come from (K267): this shell's files, commands and
