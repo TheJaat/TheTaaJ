@@ -2054,16 +2054,42 @@ Entry 316 (K135) made the PC kernel movable by the UEFI loader. The loader asks 
 
 The step is 2 MiB because the window is mapped with 2 MiB pages: only a whole page can be moved by changing a page-directory entry.
 
+**The BIOS loader moves it too (`boot-7`).** Until `boot-7` the BIOS loader always put the kernel at its linked place, and refused it ("not all in usable memory") on a machine whose memory map has a hole or a reserved range there. A PC whose firmware keeps something at 1 MiB could boot TheTaaJ by UEFI but not by BIOS. Now `load_elf64` works in two passes. The first reads each program header once, checks it, and keeps the loadable ones (at most 16). Then it finds the place: the linked one if every segment is in usable memory there, otherwise the first 2 MiB step up where they all are, inside the window's gigabyte. The second pass reads the segments to that place. `longmode.c` maps the window shifted by the same amount (`g_kernelMoved`), and the boot info's `KernelPhysical` says where the kernel is, exactly as from UEFI. Only a kernel all in the window is moved: an identity-mapped segment must sit at its linked address, so for one of those the hole is still a refusal. There is no `place=random` by BIOS. The BIOS loader's command line is the 16 bytes `fat.c` makes from `boot.state` (`slot=a`), and the move is for machines that need it, not for randomness.
+
+`bootloader/src/boot/stage2/elf.c` (the place, between the two passes)
+```c
+	unsigned long long Moved = 0;
+	for (;;) {
+		int Fits = Highest + Moved <= LOAD_MAX_ADDRESS;
+		for (int i = 0; i < Loaded && Fits; i++) {
+			Fits = usable_memory(Kept[i].p_paddr + Moved, Kept[i].p_paddr + Kept[i].p_memsz + Moved);
+		}
+		if (Fits) {
+			break;
+		}
+		if (!Movable || Highest + Moved + TWO_MIB > LOAD_MAX_ADDRESS) {
+			/* refused, with the reason */
+			return 0;
+		}
+		Moved += TWO_MIB;
+	}
+```
+
+Nothing is written until the place is found, so a refused kernel leaves memory as it was. The host tests (`stage2-test`) load a kernel over a hole at 1 MiB + 4 KiB and check that its bytes are 2 MiB up, that nothing is written at the linked place, that the span handed over is the moved one, and that the window walks to it (`longmode_test.c`). QEMU's SeaBIOS keeps nothing at 1 MiB, so no boot test moves the kernel. The boot tests show only that a kernel with nothing in its way is still put where it is linked.
+
 The kernel learns where it is from the boot info, as the first thing after reading it (`main.rs` line 109, in section 9):
 
-`kernel/kernel64/src/arch/x86_64/mmu.rs:146-169`
+`kernel/kernel64/src/arch/x86_64/mmu.rs:146-172`
 ```rust
 /// How far the kernel's addresses are from where its bytes really are:
 /// `virtual - physical`, for anything in the image. The kernel is linked
-/// to run at KERNEL_WINDOW + 1 MiB; the BIOS loader puts it at physical
-/// 1 MiB, so this is KERNEL_WINDOW. The UEFI loader may put it anywhere
-/// in the first gigabyte, a whole number of 2 MiB pages up (K135), and
-/// maps the window there: the boot info says where (`set_image_place`).
+/// to run at KERNEL_WINDOW + 1 MiB, and is put at physical 1 MiB if that
+/// is free, so this is KERNEL_WINDOW. Either loader may put it higher in
+/// the first gigabyte, a whole number of 2 MiB pages up (K135): the UEFI
+/// loader where the firmware gives it pages (or at random, `place=random`),
+/// the BIOS loader where the memory map says the linked place is not all
+/// usable. Each maps the window there; the boot info says where
+/// (`set_image_place`).
 static IMAGE_DELTA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(crate::mm::KERNEL_WINDOW);
 
 /// The 2 MiB pages the loaders map the window with: a moved image is

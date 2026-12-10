@@ -136,7 +136,7 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 
 | Item | Wave | Note |
 |---|---|---|
-| K135 | 2 | A relocatable kernel: done for the UEFI loader on `boot-3` (entry 316) - 2 MiB steps, `place=random`; the BIOS loader still puts it at 1 MiB |
+| K135 | 2 | A relocatable kernel: done for the UEFI loader on `boot-3` (entry 316) - 2 MiB steps, `place=random`; the BIOS loader moves it 2 MiB steps up when its place is not free, on `boot-7` |
 | K25 | 2 | ASLR: stack and memory (entry 255); programs' code and data on `boot-3` (entry 316), Rust programs as static PIEs relocated by the kernel, `aslr=off`. Left: the C and C++ programs built position-independent |
 | K133 | 2 | A boot menu: UEFI part on branch `boot-menu`; editing and recovery on `boot-ab` |
 | K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it; by BIOS too on `boot-3` (entry 316) |
