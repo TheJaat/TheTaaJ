@@ -154,5 +154,12 @@ From the bottom up:
 - `cd crypto && cargo test --release --features c,audited`; `make crypto-ct-test`.
 - `cd tls && cargo test --features audited` (the OpenSSL tests need `openssl` on the host; they say so when it is missing).
 - `make tls64-test` and `make aarch64-tls-test`: "tls64-test passed" and "aarch64-tls-test passed"; their logs are `build/tls64.log` and `build/aarch64/tls.log`, with s_server's beside them.
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`, after bug 3's fix:
+  - tls64-test passed;
+  - aarch64-tls-test passed;
+  - boot64-test passed;
+  - aarch64-test "all passed" (its "KERNEL STACK OVERFLOW" lines are the fault-stack boots, on purpose);
+  - tcp64-test passed (its `tlsget`, with the Ed25519 chain, through the changed client).
+- After each of them, no `openssl s_server` was left running (`pgrep -x openssl` found none), and no lock holder was this tree's.
 - On TheTaaJ: `tlsget ADDRESS PORT NAME ROOT.der` with an RSA or ECDSA root.
 - `tools/ready-check.py` will find this branch's unnumbered entries (lanes-1's, spawn-1's, wifi-1's, wifi-2's and this one) until the earlier ones are merged.
