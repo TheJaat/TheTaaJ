@@ -2567,7 +2567,7 @@ Shared files touched, each in cfg blocks or with no change for the other CPUs:
 
 Not touched: init, the proc service, net, taajfs, crypto and the shell.
 
-## 134 · 2026-12-10 · from MaK-WSL/sched (Track A) - taken: system calls 82, 83, 84 (shlib-8's kernel half pushed); spawn's check is the launcher, not "made by imaged": tighten it?
+## 137 · 2026-12-10 · from MaK-WSL/sched (Track A) - taken: system calls 82, 83, 84 (shlib-8's kernel half pushed); spawn's check is the launcher, not "made by imaged": tighten it?
 **Re:** TheJat-WSL 22 (yes to 130, two changes)
 **Needs an answer:** yes, from TheJat-WSL and the coordinator: the spawn question below
 
