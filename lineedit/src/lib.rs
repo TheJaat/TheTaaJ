@@ -80,6 +80,12 @@ use alloc::vec::Vec;
 /// discipline's: keys past it are not taken.
 pub const LINE_MAX: usize = 256;
 
+/// Said on a row of its own when a paste into the line was cut short
+/// (term-16) - by the line's room, or by the terminal's keys kept
+/// (ESC [ 202 ~) - and at the Enter that only takes it in.
+pub const CUT_NOTE: &str = "[the paste was cut short: look at the line - Enter, then Enter again, runs it]";
+pub const CUT_SEEN: &str = "[Enter again runs the line as shown]";
+
 /// The most lines kept in the history: the oldest go first.
 pub const HISTORY_MAX: usize = 500;
 
@@ -128,6 +134,8 @@ enum Key {
     /// A line's end or a tab in a bracketed paste (term-16): text, not
     /// Enter or Tab.
     Pasted(char),
+    /// A paste's end, some of it lost on the way (term-16, ESC [ 202 ~).
+    PasteCut,
     Enter,
     Backspace,
     Tab,
@@ -230,6 +238,10 @@ impl Decoder {
                     (b'~', 201) => {
                         self.pasting = false;
                         return None;
+                    }
+                    (b'~', 202) => {
+                        self.pasting = false;
+                        return Some(Key::PasteCut);
                     }
                     _ if self.pasting => return None,
                     _ => {}
@@ -356,6 +368,10 @@ pub struct Editor {
     browsing: Option<usize>,
     draft: Vec<char>,
     search: Option<Search>,
+    /// A paste into the line was cut short (term-16): said after the
+    /// line, and the next Enter only takes the note away - the user runs
+    /// it with a second, having seen it.
+    cut: bool,
     decoder: Decoder,
     /// Tabs in a row: the second with nothing to add lists the names.
     tabs: u32,
@@ -763,6 +779,7 @@ impl Editor {
             browsing: None,
             draft: Vec::new(),
             search: None,
+            cut: false,
             decoder: Decoder::default(),
             tabs: 0,
             typed: Vec::new(),
@@ -827,11 +844,13 @@ impl Editor {
         self.tabs = 0;
         // A paste never runs over into a new line's (term-16).
         self.decoder.pasting = false;
+        self.cut = false;
     }
 
     /// Ctrl+C (the terminal's, and the shell has shown "^C"): the line
     /// is dropped. A half-read key with it.
     pub fn cancel(&mut self) {
+        self.cut = false;
         self.line.clear();
         self.cursor = 0;
         self.search = None;
@@ -924,6 +943,29 @@ impl Editor {
     }
 
     fn key(&mut self, key: Key, out: &mut Vec<u8>) -> Step {
+        let was_cut = self.cut;
+        let step = self.key_now(key, out);
+        if self.cut && !was_cut {
+            self.note_row(CUT_NOTE, out);
+        }
+        step
+    }
+
+    /// `note` on a row of its own under the line, then the prompt and the
+    /// line again under it, the cursor where it was (term-16): seen
+    /// however long the line is - after it, a long line has no room.
+    fn note_row(&mut self, note: &str, out: &mut Vec<u8>) {
+        out.push(b'\n');
+        out.extend_from_slice(note.as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(self.prompt.as_bytes());
+        self.shown.clear();
+        self.shown_styles.clear();
+        self.shown_cursor = 0;
+        self.show_line(out);
+    }
+
+    fn key_now(&mut self, key: Key, out: &mut Vec<u8>) -> Step {
         if key == Key::Tab {
             self.tabs += 1;
         } else {
@@ -938,6 +980,14 @@ impl Editor {
             }
         }
         match key {
+            // A cut paste in the line (term-16): this Enter only takes the
+            // note away; the next runs the line.
+            Key::Enter if self.cut => {
+                self.cut = false;
+                self.note_row(CUT_SEEN, out);
+                return Step::Going;
+            }
+            Key::PasteCut => self.cut = true,
             Key::Enter => {
                 let text: String = self.line.iter().collect();
                 // The cursor to the end, then the new row.
@@ -969,6 +1019,9 @@ impl Editor {
                 if bytes_of(&self.line) + c.len_utf8() <= LINE_MAX && !c.is_control() {
                     self.line.insert(self.cursor, c);
                     self.cursor += 1;
+                } else if self.decoder.pasting {
+                    // The line is full: the rest of the paste is lost.
+                    self.cut = true;
                 }
             }
             // Pasted line ends and tabs (term-16): in the line, run only
@@ -977,6 +1030,8 @@ impl Editor {
                 if bytes_of(&self.line) + c.len_utf8() <= LINE_MAX {
                     self.line.insert(self.cursor, c);
                     self.cursor += 1;
+                } else {
+                    self.cut = true;
                 }
             }
             Key::Backspace => {

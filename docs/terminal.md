@@ -230,6 +230,11 @@ copied text holding a newline ran its lines one by one. A line of
 several is kept for Up in the session, not in `.sh_history` (a line
 each there).
 
+A paste **cut short** - longer than a line holds (256 bytes), or than the
+terminal keeps while the shell is busy (4 KiB) - is said on a row of its
+own, and the line then needs **Enter twice** to run: a path cut short is
+another path. The first Enter only says it was seen.
+
 ## The mouse (K273)
 
 - **Selecting**: drag with the left button; a **double click** selects

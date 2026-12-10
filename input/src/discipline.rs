@@ -71,6 +71,11 @@ pub const PASTE: u8 = 8;
 /// What a bracketed paste comes between (xterm's).
 pub const PASTE_START: &[u8] = b"\x1b[200~";
 pub const PASTE_END: &[u8] = b"\x1b[201~";
+/// The end of a paste some of which was lost (term-16): TheTaaJ's own,
+/// sent only to a reader that asked by MODE_PASTE (the shell's line
+/// editor, which then makes the user look before running it). A reader
+/// that asked by DECSET 2004 gets PASTE_END, which it knows.
+pub const PASTE_END_CUT: &[u8] = b"\x1b[202~";
 
 /// What marks a key sent as a key, not as what the reader would take
 /// it for (abi::stream::LITERAL): Ctrl+C and Ctrl+D in a raw mode.
@@ -328,10 +333,14 @@ impl Discipline {
         if self.mode & CANONICAL != 0 {
             return self.paste(text, echo, send);
         }
+        let dropped = self.dropped;
         self.key(PASTE_START, echo, send);
         self.paste(text, echo, send);
-        while !self.has_room(PASTE_END.len()) && self.drop_last_kept() {}
-        self.key(PASTE_END, echo, send);
+        while !self.has_room(PASTE_END_CUT.len()) && self.drop_last_kept() {}
+        // Cut: the reader that asked by the mode is told so - a path cut
+        // short is another path, and the line must not run unseen.
+        let cut = self.dropped > dropped && self.mode & PASTE != 0;
+        self.key(if cut { PASTE_END_CUT } else { PASTE_END }, echo, send);
     }
 
     /// The last key kept taken off (term-16): false if none is.
@@ -734,8 +743,18 @@ mod tests {
             discipline.read(&mut |_: &[u8]| {}, &mut |b: &[u8]| sent.push(b.to_vec()));
         }
         let all = sent.concat();
-        assert!(all.starts_with(PASTE_START) && all.ends_with(PASTE_END));
+        assert!(all.starts_with(PASTE_START) && all.ends_with(PASTE_END_CUT), "a cut paste's end says so");
         assert!(discipline.take_dropped() > 0);
+        // Asked by DECSET 2004 (no PASTE bit; term brackets for the
+        // screen's mode): the end every program knows, cut or not.
+        let mut discipline = Discipline::new();
+        discipline.set_mode(SIGNALS, &mut |_: &[u8]| {});
+        let mut sent: Vec<Vec<u8>> = Vec::new();
+        discipline.paste_bracketed(&big, &mut |_: &[u8]| {}, &mut |b: &[u8]| sent.push(b.to_vec()));
+        while !discipline.waited() || discipline.kept_length > 0 {
+            discipline.read(&mut |_: &[u8]| {}, &mut |b: &[u8]| sent.push(b.to_vec()));
+        }
+        assert!(sent.concat().ends_with(PASTE_END));
         // Canonical: no marks, the paste as lines.
         let mut discipline = Discipline::new();
         discipline.set_mode(DEFAULT | PASTE, &mut |_: &[u8]| {});

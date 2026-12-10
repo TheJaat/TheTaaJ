@@ -948,3 +948,48 @@ fn a_paste_cannot_act_as_keys() {
     t.keys(b"\x1b[201~z\n");
     assert_eq!(t.lines.last().map(String::as_str), Some("z"));
 }
+
+#[test]
+fn a_cut_paste_is_said_and_needs_a_second_enter() {
+    // term-16, the coordinator's rule: a paste cut short may be another
+    // command (a path cut short is another path). Said on a row of its
+    // own; the first Enter only says it is seen; the second runs it.
+    let mut t = Typing::new(80);
+    t.keys(b"rm \x1b[200~/tmp/a-long-na\x1b[202~");
+    assert_eq!(t.line(), "rm /tmp/a-long-na");
+    assert!(t.screen.rows.iter().any(|row| row.iter().collect::<String>().starts_with(CUT_NOTE)), "the note is on the screen");
+    assert_eq!(t.shows().0, "taaj:/> rm /tmp/a-long-na", "the line again under it");
+    t.keys(b"\n");
+    assert!(t.lines.is_empty(), "the first Enter runs nothing");
+    assert!(t.screen.rows.iter().any(|row| row.iter().collect::<String>().starts_with(CUT_SEEN)));
+    t.keys(b"\n");
+    assert_eq!(t.lines, vec!["rm /tmp/a-long-na".to_string()]);
+    // The next line's Enter is one Enter again.
+    t.keys(b"ls\n");
+    assert_eq!(t.lines.last().map(String::as_str), Some("ls"));
+
+    // Cut by the line's own room (LINE_MAX bytes): the same, once.
+    let mut t = Typing::new(80);
+    let mut paste = b"\x1b[200~".to_vec();
+    paste.extend(core::iter::repeat_n(b'x', LINE_MAX + 50));
+    paste.extend_from_slice(b"\x1b[201~");
+    t.keys(&paste);
+    assert_eq!(t.line().len(), LINE_MAX);
+    let notes = t.screen.rows.iter().filter(|row| row.iter().collect::<String>().starts_with(CUT_NOTE)).count();
+    assert_eq!(notes, 1, "said once, not for each character lost");
+    t.keys(b"\n");
+    assert!(t.lines.is_empty());
+    t.keys(b"\n");
+    assert_eq!(t.lines.len(), 1);
+
+    // A whole paste: one Enter, as before; Ctrl+C drops the note with
+    // the line.
+    let mut t = Typing::new(80);
+    t.keys(b"\x1b[200~echo hi\x1b[201~\n");
+    assert_eq!(t.lines, vec!["echo hi".to_string()]);
+    t.keys(b"\x1b[200~x\x1b[202~");
+    t.editor.cancel();
+    t.editor.begin(PROMPT, 80);
+    t.keys(b"y\n");
+    assert_eq!(t.lines.last().map(String::as_str), Some("y"));
+}

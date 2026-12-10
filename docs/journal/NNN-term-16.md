@@ -17,6 +17,10 @@ Copied text with a newline in it, pasted at the prompt, ran line by line: the se
 - **The marks go through the line discipline** (`Discipline::paste_bracketed`). Outside the canonical mode, the discipline keeps keys until the reader's next READ.
   - term-6 sent `ESC [ 200 ~` and `ESC [ 201 ~` past it. The end could therefore overtake pasted keys still kept, and the reader would take the rest of the paste as typed. That was a term-6 bug for any raw reader (Bugs, 1).
   - Now both marks are keys of their own, kept in order. In the canonical mode nothing changes: the marks go round the discipline, as term-6 sent them.
+- **A cut paste is said, and needs a second Enter** (the coordinator's rule: a path cut short is another path). A paste can be cut two ways: the terminal's kept keys (4 KiB) or the line's own room (`LINE_MAX`, 256 bytes).
+  - In the first case the discipline ends it with `ESC [ 202 ~` (`PASTE_END_CUT`, TheTaaJ's own) instead of `ESC [ 201 ~`. Only a reader that asked by MODE_PASTE gets it; a DECSET 2004 reader gets the end it knows.
+  - lineedit then writes on a row of its own `[the paste was cut short: look at the line - Enter, then Enter again, runs it]`, once, with the prompt and the line again under it. After a long line there would be no room for the note.
+  - The first Enter only writes `[Enter again runs the line as shown]`; the second runs it. A new line, or Ctrl+C, drops the state.
 - **The end always arrives.** If a paste fills the keys kept (4 KiB), its last characters are dropped to make room for the end; drops are counted and logged as before. A reader left waiting for the end would take every later Enter as pasted.
 - **A paste cannot end itself early.** The discipline's `paste` drops every control code but the line's end, ESC included (K120), so `ESC [ 201 ~` inside the text reaches the reader as `[201~`. That is now host-tested. lineedit also takes only `ESC [ 201 ~` as the end, and while pasting:
   - every other escape and control code does nothing (no Ctrl+U emptying the line, no arrows);
@@ -39,9 +43,13 @@ Copied text with a newline in it, pasted at the prompt, ran line by line: the se
 
 - `cargo test` in `input/`: 96 (2 new):
   - `a_paste_cannot_end_its_own_brackets`: `safe ESC[201~ \n rm -rf x ESC[200~` pasted gives no ESC at all, just `safe[201~\nrm -rf x[200~`. MODE_PASTE counts only outside the canonical mode.
-  - `a_bracketed_paste_keeps_its_marks_in_order_and_always_ends`: as in Bugs 1, plus the canonical mode (no marks, lines as before).
-- `cargo test` in `lineedit/`: 46 (2 new) and 62 with sh:
+  - `a_bracketed_paste_keeps_its_marks_in_order_and_always_ends`: as in Bugs 1. The cut paste ends with `ESC[202~` under MODE_PASTE and with `ESC[201~` without it (DECSET 2004's reader); the canonical mode has no marks, lines as before.
+- `cargo test` in `lineedit/`: 47 (3 new) and 62 with sh:
   - `a_bracketed_paste_is_put_in_the_line_and_not_run`: `echo ` then a paste of `one\r\ntwo\tthree\n`. Nothing is run; the line is `echo one\ntwo\tthree\n`, shown `echo one↵two⇥three↵` with the cursor at cell 19. Backspace and Enter run `echo one\ntwo\tthree`, which is in the session's history but not in `to_save`. After it, Enter is Enter.
+  - `a_cut_paste_is_said_and_needs_a_second_enter`:
+    - `rm ` + a paste ended by `ESC[202~`: the note is on the screen and the line is drawn again under it; the first Enter runs nothing and says so; the second runs `rm /tmp/a-long-na`; the next line takes one Enter;
+    - a paste of LINE_MAX + 50 bytes: the line is LINE_MAX, the note appears once, and two Enters are needed;
+    - a whole paste takes one Enter; Ctrl+C drops the note.
   - `a_paste_cannot_act_as_keys`: Ctrl+U, Left, Alt+B and Ctrl+C inside a paste do nothing (`keep abcde`). A paste with no end is ended by Ctrl+C and the next `begin`. An end with no start is nothing.
 - `shell`, `term` and `serial` build for x86_64, and shell and term for AArch64.
 - Boot check added to `gui-test.sh` (TheKernel): the existing paste at the prompt (`echo ` + Ctrl+Shift+V, K41) must now log `[term] window 1: the paste bracketed`, which shows the shell's MODE_PASTE reached term. `[shell] line: "echo clicks: 2"` still holds.
@@ -66,9 +74,13 @@ Copied from this entry's "How I checked it" above, so that `docs/testing-notes.m
 
 - `cargo test` in `input/`: 96 (2 new):
   - `a_paste_cannot_end_its_own_brackets`: `safe ESC[201~ \n rm -rf x ESC[200~` pasted gives no ESC at all, just `safe[201~\nrm -rf x[200~`. MODE_PASTE counts only outside the canonical mode.
-  - `a_bracketed_paste_keeps_its_marks_in_order_and_always_ends`: as in Bugs 1, plus the canonical mode (no marks, lines as before).
-- `cargo test` in `lineedit/`: 46 (2 new) and 62 with sh:
+  - `a_bracketed_paste_keeps_its_marks_in_order_and_always_ends`: as in Bugs 1. The cut paste ends with `ESC[202~` under MODE_PASTE and with `ESC[201~` without it (DECSET 2004's reader); the canonical mode has no marks, lines as before.
+- `cargo test` in `lineedit/`: 47 (3 new) and 62 with sh:
   - `a_bracketed_paste_is_put_in_the_line_and_not_run`: `echo ` then a paste of `one\r\ntwo\tthree\n`. Nothing is run; the line is `echo one\ntwo\tthree\n`, shown `echo one↵two⇥three↵` with the cursor at cell 19. Backspace and Enter run `echo one\ntwo\tthree`, which is in the session's history but not in `to_save`. After it, Enter is Enter.
+  - `a_cut_paste_is_said_and_needs_a_second_enter`:
+    - `rm ` + a paste ended by `ESC[202~`: the note is on the screen and the line is drawn again under it; the first Enter runs nothing and says so; the second runs `rm /tmp/a-long-na`; the next line takes one Enter;
+    - a paste of LINE_MAX + 50 bytes: the line is LINE_MAX, the note appears once, and two Enters are needed;
+    - a whole paste takes one Enter; Ctrl+C drops the note.
   - `a_paste_cannot_act_as_keys`: Ctrl+U, Left, Alt+B and Ctrl+C inside a paste do nothing (`keep abcde`). A paste with no end is ended by Ctrl+C and the next `begin`. An end with no start is nothing.
 - `shell`, `term` and `serial` build for x86_64, and shell and term for AArch64.
 - Boot check added to `gui-test.sh` (TheKernel): the existing paste at the prompt (`echo ` + Ctrl+Shift+V, K41) must now log `[term] window 1: the paste bracketed`, which shows the shell's MODE_PASTE reached term. `[shell] line: "echo clicks: 2"` still holds.
