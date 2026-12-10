@@ -1607,10 +1607,27 @@ impl Shell {
         if taaj::send(power, ask, &[]).is_err() {
             return self.write(b"cannot reach init\n");
         }
+        // init answers only if it cannot. Meanwhile it stops the services,
+        // this shell among them: with SIGTERM first (stop-1). A signal
+        // with a trap ends the wait, so that its trap runs (between
+        // commands, after this one) while init gives it time.
         let mut reply = [0u8; 128];
-        if let Ok((n, _)) = taaj::receive(power, &mut reply, &mut []) {
-            self.write(&reply[..n]);
-            self.write(b"\n");
+        loop {
+            match taaj::object_wait_until(&[power], taaj::ticks() + 10) {
+                Ok(Some(_)) => {
+                    if let Ok((n, _)) = taaj::receive(power, &mut reply, &mut []) {
+                        self.write(&reply[..n]);
+                        self.write(b"\n");
+                    }
+                    return;
+                }
+                Ok(None) if signals::CAUGHT.load(core::sync::atomic::Ordering::Acquire) != 0 => {
+                    println!("[shell] a signal while switching off: its trap runs");
+                    return;
+                }
+                Ok(None) => {}
+                Err(_) => return,
+            }
         }
     }
 
@@ -2464,8 +2481,18 @@ impl Shell {
                         }
                     }
                     Err(error) if until == Until::Key => return Err(error),
-                    // No keyboard: nothing to watch there any more.
-                    Err(_) => keys = None,
+                    // No keyboard: nothing to watch there any more. The
+                    // terminal is gone (stop-1): the program it was
+                    // waiting on gets SIGHUP, as a terminal's hang-up
+                    // reaches its foreground process group; the other
+                    // jobs get theirs when the shell ends.
+                    Err(_) => {
+                        keys = None;
+                        let told = self.hang_up_jobs(&jobs, true);
+                        if told > 0 {
+                            println!("[shell] the terminal is gone: SIGHUP to the foreground job ({told} programs)");
+                        }
+                    }
                 },
             }
         }
@@ -2574,6 +2601,24 @@ impl Shell {
     /// process number, `$$`) or to each program of a job still running
     /// (`%N` or N). A program that does not catch it ends as the signal
     /// says; its end is noticed as any other's.
+    /// SIGHUP to every program of every job still running (stop-1): the
+    /// terminal they were typed at is gone - its window or pane closed -
+    /// as a Unix shell passes on the hang-up it gets. `only_foreground`:
+    /// the job the terminal was waiting on, the terminal's foreground
+    /// process group, while the shell itself waits for it. How many were
+    /// told.
+    fn hang_up_jobs(&self, jobs: &[Job], only_foreground: bool) -> usize {
+        let mut told = 0;
+        for job in jobs.iter().filter(|job| !only_foreground || job.number == 0) {
+            for (n, &process) in job.processes.iter().enumerate() {
+                if job.codes[n].is_none() && taaj::signal_send(process, abi::signal::SIGHUP).is_ok() {
+                    told += 1;
+                }
+            }
+        }
+        told
+    }
+
     fn signal_job(&self, target: &str, signal: u64) {
         if target.parse::<u64>().ok() == Some(taaj::process_id()) {
             if let Err(error) = taaj::signal_send(abi::signal::SELF, signal) {
@@ -3027,6 +3072,21 @@ mod signals {
         // One that came before it was caught no longer runs a trap.
         CAUGHT.fetch_and(!bit | caught, Ordering::AcqRel);
         true
+    }
+
+    /// Whether `trap` asked for `signal` to be caught (stop-1: a hang-up
+    /// the shell finds itself, its terminal gone, runs HUP's trap only
+    /// if there is one - raised for real, uncaught, it would end the
+    /// shell before its EXIT trap).
+    pub fn trapped(signal: u64) -> bool {
+        signal < 64 && TOLD[0].load(Ordering::Relaxed) & abi::signal::bit(signal) != 0
+    }
+
+    /// `signal` as if it had come: its trap runs between commands.
+    pub fn mark(signal: u64) {
+        if signal < 64 {
+            CAUGHT.fetch_or(1 << signal, Ordering::AcqRel);
+        }
     }
 
     /// The lowest signal that came, taken: one at a time.
@@ -3633,6 +3693,16 @@ fn main() -> i64 {
             Ok(n) => n,
             Err(Error::PeerClosed) => {
                 println!("[shell] the keyboard driver is gone");
+                // A hang-up (stop-1): the terminal's window or pane was
+                // closed. HUP's trap runs, if there is one, and every
+                // job still running gets SIGHUP, as a Unix shell passes
+                // on the hang-up it gets.
+                if signals::trapped(abi::signal::SIGHUP) {
+                    signals::mark(abi::signal::SIGHUP);
+                    language.run(":");
+                }
+                let told = shell.hang_up_jobs(&shell.jobs.borrow(), false);
+                println!("[shell] a hang-up: HUP's trap {}, SIGHUP to {told} programs of its jobs", if signals::trapped(abi::signal::SIGHUP) { "ran" } else { "not set" });
                 // The end of input ends the shell: its EXIT trap runs
                 // (what it writes may have nowhere to go).
                 language.finish();
