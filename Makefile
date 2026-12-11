@@ -3787,7 +3787,6 @@ TEST64_PARTS = \
 	aarch64-top-test \
 	thermal64-test \
 	suspend64-test \
-
 	sysinfo64-test \
 	aarch64-sysinfo-test \
 	trace64-test \

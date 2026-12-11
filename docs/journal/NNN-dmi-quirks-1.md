@@ -44,7 +44,11 @@ Until now, `nvme.apst=off` and `ahci.lpm=off` were the only ways round them. Tra
 
 ## Bugs
 
-None found in this step.
+1. **The Makefile stopped at once: `Makefile:3791: *** recipe commences before first target. Stop.`**
+   - **Found** by the detached sweep of 2026-12-10: dmi-quirks-1, ahci-ncq-log-1 and ahci-4kn-1 each ended with rc=2 within a second, before any test ran.
+   - **Cause:** this branch's merge of `origin/sysinfo-1` (3d8ccd117) left an empty line inside `TEST64_PARTS`, after `suspend64-test \`. The empty line ended the variable, and the next line, `\tsysinfo64-test \`, became a recipe line with no target.
+   - **Fix:** the empty line removed.
+   - **Proof:** `make -n test64` parses again (rc 0). ahci-ncq-log-1 and ahci-4kn-1, stacked on this branch, take the fix by merge. The sweep of all three runs again.
 
 ## What is still missing
 
