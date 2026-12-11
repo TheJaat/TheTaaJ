@@ -36,7 +36,8 @@
 //! it, then reaches no other file. A file opened or saved through the
 //! chooser is saved through it again, each time (the chooser gives a
 //! file, never a path to write to later). `edit FILE` works as it always
-//! has, through "files", FILE saved beside itself and renamed over it.
+//! has, through "files", FILE saved beside itself and renamed over it
+//! (`fileserver::save`: a link followed, the mode and attributes kept).
 //!
 //! What it says for the record goes to the kernel's log (its standard
 //! output is the terminal window, which a test does not read): the file
@@ -53,6 +54,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use gfx::Rect;
+use fileserver::save;
 use gui::chooser::Status;
 use gui::protocol::{Event, TITLE_MAX};
 use gui::glyphs::Glyphs;
@@ -426,14 +428,24 @@ impl Edit {
     fn save(&mut self) {
         let (Some(files), Some(path)) = (&self.files, &self.path) else { return self.ask(true) };
         let text = self.editor.text();
-        // Beside it first, then renamed over it in one step (as paint's
-        // save, paint-1): a crash at any point leaves the old text or the
-        // new one under FILE, never neither nor half - every write is
-        // committed before the file service answers it, and TaajFS's
-        // rename replaces a file in one commit. Before, the file was
-        // written over in place: a crash in the middle left half of it.
-        let saving = format!("{}.saving", self.name);
-        let done = files.write(&saving, text.as_bytes()).and_then(|size| files.rename(&saving, &self.name).map(|()| size));
+        // Beside it first, then renamed over it in one step: a crash at
+        // any point leaves the old text or the new one under FILE, never
+        // neither nor half (every write is committed before the file
+        // service answers it, and TaajFS's rename replaces a file in one
+        // commit). Before chooser-edit-1, the file was written over in
+        // place. And beside the file FILE *is* - a symbolic link
+        // followed, so the link stays - with the old file's mode and
+        // attributes put on the new one before the rename: the same three
+        // calls as paint's save (fileserver::save, chooser-1's bug 7),
+        // one copy of the logic. A failed step removes the .saving file.
+        let mut beside = files;
+        let done = save::place(&mut beside, &self.name).and_then(|place| match files.write(&place.saving, text.as_bytes()) {
+            Ok(size) => save::put_in_place(&mut beside, &place).map(|()| size),
+            Err(error) => {
+                save::give_up(&mut beside, &place);
+                Err(error)
+            }
+        });
         match done {
             Ok(size) => {
                 self.editor.saved();
@@ -441,8 +453,6 @@ impl Edit {
                 log!("saved {}: {} bytes, {} lines", path, size, self.editor.line_count());
             }
             Err(error) => {
-                // What was written beside it goes; FILE is as it was.
-                let _ = files.remove(&saving);
                 self.editor.set_message(&format!("not saved: {}", error.describe()));
                 log!("{} not saved: {}", path, error.describe());
             }

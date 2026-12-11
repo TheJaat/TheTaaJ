@@ -1,6 +1,6 @@
 # chooser-edit-1: the editor on the file chooser (K279's rest, for `edit`)
 
-*Journal entry #NNN · MaK-WSL/sched (Track B), 2026-12-11, for the desktop lane (Track F's chooser: see "For Track F"). Stacked on `chooser-1`. TheKernel: `chooser-edit-1` (chooser-test.sh only). Development only: boot tests for the night.*
+*Journal entry #NNN · MaK-WSL/sched (Track B), 2026-12-11, for the desktop lane (Track F's chooser: see "For Track F"). Stacked on `chooser-1`, with chooser-1's tip 8a9098b0 merged in (`fileserver::save`). TheKernel: `chooser-edit-1` (chooser-test.sh only, with chooser-1's kernel 16a1c30 merged in). Development only: boot tests for the night.*
 
 ## Why
 
@@ -16,7 +16,12 @@ I searched every branch first: K279 is in chooser-1 and paint-1 only, and nothin
   - **File, Save as...** (a new menu entry) always asks the chooser.
   - One request at a time: while the chooser's window is open for the editor, another Ctrl+S or Ctrl+O only says "the file chooser is open".
   - A text opened or saved through the chooser is saved through it again at every Ctrl+S. The chooser hands over a file, never a path to write to later; that is the point.
-- **`edit FILE`** works as before, through "files". Its Ctrl+S now writes `FILE.saving` and renames it over FILE, as paint-1's save does. A crash at any point leaves the old text or the new one under FILE, never half of either: before, the file was written over in place. If the write or the rename fails, `FILE.saving` is removed and FILE is as it was. The log line is the same (`saved PATH: N bytes, M lines`), so edit-test and languages-test read it as before. Ctrl+O and Save as use the chooser here too; after one, the text is the chooser's, and "files" is no longer used for it.
+- **`edit FILE`** works as before, through "files". Its Ctrl+S now saves beside the file and renames over it, through **`fileserver::save`'s three calls**, the same as paint's save (chooser-1's bug 7; one copy of the logic):
+  1. `place` follows FILE through every symbolic link, so the link stays and its target changes;
+  2. the text is written to `TARGET.saving`;
+  3. `put_in_place` copies the old file's mode and attributes onto it and renames it over the target, or `give_up` removes it if the write failed.
+
+  A crash at any point leaves the old text or the new one, never half of either: before, the file was written over in place. If any step fails, the `.saving` file is removed and FILE is as it was. The log line is the same (`saved PATH: N bytes, M lines`), so edit-test and languages-test read it as before. Ctrl+O and Save as use the chooser here too; after one, the text is the chooser's, and "files" is no longer used for it.
 - **The File menu:** Open..., Save, Save as..., Quit. edit-test's menu checks are on the Search menu, and languages-test's picture is taken after the menu closes, so neither changes.
 - **Fonts:** with no file service, the disk's fonts (K117) cannot be read. Built-in ones are used, and the scripts only the disk has (CJK, Indic, Thai) are drawn as boxes, as for any program without files (`taaj::fonts`).
 - The usage line is now `edit [FILE]`, and `docs/using-taaj.md` says so (Ctrl+O, Save as, the save beside FILE).
@@ -33,11 +38,13 @@ It checks the log lines (`a new text, no file`; choice 7's save "Save the text" 
 ## Bugs
 
 - **`edit FILE`'s save could leave half a file** (found reading `save` while moving it): `files.write` over FILE in place, so a crash mid-write left a truncated file. Fixed by the save beside it and the rename (above). No test can crash it at that moment yet; the save's log line, and edit-test's and languages-test's saves, show it still saves.
+- **My first fix had chooser-1's two faults:** it renamed over a symbolic link (leaving a plain file where the link was), and it dropped the old file's mode and attributes. My journal listed both under Not done; Track F found and fixed them for paint and the chooser in chooser-1 (its bugs 6 and 7: `fileserver::save`, host-tested on a TaajFS in memory). Fixed here by merging chooser-1's tip and calling the same `place`, `put_in_place` and `give_up` (with `&Files`, as paint does), not a second copy of the steps.
 - **A name clash at the first build:** two methods named `chosen` (the menu's entry, and the chooser's answer), E0592. Renamed the second to `file_chosen`.
 
 ## How I checked it
 
-- `edit` builds for x86_64 and AArch64 (release, `cargo build --bin edit`).
+- `edit` builds for x86_64 and AArch64 (release, `cargo build --bin edit`), and paint and chooser too after the merge.
+- `cd fileserver && cargo test save`: chooser-1's 3 save tests pass on the merged tree (the link followed, the mode and attributes kept, a failed step leaving the target as it was). edit adds no logic of its own to test.
 - `sh -n` on chooser-test.sh; lanes-check passes.
 - The flow was read against paint's (chooser-1), which the night's chooser64-test boots: `choose`, `Event::Chosen`, `File::from_handle`, `write_at`, then `done`.
 - Not run: any boot (development only); chooser64-test's step 6 is for the night.
@@ -45,7 +52,6 @@ It checks the log lines (`a new text, no file`; choice 7's save "Save the text" 
 ## Not done
 
 - `view`, `video` and `player` are still to move onto the chooser.
-- **Saving over a symbolic link** with `edit FILE` now replaces the link with a file (rename over it), where writing in place wrote through it. A file's own mode and attributes do not carry over to the new file. paint-1's save has both limits too; copying the attributes first (`Files::copy_attributes`) would cover the second.
 - No Save as for a path typed in the editor: Save as is always the chooser's.
 - The chooser starts in the folder it last used (chooser-1's limit, until K108's homes).
 
@@ -53,12 +59,13 @@ It checks the log lines (`a new text, no file`; choice 7's save "Save the text" 
 
 - `user/src/bin/edit.rs` only, among the programs: the file handling, the File menu, the `Event::Chosen` arm, and the module comment. No change to `taaj::window`, `taaj::app`, `gui::chooser`, the display or the chooser.
 - TheKernel's `kernel64/scripts/chooser-test.sh`: step 6 and its checks, the disk check for untitled.txt, and the header comment.
-- Seen while reading, not changed: in `user/src/window.rs`, `choose`'s doc comment sits under `opacity`'s first lines ("How opaque the window's content is ..."), so `opacity` lost its doc and `choose` has both. It is a one-line move for whoever next touches the file.
+- Seen while reading, not changed by me: in `user/src/window.rs`, `choose`'s doc comment sat under `opacity`'s first lines. Track F fixed it on chooser-1 (2b61c510a), merged in here.
 - Docs: `docs/using-taaj.md`'s edit section, K279's row (era-19), its lane note, and MaK-WSL's desktop row in who-does-what.
 
 ## For the coordinator
 
-- Merge after `chooser-1`, with TheKernel's `chooser-edit-1` (on chooser-1's kernel, 6dcd3d8; only chooser-test.sh).
+- Merge after `chooser-1` (its tip 8a9098b0 is already merged in here), with TheKernel's `chooser-edit-1`. That is chooser-test.sh's step 6 on chooser-1's kernel, with 16a1c30 (paint-test's link step) merged in. If chooser-1 moves again, merge its new tip here first, in both repositories.
+- edit's save depends on chooser-1's `fileserver::save` and on `impl Beside for &Files` (user/src/files.rs). Neither is on main yet, so this branch cannot merge before chooser-1.
 - **With the edit-1..9 stack** (my earlier branches, not merged), the only file in common is `user/src/bin/edit.rs`, and it will conflict in three places. Keep both sides in each:
   - the module comment's key table (their Ctrl+R and `+LINE` lines; my Ctrl+O and Save as lines);
   - `MENUS` (their Search menu's Replace beside my File menu: different rows of the same table);
@@ -75,5 +82,5 @@ It checks the log lines (`a new text, no file`; choice 7's save "Save the text" 
   - `[edit] opened untitled.txt through the chooser: 1 lines, 13 bytes`.
 
   Then untitled.txt on the disk holds `hello chooser`.
-- `make edit64-test` and `languages64-test` should pass unchanged (the save's log line is the same; their menu checks are on Search, or after the menu closes).
+- `make edit64-test` and `languages64-test` should pass unchanged (the save's log line is the same; their menu checks are on Search, or after the menu closes). Their saves now go through `fileserver::save`. note and languages are plain files, so a follow, a mode copy and a rename replace the old in-place write.
 - By hand: `make run64`, `edit &`, type, Ctrl+S, Enter in the chooser; Ctrl+O, pick it again.

@@ -136,7 +136,7 @@ Text is UTF-8 everywhere, in every language (K117): the terminal, the editor and
 | Ctrl+F, then Ctrl+N | Find (asked in a dialog: type, then Enter or OK), find the next |
 | Ctrl+L | Go to a line (asked in a dialog) |
 | Ctrl+W | Long lines wrapped onto the rows below, or cut at the window's edge |
-| Ctrl+S | Save: to FILE (written beside it, then renamed over it, so a crash never leaves half a file), or through the file chooser |
+| Ctrl+S | Save: to FILE (written beside it, then renamed over it, so a crash never leaves half a file; a symbolic link is followed and stays, and the file's mode and attributes are kept), or through the file chooser |
 | Ctrl+O | Open another file, picked in the file chooser (twice, if there are unsaved changes) |
 | File, Save as... | Save under a name picked in the file chooser |
 | Ctrl+Q | Quit (twice, if there are unsaved changes) |
