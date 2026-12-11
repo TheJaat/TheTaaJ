@@ -1,4 +1,4 @@
-/* The `bluetooth` protocol, version 1. Bluetooth (K219), served by btd, the host, on "bluetooth": the radios, looking for devices, and what was found. Answers are text, a line each; statuses: 0 OK, 1 NO_RADIO (none is driven), 2 BUSY (a search is already running), 3 FAILED (the radio refused; the reason is the text). Pairing, connecting and forgetting come with bt-5 and bt-6, on "bluetooth.admin".
+/* The `bluetooth` protocol, version 1. Bluetooth (K219), served by btd, the host, on "bluetooth": the radios, looking for devices, and what was found. Answers are text, a line each; statuses: 0 OK, 1 NO_RADIO (none is driven), 2 BUSY (a search is already running), 3 FAILED (the radio refused; the reason is the text), 4 REFUSED (no request of this protocol). Pairing, connecting and forgetting come with bt-5 and bt-6, on "bluetooth.admin".
  * Written by tools/idl from idl/bluetooth.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_BLUETOOTH_H
 #define TAAJ_PROTOCOL_BLUETOOTH_H

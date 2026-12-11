@@ -2,7 +2,7 @@
 
 *Version 1. Written by `tools/idl` from `idl/bluetooth.idl`.*
 
-Bluetooth (K219), served by btd, the host, on "bluetooth": the radios, looking for devices, and what was found. Answers are text, a line each; statuses: 0 OK, 1 NO_RADIO (none is driven), 2 BUSY (a search is already running), 3 FAILED (the radio refused; the reason is the text). Pairing, connecting and forgetting come with bt-5 and bt-6, on "bluetooth.admin".
+Bluetooth (K219), served by btd, the host, on "bluetooth": the radios, looking for devices, and what was found. Answers are text, a line each; statuses: 0 OK, 1 NO_RADIO (none is driven), 2 BUSY (a search is already running), 3 FAILED (the radio refused; the reason is the text), 4 REFUSED (no request of this protocol). Pairing, connecting and forgetting come with bt-5 and bt-6, on "bluetooth.admin".
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 

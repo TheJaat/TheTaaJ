@@ -134,6 +134,24 @@ pieces = bytes([0x80]) + acl[:1024] + bytes([len(tail)]) + tail
 open(sys.argv[1] + "/acl", "wb").write(bytes([1]) + pieces)
 open(sys.argv[1] + "/events", "wb").write(bytes([2]) + bytes([0x0E, 4, 1, 0x03, 0x0C, 0]) + bytes(10))' "$2"
         ;;
+    bt_l2cap)
+        # bt-4: a classic link up (0), a peer's connection request to SDP
+        # in an ACL packet (2), its configuration request; then time
+        # passing (3), the link encrypted (4), a channel asked for (5).
+        python3 -I -c '
+import struct, sys
+def signal(code, ident, data):
+    return struct.pack("<BBH", code, ident, len(data)) + data
+def acl(payload, cid=1):
+    frame = struct.pack("<HH", len(payload), cid) + payload
+    return bytes([2, 0, 2, len(frame)]) + frame
+connect = signal(2, 1, struct.pack("<HH", 1, 0x40))
+configure = signal(4, 2, struct.pack("<HH", 0x40, 0) + bytes([1, 2, 0x80, 0x02]))
+steps = bytes([0, 0]) + acl(connect) + acl(configure) + bytes([3, 60, 4, 4, 5, 0, 1, 0])
+open(sys.argv[1] + "/sdp", "wb").write(steps)
+le = bytes([0, 4]) + acl(bytes([1, 3, 0, 0x2D, 16, 7, 7]), cid=6) + acl(signal(0x14, 1, bytes(10)), cid=5)
+open(sys.argv[1] + "/le", "wb").write(le)' "$2"
+        ;;
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;

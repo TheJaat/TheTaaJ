@@ -663,8 +663,17 @@ impl<T: Transport> Controller<T> {
         Ok(())
     }
 
-    /// Stops LE scanning.
+    /// Stops looking: an inquiry still running is cancelled (bt-4: a
+    /// search shorter than its inquiry units; its failure - the inquiry
+    /// had just ended - is no failure), and LE scanning stops.
     pub fn stop_scan(&mut self) -> Result<(), Failure> {
+        if !self.inquiry_complete {
+            self.inquiry_complete = true;
+            match self.run(op::INQUIRY_CANCEL, &[]) {
+                Ok(()) | Err(Failure::Status(_, _)) => {}
+                Err(other) => return Err(other),
+            }
+        }
         if self.info.le {
             self.run(op::LE_SET_SCAN_ENABLE, &[0, 0])?;
         }
@@ -776,7 +785,7 @@ pub fn found_in(event: &Event) -> [Option<Found>; 4] {
 
 /// Adds a report to the devices found, or fills in one already there:
 /// the index changed, if anything was.
-fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
+pub fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
     if let Some(n) = into.iter().position(|kept| kept.is_some_and(|kept| kept.address == report.address)) {
         let kept = into[n].as_mut().unwrap();
         let mut changed = false;
