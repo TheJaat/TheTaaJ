@@ -1336,7 +1336,7 @@ A departures board at a station: it looks like a printed timetable, but every ti
 
 A small service, `proc` (`user/src/bin/proc.rs`), built into the kernel image like `dev`, holds the `system` handle (which can only look) and serves a `Store` (the file-protocol interface that `fs` and `dev` also implement, chapter [10](10-storage-and-file-systems.md)). The text is generated at each request; a slice of it:
 
-`fileserver/src/proc.rs:102-113`
+`fileserver/src/proc.rs:266-277`
 ```rust
         Ok(match file {
             "uptime" => {
@@ -1352,7 +1352,9 @@ A small service, `proc` (`user/src/bin/proc.rs`), built into the kernel image li
                 info.heap_used / 1024,
 ```
 
-`cpuinfo` and `stat` follow the same pattern; any other name is `NotFound`, and a kernel that does not answer is an error the program sees, never an empty file. `ProcStore` is generic over a `Source` trait (`ProcStore<S: Source>`): the service passes a source that asks the kernel; the host tests pass one with made-up numbers. This is a common Rust pattern for testing code that normally talks to hardware or a kernel. `PID/status` gives `Name`, `Pid`, `State`, `CPU` (ns), `Memory` (kB), `Threads`, `Handles` - the same numbers `top` shows.
+`stat` follows the same pattern; any other name is `NotFound`, and a kernel that does not answer is an error the program sees, never an empty file. `ProcStore` is generic over a `Source` trait (`ProcStore<S: Source>`): the service passes a source that asks the kernel; the host tests pass one with made-up numbers. This is a common Rust pattern for testing code that normally talks to hardware or a kernel. `PID/status` gives `Name`, `Pid`, `State`, `CPU` (ns), `Memory` (kB), `Threads`, `Handles` - the same numbers `top` shows.
+
+**What the machine is** (K227) is the kernel's `machine_info` text (section 14), read at each request like the rest. `cpuinfo` gives, for each CPU, Linux's lines. On a PC these are `vendor_id`, `cpu family`, `model`, `model name`, `stepping`, `cpu MHz` (the top speed SMBIOS gives), `cache size`, `siblings` and `cpu cores`. On ARM, `model name` comes from the kernel's name for the part, and `CPU implementer`, `CPU architecture`, `CPU variant`, `CPU part` and `CPU revision` come from `MIDR_EL1`'s fields, as Linux prints them. Both get a `caches` line of their own. A kernel that does not say leaves the CPUs' numbers, never a made-up name. `devices` lists each PCI function the kernel found, one tab-separated line each: address, `vendor:device`, class, the driver with its process id (`-` for none), and what it is in words. Linux's `/proc/devices` lists device numbers instead; TheTaaJ has none, so the name is used for what a reader would look for there. `version` is one line, `TheTaaJ 0.6 (TheTaaJ COMMIT, TheKernel COMMIT, built DAY) MACHINE`: the same commits and day `sysinfo` shows, baked in by the Makefile when the service was built (`taaj::build!`). Anything not known, or not in its form, is `unknown`, so a script can split the line the same way every time.
 
 The store says it is read-only (`Store::read_only`), so every channel to it is read-only and an open for writing is refused at once with `EROFS`, as on Linux. **`/proc/self` is resolved by libc**, not by the service: the service sees a channel, not a process, so it cannot know who is asking. libc turns `/proc/self/...` into `/proc/PID/...` before it asks; `/proc/self/exe` (the program's own file, by the name it was started from) and `/proc/self/fd/N` are answered by libc alone. A program in a box (`addroot_np`) has no `/proc`.
 
@@ -1364,6 +1366,8 @@ The store says it is read-only (`Store::read_only`), so every channel to it is r
 | Writes | Refused at open with `EROFS` | Refused at the first write: on Linux the open fails (entry 188) |
 | `/proc/self` | Resolved by the program's own libc | In the service: the asker is a channel, not a process - the same reason `/dev/stdout` is libc's (entry 188) |
 | The numbers | Only what the kernel already gives through `system` | A new system call: none needed (entry 188) |
+| What the machine is | The kernel's `machine_info`, the text `sysinfo` reads (K227) | The service asking CPUID itself: a second description that could disagree with `sysinfo`'s, and none at all on ARM |
+| `/proc/devices` | The PCI functions and their drivers, in columns | Linux's device numbers: TheTaaJ has none |
 
 Still missing (entry 188): `/proc/PID/fd`, `cmdline`, `maps`, `environ` for other processes; only the first 32 processes are listed; Rust programs on `taaj` (not libc) have `/proc/PID` but not `self`.
 
@@ -1376,9 +1380,12 @@ cat /proc/uptime
 cat /proc/meminfo
 ls /proc
 cat /proc/PID/status
+cat /proc/cpuinfo
+cat /proc/devices
+cat /proc/version
 ```
 
-with a PID that `ps` shows: two numbers like `18.67 1.93`; `MemTotal`, `MemFree`, `HeapUsed`, `HeapTotal`; the processes' numbers as directories, then `cpuinfo meminfo stat uptime`; and that process's `Name`, `Pid`, `State` and numbers. On the host: `cd fileserver && cargo test` (the store's tests, among the crate's), and `make handles64-test aarch64-handles-test`, which run `proc.c`'s 27 checks and the shell's `cat /proc/uptime`.
+with a PID that `ps` shows: two numbers like `18.67 1.93`; `MemTotal`, `MemFree`, `HeapUsed`, `HeapTotal`; the processes' numbers as directories, then `cpuinfo meminfo stat uptime`; and that process's `Name`, `Pid`, `State` and numbers. `cpuinfo` names the CPU (under QEMU, `QEMU Virtual CPU` on a PC, `Arm Cortex-A72` on ARM), `devices` starts with the PC's host bridge at `00:00.0`, and `version` names the two commits. On the host: `cd fileserver && cargo test` (the store's tests, among the crate's), and `make handles64-test aarch64-handles-test`, which run `proc.c`'s 36 checks and the shell's `cat /proc/uptime` and `cat /proc/version`.
 
 ### Read more
 
