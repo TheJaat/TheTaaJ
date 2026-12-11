@@ -87,4 +87,4 @@ None found by the host tests and builds. (One test's expected value was wrong as
 - **For the night, once merged:**
   - `riscv64-test`, and `make riscv64-pci-test` (no IOMMU: unchanged);
   - `IOMMU=1 make riscv64-pci-test` (the IOMMU, NVMe and the network card translated, no refusal);
-  - Track E's `iommu64-amd-test` and `aarch64-smmu-test`, since `iotables`' walk changed (for them, in form only).
+  - Track E's IOMMU boots, since `iotables`' walk changed for all three formats (in form only): `iommu64-test` (VT-d - there is no `iommu64-vtd-test` target; this is it), `iommu64-amd-test` (AMD-Vi) and `aarch64-smmu-test` (SMMUv3).
