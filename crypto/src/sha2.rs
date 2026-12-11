@@ -259,6 +259,64 @@ impl Hash for Sha256 {
     }
 }
 
+/// SHA-384's initial state (FIPS 180-4, 5.3.4).
+const H384: [u64; 8] = [
+    0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+    0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+];
+
+/// SHA-384: SHA-512 from another start, cut to 48 bytes. For TLS's and
+/// certificates' P-384 and RSA signatures.
+#[derive(Clone)]
+pub struct Sha384(Sha512);
+
+impl Default for Sha384 {
+    fn default() -> Self {
+        Sha384(Sha512 { state: H384, pending: Pending::new(), length: 0 })
+    }
+}
+
+impl Sha384 {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finish(self) -> [u8; 48] {
+        let mut whole = [0u8; 64];
+        self.0.finish_to(&mut whole);
+        let mut out = [0u8; 48];
+        out.copy_from_slice(&whole[..48]);
+        crate::ct::wipe(&mut whole);
+        out
+    }
+}
+
+/// SHA-384 of `data`, at once.
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    let mut hash = Sha384::new();
+    hash.update(data);
+    hash.finish()
+}
+
+impl Hash for Sha384 {
+    const BLOCK: usize = 128;
+    const OUTPUT: usize = 48;
+    fn new() -> Self {
+        Self::default()
+    }
+    fn update(&mut self, data: &[u8]) {
+        Sha384::update(self, data);
+    }
+    fn finish_into(self, out: &mut [u8]) {
+        let digest = self.finish();
+        out.copy_from_slice(&digest[..out.len()]);
+    }
+}
+
 impl Hash for Sha512 {
     const BLOCK: usize = 128;
     const OUTPUT: usize = 64;
@@ -289,5 +347,31 @@ impl Drop for Sha512 {
     fn drop(&mut self) {
         crate::ct::wipe_value(&mut self.state, [0; 8]);
         crate::ct::wipe(&mut self.pending.block);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn hex(text: &str) -> alloc::vec::Vec<u8> {
+        (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn sha384_of_the_standards_examples() {
+        // FIPS 180's examples ("abc", the 896-bit message) and the empty
+        // message, as Python's hashlib gives them.
+        for (message, digest) in [
+            (&b"abc"[..], "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"),
+            (b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu", "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"),
+            (b"", "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"),
+        ] {
+            assert_eq!(super::sha384(message).to_vec(), hex(digest));
+            // A piece at a time, across a block's end.
+            let mut hash = super::Sha384::new();
+            for piece in message.chunks(7) {
+                hash.update(piece);
+            }
+            assert_eq!(hash.finish().to_vec(), hex(digest));
+        }
     }
 }

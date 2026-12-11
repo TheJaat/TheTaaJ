@@ -3118,6 +3118,27 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# TLS with the public web's certificates (tls-2, kernel64/scripts/
+# tls-test.sh): tlsget to openssl s_server with an RSA chain and with
+# ECDSA chains (P-256 and P-384 leaves), each checked to its root on the
+# disk, and an RSA chain refused under the ECDSA root.
+TLS64_LOG     = $(BUILD_DIR)/tls64.log
+TLS_A64_LOG   = $(BUILD_DIR)/aarch64/tls.log
+tls64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(TLS64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/tls-test.sh x86_64 $(ISO64_IMG) $(TLS64_LOG).disk $(TLS64_LOG)
+	@echo "tls64-test passed"
+
+aarch64-tls-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(TLS_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/tls-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TLS_A64_LOG).disk $(TLS_A64_LOG)
+	@echo "aarch64-tls-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 # IPv6 (K36, kernel64/scripts/ipv6-test.sh): an address from QEMU's
 # router's prefix, pings, TCP and UDP to this host's ::1, from Rust
 # (net6check) and from C (cnet six).
@@ -4527,6 +4548,8 @@ TEST64_PARTS = \
 	aarch64-ip-test \
 	tcp64-test \
 	aarch64-tcp-test \
+	tls64-test \
+	aarch64-tls-test \
 	ipv6-64-test \
 	aarch64-ipv6-test \
 	mnt64-test \

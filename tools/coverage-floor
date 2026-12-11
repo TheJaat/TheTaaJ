@@ -15,6 +15,7 @@ nvme 95
 acpi 100
 e1000 99
 usb 92
+crypto 97
 net 97
 gdbremote 96
 wifi 97

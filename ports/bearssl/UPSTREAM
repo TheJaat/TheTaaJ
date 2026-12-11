@@ -19,6 +19,14 @@ Also copied (wifi-2, for SAE's P-256, checked the same way against the
 same tarball, whose SHA-256 above was checked again): ec/ec_p256_m31.c,
 the constant-time P-256 with 31-bit limbs, and codec/ccopy.c, the one
 file it needs besides those above.
+Also copied (tls-2, for checking RSA and ECDSA signatures, found by
+following each undefined symbol to the file that defines it):
+  rsa/rsa_i31_pkcs1_vrfy.c rsa/rsa_i31_pub.c rsa/rsa_pkcs1_sig_unpad.c
+  ec/ecdsa_i31_vrfy_raw.c ec/ecdsa_i31_bits.c ec/ec_secp256r1.c
+  ec/ec_secp384r1.c ec/ec_secp521r1.c ec/ec_prime_i31.c (P-384), and int/: i31_add i31_bitlen
+  i31_decmod i31_decode i31_encode i31_fmont i31_iszero i31_modpow
+  i31_modpow2 i31_montmul i31_muladd i31_ninv31 i31_rshift i31_sub
+  i31_tmont i32_div32 (.c). BearSSL 0.6 has no RSA-PSS.
 Not copied: the rest of src/ (TLS, X.509, RSA, the other EC code, the other AES and
 GHASH implementations), the tests, tools, samples, T0.
 

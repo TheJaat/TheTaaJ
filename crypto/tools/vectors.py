@@ -12,6 +12,11 @@ Two kinds:
     for the same inputs. Deterministic: the inputs come from a seeded
     generator, so running this again gives the same files.
 
+`vectors.py --signatures WYCHEPROOF_DIR` makes only the signature files
+(it needs only Wycheproof's ecdsa_secp256r1_sha256_test,
+ecdsa_secp384r1_sha384_test,
+rsa_signature_2048_sha256_test and rsa_pss_2048_sha256_mgf1_32_test).
+
 Run it again only to change the vectors; the tests read the files.
 """
 
@@ -220,13 +225,78 @@ def rfc():
     write("rfc.txt", lines)
 
 
+def signatures(directory):
+    """RSA and ECDSA signatures (tls-2): Wycheproof's three files, and
+    OpenSSL's for more keys and hashes. Each file has "key" lines (the
+    public key) followed by the cases signed by it."""
+    def load(name):
+        with open(os.path.join(directory, name + ".json")) as f:
+            return json.load(f)
+
+    def fixed(text, size):
+        return int(text, 16).to_bytes(size, "big").hex()
+
+    for name, size, out in [("ecdsa_secp256r1_sha256_test", 32, "wycheproof-ecdsa-p256-sha256.txt"), ("ecdsa_secp384r1_sha384_test", 48, "wycheproof-ecdsa-p384-sha384.txt")]:
+        lines = []
+        for group in load(name)["testGroups"]:
+            key = group["publicKey"]
+            lines.append(f"key {fixed(key['wx'], size)} {fixed(key['wy'], size)}")
+            for t in group["tests"]:
+                lines.append(f"test {h(bytes.fromhex(t['msg']))} {h(bytes.fromhex(t['sig']))} {t['result']}")
+        write(out, lines)
+    for name, out in [("rsa_signature_2048_sha256_test", "wycheproof-rsa-pkcs1-2048-sha256.txt"), ("rsa_pss_2048_sha256_mgf1_32_test", "wycheproof-rsa-pss-2048-sha256.txt")]:
+        lines = []
+        for group in load(name)["testGroups"]:
+            key = group["publicKey"]
+            lines.append(f"key {key['modulus']} {key['publicExponent']}")
+            for t in group["tests"]:
+                lines.append(f"test {h(bytes.fromhex(t['msg']))} {h(bytes.fromhex(t['sig']))} {t['result']}")
+        write(out, lines)
+
+    # OpenSSL's: messages from a seeded generator, so the messages are
+    # the same each run; the keys and PSS's salts are new each run (the
+    # library makes them), so the files differ - each as good.
+    from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+    rng = random.Random(2026_12_10)
+    message = lambda: bytes(rng.randrange(256) for _ in range(rng.randrange(0, 200)))
+    digests = [("sha256", hashes.SHA256()), ("sha384", hashes.SHA384()), ("sha512", hashes.SHA512())]
+    lines = []
+    for bits, e in [(2048, 65537), (3072, 65537), (4096, 65537), (2048, 3)]:
+        key = rsa.generate_private_key(public_exponent=e, key_size=bits)
+        numbers = key.public_key().public_numbers()
+        lines.append(f"key {numbers.n.to_bytes(bits // 8, 'big').hex()} {numbers.e.to_bytes(3 if e > 255 else 1, 'big').hex()}")
+        for name, algorithm in digests:
+            for _ in range(2):
+                m = message()
+                lines.append(f"pkcs1 {name} {h(m)} {h(key.sign(m, padding.PKCS1v15(), algorithm))}")
+                pss = padding.PSS(mgf=padding.MGF1(algorithm), salt_length=algorithm.digest_size)
+                lines.append(f"pss {name} {h(m)} {h(key.sign(m, pss, algorithm))}")
+    write("host-rsa.txt", lines)
+    for curve, size, out in [(ec.SECP256R1(), 32, "host-ecdsa-p256.txt"), (ec.SECP384R1(), 48, "host-ecdsa-p384.txt")]:
+        lines = []
+        for _ in range(3):
+            key = ec.generate_private_key(curve)
+            numbers = key.public_key().public_numbers()
+            lines.append(f"key {numbers.x.to_bytes(size, 'big').hex()} {numbers.y.to_bytes(size, 'big').hex()}")
+            for name, algorithm in digests:
+                for _ in range(3):
+                    m = message()
+                    lines.append(f"ecdsa {name} {h(m)} {h(key.sign(m, ec.ECDSA(algorithm)))}")
+        write(out, lines)
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--signatures":
+        os.makedirs(OUT, exist_ok=True)
+        signatures(sys.argv[2])
+        return
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     os.makedirs(OUT, exist_ok=True)
     wycheproof(sys.argv[1])
     host()
     rfc()
+    signatures(sys.argv[1])
 
 
 main()

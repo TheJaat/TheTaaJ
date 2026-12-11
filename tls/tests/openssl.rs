@@ -1,15 +1,15 @@
 //! This crate against OpenSSL, over TCP on this host: its client to
 //! `openssl s_server`, and `openssl s_client` to its server - each cipher
-//! suite, the certificates of tests/certs (Ed25519). OpenSSL checks our
-//! server's chain and name; we check its. Passed over, and said so, where
-//! there is no `openssl`.
+//! suite, the certificates of tests/certs (Ed25519; and RSA and ECDSA,
+//! tls-2, for our client). OpenSSL checks our server's chain and name; we
+//! check its. Passed over, and said so, where there is no `openssl`.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crypto::Ours;
+use crypto::{Ours, Suite};
 use tls::{Anchors, ClientConfig, Connection, ServerConfig, Trust, CLIENT_RANDOM, SERVER_RANDOM};
 
 fn certs(name: &str) -> String {
@@ -48,7 +48,7 @@ fn now() -> i64 {
 
 /// Moves bytes between `connection` and `stream` until `done` says so,
 /// or the time is up. What arrived is in the connection.
-fn pump(connection: &mut Connection<Ours>, stream: &mut TcpStream, done: impl Fn(&Connection<Ours>) -> bool) -> Result<(), tls::Error> {
+fn pump<S: Suite>(connection: &mut Connection<S>, stream: &mut TcpStream, done: impl Fn(&Connection<S>) -> bool) -> Result<(), tls::Error> {
     stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut buffer = [0u8; 8192];
@@ -86,12 +86,24 @@ impl Drop for Server {
 /// connection made to see whether it listens could reach whoever took the
 /// port instead.)
 fn s_server(suite: &str, more: &[&str]) -> (Server, u16) {
+    s_server_with(suite, "", more)
+}
+
+/// As `s_server`, with the chain `kind` (`rsa-`, `ec-`, `ec384-`; "" for
+/// Ed25519's) - its leaf, the leaf's key and the intermediate.
+fn s_server_with(suite: &str, kind: &str, more: &[&str]) -> (Server, u16) {
+    let intermediate = match kind {
+        "" => "intermediate.pem",
+        "rsa-" => "rsa-intermediate.pem",
+        _ => "ec-intermediate.pem",
+    };
+    let (leaf, key) = (format!("{kind}leaf.pem"), format!("{kind}leaf.key.pem"));
     use std::io::BufRead;
     for _ in 0..8 {
         let port = free_port();
         let mut child = Command::new("openssl")
             .args(["s_server", "-www", "-tls1_3", "-accept", &port.to_string(), "-ciphersuites", suite])
-            .args(["-cert", &certs("leaf.pem"), "-key", &certs("leaf.key.pem"), "-cert_chain", &certs("intermediate.pem")])
+            .args(["-cert", &certs(&leaf), "-key", &certs(&key), "-cert_chain", &certs(intermediate)])
             .args(more)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -134,6 +146,42 @@ fn our_client_to_s_server(suite: &str, cipher: tls::keys::Cipher, more: &[&str])
     let page = String::from_utf8_lossy(&page);
     assert!(page.starts_with("HTTP/1.0 200 ok"), "{page}");
     assert!(page.contains("TLSv1.3"), "{page}");
+}
+
+/// Our client to s_server with an RSA or ECDSA chain: the chain checked
+/// to its root, and the server's CertificateVerify - RSA-PSS with the hash
+/// `-sigalgs` makes it use, or ECDSA - checked; then a page read.
+fn public_web_server<S: Suite>(kind: &str, root: &str, sigalgs: Option<&str>) {
+    let more: Vec<&str> = sigalgs.map(|sigalgs| vec!["-sigalgs", sigalgs]).unwrap_or_default();
+    let (_server, port) = s_server_with("TLS_AES_128_GCM_SHA256", kind, &more);
+    let anchors = Anchors::new(vec![std::fs::read(certs(root)).unwrap()]).unwrap();
+    let config = ClientConfig { name: "taaj.test".into(), trust: Trust::Anchors(anchors), now: now(), random: random::<CLIENT_RANDOM>(5) };
+    let mut client = Connection::<S>::client(config).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    pump(&mut client, &mut stream, Connection::is_connected).unwrap_or_else(|error| panic!("{kind} {sigalgs:?}: {error:?}"));
+    client.write(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    pump(&mut client, &mut stream, |c| c.peer_closed()).unwrap();
+    let mut page = vec![0u8; client.readable()];
+    client.read(&mut page);
+    let page = String::from_utf8_lossy(&page);
+    assert!(page.starts_with("HTTP/1.0 200 ok") && page.contains("TLSv1.3"), "{kind} {sigalgs:?}: {page}");
+}
+
+#[test]
+fn our_client_to_rsa_and_ecdsa_servers() {
+    if !have_openssl() {
+        return;
+    }
+    fn each<S: Suite>() {
+        for sigalgs in ["rsa_pss_rsae_sha256", "rsa_pss_rsae_sha384", "rsa_pss_rsae_sha512"] {
+            public_web_server::<S>("rsa-", "rsa-root.der", Some(sigalgs));
+        }
+        public_web_server::<S>("ec-", "ec-root.der", None);
+        public_web_server::<S>("ec384-", "ec-root.der", None);
+    }
+    each::<Ours>();
+    #[cfg(feature = "audited")]
+    each::<crypto::Audited>();
 }
 
 #[test]

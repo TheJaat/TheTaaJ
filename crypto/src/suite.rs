@@ -46,6 +46,20 @@ pub trait Suite {
     /// point x || y. BadKey if the point is not on the curve, the scalar
     /// not below the order, or the result the identity.
     fn p256_mul(point: &[u8; 64], scalar: &[u8; 32]) -> Result<[u8; 64], Error>;
+    /// RSA PKCS #1 v1.5 (RFC 8017 8.2.2): `signature` by the key (modulus,
+    /// exponent: big-endian) over a message whose `digest` hash is
+    /// `hashed`. BadKey for a key outside 2048 to 4096 bits (or an even
+    /// one, or an exponent of more than 32 bits); Forged for a signature
+    /// that does not check.
+    fn rsa_pkcs1_verify(modulus: &[u8], exponent: &[u8], digest: crate::rsa::Digest, hashed: &[u8], signature: &[u8]) -> Result<(), Error>;
+    /// RSA-PSS (RFC 8017 8.1.2), MGF1 with the same hash, a salt of the
+    /// hash's length (TLS 1.3's `rsa_pss_rsae_*`).
+    fn rsa_pss_verify(modulus: &[u8], exponent: &[u8], digest: crate::rsa::Digest, hashed: &[u8], signature: &[u8]) -> Result<(), Error>;
+    /// ECDSA on P-256: the DER `signature` by the key x || y over a
+    /// message whose hash is `hashed`. BadKey for a key not on the curve.
+    fn ecdsa_p256_verify(public: &[u8; 64], hashed: &[u8], signature: &[u8]) -> Result<(), Error>;
+    /// ECDSA on P-384, as `ecdsa_p256_verify`; the key x || y, 96 bytes.
+    fn ecdsa_p384_verify(public: &[u8; 96], hashed: &[u8], signature: &[u8]) -> Result<(), Error>;
     /// BadKey for an all-zero result.
     fn x25519_shared(secret: &[u8; 32], their_public: &[u8; 32]) -> Result<[u8; 32], Error> {
         let shared = Self::x25519(secret, their_public);
@@ -114,6 +128,18 @@ impl Suite for Ours {
         let point = crate::p256::EcPoint::from_bytes(point).ok_or(Error::BadKey)?;
         let scalar = crate::p256::Scalar::from_bytes(scalar).ok_or(Error::BadKey)?;
         point.multiply(&scalar).to_bytes().ok_or(Error::BadKey)
+    }
+    fn rsa_pkcs1_verify(modulus: &[u8], exponent: &[u8], digest: crate::rsa::Digest, hashed: &[u8], signature: &[u8]) -> Result<(), Error> {
+        crate::rsa::PublicKey::new(modulus, exponent)?.verify_pkcs1(digest, hashed, signature)
+    }
+    fn rsa_pss_verify(modulus: &[u8], exponent: &[u8], digest: crate::rsa::Digest, hashed: &[u8], signature: &[u8]) -> Result<(), Error> {
+        crate::rsa::PublicKey::new(modulus, exponent)?.verify_pss(digest, hashed, signature)
+    }
+    fn ecdsa_p256_verify(public: &[u8; 64], hashed: &[u8], signature: &[u8]) -> Result<(), Error> {
+        crate::ecdsa::verify_p256(public, hashed, signature)
+    }
+    fn ecdsa_p384_verify(public: &[u8; 96], hashed: &[u8], signature: &[u8]) -> Result<(), Error> {
+        crate::ecdsa::verify_p384(public, hashed, signature)
     }
     fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
         crate::ed25519::public(seed)

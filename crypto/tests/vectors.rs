@@ -377,3 +377,116 @@ fn refusals<S: Suite>() {
 fn both_refuse_the_same() {
     for_each_suite!(refusals);
 }
+
+/// Wycheproof's signature cases: "key" lines, then the cases by that key.
+/// `verify` checks one with the key's fields and the message's hash.
+fn signature_cases<S: Suite>(file: &str, digest: crypto::rsa::Digest, verify: impl Fn(&[Vec<u8>], &[u8], &[u8]) -> bool) {
+    let mut results = Vec::new();
+    let mut key: Vec<Vec<u8>> = Vec::new();
+    for fields in lines(file) {
+        if fields[0] == "key" {
+            key = fields[1..].iter().map(|field| hex(field)).collect();
+            continue;
+        }
+        let (message, signature, result) = (hex(fields[1]), hex(fields[2]), fields[3]);
+        let verified = verify(&key, &digest.hash(&message)[..digest.length()], &signature);
+        let ok = match result {
+            "valid" => verified,
+            "invalid" => !verified,
+            _ => true,
+        };
+        results.push((format!("{} {result}", fields[2]), ok));
+    }
+    tally(S::NAME, &results);
+}
+
+fn ecdsa_p256<S: Suite>() {
+    signature_cases::<S>(include_str!("vectors/wycheproof-ecdsa-p256-sha256.txt"), crypto::rsa::Digest::Sha256, |key, hashed, signature| {
+        let public = array::<64>(&[key[0].as_slice(), &key[1]].concat()).unwrap();
+        S::ecdsa_p256_verify(&public, hashed, signature).is_ok()
+    });
+}
+
+fn ecdsa_p384<S: Suite>() {
+    signature_cases::<S>(include_str!("vectors/wycheproof-ecdsa-p384-sha384.txt"), crypto::rsa::Digest::Sha384, |key, hashed, signature| {
+        let public = array::<96>(&[key[0].as_slice(), &key[1]].concat()).unwrap();
+        S::ecdsa_p384_verify(&public, hashed, signature).is_ok()
+    });
+}
+
+fn rsa_pkcs1<S: Suite>() {
+    signature_cases::<S>(include_str!("vectors/wycheproof-rsa-pkcs1-2048-sha256.txt"), crypto::rsa::Digest::Sha256, |key, hashed, signature| {
+        S::rsa_pkcs1_verify(&key[0], &key[1], crypto::rsa::Digest::Sha256, hashed, signature).is_ok()
+    });
+}
+
+fn rsa_pss<S: Suite>() {
+    signature_cases::<S>(include_str!("vectors/wycheproof-rsa-pss-2048-sha256.txt"), crypto::rsa::Digest::Sha256, |key, hashed, signature| {
+        S::rsa_pss_verify(&key[0], &key[1], crypto::rsa::Digest::Sha256, hashed, signature).is_ok()
+    });
+}
+
+#[test]
+fn wycheproof_signatures() {
+    for_each_suite!(ecdsa_p256);
+    for_each_suite!(ecdsa_p384);
+    for_each_suite!(rsa_pkcs1);
+    for_each_suite!(rsa_pss);
+}
+
+fn digest(name: &str) -> crypto::rsa::Digest {
+    match name {
+        "sha256" => crypto::rsa::Digest::Sha256,
+        "sha384" => crypto::rsa::Digest::Sha384,
+        "sha512" => crypto::rsa::Digest::Sha512,
+        _ => panic!("{name}"),
+    }
+}
+
+/// OpenSSL's signatures (host-rsa.txt, host-ecdsa-p256.txt): each checks,
+/// and with any one bit of it changed, does not.
+fn openssl_signatures<S: Suite>() {
+    let mut key: Vec<Vec<u8>> = Vec::new();
+    let mut count = 0;
+    for file in [include_str!("vectors/host-rsa.txt"), include_str!("vectors/host-ecdsa-p256.txt"), include_str!("vectors/host-ecdsa-p384.txt")] {
+        for fields in lines(file) {
+            if fields[0] == "key" {
+                key = fields[1..].iter().map(|field| hex(field)).collect();
+                continue;
+            }
+            let digest = digest(fields[1]);
+            let (message, signature) = (hex(fields[2]), hex(fields[3]));
+            let hashed = &digest.hash(&message)[..digest.length()];
+            let verify = |signature: &[u8]| match fields[0] {
+                "pkcs1" => S::rsa_pkcs1_verify(&key[0], &key[1], digest, hashed, signature),
+                "pss" => S::rsa_pss_verify(&key[0], &key[1], digest, hashed, signature),
+                "ecdsa" if key[0].len() == 32 => S::ecdsa_p256_verify(&array::<64>(&[key[0].as_slice(), &key[1]].concat()).unwrap(), hashed, signature),
+                "ecdsa" => S::ecdsa_p384_verify(&array::<96>(&[key[0].as_slice(), &key[1]].concat()).unwrap(), hashed, signature),
+                other => panic!("{other}"),
+            };
+            assert_eq!(verify(&signature), Ok(()), "{}: {} {} by a {}-byte key", S::NAME, fields[0], fields[1], key[0].len());
+            let bit = count * 37 % (signature.len() * 8);
+            let mut changed = signature.clone();
+            changed[bit / 8] ^= 1 << (bit % 8);
+            assert!(verify(&changed).is_err(), "{}: {} with bit {bit} changed", S::NAME, fields[0]);
+            // The message changed: another hash.
+            let other = &digest.hash(&[&message[..], b"!"].concat())[..digest.length()];
+            let refused = match fields[0] {
+                "pkcs1" => S::rsa_pkcs1_verify(&key[0], &key[1], digest, other, &signature),
+                "pss" => S::rsa_pss_verify(&key[0], &key[1], digest, other, &signature),
+                _ if key[0].len() == 32 => S::ecdsa_p256_verify(&array::<64>(&[key[0].as_slice(), &key[1]].concat()).unwrap(), other, &signature),
+                _ => S::ecdsa_p384_verify(&array::<96>(&[key[0].as_slice(), &key[1]].concat()).unwrap(), other, &signature),
+            };
+            assert!(refused.is_err());
+            count += 1;
+        }
+    }
+    // 4 RSA keys, 3 hashes, 2 messages, 2 paddings; for each curve 3
+    // ECDSA keys, 3 hashes, 3 messages.
+    assert_eq!(count, 4 * 3 * 2 * 2 + 2 * 3 * 3 * 3);
+}
+
+#[test]
+fn openssl_signatures_check() {
+    for_each_suite!(openssl_signatures);
+}

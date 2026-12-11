@@ -163,6 +163,43 @@ int __taaj_audited_p256_mul(uint8_t point[65], const uint8_t scalar[32])
     return (int)br_ec_p256_m31.mul(point, 65, scalar, 32, BR_EC_secp256r1);
 }
 
+/* RSA PKCS #1 v1.5 (BearSSL's i31): the signature checked and its hash
+   written to hash_out; 1 if the padding and DigestInfo were right. hash:
+   0 SHA-256, 1 SHA-384, 2 SHA-512. */
+int __taaj_audited_rsa_pkcs1_vrfy(const uint8_t *n, size_t n_length, const uint8_t *e, size_t e_length,
+    const uint8_t *signature, size_t length, int hash, uint8_t *hash_out, size_t hash_length)
+{
+    static const unsigned char *const oids[3] = { BR_HASH_OID_SHA256, BR_HASH_OID_SHA384, BR_HASH_OID_SHA512 };
+    br_rsa_public_key key = { (unsigned char *)n, n_length, (unsigned char *)e, e_length };
+    if (hash < 0 || hash > 2)
+        return 0;
+    return (int)br_rsa_i31_pkcs1_vrfy(signature, length, oids[hash], hash_length, &key, hash_out);
+}
+
+/* RSA's public operation, x = x^e mod n in place (BearSSL's i31); 1 on
+   success, 0 if x is not below n or not n's length. */
+int __taaj_audited_rsa_public(uint8_t *x, size_t length, const uint8_t *n, size_t n_length, const uint8_t *e, size_t e_length)
+{
+    br_rsa_public_key key = { (unsigned char *)n, n_length, (unsigned char *)e, e_length };
+    return (int)br_rsa_i31_public(x, length, &key);
+}
+
+/* ECDSA on P-256 (BearSSL's i31 code over ec_p256_m31): the raw r || s
+   signature by 04 || x || y over a hash; 1 if good. */
+int __taaj_audited_ecdsa_p256_vrfy(const uint8_t *hash, size_t hash_length, const uint8_t point[65], const uint8_t signature[64])
+{
+    br_ec_public_key key = { BR_EC_secp256r1, (unsigned char *)point, 65 };
+    return (int)br_ecdsa_i31_vrfy_raw(&br_ec_p256_m31, hash, hash_length, &key, signature, 64);
+}
+
+/* ECDSA on P-384 (BearSSL's i31 code over ec_prime_i31): the raw r || s
+   signature by 04 || x || y over a hash; 1 if good. */
+int __taaj_audited_ecdsa_p384_vrfy(const uint8_t *hash, size_t hash_length, const uint8_t point[97], const uint8_t signature[96])
+{
+    br_ec_public_key key = { BR_EC_secp384r1, (unsigned char *)point, 97 };
+    return (int)br_ecdsa_i31_vrfy_raw(&br_ec_prime_i31, hash, hash_length, &key, signature, 96);
+}
+
 void __taaj_audited_x25519_public(uint8_t public_key[32], const uint8_t secret[32])
 {
     crypto_x25519_public_key(public_key, secret);

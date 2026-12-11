@@ -301,3 +301,64 @@ fn the_seed_replays() {
     assert_ne!(Random(1).next(), Random(2).next());
     let _ = Error::Length;
 }
+
+/// OpenSSL's RSA and ECDSA signatures (tests/vectors/host-*.txt), each
+/// changed at random - a bit of the signature, of the hash or of the key,
+/// or nothing - and checked by both suites: the same answer each time.
+#[test]
+fn signatures() {
+    // ("-" is an empty field.)
+    let hex = |text: &str| -> Vec<u8> { (0..text.len()).step_by(2).filter(|_| text != "-").map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect() };
+    let mut cases = Vec::new();
+    let mut key: Vec<Vec<u8>> = Vec::new();
+    for file in [include_str!("vectors/host-rsa.txt"), include_str!("vectors/host-ecdsa-p256.txt"), include_str!("vectors/host-ecdsa-p384.txt")] {
+        for line in file.lines().filter(|line| !line.is_empty()) {
+            let fields: Vec<&str> = line.split(' ').collect();
+            if fields[0] == "key" {
+                key = fields[1..].iter().map(|field| hex(field)).collect();
+            } else {
+                let digest = match fields[1] {
+                    "sha256" => crypto::rsa::Digest::Sha256,
+                    "sha384" => crypto::rsa::Digest::Sha384,
+                    _ => crypto::rsa::Digest::Sha512,
+                };
+                let hashed = digest.hash(&hex(fields[2]))[..digest.length()].to_vec();
+                cases.push((fields[0].to_string(), key.clone(), digest, hashed, hex(fields[3])));
+            }
+        }
+    }
+    differential("RSA and ECDSA signatures", rounds(), |r| {
+        let (kind, mut key, digest, mut hashed, mut signature) = cases[r.between(0, cases.len() - 1)].clone();
+        let flip = |r: &mut Random, bytes: &mut Vec<u8>| {
+            let at = r.between(0, bytes.len() - 1);
+            bytes[at] ^= 1 << r.between(0, 7);
+        };
+        match r.between(0, 3) {
+            0 => flip(r, &mut signature),
+            1 => flip(r, &mut hashed),
+            2 => {
+                let which = r.between(0, key.len() - 1);
+                flip(r, &mut key[which]);
+            }
+            _ => {}
+        }
+        let ours;
+        let audited;
+        if kind == "ecdsa" && key[0].len() == 32 {
+            let public: [u8; 64] = [key[0].as_slice(), &key[1]].concat().try_into().unwrap();
+            ours = Ours::ecdsa_p256_verify(&public, &hashed, &signature);
+            audited = Audited::ecdsa_p256_verify(&public, &hashed, &signature);
+        } else if kind == "ecdsa" {
+            let public: [u8; 96] = [key[0].as_slice(), &key[1]].concat().try_into().unwrap();
+            ours = Ours::ecdsa_p384_verify(&public, &hashed, &signature);
+            audited = Audited::ecdsa_p384_verify(&public, &hashed, &signature);
+        } else if kind == "pkcs1" {
+            ours = Ours::rsa_pkcs1_verify(&key[0], &key[1], digest, &hashed, &signature);
+            audited = Audited::rsa_pkcs1_verify(&key[0], &key[1], digest, &hashed, &signature);
+        } else {
+            ours = Ours::rsa_pss_verify(&key[0], &key[1], digest, &hashed, &signature);
+            audited = Audited::rsa_pss_verify(&key[0], &key[1], digest, &hashed, &signature);
+        }
+        same(&kind, ours, audited)
+    });
+}

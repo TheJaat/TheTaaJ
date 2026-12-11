@@ -6,7 +6,8 @@
 //!
 //! ADDRESS and PORT: where the server is (an IPv4 address); NAME: who its
 //! certificate must say it is (a DNS name or the address); ANCHOR: the
-//! trusted certificate, a file of DER; PATH: what to ask for, "/" if not
+//! trusted certificate, a file of DER (Ed25519, ECDSA or RSA, as the
+//! `tls` crate reads them); PATH: what to ask for, "/" if not
 //! said. The answer is printed as it comes, then what the connection was.
 //!
 //! The cryptography is the audited libraries' (K177: `crypto::Audited`),
@@ -69,7 +70,7 @@ fn main() -> i64 {
         return 1;
     }
     let Ok(anchors) = Anchors::new(alloc::vec![der]) else {
-        eprintln!("tlsget: {anchor} is not a certificate this can trust (an Ed25519 one, DER)");
+        eprintln!("tlsget: {anchor} is not a certificate this can trust (Ed25519, ECDSA P-256 or P-384, or RSA; DER)");
         return 1;
     };
 

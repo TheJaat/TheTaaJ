@@ -342,8 +342,9 @@ fn client_hellos_a_server_refuses() {
     assert_eq!(hello(&|r| { let at = find(r, &[0x00, 0x2B, 0x00, 0x03, 0x02, 0x03, 0x04]); r[at + 6] = 3; }), Err(Error::Sent(Alert::ProtocolVersion)));
     // No cipher suite in common.
     assert_eq!(hello(&|r| { let at = find(r, &[0x13, 0x01, 0x13, 0x03]); r[at + 1] = 0x02; r[at + 3] = 0x02; }), Err(Error::Sent(Alert::HandshakeFailure)));
-    // No Ed25519 among the signatures.
-    assert_eq!(hello(&|r| { let at = find(r, &[0x00, 0x0D, 0x00, 0x04, 0x00, 0x02, 0x08, 0x07]); r[at + 7] = 0x04; }), Err(Error::Sent(Alert::HandshakeFailure)));
+    // No Ed25519 among the signatures (our nine, the first changed to
+    // another RSA-PSS).
+    assert_eq!(hello(&|r| { let at = find(r, &[0x00, 0x0D, 0x00, 0x14, 0x00, 0x12, 0x08, 0x07]); r[at + 7] = 0x04; }), Err(Error::Sent(Alert::HandshakeFailure)));
     // A compression method besides none.
     assert_eq!(hello(&|r| { let at = find(r, &[0x13, 0x03, 0x01, 0x00]); r[at + 3] = 1; }), Err(Error::Sent(Alert::IllegalParameter)));
     // The key share an all-zero point: X25519 of it is all zeros.
@@ -361,13 +362,14 @@ fn leaves_that_are_refused() {
         ("nonames", Alert::BadCertificate),
         ("signonly", Alert::UnsupportedCertificate),
         ("clientonly", Alert::UnsupportedCertificate),
-        ("rsa", Alert::UnsupportedCertificate),
     ] {
         let der = certificate(leaf);
         assert_eq!(anchors.check::<Ours>(&[&der, &intermediate], "taaj.test", NOW), Err(alert), "{leaf}");
     }
     let leaf = certificate("leaf");
     assert!(anchors.check::<Ours>(&[&leaf, &intermediate], "taaj.test", NOW).is_ok());
+    // An RSA key under the Ed25519 intermediate: since tls-2, taken.
+    assert!(matches!(anchors.check::<Ours>(&[&certificate("rsa"), &intermediate], "taaj.test", NOW), Ok(PublicKey::Rsa { .. })));
     assert_eq!(anchors.check::<Ours>(&[], "taaj.test", NOW), Err(Alert::BadCertificate), "no chain at all");
     // Every byte of a good leaf changed in turn: refused, or - where the
     // byte is not signed, or changes nothing read - still the same key;
@@ -383,6 +385,7 @@ fn leaves_that_are_refused() {
 }
 
 use x509::Certificate;
+use x509::PublicKey;
 
 /// At RECORDS_PER_KEY records under one key, a KeyUpdate goes first, and
 /// the other side follows it.
@@ -529,4 +532,86 @@ fn a_plain_alert_during_the_handshake() {
     let hello_length = 5 + usize::from(u16::from_be_bytes([flight[3], flight[4]]));
     client.receive(&flight[..hello_length]).unwrap();
     assert_eq!(client.receive(&[ALERT, 3, 3, 0, 2, 2, 40]), Err(Error::Received(40)));
+}
+
+/// The public web's chains (tests/make-certs.sh public-web): RSA - a
+/// 4096-bit root, SHA-384 and SHA-256 PKCS #1 signatures - and ECDSA - a
+/// P-384 root and intermediate, P-256 and P-384 leaves - each checked to
+/// its root, with both suites.
+fn public_web_chains<S: Suite>() {
+    let anchors = Anchors::new(alloc::vec![certificate("root"), certificate("rsa-root"), certificate("ec-root")]).unwrap();
+    let rsa = certificate("rsa-intermediate");
+    let ec = certificate("ec-intermediate");
+    let check = |leaf: &str, intermediate: &[u8]| anchors.check::<S>(&[&certificate(leaf), intermediate], "taaj.test", NOW);
+    assert!(matches!(check("rsa-leaf", &rsa), Ok(PublicKey::Rsa { .. })));
+    assert!(matches!(check("ec-leaf", &ec), Ok(PublicKey::P256(_))));
+    assert!(matches!(check("ec384-leaf", &ec), Ok(PublicKey::P384(_))));
+    assert_eq!(anchors.check::<S>(&[&certificate("rsa-leaf"), &rsa], "10.0.2.2", NOW).map(|_| ()), Ok(()));
+    // A 1024-bit RSA key, a SHA-1 signature, a P-521 key: refused.
+    for leaf in ["rsa-small", "rsa-sha1"] {
+        assert_eq!(check(leaf, &rsa), Err(Alert::UnsupportedCertificate), "{leaf}");
+    }
+    assert_eq!(check("ec-p521", &ec), Err(Alert::UnsupportedCertificate));
+    // The wrong intermediate, or none; the other root not trusted.
+    assert_eq!(check("rsa-leaf", &ec), Err(Alert::UnknownCa));
+    assert_eq!(anchors.check::<S>(&[&certificate("ec-leaf")], "taaj.test", NOW), Err(Alert::UnknownCa));
+    let only_rsa = Anchors::new(alloc::vec![certificate("rsa-root")]).unwrap();
+    assert_eq!(only_rsa.check::<S>(&[&certificate("ec-leaf"), &ec], "taaj.test", NOW), Err(Alert::UnknownCa));
+}
+
+#[test]
+fn rsa_and_ecdsa_chains() {
+    public_web_chains::<Ours>();
+    #[cfg(feature = "audited")]
+    public_web_chains::<crypto::Audited>();
+}
+
+/// Every byte of the RSA and the ECDSA leaf, and of their intermediates,
+/// changed in turn: refused, or - where the byte is not signed or
+/// changes nothing read - the same key as before; never a panic.
+#[test]
+fn rsa_and_ecdsa_chains_changed_anywhere() {
+    let anchors = Anchors::new(alloc::vec![certificate("rsa-root"), certificate("ec-root")]).unwrap();
+    for (leaf, intermediate) in [("rsa-leaf", "rsa-intermediate"), ("ec-leaf", "ec-intermediate")] {
+        let (leaf, intermediate) = (certificate(leaf), certificate(intermediate));
+        let good = anchors.check::<Ours>(&[&leaf, &intermediate], "taaj.test", NOW).unwrap();
+        for at in 0..leaf.len() {
+            let mut changed = leaf.clone();
+            changed[at] ^= 0x41;
+            if let Ok(key) = anchors.check::<Ours>(&[&changed, &intermediate], "taaj.test", NOW) {
+                assert_eq!(key, good, "leaf byte {at}");
+            }
+        }
+        for at in (0..intermediate.len()).step_by(3) {
+            let mut changed = intermediate.clone();
+            changed[at] ^= 0x41;
+            if let Ok(key) = anchors.check::<Ours>(&[&leaf, &changed], "taaj.test", NOW) {
+                assert_eq!(key, good, "intermediate byte {at}");
+            }
+        }
+    }
+}
+
+/// A key and an algorithm that do not go together never check, whatever
+/// the signature.
+#[test]
+fn keys_and_algorithms_must_match() {
+    use crypto::rsa::Digest;
+    use x509::{verify, Algorithm};
+    let rsa = Certificate::parse(&certificate("rsa-leaf")).unwrap().key;
+    let p256 = Certificate::parse(&certificate("ec-leaf")).unwrap().key;
+    let ed25519 = Certificate::parse(&certificate("leaf")).unwrap().key;
+    let ec_leaf = certificate("ec-leaf");
+    let signed = Certificate::parse(&ec_leaf).unwrap();
+    // ec-leaf's own signature is the intermediate's (P-384): its key
+    // checks it, no other key or algorithm does.
+    let issuer = Certificate::parse(&certificate("ec-intermediate")).unwrap().key;
+    assert!(verify::<Ours>(&issuer, signed.algorithm, signed.signed, signed.signature));
+    for key in [&rsa, &p256, &ed25519] {
+        assert!(!verify::<Ours>(key, signed.algorithm, signed.signed, signed.signature));
+    }
+    for algorithm in [Algorithm::Ed25519, Algorithm::RsaPkcs1(Digest::Sha384), Algorithm::RsaPss(Digest::Sha384), Algorithm::Ecdsa(Digest::Sha256)] {
+        assert!(!verify::<Ours>(&issuer, algorithm, signed.signed, signed.signature), "{algorithm:?}");
+    }
+    assert!(!verify::<Ours>(&ed25519, Algorithm::Ed25519, b"x", &[0; 63]));
 }

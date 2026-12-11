@@ -16,6 +16,8 @@
 //! | `aes`, `gcm` | AES-128, -192, -256, and GCM over it |
 //! | `x25519` | key agreement (RFC 7748) |
 //! | `p256` | NIST P-256 points and scalars, and the hash-to-curve map, for WPA3's SAE |
+//! | `p384` | NIST P-384 points, for checking ECDSA signatures |
+//! | `ecdsa`, `rsa` | signatures checked (FIPS 186-5, RFC 8017): P-256 ECDSA, RSA PKCS #1 v1.5 and PSS - public keys only |
 //! | `ed25519` | signatures (RFC 8032) |
 //! | `argon2` | Argon2id, for passwords (RFC 9106) |
 //! | `suite` | one interface over both libraries: `Ours` and `Audited` |
@@ -55,15 +57,19 @@ pub mod ccm;
 pub mod chacha20poly1305;
 pub mod cmac;
 pub mod ct;
+pub mod ecdsa;
 pub mod ed25519;
 mod field25519;
 pub mod gcm;
 pub mod hkdf;
 pub mod hmac;
 pub mod keywrap;
+mod montgomery;
 pub mod p256;
+pub mod p384;
 pub mod pbkdf2;
 pub mod poly1305;
+pub mod rsa;
 mod scalar25519;
 pub mod sha1;
 pub mod sha2;

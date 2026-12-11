@@ -20,18 +20,34 @@
 #   *.seed            each key's 32-byte private seed (RFC 8032)
 #   *.pem             the same keys and certificates for openssl s_server
 #
+# `make-certs.sh public-web` (tls-2) makes only these, keeping the rest:
+#   rsa-root.der          an RSA-4096 CA (sha256WithRSAEncryption, itself)
+#   rsa-intermediate.der  RSA-2048 under it, signed with SHA-384
+#   rsa-leaf.der          RSA-2048 under that, SHA-256: taaj.test, 10.0.2.2
+#   ec-root.der           a P-384 CA (ecdsa-with-SHA384)
+#   ec-intermediate.der   P-384 under it
+#   ec-leaf.der           P-256 under that, signed with SHA-384 - as Let's
+#                         Encrypt's E-series chains are
+#   ec384-leaf.der        P-384 under the same intermediate
+#   rsa-small.der         as rsa-leaf, a 1024-bit key: refused
+#   rsa-sha1.der          as rsa-leaf, signed with SHA-1: refused
+#   ec-p521.der           as ec-leaf, a P-521 key: refused
+#   rsa-chain.pem, ec-chain.pem, ec384-chain.pem, and their *.key.pem,
+#                         for s_server
+#
 # Test keys, for these tests only. Run from this directory.
 set -eu
 key() {
     openssl genpkey -algorithm ed25519 -out "$1.key.pem"
     openssl pkey -in "$1.key.pem" -outform DER | tail -c 32 > "$1.seed"
 }
-cert() { # NAME SUBJECT ISSUER EXTENSIONS FROM TO
+cert() { # NAME SUBJECT ISSUER EXTENSIONS FROM TO [DIGEST]
     openssl req -new -key "$1.key.pem" -subj "/CN=$2" -out "$1.csr"
+    digest=${7:+-$7}
     if [ "$3" = self ]; then
-        openssl x509 -req -in "$1.csr" -key "$1.key.pem" -not_before "$5" -not_after "$6" -extfile ext.cnf -extensions "$4" -out "$1.pem"
+        openssl x509 -req -in "$1.csr" -key "$1.key.pem" $digest -not_before "$5" -not_after "$6" -extfile ext.cnf -extensions "$4" -out "$1.pem"
     else
-        openssl x509 -req -in "$1.csr" -CA "$3.pem" -CAkey "$3.key.pem" -not_before "$5" -not_after "$6" -extfile ext.cnf -extensions "$4" -set_serial 0x$(openssl rand -hex 8) -out "$1.pem"
+        openssl x509 -req -in "$1.csr" -CA "$3.pem" -CAkey "$3.key.pem" $digest -not_before "$5" -not_after "$6" -extfile ext.cnf -extensions "$4" -set_serial 0x$(openssl rand -hex 8) -out "$1.pem"
     fi
     openssl x509 -in "$1.pem" -outform DER -out "$1.der"
     rm -f "$1.csr"
@@ -66,6 +82,25 @@ subjectAltName = DNS:taaj.test
 CNF
 FROM=20260101000000Z
 TO=20460101000000Z
+if [ "${1:-all}" = public-web ]; then
+    rsa() { openssl genpkey -algorithm rsa -pkeyopt rsa_keygen_bits:"$2" -out "$1.key.pem"; }
+    ec() { openssl genpkey -algorithm ec -pkeyopt ec_paramgen_curve:"$2" -out "$1.key.pem"; }
+    rsa rsa-root 4096; cert rsa-root "TheTaaJ test RSA root" self ca $FROM $TO sha256
+    rsa rsa-intermediate 2048; cert rsa-intermediate "TheTaaJ test RSA intermediate" rsa-root intermediate $FROM $TO sha384
+    rsa rsa-leaf 2048; cert rsa-leaf "taaj.test" rsa-intermediate leaf $FROM $TO sha256
+    ec ec-root P-384; cert ec-root "TheTaaJ test ECDSA root" self ca $FROM $TO sha384
+    ec ec-intermediate P-384; cert ec-intermediate "TheTaaJ test ECDSA intermediate" ec-root intermediate $FROM $TO sha384
+    ec ec-leaf P-256; cert ec-leaf "taaj.test" ec-intermediate leaf $FROM $TO sha384
+    ec ec384-leaf P-384; cert ec384-leaf "taaj.test" ec-intermediate leaf $FROM $TO sha384
+    rsa rsa-small 1024; cert rsa-small "taaj.test" rsa-intermediate leaf $FROM $TO sha256
+    rsa rsa-sha1 2048; cert rsa-sha1 "taaj.test" rsa-intermediate leaf $FROM $TO sha1
+    ec ec-p521 P-521; cert ec-p521 "taaj.test" ec-intermediate leaf $FROM $TO sha384
+    cat rsa-leaf.pem rsa-intermediate.pem > rsa-chain.pem
+    cat ec-leaf.pem ec-intermediate.pem > ec-chain.pem
+    cat ec384-leaf.pem ec-intermediate.pem > ec384-chain.pem
+    rm -f ext.cnf
+    exit 0
+fi
 key root; cert root "TheTaaJ test root" self ca $FROM $TO
 key intermediate; cert intermediate "TheTaaJ test intermediate" root intermediate $FROM $TO
 key leaf; cert leaf "taaj.test" intermediate leaf $FROM $TO

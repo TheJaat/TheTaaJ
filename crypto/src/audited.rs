@@ -8,6 +8,8 @@
 //! | SHA-256, HMAC-SHA-256, HKDF-SHA-256, AES-GCM | BearSSL (`aes_ct64`, `ghash_ctmul64`) |
 //! | SHA-512, HMAC-SHA-512, HKDF-SHA-512, BLAKE2b, ChaCha20-Poly1305, X25519, Ed25519, Argon2id | Monocypher |
 //! | P-256 (multiplying a point by a scalar) | BearSSL (`ec_p256_m31`) |
+//! | RSA PKCS #1 v1.5, ECDSA P-256 and P-384 checked | BearSSL (`rsa_i31`, `ecdsa_i31` over `ec_p256_m31` and `ec_prime_i31`); the DER of ECDSA's signature read by ours |
+//! | RSA-PSS checked | BearSSL's RSA (`rsa_i31_public`), the PSS block read by ours (BearSSL 0.6 has none) |
 //! | BLAKE2s | neither: `Error::Unsupported` |
 //!
 //! The lengths each refuses are checked here, before C is called, so
@@ -35,6 +37,10 @@ extern "C" {
     fn __taaj_audited_x25519_raw(out: *mut u8, scalar: *const u8, point: *const u8);
     fn __taaj_audited_x25519_public(out: *mut u8, secret: *const u8);
     fn __taaj_audited_p256_mul(point: *mut u8, scalar: *const u8) -> i32;
+    fn __taaj_audited_rsa_pkcs1_vrfy(n: *const u8, n_length: usize, e: *const u8, e_length: usize, signature: *const u8, length: usize, hash: i32, hash_out: *mut u8, hash_length: usize) -> i32;
+    fn __taaj_audited_rsa_public(x: *mut u8, length: usize, n: *const u8, n_length: usize, e: *const u8, e_length: usize) -> i32;
+    fn __taaj_audited_ecdsa_p256_vrfy(hash: *const u8, hash_length: usize, point: *const u8, signature: *const u8) -> i32;
+    fn __taaj_audited_ecdsa_p384_vrfy(hash: *const u8, hash_length: usize, point: *const u8, signature: *const u8) -> i32;
     fn __taaj_audited_ed25519_public(out: *mut u8, seed: *const u8);
     fn __taaj_audited_ed25519_sign(signature: *mut u8, seed: *const u8, message: *const u8, length: usize);
     fn __taaj_audited_ed25519_verify(signature: *const u8, public: *const u8, message: *const u8, length: usize) -> i32;
@@ -55,6 +61,11 @@ extern "C" {
         ad: *const u8,
         ad_length: u32,
     );
+}
+
+/// Big-endian bytes without their leading zeros.
+fn strip(bytes: &[u8]) -> &[u8] {
+    &bytes[bytes.iter().take_while(|&&b| b == 0).count()..]
 }
 
 fn status(code: i32, error: Error) -> Result<(), Error> {
@@ -187,6 +198,91 @@ impl Suite for Audited {
         let mut out = [0u8; 64];
         out.copy_from_slice(&encoded[1..]);
         Ok(out)
+    }
+    fn rsa_pkcs1_verify(modulus: &[u8], exponent: &[u8], digest: crate::rsa::Digest, hashed: &[u8], signature: &[u8]) -> Result<(), Error> {
+        // Ours decides which keys are allowed, so both suites refuse the
+        // same ones; BearSSL checks the signature, padding and all.
+        let key = crate::rsa::PublicKey::new(modulus, exponent)?;
+        if hashed.len() != digest.length() {
+            return Err(Error::Parameters);
+        }
+        let (n, e) = (strip(modulus), strip(exponent));
+        if signature.len() != key.bytes() {
+            return Err(Error::Forged);
+        }
+        let which = match digest {
+            crate::rsa::Digest::Sha256 => 0,
+            crate::rsa::Digest::Sha384 => 1,
+            crate::rsa::Digest::Sha512 => 2,
+        };
+        let mut found = [0u8; 64];
+        // SAFETY: see above; `found` holds the longest hash.
+        let good = unsafe { __taaj_audited_rsa_pkcs1_vrfy(n.as_ptr(), n.len(), e.as_ptr(), e.len(), signature.as_ptr(), signature.len(), which, found.as_mut_ptr(), hashed.len()) };
+        if good == 1 && crate::ct::equal(&found[..hashed.len()], hashed) {
+            Ok(())
+        } else {
+            Err(Error::Forged)
+        }
+    }
+    fn rsa_pss_verify(modulus: &[u8], exponent: &[u8], digest: crate::rsa::Digest, hashed: &[u8], signature: &[u8]) -> Result<(), Error> {
+        // BearSSL 0.6 has no PSS: its RSA opens the signature, ours reads
+        // the PSS block (the same code as ours, `rsa::pss_opened`).
+        let key = crate::rsa::PublicKey::new(modulus, exponent)?;
+        if hashed.len() != digest.length() {
+            return Err(Error::Parameters);
+        }
+        let (n, e) = (strip(modulus), strip(exponent));
+        if signature.len() != key.bytes() {
+            return Err(Error::Forged);
+        }
+        let mut opened = signature.to_vec();
+        // SAFETY: see above.
+        let good = unsafe { __taaj_audited_rsa_public(opened.as_mut_ptr(), opened.len(), n.as_ptr(), n.len(), e.as_ptr(), e.len()) };
+        if good != 1 {
+            return Err(Error::Forged);
+        }
+        crate::rsa::pss_opened(&opened, key.bits(), digest, hashed)
+    }
+    fn ecdsa_p256_verify(public: &[u8; 64], hashed: &[u8], signature: &[u8]) -> Result<(), Error> {
+        // Ours reads the DER (strictly) and the key; BearSSL checks.
+        crate::p256::EcPoint::from_bytes(public).ok_or(Error::BadKey)?;
+        if hashed.is_empty() {
+            return Err(Error::Parameters);
+        }
+        let (r, s) = crate::ecdsa::der_signature(signature, 32)?;
+        let mut raw = [0u8; 64];
+        raw[32 - r.len()..32].copy_from_slice(r);
+        raw[64 - s.len()..].copy_from_slice(s);
+        let mut point = [0u8; 65];
+        point[0] = 4;
+        point[1..].copy_from_slice(public);
+        // SAFETY: see above.
+        let good = unsafe { __taaj_audited_ecdsa_p256_vrfy(hashed.as_ptr(), hashed.len(), point.as_ptr(), raw.as_ptr()) };
+        if good == 1 {
+            Ok(())
+        } else {
+            Err(Error::Forged)
+        }
+    }
+    fn ecdsa_p384_verify(public: &[u8; 96], hashed: &[u8], signature: &[u8]) -> Result<(), Error> {
+        crate::p384::EcPoint384::from_bytes(public).ok_or(Error::BadKey)?;
+        if hashed.is_empty() {
+            return Err(Error::Parameters);
+        }
+        let (r, s) = crate::ecdsa::der_signature(signature, 48)?;
+        let mut raw = [0u8; 96];
+        raw[48 - r.len()..48].copy_from_slice(r);
+        raw[96 - s.len()..].copy_from_slice(s);
+        let mut point = [0u8; 97];
+        point[0] = 4;
+        point[1..].copy_from_slice(public);
+        // SAFETY: see above.
+        let good = unsafe { __taaj_audited_ecdsa_p384_vrfy(hashed.as_ptr(), hashed.len(), point.as_ptr(), raw.as_ptr()) };
+        if good == 1 {
+            Ok(())
+        } else {
+            Err(Error::Forged)
+        }
     }
     fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
         let mut out = [0u8; 32];
