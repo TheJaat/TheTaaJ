@@ -32,6 +32,7 @@ pub mod sync;
 pub mod pool;
 pub mod thread;
 pub mod window;
+pub mod wav;
 /// What every application with a window does (K121).
 pub mod app;
 

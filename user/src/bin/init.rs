@@ -103,6 +103,7 @@
 
 extern crate alloc;
 
+use alloc::vec::Vec;
 use abi::{FramebufferInfo, MmioDeviceInfo, PciDeviceInfo, PowerInfo};
 use registry::protocol::Admin;
 use taaj::rights::{DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
@@ -209,8 +210,9 @@ fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
 }
 /// The most handles init waits on at once: the kernel's limit.
 const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
-/// Init's own in that wait: its requests, power, init.services, init.power.
-const WATCHED_OWN: usize = 4;
+/// Init's own in that wait: its requests, power, init.services,
+/// init.power, the GPU's driver (desktop-8).
+const WATCHED_OWN: usize = 5;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
@@ -639,15 +641,61 @@ fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInf
     let _ = look_out;
 }
 
-/// Starts the GPU's driver (K123) on its device, and waits for the
-/// screen it makes: its description, its memory, and the channel the
-/// display's flushes go to. None if it made none - then there is no
-/// screen, and the terminal is the serial port.
-fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle) -> Option<(FramebufferInfo, Handle, Handle)> {
+/// The GPU's driver, watched (desktop-8): what a driver started again
+/// needs to show the same screen - the display still draws into the
+/// first one's memory, and keeps its channel for flushes.
+struct GpuDriver {
+    process: Handle,
+    info: PciDeviceInfo,
+    device: Handle,
+    dma: Handle,
+    /// init's copy of the screens' memory, and where its runs are, as
+    /// the first driver said ("pieces", then (physical, bytes)*).
+    screens: Handle,
+    pieces: Vec<u8>,
+    /// The monitors it shows: a count, then each one's x, y, width and
+    /// height (u32s) - updated from what the driver tells after a
+    /// Ctrl+Alt+P ("layout", read when it has ended).
+    layout: Vec<u8>,
+    /// The driver's channel to init.
+    told: Handle,
+    /// init's copy of the flushes' receiving end: kept open across a
+    /// restart, so the display's sending end stays good.
+    flushes: Handle,
+    /// When it was started again lately (ticks).
+    restarts: Vec<u64>,
+    /// How many times it has been started again, all told.
+    again: u32,
+}
+
+/// More restarts than this in GPU_RESTART_WINDOW and init gives up on
+/// the GPU's driver: a driver that ends at once, over and over, would
+/// only burn the CPU. (More than a crash test's nine kills.)
+const GPU_RESTARTS_MAX: usize = 12;
+const GPU_RESTART_WINDOW: u64 = 10 * TICKS_PER_SECOND;
+
+/// Starts a GPU driver: its device, its DMA memory, the description;
+/// for one started again, the screens it shows (`again`: the pieces
+/// message, the memory, the layout). The process, and the channel it
+/// tells init on.
+fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, flushes_rx: Handle, again: Option<(&[u8], Handle, &[u8], u32)>) -> Option<(Handle, Handle)> {
     let (info_tx, info_rx) = taaj::channel_create().ok()?;
-    let (told_tx, told_rx) = taaj::channel_create().ok()?;
-    let (flushes_tx, flushes_rx) = taaj::channel_create().ok()?;
-    taaj::send(info_tx, &info.to_bytes(), &[]).ok()?;
+    let Ok((told_tx, told_rx)) = taaj::channel_create() else {
+        let _ = (taaj::close(info_tx), taaj::close(info_rx));
+        return None;
+    };
+    let mut ok = taaj::send(info_tx, &info.to_bytes(), &[]).is_ok();
+    if let Some((pieces, screens, layout, times)) = again {
+        let copy = taaj::duplicate(screens, READ | WRITE | DUPLICATE | TRANSFER);
+        ok &= copy.is_ok_and(|copy| taaj::send(info_tx, pieces, &[copy]).is_ok());
+        let mut told = b"layout".to_vec();
+        told.extend_from_slice(layout);
+        ok &= taaj::send(info_tx, &told, &[]).is_ok();
+        // Which start this is, for its log (and a test's count).
+        let mut count = b"again".to_vec();
+        count.extend_from_slice(&times.to_le_bytes());
+        ok &= taaj::send(info_tx, &count, &[]).is_ok();
+    }
     let grants = [
         (device, 0),
         // (DELEGABLE: the driver gives a copy of it to init, the screen,
@@ -657,27 +705,129 @@ fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle
         (told_tx, SEND),
         (flushes_rx, RECEIVE),
     ];
-    let started = start(launcher, "gpu", &grants, 0);
-    for handle in [info_tx, info_rx, told_tx, flushes_rx] {
+    let started = if ok { start(launcher, "gpu", &grants, 0).ok() } else { None };
+    for handle in [info_tx, info_rx, told_tx] {
         let _ = taaj::close(handle);
     }
-    if started.is_err() {
+    match started {
+        Some(process) => Some((process, told_rx)),
+        None => {
+            let _ = taaj::close(told_rx);
+            None
+        }
+    }
+}
+
+/// Starts the GPU's driver (K123) on its device, and waits for the
+/// screen it makes: its description, its memory, the channel the
+/// display's flushes go to, the monitors - and, if it made its screens
+/// in pieces, what init needs to start it again (desktop-8). None if it
+/// made none - then there is no screen, and the terminal is the serial
+/// port.
+fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle) -> Option<(FramebufferInfo, Handle, Handle, Vec<u8>, Option<GpuDriver>)> {
+    let (flushes_tx, flushes_rx) = taaj::channel_create().ok()?;
+    // The screens' memory (K232) is asked for by the driver itself, with
+    // the device's handle, once it knows how many outputs the device has
+    // and their sizes - so that one monitor costs one screen's memory,
+    // not two (desktop-7).
+    let Some((process, told_rx)) = launch_gpu(launcher, info, device, dma, flushes_rx, None) else {
         println!("[init] the GPU's driver would not start");
+        let _ = (taaj::close(flushes_tx), taaj::close(flushes_rx));
         return None;
-    }
-    // Five seconds for the screen.
-    if !matches!(taaj::object_wait_until(&[told_rx], taaj::ticks() + 500), Ok(Some(_))) {
-        println!("[init] the GPU's driver made no screen");
-        return None;
-    }
-    let mut message = [0u8; 64];
+    };
+    let mut message = [0u8; 128];
     let mut handles = [0u64; 1];
-    let screen = match taaj::receive(told_rx, &mut message, &mut handles) {
-        Ok((n, 1)) => message[..n].strip_prefix(b"framebuffer").and_then(FramebufferInfo::from_bytes).map(|fb| (fb, handles[0], flushes_tx)),
+    // Five seconds for the screen.
+    let screen = if matches!(taaj::object_wait_until(&[told_rx], taaj::ticks() + 500), Ok(Some(_))) {
+        match taaj::receive(told_rx, &mut message, &mut handles) {
+            // After the framebuffer, where it shows several monitors
+            // (K232): their layout, for the display.
+            Ok((n, 1)) => message[..n].strip_prefix(b"framebuffer").and_then(|rest| {
+                let fb = FramebufferInfo::from_bytes(rest.get(..FramebufferInfo::SIZE)?)?;
+                Some((fb, handles[0], rest[FramebufferInfo::SIZE..].to_vec()))
+            }),
+            _ => None,
+        }
+    } else {
+        println!("[init] the GPU's driver made no screen");
+        None
+    };
+    let Some((fb, memory, layout)) = screen else {
+        let _ = (taaj::close(told_rx), taaj::close(flushes_tx), taaj::close(flushes_rx));
+        return None;
+    };
+    // Its screens in pieces: where the runs are, sent just after. Then
+    // it is watched, and started again if it ends (desktop-8); a screen
+    // in its DMA memory alone is not (it has no pieces to give back).
+    let mut pieces = alloc::vec![0u8; 6 + 16 * abi::device::PIECES_MAX];
+    let told = match taaj::object_wait_until(&[told_rx], taaj::ticks() + 100) {
+        Ok(Some(_)) => match taaj::receive(told_rx, &mut pieces, &mut []) {
+            Ok((n, 0)) if pieces.starts_with(b"pieces") => Some(n),
+            _ => None,
+        },
         _ => None,
     };
-    let _ = taaj::close(told_rx);
-    screen
+    let screens = taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER).ok();
+    let driver = match (told, screens) {
+        (Some(n), Some(screens)) => {
+            pieces.truncate(n);
+            Some(GpuDriver { process, info: *info, device, dma, screens, pieces, layout: layout.clone(), told: told_rx, flushes: flushes_rx, restarts: Vec::new(), again: 0 })
+        }
+        (_, screens) => {
+            if let Some(screens) = screens {
+                let _ = taaj::close(screens);
+            }
+            let _ = (taaj::close(told_rx), taaj::close(flushes_rx));
+            None
+        }
+    };
+    Some((fb, memory, flushes_tx, layout, driver))
+}
+
+/// The GPU's driver ended (desktop-8): started again on the same device,
+/// given the screens' memory and the layout it showed, so the display -
+/// which still draws into that memory, and sends its flushes on the
+/// same channel - sees nothing but a pause. False if init gives up on
+/// it (too many restarts, or it would not start).
+fn restart_gpu(launcher: Handle, driver: &mut GpuDriver) -> bool {
+    let _ = taaj::close(driver.process);
+    // What it told since it started: a new layout after each Ctrl+Alt+P.
+    let mut message = [0u8; 8 + 16 * gui::screen::MONITORS_MAX];
+    let mut handles = [0u64; 1];
+    while matches!(taaj::poll(&[driver.told]), Ok(Some(_))) {
+        match taaj::receive(driver.told, &mut message, &mut handles) {
+            Ok((n, got)) => {
+                for &handle in &handles[..got] {
+                    let _ = taaj::close(handle);
+                }
+                if let Some(layout) = message[..n].strip_prefix(b"layout") {
+                    driver.layout = layout.to_vec();
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let now = taaj::ticks();
+    driver.restarts.retain(|&t| now - t < GPU_RESTART_WINDOW);
+    if driver.restarts.len() >= GPU_RESTARTS_MAX {
+        println!("[init] the GPU's driver ended {} times in {} s: not started again", driver.restarts.len() + 1, GPU_RESTART_WINDOW / TICKS_PER_SECOND);
+        audit("init: the GPU's driver kept ending: given up");
+        return false;
+    }
+    driver.restarts.push(now);
+    driver.again += 1;
+    println!("[init] the GPU's driver ended: starting it again ({}), on the same screen", driver.again);
+    match launch_gpu(launcher, &driver.info, driver.device, driver.dma, driver.flushes, Some((&driver.pieces, driver.screens, &driver.layout, driver.again))) {
+        Some((process, told)) => {
+            let _ = taaj::close(driver.told);
+            (driver.process, driver.told) = (process, told);
+            true
+        }
+        None => {
+            println!("[init] the GPU's driver would not start again");
+            false
+        }
+    }
 }
 
 fn main() -> i64 {
@@ -924,21 +1074,32 @@ fn main() -> i64 {
     // A virtio GPU, where the firmware gave no screen (K123): its driver
     // makes one, and gives it here as the kernel would have.
     let mut gpu_flushes = 0;
+    // Its driver, watched and started again if it ends (desktop-8).
+    let mut gpu_driver: Option<GpuDriver> = None;
+    // The monitors the GPU's framebuffer shows, when several (K232): told
+    // to the display after the framebuffer, as the driver said them.
+    let mut monitors: Vec<u8> = Vec::new();
     // (Started once: an init started again takes back the screen it made,
     // K147.)
     let kept_gpu = if recovering { keeper.take("gpu") } else { None };
     if let (None, Some((data, handles))) = (framebuffer, kept_gpu) {
-        if let (Some(fb), &[memory, flushes]) = (FramebufferInfo::from_bytes(&data), &handles[..]) {
+        let fb = data.get(..FramebufferInfo::SIZE).and_then(FramebufferInfo::from_bytes);
+        if let (Some(fb), &[memory, flushes]) = (fb, &handles[..]) {
             framebuffer = Some(fb);
             fb_memory = memory;
             gpu_flushes = flushes;
+            monitors = data[FramebufferInfo::SIZE..].to_vec();
         }
     } else if let (None, Some((info, [device, dma, _], _)), false) = (framebuffer, gpu_device, recovering) {
-        if let Some((fb, memory, flushes)) = start_gpu(launcher, &info, device, dma) {
+        if let Some((fb, memory, flushes, layout, driver)) = start_gpu(launcher, &info, device, dma) {
+            gpu_driver = driver;
             framebuffer = Some(fb);
             fb_memory = memory;
             gpu_flushes = flushes;
-            keeper.keep("gpu", &fb.to_bytes(), &[memory, flushes]);
+            let mut kept = fb.to_bytes().to_vec();
+            kept.extend_from_slice(&layout);
+            keeper.keep("gpu", &kept, &[memory, flushes]);
+            monitors = layout;
         }
     }
     // The other disks' drivers (K12; several since K76), each started
@@ -1526,9 +1687,14 @@ fn main() -> i64 {
             _ => None,
         };
         if let (Some(fb), Some(channel)) = (framebuffer, told) {
-            let mut info = [0u8; 1 + FramebufferInfo::SIZE];
-            info[0] = abi::display::INFO;
-            info[1..].copy_from_slice(&fb.to_bytes());
+            let mut info = Vec::with_capacity(1 + FramebufferInfo::SIZE + monitors.len());
+            info.push(abi::display::INFO);
+            info.extend_from_slice(&fb.to_bytes());
+            // The display's with the monitors after it (K232): only the
+            // display reads them - a terminal's INFO is as it was.
+            if service.name == "display" {
+                info.extend_from_slice(&monitors);
+            }
             // The queue may be full of text nobody showed - that is how
             // a display or a terminal that stopped looks from here. The
             // new one takes text in until its info comes (a display
@@ -1754,6 +1920,15 @@ fn main() -> i64 {
         count += 1;
         watched[count] = off_in;
         let off_index = count;
+        // And the GPU's driver, if watched (desktop-8).
+        let gpu_index = match &gpu_driver {
+            Some(driver) => {
+                count += 1;
+                watched[count] = driver.process;
+                count
+            }
+            None => usize::MAX,
+        };
         // And each service's hold (K146).
         let holds_from = count + 1;
         for (n, service) in services.iter().enumerate() {
@@ -1810,7 +1985,15 @@ fn main() -> i64 {
             continue;
         }
         if index == services_index {
-            serve_services(&mut services, services_in, &launch, keeper.channel.is_some());
+            serve_services(&mut services, services_in, &launch, keeper.channel.is_some(), gpu_driver.as_ref().map(|driver| driver.process));
+            continue;
+        }
+        if index == gpu_index {
+            if let Some(driver) = gpu_driver.as_mut() {
+                if !restart_gpu(launcher, driver) {
+                    gpu_driver = None;
+                }
+            }
             continue;
         }
         if index == power_index {
@@ -2282,7 +2465,7 @@ fn stop_service(service: &mut Service) -> bool {
 /// restarted. The registry and the shell cannot be stopped - everything
 /// else asks the one and runs under the other - nor what stays to the
 /// end (power).
-fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>, kept: bool) {
+fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>, kept: bool, gpu: Option<Handle>) {
     use abi::init::services::{LIST, NO_SUCH, OK, REFUSED, RESTART, START, STATUS, STOP};
     // Room for any message and any handles: one that did not fit would
     // stay at the head of the queue for ever.
@@ -2308,6 +2491,21 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
             taaj::exit(0);
         }
         let _ = taaj::send(answer, b"\x02init cannot start again: there is no keeper", &[]);
+        let _ = taaj::close(answer);
+        return;
+    }
+    // The GPU's driver (desktop-8): not a service, but watched - "restart"
+    // ends it, and init's watch starts it again on the same screen (the
+    // test of a GPU driver that crashes).
+    if name == "gpu" && message.first() == Some(&RESTART) {
+        let said: &[u8] = match gpu {
+            Some(process) if taaj::kill(process).is_ok() => {
+                println!("[init] asked to restart the GPU's driver: ending it");
+                b"\x00the GPU's driver is ending; init starts it again"
+            }
+            _ => b"\x02no GPU driver is watched here",
+        };
+        let _ = taaj::send(answer, said, &[]);
         let _ = taaj::close(answer);
         return;
     }

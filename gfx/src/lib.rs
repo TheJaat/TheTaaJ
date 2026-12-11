@@ -25,6 +25,8 @@
 
 use console::font;
 
+pub mod srgb;
+
 /// Where each colour lives in a pixel: how many bits, and how far up.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Format {
@@ -76,6 +78,40 @@ impl Format {
             ((o * a + u * (255 - a) + 127) / 255) << shift
         };
         channel(self.red_size, self.red_shift) | channel(self.green_size, self.green_shift) | channel(self.blue_size, self.blue_shift)
+    }
+
+    /// `over` laid on `under` with `alpha` of 255, mixed in linear light
+    /// (text-1): a pixel half covered by a white glyph on black gives
+    /// half the light - sRGB 188, not 128, which looks a quarter lit and
+    /// makes thin light-on-dark strokes fade and dark-on-light ones
+    /// heavy. What FreeType's, Skia's and DirectWrite's text blending
+    /// do. A format whose channels are not 8 bits mixes as `mix` does.
+    pub fn mix_light(&self, under: u32, over: u32, alpha: u8) -> u32 {
+        self.mix_channels(under, over, [alpha; 3])
+    }
+
+    /// `mix_light` with an alpha for each channel, red, green, blue: a
+    /// glyph drawn for an LCD's stripes (`Surface::coverage_rgb`).
+    pub fn mix_channels(&self, under: u32, over: u32, alpha: [u8; 3]) -> u32 {
+        let sizes = [(self.red_size, self.red_shift), (self.green_size, self.green_shift), (self.blue_size, self.blue_shift)];
+        if sizes.iter().any(|&(size, shift)| size != 8 || shift > 24) {
+            return self.mix(under, over, alpha[1]);
+        }
+        let mut out = 0;
+        for (&(_, shift), &a) in sizes.iter().zip(&alpha) {
+            let (u, o) = ((under >> shift) & 0xFF, (over >> shift) & 0xFF);
+            let value = match a {
+                0 => u,
+                255 => o,
+                _ => {
+                    let (lu, lo, a) = (u32::from(srgb::TO_LINEAR[u as usize]), u32::from(srgb::TO_LINEAR[o as usize]), u32::from(a));
+                    let light = (lo * a + lu * (255 - a) + 127) / 255;
+                    u32::from(srgb::TO_SRGB[light as usize])
+                }
+            };
+            out |= value << shift;
+        }
+        out
     }
 }
 
@@ -346,7 +382,25 @@ impl<'a> Surface<'a> {
             let line = self.row(to.x, py, to.width);
             for (n, pixel) in line.iter_mut().enumerate() {
                 let alpha = coverage[row + (to.x - x) as usize + n];
-                *pixel = format.mix(*pixel, colour, alpha);
+                *pixel = format.mix_light(*pixel, colour, alpha);
+            }
+        }
+    }
+
+    /// As `coverage`, three coverages a pixel - red, green, blue, left to
+    /// right: a glyph drawn for an LCD's stripes (ttf's subpixels).
+    pub fn coverage_rgb(&mut self, x: i32, y: i32, width: u32, coverage: &[u8], colour: u32, format: &Format) {
+        if width == 0 {
+            return;
+        }
+        let height = (coverage.len() / (3 * width as usize)) as u32;
+        let to = Rect::new(x, y, width, height).clip(&self.bounds());
+        for py in to.y..to.y + to.height as i32 {
+            let row = (py - y) as usize * width as usize;
+            let line = self.row(to.x, py, to.width);
+            for (n, pixel) in line.iter_mut().enumerate() {
+                let at = 3 * (row + (to.x - x) as usize + n);
+                *pixel = format.mix_channels(*pixel, colour, [coverage[at], coverage[at + 1], coverage[at + 2]]);
             }
         }
     }
@@ -785,13 +839,53 @@ mod tests {
         let mut surface = Surface::new(&mut pixels, 4, 3, 4).unwrap();
         // 3x2, put one right and two down: its last row is cut off.
         surface.coverage(1, 2, 3, &[255, 128, 0, 9, 9, 9], 0xFFFFFF, &xrgb);
-        assert_eq!(&pixels[8..12], &[0, 0xFFFFFF, 0x808080, 0]);
+        // Half covered, in linear light: half the light, sRGB 188.
+        assert_eq!(&pixels[8..12], &[0, 0xFFFFFF, 0xBCBCBC, 0]);
         assert!(pixels[..8].iter().all(|&p| p == 0));
         // Off the left edge, and nothing at all.
         let mut surface = Surface::new(&mut pixels, 4, 3, 4).unwrap();
         surface.coverage(-2, 0, 3, &[0, 0, 255], 0x123456, &xrgb);
         surface.coverage(0, 0, 0, &[], 0x123456, &xrgb);
         assert_eq!(pixels[0], 0x123456);
+    }
+
+    #[test]
+    fn srgb_tables_are_the_formula() {
+        for v in 0..=255u32 {
+            let c = f64::from(v) / 255.0;
+            let light = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+            assert_eq!(srgb::TO_LINEAR[v as usize], (light * 4095.0).round() as u16, "{v}");
+        }
+        for (n, &v) in srgb::TO_SRGB.iter().enumerate() {
+            let l = n as f64 / 4095.0;
+            let s = if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+            assert_eq!(v, (s * 255.0).round().clamp(0.0, 255.0) as u8, "{n}");
+        }
+        // There and back, every value itself.
+        for v in 0..=255usize {
+            assert_eq!(usize::from(srgb::TO_SRGB[usize::from(srgb::TO_LINEAR[v])]), v);
+        }
+    }
+
+    #[test]
+    fn mixed_in_light() {
+        let xrgb = Format::XRGB8888;
+        // Ends, and a half each way: white on black and black on white
+        // meet at the same light (188 and 188 are not 128's two halves).
+        assert_eq!(xrgb.mix_light(0, 0xFFFFFF, 0), 0);
+        assert_eq!(xrgb.mix_light(0, 0xFFFFFF, 255), 0xFFFFFF);
+        assert_eq!(xrgb.mix_light(0x000000, 0xFFFFFF, 128), 0xBCBCBC);
+        assert_eq!(xrgb.mix_light(0xFFFFFF, 0x000000, 127), 0xBCBCBC);
+        // Each channel its own alpha: red only.
+        assert_eq!(xrgb.mix_channels(0, 0xFFFFFF, [255, 0, 0]), 0xFF0000);
+        // A format of 5- and 6-bit channels mixes as before.
+        let rgb565 = Format { red_size: 5, red_shift: 11, green_size: 6, green_shift: 5, blue_size: 5, blue_shift: 0 };
+        assert_eq!(rgb565.mix_light(0, 0xFFFF, 128), rgb565.mix(0, 0xFFFF, 128));
+        // Subpixel coverage: three a pixel.
+        let mut pixels = vec![0u32; 2];
+        let mut surface = Surface::new(&mut pixels, 2, 1, 2).unwrap();
+        surface.coverage_rgb(0, 0, 2, &[255, 0, 0, 0, 0, 255], 0xFFFFFF, &xrgb);
+        assert_eq!(pixels, [0xFF0000, 0x0000FF]);
     }
 
     #[test]

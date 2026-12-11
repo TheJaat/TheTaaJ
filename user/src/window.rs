@@ -137,7 +137,9 @@ impl Window {
         let (ours, theirs) = crate::channel_create()?;
         window.channel = ours;
         // The server gets a copy it can only read.
-        let seen = match crate::duplicate(memory, READ | TRANSFER) {
+        // DUPLICATE: so that the server can leave a copy in its hold
+        // (K204) - still only to read.
+        let seen = match crate::duplicate(memory, READ | DUPLICATE | TRANSFER) {
             Ok(seen) => seen,
             Err(error) => {
                 let _ = crate::close(theirs);
@@ -224,7 +226,9 @@ impl Window {
                 return Err(error.into());
             }
         };
-        let seen = match crate::duplicate(memory, READ | TRANSFER) {
+        // DUPLICATE: so that the server can leave a copy in its hold
+        // (K204) - still only to read.
+        let seen = match crate::duplicate(memory, READ | DUPLICATE | TRANSFER) {
             Ok(seen) => seen,
             Err(error) => {
                 let _ = crate::memory_unmap(pixels.cast());
@@ -339,6 +343,42 @@ impl Window {
         }
         let mut message = [0u8; gui::protocol::SAY_MAX + 1];
         if let Some(n) = Request::Say(&text[..end]).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// This window is the input method's (K234): never focused; while
+    /// the user has it on, the keys meant for the window with the focus
+    /// come to it (`Event::InputMethod`).
+    pub fn input_method(&self) {
+        let mut message = [0u8; 2];
+        if let Some(n) = Request::InputMethod.encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// Text the input method typed (K234), into the window its keys were
+    /// meant for - in pieces of at most TITLE_MAX bytes, whole characters.
+    pub fn commit(&self, text: &[u8]) {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut end = rest.len().min(gui::protocol::TITLE_MAX);
+            while end > 0 && end < rest.len() && (rest[end] & 0xC0) == 0x80 {
+                end -= 1;
+            }
+            let mut message = [0u8; gui::protocol::TITLE_MAX + 1];
+            if let Some(n) = Request::Commit(&rest[..end]).encode(&mut message) {
+                let _ = crate::send(self.channel, &message[..n], &[]);
+            }
+            rest = &rest[end..];
+        }
+    }
+
+    /// Where the caret is, in the window's pixels (K234): an input
+    /// method's window is put under it.
+    pub fn caret(&self, x: u16, y: u16, height: u16) {
+        let mut message = [0u8; 8];
+        if let Some(n) = (Request::Caret { x, y, height }).encode(&mut message) {
             let _ = crate::send(self.channel, &message[..n], &[]);
         }
     }

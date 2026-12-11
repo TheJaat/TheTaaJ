@@ -1,13 +1,21 @@
 [build]
 # The same bare-metal target as the Rust programs in user/: a C program
 # for TheTaaJ has no other OS underneath - only this library, which is
-# the `taaj` runtime with C names on it. No SSE, as there: the kernel
-# does not save FPU state on a switch yet.
-target = "x86_64-unknown-none"
+# the `taaj` runtime with C names on it. Hard float (hardfloat-1), as
+# there and as the C half and every C program always were: one float
+# ABI on both sides of every call (user/.cargo/config.toml says why the
+# target is a .json, built with build-std and RUSTC_BOOTSTRAP=1).
+target = "../targets/x86_64-unknown-none-hardfloat.json"
 
-[target.x86_64-unknown-none]
+[unstable]
+build-std = ["core", "alloc"]
+build-std-features = ["compiler-builtins-mem"]
+json-target-spec = true
+
+[target.x86_64-unknown-none-hardfloat]
 rustflags = ["-C", "relocation-model=static"]
 
-# The AArch64 build is asked for by name (the Makefile's cprogs-aarch64).
-[target.aarch64-unknown-none-softfloat]
+# The AArch64 build is asked for by name (the Makefile's cprogs-aarch64);
+# aarch64-unknown-none, hard float, as user/'s.
+[target.aarch64-unknown-none]
 rustflags = ["-C", "relocation-model=static"]

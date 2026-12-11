@@ -103,6 +103,12 @@ Read it from top to bottom:
 
 The `// ...` parts save and load the floating-point and vector registers (with `xsave` or `fxsave`) into a block below the stack pointer. Chapter 03 explains why a kernel must save those for user programs.
 
+**Proved at every boot (hardfloat-1).** Every user program is hard float since hardfloat-1, so these registers hold its numbers across every interrupt. `[selftest] fpu` (`selftest/fpu.rs`) checks the save on the machine, not by reading this code:
+- A thread made after another has filled every register must find the reset state.
+- Two threads pinned to one CPU, never yielding, each with its own values in every vector register and its own rounding mode, check them all whenever the other has run in between, at least 8 times each.
+
+Two kernels built without the save each failed one of the two checks on every boot (hardfloat-1's journal entry).
+
 A brand-new thread has never called `switch_context`. So the kernel fakes a stack for it that looks as if it had: six zero "registers" and a return address that points to `thread_trampoline`. The first `ret` lands there. The trampoline clears RBP (so a debugger walking the stack stops here), aligns the stack, and calls `thread_entry`, which runs the thread's code. `ud2` is an instruction that always faults; it is there because `thread_entry` never returns.
 
 `global_asm!` is a Rust macro that puts assembly into the program as it is, outside any function. `{entry}` is replaced by the address of a Rust function given further down in the macro.

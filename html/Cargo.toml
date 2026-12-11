@@ -1,0 +1,8 @@
+[package]
+name = "html"
+version = "0.1.0"
+edition = "2021"
+description = "HTML read and laid out (K235's first step): a tokenizer, a tree builder for the common subset, block and inline layout"
+publish = false
+
+[dependencies]

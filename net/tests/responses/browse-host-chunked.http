@@ -1,0 +1,15 @@
+HTTP/1.1 200 OK
+Server: BaseHTTP/0.6 Python/3.14.4
+Date: Thu, 10 Dec 2026 01:16:13 GMT
+Content-Type: text/html
+Transfer-Encoding: chunked
+Connection: close
+
+2c
+<!doctype html><title>Next - TheTaaJ</title>
+13
+<p>Sent in pieces. 
+24
+<a href="../">Back to the front</a>.
+0
+

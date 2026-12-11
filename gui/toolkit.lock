@@ -1,0 +1,230 @@
+# The toolkit's stable interface (K275): gui/tests/toolkit_api.rs. Written by
+# TOOLKIT_LOCK=write cargo test --test toolkit_api - never by hand.
+version 1.1
+app: App.pub format: Format
+app: App.pub glyphs: Option<Glyphs>
+app: App.pub looks: Looks
+app: App.pub reader: bool
+app: App.pub shift: bool
+app: App.pub theme: Theme
+app: App.pub window: Window
+app: App::pub fn attention(&self)
+app: App::pub fn bounds(&self) -> Rect
+app: App::pub fn draw(&mut self, form: &Form)
+app: App::pub fn draw_with(&mut self, form: &Form, also: impl FnOnce(&mut Surface, &Theme, &mut Option<Glyphs>, &Format))
+app: App::pub fn next(&mut self) -> AppEvent
+app: App::pub fn next_until(&mut self, at: u64) -> Option<AppEvent>
+app: App::pub fn notify(&self, text: &str)
+app: App::pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError>
+app: App::pub fn read(&mut self, form: &Form)
+app: App::pub fn say(&mut self, text: &str)
+app: AppEvent.Close
+app: AppEvent.Copy
+app: AppEvent.Escape
+app: AppEvent.Focus(bool)
+app: AppEvent.Gone
+app: AppEvent.Key(Key)
+app: AppEvent.Paste(Vec<u8>)
+app: AppEvent.Pointer { x: i32, y: i32, buttons: u8 }
+app: AppEvent.Theme
+app: AppEvent.Wheel { x: i32, y: i32, clicks: i8 }
+app: pub enum AppEvent
+app: pub fn draw_picture(surface: &mut Surface, format: &Format, x: i32, y: i32, picture: &Picture, under: u32)
+app: pub fn icon(name: &str, bytes: &[u8]) -> Option<Picture>
+app: pub struct App
+text: Key.Backspace
+text: Key.Char(char)
+text: Key.Control(u8)
+text: Key.Delete
+text: Key.Down
+text: Key.End
+text: Key.Enter
+text: Key.Home
+text: Key.Left
+text: Key.PageDown
+text: Key.PageUp
+text: Key.Right
+text: Key.Tab
+text: Key.Up
+text: pub enum Key
+toolkit: Button.pub label: &'static [u8]
+toolkit: Button.pub rect: Rect
+toolkit: Button::pub fn draw(&self, surface: &mut Surface, theme: &Theme)
+toolkit: Button::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Press
+toolkit: Button::pub fn pressed(&self) -> bool
+toolkit: Label.pub rect: Rect
+toolkit: Label::pub fn draw(&self, surface: &mut Surface, text: &[u8], theme: &Theme)
+toolkit: Label::pub fn draw_large(&self, surface: &mut Surface, text: &[u8], scale: u32, theme: &Theme)
+toolkit: Looks.pub contrast: bool
+toolkit: Looks.pub light: bool
+toolkit: Press.Changed
+toolkit: Press.Clicked
+toolkit: Press.None
+toolkit: pub const GLYPH_WIDTH: u32
+toolkit: pub const TEXT_SCALE: u32
+toolkit: pub const VERSION: (u16, u16)
+toolkit: pub enum Press
+toolkit: pub fn text_height() -> u32
+toolkit: pub fn text_width(text: &[u8]) -> u32
+toolkit: pub struct Button
+toolkit: pub struct Label
+toolkit: pub struct Looks
+toolkit: pub struct Theme
+widgets: BarOutcome.Chosen { menu: usize, entry: usize }
+widgets: BarOutcome.Nothing
+widgets: BarOutcome.Redraw
+widgets: Dialog.pub form: Form
+widgets: Dialog.pub message: String
+widgets: Dialog.pub rect: Rect
+widgets: Dialog::pub fn answer(&self) -> Option<String>
+widgets: Dialog::pub fn asking(area: Rect, width: u32, message: &str, text: &str, max: usize, buttons: &[&'static str]) -> Dialog
+widgets: Dialog::pub fn cancel(&self) -> usize
+widgets: Dialog::pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: Dialog::pub fn key(&mut self, key: Key, shift: bool) -> Option<usize>
+widgets: Dialog::pub fn new(area: Rect, width: u32, message: &str, buttons: &[&'static str]) -> Dialog
+widgets: Dialog::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Option<usize>
+widgets: FieldOutcome.Changed
+widgets: FieldOutcome.Moved
+widgets: FieldOutcome.Nothing
+widgets: FieldOutcome.Submitted
+widgets: Form.pub widgets: Vec<Widget>
+widgets: Form::pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: Form::pub fn field(&self, index: usize) -> Option<&TextField>
+widgets: Form::pub fn field_mut(&mut self, index: usize) -> Option<&mut TextField>
+widgets: Form::pub fn focus(&self) -> Option<usize>
+widgets: Form::pub fn key(&mut self, key: Key, shift: bool) -> FormEvent
+widgets: Form::pub fn list(&self, index: usize) -> Option<&List>
+widgets: Form::pub fn list_mut(&mut self, index: usize) -> Option<&mut List>
+widgets: Form::pub fn move_focus(&mut self, back: bool)
+widgets: Form::pub fn new(widgets: Vec<Widget>) -> Form
+widgets: Form::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> FormEvent
+widgets: Form::pub fn set_focus(&mut self, index: usize)
+widgets: Form::pub fn spoken(&self) -> Option<String>
+widgets: FormEvent.Activated(usize, usize)
+widgets: FormEvent.Changed(usize)
+widgets: FormEvent.Clicked(usize)
+widgets: FormEvent.Nothing
+widgets: FormEvent.Redraw
+widgets: FormEvent.Selected(usize, usize)
+widgets: FormEvent.Submitted(usize)
+widgets: Grid.pub rect: Rect
+widgets: Grid::pub fn cell(&self, index: usize) -> &str
+widgets: Grid::pub fn cell_rect(&self, index: usize) -> Rect
+widgets: Grid::pub fn columns(&self) -> usize
+widgets: Grid::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: Grid::pub fn key(&mut self, key: Key) -> GridOutcome
+widgets: Grid::pub fn mark(&mut self, index: Option<usize>)
+widgets: Grid::pub fn new(rect: Rect, columns: usize, rows: usize) -> Grid
+widgets: Grid::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> GridOutcome
+widgets: Grid::pub fn rows(&self) -> usize
+widgets: Grid::pub fn select(&mut self, index: Option<usize>)
+widgets: Grid::pub fn selected(&self) -> Option<usize>
+widgets: Grid::pub fn set(&mut self, index: usize, text: &str)
+widgets: GridOutcome.Activated(usize)
+widgets: GridOutcome.Beyond(i8)
+widgets: GridOutcome.Nothing
+widgets: GridOutcome.Selected(usize)
+widgets: List.pub icon_room: u32
+widgets: List.pub rect: Rect
+widgets: List.pub row_height: u32
+widgets: List::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: List::pub fn icon_place(&self, row: usize) -> Option<(i32, i32)>
+widgets: List::pub fn items(&self) -> &[String]
+widgets: List::pub fn key(&mut self, key: Key) -> ListOutcome
+widgets: List::pub fn new(rect: Rect) -> List
+widgets: List::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> ListOutcome
+widgets: List::pub fn row_rect(&self, row: usize) -> Option<Rect>
+widgets: List::pub fn scroll_bar(&self) -> Option<(Rect, Rect)>
+widgets: List::pub fn select_row(&mut self, row: usize)
+widgets: List::pub fn selected(&self) -> Option<usize>
+widgets: List::pub fn set_indents(&mut self, indents: Vec<u32>)
+widgets: List::pub fn set_items(&mut self, items: Vec<String>)
+widgets: List::pub fn top(&self) -> usize
+widgets: List::pub fn visible(&self) -> usize
+widgets: List::pub fn wheel(&mut self, clicks: i32) -> ListOutcome
+widgets: ListOutcome.Activated(usize)
+widgets: ListOutcome.Nothing
+widgets: ListOutcome.Scrolled
+widgets: ListOutcome.Selected(usize)
+widgets: Menu.pub list: List
+widgets: Menu::pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: Menu::pub fn key(&mut self, key: Key) -> Option<Option<usize>>
+widgets: Menu::pub fn new(area: Rect, x: i32, y: i32, width: u32, entries: &[&str]) -> Menu
+widgets: Menu::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Option<Option<usize>>
+widgets: MenuBar.pub rect: Rect
+widgets: MenuBar::pub fn close(&mut self)
+widgets: MenuBar::pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: MenuBar::pub fn height() -> u32
+widgets: MenuBar::pub fn key(&mut self, key: Key) -> BarOutcome
+widgets: MenuBar::pub fn menu_rect(&self) -> Option<Rect>
+widgets: MenuBar::pub fn new(rect: Rect, area: Rect, menus: &[(&str, &[&str])]) -> MenuBar
+widgets: MenuBar::pub fn open(&mut self, index: usize)
+widgets: MenuBar::pub fn open_entry(&self) -> Option<usize>
+widgets: MenuBar::pub fn open_menu(&self) -> Option<usize>
+widgets: MenuBar::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> BarOutcome
+widgets: MenuBar::pub fn title_rect(&self, index: usize) -> Rect
+widgets: Node.pub depth: u8
+widgets: Node.pub expanded: bool
+widgets: Node.pub label: String
+widgets: Node.pub loaded: bool
+widgets: Node.pub parent: bool
+widgets: Size.Fill(u32)
+widgets: Size.Fixed(u32)
+widgets: TextField.pub max: usize
+widgets: TextField.pub rect: Rect
+widgets: TextField::pub fn click(&mut self, x: i32)
+widgets: TextField::pub fn cursor(&self) -> usize
+widgets: TextField::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: TextField::pub fn key(&mut self, key: Key, shift: bool) -> FieldOutcome
+widgets: TextField::pub fn new(rect: Rect, max: usize) -> TextField
+widgets: TextField::pub fn selection(&self) -> Option<(usize, usize)>
+widgets: TextField::pub fn set_text(&mut self, text: &str)
+widgets: TextField::pub fn text(&self) -> String
+widgets: Tree.pub list: List
+widgets: Tree::pub fn collapse(&mut self, node: usize) -> TreeOutcome
+widgets: Tree::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: Tree::pub fn expand(&mut self, node: usize) -> TreeOutcome
+widgets: Tree::pub fn key(&mut self, key: Key) -> TreeOutcome
+widgets: Tree::pub fn new(rect: Rect) -> Tree
+widgets: Tree::pub fn nodes(&self) -> &[Node]
+widgets: Tree::pub fn path(&self, node: usize) -> Vec<&str>
+widgets: Tree::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> TreeOutcome
+widgets: Tree::pub fn selected(&self) -> Option<usize>
+widgets: Tree::pub fn set_children(&mut self, node: usize, children: &[(&str, bool)])
+widgets: Tree::pub fn set_roots(&mut self, roots: &[(&str, bool)])
+widgets: Tree::pub fn wheel(&mut self, clicks: i32) -> TreeOutcome
+widgets: TreeOutcome.Activated(usize)
+widgets: TreeOutcome.Nothing
+widgets: TreeOutcome.Redraw
+widgets: TreeOutcome.Selected(usize)
+widgets: TreeOutcome.Wanted(usize)
+widgets: Widget.Button(Button)
+widgets: Widget.Field(TextField)
+widgets: Widget.Label { rect: Rect, text: String }
+widgets: Widget.List(List)
+widgets: Widget::pub fn rect(&self) -> Rect
+widgets: pub const CELL_WIDTH: u32
+widgets: pub const SCROLL_BAR: u32
+widgets: pub const TREE_INDENT: u32
+widgets: pub enum BarOutcome
+widgets: pub enum FieldOutcome
+widgets: pub enum FormEvent
+widgets: pub enum GridOutcome
+widgets: pub enum ListOutcome
+widgets: pub enum Size
+widgets: pub enum TreeOutcome
+widgets: pub enum Widget
+widgets: pub fn column(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect>
+widgets: pub fn inset(area: Rect, margin: u32) -> Rect
+widgets: pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect>
+widgets: pub fn text_laid_out(surface: &mut Surface, x: i32, y: i32, line: &crate::glyphs::Line, cells: usize, colour: &impl Fn(&crate::glyphs::Item) -> u32, glyphs: &mut Option<Glyphs>, format: &Format) -> u32
+widgets: pub fn text_line(surface: &mut Surface, x: i32, y: i32, text: &str, cells: usize, colour: u32, glyphs: &mut Option<Glyphs>, format: &Format) -> u32
+widgets: pub struct Dialog
+widgets: pub struct Form
+widgets: pub struct Grid
+widgets: pub struct List
+widgets: pub struct Menu
+widgets: pub struct MenuBar
+widgets: pub struct Node
+widgets: pub struct TextField
+widgets: pub struct Tree
