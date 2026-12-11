@@ -105,8 +105,10 @@ fn what_is_wrong_is_said_with_its_line() {
     ] {
         assert_eq!(fails(text), Error { line, what }, "{text}");
     }
-    let nine: String = (0..9).map(|n| std::format!("grant h{n} send\n")).collect();
-    assert_eq!(fails(&nine).what, "more than 8 grants");
+    let seventeen: String = (0..17).map(|n| std::format!("grant h{n} send\n")).collect();
+    assert_eq!(fails(&seventeen).what, "more than 16 grants");
+    let sixteen: String = (0..16).map(|n| std::format!("grant h{n} send\n")).collect();
+    assert_eq!(service("x", &sixteen).map(|s| s.grants.len()).ok(), Some(16), "16 grants fit");
 }
 
 #[test]

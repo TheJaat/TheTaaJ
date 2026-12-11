@@ -27,10 +27,12 @@ pub mod speaker;
 pub mod start;
 pub mod swap;
 pub mod keyring;
+pub mod machine;
 pub mod sync;
 pub mod pool;
 pub mod thread;
 pub mod window;
+pub mod wav;
 /// What every application with a window does (K121).
 pub mod app;
 
@@ -100,6 +102,27 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
              in("x8") number,
              inlateout("x0") a => result,
              in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f,
+             options(nostack));
+    }
+    result
+}
+
+/// The raw system call with six arguments, on RISC-V 64 (K169):
+/// `ecall`, the number in a7 and the arguments in a0 to a5, the answer
+/// in a0 - the RISC-V convention. `ecall` changes no register by
+/// itself, and the kernel returns every one but a0 as it found it
+/// (arch/riscv64/traps.rs).
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        asm!("ecall",
+             in("a7") number,
+             inlateout("a0") a => result,
+             in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f,
              options(nostack));
     }
     result
@@ -744,23 +767,7 @@ pub mod port {
 /// as its startup handles. They leave this process. Returns a handle to
 /// the new process.
 pub fn spawn(launcher: Handle, name: &str, handles: &[(Handle, u32)], argument: u64) -> Result<Handle, Error> {
-    let mut pairs = [0u64; 2 * abi::SPAWN_HANDLES_MAX as usize];
-    if handles.len() > abi::SPAWN_HANDLES_MAX as usize {
-        return Err(Error::InvalidArgument);
-    }
-    for (n, &(handle, rights)) in handles.iter().enumerate() {
-        pairs[2 * n] = handle;
-        pairs[2 * n + 1] = u64::from(rights);
-    }
-    abi::decode(syscall6(
-        call::PROCESS_SPAWN,
-        launcher,
-        name.as_ptr() as u64,
-        name.len() as u64,
-        pairs.as_ptr() as u64,
-        handles.len() as u64,
-        argument,
-    ))
+    spawn_from(launcher, None, name, handles, argument, false)
 }
 
 /// Starts a program from an ELF file in the memory object `image` -
@@ -773,6 +780,20 @@ pub fn spawn_image(
     handles: &[(Handle, u32)],
     argument: u64,
 ) -> Result<Handle, Error> {
+    spawn_from(launcher, Some(image), name, handles, argument, false)
+}
+
+/// `spawn` (no image) or `spawn_image`; `stopped`: the program is
+/// started stopped before its first instruction, for whoever holds the
+/// handle returned to debug (abi::SPAWN_STOPPED, debug::reason::ENTRY).
+pub fn spawn_from(
+    launcher: Handle,
+    image: Option<Handle>,
+    name: &str,
+    handles: &[(Handle, u32)],
+    argument: u64,
+    stopped: bool,
+) -> Result<Handle, Error> {
     let mut pairs = [0u64; 2 * abi::SPAWN_HANDLES_MAX as usize];
     if handles.len() > abi::SPAWN_HANDLES_MAX as usize {
         return Err(Error::InvalidArgument);
@@ -781,9 +802,49 @@ pub fn spawn_image(
         pairs[2 * n] = handle;
         pairs[2 * n + 1] = u64::from(rights);
     }
-    let request: [u64; abi::SPAWN_REQUEST_WORDS] =
-        [name.as_ptr() as u64, name.len() as u64, pairs.as_ptr() as u64, handles.len() as u64, argument];
-    abi::decode(syscall(call::PROCESS_SPAWN_IMAGE, launcher, image, request.as_ptr() as u64))
+    let count = handles.len() as u64 | if stopped { abi::SPAWN_STOPPED } else { 0 };
+    match image {
+        None => abi::decode(syscall6(call::PROCESS_SPAWN, launcher, name.as_ptr() as u64, name.len() as u64, pairs.as_ptr() as u64, count, argument)),
+        Some(image) => {
+            let request: [u64; abi::SPAWN_REQUEST_WORDS] = [name.as_ptr() as u64, name.len() as u64, pairs.as_ptr() as u64, count, argument];
+            abi::decode(syscall(call::PROCESS_SPAWN_IMAGE, launcher, image, request.as_ptr() as u64))
+        }
+    }
+}
+
+/// This process's ticket for an exec (J57, PROCESS_PREPARE with no
+/// arguments): a handle that names it to init, sent with its request.
+pub fn exec_ticket() -> Result<Handle, Error> {
+    abi::decode(syscall(call::PROCESS_PREPARE, 0, 0, 0))
+}
+
+/// init's half of an exec (J57): prepares the next self of the process
+/// `ticket` names, from `image` (0: the built-in program `name`), as
+/// `spawn_image` starts a program - `handles` leave, the image and the
+/// ticket stay. A handle to the prepared process, for the asker.
+pub fn prepare_exec(launcher: Handle, image: Handle, name: &str, handles: &[(Handle, u32)], argument: u64, ticket: Handle) -> Result<Handle, Error> {
+    let mut pairs = [0u64; 2 * abi::SPAWN_HANDLES_MAX as usize];
+    if handles.len() > abi::SPAWN_HANDLES_MAX as usize {
+        return Err(Error::InvalidArgument);
+    }
+    for (n, &(handle, rights)) in handles.iter().enumerate() {
+        pairs[2 * n] = handle;
+        pairs[2 * n + 1] = u64::from(rights);
+    }
+    let request: [u64; abi::EXEC_REQUEST_WORDS] =
+        [name.as_ptr() as u64, name.len() as u64, pairs.as_ptr() as u64, handles.len() as u64, argument, ticket];
+    abi::decode(syscall(call::PROCESS_PREPARE, launcher, image, request.as_ptr() as u64))
+}
+
+/// Becomes the prepared process (J57, PROCESS_EXEC): returns only if
+/// refused, the prepared process given up - `prepared` is gone either
+/// way. `blocked` is the signal mask the new program starts with, `kept`
+/// the signals the caller's library kept pending itself.
+pub fn process_exec(prepared: Handle, blocked: u64, kept: u64) -> Error {
+    match abi::decode(syscall(call::PROCESS_EXEC, prepared, blocked, kept)) {
+        Ok(_) => Error::InvalidArgument, // never: success does not return
+        Err(error) => error,
+    }
 }
 
 /// Waits until any of `handles` is ready (a channel to receive from, a

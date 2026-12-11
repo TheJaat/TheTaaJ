@@ -558,8 +558,8 @@ static struct binary from_long_double(long double value)
         b.kind = 0;
     else
         normalise(&b, u128_of(mantissa), (field ? field : 1) - 16383 - 63);
-#elif defined(__aarch64__)
-    /* IEEE's 128-bit: 112 bits of mantissa, 15 of exponent, the sign. */
+#elif defined(__aarch64__) || defined(__riscv)
+    /* IEEE's 128-bit (AArch64's and RISC-V's): 112 bits of mantissa, 15 of exponent, the sign. */
     uint64_t low, high;
     memcpy(&low, &value, 8);
     memcpy(&high, (const char *)&value + 8, 8);

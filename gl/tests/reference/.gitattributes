@@ -1,0 +1,3 @@
+# Reference pictures: bytes, never line endings converted (core.autocrlf=input
+# would change a CR LF pair in a picture with no NUL in it - gl-2).
+*.ppm -text

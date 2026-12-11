@@ -6,7 +6,20 @@
 //! A widget keeps only what it needs to answer "what did that click
 //! mean?"; the program owns the text it shows and asks for a redraw.
 
+//!
+//! **Its version (K275):** `VERSION`. What an application may rely on -
+//! `gui::widgets`, this module but the window server's own drawing and
+//! the theme's colours, `gui::text::Key`, `taaj::app` - is locked in
+//! `gui/toolkit.lock`; `gui/tests/toolkit_api.rs` fails when it changes
+//! without the version (docs/app-guide.md, "What is stable").
+
 use gfx::{Format, Rect, Surface};
+
+/// The toolkit's version (K275): (major, minor). The minor goes up when
+/// something is added to the stable interface, the major when anything
+/// in it is taken away or changed - an application built for one major
+/// version builds against any later minor one of it.
+pub const VERSION: (u16, u16) = (1, 1);
 
 use crate::desktop::{Window, BORDER, LEFT, TITLE_HEIGHT};
 
@@ -58,7 +71,9 @@ impl Theme {
             // The amber of the band at the top of the screen: the window
             // with the keys looks like it belongs to the system's name.
             title_focused: p(0xE8, 0xA8, 0x38),
-            title_unfocused: p(0x70, 0x80, 0x98),
+            // Was 0x708098: the title on it 4.38:1, under WCAG's 4.5:1
+            // (desktop-4's readability test found it) - a shade lighter.
+            title_unfocused: p(0x78, 0x88, 0xA0),
             title_text: p(0x10, 0x18, 0x30),
             close: p(0xC0, 0x40, 0x30),
             close_mark: p(0xF4, 0xEC, 0xE0),
@@ -68,6 +83,43 @@ impl Theme {
             button_pressed: p(0x58, 0x78, 0xA8),
             button_edge: p(0x90, 0xA8, 0xC8),
             button_text: p(0xF4, 0xF0, 0xE0),
+        }
+    }
+
+    /// The light theme (K231, desktop-4): dark text on pale panels, the
+    /// amber title bar kept - the window with the keys still looks like
+    /// it belongs to the band. Every text at least 4.5:1 against what it
+    /// is drawn on (WCAG's AA; host-tested).
+    pub fn light(format: Format) -> Theme {
+        let p = |r, g, b| format.pixel(r, g, b);
+        Theme {
+            border: p(0x78, 0x84, 0x98),
+            title_focused: p(0xE8, 0xA8, 0x38),
+            title_unfocused: p(0xC8, 0xD0, 0xDC),
+            title_text: p(0x10, 0x18, 0x30),
+            close: p(0xC0, 0x40, 0x30),
+            close_mark: p(0xFF, 0xFF, 0xFF),
+            panel: p(0xF2, 0xF0, 0xEA),
+            text: p(0x20, 0x24, 0x30),
+            button: p(0xDC, 0xE4, 0xF0),
+            button_pressed: p(0xB8, 0xC8, 0xE0),
+            button_edge: p(0x70, 0x80, 0x98),
+            button_text: p(0x10, 0x18, 0x30),
+        }
+    }
+
+    /// The theme `looks` asks for.
+    pub fn of(format: Format, looks: Looks) -> Theme {
+        Theme::chosen(format, looks.contrast, looks.light)
+    }
+
+    /// The theme for the user's choices (K231): high contrast wins over
+    /// light or dark, as it is for those who need it.
+    pub fn chosen(format: Format, contrast: bool, light: bool) -> Theme {
+        match (contrast, light) {
+            (true, _) => Theme::high_contrast(format),
+            (false, true) => Theme::light(format),
+            (false, false) => Theme::new(format),
         }
     }
 
@@ -92,6 +144,15 @@ impl Theme {
             button_text: white,
         }
     }
+}
+
+/// The user's choices of look (K127, K231), as a program was last told
+/// (`Event::Contrast`, `Event::Light`): both kept, so that turning high
+/// contrast off goes back to light or dark, whichever was chosen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Looks {
+    pub contrast: bool,
+    pub light: bool,
 }
 
 /// Draws a window's frame - border, title bar, title, close box - with
@@ -239,6 +300,22 @@ impl Label {
         area.fill(Rect::new(0, 0, self.rect.width, self.rect.height), theme.panel);
         let y = (self.rect.height.saturating_sub(text_height()) / 2) as i32;
         area.text(0, y, text, TEXT_SCALE, theme.text);
+    }
+
+    /// Its text `scale` times the usual size (toolkit 1.1, desktop-9) -
+    /// a clock's time, a result - centred in it; as much as fits.
+    pub fn draw_large(&self, surface: &mut Surface, text: &[u8], scale: u32, theme: &Theme) {
+        let scale = scale.max(1);
+        let (mut area, _) = surface.region(self.rect);
+        area.fill(Rect::new(0, 0, self.rect.width, self.rect.height), theme.panel);
+        let cell = (GLYPH_WIDTH + 1) * scale;
+        let fits = (self.rect.width / cell.max(1)) as usize;
+        let text = &text[..text.len().min(fits)];
+        let width = text.len() as u32 * cell;
+        let height = text_height() / TEXT_SCALE * scale;
+        let x = (self.rect.width.saturating_sub(width) / 2) as i32;
+        let y = (self.rect.height.saturating_sub(height) / 2) as i32;
+        area.text(x, y, text, scale, theme.text);
     }
 }
 
@@ -554,5 +631,45 @@ mod tests {
         let t = Theme::high_contrast(Format::XRGB8888);
         assert_eq!((t.panel, t.text, t.title_focused), (0, 0xFFFFFF, 0xFFFF00));
         assert_ne!(t.text, t.panel);
+    }
+
+    /// WCAG's contrast ratio of two XRGB8888 pixels, times 100.
+    fn contrast_ratio(a: u32, b: u32) -> u32 {
+        fn luminance(pixel: u32) -> f64 {
+            let channel = |shift: u32| {
+                let c = f64::from((pixel >> shift) & 0xFF) / 255.0;
+                if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        let (la, lb) = (luminance(a), luminance(b));
+        let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+        ((hi + 0.05) / (lo + 0.05) * 100.0) as u32
+    }
+
+    #[test]
+    fn every_theme_s_text_is_readable() {
+        let f = Format::XRGB8888;
+        for (name, t) in [("dark", Theme::new(f)), ("light", Theme::light(f)), ("high contrast", Theme::high_contrast(f))] {
+            for (what, fore, back) in [
+                ("text on panel", t.text, t.panel),
+                ("button text", t.button_text, t.button),
+                ("title on focused bar", t.title_text, t.title_focused),
+                ("title on unfocused bar", t.title_text, t.title_unfocused),
+            ] {
+                let ratio = contrast_ratio(fore, back);
+                assert!(ratio >= 450, "{name}: {what} is {}.{:02}:1, under 4.5:1", ratio / 100, ratio % 100);
+            }
+        }
+    }
+
+    #[test]
+    fn high_contrast_wins_over_light_and_dark() {
+        let f = Format::XRGB8888;
+        assert_eq!(Theme::chosen(f, true, true), Theme::high_contrast(f));
+        assert_eq!(Theme::chosen(f, true, false), Theme::high_contrast(f));
+        assert_eq!(Theme::chosen(f, false, true), Theme::light(f));
+        assert_eq!(Theme::chosen(f, false, false), Theme::new(f));
+        assert_ne!(Theme::light(f), Theme::new(f));
     }
 }

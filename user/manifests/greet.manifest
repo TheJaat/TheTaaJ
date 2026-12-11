@@ -1,0 +1,3 @@
+# greet: the example application of docs/app-guide.md (K275); a window,
+# and nothing else.
+uses windows

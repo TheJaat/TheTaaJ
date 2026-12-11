@@ -11,7 +11,7 @@ use image::{Limits, Picture};
 use gui::glyphs::Glyphs;
 use gui::protocol::{Event, SHIFT};
 use gui::text::{Key, Keys};
-use gui::toolkit::Theme;
+use gui::toolkit::{Looks, Theme};
 use gui::widgets::Form;
 
 use crate::window::{Window, WindowError, MESSAGE};
@@ -36,8 +36,9 @@ pub enum AppEvent {
     Copy,
     /// The window server is gone.
     Gone,
-    /// High contrast turned on or off (K127): `theme` is already the
-    /// new one - the application draws everything again.
+    /// High contrast (K127) or the light theme (K231) turned on or off:
+    /// `theme` is already the new one - the application draws
+    /// everything again.
     Theme,
 }
 
@@ -45,6 +46,8 @@ pub enum AppEvent {
 pub struct App {
     pub window: Window,
     pub theme: Theme,
+    /// What `theme` was made from (K231).
+    pub looks: Looks,
     pub format: Format,
     pub glyphs: Option<Glyphs>,
     keys: Keys,
@@ -62,12 +65,48 @@ impl App {
     pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open(title, width, height)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new() })
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new() })
     }
 
     /// The whole window, in its own coordinates.
     pub fn bounds(&self) -> Rect {
         Rect::new(0, 0, self.window.width(), self.window.height())
+    }
+
+    /// Asks for the user's attention (K126; toolkit 1.1): the window's
+    /// task bar button is marked until it has the focus - a timer done,
+    /// a download finished.
+    pub fn attention(&self) {
+        self.window.attention();
+    }
+
+    /// A notification (K126; toolkit 1.1): `text` shown by the window
+    /// server for a while at the screen's top right.
+    pub fn notify(&self, text: &str) {
+        let _ = crate::window::notify(text);
+    }
+
+    /// Draws `form`, then whatever `also` draws over it - a `Grid`, a
+    /// large label - and shows the window (toolkit 1.1).
+    pub fn draw_with(&mut self, form: &Form, also: impl FnOnce(&mut Surface, &Theme, &mut Option<Glyphs>, &Format)) {
+        let bounds = self.bounds();
+        let theme = self.theme;
+        let format = self.format;
+        let mut surface = self.window.surface();
+        surface.fill(bounds, theme.panel);
+        form.draw(&mut surface, &theme, &mut self.glyphs, &format);
+        also(&mut surface, &theme, &mut self.glyphs, &format);
+        self.window.damage(bounds);
+    }
+
+    /// The next thing that happens before tick `at`, or None at `at`
+    /// (toolkit 1.1): for an application that shows the time (K236's
+    /// clock).
+    pub fn next_until(&mut self, at: u64) -> Option<AppEvent> {
+        if self.pending.is_empty() && !self.window.event_by(at) {
+            return None;
+        }
+        Some(self.next())
     }
 
     /// The next thing that happened. A key's bytes may make several keys;
@@ -109,17 +148,24 @@ impl App {
                     return AppEvent::Paste(text);
                 }
                 Event::Contrast(on) => {
-                    self.theme = if on { Theme::high_contrast(self.format) } else { Theme::new(self.format) };
+                    self.looks.contrast = on;
+                    self.theme = Theme::of(self.format, self.looks);
                     // For the record, in the kernel's log (its standard
                     // output is a terminal a test does not read).
                     let _ = crate::debug_write(if on { b"[app] high contrast on\n" } else { b"[app] high contrast off\n" });
+                    return AppEvent::Theme;
+                }
+                Event::Light(on) => {
+                    self.looks.light = on;
+                    self.theme = Theme::of(self.format, self.looks);
+                    let _ = crate::debug_write(if on { b"[app] light theme on\n" } else { b"[app] light theme off\n" });
                     return AppEvent::Theme;
                 }
                 Event::Reader(on) => {
                     self.reader = on;
                     self.read_last = None;
                 }
-                Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) => {}
+                Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) | Event::InputMethod(_) => {}
             }
         }
     }

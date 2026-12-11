@@ -1066,3 +1066,15 @@ fn a_queued_command_is_laid_out_as_the_standard_says() {
     assert_eq!(fis[4..14], [0x01, 0x02, 0x03, ata::DEVICE_LBA, 0x04, 0x05, 0x06, 1, 7 << 3, 0]);
     assert_eq!(queued_fis(false, 0, 65536, 0)[2..12], [ata::READ_FPDMA_QUEUED, 0, 0, 0, 0, ata::DEVICE_LBA, 0, 0, 0, 0]);
 }
+
+#[test]
+fn one_prd_entry_says_only_even_runs_up_to_4_mib() {
+    assert!(prd_can_say(0x1000, 512), "a sector, page-aligned");
+    assert!(prd_can_say(0x1002, 2), "an even address that is not a page's start");
+    assert!(prd_can_say(0x1000, PRD_MAX), "exactly 4 MiB");
+    assert_eq!(prd(0x1000, PRD_MAX)[3], PRD_MAX - 1, "its count stored less one, in 22 bits");
+    assert!(!prd_can_say(0x1000, PRD_MAX + 2), "over 4 MiB");
+    assert!(!prd_can_say(0x1001, 512), "an odd address");
+    assert!(!prd_can_say(0x1000, 511), "an odd count");
+    assert!(!prd_can_say(0x1000, 0), "nothing");
+}

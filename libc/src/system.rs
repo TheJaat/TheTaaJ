@@ -505,7 +505,9 @@ pub struct Utsname {
 /// The CPU's name, as `uname -m` says it elsewhere.
 #[cfg(target_arch = "aarch64")]
 const MACHINE: &[u8] = b"aarch64";
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "riscv64")]
+const MACHINE: &[u8] = b"riscv64";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 const MACHINE: &[u8] = b"x86_64";
 
 /// `uname(out)`: what system this is (see sys/utsname.h). LLVM asks it

@@ -25,6 +25,8 @@
 #define DISPLAY_OP_CONTRAST 16
 #define DISPLAY_OP_ZOOM 17
 #define DISPLAY_OP_READER 18
+#define DISPLAY_OP_THEME 21
+#define DISPLAY_OP_MONITORS 23
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t display_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -249,6 +251,28 @@ static inline size_t display_reader_encode(unsigned char *out, size_t room, uint
     if (!taaj_put_u8(out, room, &at, 18))
         return 0;
     if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* The theme (K231): 0 dark, 1 light. High contrast, when on, wins over both. (19 is desktop-3's display crash test, 20 power-1's Blank.) Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_theme_encode(unsigned char *out, size_t room, uint8_t look)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 21))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, look))
+        return 0;
+    return at;
+}
+
+/* The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by side. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_monitors_encode(unsigned char *out, size_t room, uint8_t count)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 23))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, count))
         return 0;
     return at;
 }

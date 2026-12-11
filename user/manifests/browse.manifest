@@ -1,0 +1,5 @@
+# browse (K235): a reader of web pages - a window, the files it
+# shows (only read), and TCP connections out for pages fetched (browse-3; docs/browser.md: a page gets nothing else).
+uses windows
+uses net
+uses files from files.look

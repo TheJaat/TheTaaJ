@@ -1,0 +1,2 @@
+# The reference images (text-1): kept byte for byte.
+*.pgm -text

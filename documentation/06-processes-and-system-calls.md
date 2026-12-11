@@ -1124,7 +1124,7 @@ Where it stops: two people reading the same paper file both move one bookmark. I
 
 ### How TheTaaJ does it
 
-There are not enough startup handles for one per descriptor (entry 092 counted 8 allowed and 7 used). So all descriptors 3 and up travel on **one** channel, as one message each, flagged by `startup::DESCRIPTORS`. The format is in the ABI crate:
+There are not enough startup handles for one per descriptor (entry 092 counted 8 allowed and 7 used; 16 are allowed since K204, still far fewer than a program's descriptors). So all descriptors 3 and up travel on **one** channel, as one message each, flagged by `startup::DESCRIPTORS`. The format is in the ABI crate:
 
 `kernel/abi/src/lib.rs:946-955`
 ```rust
@@ -1153,7 +1153,7 @@ From entry 092's table, trimmed to the rows about processes:
 |---|---|---|
 | What a child gets | Every descriptor without close-on-exec, as Unix's exec | Only 0–2 plus what file actions name: simpler, but `exec 3<` scripts and every program that hands a pipe by number would not work |
 | How a file at 3+ travels | By name, offset and flags; the child opens it itself | A stream from fs, as for 0–2: a stream goes one way and has no offset, so `lseek` and `<>` would break |
-| How descriptors travel | One channel, one message per descriptor, handles inside | One startup handle per descriptor: the kernel allows 8 startup handles and 7 are used |
+| How descriptors travel | One channel, one message per descriptor, handles inside | One startup handle per descriptor: the kernel allowed 8 startup handles (16 since K204) and 7 are used |
 | The library's own pipes | Close-on-exec, the meant end given by `dup2` | Closing them in each child: there is no fork, so the child cannot close what it never knew it had |
 | `dup` and offsets | Shared (`Rc<RefCell<File>>`), as POSIX says | A copy each: simpler, but `read <&3` twice reads the same line |
 | `exec cmd` | Run `cmd`, wait, exit with its status | Replacing the process: TheTaaJ starts programs fresh and has no exec |

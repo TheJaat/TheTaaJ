@@ -1439,6 +1439,30 @@ On the host, any of the targets in the table. Each prints its summary table at t
 
 ---
 
+## 14. What the system runs on: `sysinfo`, `lsdev` and About
+
+### The idea
+
+Before anyone can say why a machine is slow or a device is missing, they need to know what the machine is: its CPU, its maker and model, its firmware, which devices were found and which program drives each, and which build of the system is running.
+
+### An analogy
+
+The plate riveted inside a car's door: the maker, the model, the engine, the year. You read it before ordering a part.
+
+### How TheTaaJ does it
+
+The kernel answers one system call, `machine_info` (K227, entry NNN), with text - one `key=value` line each (`abi::machine` lists the keys). Text, so that a later kernel can say more without a new call. It holds:
+
+- the CPU: on a PC from CPUID (vendor, brand string, family, model, stepping, threads per core, caches); on AArch64 from `MIDR_EL1` (maker, part, revision);
+- the machine and firmware: on a PC from **SMBIOS**, the firmware's table describing the machine - found by the kernel where a BIOS leaves it, or passed by the UEFI loader in the boot info's `Smbios` field; on AArch64 from the device tree's `model`;
+- every PCI function and its driver: the program that asked it for its registers or interrupt.
+
+Three programs show it: `sysinfo` (with the release, the build day and the commits baked in when it was built), `lsdev` (as `lspci -k` elsewhere), and the settings window's "About this system" page. `df` is not there yet: the file service has no request for a volume's free space.
+
+### See it work
+
+`make run64`, then `sysinfo` and `lsdev`. Automated: `make sysinfo64-test` (BIOS and UEFI) and `make aarch64-sysinfo-test`.
+
 ## Summary
 
 - A kernel panic and a fatal CPU exception both stop the other CPUs, break the console lock, print what and where, and walk the frame-pointer chain into a backtrace named by the kernel's own symbol table, filled into a fixed 64 KiB block after linking.

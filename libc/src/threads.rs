@@ -18,12 +18,16 @@
 //!                                     ^ FS base: `mov rax, fs:0` gives it back
 //!  AArch64 (variant I)   [ TCB: record, 0 ][ padding ][ TLS block ]
 //!                        ^ TPIDR_EL0
+//!  RISC-V (variant I,    [ TCB: record, 0 ][ padding ][ TLS block ]
+//!   no gap)                               ^ tp
 //! ```
 //!
 //! The TCB (thread control block) is two words. On x86_64 its first
 //! word holds its own address, which the x86_64 ABI asks for at FS:0,
 //! and the second the record's; on AArch64 the first holds the record's
-//! (the ABI keeps both for the system). So the running thread finds
+//! (the ABI keeps both for the system); on RISC-V, whose ABI puts the
+//! block itself at tp (aligned as its address is), the TCB is the two
+//! words below tp, the first the record's. So the running thread finds
 //! its record in one or two instructions (`current`). The kernel tells
 //! where the template is (PROGRAM_HEADERS); `tls_area` makes a thread's
 //! area from it. A `pthread_t` is the record's address.
@@ -265,7 +269,8 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
     // x86_64: the block ends where the TCB begins, the thread pointer;
     // the linker placed each variable at a negative offset from it of
     // the block's size rounded up to its alignment. AArch64: the block
-    // begins after the TCB, at 16 rounded up to its alignment.
+    // begins after the TCB, at 16 rounded up to its alignment. RISC-V:
+    // below.
     let block = t.memory_size.next_multiple_of(t.align);
     #[cfg(target_arch = "x86_64")]
     let (size, tp_offset, block_offset) = {
@@ -285,6 +290,17 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
     let (size, tp_offset, block_offset) = {
         let start = TCB + (t.address.wrapping_sub(TCB) & (t.align - 1));
         (start + block, 0, start)
+    };
+    // RISC-V (K169): variant I as well, but with no gap - the thread
+    // pointer is where the block's alignment is counted from, and the
+    // block starts at tp + (its address modulo its alignment), as lld
+    // counts for RISC-V. The TCB goes below tp instead: tp is `align`
+    // into the area (at least 16, so the TCB's two words fit before it),
+    // and the area is aligned to `align`, so tp is too.
+    #[cfg(target_arch = "riscv64")]
+    let (size, tp_offset, block_offset) = {
+        let start = align + (t.address & (t.align - 1));
+        (start + block, align, start)
     };
     (size, align, tp_offset, block_offset)
 }
@@ -330,6 +346,10 @@ fn tls_area(record: *mut Thread) -> Option<(*mut u8, Layout, usize)> {
         }
         #[cfg(target_arch = "aarch64")]
         tp.write(record as usize);
+        // RISC-V: the TCB is the two words below tp; its first says
+        // where the record is.
+        #[cfg(target_arch = "riscv64")]
+        tp.sub(2).write(record as usize);
     }
     Some((area, layout, area as usize + tp_offset))
 }
@@ -403,6 +423,14 @@ pub(crate) fn current() -> *mut Thread {
         let tp: usize;
         core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags));
         pointer = if tp == 0 { 0 } else { *(tp as *const usize) };
+    }
+    // SAFETY: RISC-V's way (K169): tp is 0 or 16 bytes past a live TCB
+    // (`tls_area`), whose first word says where the record is.
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        let tp: usize;
+        core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags));
+        pointer = if tp == 0 { 0 } else { *((tp - TCB) as *const usize) };
     }
     if pointer == 0 { MAIN.0.get() } else { pointer as *mut Thread }
 }

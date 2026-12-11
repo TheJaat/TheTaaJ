@@ -108,6 +108,10 @@ fi
 # directory's rust-toolchain.toml the first time cargo runs there.
 rustup component add clippy rustfmt >/dev/null
 rustup target add x86_64-unknown-none aarch64-unknown-none-softfloat >/dev/null
+# The programs' and libc's (hardfloat-1): aarch64-unknown-none, and the
+# source of core and alloc, built for targets/x86_64-unknown-none-hardfloat.json.
+rustup target add aarch64-unknown-none >/dev/null
+rustup component add rust-src >/dev/null
 note "$(rustc --version)"
 
 # --- 4. KVM ----------------------------------------------------------------
