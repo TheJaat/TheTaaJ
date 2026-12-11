@@ -10,7 +10,10 @@
 //! driver would never be released. Found by the merge plan's trial
 //! (docs/merge-plans/devices.md, D). So: while any route is owed, a
 //! message of 0 or 8 bytes is a route. No other message of power's is
-//! 0 or 8 bytes long: BATTERIES is 13, the rest one byte or text.
+//! 0 or 8 bytes long: BATTERIES is 13, the rest one byte or text of 14
+//! bytes or more (the list: k14-route-first's journal). A new message
+//! to init of 0 or 8 bytes would break this: tag `Routed` with a kind
+//! byte then, rather than add one.
 
 /// Whether a message of `length` bytes from power is a route's answer,
 /// with `owed` answers still to come.

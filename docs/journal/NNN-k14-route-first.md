@@ -18,6 +18,26 @@ A route's first byte is the low byte of its GSI. Once the K14 stack is merged wi
 - **`Routes::owed()`**: routes asked and not yet answered, plus late answers still to come.
 - **init:** right after receiving from power, a route is taken first, while one is owed. Only then are power's kinds looked at. On this stack that is only the button. When the power stack is merged, its checks come after this one, as devices.md D says.
 
+
+## power's messages to init, and their sizes
+
+The coordinator asked whether any other message of power's to init is exactly 0 or 8 bytes long: one would be taken as a route while routes are owed. I read every `send(requests, ...)` in `user/src/bin/power.rs` at the power stack's tops (`power-usb-1`, `hibernate-key-1`; the merged whole). Power sends init only these:
+
+| Message | Sent by | Size |
+|---|---|---|
+| `BUTTON` (3) | the power button, a lid's close set to `off` | 1 byte |
+| `HIBERNATE` (4) | a lid's close set to `hibernate` | 1 byte |
+| `WOKE` (5) | back from S3 | 1 byte |
+| `Batteries` (7, protocols::power) | the answer to `BATTERY` | 13 bytes: the kind, 4 x u8, 2 x u32 |
+| `lid` and `usage: lid` | the answer to the shell's `lid` | text, at least 16 bytes ("lid: nothing is done") |
+| `suspend: ...` | the answer to `suspend` | text, at least 14 bytes ("suspend: slept") |
+| `act`'s refusal | an unknown request, or a refused switch-off or reset | text, at least 18 bytes ("an unknown request") |
+| the route (K14) | the answer to `Route` | 8 bytes, or 0 |
+
+Power's events (`Event`) and `Hold`/`Ready` go on the watchers' own channels, not this one, and power sends init no empty message and no acknowledgement. So no message collides with a route by its length, and routes are told apart by length, not tagged.
+
+This holds only while it stays true. A new message to init of exactly 0 or 8 bytes would be taken as a route while one is owed. If one is ever needed, give `Routed` a kind byte instead: a change to `power.idl`, TheJat-WSL's. `devices::route_answer`'s comment says so too.
+
 ## How I checked it
 
 - devices' host tests: 26 pass.
