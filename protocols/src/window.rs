@@ -20,6 +20,9 @@ pub const OP_INPUT_METHOD: u8 = 9;
 pub const OP_COMMIT: u8 = 10;
 pub const OP_CARET: u8 = 11;
 pub const OP_MOTION: u8 = 12;
+pub const OP_WALLPAPER: u8 = 13;
+pub const OP_DRAG: u8 = 14;
+pub const OP_OPACITY: u8 = 15;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -417,6 +420,100 @@ impl Motion {
     }
 }
 
+/// Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither.
+///
+/// Its handles, in order: memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wallpaper {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Wallpaper {
+    pub const OP: u8 = 13;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.width)?;
+        put_u32(out, &mut at, self.height)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let width = get_u32(message, &mut at)?;
+        let height = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Wallpaper { width, height })
+    }
+}
+
+/// Program to server, while the user's press in its window is held: a drag (K233) of `length` bytes of text (1 to CLIPBOARD_MAX) in the memory object. Let go over another window's content, that window is sent the text as a Paste; let go elsewhere, or Escape, and nothing is dropped.
+///
+/// Its handles, in order: memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drag {
+    pub length: u32,
+}
+
+impl Drag {
+    pub const OP: u8 = 14;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.length)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let length = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Drag { length })
+    }
+}
+
+/// Program to server: how opaque the window's content is (K231), 255 solid (as every window starts); less, what is behind shows through. The server takes the nearest step of 8 below 255, never below 135; the title bar and border stay solid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Opacity {
+    pub opacity: u8,
+}
+
+impl Opacity {
+    pub const OP: u8 = 15;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.opacity)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let opacity = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Opacity { opacity })
+    }
+}
+
 /// Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
 ///
 /// Its handles, in order: channel, memory.
@@ -662,7 +759,7 @@ impl Close {
     }
 }
 
-/// Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT).
+/// Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT, 8 SUPER).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyCode {
     pub kind: u8,
@@ -1013,6 +1110,9 @@ pub enum Request<'a> {
     Commit(Commit<'a>),
     Caret(Caret),
     Motion(Motion),
+    Wallpaper(Wallpaper),
+    Drag(Drag),
+    Opacity(Opacity),
 }
 
 impl<'a> Request<'a> {
@@ -1032,6 +1132,9 @@ impl<'a> Request<'a> {
             Commit::OP => Commit::decode(message).map(Request::Commit),
             Caret::OP => Caret::decode(message).map(Request::Caret),
             Motion::OP => Motion::decode(message).map(Request::Motion),
+            Wallpaper::OP => Wallpaper::decode(message).map(Request::Wallpaper),
+            Drag::OP => Drag::decode(message).map(Request::Drag),
+            Opacity::OP => Opacity::decode(message).map(Request::Opacity),
             _ => None,
         }
     }
@@ -1106,6 +1209,21 @@ mod written_tests {
         assert_eq!(Motion::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Motion(sent)));
         assert_eq!(Motion::decode(&out[..n + 1]), None);
+        let sent = Wallpaper { width: 0x1234_5678, height: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Wallpaper::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Wallpaper(sent)));
+        assert_eq!(Wallpaper::decode(&out[..n + 1]), None);
+        let sent = Drag { length: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Drag::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Drag(sent)));
+        assert_eq!(Drag::decode(&out[..n + 1]), None);
+        let sent = Opacity { opacity: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Opacity::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Opacity(sent)));
+        assert_eq!(Opacity::decode(&out[..n + 1]), None);
         let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Open::decode(&out[..n]), Some(sent));

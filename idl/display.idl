@@ -96,6 +96,10 @@ request Pane 22
 request Monitors 23
     count: u8
 
+# Reduce motion (K231): 1 the windows' animations off, 0 on again. High contrast turns them off too.
+request ReduceMotion 24
+    on: u8
+
 # To the terminal, from its shell (term-18): the shell's directory, told at a prompt when it changed - absolute, at most 240 bytes, UTF-8 with no control character (abi::stream::directory_of); empty when the shell's cannot be told, and the terminal forgets the one it had. The terminal keeps each pane's for the next start. (24 is desktop-18's ReduceMotion.)
 request Directory 25
     path: bytes

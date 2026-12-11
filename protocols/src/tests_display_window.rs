@@ -135,7 +135,7 @@ fn display_messages_the_shell_writes() {
 
 #[test]
 fn window_requests_are_gui_s() {
-    let cases: [(gp::Request, window::Request); 16] = [
+    let cases: [(gp::Request, window::Request); 22] = [
         (gp::Request::Damage(Rect::new(4, 5, 100, 30)), window::Request::Damage(window::Damage { x: 4, y: 5, width: 100, height: 30 })),
         (gp::Request::Damage(Rect::new(0, 2048, 2048, 0)), window::Request::Damage(window::Damage { x: 0, y: 2048, width: 2048, height: 0 })),
         (gp::Request::Title(b"counter: 3"), window::Request::Title(window::Title { title: b"counter: 3" })),
@@ -152,6 +152,12 @@ fn window_requests_are_gui_s() {
         (gp::Request::Caret { x: 40, y: 300, height: 16 }, window::Request::Caret(window::Caret { x: 40, y: 300, height: 16 })),
         (gp::Request::Motion(true), window::Request::Motion(window::Motion { on: 1 })),
         (gp::Request::Motion(false), window::Request::Motion(window::Motion { on: 0 })),
+        (gp::Request::Wallpaper { width: 1920, height: 1080 }, window::Request::Wallpaper(window::Wallpaper { width: 1920, height: 1080 })),
+        (gp::Request::Wallpaper { width: 0, height: 0 }, window::Request::Wallpaper(window::Wallpaper { width: 0, height: 0 })),
+        (gp::Request::Drag(1), window::Request::Drag(window::Drag { length: 1 })),
+        (gp::Request::Drag(65536), window::Request::Drag(window::Drag { length: 65536 })),
+        (gp::Request::Opacity(200), window::Request::Opacity(window::Opacity { opacity: 200 })),
+        (gp::Request::Opacity(255), window::Request::Opacity(window::Opacity { opacity: 255 })),
     ];
     for (real, described) in cases {
         let real_bytes = generated(|out| real.encode(out));
@@ -168,6 +174,9 @@ fn window_requests_are_gui_s() {
             window::Request::Commit(m) => m.encode(out),
             window::Request::Caret(m) => m.encode(out),
             window::Request::Motion(m) => m.encode(out),
+            window::Request::Wallpaper(m) => m.encode(out),
+            window::Request::Drag(m) => m.encode(out),
+            window::Request::Opacity(m) => m.encode(out),
             window::Request::Version(m) => m.encode(out),
         });
         assert_eq!(described_bytes, real_bytes, "{real:?}");

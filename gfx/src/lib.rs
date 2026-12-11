@@ -58,6 +58,15 @@ impl Format {
             | channel(blue, self.blue_size, self.blue_shift)
     }
 
+    /// Its three channels are whole bytes at bits 0, 8 and 16, in any
+    /// order (XRGB8888, its BGR twin): `mix_bytes` mixes them exactly
+    /// as `mix` does, two at a time.
+    pub fn bytes(&self) -> bool {
+        let mut shifts = [self.red_shift, self.green_shift, self.blue_shift];
+        shifts.sort_unstable();
+        shifts == [0, 8, 16] && [self.red_size, self.green_size, self.blue_size] == [8, 8, 8]
+    }
+
     /// `over` laid on `under` with `alpha` of 255 (K117: a glyph's edge,
     /// partly covering its pixel): each channel mixed in proportion, in
     /// this format's own bits.
@@ -320,6 +329,45 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// `copy` with the source laid over what is here at `alpha` of 255
+    /// (K231: a translucent window's content over the windows and desk
+    /// behind it), each pixel mixed as `Format::mix` mixes - in the
+    /// format's own bits, not in linear light: what is mixed is whole
+    /// pictures, where the eye expects the plain average of the two
+    /// (every compositor does this), not text's thin edges. 255 is
+    /// `copy`, 0 leaves this surface as it was.
+    pub fn blend(&mut self, source: &Image, from: Rect, x: i32, y: i32, alpha: u8, format: &Format) {
+        match alpha {
+            255 => return self.copy(source, from, x, y),
+            0 => return,
+            _ => {}
+        }
+        // Cut exactly as `copy` cuts.
+        let (dx, dy) = (i64::from(x) - i64::from(from.x), i64::from(y) - i64::from(from.y));
+        let from = from.clip(&source.bounds());
+        let Some(landed) = shift(from, dx, dy) else { return };
+        let to = landed.clip(&self.bounds());
+        if to.is_empty() {
+            return;
+        }
+        let (sx, sy) = ((i64::from(to.x) - dx) as usize, (i64::from(to.y) - dy) as usize);
+        let bytes = format.bytes();
+        for row in 0..to.height as usize {
+            let start = (sy + row) * source.stride + sx;
+            let line = &source.pixels[start..start + to.width as usize];
+            let pixels = self.row(to.x, to.y + row as i32, to.width).iter_mut().zip(line);
+            if bytes {
+                for (under, &over) in pixels {
+                    *under = mix_bytes(*under, over, alpha);
+                }
+            } else {
+                for (under, &over) in pixels {
+                    *under = format.mix(*under, over, alpha);
+                }
+            }
+        }
+    }
+
     /// `from`, a rectangle of `source`, enlarged `scale` times (K124):
     /// each of its pixels becomes a `scale` x `scale` square of this
     /// surface, (x, y) of the source landing at (x * scale, y * scale).
@@ -545,6 +593,24 @@ impl Pointer {
     }
 }
 
+/// `Format::mix` for a format whose channels are the bytes at 0, 8 and
+/// 16 (`Format::bytes`), the bytes at 0 and 16 mixed together in one
+/// multiplication, the one at 8 in another (K231: a translucent
+/// window's every pixel). round(x / 255) is (t + (t >> 8)) >> 8 with
+/// t = x + 128, exact for every x up to 255 x 255 - so the same pixel
+/// as `mix`, checked for every channel value and alpha (the test below,
+/// and desktop-17's journal). About twice as fast as `mix`'s three
+/// divisions: a 1920 x 1080 window in 2.5 to 4 ms on the host, not 5.3
+/// to 8 (desktop-17's journal has the measurement).
+fn mix_bytes(under: u32, over: u32, alpha: u8) -> u32 {
+    let (a, b) = (u32::from(alpha), 255 - u32::from(alpha));
+    let outer = (over & 0x00FF_00FF) * a + (under & 0x00FF_00FF) * b + 0x0080_0080;
+    let outer = ((outer + ((outer >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let middle = (over & 0x0000_FF00) * a + (under & 0x0000_FF00) * b + 0x0000_8000;
+    let middle = ((middle + ((middle >> 8) & 0x00FF_FF00)) >> 8) & 0x0000_FF00;
+    outer | middle
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,6 +632,52 @@ mod tests {
         assert_eq!(rgb565.pixel(0x80, 0x40, 0x08), 0b1000_0010_0000_0001);
         let none = Format { red_size: 0, ..Format::XRGB8888 };
         assert_eq!(none.pixel(0xFF, 0, 0), 0);
+    }
+
+    #[test]
+    fn mixing_bytes_two_at_a_time_is_mix_for_every_value() {
+        let format = Format::XRGB8888;
+        assert!(format.bytes());
+        assert!(Format { red_shift: 0, blue_shift: 16, ..format }.bytes());
+        assert!(!Format { red_size: 5, red_shift: 11, green_size: 6, green_shift: 5, blue_size: 5, blue_shift: 0 }.bytes());
+        // Every channel value under and over, at every alpha: each
+        // channel is mixed alone, so this is every case there is.
+        for alpha in 1..255u8 {
+            for u in 0..256u32 {
+                for o in (0..256u32).step_by(if cfg!(debug_assertions) { 15 } else { 1 }) {
+                    let (under, over) = (u | (255 - u) << 8 | u << 16, o | o << 8 | (255 - o) << 16);
+                    assert_eq!(mix_bytes(under, over, alpha), format.mix(under, over, alpha));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_blend_mixes_by_alpha_and_cuts_as_a_copy_does() {
+        let format = Format::XRGB8888;
+        let white = [0x00FF_FFFFu32; 4];
+        let source = Image::new(&white, 2, 2, 2).unwrap();
+        let mut pixels = [0u32; 9];
+        let mut surface = Surface::new(&mut pixels, 3, 3, 3).unwrap();
+        // Half way: 0x80 of each channel, over black.
+        surface.blend(&source, source.bounds(), 0, 0, 128, &format);
+        assert_eq!(surface.get(0, 0), Some(0x0080_8080));
+        assert_eq!(surface.get(1, 1), Some(0x0080_8080));
+        assert_eq!(surface.get(2, 2), Some(0), "outside the source: untouched");
+        // 0: nothing changes; 255: a copy.
+        surface.blend(&source, source.bounds(), 1, 1, 0, &format);
+        assert_eq!(surface.get(2, 2), Some(0));
+        surface.blend(&source, source.bounds(), 1, 1, 255, &format);
+        assert_eq!(surface.get(2, 2), Some(0x00FF_FFFF));
+        // Off the edges: only what lands is mixed, nothing panics.
+        let mut pixels = [0u32; 9];
+        let mut surface = Surface::new(&mut pixels, 3, 3, 3).unwrap();
+        surface.blend(&source, source.bounds(), -1, 2, 128, &format);
+        assert_eq!(surface.get(0, 2), Some(0x0080_8080));
+        assert_eq!(surface.get(1, 2), Some(0));
+        surface.blend(&source, source.bounds(), i32::MAX, i32::MIN, 128, &format);
+        surface.blend(&source, Rect::new(-5, -5, 1, 1), 0, 0, 128, &format);
+        assert_eq!(surface.get(0, 0), Some(0));
     }
 
     #[test]

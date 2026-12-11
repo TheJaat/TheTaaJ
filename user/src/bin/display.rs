@@ -22,6 +22,8 @@
 //!   9  its crash record (K148), a page - only for `Hold::find`
 //!  10  its hold (K146, K204): each program's window left with init,
 //!      taken back by a display started again (`restore_windows`)
+//!  11  its names (`taaj::startup_handle(10)`): settingsd's
+//!      "settings.change", where reduce motion is kept (K231)
 //!
 //! What is on the screen, bottom to top: the desktop (the amber band
 //! with the system's name, and the navy-to-teal gradient), then the
@@ -71,6 +73,7 @@ use abi::rights::{READ, TRANSFER};
 use abi::FramebufferInfo;
 use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
+use gui::animation::{self, Animations, Kind};
 use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, SHADOW, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::glyphs::Glyphs;
 use gui::screen::Layout as Monitors;
@@ -398,6 +401,39 @@ struct Backdrop {
     contrast: bool,
     /// The light theme (K231): a pale gradient. High contrast wins.
     light: bool,
+    /// The desk's width: the wallpaper covers it, band to foot.
+    width: u32,
+    /// The desktop's picture (K231), if a program gave one. High
+    /// contrast wins over it: the plain black desk stays.
+    wall: Option<Wall>,
+}
+
+/// The hold's name for the wallpaper (K204): not "window.", so that
+/// `restore_windows` never takes it for a window.
+const WALLPAPER_KEPT: &str = "wallpaper";
+/// The display's own state in its hold (K204's rest, desktop-19):
+/// `gui::desktop::Session`. Not under `window.`, so `restore_windows`
+/// never takes it for a window.
+const SESSION_KEPT: &str = "display.session";
+// A kept session's limits are the display's own.
+const _: () = assert!(gui::desktop::ACCEL_MAX == abi::display::ACCEL_MAX && gui::desktop::ACCEL_MAX == Acceleration::MAX);
+const _: () = assert!(gui::desktop::ZOOM_MAX == 3);
+
+/// A wallpaper: the giving program's pixels, in a sealed memory object
+/// (`Window::wallpaper`), mapped read-only - drawn from in place, not
+/// copied, so it costs the display no memory of its own.
+struct Wall {
+    memory: Handle,
+    pixels: *const u32,
+    width: u32,
+    height: u32,
+}
+
+impl Drop for Wall {
+    fn drop(&mut self) {
+        let _ = taaj::memory_unmap(self.pixels.cast_mut().cast());
+        let _ = taaj::close(self.memory);
+    }
 }
 
 impl Backdrop {
@@ -418,8 +454,30 @@ impl Backdrop {
     /// Draws the part of the desktop inside `area` (screen coordinates)
     /// on `region`, whose (0, 0) is `area`'s corner.
     fn draw(&self, region: &mut Surface, area: Rect) {
+        // The wallpaper from the band's end down; the band, and all of it
+        // in high contrast, as ever.
+        let desk = (self.width, self.height.saturating_sub(self.band_end));
+        let wall = self.wall.as_ref().filter(|_| !self.contrast).and_then(|wall| Some((wall, gui::wallpaper::cover((wall.width, wall.height), desk)?)));
+        // Each column's picture column, worked out once, not each row.
+        let columns: Vec<usize> = match wall {
+            Some((_, (sx, _, sw, _))) if area.y as u32 + area.height > self.band_end => (0..area.width).map(|column| gui::wallpaper::source(area.x as u32 + column, desk.0, (sx, sw)) as usize).collect(),
+            _ => Vec::new(),
+        };
         for row in 0..area.height {
-            region.fill(Rect::new(0, row as i32, area.width, 1), self.colour(area.y as u32 + row));
+            let y = area.y as u32 + row;
+            match wall {
+                Some((wall, (_, sy, _, sh))) if y >= self.band_end => {
+                    let from = gui::wallpaper::source(y - self.band_end, desk.1, (sy, sh)) as usize * wall.width as usize;
+                    for (column, &x) in columns.iter().enumerate() {
+                        // SAFETY: `cover` and `source` keep (x, y) inside
+                        // the picture, whose memory was checked to hold
+                        // width x height pixels when it was taken.
+                        let pixel = unsafe { *wall.pixels.add(from + x) };
+                        region.put(column as i32, row as i32, pixel);
+                    }
+                }
+                _ => region.fill(Rect::new(0, row as i32, area.width, 1), self.colour(y)),
+            }
         }
         if (area.y as u32) < self.band_end {
             region.text(self.title_x - area.x, self.title_y - area.y, b"TheTaaJ", self.title_scale, self.navy);
@@ -516,6 +574,15 @@ struct Clipboard {
     length: u32,
 }
 
+/// A drag under way (K233): the program's text, sealed, and the label
+/// shown by the pointer. Dropped as a paste where the press is let go.
+struct Dragged {
+    from: Id,
+    memory: Handle,
+    length: u32,
+    label: Vec<u8>,
+}
+
 /// A send's result, as `Held` wants it.
 fn sent(result: Result<(), Error>) -> Sent {
     match result {
@@ -590,6 +657,30 @@ struct Server {
     early_length: usize,
     /// What was copied last (K120), if anything.
     clipboard: Option<Clipboard>,
+    /// The window the held press's pointer reports go to (`Deliver` with
+    /// buttons), until the release (buttons 0): the one window that may
+    /// start a drag (K233) - the user's own press, never a program's.
+    pressed: Option<Id>,
+    drag: Option<Dragged>,
+    /// The windows' animations (K231): opening, minimising, restoring -
+    /// drawing only, the windows where they will be and taking input
+    /// from the first moment. `animated_at` is the time the frame being
+    /// composed shows (`taaj::monotonic_ns`).
+    animations: Animations,
+    animated_at: u64,
+    /// Reduce motion (`abi::display::REDUCE_MOTION`): no animations.
+    /// Kept in the machine's settings (`desktop.reduce-motion`), and held
+    /// on from the start until settingsd says otherwise: a user who
+    /// needs it never sees an animation after a restart or a boot.
+    reduce_motion: bool,
+    /// Reduce motion in settingsd (K150), if the display has names: read
+    /// and watched, the answers in the loop's wait - never waited for
+    /// alone, settingsd starting after the display - and watched again
+    /// when settingsd is started again (`taaj::settings::Watched`).
+    reduce_setting: Option<taaj::settings::Watched>,
+    /// Super is down and no other key has been since (K233): let go, it
+    /// opens the menu.
+    super_alone: bool,
     /// The window asked for its selection (Ctrl+Shift+C) and not yet
     /// answered: only it may fill the clipboard, and only once - text
     /// moves on the user's keys, never at a program's wish.
@@ -644,9 +735,17 @@ struct Server {
     /// (a press, a release) sends it first, so the program sees the moves
     /// and the buttons in the order they came.
     hover: Option<(Id, i32, i32)>,
+    /// The panel menu's search (K233): what was typed while it is open,
+    /// and the row chosen. Cleared when the menu opens - not when it
+    /// closes, because the window manager closes it before it says which
+    /// row was chosen (`Decision::Launch`), and the row is read here.
+    search: gui::launcher::Search,
     /// The screen reader (K127): on or off. What it says goes to the
     /// terminal, which has the voice (`Event::Speak`).
     reader: bool,
+    /// The pointer's acceleration level, as `Mouse::acceleration` has it:
+    /// here too, for the session kept in the hold (desktop-19).
+    acceleration: u8,
     /// The input method's window (K234, `Request::InputMethod`), if a
     /// program gave one; whether it is on (Ctrl+Space); and the window
     /// its text goes to - the one with the focus when it was turned on.
@@ -684,6 +783,7 @@ const NOTICE_HEIGHT: u32 = 36;
 /// The keys the server keeps for the system (K125, K127), by code.
 const KEY_ESCAPE: u16 = 1;
 const KEY_TAB: u16 = 15;
+const KEY_BACKSPACE: u16 = 14;
 const KEY_L: u16 = 38;
 const KEY_P: u16 = 25;
 const KEY_S: u16 = 31;
@@ -747,6 +847,14 @@ impl Server {
             self.send_hover();
             if let Some(client) = self.client(id) {
                 client.send(Event::Pointer { x, y, buttons });
+            }
+            // The press held, or let go: a drag under way is dropped where
+            // it is let go (K233).
+            if buttons == 0 {
+                self.pressed = None;
+                self.drop_drag();
+            } else {
+                self.pressed = Some(id);
             }
         }
         if let Some((from, to)) = response.focus {
@@ -818,12 +926,27 @@ impl Server {
             42 | 54 => gui::protocol::SHIFT,   // left and right Shift
             29 | 97 => gui::protocol::CONTROL, // left and right Control
             56 | 100 => gui::protocol::ALT,    // left and right Alt
+            125 | 126 => gui::protocol::SUPER, // left and right Super (K233)
             _ => 0,
         };
         if down {
             self.modifiers |= bit;
         } else {
             self.modifiers &= !bit;
+        }
+        // Super pressed and let go with no key between (K233): the panel's
+        // menu, as Ctrl+Escape opens it - other desktops' Start key.
+        if bit == gui::protocol::SUPER {
+            if down && !repeat {
+                self.super_alone = true;
+            } else if !down && core::mem::take(&mut self.super_alone) && !self.trusted.active() {
+                // The release still goes on to the window that heard the
+                // press, so that it doesn't think Super is held.
+                println!("[display] Super alone: the menu");
+                self.tell_wm(WmReport::Shortcut(Shortcut::Menu));
+            }
+        } else if down {
+            self.super_alone = false;
         }
         // The system's keys (K125, K127), before any window is told.
         if self.system_key(code, down, repeat, bytes.as_ref().map(|bytes| bytes.as_bytes())) {
@@ -929,6 +1052,29 @@ impl Server {
             }
             return true;
         }
+        // Super and an arrow (K233): the window with the focus snapped to
+        // the left or right half, maximised (Up), or put back or away
+        // (Down) - the window manager decides, as for a drag to an edge.
+        if pressed && self.modifiers & (CONTROL | ALT | gui::protocol::SUPER) == gui::protocol::SUPER {
+            let shortcut = match code {
+                KEY_LEFT => Some(("Left", Shortcut::Snap(gui::desktop::Snap::Left))),
+                KEY_RIGHT => Some(("Right", Shortcut::Snap(gui::desktop::Snap::Right))),
+                KEY_UP => Some(("Up", Shortcut::Snap(gui::desktop::Snap::Full))),
+                KEY_DOWN => Some(("Down", Shortcut::Unsnap)),
+                _ => None,
+            };
+            if let Some((name, shortcut)) = shortcut {
+                println!("[display] Super+{name}");
+                self.tell_wm(WmReport::Shortcut(shortcut));
+                return true;
+            }
+        }
+        // Escape while dragging (K233): the drag's, not the focused
+        // window's - nothing is dropped when the press is let go.
+        if pressed && code == KEY_ESCAPE && self.drag.is_some() {
+            self.cancel_drag();
+            return true;
+        }
         // Ctrl+Space: the input method on or off (K234).
         if pressed && held(CONTROL) && code == KEY_SPACE {
             self.toggle_input_method();
@@ -966,6 +1112,36 @@ impl Server {
                 self.tell_wm(WmReport::Shortcut(shortcut));
             }
             return true;
+        }
+        // The menu open (K233): letters search its programs, Up and Down
+        // choose among what was found, Enter starts the chosen one -
+        // through the window manager, as a digit does (`Choose`), so it
+        // closes the menu as ever. Not with Ctrl or Alt held: those are
+        // the system's keys still (Ctrl+Escape, Alt+Tab). A digit first,
+        // Escape and the rest go on as before.
+        if self.desktop.menu_open() && down && self.modifiers & (CONTROL | ALT) == 0 {
+            let count = self.search.results(&LAUNCHERS).len();
+            let changed = match code {
+                KEY_UP => self.search.step(-1, count),
+                KEY_DOWN => self.search.step(1, count),
+                KEY_BACKSPACE => self.search.backspace(),
+                KEY_ENTER | KEY_KEYPAD_ENTER => {
+                    if pressed && count > 0 {
+                        let row = self.search.selected(count) as u8;
+                        println!("[display] key for the window manager: {:?}", Shortcut::Choose(row));
+                        self.tell_wm(WmReport::Shortcut(Shortcut::Choose(row)));
+                    }
+                    return true;
+                }
+                _ => match bytes {
+                    Some(&[byte]) => self.search.type_char(byte),
+                    _ => false,
+                },
+            };
+            if changed {
+                self.menu_searched();
+                return true;
+            }
         }
         let shortcut = match code {
             KEY_TAB if held(ALT) => Some(Shortcut::Cycle),
@@ -1086,6 +1262,7 @@ impl Server {
             self.say("Screen reader off.");
         }
         self.reader = on;
+        self.keep_session();
         println!("[display] screen reader {}", if on { "on" } else { "off" });
         let mut told = 0;
         for client in self.clients.iter().flatten() {
@@ -1154,6 +1331,130 @@ impl Server {
         }
     }
 
+    /// Whether windows are animated (K231): not with reduce motion, nor in
+    /// high contrast, where nothing on the screen should move needlessly.
+    fn animating(&self) -> bool {
+        !self.reduce_motion && !self.contrast
+    }
+
+    /// Window `id`'s task bar button, if it has one.
+    fn task_button(&self, id: Id) -> Option<Rect> {
+        self.desktop.tasks().find(|&(task, _)| task == id).map(|(_, button)| button)
+    }
+
+    /// Starts window `id`'s animation of `kind` (K231), if windows are
+    /// animated. The window is already where it will be: this only
+    /// draws.
+    fn animate(&mut self, id: Id, kind: Kind) {
+        if !self.animating() {
+            return;
+        }
+        let Some(frame) = self.desktop.window(id).map(|window| window.frame()) else { return };
+        let button = self.task_button(id).unwrap_or(frame);
+        let (from, to) = match kind {
+            Kind::Open => (frame, frame),
+            Kind::Minimise => (frame, button),
+            Kind::Restore => (button, frame),
+        };
+        if let Some(old) = self.animations.start(id, kind, taaj::monotonic_ns(), from, to) {
+            self.damage.add(old);
+        }
+    }
+
+    /// Every animation ended at once (reduce motion or high contrast
+    /// turned on): the whole screen drawn again, as it is.
+    fn stop_animations(&mut self) {
+        if !self.animations.is_empty() {
+            self.animations.stop_all();
+            self.damage.add(self.desktop.screen());
+        }
+    }
+
+    /// Reduce motion on or off (`abi::display::REDUCE_MOTION`), and
+    /// kept in the machine's settings when the user changed it (`keep`),
+    /// not when the settings said it.
+    fn set_reduce_motion(&mut self, on: bool, keep: bool) {
+        self.reduce_motion = on;
+        if on {
+            self.stop_animations();
+        }
+        println!("[display] reduce motion {}", if on { "on: no animations" } else { "off" });
+        if keep {
+            if let Some(watched) = self.reduce_setting.as_mut() {
+                // The user's choice wins over a read still on its way,
+                // which says what was kept before it.
+                watched.forget_read();
+                let text = format!("{}={}", animation::REDUCE_MOTION_SETTING, animation::reduce_motion_value(on));
+                if !watched.set(&text) {
+                    println!("[display] reduce motion: settingsd did not take it - not kept");
+                }
+            }
+        }
+    }
+
+    /// Asks settingsd for reduce motion as kept, and to be told when it
+    /// changes - the answers come in the loop. Until the first, motion is
+    /// held off. With no names, or no settingsd to name, nothing is kept:
+    /// animations as the display starts.
+    fn ask_reduce_motion(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] reduce motion: no settings to keep it in");
+            return;
+        };
+        let name = animation::REDUCE_MOTION_SETTING;
+        // Watched by its own name: the watch is by prefix, and the
+        // longer names it also gives are told apart on reading.
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            self.reduce_motion = true;
+            println!("[display] reduce motion: asked settingsd ({name}); no animations until it answers");
+        }
+        self.reduce_setting = Some(watched);
+    }
+
+    /// Something from settingsd on `channel`: the read's answer, read
+    /// untrusted (none kept: animations; not on or off: motion stays
+    /// off), a watched change read the same way, or settingsd gone.
+    fn setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.reduce_setting.as_mut() else { return };
+        let name = animation::REDUCE_MOTION_SETTING;
+        match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => match animation::read_reduce_motion(&text) {
+                Ok(on) => self.set_reduce_motion(on, false),
+                Err(_) => {
+                    println!("[display] reduce motion: {name}={text:?} refused (not on or off): no animations");
+                    self.set_reduce_motion(true, false);
+                }
+            },
+            taaj::settings::Event::Value(None) => self.set_reduce_motion(false, false),
+            taaj::settings::Event::Changed(text) => match animation::changed_reduce_motion(&text) {
+                Some(Ok(on)) if on != self.reduce_motion => self.set_reduce_motion(on, false),
+                Some(Ok(_)) | None => {}
+                Some(Err(_)) => {
+                    println!("[display] reduce motion: {text:?} refused (not on or off): no animations");
+                    self.set_reduce_motion(true, false);
+                }
+            },
+            // Watched again later, the value read back: what it said
+            // last stays meanwhile.
+            taaj::settings::Event::Gone => {
+                let gap = watched.retry_at().map_or(0, |at| at.saturating_sub(taaj::ticks()));
+                println!("[display] reduce motion: settingsd went - looking again in {} s", gap / abi::TICKS_PER_SECOND);
+            }
+            taaj::settings::Event::Nothing => {}
+        }
+    }
+
+    /// settingsd looked for again, when due: watched again, and the value
+    /// read back (its answer an event).
+    fn setting_retry(&mut self, now: u64) {
+        let Some(watched) = self.reduce_setting.as_mut() else { return };
+        if watched.retry(now) {
+            println!("[display] reduce motion: settingsd asked again ({} watched, read back)", animation::REDUCE_MOTION_SETTING);
+        }
+    }
+
     /// The next tick something is due (`tick`): a notification's end, or
     /// the next minute.
     fn next_due(&self) -> u64 {
@@ -1176,6 +1477,7 @@ impl Server {
             return;
         }
         self.light = on;
+        self.keep_session();
         self.theme = Theme::chosen(self.format, self.contrast, on);
         self.backdrop.light = on;
         println!("[display] light theme {}", if on { "on" } else { "off" });
@@ -1191,10 +1493,14 @@ impl Server {
 
     fn set_contrast(&mut self, on: bool) {
         self.contrast = on;
+        self.keep_session();
         let format = self.format;
         self.theme = Theme::chosen(format, on, self.light);
         (self.backdrop.band, self.backdrop.navy) = if on { (format.pixel(0xFF, 0xFF, 0), format.pixel(0, 0, 0)) } else { (format.pixel(0xE8, 0xA8, 0x38), format.pixel(0x10, 0x18, 0x30)) };
         self.backdrop.contrast = on;
+        if on {
+            self.stop_animations();
+        }
         println!("[display] high contrast {}", if on { "on" } else { "off" });
         // Every window's program told (K127): their content in it too,
         // not only the frames.
@@ -1277,6 +1583,7 @@ impl Server {
         self.back = back;
         self.desktop.set_screen(desk_width, desk_height);
         self.backdrop.height = desk_height;
+        self.backdrop.width = desk_width;
         self.backdrop.band_end = gui::terminal::band_end(desk_height);
         mouse.x = mouse.x.clamp(0, desk_width as i32 - 1);
         mouse.y = mouse.y.clamp(0, desk_height as i32 - 1);
@@ -1356,6 +1663,7 @@ impl Server {
 
     fn set_zoom(&mut self, zoom: u32, mouse: &mut Mouse) {
         self.zoom = zoom.clamp(1, 3);
+        self.keep_session();
         self.screen.hide_arrow(&mut mouse.arrow);
         let format = self.format;
         // (The magnifier shows on the first monitor: K232.)
@@ -1403,6 +1711,26 @@ impl Server {
         }
     }
 
+    /// The menu's search changed (K233): its rows and the search line
+    /// drawn again, the log told (the tests read it), and the reader
+    /// says the chosen program and how many were found - or that none
+    /// was.
+    fn menu_searched(&mut self) {
+        self.damage.add(self.desktop.menu_area());
+        self.damage.add(self.desktop.menu_button());
+        let found = self.search.results(&LAUNCHERS);
+        let query = core::str::from_utf8(self.search.query()).unwrap_or("");
+        let names: Vec<&str> = found.iter().map(|&n| LAUNCHERS[n]).collect();
+        let chosen = found.get(self.search.selected(found.len())).map(|&n| LAUNCHERS[n]);
+        println!("[display] menu search \"{query}\": {} - chosen {}", if names.is_empty() { String::from("nothing") } else { names.join(", ") }, chosen.unwrap_or("none"));
+        let said = match chosen {
+            Some(name) => format!("{name}, {} of {}", self.search.selected(found.len()) + 1, found.len()),
+            None if query.is_empty() => String::from("search cleared"),
+            None => format!("nothing found for {query}"),
+        };
+        self.say(&said);
+    }
+
     /// Ctrl+Shift+C (K120), or Ctrl+Shift+X (`cut`, J49): window `id` is
     /// asked for what is selected in it.
     fn ask_copy(&mut self, id: Id, cut: bool) {
@@ -1423,7 +1751,7 @@ impl Server {
             return;
         };
         let (Some(client), Ok(copy)) = (self.client(id), taaj::duplicate(clipboard.memory, READ | TRANSFER)) else { return };
-        client.send_with(Event::Paste(clipboard.length), copy);
+        client.send_with(gui::drag::as_paste(clipboard.length), copy);
         println!("[display] pasted {} bytes into window {id}", clipboard.length);
     }
 
@@ -1569,6 +1897,9 @@ impl Server {
         if !terminal {
             self.keep_window(id);
         }
+        // Its content fades in (K231) - the window takes keys and clicks
+        // already.
+        self.animate(id, Kind::Open);
         let frame = self.desktop.window(id).expect("just opened").frame();
         let title = self.title(id);
         println!(
@@ -1606,6 +1937,14 @@ impl Server {
                 self.resized(slot, width, height, handles);
                 return true;
             }
+            Some(Request::Wallpaper { width, height }) => {
+                self.set_wallpaper(id, width, height, handles);
+                return true;
+            }
+            Some(Request::Drag(length)) => {
+                self.dragged(id, length, handles);
+                return true;
+            }
             _ => {}
         }
         for &handle in handles {
@@ -1626,7 +1965,7 @@ impl Server {
                     self.key_times.wrote(count);
                 }
             }
-            Some(Request::Copied(_) | Request::Resized { .. }) => {} // above
+            Some(Request::Copied(_) | Request::Resized { .. } | Request::Wallpaper { .. } | Request::Drag(_)) => {} // above
             // An input method's window (K234): one at a time.
             Some(Request::InputMethod) => match self.ime.filter(|&ime| ime != id && self.client(ime).is_some()) {
                 Some(other) => println!("[display] window {id} wants to be the input method: window {other} is"),
@@ -1681,6 +2020,17 @@ impl Server {
                 self.desktop.set_motion(id, on);
                 self.keep_window(id);
                 self.tell_wm(WmReport::Motion { id, on });
+            }
+            // How opaque its content is (K231): the nearest step, kept
+            // across a restart, and the window drawn again over what is
+            // behind it.
+            Some(Request::Opacity(asked)) => {
+                if self.desktop.set_opacity(id, asked) {
+                    self.keep_window(id);
+                    if let Some(window) = self.desktop.window(id) {
+                        self.damage.add(window.content);
+                    }
+                }
             }
             Some(Request::Attention) => {
                 if self.desktop.focus() != Some(id) {
@@ -1760,6 +2110,240 @@ impl Server {
         self.keep_window(id);
     }
 
+    /// Where the drag's label is for the pointer at `pointer`.
+    fn drag_rect(&self, label: usize, pointer: (i32, i32)) -> Rect {
+        gui::drag::label_rect(pointer, label, (GLYPH_WIDTH + 1) * TEXT_SCALE, 8 * TEXT_SCALE + 10, self.desktop.screen())
+    }
+
+    /// A program starts a drag (K233): taken only from the window the
+    /// user's held press goes to, one drag at a time, its text within
+    /// CLIPBOARD_MAX - else closed, and why logged.
+    fn dragged(&mut self, id: Id, length: u32, handles: &[Handle]) {
+        let fits = |memory: Handle| length <= gui::protocol::CLIPBOARD_MAX && taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(length));
+        // The whole text read once: no control character anywhere in it
+        // (`gui::drag::safe` - a dropped newline would be an Enter in a
+        // shell), and the label from its start. The memory is sealed by
+        // `Window::drag`, but this side checks what it maps, whoever made
+        // it. None: not to be taken.
+        let looked = |memory: Handle| -> Option<Vec<u8>> {
+            let base = taaj::memory_map(memory, false).ok()?;
+            // SAFETY: a read-only mapping of the object, which holds at
+            // least `length` bytes (`fits`, checked first); unmapped
+            // before this returns.
+            let text = unsafe { core::slice::from_raw_parts(base.cast_const(), length as usize) };
+            let label = gui::drag::safe(text).then(|| gui::drag::label(text));
+            let _ = taaj::memory_unmap(base);
+            label
+        };
+        let why = match *handles {
+            [memory] if self.pressed == Some(id) && self.drag.is_none() && fits(memory) && looked(memory).is_some() => {
+                let label = looked(memory).unwrap_or_default();
+                let rect = self.drag_rect(label.len(), self.pointer_at);
+                self.damage.add(rect);
+                let shown = String::from_utf8_lossy(&label).into_owned();
+                println!("[display] window {id} drags {length} bytes: \"{shown}\"");
+                self.say(&format!("dragging {shown}"));
+                self.drag = Some(Dragged { from: id, memory, length, label });
+                return;
+            }
+            [_] if self.pressed != Some(id) => "no press of the user's is held in it",
+            [_] if self.drag.is_some() => "a drag is under way already",
+            [memory] if !fits(memory) => "its text does not fit",
+            [_] => "its text has a control character, which a terminal would take as a key",
+            _ => "it brought no text",
+        };
+        for &handle in handles {
+            let _ = taaj::close(handle);
+        }
+        println!("[display] window {id}: a drag refused - {why}");
+    }
+
+    /// The press let go (K233): the drag's text, if one is under way, to
+    /// the window whose content is under the pointer - not the one it
+    /// came from - as a paste. The window under it is found in this
+    /// server's copy of the desktop, as the wheel's is.
+    fn drop_drag(&mut self) {
+        let Some(drag) = self.drag.take() else { return };
+        let rect = self.drag_rect(drag.label.len(), self.pointer_at);
+        self.damage.add(rect);
+        let (x, y) = self.pointer_at;
+        let from = drag.from;
+        match self.desktop.at(x, y) {
+            Some((to, Part::Content)) if to != from && self.client(to).is_some() => {
+                // Exactly a paste's message (`gui::drag::as_paste`), so the
+                // window takes it as it takes Ctrl+Shift+V.
+                if let Some(client) = self.client(to) {
+                    client.send_with(gui::drag::as_paste(drag.length), drag.memory);
+                }
+                let title = self.title(to);
+                let title = core::str::from_utf8(title.as_bytes()).unwrap_or("?");
+                println!("[display] dropped {} bytes from window {from} on window {to} \"{title}\"", drag.length);
+                self.say(&format!("dropped on {title}"));
+            }
+            over => {
+                let _ = taaj::close(drag.memory);
+                let place = if over.is_some_and(|(to, _)| to == from) { "its own window" } else { "no other window's content" };
+                println!("[display] drag from window {from}: let go over {place}, nothing dropped");
+                self.say("nothing dropped");
+            }
+        }
+    }
+
+    /// Escape while dragging (K233): nothing is dropped.
+    fn cancel_drag(&mut self) {
+        let Some(drag) = self.drag.take() else { return };
+        let rect = self.drag_rect(drag.label.len(), self.pointer_at);
+        self.damage.add(rect);
+        let _ = taaj::close(drag.memory);
+        println!("[display] drag from window {}: cancelled by Escape", drag.from);
+        self.say("drag cancelled");
+    }
+
+    /// A program's picture for the desktop (K231), or with 0 x 0 none:
+    /// the theme's background again. Any window may set it - it is drawn
+    /// under every window and the panel's band, and the system's own
+    /// screen (K125) and the lock draw over it, so it can't pose as them.
+    /// A picture that can't be used leaves the old one.
+    fn set_wallpaper(&mut self, id: Id, width: u32, height: u32, handles: &[Handle]) {
+        let memory = match *handles {
+            [memory] => memory,
+            _ => {
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                println!("[display] window {id}: a wallpaper without its pixels, refused");
+                return;
+            }
+        };
+        if (width, height) == (0, 0) {
+            let _ = taaj::close(memory);
+            self.backdrop.wall = None;
+            if let Some(hold) = &self.hold {
+                hold.forget(WALLPAPER_KEPT);
+            }
+            println!("[display] wallpaper: none, from window {id}");
+        } else {
+            let big_enough = taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4);
+            let Some(pixels) = big_enough.then(|| taaj::memory_map(memory, false).ok()).flatten() else {
+                let _ = taaj::close(memory);
+                println!("[display] window {id}: its wallpaper's pixels cannot be used");
+                return;
+            };
+            // The old one unmapped and closed (Wall's drop).
+            self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height });
+            println!("[display] wallpaper {width}x{height}, from window {id}");
+        }
+        self.keep_wallpaper();
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// Leaves the display's own state in the hold (desktop-19): high
+    /// contrast, the light theme, the screen reader, zoom, acceleration,
+    /// the desk shown - kept again at each change, so that a display
+    /// started after a crash is as the user left it.
+    fn keep_session(&self) {
+        let Some(hold) = &self.hold else { return };
+        let session = gui::desktop::Session {
+            contrast: self.contrast,
+            light: self.light,
+            reader: self.reader,
+            zoom: self.zoom as u8,
+            acceleration: self.acceleration,
+            desk: self.desktop.desk(),
+        };
+        hold.keep(SESSION_KEPT, &session.write(), &[]);
+    }
+
+    /// The state a display before this one kept (desktop-19), back -
+    /// before its windows are, so that each is told it as it comes back.
+    /// Zoom and acceleration are the pointer's, set by the caller once
+    /// there is one. Bytes that do not read as a session are let go: the
+    /// display starts as it always has.
+    fn restore_session(&mut self) -> Option<gui::desktop::Session> {
+        let hold = self.hold.as_ref()?;
+        let (data, handles) = hold.take(SESSION_KEPT)?;
+        for handle in handles {
+            let _ = taaj::close(handle);
+        }
+        let Some(session) = gui::desktop::Session::read(&data) else {
+            hold.forget(SESSION_KEPT);
+            println!("[display] the kept session cannot be read: let go, starting afresh");
+            return None;
+        };
+        println!(
+            "[display] session kept across the restart: contrast {}, light {}, reader {}, zoom {}, acceleration {}, desktop {}",
+            u8::from(session.contrast),
+            u8::from(session.light),
+            u8::from(session.reader),
+            session.zoom,
+            session.acceleration,
+            session.desk + 1
+        );
+        if session.contrast {
+            self.set_contrast(true);
+        }
+        if session.light {
+            self.set_light(true);
+        }
+        if session.reader {
+            // Its voice is the terminal's, back once it opens its window
+            // again; what is said till then is not heard.
+            self.set_reader(true);
+        }
+        if session.desk != 0 {
+            let response = self.desktop.switch_desk(session.desk);
+            self.apply(response);
+        }
+        self.acceleration = session.acceleration;
+        Some(session)
+    }
+
+    /// Leaves the wallpaper in the hold (K204, K231): its sides and its
+    /// memory, so that a display started again shows it - the program
+    /// that gave it may have ended long before.
+    fn keep_wallpaper(&self) {
+        let (Some(hold), Some(wall)) = (&self.hold, &self.backdrop.wall) else { return };
+        let mut data = [0u8; 8];
+        data[..4].copy_from_slice(&wall.width.to_le_bytes());
+        data[4..].copy_from_slice(&wall.height.to_le_bytes());
+        hold.keep(WALLPAPER_KEPT, &data, &[wall.memory]);
+    }
+
+    /// The wallpaper a display before this one kept, back - checked as a
+    /// program's is (sides, memory size); one that can't be used is let
+    /// go, and the theme's background shows.
+    fn restore_wallpaper(&mut self) {
+        let Some(hold) = &self.hold else { return };
+        let Some((data, handles)) = hold.take(WALLPAPER_KEPT) else { return };
+        let sides = match data.as_slice() {
+            &[a, b, c, d, e, f, g, h] => Some((u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))),
+            _ => None,
+        };
+        let pixels = match (sides, handles.as_slice()) {
+            (Some((width, height)), &[memory])
+                if (1..=gui::protocol::SIZE_MAX).contains(&width)
+                    && (1..=gui::protocol::SIZE_MAX).contains(&height)
+                    && taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4) =>
+            {
+                taaj::memory_map(memory, false).ok().map(|pixels| (width, height, memory, pixels))
+            }
+            _ => None,
+        };
+        let Some((width, height, memory, pixels)) = pixels else {
+            hold.forget(WALLPAPER_KEPT);
+            for handle in handles {
+                let _ = taaj::close(handle);
+            }
+            println!("[display] the kept wallpaper cannot be used: let go");
+            return;
+        };
+        self.backdrop.wall = Some(Wall { memory, pixels: pixels.cast::<u32>().cast_const(), width, height });
+        println!("[display] wallpaper {width}x{height} kept across the restart");
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
     /// Leaves a program's window in the hold (K204), in place of what was
     /// kept of it: its channel, its pixels, and `Window::kept`'s bytes.
     /// Not the terminal's.
@@ -1792,7 +2376,7 @@ impl Server {
                     let _ = taaj::close(handle);
                 }
             };
-            let (Some(id), Some(gui::desktop::Kept { width, height, x, y, closable, minimised, motion, title }), &[channel, memory]) =
+            let (Some(id), Some(gui::desktop::Kept { width, height, x, y, closable, minimised, motion, desk, opacity, title }), &[channel, memory]) =
                 (name.strip_prefix("window.").and_then(|n| n.parse::<Id>().ok()), gui::desktop::Kept::read(&data), handles.as_slice())
             else {
                 give_up(hold, &handles);
@@ -1819,15 +2403,27 @@ impl Server {
             if minimised {
                 self.desktop.minimise(id);
             }
+            // Back on its own virtual desktop (K233), not the one shown.
+            if desk != self.desktop.desk() {
+                self.desktop.send_to_desk(id, desk);
+            }
             self.desktop.set_motion(id, motion);
+            self.desktop.set_opacity(id, opacity);
             let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None };
-            // Paint again: a program draws everything when its colours
-            // change (`taaj::app`'s Theme), and a new display has high
-            // contrast off.
-            client.send(Event::Contrast(false));
+            // Told the display's state, as a new window is after
+            // `Opened` - every one, on or off: the program may have had
+            // it on with the old display, and this one's may differ if
+            // its session could not be kept - then asked to draw it all
+            // again (desktop-19, `Event::Redraw`: before, a `Contrast`
+            // stood in for it, which only `taaj::app`'s programs drew
+            // again on).
+            client.send(Event::Contrast(self.contrast));
+            client.send(Event::Light(self.light));
+            client.send(Event::Reader(self.reader));
+            client.send(Event::Redraw);
             self.clients[slot] = Some(client);
             let frame = self.desktop.window(id).map(|window| window.frame()).unwrap_or_default();
-            self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised, desk: self.desktop.desk() });
+            self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised, desk });
             if motion {
                 self.tell_wm(WmReport::Motion { id, on: true });
             }
@@ -1852,6 +2448,18 @@ impl Server {
         let _ = taaj::close(client.memory);
         let _ = taaj::close(client.channel);
         println!("[display] window {} closed", client.id);
+        // Its press, and a drag it started (K233), end with it: the
+        // manager may never send their release, and a later click's
+        // release must not drop this window's text.
+        if self.pressed == Some(client.id) {
+            self.pressed = None;
+        }
+        if let Some(drag) = self.drag.take_if(|drag| drag.from == client.id) {
+            let rect = self.drag_rect(drag.label.len(), self.pointer_at);
+            self.damage.add(rect);
+            let _ = taaj::close(drag.memory);
+            println!("[display] drag from window {}: its window closed, nothing dropped", drag.from);
+        }
         if let Some(hold) = &self.hold {
             hold.forget(&kept_name(client.id));
         }
@@ -1860,6 +2468,10 @@ impl Server {
         }
         if self.copy_asked == Some(client.id) {
             self.copy_asked = None;
+        }
+        // Its animation ends with it, its outline drawn over (K231).
+        if let Some(outline) = self.animations.stop(client.id) {
+            self.damage.add(outline);
         }
         let response = self.desktop.close(client.id);
         self.tell_wm(WmReport::Closed { id: client.id });
@@ -1947,17 +2559,20 @@ impl Server {
             Decision::Minimise { id } => {
                 let response = self.desktop.minimise(id);
                 self.keep_window(id);
+                self.animate(id, Kind::Minimise);
                 response
             }
             Decision::Restore { id } => {
                 let response = self.desktop.restore(id);
                 self.keep_window(id);
+                self.animate(id, Kind::Restore);
                 response
             }
             // The panel's menu (K119).
             Decision::Menu { open } => {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
                 if open {
+                    self.search.clear();
                     // Its entries with the digit that starts each.
                     let mut said = String::from("Menu.");
                     for (n, name) in LAUNCHERS.iter().enumerate() {
@@ -1969,8 +2584,13 @@ impl Server {
                 }
                 self.desktop.set_menu(open)
             }
+            // A row of the menu: the program it shows, which the search
+            // may have changed (K233) - a row that shows nothing, nothing.
             Decision::Launch { entry } => {
-                self.launch(entry);
+                match self.search.program(&LAUNCHERS, usize::from(entry)) {
+                    Some(program) => self.launch(program as u8),
+                    None => println!("[display] menu: row {} shows no program", entry + 1),
+                }
                 return;
             }
             Decision::KeyMode { on } => {
@@ -1983,13 +2603,18 @@ impl Server {
             // Virtual desktops (K233): this copy follows the manager's.
             Decision::Desk { desk } => {
                 let response = self.desktop.switch_desk(desk);
+                self.keep_session();
                 println!("[display] desktop {} of {}", desk + 1, gui::desktop::DESKS);
                 self.say(&format!("desktop {}", desk + 1));
                 response
             }
             Decision::SendToDesk { id, desk } => {
                 println!("[display] window {id} to desktop {}", desk + 1);
-                self.desktop.send_to_desk(id, desk)
+                let response = self.desktop.send_to_desk(id, desk);
+                // Its desk kept (K204): a display started again puts it
+                // back there.
+                self.keep_window(id);
+                response
             }
             // Its program is asked to draw at that size (K40); the window
             // takes it when the program answers (`resized`).
@@ -2117,8 +2742,14 @@ impl Server {
         // covers all of it, nothing else can show there - copy just that.
         // Not where something lies over the windows: the menu, the
         // notifications (K119, K126).
-        let over = (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
-            || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty());
+        // The drag's label (K233), over everything but the system's screens.
+        let drag_label = self.drag.as_ref().map(|drag| (self.drag_rect(drag.label.len(), self.pointer_at), drag.label.clone()));
+        // The animations' outlines (K231), over the windows too.
+        let now = self.animated_at;
+        let over = self.animations.outlines(now).any(|outline| !outline.clip(&area).is_empty())
+            || (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
+            || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty())
+            || drag_label.as_ref().is_some_and(|(rect, _)| !rect.clip(&area).is_empty());
         // By frame and shadow (K231): a window whose shadow alone falls
         // in the area is the top one there too, and its content does
         // not cover the area - so it is all drawn, the shadow with it.
@@ -2129,13 +2760,14 @@ impl Server {
             return;
         }
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
             match top {
-                // (Not where its grip is drawn over the content, K40.)
-                Some(window) if window.content.clip(&area) == area && window.grip().is_none_or(|grip| grip.clip(&area).is_empty()) => {
+                // (Not where its grip is drawn over the content, K40; not
+                // when what is behind it shows through, K231.)
+                Some(window) if window.content.clip(&area) == area && window.grip().is_none_or(|grip| grip.clip(&area).is_empty()) && (window.opacity == 255 || *contrast) && animations.frame(window.id, now).is_none_or(|frame| frame.fade.is_none()) => {
                     if let Some(image) = content_of(window.id) {
                         region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y);
                     }
@@ -2162,10 +2794,26 @@ impl Server {
                             draw_shadow(&mut region, window.frame(), format, -area.x, -area.y);
                         }
                         draw_frame(&mut region, window, focus == Some(window.id), theme, -area.x, -area.y);
+                        // Translucent (K231): mixed over what is drawn
+                        // below it by now - solid in high contrast, where
+                        // nothing may be faint.
+                        // Fading in (K231): a share of that, growing.
                         if let Some(image) = content_of(window.id) {
-                            region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y);
+                            let opacity = if *contrast { 255 } else { window.opacity };
+                            let opacity = match animations.frame(window.id, now).and_then(|frame| frame.fade) {
+                                Some(share) => (u32::from(opacity) * share / animation::ONE) as u8,
+                                None => opacity,
+                            };
+                            region.blend(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y, opacity, format);
                         }
                         draw_grip(&mut region, window, theme, -area.x, -area.y);
+                    }
+                    // The animations' outlines (K231): over the windows,
+                    // under the menu and the notices.
+                    for outline in animations.outlines(now) {
+                        for band in animation::outline_bands(outline) {
+                            region.fill(band.offset(-area.x, -area.y), theme.title_focused);
+                        }
                     }
                     // The clock (K119), in the band: the hour and minute,
                     // then "UTC" smaller.
@@ -2176,10 +2824,45 @@ impl Server {
                         let width = region.text(clock.x - area.x, y - area.y, &text, TEXT_SCALE, backdrop.navy);
                         region.text(clock.x + width as i32 + 6 - area.x, y + 8 - area.y, b"UTC", 1, backdrop.navy);
                     }
-                    // The menu (K119), over the windows.
-                    for (n, entry) in desktop.menu() {
-                        if !entry.clip(&area).is_empty() {
-                            draw_menu_entry(&mut region, entry, n, LAUNCHERS.get(n).map_or(&b""[..], |name| name.as_bytes()), theme, -area.x, -area.y);
+                    // The menu (K119), over the windows: in each row the
+                    // program the search found there (K233), all of them
+                    // in order when nothing is typed; the chosen row
+                    // outlined, a row that shows nothing left empty.
+                    if desktop.menu_open() {
+                        let found = search.results(&LAUNCHERS);
+                        let chosen = search.selected(found.len());
+                        for (n, entry) in desktop.menu() {
+                            if entry.clip(&area).is_empty() {
+                                continue;
+                            }
+                            match found.get(n) {
+                                Some(&program) => {
+                                    draw_menu_entry(&mut region, entry, n, LAUNCHERS[program].as_bytes(), theme, -area.x, -area.y);
+                                    if n == chosen {
+                                        let r = entry.offset(-area.x, -area.y);
+                                        for edge in [Rect::new(r.x, r.y, r.width, 2), Rect::new(r.x, r.y + r.height as i32 - 2, r.width, 2), Rect::new(r.x, r.y, 2, r.height), Rect::new(r.x + r.width as i32 - 2, r.y, 2, r.height)] {
+                                            region.fill(edge, theme.title_focused);
+                                        }
+                                    }
+                                }
+                                None => region.fill(entry.offset(-area.x, -area.y), theme.title_text),
+                            }
+                        }
+                        // The search line, where the menu's button is: what
+                        // was typed, or that typing searches.
+                        let button = desktop.menu_button();
+                        if !button.clip(&area).is_empty() {
+                            let b = button.offset(-area.x, -area.y);
+                            region.fill(b, theme.title_text);
+                            let query = search.query();
+                            let mut line = alloc::vec::Vec::with_capacity(8 + query.len() + 1);
+                            line.extend_from_slice(if query.is_empty() { b"Type to search" } else { b"Search: " });
+                            line.extend_from_slice(query);
+                            if !query.is_empty() {
+                                line.push(b'_');
+                            }
+                            let y = b.y + (b.height as i32 - 8 * TEXT_SCALE as i32) / 2;
+                            region.text(b.x + 8, y, &line, TEXT_SCALE, theme.title_focused);
                         }
                     }
                     // The notifications (K126), over everything, newest
@@ -2201,6 +2884,10 @@ impl Server {
                         // waits for the disk while it draws - a notice in
                         // Chinese or an Indian script shows boxes.
                         gui::widgets::text_line(&mut region, x, y, text, fits, theme.title_focused, glyphs, format);
+                    }
+                    if let Some((rect, label)) = drag_label.as_ref().filter(|(rect, _)| !rect.clip(&area).is_empty()) {
+                        draw_notice_box(&mut region, *rect, theme, -area.x, -area.y);
+                        region.text(rect.x + 8 - area.x, rect.y + 5 - area.y, label, TEXT_SCALE, theme.title_focused);
                     }
                 }
             }
@@ -2403,6 +3090,8 @@ fn main() -> i64 {
         format,
         contrast: false,
         light: false,
+        width,
+        wall: None,
     };
 
     // Where the terminal's window goes: worked out from the screen's
@@ -2430,6 +3119,13 @@ fn main() -> i64 {
         early_keys: [0; EARLY_KEYS],
         early_length: 0,
         clipboard: None,
+        pressed: None,
+        drag: None,
+        animations: Animations::default(),
+        animated_at: 0,
+        reduce_motion: false,
+        reduce_setting: None,
+        super_alone: false,
         copy_asked: None,
         damage: Damage::default(),
         key_times: KeyTimes::new(),
@@ -2450,7 +3146,9 @@ fn main() -> i64 {
         pointer_at: (width as i32 / 2, height as i32 / 2),
         settings: Vec::new(),
         hover: None,
+        search: gui::launcher::Search::new(),
         reader: false,
+        acceleration: Acceleration::DEFAULT,
         ime: None,
         ime_on: false,
         ime_target: None,
@@ -2461,9 +3159,16 @@ fn main() -> i64 {
     server.compose(server.desktop.screen());
     // A new screen, with no windows: the manager forgets those it knew.
     let screen = server.desktop.screen();
-    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8, desk: 0 });
+    // The display's own state, as the one before it left it (desktop-19).
+    let session = server.restore_session();
+    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8, desk: server.desktop.desk() });
     // The windows the display before this one kept (K204).
     server.restore_windows();
+    server.restore_wallpaper();
+    // Reduce motion as kept (K231): asked of settingsd, the answer taken
+    // in the loop. Startup handle 10, the display's names (its service
+    // file's last grant).
+    server.ask_reduce_motion(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
     if layout.monitors().len() > 1 {
         print!("[display] {} monitors:", layout.monitors().len());
@@ -2490,8 +3195,12 @@ fn main() -> i64 {
         y: height as i32 / 2,
         buttons: 0,
         arrow: Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), screen_scale),
-        acceleration: Acceleration::default(),
+        acceleration: Acceleration::new(server.acceleration),
     };
+    // A kept session's zoom (desktop-19): the arrow is the mouse's.
+    if let Some(session) = session.filter(|session| session.zoom > 1) {
+        server.set_zoom(u32::from(session.zoom), &mut mouse);
+    }
 
     /// What each handle waited on is.
     #[derive(Clone, Copy)]
@@ -2502,9 +3211,10 @@ fn main() -> i64 {
         Link,
         Decisions,
         Pings,
+        Setting,
         Client(usize),
     }
-    const FIXED: usize = 6;
+    const FIXED: usize = 8;
     loop {
         // First, between batches, whoever asks if this loop is turning.
         if let Some(channel) = pings {
@@ -2530,6 +3240,11 @@ fn main() -> i64 {
         if let Some(channel) = pings {
             wait_on(channel, From::Pings);
         }
+        if let Some(watched) = &server.reduce_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::Setting);
+            }
+        }
         for (slot, client) in server.clients.iter().enumerate() {
             if let Some(client) = client {
                 wait_on(client.channel, From::Client(slot));
@@ -2553,6 +3268,10 @@ fn main() -> i64 {
         // And the clock's next minute, or a notification's end (K119,
         // K126).
         let due = server.next_due();
+        // While an animation runs, the next tick: a frame each, at most.
+        let due = if server.animations.is_empty() { due } else { due.min(taaj::ticks() + 1) };
+        // And settingsd looked for again, if it went.
+        let due = server.reduce_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let next = Some(next.map_or(due, |at| at.min(due)));
         // Until something comes - or a held key's next repeat (K116).
         match next {
@@ -2562,6 +3281,7 @@ fn main() -> i64 {
                 }
                 server.repeat(taaj::ticks());
                 server.tick(taaj::ticks());
+                server.setting_retry(taaj::ticks());
             }
             None => {
                 if taaj::object_wait(waited).is_err() {
@@ -2625,6 +3345,8 @@ fn main() -> i64 {
                 }
                 // A ping: answered at the top of the loop.
                 From::Pings => break,
+                // Reduce motion, as kept or as changed (K231).
+                From::Setting => server.setting_event(waited[ready]),
                 From::Client(slot) => {
                     if !server.request(slot) {
                         server.close(slot);
@@ -2645,7 +3367,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -2659,6 +3381,16 @@ fn main() -> i64 {
         server.send_hover();
         // Everything damaged, to the screen - the arrow off while that
         // is drawn, back on after.
+        // The animations' frame (K231), after the batch: what they draw
+        // at this moment, whatever moments were missed (`gui::animation`:
+        // skipped, never caught up) - and the input was all taken first.
+        let animated = (!server.animations.is_empty()).then(|| {
+            let now = taaj::monotonic_ns();
+            server.animated_at = now;
+            let Server { animations, desktop, damage, .. } = &mut server;
+            animations.advance(now, |id| desktop.window(id).filter(|window| !window.hidden()).map(|window| window.content), &mut |rect| damage.add(rect));
+            now
+        });
         let damage = core::mem::take(&mut server.damage);
         let drawn = mouse.arrow.shown().is_some();
         if !damage.is_empty() || batch.moved {
@@ -2676,6 +3408,21 @@ fn main() -> i64 {
         }
         // A virtio GPU's screen (K123): what was drawn, shown.
         server.screen.flush();
+        // What an animation's frame cost, from its time to the screen:
+        // logged when the last ends (the measure the frames are kept to).
+        if let Some(at) = animated {
+            server.animations.drawn(at, taaj::monotonic_ns().saturating_sub(at));
+            if server.animations.is_empty() {
+                let a = &server.animations;
+                println!(
+                    "[display] animations ended: {} frames, {} skipped, longest {} us, mean {} us",
+                    a.frames,
+                    a.skipped,
+                    a.longest / 1000,
+                    a.total / u64::from(a.frames.max(1)) / 1000
+                );
+            }
+        }
         // What this batch drew is on the screen: keys whose echo the
         // terminal drew have reached it.
         server.key_times.shown(core::mem::take(&mut server.terminal_drew));
@@ -2777,7 +3524,14 @@ impl Server {
         if let Some(report) = Report::from_message(message) {
             mouse.take(report, width, height);
             batch.moved = true;
+            let before = self.pointer_at;
             self.pointer_at = (mouse.x, mouse.y);
+            // The drag's label follows the pointer (K233).
+            if let Some(chars) = self.drag.as_ref().map(|drag| drag.label.len()).filter(|_| before != self.pointer_at) {
+                let (old, new) = (self.drag_rect(chars, before), self.drag_rect(chars, self.pointer_at));
+                self.damage.add(old);
+                self.damage.add(new);
+            }
             // The system's screen up (K125): the pointer is nobody's.
             if self.trusted.active() {
                 return;
@@ -2807,11 +3561,14 @@ impl Server {
             [abi::display::BENCH] => batch.bench = true,
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1),
+            [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), mouse),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
             [abi::display::ACCEL, level] if level <= abi::display::ACCEL_MAX => {
                 mouse.acceleration.set_level(level);
+                self.acceleration = level;
+                self.keep_session();
                 println!("[display] pointer acceleration {level}");
             }
             // The test of a window manager that crashes: passed on to it.

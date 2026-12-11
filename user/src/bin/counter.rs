@@ -237,6 +237,11 @@ fn main() -> i64 {
                 counter.reader = on;
                 log!("screen reader {}", if on { "on" } else { "off" });
             }
+            // A display started again (desktop-19): all of it drawn again.
+            Event::Redraw => {
+                counter.draw_all();
+                log!("asked to draw again");
+            }
             Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::InputMethod(_) => {}
         }
     }

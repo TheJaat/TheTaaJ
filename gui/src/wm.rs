@@ -133,6 +133,12 @@ pub enum Shortcut {
     /// ... with the window that has the focus carried along:
     /// Ctrl+Alt+Shift+Right or Left.
     CarryToDesk(i8),
+    /// The window with the focus snapped (K233): Super+Left or Right, a
+    /// half; Super+Up, all the room below the panel.
+    Snap(crate::desktop::Snap),
+    /// Super+Down: a snapped or maximised window put back where it was;
+    /// any other, put away.
+    Unsnap,
 }
 
 /// How far an arrow moves a window, or changes its size (K127).
@@ -437,6 +443,26 @@ impl Manager {
                     decisions.push(Decision::Focus { id: to });
                 }
             }
+            // Not while a window is moved or resized by keys: that mode
+            // has the window, and puts it back on Escape.
+            Shortcut::Snap(snap) => {
+                let Some(id) = focus.filter(|_| self.keys.is_none()) else { return };
+                let response = self.desktop.snap(id, snap);
+                if let Some((id, x, y)) = response.moved {
+                    decisions.push(Decision::Place { id, x, y });
+                }
+                if let Some((id, width, height)) = response.resize {
+                    decisions.push(Decision::Resize { id, width, height });
+                }
+            }
+            Shortcut::Unsnap => {
+                let Some(id) = focus.filter(|_| self.keys.is_none()) else { return };
+                if self.desktop.window(id).is_some_and(|window| window.maximised.is_some()) {
+                    self.maximise(id, decisions);
+                } else {
+                    self.shortcut(Shortcut::Minimise, decisions);
+                }
+            }
             Shortcut::EndKeys(done) => {
                 let Some(mode) = self.keys.take() else { return };
                 decisions.push(Decision::KeyMode { on: false });
@@ -556,6 +582,8 @@ impl Report {
                     // The step, -1 or 1, as 0 or 2.
                     Shortcut::Desk(step) => (12, (step.signum() + 1) as u8),
                     Shortcut::CarryToDesk(step) => (13, (step.signum() + 1) as u8),
+                    Shortcut::Snap(snap) => (14, snap.index()),
+                    Shortcut::Unsnap => (15, 0),
                 };
                 writer.byte(SHORTCUT).byte(kind).byte(n)
             }
@@ -603,6 +631,8 @@ impl Report {
                     (11, n @ 0..=1) => Shortcut::EndKeys(n == 1),
                     (12, n @ (0 | 2)) => Shortcut::Desk(n as i8 - 1),
                     (13, n @ (0 | 2)) => Shortcut::CarryToDesk(n as i8 - 1),
+                    (14, n) => Shortcut::Snap(crate::desktop::Snap::from_index(n)?),
+                    (15, 0) => Shortcut::Unsnap,
                     _ => return None,
                 })
             }
@@ -708,6 +738,9 @@ mod tests {
             Report::Shortcut(Shortcut::Desk(1)),
             Report::Shortcut(Shortcut::Desk(-1)),
             Report::Shortcut(Shortcut::CarryToDesk(-1)),
+            Report::Shortcut(Shortcut::Snap(crate::desktop::Snap::Left)),
+            Report::Shortcut(Shortcut::Snap(crate::desktop::Snap::Full)),
+            Report::Shortcut(Shortcut::Unsnap),
             Report::Existing { id: 6, width: 100, height: 50, closable: true, x: 0, y: 48, minimised: false, desk: 3 },
             Report::Reset { width: 800, height: 600, cascaded: 2, menu: 1, desk: 2 },
             Report::Shortcut(Shortcut::Maximise),
@@ -965,9 +998,39 @@ mod tests {
     }
 
     #[test]
+    fn super_and_the_arrows_snap_maximise_and_put_back() {
+        use crate::desktop::Snap;
+        let mut manager = terminal_and_counter();
+        let before = *manager.desktop().window(2).unwrap();
+        // Super+Left: counter (the focus) on the left half.
+        let (x, y, width, height) = manager.desktop().snap_place(Snap::Left);
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Snap(Snap::Left))), vec![Decision::Place { id: 2, x, y }, Decision::Resize { id: 2, width, height }]);
+        manager.report(Report::Sized { id: 2, width, height });
+        // Super+Up: all the room below the panel, the screen's width.
+        let (x, y, width, height) = manager.desktop().snap_place(Snap::Full);
+        assert_eq!((x, y, width, height), (0, 48, 1022, 696));
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Snap(Snap::Full))), vec![Decision::Place { id: 2, x, y }, Decision::Resize { id: 2, width, height }]);
+        manager.report(Report::Sized { id: 2, width, height });
+        // Super+Down: back where it was before the first snap, its size.
+        let frame = before.frame();
+        assert_eq!(
+            manager.report(Report::Shortcut(Shortcut::Unsnap)),
+            vec![Decision::Place { id: 2, x: frame.x, y: frame.y }, Decision::Resize { id: 2, width: before.content.width, height: before.content.height }]
+        );
+        manager.report(Report::Sized { id: 2, width: before.content.width, height: before.content.height });
+        // Super+Down again, not snapped: put away, the focus to the terminal.
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Unsnap)), vec![Decision::Minimise { id: 2 }, Decision::Focus { id: 1 }]);
+        // Not while moving by keys.
+        manager.report(Report::Shortcut(Shortcut::KeyMove));
+        assert!(manager.report(Report::Shortcut(Shortcut::Snap(Snap::Right))).is_empty());
+    }
+
+    #[test]
     fn broken_shortcuts_and_menus_are_refused() {
         assert_eq!(Report::decode(&[SHORTCUT, 99, 0]), None);
         assert_eq!(Report::decode(&[SHORTCUT, 1, 4]), None, "Cycle takes no number");
+        assert_eq!(Report::decode(&[SHORTCUT, 14, 7]), None, "no seventh snap");
+        assert_eq!(Report::decode(&[SHORTCUT, 15, 1]), None, "Unsnap takes no number");
         assert_eq!(Decision::decode(&[MENU, 2]), None);
     }
 

@@ -17,6 +17,11 @@ grant wm.decisions.rx receive
 # pixels - to take back when it is started again.
 grant crashes read write
 grant hold send receive
+# Its names, last (startup handle 10): settingsd's "settings.change",
+# where reduce motion is kept (K231, `desktop.reduce-motion`) - read and
+# watched as the display starts, written when the user changes it.
+grant names send
+uses settings.change
 serves display screen send delegable
 serves windows windows.out send
 watch display.ping.tx ping 200

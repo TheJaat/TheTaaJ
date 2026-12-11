@@ -19,6 +19,9 @@
 #define WINDOW_OP_COMMIT 10
 #define WINDOW_OP_CARET 11
 #define WINDOW_OP_MOTION 12
+#define WINDOW_OP_WALLPAPER 13
+#define WINDOW_OP_DRAG 14
+#define WINDOW_OP_OPACITY 15
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -173,6 +176,41 @@ static inline size_t window_motion_encode(unsigned char *out, size_t room, uint8
     return at;
 }
 
+/* Program to server: the desktop's picture (K231), width x height pixels in the screen's pixel format in the memory object (at least width x height x 4 bytes), stretched to cover the desk below the panel's band; 0 x 0: none, the theme's own background again (the memory object then any). Each 0 to SIZE_MAX, both 0 or neither. Handles: memory. Its length, or 0 if it does not fit. */
+static inline size_t window_wallpaper_encode(unsigned char *out, size_t room, uint32_t width, uint32_t height)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 13))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, width))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, height))
+        return 0;
+    return at;
+}
+
+/* Program to server, while the user's press in its window is held: a drag (K233) of `length` bytes of text (1 to CLIPBOARD_MAX) in the memory object. Let go over another window's content, that window is sent the text as a Paste; let go elsewhere, or Escape, and nothing is dropped. Handles: memory. Its length, or 0 if it does not fit. */
+static inline size_t window_drag_encode(unsigned char *out, size_t room, uint32_t length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 14))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, length))
+        return 0;
+    return at;
+}
+
+/* Program to server: how opaque the window's content is (K231), 255 solid (as every window starts); less, what is behind shows through. The server takes the nearest step of 8 below 255, never below 135; the title bar and border stay solid. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_opacity_encode(unsigned char *out, size_t room, uint8_t opacity)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 15))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, opacity))
+        return 0;
+    return at;
+}
+
 /* Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes. Handles: channel, memory. Its length, or 0 if it does not fit. */
 static inline size_t window_open_encode(unsigned char *out, size_t room, uint8_t kind, uint16_t width, uint16_t height, const void *title, size_t title_length)
 {
@@ -279,7 +317,7 @@ static inline size_t window_close_encode(unsigned char *out, size_t room, uint8_
     return at;
 }
 
-/* Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT). Handles: none. Its length, or 0 if it does not fit. */
+/* Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT, 8 SUPER). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t window_key_code_encode(unsigned char *out, size_t room, uint8_t kind, uint16_t code, uint8_t down, uint8_t modifiers)
 {
     size_t at = 0;

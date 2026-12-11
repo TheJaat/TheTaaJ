@@ -218,6 +218,15 @@ The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by si
 | 0 | (what it is) | u8 = 23 |
 | 1 | count | u8 |
 
+## ReduceMotion (request 24)
+
+Reduce motion (K231): 1 the windows' animations off, 0 on again. High contrast turns them off too.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 24 |
+| 1 | on | u8 |
+
 ## Directory (request 25)
 
 To the terminal, from its shell (term-18): the shell's directory, told at a prompt when it changed - absolute, at most 240 bytes, UTF-8 with no control character (abi::stream::directory_of); empty when the shell's cannot be told, and the terminal forgets the one it had. The terminal keeps each pane's for the next start. (24 is desktop-18's ReduceMotion.)

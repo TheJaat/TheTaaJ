@@ -162,6 +162,8 @@ const READER: u8 = 15;
 const SPEAK: u8 = 16;
 const LIGHT: u8 = 17;
 const INPUT_METHOD_ON: u8 = 18;
+// 19 is SPEAK_AFTER (reader-queue-1, not merged yet): not reused.
+const REDRAW: u8 = 20;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -170,6 +172,9 @@ pub const CLIPBOARD_MAX: u32 = 64 * 1024;
 pub const SHIFT: u8 = 1;
 pub const CONTROL: u8 = 2;
 pub const ALT: u8 = 4;
+/// Either Super (Windows) key (K233): the display's own with the arrows,
+/// and alone it opens the panel's menu; passed on held with other keys.
+pub const SUPER: u8 = 8;
 
 /// What the server tells a program about its window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -244,6 +249,16 @@ pub enum Event<'a> {
     /// it was turned on (Ctrl+Space) - the keys meant for the window
     /// with the focus come to it now - or off.
     InputMethod(bool),
+    /// Draw the whole window again and send its damage (K204's rest,
+    /// desktop-19): a display started again after a crash showed the
+    /// window from what it kept, which is only right until the program
+    /// draws next - its pixels may have been half drawn when the old
+    /// display ended. Sent to every window it took back from its hold,
+    /// after any `Contrast`, `Light` or `Reader` it is to be told. A
+    /// program that does not know it shows what it kept until it draws
+    /// next, as before. Window event 20 (19 is `SpeakAfter`'s, on
+    /// reader-queue-1).
+    Redraw,
     /// To the terminal only (K127): text for the screen reader's voice,
     /// at most SAY_MAX bytes - empty to stop what is being said. The
     /// terminal has the voice (`taaj::speaker`), as it has the shell:
@@ -330,6 +345,7 @@ impl<'a> Event<'a> {
                 writer.byte(INPUT_METHOD_ON)?;
                 writer.byte(u8::from(on))?;
             }
+            Event::Redraw => writer.byte(REDRAW)?,
             Event::Speak(text) => {
                 if text.len() > SAY_MAX {
                     return None;
@@ -376,6 +392,7 @@ impl<'a> Event<'a> {
             (READER, 1) if rest[0] <= 1 => Some(Event::Reader(rest[0] == 1)),
             (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
             (INPUT_METHOD_ON, 1) if rest[0] <= 1 => Some(Event::InputMethod(rest[0] == 1)),
+            (REDRAW, 0) => Some(Event::Redraw),
             (SPEAK, 0..=SAY_MAX) => Some(Event::Speak(rest)),
             (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             (RESIZE, 8) => Some(Event::Resize {
@@ -400,6 +417,9 @@ const INPUT_METHOD: u8 = 9;
 const COMMIT: u8 = 10;
 const CARET: u8 = 11;
 const MOTION: u8 = 12;
+const WALLPAPER: u8 = 13;
+const DRAG: u8 = 14;
+const OPACITY: u8 = 15;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -467,6 +487,29 @@ pub enum Request<'a> {
     /// for xterm's any-motion mode (1003), a drawing program's hover.
     /// The moves are sent at most one a frame: the last.
     Motion(bool),
+    /// The desktop's picture (K231): `width` x `height` pixels in the
+    /// screen's format, in the memory object sent with it, stretched by
+    /// the server to cover the desk under the panel's band. 0 x 0: none,
+    /// the theme's background again. Each side 1 to SIZE_MAX, or both 0.
+    Wallpaper { width: u32, height: u32 },
+    /// A drag (K233): `length` bytes of text, 1 to CLIPBOARD_MAX, in the
+    /// memory object sent with it - taken only while the user's press in
+    /// this window is held. Let go over another window's content, that
+    /// window gets the text as `Event::Paste`.
+    Drag(u32),
+    /// How opaque the window's content is to be (K231): 255 solid, as
+    /// every window starts; less, the windows and desk behind show
+    /// through. The server takes the nearest of its steps
+    /// (`desktop::opacity`), never below a little over half; the title
+    /// bar and border stay solid. Any value is a request - none is
+    /// refused.
+    Opacity(u8),
+}
+
+/// A wallpaper's sides as `Request::Wallpaper` takes them: both 0 (none),
+/// or both 1 to SIZE_MAX.
+fn wallpaper_sides(width: u32, height: u32) -> bool {
+    (width, height) == (0, 0) || ((1..=SIZE_MAX).contains(&width) && (1..=SIZE_MAX).contains(&height))
 }
 
 impl<'a> Request<'a> {
@@ -540,6 +583,25 @@ impl<'a> Request<'a> {
                 writer.byte(MOTION)?;
                 writer.byte(u8::from(on))?;
             }
+            Request::Wallpaper { width, height } => {
+                if !wallpaper_sides(width, height) {
+                    return None;
+                }
+                writer.byte(WALLPAPER)?;
+                writer.bytes(&width.to_le_bytes())?;
+                writer.bytes(&height.to_le_bytes())?;
+            }
+            Request::Drag(length) => {
+                if !(1..=CLIPBOARD_MAX).contains(&length) {
+                    return None;
+                }
+                writer.byte(DRAG)?;
+                writer.bytes(&length.to_le_bytes())?;
+            }
+            Request::Opacity(opacity) => {
+                writer.byte(OPACITY)?;
+                writer.byte(opacity)?;
+            }
         }
         Some(writer.length)
     }
@@ -569,6 +631,16 @@ impl<'a> Request<'a> {
                 Some(Request::Caret { x: field(0), y: field(1), height: field(2) })
             }
             (MOTION, 1) if rest[0] <= 1 => Some(Request::Motion(rest[0] == 1)),
+            (WALLPAPER, 8) => {
+                let width = u32::from_le_bytes(rest[0..4].try_into().ok()?);
+                let height = u32::from_le_bytes(rest[4..8].try_into().ok()?);
+                wallpaper_sides(width, height).then_some(Request::Wallpaper { width, height })
+            }
+            (DRAG, 4) => {
+                let length = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                (1..=CLIPBOARD_MAX).contains(&length).then_some(Request::Drag(length))
+            }
+            (OPACITY, 1) => Some(Request::Opacity(rest[0])),
             _ => None,
         }
     }
@@ -692,17 +764,18 @@ mod tests {
             Event::Light(false),
             Event::InputMethod(true),
             Event::InputMethod(false),
+            Event::Redraw,
         ];
         let mut out = [0u8; 64];
         for event in events {
             let n = event.encode(&mut out).unwrap();
             assert_eq!(Event::decode(&out[..n]), Some(event), "{event:?}");
         }
-        // Too small a buffer: None, not a panic. Only CLOSE, COPY and CUT
-        // fit in one byte.
+        // Too small a buffer: None, not a panic. Only CLOSE, COPY, CUT
+        // and REDRAW fit in one byte.
         for event in events {
             let fits = event.encode(&mut out[..1]).is_some();
-            assert_eq!(fits, matches!(event, Event::Close | Event::Copy | Event::Cut), "{event:?}");
+            assert_eq!(fits, matches!(event, Event::Close | Event::Copy | Event::Cut | Event::Redraw), "{event:?}");
         }
     }
 
@@ -723,6 +796,7 @@ mod tests {
             b"\x0e\x02",                         // contrast neither on nor off
             b"\x0e",                             // CONTRAST cut short
             b"\x0b",                             // no such event
+            b"\x14\x00",                         // REDRAW with something after it
         ] {
             assert_eq!(Event::decode(bytes), None, "{bytes:?}");
         }
@@ -731,13 +805,28 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false)] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
         // Motion is 0 or 1, nothing else.
         assert_eq!(Request::decode(&[MOTION, 2]), None);
         assert_eq!(Request::decode(&[MOTION]), None);
+        // A wallpaper is both sides or neither, each at most SIZE_MAX.
+        assert_eq!(Request::Wallpaper { width: 0, height: 10 }.encode(&mut out), None);
+        assert_eq!(Request::Wallpaper { width: SIZE_MAX + 1, height: 10 }.encode(&mut out), None);
+        let mut bytes = [WALLPAPER, 0, 0, 0, 0, 5, 0, 0, 0];
+        assert_eq!(Request::decode(&bytes), None);
+        bytes[1] = 7;
+        assert_eq!(Request::decode(&bytes), Some(Request::Wallpaper { width: 7, height: 5 }));
+        // A drag carries 1 to CLIPBOARD_MAX bytes.
+        assert_eq!(Request::Drag(0).encode(&mut out), None);
+        assert_eq!(Request::Drag(CLIPBOARD_MAX + 1).encode(&mut out), None);
+        assert_eq!(Request::decode(&[DRAG, 0, 0, 0, 0]), None);
+        assert_eq!(Request::decode(&[DRAG, 9, 0, 0]), None);
+        // An opacity is one byte.
+        assert_eq!(Request::decode(&[OPACITY]), None);
+        assert_eq!(Request::decode(&[OPACITY, 1, 2]), None);
         assert_eq!(Request::Damage(Rect::new(-1, 0, 5, 5)).encode(&mut out), None);
         assert_eq!(Request::Damage(Rect::new(0, 0, SIZE_MAX + 1, 5)).encode(&mut out), None);
         assert_eq!(Request::Damage(Rect::new(0, 0, u32::MAX, 5)).encode(&mut out), None);
