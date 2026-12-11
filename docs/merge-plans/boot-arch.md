@@ -26,6 +26,7 @@ The lane has three chains and two single branches:
 | `crash-words-1` | carried by `crash-rec-1` (line 3) | TheJat-WSL's K224 half | Nothing more |
 | `sched-24`, `sched-25` (with `k79-a64-its-1`) | meet lines 4 to 7: the arch exports and the hotplug calls | Track A, Track C | **Not mechanical: W.** RISC-V and LoongArch need the hotplug hooks (below). Checked: all four kernels and the host tests |
 | `sched-20` (with `sched-17`, `-18`) | meets line 4: `abi::init`'s `GROUP` (0x08) against Track D's `STOPPED` (0x08) | Track A | **X: waits for Track A.** On the coordinator's word, Track A moves `GROUP` into `Run.flags` on its next turn and `STOPPED` stays 0x08. Until then the two flags clash, and the trial stopped there. The rest is terminal-shell.md's L |
+| `k45-kernel-1`, `k45-shell-1` | meet lines 4 (built on `debug-kernel-2-j57`) and 6 | Track A (kernel), Track B (shell) | Mechanical in the kernel; TheTaaJ's `DISK_PROGRAMS` line. RISC-V's own test: a ready patch (below, "K45's job control") |
 | `shlib-*` (Track A's spawn stack) | none of these | Track A | Not tried: no file in common beyond rows that git did not merge itself |
 
 ## The order
@@ -160,6 +161,66 @@ Lines 6 and 7 have never been booted, and nor have `rv-iommu-1` onward or `arch-
 - **Track F's desktop branches carried by `hardfloat-1`:** Track F's plan orders them. Line 5 needs only that they are on `main`, or come with it.
 - **`k79-a64-its-1`, `sched-24`, `sched-25`:** Track A's plan (`sched.md`) and Track C's. W is what this lane needs once they are in.
 - **The resolutions marked "not textual"** (S's three, T's): on `boot-arch-join` (2026-12-11, approved by the coordinator). That branch is lines 1 to 7 merged with P to T and the fixes written in, built for all four CPUs and host-tested. The night can merge it in place of lines 1 to 7, as one line: the merge then is mechanical. W's hooks are below, as a ready patch: they cannot be on that branch (next paragraph).
+
+### K45's job control (`k45-kernel-1`, `k45-shell-1`) on RISC-V and LoongArch
+
+Tried on `boot-arch-join` (TheKernel 1160a05) with `k45-shell-1` (85e067a21, which brings `k45-kernel-1` and `k45-prep-1`), in a throwaway tree.
+
+- **Kernel: no conflict, nothing to add.** `k45-kernel-1` changes no arch file. A thread is held in `signals::on_return`: after the debugger's checkpoint, and again after `deliver_pending` takes a stop signal's default. RISC-V's `trap` already calls `on_return` at every interrupt from a program (the timer's tick: one computing is held there) and after a fault, breakpoint or `sigreturn`. Its system call returns through `deliver_pending` only, as the PC's `syscall` and AArch64's `svc` do: a stop is held there at the next tick or trap, the same on all three. The keeper is started with `spawn_system` by the shared `start_init`, which RISC-V's boot calls, so init's `SPAWN_SYSTEM` is allowed there too.
+- **LoongArch:** nothing. Step 1 runs no programs (`program!` is empty, no init).
+- **TheTaaJ:**
+  - `Makefile`'s `DISK_PROGRAMS` line: `sysinfo-1`'s build stamps above it, and `jobcheck` added to it (one line; take the union).
+  - Rows: keep both.
+- **Checked:**
+  - `cargo check --release` of all four kernels: no errors, no warnings.
+  - Kernel library host tests: 461.
+  - `user` for RISC-V with the Makefile's list, which has `jobcheck`, `init`, `shell` and `keeper`; `libc` for RISC-V; `lineedit`'s tests (27).
+- **The night's RISC-V test, a ready patch.** `riscv64-disk-test`'s shell boot runs `jobcheck`. It cannot go on a branch before K45 is merged: without `jobcheck` on the disk, the shell says it has no such program. Apply it to TheKernel with K45, on top of line 6 (or `boot-arch-join`):
+
+```diff
+diff --git a/kernel64/scripts/riscv64-disk-test.sh b/kernel64/scripts/riscv64-disk-test.sh
+index 6efd8eb..4d1985c 100755
+--- a/kernel64/scripts/riscv64-disk-test.sh
++++ b/kernel64/scripts/riscv64-disk-test.sh
+@@ -6,7 +6,8 @@
+ #
+ #   shell   init and the shell on the serial port, the disk attached:
+ #           `primes 50` - a program from the disk - and `cat welcome`,
+-#           a file the host put there, must answer.
++#           a file the host put there, must answer; then `jobcheck`
++#           (K45's job control).
+ #   screen  the same disk with ramfb, a virtio keyboard and tablet: the
+ #           display comes up with its fonts, the terminal a window.
+ #
+@@ -49,6 +50,15 @@ shell_boot() {
+         sleep 1
+         waited=$((waited + 1))
+     done
++    # Job control (K45) on RISC-V: jobcheck stops and continues a program
++    # (SIGSTOP, SIGTSTP, SIGCONT, a kill of a stopped one) - held at the
++    # trap's way back, on the timer's interrupt for one computing.
++    printf 'with programs jobcheck\r' >&3
++    waited=0
++    until grep -aq "^jobcheck: \(all passed\|FAILED\)" "$log" 2>/dev/null || [ $waited -ge 60 ]; do
++        sleep 1
++        waited=$((waited + 1))
++    done
+     exec 3>&-
+     kill $qemu 2>/dev/null || true
+     wait $qemu 2>/dev/null || true
+@@ -58,7 +68,10 @@ shell_boot() {
+         "[init] started primes for the shell, from a file" \
+         "primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47" \
+         "primes exited with code 0" \
+-        "Hello from the host"; do
++        "Hello from the host" \
++        "jobcheck: all passed" \
++        ": stopped by SIGSTOP (K45)" \
++        ": continued (K45)"; do
+         grep -qF "$want" "$log.text" || { echo "riscv64-disk-test: shell: missing: $want - see $log"; failed=1; return; }
+     done
+     bad_lines shell || return
+```
 
 ### W's hooks for RISC-V and LoongArch, ready to apply with `sched-25`
 
