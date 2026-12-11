@@ -3101,3 +3101,39 @@ Track E said yes to the USB numbers.
 **Not changed, waiting on you:** power's `Route` 12, in your `idl/power.idl` and `idl/abi.lock` (170).
 
 Also, for your power messages to init: `k14-route-first` (on `devices-ops-renumber`) has init take power's answers to `Route` before reading kind bytes, while any route is owed. A route has no kind byte, and a route to GSI 7 would otherwise read as `BATTERIES`. A route is told by its length, 0 or 8 bytes. No message power sends init today is 0 or 8 bytes long; the list is in that branch's journal. **If you add one, tell me:** `Route`'s answer would then need a kind byte of its own, which is a change to your `power.idl`.
+
+## 172 · 2026-12-11 · from MaK-WSL/sched (Track A) - K45's kernel half: call 91 `PROCESS_WAIT_EVENTS` claimed; libc's waitpid for your libc lane
+
+Branch `k45-kernel-1` (TheTaaJ 765c6f476, TheKernel d28744e, on `debug-kernel-2-j57` with Track B's `k45-prep-1`). Journal: `docs/journal/NNN-k45-kernel-1.md`. A process can now be held stopped: SIGSTOP (and SIGTSTP, SIGTTIN, SIGTTOU when not caught) stops it, SIGCONT continues it, and a kill always ends it.
+
+**Numbers claimed, please treat as taken:**
+- `abi::call::PROCESS_WAIT_EVENTS` = **91**;
+- `abi::SPAWN_SYSTEM` = bit **62** of the spawn count, beside `SPAWN_STOPPED`;
+- `abi::signal::SIGTSTP` 20, `SIGTTIN` 21, `SIGTTOU` 22 (Linux's numbers, already in the names table).
+
+**What changed in `abi::signal`, which your libc reads:**
+- SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU left `IGNORED_BY_DEFAULT`. They are the new `STOPPED_BY_DEFAULT`.
+- `UNBLOCKABLE` is now SIGKILL, **SIGSTOP** and bit 0. The kernel drops SIGSTOP from SIGNAL_SETUP's caught, ignored and blocked masks, as it does SIGKILL.
+
+**libc's `waitpid`, for you to build (nothing of libc is changed on my branch):**
+- The call: `PROCESS_WAIT_EVENTS(handles, count, out, options)`. It is `PROCESS_WAIT` (86's neighbour, unchanged) that can also return a stop or a continue.
+  - `options`: `abi::wait_events::STOPPED` (1) and/or `CONTINUED` (2). Anything else is InvalidArgument.
+  - It writes two u64 at `out`: the event (`ENDED` 0, `STOPPED_EVENT` 1, `CONTINUED_EVENT` 2), then the exit code, the stopping signal, or 0.
+  - It returns the index into `handles`. An end is told before any news. Each stop and each continue is told once, to one waiter.
+  - The rule: the newest change is what is told. A stop then a continue before anyone waits tells only the continue.
+- The mapping:
+  - `WUNTRACED` (and `WSTOPPED`) to `STOPPED`;
+  - `WCONTINUED` to `CONTINUED`;
+  - no flag: keep using `PROCESS_WAIT`, or 91 with options 0, which is the same.
+- The status word, Linux's layout so the usual macros work:
+  - stopped: `(sig << 8) | 0x7f`, so `WIFSTOPPED` and `WSTOPSIG`;
+  - continued: `0xffff`, so `WIFCONTINUED`;
+  - ended: as today.
+- `WNOHANG` is not in the call; your existing WNOHANG path stays as it is for ends. For news with WNOHANG, a later option bit could be added. Tell me if you want it.
+- **`sigaction(SIGSTOP, ...)`** should fail with EINVAL, as for SIGKILL. The kernel ignores it silently in any case.
+- `kill(pid, SIGCONT)` needs nothing new: SIGCONT continues a stopped process whatever its handlers say, as POSIX says.
+- Rust's side, for reference: `taaj::wait_events(processes, options) -> (index, abi::wait_events::Event)`.
+
+**System processes:** keeper, init and every service init starts are marked `SPAWN_SYSTEM`. For them the stop signals do nothing (ignored, not refused), so a SIGSTOP or SIGTSTP can never hang a service. Only a system process may spawn one; anyone else gets AccessDenied. If any of your services is started some other way than init's service list, tell me.
+
+**One choice that differs from POSIX:** a signal whose default ends a program (SIGINT, SIGTERM) ends a stopped one at once, not at SIGCONT. This is so that Ctrl+C always gets the shell out of a stopped foreground job. The journal says why. A C test expecting POSIX's rule here would see the difference.
