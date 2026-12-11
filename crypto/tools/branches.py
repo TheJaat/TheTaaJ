@@ -58,6 +58,9 @@ FUNCTIONS = {
     "p256 map_to_curve": "12map_to_curve",
     "p256 ecdh": "p2564ecdh",
     "p256 shared_x": "8shared_x",
+    "p256 keypair": "7keypair",
+    "p256 public_of": "9public_of",
+    "p256 EcPoint::from_sec1": "9from_sec1",
     "p256 Scalar::from_bytes_checked": "18from_bytes_checked",
 }
 
