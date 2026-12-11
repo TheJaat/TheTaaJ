@@ -36,6 +36,11 @@
 #define FILES_OP_ATTR_READ 27
 #define FILES_OP_ATTR_WRITE 28
 #define FILES_OP_ATTR_REMOVE 29
+#define FILES_OP_QUERY 30
+#define FILES_OP_INDEXES 31
+#define FILES_OP_MKINDEX 32
+#define FILES_OP_RMINDEX 33
+#define FILES_OP_LIVE 34
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -483,7 +488,82 @@ static inline size_t files_attr_remove_encode(unsigned char *out, size_t room, c
     return at;
 }
 
-/* What most requests are answered: a Status (0 Ok ... 20 NotSupported), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
+/* The files under the directory `name` that match the query in `data` (J112: `MAIL:from == "alice" && rating > 3`): an Answer of their paths from that directory, each a text16, from the `number`th match on, as many as fit - none when there are no more. Answered from the volume's indexes: BadQuery if it is not a query, NotIndexed if no index can answer it, NotSupported where the store keeps none. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_query_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 30))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The attributes indexed on the volume `name` is on: an Answer of, for each, a text8 name and the type the index holds (u32). Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_indexes_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 31))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The attribute named in `data` indexed, of type `number`, on the volume `name` is on. Exists if it is already; BadName for name, size and modified, which a query takes for a file's own. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_mkindex_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 32))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The index of the attribute named in `data` dropped; NoAttribute if there is none. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_rmindex_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 33))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A live query (J113): the files under the directory `name` that match the query in `data`, told on `events` - ENTERED (6) and the path from the directory for each, then CURRENT (8) - and after each commit that changes the answer, ENTERED and LEFT (7); ENDED (9) when it cannot be answered any more. Refused as Query is; Busy when the service keeps as many as it may. A Status alone. Handles: answer, events. Its length, or 0 if it does not fit. */
+static inline size_t files_live_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 34))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* What most requests are answered: a Status (0 Ok ... 22 NotIndexed), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t files_answer_encode(unsigned char *out, size_t room, uint8_t status, const void *payload, size_t payload_length)
 {
     size_t at = 0;

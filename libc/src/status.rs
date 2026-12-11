@@ -385,8 +385,8 @@ pub extern "C" fn umask(_mask: c_uint) -> c_uint {
 // ---- directories ----
 
 // readdir's kinds (dirent.h).
-const DT_DIR: u8 = 4;
-const DT_REG: u8 = 8;
+pub(crate) const DT_DIR: u8 = 4;
+pub(crate) const DT_REG: u8 = 8;
 const DT_LNK: u8 = 10;
 
 /// dirent.h's `struct dirent`.
@@ -395,21 +395,40 @@ pub struct Dirent {
     d_ino: u64,
     d_off: i64,
     d_reclen: u16,
-    d_type: u8,
-    d_name: [c_char; 256],
+    pub(crate) d_type: u8,
+    pub(crate) d_name: [c_char; 256],
 }
 
 /// dirent.h's `DIR`: the directory's names, read all at once when it is
 /// opened (the file service lists a directory in one request), and
 /// where readdir has got to.
 pub struct Dir {
-    path: String,
+    pub(crate) path: String,
     /// The descriptor it reads (fdopendir), or dirfd made for it; -1
     /// for none. closedir closes it.
     fd: c_int,
-    entries: Vec<(String, u8)>,
-    next: usize,
-    entry: Dirent,
+    pub(crate) entries: Vec<(String, u8)>,
+    pub(crate) next: usize,
+    pub(crate) entry: Dirent,
+    /// A live query's (fs_query.h, J113): its changes, after the names
+    /// it found first. Closed with the DIR.
+    pub(crate) live: Option<taaj::files::LiveQuery>,
+}
+
+impl Dir {
+    /// A DIR of `entries` (name and DT_ kind) read as if from the
+    /// directory at `path` (from the root): fs_query.h's and fs_index.h's
+    /// lists, which readdir reads too.
+    pub(crate) fn listing(path: String, entries: Vec<(String, u8)>, live: Option<taaj::files::LiveQuery>) -> *mut Dir {
+        Box::into_raw(Box::new(Dir {
+            path,
+            fd: -1,
+            entries,
+            next: 0,
+            entry: Dirent { d_ino: 0, d_off: 0, d_reclen: 0, d_type: 0, d_name: [0; 256] },
+            live,
+        }))
+    }
 }
 
 /// `opendir(path)`: a directory to read the names of with readdir, or
@@ -447,13 +466,7 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
         Ok((format!("/{}", files.resolve(name)), entries))
     });
     match listed {
-        Ok((path, entries)) => Box::into_raw(Box::new(Dir {
-            path,
-            fd: -1,
-            entries,
-            next: 0,
-            entry: Dirent { d_ino: 0, d_off: 0, d_reclen: 0, d_type: 0, d_name: [0; 256] },
-        })),
+        Ok((path, entries)) => Dir::listing(path, entries, None),
         Err(code) => fail_null(code),
     }
 }
@@ -733,7 +746,7 @@ pub unsafe extern "C" fn utimes(path: *const c_char, times: *const core::ffi::c_
     unsafe { utimensat(AT_FDCWD, path, both.as_ptr(), 0) }
 }
 
-fn fail_null<T>(code: c_int) -> *mut T {
+pub(crate) fn fail_null<T>(code: c_int) -> *mut T {
     errno.store(code, core::sync::atomic::Ordering::Relaxed);
     ptr::null_mut()
 }

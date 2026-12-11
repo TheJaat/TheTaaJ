@@ -32,6 +32,7 @@ extern crate alloc;
 pub mod dev;
 pub mod disk;
 pub mod fat;
+pub mod live;
 pub mod mapcache;
 pub mod nodes;
 pub mod packages;
@@ -268,6 +269,60 @@ pub mod protocol {
     pub const ATTR_REMOVE: u8 = 29;
     /// The longest attribute name, as TaajFS's.
     pub const ATTR_NAME_MAX: usize = 255;
+    /// The files under the directory the path names that match a query
+    /// (J112): the data is its text (`MAIL:from == "alice" && rating >
+    /// 3`, as taajfs::query). Payload: from the `number`th match on, the
+    /// path of each from that directory (u16 LE length, then the bytes),
+    /// as many as fit; an empty payload means there are no more. Only
+    /// what the directory reaches is found. Answered from the volume's
+    /// indexes, never by walking the tree: BadQuery if the text is not a
+    /// query, NotIndexed if no index can answer it, NotSupported where
+    /// the store keeps none.
+    pub const QUERY: u8 = 30;
+    /// The attributes indexed on the volume the path is on. Payload: for
+    /// each, its name (u8 length, then the bytes) and the type the index
+    /// holds (u32 LE) - the layout of ATTRS without the sizes.
+    pub const INDEXES: u8 = 31;
+    /// Indexes an attribute on the volume the path is on: `number` is
+    /// its type, the data its name. Exists if it is indexed already;
+    /// BadName for `name`, `size` and `modified`, which a query takes
+    /// for a file's own; BadRequest for a type with no order (RAW).
+    pub const MKINDEX: u8 = 32;
+    /// Drops the index of the attribute the data names; NoAttribute if
+    /// there is none.
+    pub const RMINDEX: u8 = 33;
+
+    /// A live query (J113): QUERY's directory and text, with a channel
+    /// end for events, as WATCH's. The files that match are told at once
+    /// (event::ENTERED each, then CURRENT), and after each commit that
+    /// changes what it finds, the differences (ENTERED, LEFT); ENDED if
+    /// it cannot be answered any more. Refused as QUERY is; Busy when
+    /// the service keeps WATCHES_MAX of them. Closing the channel ends
+    /// it. A channel for reading may ask one.
+    pub const LIVE: u8 = 34;
+
+    /// The paths of a QUERY payload.
+    pub fn query_entries(payload: &[u8]) -> impl Iterator<Item = &str> {
+        let mut rest = payload;
+        core::iter::from_fn(move || {
+            let (length, tail) = rest.split_at_checked(2)?;
+            let (path, tail) = tail.split_at_checked(usize::from(u16::from_le_bytes(length.try_into().ok()?)))?;
+            rest = tail;
+            core::str::from_utf8(path).ok()
+        })
+    }
+
+    /// The indexes of an INDEXES payload: each one's attribute and type.
+    pub fn index_entries(payload: &[u8]) -> impl Iterator<Item = (&str, u32)> {
+        let mut rest = payload;
+        core::iter::from_fn(move || {
+            let (&length, tail) = rest.split_first()?;
+            let (name, tail) = tail.split_at_checked(usize::from(length))?;
+            let (kind, tail) = tail.split_at_checked(4)?;
+            rest = tail;
+            Some((core::str::from_utf8(name).ok()?, u32::from_le_bytes(kind.try_into().ok()?)))
+        })
+    }
 
     /// ATTR_WRITE's data: the name, then the value; its length, or None
     /// if the name is empty or too long, or it does not fit `out`.
@@ -405,6 +460,17 @@ pub mod protocol {
         /// Events were lost: the channel was full. What is watched may
         /// have changed in any way since the last event read.
         pub const OVERFLOWED: u8 = 5;
+        /// A live query's (J113): a file, its path from the directory,
+        /// that matches now and did not.
+        pub const ENTERED: u8 = 6;
+        /// A live query's: a file that matched and does not, or is gone.
+        pub const LEFT: u8 = 7;
+        /// A live query's: every file that matched when it was asked has
+        /// been told (ENTERED); what comes after is change.
+        pub const CURRENT: u8 = 8;
+        /// A live query's: it cannot be answered any more - its
+        /// directory gone, its index dropped - and has ended.
+        pub const ENDED: u8 = 9;
     }
 
     /// The longest STALL: 30 seconds of 100 Hz ticks.
@@ -505,8 +571,13 @@ pub mod protocol {
         /// The file has no attribute of that name (J111). C's ENODATA.
         NoAttribute = 19,
         /// What this store does not keep: attributes outside TaajFS
-        /// (J111). C's ENOTSUP.
+        /// (J111), indexes outside TaajFS (J112). C's ENOTSUP.
         NotSupported = 20,
+        /// The text of a QUERY is not a query (J112). C's EINVAL.
+        BadQuery = 21,
+        /// No index can answer the QUERY: none of its terms is on an
+        /// indexed attribute that every match must have (J112).
+        NotIndexed = 22,
     }
 
     impl Status {
@@ -532,6 +603,8 @@ pub mod protocol {
                 18 => Status::NotPermitted,
                 19 => Status::NoAttribute,
                 20 => Status::NotSupported,
+                21 => Status::BadQuery,
+                22 => Status::NotIndexed,
                 _ => Status::BadRequest,
             }
         }
@@ -559,6 +632,8 @@ pub mod protocol {
                 Status::NotPermitted => "not possible on this file system",
                 Status::NoAttribute => "no such attribute",
                 Status::NotSupported => "this file system keeps no attributes",
+                Status::BadQuery => "not a query",
+                Status::NotIndexed => "no index answers the query",
             }
         }
     }
@@ -811,6 +886,25 @@ pub trait Store {
         self.stat(path)?;
         Err(Status::NoAttribute)
     }
+    /// The paths of the files under the directory `path` that match the
+    /// query `text` (J112), from that directory, in order. A store that
+    /// keeps no indexes: NotSupported.
+    fn query(&mut self, path: &str, _text: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        self.stat(path)?;
+        Err(Status::NotSupported)
+    }
+    /// The attributes indexed on the store, and their types.
+    fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
+        Ok(alloc::vec::Vec::new())
+    }
+    /// Indexes the attribute `name` of type `kind`.
+    fn make_index(&mut self, _name: &str, _kind: u32) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// Drops the index of the attribute `name`: NoAttribute if none.
+    fn remove_index(&mut self, _name: &str) -> Result<(), Status> {
+        Err(Status::NoAttribute)
+    }
 }
 
 /// One attribute of a file (J111): TaajFS's, which every store uses.
@@ -1055,6 +1149,8 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             | protocol::LINK
             | protocol::ATTR_WRITE
             | protocol::ATTR_REMOVE
+            | protocol::MKINDEX
+            | protocol::RMINDEX
     );
     if changes && access == Access::ReadOnly {
         return Err(Status::ReadOnly);
@@ -1136,7 +1232,8 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         }
         // Attributes (J111) are of what a symbolic link points to: the
         // client follows it (J77), as for a READ.
-        protocol::ATTRS | protocol::ATTR_READ | protocol::ATTR_WRITE | protocol::ATTR_REMOVE
+        // So is the directory a QUERY asks (J112).
+        protocol::ATTRS | protocol::ATTR_READ | protocol::ATTR_WRITE | protocol::ATTR_REMOVE | protocol::QUERY
             if matches!(store.stat(name), Ok((Kind::Symlink, _))) =>
         {
             Err(Status::Link)
@@ -1177,6 +1274,58 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             let attribute = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
             store.remove_attribute(name, attribute).map(|()| 0)
         }
+        // Indexes and queries (J112). A QUERY's paths are from the
+        // directory; one past `hidden` (REMOVED, at the root) is no
+        // match a client may see.
+        protocol::QUERY => {
+            let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;
+            let from = usize::try_from(request.number).unwrap_or(usize::MAX);
+            let mut at = 0;
+            let hidden = hidden.map(|(hidden, _)| hidden);
+            let shown = |path: &&alloc::string::String| !hidden.is_some_and(|h| path.strip_prefix(h).is_some_and(|rest| rest.starts_with('/')));
+            for path in store.query(name, text)?.iter().filter(shown).skip(from) {
+                let entry = 2 + path.len();
+                if path.len() > usize::from(u16::MAX) {
+                    return Err(Status::TooBig);
+                }
+                if at + entry > out.len() {
+                    break;
+                }
+                out[at..at + 2].copy_from_slice(&(path.len() as u16).to_le_bytes());
+                out[at + 2..at + entry].copy_from_slice(path.as_bytes());
+                at += entry;
+            }
+            Ok(at)
+        }
+        protocol::INDEXES => {
+            store.stat(name)?;
+            let mut at = 0;
+            for (attribute, kind) in store.indexes()? {
+                let entry = 1 + attribute.len() + 4;
+                if at + entry > out.len() {
+                    return Err(Status::TooBig);
+                }
+                out[at] = attribute.len() as u8;
+                out[at + 1..at + 1 + attribute.len()].copy_from_slice(attribute.as_bytes());
+                out[at + 1 + attribute.len()..at + entry].copy_from_slice(&kind.to_le_bytes());
+                at += entry;
+            }
+            Ok(at)
+        }
+        protocol::MKINDEX => {
+            store.stat(name)?;
+            let attribute = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
+            let kind = u32::try_from(request.number).map_err(|_| Status::BadRequest)?;
+            if attribute.is_empty() || attribute.len() > protocol::ATTR_NAME_MAX {
+                return Err(Status::BadName);
+            }
+            store.make_index(attribute, kind).map(|()| 0)
+        }
+        protocol::RMINDEX => {
+            store.stat(name)?;
+            let attribute = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
+            store.remove_index(attribute).map(|()| 0)
+        }
         protocol::STALL if request.number <= protocol::STALL_MAX => Ok(0),
         protocol::CRASH => Ok(0),
         protocol::ACCESS => {
@@ -1215,7 +1364,8 @@ mod idl_tests {
             Open = protocol::OPEN, Watch = protocol::WATCH, Chmod = protocol::CHMOD, Chown = protocol::CHOWN,
             Utimes = protocol::UTIMES, Symlink = protocol::SYMLINK, Readlink = protocol::READLINK, Crash = protocol::CRASH,
             Link = protocol::LINK, Map = protocol::MAP, Attrs = protocol::ATTRS, AttrRead = protocol::ATTR_READ,
-            AttrWrite = protocol::ATTR_WRITE, AttrRemove = protocol::ATTR_REMOVE,
+            AttrWrite = protocol::ATTR_WRITE, AttrRemove = protocol::ATTR_REMOVE, Query = protocol::QUERY,
+            Indexes = protocol::INDEXES, Mkindex = protocol::MKINDEX, Rmindex = protocol::RMINDEX, Live = protocol::LIVE,
         );
     }
 
@@ -1540,6 +1690,88 @@ mod tests {
         attributes_work(&mut store);
         let mut store = DiskStore::mount(store.into_device()).unwrap();
         assert_eq!(listed(&mut store, "d/kept").len(), 1);
+    }
+
+    fn queried(store: &mut impl Store, dir: &str, from: u64, text: &str) -> (Status, Vec<String>) {
+        let (status, payload) = ask_number(store, Access::ReadOnly, protocol::QUERY, dir, from, text.as_bytes());
+        (status, protocol::query_entries(&payload).map(String::from).collect())
+    }
+
+    /// On a disk of its own: 400 files, too slow under Miri, whose
+    /// big-endian run skips `disk::` (as the store's own tests).
+    mod disk {
+        use super::*;
+
+        #[test]
+        fn queries_on_disk_are_answered_from_indexes_and_page() {
+            use taajfs::format::attribute_type::{INT32, RAW, STRING};
+            let mut device = MemDevice::new(4096);
+            format_volume(&mut device, 4096).unwrap();
+            let mut store = DiskStore::mount(device).unwrap();
+            assert_eq!(ask(&mut store, Access::ReadWrite, protocol::MKDIR, "mail", &[]).0, Status::Ok);
+            let long = "x".repeat(50);
+            for i in 0..400 {
+                let path = format!("mail/{long}{i:03}");
+                assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, &path, b"m").0, Status::Ok);
+                assert_eq!(give(&mut store, Access::ReadWrite, &path, "rating", INT32, &(i as i32).to_le_bytes()), Status::Ok, "{path}");
+            }
+            assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "top", b"t").0, Status::Ok);
+            assert_eq!(give(&mut store, Access::ReadWrite, "top", "rating", INT32, &999i32.to_le_bytes()), Status::Ok);
+            assert_eq!(queried(&mut store, "", 0, "rating > 1").0, Status::NotIndexed);
+            // Made; refused as it should be.
+            let mkindex = |store: &mut DiskStore<MemDevice>, access, name: &str, kind: u32| ask_number(store, access, protocol::MKINDEX, "", u64::from(kind), name.as_bytes()).0;
+            assert_eq!(mkindex(&mut store, Access::ReadOnly, "rating", INT32), Status::ReadOnly);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "rating", INT32), Status::Ok);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "rating", INT32), Status::Exists);
+            // A file's own size: an int64, and no other type.
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "size", INT32), Status::BadRequest);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "", INT32), Status::BadName);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "blob", RAW), Status::BadRequest);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "from", STRING), Status::Ok);
+            let (status, payload) = ask(&mut store, Access::ReadOnly, protocol::INDEXES, "mail", &[]);
+            assert_eq!(status, Status::Ok);
+            assert_eq!(protocol::index_entries(&payload).collect::<Vec<_>>(), [("from", STRING), ("rating", INT32)]);
+            // Answered, from the directory asked; paged past what fits (a
+            // reply holds 16 KiB).
+            assert_eq!(queried(&mut store, "", 0, "rating > 500"), (Status::Ok, vec![String::from("top")]));
+            assert_eq!(queried(&mut store, "mail", 0, "rating == 7"), (Status::Ok, vec![format!("{long}007")]));
+            assert_eq!(queried(&mut store, "mail", 0, "rating > 500").1, Vec::<String>::new());
+            let (status, first) = queried(&mut store, "mail", 0, "rating >= 0");
+            assert_eq!(status, Status::Ok);
+            assert!(first.len() > 5 && first.len() < 400, "{} fit", first.len());
+            let mut all = first.clone();
+            loop {
+                let (_, more) = queried(&mut store, "mail", all.len() as u64, "rating >= 0");
+                if more.is_empty() {
+                    break;
+                }
+                all.extend(more);
+            }
+            assert_eq!(all.len(), 400);
+            assert!(all.windows(2).all(|w| w[0] < w[1]), "in order, once each");
+            assert_eq!(queried(&mut store, "", 0, "rating >").0, Status::BadQuery);
+            assert_eq!(queried(&mut store, "", 0, "other == 1").0, Status::NotIndexed);
+            assert_eq!(queried(&mut store, "top", 0, "rating > 1").0, Status::NotDirectory);
+            assert_eq!(queried(&mut store, "none", 0, "rating > 1").0, Status::NotFound);
+            // Dropped.
+            assert_eq!(ask(&mut store, Access::ReadOnly, protocol::RMINDEX, "", b"rating").0, Status::ReadOnly);
+            assert_eq!(ask(&mut store, Access::ReadWrite, protocol::RMINDEX, "", b"rating").0, Status::Ok);
+            assert_eq!(ask(&mut store, Access::ReadWrite, protocol::RMINDEX, "", b"rating").0, Status::NoAttribute);
+            assert_eq!(queried(&mut store, "", 0, "rating > 1").0, Status::NotIndexed);
+            for status in [Status::BadQuery, Status::NotIndexed] {
+                assert_eq!(Status::from_u8(status as u8), status);
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_without_indexes_says_so() {
+        let mut store = RamStore::new();
+        assert_eq!(ask(&mut store, Access::ReadWrite, protocol::MKDIR, "d", &[]).0, Status::Ok);
+        assert_eq!(queried(&mut store, "d", 0, "rating > 1").0, Status::NotSupported);
+        assert_eq!(ask_number(&mut store, Access::ReadWrite, protocol::MKINDEX, "", 0, b"rating").0, Status::NotSupported);
+        let (status, payload) = ask(&mut store, Access::ReadOnly, protocol::INDEXES, "", &[]);
+        assert_eq!((status, payload.len()), (Status::Ok, 0));
     }
 
     #[test]

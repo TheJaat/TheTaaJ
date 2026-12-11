@@ -29,12 +29,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::device::BlockDevice;
+use crate::query::Indexed;
 use crate::format::{
     block_check, dir_meta, empty_block, get_pointer, get_u32, map8_chunks, map8_range, map_chunks, map_range,
     valid_buckets, Block, DirBlock, DirEntry, Inode, Meta, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
     TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
+    Attribute, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS,
 };
 use crate::volume::{Bitmap, Volume, MAX_DEPTH};
 
@@ -73,7 +75,14 @@ pub enum Kind {
     /// A file in the inode table (J109) whose inode says another number
     /// of names than it has: `names`. Repair writes the count.
     Links { number: u32, names: u16 },
+    /// The indexes (J112) do not say what the tree has: a file missing
+    /// from one, a record of a value the file has not, a name the
+    /// names map lacks. Repair makes them again from the tree.
+    Indexes,
 }
+
+/// Where a problem with the indexes is said to be: they are no path.
+pub const INDEXES_PATH: &str = "(indexes)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -128,6 +137,24 @@ pub struct Walker<'d, D: BlockDevice> {
     named: BTreeMap<u32, Vec<String>>,
     table: BTreeMap<u32, (u16, String)>,
     in_table: Option<u32>,
+    /// Indexes (J112): the attributes of each file in the inode table,
+    /// and of each file outside it that has any (by path); the files of
+    /// INDEX_DIR, read whole, while one is walked (`keeping`); whether
+    /// the tree has INDEX_DIR. `attributes` is the last file's.
+    /// (With a regular file's size and time: what an index of a file's
+    /// own fields holds it by. Its names are `named`.)
+    numbered: BTreeMap<u32, (Vec<Attribute>, Option<(u64, u64)>)>,
+    loose: Vec<(String, Vec<Attribute>, Option<(u64, u64)>)>,
+    index_files: Vec<(String, Vec<u8>)>,
+    keeping: Option<Vec<u8>>,
+    has_indexes: bool,
+    attributes: Vec<Attribute>,
+    /// Snapshots (J114): the trees in the snapshots' directory, found
+    /// while the live tree is walked, to walk after it; and, while one
+    /// is walked, the blocks it reached - a block it shares with the
+    /// live tree is no fault, one it reaches twice itself is.
+    snapshots: Vec<(String, Ptr)>,
+    tree: Option<Bitmap>,
 }
 
 /// A path under `directory`.
@@ -153,6 +180,14 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             named: BTreeMap::new(),
             table: BTreeMap::new(),
             in_table: None,
+            numbered: BTreeMap::new(),
+            loose: Vec::new(),
+            index_files: Vec::new(),
+            keeping: None,
+            has_indexes: false,
+            attributes: Vec::new(),
+            snapshots: Vec::new(),
+            tree: None,
         }
     }
 
@@ -204,7 +239,11 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         if self.wanted.contains(&number) {
             self.owners.entry(number).or_insert_with(|| path.to_string());
         }
-        self.reached.set(number as usize, true)
+        let first = self.reached.set(number as usize, true);
+        match &mut self.tree {
+            Some(tree) => tree.set(number as usize, true),
+            None => first,
+        }
     }
 
     /// Walks the tree whose root directory starts at `root`. False if
@@ -212,7 +251,9 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     pub fn walk(&mut self, root: Ptr, visit: &mut dyn FnMut(Event)) -> bool {
         let before = self.problems.len();
         if self.directory(root, "", 0, visit) {
+            self.check_indexes(visit);
             self.check_links(visit);
+            self.walk_snapshots();
             return true;
         }
         // The root's own damage is the root's: no entry to remove.
@@ -222,6 +263,39 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             }
         }
         false
+    }
+
+    /// Each snapshot (J114), as a tree of its own: its blocks reached, and
+    /// checked as the live tree's are - but not counted as the volume's
+    /// files, and not walked for `visit` (a listing is of the live tree).
+    /// What is wrong in one is one problem, the snapshot's: a snapshot is
+    /// read only, so repair cannot mend it, and deletes it.
+    fn walk_snapshots(&mut self) {
+        let snapshots = core::mem::take(&mut self.snapshots);
+        let counts = (self.files, self.directories, self.links);
+        for (name, root) in snapshots {
+            self.tree = Some(Bitmap::new(self.sb.total_blocks as usize));
+            (self.has_indexes, self.attributes) = (false, Vec::new());
+            let before = self.problems.len();
+            if self.directory(root, "", 0, &mut |_| {}) {
+                self.check_indexes(&mut |_| {});
+                self.check_links(&mut |_| {});
+            }
+            // (A root that could not be read leaves what it had begun.)
+            (self.named, self.table, self.numbered, self.loose, self.index_files) = Default::default();
+            let found: Vec<Problem> = self.problems.drain(before..).collect();
+            if let Some(first) = found.first() {
+                let more = if found.len() > 1 { format!(", and {} more", found.len() - 1) } else { String::new() };
+                self.problems.push(Problem {
+                    path: format!("{SNAPSHOTS_DIR}/{name}"),
+                    block: first.block,
+                    what: format!("the snapshot {name:?} is damaged: {}: {}{more}", display(&first.path), first.what),
+                    kind: Kind::Damaged,
+                });
+            }
+        }
+        self.tree = None;
+        (self.files, self.directories, self.links) = counts;
     }
 
     /// The directory at `first`, `path`, and all under it. False if it
@@ -321,6 +395,34 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         let path = join(directory, &entry.name_lossy());
         let at = depth + 1;
         let links = self.sb.version >= VERSION_LINKS;
+        let indexes = self.sb.version >= VERSION_INDEXES;
+        let snapshots = self.sb.version >= VERSION_SNAPSHOTS && self.tree.is_none();
+        // A snapshot (J114): walked once the live tree has been.
+        if snapshots && directory == SNAPSHOTS_DIR {
+            if entry.kind != TYPE_DIR {
+                self.problem(at, &path, Some(entry.inode), "the snapshots' directory holds what is not a tree".into(), Kind::Damaged, visit);
+                return;
+            }
+            visit(Event::Directory { depth, entry });
+            self.snapshots.push((entry.name_lossy(), (entry.inode, entry.check)));
+            return;
+        }
+        // A file of the indexes (J112): read whole, to be checked once
+        // the tree has been.
+        if indexes && directory == INDEX_DIR {
+            if entry.kind != TYPE_FILE {
+                self.problem(at, &path, Some(entry.inode), "the indexes' directory holds what is not a file".into(), Kind::Damaged, visit);
+                return;
+            }
+            self.keeping = Some(Vec::new());
+            let before = self.problems.len();
+            self.file(entry, &path, at, visit);
+            let kept = self.keeping.take().unwrap_or_default();
+            if self.problems.len() == before {
+                self.index_files.push((entry.name_lossy(), kept));
+            }
+            return;
+        }
         // A file of the inode table (J109): named by its number.
         if links && directory == TABLE_NAME {
             let number = u32::from_str_radix(&entry.name_lossy(), 16).ok().filter(|&n| n != 0);
@@ -335,9 +437,14 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         }
         match entry.kind {
             TYPE_DIR => {
-                // (The inode table is no directory of the user's.)
-                if !(links && path == TABLE_NAME) {
+                // (The inode table is no directory of the user's, nor
+                // the indexes' one.)
+                let hidden = (links && path == TABLE_NAME) || (indexes && path == INDEX_DIR) || (snapshots && path == SNAPSHOTS_DIR);
+                if !hidden {
                     self.directories += 1;
+                }
+                if indexes && path == INDEX_DIR {
+                    self.has_indexes = true;
                 }
                 visit(Event::Directory { depth, entry });
                 self.directory((entry.inode, entry.check), &path, depth + 1, visit);
@@ -349,6 +456,86 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
                 self.named.entry(entry.inode).or_default().push(path);
             }
             kind => self.problem(at, &path, Some(entry.inode), format!("an entry of a kind this volume does not hold ({kind})"), Kind::Damaged, visit),
+        }
+    }
+
+    /// The indexes (J112), once the whole tree is walked: the names map
+    /// says every name of every numbered file, and no other; each index
+    /// holds a record for each file with its attribute, of its type, and
+    /// none else. What the indexes have wrong is said once, with the
+    /// first few cases: repair makes them all again.
+    fn check_indexes(&mut self, visit: &mut dyn FnMut(Event)) {
+        let files = core::mem::take(&mut self.index_files);
+        let numbered = core::mem::take(&mut self.numbered);
+        let loose = core::mem::take(&mut self.loose);
+        if !self.has_indexes {
+            return;
+        }
+        let mut wrong: Vec<String> = Vec::new();
+        let mut names = None;
+        let mut indexes = Vec::new();
+        for (file, bytes) in &files {
+            if file == NAMES_FILE {
+                match crate::names::read_names(bytes) {
+                    Ok(map) => names = Some(map),
+                    Err(why) => wrong.push(format!("the names map: {why}")),
+                }
+            } else {
+                // A list (version 11) or a tree (version 12), its
+                // records read and checked either way.
+                match crate::btree::read_index(bytes) {
+                    Ok(index) => indexes.push(index),
+                    Err(why) => wrong.push(format!("index {file}: {why}")),
+                }
+            }
+        }
+        match names {
+            None if wrong.is_empty() => wrong.push("there is no names map".into()),
+            None => {}
+            Some(map) => {
+                let mut have: BTreeSet<(u32, String)> = map.entries.into_iter().collect();
+                for (&number, paths) in &self.named {
+                    for path in paths {
+                        if !have.remove(&(number, path.clone())) {
+                            wrong.push(format!("the names map lacks {path}, file {number}"));
+                        }
+                    }
+                }
+                for (number, path) in have {
+                    wrong.push(format!("the names map says {path} is file {number}, which it is not"));
+                }
+            }
+        }
+        for index in &indexes {
+            let mut want: BTreeSet<(Vec<u8>, u32)> = BTreeSet::new();
+            for (&number, (attributes, own)) in &numbered {
+                let paths = self.named.get(&number).map(Vec::as_slice).unwrap_or(&[]);
+                let leaves: Vec<&str> = paths.iter().map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
+                let file = Indexed { attributes, own: own.map(|(size, time)| (size, time, &leaves[..])) };
+                for key in file.keys(&index.name, index.kind) {
+                    want.insert((key, number));
+                }
+            }
+            for (key, number) in &index.records {
+                if !want.remove(&(key.clone(), *number)) {
+                    wrong.push(format!("the index of {} holds file {number} by a value it has not", index.name));
+                }
+            }
+            for (_, number) in want {
+                wrong.push(format!("the index of {} lacks file {number}", index.name));
+            }
+            for (path, attributes, own) in &loose {
+                let leaf = [path.rsplit('/').next().unwrap_or(path)];
+                let file = Indexed { attributes, own: own.map(|(size, time)| (size, time, &leaf[..])) };
+                if !file.keys(&index.name, index.kind).is_empty() {
+                    wrong.push(format!("{path} has {}, and no number for the index of it to hold", index.name));
+                }
+            }
+        }
+        if !wrong.is_empty() {
+            let more = if wrong.len() > 3 { format!("; and {} more", wrong.len() - 3) } else { String::new() };
+            wrong.truncate(3);
+            self.problem(0, INDEXES_PATH, None, format!("{}{more}", wrong.join("; ")), Kind::Indexes, visit);
         }
     }
 
@@ -396,7 +583,9 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             self.problem(depth, path, Some(entry.inode), format!("block {} is not an inode", entry.inode), Kind::Damaged, visit);
             return;
         }
-        if inode.kind == TYPE_SYMLINK {
+        if self.keeping.is_some() {
+            // (An index is no file of the user's.)
+        } else if inode.kind == TYPE_SYMLINK {
             self.links += 1;
         } else {
             self.files += 1;
@@ -405,7 +594,24 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         if let Some(number) = self.in_table {
             self.table.insert(number, (inode.links, path.to_string()));
         }
+        self.attributes.clear();
         let layout = self.layout(&inode, path);
+        if layout.is_ok() && self.sb.version >= VERSION_INDEXES {
+            let attributes = core::mem::take(&mut self.attributes);
+            let own = (inode.kind == TYPE_FILE).then_some((inode.size, inode.time));
+            match self.in_table {
+                Some(number) => {
+                    self.numbered.insert(number, (attributes, own));
+                }
+                // (A regular file is kept by path too: an index of a
+                // file's own fields must hold every one.)
+                None if (!attributes.is_empty() || own.is_some()) && self.keeping.is_none() => self.loose.push((path.to_string(), attributes, own)),
+                None => {}
+            }
+        }
+        if let Some(kept) = &mut self.keeping {
+            kept.truncate(inode.size as usize);
+        }
         visit(Event::File { depth: depth - 1, entry, inode: &inode, holes: layout.as_ref().map_or(0, |h| *h) });
         if let Err((block, why)) = layout {
             self.problem(depth, path, block, why, Kind::Damaged, visit);
@@ -448,7 +654,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             if !self.mark(number, path) {
                 return Err((Some(number), format!("its attribute block {number} is another file's too")));
             }
-            parse_attributes(&block).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
+            self.attributes = parse_attributes(&block).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
         }
         if inode.kind == TYPE_SYMLINK {
             return Ok(0);
@@ -504,15 +710,24 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         for &(number, check) in &data {
             if number == 0 {
                 holes += 1;
+                if let Some(kept) = &mut self.keeping {
+                    kept.extend_from_slice(&[0; BLOCK_SIZE]);
+                }
                 continue;
             }
             if number < FIRST_DATA || number >= self.sb.total_blocks {
                 return Err((Some(number), format!("a data block, {number}, is outside the volume")));
             }
+            // (A block a snapshot shares with a tree walked before it was
+            // read through its check there.)
+            let read_before = self.is_reached(number);
             if !self.mark(number, path) {
                 return Err((Some(number), format!("a data block, {number}, is another file's too")));
             }
-            if self.verify_data && check != 0 {
+            if self.keeping.is_some() {
+                let block = self.read((number, check)).map_err(|why| (Some(number), format!("a data block: {why}")))?;
+                self.keeping.as_mut().expect("keeping").extend_from_slice(&block);
+            } else if self.verify_data && check != 0 && !read_before {
                 self.read((number, check)).map_err(|why| (Some(number), format!("a data block: {why}")))?;
             }
         }
@@ -800,8 +1015,13 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
             match problem.kind {
                 Kind::Damaged => {
                     let (directory, name) = parent(&problem.path);
+                    // (A snapshot is read only: it cannot be mended.)
+                    let snapshot = directory == SNAPSHOTS_DIR;
                     fixes.entry((depth_of(&directory), directory)).or_default().0.push(name);
-                    done.push(format!("removed {}: {} - its data is lost", problem.path, problem.what));
+                    match snapshot {
+                        true => done.push(format!("deleted it: {} - a snapshot cannot be mended", problem.what)),
+                        false => done.push(format!("removed {}: {} - its data is lost", problem.path, problem.what)),
+                    }
                 }
                 Kind::Directory => {
                     fixes.entry((depth_of(&problem.path), problem.path.clone())).or_default();
@@ -812,7 +1032,7 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
                     fixes.entry((depth_of(&directory), directory)).or_default().1.push((name, size));
                     done.push(format!("{}: the directory now says the inode's size, {size}", problem.path));
                 }
-                Kind::Leaked | Kind::Unmarked | Kind::Map | Kind::Root | Kind::Links { .. } => {}
+                Kind::Leaked | Kind::Unmarked | Kind::Map | Kind::Root | Kind::Links { .. } | Kind::Indexes => {}
             }
         }
         // A directory that goes with its parent needs no repair of its own.
@@ -842,6 +1062,15 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
                     Ok(()) => done.push(format!("{}: its inode says {names} names now, as it has", problem.path)),
                     Err(error) => failed = Some(format!("{}: {error}", problem.path)),
                 }
+            }
+        }
+        // The indexes (J112), made again from a tree with nothing else
+        // wrong in it - or the round after the one that mends it.
+        let only_indexes = report.problems.iter().all(|p| matches!(p.kind, Kind::Indexes | Kind::Leaked | Kind::Unmarked | Kind::Map));
+        if failed.is_none() && only_indexes && report.problems.iter().any(|p| p.kind == Kind::Indexes) {
+            match volume.rebuild_indexes() {
+                Ok(()) => done.push("made the indexes again from the tree".to_string()),
+                Err(error) => failed = Some(format!("the indexes: {error}")),
             }
         }
         if failed.is_none() {
@@ -920,6 +1149,25 @@ mod tests {
             v.set_attribute("small", Attribute::new("MAIL:from", attribute_type::STRING, b"alice")).unwrap();
             v.set_attribute("link", Attribute::new("rating", attribute_type::INT32, &5i32.to_le_bytes())).unwrap();
         }
+        if version >= 11 {
+            v.link("d/e/deep", "d/again").unwrap();
+            v.make_index_as("MAIL:from", attribute_type::STRING, version.min(crate::format::VERSION_NAME_TREES)).unwrap();
+            v.make_index_as("rating", attribute_type::INT32, version.min(crate::format::VERSION_NAME_TREES)).unwrap();
+            v.set_attribute("d/again", Attribute::new("rating", attribute_type::INT32, &2i32.to_le_bytes())).unwrap();
+        }
+        if version >= 14 {
+            v.make_index("size", attribute_type::INT64).unwrap();
+            v.make_index("name", attribute_type::STRING).unwrap();
+            v.put("d/later", b"made with them").unwrap();
+        }
+        if version >= 15 {
+            // A snapshot, and the live tree changed after it: most blocks
+            // shared, some the snapshot's alone.
+            v.snapshot("s").unwrap();
+            v.delete("d/big").unwrap();
+            v.put("small", b"now small").unwrap();
+            v.snapshot("t").unwrap();
+        }
         v
     }
 
@@ -966,8 +1214,36 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_index_is_removed_and_the_indexes_made_again() {
+        let v = populated(11);
+        let mut device = v.into_device();
+        let before = checked(&mut device);
+        // The data block of each file of the indexes, as a walk meets it.
+        let sb = before.slots[before.live].sb.unwrap();
+        let mut blocks = Vec::new();
+        Walker::new(&mut device, sb).walk((sb.root_dir, sb.root_check), &mut |event| {
+            if let Event::File { entry, inode, .. } = event {
+                if inode.depth == 0 && entry.name_lossy().len() <= 5 && entry.kind == TYPE_FILE && inode.size > 0 && inode.size < 4096 && !inode.blocks.is_empty() {
+                    blocks.push((entry.name_lossy(), inode.blocks[0]));
+                }
+            }
+        });
+        let names = blocks.iter().find(|(name, _)| name == NAMES_FILE).expect("the names map").1;
+        flip(&mut device, names);
+        let report = checked(&mut device);
+        let kinds: Vec<Kind> = report.problems.iter().map(|p| p.kind).collect();
+        assert!(kinds.contains(&Kind::Damaged) && kinds.contains(&Kind::Indexes), "{:?}", report.problems);
+        assert_eq!(report.files, before.files, "the indexes' files are not the user's");
+        let (mut v, done) = repaired(device);
+        assert!(done.iter().any(|d| d == "made the indexes again from the tree"), "{done:?}");
+        assert_eq!(v.query("", "rating > 0").unwrap(), ["d/again", "d/e/deep", "link"]);
+        assert_eq!(v.query("d", r#"MAIL:from == "a*" || rating == 2"#).unwrap(), ["again", "e/deep"]);
+    }
+
+    #[test]
     fn volumes_of_every_version_check_clean() {
-        for version in [1, 4, 7, 8, 10] {
+        let mut files = BTreeMap::new();
+        for version in [1, 4, 7, 8, 10, 11, 12, 13, 14, 15] {
             let v = populated(version);
             let used = v.superblock().total_blocks - v.free_blocks();
             let mut device = v.into_device();
@@ -975,7 +1251,10 @@ mod tests {
             assert!(report.is_clean(), "version {version}: {:?}", report.problems);
             assert_eq!(report.version, version);
             assert_eq!(report.in_use, u64::from(used), "version {version}: the blocks in use are the volume's");
+            files.insert(version, (report.files, report.directories));
         }
+        // The files counted are the live tree's: a snapshot's are not.
+        assert_eq!(files[&15], (files[&14].0 - 1, files[&14].1));
         // Made as version 8 straight away, its map past the index's bits.
         let total = (INLINE8_BITS + 500) as u32;
         let mut device = MemDevice::new(total);

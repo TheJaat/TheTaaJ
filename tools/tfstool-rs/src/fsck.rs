@@ -32,6 +32,7 @@ fn label(problem: &Problem) -> &'static str {
         Kind::Map => "free map",
         Kind::Root => "the root",
         Kind::Links { .. } => "link count",
+        Kind::Indexes => "indexes",
     }
 }
 

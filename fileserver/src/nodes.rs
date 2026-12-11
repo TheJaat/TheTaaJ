@@ -259,7 +259,7 @@ impl Nodes {
             protocol::LINK => store.link(&path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             // A file's removal or replacement is the service's business
             // alone: the bytes of REMOVED itself are not for listing.
-            protocol::LIST if path.is_empty() => {
+            protocol::LIST | protocol::QUERY if path.is_empty() => {
                 let hidden = self.hidden_place(store);
                 crate::answer_request(store, access, &Request { name: &path, ..request }, out, hidden.map(|place| (REMOVED, place)))
             }
@@ -447,6 +447,39 @@ impl Nodes {
             Ok((length, path, directory)) => {
                 reply[0] = Status::Ok as u8;
                 (1 + length, Some((path, directory)))
+            }
+            Err(status) => {
+                if let Some(length) = self.link_reply(store, id, status, message, reply) {
+                    return (length, None);
+                }
+                reply[0] = status as u8;
+                (1, None)
+            }
+        }
+    }
+
+    /// A LIVE that came on node `id`'s channel (J113): the live query,
+    /// its first answer found, if it may be - its directory a path from
+    /// the root. Writes the reply (a Status alone) and returns its length.
+    /// Like a watch, it changes nothing: a channel for reading may ask.
+    pub fn live(&self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<crate::live::Live>) {
+        let answer = Request::decode(message)
+            .filter(|request| request.op == protocol::LIVE)
+            .ok_or(Status::BadRequest)
+            .and_then(|request| {
+                let (path, _) = self.resolve(id, request.name)?;
+                match store.stat(&path)?.0 {
+                    Kind::Symlink => return Err(Status::Link),
+                    Kind::File => return Err(Status::NotDirectory),
+                    Kind::Directory => {}
+                }
+                let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;
+                crate::live::Live::new(store, &path, text)
+            });
+        match answer {
+            Ok(live) => {
+                reply[0] = Status::Ok as u8;
+                (1, Some(live))
             }
             Err(status) => {
                 if let Some(length) = self.link_reply(store, id, status, message, reply) {
@@ -1096,6 +1129,38 @@ mod tests {
         let all: Vec<&str> = protocol::entries(&payload).map(|(name, _, _)| name).collect();
         assert_eq!(all, vec!["a", "z"], "all at once");
         nodes.close(&mut store, open);
+    }
+
+    #[test]
+    fn a_query_finds_what_its_directory_reaches_and_never_what_waits_removed() {
+        use taajfs::format::attribute_type::INT32;
+        let mut device = MemDevice::new(512);
+        taajfs::format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        let mut data = [0u8; 64];
+        for name in ["a", "d/b", "gone"] {
+            assert_eq!(write(&mut nodes, &mut store, ROOT, name, b"."), Status::Ok);
+            let length = protocol::attribute_data(&mut data, "rating", &3i32.to_le_bytes()).unwrap();
+            assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, name, u64::from(INT32), &data[..length]).0, Status::Ok);
+        }
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKINDEX, "", u64::from(INT32), b"rating").0, Status::Ok);
+        let open = open_node(&mut nodes, &mut store, ROOT, "gone", open::READ).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "gone", 0, &[]).0, Status::Ok);
+        let query = |nodes: &mut Nodes, store: &mut DiskStore<MemDevice>, id, dir: &str| {
+            let (status, payload) = ask(nodes, store, id, protocol::QUERY, dir, 0, b"rating == 3");
+            assert_eq!(status, Status::Ok);
+            protocol::query_entries(&payload).map(String::from).collect::<Vec<_>>()
+        };
+        assert_eq!(query(&mut nodes, &mut store, ROOT, ""), ["a", "d/b"]);
+        // Asked on a directory's own channel: only what it reaches, by
+        // paths from it.
+        let d = open_node(&mut nodes, &mut store, ROOT, "d", open::READ | open::DIRECTORY).unwrap();
+        assert_eq!(query(&mut nodes, &mut store, d, ""), ["b"]);
+        nodes.close(&mut store, open);
+        nodes.close(&mut store, d);
+        assert_eq!(query(&mut nodes, &mut store, ROOT, ""), ["a", "d/b"]);
     }
 
     #[test]

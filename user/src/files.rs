@@ -333,12 +333,17 @@ impl Files {
     /// answer's payload. Through a symbolic link it goes again, with a
     /// new channel - the first went with the first request.
     fn with_channel(&self, op: u8, name: &str, number: u64) -> Result<(Handle, Vec<u8>), FileError> {
+        self.with_channel_data(op, name, number, &[])
+    }
+
+    /// The same, with data.
+    fn with_channel_data(&self, op: u8, name: &str, number: u64, data: &[u8]) -> Result<(Handle, Vec<u8>), FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
             let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
             let mut reply = [0u8; MESSAGE_MAX];
             let (channel, sent, _) = self.route(&name);
-            match exchange(channel, self.patience, Request::new(op, &sent, number), &[theirs], &mut reply) {
+            match exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[theirs], &mut reply) {
                 Ok(n) => return Ok((ours, reply[1..=n].to_vec())),
                 Err(FileError::Refused(Status::Link)) => {
                     let _ = crate::close(ours);
@@ -612,6 +617,55 @@ impl Files {
             self.write_attribute(to, &info.name, kind, &value)?;
         }
         Ok(())
+    }
+
+    /// The files under the directory `dir` that match `query` (J112:
+    /// `MAIL:from == "alice" && rating > 3`, as taajfs::query says), as
+    /// paths from `dir`, in order. Answered from the indexes of the
+    /// volume `dir` is on: BadQuery if it is not a query, NotIndexed if
+    /// no index can answer it, NotSupported where the store keeps none.
+    pub fn query(&self, dir: &str, query: &str) -> Result<Vec<String>, FileError> {
+        let mut found = Vec::new();
+        let mut reply = [0u8; MESSAGE_MAX];
+        loop {
+            let n = self.call_with(protocol::QUERY, dir, found.len() as u64, query.as_bytes(), &mut reply)?;
+            let before = found.len();
+            found.extend(protocol::query_entries(&reply[1..=n]).map(String::from));
+            if found.len() == before {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// A live query (J113): `query` on the directory `dir`, kept open.
+    /// Its events say each file that matches now (Entered, then Current),
+    /// and after that each that starts or stops matching. Refused as
+    /// `query` is.
+    pub fn live_query(&self, dir: &str, query: &str) -> Result<LiveQuery, FileError> {
+        self.with_channel_data(protocol::LIVE, dir, 0, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
+    }
+
+    /// The attributes indexed on the volume `path` is on, and the type
+    /// each index holds.
+    pub fn indexes(&self, path: &str) -> Result<Vec<(String, u32)>, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(protocol::INDEXES, path, 0, &[], &mut reply)?;
+        Ok(protocol::index_entries(&reply[1..=n]).map(|(name, kind)| (String::from(name), kind)).collect())
+    }
+
+    /// Indexes the attribute `name` of type `kind` on the volume `path`
+    /// is on: every file with one of that type is found by a query from
+    /// then on, those that have one already too. Exists if it is.
+    pub fn make_index(&self, path: &str, name: &str, kind: u32) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::MKINDEX, path, u64::from(kind), name.as_bytes(), &mut reply).map(|_| ())
+    }
+
+    /// Drops the index of the attribute `name` on the volume `path` is
+    /// on. NoAttribute if there is none.
+    pub fn remove_index(&self, path: &str, name: &str) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::RMINDEX, path, 0, name.as_bytes(), &mut reply).map(|_| ())
     }
 
     /// What the symbolic link at `path` points to.
@@ -1105,6 +1159,63 @@ pub struct Watch {
     channel: Handle,
 }
 
+/// A live query (J113): its events come on its channel; dropping it
+/// ends it.
+pub struct LiveQuery {
+    channel: Handle,
+}
+
+/// What a live query says. Paths are from its directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveEvent {
+    /// A file matches that did not - or, before Current, matches now.
+    Entered(String),
+    /// A file that matched does not, or is gone.
+    Left(String),
+    /// Every file that matched when it was asked has been told.
+    Current,
+    /// Events were lost, the channel being full: ask `query` again for
+    /// the whole answer.
+    Overflowed,
+    /// It cannot be answered any more (its directory gone, its index
+    /// dropped), and has ended.
+    Ended,
+}
+
+impl LiveQuery {
+    /// The channel: to wait on it with others.
+    pub fn channel(&self) -> Handle {
+        self.channel
+    }
+
+    /// The next event, waiting up to `ticks` for one (100 a second):
+    /// None if none came. A service gone says Ended.
+    pub fn next(&self, ticks: u64) -> Option<LiveEvent> {
+        crate::object_wait_until(&[self.channel], crate::ticks().saturating_add(ticks)).ok()??;
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = match crate::receive(self.channel, &mut message, &mut []) {
+            Ok((n, _)) => n,
+            Err(crate::Error::PeerClosed) => return Some(LiveEvent::Ended),
+            Err(_) => return None,
+        };
+        let (&code, rest) = message[..n].split_first()?;
+        let path = String::from_utf8_lossy(rest).into_owned();
+        Some(match code {
+            protocol::event::ENTERED => LiveEvent::Entered(path),
+            protocol::event::LEFT => LiveEvent::Left(path),
+            protocol::event::CURRENT => LiveEvent::Current,
+            protocol::event::OVERFLOWED => LiveEvent::Overflowed,
+            _ => LiveEvent::Ended,
+        })
+    }
+}
+
+impl Drop for LiveQuery {
+    fn drop(&mut self) {
+        let _ = crate::close(self.channel);
+    }
+}
+
 /// What a watch hears. A name is of what changed in a watched directory;
 /// empty for the watched file or directory itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1132,7 +1243,7 @@ impl Watch {
     /// The next event, waiting up to `ticks` for one (100 a second):
     /// None if none came - or the service is gone.
     pub fn next(&self, ticks: u64) -> Option<Event> {
-        crate::object_wait_until(&[self.channel], crate::ticks() + ticks).ok()??;
+        crate::object_wait_until(&[self.channel], crate::ticks().saturating_add(ticks)).ok()??;
         let mut message = [0u8; MESSAGE_MAX];
         let (n, _) = crate::receive(self.channel, &mut message, &mut []).ok()?;
         let (&code, rest) = message[..n].split_first()?;

@@ -96,8 +96,42 @@ pub const VERSION_LINKS: u32 = 9;
 /// none. Older code would not know the block is in use, and give it to
 /// another file.
 pub const VERSION_ATTRIBUTES: u32 = 10;
+/// Version 11 (J112): attributes may be indexed, and a directory asked
+/// a query the indexes answer. The indexes and the map of the names of
+/// the files in them are files in a hidden directory of the root
+/// (INDEX_DIR); a file in an index has a number in the inode table even
+/// with one name. Older code would take that directory for one of the
+/// user's, and change attributes, names and files without keeping the
+/// indexes true.
+pub const VERSION_INDEXES: u32 = 11;
+/// Version 12 (index trees): an index file may be a B+tree of its own
+/// blocks (`btree`), which a change writes a few blocks of, not whole.
+/// Older code would take one for a damaged list. A list still reads,
+/// and is written as a tree the next time it changes.
+pub const VERSION_INDEX_TREES: u32 = 12;
+/// Version 13 (names tree): the names map may be a B+tree too
+/// (`names`), its paths kept a directory at a time, so a rename of a
+/// directory changes two records, not the path of every file under it.
+/// Older code would take it for a damaged list. A list still reads, and
+/// is written as a tree the next time it changes.
+pub const VERSION_NAME_TREES: u32 = 13;
+/// Version 14 (own indexes): an index may hold a file's own name, size
+/// or time (`query::built_in_kind`), and then every regular file is
+/// numbered, and every write, truncation and rename keeps it true.
+/// Older code would keep only attributes' indexes, and leave these
+/// wrong. Raised only when the first such index is made: a volume with
+/// attributes' indexes alone stays 13.
+pub const VERSION_OWN_INDEXES: u32 = 14;
+/// Version 15 (snapshots, J114): a tree may be kept, read only, as a
+/// snapshot - a directory of a hidden directory of the root
+/// (SNAPSHOTS_DIR) that is a root directory itself, sharing every block
+/// it did not change with the live tree. A block is free only when
+/// neither the live tree nor a snapshot reaches it. Older code would
+/// free a block a snapshot still reaches the first time the live tree
+/// stopped reaching it.
+pub const VERSION_SNAPSHOTS: u32 = 15;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_ATTRIBUTES;
+pub const VERSION_NEWEST: u32 = VERSION_SNAPSHOTS;
 pub const BLOCK_SIZE: usize = 4096;
 /// The name field of a slot. A name shorter than this has a NUL after
 /// it there and takes one slot; one this long or longer takes two.
@@ -1343,6 +1377,31 @@ pub mod attribute_type {
     /// Bytes, nothing said about them. What `setxattr` writes.
     pub const RAW: u32 = u32::from_be_bytes(*b"RAWT");
 
+    /// The names programs give the types (`attr set -t`, `index make
+    /// -t`), and the types they are.
+    pub const NAMES: [(&str, u32); 7] = [
+        ("string", STRING),
+        ("int32", INT32),
+        ("int64", INT64),
+        ("double", DOUBLE),
+        ("bool", BOOL),
+        ("time", TIME),
+        ("raw", RAW),
+    ];
+
+    /// The type a name says: None if it says none.
+    pub fn named(name: &str) -> Option<u32> {
+        NAMES.iter().find(|(n, _)| *n == name).map(|(_, kind)| *kind)
+    }
+
+    /// A type's name: ours, or its four letters if it is another's.
+    pub fn name_of(kind: u32) -> alloc::string::String {
+        match NAMES.iter().find(|(_, k)| *k == kind) {
+            Some((name, _)) => alloc::string::String::from(*name),
+            None => kind.to_be_bytes().iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '?' }).collect(),
+        }
+    }
+
     /// The value's length a type wants: None for any.
     pub fn length(kind: u32) -> Option<usize> {
         match kind {
@@ -1439,6 +1498,337 @@ pub fn parse_attributes(block: &Block) -> Result<Vec<Attribute>, String> {
         at += value_length;
     }
     Ok(list)
+}
+
+// ---- indexes (version 11, J112) --------------------------------------
+//
+// An index lists, for one attribute name, every file that has an
+// attribute of that name and of the index's type, ordered by value: a
+// query reads the part of it its values fall in, and never walks the
+// tree. A file in an index is known by a number that does not change
+// when it is renamed or moved - its number in the inode table (J109),
+// which it is given, with one name, when it is first indexed. The
+// names map says the paths each number has.
+//
+// Both are files in a hidden directory of the root, INDEX_DIR: the
+// names map is NAMES_FILE, and each index a file named by a number in
+// hex. They are rewritten whole by the commit that changes them, as
+// any file is.
+
+/// The hidden directory in the root that holds the indexes (version
+/// 11): DEL first, as the inode table's name, so no path names it.
+pub const INDEX_DIR: &str = "\x7findexes";
+/// The names map's name in INDEX_DIR.
+pub const NAMES_FILE: &str = "names";
+/// The hidden directory in the root that holds the snapshots (version
+/// 15), each under its own name: the root directory of the tree it
+/// keeps, as the live root was when it was taken, less this directory
+/// itself - so a snapshot holds no snapshots, and deleting one frees
+/// what only it reached.
+pub const SNAPSHOTS_DIR: &str = "\x7fsnapshots";
+
+/// Whether `name`, in the root, is one of the volume's own hidden
+/// directories - the inode table, the indexes, the snapshots - not a
+/// user's.
+pub fn hidden_in_root(name: &str) -> bool {
+    name == TABLE_NAME || name == INDEX_DIR || name == SNAPSHOTS_DIR
+}
+/// The start of an index file, "JIX1".
+pub const MAGIC_INDEX: u32 = u32::from_be_bytes(*b"JIX1");
+/// The start of the names map, "JNM1".
+pub const MAGIC_NAMES: u32 = u32::from_be_bytes(*b"JNM1");
+/// The most bytes of a text value an index keeps: a longer one is
+/// indexed by its first INDEX_KEY_MAX bytes (and a query checks the
+/// whole value of each file the index gives it).
+pub const INDEX_KEY_MAX: usize = 255;
+
+/// An index file's name in INDEX_DIR.
+pub fn index_file_name(number: u32) -> String {
+    alloc::format!("{number:x}")
+}
+
+/// Whether attributes of `kind` can be indexed: every type but RAW,
+/// whose bytes have no order.
+pub fn indexable(kind: u32) -> bool {
+    use attribute_type::*;
+    matches!(kind, STRING | INT32 | INT64 | DOUBLE | BOOL | TIME)
+}
+
+/// A value of `kind` as an index orders it: bytes that compare as the
+/// values do. A number's sign bit is flipped and it is written big
+/// end first; a double's bits are turned so that negative ones come
+/// first, in order; text is its bytes, at most INDEX_KEY_MAX of them.
+/// None for a type that is not indexed, or a value of the wrong size.
+pub fn index_key(kind: u32, value: &[u8]) -> Option<Vec<u8>> {
+    use attribute_type::*;
+    if !indexable(kind) || !valid_attribute_value(kind, value.len()) {
+        return None;
+    }
+    Some(match kind {
+        INT32 => (i32::from_le_bytes(value.try_into().ok()?) as u32 ^ 0x8000_0000).to_be_bytes().to_vec(),
+        INT64 | TIME => (i64::from_le_bytes(value.try_into().ok()?) as u64 ^ (1 << 63)).to_be_bytes().to_vec(),
+        DOUBLE => double_key(f64::from_le_bytes(value.try_into().ok()?)).to_vec(),
+        BOOL => alloc::vec![value[0]],
+        _ => value[..value.len().min(INDEX_KEY_MAX)].to_vec(),
+    })
+}
+
+/// A double's key: its bits, the sign flipped for a positive one and
+/// every bit for a negative one, so that the bytes order as the values.
+pub fn double_key(value: f64) -> [u8; 8] {
+    let bits = value.to_bits();
+    let turned = if bits >> 63 == 1 { !bits } else { bits | (1 << 63) };
+    turned.to_be_bytes()
+}
+
+/// One index: the attribute it is of, the type, and a record - key and
+/// file number - for each file that has it, ordered by key, then number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Index {
+    pub name: String,
+    pub kind: u32,
+    pub records: Vec<(Vec<u8>, u32)>,
+}
+
+impl Index {
+    pub fn new(name: &str, kind: u32) -> Index {
+        Index { name: String::from(name), kind, records: Vec::new() }
+    }
+
+    /// Puts the record (key, number) in its place; false if it was
+    /// there.
+    pub fn insert(&mut self, key: Vec<u8>, number: u32) -> bool {
+        let record = (key, number);
+        match self.records.binary_search(&record) {
+            Ok(_) => false,
+            Err(at) => {
+                self.records.insert(at, record);
+                true
+            }
+        }
+    }
+
+    /// Takes the record (key, number) out; whether it was there.
+    pub fn remove(&mut self, key: &[u8], number: u32) -> bool {
+        match self.records.binary_search_by(|(k, n)| (k.as_slice(), *n).cmp(&(key, number))) {
+            Ok(at) => {
+                self.records.remove(at);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Takes every record of file `number` out; whether there was one.
+    pub fn remove_number(&mut self, number: u32) -> bool {
+        let before = self.records.len();
+        self.records.retain(|(_, n)| *n != number);
+        self.records.len() != before
+    }
+
+    /// The numbers of the records whose keys are from `from` to `to`,
+    /// both included (None: no bound).
+    pub fn range<'a>(&'a self, from: Option<&[u8]>, to: Option<&'a [u8]>) -> impl Iterator<Item = u32> + 'a {
+        let start = match from {
+            Some(from) => self.records.partition_point(|(k, _)| k.as_slice() < from),
+            None => 0,
+        };
+        self.records[start..].iter().take_while(move |(k, _)| to.is_none_or(|to| k.as_slice() <= to)).map(|(_, n)| *n)
+    }
+
+    /// The file's bytes: magic, type, name length (u16) and name,
+    /// record count (u32), then each record - key length (u16), key,
+    /// number (u32). Little-endian, as the rest of the volume.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(14 + self.name.len() + self.records.len() * 16);
+        out.extend_from_slice(&MAGIC_INDEX.to_le_bytes());
+        out.extend_from_slice(&self.kind.to_le_bytes());
+        out.extend_from_slice(&(self.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(self.name.as_bytes());
+        out.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
+        for (key, number) in &self.records {
+            out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+            out.extend_from_slice(key);
+            out.extend_from_slice(&number.to_le_bytes());
+        }
+        out
+    }
+
+    /// An index file read back: refused if it is not one, if a key is
+    /// not one its type can have, or if its records are out of order.
+    pub fn parse(bytes: &[u8]) -> Result<Index, String> {
+        let (mut index, mut at) = Index::header(bytes)?;
+        let kind = index.kind;
+        let count = at.u32()? as usize;
+        let mut records: Vec<(Vec<u8>, u32)> = Vec::with_capacity(count.min(bytes.len() / 6));
+        for _ in 0..count {
+            let length = at.u16()? as usize;
+            let key = at.take(length)?.to_vec();
+            let number = at.u32()?;
+            // A number's key is as long as its value; text's, at most
+            // INDEX_KEY_MAX.
+            let fits = attribute_type::length(kind).map_or(length <= INDEX_KEY_MAX, |wanted| length == wanted);
+            if !fits || number == 0 {
+                return Err(alloc::format!("a record of {length} bytes, file {number}, which an index of its type cannot hold"));
+            }
+            if records.last().is_some_and(|last| *last >= (key.clone(), number)) {
+                return Err("its records are out of order".into());
+            }
+            records.push((key, number));
+        }
+        if at.at != bytes.len() {
+            return Err(alloc::format!("{} bytes after its last record", bytes.len() - at.at));
+        }
+        index.records = records;
+        Ok(index)
+    }
+
+    /// Only which attribute an index file is of, and its type: its
+    /// records not read (repair, which makes them again).
+    pub fn parse_header(bytes: &[u8]) -> Result<Index, String> {
+        Index::header(bytes).map(|(index, _)| index)
+    }
+
+    fn header(bytes: &[u8]) -> Result<(Index, Reader<'_>), String> {
+        let mut at = Reader { bytes, at: 0 };
+        if at.u32()? != MAGIC_INDEX {
+            return Err("not an index".into());
+        }
+        let kind = at.u32()?;
+        if !indexable(kind) {
+            return Err(alloc::format!("an index of type {kind:#x}, which is not indexed"));
+        }
+        let length = at.u16()? as usize;
+        let name = core::str::from_utf8(at.take(length)?).map_err(|_| String::from("its attribute's name is not UTF-8"))?;
+        if !valid_attribute_name(name) {
+            return Err("its attribute's name is not one".into());
+        }
+        Ok((Index::new(name, kind), at))
+    }
+}
+
+/// The names map: for each indexed or linked file, by number, its
+/// paths from the root ("a/b", no '/' first), ordered by number, then
+/// path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Names {
+    pub entries: Vec<(u32, String)>,
+}
+
+impl Names {
+    /// Adds a name; false if it was there.
+    pub fn insert(&mut self, number: u32, path: &str) -> bool {
+        let entry = (number, String::from(path));
+        match self.entries.binary_search(&entry) {
+            Ok(_) => false,
+            Err(at) => {
+                self.entries.insert(at, entry);
+                true
+            }
+        }
+    }
+
+    /// Takes a name out; whether it was there.
+    pub fn remove(&mut self, number: u32, path: &str) -> bool {
+        match self.entries.binary_search_by(|(n, p)| (*n, p.as_str()).cmp(&(number, path))) {
+            Ok(at) => {
+                self.entries.remove(at);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The paths of file `number`.
+    pub fn paths(&self, number: u32) -> impl Iterator<Item = &str> + '_ {
+        let start = self.entries.partition_point(|(n, _)| *n < number);
+        self.entries[start..].iter().take_while(move |(n, _)| *n == number).map(|(_, p)| p.as_str())
+    }
+
+    /// A rename: the path `from`, and every path under it if it is a
+    /// directory's, is `to` instead. Whether any was.
+    pub fn moved(&mut self, from: &str, to: &str) -> bool {
+        let under = alloc::format!("{from}/");
+        let mut changed = false;
+        for (_, path) in self.entries.iter_mut() {
+            if path == from {
+                *path = String::from(to);
+                changed = true;
+            } else if let Some(rest) = path.strip_prefix(&under) {
+                *path = alloc::format!("{to}/{rest}");
+                changed = true;
+            }
+        }
+        if changed {
+            self.entries.sort();
+        }
+        changed
+    }
+
+    /// The bytes of the file: magic, count (u32), then each name -
+    /// number (u32), path length (u16), path.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.entries.len() * 24);
+        out.extend_from_slice(&MAGIC_NAMES.to_le_bytes());
+        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for (number, path) in &self.entries {
+            out.extend_from_slice(&number.to_le_bytes());
+            out.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
+        }
+        out
+    }
+
+    /// The names map read back: refused if it is not one or its names
+    /// are out of order.
+    pub fn parse(bytes: &[u8]) -> Result<Names, String> {
+        let mut at = Reader { bytes, at: 0 };
+        if at.u32()? != MAGIC_NAMES {
+            return Err("not a names map".into());
+        }
+        let count = at.u32()? as usize;
+        let mut entries: Vec<(u32, String)> = Vec::with_capacity(count.min(bytes.len() / 6));
+        for _ in 0..count {
+            let number = at.u32()?;
+            let length = at.u16()? as usize;
+            let path = core::str::from_utf8(at.take(length)?).map_err(|_| String::from("a path that is not UTF-8"))?;
+            if number == 0 || path.is_empty() || path.starts_with('/') {
+                return Err(alloc::format!("a name {path:?} for file {number}, which cannot be"));
+            }
+            let entry = (number, String::from(path));
+            if entries.last().is_some_and(|last| *last >= entry) {
+                return Err("its names are out of order".into());
+            }
+            entries.push(entry);
+        }
+        if at.at != bytes.len() {
+            return Err(alloc::format!("{} bytes after its last name", bytes.len() - at.at));
+        }
+        Ok(Names { entries })
+    }
+}
+
+/// Bytes read in order, each read refused past the end.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, length: usize) -> Result<&'a [u8], String> {
+        let end = self.at.checked_add(length).filter(|&end| end <= self.bytes.len()).ok_or_else(|| String::from("it ends early"))?;
+        let taken = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(taken)
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+    }
 }
 
 // ---- tests ----------------------------------------------------------
@@ -1841,5 +2231,79 @@ mod tests {
         let mut link = Inode::symlink(b"target", Meta::new(MODE_SYMLINK), 3, 4);
         link.attributes = (5, 6);
         assert_eq!(Inode::parse(&link.to_block()), link);
+    }
+
+    #[test]
+    fn an_index_or_names_map_that_is_not_one_is_refused_and_says_why() {
+        use attribute_type::*;
+        let mut index = Index::new("rating", INT32);
+        index.insert(index_key(INT32, &5i32.to_le_bytes()).unwrap(), 7);
+        index.insert(index_key(INT32, &9i32.to_le_bytes()).unwrap(), 3);
+        let good = index.to_bytes();
+        assert_eq!(Index::parse(&good), Ok(index.clone()));
+        let refused = |bytes: &[u8], why: &str| {
+            let error = Index::parse(bytes).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        };
+        let mut bad = good.clone();
+        bad[0] ^= 1;
+        refused(&bad, "not an index");
+        let mut bad = good.clone();
+        bad[4..8].copy_from_slice(&RAW.to_le_bytes());
+        refused(&bad, "not indexed");
+        let mut bad = good.clone();
+        bad[10] = 0;
+        refused(&bad, "name is not one");
+        let mut bad = good.clone();
+        bad.push(0);
+        refused(&bad, "1 bytes after");
+        // A key as long as no INT32's is, and a record of file 0.
+        let header = 4 + 4 + 2 + 6 + 4;
+        let mut bad = good.clone();
+        bad[header..header + 2].copy_from_slice(&3u16.to_le_bytes());
+        assert!(Index::parse(&bad).is_err());
+        let mut bad = good.clone();
+        bad[header + 2 + 4..header + 2 + 4 + 4].copy_from_slice(&0u32.to_le_bytes());
+        refused(&bad, "cannot hold");
+        // The two records swapped.
+        let (first, second) = (header..header + 10, header + 10..header + 20);
+        let mut bad = good.clone();
+        bad[first.clone()].copy_from_slice(&good[second.clone()]);
+        bad[second].copy_from_slice(&good[first]);
+        refused(&bad, "out of order");
+        assert_eq!(Index::parse_header(&good).map(|i| (i.name, i.kind)), Ok((String::from("rating"), INT32)));
+
+        let mut names = Names::default();
+        names.insert(3, "a/b");
+        names.insert(7, "c");
+        let good = names.to_bytes();
+        assert_eq!(Names::parse(&good), Ok(names));
+        let refused = |bytes: &[u8], why: &str| {
+            let error = Names::parse(bytes).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        };
+        let mut bad = good.clone();
+        bad[0] ^= 1;
+        refused(&bad, "not a names map");
+        let mut bad = good.clone();
+        bad.extend_from_slice(b"xy");
+        refused(&bad, "2 bytes after");
+        let mut bad = good.clone();
+        bad[8..12].copy_from_slice(&0u32.to_le_bytes());
+        refused(&bad, "cannot be");
+        let mut bad = good.clone();
+        bad[8..12].copy_from_slice(&9u32.to_le_bytes());
+        refused(&bad, "out of order");
+    }
+
+    #[test]
+    fn a_type_is_named_and_a_name_is_a_type() {
+        use attribute_type::*;
+        for (name, kind) in NAMES {
+            assert_eq!((named(name), name_of(kind)), (Some(kind), String::from(name)));
+        }
+        assert_eq!(named("no such type"), None);
+        assert_eq!(name_of(u32::from_be_bytes(*b"AB\x01C")), "AB?C");
+        assert_eq!(index_key(BOOL, &[1]), Some(alloc::vec![1]));
     }
 }

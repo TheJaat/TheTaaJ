@@ -394,9 +394,74 @@ An attribute taken from `name`, its name in `data`; NoAttribute if there was non
 
 Handles, in order: answer.
 
+## Query (request 30)
+
+The files under the directory `name` that match the query in `data` (J112: `MAIL:from == "alice" && rating > 3`): an Answer of their paths from that directory, each a text16, from the `number`th match on, as many as fit - none when there are no more. Answered from the volume's indexes: BadQuery if it is not a query, NotIndexed if no index can answer it, NotSupported where the store keeps none.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 30 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Indexes (request 31)
+
+The attributes indexed on the volume `name` is on: an Answer of, for each, a text8 name and the type the index holds (u32).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 31 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Mkindex (request 32)
+
+The attribute named in `data` indexed, of type `number`, on the volume `name` is on. Exists if it is already; BadName for name, size and modified, which a query takes for a file's own.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 32 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Rmindex (request 33)
+
+The index of the attribute named in `data` dropped; NoAttribute if there is none.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 33 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Live (request 34)
+
+A live query (J113): the files under the directory `name` that match the query in `data`, told on `events` - ENTERED (6) and the path from the directory for each, then CURRENT (8) - and after each commit that changes the answer, ENTERED and LEFT (7); ENDED (9) when it cannot be answered any more. Refused as Query is; Busy when the service keeps as many as it may. A Status alone.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 34 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer, events.
+
 ## Answer (a reply)
 
-What most requests are answered: a Status (0 Ok ... 20 NotSupported), then what the request says.
+What most requests are answered: a Status (0 Ok ... 22 NotIndexed), then what the request says.
 
 | Byte | Field | Type |
 |---|---|---|

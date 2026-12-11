@@ -230,3 +230,8 @@ window 1 InputMethod 9
 window 1 Commit 10 text:bytes
 window 1 Caret 11 x:u16 y:u16 height:u16
 window 1 InputMethodOn reply kind:u8 on:u8
+files 1 Query 30 name:text8 number:u64 data:bytes &answer
+files 1 Indexes 31 name:text8 number:u64 data:bytes &answer
+files 1 Mkindex 32 name:text8 number:u64 data:bytes &answer
+files 1 Rmindex 33 name:text8 number:u64 data:bytes &answer
+files 1 Live 34 name:text8 number:u64 data:bytes &answer &events

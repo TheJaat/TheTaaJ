@@ -1262,9 +1262,9 @@ A service may have a **hold**: a channel to init on which it leaves copies of it
     }
 ```
 
-The file-service loop (`serve.rs`, shared by fs, tmp, dev and proc) keeps each open file or directory as `node.ID` (its kind, access, whether it was removed, its path) and each watch as `watch.KEY`. It keeps a node again after a rename or remove, and forgets it when the client closes it. A service started again takes them back:
+The file-service loop (`serve.rs`, shared by fs, tmp, dev and proc) keeps each open file or directory as `node.ID` (its kind, access, whether it was removed, its path) and each watch as `watch.KEY` (and each live query as `live.KEY`, entry NNN). It keeps a node again after a rename or remove, and forgets it when the client closes it. A service started again takes them back:
 
-`user/src/bin/common/serve.rs:421-473`
+`user/src/bin/common/serve.rs:436-511`
 ```rust
     // What the last process left in the hold (K146), once the port is
     // there to bind them to: its open nodes and watches, served again -
@@ -1288,8 +1288,8 @@ The file-service loop (`serve.rs`, shared by fs, tmp, dev and proc) keeps each o
             }
         }
         // ...
-        if nodes_back + watches_back + lost > 0 {
-            println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches; {lost} gone");
+        if nodes_back + watches_back + lives_back + lost > 0 {
+            println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches, {lives_back} live queries; {lost} gone");
         }
     }
 ```
@@ -1587,7 +1587,7 @@ Each file service (fs, tmp, dev, proc) has `grant crashes read write` in its fil
 
 The file-service loop checks before serving:
 
-`user/src/bin/common/serve.rs:649-663`
+`user/src/bin/common/serve.rs:688-702`
 ```rust
     // A request this service died serving twice is refused, unserved
     // (K148): it would only take the service down again, for everyone.
@@ -1608,7 +1608,7 @@ The file-service loop checks before serving:
 
 and clears the record after:
 
-`user/src/bin/common/serve.rs:588-591`
+`user/src/bin/common/serve.rs:627-630`
 ```rust
     // Served, and the service lived: no request in the record (K148).
     if let Some(crashes) = service.crashes.as_mut() {

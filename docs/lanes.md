@@ -262,8 +262,6 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | Item | Wave | Note |
 |---|---|---|
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
-| J112 | 3 | Indexes and queries (after J111) |
-| J113 | 3 | Live queries (after J112) |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
 | J119 | 3 | Other systems' disks: exFAT first, a service of its own as FAT is; then ext4 and NTFS read-only |
 
