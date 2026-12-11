@@ -558,7 +558,7 @@ pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: boo
         return Err(ENOSYS);
     }
     let standard = standard_for(actions)?;
-    let process = start(path, &name, words.get(1..).unwrap_or(&[]), command, standard, environment, root, &chdir)?;
+    let process = start(path, &name, words.get(1..).unwrap_or(&[]), command, standard, environment, root, &chdir, false)?;
     Ok(adopt(process))
 }
 
@@ -891,6 +891,7 @@ fn start(
     environment: &[u8],
     root: Option<taaj::files::File>,
     chdir: &[String],
+    exec: bool,
 ) -> Result<Handle, c_int> {
     // The file, as a path from the root ("" is the root): a command is
     // a file in the root; anything else is a path from here.
@@ -961,7 +962,7 @@ fn start(
         // In its own tree, it starts at its root.
         Ok((file, directory, memory)) => {
             let directory = if root.is_some() { String::new() } else { directory };
-            ask_init(&file, &directory, memory, name, arguments, standard, environment, root.as_ref())
+            ask_init(&file, &directory, memory, name, arguments, standard, environment, root.as_ref(), exec)
         }
         Err(code) => {
             standard.close();
@@ -1017,6 +1018,7 @@ fn ask_init(
     standard: Standard,
     environment: &[u8],
     root: Option<&taaj::files::File>,
+    exec: bool,
 ) -> Result<Handle, c_int> {
     use abi::startup::{SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let mut given = alloc::vec![image];
@@ -1117,6 +1119,8 @@ fn ask_init(
     let whole = alloc::format!("/{file}");
     // The kernel's log (K111): passed on only if this program may write it.
     let kind = if taaj::may_log() { kind | abi::init::LOG } else { kind };
+    // An exec's preparing (J57): see the ticket below.
+    let kind = if exec { kind | abi::init::EXEC } else { kind };
     let request = abi::init::Run { kind, flags, name, directory, file: &whole, arguments };
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(size) = request.encode(&mut message) else {
@@ -1124,6 +1128,19 @@ fn ask_init(
         let _ = taaj::close(init);
         return Err(E2BIG);
     };
+    // An exec's (J57, abi::init::EXEC): this process's ticket, last
+    // before the reply's channel - init prepares this process's next
+    // self, not a new process.
+    if exec {
+        match taaj::exec_ticket() {
+            Ok(ticket) => given.push(ticket),
+            Err(_) => {
+                close_given(&given);
+                let _ = taaj::close(init);
+                return Err(ENOMEM);
+            }
+        }
+    }
     let Ok((mine, theirs)) = taaj::channel_create() else {
         close_given(&given);
         let _ = taaj::close(init);
@@ -1153,18 +1170,20 @@ fn ask_init(
     }
 }
 
-/// The exec family, as TheTaaJ can do it. A process here is not
-/// replaced by another: there is no such call, and nothing a program
-/// holds - its handles, its memory - could be kept across one. So exec
-/// starts `path` as a new process, with everything exec would leave it
-/// - the arguments, the environment, the current directory, every
-/// descriptor not marked close-on-exec, standard input too - waits for
-/// it, and ends this one with exactly the exit code it ended with (a
-/// signal's too): whoever waits for this program sees what Unix would
-/// have shown. What differs: this program stays in memory meanwhile,
-/// it is the new program's parent rather than becoming it, and the
-/// process ID changes. Returns (-1, with errno) only if the program
-/// could not be started, as exec does.
+/// The exec family (J57): this process becomes `path`, keeping its pid -
+/// whoever waits for it, its parent, sees the new program end. What the
+/// new program gets is what Unix's exec leaves: the arguments, the
+/// environment, the current directory, every descriptor not marked
+/// close-on-exec (standard input too), the signal mask and the ignored
+/// signals; caught signals are back to their default.
+///
+/// The order is abi::exec's: the descriptors handed down as copies
+/// (`standard_for`); init asked to prepare the next self with them and
+/// this process's ticket (abi::init::EXEC); then PROCESS_EXEC with the
+/// mask. The descriptors marked close-on-exec, and every other handle of
+/// this program's, are closed by the kernel at the swap - none by this
+/// library. Returns (-1, with errno) only if the exec failed, and then
+/// with this program as it was: each step closes only what it made.
 ///
 /// # Safety
 /// `path` a string; `argv` and `envp` null or arrays of strings ending
@@ -1189,30 +1208,58 @@ unsafe fn exec(path: *const c_char, argv: *const *const c_char, envp: *const *co
     }
     // SAFETY: the caller's promise.
     let environment = unsafe { environment_of(envp) };
-    // Standard input, as exec leaves it. If this program has none (0
-    // closed: EBADF), the new one has none either; nor if it is a
-    // keyboard, which cannot be handed on (EPERM: typed lines go to
-    // whoever asked for them, spawn.rs) - the new program then starts
-    // with no input, as one started by posix_spawn does.
-    let id = match run(&path, &words, &[Action::Dup2 { from: 0, to: 0 }], command, &environment) {
-        Err(EBADF | EPERM) => run(&path, &words, &[], command, &environment),
-        other => other,
-    };
-    let id = match id {
-        Ok(id) => id,
-        Err(code) => return fail(code),
-    };
-    let Some(handle) = children(|list| {
-        let at = list.iter().position(|&(other, _)| other == id)?;
-        Some(list.remove(at).1)
-    }) else {
-        return fail(ECHILD);
-    };
-    // The program is running: from here on, this one only waits. A
-    // signal sent to it meanwhile is not passed on.
-    match taaj::wait_any(&[handle]) {
-        Ok((_, code)) => taaj::exit(code),
-        Err(_) => taaj::exit(127),
+    let mut steps = Exec { path: &path, words: &words, command, environment: &environment };
+    fail(abi::exec::exec(&mut steps))
+}
+
+extern "C" {
+    /// signal.c: the signal mask now.
+    fn __taaj_signal_blocked() -> u64;
+    /// signal.c: the signals it keeps pending (blocked when they came).
+    fn __taaj_signal_kept() -> u64;
+}
+
+/// One exec's steps (abi::exec::Steps), with the real calls.
+struct Exec<'a> {
+    path: &'a str,
+    words: &'a [String],
+    command: bool,
+    environment: &'a [u8],
+}
+
+impl abi::exec::Steps for Exec<'_> {
+    type Given = Standard;
+    type Prepared = Handle;
+
+    fn hand_down(&mut self) -> Result<Standard, c_int> {
+        // Standard input, as exec leaves it. If this program has none (0
+        // closed: EBADF), the new one has none either; nor if it is a
+        // keyboard, which cannot be handed on (EPERM: typed lines go to
+        // whoever asked for them) - the new program then starts with no
+        // input, as one started by posix_spawn does.
+        match standard_for(&[Action::Dup2 { from: 0, to: 0 }]) {
+            Err(EBADF | EPERM) => standard_for(&[]),
+            other => other,
+        }
+    }
+
+    fn prepare(&mut self, given: Standard) -> Result<Handle, c_int> {
+        // `start` sends `given` with the request, or closes it.
+        let name = self.words.first().map_or(self.path, String::as_str);
+        start(self.path, name, self.words.get(1..).unwrap_or(&[]), self.command, given, self.environment, None, &[], true)
+    }
+
+    fn exec(&mut self, prepared: Handle) -> c_int {
+        // SAFETY: C functions of libc's (signal.c), taking nothing.
+        let (blocked, kept) = unsafe { (__taaj_signal_blocked(), __taaj_signal_kept()) };
+        // Returns only if refused; the prepared record is gone either way.
+        // The kernel holds the mask from the swap, and the kept signals
+        // with it (POSIX: blocked signals stay pending across an exec).
+        match taaj::process_exec(prepared, blocked, kept) {
+            abi::Error::Interrupted => crate::errno::EINTR,
+            abi::Error::OutOfMemory => ENOMEM,
+            _ => EIO,
+        }
     }
 }
 
@@ -1605,7 +1652,7 @@ pub(crate) fn start_jobs(jobs: &[Job], input: Option<c_int>, mut output: Option<
                 complain(&alloc::format!("{who}: {name}: a redirection's file cannot be opened: {}\n", describe(code)));
             })
             .and_then(|standard| {
-                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[]).inspect_err(|&code| {
+                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[], false).inspect_err(|&code| {
                     // system says nothing of EPERM: its -1 says it.
                     if code != EPERM || who != "system" {
                         complain(&alloc::format!("{who}: {name}: {}\n", describe(code)));

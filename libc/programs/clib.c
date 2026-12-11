@@ -632,8 +632,9 @@ static void files(void)
     check(fopen("welcome", "rq") == NULL && errno == EINVAL, "fopen with a letter it does not know: EINVAL");
 
     check(getenv("PATH") == NULL, "getenv: no environment");
-    /* execvp runs a program in this one's place (entry 100): one that
-     * is not there leaves this program running, with ENOENT. */
+    /* execvp runs a program in this one's place, keeping the pid (J57;
+     * cexec.c checks the rest): one that is not there leaves this
+     * program running, with ENOENT. */
     char *arguments[] = {"no-such-program", NULL};
     errno = 0;
     check(execvp("no-such-program", arguments) == -1 && errno == ENOENT, "execvp of nothing: ENOENT");

@@ -118,6 +118,37 @@ static void tell_kernel(void)
     __taaj_signal_setup((uint64_t)(uintptr_t)__taaj_signal_entry, caught, ignored, on_stack);
 }
 
+/* The mask now: what an exec gives the program after (J57, spawn.rs). */
+uint64_t __taaj_signal_blocked(void)
+{
+    return load(&blocked);
+}
+
+/* The signals kept here, pending (blocked when they came): an exec hands
+ * them to the kernel, which keeps them pending for the program after. */
+uint64_t __taaj_signal_kept(void)
+{
+    return load(&pending);
+}
+
+/* A program started by an exec (J57, abi::startup::EXEC) learns the mask
+ * and the ignored signals of the program before, as Unix's exec leaves
+ * them - caught ones are back to their default, which the kernel did
+ * already. The kernel has held the masked signals pending since the
+ * swap; telling it where signals go ends that hold, and from then this
+ * file keeps them (a blocked signal is caught, and waits in `pending`).
+ * Called by _start (lib.rs) before the program's code runs. */
+void __taaj_signal_inherit(uint64_t mask, uint64_t ignored)
+{
+    for (int signal = 1; signal < NSIG; signal++)
+        if (ignored & bit(signal))
+            actions[signal].sa_handler = SIG_IGN;
+    mask &= ~(bit(SIGKILL) | bit(SIGSTOP)); /* these two cannot be blocked */
+    __atomic_store_n(&blocked, mask, __ATOMIC_SEQ_CST);
+    if (mask || ignored)
+        tell_kernel();
+}
+
 /* The program ends by `signal`, as if nothing had caught it: the kernel
  * is told it is not caught any more, and sent it. */
 _Noreturn static void die(int signal)
