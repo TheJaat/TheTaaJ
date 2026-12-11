@@ -3074,10 +3074,11 @@ fsbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 # its time said; the copy byte for byte the file. Its megabyte requests
 # go 8 at a time and are committed together: 3 commits (the first
 # write's TRUNCATE, and one for each 8 MiB), with the audit and system
-# logs' in between at most 10 - it was 37.
+# logs' in between at most 10 - it was 37. Then wc reads it through,
+# timed: its reads 4 MiB a request (cp-big-2).
 .PHONY: cpbig64-test
 cpbig64-test: iso64 user64 tfstool-rs
-	@TFSTOOL=$(TFSTOOL_RS) TAAJ_ACCEL=$(TAAJ_ACCEL) tools/cpbig/cpbig-test.sh $(ISO64_IMG) $(BUILD_DIR)/cpbig64 $(USER_BIN)/cp $(USER_BIN)/write 10
+	@TFSTOOL=$(TFSTOOL_RS) TAAJ_ACCEL=$(TAAJ_ACCEL) tools/cpbig/cpbig-test.sh $(ISO64_IMG) $(BUILD_DIR)/cpbig64 $(USER_BIN)/cp $(USER_BIN)/write $(USER_BIN)/wc 10
 	@echo "cpbig64-test passed"
 
 # Attributes (J111): a file given attributes on the host (tfstool
