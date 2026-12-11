@@ -9,8 +9,13 @@
 # both (a new entry, an `NNN` comment in TheKernel, a new K item). Then four
 # runs, each on a fresh copy: a clean merge; TheKernel's push refused;
 # TheTaaJ's push refused (a pre-push hook pushes a rival commit to main
-# first); and the run after that, with main merged in. SCRATCH is any
-# directory to work in; nothing outside it is written.
+# first); and the run after that, with main merged in. Then a batch
+# (merge-item.py --batch, the night's integration branches): E, three
+# entries stacked, each with its own `NNN` lines in TheKernel and
+# TheTaaJ, numbered in commit order, not by name; F, the same with
+# TheTaaJ's push refused; G, an entry named as one already numbered,
+# refused before anything changes. SCRATCH is any directory to work in;
+# nothing outside it is written. Each check prints yes, or NO.
 set -u
 S=$(cd "$1" && pwd)
 CI=$(cd "$(dirname "$0")/.." && pwd)
@@ -19,12 +24,18 @@ CI=$(cd "$(dirname "$0")/.." && pwd)
 # branch adds, and this file's own lines must keep it when it is merged.
 M=NN; M="${M}N"; export M
 
+# No automatic gc: one left running in the background by a merge kept the
+# next case's `rm -rf` from emptying the copy (found 2026-12-11).
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=gc.auto GIT_CONFIG_VALUE_0=0
+
 setup() (
 set -eu
 TM=$(git -C "$CI" rev-parse "${MT_BASE:-origin/main}")  # MT_BASE: a branch to try as main
 KM=$(git -C "$CI/kernel" rev-parse origin/main)
 KGIT=$(cd "$CI/kernel" && cd "$(git rev-parse --git-dir)" && pwd)
-rm -rf "$S/mt"; mkdir -p "$S/mt"; cd "$S/mt"
+# (set -e does not stop a function run in an && list: checked by hand.)
+rm -rf "$S/mt" || { sleep 3; rm -rf "$S/mt"; } || exit 1
+mkdir -p "$S/mt"; cd "$S/mt"
 git clone -q --bare "$(git -C "$CI" rev-parse --git-common-dir)" taaj.git
 git -C taaj.git update-ref refs/heads/main "$TM"
 git clone -q --bare "$KGIT" kernel.git
@@ -41,7 +52,9 @@ echo "# a test comment (journal entry $M)" >> tools/lanes-check.py
 git -C kernel commit -qam "test change, entry $M"
 git -C kernel push -q origin mt-test
 git switch -q -c mt-test
-cp "$CI/tools/merge-item.py" tools/  # the version being tested
+# The versions being tested (main may not have the checkers yet).
+cp "$CI/tools/merge-item.py" "$CI/tools/marker-check.py" "$CI/tools/journal-check.py" tools/
+[ -e "$CI/tools/marker-check.allow" ] && cp "$CI/tools/marker-check.allow" tools/
 printf '# A test entry\n\n*Journal entry #%s · a test. It keeps `%s-name.md` as it is.*\n\nSee K?-mt.\n\n## Testing note\n\nNothing.\n' "$M" "$M" > "docs/journal/$M-mt.md"
 python3 - <<'PY'
 import glob
@@ -50,7 +63,10 @@ i=s.index('| K189 |'); j=s.index('\n',i)
 s=s[:j+1]+"| K?-mt | **A test item** | S | for merge-item's test (entry "+__import__("os").environ["M"]+") |\n"+s[j+1:]
 open(p,'w').write(s)
 p='docs/lanes.md'; s=open(p).read()
-o="- E6-E8, J50, J97, which come later or wait for the user.\n"; assert o in s; s=s.replace(o,o+"- K?-mt, a test.\n"); open(p,'w').write(s)
+# After the "Not in a lane" list's line that starts so, whatever it says
+# today (its text changed with the items it names, and this broke).
+i=s.index("\n- E6-E8")+1; j=s.index("\n",i)+1
+s=s[:j]+"- K?-mt, a test.\n"+s[j:]; open(p,'w').write(s)
 PY
 git add -A kernel docs tools
 git commit -qm "test item, entry $M"
@@ -64,7 +80,10 @@ rival_hook() { # rival_hook GITDIR BARE: a hook that makes BARE's main move once
 [ -e "$1/rival-done" ] && exit 0
 touch "$1/rival-done"
 grep -q "refs/heads/main" || exit 0
-d=\$(mktemp -d); git clone -q "$2" "\$d/r" && cd "\$d/r" && git -c user.name=Rival -c user.email=r@x.invalid commit -q --allow-empty -m "a rival merge" && git push -q origin HEAD:main
+# -b main: the bare copy's HEAD is whatever branch this tree had checked
+# out (none, when detached) - a rival on it was no rival, the push went
+# through, and C tested nothing (found 2026-12-11, night-batch-tools).
+d=\$(mktemp -d); git clone -q -b main "$2" "\$d/r" && cd "\$d/r" && git -c user.name=Rival -c user.email=r@x.invalid commit -q --allow-empty -m "a rival merge" && git push -q origin HEAD:main
 exit 0
 HOOK
     chmod +x "$1/hooks/pre-push"
@@ -101,7 +120,9 @@ rival_hook "$(git rev-parse --absolute-git-dir)" "$S/mt/taaj.git"
 python3 tools/merge-item.py "$row"; echo "exit $?"
 echo "TheTaaJ main is the rival's: $(git -C $S/mt/taaj.git log -1 --format=%s main)"
 echo "TheKernel main has the item: $(git -C $S/mt/kernel.git log -1 --format=%s main)"
-echo "branch back as it was: $([ "$(git rev-parse HEAD)" = "$tb" ] && echo yes || echo NO) on $(git branch --show-current)  entry still unnumbered: $(ls docs/journal | grep -c '^NNN-mt.md')  clean: $(git status --porcelain | grep -vc bootloader)"
+# One commit more: TheKernel's half is on its main, and the branch points
+# at it (merge-item.py since entry 141; this check was older).
+echo "branch back as it was, one commit more (the pointer): $([ "$(git rev-parse HEAD~1)" = "$tb" ] && echo yes || echo NO) on $(git branch --show-current)  entry still unnumbered: $(ls docs/journal | grep -c '^NNN-mt.md')  clean: $(git status --porcelain | grep -vc bootloader)"
 
 echo "== D: after C, TheTaaJ's main merged in, and run again"
 rm -f "$(git rev-parse --absolute-git-dir)/hooks/pre-push"
@@ -114,3 +135,62 @@ c=$(git -C $S/mt/taaj.git show main:docs/journal/README.md | grep "^| [0-9]* |" 
 echo "the row's commit $c is in main: $(git -C $S/mt/taaj.git merge-base --is-ancestor "$c" main && echo yes || echo NO)"
 echo "second commits (journal: entry N's commits): $(git -C $S/mt/taaj.git log --format=%s "$(git -C "$CI" rev-parse "${MT_BASE:-origin/main}")..main" | grep -c '^journal: entry')"
 echo "items: $(work $S/mt/taaj.git | grep -cE '^\| K[0-9]+ \| \*\*A test item')"
+
+# ---- batches (merge-item.py --batch) -------------------------------------
+yes() { if [ "$1" = "$2" ]; then echo yes; else echo "NO ($1, want $2)"; fi; }
+
+batch() { # the item of `fresh` (mt), then two more entries stacked: aa, mm
+    fresh || return 1
+    # aa: an `NNN` comment in TheKernel and one in TheTaaJ; a new item
+    echo "# aa's comment (journal entry $M)" >> kernel/kernel64/scripts/fuzz-test.sh
+    git -C kernel commit -qam "aa, entry $M" && git -C kernel push -q origin mt-test
+    echo "# aa's comment (journal entry $M)" >> tools/lanes-check.py
+    printf '# The aa entry\n\nEntry %s, after mt.\n\n## Bugs\n\nNone.\n\n## Testing note\n\nNothing.\n' "$M" > "docs/journal/$M-aa.md"
+    git add -A kernel docs tools && git commit -qm "aa, entry $M"
+    # mm: a link to mt's entry, an `NNN` comment; its row from a row file
+    echo "# mm's comment (journal entry $M)" >> tools/lanes-check.py
+    printf '# The mm entry\n\nEntry %s; see [mt](%s-mt.md).\n\n## Bugs\n\nNone.\n\n## Testing note\n\nNothing.\n' "$M" "$M" > "docs/journal/$M-mm.md"
+    git add -A docs tools && git commit -qm "mm, entry $M"
+    git push -q origin mt-test
+    printf 'mm: the mm row, from the row file\n' > "$S/mt/rows.txt"
+}
+readme_rows() { git -C "$S/mt/taaj.git" show main:docs/journal/README.md | grep "^| [0-9]* |" | tail -"$1"; }
+
+echo "== E: a batch of three, TheKernel and TheTaaJ"
+batch || exit 1
+N=$(( $(git show origin/main:docs/journal/README.md | grep -o '^| [0-9]* |' | tr -dc '0-9\n' | sort -n | tail -1) + 1 ))
+before=$(git -C $S/mt/taaj.git rev-parse main)
+python3 tools/merge-item.py --batch --row-file "$S/mt/rows.txt"; echo "exit $?"
+T=$S/mt/taaj.git; K=$S/mt/kernel.git
+echo "numbered in commit order (mt $N, aa $((N+1)), mm $((N+2))): $(yes "$(git -C $T ls-tree --name-only main docs/journal/ | grep -E "/($N-mt|$((N+1))-aa|$((N+2))-mm)\.md$" | wc -l)" 3)"
+echo "none left unnumbered: $(yes "$(git -C $T ls-tree --name-only main docs/journal/ | grep -c "/$M-")" 0)"
+echo "TheKernel's lines, each its entry's: $(yes "$(git -C $K show main:kernel64/scripts/fuzz-test.sh | grep -E "^# (a test|aa's) comment" | tr -dc '0-9\n' | paste -sd,)" "$N,$((N+1))")"
+echo "TheTaaJ's lines, each its entry's: $(yes "$(git -C $T show main:tools/lanes-check.py | grep -E "^# (a test|aa's|mm's) comment" | tr -dc '0-9\n' | paste -sd,)" "$N,$((N+1)),$((N+2))")"
+echo "the link to mt's entry: $(yes "$(git -C $T show main:docs/journal/$((N+2))-mm.md | grep -o "($N-mt.md)")" "($N-mt.md)")"
+echo "each entry its own number inside: $(yes "$(git -C $T show main:docs/journal/$((N+1))-aa.md | grep -c "Entry $((N+1)),")" 1)"
+echo "three rows: $(yes "$(readme_rows 3 | cut -d'|' -f2 | tr -dc '0-9\n' | paste -sd,)" "$N,$((N+1)),$((N+2))")  titles: $(yes "$(readme_rows 2 | head -1 | grep -c '\[The aa entry\]')" 1)  row file: $(yes "$(readme_rows 1 | grep -c '\[the mm row, from the row file\]')" 1)"
+echo "the item numbered: $(yes "$(work $T | grep -cE '^\| K[0-9]+ \| \*\*A test item')" 1)"
+echo "pointer is TheKernel's main: $(yes "$(git -C $T ls-tree main kernel | awk '{print $3}')" "$(git -C $K rev-parse main)")"
+echo "one numbering commit for the batch: $(yes "$(git -C $T log --format=%s "$before..main" | grep -c '^mt-test, entr')" 1)  clean: $(yes "$(git status --porcelain | grep -vc bootloader)" 0)"
+
+echo "== F: a batch, TheTaaJ's push refused"
+batch || exit 1
+tb=$(git rev-parse HEAD)
+rival_hook "$(git rev-parse --absolute-git-dir)" "$S/mt/taaj.git"
+python3 tools/merge-item.py --batch; echo "exit $? (want 1)"
+echo "TheTaaJ main is the rival's: $(yes "$(git -C $S/mt/taaj.git log -1 --format=%s main)" "a rival merge")"
+echo "TheKernel main has the batch: $(git -C $S/mt/kernel.git log -1 --format=%s main | cut -c1-60)"
+echo "branch back, one commit more (the pointer): $(yes "$(git rev-parse HEAD~1)" "$tb") on $(git branch --show-current)"
+echo "entries still unnumbered: $(yes "$(ls docs/journal | grep -c "^$M-")" 3)  clean: $(yes "$(git status --porcelain | grep -vc bootloader)" 0)"
+rm -f "$(git rev-parse --absolute-git-dir)/hooks/pre-push"
+git fetch -q origin && git merge -q --no-edit origin/main && git push -q origin mt-test
+python3 tools/merge-item.py --batch > /dev/null; echo "run again after main merged in: exit $? (want 0); rows: $(readme_rows 3 | grep -c 'entry\]')"
+
+echo "== G: an entry named as one already numbered"
+fresh || exit 1
+taken=$(git ls-tree --name-only origin/main docs/journal/ | grep -E '/[0-9]+-[a-z0-9-]+\.md$' | tail -1 | sed -E 's#.*/[0-9]+-##')
+printf '# Again\n\n## Bugs\n\n## Testing note\n\nx\n' > "docs/journal/$M-$taken"
+git add docs && git commit -qm again && git push -q origin mt-test
+before=$(git -C $S/mt/taaj.git rev-parse main)
+python3 tools/merge-item.py --batch; echo "exit $? (want 1)"
+echo "main unchanged: $(yes "$(git -C $S/mt/taaj.git rev-parse main)" "$before")  single path points to --batch: $(python3 tools/merge-item.py "$row" 2>&1 | grep -c -- '--batch')"

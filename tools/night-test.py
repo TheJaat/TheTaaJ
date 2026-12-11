@@ -54,9 +54,12 @@ asking. Before merging, if main moved since the test: main's new commits
 touch this item's files, or kernel/abi - test again (rule 15); else
 tools/merge-main.py merges it in. Then tools/merge-item.py, with the
 entry's title and TAAJ_SESSION (say TheJat-WSL/ci) as the README row. A
-branch with more than one unnumbered entry, or one merge-item refuses,
-is left for its session, and the branches stacked on it are not run.
-(entry 139)
+branch merge-item refuses is left for its session, and the branches
+stacked on it are not run (entry 139). A batch - a branch bringing
+several unnumbered entries, main and plan lines merged in order for one
+make test64 - is handled as any branch; it is merged with merge-item.py
+--batch, each entry's title its README row, and its report line names
+its entries.
 
 A part that fails is run once more (make test64-again, only the parts
 that failed) before the branch is called failed: a boot that missed its
@@ -744,9 +747,11 @@ def night_queue(logs, report, lines):
             again = f" (try {attempt})" if attempt > 1 else ""
             print(f"night-test: {branch} on {said}{again}", flush=True)
             log = os.path.join(logs, f"{branch}-{attempt}.log")
+            listed = ""
             try:
                 main_tested = git("rev-parse", "origin/main")
                 kernel = prepare(branch, base_taaj, base_kernel)
+                listed = batch_note() if branch != "main" else ""
                 ready_log = log.removesuffix(".log") + "-ready.log"
                 not_ready = ready_check(ready_log) if branch != "main" else ""
                 if not_ready:
@@ -764,7 +769,7 @@ def night_queue(logs, report, lines):
             if status == 0:
                 tested[branch] = (git("rev-parse", "HEAD"), kernel)
                 note = push(branch)
-                lines.append(f"| {branch} | {said}{again} | **passed**{retried}{note} | {took} | | `{log}` |")
+                lines.append(f"| {branch}{listed} | {said}{again} | **passed**{retried}{note} | {took} | | `{log}` |")
                 write(report, lines)
                 if MERGE and (not STAND_IN or rehearsal()) and fine_base(after, tested):
                     merged, why = merge_now(branch, main_tested)
@@ -800,7 +805,7 @@ def night_queue(logs, report, lines):
                 break
             result = {"does not merge": "**does not merge**", "not ready": "**not ready** (ready-check)",
                       "changed files": "**passed, but the tree changed**"}.get(status, f"**FAILED** ({status})")
-            lines.append(f"| {branch} | {said}{again} | {result}{retried} | {took} | {why} | {f'`{log}`' if log else ''} |")
+            lines.append(f"| {branch}{listed} | {said}{again} | {result}{retried} | {took} | {why} | {f'`{log}`' if log else ''} |")
             write(report, lines)
             waited = time.time()
             if theirs(branch):
@@ -875,6 +880,19 @@ def fine_base(after, tested):
     return not after or tested.get(after) == ("origin/main", "origin/main")
 
 
+def unnumbered():
+    """The unnumbered journal entries in the night tree, by name (slug)."""
+    return sorted(f[len("NN" + "N-"):-3] for f in os.listdir(os.path.join(TREE, "docs/journal"))
+                  if f.startswith("NN" + "N-") and f.endswith(".md"))
+
+
+def batch_note():
+    """For a batch (several entries: main and plan lines merged in order,
+    one make test64 for all), its report line names them."""
+    entries = unnumbered()
+    return f" (batch of {len(entries)}: {', '.join(entries)})" if len(entries) > 1 else ""
+
+
 def merge_now(branch, main_tested):
     """--merge: the passed branch merged, as its session would (the user's
     standing yes, rule 2): main merged in again if it moved - tested again
@@ -896,11 +914,22 @@ def merge_now(branch, main_tested):
         if touched:
             return "retest", ", ".join(touched[:5])
     entries = [f for f in os.listdir(os.path.join(TREE, "docs/journal")) if f.startswith("NN" + "N-")]
-    if len(entries) != 1:
-        return False, f"want one unnumbered entry, found {len(entries)}: merge it by hand"
-    title = open(os.path.join(TREE, "docs/journal", entries[0])).readline().lstrip("# ").strip()
+    if not entries:
+        return False, "no unnumbered entry: merge it by hand"
     session = SESSIONS.get(branch) or os.environ.get("TAAJ_SESSION", f"{MACHINE}/ci")
+    title = open(os.path.join(TREE, "docs/journal", entries[0])).readline().lstrip("# ").strip()
     row = f"{title} ({session}, merged after its night test)"
+    # A batch (several entries): merge-item.py --batch, each entry's row
+    # its own title so, from a row file outside the tree (the tree must
+    # stay clean).
+    command = ["python3", "tools/merge-item.py", row]
+    if len(entries) > 1:
+        rows = os.path.join(os.path.dirname(TREE), f".night-rows-{branch.replace('/', '-')}.txt")
+        with open(rows, "w") as out:
+            for entry in sorted(entries):
+                text = open(os.path.join(TREE, "docs/journal", entry)).readline().lstrip("# ").strip()
+                out.write(f"{entry[len('NN' + 'N-'):-3]}: {text} ({session}, merged after its night test)\n")
+        command = ["python3", "tools/merge-item.py", "--batch", "--row-file", rows]
     kernel_branch = bool(git("ls-remote", "origin", f"refs/heads/{branch}", cwd=KERNEL))
     head = git("rev-parse", "HEAD")
     try:
@@ -927,7 +956,7 @@ def merge_now(branch, main_tested):
             if kernel_branch:
                 run("git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=KERNEL, check=False)
             run("git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}", check=False)
-        done = run("python3", "tools/merge-item.py", row, check=False)
+        done = run(*command, check=False)
         said = (done.stdout + done.stderr).strip().splitlines()
         if done.returncode != 0:
             # What it said before its last line is the why (lanes-check's
