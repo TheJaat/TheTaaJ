@@ -1,0 +1,191 @@
+extern crate std;
+
+use super::*;
+use alloc::string::String;
+use std::time::{Duration, Instant};
+
+fn chars(text: &str) -> Vec<char> {
+    text.chars().collect()
+}
+
+fn regex(pattern: &str) -> Regex {
+    let pattern = chars(pattern);
+    Regex::new(&pattern, !has_capitals(&pattern)).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// The first match in `text`, as text.
+fn first(pattern: &str, text: &str) -> Option<String> {
+    let text = chars(text);
+    let found = regex(pattern).find_at(&text, 0, |_| true)?;
+    let (start, end) = found.whole();
+    Some(text[start..end].iter().collect())
+}
+
+/// Every match, left to right, as replace-all walks them (an empty one
+/// steps one on).
+fn all(pattern: &str, text: &str) -> Vec<String> {
+    let text = chars(text);
+    let regex = regex(pattern);
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(found) = regex.find_at(&text, at, |_| true) {
+        let (start, end) = found.whole();
+        out.push(text[start..end].iter().collect());
+        at = if end > start { end } else { end + 1 };
+        if at > text.len() {
+            break;
+        }
+    }
+    out
+}
+
+#[test]
+fn literals_classes_and_anchors() {
+    assert_eq!(first("taaj", "the TaaJ kernel"), Some("TaaJ".into()), "smart case: no capital, any case");
+    assert_eq!(first("TaaJ", "taaj TaaJ"), Some("TaaJ".into()), "a capital: exact");
+    assert_eq!(first("a.c", "xxabcxx"), Some("abc".into()));
+    assert_eq!(first("[0-9]+", "line 42 and 7"), Some("42".into()));
+    assert_eq!(first("[^0-9 ]+", "12 ab3"), Some("ab".into()));
+    assert_eq!(first("[^a-z ]+", "abc DEF1 x"), Some("1".into()), "no capital: the class in any case too");
+    assert_eq!(first("\\d{2,3}", "1 12345"), Some("123".into()));
+    assert_eq!(first("^ab", "ab ab"), Some("ab".into()));
+    assert_eq!(first("^b", "ab"), None);
+    assert_eq!(first("b$", "abb"), Some("b".into()));
+    assert_eq!(first("\\bcat\\b", "concat cat"), Some("cat".into()));
+    assert_eq!(first("[[:digit:]]+\\.[[:digit:]]+", "pi is 3.14."), Some("3.14".into()));
+    assert_eq!(first("[\\w-]+@", "mail a-b_c@x"), Some("a-b_c@".into()));
+    assert_eq!(first("colou?r", "color"), Some("color".into()));
+    assert_eq!(first("x{2}", "xxx"), Some("xx".into()));
+    assert_eq!(first("a{,2}", "a{,2}"), Some("a{,2}".into()), "not a count: literal braces");
+}
+
+#[test]
+fn leftmost_then_the_first_alternative_greedy_or_lazy() {
+    assert_eq!(first("a|ab", "xab"), Some("a".into()), "the first alternative, as Perl");
+    assert_eq!(first("ab|a", "xab"), Some("ab".into()));
+    assert_eq!(first("<.+>", "<a><b>"), Some("<a><b>".into()), "greedy");
+    assert_eq!(first("<.+?>", "<a><b>"), Some("<a>".into()), "lazy");
+    assert_eq!(all("o", "foo boo"), ["o", "o", "o", "o"]);
+    assert_eq!(all("x*", "ab"), ["", "", ""], "empty matches step on");
+}
+
+#[test]
+fn groups_are_captured_for_the_replacement() {
+    let text = chars("name: Ada Lovelace");
+    let names = regex("(\\w+) (\\w+)$");
+    let found = names.find_at(&text, 0, |_| true).unwrap();
+    assert_eq!(found.get(1), Some((6, 9)));
+    let swapped: String = expand(&chars("\\2, \\1 (\\0) \\\\"), &found, &text).iter().collect();
+    assert_eq!(swapped, "Lovelace, Ada (Ada Lovelace) \\");
+    // A group that took no part: empty.
+    let text = chars("b");
+    let found = super::Regex::new(&chars("(a)?b"), false).unwrap().find_at(&text, 0, |_| true).unwrap();
+    assert_eq!(found.get(1), None);
+    assert_eq!(expand(&chars("[\\1]"), &found, &text), chars("[]"));
+    // The last iteration's capture, as POSIX and Perl.
+    let text = chars("abc");
+    let found = regex("(\\w)+").find_at(&text, 0, |_| true).unwrap();
+    assert_eq!(found.get(1), Some((2, 3)));
+}
+
+#[test]
+fn matches_start_and_end_on_boundaries_only() {
+    // The editor's whole clusters: "e" with a combining accent after it.
+    let text = chars("e\u{301} e");
+    let boundary = |at: usize| at == text.len() || text[at] != '\u{301}';
+    let found = regex("e").find_at(&text, 0, boundary).unwrap();
+    assert_eq!(found.whole(), (3, 4), "not the e inside é");
+}
+
+#[test]
+fn what_is_refused_and_why() {
+    let error = |p: &str| Regex::new(&chars(p), false).unwrap_err();
+    assert_eq!(error("(a)\\1"), Error::BackReference(3));
+    assert!(matches!(error("a{1000}{1000}"), Error::TooBig(_)), "the program cap");
+    assert!(matches!(error("(((((((((())))))))))"), Error::TooBig(_)), "ten captured groups");
+    assert!(matches!(error(&"(".repeat(100)), Error::TooBig(_)), "nesting");
+    assert!(matches!(error(&"a".repeat(PATTERN_MAX + 1)), Error::TooBig(_)));
+    for bad in ["(a", "a)", "[a", "*a", "a**{", "[z-a]", "\\q", "a{3,2}", "[[:nope:]]", "\\", "^*"] {
+        assert!(Regex::new(&chars(bad), false).is_err() || bad == "a**{", "{bad} refused");
+    }
+    // Ten groups are fine uncaptured.
+    assert!(Regex::new(&chars("(?:(?:(?:(?:(?:(?:(?:(?:(?:(?:a))))))))))"), false).is_ok());
+}
+
+#[test]
+fn smart_case_looks_past_escapes_and_class_names() {
+    assert!(!has_capitals(&chars("\\W\\D\\S\\B[[:upper:]]")));
+    assert!(has_capitals(&chars("Ab")));
+    assert_eq!(first("[[:upper:]]x", "aX Bx"), Some("aX".into()), "no capital: any case, the class too");
+    assert_eq!(first("ß", "STRAẞE"), Some("ẞ".into()), "one letter for one");
+}
+
+/// Patterns that make a backtracking matcher take exponential time, on
+/// long lines: each must end in well under a second.
+#[test]
+fn pathological_patterns_finish_fast() {
+    let long = "a".repeat(100_000);
+    let text = chars(&long);
+    let cases = ["(a*)*b", "(a+)+b", "(a|a)*b", "(a|aa)+$b", "(.*)*x", "(a?){30}a{30}b", "((a*)*)*c"];
+    for pattern in cases {
+        let regex = regex(pattern);
+        let started = Instant::now();
+        assert_eq!(regex.find_at(&text, 0, |_| true), None, "{pattern}");
+        let took = started.elapsed();
+        // An unoptimised test build: seconds at most, where a
+        // backtracking matcher would take longer than the universe.
+        assert!(took < Duration::from_secs(5), "{pattern}: {took:?}");
+    }
+    // Linear: four times the text, about four times the time - never
+    // sixteen (quadratic) or worse.
+    let timed = |length: usize| {
+        let text = chars(&"a".repeat(length));
+        let regex = regex("(a?){30}a{30}b");
+        let started = Instant::now();
+        assert_eq!(regex.find_at(&text, 0, |_| true), None);
+        started.elapsed()
+    };
+    let (short, long) = (timed(10_000), timed(40_000));
+    assert!(long < short * 8, "10k: {short:?}, 40k: {long:?}");
+    // And one that matches, all of it.
+    let regex = regex("(a*)*$");
+    let found = regex.find_at(&text, 0, |_| true).unwrap();
+    assert_eq!(found.whole(), (0, text.len()));
+}
+
+/// The parser on every short pattern over a small alphabet of the
+/// characters that mean something: refused or compiled, never a panic,
+/// and every compiled one runs (a small fuzz, beside fuzz/'s).
+#[test]
+fn every_short_pattern_is_refused_or_runs() {
+    let alphabet = ['a', '(', ')', '[', ']', '*', '+', '?', '{', '}', ',', '1', '|', '\\', '^', '$', '-', ':', '.'];
+    let text = chars("aa1-a,{}");
+    let mut pattern = Vec::new();
+    let mut count = 0;
+    for length in 1..=4u32 {
+        for n in 0..(alphabet.len() as u32).pow(length) {
+            pattern.clear();
+            let mut n = n;
+            for _ in 0..length {
+                pattern.push(alphabet[(n % alphabet.len() as u32) as usize]);
+                n /= alphabet.len() as u32;
+            }
+            if let Ok(regex) = Regex::new(&pattern, false) {
+                assert!(regex.size() <= PROGRAM_MAX);
+                let _ = regex.find_at(&text, 0, |_| true);
+                count += 1;
+            }
+        }
+    }
+    assert!(count > 1000, "{count} compiled");
+}
+
+
+#[test]
+fn a_start_that_fails_on_an_assertion_does_not_hide_the_next() {
+    // Found while writing this: a position where nothing survived kept
+    // its visited set, and the next position's start was skipped.
+    assert_eq!(first("\\bcat", "on cat"), Some("cat".into()));
+    assert_eq!(first("^x|y", "aay"), Some("y".into()));
+    assert_eq!(first("\\Bat", "a cat"), Some("at".into()));
+}

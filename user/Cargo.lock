@@ -71,6 +71,7 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "pattern",
  "script",
  "ttf",
 ]
@@ -122,6 +123,10 @@ dependencies = [
 
 [[package]]
 name = "nvme"
+version = "0.1.0"
+
+[[package]]
+name = "pattern"
 version = "0.1.0"
 
 [[package]]

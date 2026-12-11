@@ -43,6 +43,7 @@ dependencies = [
  "image",
  "kernel64",
  "net",
+ "pattern",
  "taajfs",
  "usb",
 ]
@@ -71,6 +72,10 @@ version = "0.1.0"
 dependencies = [
  "crypto",
 ]
+
+[[package]]
+name = "pattern"
+version = "0.1.0"
 
 [[package]]
 name = "script"

@@ -1730,6 +1730,7 @@ kernel64-test:
 	cd lineedit && cargo test
 	cd console && cargo test
 	cd script && cargo test
+	cd pattern && cargo test
 	cd heap && cargo test
 	cd fileserver && cargo test
 	cd registry && cargo test

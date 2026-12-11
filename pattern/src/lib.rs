@@ -1,0 +1,852 @@
+//! Regular expressions, matched in linear time (edit-8).
+//!
+//! The editor's find and replace (gui/src/text.rs) with a pattern. A
+//! pattern from a person is untrusted input as much as a file is: a
+//! backtracking matcher - the usual kind - can take years on
+//! `(a*)*b` against a line of a's. This one cannot. A pattern is parsed,
+//! compiled to a small program, and run by a Pike VM (Thompson's
+//! construction, with Pike's capture groups): every possible match is
+//! followed at once, one step per character of the text, so a search is
+//! at most (text length) x (program length) steps, whatever the pattern.
+//!
+//! Why a new engine: TheTaaJ's only other one is musl's (TRE, in libc's
+//! C part, libc/c/musl/regcomp.c), for C programs: the editor is a Rust
+//! program that does not link libc, and TRE backtracks once a pattern has
+//! a back-reference. The shell's wildcards (libc/src/sh.rs `glob`) are
+//! not regular expressions.
+//!
+//! What it takes (POSIX's extended syntax, with Perl's escapes):
+//!
+//! - `.` any character; `[abc]`, `[a-z]`, `[^...]`, `[[:alpha:]]` (and
+//!   alnum, digit, lower, upper, space, punct, xdigit, blank, cntrl,
+//!   print, graph, word); `\d \w \s` and `\D \W \S`, also inside `[...]`;
+//! - `^` and `$` (the line's start and end), `\b` and `\B` (a word's
+//!   edge, or not);
+//! - `(...)` a group, captured (`\1`..`\9` in the replacement); `(?:...)`
+//!   not captured; `a|b`;
+//! - `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, each greedy, or lazy with a
+//!   `?` after it;
+//! - `\` before any punctuation: that character; `\t`, `\n`.
+//!
+//! What it refuses, with a reason: a back-reference in the pattern
+//! (`\1`: no linear-time matcher can have them), a program over
+//! `PROGRAM_MAX` instructions (`a{1000}{1000}`), more than `GROUPS_MAX`
+//! captured groups, nesting deeper than `DEPTH_MAX`, a pattern longer
+//! than `PATTERN_MAX`.
+//!
+//! The text is a slice of characters - one line, as the editor keeps it.
+//! A match may be limited to "boundaries" (`find_at`'s `boundary`): the
+//! editor's whole grapheme clusters - never "e" inside "e\u{301}".
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// The most instructions a pattern may compile to: what bounds a
+/// search's work per character, and its memory.
+pub const PROGRAM_MAX: usize = 4096;
+/// The most captured groups (`\1`..`\9` name them in a replacement).
+pub const GROUPS_MAX: usize = 9;
+/// The deepest nesting of groups: the parser and compiler recurse.
+pub const DEPTH_MAX: usize = 64;
+/// The longest pattern, in characters.
+pub const PATTERN_MAX: usize = 1024;
+/// The largest count in `{m,n}`.
+pub const REPEAT_MAX: u32 = 1000;
+
+/// Why a pattern was refused; `at` is the character it was found at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// Not a pattern: what is wrong, and where.
+    Syntax(&'static str, usize),
+    /// `\1` in a pattern: a back-reference, which no linear-time matcher
+    /// can have.
+    BackReference(usize),
+    /// Over one of the caps: what would be too big.
+    TooBig(&'static str),
+}
+
+impl Error {
+    /// For the person: what is wrong.
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Error::Syntax(what, _) => what,
+            Error::BackReference(_) => "back-references (\\1) are not taken: they cannot be matched in linear time",
+            Error::TooBig(what) => what,
+        }
+    }
+}
+
+// ---- the parse ---------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Class {
+    ranges: Vec<(char, char)>,
+    negated: bool,
+}
+
+#[derive(Debug, Clone)]
+enum Node {
+    Empty,
+    Char(char),
+    Any,
+    Class(Box<Class>),
+    Start,
+    End,
+    /// `\b` (true) or `\B` (false).
+    WordEdge(bool),
+    /// A group: its number if captured.
+    Group(Option<usize>, Box<Node>),
+    Concat(Vec<Node>),
+    Alt(Vec<Node>),
+    Repeat { node: Box<Node>, min: u32, max: Option<u32>, greedy: bool },
+}
+
+struct Parser<'a> {
+    pattern: &'a [char],
+    at: usize,
+    groups: usize,
+    depth: usize,
+}
+
+const WORD: &[(char, char)] = &[('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')];
+const DIGIT: &[(char, char)] = &[('0', '9')];
+const SPACE: &[(char, char)] = &[('\t', '\r'), (' ', ' ')];
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<char> {
+        self.pattern.get(self.at).copied()
+    }
+
+    fn syntax<T>(&self, what: &'static str) -> Result<T, Error> {
+        Err(Error::Syntax(what, self.at))
+    }
+
+    fn alternation(&mut self) -> Result<Node, Error> {
+        let mut choices = vec![self.concatenation()?];
+        while self.peek() == Some('|') {
+            self.at += 1;
+            choices.push(self.concatenation()?);
+        }
+        Ok(if choices.len() == 1 { choices.pop().unwrap_or(Node::Empty) } else { Node::Alt(choices) })
+    }
+
+    fn concatenation(&mut self) -> Result<Node, Error> {
+        let mut items = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' {
+                break;
+            }
+            let atom = self.atom()?;
+            items.push(self.quantified(atom)?);
+        }
+        Ok(match items.len() {
+            0 => Node::Empty,
+            1 => items.pop().unwrap_or(Node::Empty),
+            _ => Node::Concat(items),
+        })
+    }
+
+    fn quantified(&mut self, mut node: Node) -> Result<Node, Error> {
+        loop {
+            let start = self.at;
+            let (min, max) = match self.peek() {
+                Some('*') => (0, None),
+                Some('+') => (1, None),
+                Some('?') => (0, Some(1)),
+                Some('{') => match self.counts()? {
+                    Some(counts) => counts,
+                    None => return Ok(node), // a '{' that is no count: a literal, next
+                },
+                _ => return Ok(node),
+            };
+            if start == self.at {
+                self.at += 1;
+            }
+            if matches!(node, Node::Start | Node::End | Node::WordEdge(_)) {
+                return Err(Error::Syntax("nothing to repeat", start));
+            }
+            let greedy = if self.peek() == Some('?') {
+                self.at += 1;
+                false
+            } else {
+                true
+            };
+            node = Node::Repeat { node: Box::new(node), min, max, greedy };
+        }
+    }
+
+    /// `{m}`, `{m,}`, `{m,n}` at the '{': the counts, past it; None (and
+    /// nothing read) if it is not one.
+    fn counts(&mut self) -> Result<Option<(u32, Option<u32>)>, Error> {
+        let start = self.at;
+        let mut at = start + 1;
+        let number = |at: &mut usize| -> Option<u32> {
+            let begin = *at;
+            let mut value: u32 = 0;
+            while let Some(d) = self.pattern.get(*at).and_then(|c| c.to_digit(10)) {
+                value = value.saturating_mul(10).saturating_add(d);
+                *at += 1;
+            }
+            (*at > begin).then_some(value)
+        };
+        let Some(min) = number(&mut at) else { return Ok(None) };
+        let max = match self.pattern.get(at) {
+            Some('}') => Some(min),
+            Some(',') => {
+                at += 1;
+                let max = number(&mut at);
+                if self.pattern.get(at) != Some(&'}') {
+                    return Ok(None);
+                }
+                max
+            }
+            _ => return Ok(None),
+        };
+        if max.is_some_and(|max| max < min) {
+            return Err(Error::Syntax("a count's maximum is below its minimum", start));
+        }
+        if min > REPEAT_MAX || max.is_some_and(|max| max > REPEAT_MAX) {
+            return Err(Error::TooBig("a count over 1000"));
+        }
+        self.at = at + 1;
+        Ok(Some((min, max)))
+    }
+
+    fn atom(&mut self) -> Result<Node, Error> {
+        let Some(c) = self.peek() else { return self.syntax("the pattern ends too soon") };
+        self.at += 1;
+        Ok(match c {
+            '.' => Node::Any,
+            '^' => Node::Start,
+            '$' => Node::End,
+            '*' | '+' | '?' => return Err(Error::Syntax("nothing to repeat", self.at - 1)),
+            '(' => {
+                self.depth += 1;
+                if self.depth > DEPTH_MAX {
+                    return Err(Error::TooBig("groups nested too deep"));
+                }
+                let number = if self.pattern[self.at..].starts_with(&['?', ':']) {
+                    self.at += 2;
+                    None
+                } else {
+                    self.groups += 1;
+                    if self.groups > GROUPS_MAX {
+                        return Err(Error::TooBig("more than 9 captured groups (use (?:...))"));
+                    }
+                    Some(self.groups)
+                };
+                let inside = self.alternation()?;
+                if self.peek() != Some(')') {
+                    return self.syntax("a '(' with no ')'");
+                }
+                self.at += 1;
+                self.depth -= 1;
+                Node::Group(number, Box::new(inside))
+            }
+            ')' => return Err(Error::Syntax("a ')' with no '('", self.at - 1)),
+            '[' => Node::Class(Box::new(self.class()?)),
+            '\\' => self.escape()?,
+            c => Node::Char(c),
+        })
+    }
+
+    /// After a '\' outside a class.
+    fn escape(&mut self) -> Result<Node, Error> {
+        let Some(c) = self.peek() else { return self.syntax("a '\\' at the end") };
+        self.at += 1;
+        Ok(match c {
+            'b' => Node::WordEdge(true),
+            'B' => Node::WordEdge(false),
+            '1'..='9' => return Err(Error::BackReference(self.at - 2)),
+            _ => match self.escaped(c)? {
+                Escaped::Char(c) => Node::Char(c),
+                Escaped::Set(ranges, negated) => Node::Class(Box::new(Class { ranges: ranges.to_vec(), negated })),
+            },
+        })
+    }
+
+    /// What `\c` means, inside a class or out.
+    fn escaped(&self, c: char) -> Result<Escaped, Error> {
+        Ok(match c {
+            'd' => Escaped::Set(DIGIT, false),
+            'D' => Escaped::Set(DIGIT, true),
+            'w' => Escaped::Set(WORD, false),
+            'W' => Escaped::Set(WORD, true),
+            's' => Escaped::Set(SPACE, false),
+            'S' => Escaped::Set(SPACE, true),
+            't' => Escaped::Char('\t'),
+            'n' => Escaped::Char('\n'),
+            c if !c.is_alphanumeric() => Escaped::Char(c),
+            _ => return Err(Error::Syntax("an unknown escape", self.at - 2)),
+        })
+    }
+
+    /// After a '['.
+    fn class(&mut self) -> Result<Class, Error> {
+        let start = self.at - 1;
+        let mut class = Class { ranges: Vec::new(), negated: false };
+        if self.peek() == Some('^') {
+            class.negated = true;
+            self.at += 1;
+        }
+        let mut first = true;
+        loop {
+            let Some(c) = self.peek() else { return Err(Error::Syntax("a '[' with no ']'", start)) };
+            self.at += 1;
+            if c == ']' && !first {
+                break;
+            }
+            first = false;
+            let low = match c {
+                '[' if self.peek() == Some(':') => {
+                    let name_start = self.at + 1;
+                    let Some(length) = self.pattern[name_start..].windows(2).position(|w| w == [':', ']']) else {
+                        return Err(Error::Syntax("a '[:' with no ':]'", self.at - 1));
+                    };
+                    let name: Vec<char> = self.pattern[name_start..name_start + length].to_vec();
+                    let Some(ranges) = named_class(&name) else {
+                        return Err(Error::Syntax("an unknown class name", name_start));
+                    };
+                    class.ranges.extend_from_slice(ranges);
+                    self.at = name_start + length + 2;
+                    continue;
+                }
+                '\\' => {
+                    let Some(e) = self.peek() else { return self.syntax("a '\\' at the end") };
+                    self.at += 1;
+                    match self.escaped(e)? {
+                        Escaped::Char(c) => c,
+                        Escaped::Set(ranges, false) => {
+                            class.ranges.extend_from_slice(ranges);
+                            continue;
+                        }
+                        Escaped::Set(ranges, true) => {
+                            class.ranges.extend(complement(ranges));
+                            continue;
+                        }
+                    }
+                }
+                c => c,
+            };
+            // A range: low-high, unless the '-' is last.
+            if self.peek() == Some('-') && self.pattern.get(self.at + 1).is_some_and(|&c| c != ']') {
+                self.at += 1;
+                let high = match self.peek() {
+                    Some('\\') => {
+                        self.at += 1;
+                        match self.peek().map(|e| self.escaped(e)) {
+                            Some(Ok(Escaped::Char(c))) => {
+                                self.at += 1;
+                                c
+                            }
+                            _ => return self.syntax("a range must end in one character"),
+                        }
+                    }
+                    Some(c) => {
+                        self.at += 1;
+                        c
+                    }
+                    None => return Err(Error::Syntax("a '[' with no ']'", start)),
+                };
+                if high < low {
+                    return Err(Error::Syntax("a range backwards", self.at - 1));
+                }
+                class.ranges.push((low, high));
+            } else {
+                class.ranges.push((low, low));
+            }
+        }
+        Ok(class)
+    }
+}
+
+enum Escaped {
+    Char(char),
+    Set(&'static [(char, char)], bool),
+}
+
+fn named_class(name: &[char]) -> Option<&'static [(char, char)]> {
+    const ALPHA: &[(char, char)] = &[('A', 'Z'), ('a', 'z')];
+    const ALNUM: &[(char, char)] = &[('0', '9'), ('A', 'Z'), ('a', 'z')];
+    const LOWER: &[(char, char)] = &[('a', 'z')];
+    const UPPER: &[(char, char)] = &[('A', 'Z')];
+    const PUNCT: &[(char, char)] = &[('!', '/'), (':', '@'), ('[', '`'), ('{', '~')];
+    const XDIGIT: &[(char, char)] = &[('0', '9'), ('A', 'F'), ('a', 'f')];
+    const BLANK: &[(char, char)] = &[('\t', '\t'), (' ', ' ')];
+    const CNTRL: &[(char, char)] = &[('\0', '\x1f'), ('\x7f', '\x7f')];
+    const PRINT: &[(char, char)] = &[(' ', '~')];
+    const GRAPH: &[(char, char)] = &[('!', '~')];
+    let name: alloc::string::String = name.iter().collect();
+    Some(match name.as_str() {
+        "alpha" => ALPHA,
+        "alnum" => ALNUM,
+        "digit" => DIGIT,
+        "lower" => LOWER,
+        "upper" => UPPER,
+        "space" => SPACE,
+        "punct" => PUNCT,
+        "xdigit" => XDIGIT,
+        "blank" => BLANK,
+        "cntrl" => CNTRL,
+        "print" => PRINT,
+        "graph" => GRAPH,
+        "word" => WORD,
+        _ => return None,
+    })
+}
+
+/// Every character not in `ranges` (sorted, not overlapping).
+fn complement(ranges: &[(char, char)]) -> Vec<(char, char)> {
+    let mut out = Vec::new();
+    let mut next = 0u32;
+    for &(low, high) in ranges {
+        if (low as u32) > next {
+            if let (Some(a), Some(b)) = (char_at_or_after(next), char_before(low as u32)) {
+                if a <= b {
+                    out.push((a, b));
+                }
+            }
+        }
+        next = high as u32 + 1;
+    }
+    if let Some(a) = char_at_or_after(next) {
+        out.push((a, char::MAX));
+    }
+    out
+}
+
+fn char_at_or_after(n: u32) -> Option<char> {
+    (n..=char::MAX as u32).find_map(char::from_u32)
+}
+
+fn char_before(n: u32) -> Option<char> {
+    (0..n).rev().find_map(char::from_u32)
+}
+
+// ---- the program ------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum Inst {
+    Char(char),
+    Any,
+    Class(Box<Class>),
+    /// Both, the first preferred.
+    Split(usize, usize),
+    Jump(usize),
+    Save(usize),
+    Start,
+    End,
+    WordEdge(bool),
+    Match,
+}
+
+struct Compiler {
+    program: Vec<Inst>,
+}
+
+impl Compiler {
+    fn push(&mut self, inst: Inst) -> Result<usize, Error> {
+        if self.program.len() >= PROGRAM_MAX {
+            return Err(Error::TooBig("the pattern is too big"));
+        }
+        self.program.push(inst);
+        Ok(self.program.len() - 1)
+    }
+
+    fn node(&mut self, node: &Node) -> Result<(), Error> {
+        match node {
+            Node::Empty => {}
+            Node::Char(c) => {
+                self.push(Inst::Char(*c))?;
+            }
+            Node::Any => {
+                self.push(Inst::Any)?;
+            }
+            Node::Class(class) => {
+                self.push(Inst::Class(class.clone()))?;
+            }
+            Node::Start => {
+                self.push(Inst::Start)?;
+            }
+            Node::End => {
+                self.push(Inst::End)?;
+            }
+            Node::WordEdge(edge) => {
+                self.push(Inst::WordEdge(*edge))?;
+            }
+            Node::Group(number, inside) => {
+                if let Some(n) = number {
+                    self.push(Inst::Save(2 * n))?;
+                }
+                self.node(inside)?;
+                if let Some(n) = number {
+                    self.push(Inst::Save(2 * n + 1))?;
+                }
+            }
+            Node::Concat(items) => {
+                for item in items {
+                    self.node(item)?;
+                }
+            }
+            Node::Alt(choices) => {
+                // split L1, next; L1: a; jump end; next: split L2, ...
+                let mut jumps = Vec::new();
+                for (n, choice) in choices.iter().enumerate() {
+                    if n + 1 < choices.len() {
+                        let split = self.push(Inst::Split(0, 0))?;
+                        self.node(choice)?;
+                        jumps.push(self.push(Inst::Jump(0))?);
+                        let next = self.program.len();
+                        self.program[split] = Inst::Split(split + 1, next);
+                    } else {
+                        self.node(choice)?;
+                    }
+                }
+                let end = self.program.len();
+                for jump in jumps {
+                    self.program[jump] = Inst::Jump(end);
+                }
+            }
+            Node::Repeat { node, min, max, greedy } => {
+                for _ in 0..*min {
+                    self.node(node)?;
+                }
+                match max {
+                    None => {
+                        // L: split body, out; body; jump L
+                        let split = self.push(Inst::Split(0, 0))?;
+                        self.node(node)?;
+                        self.push(Inst::Jump(split))?;
+                        let out = self.program.len();
+                        self.program[split] = if *greedy { Inst::Split(split + 1, out) } else { Inst::Split(out, split + 1) };
+                    }
+                    Some(max) => {
+                        // Each optional copy: split body, end.
+                        let mut splits = Vec::new();
+                        for _ in *min..*max {
+                            splits.push(self.push(Inst::Split(0, 0))?);
+                            self.node(node)?;
+                        }
+                        let end = self.program.len();
+                        for split in splits {
+                            self.program[split] = if *greedy { Inst::Split(split + 1, end) } else { Inst::Split(end, split + 1) };
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A compiled pattern.
+#[derive(Debug, Clone)]
+pub struct Regex {
+    program: Vec<Inst>,
+    /// Slots: the whole match's start and end, then each group's.
+    slots: usize,
+    /// Letters matched in any case (`Regex::new`'s smart case).
+    any_case: bool,
+}
+
+/// Where a match and its groups are: character positions in the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Captures {
+    slots: Vec<Option<usize>>,
+}
+
+impl Captures {
+    /// The whole match (0) or group `n`'s range, if it took part.
+    pub fn get(&self, n: usize) -> Option<(usize, usize)> {
+        match (self.slots.get(2 * n).copied().flatten(), self.slots.get(2 * n + 1).copied().flatten()) {
+            (Some(start), Some(end)) => Some((start, end)),
+            _ => None,
+        }
+    }
+
+    /// The whole match's range.
+    pub fn whole(&self) -> (usize, usize) {
+        self.get(0).unwrap_or((0, 0))
+    }
+}
+
+/// Whether `pattern` has a capital letter of its own - not one in an
+/// escape (`\W`, `\D`) or a class's name (`[:upper:]`): the editor's
+/// smart case (edit-2), a pattern with none matching any case.
+pub fn has_capitals(pattern: &[char]) -> bool {
+    let mut at = 0;
+    while let Some(&c) = pattern.get(at) {
+        if c == '\\' {
+            at += 2;
+            continue;
+        }
+        if c == '[' && pattern.get(at + 1) == Some(&':') {
+            if let Some(length) = pattern[at..].windows(2).position(|w| w == [':', ']']) {
+                at += length + 2;
+                continue;
+            }
+        }
+        if c.is_uppercase() {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+impl Regex {
+    /// `pattern` compiled; letters in any case if `any_case`.
+    pub fn new(pattern: &[char], any_case: bool) -> Result<Regex, Error> {
+        if pattern.len() > PATTERN_MAX {
+            return Err(Error::TooBig("the pattern is too long"));
+        }
+        let mut parser = Parser { pattern, at: 0, groups: 0, depth: 0 };
+        let node = parser.alternation()?;
+        if parser.at < pattern.len() {
+            // Only a ')' stops the top level early.
+            return Err(Error::Syntax("a ')' with no '('", parser.at));
+        }
+        let mut compiler = Compiler { program: Vec::new() };
+        compiler.push(Inst::Save(0))?;
+        compiler.node(&node)?;
+        compiler.push(Inst::Save(1))?;
+        compiler.push(Inst::Match)?;
+        Ok(Regex { program: compiler.program, slots: 2 * (parser.groups + 1), any_case })
+    }
+
+    /// How many instructions it compiled to.
+    pub fn size(&self) -> usize {
+        self.program.len()
+    }
+
+    /// The leftmost match in `text` starting at or after `from`, and
+    /// starting and ending only where `boundary` says (a cluster's
+    /// edge); the first of the alternatives, the greedy or lazy length,
+    /// as Perl prefers. At most (text length - from + 1) x program
+    /// length steps.
+    pub fn find_at(&self, text: &[char], from: usize, boundary: impl Fn(usize) -> bool) -> Option<Captures> {
+        if from > text.len() {
+            return None;
+        }
+        let n = self.program.len();
+        let k = self.slots;
+        let mut current = List::new(n, k);
+        let mut next = List::new(n, k);
+        let mut stack: Vec<Job> = Vec::new();
+        let mut scratch = vec![None; k];
+        let mut matched: Option<Vec<Option<usize>>> = None;
+        for at in from..=text.len() {
+            // A new start, after every thread already running: lower in
+            // priority, so the leftmost match wins.
+            if matched.is_none() && boundary(at) {
+                scratch.iter_mut().for_each(|s| *s = None);
+                self.add(&mut current, &mut stack, &mut scratch, 0, at, text);
+            }
+            if current.dense.is_empty() {
+                if matched.is_some() {
+                    break;
+                }
+                // Nothing at this position: the next starts afresh (what
+                // was visited here must not hide the next start's way).
+                current.clear();
+                continue;
+            }
+            for index in 0..current.dense.len() {
+                let pc = current.dense[index];
+                match &self.program[pc] {
+                    Inst::Match => {
+                        if boundary(at) {
+                            matched = Some(current.slots(pc).to_vec());
+                            // Lower-priority threads are cut off.
+                            break;
+                        }
+                    }
+                    inst => {
+                        let Some(&c) = text.get(at) else { continue };
+                        if self.step(inst, c) {
+                            scratch.copy_from_slice(current.slots(pc));
+                            self.add(&mut next, &mut stack, &mut scratch, pc + 1, at + 1, text);
+                        }
+                    }
+                }
+            }
+            core::mem::swap(&mut current, &mut next);
+            next.clear();
+        }
+        matched.map(|slots| Captures { slots })
+    }
+
+    fn step(&self, inst: &Inst, c: char) -> bool {
+        match inst {
+            Inst::Char(want) => *want == c || (self.any_case && same_letter(*want, c)),
+            Inst::Any => true,
+            Inst::Class(class) => {
+                let inside = |c: char| class.ranges.iter().any(|&(low, high)| low <= c && c <= high);
+                let found = inside(c) || (self.any_case && one_letter_cases(c).into_iter().flatten().any(inside));
+                found != class.negated
+            }
+            _ => false,
+        }
+    }
+
+    /// Follows `pc` and every instruction it leads to without reading a
+    /// character, adding each that reads one (or Match) to `list` with
+    /// its slots - once per position: the first, highest-priority way
+    /// there wins, and loops of empty steps (`(a*)*`) end.
+    fn add(&self, list: &mut List, stack: &mut Vec<Job>, slots: &mut [Option<usize>], pc: usize, at: usize, text: &[char]) {
+        stack.push(Job::Visit(pc));
+        while let Some(job) = stack.pop() {
+            let pc = match job {
+                Job::Restore(slot, value) => {
+                    slots[slot] = value;
+                    continue;
+                }
+                Job::Visit(pc) => pc,
+            };
+            if list.contains(pc) {
+                continue;
+            }
+            list.insert(pc);
+            match &self.program[pc] {
+                Inst::Jump(to) => stack.push(Job::Visit(*to)),
+                Inst::Split(first, second) => {
+                    stack.push(Job::Visit(*second));
+                    stack.push(Job::Visit(*first));
+                }
+                Inst::Save(slot) => {
+                    if *slot < slots.len() {
+                        stack.push(Job::Restore(*slot, slots[*slot]));
+                        slots[*slot] = Some(at);
+                    }
+                    stack.push(Job::Visit(pc + 1));
+                }
+                Inst::Start => {
+                    if at == 0 {
+                        stack.push(Job::Visit(pc + 1));
+                    }
+                }
+                Inst::End => {
+                    if at == text.len() {
+                        stack.push(Job::Visit(pc + 1));
+                    }
+                }
+                Inst::WordEdge(edge) => {
+                    let before = at > 0 && is_word(text[at - 1]);
+                    let after = text.get(at).is_some_and(|&c| is_word(c));
+                    if (before != after) == *edge {
+                        stack.push(Job::Visit(pc + 1));
+                    }
+                }
+                Inst::Char(_) | Inst::Any | Inst::Class(_) | Inst::Match => {
+                    list.keep(pc, slots);
+                }
+            }
+        }
+    }
+}
+
+enum Job {
+    Visit(usize),
+    Restore(usize, Option<usize>),
+}
+
+/// The threads at one position: a sparse set of instructions (each once),
+/// in priority order, those that read a character or match holding their
+/// slots.
+struct List {
+    dense: Vec<usize>,
+    sparse: Vec<usize>,
+    /// Every instruction visited this step (the sparse set's members).
+    visited: Vec<usize>,
+    k: usize,
+    slots: Vec<Option<usize>>,
+}
+
+impl List {
+    fn new(n: usize, k: usize) -> List {
+        List { dense: Vec::new(), sparse: vec![0; n], visited: Vec::new(), k, slots: vec![None; n * k] }
+    }
+
+    fn contains(&self, pc: usize) -> bool {
+        let i = self.sparse[pc];
+        i < self.visited.len() && self.visited[i] == pc
+    }
+
+    fn insert(&mut self, pc: usize) {
+        self.sparse[pc] = self.visited.len();
+        self.visited.push(pc);
+    }
+
+    fn keep(&mut self, pc: usize, slots: &[Option<usize>]) {
+        self.dense.push(pc);
+        self.slots[pc * self.k..(pc + 1) * self.k].copy_from_slice(slots);
+    }
+
+    fn slots(&self, pc: usize) -> &[Option<usize>] {
+        &self.slots[pc * self.k..(pc + 1) * self.k]
+    }
+
+    fn clear(&mut self) {
+        self.dense.clear();
+        self.visited.clear();
+    }
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The editor's smart case (edit-2): letter for letter, as core's
+/// Unicode lowercase has them - one letter is never two.
+fn same_letter(a: char, b: char) -> bool {
+    a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// `c`'s lowercase and uppercase, where each is one letter.
+fn one_letter_cases(c: char) -> [Option<char>; 2] {
+    let one = |mut it: core::iter::Peekable<alloc::vec::IntoIter<char>>| -> Option<char> {
+        let first = it.next()?;
+        it.peek().is_none().then_some(first)
+    };
+    [
+        one(c.to_lowercase().collect::<Vec<char>>().into_iter().peekable()),
+        one(c.to_uppercase().collect::<Vec<char>>().into_iter().peekable()),
+    ]
+}
+
+/// A replacement with its groups put in: `\0`..`\9` the match and its
+/// groups (empty if a group took no part), `\\` a backslash; any other
+/// character as it is.
+pub fn expand(replacement: &[char], captures: &Captures, text: &[char]) -> Vec<char> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(&c) = replacement.get(at) {
+        at += 1;
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match replacement.get(at) {
+            Some(&d) if d.is_ascii_digit() => {
+                at += 1;
+                if let Some((start, end)) = captures.get(d as usize - '0' as usize) {
+                    out.extend_from_slice(&text[start..end]);
+                }
+            }
+            Some('\\') => {
+                at += 1;
+                out.push('\\');
+            }
+            _ => out.push('\\'),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

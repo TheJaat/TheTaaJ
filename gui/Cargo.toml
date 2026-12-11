@@ -9,3 +9,5 @@ publish = false
 gfx = { path = "../gfx" }
 ttf = { path = "../ttf" }
 script = { path = "../script" }
+# Find and replace with a pattern (edit-8): linear-time regular expressions.
+pattern = { path = "../pattern" }

@@ -69,6 +69,14 @@ seed() { # seed TARGET DIR
         ext=$1; [ "$ext" = jpeg ] && ext=jpg
         cp "$ROOT"/image/testdata/*."$ext" "$2"/ 2>/dev/null
         ;;
+    pattern)
+        # Patterns of every kind the editor takes (edit-8), each with a
+        # line after a zero byte - and the pathological ones.
+        n=0
+        for p in 'a|ab' '(\w+) (\d+)$' '[[:alpha:]]+?' '^(a*)*b' '(a|aa){2,5}' '\bcat\B' '[^a-z0-9-]' 'x{3,}y?' '(?:(a)|b)*c'; do
+            printf '%s\0aaa cat ab 12 xxxy b' "$p" > "$2/seed-$n"; n=$((n + 1))
+        done
+        ;;
     devicetree)
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt.dtb" -cpu cortex-a57 -nographic > /dev/null 2>&1
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt-smp4.dtb" -cpu cortex-a57 -smp 4 -m 1G -nographic > /dev/null 2>&1
