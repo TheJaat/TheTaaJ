@@ -144,7 +144,7 @@ if (error == 0) {
 - `posix_spawnp` finds a bare name (`chello`) in the root, as the shell does; `posix_spawn` takes the name as a path from the current directory.
 - The new program gets its arguments (`argv[0]` included), its file, this program's current directory, standard output and standard error, and the same services as this one - no more. It gets no standard input.
 - File actions (redirections) cannot be added yet: `posix_spawn_file_actions_addopen` and its kin return `ENOSYS`.
-- `waitpid` gives the exit code (`WEXITSTATUS`), or a signal (`WTERMSIG`): `SIGSEGV` for a program the kernel killed for breaking a rule, `SIGKILL` for one stopped by Ctrl+C or `kill`. With `WUNTRACED`, a child stopped by `SIGSTOP` or an uncaught `SIGTSTP` is reported too (`WIFSTOPPED`, `WSTOPSIG`), and with `WCONTINUED` one continued by `SIGCONT` (`WIFCONTINUED`). With `WNOHANG` only ends are reported, for now.
+- `waitpid` gives the exit code (`WEXITSTATUS`), or a signal (`WTERMSIG`): `SIGSEGV` for a program the kernel killed for breaking a rule, `SIGKILL` for one stopped by Ctrl+C or `kill`. With `WUNTRACED`, a child stopped by `SIGSTOP` or an uncaught `SIGTSTP` is reported too (`WIFSTOPPED`, `WSTOPSIG`), and with `WCONTINUED` one continued by `SIGCONT` (`WIFCONTINUED`). With `WNOHANG` as well, `waitpid` returns 0 if nothing asked for has happened yet; each stop and continue is told once.
 
 This is how `clang x.c -o x` works on TheTaaJ: clang starts `/ld.lld`.
 

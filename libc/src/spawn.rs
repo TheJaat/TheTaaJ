@@ -1360,11 +1360,11 @@ fn news_asked(options: c_int) -> u64 {
 
 /// Waits for a change in one of `handles`: an end, or the news `news`
 /// asks for (abi::wait_events). With `no_hang`, None at once if none
-/// has ended - and then only ends are told, news or not: the kernel has
-/// no way yet to ask for news without waiting for it. Err if the kernel
-/// refuses (no such process).
+/// has ended and none has news asked for: with news, call 91 with
+/// NOHANG (k45-kernel-2), whose TimedOut is `wait_events_now`'s None.
+/// Err if the kernel refuses (no such process).
 fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(usize, Change)>, ()> {
-    if no_hang {
+    if no_hang && news == 0 {
         if matches!(taaj::object_wait_until(handles, 0), Ok(None)) {
             return Ok(None);
         }
@@ -1373,7 +1373,10 @@ fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(u
     if news == 0 {
         return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ());
     }
-    let (index, event) = taaj::wait_events(handles, news).map_err(|_| ())?;
+    let told = if no_hang { taaj::wait_events_now(handles, news) } else { taaj::wait_events(handles, news).map(Some) };
+    let Some((index, event)) = told.map_err(|_| ())? else {
+        return Ok(None);
+    };
     let change = match event {
         abi::wait_events::Event::Ended(code) => Change::Ended(code),
         abi::wait_events::Event::Stopped(signal) => Change::Stopped(signal as c_int),
@@ -1387,8 +1390,8 @@ fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(u
 /// process groups), says how in `*status`, and returns its number. With
 /// WUNTRACED (2), a child stopped by a signal is reported too, and with
 /// WCONTINUED (8) one continued (K45); either stays a child, to be
-/// waited for again. With WNOHANG (1), 0 if none has ended yet - and
-/// only ends are reported (`wait_change`). -1 with ECHILD if there is
+/// waited for again. With WNOHANG (1), 0 if none has ended and none
+/// has the news asked for (`wait_change`). -1 with ECHILD if there is
 /// no such child.
 ///
 /// # Safety
@@ -1446,8 +1449,8 @@ const CLD_CONTINUED: c_int = 6;
 /// `waitid(type, id, info, options)`: waitpid, saying more. `type` is
 /// P_ALL (any child) or P_PID (child `id`); `options` asks for at least
 /// one of WEXITED, WSTOPPED and WCONTINUED (K45), and may add WNOHANG
-/// (if none has ended: 0, with `info->si_pid` 0; only ends, as
-/// waitpid's) and WNOWAIT (report an end, but leave the child to be
+/// (if nothing asked for has happened: 0, with `info->si_pid` 0) and
+/// WNOWAIT (report an end, but leave the child to be
 /// waited for again - a stop or a continue is told once, by the
 /// kernel). `*info` says who (si_pid), how (si_code: CLD_EXITED,
 /// CLD_KILLED by a signal, CLD_STOPPED, CLD_CONTINUED) and with what
@@ -1473,9 +1476,6 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
     *info = SigInfo { si_signo: 0, si_errno: 0, si_code: 0, si_pid: 0, si_addr: core::ptr::null_mut(), si_uid: 0, si_status: 0 };
     let ends = options & WEXITED != 0;
     let no_hang = options & WNOHANG != 0;
-    if no_hang && !ends {
-        return 0; // only news asked for, which cannot be had without waiting
-    }
     let (child, handle, change) = loop {
         let handles: Vec<Handle> = waiting.iter().map(|&(_, handle)| handle).collect();
         let (index, change) = match wait_change(&handles, news_asked(options), no_hang) {

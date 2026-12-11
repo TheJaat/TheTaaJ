@@ -86,7 +86,7 @@ Boot tests, one at a time under the lock:
 
 ## Not done
 
-- **`WNOHANG` with `WUNTRACED` or `WCONTINUED`** reports ends only, so a stop is missed until a blocking wait. It waits for `abi::wait_events::NOHANG`, which I asked MaK-WSL for in mailbox 32. When it exists, `wait_change` passes it instead of taking the ends-only path.
+- **`WNOHANG` with `WUNTRACED` or `WCONTINUED`** reports ends only, so a stop is missed until a blocking wait. It waits for `abi::wait_events::NOHANG`, which I asked MaK-WSL for in mailbox 32. When it exists, `wait_change` passes it instead of taking the ends-only path. *Closed by waitpid-events-2 (2026-12-11), on MaK-WSL's NOHANG from k45-kernel-2.*
 - **`WNOWAIT` with a stop or a continue:** the kernel tells each one once, so `waitid` cannot leave it to be told again. Only an end can be left with `WNOWAIT`.
 - **SIGCHLD for stops and continues:** whether the kernel sends the parent a SIGCHLD when a child stops is the kernel's (k45-kernel-1). libc's `SA_NOCLDSTOP` is not acted on here.
 - **Process groups:** `waitpid(0, ...)` and `waitpid(-pgid, ...)` still mean any child, as before. There are no process groups.
