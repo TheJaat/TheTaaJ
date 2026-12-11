@@ -1413,6 +1413,18 @@ Entry 253 also added:
 
 Entry 314 went further: THREAD_INTERRUPT (67) lets one thread cut short another thread's kernel wait, so `pthread_cancel` works inside a blocking call, with cleanup handlers run. Robust mutexes (a mutex whose holder died is reported to the next locker) came then too.
 
+**Between programs (K211).** `sched-7` met a futex word in shared memory by its memory object and offset (FUTEX_WAIT_SHARED, FUTEX_WAKE_SHARED), so a mutex two programs map works between them. Robust mutexes between programs came with `sched-23`. Within one program, libc marks a robust mutex "owner died" at `pthread_exit`. But a program that is killed, faults or execs runs none of its own code again, so only the kernel can do it.
+
+So each thread tells the kernel where its list of held robust mutexes is: ROBUST_LIST_SET (89), as Linux's `set_robust_list`. As the thread ends, in its own address space before teardown, `futex::release_robust` walks the list (`kernel64::robust::release`). It marks each word whose owner is that thread `OWNER_DIED`, keeping `WAITING`, and wakes one waiter.
+
+The list is the program's memory, so nothing in it is trusted:
+
+- the walk stops after 2048 entries, at an entry met twice, and at the first read that fails;
+- a word is changed only if its owner is the dying thread, by one compare-and-swap;
+- the "pending" slot covers a lock half taken or half let go.
+
+A mutex's owner is now the kernel's thread number (`abi::robust::owner_of`), not a number of the program's own, so the kernel can tell it. An entry names its mutex's word rather than lying inside the mutex, so `pthread_mutex_t` kept its size.
+
 ### Why this way
 
 From entries 095 and 253 (the reasons in the last two rows are inferred from the code comments):
@@ -1426,6 +1438,7 @@ From entries 095 and 253 (the reasons in the last two rows are inferred from the
 | Timed waits | A new call with ns deadlines (253) | Ticks: 10 ms resolution |
 | Two-bucket lock order | Lower-numbered bucket first (inferred) | Any order: two requeues in opposite directions could deadlock |
 | Cancel | Deferred, plus THREAD_INTERRUPT for waits (253, 314) | Asynchronous cancel: a thread could be stopped while holding a lock |
+| Robust mutexes between programs | The kernel walks a list the thread registered, as it ends (K211) | The library alone: a killed program runs none of its code. A list inside the mutex (Linux's): `pthread_mutex_t` would grow, and every program's and Rust's view of it with it |
 
 ### See it work
 

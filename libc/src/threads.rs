@@ -102,8 +102,11 @@ pub struct Thread {
     errno: c_int,
     /// sigaltstack's stack: base and size; size 0, none.
     signal_stack: (usize, usize),
-    /// A small number, unique among the program's threads: a mutex
-    /// holds its owner's (the main thread is 1).
+    /// What a mutex holds as its owner: the kernel's number for the
+    /// thread, as abi::robust::owner_of makes it fit (K211) - so that the
+    /// kernel, ending a thread, knows the robust mutexes it still holds,
+    /// in this program or shared with others. Set as the thread starts
+    /// (`record_kernel_id`), before it can lock anything.
     id: u32,
     /// 1 while the thread runs; the kernel sets it to 0 at its end.
     running: AtomicU32,
@@ -142,9 +145,14 @@ pub struct Thread {
     /// C++'s thread_local variables: this thread's copy of each, by
     /// index (see `__emutls_get_address`).
     copies: Vec<*mut c_void>,
-    /// The robust mutexes it holds (J59): marked "owner died", and their
-    /// waiters woken, if it ends holding them.
-    robust: Vec<*mut PthreadMutex>,
+    /// The robust mutexes it holds (J59, K211): marked "owner died", and
+    /// a waiter of each woken, if it ends holding them - by this library
+    /// at pthread_exit, or by the kernel however the thread ends (killed,
+    /// faulted, replaced by an exec), which is told where the list is
+    /// (ROBUST_LIST_SET) when the thread first takes a robust mutex.
+    robust: RobustHead,
+    /// Whether `robust` is set up, and the kernel told.
+    robust_on: bool,
     /// malloc's free blocks kept for this thread alone (memory.rs, J88):
     /// taken and given without a lock. Given back at its end.
     cache: heap::pieces::Cache,
@@ -178,7 +186,8 @@ impl Thread {
             guard: GUARD_DEFAULT,
             values: [ptr::null_mut(); KEYS_MAX],
             copies: Vec::new(),
-            robust: Vec::new(),
+            robust: RobustHead { first: AtomicU64::new(0), pending: AtomicU64::new(0) },
+            robust_on: false,
             cache: heap::pieces::Cache::new(),
             locale: LC_GLOBAL_LOCALE,
         }
@@ -191,9 +200,7 @@ struct MainThread(UnsafeCell<Thread>);
 // SAFETY: the record is the main thread's; other threads reach it only
 // through a pthread_t, as they do every other thread's.
 unsafe impl Sync for MainThread {}
-static MAIN: MainThread = MainThread(UnsafeCell::new(Thread::new(1)));
-
-static NEXT_ID: AtomicU32 = AtomicU32::new(2);
+static MAIN: MainThread = MainThread(UnsafeCell::new(Thread::new(0)));
 /// Threads that have not ended, the main thread among them. The last to
 /// call pthread_exit ends the program as `exit(0)` would - with atexit's
 /// functions and stdio's buffers - which the kernel, ending the process
@@ -359,7 +366,11 @@ pub(crate) fn init() {
 unsafe fn record_kernel_id(thread: *mut Thread) {
     let id = taaj::sched_get(abi::sched::THREAD, 0, abi::sched::THREAD_ID).unwrap_or(0);
     // SAFETY: the caller's promise.
-    unsafe { (*thread).kernel.store(id, Ordering::Release) };
+    unsafe {
+        (*thread).kernel.store(id, Ordering::Release);
+        // A mutex's owner (K211): the kernel's number, never 0.
+        (*thread).id = abi::robust::owner_of(id);
+    }
 }
 
 /// The kernel's number for the thread `pthread`, one of the program's
@@ -699,7 +710,7 @@ pub unsafe extern "C" fn pthread_create(
         (stack, stack as usize, size)
     };
 
-    let mut record = Box::new(Thread::new(NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+    let mut record = Box::new(Thread::new(0));
     record.start = start;
     record.argument = argument;
     record.stack = stack;
@@ -766,13 +777,12 @@ pub unsafe extern "C" fn pthread_exit(result: *mut c_void) -> ! {
     }
     run_destructors(thread);
     // Robust mutexes still held (J59): each one's next locker gets it
-    // with EOWNERDEAD; whoever waits is woken to be that one.
-    // SAFETY: the running thread's own list, of mutexes it holds.
-    for mutex in unsafe { core::mem::take(&mut (*thread).robust) } {
-        // SAFETY: a robust mutex this thread holds is live (POSIX: a
-        // mutex is not destroyed while locked).
-        unsafe { (*mutex).owner_died() };
-    }
+    // with EOWNERDEAD; whoever waits is woken to be that one. The list
+    // is left empty, so the kernel's walk at the thread's end (K211)
+    // finds nothing more.
+    // SAFETY: the running thread's own list, of mutexes it holds (POSIX:
+    // a mutex is not destroyed while locked).
+    unsafe { robust_let_all_go(thread) };
     if LIVE.fetch_sub(1, Ordering::AcqRel) == 1 {
         crate::exit(0);
     }
@@ -1010,8 +1020,9 @@ const ROBUST: c_int = 0x80;
 /// pthread_mutexattr_setpshared) - its waits and wakes are the shared
 /// futex calls, so a mutex in a memory object two programs map works
 /// between them. Owners are thread numbers, which are a program's own:
-/// a recursive or error-checking mutex, or a robust one, between
-/// programs is not yet told who holds it.
+/// the kernel's thread numbers (K211), so a recursive, error-checking or
+/// robust one works between programs too - a robust one's owner killed
+/// in another program is found by the kernel's walk of its list.
 const SHARED: c_int = 0x40;
 /// In a mutex's state, with the owner's id: someone may be waiting.
 const WAITING: u32 = 1 << 31;
@@ -1025,6 +1036,116 @@ const INCONSISTENT: u32 = 1 << 29;
 const NOT_RECOVERABLE: u32 = 1 << 28;
 /// The owner's id, below the flags.
 const OWNER: u32 = NOT_RECOVERABLE - 1;
+
+/// A thread's robust list's head (abi::robust's layout): its first
+/// entry, or itself when empty; and the pending slot.
+#[repr(C)]
+pub struct RobustHead {
+    first: AtomicU64,
+    pending: AtomicU64,
+}
+
+/// An entry: the next one, and its mutex's word (abi::robust). Not in
+/// the mutex, which keeps its size; made as the mutex is taken.
+#[repr(C)]
+struct RobustEntry {
+    next: AtomicU64,
+    word: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<RobustHead>() as u64 == abi::robust::HEAD_BYTES);
+
+/// The running thread's robust list's head, set up - and the kernel
+/// told where it is - the first time.
+///
+/// # Safety
+/// `thread` must be the running thread's record.
+unsafe fn robust_head<'a>(thread: *mut Thread) -> &'a RobustHead {
+    // SAFETY: the caller's promise; the record outlives the thread.
+    unsafe {
+        if !(*thread).robust_on {
+            let head = &(*thread).robust;
+            head.first.store(head as *const RobustHead as u64, Ordering::Release);
+            head.pending.store(0, Ordering::Release);
+            // Refused only by a kernel without the call: robust within
+            // the program still, by pthread_exit.
+            let _ = taaj::robust_list_set(head as *const RobustHead as u64);
+            (*thread).robust_on = true;
+        }
+        &(*thread).robust
+    }
+}
+
+/// `mutex`, just taken, onto the front of the thread's list: the entry
+/// made whole before the one store that links it, so that the kernel,
+/// reading the list at any moment, finds it well formed.
+///
+/// # Safety
+/// `thread` must be the running thread's record.
+unsafe fn robust_link(thread: *mut Thread, mutex: &PthreadMutex) {
+    // SAFETY: the caller's promise.
+    let head = unsafe { robust_head(thread) };
+    let entry = Box::into_raw(Box::new(RobustEntry {
+        next: AtomicU64::new(head.first.load(Ordering::Relaxed)),
+        word: &mutex.state as *const AtomicU32 as u64,
+    }));
+    head.first.store(entry as u64, Ordering::Release);
+}
+
+/// `mutex` off the thread's list, by one store, and its entry freed.
+///
+/// # Safety
+/// `thread` must be the running thread's record.
+unsafe fn robust_unlink(thread: *mut Thread, mutex: &PthreadMutex) {
+    // SAFETY: the caller's promise.
+    let head = unsafe { robust_head(thread) };
+    let end = head as *const RobustHead as u64;
+    let word = &mutex.state as *const AtomicU32 as u64;
+    let mut link = &head.first;
+    loop {
+        let at = link.load(Ordering::Relaxed);
+        if at == end {
+            return; // not on it
+        }
+        let entry = at as *mut RobustEntry;
+        // SAFETY: an entry robust_link made, until freed here.
+        unsafe {
+            if (*entry).word == word {
+                link.store((*entry).next.load(Ordering::Relaxed), Ordering::Release);
+                drop(Box::from_raw(entry));
+                return;
+            }
+            link = &(*entry).next;
+        }
+    }
+}
+
+/// pthread_exit: every robust mutex still held marked "owner died", the
+/// list emptied and its entries freed.
+///
+/// # Safety
+/// `thread` must be the running thread's record.
+unsafe fn robust_let_all_go(thread: *mut Thread) {
+    // SAFETY: the caller's promise.
+    if unsafe { !(*thread).robust_on } {
+        return;
+    }
+    // SAFETY: as above.
+    let head = unsafe { &(*thread).robust };
+    let end = head as *const RobustHead as u64;
+    let mut at = head.first.swap(end, Ordering::AcqRel);
+    while at != end {
+        let entry = at as *mut RobustEntry;
+        // SAFETY: an entry robust_link made; its mutex is held by this
+        // thread, so alive (POSIX: not destroyed while locked).
+        unsafe {
+            at = (*entry).next.load(Ordering::Relaxed);
+            let mutex = ((*entry).word - core::mem::offset_of!(PthreadMutex, state) as u64) as *const PthreadMutex;
+            (*mutex).owner_died();
+            drop(Box::from_raw(entry));
+        }
+    }
+}
 
 fn me() -> u32 {
     // SAFETY: the running thread's own record.
@@ -1079,31 +1200,46 @@ impl PthreadMutex {
     /// robust one only - EOWNERDEAD (held now, its last owner died) or
     /// ENOTRECOVERABLE (not held).
     fn acquire(&self, me: u32) -> c_int {
-        if self.state.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            self.held();
-            return 0;
-        }
-        self.acquire_waited(me)
+        self.robustly(|| {
+            if self.state.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                self.held();
+                return 0;
+            }
+            self.acquire_waited_now(me)
+        })
     }
 
     /// A robust mutex just taken goes on the running thread's list.
     fn held(&self) {
         if self.robust() {
             // SAFETY: the running thread's own record.
-            unsafe { (*current()).robust.push(self as *const PthreadMutex as *mut PthreadMutex) };
+            unsafe { robust_link(current(), self) };
         }
     }
 
     /// And off it, let go.
     fn let_go(&self) {
         if self.robust() {
-            let me = self as *const PthreadMutex as *mut PthreadMutex;
             // SAFETY: as above.
-            let list = unsafe { &mut (*current()).robust };
-            if let Some(at) = list.iter().rposition(|&m| m == me) {
-                list.swap_remove(at);
-            }
+            unsafe { robust_unlink(current(), self) };
         }
+    }
+
+    /// `work`, a lock or an unlock of a robust mutex, with its word in
+    /// the thread's "pending" slot meanwhile (K211, Linux's
+    /// list_op_pending): a thread ending in the middle - taken and not
+    /// yet on the list, or off it and not yet let go, or let go with its
+    /// waiter not yet woken - is put right by the kernel all the same.
+    fn robustly<R>(&self, work: impl FnOnce() -> R) -> R {
+        if !self.robust() {
+            return work();
+        }
+        // SAFETY: the running thread's own record.
+        let head = unsafe { robust_head(current()) };
+        head.pending.store(&self.state as *const AtomicU32 as u64, Ordering::Release);
+        let result = work();
+        head.pending.store(0, Ordering::Release);
+        result
     }
 
     /// Its owner ended holding it (J59): nobody holds it now, and every
@@ -1136,6 +1272,11 @@ impl PthreadMutex {
     /// the mark, the release would wake none of them, and they would
     /// sleep for ever.
     fn acquire_waited(&self, me: u32) -> c_int {
+        self.robustly(|| self.acquire_waited_now(me))
+    }
+
+    /// `acquire_waited`, its pending slot set already if robust.
+    fn acquire_waited_now(&self, me: u32) -> c_int {
         loop {
             let state = self.state.load(Ordering::Relaxed);
             if state == 0 {
@@ -1163,6 +1304,10 @@ impl PthreadMutex {
     }
 
     fn release(&self) {
+        self.robustly(|| self.release_now());
+    }
+
+    fn release_now(&self) {
         self.let_go();
         // Let go still inconsistent (J59): broken for good - every
         // waiter is told so.
@@ -1244,9 +1389,9 @@ pub unsafe extern "C" fn pthread_mutexattr_getpshared(attr: *const MutexAttribut
 }
 
 /// pthread_mutexattr_setrobust (J59): PTHREAD_MUTEX_STALLED (0) or
-/// PTHREAD_MUTEX_ROBUST (1). Robust within this program: its threads'
-/// mutexes. (Between programs a mutex in shared memory would need the
-/// kernel to know who holds it: not done.)
+/// PTHREAD_MUTEX_ROBUST (1). Robust within this program, and between
+/// programs with PTHREAD_PROCESS_SHARED: the kernel walks a thread's
+/// list as it ends, however it ends (K211).
 ///
 /// # Safety
 /// `attr` must point to a `pthread_mutexattr_t` from `pthread_mutexattr_init`.
@@ -1352,14 +1497,14 @@ pub unsafe extern "C" fn pthread_mutex_trylock(mutex: *mut PthreadMutex) -> c_in
         // SAFETY: the caller's promise, passed on.
         return unsafe { pthread_mutex_lock(mutex as *mut PthreadMutex) };
     }
-    match mutex.state.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
+    mutex.robustly(|| match mutex.state.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
         Ok(_) => {
             mutex.held();
             0
         }
         Err(state) if mutex.robust() && state & (OWNER_DEAD | NOT_RECOVERABLE) != 0 => mutex.take_flagged(state, me).unwrap_or(EBUSY),
         Err(_) => EBUSY,
-    }
+    })
 }
 
 /// `pthread_mutex_unlock(mutex)`: EPERM unless the running thread holds
