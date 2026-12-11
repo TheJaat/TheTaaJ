@@ -189,6 +189,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL/boot (Track D) for sched: K?-oom-stall - one `mmap(PROT_NONE)` of 64 GiB walked 16M pages with interrupts off (and the frame lock held); walks skip absent tables (`PageTables::next_present`), host-tested on every format; boot tests and the night experiment for the night (entry NNN) | `oom-stall-1` |
 | MaK-WSL/boot (Track D) for sched: K?-long-unmap's `munmap` half - the region marked leaving so its addresses are not reused, the walk in chunks of 512 pages with the locks let go between; host test of the reuse race; boot tests listed (entry NNN) | `long-unmap-1` |
 | MaK-WSL/boot (Track D) for sched: K?-long-unmap's rest - `mprotect`/`MADV_DONTNEED` walk in chunks with the part walked marked (a fault there runs again; another change or the unmap waits); host-tested; boot tests listed (entry NNN) | `long-unmap-2` |
+| MaK-WSL/boot, 2026-12-10: **K259 steps 3-4** - init already starts every service without waiting (step 4 holds); the shell, its keyboard and serial now start before the network (`card`, `card2`, `net`: the heaviest, and not on the shell's way). A host test of `init.conf`'s order promises. Boot tests and `boot-timeline` before/after: for the night | `boot-6` |
 
 ### Now: TheJat-WSL
 

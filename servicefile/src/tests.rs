@@ -304,3 +304,26 @@ fn the_audit_log_numbers_cleans_and_keeps_the_newest() {
     assert_eq!(clean(&"\u{e9}".repeat(150)).len(), 200);
     assert_eq!(Log::new(0).add(1, "one at least"), 0);
 }
+
+/// The start order's promises, in the real init.conf: what the boot
+/// checks look for side by side (`fs tmp`, `shell kbd`, `power` last), the
+/// shell before the network (K259 step 3, boot-6: the heaviest start
+/// after the shell, which waits for none of it), and the swap service and
+/// the system log before the shell - stopped after it, in the reverse.
+#[test]
+fn init_conf_keeps_its_order_promises() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../user/services");
+    let conf = fs::read_to_string(std::format!("{dir}/init.conf")).unwrap();
+    let conf = init(&conf).expect("init.conf");
+    let order = conf.order(|_| false);
+    let at = |name: &str| order.iter().position(|n| *n == name).unwrap_or_else(|| panic!("{name} is not started"));
+    assert_eq!(at("tmp"), at("fs") + 1, "fs then tmp");
+    assert_eq!(at("kbd"), at("shell") + 1, "shell then kbd");
+    assert_eq!(at("power"), order.len() - 1, "power last");
+    for network in ["card", "card2", "net"] {
+        assert!(at("shell") < at(network), "the shell before {network}");
+    }
+    for kept in ["registry", "fs", "logd", "swapd", "settingsd"] {
+        assert!(at(kept) < at("shell"), "{kept} before the shell, and stopped after it");
+    }
+}
