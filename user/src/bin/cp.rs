@@ -78,9 +78,12 @@ fn copy_file(files: &Files, from: &str, to: &str) -> bool {
     let read = files.read(from, |piece| {
         if !matches!(copied, Some(Err(_))) {
             held.extend_from_slice(piece);
+            // GATHER bytes exactly, the rest kept for the next: the
+            // pieces read are a message each, and a few bytes past
+            // GATHER would be one more request, a commit of their own.
             if held.len() >= GATHER {
-                store(&held, &mut copied);
-                held.clear();
+                store(&held[..GATHER], &mut copied);
+                held.drain(..GATHER);
             }
         }
     });
