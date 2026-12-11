@@ -690,7 +690,7 @@ fn main() -> i64 {
                 edit.whole = true;
                 log!("asked to draw again");
             }
-            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) | Event::Speak(_) | Event::InputMethod(_) => {}
+            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) => {}
         }
         // The screen reader (K127): the line moved to, the character
         // typed or moved over. Not while a dialog or a menu has the keys.

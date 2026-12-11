@@ -23,11 +23,14 @@
 
 pub mod discipline;
 pub mod evdev;
+pub mod hangul;
 pub mod held;
 pub mod ime;
+pub mod kana;
 pub mod keyboard;
 pub mod pointer;
 pub mod serial;
+pub mod touch;
 pub mod usb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,6 +349,13 @@ impl TerminalBytes {
     }
 }
 
+/// `ESC [ n ~` for F1 to F12 (`terminal_bytes`): the gaps at 16 and 22 are
+/// the VT220's.
+pub const FUNCTION_KEYS: [&[u8]; 12] = [
+    b"\x1b[11~", b"\x1b[12~", b"\x1b[13~", b"\x1b[14~", b"\x1b[15~", b"\x1b[17~",
+    b"\x1b[18~", b"\x1b[19~", b"\x1b[20~", b"\x1b[21~", b"\x1b[23~", b"\x1b[24~",
+];
+
 /// What a terminal sends when this key is pressed - the stream programs
 /// on Unix-like systems have read for fifty years:
 ///   - characters as UTF-8; Ctrl + a letter as its control code (Ctrl-C
@@ -413,6 +423,13 @@ pub fn terminal_bytes(event: KeyEvent, control: bool, alt: bool) -> Option<Termi
         Key::Delete => b"\x1b[3~",
         Key::PageUp => b"\x1b[5~",
         Key::PageDown => b"\x1b[6~",
+        // The function keys, so that a window can have them (an input
+        // method's F7 is katakana, as in Windows' IME). All twelve are
+        // `ESC [ n ~`, the form every reader here already takes apart and
+        // drops when it does not know the number: F5-F12 as xterm sends
+        // them, F1-F4 as the VT220 and rxvt do (11-14), not xterm's
+        // `ESC O P`, which the line editor would read as Escape then "OP".
+        Key::Function(n @ 1..=12) => FUNCTION_KEYS[n as usize - 1],
         _ => return None,
     };
     Some(TerminalBytes::new(sequence))
@@ -545,6 +562,10 @@ mod tests {
         assert_eq!(bytes(Key::Up, false), Some(b"\x1b[A".to_vec()));
         assert_eq!(bytes(Key::PageDown, false), Some(b"\x1b[6~".to_vec()));
         assert_eq!(bytes(Key::Shift, false), None);
+        assert_eq!(bytes(Key::Function(1), false), Some(b"\x1b[11~".to_vec()));
+        assert_eq!(bytes(Key::Function(7), false), Some(b"\x1b[18~".to_vec()));
+        assert_eq!(bytes(Key::Function(12), false), Some(b"\x1b[24~".to_vec()));
+        assert_eq!(bytes(Key::Function(13), false), None);
         assert_eq!(terminal_bytes(KeyEvent { key: Key::Char('h'), pressed: false }, false, false), None);
     }
 

@@ -1419,6 +1419,10 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | Snapping by keys (desktop-15) | Super with the arrows, decided by the window manager as a drag's snap is | Ctrl+Alt with the arrows: those switch virtual desktops (desktop-4). A key of the display's own: Super is what other desktops use, and keyboards have it |
 | Translucent windows (desktop-17) | The program asks for its window's opacity; the display mixes only the content over what is behind, in 16 steps, never below 135 of 255, the title bar and border solid | Any opacity: a window nearly invisible, laid over another program's, could take the clicks and keys meant for that one. The frame translucent too: whose window it is must stay plain. Per-pixel alpha from the program: its pixels have no alpha today, and every program would have to fill it |
 | Window animations (desktop-18) | Drawing only, from the clock: each frame shows the moment it is drawn at, 150 ms in all, frames skipped when the display is busy; off with reduce motion or high contrast | Moving the window step by step: it would take clicks at places it is only passing through, and a busy display would fall behind. Longer or bouncing animations: they hold the eye, and some people are made unwell by motion |
+| Korean input (ime-3) | The two-set layout, the syllable being typed composed and each finished one committed at once, worked out from the keys each time | A dictionary (hanja): rare in today's Korean, a later step. Composing a whole word before committing, as pinyin does: Korean is written syllable by syllable, and text that appears only at the space feels slow. Keeping the syllable built as state: worked out from the keys, Backspace takes back exactly the last jamo with no state to undo |
+| Japanese input (ime-4) | Romaji to kana by a table and the n and doubled-consonant rules, the kana committed (hiragana, or katakana by F7 or Ctrl+K) | Kanji now: a dictionary of readings to kanji is large (SKK's or Mozc's), a later step. Kana keys (the JIS kana layout): few type on it, and it needs a Japanese keyboard's extra keys |
+| Touchscreens (touch-1) | The drivers say only where fingers are (one frame form for every touchscreen); the display reads gestures from them in one place and makes pointer reports, taken as a mouse's | Gestures in each driver: virtio's and USB's touchscreens would behave differently, and the thresholds would be in two places. A pointer path of its own for touch: everything a pointer does (drags, the window manager, the wheel) would be done twice |
+| The screen reader's order (reader-queue-1) | The display's own words first, never cut off by a window's text, which waits for them; newer text of the same kind still cuts off older | One queue saying everything in order: a reader that is behind says what the user has already left. Newest-cuts-off for everything (as before): a window's line drowned the display's "Window: ...", and the user did not know where they were |
 
 ### See it work
 
@@ -1964,6 +1968,12 @@ A window that opens while contrast is on gets `Contrast(true)` right after `Open
 Because every change redraws the whole magnified screen, a screenshot taken mid-copy can be torn. Entry 242 found this in `aarch64-gui-test` (4 pixels of one row out of 768) and fixed the test, not the display: it takes three pictures and passes if any one is all 2x2 squares. A person sees the next frame a moment later; a magnifier that drew wrong would be wrong in all three.
 
 **The screen reader** (Ctrl+Alt+S or `display reader on`) came later, in entry 352, with a small speech synthesiser of TheTaaJ's own. The display decides what is said (the window that gets the focus, the menu, notifications, the system's screen) and sends it to the terminal, which has the voice (`Event::Speak`). It needs a sound card (`make run64 RUN_SOUND=pa`). Entry 284 had recorded that it waited for a voice.
+
+**The display's words first** (reader-queue-1, K127). A screen reader's text goes stale as the user moves on, so newer text cuts off older. But a window's own text used to cut off the display's words too. A program that says its line as it gets the focus would leave the user hearing "Window: e" and then a line of a file, never sure where they were. Now there are two kinds of text:
+- **The display's own words** (the focus, the menu, the system's screen, a notification) go as `Event::Speak`, and `taaj::speaker::say` says them at once. They cut off anything, and drop a window's text still waiting: that text was about what the user has just left.
+- **A window's own text** (`Request::Say`, from the window with the focus) goes as `Event::SpeakAfter` (window event 19), and `say_after` says it. It never cuts off the display's words: it waits until they are said. A newer window's text still cuts off an older one.
+
+Of each kind only the newest waits. The rule is `user/src/speaker_queue.rs`, tested on the host. The voice's rate, pitch and volume are settings, read and watched by the voice (voice-1, Track B's).
 
 **A light theme** (desktop-4, K231): `Theme::light`, dark text on pale panels with the amber title bar kept, switched while running by `abi::display::THEME` (0 dark, 1 light) - from any window's `Request::Setting`, as the settings window sends the others. The display redraws its frames, panel and a pale desktop, and tells every window `Event::Light`, as it tells them `Contrast`. High contrast wins over both (`Theme::chosen`), and each program keeps both choices (`Looks`), so turning high contrast off goes back to whichever of light and dark was chosen. A host test holds every theme to WCAG's 4.5:1 for its text; it found the dark theme's unfocused title at 4.38:1, now 4.88:1.
 
@@ -2580,6 +2590,22 @@ The state machine is `input::ime` (host-tested): pinyin's letters composed, cand
 
 The second method (ime-2) is Devanagari typed in Latin letters as ITRANS spells them: `ime devanagari &`, then "namaste" becomes नमस्ते as it is typed, and space commits it. It has no dictionary, only rules: a consonant after a consonant is joined by a virama, so the font's conjuncts form, and a vowel after a consonant is its sign. What it commits shapes to the very glyphs HarfBuzz gives for the disk's Noto Sans Devanagari (a host test against the shaping reference).
 
+The third method (ime-3) is Korean on the two-set layout (dubeolsik, KS X 5002), the layout of every Korean keyboard: `ime hangul &` (or `ime korean`).
+- **Each key is a jamo**, a letter of Hangul: the consonants under the left hand, the vowels under the right; Shift gives the five tense consonants (ㅃ ㅉ ㄸ ㄲ ㅆ) and ㅒ ㅖ.
+- **Put together as typed** (`input::hangul`): an initial, a vowel and perhaps a final make a block; two vowels that make one join (ㅗ ㅏ: ㅘ), as two finals do (ㄹ ㄱ: ㄺ); a vowel after a final takes it as its own initial (갑, then ㅏ: 가바), only the second half of a double one (갉, then ㅏ: 갈가). A jamo that makes no block is shown alone. "dkssudgktpdy" is 안녕하세요.
+- **Committed as finished:** only the syllable being typed is composed. One that nothing can change any more is committed at once, so the text appears in the window as it is typed, as Korean input methods do. The ime window shows the syllable being typed in Hangul.
+- **Keys:** space commits the syllable and a space; Enter commits it (Enter again goes to the window); a digit or a sign commits it and then itself; Backspace takes back the last jamo, not the syllable; Escape commits it and then goes to the window, so vi leaves its insert mode with the syllable typed.
+- **Keys that are no text, in every method:** with something composed, an arrow, Home, End, Tab, Page Up or Down, Insert, Delete, a function key or a control key commits it first (pinyin its letters as they are, Devanagari its Devanagari, Hangul its syllable) and then goes to the window (`Outcome::CommitAndPass`). The cursor moves after the text, never before it. Escape gives the composition up in pinyin and Devanagari, as Chinese input methods do.
+
+The fourth method (ime-4) is Japanese kana typed in romaji: `ime kana &` (or `ime japanese`).
+- **The spellings** (`input::kana`): Hepburn's, and the Kunrei ones every Japanese input method also takes (shi and si, tsu and tu, fu and hu, ji and zi); the combined sounds (kya きゃ, sha しゃ, ja じゃ); the small kana (xa or la ぁ, xtu or ltu っ). A doubled consonant is a small っ (kitte きって), as is t before ch (matcha まっちゃ). n is ん before a consonant other than y; "nn" is ん, and when a vowel follows it the second n begins the next kana, so "konnichiha" and "konnnichiha" are both こんにちは. `-` is the long vowel mark ー.
+- **As typed:** the window shows the kana. An n at the end stays n until committed, since it may still become な or にゃ.
+- **Keys:** space or Enter commits the hiragana (no space: Japanese has none); F7 (as in Windows' IME) or Ctrl+K commits it in katakana (コーヒー) - only while composing, so with nothing typed Ctrl+K is still the shell's kill-to-end and F7 the window's; F1-F12 now reach windows as `ESC [ n ~` (F1-F4 as 11-14, the VT220's, which every reader here already parses); `.` `,` `[` `]` are 。、「」, after the kana or alone; a digit or another sign commits the kana and then itself; Backspace takes back a letter, Escape gives the composition up.
+- **Long sentences:** when the composition is full, the kana already whole (up to the last vowel or ー) are committed and the rest kept, so no letter is lost.
+- **No kanji yet:** a dictionary for converting kana to kanji is a later step.
+- **The program's keys** (`input::ime::key_of`): which key a window's key bytes are, tested on the host against every key the display sends.
+- **Unicode's arithmetic** makes every one of the 11172 syllables. The disk's font has KS X 1001's 2350, all Korean text in practice; a host test checks that a sentence's syllables, and every jamo the layout types, are in it.
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |
@@ -2594,6 +2620,43 @@ The second method (ime-2) is Devanagari typed in Latin letters as ITRANS spells 
 ### Read more
 
 - [NNN Input methods: Chinese typed as pinyin](../docs/journal/NNN-ime-1.md)
+
+## Touchscreens
+
+### The idea
+
+A touchscreen says where fingers are, not what they mean. A tap is a click, a finger dragged is a drag, a finger held still asks for the context menu, two fingers scroll. Something has to read the fingers' paths and decide which of these they are: that is reading **gestures**.
+
+### An analogy
+
+A conductor's baton: the orchestra does not play the baton's position, but what its movement means - a beat, a pause, louder.
+
+### How TheTaaJ does it
+
+- **One form for every touchscreen** (`abi::display::Touch`, display message 26): every finger down now, as a frame - its number and where it is, on the absolute pointer's 0 to 0x7FFF. A finger missing from the next frame has lifted; an empty frame ends the touch. virtio's multitouch events (Linux's protocol B) become these frames in `input::touch`; a USB touchscreen's reports will too.
+- **The gestures, in one place** (`gui::gesture`, host-tested on recorded finger sequences):
+  - one finger moves the pointer; a tap is a left click where it touched;
+  - a finger moved more than 12 pixels drags, the button down where it touched;
+  - a finger held still 600 ms is a right click;
+  - two fingers scroll, a wheel click each 40 pixels, the content following the fingers.
+
+  The thresholds are one `Thresholds` value. They are in the desktop's pixels, which the screens' scale has already made (`gesture::on_desktop`), so they are the same under the finger on a 4K screen at scale 2 as on a full-HD one.
+- **No second pointer path:** the gestures make pointer reports, and the display takes them as it takes a mouse's. Drags, the window manager and the wheel work by touch with nothing added.
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where gestures are read | The display, once | Each driver: two touchscreens would behave differently |
+| What a long press is | A right click, after 600 ms held within the slop | Nothing: a touchscreen would have no context menu |
+
+### See it work
+
+Once the drivers send frames (Track E's part of K232): QEMU's `-device virtio-multitouch-pci`, a tap on a button, and the log's `[display] left button at`.
+
+### Read more
+
+- [NNN touch-1: a touchscreen's gestures](../docs/journal/NNN-touch-1.md)
 
 ## Measuring the desktop
 

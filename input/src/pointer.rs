@@ -177,6 +177,13 @@ pub mod codes {
     pub const BTN_EXTRA: u16 = 0x114;
     /// Below this, a key code is a keyboard's key; from here up, buttons.
     pub const BTN_MISC: u16 = 0x100;
+    /// Multitouch, Linux's "type B" (`input::touch`): which slot the
+    /// events after this are about, and that slot's finger.
+    pub const ABS_MT_SLOT: u16 = 0x2f;
+    pub const ABS_MT_POSITION_X: u16 = 0x35;
+    pub const ABS_MT_POSITION_Y: u16 = 0x36;
+    /// A new number: a finger touched; -1: it lifted.
+    pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 }
 
 /// A virtio pointer's events, gathered into reports.
@@ -260,7 +267,7 @@ impl Events {
 
 /// `value` within `(min, max)`, scaled to 0..=ABSOLUTE_MAX - clamped,
 /// so a device that strays outside its own range lands on the edge.
-fn scale(value: i32, (min, max): (i32, i32)) -> i32 {
+pub(crate) fn scale(value: i32, (min, max): (i32, i32)) -> i32 {
     if max <= min {
         return value.clamp(0, ABSOLUTE_MAX);
     }

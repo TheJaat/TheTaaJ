@@ -175,7 +175,7 @@ impl App {
                     self.reader = on;
                     self.read_last = None;
                 }
-                Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) | Event::InputMethod(_) => {}
+                Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) => {}
             }
         }
     }

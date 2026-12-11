@@ -68,13 +68,14 @@
 
 extern crate alloc;
 
-use abi::display::{Pointer as Report, ABSOLUTE_MAX};
+use abi::display::{Pointer as Report, Touch, ABSOLUTE_MAX, TOUCH_MAX};
 use abi::rights::{READ, TRANSFER};
 use abi::FramebufferInfo;
 use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
 use gui::animation::{self, Animations, Kind};
 use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, SHADOW, TITLE_HEIGHT, WINDOWS_MAX};
+use gui::gesture::{self, Gestures, Pointing};
 use gui::glyphs::Glyphs;
 use gui::screen::Layout as Monitors;
 use gui::protocol::{Event, Notice, Open, Request};
@@ -617,13 +618,60 @@ impl Mouse {
             self.x = self.x.saturating_add(dx).clamp(0, right);
             self.y = self.y.saturating_add(dy).clamp(0, bottom);
         }
-        let pressed = report.buttons & !self.buttons;
-        self.buttons = report.buttons;
+        self.press(report.buttons);
+    }
+
+    /// A touchscreen's gesture's report (`gui::gesture`): the pointer at
+    /// (x, y) on the screen, these buttons down - as a tablet's report,
+    /// in pixels already.
+    fn place(&mut self, x: i32, y: i32, buttons: u8, width: u32, height: u32) {
+        self.x = x.clamp(0, width as i32 - 1);
+        self.y = y.clamp(0, height as i32 - 1);
+        self.press(buttons);
+    }
+
+    /// The buttons now down.
+    fn press(&mut self, buttons: u8) {
+        let pressed = buttons & !self.buttons;
+        self.buttons = buttons;
         for (bit, name) in [(1, "left"), (2, "right"), (4, "middle"), (8, "side"), (16, "extra")] {
             if pressed & bit != 0 {
                 println!("[display] {name} button at ({}, {})", self.x, self.y);
             }
         }
+    }
+}
+
+/// `text` cut to at most `max` bytes, at a character's edge.
+fn cut(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The gestures' clock: milliseconds since the start.
+fn now_ms() -> u64 {
+    taaj::monotonic_ns() / 1_000_000
+}
+
+/// The pointer reports one frame or tick of the gestures makes: at most
+/// three (a press, a move or release, and a wheel's clicks).
+#[derive(Default)]
+struct Reports {
+    reports: [Option<Pointing>; 4],
+}
+
+impl Reports {
+    fn push(&mut self, report: Pointing) {
+        if let Some(free) = self.reports.iter_mut().find(|r| r.is_none()) {
+            *free = Some(report);
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = Pointing> + '_ {
+        self.reports.iter().flatten().copied()
     }
 }
 
@@ -678,6 +726,8 @@ struct Server {
     /// alone, settingsd starting after the display - and watched again
     /// when settingsd is started again (`taaj::settings::Watched`).
     reduce_setting: Option<taaj::settings::Watched>,
+    /// A touchscreen's fingers, read as gestures (K232).
+    gestures: Gestures,
     /// Super is down and no other key has been since (K233): let go, it
     /// opens the menu.
     super_alone: bool,
@@ -1234,6 +1284,22 @@ impl Server {
     fn hush(&self) {
         if self.reader {
             self.speak("");
+        }
+    }
+
+    /// A window's own text (`Request::Say`), for the screen reader:
+    /// said once the display's words are said, never cutting them off
+    /// (K127). To the terminal, as `say`'s.
+    fn say_after(&self, text: &str) {
+        if !self.reader {
+            return;
+        }
+        let text = cut(text, gui::protocol::SAY_MAX);
+        if text.is_empty() {
+            return;
+        }
+        if let Some(client) = self.terminal.and_then(|id| self.client(id)) {
+            client.send(Event::SpeakAfter(text.as_bytes()));
         }
     }
 
@@ -2052,9 +2118,11 @@ impl Server {
             }
             // Text to say (K127): from the window with the focus only - one
             // behind it must not talk over the one being used.
+            // Said after the display's own words, never over them: the
+            // user hears where they are, then what is there.
             Some(Request::Say(text)) => {
                 if self.desktop.focus() == Some(id) {
-                    self.say(&String::from_utf8_lossy(text));
+                    self.say_after(&String::from_utf8_lossy(text));
                 }
             }
             Some(Request::Title(title)) => {
@@ -3125,6 +3193,7 @@ fn main() -> i64 {
         animated_at: 0,
         reduce_motion: false,
         reduce_setting: None,
+        gestures: Gestures::default(),
         super_alone: false,
         copy_asked: None,
         damage: Damage::default(),
@@ -3272,6 +3341,8 @@ fn main() -> i64 {
         let due = if server.animations.is_empty() { due } else { due.min(taaj::ticks() + 1) };
         // And settingsd looked for again, if it went.
         let due = server.reduce_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        // And a finger held still, for its long press (K232).
+        let due = server.touch_due().map_or(due, |at| due.min(at));
         let next = Some(next.map_or(due, |at| at.min(due)));
         // Until something comes - or a held key's next repeat (K116).
         match next {
@@ -3292,6 +3363,7 @@ fn main() -> i64 {
         // Everything already waiting, up to BATCH, before any drawing.
         let mut taken = 0;
         let mut batch = Batch::default();
+        server.touch_tick(&mut mouse, &mut batch);
         while taken < BATCH {
             let Ok(Some(ready)) = taaj::poll(waited) else { break };
             taken += 1;
@@ -3515,6 +3587,74 @@ struct Batch {
 }
 
 impl Server {
+    /// The pointer has moved, or its buttons or wheel changed (a mouse's
+    /// report, or a touchscreen's gesture's): what follows from it.
+    fn pointed(&mut self, mouse: &mut Mouse, batch: &mut Batch, wheel: i8) {
+        batch.moved = true;
+        let before = self.pointer_at;
+        self.pointer_at = (mouse.x, mouse.y);
+        // The drag's label follows the pointer (K233).
+        if let Some(chars) = self.drag.as_ref().map(|drag| drag.label.len()).filter(|_| before != self.pointer_at) {
+            let (old, new) = (self.drag_rect(chars, before), self.drag_rect(chars, self.pointer_at));
+            self.damage.add(old);
+            self.damage.add(new);
+        }
+        // The system's screen up (K125): the pointer is nobody's.
+        if self.trusted.active() {
+            return;
+        }
+        // What it does to the windows is the window manager's to say
+        // (K?-window-manager); the arrow is drawn here, now.
+        self.tell_wm(WmReport::Pointer { x: mouse.x, y: mouse.y, buttons: mouse.buttons });
+        if wheel != 0 {
+            self.wheel(mouse.x, mouse.y, wheel);
+        }
+    }
+
+    /// A touchscreen's frame: its fingers in pixels (the absolute
+    /// pointer's scaling), through the gestures, then their reports.
+    fn touch(&mut self, touch: &Touch, mouse: &mut Mouse, batch: &mut Batch) {
+        // In the desktop's pixels, already divided by the screens' scale:
+        // the gestures' thresholds are the same under the finger at any
+        // DPI (`gesture::on_desktop`).
+        let desktop = self.screen.desktop();
+        let mut fingers = [(0u8, 0i32, 0i32); TOUCH_MAX];
+        for (finger, contact) in fingers.iter_mut().zip(touch.contacts()) {
+            let (x, y) = gesture::on_desktop(contact.x, contact.y, desktop, ABSOLUTE_MAX);
+            *finger = (contact.id, x, y);
+        }
+        let mut reports = Reports::default();
+        self.gestures.frame(now_ms(), &fingers[..touch.contacts().len()], &mut |p| reports.push(p));
+        self.gestured(&reports, mouse, batch);
+    }
+
+    /// A finger held still long enough (`gui::gesture`'s long press):
+    /// looked at each time the loop wakes, which it does for it
+    /// (`touch_due`).
+    fn touch_tick(&mut self, mouse: &mut Mouse, batch: &mut Batch) {
+        if self.gestures.due_ms().is_none() {
+            return;
+        }
+        let mut reports = Reports::default();
+        self.gestures.tick(now_ms(), &mut |p| reports.push(p));
+        self.gestured(&reports, mouse, batch);
+    }
+
+    /// The tick the gestures want to be looked at by, if any.
+    fn touch_due(&self) -> Option<u64> {
+        let due = self.gestures.due_ms()?;
+        let wait = due.saturating_sub(now_ms());
+        Some(taaj::ticks() + wait.div_ceil(1000 / abi::TICKS_PER_SECOND))
+    }
+
+    fn gestured(&mut self, reports: &Reports, mouse: &mut Mouse, batch: &mut Batch) {
+        let (width, height) = self.screen.desktop();
+        for p in reports.all() {
+            mouse.place(p.x, p.y, p.buttons, width, height);
+            self.pointed(mouse, batch, p.wheel);
+        }
+    }
+
     /// One display message: from the drivers (POINTER, KEY), or what the
     /// shell asks of the display (STALL, BENCH, KEYS, LAYOUT), which
     /// comes along the link from the terminal (K44). Text does not come
@@ -3523,25 +3663,13 @@ impl Server {
         let (width, height) = self.screen.desktop();
         if let Some(report) = Report::from_message(message) {
             mouse.take(report, width, height);
-            batch.moved = true;
-            let before = self.pointer_at;
-            self.pointer_at = (mouse.x, mouse.y);
-            // The drag's label follows the pointer (K233).
-            if let Some(chars) = self.drag.as_ref().map(|drag| drag.label.len()).filter(|_| before != self.pointer_at) {
-                let (old, new) = (self.drag_rect(chars, before), self.drag_rect(chars, self.pointer_at));
-                self.damage.add(old);
-                self.damage.add(new);
-            }
-            // The system's screen up (K125): the pointer is nobody's.
-            if self.trusted.active() {
-                return;
-            }
-            // What it does to the windows is the window manager's to say
-            // (K?-window-manager); the arrow is drawn here, now.
-            self.tell_wm(WmReport::Pointer { x: mouse.x, y: mouse.y, buttons: mouse.buttons });
-            if report.wheel != 0 {
-                self.wheel(mouse.x, mouse.y, report.wheel);
-            }
+            self.pointed(mouse, batch, report.wheel);
+        }
+        // A touchscreen's fingers (K232): what they mean is decided in
+        // `gui::gesture`, and comes back as pointer reports, taken as a
+        // mouse's are (`pointed`).
+        if let Some(touch) = Touch::from_message(message) {
+            self.touch(&touch, mouse, batch);
         }
         match *message {
             [abi::display::STALL, ..] if message.len() == 9 => {

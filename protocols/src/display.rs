@@ -31,6 +31,7 @@ pub const OP_PANE: u8 = 22;
 pub const OP_MONITORS: u8 = 23;
 pub const OP_REDUCE_MOTION: u8 = 24;
 pub const OP_DIRECTORY: u8 = 25;
+pub const OP_TOUCH: u8 = 26;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -752,6 +753,35 @@ impl<'a> Directory<'a> {
     }
 }
 
+/// From a touchscreen's driver (K232): every finger on the screen now, five bytes each - its number (the same while it is down), x and y as u16 on 0 to 0x7FFF - at most TOUCH_MAX (10); none, the touch has ended. What the fingers mean is the display's (gui::gesture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Touch<'a> {
+    pub contacts: &'a [u8],
+}
+
+impl<'a> Touch<'a> {
+    pub const OP: u8 = 26;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes(out, &mut at, self.contacts)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let contacts = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Touch { contacts })
+    }
+}
+
 /// The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeAnswer {
@@ -809,6 +839,7 @@ pub enum Request<'a> {
     Monitors(Monitors),
     ReduceMotion(ReduceMotion),
     Directory(Directory<'a>),
+    Touch(Touch<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -839,6 +870,7 @@ impl<'a> Request<'a> {
             Monitors::OP => Monitors::decode(message).map(Request::Monitors),
             ReduceMotion::OP => ReduceMotion::decode(message).map(Request::ReduceMotion),
             Directory::OP => Directory::decode(message).map(Request::Directory),
+            Touch::OP => Touch::decode(message).map(Request::Touch),
             _ => None,
         }
     }
@@ -968,6 +1000,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Directory::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Directory(sent)));
+        let sent = Touch { contacts: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Touch::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Touch(sent)));
         let sent = SizeAnswer { kind: 7, columns: 0x1234, rows: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SizeAnswer::decode(&out[..n]), Some(sent));

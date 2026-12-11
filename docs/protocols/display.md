@@ -236,6 +236,15 @@ To the terminal, from its shell (term-18): the shell's directory, told at a prom
 | 0 | (what it is) | u8 = 25 |
 | 1 | path | bytes |
 
+## Touch (request 26)
+
+From a touchscreen's driver (K232): every finger on the screen now, five bytes each - its number (the same while it is down), x and y as u16 on 0 to 0x7FFF - at most TOUCH_MAX (10); none, the touch has ended. What the fingers mean is the display's (gui::gesture).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 26 |
+| 1 | contacts | bytes |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

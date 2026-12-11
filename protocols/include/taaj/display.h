@@ -30,6 +30,7 @@
 #define DISPLAY_OP_MONITORS 23
 #define DISPLAY_OP_REDUCE_MOTION 24
 #define DISPLAY_OP_DIRECTORY 25
+#define DISPLAY_OP_TOUCH 26
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t display_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -307,6 +308,17 @@ static inline size_t display_directory_encode(unsigned char *out, size_t room, c
     if (!taaj_put_u8(out, room, &at, 25))
         return 0;
     if (!taaj_put_bytes(out, room, &at, path, path_length))
+        return 0;
+    return at;
+}
+
+/* From a touchscreen's driver (K232): every finger on the screen now, five bytes each - its number (the same while it is down), x and y as u16 on 0 to 0x7FFF - at most TOUCH_MAX (10); none, the touch has ended. What the fingers mean is the display's (gui::gesture). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_touch_encode(unsigned char *out, size_t room, const void *contacts, size_t contacts_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 26))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, contacts, contacts_length))
         return 0;
     return at;
 }

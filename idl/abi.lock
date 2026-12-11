@@ -314,3 +314,5 @@ display 1 Directory 25 path:bytes
 window 1 Wallpaper 13 width:u32 height:u32 &memory
 window 1 Drag 14 length:u32 &memory
 window 1 Opacity 15 opacity:u8
+display 1 Touch 26 contacts:bytes
+window 1 SpeakAfter reply kind:u8 text:bytes

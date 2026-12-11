@@ -1,7 +1,11 @@
 //! ime (K234): an input method - Chinese typed as pinyin, its letters
 //! turned into characters; or (ime-2) Devanagari typed as ITRANS spells
 //! it, `ime devanagari &` (or `ime hindi`), the letters turned into
-//! Devanagari as they are typed. `ime pinyin &` starts it: its window tells the
+//! Devanagari as they are typed; or (ime-3) Korean on the two-set
+//! layout, `ime hangul &` (or `ime korean`), each key a jamo, the
+//! syllables committed as they are finished; or (ime-4) Japanese kana
+//! typed in romaji, `ime kana &` (or `ime japanese`), committed in
+//! hiragana, or katakana with F7 or Ctrl+K. `ime pinyin &` starts it: its window tells the
 //! display it is the input method (`Request::InputMethod`), and is put
 //! away until Ctrl+Space turns it on. While on, the keys meant for the
 //! window with the focus come here; the letters are composed, shown in
@@ -47,19 +51,6 @@ macro_rules! log {
     }};
 }
 
-/// A key's bytes as the method's key, if it is one it may take: letters,
-/// digits, space, `-` `=`, Enter, Backspace, Escape alone. Anything else
-/// (an arrow's escape sequence, a control key) is never the method's.
-fn method_key(bytes: &[u8]) -> Option<Key> {
-    match bytes {
-        [b'\n' | b'\r'] => Some(Key::Enter),
-        [0x08 | 0x7f] => Some(Key::Backspace),
-        [0x1b] => Some(Key::Escape),
-        [c] if c.is_ascii_graphic() || *c == b' ' => Some(Key::Char(*c as char)),
-        _ => None,
-    }
-}
-
 struct Composer {
     window: Window,
     theme: Theme,
@@ -87,10 +78,27 @@ impl Composer {
         if self.ime.method() == Method::Devanagari && !composition.is_empty() {
             let _ = write!(line, "space: {}   Enter: {composition}", self.ime.preview());
         }
+        // Hangul (ime-3): the syllable being typed is the composition,
+        // shown as Hangul, not as the keys that made it.
+        let hangul = self.ime.method() == Method::Hangul;
+        if hangul && !composition.is_empty() {
+            let _ = write!(line, "space or Enter: {}", self.ime.preview());
+        }
+        // Kana (ime-4): the kana as typed above, and what commits them.
+        let kana = self.ime.method() == Method::Kana;
+        if kana && !composition.is_empty() {
+            let _ = write!(line, "space or Enter: {}   F7 or Ctrl+K: katakana", self.ime.preview());
+        }
         let mut surface = self.window.surface();
         surface.fill(bounds, theme.panel);
         let cells = (WIDTH / ((gui::toolkit::GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
-        let first = if composition.is_empty() { self.ime.method().name() } else { composition };
+        let first = if composition.is_empty() {
+            self.ime.method().name()
+        } else if hangul || kana {
+            self.ime.preview()
+        } else {
+            composition
+        };
         gui::widgets::text_line(&mut surface, 8, 8, first, cells, theme.text, &mut self.glyphs, &format);
         gui::widgets::text_line(&mut surface, 8, 36, &line, cells, theme.text, &mut self.glyphs, &format);
         self.window.damage(bounds);
@@ -109,7 +117,7 @@ fn main() -> i64 {
         Some(name) => match Method::from_name(name.as_bytes()) {
             Some(method) => method,
             None => {
-                eprintln!("ime: no input method \"{name}\" (there are: pinyin, devanagari)");
+                eprintln!("ime: no input method \"{name}\" (there are: pinyin, devanagari, hangul, kana)");
                 return 1;
             }
         },
@@ -146,7 +154,7 @@ fn main() -> i64 {
             // given back as it came (ime-1's bug 3).
             Event::Key(bytes) if !on => ime.commit(bytes),
             Event::Key(bytes) => {
-                let outcome = match method_key(bytes) {
+                let outcome = match input::ime::key_of(bytes) {
                     Some(key) => ime.ime.key(key),
                     None => Outcome::Pass,
                 };
@@ -159,14 +167,33 @@ fn main() -> i64 {
                         ime.commit(committed);
                         ime.draw();
                     }
+                    // What was composed, then the key itself (ime-3): in
+                    // this order on one channel, so the window gets them
+                    // so.
+                    Outcome::CommitAndPass => {
+                        let committed = ime.ime.committed();
+                        log!("committed \"{}\" before a key that is no text", core::str::from_utf8(committed).unwrap_or("?"));
+                        ime.commit(committed);
+                        ime.commit(bytes);
+                        ime.draw();
+                    }
                 }
             }
             Event::InputMethod(now) => {
                 on = now;
-                // Off with letters composed: they are given up, as
-                // Escape would.
+                // Off with letters composed: given up, as Escape would
+                // give them up - but Hangul and kana are committed, as
+                // Korean and Japanese input methods do (they are text
+                // already shown as typed).
                 if !on && !ime.ime.composition().is_empty() {
-                    ime.ime.key(Key::Escape);
+                    if matches!(ime.ime.method(), Method::Hangul | Method::Kana) {
+                        if let Outcome::Commit { .. } = ime.ime.key(Key::Enter) {
+                            let committed = ime.ime.committed();
+                            ime.commit(committed);
+                        }
+                    } else {
+                        ime.ime.key(Key::Escape);
+                    }
                     ime.draw();
                 }
                 log!("{}", if on { "on" } else { "off" });
@@ -186,7 +213,7 @@ fn main() -> i64 {
             }
             // A display started again (desktop-19): drawn again.
             Event::Redraw => ime.draw(),
-            Event::Resize { .. } | Event::Pointer { .. } | Event::Wheel { .. } | Event::KeyCode { .. } | Event::Focus(_) | Event::Copy | Event::Cut | Event::Paste(_) | Event::Reader(_) | Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) => {}
+            Event::Resize { .. } | Event::Pointer { .. } | Event::Wheel { .. } | Event::KeyCode { .. } | Event::Focus(_) | Event::Copy | Event::Cut | Event::Paste(_) | Event::Reader(_) | Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) => {}
         }
     }
 }

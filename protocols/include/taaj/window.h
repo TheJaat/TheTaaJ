@@ -455,4 +455,15 @@ static inline size_t window_input_method_on_encode(unsigned char *out, size_t ro
     return at;
 }
 
+/* Server to program, to the terminal only: kind 19 (SPEAK_AFTER), the focused window's own text for the screen reader's voice, 1 to SAY_MAX bytes - said once the display's words (Speak) are said, never cutting them off (K127). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_speak_after_encode(unsigned char *out, size_t room, uint8_t kind, const void *text, size_t text_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, text, text_length))
+        return 0;
+    return at;
+}
+
 #endif

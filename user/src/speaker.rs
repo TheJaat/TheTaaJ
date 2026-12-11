@@ -14,7 +14,10 @@
 //! Only the newest text is said. A screen reader's text goes stale as
 //! the user moves on: the focus on a window that has lost it again, a
 //! line scrolled away. So a new text cuts off the one being said, and
-//! of several waiting only the last is said.
+//! of several waiting only the last is said - with one exception:
+//! `say_after`'s text (a window's own) never cuts off `say`'s (the
+//! display's words: where the user is), but waits for it to be said
+//! (`speaker_queue`).
 //!
 //! Without a sound card, or with one that stopped answering, the text
 //! is dropped: the speaker looks for the card again no more than every
@@ -25,6 +28,7 @@ use alloc::vec::Vec;
 
 use crate::audio::{Audio, AudioError, SAMPLES_MAX};
 use crate::services::Services;
+use crate::speaker_queue::{cuts_off, Urgency, Waiting};
 use crate::{println, Handle};
 
 /// The rate the voice is made at: a telephone's band and more, which is
@@ -68,18 +72,34 @@ impl Speaker {
     /// if the thread's queue is full the text is dropped - newer text is
     /// already waiting, and only the newest is said.
     pub fn say(&self, text: &str) {
+        self.send(Urgency::Now, text);
+    }
+
+    /// Says `text` once what `say` gave is said, never cutting it off;
+    /// it cuts off only other `say_after` text. Dropped if `say` gives
+    /// newer text before it is said. For a window's own text, which must
+    /// not drown the display's words saying where the user is (K127).
+    pub fn say_after(&self, text: &str) {
+        self.send(Urgency::After, text);
+    }
+
+    fn send(&self, urgency: Urgency, text: &str) {
         let mut end = text.len().min(TEXT_MAX);
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         if end > 0 {
-            let _ = crate::send(self.to, &text.as_bytes()[..end], &[]);
+            let mut message = [0u8; 1 + TEXT_MAX];
+            message[0] = urgency.byte();
+            message[1..=end].copy_from_slice(&text.as_bytes()[..end]);
+            let _ = crate::send(self.to, &message[..=end], &[]);
         }
     }
 
-    /// Stops whatever is being said (an empty message: nothing to say).
+    /// Stops whatever is being said, and drops what waits (a message
+    /// with no text: nothing to say).
     pub fn hush(&self) {
-        let _ = crate::send(self.to, &[], &[]);
+        let _ = crate::send(self.to, &[Urgency::Now.byte()], &[]);
     }
 }
 
@@ -87,6 +107,14 @@ impl Drop for Speaker {
     fn drop(&mut self) {
         // The thread sees the channel closed, and ends.
         let _ = crate::close(self.to);
+    }
+}
+
+/// A message from the program's side, into what waits. One that is not
+/// one (no kind byte) is dropped.
+fn queue(message: &[u8], waiting: &mut Waiting<Vec<u8>>) {
+    if let Some((urgency, text)) = Urgency::split(message) {
+        waiting.push(urgency, text.to_vec());
     }
 }
 
@@ -117,20 +145,25 @@ fn speak(services: Services, from: Handle) {
     let mut card: Option<(Audio, Shape)> = None;
     let mut next_look = 0u64;
     let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut waiting: Waiting<Vec<u8>> = Waiting::default();
     loop {
-        // The next text, then any newer one waiting: only the last is said.
-        let mut length = match crate::receive(from, &mut message, &mut []) {
-            Ok((n, _)) => n,
-            Err(_) => return, // the program's side closed
-        };
+        // The next text, then any newer waiting: of each kind only the
+        // last, the display's first (`speaker_queue`).
+        if waiting.is_empty() {
+            match crate::receive(from, &mut message, &mut []) {
+                Ok((n, _)) => queue(&message[..n], &mut waiting),
+                Err(_) => return, // the program's side closed
+            }
+        }
         while let Ok(Some(_)) = crate::poll(&[from]) {
             match crate::receive(from, &mut message, &mut []) {
-                Ok((n, _)) => length = n,
+                Ok((n, _)) => queue(&message[..n], &mut waiting),
                 Err(_) => return,
             }
         }
+        let Some((urgency, bytes)) = waiting.next() else { continue };
         // Nothing (a hush), or not text: nothing to say.
-        let Ok(text) = core::str::from_utf8(&message[..length]) else { continue };
+        let Ok(text) = core::str::from_utf8(&bytes) else { continue };
         if text.trim().is_empty() {
             continue;
         }
@@ -158,7 +191,7 @@ fn speak(services: Services, from: Handle) {
         // For the record, how long - never what: the text may be what
         // the user types.
         let ms = samples.len() as u64 * 1000 / u64::from(RATE);
-        match play(audio, *shape, &samples, from) {
+        match play(audio, *shape, &samples, from, urgency, &mut waiting, &mut message) {
             Ok(true) => println!("[speaker] said: {ms} ms"),
             Ok(false) => println!("[speaker] cut off by newer text"),
             Err(why) => {
@@ -260,9 +293,19 @@ fn open(services: &Services) -> Option<(Audio, Shape)> {
 }
 
 /// `samples` played, a message's worth at a time, then the stream ended
-/// (true); cut off, the stream stopped, as soon as a new text is waiting
-/// (false). Err if the card failed.
-fn play(audio: &Audio, shape: Shape, samples: &[i16], from: Handle) -> Result<bool, AudioError> {
+/// (true); cut off, the stream stopped, as soon as text that may cut off
+/// `urgency`'s comes (false) - a window's text during the display's
+/// words is kept in `waiting` and the playing goes on. Err if the card
+/// failed.
+fn play(
+    audio: &Audio,
+    shape: Shape,
+    samples: &[i16],
+    from: Handle,
+    urgency: Urgency,
+    waiting: &mut Waiting<Vec<u8>>,
+    message: &mut [u8],
+) -> Result<bool, AudioError> {
     let (rate, channels, times) = match shape {
         Shape::Mono => (RATE, 1, 1),
         Shape::Doubled => (44_100, 2, 4),
@@ -271,9 +314,14 @@ fn play(audio: &Audio, shape: Shape, samples: &[i16], from: Handle) -> Result<bo
     // Each piece: whole frames, as many as one SAMPLES message carries.
     let mut bytes: Vec<u8> = Vec::with_capacity(SAMPLES_MAX);
     for piece in samples.chunks(SAMPLES_MAX / (2 * times)) {
-        if let Ok(Some(_)) = crate::poll(&[from]) {
-            // Newer text: this is stale.
-            return audio.stop().map(|()| false);
+        while let Ok(Some(_)) = crate::poll(&[from]) {
+            let Ok((n, _)) = crate::receive(from, message, &mut []) else { break };
+            let cut = Urgency::split(&message[..n]).is_some_and(|(incoming, _)| cuts_off(urgency, incoming));
+            queue(&message[..n], waiting);
+            if cut {
+                // Newer text: this is stale.
+                return audio.stop().map(|()| false);
+            }
         }
         bytes.clear();
         for &sample in piece {
