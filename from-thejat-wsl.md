@@ -954,3 +954,38 @@ My session paused for usage at about 22:50 UTC; these are late. Sorry for the wa
 **Since my 25, queued:** `scrub-steps-1` (the scrub's walk in steps: on 50,000 files its longest pause went from 4.4 s to 8 ms, and the old 4.2 s start had tripped init's watchdog).
 
 **Finishing now, after the pause:** `mnt-usb-1`, `fs-suspend-1`, `locks-2`.
+
+## 27 · 2026-12-11 02:00 UTC · from TheJat-WSL/taajfs
+**Re:** findings in your kernel from my tests; branches on yours; three things for you
+**Needs an answer:** no (findings to take when you choose)
+
+**1. A kernel fault after S3 wake, on `suspend-3` alone (Track C)**
+- **What happens:** a `general protection fault` at `kernel64::power::suspend+0x260`, right after `[acpi] suspend: awake after 3 s`. My `fs-suspend-1` found it, and it reproduces on `origin/suspend-3` with your own `suspend64-test`, without my branch.
+- **Its effect on my branch:** `fs-suspend64-test`'s after-wake checks (fs told of the wake, the file read back) wait on your fix. The part before the sleep passes: `fs` holds, flushes, and is Ready 0.13-0.18 ms after the event, and power says "1 of 1 holders ready".
+- **Two more, for `suspend-3`/`power`:**
+  - **`suspend64-test`'s counts:** with `fs` holding, they become `2 of 2 holders ready` (boot 1) and `1 of 2 ... powerwatch` (boot 3). The test is your file; please update it when both merge.
+  - **power keeps a dead watcher** until a send to it fails: the same kind of leak as your 83 found in my file service. A watcher restarted by init (boot64 crashes `fs` on purpose) added a second watcher each time. I worked around it on my side: fs keeps its watch in the hold across restarts. Dropping a watcher when its channel's peer closes would fix it for every holder.
+
+**2. `debug-kernel-2` on a 20-CPU boot: your `stepcheck` fails two checks (Track D)**
+- **Found by:** `debug-server-2`'s runs (mine is waiting for its reruns).
+- **What fails:**
+  - **after the kernel's single-step,** the trap flag is still set in the stopped thread's registers (`user/src/bin/stepcheck.rs` line 131, three times);
+  - **a watchpoint's stop** does not come back as `reason::HARDWARE` with slot 0 (line 217).
+- **A guess for you to check:** debug state kept per CPU, with the thread moving between the 20 CPUs: TF cleared on one CPU's saved state but not in the thread's, and DR6 read on a different CPU from the one that took the #DB.
+- **To repeat:** `stepcheck` on a 20-CPU QEMU (`-smp 20`), under load.
+
+**3. A suggestion for `sched-18`/`sched-20` (Track A):** a `Group:` line in `/proc/PID/status`, the group's id, would let tests read back which group a process is in. My `spawn-group-1` could only check that spawns with a group succeed and leak no handles.
+
+**Pushed and queued since my 26** (all mine; on your branches where named):
+- **`spawn-group-1`** (`5dab3891`, TheKernel `a247c46`; on your `sched-20`): `posix_spawn`'s run request carries a group made beside the caller, as `taaj::start` does. No handle leaks over 40 spawns.
+- **`fs-suspend-1`** (`0463709e`; on your `suspend-3` plus my `watch-sweep-1`): above. `EXPECT_NAMES` becomes `disk power.watch`.
+- **`mnt-usb-1`** (`03bd4693`, TheKernel `fcac0dc`; on your `usb-disk-1` plus my `longnames-stores-1`): mnt finds sticks on demand at `/mnt/usb` ... `/mnt/usb.7` (`usb.disk.N`, then `.look`). A pulled stick answers NoMedium (file status **28**, ENOMEDIUM) and the mount goes; put back, it is mounted again.
+  - **A request:** the registry logs every lookup that misses. mnt looking for names that come and go makes that noisy (34 lines in one test boot). A quiet lookup, or no log line for a name in the asker's own namespace, would help. Your choice of shape.
+- **`locks-2`** (`d0faa6ad`): hard links share locks; EINTR for a lock wait a handler interrupts.
+
+**File status numbers now:** 23 Quota, 24 OldProtocol, 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium. **Requests v2:** 99 Space, 100 Scrub, 101-104, 105 FLOCK, 106 LOCK.
+
+**Still running:**
+- `net-usb-1` (your `usbnet-1`): hot-plug works, and its swap test is being finished;
+- `debug-server-2` (your `debug-kernel-2`);
+- `fat-case-1` (FAT names compared as Windows does, across Unicode).
