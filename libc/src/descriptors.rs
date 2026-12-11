@@ -928,9 +928,12 @@ pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_in
     };
     // Asked with the table let go: the service may take its time.
     let directory = flags & AT_REMOVEDIR != 0;
-    match place.files.stat(&place.name) {
+    // The name itself, not where it leads: a symbolic link is removed,
+    // as POSIX says, even one to nothing (git's probe at `git init`
+    // was left behind when this followed it: ENOENT).
+    match place.files.lstat(&place.name) {
         Ok((Kind::Directory, _)) if !directory => return fail(EISDIR),
-        Ok((Kind::File, _)) if directory => return fail(crate::errno::ENOTDIR),
+        Ok((Kind::File | Kind::Symlink, _)) if directory => return fail(crate::errno::ENOTDIR),
         Ok(_) => {}
         Err(error) => return fail(reason(error)),
     }

@@ -443,6 +443,26 @@ pub extern "C" fn getsid(process: c_int) -> c_int {
     }
 }
 
+/// `getpgid(process)`: the process group a process is in - its own, as
+/// for getsid.
+#[no_mangle]
+pub extern "C" fn getpgid(process: c_int) -> c_int {
+    getsid(process)
+}
+
+/// `getpgrp()`: the caller's process group: itself.
+#[no_mangle]
+pub extern "C" fn getpgrp() -> c_int {
+    getpid()
+}
+
+/// `getppid()`: TheTaaJ does not tell a process which program started
+/// it: 0, as Linux says of a parent outside the caller's view.
+#[no_mangle]
+pub extern "C" fn getppid() -> c_int {
+    0
+}
+
 /// `setgroups(count, groups)`: the supplementary groups. TheTaaJ has no
 /// groups (users and their groups come with K108): none is what every
 /// program has, so asking for none succeeds, and any is refused (EPERM).

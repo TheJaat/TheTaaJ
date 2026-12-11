@@ -104,6 +104,12 @@ int pclose(FILE *stream);
  * fopen's (which must suit how the descriptor was opened; it is not
  * checked). fclose closes the descriptor too. */
 FILE *fdopen(int descriptor, const char *mode);
+/* The stream `stream` on the file `path` instead, opened as fopen would
+ * with `mode`, keeping its descriptor's number (so freopen of stderr
+ * still writes to descriptor 2). What waited is sent first. NULL with
+ * errno if it cannot be opened - the stream is closed then, as POSIX
+ * says. A NULL path (changing the mode alone) is not done: EBADF. */
+FILE *freopen(const char *path, const char *mode, FILE *stream);
 /* A file of its own, removed already (J86): it goes when it is closed, or
  * when the program ends. In /tmp, which is in memory. */
 FILE *tmpfile(void);

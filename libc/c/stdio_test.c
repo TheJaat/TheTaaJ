@@ -41,6 +41,7 @@ extern taaj_FILE *taaj_stdin, *taaj_stdout, *taaj_stderr;
 extern int taaj_errno;
 
 taaj_FILE *taaj_fopen(const char *path, const char *mode);
+taaj_FILE *taaj_freopen(const char *path, const char *mode, taaj_FILE *stream);
 int taaj_fclose(taaj_FILE *stream);
 int taaj_fflush(taaj_FILE *stream);
 int taaj_setvbuf(taaj_FILE *stream, char *buffer, int mode, size_t size);
@@ -212,6 +213,18 @@ long taaj_write(int fd, const void *from, size_t count)
     if (written < 0)
         taaj_errno = errno;
     return written;
+}
+
+/* freopen's: onto the host's, for a file's descriptor only (the
+ * three are kept here, and freopen is not tried on them). */
+int taaj_dup2(int from, int to)
+{
+    if (from <= 2 || to <= 2)
+        abort();
+    int result = dup2(from, to);
+    if (result < 0)
+        taaj_errno = errno;
+    return result;
 }
 
 long taaj_lseek(int fd, long offset, int whence)
@@ -875,12 +888,38 @@ int main(void)
         taaj_fclose(file);
     }
 
+    /* freopen: the same stream, its descriptor's number kept, on
+     * another file; what waited goes to the first. */
+    {
+        taaj_FILE *file = taaj_fopen("first", "w");
+        int number = taaj_fileno(file);
+        taaj_fputs("one", file);
+        CHECK(taaj_freopen("second", "w+", file) == file, "freopen gives the same stream back");
+        CHECK(taaj_fileno(file) == number, "on the same descriptor number");
+        taaj_fputs("two", file);
+        taaj_rewind(file);
+        char back[8] = {0};
+        CHECK(taaj_fread(back, 1, 3, file) == 3 && memcmp(back, "two", 3) == 0, "reading and writing the new file, as w+ says");
+        CHECK(taaj_fgetc(file) == EOF && taaj_feof(file), "to its end");
+        CHECK(taaj_freopen("first", "r", file) == file && !taaj_feof(file), "again, reading: the end it saw is forgotten");
+        CHECK(taaj_fread(back, 1, 4, file) == 3 && memcmp(back, "one", 3) == 0, "what waited went to the first file");
+        taaj_errno = 0;
+        CHECK(taaj_freopen("no/such/place", "r", file) == NULL && taaj_errno == ENOENT, "a file that cannot be opened: NULL, ENOENT");
+        CHECK(fcntl(number, F_GETFD) == -1, "and the stream is closed, as POSIX says");
+        file = taaj_fopen("first", "r");
+        taaj_errno = 0;
+        CHECK(taaj_freopen("first", "q", file) == NULL && taaj_errno == EINVAL, "a mode not known: EINVAL, the stream closed");
+        file = taaj_fopen("first", "r");
+        taaj_errno = 0;
+        CHECK(taaj_freopen(NULL, "r", file) == NULL && taaj_errno == EBADF, "no path (the mode alone): not done, EBADF");
+    }
+
     if (failures != 0) {
         printf("stdio: %d of %d checks FAILED (files left in %s)\n", failures, checks, directory);
         return 1;
     }
     const char *made[] = { "thousand", "lines", "lines2", "big", "pieces", "failing", "seek-theirs", "seek-ours", "turn", "push",
-                           "log", "newlog", "modes", "exit-1", "exit-2", "exit-3" };
+                           "log", "newlog", "modes", "exit-1", "exit-2", "exit-3", "first", "second" };
     for (size_t n = 0; n < sizeof made / sizeof made[0]; n++)
         unlink(made[n]);
     if (chdir("/") != 0 || rmdir(directory) != 0)

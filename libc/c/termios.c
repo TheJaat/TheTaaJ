@@ -151,6 +151,61 @@ pid_t tcgetsid(int fd)
     return getsid(0);
 }
 
+/* The terminal's foreground group: the program's own - it is taken to
+ * be in the foreground, as no other group can take the terminal from
+ * it (unistd.h). */
+pid_t tcgetpgrp(int fd)
+{
+    if (terminal(fd) < 0)
+        return -1;
+    return getpgrp();
+}
+
+int tcsetpgrp(int fd, pid_t group)
+{
+    if (terminal(fd) < 0)
+        return -1;
+    if (group != getpgrp()) {
+        errno = EPERM;
+        return -1;
+    }
+    return 0;
+}
+
+/* The longest password getpass keeps. */
+#define PASSWORD_MAX 127
+
+char *getpass(const char *prompt)
+{
+    static char line[PASSWORD_MAX + 1];
+    struct termios was;
+    int quiet = tcgetattr(STDIN_FILENO, &was) == 0;
+    if (quiet) {
+        struct termios silent = was;
+        silent.c_lflag &= ~(tcflag_t)ECHO;
+        quiet = tcsetattr(STDIN_FILENO, TCSAFLUSH, &silent) == 0;
+    }
+    if (prompt != NULL)
+        write(STDERR_FILENO, prompt, strlen(prompt));
+    size_t length = 0;
+    long got;
+    char byte;
+    while ((got = read(STDIN_FILENO, &byte, 1)) == 1 && byte != '\n') {
+        if (length < PASSWORD_MAX)
+            line[length++] = byte;
+    }
+    line[length] = '\0';
+    if (quiet) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &was);
+        /* The new line typed was not shown. */
+        write(STDERR_FILENO, "\n", 1);
+    }
+    /* Nothing at all before the end, or a failed read: no line. */
+    if (got < 0 || (got == 0 && length == 0))
+        return NULL;
+    return line;
+}
+
 int tcflow(int fd, int action)
 {
     if (action < TCOOFF || action > TCION) {

@@ -56,6 +56,9 @@ int unlinkat(int dirfd, const char *path, int flags);
 
 /* Sleeps for at least that many microseconds (nanosleep, time.h). */
 int usleep(unsigned microseconds);
+/* Sleeps for that many seconds: 0, or the seconds left (rounded up) if
+ * a signal's handler cut the sleep short. */
+unsigned sleep(unsigned seconds);
 
 /* The program's priority moved by `increment` (positive: less
  * important); the new one, or -1 with EPERM past its ceiling. */
@@ -221,6 +224,27 @@ int setgid(gid_t gid);
  * setsid gives its number and setpgid succeeds only for itself. */
 pid_t setsid(void);
 int setpgid(pid_t process, pid_t group);
+/* The process group a process is in: its own number (each is its own
+ * group). getpgid(0) and getpgrp() are the caller's. */
+pid_t getpgid(pid_t process);
+pid_t getpgrp(void);
+/* The parent process: TheTaaJ does not tell a process which program
+ * started it, so 0 - as Linux says of a parent outside the caller's
+ * view. */
+pid_t getppid(void);
+/* The terminal's foreground group: the caller's own, if `fd` is a
+ * terminal (the program is taken to be in the foreground: no other
+ * group can take the terminal from it); -1 with ENOTTY or EBADF if
+ * not. tcsetpgrp succeeds for the caller's own group only (EPERM). */
+pid_t tcgetpgrp(int fd);
+int tcsetpgrp(int fd, pid_t group);
+/* Asks for a password: `prompt` on standard error, then a line read
+ * from standard input with echo off if it is a terminal (TheTaaJ has no
+ * /dev/tty). The line without its new line, at most 127 bytes (the rest
+ * of a longer line is read and dropped), in a buffer the next call
+ * reuses; NULL if nothing could be read. Obsolete in POSIX, but asked
+ * for by programs that prompt (git's credentials). */
+char *getpass(const char *prompt);
 /* Not here: a program's files are its namespace's (taaj.h). ENOSYS. */
 int chroot(const char *path);
 /* The supplementary groups: none here (users and groups: K108). Setting

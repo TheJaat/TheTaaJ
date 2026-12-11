@@ -52,6 +52,24 @@ struct addrinfo {
  * `hints` asks (NULL: any family, any type), one entry each for TCP and
  * UDP unless one is asked. 0, and the list in *res; or an EAI_ code. */
 int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res);
+
+/* getnameinfo's flags and sizes, as Linux has them. */
+#define NI_NUMERICHOST 0x01
+#define NI_NUMERICSERV 0x02
+#define NI_NOFQDN      0x04
+#define NI_NAMEREQD    0x08
+#define NI_DGRAM       0x10
+#define NI_MAXHOST     1025
+#define NI_MAXSERV     32
+/* A buffer too small for the answer. */
+#define EAI_OVERFLOW  -12
+
+/* The text of an address (IPv4 or IPv6) and of its port: always as
+ * numbers - no name is looked up for an address here, so NI_NAMEREQD
+ * is EAI_NONAME, and the other flags change nothing. `host` or
+ * `service` may be NULL (not both). 0, or an EAI_ code. */
+int getnameinfo(const struct sockaddr *address, socklen_t length, char *host, socklen_t host_size,
+                char *service, socklen_t service_size, int flags);
 void freeaddrinfo(struct addrinfo *res);
 const char *gai_strerror(int code);
 

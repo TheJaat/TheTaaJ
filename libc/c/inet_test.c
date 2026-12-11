@@ -15,7 +15,10 @@
  *
  * Built and run by `make libc-test`. */
 
+#define _DEFAULT_SOURCE
+
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +33,12 @@ int taaj_inet_aton(const char *text, struct in_addr *address);
 char *taaj_inet_ntoa(struct in_addr address);
 int taaj_inet_pton(int family, const char *text, void *address);
 const char *taaj_inet_ntop(int family, const void *address, char *out, socklen_t size);
+int taaj_getnameinfo(const struct sockaddr *address, socklen_t length, char *host, socklen_t host_size,
+                     char *service, socklen_t service_size, int flags);
+/* TheTaaJ's netdb.h's, which glibc's need not equal. */
+#define TAAJ_EAI_NONAME -2
+#define TAAJ_EAI_FAMILY -6
+#define TAAJ_EAI_OVERFLOW -12
 
 static int checks, failures;
 
@@ -135,6 +144,51 @@ int main(void)
         unsigned char ours[16] = {0}, theirs[16] = {0};
         int a = taaj_inet_pton(AF_INET6, texts6[n], ours), b = inet_pton(AF_INET6, texts6[n], theirs);
         check(a == b && memcmp(ours, theirs, 16) == 0, "inet_pton (IPv6)", texts6[n]);
+    }
+
+    /* getnameinfo, numbers only: as glibc's with NI_NUMERICHOST and
+     * NI_NUMERICSERV, for IPv4 and IPv6 addresses and ports. */
+    const char *hosts[] = { "0.0.0.0", "10.0.2.15", "255.255.255.255", "::", "::1", "fe80::1:2", "2001:db8::ff00:42:8329", "::ffff:1.2.3.4" };
+    const unsigned ports[] = { 0, 1, 22, 80, 9418, 65535 };
+    for (size_t h = 0; h < sizeof hosts / sizeof hosts[0]; h++) {
+        for (size_t p = 0; p < sizeof ports / sizeof ports[0]; p++) {
+            struct sockaddr_storage storage;
+            memset(&storage, 0, sizeof storage);
+            socklen_t length;
+            if (strchr(hosts[h], ':')) {
+                struct sockaddr_in6 *in = (struct sockaddr_in6 *)&storage;
+                in->sin6_family = AF_INET6;
+                in->sin6_port = htons((uint16_t)ports[p]);
+                inet_pton(AF_INET6, hosts[h], &in->sin6_addr);
+                length = sizeof *in;
+            } else {
+                struct sockaddr_in *in = (struct sockaddr_in *)&storage;
+                in->sin_family = AF_INET;
+                in->sin_port = htons((uint16_t)ports[p]);
+                inet_pton(AF_INET, hosts[h], &in->sin_addr);
+                length = sizeof *in;
+            }
+            char host[NI_MAXHOST], service[NI_MAXSERV], their_host[NI_MAXHOST], their_service[NI_MAXSERV];
+            int ours = taaj_getnameinfo((struct sockaddr *)&storage, length, host, sizeof host, service, sizeof service, NI_NUMERICHOST | NI_NUMERICSERV);
+            int theirs = getnameinfo((struct sockaddr *)&storage, length, their_host, sizeof their_host, their_service, sizeof their_service, NI_NUMERICHOST | NI_NUMERICSERV);
+            check(ours == 0 && theirs == 0 && strcmp(host, their_host) == 0 && strcmp(service, their_service) == 0, "getnameinfo", hosts[h]);
+        }
+    }
+    {
+        struct sockaddr_in in;
+        memset(&in, 0, sizeof in);
+        in.sin_family = AF_INET;
+        in.sin_port = htons(9418);
+        inet_pton(AF_INET, "192.168.100.200", &in.sin_addr);
+        char host[NI_MAXHOST], tight[15], service[5], small[4];
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, tight, sizeof tight, NULL, 0, 0) == TAAJ_EAI_OVERFLOW, "getnameinfo: a host buffer one too small", "");
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, NULL, 0, small, sizeof small, 0) == TAAJ_EAI_OVERFLOW, "getnameinfo: a service buffer one too small", "");
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, NULL, 0, service, sizeof service, 0) == 0 && strcmp(service, "9418") == 0, "getnameinfo: the service alone", "");
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, host, sizeof host, NULL, 0, NI_NAMEREQD) == TAAJ_EAI_NONAME, "getnameinfo: a name required, none looked up", "");
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in - 1, host, sizeof host, NULL, 0, 0) == TAAJ_EAI_FAMILY, "getnameinfo: an address too short", "");
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, NULL, 0, NULL, 0, 0) == TAAJ_EAI_NONAME, "getnameinfo: nothing asked", "");
+        in.sin_family = 99;
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, host, sizeof host, NULL, 0, 0) == TAAJ_EAI_FAMILY, "getnameinfo: a family not known", "");
     }
 
     if (failures) {

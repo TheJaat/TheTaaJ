@@ -1532,6 +1532,28 @@ static void attributes(void)
     check(unlink("clibattr") == 0, "the file with attributes is gone again");
 }
 
+/* unlink takes a symbolic link itself, never what it names (K260: a
+ * link to nothing - git's probe at `git init` - was left behind, ENOENT,
+ * and one to a directory refused, EISDIR, when unlinkat followed it). */
+static void unlinking_links(void)
+{
+    struct stat st;
+    int file = open("clibkept", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    check(file >= 0 && write(file, "kept", 4) == 4 && close(file) == 0, "a file a link names");
+    check(mkdir("clibdir", 0755) == 0, "a directory a link names");
+    check(symlink("clibkept", "cliblink") == 0 && unlink("cliblink") == 0, "unlink of a link to a file");
+    check(lstat("cliblink", &st) == -1 && stat("clibkept", &st) == 0 && st.st_size == 4, "the link is gone, the file is not");
+    check(symlink("clibnowhere", "cliblink") == 0 && unlink("cliblink") == 0, "unlink of a link to nothing");
+    check(lstat("cliblink", &st) == -1 && errno == ENOENT, "that link is gone too");
+    check(symlink("clibdir", "cliblink") == 0, "a link to a directory");
+    errno = 0;
+    check(unlinkat(AT_FDCWD, "cliblink", AT_REMOVEDIR) == -1 && errno == ENOTDIR, "rmdir of it (AT_REMOVEDIR): ENOTDIR");
+    check(lstat("cliblink", &st) == 0 && S_ISLNK(st.st_mode) && stat("clibdir", &st) == 0 && S_ISDIR(st.st_mode),
+          "and nothing was removed");
+    check(unlink("cliblink") == 0 && lstat("cliblink", &st) == -1 && stat("clibdir", &st) == 0, "unlink takes the link, not the directory");
+    check(rmdir("clibdir") == 0 && unlink("clibkept") == 0, "the directory and the file are gone again");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "smash") == 0) {
@@ -1552,6 +1574,7 @@ int main(int argc, char **argv)
     timers();
     files();
     attributes();
+    unlinking_links();
     for_cxx();
     for_llvm();
     text();
