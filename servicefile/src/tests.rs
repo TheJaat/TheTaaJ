@@ -68,6 +68,25 @@ stop never
 }
 
 #[test]
+fn a_when_of_several_facts_holds_if_any_does() {
+    // net-usb-1: a network card, or a USB bus that may have an adapter;
+    // and, on a line of its own, every such line still must hold.
+    let read = service("net", "when card usb\nunless recovery\nwhen disk framebuffer").unwrap();
+    assert_eq!(read.when_any, vec![vec!["card", "usb"], vec!["disk", "framebuffer"]]);
+    assert_eq!(read.when, vec![Condition { fact: "recovery", holds: false }]);
+    let with = |facts: &'static [&'static str]| move |fact: &str| facts.contains(&fact);
+    assert!(read.runs(with(&["card", "disk"])));
+    assert!(read.runs(with(&["usb", "framebuffer"])));
+    assert!(read.runs(with(&["card", "usb", "disk"])));
+    assert!(!read.runs(with(&["disk"])), "neither card nor usb");
+    assert!(!read.runs(with(&["card"])), "the second line: neither disk nor framebuffer");
+    assert!(!read.runs(with(&["card", "disk", "recovery"])), "unless still counts");
+    // One fact is a `when` as it always was.
+    let one = service("x", "when card").unwrap();
+    assert!(one.when_any.is_empty() && one.when == vec![Condition { fact: "card", holds: true }]);
+}
+
+#[test]
 fn every_ping_and_priority_is_known() {
     for (word, ping) in [("ping", Ping::Ping), ("block-info", Ping::BlockInfo), ("nic-info", Ping::NicInfo), ("net-info", Ping::NetInfo), ("files-access", Ping::FilesAccess), ("names-list", Ping::NamesList)] {
         let text = std::format!("watch a {word} 1");
@@ -84,7 +103,9 @@ fn what_is_wrong_is_said_with_its_line() {
         ("program a\nprogram b", 2, "a second program"),
         ("program", 1, "program NAME"),
         ("when nonsense", 1, "no such fact"),
-        ("when", 1, "when FACT, or unless FACT"),
+        ("when", 1, "when FACT..., or unless FACT"),
+        ("when card raining", 1, "no such fact"),
+        ("unless card usb", 1, "when FACT..., or unless FACT"),
         ("grant a", 1, "no rights"),
         ("grant a sned", 1, "no such right"),
         ("grant", 1, "grant HANDLE RIGHTS..."),

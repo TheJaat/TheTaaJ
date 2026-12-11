@@ -28,6 +28,8 @@
 //!   and the network card, which only init knows.
 //! - `when FACT`, `unless FACT`: whether it runs at all. Every such line
 //!   must hold. A fact is something init finds at boot (`FACTS`).
+//!   `when FACT FACT...` holds if any of them does (net-usb-1: `when
+//!   card usb`, a network card or a USB bus that may have an adapter).
 //! - `grant HANDLE RIGHTS...`: one of init's handles, copied with those
 //!   rights, in the order the program expects them. `names` is the
 //!   service's own channel to the registry, made for it; `crashes` is
@@ -212,6 +214,9 @@ pub struct Service<'a> {
     /// The program: `name`, another, or `$disk` / `$card`.
     pub program: &'a str,
     pub when: Vec<Condition<'a>>,
+    /// `when` lines of more than one fact: each holds if any of its
+    /// facts does.
+    pub when_any: Vec<Vec<&'a str>>,
     pub grants: Vec<Grant<'a>>,
     pub uses: Vec<&'a str>,
     pub serves: Vec<Serve<'a>>,
@@ -229,7 +234,7 @@ pub struct Service<'a> {
 impl<'a> Service<'a> {
     /// Whether it runs, given what holds.
     pub fn runs(&self, holds: impl Fn(&str) -> bool) -> bool {
-        self.when.iter().all(|condition| condition.met(&holds))
+        self.when.iter().all(|condition| condition.met(&holds)) && self.when_any.iter().all(|facts| facts.iter().any(|fact| holds(fact)))
     }
 
     /// Its grants that count, given what holds: at most GRANTS_MAX.
@@ -332,6 +337,7 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
         name,
         program: name,
         when: Vec::new(),
+        when_any: Vec::new(),
         grants: Vec::new(),
         uses: Vec::new(),
         serves: Vec::new(),
@@ -357,7 +363,9 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
             "when" | "unless" => match words[..] {
                 [kind, fact] if FACTS.contains(&fact) => service.when.push(Condition { fact, holds: kind == "when" }),
                 [_, _] => return Err(fail("no such fact")),
-                _ => return Err(fail("when FACT, or unless FACT")),
+                ["when", _, _, ..] if words[1..].iter().all(|fact| FACTS.contains(fact)) => service.when_any.push(words[1..].to_vec()),
+                ["when", _, _, ..] => return Err(fail("no such fact")),
+                _ => return Err(fail("when FACT..., or unless FACT")),
             },
             "grant" => {
                 let (end, only) = condition(&words).map_err(fail)?;

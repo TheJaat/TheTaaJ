@@ -118,6 +118,16 @@ impl Stack {
         six.generation = six.generation.wrapping_add(1);
     }
 
+    /// Interface `on`'s IPv6 as if it had never been on (net-usb-1:
+    /// another card in its place), its groups' generation moved on so
+    /// that the card is told them again.
+    pub(super) fn reset6(&mut self, on: usize) {
+        let Some(six) = self.six.get_mut(on) else { return };
+        let generation = six.generation.wrapping_add(1);
+        *six = Six::default();
+        six.generation = generation;
+    }
+
     /// Interface `on`'s IPv6 addresses, of every state.
     pub fn addresses6(&self, on: usize) -> &[Address6] {
         self.six.get(on).map_or(&[], |six| &six.addresses)
