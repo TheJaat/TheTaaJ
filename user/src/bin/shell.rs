@@ -2965,24 +2965,25 @@ impl Shell {
     /// is no longer there to be sent to. (Ctrl+D in the middle of a line
     /// is the terminal's: it sends the half line, with no new line after
     /// it.)
+    ///
+    /// A piece that cannot be sent - the program asked, then ended
+    /// before it came - is put back, first: it was never read, so it is
+    /// the shell's next line (`lineedit::typed::hand_over`). Taking it
+    /// off and dropping it lost a line typed as `cat` ended (cat-stall).
     fn type_to(&self, feed: &mut Feed) -> bool {
-        while feed.wanted {
-            let Some(piece) = self.typed_ahead.borrow_mut().pop_front() else { break };
-            if piece == CTRL_D {
-                return false;
-            }
+        let mut typed = self.typed_ahead.borrow_mut();
+        let message = &mut feed.message;
+        let to = feed.to;
+        let handed = lineedit::typed::hand_over(&mut typed, &mut feed.wanted, CTRL_D, |piece| {
             // A raw key marked as a key (J85: Ctrl+C or Ctrl+D in a raw
             // mode) goes to the program as the key it is.
-            let piece = abi::stream::as_typed(&piece);
+            let piece = abi::stream::as_typed(piece);
             let length = 1 + piece.len();
-            feed.message[0] = abi::stream::DATA;
-            feed.message[1..length].copy_from_slice(piece);
-            feed.wanted = false;
-            if taaj::send(feed.to, &feed.message[..length], &[]).is_err() {
-                return false;
-            }
-        }
-        true
+            message[0] = abi::stream::DATA;
+            message[1..length].copy_from_slice(piece);
+            taaj::send(to, &message[..length], &[]).is_ok()
+        });
+        handed == lineedit::typed::Handed::Going
     }
 
     /// Says which background jobs are over, and forgets them.
