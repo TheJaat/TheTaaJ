@@ -127,12 +127,16 @@ const BULK: u8 = 6;
 const CLEAR_STALL: u8 = 7;
 const RESET: u8 = 8;
 const DONE: u8 = 9;
-const ISO: u8 = 10;
+// 17: Track E's line 13 numbers its messages 10 to 16, and DUMP
+// (watchdog-1) is 18 - docs/merge-plans/devices.md, J; drivers.md, U.
+const ISO: u8 = 17;
 
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
 const STICK: u8 = 3;
-const SPEAKER: u8 = 4;
+// 9: Track E's line 13 numbers its kinds 4 to 8 (SERIAL_FTDI to RADIO);
+// a speaker as 4 would be read as an FTDI adapter (devices.md, J).
+const SPEAKER: u8 = 9;
 
 /// `Done`'s result: the bytes moved, a completion code, or -1 for "no
 /// answer in time".
