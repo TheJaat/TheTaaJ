@@ -43,7 +43,8 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
 - K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry 260).
-- K228 (`network`), K251 (`ipc`), J114-J118 (`taajfs`), J119 (`files`), K260-K264 (`ci`) and J120-J123 (`libc`, the shell's language); K276, a Linux compatibility layer, in no lane until the user decides (U10): the user's items of 2026-12-09, written by MaK-WSL/sched in the work list (`docs/items/`): for TheJat-WSL to take into those lanes' tables (rule 6).
+- K276, a Linux compatibility layer: in no lane, the user's decision (U10: not for now, 2026-12-09). The user's other items of 2026-12-09 for TheJat-WSL's lanes are in their tables (`lanes-1`).
+- J90 (a shared libc): out of `libc`'s table, to `sched`'s with K216 (U9, 2026-12-09); `sched`'s session adds its row (rule 6).
 
 ## Across lanes
 
@@ -54,7 +55,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `sched` K98 | K97 scheduling contexts (K61 done, K65 entry 308) | `sched` |
 | `ipc` K73 services with several threads; `taajfs` J78's reads during a commit | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry 287), `taajfs`; J78's disk half done (`taajfs-10`) |
 | ~~`taajfs` J79 a shared page cache~~ | ~~K88 a generic pager~~, J58 sealed objects | done (`taajfs-10`) |
-| `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
+| `sched` J90 a shared libc, with K216 (U9: MaK-WSL's, 2026-12-09) | J29, K87 (shared code pages) | `memory` |
 | `files` J63-J67, `services` ~~K105~~ (done in `services-3`), `crypto` J99 | J62 a namespace per process | `files` |
 | ~~`taajfs` J76/J77 (owners, links)~~ | ~~the file protocol's new operations (J61)~~ | `files` - done (`taajfs-8`: the operations added there) |
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
@@ -78,6 +79,7 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 
 | Item | Wave | Note |
 |---|---|---|
+| K251 | 3 | IPC as fast as seL4: a request and its reply's fast path (a direct switch to the waiting server, no queue), measured on one CPU and across. Capabilities still checked on every call (the user's condition): a table of the goals kept in each step's entry |
 
 ### `memory` - TheJat-WSL/memory · Era 16, and the memory parts of Eras 9 and 18
 
@@ -96,6 +98,11 @@ Its files: the test rules of the `Makefile`, `kernel/kernel64/scripts/*-test.sh`
 | J95 | 2 | No flaky tests (every part 50 times) |
 | K50 | 2 | `bigmem64-test` once did not finish under KVM |
 | K52 | 2 | `aarch64-tcp-test`'s late segment |
+| K260 | 3 | git on TheTaaJ: **first of these five** (the user, 2026-12-09). Its object format, a commit read and written, host-tested; then clone and push (after K185 for SSH) |
+| K261 | 3 | cargo on TheTaaJ: crates from a local mirror first, no network needed |
+| K262 | 3 | A real debugger: lldb on TheTaaJ's own debugging calls (entry 170) |
+| K263 | 3 | CMake and Ninja |
+| K264 | 3 | Python: CPython ported, for builds and `tools/` |
 
 ### `network` - TheJat-WSL/network · Era 12's network items
 
@@ -106,6 +113,7 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 | K203 | 3 | The network service with a pool of threads (K73's other half): the stack's connections served apart (the user, 2026-12-02); a branch of its own after `net-6b`, whose journal says what it needs |
 | K209 | 3 | Routes and interfaces from a program (after K57) |
 | K210 | 3 | A stream's bytes through shared rings, the service and a program (after K54) |
+| K228 | 3 | The network faster than Linux's: K210 first, then measured beside a Linux guest on the same QEMU card. Never at the microkernel's cost (the user's condition): a table of the goals kept in each step's entry |
 
 ### `services` - TheJat-WSL/services · Era 23, and the service parts of Era 18
 
@@ -256,6 +264,7 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | J112 | 3 | Indexes and queries (after J111) |
 | J113 | 3 | Live queries (after J112) |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
+| J119 | 3 | Other systems' disks: exFAT first, a service of its own as FAT is; then ext4 and NTFS read-only |
 
 ### `taajfs` - TheJat-VM/taajfs · TaajFS version 7 (Era 14's other half)
 
@@ -264,6 +273,11 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 | Item | Wave | Note |
 |---|---|---|
 | K184 | 3 | Per-file encryption (after `crypto`'s K176/K177; and `files`' K108 and `crypto`'s K182, for whose keys: after files-2) |
+| J114 | 3 | Snapshots and clones: a commit's root kept, named and read-only - nearly free with copy-on-write. First of this lane's 2026-12-09 items |
+| J116 | 3 | Repair, not only detection: two copies of the metadata, a bad block read from the other and written again |
+| J118 | 3 | Bigger limits and resizing: names up to 255 bytes, the free map past 32 GiB, a volume grown in place |
+| J117 | 3 | Compression, quotas, TRIM: TRIM first (freed blocks told to the disk), then quotas, then compression |
+| J115 | 3 | Small files as fast as Linux: measured against ext4 on the same QEMU disk first, then fewer blocks and flushes per change |
 
 Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109, `taajfs-9`) are version 9. J78's other half - reads served while a commit is written - needs a service with several threads (`ipc`'s K73): in the waiting table above.
 
@@ -276,7 +290,10 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 | J84 | 2 | `&` and job control (with `desktop`'s K45) |
 | J91 | 3 | The everyday tools: J47 done (the tools entry), sed, awk, tar, xargs done (the text tools entry); J48 left |
 | J57 | 3 | exec without the go-between |
-| J90 | 3 | A shared libc (after `memory`'s J29, K87) |
+| J120 | 3 | `trap`: code run on a signal or at exit (`libc/src/sh.rs`). Tonight's first (2026-12-09), with J121-J123 in one branch, `sh-1` |
+| J121 | 3 | `alias` and `unalias` (with J120) |
+| J122 | 3 | The rest of POSIX's builtins: `getopts`, `command`, `type`, `umask`, `ulimit`, `readonly`, `times`, `hash` (with J120) |
+| J123 | 3 | From bash, only `local` and `set -o pipefail`: `sh` stays POSIX otherwise (the user, 2026-12-09) (with J120) |
 
 ### `crypto` - TheJat-VM/crypto · Era 29, then Era 26 (packages)
 
