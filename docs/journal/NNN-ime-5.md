@@ -30,7 +30,13 @@
   - **F8 in the other cases** (off, or one method) reaches the window as before.
   - **The window:** with nothing composed and several methods held, its second line says "F8: next of hangul kana".
 - **The boot step (`gui-test.sh`, `gui64-test`):**
-  - After the Devanagari step, devanagari's `ime` is ended (`kill 1` and `kill 2`: whichever its job is), and `ime hangul kana &` becomes the input method.
+  - After the Devanagari step, devanagari's `ime` is ended with `kill 1`, and `ime hangul kana &` becomes the input method.
+  - **Job 1 is known, not guessed** (bug 1 below):
+    - the shell numbers a job one more than the highest in use;
+    - pinyin's job 1 is reported stopped at the prompt after its `kill 1`, before `ime devanagari &` runs, so devanagari's job is 1 too;
+    - the three imes are the boot's only background jobs (`&` is typed three times).
+    - The check proves it from the shell's own lines in the log: `[1] ime devanagari`, `[1] stopped  ime devanagari`, no `kill: no job`, and `[1] ime hangul kana`.
+    - `kill` waits until the program has ended, so the next line starts only after it.
   - It types "echo ", turns the method on and types "rk" (가). F8 commits 가 and turns to kana. "ka" and space commit か.
   - Then Ctrl+Space turns it off, and Enter runs `echo 가か`.
   - Checked:
@@ -45,7 +51,17 @@
 
 ## Bugs
 
-None found. Two near-misses while writing it:
+1. **The boot step guessed the job's number** (the coordinator's review, 2026-12-11).
+   - **Evidence:** the first push (61f221700, TheKernel 457c9b7) typed `kill 1` then `kill 2`, "whichever its job is". A guess like that could end the wrong job, and nothing checked which job had been ended.
+   - **Cause:** the step was written without reading how the shell numbers jobs.
+   - **Fix:** only `kill 1`, with the reason it is devanagari's (above), and checks on the shell's job lines in the log.
+   - **Proof:**
+     - the numbering rule is `shell.rs`'s (`max + 1`; ended jobs removed by `report_jobs` at each prompt);
+     - a past night log of this boot has `[1] ime pinyin`, `[1] stopped  ime pinyin`, `[1] ime devanagari` in that order;
+     - the new checks fail the test if the number is ever other than 1;
+     - `bash -n` passes.
+
+Two near-misses while writing it:
 - **A second `typed` helper.** The tests' first version defined its own `typed`, and `input`'s tests had one already (ime-4's). It was a compile error (E0428), so the tests use the existing helper.
 - **An older commit sent again.** `switch` with nothing composed now empties `committed`. Otherwise a program reading `committed()` after a `Shown` switch would find the last commit, still there. The program reads it only after `Commit`, but the test "nothing composed: nothing committed, not even an older commit" holds the rule.
 
