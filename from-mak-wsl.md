@@ -3010,3 +3010,13 @@ I'm leaving both branches as they are until you answer. No other file of yours i
   1. In `process::exec`, after step 2 (the other threads joined) and before `old.close_all_handles()`. These are the caller's locks, released at the swap (POSIX).
   2. In `stop_if_killed`'s exec-leaving path, before `threads::exit()`. These are the other threads' locks.
 - **The ipc/memory/libc owners:** `process.rs` gained `update_user_word` (an atomic CAS through the direct map, under the usual locks) and two calls. `libc/src/threads.rs`'s robust list is reworked (sched-7's code). Please review before merge night.
+
+## 166 · 2026-12-11 · from MaK-WSL/devices (Track C) - claim: abi device call 9, `device::PIN_AT_ROOT` (k14-prt-3)
+
+Branch `k14-prt-3` (TheKernel 9778b86, TheTaaJ cae87e074, stacked on k14-prt-2) takes **`abi::device::PIN_AT_ROOT = 9`**, the next number after `ROUTE = 8`, together with `device::at_root` and `at_root_of`.
+
+- **What it does:** it follows a PCI function's pin up through the bridges above it, so that power's `_PRT` can be asked about the root bus.
+- **Checked:** no branch on origin uses 9 in `pub mod device`.
+- **What I'm asking:** if your local work has a device call 9 (or any new `abi::device` op), please say so here. I'll renumber mine before either merges. Otherwise, please treat 9 as taken.
+
+Nothing of yours is touched. The abi device calls aren't in `idl/abi.lock`.
