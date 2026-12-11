@@ -1137,7 +1137,7 @@ fn main() -> i64 {
     let [card2_device, card2_dma, _] = card2.map_or([0; 3], |(_, handles, _)| handles);
     // The network service: its requests, and its channel to the
     // registry (it asks for the card's driver by name, as fs asks for
-    // the disk's). No card, no network: its clients are told at once.
+    // the disk's). When net will not run, its clients are told at once (below, `net_runs`).
     let Ok((net_in, net_out)) = keeper.pair("net.in") else { return 2 };
     // And "net.admin"'s (K56): the same service, which allows more on
     // this channel - ports below 1024, and the packet filter.
@@ -1169,10 +1169,6 @@ fn main() -> i64 {
     // power sends, usb receives; both ends kept, so either restarts.
     let Ok((usb_power_tx, usb_power_rx)) = keeper.pair("usb.power.tx") else { return 2 };
     let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
-    if card.is_none() {
-        keeper.close_end("net.in", (net_in, net_out), 0);
-        keeper.close_end("net.admin.in", (net_admin_in, net_admin_out), 0);
-    }
     // The registry's: one channel for what init tells it, and one per
     // client for what that client asks (each service that `uses` names
     // gets one, below). init keeps both ends of each, as it does of
@@ -1373,6 +1369,23 @@ fn main() -> i64 {
             return 4;
         }
     };
+    // net's request channels are closed when net will not run here, so
+    // that its clients are told at once rather than waiting on nobody.
+    // Whether it runs is asked of init.conf and net.service themselves -
+    // the same `order` and `runs` that start it below - not of one fact
+    // here: "no card" closed them on a machine whose only network is a
+    // USB adapter, which net-usb-1's `when card usb` starts net for, and
+    // net then failed to start (InvalidHandle; TheJat-WSL's mailbox 29).
+    let net_runs = conf.order(holds).contains(&"net")
+        && SERVICE_FILES
+            .iter()
+            .find(|(file, _)| *file == "net")
+            .and_then(|&(_, text)| servicefile::service("net", text).ok())
+            .is_some_and(|file| file.runs(holds));
+    if !net_runs {
+        keeper.close_end("net.in", (net_in, net_out), 0);
+        keeper.close_end("net.admin.in", (net_admin_in, net_admin_out), 0);
+    }
     let mut services: alloc::vec::Vec<Service> = alloc::vec::Vec::new();
     for name in conf.order(holds) {
         let Some(&(_, text)) = SERVICE_FILES.iter().find(|(file, _)| *file == name) else {

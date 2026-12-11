@@ -255,3 +255,47 @@ fn output_goes_out_on_the_adapters_line() {
     assert!(controller.bulk_out_bytes(attached.slot, 30, b"x").is_err(), "no such endpoint");
     assert_eq!(sim.0.borrow().devices[0].line, b"[kernel] hello\r\nagain");
 }
+
+/// usbserial's first adapter is handed the whole log ring at once (more
+/// than an outbox). Read only while the writer has room for a record,
+/// as usbserial does, the stream's first line is kept and nothing is
+/// lost; read all at once, as before, the first line gave way (usb64-test,
+/// "[lost 6917 bytes]" in place of the line it checks: TheJat-WSL's
+/// mailbox 29).
+#[test]
+fn a_backlog_read_as_room_allows_keeps_the_streams_start() {
+    const ROOM: usize = 2 * 1024 + 40; // usbserial's: a record, doubled by \r\n, and a loss note
+    let first = b"\r\n[usbserial] the first line\r\n";
+    let records: std::vec::Vec<std::vec::Vec<u8>> =
+        (0..400).map(|n| std::format!("[kernel] record {n} of the backlog, as long as a line is\r\n").into_bytes()).collect();
+    let backlog: usize = records.iter().map(std::vec::Vec::len).sum();
+    assert!(backlog > 2 * OUTBOX, "more than an outbox: {backlog}");
+
+    let mut writer = Writer::new();
+    assert_eq!(writer.write(first), Written::Queued);
+    let mut sent = std::vec::Vec::new();
+    let mut next = 0;
+    while next < records.len() || writer.outbox.len() > 0 {
+        while next < records.len() && writer.room() >= ROOM {
+            writer.write(&records[next]);
+            next += 1;
+        }
+        // One piece out, as one SerialOut and its Done.
+        let mut piece = [0u8; 64];
+        if let Some(n) = writer.next(&mut piece) {
+            sent.extend_from_slice(&piece[..n]);
+            writer.sent(Ok(n));
+        }
+    }
+    assert!(sent.starts_with(first), "the first line went first");
+    assert_eq!(sent.len(), first.len() + backlog, "all of it");
+    assert_eq!(writer.outbox.lost_total, 0);
+    let mut expected = first.to_vec();
+    records.iter().for_each(|record| expected.extend_from_slice(record));
+    assert_eq!(sent, expected);
+
+    // A writer whose adapter is gone has no room: the reader is not
+    // held for it.
+    writer.gone();
+    assert_eq!(writer.room(), 0);
+}
