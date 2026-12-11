@@ -58,4 +58,4 @@ That is the combination a shell's SIGCHLD handler uses: `while ((pid = waitpid(-
 ## Testing note
 
 - `make tcc64-test` and `make aarch64-tcc-test` run clib `with programs`. `job_control`'s `alarm(60)` still guards against a hang.
-- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`, after MaK-WSL's test night released it: BOOTRESULTS
+- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`, after MaK-WSL's test night released it: tcc64-test and aarch64-tcc-test passed (clib "library: 296 checks, all passed" twice, job control checked), basics64-test passed (33 checks of the clock, signals and fsync), pipe64-test passed (119 checks).
