@@ -1117,6 +1117,19 @@ fn ask_init(
     } else {
         0
     };
+    // Its group of processes (K100, `flags`' abi::startup::GROUP since
+    // sched-20 - not a `kind` bit, which has none left; MaK-WSL's mailbox
+    // 159): a new one beside this program, in this program's group - so
+    // the program started shares its starter's share (a service's helper
+    // the service's, a job's compilers the job's), as `taaj::start` does.
+    // After the descriptors' handle, before the reply's: init takes it as
+    // the last it passes on. Sent, it is the child's (the send moves it);
+    // not sent, `close_given` closes it with the rest. Without one - no
+    // group could be made - init puts the program among the sessions.
+    if let Ok(group) = taaj::sched_group_create(None) {
+        given.push(group);
+        flags |= abi::startup::GROUP as u16;
+    }
     let mut encoded = [0u8; abi::MESSAGE_MAX as usize];
     let Some(length) = abi::arguments::encode(arguments.iter().map(String::as_str), &mut encoded) else {
         close_given(&given);
