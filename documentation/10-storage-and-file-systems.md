@@ -2292,7 +2292,7 @@ The analogy breaks when the card is updated before the clues are laid: someone c
 
 **The `fat` crate** (entry 248) is `core` and `alloc` only, like TaajFS, so it serves the host and TheTaaJ. It reads and writes FAT12, FAT16 and FAT32 with long names, and can `format` a new volume. Its crash rule is an order of writes:
 
-`fat/src/lib.rs:16-20`
+`fat/src/lib.rs:18-22`
 
 ```rust
 //! FAT is not copy-on-write. Each change is written in the order that
@@ -2329,10 +2329,59 @@ On the host: `make fatcheck` runs the crate's 16 tests, builds the `fattool` exa
 
 `make mnt64-test` boots the PC twice with a second disk (a FAT32 volume on virtio, then an MBR with a FAT16 partition on NVMe) and types, among others, `ls /mnt`, `cat /mnt/hello.txt`, `write /mnt/made.txt written by taaj`, `mkdir /mnt/made`, `cp /mnt/hello.txt /mnt/made/copy.txt`, `rm /mnt/dir/note.txt`. Afterwards, on the host, `mtype` must find `written by taaj` and `hello from the host`, and `fsck.fat -n` must find both volumes clean (`mnt-test.sh`).
 
+### Since entry NNN: exFAT, read
+
+Most USB sticks and every SD card over 32 GiB are **exFAT**, not FAT. exFAT keeps the table of links between clusters, and changes nearly everything else:
+- a **bitmap** says which clusters are used;
+- a file whose clusters follow each other needs no links at all;
+- a name is up to 255 UTF-16 units, compared without case through an **up-case table** the volume carries;
+- each directory entry is a **set** of 32-byte entries with a checksum, and a hash of the name to find it fast.
+
+The `fat` crate's `exfat` module (entry NNN, J119's first step) reads it. It checks:
+- the boot region's checksum, falling back to its backup;
+- each set's checksum, and the name's hash;
+- every cluster against the volume and the bitmap.
+
+What is wrong is an error saying what. The tests' volumes come from a builder that shares no code with the reader, and `fsck.exfat` checks them. Volumes `mkfs.exfat` makes are read too, and they found the one bug the builder could not, because the builder and the reader made the same assumption:
+
+`fat/src/exfat/mod.rs:817-840`
+
+```rust
+fn expand_upcase(bytes: &[u8]) -> Result<Vec<u16>, Error> {
+    let mut table: Vec<u16> = Vec::new();
+    let mut units = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    while let Some(unit) = units.next() {
+        // (The last unit's own mapping, 0xFFFF to itself, as mkfs.exfat
+        // and Windows write it, is no run: nothing could follow it.)
+        if unit == 0xFFFF && table.len() != 0xFFFF {
+            let count = units.next().ok_or(Error::Corrupt("the up-case table ends in the middle of a run"))?;
+            for _ in 0..count {
+                let next = table.len() as u16;
+                table.push(next);
+                if table.len() > 65536 {
+                    return Err(Error::Corrupt("the up-case table maps more than every code unit"));
+                }
+            }
+        } else {
+            table.push(unit);
+        }
+        if table.len() > 65536 {
+            return Err(Error::Corrupt("the up-case table maps more than every code unit"));
+        }
+    }
+    Ok(table)
+}
+```
+
+Serving exFAT at `/mnt`, writing it, and ext4 and NTFS are J119's next steps.
+
+`make fatcheck` now also ends with `exfat-check: 67 checks, fsck.exfat and dump.exfat agree` (with exfatprogs installed).
+
 ### Read more
 
 - [248 FAT](../docs/journal/248-fat.md)
 - [320 /mnt: a FAT volume on a second disk](../docs/journal/320-files-1.md)
+- Entry NNN, exfat-1: exFAT, read only ([the journal's list](../docs/journal/README.md))
 
 ---
 

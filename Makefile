@@ -150,11 +150,16 @@ tfscheck: tfstool tfstool-rs
 	sh tools/tfstool-rs/gpt-check.sh
 
 # J68: the fat crate's own tests, then the crate on real FAT volumes,
-# held to mtools and fsck.fat (tools/fat-check.sh).
+# held to mtools and fsck.fat (tools/fat-check.sh). J119: the exFAT
+# volumes the tests make, kept in EXFAT_SAMPLES, and mkfs.exfat's, held
+# to exfatprogs (tools/exfat-check.sh).
+EXFAT_SAMPLES = $(BUILD_DIR)/exfat-samples
 fatcheck:
-	cd fat && cargo test
+	rm -rf $(EXFAT_SAMPLES) && mkdir -p $(EXFAT_SAMPLES)
+	cd fat && EXFAT_SAMPLES=$(abspath $(EXFAT_SAMPLES)) cargo test
 	cd fat && cargo build --release --example fattool
 	sh tools/fat-check.sh fat/target/release/examples/fattool
+	sh tools/exfat-check.sh fat/target/release/examples/fattool $(EXFAT_SAMPLES)
 
 TFS_IMG = $(BUILD_DIR)/tfs.img
 
