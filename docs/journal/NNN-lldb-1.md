@@ -119,4 +119,8 @@ But LLDB asks more of a server than gdb does:
 - `cd gdbremote && cargo test --release`.
 - `make lldb64-test` and `make aarch64-lldb-test` need lldb on the host: `sudo apt install lldb`, or `LLDB=…/bin/lldb LLDB_LIBRARY_PATH=…/lib` for one unpacked with `dpkg -x`. Without it they fail with that message, as debugserver64-test does without gdb.
 - LOG.lldb is lldb's output, LOG.packets every packet, LOG the machine's.
-- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`, beside MaK-WSL's test night: BOOTRESULTS
+- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`, beside MaK-WSL's test night (touched-parts: lldb64, aarch64-lldb, boot64, aarch64; and debugserver64, tcc64 and aarch64-tcc, for the gdb path and the new `_start` in every C program):
+  - lldb64-test and aarch64-lldb-test passed, with lldb 21.1.8;
+  - debugserver64-test passed: the gdb path is unchanged;
+  - aarch64-test "all passed"; tcc64-test and aarch64-tcc-test passed.
+  - boot64-test failed in the 20-CPU boot, at the debugger self-test: stepcheck's "the step flag showed in the registers" and "the watchpoint's stop was not HARDWARE, slot 0 of its kind". debug-server-2, this branch's base, fails there the same way. It is MaK-WSL's debug-kernel-2 stepcheck (the kernel is debug-server-2's, unchanged here) and was reported with debug-server-2.
