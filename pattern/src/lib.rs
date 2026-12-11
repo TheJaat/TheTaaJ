@@ -641,8 +641,18 @@ impl Regex {
     /// built while the text is scanned, the search going on from each
     /// match's end with the same thread lists - nothing allocated per
     /// match but the match itself, nothing before a match's end looked
-    /// at again. (A thread that outlives the match it lost to - `a|a.*b`
-    /// - is the one way back over text: see the journal.)
+    /// at again.
+    ///
+    /// Leftmost-first, as Perl (not POSIX's leftmost-longest: a person's
+    /// `a|ab` means "a first", and it is what makes lazy `*?` mean
+    /// anything): when a thread matches, every lower-priority thread is
+    /// dropped, so `a|a.*b` never scans past its match. The one way back
+    /// over text is a *higher*-priority thread still running when a
+    /// lower one matched (`a.*b|a` on a's): it may yet win, so it runs
+    /// until it fails, and the next search covers that text again. That
+    /// is in leftmost-first iteration itself (Rust's regex crate states
+    /// the same worst case for its iterators); each search is still
+    /// bounded by (text x program).
     pub fn replace_all(&self, text: &[char], boundary: impl Fn(usize) -> bool, replacement: &[char]) -> (Vec<char>, usize) {
         let mut searcher = Searcher::new(self);
         let mut out = Vec::with_capacity(text.len());

@@ -60,8 +60,9 @@ edit-1's "Not done": regular expressions in the editor's find and replace. The c
 
 ## How I checked it
 
-- **`cargo test` in `pattern/`:** 10 pass, the first 9 run three times in a row:
-  - `replace_all_is_one_pass_over_a_long_line`: a 1 MB line with 100,000 matches, each replaced with its groups swapped, well within the test's budget (seconds, unoptimised). 10 times the text takes under 30 times as long (linear, with room for a loaded machine). It also agrees with the one-at-a-time walk on empty matches;
+- **`cargo test` in `pattern/`:** 11 pass, run three times in a row:
+  - `replace_all_is_one_pass_over_a_long_line`: a 1 MB line with 100,000 matches, each replaced with its groups swapped, within seconds unoptimised. 10 times the text takes at most 12 times as long (each size's best of three runs). It also agrees with the one-at-a-time walk on empty matches;
+  - `a_losing_lower_priority_thread_is_dropped_at_the_match`: `a|a.*b` on 1 MB of a's, a million matches; 10 times the text in at most 12 times the time;
   - literals, classes, anchors and edges;
   - leftmost and first-alternative preference, greedy and lazy, empty matches stepping on;
   - captures and `expand`, including the last iteration's capture and a group that took no part;
@@ -80,7 +81,10 @@ edit-1's "Not done": regular expressions in the editor's find and replace. The c
 
 ## Not done
 
-- **One way back over text remains:** a higher-priority thread that outlives the match it lost to (`a|a.*b`: the `.*b` thread runs on to the line's end, then fails) has scanned text the next search scans again. With many such matches, a long line costs more than one pass. Leftmost-first semantics need that thread run out. Each search is still bounded by (line × program), so nothing hangs. Ordinary patterns, whose threads end at the match, are one pass (host-tested on 1 MB).
+- **One way back over text remains**, though not the one I first wrote here.
+  - The engine is leftmost-first, as Perl (not POSIX's leftmost-longest): `a|ab` means "a first", and lazy `*?` only means something under it. When a thread matches, every lower-priority thread is dropped. So `a|a.*b` never scans past its match. An earlier version of this entry named it as the slow case, which was wrong (the coordinator's review); it is now host-tested.
+  - The real case is a *higher*-priority thread still running when a lower one matched (`a.*b|a` on a line of a's). It may still win, so it runs until it fails, and the next search covers that text again.
+  - That cost comes with leftmost-first iteration itself; Rust's regex crate states the same worst case for its iterators. Each search is still bounded by (line × program), so nothing hangs.
 - No back-references, by design. No look-around, possessive quantifiers or Unicode classes (`\p{...}`): `\w` and `[:alpha:]` are ASCII; other letters can be given in a class.
 - No match across a line's end (as edit-1).
 
@@ -91,4 +95,4 @@ edit-1's "Not done": regular expressions in the editor's find and replace. The c
 
 ## Testing note
 
-- `cargo test` in `pattern/`: 10 pass (replace-all one pass: 1 MB, 100k matches; pathological patterns on 100k characters finish within seconds; linear scaling; 130,000 short patterns refused or run). `cargo test` in `gui/`: 195 pass. Fuzzed 120 s: no crash, no timeout. Boot tests: for the night.
+- `cargo test` in `pattern/`: 11 pass (replace-all one pass: 1 MB, 100k matches, and `a|a.*b` on 1 MB of a's, both scaling 10× text ≤ 12× time; pathological patterns on 100k characters finish within seconds; linear scaling; 130,000 short patterns refused or run). `cargo test` in `gui/`: 195 pass. Fuzzed 120 s: no crash, no timeout. Boot tests: for the night.
