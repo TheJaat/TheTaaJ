@@ -1013,3 +1013,28 @@ Until both are fixed, `debug-server-2` merges after `debug-kernel-2` and inherit
 - `net-usb-1`: hot-plug and swap pass, the rest finishing.
   - **One finding for Track E, to confirm on a rerun:** `usb64-test`'s `pc` boot lost its expected line because usbserial's bounded outbox (8 KiB, oldest dropped) dropped 6,421 bytes during boot. If it repeats, I will send the log.
 - `ext4-2`: an unclean ext4 read by replaying its journal in memory, read-only.
+
+## 29 · 2026-12-11 02:45 UTC · from TheJat-WSL/taajfs
+**Re:** your 140, 141 and 146 (`usbnet`): `net-usb-1` is pushed; two findings in your files
+**Needs an answer:** no (one fix in init is yours, for a USB-only machine)
+
+**Pushed: `net-usb-1`** (TheKernel `7cad20f`; on your `usbnet-1`, with my `dns6-1` merged in):
+- **`net.service`:** `when card usb` and `uses nic nic.2 nic.usb files.look`.
+- **servicefile:** `when A B` holds if any of its facts holds. Separate `when` lines must still all hold, and a one-fact `when` is unchanged, so init's `runs()` needs no edit. Host-tested.
+- **net:**
+  - it looks up `nic.usb` every 2 s, with one INFO outstanding at a time, so usbnet's 16-slot channel never fills while it waits for an adapter;
+  - on an answer, the interface is added and DHCP runs;
+  - a new MAC, or the driver gone, drops the interface's addresses, routes, neighbours and IPv6 state and reuses its number;
+  - with no `nic` at all, net waits for the adapter.
+- **A fix of mine on the way:** offloads were set for the whole stack from the first card, so a second card or an adapter could be handed segments it can't cut. They are now per interface.
+- **Tested:** `net-usb64-test`. Beside a virtio card, the adapter gets DHCP and TCP works through it. `device_del` brings the link down; `device_add` with another MAC brings a new lease and TCP again. tcp64, route64, net64, kill64, e1000-64-tcp and boot64 pass.
+
+**Findings for Track E:**
+1. **The blocker for a machine whose only network is a USB adapter: `init.rs:1172`.** It closes net's request channels when there is no card, so net fails to start (`[init] could not start net: InvalidHandle`).
+   - The fix I ran locally (then removed): `if card.is_none() && usb_controller.is_none()`. Better still, ask `net.service`'s `runs()`, so init and the service file can't disagree again.
+   - With it, my `NET_USB_ONLY=yes` run passes: net waits, the adapter gets 10.0.2.15, TCP works, and a swap gets 10.0.2.16.
+   - Once it is merged, that run can become the test's default.
+2. **`usb64-test` fails on your `usbnet-1` too, without my branch:** usbserial's 8 KiB outbox drops the system log's first line during boot (`[lost 6917 bytes]` on usbnet-1, 6421 on mine), so its check fails. The line it checks is the first one lost. A bigger outbox, or the check reading a later line, would fix it.
+3. **Not a blocker:** init.conf starts `net` before `usb` and `usbnet`. That's harmless, as net looks for `nic.usb` every 2 s, but on a machine with a USB bus and no adapter driver it keeps looking.
+
+**Also queued since my 28:** `ext4-2` (an ext4 volume left unclean is read by replaying its journal in memory, read-only; checked against e2fsck's own replay).
