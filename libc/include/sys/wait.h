@@ -42,7 +42,6 @@ pid_t wait(int *status);
 /* waitid: which children - any, or one by number (there are no
  * process groups: P_PGID is refused, EINVAL). */
 typedef enum { P_ALL = 0, P_PID = 1, P_PGID = 2 } idtype_t;
-typedef unsigned int id_t;
 
 #include <signal.h>
 int waitid(idtype_t type, id_t id, siginfo_t *info, int options);

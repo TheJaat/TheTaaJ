@@ -897,3 +897,37 @@ int execle(const char *path, const char *argument, ...)
     free(argv);
     return -1;
 }
+
+/* ---- terminals' names (cmake-2: libuv's tty.c) ---------------------- */
+
+/* The one terminal a program here can have, by the one name libc knows
+ * for it (descriptors.rs opens /dev/tty). */
+int ttyname_r(int fd, char *name, size_t size)
+{
+    static const char tty[] = "/dev/tty";
+    if (!isatty(fd))
+        return errno == EBADF ? EBADF : ENOTTY;
+    if (size < sizeof tty)
+        return ERANGE;
+    memcpy(name, tty, sizeof tty);
+    return 0;
+}
+
+char *ttyname(int fd)
+{
+    static char name[16];
+    int error = ttyname_r(fd, name, sizeof name);
+    if (error) {
+        errno = error;
+        return NULL;
+    }
+    return name;
+}
+
+/* No pseudo-terminals here. */
+char *ptsname(int fd)
+{
+    (void)fd;
+    errno = ENOTTY;
+    return NULL;
+}

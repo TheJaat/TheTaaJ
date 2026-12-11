@@ -204,3 +204,15 @@ void call_once(once_flag *flag, void (*function)(void))
 {
     pthread_once(flag, function);
 }
+
+/* pthread_atfork (cmake-2: CMake's FindThreads asks for it): handlers to
+ * run around a fork. TheTaaJ has no fork - a program is started by
+ * posix_spawn, which runs none of them - so they are never called, and
+ * taking them succeeds, as POSIX asks of a system that never forks. */
+int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void))
+{
+    (void)prepare;
+    (void)parent;
+    (void)child;
+    return 0;
+}

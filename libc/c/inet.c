@@ -323,3 +323,38 @@ int getnameinfo(const struct sockaddr *address, socklen_t length, char *host, so
     }
     return 0;
 }
+
+/* ---- net/if.h (cmake-2: libuv's uv_if_indextoname) ----------------- */
+
+#include <errno.h>
+#include <net/if.h>
+#include <stdlib.h>
+
+/* No interface is known by name here (net/if.h says why). */
+unsigned int if_nametoindex(const char *name)
+{
+    (void)name;
+    errno = ENXIO;
+    return 0;
+}
+
+char *if_indextoname(unsigned int index, char *name)
+{
+    (void)index;
+    (void)name;
+    errno = ENXIO;
+    return NULL;
+}
+
+struct if_nameindex *if_nameindex(void)
+{
+    struct if_nameindex *list = calloc(1, sizeof *list); /* the end alone */
+    if (!list)
+        errno = ENOBUFS;
+    return list;
+}
+
+void if_freenameindex(struct if_nameindex *list)
+{
+    free(list);
+}

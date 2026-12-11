@@ -26,6 +26,19 @@ struct addrinfo {
     struct addrinfo *ai_next;
 };
 
+/* A host by its old name-lookup functions' kind (gethostbyname): its
+ * name, other names, and addresses, each list ending in NULL. Here only
+ * as a type - programs that can use getaddrinfo (curl) still name it;
+ * there is no gethostbyname. */
+struct hostent {
+    char *h_name;
+    char **h_aliases;
+    int h_addrtype;
+    int h_length;
+    char **h_addr_list;
+};
+#define h_addr h_addr_list[0]
+
 /* ai_flags, as Linux has them. */
 #define AI_PASSIVE     0x0001  /* no name: INADDR_ANY, to bind */
 #define AI_CANONNAME   0x0002  /* the first's ai_canonname: the name */
