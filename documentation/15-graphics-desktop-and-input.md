@@ -1425,6 +1425,8 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | The screen reader's order (reader-queue-1) | The display's own words first, never cut off by a window's text, which waits for them; newer text of the same kind still cuts off older | One queue saying everything in order: a reader that is behind says what the user has already left. Newest-cuts-off for everything (as before): a window's line drowned the display's "Window: ...", and the user did not know where they were |
 | More keyboard layouts (layouts-1) | UK, Spanish and Italian as Linux's xkb has them, three levels (plain, Shift, AltGr), on the same 87-key tables and dead keys as German and French | Windows' variants (Italian's { } on AltGr+Shift, the UK's AltGr vowels): a fourth level for rare signs; xkb's is what a Linux user of these keyboards already knows. A layout file read at run time: the tables are small, checked by host tests, and the display must not wait on the disk |
 | Films (video-1) | Motion JPEG in AVI with PCM sound, read a chunk at a time, every size checked against what holds it; frames timed by the clock, late ones passed over undecoded | A modern codec (H.264, VP9, AV1) first: thousands of lines and patents for H.264; MJPEG needs only the JPEG decoder TheTaaJ has, and webcams send it (Track E's `usb::uvc`). The whole file read first, as the WAV player does: a film is gigabytes |
+| Saving a picture (paint-1) | Written beside it, then renamed over it in one commit | Removing the old file, then renaming the new one: a crash between the two left neither. Writing over the file in place: a crash half way left half a picture |
+| PNG compression (paint-1) | One DEFLATE block of fixed codes, greedy LZ77 over a hash of three bytes | zlib's dynamic codes and lazy matching: much more code, for little on pictures that are mostly runs of one colour (a 640x400 one with a line: 5.9 KB as written) |
 
 ### See it work
 
@@ -2190,6 +2192,14 @@ Pictures come from the `image` crate, TheTaaJ's own PNG and JPEG decoders (DEFLA
 - **The clock keeps the time.** Frame n is due n frame-times after the start. An early frame waits, the window still answering. A frame already a frame-time late is passed over without being decoded, so a slow machine shows fewer frames but never drifts behind the sound.
 - **Keys:** space pauses and plays, Escape stops, Left and Right go back or on 10 s by the file's index.
 - **The test film is made, not downloaded:** `tools/make-test-avi.py` (`make test-clip`) writes real baseline JPEGs whose 8x8 blocks are each one colour, so it needs no DCT and nothing outside Python.
+
+**A drawing program** (paint-1, K236): `paint FILE.png [WIDTHxHEIGHT]` paints on a picture with the mouse and saves it as a PNG.
+- **The canvas is bounded** (`gui::canvas`, host-tested): at most 1920x1200 pixels and 4096 a side. A PNG bigger than that is refused when opened, not made smaller, because saving it would lose what was there. A PNG is read within the decoder's own limits first.
+- **Undo is bounded too:** each stroke keeps only the rectangle it changed, as it was before. At most 64 strokes and 16 MiB are kept; the oldest go first.
+- **The brush** is round, radius 0 to 32 (`[` and `]`). A dab is put at every pixel along the pointer's path, so a fast drag leaves no gaps. The bar at the top holds eight colours (clicked, or keys 1 to 8).
+- **PNG is written by TheTaaJ's own encoder** (`image::png::encode`, `image::deflate`): one DEFLATE block of the fixed Huffman codes with greedy LZ77, a filter chosen per row, RGB when every pixel is opaque. A white 1024x768 canvas with a line across it is under 40 KB. Host tests read every written file back with the decoder; the `png_encode` fuzz target writes random pictures and requires the same picture back.
+- **Saving cannot lose the picture:** the PNG is written to `FILE.saving`, then renamed over `FILE` in one step. TaajFS's rename replaces a file in one commit, and every write is committed before the file service answers it, so a crash leaves either the old picture or the new one.
+- **Which file:** the one named on the command line, as `edit` does. A file chooser for every application is its own item (K279).
 
 ### Why this way
 

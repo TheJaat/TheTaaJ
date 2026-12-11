@@ -1324,6 +1324,17 @@ video64-test: iso64 cprogs64 tfstool-rs $(TEST_CLIP)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/video-test.sh $(ISO64_IMG) $(VIDEO64_LOG).disk $(VIDEO64_LOG)
 	@echo "video64-test passed"
 
+# The drawing program (K236, paint-1): two strokes dragged with the
+# mouse, one undone, the picture saved and opened again; the PNG read off
+# the disk and checked on the host with Python's zlib, not TheTaaJ's
+# decoder (scripts/paint-test.sh).
+PAINT64_LOG = $(BUILD_DIR)/paint64.log
+.PHONY: paint64-test
+paint64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(PAINT64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),paint)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/paint-test.sh $(ISO64_IMG) $(PAINT64_LOG).disk $(PAINT64_LOG)
+	@echo "paint64-test passed"
+
 # Each disk driver killed in the middle of its I/O (K82, Era 15's
 # measure): four PCs at once - virtio, SATA, NVMe and USB disks - each
 # driver made to die mid-write three times; every write acknowledged
@@ -3776,6 +3787,7 @@ TEST64_PARTS = \
 	audio64-test \
 	speech64-test \
 	video64-test \
+	paint64-test \
 	kill64-test \
 	power64-test \
 	log64-test \

@@ -4,7 +4,8 @@
 //! limits, then the canvas's: at most 1920x1200 pixels, `gui::canvas`),
 //! else a new white canvas, 640x400 or the size given. Saved back to it
 //! as a PNG (`image::png::encode`) with Ctrl+S: written beside it first
-//! (FILE.saving), so a save that fails leaves the old file as it was.
+//! (FILE.saving), then renamed over it in one step - the old picture or
+//! the new one is there whatever happens.
 //!
 //! The left button paints with a round brush; the bar at the top holds
 //! the colours, clicked to choose one. Keys: 1 to 8 a colour, `[` and `]`
@@ -14,8 +15,9 @@
 //! canvas bigger than the window. Escape or the close box with changes
 //! not saved only warns the first time; again, it closes.
 //!
-//! The log, for tests: `[paint] FILE: WxH, new` (or `opened`),
-//! `saved FILE: N bytes`, `undone` / `nothing to undo`, `closed`.
+//! The log, for tests: `[paint] FILE: WxH (new)` (or `(opened)`),
+//! `saved FILE: N bytes`, `undone` / `nothing to undo`,
+//! `closed: N strokes kept for undo`.
 
 #![no_std]
 #![no_main]
@@ -168,19 +170,19 @@ impl Paint {
         let picture = Picture { width: self.canvas.width(), height: self.canvas.height(), pixels: self.canvas.pixels().to_vec() };
         let bytes = image::png::encode(&picture);
         drop(picture);
-        // Beside it first: a write that fails half way leaves FILE as it
-        // was. Then FILE given up and the new one renamed to it (rename
-        // will not replace a name in use).
+        // Beside it first, then renamed over it in one step: a crash at
+        // any point leaves either the old picture or the new one under
+        // FILE, never neither. That holds because (a) every write is
+        // committed - the disk's cache flushed - before the file service
+        // answers it (libc's fsync says so: there is nothing left to
+        // flush), and (b) TaajFS's rename replaces a file by a file in one
+        // commit (Volume::rename; tests `a_rename_replaces_what_unix_lets_it`
+        // and the file server's `a_rename_replaces_a_file_on_a_disk`). FAT
+        // and /tmp replace too, though FAT promises nothing across a
+        // crash. Not remove, then rename: a crash between them lost the
+        // picture.
         let saving = format!("{}.saving", self.name);
-        let done = self
-            .files
-            .write(&saving, &bytes)
-            .and_then(|_| match self.files.remove(&self.name) {
-                Ok(()) => Ok(()),
-                Err(_) if self.files.stat(&self.name).is_err() => Ok(()), // there was none
-                Err(error) => Err(error),
-            })
-            .and_then(|_| self.files.rename(&saving, &self.name));
+        let done = self.files.write(&saving, &bytes).and_then(|_| self.files.rename(&saving, &self.name));
         match done {
             Ok(()) => {
                 self.canvas.saved();
@@ -236,7 +238,9 @@ impl Paint {
             self.app.say("not saved: Control S saves, close again to leave it");
             return false;
         }
-        log!("closed");
+        // How many strokes undo still had: a test tells one closing
+        // from the next by it.
+        log!("closed: {} strokes kept for undo", self.canvas.undo_steps());
         true
     }
 }
@@ -293,7 +297,7 @@ fn main() -> i64 {
             return 1;
         }
     };
-    log!("{name}: {}x{}, {how}", canvas.width(), canvas.height());
+    log!("{name}: {}x{} ({how})", canvas.width(), canvas.height());
     let mut paint = Paint { app, files, name: name.clone(), canvas, colour: 0, radius: 2, left: 0, top: 0, painting: false, warned: false };
     paint.draw_all();
     loop {
