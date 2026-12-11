@@ -47,8 +47,10 @@ On TheTaaJ, `basics` (`make basics64-test`) adds three checks in `children_check
 
 **Which group the child is in:** neither the kernel (sched-18) nor /proc shows a process's group anywhere a program can read, so the check cannot read it back. What is checked is that the request with the `GROUP` bit and the group's handle was accepted (the kernel refuses a spawn whose group handle is not a group), and that the handle went with it. That the kernel puts the child in the group it was given is sched-18's own test.
 
-Boot tests:
-- RESULTS
+Boot tests, all passed:
+- `make basics64-test`: "basics: 36 checks, all passed" (33 before, plus the three above).
+- `make pipe64-test`: 119 checks of pipes, file actions, system, sh, popen and the environment. Every one of sh's and make's commands is a posix_spawn, so each now runs with a group.
+- `make tcc64-test`: all 88 files byte for byte as on the host. tcc and the build scripts start their programs through posix_spawn too.
 
 ## Not done
 
@@ -57,4 +59,5 @@ Boot tests:
 
 ## Testing note
 
-- TESTING
+- `make basics64-test`: the group and handle checks are in `children_checks`. If the handle count differs, look for an early return in `ask_init` that does not close `given`.
+- `make pipe64-test` and `make tcc64-test`: many spawns each, with and without descriptors.
