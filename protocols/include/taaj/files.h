@@ -48,6 +48,7 @@
 #define FILES_OP_QUOTA_SET 103
 #define FILES_OP_RESIZE 104
 #define FILES_OP_WRITE_WHOLE 107
+#define FILES_OP_READ_INTO_AT 108
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -675,6 +676,21 @@ static inline size_t files_write_whole_encode(unsigned char *out, size_t room, c
     return at;
 }
 
+/* ReadInto with the object's place named (cp-big-2): `name`'s bytes from offset `number` into the memory object at `data`'s place - where, u64, and how many, u64, up to READ_INTO_MAX - so a big file is read through a window. A Written of how many; a place past the object a BadRequest. Handles: answer, memory. Its length, or 0 if it does not fit. */
+static inline size_t files_read_into_at_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 108))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
 /* What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t files_answer_encode(unsigned char *out, size_t room, uint8_t status, const void *payload, size_t payload_length)
 {
@@ -686,7 +702,7 @@ static inline size_t files_answer_encode(unsigned char *out, size_t room, uint8_
     return at;
 }
 
-/* What Write, WriteWhole, WriteFrom and ReadInto are answered: the new size, or how many bytes. Handles: none. Its length, or 0 if it does not fit. */
+/* What Write, WriteWhole, WriteFrom, ReadInto and ReadIntoAt are answered: the new size, or how many bytes. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t files_written_encode(unsigned char *out, size_t room, uint8_t status, uint64_t count)
 {
     size_t at = 0;

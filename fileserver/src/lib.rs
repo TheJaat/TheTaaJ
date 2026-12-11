@@ -352,6 +352,15 @@ pub mod protocol {
     /// size. Refused as WRITE is: read-only, a directory, a quota, a name
     /// too long. (105 and 106 are locks-1's.)
     pub const WRITE_WHOLE: u8 = LONG + 43;
+    /// READ_INTO with the object's place named (cp-big-2): the file's
+    /// bytes from `number` into the memory object at `data`'s place -
+    /// where, u64 LE, and how many, u64 LE, up to READ_INTO_MAX - as
+    /// WRITE_FROM names its. Answered as READ_INTO: how many, fewer at the
+    /// end of the file. A place past the object, or longer than
+    /// READ_INTO_MAX, is a BadRequest. READ_INTO puts each byte at its own
+    /// offset in the object, so a big file read through it needs an object
+    /// as big; this one reads it through a window.
+    pub const READ_INTO_AT: u8 = LONG + 44;
     /// QUOTA_GET's `number` for every owner.
     pub const ALL_OWNERS: u64 = u64::MAX;
     /// One owner's quota in QUOTA_GET's answer: the owner (u32), then the
@@ -1227,17 +1236,36 @@ pub fn serve(store: &mut impl Store, access: Access, message: &[u8], reply: &mut
 /// READ_INTO (and so is no business of this function). Reading needs
 /// no permission beyond either channel's.
 pub fn serve_into(store: &mut impl Store, message: &[u8], into: &mut [u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
-    let request = Request::decode(message).filter(|request| request.op == protocol::READ_INTO)?;
+    let request = Request::decode(message).filter(|request| matches!(request.op, protocol::READ_INTO | protocol::READ_INTO_AT))?;
     Some(serve_into_request(store, &request, into, reply))
 }
 
 /// `serve_into`, for a request already read, whose name is a path from
 /// the root (`nodes` works it out).
 pub(crate) fn serve_into_request(store: &mut impl Store, request: &Request, into: &mut [u8], reply: &mut [u8; MESSAGE_MAX]) -> usize {
-    // The window: from the offset, at most READ_INTO_MAX, and none of
-    // it past the object's end.
-    let start = usize::try_from(request.number).unwrap_or(usize::MAX).min(into.len());
-    let end = start + (into.len() - start).min(protocol::READ_INTO_MAX);
+    // The window. READ_INTO: from the offset, at most READ_INTO_MAX,
+    // and none of it past the object's end. READ_INTO_AT: the place the
+    // request names, whole within the object and READ_INTO_MAX.
+    let window = if request.op == protocol::READ_INTO_AT {
+        let place = (request.data.len() == 16).then(|| {
+            let start = u64::from_le_bytes(request.data[..8].try_into().expect("8 bytes"));
+            let length = u64::from_le_bytes(request.data[8..].try_into().expect("8 bytes"));
+            (start, length)
+        });
+        place.and_then(|(start, length)| {
+            let start = usize::try_from(start).ok()?;
+            let length = usize::try_from(length).ok().filter(|&length| length <= protocol::READ_INTO_MAX)?;
+            let end = start.checked_add(length).filter(|&end| end <= into.len())?;
+            Some((start, end))
+        })
+    } else {
+        let start = usize::try_from(request.number).unwrap_or(usize::MAX).min(into.len());
+        Some((start, start + (into.len() - start).min(protocol::READ_INTO_MAX)))
+    };
+    let Some((start, end)) = window else {
+        reply[0] = Status::BadRequest as u8;
+        return 1;
+    };
     match store.read(request.name, request.number, &mut into[start..end]) {
         Ok(n) => {
             reply[0] = Status::Ok as u8;
@@ -1689,7 +1717,7 @@ mod idl_tests {
             Space = protocol::SPACE,
             Scrub = protocol::SCRUB,
             Trim = protocol::TRIM, QuotaGet = protocol::QUOTA_GET, QuotaSet = protocol::QUOTA_SET, Resize = protocol::RESIZE,
-            WriteWhole = protocol::WRITE_WHOLE,
+            WriteWhole = protocol::WRITE_WHOLE, ReadIntoAt = protocol::READ_INTO_AT,
         );
     }
 

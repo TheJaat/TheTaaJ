@@ -933,6 +933,92 @@ mod tests {
         assert!(seen.iter().all(|&s| s), "a cut came before, between and after the groups: {seen:?}");
     }
 
+    // ---- READ_INTO_AT (cp-big-2) ------------------------------------------------
+
+    /// A READ_INTO_AT of `name` from `offset` into `into` at `start`, for
+    /// `length` (the place as raw `place` bytes if given): the status and
+    /// how many.
+    fn into_at(s: &mut DiskStore<MemDevice>, name: &str, offset: u64, into: &mut [u8], place: &[u8]) -> (Status, Option<u64>) {
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request { op: protocol::READ_INTO_AT, name, number: offset, data: place }.encode(&mut message).unwrap();
+        let mut reply = [0u8; MESSAGE_MAX];
+        let length = crate::serve_into(s, &message[..n], into, &mut reply).expect("a READ_INTO_AT");
+        (Status::from_u8(reply[0]), (length == 9).then(|| u64::from_le_bytes(reply[1..9].try_into().unwrap())))
+    }
+
+    fn place(start: u64, length: u64) -> Vec<u8> {
+        [start.to_le_bytes(), length.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn a_big_read_through_a_window_crosses_blocks_and_stops_at_the_end() {
+        let mut s = fresh();
+        let data: Vec<u8> = (0..3 * BLOCK_SIZE + 100).map(|i| (i * 13 + i / BLOCK_SIZE) as u8).collect();
+        s.write("big", 0, &data).unwrap();
+        // Windows that start and end inside blocks, placed 7 bytes into
+        // the object: the file's bytes in order, each window where the
+        // request put it, nothing outside it touched.
+        let window = BLOCK_SIZE + 10;
+        let mut into = vec![0xaau8; 7 + window + 3];
+        let mut read = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let (status, got) = into_at(&mut s, "big", offset, &mut into, &place(7, window as u64));
+            assert_eq!(status, Status::Ok);
+            let got = got.unwrap() as usize;
+            assert!(into[..7].iter().chain(&into[7 + window..]).all(|&b| b == 0xaa), "outside the place");
+            read.extend_from_slice(&into[7..7 + got]);
+            offset += got as u64;
+            if got < window {
+                break;
+            }
+        }
+        assert_eq!(read, data, "byte for byte");
+        // At the end: what is left, then nothing; past it, nothing.
+        let mut into = vec![0u8; 100];
+        assert_eq!(into_at(&mut s, "big", data.len() as u64 - 5, &mut into, &place(0, 100)), (Status::Ok, Some(5)));
+        assert_eq!(&into[..5], &data[data.len() - 5..]);
+        assert_eq!(into_at(&mut s, "big", data.len() as u64, &mut into, &place(0, 100)), (Status::Ok, Some(0)));
+        assert_eq!(into_at(&mut s, "big", data.len() as u64 + 1000, &mut into, &place(0, 100)), (Status::Ok, Some(0)));
+    }
+
+    #[test]
+    fn a_window_read_of_a_sparse_or_short_file_and_a_bad_place() {
+        let mut s = fresh();
+        // Sparse: a hole of two blocks, then ten bytes. The hole reads
+        // as zeros, over a window that held something else.
+        s.write("sparse", 2 * BLOCK_SIZE as u64, b"0123456789").unwrap();
+        let mut into = vec![0xaau8; 3 * BLOCK_SIZE];
+        assert_eq!(into_at(&mut s, "sparse", 0, &mut into, &place(0, 3 * BLOCK_SIZE as u64)), (Status::Ok, Some(2 * BLOCK_SIZE as u64 + 10)));
+        assert!(into[..2 * BLOCK_SIZE].iter().all(|&b| b == 0), "the hole is zeros");
+        assert_eq!(&into[2 * BLOCK_SIZE..2 * BLOCK_SIZE + 10], b"0123456789");
+        // Short: ten bytes in a big window, the rest of it untouched.
+        s.write("short", 0, b"ten bytes!").unwrap();
+        let mut into = vec![0xaau8; 1000];
+        assert_eq!(into_at(&mut s, "short", 0, &mut into, &place(0, 1000)), (Status::Ok, Some(10)));
+        assert_eq!(&into[..10], b"ten bytes!");
+        assert!(into[10..].iter().all(|&b| b == 0xaa));
+        // Not there, a directory: said so.
+        assert_eq!(into_at(&mut s, "nothing", 0, &mut into, &place(0, 10)), (Status::NotFound, None));
+        s.make_directory("d").unwrap();
+        assert_eq!(into_at(&mut s, "d", 0, &mut into, &place(0, 10)).0, Status::IsDirectory);
+        // A place past the object, one longer than READ_INTO_MAX, or not
+        // a place at all: refused, the object untouched.
+        let before = into.clone();
+        assert_eq!(into_at(&mut s, "short", 0, &mut into, &place(995, 10)), (Status::BadRequest, None));
+        assert_eq!(into_at(&mut s, "short", 0, &mut into, &place(u64::MAX, 2)), (Status::BadRequest, None));
+        let mut huge = vec![0u8; protocol::READ_INTO_MAX + 1];
+        assert_eq!(into_at(&mut s, "short", 0, &mut huge, &place(0, protocol::READ_INTO_MAX as u64 + 1)), (Status::BadRequest, None));
+        assert_eq!(into_at(&mut s, "short", 0, &mut into, &[0u8; 8]), (Status::BadRequest, None));
+        assert_eq!(into, before);
+        // Without its memory object, on the ordinary path: refused.
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request { op: protocol::READ_INTO_AT, name: "short", number: 0, data: &place(0, 10) }.encode(&mut message).unwrap();
+        let mut reply = [0u8; MESSAGE_MAX];
+        serve(&mut s, Access::ReadWrite, &message[..n], &mut reply);
+        assert_eq!(Status::from_u8(reply[0]), Status::BadRequest);
+    }
+
     // ---- WRITE_WHOLE (write-whole-1) ------------------------------------------
 
     #[test]

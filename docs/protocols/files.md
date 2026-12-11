@@ -550,6 +550,19 @@ Handles, in order: answer.
 
 Handles, in order: answer.
 
+## ReadIntoAt (request 108)
+
+ReadInto with the object's place named (cp-big-2): `name`'s bytes from offset `number` into the memory object at `data`'s place - where, u64, and how many, u64, up to READ_INTO_MAX - so a big file is read through a window. A Written of how many; a place past the object a BadRequest.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 108 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer, memory.
+
 ## Answer (a reply)
 
 What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says.
@@ -561,7 +574,7 @@ What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what t
 
 ## Written (a reply)
 
-What Write, WriteWhole, WriteFrom and ReadInto are answered: the new size, or how many bytes.
+What Write, WriteWhole, WriteFrom, ReadInto and ReadIntoAt are answered: the new size, or how many bytes.
 
 | Byte | Field | Type |
 |---|---|---|

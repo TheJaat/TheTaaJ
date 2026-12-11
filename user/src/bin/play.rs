@@ -101,8 +101,10 @@ fn main() -> i64 {
     let read = files.read(name, |piece| {
         let mut piece = piece;
         if let State::Header(bytes) = &mut state {
-            // A header longer than 64 KiB is not one this reads.
-            if bytes.len() + piece.len() > 65536 {
+            // A header longer than 64 KiB is not one this reads. (What
+            // was gathered, not the piece: a piece may be megabytes,
+            // the header and the samples after it - cp-big-2.)
+            if bytes.len() >= 65536 {
                 state = State::Failed("the header is too long");
                 return;
             }

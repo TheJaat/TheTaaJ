@@ -556,7 +556,7 @@ impl Nodes {
 
     /// A READ_INTO on node `id`'s channel: as `crate::serve_into`.
     pub fn serve_into(&self, store: &mut impl Store, id: NodeId, message: &[u8], into: &mut [u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
-        let request = Request::decode(message).filter(|request| request.op == protocol::READ_INTO)?;
+        let request = Request::decode(message).filter(|request| matches!(request.op, protocol::READ_INTO | protocol::READ_INTO_AT))?;
         Some(match self.resolve(id, request.name) {
             Ok((path, _)) => crate::serve_into_request(store, &Request { name: &path, ..request }, into, reply),
             Err(status) => {
@@ -1221,5 +1221,25 @@ mod tests {
         nodes.take_changes();
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::WRITE_WHOLE, "d", 0, b"x").0, Status::IsDirectory);
         assert!(nodes.take_changes().is_empty());
+    }
+
+    #[test]
+    fn a_window_read_comes_through_a_node_as_from_the_root() {
+        // READ_INTO_AT on a directory's channel, its name from there
+        // (cp-big-2): the file's bytes at the object's place.
+        let mut store = RamStore::new();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "d/f", b"hello, window"), Status::Ok);
+        let dir = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY).unwrap();
+        let mut message = [0u8; MESSAGE_MAX];
+        let place = [3u64.to_le_bytes(), 8u64.to_le_bytes()].concat();
+        let length = Request { op: protocol::READ_INTO_AT, name: "f", number: 7, data: &place }.encode(&mut message).unwrap();
+        let mut into = [b'.'; 12];
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = nodes.serve_into(&mut store, dir, &message[..length], &mut into, &mut reply).expect("a READ_INTO_AT");
+        assert_eq!((Status::from_u8(reply[0]), n), (Status::Ok, 9));
+        assert_eq!(u64::from_le_bytes(reply[1..9].try_into().unwrap()), 6);
+        assert_eq!(&into, b"...window...");
     }
 }
