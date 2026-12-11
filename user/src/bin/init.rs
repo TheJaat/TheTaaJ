@@ -1987,7 +1987,9 @@ fn serve_request(launcher: Handle, requests: Handle) {
     // fewer.
     let run = Run::decode(&message[..n]).filter(|run| {
         let flags = u64::from(run.flags);
-        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN) == 0
+        // GROUP: a group of processes to start it in (K100), its handle
+        // after the descriptors'.
+        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP) == 0
             && count
                 == usize::from(run.what() == IMAGE)
                     + (flags & HANDLES).count_ones() as usize
@@ -2020,7 +2022,8 @@ fn serve_request(launcher: Handle, requests: Handle) {
         IMAGE => (Some(handles[0]), &handles[1..count]),
         _ => (None, &handles[..count]),
     };
-    // The group to start it in (K100, abi::init::GROUP): the last of the
+    // The group to start it in (K100, startup::GROUP in the request's
+    // flags): the last of the
     // passed handles. Checked by the kernel at the spawn (WrongType if it
     // is not a group).
     let (passed, asked_group) = match passed.split_last() {
@@ -2088,7 +2091,10 @@ fn serve_request(launcher: Handle, requests: Handle) {
     // to send on, an input to receive from.
     let mut given = [(0u64, 0u32); 8];
     let mut length = 0;
-    let mut flags = u64::from(run.flags);
+    // Without GROUP: it is set again below with the group handed over,
+    // the asker's or one of init's choosing - never a bit without its
+    // handle.
+    let mut flags = u64::from(run.flags) & !abi::startup::GROUP;
     if run.has_descriptors() {
         flags |= DESCRIPTORS;
     }

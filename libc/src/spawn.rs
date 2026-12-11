@@ -1052,16 +1052,16 @@ fn ask_init(
         },
     };
     let Standard { input, output, error, screen, rest } = standard;
-    let mut flags = 0u8;
+    let mut flags = 0u16;
     // In the order of their bits: stdout, services, stdin, stderr.
     for (handle, flag) in [(output, STDOUT), (registry, SERVICES), (input, STDIN), (error, STDERR)] {
         if let Some(handle) = handle {
             given.push(handle);
-            flags |= flag as u8;
+            flags |= flag as u16;
         }
     }
     if output.is_some() && screen {
-        flags |= SCREEN as u8;
+        flags |= SCREEN as u16;
     }
     // This program's mounts, each directory's channel shared: the child
     // sees the same names (J62). A mount whose channel can't be copied

@@ -1989,11 +1989,11 @@ impl Shell {
         let mut handles = [0u64; 6];
         let mut count = 0;
         // SCREEN brings no handle: it says what the output is.
-        let mut flags = if on_screen && stdout.is_some() { abi::startup::SCREEN as u8 } else { 0 };
+        let mut flags = if on_screen && stdout.is_some() { abi::startup::SCREEN as u16 } else { 0 };
         // Nor does KEYBOARD: it says what the input is - one that
         // sends nothing until the program asks.
         if keyboard && stdin.is_some() {
-            flags |= abi::startup::KEYBOARD as u8;
+            flags |= abi::startup::KEYBOARD as u16;
         }
         // In the order of the flags' bits, which is the order init
         // expects the handles in.
@@ -2011,17 +2011,16 @@ impl Shell {
             if let Some(handle) = handle {
                 handles[count] = handle;
                 count += 1;
-                flags |= flag as u8;
+                flags |= flag as u16;
             }
         }
-        // The job's group (K100, abi::init::GROUP): a copy for each
-        // program, after the flags' handles. Without one, init gives the
-        // program a group of its own.
-        let mut group_kind = 0;
+        // The job's group (K100, startup::GROUP in the request's
+        // flags): a copy for each program, after the flags' handles.
+        // Without one, init gives the program a group of its own.
         if let Some(copy) = self.job_group.get().and_then(|group| taaj::duplicate(group, taaj::rights::DUPLICATE | taaj::rights::TRANSFER).ok()) {
             handles[count] = copy;
             count += 1;
-            group_kind = abi::init::GROUP;
+            flags |= abi::startup::GROUP as u16;
         }
         let handles = &handles[..count];
         // A copy: the borrow of the directory must not last while the
@@ -2034,7 +2033,7 @@ impl Shell {
         let request = abi::init::Run {
             // The programs it runs may write the kernel's log too (K111):
             // the window programs say what they do there.
-            kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN }) | abi::init::LOG | group_kind,
+            kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN }) | abi::init::LOG,
             flags,
             name,
             directory: &directory,

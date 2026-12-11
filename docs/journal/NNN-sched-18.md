@@ -22,7 +22,7 @@ Earlier work, from searching every branch: none beyond sched-17 and entry 315. C
 - **`abi::startup::GROUP` (bit 10)** hands the child its group: the child is made in it and keeps the handle, to make groups for its own children. **The handle is the last one handed over, whatever the other flags.**
   - It is *not* one of `startup::HANDLES`. A service started with plain grants (flags 0) would otherwise have found its grants moved one place along (bug 2).
   - `spawn_from` checks that handle before anything changes: it must be a SchedGroup (WrongType otherwise).
-- **`abi::init::GROUP` (0x08, a `Run` kind bit)**, so a program that asks init to start one (the shell, `taaj::start`) can hand over a group. Its handle comes after the descriptors' and before the reply's. `Run::decode` and `what()` know it, and `has_group()` reads it.
+- **`abi::init::GROUP` (0x08, a `Run` kind bit; moved on `sched-20` to `startup::GROUP` in a two-byte `flags`, since 0x08 is Track D's STOPPED)**, so a program that asks init to start one (the shell, `taaj::start`) can hand over a group. Its handle comes after the descriptors' and before the reply's. `Run::decode` and `what()` know it, and `has_group()` reads it.
 - **Without GROUP, a child goes beside its starter** (`Group::sibling`), counted in the starter's group. So a service's helpers stay in the service's share, and no program leaves its group by starting another.
   - Processes started by init (at the top) stay at the top, as before. So until init uses groups, nothing changes in what runs.
 - **A process's group can be set until its first thread** (`Loaded::set_sched_group`; `Process::sched_group` is now behind an `IrqLock`).

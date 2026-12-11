@@ -1,11 +1,11 @@
-//! The `init` protocol, version 1. init's requests (abi::init, serve_request in user/src/bin/init.rs): a program started, on the channel the shell holds as "init". A Run has no fixed first byte: its first byte is `kind`, so it is written here as a message without one. init.services and init.power are protocols of their own (init_services, init_power). init does not serve Version yet.
+//! The `init` protocol, version 2. init's requests (abi::init, serve_request in user/src/bin/init.rs): a program started, on the channel the shell holds as "init". A Run has no fixed first byte: its first byte is `kind`, so it is written here as a message without one. init.services and init.power are protocols of their own (init_services, init_power). init does not serve Version yet.
 //!
 //! Written by tools/idl from idl/init.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "init";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 pub const OP_VERSION: u8 = 0;
 
@@ -40,11 +40,11 @@ impl Version {
     }
 }
 
-/// A program started. `kind` is BUILT_IN (1) or IMAGE (2), plus REPLY 0x80, ENVIRONMENT 0x40, DESCRIPTORS 0x20 and LOG 0x10; `flags` are abi::startup's handle flags (STDOUT, SERVICES, STDIN, STDERR, KEYBOARD, SCREEN). `name` is not empty. Without ENVIRONMENT, `arguments` is the command line, words each ending in a zero byte; with it, see RunWithEnvironment. The handles vary, so none are listed: the image if IMAGE, one per flag set, the descriptors' channel if DESCRIPTORS, and last a channel for the answer if REPLY.
+/// A program started. `kind` is BUILT_IN (1) or IMAGE (2), plus REPLY 0x80, ENVIRONMENT 0x40, DESCRIPTORS 0x20 and LOG 0x10; `flags` (two bytes, little-endian, since version 2) are abi::startup's handle flags (STDOUT, SERVICES, STDIN, STDERR, KEYBOARD, SCREEN), and GROUP (1 << 10, K100): a group of processes to start the program in. `name` is not empty. Without ENVIRONMENT, `arguments` is the command line, words each ending in a zero byte; with it, see RunWithEnvironment. The handles vary, so none are listed: the image if IMAGE, one per flag set, the descriptors' channel if DESCRIPTORS, the group if GROUP, and last a channel for the answer if REPLY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Run<'a> {
     pub kind: u8,
-    pub flags: u8,
+    pub flags: u16,
     pub name: &'a str,
     pub directory: &'a str,
     pub file: &'a str,
@@ -58,7 +58,7 @@ impl<'a> Run<'a> {
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, self.kind)?;
-        put_u8(out, &mut at, self.flags)?;
+        put_u16(out, &mut at, self.flags)?;
         put_text8(out, &mut at, self.name)?;
         put_text8(out, &mut at, self.directory)?;
         put_text8(out, &mut at, self.file)?;
@@ -70,7 +70,7 @@ impl<'a> Run<'a> {
     pub fn decode(message: &'a [u8]) -> Option<Self> {
         let mut at = 0;
         let kind = get_u8(message, &mut at)?;
-        let flags = get_u8(message, &mut at)?;
+        let flags = get_u16(message, &mut at)?;
         let name = get_text8(message, &mut at)?;
         let directory = get_text8(message, &mut at)?;
         let file = get_text8(message, &mut at)?;
@@ -83,7 +83,7 @@ impl<'a> Run<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunWithEnvironment<'a> {
     pub kind: u8,
-    pub flags: u8,
+    pub flags: u16,
     pub name: &'a str,
     pub directory: &'a str,
     pub file: &'a str,
@@ -98,7 +98,7 @@ impl<'a> RunWithEnvironment<'a> {
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_u8(out, &mut at, self.kind)?;
-        put_u8(out, &mut at, self.flags)?;
+        put_u16(out, &mut at, self.flags)?;
         put_text8(out, &mut at, self.name)?;
         put_text8(out, &mut at, self.directory)?;
         put_text8(out, &mut at, self.file)?;
@@ -111,7 +111,7 @@ impl<'a> RunWithEnvironment<'a> {
     pub fn decode(message: &'a [u8]) -> Option<Self> {
         let mut at = 0;
         let kind = get_u8(message, &mut at)?;
-        let flags = get_u8(message, &mut at)?;
+        let flags = get_u16(message, &mut at)?;
         let name = get_text8(message, &mut at)?;
         let directory = get_text8(message, &mut at)?;
         let file = get_text8(message, &mut at)?;
@@ -173,10 +173,10 @@ mod written_tests {
         assert_eq!(Version::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Version(sent)));
         assert_eq!(Version::decode(&out[..n + 1]), None);
-        let sent = Run { kind: 7, flags: 7, name: "x", directory: "x", file: "x", arguments: b"x" };
+        let sent = Run { kind: 7, flags: 0x1234, name: "x", directory: "x", file: "x", arguments: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Run::decode(&out[..n]), Some(sent));
-        let sent = RunWithEnvironment { kind: 7, flags: 7, name: "x", directory: "x", file: "x", length: 0x1234, rest: b"x" };
+        let sent = RunWithEnvironment { kind: 7, flags: 0x1234, name: "x", directory: "x", file: "x", length: 0x1234, rest: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(RunWithEnvironment::decode(&out[..n]), Some(sent));
         let sent = Answer { text: "x" };
