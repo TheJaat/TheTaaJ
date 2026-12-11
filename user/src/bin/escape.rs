@@ -722,7 +722,7 @@ fn start(init: Handle, image: Handle, file: &str, words: &[&str], stdin: Option<
     let length = abi::arguments::encode(words.iter().copied(), &mut encoded)?;
     let request = abi::init::Run {
         kind: abi::init::IMAGE | abi::init::REPLY,
-        flags: if stdin.is_some() { abi::startup::STDIN as u8 } else { 0 },
+        flags: if stdin.is_some() { abi::startup::STDIN as u16 } else { 0 },
         name: "escape",
         directory: "",
         file,

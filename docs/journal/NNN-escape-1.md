@@ -70,6 +70,11 @@ None in the kernel: the first run had 0 escapes. Two in the fuzzer, found while 
 - The "authority" probes at first included a random thread id of 0. On SCHED_SET, 0 means the calling thread, so the probe would have succeeded on its own thread and counted as an escape. Thread 0 and its own id are now skipped.
 - `startup_handle(n)` lists the arguments' channel, which the library has closed by the time `main` runs. It would have been "known" without being held. The child now keeps only the startup handles that are still valid.
 
+### Merge notes (night-b3, MaK-WSL/sched Track B)
+
+- **`docs/items/era-18.md`, the K248 and K249 rows:** `main` had added a short "first step done" note to each; this branch added its own, longer one. This branch's rows were taken, with the facts only `main`'s had: K248's "~1.58M probes". K249's items are now named as K277 and K278, rows `main` has. `main`'s "chapter 16" is in this branch's text already.
+- **`user/src/bin/escape.rs` met `sched-20`; found by `cargo check`.** `sched-20` (night-b1) made a run request's `flags` two bytes, `u16`, and `start` wrote `abi::startup::STDIN as u8`. It is now `as u16`. Proof: `cargo check` of the user programs for x86-64 and AArch64 is clean.
+
 ## How I checked it
 
 - `make escape64-test` on x86-64 (KVM, 4 CPUs): 788,892 probes from 20 children (the run with the controls), 0 escapes, 0 odd, 10 touches each a fault, and the shell answered after.

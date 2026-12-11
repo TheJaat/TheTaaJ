@@ -88,6 +88,16 @@ Requests after which it does not poll, such as STAT of a file and lookups (*poll
 2. **A first draft would have returned TimedOut to a thread with a THREAD_INTERRUPT waiting,** leaving the interruption to end its next wait. `threads::interrupted` is private, so the early answer makes the same test from public parts, and takes the THREAD_INTERRUPT the same way. Proof: the host test `an_interruption_comes_before_the_time_out_as_it_did`; the order is read from `wait_any_until_ns`.
 3. **`futex.rs` imported `threads` only for the waits** it now makes through `ipc`. The unused import was a warning, now removed.
 
+### Merge notes (night-b3, MaK-WSL/sched Track B)
+
+- **`kernel64/src/lib.rs`** (TheKernel): night-b1's `pub mod xstate;` and this branch's `pub mod waits;` were added in the same place. Both were kept.
+- **`kernel64/src/futex.rs` met `sched-23`; found by `cargo check`.**
+  - This branch's `wait_at` stopped using `threads::`, so its import dropped `self`: `use crate::threads::{WaitQueue, Waited};`.
+  - `sched-23` (night-b1) uses `threads::set_robust_list`, `take_robust_list` and `current` in the same file, for the robust futex lists.
+  - git merged the import line without a conflict, and both kernels failed to compile (E0433 `threads`, four places).
+  - Fix: `use crate::threads::{self, WaitQueue, Waited};`, in a TheKernel commit on `night-b3`.
+  - Proof: `cargo check --release` for x86-64 and AArch64 is clean.
+
 ## How I checked it
 
 - **Host tests:** `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` gave 337 passed, 4 of them new:
