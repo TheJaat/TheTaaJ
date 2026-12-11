@@ -33,9 +33,11 @@ const AT_SECURITY_DESCRIPTOR: u32 = 0x50;
 /// The first record a file of the user's is put in: Windows keeps the
 /// ones before for the system.
 const FIRST_FREE: u64 = 24;
-/// $FILE_NAME's namespaces: POSIX (as ntfs-3g names what it makes), and
-/// DOS (an 8.3 name Windows made beside a long one).
+/// $FILE_NAME's namespaces: POSIX (as ntfs-3g names what it makes),
+/// Win32 (a long name with a DOS one beside it), and DOS (an 8.3 name
+/// Windows made beside a long one).
 const NAMESPACE_POSIX: u8 = 0;
+const NAMESPACE_WIN32: u8 = 1;
 const NAMESPACE_DOS: u8 = 2;
 /// FILE_ATTRIBUTE_ARCHIVE: a new file's attributes, as Windows sets them.
 const ARCHIVE: u32 = 0x20;
@@ -145,11 +147,13 @@ impl<D: Device> Ntfs<D> {
             return Err(Error::NotWritten("a file whose attributes are in more than one record"));
         }
         let names = names_of(&attributes);
-        if names.iter().any(|n| record_of(u64_at(n, 0)) != parent) || stat.links > 1 {
-            return Err(Error::NotWritten("a file with other names (hard links)"));
+        let going = self.names_meant(&names, parent, &units)?;
+        if going.len() < names.len() {
+            // Other names (hard links) stay: only this one goes.
+            return self.unlink(number, parent, &going);
         }
         // 1. Its names out of the index (a long name and its DOS one).
-        for name in &names {
+        for name in &going {
             self.index_remove(parent, number, &name[0x40..], self.now())?;
         }
         self.device.flush()?;
@@ -166,7 +170,7 @@ impl<D: Device> Ntfs<D> {
         self.device.flush()?;
         // 3. Its clusters (its data's, or its index blocks'), and the
         // record, free.
-        for a in attributes.iter().filter(|a| (a.kind == AT_DATA && a.name.is_empty()) || (a.kind == crate::AT_INDEX_ALLOCATION && a.name == I30)) {
+        for a in attributes.iter().filter(|a| (a.kind == AT_DATA && a.name.is_empty()) || ((a.kind == crate::AT_INDEX_ALLOCATION || a.kind == AT_BITMAP) && a.name == I30)) {
             if let Form::NonResident { runs, .. } = &a.form {
                 for run in runs.clone() {
                     if let Some(lcn) = run.lcn {
@@ -180,9 +184,11 @@ impl<D: Device> Ntfs<D> {
     }
 
     /// Gives what `from_name` names in `from` the name `to_name` in `to`.
-    /// Nothing else may have that name (a store removes it first). A file
-    /// with other names (hard links), and a directory moved into itself,
-    /// are refused.
+    /// Nothing else may have that name (a store removes it first); a name
+    /// that is already another of the file's own (a hard link) is left as
+    /// it is, as POSIX's rename does. Only the name renamed changes: a
+    /// file's other names (hard links) stay. A directory moved into itself
+    /// is refused.
     pub fn rename(&mut self, from: u64, from_name: &str, to: u64, to_name: &str) -> Result<(), Error> {
         self.begin_check()?;
         let units = valid_name(to_name)?;
@@ -194,15 +200,11 @@ impl<D: Device> Ntfs<D> {
         if self.stat(to)?.kind != Kind::Directory {
             return Err(Error::NotDirectory);
         }
-        if let Some(there) = self.find_in(to, &units)? {
-            if there != number {
-                return Err(Error::Exists);
-            }
+        let there = self.find_in(to, &units)?;
+        if there.is_some_and(|there| there != number) {
+            return Err(Error::Exists);
         }
         let stat = self.stat(number)?;
-        if stat.links > 1 {
-            return Err(Error::NotWritten("a file with other names (hard links)"));
-        }
         if stat.kind == Kind::Directory {
             // Not into itself: no directory from `to` up may be it.
             let mut up = to;
@@ -224,7 +226,17 @@ impl<D: Device> Ntfs<D> {
             return Err(Error::NotWritten("a file whose attributes are in more than one record"));
         }
         let names = names_of(&attributes);
-        let long = names.iter().find(|n| n[0x41] != NAMESPACE_DOS).ok_or(Error::Corrupt("a file with no name"))?.clone();
+        let going = self.names_meant(&names, from, &from_units)?;
+        if there.is_some() {
+            // The new name is the file's already: the one renamed (in
+            // other letters, or its own DOS name), or another of its names
+            // - which it keeps, and the old one too.
+            let met = self.names_meant(&names, to, &units)?;
+            if !going.contains(&met[0]) {
+                return Ok(());
+            }
+        }
+        let long = going.iter().find(|n| n[0x41] != NAMESPACE_DOS).unwrap_or(&going[0]).clone();
         let to_record = self.record(to)?;
         let reference = (u64::from(to_record.sequence) << 48) | to;
         // The new name: its times, sizes and flags the old one's.
@@ -234,15 +246,14 @@ impl<D: Device> Ntfs<D> {
         // 1. The new name in.
         self.index_insert(to, own, &new_name, self.now())?;
         self.device.flush()?;
-        // 2. The record's name: the new one; DOS names dropped (an 8.3 name
-        // made for the old name is not one for the new).
+        // 2. The record's names: the old one (and its DOS 8.3 name, which
+        // is not one for the new) out, the new one in.
         let mut record = self.record(number)?;
-        rewrite_names(&mut record.bytes, &new_name).ok_or(Error::NotWritten("a file whose record has no room for its new name"))?;
-        put16(&mut record.bytes, 0x12, 1);
+        rewrite_names(&mut record.bytes, &going, Some(&new_name)).ok_or(Error::NotWritten("a file whose record has no room for its new name"))?;
         self.write_record(&mut record)?;
         self.device.flush()?;
         // 3. The old names out.
-        for name in &names {
+        for name in &going {
             self.index_remove(from, number, &name[0x40..], self.now())?;
         }
         self.update_entries(number)?;
@@ -251,6 +262,55 @@ impl<D: Device> Ntfs<D> {
             self.update_entries(to)?;
         }
         Ok(())
+    }
+
+    /// One of a file's names taken away, the others (hard links) left:
+    /// out of `parent`'s index, then out of the record, its link count
+    /// one less for each. A cut between leaves a name in the record that
+    /// no index lists (chkdsk takes it out) - the file still named by
+    /// the others.
+    fn unlink(&mut self, number: u64, parent: u64, going: &[Vec<u8>]) -> Result<(), Error> {
+        for name in going {
+            self.index_remove(parent, number, &name[0x40..], self.now())?;
+        }
+        self.device.flush()?;
+        let mut record = self.record(number)?;
+        rewrite_names(&mut record.bytes, going, None).ok_or(Error::Corrupt("a file's names are not where its record says"))?;
+        if let Some(now) = self.now() {
+            // Its status changed.
+            if let Some((si, _)) = find_attribute(&record.bytes, AT_STANDARD_INFORMATION, &[]) {
+                let value = si + usize::from(u16_at(&record.bytes, si + 0x14));
+                put64(&mut record.bytes, value + 0x10, now);
+            }
+        }
+        self.write_record(&mut record)?;
+        self.device.flush()?;
+        self.update_entries(number)?;
+        self.update_entries(parent)
+    }
+
+    /// Which of a file's $FILE_NAMEs `units` in directory `parent` means:
+    /// the one with that name (as written, else in other letters), and its
+    /// pair - a Win32 name's DOS 8.3 name, or a DOS name's Win32 one - as
+    /// Windows and ntfs-3g take the two away together.
+    fn names_meant(&self, names: &[Vec<u8>], parent: u64, units: &[u16]) -> Result<Vec<Vec<u8>>, Error> {
+        let here: Vec<&Vec<u8>> = names.iter().filter(|n| record_of(u64_at(n, 0)) == parent).collect();
+        let upper = |u: &[u16]| -> Vec<u16> { u.iter().map(|&x| self.up(x)).collect() };
+        let found = here
+            .iter()
+            .find(|n| name_units(n).as_deref() == Some(units))
+            .or_else(|| here.iter().find(|n| name_units(n).is_some_and(|u| upper(&u) == upper(units))))
+            .ok_or(Error::Corrupt("a directory names a file that does not name it back"))?;
+        let mut out = vec![(*found).clone()];
+        let pair = match found[0x41] {
+            NAMESPACE_WIN32 => Some(NAMESPACE_DOS),
+            NAMESPACE_DOS => Some(NAMESPACE_WIN32),
+            _ => None,
+        };
+        if let Some(pair) = pair.and_then(|ns| here.iter().find(|n| n[0x41] == ns)) {
+            out.push((*pair).clone());
+        }
+        Ok(out)
     }
 
     // ---- records -----------------------------------------------------------
@@ -397,12 +457,19 @@ fn names_of(attributes: &[crate::record::Attribute]) -> Vec<Vec<u8>> {
     attributes.iter().filter(|a| a.kind == AT_FILE_NAME).filter_map(|a| a.resident()).filter(|v| v.len() >= 0x42).map(<[u8]>::to_vec).collect()
 }
 
-/// A record's names: DOS ones taken out, the long one made `value`. None
-/// if it would not fit, or there is no long one.
-fn rewrite_names(b: &mut [u8], value: &[u8]) -> Option<()> {
-    // Each attribute of the record: its place, length, and whether it is
-    // a DOS name.
-    let names = |b: &[u8]| -> Option<Vec<(usize, usize, bool)>> {
+/// A $FILE_NAME value's name.
+fn name_units(v: &[u8]) -> Option<Vec<u16>> {
+    let n = usize::from(*v.get(0x40)?);
+    Some(v.get(0x42..0x42 + 2 * n)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+}
+
+/// A record's names: those in `going` taken out, `value` (if any) put in
+/// where the first of them was; its link count then as many as its
+/// names (DOS ones counted, as Windows and ntfs-3g count them). None if
+/// it would not fit, or a name in `going` is not there.
+fn rewrite_names(b: &mut [u8], going: &[Vec<u8>], value: Option<&[u8]>) -> Option<()> {
+    // Each $FILE_NAME of the record: its place, its length, its value.
+    let names = |b: &[u8]| -> Option<Vec<(usize, usize, Vec<u8>)>> {
         let mut out = Vec::new();
         let mut at = usize::from(u16_at(b, 0x14));
         while u32_at(b, at) != END {
@@ -412,24 +479,33 @@ fn rewrite_names(b: &mut [u8], value: &[u8]) -> Option<()> {
             }
             if u32_at(b, at) == AT_FILE_NAME && b[at + 8] == 0 {
                 let v = at + usize::from(u16_at(b, at + 0x14));
-                out.push((at, length, b[v + 0x41] == NAMESPACE_DOS));
+                let size = u32_at(b, at + 0x10) as usize;
+                out.push((at, length, b.get(v..v + size)?.to_vec()));
             }
             at += length;
         }
         Some(out)
     };
-    while let Some(&(at, length, _)) = names(b)?.iter().find(|n| n.2) {
+    let mut first: Option<(usize, Vec<u8>)> = None;
+    for gone in going {
+        let (at, length, _) = names(b)?.into_iter().find(|n| &n.2 == gone)?;
+        if first.is_none() {
+            first = Some((at, b[at..at + usize::from(u16_at(b, at + 0x14))].to_vec()));
+        }
         splice(b, at, length, &[])?;
     }
-    let &(at, length, _) = names(b)?.first()?;
-    let value_at = usize::from(u16_at(b, at + 0x14));
-    let mut attr = b[at..at + value_at].to_vec();
-    put32(&mut attr, 0x10, value.len() as u32);
-    attr.extend_from_slice(value);
-    attr.resize((attr.len() + 7) & !7, 0);
-    let total = attr.len() as u32;
-    put32(&mut attr, 4, total);
-    splice(b, at, length, &attr)
+    if let Some(value) = value {
+        let (at, mut attr) = first?;
+        put32(&mut attr, 0x10, value.len() as u32);
+        attr.extend_from_slice(value);
+        attr.resize((attr.len() + 7) & !7, 0);
+        let total = attr.len() as u32;
+        put32(&mut attr, 4, total);
+        splice(b, at, 0, &attr)?;
+    }
+    let count = names(b)?.len() as u16;
+    put16(b, 0x12, count);
+    Some(())
 }
 
 /// A $FILE_NAME: in `parent`, its times `now`, no bytes yet.

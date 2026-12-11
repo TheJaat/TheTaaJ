@@ -256,13 +256,14 @@ fn files_ours_makes_and_removes_ntfs_3g_sees() {
     v.remove(root, "tozero.bin").unwrap();
     v.remove(many, "name number 100").unwrap();
     v.remove(sub, "inner.txt").unwrap();
-    // A hard link, a directory: refused.
-    assert_eq!(v.remove(sub, "hard link"), Err(Error::NotWritten("a file with other names (hard links)")));
+    // A hard link: that name only (small.txt stays); a directory: refused.
+    v.remove(sub, "hard link").unwrap();
+    assert_eq!(v.stat_path("small.txt").unwrap().links, 1);
     assert_eq!(v.remove(root, "dir"), Err(Error::IsDirectory));
     v.flush().unwrap();
     let image = v.into_device().0;
     let lists = ntfs3g_lists(&dir, &image, &["", "dir", "many"]);
-    assert_eq!(lists["dir"], ["Apple", "hard link", "new.txt", "zebra"]);
+    assert_eq!(lists["dir"], ["Apple", "new.txt", "zebra"]);
     assert!(lists[""].contains(&"fresh".to_string()) && lists[""].contains(&"dé jà vu".to_string()) && !lists[""].contains(&"tozero.bin".to_string()));
     assert_eq!(lists["many"].len(), 400 + 2 - 1);
     assert!(lists["many"].contains(&"aaa first".to_string()) && !lists["many"].contains(&"name number 100".to_string()));

@@ -67,6 +67,7 @@ use core::fmt;
 
 pub use index::Entry;
 pub use lznt1::decompress_chunk;
+pub use tree::Shape;
 use record::{Attribute, Record};
 
 /// Where a volume's bytes come from.

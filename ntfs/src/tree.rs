@@ -9,17 +9,20 @@
 //! its root, its $INDEX_ALLOCATION and its $I30 bitmap - and checked to
 //! fit; only then is anything written, in this order:
 //!
-//! 1. clusters for a grown $INDEX_ALLOCATION, marked in $Bitmap;
-//! 2. new blocks (nothing points at them yet);
+//! 1. clusters for a grown $INDEX_ALLOCATION (or block bitmap), marked
+//!    in $Bitmap;
+//! 2. new blocks (nothing points at them yet); a block bitmap in clusters
+//!    of its own, with the new blocks' bits;
 //! 3. the directory's record (the root, the allocation, the block bitmap
-//!    with the new blocks' bits);
-//! 4. the blocks that changed, from the top of the tree down;
-//! 5. the bits of blocks no longer used, cleared (the record again).
+//!    with the new blocks' bits) and the blocks that changed, each after
+//!    every node that gains what it loses (`order`): a name moved up goes
+//!    in above first, a name moved down goes in below first;
+//! 4. the bits of blocks no longer used, cleared.
 //!
-//! A cut between leaves names twice (a node above already has what a
-//! node below still holds) or a block taken that nothing points at -
-//! never a name lost, never a block marked free that a node still names.
-//! chkdsk tidies both; ntfs-3g mounts and reads either.
+//! A cut between leaves names twice (one node already has what another
+//! still holds) or a block taken that nothing points at - never a name
+//! lost, never a block marked free that a node still names. chkdsk tidies
+//! both; ntfs-3g mounts and reads either.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
@@ -39,6 +42,8 @@ const ENTRY_END: u16 = 0x2;
 const BLOCK_HEADER: usize = 0x18;
 /// How deep a tree is walked: far past any real one.
 const DEPTH_MAX: usize = 32;
+/// The biggest block bitmap read: 8 million blocks, 32 GiB of index.
+const BITMAP_MAX: u64 = 1 << 20;
 
 /// An entry of a node: a name's file and key, or (no key) the node's
 /// last; and the node below it, if any.
@@ -136,6 +141,17 @@ fn parse(b: &[u8], header: usize) -> Result<Vec<Ent>, Error> {
     }
 }
 
+/// What a directory's index is like: how deep (0, its root only), how
+/// many blocks, how many names its root holds, and whether its block
+/// bitmap is in its record (or in clusters of its own, a big directory's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub depth: usize,
+    pub blocks: usize,
+    pub root_names: usize,
+    pub bitmap_in_record: bool,
+}
+
 /// A node: the root (in the directory's record) or a block by its VCN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Node {
@@ -164,6 +180,13 @@ struct Plan {
     clusters: Vec<(u64, u64)>,
     /// Whether the directory has an allocation yet.
     has_allocation: bool,
+    /// The block bitmap's clusters and their bytes, if it is not in the
+    /// record (a big directory's); and whether this plan moved it out.
+    bitmap_runs: Option<Vec<Run>>,
+    bitmap_allocated: u64,
+    bitmap_moved: bool,
+    /// Each node read: its entries as they are on the disk.
+    old: BTreeMap<Node, Vec<Ent>>,
 }
 
 impl<D: Device> Ntfs<D> {
@@ -195,16 +218,45 @@ impl<D: Device> Ntfs<D> {
             }
             None => (Vec::new(), 0, false),
         };
-        let bitmap = match find_attribute(&record.bytes, AT_BITMAP, &I30) {
+        let (bitmap, bitmap_runs, bitmap_allocated) = match find_attribute(&record.bytes, AT_BITMAP, &I30) {
             Some((at, _)) if record.bytes[at + 8] == 0 => {
                 let value = at + usize::from(u16_at(&record.bytes, at + 0x14));
-                record.bytes[value..value + u32_at(&record.bytes, at + 0x10) as usize].to_vec()
+                (record.bytes[value..value + u32_at(&record.bytes, at + 0x10) as usize].to_vec(), None, 0)
             }
-            Some(_) => return Err(Error::NotWritten("a directory whose block bitmap is not in its record")),
+            Some((at, _)) => {
+                // In clusters of its own (a big directory's).
+                if u64_at(&record.bytes, at + 0x10) != 0 {
+                    return Err(Error::NotWritten("a directory block bitmap in more than one record"));
+                }
+                let (allocated, size, initialized) = (u64_at(&record.bytes, at + 0x28), u64_at(&record.bytes, at + 0x30), u64_at(&record.bytes, at + 0x38));
+                if size > BITMAP_MAX || initialized > size || size > allocated {
+                    return Err(Error::Corrupt("a directory's block bitmap is not a size it can be"));
+                }
+                let runs = self.data_runs(&record, AT_BITMAP, &I30)?;
+                let mut bits = vec![0u8; size as usize];
+                self.read_runs(&runs, 0, &mut bits[..initialized as usize])?;
+                (bits, Some(runs), allocated)
+            }
             None if has_allocation => return Err(Error::Corrupt("a directory has blocks but no block bitmap")),
-            None => Vec::new(),
+            None => (Vec::new(), None, 0),
         };
-        Ok(Plan { directory, record, nodes: BTreeMap::new(), dirty: BTreeSet::new(), new: BTreeSet::new(), freed: BTreeSet::new(), runs, allocated, bitmap, clusters: Vec::new(), has_allocation })
+        Ok(Plan {
+            directory,
+            record,
+            nodes: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            new: BTreeSet::new(),
+            freed: BTreeSet::new(),
+            runs,
+            allocated,
+            bitmap,
+            clusters: Vec::new(),
+            has_allocation,
+            bitmap_runs,
+            bitmap_allocated,
+            bitmap_moved: false,
+            old: BTreeMap::new(),
+        })
     }
 
     /// A node's entries: as planned, or as on the disk.
@@ -231,6 +283,7 @@ impl<D: Device> Ntfs<D> {
             }
         };
         plan.nodes.insert(node, (ents.clone(), depth));
+        plan.old.insert(node, ents.clone());
         Ok(ents)
     }
 
@@ -269,32 +322,15 @@ impl<D: Device> Ntfs<D> {
                 // One more block's worth of clusters (a cluster at least).
                 let cluster = 1u64 << self.cluster_shift;
                 let bytes = (self.index_block_size as u64).max(cluster);
-                let count = bytes / cluster;
                 let near = plan.runs.last().and_then(|r| r.lcn.map(|l| l + r.length)).unwrap_or(0);
-                let taken: Vec<(u64, u64)> = plan.clusters.clone();
-                let mut pieces = self.find_free(count + taken.iter().map(|t| t.1).sum::<u64>(), near)?;
-                // Not those this plan has taken already.
-                pieces.retain(|p| !taken.contains(p));
-                let mut want = count;
+                let pieces = self.take_clusters(plan, bytes / cluster, near)?;
                 let mut vcn = plan.runs.last().map_or(0, |r| r.vcn + r.length);
-                for (lcn, length) in pieces {
-                    if want == 0 {
-                        break;
-                    }
-                    let n = length.min(want);
-                    if taken.iter().any(|&(l, k)| lcn < l + k && l < lcn + n) {
-                        continue;
-                    }
+                for (lcn, n) in pieces {
                     match plan.runs.last_mut() {
                         Some(last) if last.lcn.is_some_and(|l| l + last.length == lcn) => last.length += n,
                         _ => plan.runs.push(Run { vcn, length: n, lcn: Some(lcn) }),
                     }
-                    plan.clusters.push((lcn, n));
                     vcn += n;
-                    want -= n;
-                }
-                if want > 0 {
-                    return Err(Error::Full);
                 }
                 plan.allocated += bytes;
                 blocks
@@ -308,6 +344,87 @@ impl<D: Device> Ntfs<D> {
         let vcn = block * per_block;
         plan.new.insert(vcn);
         Ok(vcn)
+    }
+
+    /// `count` clusters free on the disk and not yet taken by this plan:
+    /// taken (marked when the plan is written), near `near` if they can be.
+    fn take_clusters(&mut self, plan: &mut Plan, count: u64, near: u64) -> Result<Vec<(u64, u64)>, Error> {
+        let taken: Vec<(u64, u64)> = plan.clusters.clone();
+        let pieces = self.find_free(count + taken.iter().map(|t| t.1).sum::<u64>(), near)?;
+        let mut want = count;
+        let mut out = Vec::new();
+        for (lcn, length) in pieces {
+            // The piece less what this plan has taken already (free on the
+            // disk still: they are marked when it is written).
+            let mut parts = vec![(lcn, lcn + length)];
+            for &(l, k) in &taken {
+                parts = parts.into_iter().flat_map(|(a, b)| [(a, b.min(l)), (a.max(l + k), b)]).filter(|(a, b)| a < b).collect();
+            }
+            for (a, b) in parts {
+                if want == 0 {
+                    break;
+                }
+                let n = (b - a).min(want);
+                out.push((a, n));
+                plan.clusters.push((a, n));
+                want -= n;
+            }
+        }
+        if want > 0 {
+            return Err(Error::Full);
+        }
+        Ok(out)
+    }
+
+    /// A block bitmap not in the record: clusters enough for its bytes.
+    fn bitmap_clusters(&mut self, plan: &mut Plan) -> Result<(), Error> {
+        let Some(runs) = plan.bitmap_runs.as_ref() else { return Ok(()) };
+        let cluster = 1u64 << self.cluster_shift;
+        let need = (((plan.bitmap.len() + 7) & !7).max(8)) as u64;
+        let mut runs = runs.clone();
+        while plan.bitmap_allocated < need {
+            let near = runs.last().and_then(|r| r.lcn.map(|l| l + r.length)).unwrap_or(0);
+            let vcn = runs.last().map_or(0, |r| r.vcn + r.length);
+            for (lcn, n) in self.take_clusters(plan, 1, near)? {
+                match runs.last_mut() {
+                    Some(last) if last.lcn.is_some_and(|l| l + last.length == lcn) => last.length += n,
+                    _ => runs.push(Run { vcn, length: n, lcn: Some(lcn) }),
+                }
+                plan.bitmap_allocated += n * cluster;
+            }
+        }
+        plan.bitmap_runs = Some(runs);
+        Ok(())
+    }
+
+    /// The directory's record as the plan has it (`compose`); its block
+    /// bitmap moved out of the record into clusters of its own if only
+    /// that makes it fit. None if nothing does.
+    fn fit(&mut self, plan: &mut Plan, root: &[Ent], touch: Option<u64>) -> Result<Option<Vec<u8>>, Error> {
+        self.bitmap_clusters(plan)?;
+        if let Some(bytes) = self.compose(plan, root, touch) {
+            return Ok(Some(bytes));
+        }
+        if plan.bitmap_runs.is_some() || !(plan.has_allocation || !plan.new.is_empty()) {
+            return Ok(None);
+        }
+        let clusters = plan.clusters.len();
+        plan.bitmap_runs = Some(Vec::new());
+        plan.bitmap_allocated = 0;
+        let out = match self.bitmap_clusters(plan) {
+            Ok(()) => self.compose(plan, root, touch),
+            Err(Error::Full) => None,
+            Err(e) => return Err(e),
+        };
+        if out.is_none() {
+            // As it was: in the record.
+            plan.clusters.truncate(clusters);
+            plan.bitmap_runs = None;
+            plan.bitmap_allocated = 0;
+        } else {
+            plan.bitmap_moved = true;
+        }
+        Ok(out)
     }
 
     fn give_block(&self, plan: &mut Plan, vcn: u64) {
@@ -358,7 +475,7 @@ impl<D: Device> Ntfs<D> {
             ents.insert(i, carry);
             match node {
                 Node::Root => {
-                    if self.compose(&plan, &ents, touch).is_some() {
+                    if self.fit(&mut plan, &ents, touch)?.is_some() {
                         Self::set(&mut plan, Node::Root, ents, 0);
                     } else {
                         // The root's entries into a block of their own;
@@ -490,7 +607,30 @@ impl<D: Device> Ntfs<D> {
         } else {
             self.remove_in_leaf(&mut plan, &path)?;
         }
+        self.shrink(&mut plan, touch)?;
         self.carry_out(plan, touch)
+    }
+
+    /// A root left leading to one block and holding no name of its own:
+    /// the block's entries taken up into the root, if they fit in the
+    /// record, and the block given back - the tree a level less deep.
+    /// Written as any plan is: the record (the root with the names) before
+    /// the block's bit is cleared, so a cut leaves a block that nothing
+    /// points at, never a name lost.
+    fn shrink(&mut self, plan: &mut Plan, touch: Option<u64>) -> Result<(), Error> {
+        let root = self.entries(plan, Node::Root, 0)?;
+        let [only] = &root[..] else { return Ok(()) };
+        let Some(vcn) = only.child else { return Ok(()) };
+        let below = self.entries(plan, Node::Block(vcn), 1)?;
+        if self.compose(plan, &below, touch).is_none() {
+            return Ok(());
+        }
+        self.give_block(plan, vcn);
+        for (_, (_, d)) in plan.nodes.iter_mut() {
+            *d = d.saturating_sub(1);
+        }
+        Self::set(plan, Node::Root, below, 0);
+        Ok(())
     }
 
     fn must_fit(&self, node: Node, ents: &[Ent]) -> Result<(), Error> {
@@ -684,7 +824,7 @@ impl<D: Device> Ntfs<D> {
                 Some((a, l)) => (a, l, u16_at(&b, a + 0xE)),
                 None => (insertion_point(&b, AT_INDEX_ALLOCATION), 0, next_id),
             };
-            let alloc = named_non_resident(AT_INDEX_ALLOCATION, &I30, alloc_id, &plan.runs, plan.allocated);
+            let alloc = named_non_resident(AT_INDEX_ALLOCATION, &I30, alloc_id, &plan.runs, plan.allocated, plan.allocated);
             splice(&mut b, alloc_at, alloc_len, &alloc)?;
             let next_id = if alloc_len == 0 { next_id + 1 } else { next_id };
             let (bitmap_at, bitmap_len, bitmap_id) = match find_attribute(&b, AT_BITMAP, &I30) {
@@ -693,7 +833,10 @@ impl<D: Device> Ntfs<D> {
             };
             let mut bits = plan.bitmap.clone();
             bits.resize(((bits.len() + 7) & !7).max(8), 0);
-            let bitmap = named_resident(AT_BITMAP, &I30, bitmap_id, &bits);
+            let bitmap = match &plan.bitmap_runs {
+                None => named_resident(AT_BITMAP, &I30, bitmap_id, &bits),
+                Some(runs) => named_non_resident(AT_BITMAP, &I30, bitmap_id, runs, plan.bitmap_allocated, bits.len() as u64),
+            };
             splice(&mut b, bitmap_at, bitmap_len, &bitmap)?;
             let next_id = if bitmap_len == 0 { next_id + 1 } else { next_id };
             put16(&mut b, 0x28, next_id);
@@ -709,11 +852,93 @@ impl<D: Device> Ntfs<D> {
         Some(b)
     }
 
+    /// The order the changed nodes are written in: each after every node
+    /// that gains what it loses - a name, or the way down to a block - so
+    /// that at no cut is a name in no node the index reaches. A name moved
+    /// up (a split, a name before another taken up) goes in above before
+    /// it goes out below: the top first. A name moved down (a borrow, a
+    /// merge) goes in below before it goes out above: the bottom first.
+    /// What a block given back held is lost with the way down to it; what
+    /// a new block holds is gained with the way down to it. Among nodes
+    /// free to go, the top first. An order that cannot be had is refused,
+    /// before anything is written.
+    fn order(&self, plan: &Plan) -> Result<Vec<Node>, Error> {
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+        enum Token {
+            Name(u64, Vec<u8>),
+            Down(u64),
+        }
+        fn tokens(ents: &[Ent], out: &mut BTreeSet<Token>) {
+            for e in ents {
+                if !e.is_end() {
+                    out.insert(Token::Name(crate::record_of(e.reference), e.key.get(0x40..).unwrap_or(&[]).to_vec()));
+                }
+                if let Some(vcn) = e.child {
+                    out.insert(Token::Down(vcn));
+                }
+            }
+        }
+        // What blocks given back held (and blocks given back below them);
+        // what new blocks hold (and new blocks below them).
+        fn below(plan: &Plan, ents: &[Ent], new: bool, out: &mut BTreeSet<Token>, depth: usize) {
+            if depth > DEPTH_MAX {
+                return;
+            }
+            for vcn in ents.iter().filter_map(|e| e.child) {
+                let inner = if new {
+                    plan.new.contains(&vcn).then(|| plan.nodes.get(&Node::Block(vcn)).map(|(e, _)| e)).flatten()
+                } else {
+                    plan.freed.contains(&vcn).then(|| plan.old.get(&Node::Block(vcn))).flatten()
+                };
+                if let Some(inner) = inner {
+                    tokens(inner, out);
+                    below(plan, inner, new, out, depth + 1);
+                }
+            }
+        }
+        let written: Vec<(usize, Node)> = plan.nodes.iter().filter(|(n, _)| plan.dirty.contains(n) && !matches!(n, Node::Block(v) if plan.new.contains(v))).map(|(n, (_, d))| (*d, *n)).collect();
+        let mut gains = Vec::new();
+        let mut losses = Vec::new();
+        for &(_, node) in &written {
+            let old = plan.old.get(&node).ok_or(Error::Corrupt("an index node changed that was not read"))?;
+            let new = &plan.nodes[&node].0;
+            let (mut was, mut will) = (BTreeSet::new(), BTreeSet::new());
+            tokens(old, &mut was);
+            below(plan, old, false, &mut was, 0);
+            tokens(new, &mut will);
+            below(plan, new, true, &mut will, 0);
+            gains.push(will.difference(&was).cloned().collect::<BTreeSet<Token>>());
+            losses.push(was.difference(&will).cloned().collect::<BTreeSet<Token>>());
+        }
+        // Kahn's: the top first among those free to go.
+        let n = written.len();
+        let after: Vec<Vec<usize>> = (0..n).map(|x| (0..n).filter(|&y| y != x && !gains[y].is_disjoint(&losses[x])).collect()).collect();
+        let mut done = vec![false; n];
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let next = (0..n).filter(|&x| !done[x] && after[x].iter().all(|&y| done[y])).min_by_key(|&x| written[x]);
+            let Some(x) = next else {
+                return Err(Error::NotWritten("an index change with no order safe against a cut"));
+            };
+            done[x] = true;
+            out.push(written[x].1);
+        }
+        Ok(out)
+    }
+
     /// Writes the plan, in the order that a cut leaves names twice at
-    /// worst, never lost.
-    fn carry_out(&mut self, plan: Plan, touch: Option<u64>) -> Result<(), Error> {
+    /// worst, never lost (`order`).
+    fn carry_out(&mut self, mut plan: Plan, touch: Option<u64>) -> Result<(), Error> {
         let root = plan.nodes.get(&Node::Root).map(|(ents, _)| ents.clone()).ok_or(Error::Corrupt("a directory's index root was not read"))?;
-        let bytes = self.compose(&plan, &root, touch).ok_or(Error::NotWritten("a directory record with no room for its index root"))?;
+        let bytes = self.fit(&mut plan, &root, touch)?.ok_or(Error::NotWritten("a directory record with no room for its index root"))?;
+        let per_block = (self.index_block_size >> self.vcn_shift()) as u64;
+        let order = self.order(&plan)?;
+        // The record carries the bits of new blocks and a grown allocation:
+        // it goes before anything leads to them.
+        let root_dirty = plan.dirty.contains(&Node::Root);
+        if root_dirty && (!plan.new.is_empty() || !plan.clusters.is_empty()) && order.first() != Some(&Node::Root) {
+            return Err(Error::NotWritten("an index change with no order safe against a cut"));
+        }
         // 1. Clusters for the allocation.
         for &(lcn, n) in &plan.clusters {
             self.mark(lcn, n, true)?;
@@ -726,43 +951,74 @@ impl<D: Device> Ntfs<D> {
             }
         }
         self.device.flush()?;
-        // 3. The record: root, allocation, bitmap (freed bits still set).
+        // 2b. A block bitmap in clusters of its own: the new blocks' bits
+        // (freed ones still set), before the record leads to them.
+        let outside = plan.bitmap_runs.is_some() && (plan.bitmap_moved || !plan.new.is_empty() || !plan.freed.is_empty());
+        if outside {
+            let mut bits = plan.bitmap.clone();
+            for &vcn in &plan.freed {
+                let block = vcn / per_block;
+                if let Some(byte) = bits.get_mut((block / 8) as usize) {
+                    *byte |= 1 << (block % 8);
+                }
+            }
+            self.write_bitmap(&plan, &bits)?;
+            self.device.flush()?;
+        }
+        // 3. The record (root, allocation, bitmap with freed bits still
+        // set) and the changed blocks, in their order; the record first if
+        // its root did not change.
         let mut record = plan.record.clone();
         record.bytes = bytes;
-        if !plan.freed.is_empty() {
-            let per_block = (self.index_block_size >> self.vcn_shift()) as u64;
-            for &vcn in &plan.freed {
-                set_bit(&mut record.bytes, vcn / per_block, true);
+        for &vcn in &plan.freed {
+            set_bit(&mut record.bytes, vcn / per_block, true);
+        }
+        if !root_dirty {
+            self.write_record(&mut record)?;
+            self.device.flush()?;
+        }
+        for node in order {
+            match node {
+                Node::Root => self.write_record(&mut record)?,
+                Node::Block(vcn) => {
+                    let (ents, _) = &plan.nodes[&Node::Block(vcn)];
+                    self.write_block(&plan.runs, vcn, ents, Some(()))?;
+                }
             }
+            self.device.flush()?;
         }
-        self.write_record(&mut record)?;
-        self.device.flush()?;
-        // 4. Changed blocks, from the top down.
-        let mut changed: Vec<(usize, u64)> = plan
-            .nodes
-            .iter()
-            .filter(|(n, _)| plan.dirty.contains(n))
-            .filter_map(|(n, (_, d))| match n {
-                Node::Block(vcn) if !plan.new.contains(vcn) => Some((*d, *vcn)),
-                _ => None,
-            })
-            .collect();
-        changed.sort();
-        for (_, vcn) in changed {
-            let (ents, _) = &plan.nodes[&Node::Block(vcn)];
-            self.write_block(&plan.runs, vcn, ents, Some(()))?;
-        }
-        // 5. The bits of blocks given back.
+        // 4. The bits of blocks given back.
         if !plan.freed.is_empty() {
             self.device.flush()?;
-            let mut record = self.record(plan.directory)?;
-            let per_block = (self.index_block_size >> self.vcn_shift()) as u64;
-            for &vcn in &plan.freed {
-                set_bit(&mut record.bytes, vcn / per_block, false);
+            if plan.bitmap_runs.is_some() {
+                let bits = plan.bitmap.clone();
+                self.write_bitmap(&plan, &bits)?;
+            } else {
+                let mut record = self.record(plan.directory)?;
+                for &vcn in &plan.freed {
+                    set_bit(&mut record.bytes, vcn / per_block, false);
+                }
+                self.write_record(&mut record)?;
             }
-            self.write_record(&mut record)?;
         }
         Ok(())
+    }
+
+    /// A block bitmap in clusters of its own written: `bits`, to a
+    /// multiple of 8 bytes as the record's sizes say.
+    fn write_bitmap(&mut self, plan: &Plan, bits: &[u8]) -> Result<(), Error> {
+        let runs = plan.bitmap_runs.as_ref().ok_or(Error::Corrupt("a block bitmap with no clusters"))?;
+        let mut bytes = bits.to_vec();
+        bytes.resize(((bytes.len() + 7) & !7).max(8), 0);
+        self.write_runs(runs, 0, &bytes)
+    }
+
+    /// What directory `number`'s index is like (`check_directory` first).
+    pub fn directory_shape(&mut self, number: u64) -> Result<Shape, Error> {
+        let (depth, blocks) = self.check_directory(number)?;
+        let mut plan = self.plan(number)?;
+        let root = self.entries(&mut plan, Node::Root, 0)?;
+        Ok(Shape { depth, blocks, root_names: root.len() - 1, bitmap_in_record: plan.bitmap_runs.is_none() })
     }
 
     /// An index block written: `ents`, its header made (or, if `old`,
@@ -801,7 +1057,7 @@ impl<D: Device> Ntfs<D> {
 
 /// Sets or clears block `n`'s bit in the $I30 bitmap of a record.
 fn set_bit(b: &mut [u8], n: u64, on: bool) {
-    if let Some((at, _)) = find_attribute(b, AT_BITMAP, &I30) {
+    if let Some((at, _)) = find_attribute(b, AT_BITMAP, &I30).filter(|&(at, _)| b[at + 8] == 0) {
         let value = at + usize::from(u16_at(b, at + 0x14));
         let length = u32_at(b, at + 0x10) as usize;
         let byte = (n / 8) as usize;
@@ -847,7 +1103,7 @@ fn named_resident(kind: u32, name: &[u16], id: u16, value: &[u8]) -> Vec<u8> {
     a
 }
 
-fn named_non_resident(kind: u32, name: &[u16], id: u16, runs: &[Run], size: u64) -> Vec<u8> {
+fn named_non_resident(kind: u32, name: &[u16], id: u16, runs: &[Run], allocated: u64, size: u64) -> Vec<u8> {
     let name_at = 0x40;
     let pairs_at = (name_at + 2 * name.len() + 7) & !7;
     let pairs = encode_runs(runs);
@@ -862,7 +1118,7 @@ fn named_non_resident(kind: u32, name: &[u16], id: u16, runs: &[Run], size: u64)
     let last = runs.last().map_or(0, |r| r.vcn + r.length);
     put64(&mut a, 0x18, last.wrapping_sub(1));
     put16(&mut a, 0x20, pairs_at as u16);
-    put64(&mut a, 0x28, size);
+    put64(&mut a, 0x28, allocated);
     put64(&mut a, 0x30, size);
     put64(&mut a, 0x38, size);
     for (i, u) in name.iter().enumerate() {
