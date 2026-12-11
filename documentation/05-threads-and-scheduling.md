@@ -1851,6 +1851,36 @@ With more CPUs: `SCHEDBENCH_CPUS="8 12" make schedbench64-test` (entry 291).
 
 ---
 
+## 16. CPUs offline and back
+
+### The idea
+
+A CPU can be taken out of service while the system runs and given back later. Linux calls it CPU hotplug. While a CPU is away it runs nothing, no thread waits in its queue, and its interrupts are handled elsewhere. When it is back, it takes threads as before.
+
+### An analogy
+
+A checkout lane that closes. The people in its line go to the other lanes. The customer being served is finished and walks on, to be served at another lane. No one is sent to the closed lane until its light is on again. A customer who may only use that one lane (a pinned thread) keeps it open: the manager must first tell them another lane will do.
+
+### How TheTaaJ does it
+
+The policy's half is in `kernel/kernel64/src/sched.rs` (`Scheduler::offline`, `bring_online`, `leave_cpu`, `keep_runnable`). Each CPU has an `offline` flag, set under the CPU's own lock.
+
+1. **`offline` refuses** CPU 0, which keeps the time and wakes every CPU's sleepers. It also refuses a CPU some thread may run on alone (`Offline::Pinned`).
+2. In one hold of the CPU's lock, it **sets the flag and empties the queue**. The threads taken out are queued again elsewhere.
+3. It **asks the CPU to choose**. On an offline CPU `pick_next_as` always picks the idle thread, and puts the thread that was running in an online CPU's queue.
+4. Offering (`offer_from`), placing (`home`) and pushing (`enqueue`) all **pass an offline CPU over**. `enqueue` looks at the flag again under the chosen queue's lock, so a CPU that went offline between the choice and the push gets nothing.
+5. An affinity naming **only offline CPUs**, possible only in a race with `offline`, is widened to every CPU online, as Linux does.
+
+The mechanism's half is `threads::cpu_offline` and `cpu_online`. They call the policy, wait for the CPU to idle, and call the architecture: on AArch64, `gic::cpu_leaving` and `gic::cpu_back` move the CPU's interrupts to the boot CPU and back (K79, Track C). An offline CPU sits in its idle loop with its ticks stopped. It is not yet powered off.
+
+### Trade-offs and what's left
+
+- Nothing but the boot self-test takes a CPU offline yet. There is no call for programs.
+- An offline PC CPU still takes the interrupts routed to it, and hands any thread they make ready to an online CPU.
+- Powering the CPU off (PSCI `CPU_OFF`) is not done.
+
+The journal is `docs/journal/NNN-sched-24.md`.
+
 ## Summary
 
 - A thread is saved registers plus a stack. The switch (`switch_context`) saves only the six callee-saved registers and RSP, because the calling convention makes the caller save the rest. A new thread starts through a faked stack and `thread_trampoline`.
