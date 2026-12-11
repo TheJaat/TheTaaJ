@@ -56,6 +56,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gdbremote"
+version = "0.1.0"
+
+[[package]]
 name = "gfx"
 version = "0.1.0"
 dependencies = [
@@ -210,6 +214,7 @@ dependencies = [
  "e1000",
  "fat",
  "fileserver",
+ "gdbremote",
  "gfx",
  "gl",
  "gui",

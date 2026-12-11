@@ -13,15 +13,40 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// What the started program is given besides its arguments: channels
-/// for its output and its input, each optional (its startup handles
-/// `startup::STDOUT` and `startup::STDIN`).
+/// for its output, its input and its errors, each optional (its startup
+/// handles `startup::STDOUT`, `STDIN` and `STDERR`).
 #[derive(Default, Clone, Copy)]
 pub struct Given {
     pub output: Option<Handle>,
     pub input: Option<Handle>,
+    pub error: Option<Handle>,
+    /// The output is the screen (`startup::SCREEN`). A program writes
+    /// to the screen as it would to any stream (the same message), but
+    /// copies what it shows there to the kernel's log - which the
+    /// serial line shows, and every boot test reads - and gives up on a
+    /// screen that has stopped instead of waiting. A starter that hands
+    /// on its own output says so when its own is the screen
+    /// (`Given::inherited`): without it, what the program printed
+    /// reached the screen and never the log (start-stdout-1).
+    pub screen: bool,
+    /// Started stopped (`abi::init::STOPPED`, debug-server-2): its first
+    /// thread waits before its first instruction, for the debugger that
+    /// holds the returned handle (`op::WAIT` says `reason::ENTRY`).
+    pub stopped: bool,
     /// Not to pass on the right to write the kernel's log (K111), which
     /// the program is otherwise given if this one has it.
     pub no_log: bool,
+}
+
+impl Given {
+    /// This program's own output and standard error, copied for the
+    /// program it starts, said to be the screen if this program's is.
+    pub fn inherited() -> Given {
+        let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
+        let copy = |handle: Option<Handle>| handle.and_then(|handle| crate::duplicate(handle, rights).ok());
+        let output = copy(crate::stdout());
+        Given { output, input: None, error: copy(crate::stderr()), screen: output.is_some() && crate::output_is_screen(), stopped: false, no_log: false }
+    }
 }
 
 /// Starts `name` with `arguments`: the file `/name`, or `/bin/name`
@@ -30,7 +55,7 @@ pub struct Given {
 /// whether it started or not.
 pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, String> {
     let close_given = || {
-        for handle in [given.output, given.input].into_iter().flatten() {
+        for handle in [given.output, given.input, given.error].into_iter().flatten() {
             let _ = crate::close(handle);
         }
     };
@@ -79,16 +104,24 @@ pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, Str
         return Err(String::from("arguments too long"));
     };
     let mut flags = 0u64;
-    // The handles in the flags' order (STDOUT, then STDIN), after the
-    // image; the reply's last.
+    // The handles in the flags' order (STDOUT, STDIN, STDERR, GROUP), after the
+    // image; the reply's last. SCREEN brings no handle: it says what the
+    // output is.
     let mut handles: Vec<Handle> = alloc::vec![image];
     if let Some(output) = given.output {
         flags |= abi::startup::STDOUT;
+        if given.screen {
+            flags |= abi::startup::SCREEN;
+        }
         handles.push(output);
     }
     if let Some(input) = given.input {
         flags |= abi::startup::STDIN;
         handles.push(input);
+    }
+    if let Some(error) = given.error {
+        flags |= abi::startup::STDERR;
+        handles.push(error);
     }
     // Its group of processes (K100, startup::GROUP in the request's
     // flags): a new one beside
@@ -102,7 +135,10 @@ pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, Str
     }
     let request = abi::init::Run {
         // The kernel's log (K111): passed on only if this program may.
-        kind: abi::init::IMAGE | abi::init::REPLY | if crate::may_log() && !given.no_log { abi::init::LOG } else { 0 },
+        kind: abi::init::IMAGE
+            | abi::init::REPLY
+            | if crate::may_log() && !given.no_log { abi::init::LOG } else { 0 }
+            | if given.stopped { abi::init::STOPPED } else { 0 },
         flags: flags as u16,
         name,
         directory: "",

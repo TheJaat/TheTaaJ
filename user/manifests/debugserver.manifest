@@ -1,0 +1,8 @@
+# debugserver: the host's gdb debugging a program it starts (K262). It
+# reads the program's file and asks init to start it - so it holds the
+# handle with DEBUG that only a starter has, and can debug nothing else -
+# and it listens for gdb on a port of 1024 or more (the ordinary "net",
+# not net.admin).
+uses init
+uses files from files.look
+uses net
