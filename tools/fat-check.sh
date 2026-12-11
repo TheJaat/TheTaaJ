@@ -215,7 +215,9 @@ for kind in 12 16 32; do
     "$TOOL" "$image" cat "short/ÖL.TXT" > got || fail "FAT$kind: a short name past ASCII not found"
     cmp -s got data.511 || fail "FAT$kind: a short name past ASCII not read"
     "$TOOL" "$image" tree | grep -q '^f short/ÖL.TXT ' || fail "FAT$kind: a short name past ASCII not listed as Unicode"
-    checks=$((checks + 4))
+    # mtools' "äpfel.txt", a short name marked small letters: read so.
+    "$TOOL" "$image" tree | grep -q '^f short/theirs/äpfel.txt ' || fail "FAT$kind: a short name marked small letters past ASCII not read so"
+    checks=$((checks + 5))
     # Everything removed: the space comes back.
     free_before=$("$TOOL" "$image" free)
     run put "spare" data.70000

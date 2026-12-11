@@ -168,10 +168,22 @@ pub fn short_text(short: &[u8; 11], flags: u8) -> String {
         for (n, &c) in bytes.iter().enumerate() {
             // 0x05 stands for 0xE5 as a first byte (0xE5 means "deleted").
             let c = if first && n == 0 && c == 0x05 { 0xE5 } else { c };
-            let c = if lower { c.to_ascii_lowercase() } else { c };
             // Bytes past ASCII are in the code page DOS left: 437's, as
             // Linux reads them unless told otherwise.
-            text.push(if c < 0x80 { char::from(c) } else { CP437[usize::from(c - 0x80)] });
+            let c = if c < 0x80 { char::from(c) } else { CP437[usize::from(c - 0x80)] };
+            // In small letters where the flags say: past ASCII too
+            // (fat-short-1: mtools' "äpfel.txt" is ÄPFEL.TXT, so marked),
+            // where the small letter is one character.
+            let c = if lower {
+                let mut small = c.to_lowercase();
+                match (small.next(), small.next()) {
+                    (Some(one), None) => one,
+                    _ => c,
+                }
+            } else {
+                c
+            };
+            text.push(c);
         }
     }
     let mut text = String::new();
@@ -330,6 +342,9 @@ mod tests {
         assert_eq!(short_text(b"\x8EPFEL   TXT", 0), "ÄPFEL.TXT");
         assert_eq!(short_text(b"\x99LGEM\x8E~1JPE", 0), "ÖLGEMÄ~1.JPE");
         assert_eq!(short_text(b"\x05BC        ", 0), "σBC", "0x05 first is 0xE5");
+        // NT's flags for small letters: past ASCII too.
+        assert_eq!(short_text(b"\x8EPFEL   TXT", 0x18), "äpfel.txt");
+        assert_eq!(short_text(b"\x99L      \x90\x8E ", 0x10), "ÖL.éä");
     }
 
     /// The table, against Python's own cp437 codec (where python3 is).
