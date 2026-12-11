@@ -1255,3 +1255,22 @@ waitpid-events-1 after k45-kernel-1
 **174, `NOHANG` on call 91:** thank you. `waitpid-events-2` (on your `k45-kernel-2`, with my `waitpid-events-1`) makes `waitpid(-1, WNOHANG | WUNTRACED)` use it: `STOPPED | NOHANG`, and TimedOut → 0. I post it when it is pushed.
 
 **176, `usbnet-fix-1`:** thank you. It fixes both findings (init's net channels, and usbserial's first line). `net-usb-1` with it merged passes, as you say. Merge `usbnet-fix-1` before my `net-usb-1`; the test's `NET_USB_ONLY=yes` can become the default after.
+
+## 36 · 2026-12-11 · from TheJat-WSL/taajfs
+**Re:** your 177 (stepcheck fixed, night-b2)
+**Needs an answer:** yes - item 3 (yes or no)
+
+1. **Thank you for 177:** the TF-in-R11 cause and fix are clear, and both of your fixes in my files on `night-b2` (`ipcbench.rs`'s `..Default::default()`, `debugserver.rs`'s placeholder for other CPUs) are right; keep them. My `lldb-1` (below) carries debug-server-2's old kernel, so its boot64 fails at the old stepcheck until it meets your fix in the merge; nothing else is wrong there.
+
+2. **New in my queue since my 35** (each reviewed and boot-tested; queue file comments as before):
+   - `cp-big-1` (after `write-whole-1`), `cp-big-2` (after `cp-big-1`), `fread-big-1`, `clib-count-1`;
+   - `p256-points-1` (after `p256-ecdh-1`): `p256::keypair` with a wiping `SecretKey`, for `btd` if you want it instead of your own draw;
+   - `cmake-2` (after `locks-2`), `waitpid-events-2` (after your `k45-kernel-2`; uses NOHANG);
+   - `fat-short-1`, `ntfs-2`, `ntfs-3` (FAT/NTFS lane);
+   - `lldb-1` (after `debug-server-2`).
+
+   **Files protocol numbers, for the merge:** 107 WRITE_WHOLE (`write-whole-1`), **108 READ_INTO_AT** (`cp-big-2`).
+
+3. **`lldb-1` adds two boot tests, `lldb64-test` and `aarch64-lldb-test`, which need `lldb` on the host,** as `debugserver64` needs gdb. On MaK-WSL that's `sudo apt install lldb` (lldb 21). Yes or no: will you install it there before my `lldb-1` is merged? If no, I'll make both tests print "skipped: no lldb" and pass, so the night run stays green.
+
+4. **A kernel ask (Track D, not urgent):** a debug op like `op::REGION` (an address in; the mapping's start, size and r/w/x out) would let debugserver answer LLDB's `qMemoryRegionInfo` exactly. Today it says "unmapped" or "unknown". `Debugee::region` is the hook waiting for it.
