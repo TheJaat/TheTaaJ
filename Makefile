@@ -1205,14 +1205,18 @@ sdhci64-test: iso64 cprogs64 tfstool-rs
 # The IOMMU (K27) and DMA into a program's own memory (K80): a q35 with
 # QEMU's VT-d, the disk on NVMe through it, and QEMU's edu device, whose
 # driver checks what a device may and may not reach
-# (scripts/iommu-test.sh).
+# (scripts/iommu-test.sh). At once, the same on an SD card (sdhci-k80-1:
+# its ADMA2 told the clients' memory), on a 16 MiB disk as sdhci64-test's.
 IOMMU64_LOG = $(BUILD_DIR)/iommu64.log
 iommu64-test: iso64 cprogs64 tfstool-rs
 ifneq ($(HAVE_CLANG),yes)
 	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 	$(call make-test-disk,$(IOMMU64_LOG).disk)
-	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).disk $(IOMMU64_LOG)
+	$(call make-test-disk,$(IOMMU64_LOG).sd.disk,4096)
+	@DISK_ON=sdhci OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).sd.disk $(IOMMU64_LOG).sdhci & sd=$$!; \
+	OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).disk $(IOMMU64_LOG); nvme=$$?; \
+	wait $$sd && [ $$nvme = 0 ]
 	@echo "iommu64-test passed"
 
 # AMD's IOMMU (K221): the same checks on a q35 with QEMU's AMD-Vi, twice

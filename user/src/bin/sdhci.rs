@@ -102,6 +102,11 @@ impl Host for Registers {
 
 struct Card {
     controller: Controller<Registers>,
+    /// K80: the device's handle when clients' memory can be mapped for
+    /// it - its DMA sees the CPUs' caches, so their pages need no sync
+    /// around the transfer, which this driver could not do for memory it
+    /// does not own. None: every transfer is copied through the buffer.
+    direct: Option<Handle>,
 }
 
 impl Card {
@@ -138,6 +143,20 @@ impl Device for Card {
         // asks for it only between transfers, and this borrow ends before
         // the next call.
         unsafe { core::slice::from_raw_parts_mut(base, length.min(size)) }
+    }
+
+    fn direct(&self) -> Option<Handle> {
+        self.direct
+    }
+
+    /// ADMA2 told the client's mapped memory instead of the data buffer;
+    /// None (copied through the buffer) where it cannot be - a controller
+    /// without ADMA2, or an address its 32-bit table cannot say
+    /// (`sdhci::adma_reaches`).
+    fn transfer_at(&mut self, write: bool, sector: u64, count: u32, at: u64) -> Option<u8> {
+        let result = self.controller.transfer_at(write, sector, count, at)?;
+        let what = if write { "write" } else { "read" };
+        Some(self.status(format_args!("{what} of sector {sector} (+{count}) at a client's memory"), result))
     }
 
     /// No cache to empty: the last write is on the card when the card
@@ -211,7 +230,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         },
         if controller.write_protected { ", write-protected" } else { "" },
     );
-    Ok(Card { controller })
+    Ok(Card { controller, direct: None })
 }
 
 fn main() -> i64 {
@@ -247,5 +266,6 @@ fn main() -> i64 {
         Ok(card) => card,
         Err(code) => return code,
     };
+    card.direct = taaj::device::coherent(handle).then_some(handle);
     block_service::serve(&mut card, "sdhci", writers, readers)
 }

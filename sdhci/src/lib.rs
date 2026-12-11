@@ -587,6 +587,21 @@ pub fn clock_bits(divisor: u16) -> u16 {
     ((divisor & 0xFF) << 8) | ((divisor >> 8) & 0b11) << 6
 }
 
+/// Whether this driver's ADMA2 can move `bytes` at `address` (K80: a
+/// client's memory, mapped for the controller through the IOMMU). Its
+/// descriptors are the 32-bit ones (`descriptor`): the address 4-byte
+/// aligned - the specification keeps the low 2 bits 0 - and the whole run
+/// below 4 GiB, as is every IOMMU window the kernel gives (`iommu.rs`).
+/// The length must be a multiple of 4 too; blocks of 512 always are. A
+/// run longer than 64 KiB is several descriptors (`table`): no limit
+/// here. Anything else is copied through the data buffer.
+pub fn adma_reaches(address: u64, bytes: usize) -> bool {
+    bytes > 0
+        && bytes % 4 == 0
+        && address % 4 == 0
+        && address.checked_add(bytes as u64).is_some_and(|end| end <= 1 << 32)
+}
+
 /// An ADMA2 descriptor (32-bit addressing): the attributes, the length
 /// (0 for 64 KiB), the address.
 pub fn descriptor(address: u32, length: usize, last: bool) -> [u8; 8] {
@@ -864,7 +879,7 @@ impl<H: Host> Controller<H> {
 
     /// The eMMC's EXT_CSD: one 512-byte block, through the data buffer.
     fn read_ext_csd(&mut self) -> Result<[u8; BLOCK], Failure> {
-        self.move_data(false, mmc::SEND_EXT_CSD, 0, 1)?;
+        self.move_data(false, mmc::SEND_EXT_CSD, 0, 1, None)?;
         let mut ext_csd = [0u8; BLOCK];
         for (n, byte) in ext_csd.iter_mut().enumerate() {
             // SAFETY: DATA + BLOCK is inside the mapping (checked at the
@@ -1004,7 +1019,25 @@ impl<H: Host> Controller<H> {
         self.transfer(true, block, count)
     }
 
+    /// As `read` or `write`, but the data at `at` in the controller's
+    /// addresses rather than in the data buffer: a client's memory mapped
+    /// for it through the IOMMU (K80). None - nothing done - if the
+    /// controller cannot be told so, and the caller copies through the
+    /// data buffer instead: no ADMA2 (the buffer port has no address), or
+    /// an address `adma_reaches` refuses.
+    pub fn transfer_at(&mut self, write: bool, block: u64, count: u32, at: u64) -> Option<Result<(), Failure>> {
+        if self.transfer != Transfer::Adma || !adma_reaches(at, count as usize * BLOCK) {
+            return None;
+        }
+        Some(self.transfer_to(write, block, count, Some(at)))
+    }
+
     fn transfer(&mut self, write: bool, block: u64, count: u32) -> Result<(), Failure> {
+        self.transfer_to(write, block, count, None)
+    }
+
+    /// A transfer through the data buffer (`at` None) or at `at`.
+    fn transfer_to(&mut self, write: bool, block: u64, count: u32, at: Option<u64>) -> Result<(), Failure> {
         assert!(count >= 1 && count <= self.blocks_max(), "{count} blocks at once");
         assert!(block + u64::from(count) <= self.card.blocks, "past the card's end");
         let multiple = count > 1;
@@ -1017,11 +1050,12 @@ impl<H: Host> Controller<H> {
         // A standard-capacity card is addressed in bytes, and is at most
         // 2 GiB: the address fits.
         let argument = if self.card.high_capacity { block as u32 } else { (block * BLOCK as u64) as u32 };
-        self.move_data(write, index, argument, count)
+        self.move_data(write, index, argument, count, at)
     }
 
-    /// A command that moves `count` blocks through the data buffer.
-    fn move_data(&mut self, write: bool, index: u8, argument: u32, count: u32) -> Result<(), Failure> {
+    /// A command that moves `count` blocks through the data buffer, or
+    /// (ADMA2 only) at `at`.
+    fn move_data(&mut self, write: bool, index: u8, argument: u32, count: u32, at: Option<u64>) -> Result<(), Failure> {
         let bytes = count as usize * BLOCK;
         let multiple = count > 1;
         let mut mode = if write { 0 } else { reg::MODE_READ };
@@ -1029,7 +1063,8 @@ impl<H: Host> Controller<H> {
             mode |= reg::MODE_MULTIPLE | reg::MODE_BLOCK_COUNT | reg::MODE_AUTO_CMD12;
         }
         if self.transfer == Transfer::Adma {
-            self.table(bytes);
+            let data = at.unwrap_or(self.dma.physical + layout::DATA as u64);
+            self.table(data as u32, bytes);
             mode |= reg::MODE_DMA;
             self.host.write32(reg::ADMA_ADDRESS, (self.dma.physical + layout::TABLE as u64) as u32);
             // The upper half, on a controller with 64-bit addresses.
@@ -1046,6 +1081,7 @@ impl<H: Host> Controller<H> {
             return Err(Failure::Card { index, status });
         }
         if self.transfer == Transfer::Pio {
+            assert!(at.is_none(), "PIO moves data only through the buffer");
             let ready = if write { reg::BUFFER_WRITE_READY } else { reg::BUFFER_READ_READY };
             for n in 0..count as usize {
                 self.wait(index, ready, DATA_WAIT)?;
@@ -1055,10 +1091,10 @@ impl<H: Host> Controller<H> {
         self.wait(index, reg::TRANSFER_COMPLETE, DATA_WAIT)
     }
 
-    /// The ADMA2 table for `bytes` of the data buffer: 64 KiB a
-    /// descriptor, the last marked.
-    fn table(&mut self, bytes: usize) {
-        let data = (self.dma.physical + layout::DATA as u64) as u32;
+    /// The ADMA2 table for `bytes` at `data` (the data buffer, or a
+    /// client's memory: `adma_reaches`): 64 KiB a descriptor, the last
+    /// marked.
+    fn table(&mut self, data: u32, bytes: usize) {
         let count = layout::descriptors(bytes);
         for n in 0..count {
             let length = (bytes - n * reg::ADMA_MAX).min(reg::ADMA_MAX);
