@@ -464,7 +464,7 @@ fn name_units(v: &[u8]) -> Option<Vec<u16>> {
 }
 
 /// A record's names: those in `going` taken out, `value` (if any) put in
-/// where the first of them was; its link count then as many as its
+/// after the names left, with the first one's header; its link count then as many as its
 /// names (DOS ones counted, as Windows and ntfs-3g count them). None if
 /// it would not fit, or a name in `going` is not there.
 fn rewrite_names(b: &mut [u8], going: &[Vec<u8>], value: Option<&[u8]>) -> Option<()> {
@@ -486,16 +486,19 @@ fn rewrite_names(b: &mut [u8], going: &[Vec<u8>], value: Option<&[u8]>) -> Optio
         }
         Some(out)
     };
-    let mut first: Option<(usize, Vec<u8>)> = None;
+    let mut header: Option<Vec<u8>> = None;
     for gone in going {
         let (at, length, _) = names(b)?.into_iter().find(|n| &n.2 == gone)?;
-        if first.is_none() {
-            first = Some((at, b[at..at + usize::from(u16_at(b, at + 0x14))].to_vec()));
-        }
+        header.get_or_insert_with(|| b[at..at + usize::from(u16_at(b, at + 0x14))].to_vec());
         splice(b, at, length, &[])?;
     }
     if let Some(value) = value {
-        let (at, mut attr) = first?;
+        // After the names left (attributes go in order of their type).
+        let mut at = usize::from(u16_at(b, 0x14));
+        while u32_at(b, at) != END && u32_at(b, at) <= AT_FILE_NAME {
+            at += (u32_at(b, at + 4) as usize).max(8);
+        }
+        let mut attr = header?;
         put32(&mut attr, 0x10, value.len() as u32);
         attr.extend_from_slice(value);
         attr.resize((attr.len() + 7) & !7, 0);

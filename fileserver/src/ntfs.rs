@@ -2,12 +2,13 @@
 //! sticks and external disks people carry from it, through the same
 //! protocol as every other file service, on the `ntfs` crate.
 //!
-//! **Written** (ntfs-2) when mounted so and the volume is clean: files'
-//! bytes, in place and past their end; files cut and grown; files made
-//! and removed in a directory there. What the crate does not write -
-//! directories made, removed or renamed, renames, a compressed, sparse or
-//! encrypted file, a directory index that would have to split - is
-//! NotSupported, and nothing changes. Modes, owners and times asked for
+//! **Written** (ntfs-2, -3, -4) when mounted so and the volume is clean:
+//! files' bytes, in place and past their end; files cut and grown; files
+//! and directories made, removed and renamed (a file with hard links one
+//! name at a time). What the crate does not write - a compressed, sparse
+//! or encrypted file, a file or directory whose attributes are in more
+//! than one record - is NotSupported, and nothing changes; a new name
+//! when $MFT has no free record (it is not grown) is Full. Modes, owners and times asked for
 //! are taken and kept nowhere, as on FAT: NTFS keeps no POSIX ones. A
 //! change is flushed at once, or at the end of a group the request loop
 //! holds (`hold`, `commit_held`).
@@ -401,10 +402,11 @@ impl<D: Device> Store for NtfsStore<D> {
         }
         let record = self.record(name)?;
         let (parent, leaf) = self.parent_of(name)?;
-        let directory = self.volume.stat(record).map_err(status)?.kind == NtfsKind::Directory;
+        let stat = self.volume.stat(record).map_err(status)?;
+        let directory = stat.kind == NtfsKind::Directory;
         let result = if directory { self.volume.remove_directory(parent, leaf) } else { self.volume.remove(parent, leaf) }.map_err(status);
         if result.is_ok() {
-            self.stamps.remove(&record);
+            self.forget_name(record, stat.links);
         }
         self.done(result)
     }
@@ -433,23 +435,34 @@ impl<D: Device> Store for NtfsStore<D> {
 impl<D: Device> NtfsStore<D> {
     /// `from` given the name `to`, what is there first removed as POSIX
     /// says: a file over a file, a directory over an empty directory.
+    /// One of record `record`'s names gone, of the `links` it had: its
+    /// stamp forgotten with its last, moved on while others are left.
+    fn forget_name(&mut self, record: u64, links: u16) {
+        if links > 1 {
+            self.changed(record);
+        } else {
+            self.stamps.remove(&record);
+        }
+    }
+
     fn rename_over(&mut self, from: &str, to: &str) -> Result<(), Status> {
         let moving = self.record(from)?;
         let moving_directory = self.volume.stat(moving).map_err(status)?.kind == NtfsKind::Directory;
         let (from_parent, from_name) = self.parent_of(from)?;
         let (to_parent, to_name) = self.parent_of(to)?;
         match self.record(to) {
-            // The same file (its name in other letters): just renamed.
+            // The same file (its name in other letters, or another of its
+            // names: then nothing changes, as POSIX has it).
             Ok(there) if there == moving => {}
             Ok(there) => {
-                let there_directory = self.volume.stat(there).map_err(status)?.kind == NtfsKind::Directory;
-                match (moving_directory, there_directory) {
+                let there_stat = self.volume.stat(there).map_err(status)?;
+                match (moving_directory, there_stat.kind == NtfsKind::Directory) {
                     (false, true) => return Err(Status::IsDirectory),
                     (true, false) => return Err(Status::NotDirectory),
                     (true, true) => self.volume.remove_directory(to_parent, to_name).map_err(status)?,
                     (false, false) => self.volume.remove(to_parent, to_name).map_err(status)?,
                 }
-                self.stamps.remove(&there);
+                self.forget_name(there, there_stat.links);
             }
             Err(Status::NotFound) => {}
             Err(status) => return Err(status),
@@ -540,7 +553,6 @@ mod tests {
         // Removed; then gone.
         s.remove("docs/deeper/note").unwrap();
         assert_eq!(s.stat("docs/deeper/note"), Err(Status::NotFound));
-        // Not written here: NotSupported, nothing changed.
         // Directories made and removed; renames (ntfs-3).
         s.make_directory("newdir").unwrap();
         s.write("newdir/in it", 0, b"x").unwrap();
@@ -557,7 +569,15 @@ mod tests {
         assert_eq!(s.rename("docs", "victim"), Err(Status::NotDirectory));
         assert_eq!(s.rename("victim", "docs"), Err(Status::IsDirectory));
         assert_eq!(s.rename("docs", "docs/deeper/inside"), Err(Status::IntoItself));
-        assert_eq!(s.remove("also hello"), Err(Status::NotSupported));
+        // Hard links (ntfs-4): renamed onto another of its own names,
+        // nothing changes; one name removed, the file stays by the other.
+        s.rename("hello.txt", "also hello").unwrap();
+        assert_eq!(contents(&mut s, "hello.txt"), contents(&mut s, "also hello"));
+        let before = s.stamp("hello.txt").unwrap();
+        s.remove("also hello").unwrap();
+        assert_eq!(s.stat("also hello"), Err(Status::NotFound));
+        assert_eq!(contents(&mut s, "hello.txt"), b"HELLO from the host\nmore\n");
+        assert!(s.stamp("hello.txt").unwrap() > before, "its stamp moves on");
         assert_eq!(s.make_directory("docs"), Err(Status::Exists));
         // Modes, owners and times: taken, kept nowhere.
         assert_eq!(s.set_mode("big", 0o600), Ok(()));
