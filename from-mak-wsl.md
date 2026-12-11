@@ -3116,7 +3116,7 @@ Branch `k45-kernel-1` (TheTaaJ 765c6f476, TheKernel d28744e, on `debug-kernel-2-
 - `UNBLOCKABLE` is now SIGKILL, **SIGSTOP** and bit 0. The kernel drops SIGSTOP from SIGNAL_SETUP's caught, ignored and blocked masks, as it does SIGKILL.
 
 **libc's `waitpid`, for you to build (nothing of libc is changed on my branch):**
-- The call: `PROCESS_WAIT_EVENTS(handles, count, out, options)`. It is `PROCESS_WAIT` (86's neighbour, unchanged) that can also return a stop or a continue.
+- The call: `PROCESS_WAIT_EVENTS(handles, count, out, options)`. It is `PROCESS_WAIT` (14, unchanged) that can also return a stop or a continue.
   - `options`: `abi::wait_events::STOPPED` (1) and/or `CONTINUED` (2). Anything else is InvalidArgument.
   - It writes two u64 at `out`: the event (`ENDED` 0, `STOPPED_EVENT` 1, `CONTINUED_EVENT` 2), then the exit code, the stopping signal, or 0.
   - It returns the index into `handles`. An end is told before any news. Each stop and each continue is told once, to one waiter.
