@@ -38,7 +38,13 @@ K204 (desktop-3) keeps every program's window in the display's hold, so a displa
 
 ### The gui test (TheKernel, `kernel64/scripts/gui-test.sh`)
 
-The crash step now turns high contrast on just before `display crash` (with `~`: once the shell has run it), then turns it off again right after the restart, so what follows is drawn as before. It checks:
+The crash step now turns high contrast on just before `display crash` (with `~`: once the shell has run it), then turns it off again right after the restart, so what follows is drawn as before.
+
+Before that line is typed, the focus is put on the terminal on purpose, not left to luck (the coordinator's review). Counter's window is kept as 6, so the terminal's new window is 7: a new display numbers past the windows it took back (`open_as`). Two Alt+Tabs go to 6, then to 7, waiting for `focus: window 7 "terminal"`, a line no earlier step makes. The terminal taking the focus when it opens is not logged, so that line is the only proof. After the boot, the test fails with a clear message:
+- if the terminal's window after the restart is not 7;
+- if the terminal never got the focus, or got it only after counter had already heard high contrast go off.
+
+It checks:
 - the session line, with contrast 1 and the acceleration the test set at its start: 0 on x86_64; AArch64's tablet keeps 1;
 - after the restart, `[counter] high contrast on` (told the kept state), `[counter] asked to draw again` (`Redraw`; this replaces the old check on "high contrast off", which was the stand-in), and `[counter] high contrast off` (the off typed after).
 
@@ -92,5 +98,5 @@ Nothing of Track F's changes without saying so here. The files touched:
 - **For the night: `make gui64-test` and `make aarch64-gui-test`.** The crash step turns high contrast on, crashes the display, and turns it off. Look for:
   - `[display] session kept across the restart: contrast 1, light 0, reader 0, zoom 1, acceleration 0, desktop 1` (acceleration 1 on AArch64);
   - then `[counter] high contrast on`, `[counter] asked to draw again` and `[counter] high contrast off`.
-- If the line typed after the crash, `display contrast off`, does not reach the terminal, the later pictures are in high contrast. That would mean the terminal does not have the focus after the restart. The test's next step (Alt+Tab to window 6) assumes it does.
+- The focus is put on the terminal (window 7) by two Alt+Tabs before `display contrast off` is typed. If that ever fails, the test says so: "the terminal did not get the focus after the restart..." or "...is not 7".
 - By hand: `make run64`, then `display contrast on`, `counter &`, Alt+Tab back, `display crash`. The desktop comes back in high contrast, with counter's window drawn in it.
