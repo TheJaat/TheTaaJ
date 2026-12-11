@@ -1344,7 +1344,7 @@ For Tab the shell offers, for a command's name, its own commands, the language's
 
 Neither of TheTaaJ's terminals moves the cursor by escape sequences, so the editor shows changes using only characters, spaces and Backspace (one cell back). A line longer than a row is edited at its end only, and a change that would have to cross back over a row's start is shown on a new row. Before running a line, the shell puts the terminal back in its default mode, so programs and `read` find it as they always have:
 
-`user/src/bin/shell.rs:3256-3267`
+`user/src/bin/shell.rs:3253-3264`
 ```rust
 fn run_typed(shell: &Shell, language: &mut sh::Shell<Keyboard>, mut text: String) -> bool {
     let mut end = text.len().min(LINE_MAX);
