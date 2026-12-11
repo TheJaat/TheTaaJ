@@ -89,7 +89,7 @@ A program you start by name can open **no files at all**: it gets its arguments,
 | `ls`, `cat`, `wc`, `write`, `append`, `mkdir`, `mv`, `cp`, `rm` | Files (above) |
 | `yes [TEXT]` | Prints TEXT (`y`) for ever - try `yes \| wc`, then Ctrl+C |
 | `primes` | Counts primes; it uses the heap |
-| `edit FILE` | A text editor in a window (below) |
+| `edit [FILE]` | A text editor in a window (below); with no FILE, files only through the file chooser |
 | `counter` | A window with a count and two buttons |
 | `ping`, `netinfo`, `httpd`, `udpecho`, `udpsend`, `tcpecho`, `tcpsend` | The network (below) |
 | `chello`, `cwords`, `cprimes`, `cask`, `cfloat`, ... | C programs (`libc/programs/`) |
@@ -123,7 +123,7 @@ Text is UTF-8 everywhere, in every language (K117): the terminal, the editor and
 
 `terminal` opens another terminal, in a window of its own, with a shell of its own: run a program in one while you work in the other. Click a terminal to type in it. `exit`, or its close box, ends it.
 
-**`edit FILE`** - a text editor in a window, 76 by 23 characters under a menu bar (File, Edit, Search: F10 or a click opens it, the arrows move in it and between its menus, Enter chooses, Escape closes):
+**`edit [FILE]`** - a text editor in a window, 76 by 23 characters under a menu bar (File, Edit, Search: F10 or a click opens it, the arrows move in it and between its menus, Enter chooses, Escape closes). With no FILE it starts empty and never touches your files itself: every file it opens or saves is one you pick in the file chooser's window, which gives it that file and nothing else. A text opened or saved that way is saved through the chooser again at each Ctrl+S:
 
 | Key | What it does |
 |---|---|
@@ -136,7 +136,9 @@ Text is UTF-8 everywhere, in every language (K117): the terminal, the editor and
 | Ctrl+F, then Ctrl+N | Find (asked in a dialog: type, then Enter or OK), find the next |
 | Ctrl+L | Go to a line (asked in a dialog) |
 | Ctrl+W | Long lines wrapped onto the rows below, or cut at the window's edge |
-| Ctrl+S | Save |
+| Ctrl+S | Save: to FILE (written beside it, then renamed over it, so a crash never leaves half a file), or through the file chooser |
+| Ctrl+O | Open another file, picked in the file chooser (twice, if there are unsaved changes) |
+| File, Save as... | Save under a name picked in the file chooser |
 | Ctrl+Q | Quit (twice, if there are unsaved changes) |
 
 ## Writing a program on TheTaaJ
