@@ -38,10 +38,21 @@ fn the_block_requests_are_laid_out_as_abi_block_says() {
         (block::INFO, block::READ, block::WRITE, block::READ_MANY, block::WRITE_MANY, block::STALL, block::FLUSH, block::CRASH, block::CRASH_AT, block::SHUT_DOWN)
     );
     // INFO's answer, as block_service writes it: with K10's depth
-    // (version 2).
+    // (version 2) and J117's discard fields (version 3).
     let mut answer = [0u8; 1 + block::INFO_SIZE];
     answer[1..9].copy_from_slice(&24576u64.to_le_bytes());
     answer[9] = 1;
     answer[10] = 8;
-    assert_eq!(idl::Described::decode(&answer), Some(idl::Described { status: block::OK, sectors: 24576, read_only: 1, depth: 8 }));
+    answer[11] = 1;
+    answer[12..16].copy_from_slice(&8u32.to_le_bytes());
+    answer[16..20].copy_from_slice(&65536u32.to_le_bytes());
+    assert_eq!(
+        idl::Described::decode(&answer),
+        Some(idl::Described { status: block::OK, sectors: 24576, read_only: 1, depth: 8, discard: 1, discard_granularity: 8, discard_max: 65536 })
+    );
+    // DISCARD (J117): the request as abi::block builds it.
+    let n = idl::Discard { first: 4096, count: 2048 }.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], &block::discard_request(4096, 2048));
+    assert_eq!(block::discard_range(&out[..n]), Some((4096, 2048)));
+    assert_eq!(idl::OP_DISCARD, block::DISCARD);
 }

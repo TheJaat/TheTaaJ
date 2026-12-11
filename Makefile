@@ -744,6 +744,8 @@ DISK_PROGRAMS += say
 # The installer (K12), on a line of its own too, and the kernels' A and
 # B (K132).
 DISK_PROGRAMS += install kernels
+# The discard test (J117): the installer's disks, each driver's TRIM.
+DISK_PROGRAMS += discardcheck
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
 # The keyring (K182): the program, and its boot test's.
@@ -3131,6 +3133,22 @@ screen64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/screen-test.sh x86_64 $(ISO64_IMG) $(SCREEN64_LOG).disk $(SCREEN64_LOG)
 	@echo "screen64-test passed"
 
+# DISCARD (J117, TRIM) through virtio-blk, NVMe and AHCI: three disks
+# beside the system's, a range discarded on each, the images read back.
+DISCARD64_LOG = $(BUILD_DIR)/discard64.log
+discard64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(DISCARD64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/discard-test.sh $(ISO64_IMG) $(DISCARD64_LOG).disk $(DISCARD64_LOG)
+	@echo "discard64-test passed"
+
+# TRIM through the file service (J117, trim-2): the system's disk, with
+# discard=unmap, on virtio-blk and on NVMe; a 2 MiB file copied, both
+# deleted, and the blocks they took read back as zeros on the host.
+TRIMDISK64_LOG = $(BUILD_DIR)/trimdisk64.log
+trimdisk64-test: iso64 user64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/trimdisk-test.sh $(ISO64_IMG) $(TRIMDISK64_LOG).disk $(TRIMDISK64_LOG) $(USER_BIN)
+	@echo "trimdisk64-test passed"
+
 aarch64-screen-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -4382,6 +4400,8 @@ TEST64_PARTS = \
 	http64-test \
 	aarch64-http-test \
 	screen64-test \
+	discard64-test \
+	trimdisk64-test \
 	aarch64-screen-test \
 	gui64-test \
 	aarch64-gui-test \

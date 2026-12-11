@@ -122,11 +122,20 @@ fn mount(disk: Handle) -> Option<DiskStore<Cache<DiskDevice>>> {
             return None;
         }
     };
-    match DiskStore::mount(Cache::new(Region::new(disk, window, start, sectors), CACHE_BLOCKS)) {
+    // Whether the disk takes discards (J117): asked once, here.
+    let mut region = Region::new(disk, window, start, sectors);
+    let discards = region.discards();
+    match DiskStore::mount(Cache::new(region, CACHE_BLOCKS)) {
         Ok(mut store) if u64::from(store.total_blocks()) * SECTORS_PER_BLOCK <= sectors => {
             // A file's time is the machine's (TaajFS version 6): the
             // real-time clock at boot, and the counter since.
             store.set_clock(taaj::realtime_ns);
+            // Blocks freed are told to a disk that takes discards, once
+            // no tree a crash could fall back to needs them.
+            if let Some((granularity, max)) = discards {
+                println!("[fs] the disk takes discards: units of {granularity} sectors, up to {max} a request");
+                store.set_discard(true);
+            }
             Some(store)
         }
         Ok(store) => {

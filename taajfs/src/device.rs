@@ -240,3 +240,57 @@ impl BlockDevice for CachingDisk {
         Ok(())
     }
 }
+
+/// What a disk is asked to discard for the blocks `first..first+count`
+/// of a volume that starts at sector `offset`, `per_block` sectors a
+/// block (J117): pieces of sectors, (first, count), on the disk's own
+/// numbering. Rounded inward to the disk's `granularity` - a piece of a
+/// discard unit is not thrown away, since the rest of it may hold what is
+/// live - and none longer than `max` sectors (0: no limit), each a whole
+/// number of units: none, if a unit is longer than `max`.
+pub fn discard_pieces(offset: u64, per_block: u64, first: u32, count: u32, granularity: u32, max: u32) -> alloc::vec::Vec<(u64, u32)> {
+    let unit = u64::from(granularity.max(1));
+    let start = (offset + u64::from(first) * per_block).div_ceil(unit) * unit;
+    let end = (offset + (u64::from(first) + u64::from(count)) * per_block) / unit * unit;
+    let limit = if max == 0 { u64::from(u32::MAX) } else { u64::from(max) };
+    let most = (limit / unit * unit).min(u64::from(u32::MAX) / unit * unit);
+    let mut pieces = alloc::vec::Vec::new();
+    if most == 0 {
+        return pieces;
+    }
+    let mut at = start;
+    while at < end {
+        let n = (end - at).min(most);
+        pieces.push((at, n as u32));
+        at += n;
+    }
+    pieces
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discards_are_rounded_inward_and_split() {
+        // Blocks of 8 sectors, a volume from sector 0, any granularity
+        // a block holds: as they are.
+        assert_eq!(discard_pieces(0, 8, 10, 3, 1, 0), [(80, 24)]);
+        assert_eq!(discard_pieces(0, 8, 10, 3, 8, 0), [(80, 24)]);
+        // A partition that starts at sector 2048 + 3: whole blocks are no
+        // longer whole units of 8, and only what lies in whole units goes.
+        assert_eq!(discard_pieces(2051, 8, 0, 4, 8, 0), [(2056, 24)]);
+        // A unit bigger than the range: nothing at all.
+        assert_eq!(discard_pieces(0, 8, 1, 2, 64, 0), []);
+        // Units of 64 sectors (8 blocks): blocks 5..30 keep 8..24 only.
+        assert_eq!(discard_pieces(0, 8, 5, 25, 64, 0), [(64, 128)]);
+        // At most 100 sectors a request: pieces of 96, whole units of 8.
+        assert_eq!(discard_pieces(0, 8, 0, 30, 8, 100), [(0, 96), (96, 96), (192, 48)]);
+        // A limit below one unit: no request could be right.
+        assert_eq!(discard_pieces(0, 8, 0, 2, 16, 4), []);
+        // Nothing asked: nothing.
+        assert_eq!(discard_pieces(0, 8, 7, 0, 1, 0), []);
+        // The volume's last blocks on a huge disk: no overflow.
+        assert_eq!(discard_pieces(1 << 40, 8, u32::MAX - 1, 1, 8, 0), [((1 << 40) + (u64::from(u32::MAX) - 1) * 8, 8)]);
+    }
+}

@@ -1,11 +1,11 @@
-/* The `block` protocol, version 2. The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 BAD_REQUEST, 4 READ_ONLY, 5 NO_MEDIUM) and a payload.
+/* The `block` protocol, version 3. The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 READ_ONLY, 4 BAD_REQUEST, 5 NO_MEDIUM, 6 UNSUPPORTED) and a payload.
  * Written by tools/idl from idl/block.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_BLOCK_H
 #define TAAJ_PROTOCOL_BLOCK_H
 
 #include <taaj/wire.h>
 
-#define BLOCK_VERSION 2
+#define BLOCK_VERSION 3
 #define BLOCK_OP_VERSION 0
 #define BLOCK_OP_INFO 1
 #define BLOCK_OP_READ 2
@@ -17,6 +17,7 @@
 #define BLOCK_OP_CRASH 8
 #define BLOCK_OP_CRASH_AT 9
 #define BLOCK_OP_SHUT_DOWN 10
+#define BLOCK_OP_DISCARD 11
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t block_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -139,8 +140,21 @@ static inline size_t block_shut_down_encode(unsigned char *out, size_t room)
     return at;
 }
 
-/* What Info is answered; and since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next. A client reading only the first two still works. Handles: none. Its length, or 0 if it does not fit. */
-static inline size_t block_described_encode(unsigned char *out, size_t room, uint8_t status, uint64_t sectors, uint8_t read_only, uint8_t depth)
+/* Since version 3 (J117, TRIM): `count` sectors from `first` no longer needed - the disk may throw them away (an SSD erases them ahead of time). Answered OK (taken: reads of them may now return anything) or UNSUPPORTED; never waits for the medium. Only on the channel that may write; a disk whose Described says no discard answers UNSUPPORTED. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t block_discard_encode(unsigned char *out, size_t room, uint64_t first, uint32_t count)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 11))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, first))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, count))
+        return 0;
+    return at;
+}
+
+/* What Info is answered; since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next; since version 3 (J117), whether it takes Discard (1) or not (0), the sectors a discard is best aligned to and a multiple of (its granularity, at least 1), and the most sectors one Discard may name. A client reading only the first fields still works. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t block_described_encode(unsigned char *out, size_t room, uint8_t status, uint64_t sectors, uint8_t read_only, uint8_t depth, uint8_t discard, uint32_t discard_granularity, uint32_t discard_max)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, status))
@@ -150,6 +164,12 @@ static inline size_t block_described_encode(unsigned char *out, size_t room, uin
     if (!taaj_put_u8(out, room, &at, read_only))
         return 0;
     if (!taaj_put_u8(out, room, &at, depth))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, discard))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, discard_granularity))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, discard_max))
         return 0;
     return at;
 }

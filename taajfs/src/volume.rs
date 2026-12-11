@@ -11273,4 +11273,105 @@ mod tests {
             assert!(writes_allowed < 10_000, "never done");
         }
     }
+
+    // ---- the order of discards (J117, trim-2) ------------------------------
+
+    /// A disk that checks each discard as a real one would need it to be
+    /// safe: nothing written since the last flush - no write in flight to
+    /// what is thrown away, and the commit before it durable - and no
+    /// block of it reached by either slot's tree, their free maps, or a
+    /// snapshot, as the walk of `check` finds them on the disk then.
+    struct Watched {
+        inner: MemDevice,
+        unflushed: usize,
+        discarded: u64,
+    }
+
+    impl BlockDevice for Watched {
+        fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+            self.inner.read_block(number, buffer)
+        }
+        fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+            self.unflushed += 1;
+            self.inner.write_block(number, buffer)
+        }
+        fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+            self.unflushed = 0;
+            self.inner.flush()
+        }
+        fn discard(&mut self, first: u32, count: u32) -> core::result::Result<(), DeviceError> {
+            assert_eq!(self.unflushed, 0, "a discard of {first}+{count} with writes not yet flushed");
+            let mut copy = MemDevice { blocks: self.inner.blocks.clone(), writes_left: None };
+            let (slots, _) = crate::check::slots(&mut copy).unwrap();
+            for sb in slots.iter().filter_map(|slot| slot.sb) {
+                let map = crate::check::read_map(&mut copy, &sb).map(|m| m.blocks).unwrap_or_default();
+                let mut walker = crate::check::Walker::new(&mut copy, sb);
+                walker.walk((sb.root_dir, sb.root_check), &mut |_| {});
+                for n in first..first + count {
+                    assert!(!walker.is_reached(n), "block {n} discarded, and the tree of generation {} reaches it", sb.generation);
+                    assert!(!map.contains(&n), "block {n} discarded, and is the free map of generation {}", sb.generation);
+                }
+            }
+            self.discarded += u64::from(count);
+            self.inner.discard(first, count)
+        }
+    }
+
+    #[test]
+    fn a_discard_comes_after_both_trees_let_go_and_every_write_is_durable() {
+        let device = MemDevice::new(4096);
+        let mut device = Watched { inner: device, unflushed: 0, discarded: 0 };
+        format(&mut device, 4096).unwrap();
+        // Through the block cache, as the file service has it: held
+        // writes are what could be in flight.
+        let mut v = Volume::mount(crate::Cache::new(device, 64)).unwrap();
+        v.allow_checksums().unwrap();
+        v.set_discard(true);
+        let mut x = 99u64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for step in 0..150 {
+            let name = format!("f{}", next(12));
+            match next(8) {
+                0 => {
+                    let _ = v.delete(&name);
+                }
+                1 => {
+                    let _ = v.truncate(&name, next(20) * BLOCK_SIZE as u64);
+                }
+                2 if step % 30 == 2 => {
+                    let _ = v.snapshot(&format!("s{step}"));
+                }
+                3 if step % 40 == 3 => {
+                    if let Some(old) = v.snapshots().unwrap().first().cloned() {
+                        v.delete_snapshot(&old).unwrap();
+                    }
+                }
+                4 if step % 25 == 4 => {
+                    v.trim().unwrap();
+                }
+                5 => {
+                    v.hold();
+                    let _ = v.put(&name, &bytes(next(9) as usize * BLOCK_SIZE, step as u8));
+                    let _ = v.delete(&format!("f{}", next(12)));
+                    v.commit_held().unwrap();
+                }
+                _ => {
+                    let at = next(6) * BLOCK_SIZE as u64;
+                    let _ = v.put(&name, b"");
+                    v.write_at(&name, at, &bytes(1 + next(10) as usize * BLOCK_SIZE, step as u8)).unwrap();
+                }
+            }
+        }
+        v.trim().unwrap();
+        let cache = v.into_device();
+        let mut device = cache.into_device();
+        assert!(device.discarded > 500, "only {} blocks discarded", device.discarded);
+        let report = crate::check::check(&mut device.inner).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+    }
 }

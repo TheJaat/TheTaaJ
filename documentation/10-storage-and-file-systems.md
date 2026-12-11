@@ -59,7 +59,7 @@ The trait also has `read_blocks`, `write_blocks` and `write_runs`, which move ru
 
 **The block protocol.** The disk driver is a separate program (chapter 09). The file service talks to it over a channel, in 512-byte sectors. A channel message is small, so the first protocol carried one sector per message. Entry 018 measured the cost: a 33 KB program took about 800 round trips to the device. The fix was to stop sending data in messages:
 
-`kernel/abi/src/lib.rs:2423-2435`
+`kernel/abi/src/lib.rs:2430-2442`
 
 ```rust
     /// Payload: the first sector (u64 LE) and how many (u32 LE, 1 to
@@ -81,7 +81,7 @@ The request is tiny ("sectors 800 to 807"); the bytes sit in a **memory object**
 
 On the file service's side, `taaj::disk::Region` turns a disk (or a partition of it) into a `BlockDevice`. Since entry 322 it keeps several requests in flight:
 
-`user/src/disk.rs:307-340`
+`user/src/disk.rs:331-371`
 
 ```rust
 const IN_FLIGHT: usize = 4;
@@ -276,7 +276,7 @@ Today there are five stores: `RamStore` (files in memory), `DiskStore` (a TaajFS
 
 **Never formatting.** `fs` asks the registry for `disk`, finds the volume, and mounts it. If there is no volume, it serves files from memory and says so. It never formats a disk: "a disk with something else on it is not this service's to erase" (the comment at the top of `fs.rs`). Volumes are made on the host with `tfstool`.
 
-`user/src/bin/fs.rs:110-126`
+`user/src/bin/fs.rs:110-129`
 
 ```rust
     let found = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
@@ -288,11 +288,13 @@ Today there are five stores: `RamStore` (files in memory), `DiskStore` (a TaajFS
         None => (0, sectors),
     };
     // ...
-    match DiskStore::mount(Cache::new(Region::new(disk, window, start, sectors), CACHE_BLOCKS)) {
+    let mut region = Region::new(disk, window, start, sectors);
+    let discards = region.discards();
+    match DiskStore::mount(Cache::new(region, CACHE_BLOCKS)) {
         Ok(mut store) if u64::from(store.total_blocks()) * SECTORS_PER_BLOCK <= sectors => {
 ```
 
-Read from the inside out: a `Region` (the disk or a partition of it) is wrapped in a `Cache`, which is mounted as a `DiskStore`. The `if` after the pattern is a **match guard**: the volume is used only if it fits on the disk.
+Read from the inside out: a `Region` (the disk or a partition of it), first asked whether the disk takes discards (section 10.36), is wrapped in a `Cache`, which is mounted as a `DiskStore`. The `if` after the pattern is a **match guard**: the volume is used only if it fits on the disk.
 
 **Who may write the disk.** The disk driver serves two channels: read-write for `fs`, read-only for the shell. If the shell could write raw sectors, it could corrupt the file system under the service that owns it (entry 015).
 
@@ -3192,7 +3194,7 @@ A library returns shelves to the building only after the new catalogue is printe
 ### How TheTaaJ does it
 
 Entry NNN (`trim-1`) added version 18.
-- **Discards, a commit late.** A commit writes its new tree into one superblock slot; the other slot still names the tree before. That older tree is what a check falls back to, so its blocks must stay readable. So the blocks a commit frees are discarded at the next commit, and only those still free then. They are told in runs, one request per run. `BlockDevice::discard` does nothing unless a device says otherwise; the host tool punches holes in the image.
+- **Discards, a commit late.** A commit writes its new tree into one superblock slot; the other slot still names the tree before. That older tree is what a check falls back to, so its blocks must stay readable. So the blocks a commit frees are discarded at the next commit, and only those still free then. They are told in runs, one request per run. `BlockDevice::discard` does nothing unless a device says otherwise; the host tool punches holes in the image. On TheTaaJ (entry NNN, `trim-2`) the file service asks its disk once, at mount, whether it takes the block protocol's DISCARD, and sends each range rounded inward to the disk's unit and split at its largest count. A disk that answers Unsupported is asked for none again.
 - **A whole-volume pass** (`Volume::trim`, `tfstool trim`, like Linux's `fstrim`) tells every free block, except those the other slot's tree reaches.
 - **Quotas in a hidden file.** `\x7fquotas` in the root, beside the inode table and the snapshots, holds each owner's limits and use. A feature bit in the superblock says the volume keeps them.
 - **Counted at each commit.** What a change does to each owner is found from the two trees' difference, the way the free map is kept: only the directories whose blocks differ are read. A directory moved whole is no change. A change that takes an owner past a limit is refused, and nothing is written. Shrinking and deleting are always allowed, and so is a roll back to a snapshot.
@@ -3227,6 +3229,7 @@ On the host: `tfstool quota v.img 0 100 5` sets owner 0's limits; `tfstool quota
 ### Read more
 
 - Entry NNN, trim-1: TRIM, quotas per owner and compressed files, version 18 ([the journal's list](../docs/journal/README.md))
+- Entry NNN, trim-2: TRIM on TheTaaJ's own disks, through the block protocol's DISCARD ([the journal's list](../docs/journal/README.md))
 
 ---
 

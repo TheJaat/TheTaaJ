@@ -157,6 +157,9 @@ struct Disk {
     /// writes are answered before they are on the medium, and `flush`
     /// puts them there. Without it, every write is.
     cache: bool,
+    /// Whether it takes DISCARD (J117, FEATURE_DISCARD accepted): its
+    /// granularity and most sectors a request.
+    discard: Option<(u32, u32)>,
     /// Whether it speaks the modern interface (K81): said on the log.
     modern: bool,
     /// Whether its DMA goes through the IOMMU (ACCESS_PLATFORM accepted,
@@ -188,7 +191,7 @@ impl Disk {
             // Features: read-only must be noticed; a write cache is
             // taken if offered (see `flush`).
             let offered = in32(register(legacy::HOST_FEATURES));
-            out32(register(legacy::GUEST_FEATURES), offered & virtio::block::FEATURE_FLUSH);
+            out32(register(legacy::GUEST_FEATURES), offered & (virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_DISCARD));
 
             out16(register(legacy::QUEUE_SELECT), 0);
             if info.msix {
@@ -216,6 +219,8 @@ impl Disk {
             // The device's configuration: first, its size in sectors.
             let config = register(legacy::device_config(info.msix));
             let sectors = u64::from(in32(config)) | u64::from(in32(config + 4)) << 32;
+            let word = |n: u16| in32(config + virtio::block::DISCARD_CONFIG as u16 + 4 * n);
+            let discard = (offered & virtio::block::FEATURE_DISCARD != 0).then(|| virtio::block::discard_limits(word(0), word(1), word(2))).flatten();
             Ok(Disk {
                 transport: Transport::Ports(ports),
                 queue,
@@ -226,6 +231,7 @@ impl Disk {
                 read_only: offered & virtio::block::FEATURE_READ_ONLY != 0,
                 cache: offered & virtio::block::FEATURE_FLUSH != 0,
                 translated: false,
+                discard,
                 modern: false,
                 depth: 1,
                 heads: [None; DEPTH_MAX],
@@ -270,12 +276,14 @@ impl Disk {
                 2 => {
                     // SAFETY: as in `start_modern`: not yet the device's.
                     memory.write_bytes(0, QUEUE_AREA);
-                    let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY) | virtio::modern::FEATURE_ACCESS_PLATFORM;
+                    let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY | virtio::block::FEATURE_DISCARD) | virtio::modern::FEATURE_ACCESS_PLATFORM;
                     let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: None };
                     let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
                     let place = Mapped::new(registers.cast(), info.registers_size);
                     let accepted = modern::start(&mut modern::Mmio(place), wanted, &[queue], &mut given)?;
                     let sectors = u64::from(read(mmio::CONFIG)) | u64::from(read(mmio::CONFIG + 4)) << 32;
+                    let word = |n: u32| read(mmio::CONFIG + virtio::block::DISCARD_CONFIG + 4 * n);
+                    let discard = (accepted & u64::from(virtio::block::FEATURE_DISCARD) != 0).then(|| virtio::block::discard_limits(word(0), word(1), word(2))).flatten();
                     return Ok(Disk {
                         transport: Transport::Memory(registers),
                         queue: Queue::modern(memory, given[0].layout),
@@ -286,6 +294,7 @@ impl Disk {
                         read_only: accepted & u64::from(virtio::block::FEATURE_READ_ONLY) != 0,
                         cache: accepted & u64::from(virtio::block::FEATURE_FLUSH) != 0,
                         translated: accepted & virtio::modern::FEATURE_ACCESS_PLATFORM != 0,
+                        discard,
                         modern: true,
                         depth: 1,
                         heads: [None; DEPTH_MAX],
@@ -301,7 +310,7 @@ impl Disk {
             write(mmio::HOST_FEATURES_SELECT, 0);
             let offered = read(mmio::HOST_FEATURES);
             write(mmio::GUEST_FEATURES_SELECT, 0);
-            write(mmio::GUEST_FEATURES, offered & virtio::block::FEATURE_FLUSH);
+            write(mmio::GUEST_FEATURES, offered & (virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_DISCARD));
 
             write(mmio::GUEST_PAGE_SIZE, taaj::page_size() as u32);
             write(mmio::QUEUE_SELECT, 0);
@@ -318,6 +327,8 @@ impl Disk {
             status(legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
 
             let sectors = u64::from(read(mmio::CONFIG)) | u64::from(read(mmio::CONFIG + 4)) << 32;
+            let word = |n: u32| read(mmio::CONFIG + virtio::block::DISCARD_CONFIG + 4 * n);
+            let discard = (offered & virtio::block::FEATURE_DISCARD != 0).then(|| virtio::block::discard_limits(word(0), word(1), word(2))).flatten();
             Ok(Disk {
                 transport: Transport::Memory(registers),
                 queue,
@@ -328,6 +339,7 @@ impl Disk {
                 read_only: offered & virtio::block::FEATURE_READ_ONLY != 0,
                 cache: offered & virtio::block::FEATURE_FLUSH != 0,
                 translated: false,
+                discard,
                 modern: false,
                 depth: 1,
                 heads: [None; DEPTH_MAX],
@@ -369,7 +381,7 @@ impl Disk {
         // zeroed, so that it never sees an old ring.
         // SAFETY: the DMA memory, mapped here, QUEUE_AREA bytes and more.
         unsafe { memory.write_bytes(0, QUEUE_AREA) };
-        let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY) | virtio::modern::FEATURE_ACCESS_PLATFORM;
+        let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY | virtio::block::FEATURE_DISCARD) | virtio::modern::FEATURE_ACCESS_PLATFORM;
         let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: interrupt.map(|_| 0) };
         let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
         let accepted = modern::start(&mut modern::Pci(common), wanted, &[queue], &mut given)?;
@@ -385,6 +397,10 @@ impl Disk {
         // sees the same rings, zeroed, at the addresses it was given.
         let queue = unsafe { Queue::modern(memory, given[0].layout) };
         let sectors = u64::from(config.read32(0)) | u64::from(config.read32(4)) << 32;
+        let base = virtio::block::DISCARD_CONFIG;
+        let discard = (accepted & u64::from(virtio::block::FEATURE_DISCARD) != 0)
+            .then(|| virtio::block::discard_limits(config.read32(base), config.read32(base + 4), config.read32(base + 8)))
+            .flatten();
         Ok(Disk {
             transport: Transport::Notify(notify),
             queue,
@@ -395,6 +411,7 @@ impl Disk {
             read_only: accepted & u64::from(virtio::block::FEATURE_READ_ONLY) != 0,
             cache: accepted & u64::from(virtio::block::FEATURE_FLUSH) != 0,
             translated: accepted & virtio::modern::FEATURE_ACCESS_PLATFORM != 0,
+            discard,
             modern: true,
             depth: 1,
             heads: [None; DEPTH_MAX],
@@ -510,6 +527,25 @@ impl Queued for Disk {
             return block::OK;
         }
         self.request(virtio::block::FLUSH, 0, None)
+    }
+
+    fn discard_limits(&self) -> Option<(u32, u32)> {
+        self.discard
+    }
+
+    /// A DISCARD request of one segment, in slot 0's data (nothing is in
+    /// flight: the service's promise).
+    fn discard(&mut self, first: u64, count: u32) -> u8 {
+        let segment = virtio::block::discard_segment(first, count, self.modern);
+        // SAFETY: slot 0's data, in the DMA memory, not the device's
+        // while nothing is in flight. Volatile: the device reads it.
+        unsafe {
+            for (n, &byte) in segment.iter().enumerate() {
+                self.memory.add(DATA + n).write_volatile(byte);
+            }
+        }
+        let data = Buffer { physical: self.physical + DATA as u64, length: segment.len() as u32, device_writes: false };
+        self.request(virtio::block::DISCARD, 0, Some(data))
     }
 }
 
@@ -778,5 +814,9 @@ fn main() -> i64 {
     // and would write a client's mapping's address as memory's.
     disk.direct = (disk.translated && taaj::device::coherent(handle)).then_some(handle);
 
+    // J117: said once, for the discard test (and anyone's log).
+    if let Some((granularity, most)) = disk.discard {
+        println!("[blk] takes discards: up to {most} sectors each, aligned to {granularity}");
+    }
     block_service::serve_queued(&mut disk, "blk", writers, readers)
 }

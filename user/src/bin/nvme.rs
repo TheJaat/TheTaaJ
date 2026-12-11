@@ -227,6 +227,17 @@ impl Queued for Nvme {
         }
     }
 
+    /// J117: where the controller takes Dataset Management - its blocks
+    /// are the granularity; one range names up to a u32 of them, more
+    /// than a request's count of sectors can.
+    fn discard_limits(&self) -> Option<(u32, u32)> {
+        self.disk.controller.dataset_management.then(|| (self.disk.per_block(), u32::MAX))
+    }
+
+    fn discard(&mut self, first: u64, count: u32) -> u8 {
+        status("discard", first, count, self.disk.discard(first, count))
+    }
+
     /// K8: a flush, then the controller told the power is going.
     fn shut_down(&mut self) -> u8 {
         match self.disk.shut_down() {
@@ -325,6 +336,11 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
             _ => "polled",
         }
     );
+    // J117: a line of its own, for the discard test - the line above
+    // is matched by other tests as it is.
+    if disk.controller.dataset_management {
+        println!("[nvme] takes discards: Dataset Management, in blocks of {} bytes", disk.namespace.block_size);
+    }
     // Queues the controller did not allow: their lines stay unused.
     let more_count = more_count.min(disk.queues() - 1);
     Ok(Nvme { disk, interrupt, more, more_count, done: [None; DEPTH_MAX], direct: None })

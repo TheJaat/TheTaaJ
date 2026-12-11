@@ -232,6 +232,32 @@ impl State {
                 assert!(!write && bytes == 0, "STANDBY IMMEDIATE moves no data");
                 None
             }
+            // J117: TRIM - each range of the blocks sent zeroed (as
+            // QEMU's are), each recorded.
+            ata::DATA_SET_MANAGEMENT => {
+                let word169 = u16::from_le_bytes([self.identify[338], self.identify[339]]);
+                assert!(word169 & 1 != 0, "TRIM sent to a disk that does not say it takes it");
+                assert_eq!(fis[3], ata::FEATURE_TRIM, "the feature is TRIM");
+                assert_eq!(fis[7] & ata::DEVICE_LBA, ata::DEVICE_LBA);
+                let blocks = u32::from(fis[12]) | u32::from(fis[13]) << 8;
+                assert!(write && blocks >= 1 && bytes == blocks as usize * SECTOR, "TRIM's ranges are written to the disk");
+                let ranges = self.at(buffer, bytes).to_vec();
+                let mut error = None;
+                for entry in ranges.chunks_exact(8) {
+                    let entry = u64::from_le_bytes(entry.try_into().unwrap());
+                    let (lba, length) = (entry & 0xFFFF_FFFF_FFFF, (entry >> 48) as u32);
+                    if length == 0 {
+                        continue;
+                    }
+                    if lba + u64::from(length) > (self.disk.len() / SECTOR) as u64 {
+                        error = Some(0x04);
+                        break;
+                    }
+                    self.disk[lba as usize * SECTOR..(lba as usize + length as usize) * SECTOR].fill(0);
+                    self.done.push((command, lba, length));
+                }
+                error
+            }
             ata::IDENTIFY => {
                 assert!(!write && bytes == SECTOR);
                 let identify = self.identify.clone();
@@ -1077,4 +1103,36 @@ fn one_prd_entry_says_only_even_runs_up_to_4_mib() {
     assert!(!prd_can_say(0x1001, 512), "an odd address");
     assert!(!prd_can_say(0x1000, 511), "an odd count");
     assert!(!prd_can_say(0x1000, 0), "nothing");
+}
+
+/// J117: a discard is DATA SET MANAGEMENT with TRIM, its sectors as
+/// ranges of at most 65535 in one block; a disk that does not say it
+/// takes TRIM is known as such.
+#[test]
+fn a_discard_is_a_trim_of_ranges() {
+    let block = trim_ranges(7, 70_000).unwrap();
+    let entry = |n: usize| u64::from_le_bytes(block[8 * n..8 * n + 8].try_into().unwrap());
+    assert_eq!((entry(0), entry(1), entry(2)), (7 | 65535 << 48, (7 + 65535) | (70_000 - 65535) << 48, 0));
+    assert!(trim_ranges(0, TRIM_SECTORS_MAX).is_some());
+    assert!(trim_ranges(0, TRIM_SECTORS_MAX + 1).is_none());
+    assert!(trim_ranges(1 << 48, 1).is_none());
+
+    let sim = machine(Some(0));
+    assert!(!start(&sim, true).unwrap().identity.trim);
+    let sim = machine(Some(0));
+    sim.0.borrow_mut().identify[338] = 1; // word 169 bit 0
+    let mut disk = start(&sim, true).unwrap();
+    assert!(disk.identity.trim);
+    let before = sim.0.borrow().disk.clone();
+    disk.discard(10, 20).unwrap();
+    let after = sim.0.borrow().disk.clone();
+    assert!(after[10 * SECTOR..30 * SECTOR].iter().all(|&b| b == 0));
+    assert_eq!(after[..10 * SECTOR], before[..10 * SECTOR]);
+    assert_eq!(after[30 * SECTOR..], before[30 * SECTOR..]);
+    // (The command itself is recorded after its ranges, as (6, 0, 0).)
+    assert!(sim.0.borrow().done.contains(&(ata::DATA_SET_MANAGEMENT, 10, 20)));
+    // Past the end: the disk's error, and the port goes on.
+    assert!(disk.discard(DISK_SECTORS - 1, 2).is_err());
+    disk.transfer(false, 0, 1).unwrap();
+    assert_eq!(data(&mut disk, SECTOR), &before[..SECTOR]);
 }

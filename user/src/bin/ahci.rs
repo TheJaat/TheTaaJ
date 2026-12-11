@@ -170,6 +170,16 @@ impl Queued for Sata {
         status(format_args!("flush"), self.disk.flush())
     }
 
+    /// J117: TRIM, where the disk says it takes it - any sector, one
+    /// block of ranges a request.
+    fn discard_limits(&self) -> Option<(u32, u32)> {
+        self.disk.identity.trim.then_some((1, ahci::TRIM_SECTORS_MAX))
+    }
+
+    fn discard(&mut self, first: u64, count: u32) -> u8 {
+        status(format_args!("discard of sector {first} (+{count})"), self.disk.discard(first, count))
+    }
+
     /// K8: a flush, then STANDBY IMMEDIATE.
     fn shut_down(&mut self) -> u8 {
         let answer = status(format_args!("shutting down"), self.disk.shut_down());
@@ -235,6 +245,10 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
             _ => "polled",
         }
     );
+    // J117: a line of its own, as nvme's.
+    if disk.identity.trim {
+        println!("[ahci] takes discards: TRIM, up to {} sectors each", ahci::TRIM_SECTORS_MAX);
+    }
     Ok(Sata { disk, interrupt, flight: [(false, 0, 0); DEPTH_MAX], direct: None })
 }
 
