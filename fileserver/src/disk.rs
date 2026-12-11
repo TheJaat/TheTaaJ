@@ -837,6 +837,102 @@ mod tests {
         assert!(commit_failed > 0, "no cut came at the commit");
     }
 
+    // ---- a big write in groups (cp-big-1) ---------------------------------------
+
+    /// A big file's pieces, as `write_through_memory` sends them: each a
+    /// request, WRITES_IN_FLIGHT of them waiting together, so served in
+    /// one group with the store holding (the request loop's J71 groups).
+    /// Smaller pieces than its megabytes, the same shape: several blocks
+    /// and a part of one each.
+    const PIECE: usize = 3 * BLOCK_SIZE + 100;
+    const PIECES: usize = 16;
+    const IN_FLIGHT: usize = 8;
+
+    fn piece_bytes() -> Vec<u8> {
+        (0..PIECE * PIECES).map(|i| (i * 7 + i / BLOCK_SIZE) as u8).collect()
+    }
+
+    /// The pieces written in groups of IN_FLIGHT, each group committed
+    /// once; how many groups were committed before something failed.
+    fn write_in_groups(s: &mut DiskStore<MemDevice>, data: &[u8]) -> usize {
+        for (group, pieces) in data.chunks(PIECE * IN_FLIGHT).enumerate() {
+            s.hold();
+            for (n, piece) in pieces.chunks(PIECE).enumerate() {
+                let offset = (group * IN_FLIGHT + n) * PIECE;
+                if s.write("copy", offset as u64, piece).is_err() {
+                    return group;
+                }
+            }
+            if s.commit_held().is_err() {
+                return group;
+            }
+        }
+        data.len().div_ceil(PIECE * IN_FLIGHT)
+    }
+
+    #[test]
+    fn a_big_write_sent_in_groups_is_a_commit_a_group_and_the_same_bytes() {
+        let data = piece_bytes();
+        // One at a time, as before: a commit a piece.
+        let mut s = fresh();
+        s.write("copy", 0, &[]).unwrap();
+        let before = s.stamp("copy").unwrap();
+        for (n, piece) in data.chunks(PIECE).enumerate() {
+            s.write("copy", (n * PIECE) as u64, piece).unwrap();
+        }
+        assert_eq!(s.stamp("copy").unwrap() - before, PIECES as u64);
+        // In groups: a commit a group.
+        let mut s = fresh();
+        s.write("copy", 0, &[]).unwrap();
+        let before = s.stamp("copy").unwrap();
+        assert_eq!(write_in_groups(&mut s, &data), PIECES / IN_FLIGHT);
+        assert_eq!(s.stamp("copy").unwrap() - before, (PIECES / IN_FLIGHT) as u64);
+        let mut s = remount(s);
+        assert_eq!(contents(&mut s, "copy"), data, "byte for byte");
+    }
+
+    #[test]
+    fn a_power_cut_in_a_big_grouped_write_leaves_a_group_boundary() {
+        // The old file, shorter, then the new bytes over it in groups;
+        // the power cut after every possible number of writes. What the
+        // disk holds is the old file or the file after a whole group -
+        // what had been answered - never part of a group, or a block
+        // half one and half the other.
+        let data = piece_bytes();
+        let old: Vec<u8> = vec![0xee; BLOCK_SIZE + 10];
+        let mut base = fresh();
+        base.write("copy", 0, &old).unwrap();
+        let base = base.into_device();
+        let after = |groups: usize| {
+            let mut file = old.clone();
+            let end = (groups * IN_FLIGHT * PIECE).min(data.len());
+            if file.len() < end {
+                file.resize(end, 0);
+            }
+            file[..end].copy_from_slice(&data[..end]);
+            file
+        };
+        let mut seen = [false; PIECES / IN_FLIGHT + 1];
+        for allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(allowed) };
+            let mut s = DiskStore::mount(device).unwrap();
+            let committed = write_in_groups(&mut s, &data);
+            let mut device = s.into_device();
+            device.writes_left = None;
+            let mut s = DiskStore::mount(device).expect("always mountable");
+            let file = contents(&mut s, "copy");
+            let groups = (0..=PIECES / IN_FLIGHT).find(|&g| file == after(g));
+            let Some(groups) = groups else { panic!("after {allowed} writes: not the old file nor a group's end") };
+            assert!(groups >= committed, "after {allowed} writes: a committed group lost");
+            seen[groups] = true;
+            if committed == PIECES / IN_FLIGHT {
+                assert_eq!(file, data);
+                break;
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "a cut came before, between and after the groups: {seen:?}");
+    }
+
     // ---- WRITE_WHOLE (write-whole-1) ------------------------------------------
 
     #[test]
