@@ -150,6 +150,8 @@ Everything not named here merged by itself, the rows included: `docs/who-does-wh
 
   `rv-iommu-2` carries `iommu-2` to `-4`, so the same work falls to whichever of the three stacks comes second. It wants host tests: `ahci`'s `cargo test`, with a 4Kn disk through `begin_at`. **Proposal:** a small branch before the night, `ahci-4kn-iommu` on `ahci-4kn-1` with lines 5, 11 and 12 merged in and this port done and tested. Then the night's merges of the three stacks are mechanical. Until then, the runner should merge Track C's ahci stack and this lane's lines 11 and 12 on different nights, not one after the other.
 
+  **Done: `ahci-4kn-iommu`** (TheTaaJ 11f456e6, TheKernel 3a2e8fe; its journal has the details). `send_list` takes the HBA's addresses. `begin_at` takes only a transfer on a 4Kn disk's sector edges; the others go through the slot, whose read-modify-write stays, since `install`, the shell and FAT write single 512-byte sectors. A resend keeps the client's memory (`issued_at`). TRIM on a 4Kn disk names only whole disk sectors, in the disk's own numbers. B is resolved in it. With it merged, Track C's ahci stack and this lane's lines 5, 11 and 12 merge mechanically in any order after it, and the earlier advice (different nights) no longer applies.
+
   **The branch's place (corrected 2026-12-11).** `ahci-4kn-1` carries Track C's power stack (row above), so `ahci-4kn-iommu` does too. It takes `ahci-4kn-1`'s line in `devices.md` (29), after that plan's lines 1 to 28, and after this plan's lines 5, 11 and 12, which it contains. Merged earlier, it would bring the power stack in out of its order.
 
 ## What the merged whole was checked with
