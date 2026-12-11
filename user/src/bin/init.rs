@@ -159,12 +159,16 @@ enum HeldDriver<'a> {
     Service(&'a str),
     /// One of the installer's other disks (`start_target`'s arguments).
     Target { number: usize, name: &'a str, dma: Handle, requests: Handle },
+    /// A driver already running, started before power for a reason of
+    /// its own - the GPU's, whose screen the display needs (gpu-pin-2):
+    /// only its route is told, and the driver asks for its pin again.
+    RouteOnly(&'a str),
 }
 
 impl Held<'_> {
     fn name(&self) -> &str {
         match self.driver {
-            HeldDriver::Service(name) | HeldDriver::Target { name, .. } => name,
+            HeldDriver::Service(name) | HeldDriver::Target { name, .. } | HeldDriver::RouteOnly(name) => name,
         }
     }
 }
@@ -1065,6 +1069,7 @@ fn main() -> i64 {
     // A virtio GPU, where the firmware gave no screen (K123): its driver
     // makes one, and gives it here as the kernel would have.
     let mut gpu_flushes = 0;
+    let mut gpu_pin = None;
     // (Started once: an init started again takes back the screen it made,
     // K147.)
     let kept_gpu = if recovering { keeper.take("gpu") } else { None };
@@ -1076,6 +1081,9 @@ fn main() -> i64 {
         }
     } else if let (None, Some((info, [device, dma, _], _)), false) = (framebuffer, gpu_device, recovering) {
         if let Some((fb, memory, flushes)) = start_gpu(launcher, &info, device, dma) {
+            // Its pin, if it has no MSI-X: routed once power answers,
+            // with the services held below (K14, gpu-pin-2).
+            gpu_pin = taaj::device::wired_only_pin(device).map(|pin| (info, device, pin));
             framebuffer = Some(fb);
             fb_memory = memory;
             gpu_flushes = flushes;
@@ -1810,6 +1818,10 @@ fn main() -> i64 {
         Some((Device::Pci(info), [handle, ..], _)) => Some((info, handle)),
         _ => None,
     };
+    // The GPU's driver runs already: only its route to tell.
+    if let (Some((info, device, pin)), false) = (gpu_pin, recovering) {
+        routes.held.push_back(Held { driver: HeldDriver::RouteOnly("gpu"), info, device, pin, root: None });
+    }
     for (name, held) in [
         (disk_driver, pci_of(disk)),
         (card_driver, pci_of(card)),
@@ -1838,6 +1850,8 @@ fn main() -> i64 {
                 }
             }
             HeldDriver::Target { number, name, dma, requests } => start_target(launcher, number, name, &held.info, held.device, dma, requests),
+            // Running already: it asks for its pin itself.
+            HeldDriver::RouteOnly(_) => {}
         }
     };
     for service in services.iter_mut().filter(|s| !s.given_up) {
