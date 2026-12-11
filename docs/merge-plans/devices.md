@@ -31,8 +31,8 @@ The stacks were built one on another, and some of their lower branches moved aft
 | `usb-iso-1` (line 39), `debug-1` (line 40) | add USB class messages in `usb/src/class.rs`, a Track E file | Track E | Both took 10, which Track E's line 13 gives `SERIAL_OUT` (it uses 10 to 16). They become 17 and 18, and `usb-iso-1`'s kind `SPEAKER` (4, line 13's `SERIAL_FTDI`) 9: J. Track E's yes given (drivers.md U); done in `usb-numbers-1`, `usb-numbers-2` |
 | the K14 stack and `devpower-1` | device ops 8 and 9 | Track F | `desktop-6` (Track F) claimed op 8 (`DMA_PIECES`) first, in the mailbox. Ours move up: N |
 | `k14-prt-*`, `blk-pin-1`, `gpu-pin-*` | Track D's `rv-iommu-2` (TheKernel dcd2910): `pci::Gate` holds bus mastering back until the IOMMU is decided | Track D | No text conflict expected: our drivers turn bus mastering on in `claim_pci`, as before. Check `prt64-test` after both are in |
-| `k79-nic-msix-1` (line 46) | changes `user/src/bin/nic.rs` and `user/src/nic_service.rs` (`serve_lines`), the network lane's | TheJat-WSL | **Waits for their review and yes (mailbox 168).** If they say no, drop those two files and keep the e1000 part |
-| `keyd-hibernate-1`, `hibernate-key-1` (lines 19, 20) | add `keyring::Request::Hibernate`; `protocols/src/tests_keyring.rs` (TheJat-WSL's) lacks its arm | TheJat-WSL | `protocols`' host tests do not build until they add it (E0004, mailbox 161). The rest builds |
+| `k79-nic-msix-1` (line 46) | changes `user/src/bin/nic.rs` and `user/src/nic_service.rs` (`serve_lines`), the network lane's | TheJat-WSL | **Accepted as they are** (mailbox 30: `serve_lines` read, the one-vector fallback right) |
+| `keyd-hibernate-1`, `hibernate-key-1` (lines 19, 20) | add `keyring::Request::Hibernate`; `protocols/src/tests_keyring.rs` (TheJat-WSL's) lacks its arm | TheJat-WSL | **Done:** with their yes (mailbox 30), the arm and a round-trip case are on `keyd-hibernate-1` (df543f166), merged into `hibernate-key-1` (ded2971ab). protocols' tests: 41 pass |
 | the power stack's `idl/power.idl`, `idl/abi.lock`, `protocols/src/power.rs` | the protocol files | TheJat-WSL | Their yes for the power protocol is recorded (`power-events-1`, mailboxes 16 and 80). K14's `Route` renumbered (B) changes one line in `power.idl` and one in `abi.lock`: ask again |
 
 ## The order
@@ -59,8 +59,9 @@ Each line is one merge in the night runner's order. A branch whose base is in th
 | 16 | `pss-1` (fa501aac7) | `idle-states-1` | K157: `_PSS` read | rows |
 | 17 | `cpu-notify-1` (12582f043) | `pss-1` | K157: the firmware's Notify on the CPUs | rows |
 | 18 | `pss-2` (e4dc38654) | `cpu-notify-1` | K157: PERF_STATES (81) | rows |
-| 19 | `keyd-hibernate-1` (82766350e) | `pss-2` | the keyring's hibernate key | rows (protocols' tests: TheJat-WSL, above) |
-| 20 | `hibernate-key-1` (642ae4953) | `keyd-hibernate-1` | the lid's hibernate sealed with that key | rows |
+| 18a | `devices-ops-renumber-power` (663ebbcd5) | `pss-2` | device op `POWER` 9 (N) | rows |
+| 19 | `keyd-hibernate-1` (df543f166) | `pss-2` | the keyring's hibernate key; `tests_keyring.rs`'s `Hibernate` arm (TheJat-WSL's yes, mailbox 30) | rows |
+| 20 | `hibernate-key-1` (ded2971ab) | `keyd-hibernate-1` | the lid's hibernate sealed with that key | rows |
 | 21 | `power-usb-1` (473645846) | `pss-2` | power's USB policy to the bus | TheTaaJ: `user/src/bin/power.rs` (P) |
 | 22 | `ahci-ports-1` (e8de5d92b) | `lid-setting-1` (an older `cst-1`) | K9: a disk per port, step 1 | rows |
 | 23 | `ahci-ports-2` (9c4463f73) | `ahci-ports-1` | K9: step 2 | rows |
@@ -70,23 +71,29 @@ Each line is one merge in the night runner's order. A branch whose base is in th
 | 27 | `dmi-quirks-1` (2d15f52d7) | `ahci-alpm-1`, `sysinfo-1`, `boot-5` | K83: SMBIOS quirks for nvme and ahci | kernel: `abi/src/lib.rs` (A); rows |
 | 28 | `ahci-ncq-log-1` (1bdf5b8b5) | `dmi-quirks-1` | K9: NCQ's error log | rows |
 | 29 | `ahci-4kn-1` (21c3663ba), **or Track E's `ahci-4kn-iommu` in its place** | `ahci-ncq-log-1` | K9: 4Kn disks | rows here; against Track E's lines, `drivers.md` S |
+| 29a | `ahci-4kn-iommu-resend` (951d2bb38), with `ahci-4kn-iommu` | `ahci-4kn-iommu` | a host test: a queued `begin_at` resent at the client's memory | rows |
 | 30 | `k14-prt-1` (2f61bddbb) | `ec-1` | K14: `_PRT` read, the kernel's ROUTE | kernel: `abi/src/lib.rs`, `kernel64/src/device.rs`, `kernel64/src/arch/mod.rs` (B); TheTaaJ: `idl/power.idl`, `idl/abi.lock`, `protocols/...power`, `user/src/bin/power.rs` (C) |
 | 31 | `k14-prt-2` (7a2c0e4bf) | `k14-prt-1` | K14: init asks power | TheTaaJ: `user/src/bin/init.rs`, `user/src/device.rs` (D) |
 | 32 | `k14-prt-3` (cae87e074) | `k14-prt-2` | K14: through bridges (PIN_AT_ROOT) | kernel: `abi/src/lib.rs`, `device.rs` (N); TheTaaJ: `init.rs` (E) |
 | 33 | `blk-pin-1` (86888d169) | `k14-prt-3` | K14: a modern virtio-blk on its pin | rows |
 | 34 | `gpu-pin-1` (a8a7478f4) | `blk-pin-1` | K14: the GPU ready for its pin | rows |
 | 35 | `gpu-pin-2` (d65b28963) | `gpu-pin-1` | K14: the GPU's pin routed after it starts | TheTaaJ: `devices/src/lib.rs`, `init.rs` (F) |
+| 35a | `devices-ops-renumber` (93c31196c) | `gpu-pin-2` | device ops `ROUTE` 10, `PIN_AT_ROOT` 11 (N) | rows |
+| 35b | `k14-route-first` (d29d19e39) | `devices-ops-renumber` | init takes route answers first (D) | rows |
+| 35c | `k14-power-route-12` (d4e356fb2) | `k14-route-first` | power's `Route` 12 (B, C; TheJat-WSL's yes, mailbox 30) | rows |
 | 36 | `idle-stats-1` (62de265a5) | `idle-loop-1` (Track A) | K157: idle states counted, in `top` | kernel: `kernel64/src/main.rs` (G); TheTaaJ: `devices/src/lib.rs` (keep both modules) |
 | 37 | `sysinfo-power` (3d9c3205a) | `boot-5` (Track A) | the machine's power in `sysinfo` | kernel: `abi/src/lib.rs`, `ipc.rs` (H) |
 | 38 | `vsound-2` (0f0c9144c) | `vsound-1`, `sound-8` to `sound-2`, `virtio-used-1` | the sound stack (K237 to K242), virtio-sound | kernel: `scripts/audio-test.sh` (I); TheTaaJ: `Makefile`, `user/src/bin/audio.rs`, `init.rs` (I) |
 | 39 | `usb-iso-1` (6db0e2d1a) | `sound-3` | USB audio's isochronous transfers | none (its USB message number: J) |
+| 39a | `usb-numbers-1` (963e8009d) | `usb-iso-1` | USB `ISO` 17, `SPEAKER` 9 (J) | rows |
 | 40 | `watchdog-1` (88ef56e8e) | `debug-1` | K222, K223: the kernel's dump and watchdog | kernel: `abi/src/lib.rs`, `syscall.rs`, `lib.rs`, `arch/mod.rs`, `arch/x86_64/mod.rs` (keep both lists); TheTaaJ: `usb/src/class.rs`, `user/src/bin/usbhid.rs`, `user/src/lib.rs` (J) |
+| 40a | `usb-numbers-2` (c6059457b) | `watchdog-1` | USB `DUMP` 18 (J) | rows |
 | 41 | `i219-1` (f8147b03b) | main | K5: Intel's I219 | rows (with line 46: N's `msix_mask`) |
 | 42 | `rtl8168-1` (de430ee2d) | main | K6: Realtek's RTL8111/8168 | kernel: `programs.rs` (keep both); TheTaaJ: `devices/src/lib.rs` (keep both), `init.rs` (K) |
 | 43 | `security-1` (8c04bd404) | main | a journal only | none |
 | 44 | `k79-a64-spread-1` (9618305e9) | main | K79: AArch64's interrupts spread | rows |
 | 45 | `k79-a64-its-1` (97247f859) | `k79-a64-spread-1` | K79: the GIC's ITS, a collection per CPU | rows |
-| 46 | `k79-nic-msix-1` (a75a69ae8) | main | K79: the cards' rings on MSI-X entries | TheTaaJ: `user/src/bin/e1000.rs` (L). **After TheJat-WSL's yes** |
+| 46 | `k79-nic-msix-1` (a75a69ae8) | main | K79: the cards' rings on MSI-X entries | TheTaaJ: `user/src/bin/e1000.rs` (L). Its `nic.rs` and `nic_service.rs` changes accepted by TheJat-WSL (mailbox 30) |
 | 47 | `k82-hunt-1` (800980b04) | `k82-kill-2`, `k22-a64-tx-1` | K22: AArch64's PL011 by interrupt; K82: kill tests | kernel: `arch/mod.rs` (M) |
 
 **Why `vsound-2` and `k82-hunt-1`, and not their stacks one by one.** In the first trial each lower branch stopped on the same conflict. The sound chain stopped in `audio-test.sh` against `devpower-1`, and `k22-a64-tx-1` stopped in `arch/mod.rs` against the K14 stack. The top brings the lower branches in. Resolving the conflict once there is the same work, and the lower branches add nothing more.
@@ -105,6 +112,7 @@ Everything not named here merged by itself, or was rows only.
   - **Power protocol messages:** `abi::power::ROUTE` (init to power) was 4, which `HIBERNATE` (power to init) already uses. It becomes **12**, after `HOLD` 10 and `READY` 11.
   - **`kernel64/src/arch/mod.rs`:** the x86 `pub use` line keeps `hibernate, suspend` and adds `wire_pci`.
 - **C. `k14-prt-1`'s TheTaaJ side.**
+  - **Done before the night:** `k14-power-route-12` (line 35c; TheJat-WSL's yes, mailbox 30) sets power's `Route` 12 in both files and `abi::power::ROUTE`, with a build-time check that they agree. At line 30 resolve as below, so 12 holds from there on.
   - **The protocol:** in `idl/power.idl`, `request Route 4` becomes `request Route 12`. In `idl/abi.lock`, the line becomes `power 2 Route 12 bus:u8 device:u8 pin:u8`. Then `make idl` writes `protocols/src/power.rs` and `protocols/include/taaj/power.h` again: take neither side of those two by hand.
   - **`user/src/bin/power.rs`, three hunks:**
     - `Firmware`'s fields: keep both (the power stack's, then `routing`).
@@ -190,7 +198,7 @@ The trial ended with all 47 lines merged and the resolutions above: 291 TheTaaJ 
 - **`user`:** `cargo check --release` for x86-64 and AArch64. Clean once B to N were done. The kernel's `include_bytes!` of the programs used copies of the last built ELF files, and empty files for the new ones.
 - **The crates' host tests:** `cargo check --tests` for `devices`, `virtio`, `ahci`, `nvme`, `usb`, `aml`, `e1000`, `rtl8168` and `hda` compile.
   - **Test-only warnings:** `ahci`, `nvme`, `usb` and `aml` warn (an unneeded `mut`, a field never read, an unused import). Not compared with main's.
-  - **`protocols`' tests do not compile:** `tests_keyring.rs` lacks the `Hibernate` arm. That is TheJat-WSL's file, waiting on mailbox 161.
+  - **`protocols`' tests:** they did not compile, because `tests_keyring.rs` lacked the `Hibernate` arm. Fixed on `keyd-hibernate-1` with TheJat-WSL's yes (mailbox 30): 41 pass.
 - **`tools/lanes-check.py`** on the merged TheTaaJ: passes.
 
 There was no build, image or boot: those are for the night.
@@ -229,7 +237,7 @@ From the journals, shortened; each journal has the exact lines to look for. Seve
 ## Not in this plan
 
 - **`usb-suspend-1`, `hub-suspend-1`:** they come in with Track E's line 13 (`drivers.md`).
-- **The keyring and network halves waiting for TheJat-WSL** (mailboxes 161 and 168): above, in the first table.
+- **The modern virtio nic on its pin** (TheJat-WSL asked for it, mailbox 30): `nic-pin-1`, in progress. It comes after `gpu-pin-1`; this plan gains its line when it is pushed.
 - **`lid-setting-2`:** superseded.
 
 ## How it was tried
