@@ -100,7 +100,8 @@ BYTES=$(seq -f 'a line of text that compresses well, number %g' 1 2000 | wc -c)
 file=$LOG.parted.img
 rm -f "$file"
 dd if=/dev/zero of="$file" bs=1M count=26 2>/dev/null
-printf 'label: dos\nstart=2048, size=%s, type=7\n' $(($(wc -c < "$VOLUME") / 512)) | sfdisk -q "$file" || fail "sfdisk could not make the partition table"
+SECTORS=$(($(wc -c < "$VOLUME") / 512))
+printf 'label: dos\nstart=2048, size=%s, type=7\n' $SECTORS | sfdisk -q "$file" || fail "sfdisk could not make the partition table"
 dd if="$VOLUME" of="$file" bs=512 seek=2048 conv=notrunc 2>/dev/null
 rm -f "$VOLUME"
 cp "$file" "$file.before"
@@ -138,7 +139,9 @@ said 'mkdir: /mnt/newdir: ' "mkdir was not refused"
 # ntfs-3g as TheTaaJ left it.
 cmp -s "$file" "$file.before" && fail "ntfs: nothing was written"
 VOLUME=$LOG.after.img
-dd if="$file" of="$VOLUME" bs=512 skip=2048 2>/dev/null
+# Exactly the partition: NTFS keeps a copy of its boot sector in its
+# last sector, where ntfsfix looks for it.
+dd if="$file" of="$VOLUME" bs=512 skip=2048 count=$SECTORS 2>/dev/null
 ntfsfix -n "$VOLUME" > "$LOG.ntfsfix" 2>&1 || { cat "$LOG.ntfsfix"; fail "ntfs: ntfsfix -n finds the volume damaged"; }
 mkdir -p "$M"
 ntfs-3g -o ro "$VOLUME" "$M" || fail "ntfs: ntfs-3g cannot mount the volume TheTaaJ wrote"

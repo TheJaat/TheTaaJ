@@ -79,6 +79,7 @@ The disks and sticks people carry from Windows are NTFS. ntfs-1 let TheTaaJ read
 5. **Stamps went backwards without a clock.** NtfsStore's first stamp for a changed file was 1, below the one its time on the volume gave it, so a change looked older. Fix: a new stamp is past the file's old one too.
 6. **The boot's `write /mnt/made.txt` said "no such file"**, though every host test made files (mnt64-test's first run). The client's `write` sends TRUNCATE before it writes, and the Store contract is that TRUNCATE makes a file that is not there. NtfsStore's `truncate` looked the file up and stopped at NotFound. Fix: `truncate` makes it, as `write` does. Proof: the store test cuts a file that is not there, and the second boot.
 7. **WRITE answered the bytes written, not the file's size after**, which is what the contract and every other store answer. Found while reading the contract for Bug 6. Fix, with the store test asking for 20 after writing 5 bytes over a file of 20.
+8. **In the boot test, ntfsfix said "the alternate boot sector... BAD"** (mnt64-test's second run, every check in the machine passed). The test took the volume out of the disk from its first sector to the disk's end, a megabyte past the volume, and ntfsfix looks for NTFS's copy of its boot sector in the image's last sector. Fix: exactly the partition's sectors. The disk of that run, taken out so, passed ntfsfix -n and read right in ntfs-3g.
 
 ## How I checked it
 
