@@ -89,6 +89,17 @@ request Info6 14
 request Restart 15
     handle answer
 
+# The addresses /etc/hosts gives `name` (hosts-1), as the service reads it: for programs given the network and not the files. Answered HostsFound (none if the file does not name it), or Status.
+request Hosts 16
+    name: bytes
+    handle answer
+
+# The name /etc/hosts gives `address` (dns6-1), an IPv4 one as ::ffff:a.b.c.d: the first name on the first line with it. Answered HostsNamed (no name if none), or Status.
+request HostsName 17
+    address_first: u64
+    address_last: u64
+    handle answer
+
 # What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
 reply Status
     status: u8
@@ -141,6 +152,16 @@ reply Described6
     dns_first: u64
     dns_last: u64
     addresses: bytes
+
+# Hosts's answer: each address 16 bytes, an IPv4 one as ::ffff:a.b.c.d; HOSTS_ADDRESSES_MAX at most.
+reply HostsFound
+    status: u8
+    addresses: bytes
+
+# HostsName's answer: the name, as text; empty if the file has none for the address.
+reply HostsNamed
+    status: u8
+    name: bytes
 
 # On an IPv6 socket's channel, both ways: one datagram, as Datagram.
 reply Datagram6
@@ -221,3 +242,21 @@ reply StreamEnd
 reply StreamFailed
     what: u8
     status: u8
+
+# On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. `what` is always 4 (STREAM_RINGS).
+reply StreamRings
+    what: u8
+    handle memory
+
+# On a connection's channel, from the program, its first (K210): 1 if it took the rings, 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS).
+reply StreamRingsTaken
+    what: u8
+    taken: u8
+
+# On a connection's channel, both ways (K210): records in the ring the receiver reads. `what` is always 5 (STREAM_READY).
+reply StreamReady
+    what: u8
+
+# On a connection's channel, both ways (K210): room in the ring the receiver writes. `what` is always 6 (STREAM_ROOM).
+reply StreamRoom
+    what: u8

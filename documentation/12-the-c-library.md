@@ -1942,7 +1942,7 @@ A receptionist watching several phone lines at once, picking up whichever rings 
 
 TheTaaJ's kernel knows channels, not descriptors. A pipe's bytes are half in libc (bytes already received from a message, not yet read) and half in the kernel (messages not yet received). Only libc holds both halves, so `poll` is in libc. It asks each descriptor whether it is ready, and if none is, it waits on the channels behind those that could become ready, then asks again:
 
-`libc/src/poll.rs:65-99`
+`libc/src/poll.rs:66-100`
 ```rust
 fn now(fd: c_int) -> Now {
     let readable = |(bytes, ended): (bool, bool)| {

@@ -219,3 +219,11 @@ files 1 Attrs 26 name:text8 number:u64 data:bytes &answer
 files 1 AttrRead 27 name:text8 number:u64 data:bytes &answer
 files 1 AttrWrite 28 name:text8 number:u64 data:bytes &answer
 files 1 AttrRemove 29 name:text8 number:u64 data:bytes &answer
+net 1 StreamRings reply what:u8 &memory
+net 1 StreamRingsTaken reply what:u8 taken:u8
+net 1 StreamReady reply what:u8
+net 1 StreamRoom reply what:u8
+net 1 Hosts 16 name:bytes &answer
+net 1 HostsFound reply status:u8 addresses:bytes
+net 1 HostsName 17 address_first:u64 address_last:u64 &answer
+net 1 HostsNamed reply status:u8 name:bytes

@@ -23,6 +23,8 @@ pub const OP_TCP_CONNECT6: u8 = 12;
 pub const OP_TCP_LISTEN6: u8 = 13;
 pub const OP_INFO6: u8 = 14;
 pub const OP_RESTART: u8 = 15;
+pub const OP_HOSTS: u8 = 16;
+pub const OP_HOSTS_NAME: u8 = 17;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -537,6 +539,71 @@ impl Restart {
     }
 }
 
+/// The addresses /etc/hosts gives `name` (hosts-1), as the service reads it: for programs given the network and not the files. Answered HostsFound (none if the file does not name it), or Status.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hosts<'a> {
+    pub name: &'a [u8],
+}
+
+impl<'a> Hosts<'a> {
+    pub const OP: u8 = 16;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Hosts { name })
+    }
+}
+
+/// The name /etc/hosts gives `address` (dns6-1), an IPv4 one as ::ffff:a.b.c.d: the first name on the first line with it. Answered HostsNamed (no name if none), or Status.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostsName {
+    pub address_first: u64,
+    pub address_last: u64,
+}
+
+impl HostsName {
+    pub const OP: u8 = 17;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u64(out, &mut at, self.address_first)?;
+        put_u64(out, &mut at, self.address_last)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let address_first = get_u64(message, &mut at)?;
+        let address_last = get_u64(message, &mut at)?;
+        (at == message.len()).then_some(HostsName { address_first, address_last })
+    }
+}
+
 /// What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
@@ -753,6 +820,60 @@ impl<'a> Described6<'a> {
         let dns_last = get_u64(message, &mut at)?;
         let addresses = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Described6 { status, router_first, router_last, dns_first, dns_last, addresses })
+    }
+}
+
+/// Hosts's answer: each address 16 bytes, an IPv4 one as ::ffff:a.b.c.d; HOSTS_ADDRESSES_MAX at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostsFound<'a> {
+    pub status: u8,
+    pub addresses: &'a [u8],
+}
+
+impl<'a> HostsFound<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_bytes(out, &mut at, self.addresses)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let addresses = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(HostsFound { status, addresses })
+    }
+}
+
+/// HostsName's answer: the name, as text; empty if the file has none for the address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostsNamed<'a> {
+    pub status: u8,
+    pub name: &'a [u8],
+}
+
+impl<'a> HostsNamed<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_bytes(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let name = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(HostsNamed { status, name })
     }
 }
 
@@ -1150,6 +1271,107 @@ impl StreamFailed {
     }
 }
 
+/// On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. `what` is always 4 (STREAM_RINGS).
+///
+/// Its handles, in order: memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRings {
+    pub what: u8,
+}
+
+impl StreamRings {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.what)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let what = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(StreamRings { what })
+    }
+}
+
+/// On a connection's channel, from the program, its first (K210): 1 if it took the rings, 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRingsTaken {
+    pub what: u8,
+    pub taken: u8,
+}
+
+impl StreamRingsTaken {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.what)?;
+        put_u8(out, &mut at, self.taken)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let what = get_u8(message, &mut at)?;
+        let taken = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(StreamRingsTaken { what, taken })
+    }
+}
+
+/// On a connection's channel, both ways (K210): records in the ring the receiver reads. `what` is always 5 (STREAM_READY).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamReady {
+    pub what: u8,
+}
+
+impl StreamReady {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.what)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let what = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(StreamReady { what })
+    }
+}
+
+/// On a connection's channel, both ways (K210): room in the ring the receiver writes. `what` is always 6 (STREAM_ROOM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRoom {
+    pub what: u8,
+}
+
+impl StreamRoom {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.what)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let what = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(StreamRoom { what })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -1169,6 +1391,8 @@ pub enum Request<'a> {
     TcpListen6(TcpListen6),
     Info6(Info6),
     Restart(Restart),
+    Hosts(Hosts<'a>),
+    HostsName(HostsName),
 }
 
 impl<'a> Request<'a> {
@@ -1191,6 +1415,8 @@ impl<'a> Request<'a> {
             TcpListen6::OP => TcpListen6::decode(message).map(Request::TcpListen6),
             Info6::OP => Info6::decode(message).map(Request::Info6),
             Restart::OP => Restart::decode(message).map(Request::Restart),
+            Hosts::OP => Hosts::decode(message).map(Request::Hosts),
+            HostsName::OP => HostsName::decode(message).map(Request::HostsName),
             _ => None,
         }
     }
@@ -1282,6 +1508,15 @@ mod written_tests {
         assert_eq!(Restart::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Restart(sent)));
         assert_eq!(Restart::decode(&out[..n + 1]), None);
+        let sent = Hosts { name: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Hosts::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Hosts(sent)));
+        let sent = HostsName { address_first: 0x1234_5678_9abc_def0, address_last: 0x1234_5678_9abc_def0 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(HostsName::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::HostsName(sent)));
+        assert_eq!(HostsName::decode(&out[..n + 1]), None);
         let sent = Status { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Status::decode(&out[..n]), Some(sent));
@@ -1301,6 +1536,12 @@ mod written_tests {
         let sent = Described6 { status: 7, router_first: 0x1234_5678_9abc_def0, router_last: 0x1234_5678_9abc_def0, dns_first: 0x1234_5678_9abc_def0, dns_last: 0x1234_5678_9abc_def0, addresses: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Described6::decode(&out[..n]), Some(sent));
+        let sent = HostsFound { status: 7, addresses: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(HostsFound::decode(&out[..n]), Some(sent));
+        let sent = HostsNamed { status: 7, name: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(HostsNamed::decode(&out[..n]), Some(sent));
         let sent = Datagram6 { address_first: 0x1234_5678_9abc_def0, address_last: 0x1234_5678_9abc_def0, port: 0x1234, data: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Datagram6::decode(&out[..n]), Some(sent));
@@ -1349,5 +1590,21 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(StreamFailed::decode(&out[..n]), Some(sent));
         assert_eq!(StreamFailed::decode(&out[..n + 1]), None);
+        let sent = StreamRings { what: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamRings::decode(&out[..n]), Some(sent));
+        assert_eq!(StreamRings::decode(&out[..n + 1]), None);
+        let sent = StreamRingsTaken { what: 7, taken: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamRingsTaken::decode(&out[..n]), Some(sent));
+        assert_eq!(StreamRingsTaken::decode(&out[..n + 1]), None);
+        let sent = StreamReady { what: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamReady::decode(&out[..n]), Some(sent));
+        assert_eq!(StreamReady::decode(&out[..n + 1]), None);
+        let sent = StreamRoom { what: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamRoom::decode(&out[..n]), Some(sent));
+        assert_eq!(StreamRoom::decode(&out[..n + 1]), None);
     }
 }

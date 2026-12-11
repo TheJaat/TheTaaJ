@@ -34,17 +34,40 @@ impl NetError {
     }
 }
 
-/// Why a name has no address (`Net::resolve`, K31).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why a name has no address (`Net::resolve`, K31). In the order of how
+/// much each says: of two lookups' failures, the first in it is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Lookup {
     /// The name server says there is no such name (or it is not a name).
     NoSuchName,
-    /// The name has no IPv4 address.
+    /// The name has no address of the family asked for (or the address
+    /// no name).
     NoAddress,
     /// No answer came.
     NoAnswer,
     /// The server failed, or the network service could not be asked.
     Failed,
+}
+
+/// Which addresses a lookup wants (`Net::resolve_family`, dns6-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    V4,
+    V6,
+    Both,
+}
+
+/// All of `out` from `stream` by tick `deadline`: NoAnswer if it ends or
+/// the time runs out first.
+fn read_exactly(stream: &mut TcpStream, out: &mut [u8], deadline: u64) -> Result<(), Lookup> {
+    let mut got = 0;
+    while got < out.len() {
+        match stream.read_until(&mut out[got..], deadline) {
+            Ok(Some(0)) | Ok(None) | Err(_) => return Err(Lookup::NoAnswer),
+            Ok(Some(count)) => got += count,
+        }
+    }
+    Ok(())
 }
 
 /// A ping's answer.
@@ -61,13 +84,99 @@ pub struct Net {
     requests: Handle,
 }
 
-const REPLY_MAX: usize = 1 + max(max(Info::SIZE, FILTER_MAX), INFO6_MAX);
+const REPLY_MAX: usize = 1 + max(max(max(Info::SIZE, FILTER_MAX), INFO6_MAX), max(net::HOSTS_ADDRESSES_MAX * 16, ::net::dns::NAME_MAX + 2));
 const INFO6_MAX: usize = 32 + net::INFO6_ADDRESSES_MAX * net::INFO6_ADDRESS;
 
 const fn max(a: usize, b: usize) -> usize {
     if a > b { a } else { b }
 }
 const FILTER_MAX: usize = net::FILTER_RULES_MAX * net::FilterRule::SIZE;
+
+/// `/etc/hosts`, read through a file service and kept: at each lookup
+/// one STAT, and the file read again only if its change stamp or size
+/// moved. The network service keeps one (for programs given the network
+/// and not the files); a program with no network service, its own.
+pub struct HostsFile {
+    files: Option<crate::files::Files>,
+    stamp: u64,
+    size: u64,
+    text: Option<alloc::string::String>,
+}
+
+impl HostsFile {
+    pub fn new(files: Option<crate::files::Files>) -> HostsFile {
+        HostsFile { files, stamp: 0, size: 0, text: None }
+    }
+
+    /// What the file gives `name`, as it is now: empty if it does not
+    /// name it, or there is no file (`localhost` is not added here).
+    pub fn lookup(&mut self, name: &str) -> alloc::vec::Vec<Ip> {
+        self.text().map(|text| ::net::hosts::lookup(text, name)).unwrap_or_default()
+    }
+
+    /// The name the file gives `address`, as it is now (dns6-1): the
+    /// first name on the first line with it.
+    pub fn name_of(&mut self, address: Ip) -> Option<alloc::string::String> {
+        self.text().and_then(|text| ::net::hosts::name_of(text, address)).map(alloc::string::String::from)
+    }
+
+    /// The file's text as it is now: looked at (one STAT), and read again
+    /// if it changed. None if there is no file.
+    fn text(&mut self) -> Option<&str> {
+        let now = self.files.as_ref().and_then(|files| files.stat_stamped(::net::hosts::PATH).ok());
+        match now {
+            Some((crate::files::Kind::File, size, stamp)) => {
+                if self.text.is_none() || (stamp, size) != (self.stamp, self.size) {
+                    let mut bytes = alloc::vec::Vec::new();
+                    let read = self.files.as_ref().map(|files| files.read(::net::hosts::PATH, |piece| bytes.extend_from_slice(piece)));
+                    self.text = matches!(read, Some(Ok(_))).then(|| alloc::string::String::from_utf8_lossy(&bytes).into_owned());
+                    (self.stamp, self.size) = (stamp, size);
+                }
+            }
+            // Gone, or never there: forgotten.
+            _ => self.text = None,
+        }
+        self.text.as_deref()
+    }
+}
+
+const _: () = assert!(net::HOSTS_ADDRESSES_MAX == ::net::hosts::ANSWER_MAX);
+
+/// This program's own `/etc/hosts`, through its file service if it was
+/// given one.
+static HOSTS: crate::sync::Mutex<Option<HostsFile>> = crate::sync::Mutex::new(None);
+
+fn hosts_here(name: &str) -> alloc::vec::Vec<Ip> {
+    let mut held = HOSTS.lock();
+    held.get_or_insert_with(|| HostsFile::new(crate::file_service())).lookup(name)
+}
+
+fn name_here(address: Ip) -> Option<alloc::string::String> {
+    let mut held = HOSTS.lock();
+    held.get_or_insert_with(|| HostsFile::new(crate::file_service())).name_of(address)
+}
+
+/// What this machine knows of `name` without asking a name server
+/// (`::net::hosts`, hosts-1): `/etc/hosts`'s addresses for it, in the
+/// file's order - asked of the network service if there is one
+/// (`Net::known`), else read here - or, if the file does not name it,
+/// both loopbacks for `localhost`. Empty: not known here.
+/// `address`'s name (dns6-1): `Net::name_of` with the network service
+/// if there is one; else `/etc/hosts`'s, read here, or `localhost` for a
+/// loopback address.
+pub fn address_name(address: Ip) -> Result<alloc::string::String, Lookup> {
+    match Net::find() {
+        Some(net) => net.name_of(address, None),
+        None => ::net::hosts::name_or_localhost(name_here(address), address).ok_or(Lookup::NoAddress),
+    }
+}
+
+pub fn hosts(name: &str) -> alloc::vec::Vec<Ip> {
+    match Net::find() {
+        Some(net) => net.known(name),
+        None => ::net::hosts::or_localhost(hosts_here(name), name),
+    }
+}
 
 impl Net {
     pub fn new(requests: Handle) -> Net {
@@ -272,27 +381,147 @@ impl Net {
         }
     }
 
-    /// `name`'s IPv4 addresses (K31): an address written as one is
-    /// itself, "localhost" is 127.0.0.1, and anything else is asked of a
-    /// name server - `server` if given, else the one DHCP named (K30),
-    /// else QEMU's (10.0.2.3) - over UDP, twice at most, two seconds
-    /// each.
-    pub fn resolve(&self, name: &str, server: Option<(Ipv4, u16)>) -> Result<alloc::vec::Vec<Ipv4>, Lookup> {
-        use ::net::dns;
-        if let Some(address) = Ipv4::parse(name) {
-            return Ok(alloc::vec![address]);
-        }
-        if name.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
-            return Ok(alloc::vec![Ipv4([127, 0, 0, 1])]);
-        }
-        let (to, port) = match server {
-            Some(server) => server,
-            None => {
-                let named = self.info().map_or(Ipv4::NONE, |info| Ipv4(info.dns));
-                (if named == Ipv4::NONE { Ipv4([10, 0, 2, 3]) } else { named }, dns::PORT)
+    /// What this machine knows of `name` without a name server (hosts-1):
+    /// the addresses `/etc/hosts` gives it - as the network service reads
+    /// the file, so that a program given the network and not the files
+    /// has it too; read here if the service does not answer HOSTS - or,
+    /// for `localhost` the file does not name, both loopbacks.
+    pub fn known(&self, name: &str) -> alloc::vec::Vec<Ip> {
+        let found = if name.is_empty() || name.len() > net::HOSTS_NAME_MAX {
+            alloc::vec::Vec::new()
+        } else {
+            let mut request = alloc::vec![net::HOSTS];
+            request.extend_from_slice(name.as_bytes());
+            let mut reply = [0u8; REPLY_MAX];
+            match self.call(&request, None, 0, &mut reply) {
+                Ok(length) => ::net::hosts::decode(&reply[1..1 + length]).unwrap_or_default(),
+                // A service from before HOSTS, or none answering.
+                Err(_) => hosts_here(name),
             }
         };
-        let socket = self.udp_bind(0).map_err(|_| Lookup::Failed)?;
+        ::net::hosts::or_localhost(found, name)
+    }
+
+    /// `name`'s IPv4 addresses (K31): an address written as one is
+    /// itself; then what `known` knows (`/etc/hosts`, and `localhost`);
+    /// and anything else is asked of a name server - `server` if given,
+    /// else the one DHCP named (K30), else QEMU's (10.0.2.3) - over UDP,
+    /// twice at most, two seconds each, and over TCP if the answer is cut
+    /// short.
+    pub fn resolve(&self, name: &str, server: Option<(Ipv4, u16)>) -> Result<alloc::vec::Vec<Ipv4>, Lookup> {
+        let found = self.resolve_family(name, server, Family::V4)?;
+        Ok(found.into_iter().filter_map(|ip| if let Ip::V4(v4) = ip { Some(v4) } else { None }).collect())
+    }
+
+    /// `name`'s addresses of the family asked for (dns6-1): as `resolve`,
+    /// with IPv6's too - an address written as one, `/etc/hosts`'s in the
+    /// file's order, or a name server's: A records for V4, AAAA for V6,
+    /// both for Both. Both's are in the order `prefers_ipv6` says (RFC
+    /// 6724's simplest rule: IPv6 first only if this machine has a route
+    /// for it); a name with addresses of one family only has those.
+    pub fn resolve_family(&self, name: &str, server: Option<(Ipv4, u16)>, family: Family) -> Result<alloc::vec::Vec<Ip>, Lookup> {
+        use ::net::dns;
+        let wanted = |ip: &Ip| match family {
+            Family::V4 => matches!(ip, Ip::V4(_)),
+            Family::V6 => matches!(ip, Ip::V6(_)),
+            Family::Both => true,
+        };
+        if let Some(address) = Ip::parse(name) {
+            return if wanted(&address) { Ok(alloc::vec![address]) } else { Err(Lookup::NoAddress) };
+        }
+        // The file first, as glibc's own order is (files, then dns). A
+        // name it gives addresses of the other family alone is asked of
+        // DNS for this one's.
+        let known: alloc::vec::Vec<Ip> = self.known(name).into_iter().filter(wanted).collect();
+        if !known.is_empty() {
+            return Ok(known);
+        }
+        let server = self.name_server(server);
+        let kinds: &[u16] = match family {
+            Family::V4 => &[dns::TYPE_A],
+            Family::V6 => &[dns::TYPE_AAAA],
+            Family::Both if self.prefers_ipv6() => &[dns::TYPE_AAAA, dns::TYPE_A],
+            Family::Both => &[dns::TYPE_A, dns::TYPE_AAAA],
+        };
+        let mut found = alloc::vec::Vec::new();
+        let mut why = None;
+        for &kind in kinds {
+            match self.ask(server, name, kind, |reply, id| dns::addresses(reply, id, name, kind)) {
+                Ok(addresses) => found.extend(addresses),
+                // No such name: the other type will not have it either.
+                Err(Lookup::NoSuchName) => return Err(Lookup::NoSuchName),
+                // Of two failures, the one that says most: no address
+                // over no answer over a failure.
+                Err(failure) => why = Some(why.map_or(failure, |before: Lookup| before.min(failure))),
+            }
+        }
+        if found.is_empty() {
+            return Err(why.unwrap_or(Lookup::NoAddress));
+        }
+        Ok(found)
+    }
+
+    /// `address`'s name (dns6-1): `/etc/hosts`'s, as the network service
+    /// reads it (the first name on the first line with the address);
+    /// `localhost` for a loopback address the file does not name; else a
+    /// name server's (PTR, in-addr.arpa or ip6.arpa), through the same
+    /// server `resolve` asks.
+    pub fn name_of(&self, address: Ip, server: Option<(Ipv4, u16)>) -> Result<alloc::string::String, Lookup> {
+        use ::net::dns;
+        if let Some(name) = ::net::hosts::name_or_localhost(self.name_known(address), address) {
+            return Ok(name);
+        }
+        let name = dns::reverse_name(address);
+        self.ask(self.name_server(server), &name, dns::TYPE_PTR, |reply, id| dns::pointer(reply, id, &name))
+    }
+
+    /// The name `/etc/hosts` gives `address`, as the network service
+    /// reads it - or this program, if the service does not answer
+    /// HOSTS_NAME.
+    fn name_known(&self, address: Ip) -> Option<alloc::string::String> {
+        let mut request = alloc::vec![net::HOSTS_NAME];
+        request.extend_from_slice(&address.to_ipv6().0);
+        let mut reply = [0u8; REPLY_MAX];
+        match self.call(&request, None, 0, &mut reply) {
+            Ok(0) => None,
+            Ok(length) => core::str::from_utf8(&reply[1..1 + length]).ok().map(alloc::string::String::from),
+            Err(_) => name_here(address),
+        }
+    }
+
+    /// Whether IPv6 addresses go first (RFC 6724's simplest rule, as
+    /// glibc's AI_ADDRCONFIG has it): only if this machine has an IPv6
+    /// address beyond its own wire (not link-local) that is ready, and a
+    /// router to send through.
+    pub fn prefers_ipv6(&self) -> bool {
+        let Ok(info) = self.info6() else { return false };
+        let routed = info.router != [0; 16];
+        let global = info.addresses[..info.count.min(net::INFO6_ADDRESSES_MAX)]
+            .iter()
+            .any(|(address, _, state)| *state == net::ADDRESS_PREFERRED && !Ipv6(*address).is_link_local() && !Ipv6(*address).is_loopback());
+        routed && global
+    }
+
+    /// The name server: `server` if given, else the one DHCP named (K30),
+    /// else QEMU's (10.0.2.3).
+    fn name_server(&self, server: Option<(Ipv4, u16)>) -> (Ipv4, u16) {
+        server.unwrap_or_else(|| {
+            let named = self.info().map_or(Ipv4::NONE, |info| Ipv4(info.dns));
+            (if named == Ipv4::NONE { Ipv4([10, 0, 2, 3]) } else { named }, ::net::dns::PORT)
+        })
+    }
+
+    /// One question - `name`, of type `kind` - asked of `server`, and its
+    /// answer read by `read` (given the reply and the question's id): over
+    /// UDP, twice at most, two seconds each; and once more over TCP if the
+    /// answer was cut short (TC).
+    fn ask<T>(&self, (to, port): (Ipv4, u16), name: &str, kind: u16, read: impl Fn(&[u8], u16) -> Result<T, ::net::dns::Failure>) -> Result<T, Lookup> {
+        use ::net::dns::{self, Failure};
+        let failed = |failure: Failure| match failure {
+            Failure::NoSuchName => Lookup::NoSuchName,
+            Failure::NoAddress => Lookup::NoAddress,
+            _ => Lookup::Failed,
+        };
         // Random (K29): an answer with the wrong id is not taken, so one
         // forged by someone who cannot see the question must guess it.
         let mut random = [0u8; 2];
@@ -300,24 +529,30 @@ impl Net {
             Ok(()) => u16::from_le_bytes(random),
             Err(_) => (crate::ticks() as u16) ^ (crate::process_id() as u16).rotate_left(8),
         };
-        let mut question = [0u8; dns::MESSAGE_MAX];
-        let length = dns::query(&mut question, id, name).ok_or(Lookup::NoSuchName)?;
+        // Room for TCP's two bytes of length before it.
+        let mut question = [0u8; 2 + dns::MESSAGE_MAX];
+        let length = dns::query_for(&mut question[2..], id, name, kind).ok_or(Lookup::NoSuchName)?;
+        question[..2].copy_from_slice(&(length as u16).to_be_bytes());
+        let socket = self.udp_bind(0).map_err(|_| Lookup::Failed)?;
         let mut data = [0u8; net::DATAGRAM_MAX];
-        for _ in 0..2 {
-            socket.send_to(to, port, &question[..length]).map_err(|_| Lookup::Failed)?;
+        let mut cut_short = false;
+        'tries: for _ in 0..2 {
+            socket.send_to(to, port, &question[2..2 + length]).map_err(|_| Lookup::Failed)?;
             let deadline = crate::ticks() + 2 * abi::TICKS_PER_SECOND;
             loop {
                 match socket.arrival_until(&mut data, deadline) {
                     // Nobody there has the port, or the server cannot be
                     // reached (K34): no use waiting for its answer.
                     Ok(Some(Arrival::Undelivered { to: there, port: their_port, .. })) if there == Ip::V4(to) && their_port == port => return Err(Lookup::NoAnswer),
-                    Ok(Some(Arrival::Datagram { from, port: from_port, length: count })) if from == Ip::V4(to) && from_port == port => match dns::answer(&data[..count], id, name) {
-                        Ok(addresses) => return Ok(addresses),
+                    Ok(Some(Arrival::Datagram { from, port: from_port, length: count })) if from == Ip::V4(to) && from_port == port => match read(&data[..count], id) {
+                        Ok(answer) => return Ok(answer),
                         // Not the answer to this question: another may come.
-                        Err(dns::Failure::Malformed) => {}
-                        Err(dns::Failure::NoSuchName) => return Err(Lookup::NoSuchName),
-                        Err(dns::Failure::NoAddress) => return Err(Lookup::NoAddress),
-                        Err(dns::Failure::Server) => return Err(Lookup::Failed),
+                        Err(Failure::Malformed) => {}
+                        Err(Failure::Truncated) => {
+                            cut_short = true;
+                            break 'tries;
+                        }
+                        Err(failure) => return Err(failed(failure)),
                     },
                     Ok(Some(_)) => {}
                     Ok(None) => break,
@@ -325,7 +560,24 @@ impl Net {
                 }
             }
         }
-        Err(Lookup::NoAnswer)
+        if !cut_short {
+            return Err(Lookup::NoAnswer);
+        }
+        drop(socket);
+        // Over TCP (RFC 1035 4.2.2, RFC 7766): the message after its
+        // length, both ways; at most TCP_MESSAGE_MAX of the answer read.
+        let mut stream = self.tcp_connect(to, port).map_err(|_| Lookup::NoAnswer)?;
+        stream.write(&question[..2 + length]).map_err(|_| Lookup::Failed)?;
+        let deadline = crate::ticks() + 4 * abi::TICKS_PER_SECOND;
+        let mut head = [0u8; 2];
+        read_exactly(&mut stream, &mut head, deadline)?;
+        let size = usize::from(u16::from_be_bytes(head));
+        if size > dns::TCP_MESSAGE_MAX {
+            return Err(Lookup::Failed);
+        }
+        let mut reply = alloc::vec![0u8; size];
+        read_exactly(&mut stream, &mut reply, deadline)?;
+        read(&reply, id).map_err(failed)
     }
 }
 
@@ -516,24 +768,98 @@ impl Drop for TcpListener {
 /// A TCP connection: what is written at one end can be read at the
 /// other, in order, all of it - or the connection fails, and says so.
 ///
+/// Its bytes go both ways through rings the service shares with this
+/// program (K210), or, if it offered none, as messages.
+///
 /// Dropping it closes the connection: what was written is still sent.
 pub struct TcpStream {
     channel: Handle,
     local_port: u16,
     peer: (Ip, u16),
-    /// Bytes that arrived in one message and were not all asked for
-    /// yet: `held[start..end]`.
-    held: [u8; net::STREAM_DATA_MAX],
+    /// Bytes that arrived in one message or record and were not all
+    /// asked for yet: `held[start..end]`.
+    held: alloc::boxed::Box<[u8]>,
     start: usize,
     end: usize,
     /// The other side has said it has no more to send.
     ended: bool,
     failed: Option<u8>,
+    rings: Option<StreamRings>,
+}
+
+/// The longest a message or a record brings.
+const HELD_MAX: usize = max(net::STREAM_DATA_MAX, net::STREAM_RECORD_MAX);
+
+const _: () = assert!(net::STREAM_RING_HEADER == ring::HEADER);
+const _: () = assert!(net::STREAM_RING_OUT + ring::size(net::STREAM_RING_CAPACITY) == net::STREAM_RING_MEMORY);
+const _: () = assert!(ring::record_max(net::STREAM_RING_CAPACITY) >= net::STREAM_RECORD_MAX);
+
+/// A connection's rings (K210), in the memory the service made and
+/// this program has mapped: what arrived, and what is to be sent.
+struct StreamRings {
+    base: *mut u8,
+    arrived: ring::Consumer,
+    to_send: ring::Producer,
+}
+
+// SAFETY: the mapping is this value's alone (its address only unmapped
+// by its drop), and the ring's ends are Send: a stream may move to
+// another thread.
+unsafe impl Send for StreamRings {}
+
+impl StreamRings {
+    /// The rings in `memory` (closed here: the mapping keeps it), or
+    /// None if it is not STREAM_RING_MEMORY bytes that map.
+    fn take(memory: Handle) -> Option<StreamRings> {
+        let big_enough = crate::memory_size(memory).is_ok_and(|size| size >= net::STREAM_RING_MEMORY as u64);
+        let base = if big_enough { crate::memory_map(memory, true).ok() } else { None };
+        let _ = crate::close(memory);
+        let base = base?;
+        // SAFETY: the mapping is STREAM_RING_MEMORY bytes or more (its
+        // size, above), page-aligned, and kept until this is dropped.
+        // STREAM_RING_IN and STREAM_RING_OUT are 64-aligned, and each
+        // ring lies inside it (abi::net's sums, checked above). This
+        // program is the one consumer of the one and the one producer of
+        // the other: the memory came on this connection's channel alone.
+        let rings = unsafe {
+            ring::Consumer::new(base.add(net::STREAM_RING_IN), net::STREAM_RING_CAPACITY)
+                .zip(ring::Producer::new(base.add(net::STREAM_RING_OUT), net::STREAM_RING_CAPACITY))
+        };
+        match rings {
+            Some((arrived, to_send)) => Some(StreamRings { base, arrived, to_send }),
+            None => {
+                let _ = crate::memory_unmap(base);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for StreamRings {
+    fn drop(&mut self) {
+        let _ = crate::memory_unmap(self.base);
+    }
 }
 
 impl TcpStream {
+    /// The connection on `channel`: its rings taken, if the service
+    /// sent them - first, before anything else (abi::net's
+    /// STREAM_RINGS) - and answered.
     fn new(channel: Handle, local_port: u16, to: Ip, port: u16) -> TcpStream {
-        TcpStream { channel, local_port, peer: (to, port), held: [0; net::STREAM_DATA_MAX], start: 0, end: 0, ended: false, failed: None }
+        let mut stream = TcpStream {
+            channel,
+            local_port,
+            peer: (to, port),
+            held: alloc::vec![0u8; HELD_MAX].into_boxed_slice(),
+            start: 0,
+            end: 0,
+            ended: false,
+            failed: None,
+            rings: None,
+        };
+        // Already there, if at all: no wait.
+        let _ = stream.receive_one(0);
+        stream
     }
 
     /// The port of this machine the connection uses.
@@ -553,6 +879,11 @@ impl TcpStream {
         self.channel
     }
 
+    /// Whether the bytes go through rings (K210), not messages.
+    pub fn ringed(&self) -> bool {
+        self.rings.is_some()
+    }
+
     /// Reads into `out`: how many bytes - at least one, and no more
     /// than there are, which may be fewer than `out` holds. `Some(0)`
     /// is the end: the other side has no more to send. None if nothing
@@ -568,6 +899,19 @@ impl TcpStream {
             if out.is_empty() || self.ended {
                 return Ok(Some(0));
             }
+            // Room for any record: straight from the ring, not through
+            // `held`.
+            if out.len() >= net::STREAM_RECORD_MAX {
+                if let Some(count) = self.from_ring(Some(out)) {
+                    return Ok(Some(count));
+                }
+                if self.ended {
+                    return Ok(Some(0));
+                }
+            }
+            if self.start < self.end {
+                continue;
+            }
             if let Some(status) = self.failed {
                 return Err(NetError::Refused(status));
             }
@@ -577,21 +921,86 @@ impl TcpStream {
         }
     }
 
-    /// One message from the service, if one comes by tick `deadline`:
-    /// its bytes held, or the end or the failure noted. False if none
-    /// came.
+    /// The next record from the ring of what arrived: its bytes copied
+    /// to `out` if given (their count returned), else held; or the end
+    /// noted. None if it brought no bytes to `out`.
+    fn from_ring(&mut self, out: Option<&mut [u8]>) -> Option<usize> {
+        let rings = self.rings.as_mut()?;
+        let direct = out.is_some();
+        let into: &mut [u8] = match out {
+            Some(out) => out,
+            None => &mut self.held,
+        };
+        let taken = rings.arrived.next(into);
+        if rings.arrived.room_needed() {
+            let _ = crate::send(self.channel, &[net::STREAM_ROOM], &[]);
+        }
+        match taken {
+            Ok(Some((net::STREAM_RECORD_DATA, count))) if count > 0 => {
+                if direct {
+                    return Some(count);
+                }
+                (self.start, self.end) = (0, count);
+            }
+            Ok(Some((net::STREAM_RECORD_END, _))) => self.ended = true,
+            // Nothing, or nothing known: as nothing.
+            Ok(_) => {}
+            // The service wrote what cannot be: the connection is cut
+            // off, as by a reset.
+            Err(_) => {
+                self.failed.get_or_insert(net::RESET);
+                self.rings = None;
+            }
+        }
+        None
+    }
+
+    /// Something from the service, if it comes by tick `deadline`: a
+    /// record from the ring, or a message - its bytes held, the end or
+    /// the failure noted, or only a doorbell. False if nothing came.
     fn take(&mut self, deadline: u64) -> Result<bool, NetError> {
+        if let Some(rings) = self.rings.as_ref() {
+            if rings.arrived.pending() {
+                self.from_ring(None);
+                return Ok(true);
+            }
+            // Said before looking a last time: from now on a record
+            // rings the doorbell. Left said when nothing comes, so that
+            // whoever waits on the channel next (poll) is woken by one.
+            if !rings.arrived.sleep() {
+                return Ok(true);
+            }
+        }
+        self.receive_one(deadline)
+    }
+
+    /// One message from the service, if one comes by tick `deadline`:
+    /// its bytes held, the end or the failure noted, the rings taken,
+    /// or only a doorbell. False if none came.
+    fn receive_one(&mut self, deadline: u64) -> Result<bool, NetError> {
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        match crate::receive_until(self.channel, &mut message, &mut [], deadline) {
-            Ok((length, _)) => {
-                match &message[..length] {
-                    [net::STREAM_DATA, data @ ..] => {
+        let mut handles = [0 as Handle; 1];
+        match crate::receive_until(self.channel, &mut message, &mut handles, deadline) {
+            Ok((length, count)) => {
+                match (&message[..length], count) {
+                    ([net::STREAM_RINGS], 1) if self.rings.is_none() => {
+                        self.rings = StreamRings::take(handles[0]);
+                        let taken = self.rings.is_some() as u8;
+                        // Gone meanwhile: the next read or write finds out.
+                        let _ = crate::send(self.channel, &[net::STREAM_RINGS, taken], &[]);
+                    }
+                    ([net::STREAM_DATA, data @ ..], 0) => {
                         self.held[..data.len()].copy_from_slice(data);
                         (self.start, self.end) = (0, data.len());
                     }
-                    [net::STREAM_END] => self.ended = true,
-                    [net::STREAM_FAILED, status] => self.failed = Some(*status),
-                    _ => {}
+                    ([net::STREAM_END], 0) => self.ended = true,
+                    ([net::STREAM_FAILED, status], 0) => self.failed = Some(*status),
+                    // A doorbell, or nothing known.
+                    _ => {
+                        for &handle in &handles[..count] {
+                            let _ = crate::close(handle);
+                        }
+                    }
                 }
                 Ok(true)
             }
@@ -622,7 +1031,8 @@ impl TcpStream {
     }
 
     /// Whether a read would not wait (K49): bytes held or come, the end,
-    /// or a failure to report. Takes in a message that has come.
+    /// or a failure to report. Takes in a message or record that has
+    /// come. False leaves the service to ring when one does.
     pub fn readable(&mut self) -> bool {
         while self.start >= self.end && !self.ended && self.failed.is_none() {
             match self.take(0) {
@@ -634,26 +1044,39 @@ impl TcpStream {
         true
     }
 
-    /// Whether a write of one message would not wait (K49).
-    pub fn writable(&self) -> bool {
-        crate::wait_writable(self.channel, Some(0)).unwrap_or(true)
+    /// Whether a write of one message or record would not wait (K49).
+    /// False leaves the service to say when there is room.
+    pub fn writable(&mut self) -> bool {
+        let Some(rings) = self.rings.as_mut() else {
+            return crate::wait_writable(self.channel, Some(0)).unwrap_or(true);
+        };
+        loop {
+            match rings.to_send.fits(net::STREAM_RECORD_MAX) {
+                Ok(true) | Err(_) => return true,
+                Ok(false) if rings.to_send.wait_room() => return false,
+                Ok(false) => {}
+            }
+        }
+    }
+
+    /// What to wait for on `channel` until `writable` may be true: with
+    /// rings, the service's doorbell (abi::wait::READY); with messages,
+    /// room on the channel (WRITABLE).
+    pub fn write_wait(&self) -> u64 {
+        if self.rings.is_some() { abi::wait::READY } else { abi::wait::WRITABLE }
     }
 
     /// Writes what can be written without waiting (K33's non-blocking
-    /// sockets): whole messages while the service has room for them.
-    /// How many bytes; 0 if none could be.
+    /// sockets): whole messages or records while there is room for
+    /// them. How many bytes; 0 if none could be.
     pub fn try_write(&mut self, data: &[u8]) -> Result<usize, NetError> {
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        message[0] = net::STREAM_DATA;
+        let piece_max = if self.rings.is_some() { net::STREAM_RECORD_MAX } else { net::STREAM_DATA_MAX };
         let mut written = 0;
-        for piece in data.chunks(net::STREAM_DATA_MAX) {
-            message[1..1 + piece.len()].copy_from_slice(piece);
-            match crate::send(self.channel, &message[..1 + piece.len()], &[]) {
-                Ok(()) => written += piece.len(),
-                Err(Error::QueueFull) => break,
-                Err(Error::PeerClosed) => return Err(self.closed()),
-                Err(error) => return Err(NetError::Unreachable(error)),
+        for piece in data.chunks(piece_max) {
+            if !self.send(net::STREAM_RECORD_DATA, piece, false)? {
+                break;
             }
+            written += piece.len();
         }
         Ok(written)
     }
@@ -663,13 +1086,31 @@ impl TcpStream {
         Ok(self.read_until(out, u64::MAX)?.unwrap_or(0))
     }
 
-    /// One message to the service - waiting while it has no room for
-    /// one, which is how a program is held back to the speed of the
-    /// network and of whoever is reading at the other end.
-    fn send(&mut self, message: &[u8]) -> Result<(), NetError> {
+    /// The next bytes (tag STREAM_RECORD_DATA), or the end (STREAM_
+    /// RECORD_END), to the service - waiting while it has no room for
+    /// them if `wait`, which is how a program is held back to the speed
+    /// of the network and of whoever is reading at the other end. False
+    /// if not `wait` and there was no room.
+    fn send(&mut self, tag: u32, piece: &[u8], wait: bool) -> Result<bool, NetError> {
+        if self.rings.is_some() {
+            return self.send_to_ring(tag, piece, wait);
+        }
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let length = match tag {
+            net::STREAM_RECORD_END => {
+                message[0] = net::STREAM_END;
+                1
+            }
+            _ => {
+                message[0] = net::STREAM_DATA;
+                message[1..1 + piece.len()].copy_from_slice(piece);
+                1 + piece.len()
+            }
+        };
         loop {
-            match crate::send(self.channel, message, &[]) {
-                Ok(()) => return Ok(()),
+            match crate::send(self.channel, &message[..length], &[]) {
+                Ok(()) => return Ok(true),
+                Err(Error::QueueFull) if !wait => return Ok(false),
                 // Until there is room (K64), not a tick at a time.
                 Err(Error::QueueFull) => {
                     let _ = crate::wait_writable(self.channel, None);
@@ -683,15 +1124,51 @@ impl TcpStream {
         }
     }
 
+    /// As `send`, through the ring of what is to be sent.
+    fn send_to_ring(&mut self, tag: u32, piece: &[u8], wait: bool) -> Result<bool, NetError> {
+        loop {
+            if let Some(status) = self.failed {
+                return Err(NetError::Refused(status));
+            }
+            let Some(rings) = self.rings.as_mut() else { return Err(NetError::Refused(net::RESET)) };
+            match rings.to_send.push(tag, &[piece]) {
+                Ok(()) => {
+                    if rings.to_send.wake_needed() {
+                        match crate::send(self.channel, &[net::STREAM_READY], &[]) {
+                            // Full of messages: the service has some to
+                            // read, and will look at the ring.
+                            Ok(()) | Err(Error::QueueFull) => {}
+                            Err(Error::PeerClosed) => return Err(self.closed()),
+                            Err(error) => return Err(NetError::Unreachable(error)),
+                        }
+                    }
+                    return Ok(true);
+                }
+                Err(ring::Error::Full) if !wait => return Ok(false),
+                Err(ring::Error::Full) => {
+                    // Woken by the service's doorbell for room - or by
+                    // any message, after which the ring is tried again.
+                    if rings.to_send.wait_room() && self.receive_one(u64::MAX).is_err() {
+                        return Err(self.closed());
+                    }
+                }
+                // Too long cannot be (pieces are at most a record); the
+                // service moved its position where it cannot be.
+                Err(_) => {
+                    self.failed.get_or_insert(net::RESET);
+                    self.rings = None;
+                }
+            }
+        }
+    }
+
     /// Writes all of `data`. That it returned says the bytes are on
     /// their way - not that they arrived: a failure of the connection
     /// shows at a later write, or at a read.
     pub fn write(&mut self, data: &[u8]) -> Result<(), NetError> {
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        message[0] = net::STREAM_DATA;
-        for piece in data.chunks(net::STREAM_DATA_MAX) {
-            message[1..1 + piece.len()].copy_from_slice(piece);
-            self.send(&message[..1 + piece.len()])?;
+        let piece_max = if self.rings.is_some() { net::STREAM_RECORD_MAX } else { net::STREAM_DATA_MAX };
+        for piece in data.chunks(piece_max) {
+            self.send(net::STREAM_RECORD_DATA, piece, true)?;
         }
         Ok(())
     }
@@ -699,12 +1176,14 @@ impl TcpStream {
     /// No more will be written: the other side reads to the end and
     /// is told it is the end. Reading goes on.
     pub fn shutdown(&mut self) -> Result<(), NetError> {
-        self.send(&[net::STREAM_END])
+        self.send(net::STREAM_RECORD_END, &[], true).map(|_| ())
     }
 }
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
+        // The channel first: the service, seeing it closed, sends what
+        // the ring still holds, then lets the memory go.
         let _ = crate::close(self.channel);
     }
 }

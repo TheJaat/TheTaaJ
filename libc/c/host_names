@@ -75,6 +75,7 @@ inet_aton taaj_inet_aton
 inet_ntoa taaj_inet_ntoa
 inet_pton taaj_inet_pton
 inet_ntop taaj_inet_ntop
+getnameinfo taaj_getnameinfo
 in6addr_any taaj_in6addr_any
 in6addr_loopback taaj_in6addr_loopback
 vasprintf taaj_vasprintf

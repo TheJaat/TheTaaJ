@@ -22,6 +22,8 @@
 #define NET_OP_TCP_LISTEN6 13
 #define NET_OP_INFO6 14
 #define NET_OP_RESTART 15
+#define NET_OP_HOSTS 16
+#define NET_OP_HOSTS_NAME 17
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t net_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -213,6 +215,30 @@ static inline size_t net_restart_encode(unsigned char *out, size_t room)
     return at;
 }
 
+/* The addresses /etc/hosts gives `name` (hosts-1), as the service reads it: for programs given the network and not the files. Answered HostsFound (none if the file does not name it), or Status. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_hosts_encode(unsigned char *out, size_t room, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 16))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* The name /etc/hosts gives `address` (dns6-1), an IPv4 one as ::ffff:a.b.c.d: the first name on the first line with it. Answered HostsNamed (no name if none), or Status. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_hosts_name_encode(unsigned char *out, size_t room, uint64_t address_first, uint64_t address_last)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 17))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, address_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, address_last))
+        return 0;
+    return at;
+}
+
 /* What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t net_status_encode(unsigned char *out, size_t room, uint8_t status)
 {
@@ -320,6 +346,28 @@ static inline size_t net_described6_encode(unsigned char *out, size_t room, uint
     if (!taaj_put_u64(out, room, &at, dns_last))
         return 0;
     if (!taaj_put_bytes(out, room, &at, addresses, addresses_length))
+        return 0;
+    return at;
+}
+
+/* Hosts's answer: each address 16 bytes, an IPv4 one as ::ffff:a.b.c.d; HOSTS_ADDRESSES_MAX at most. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_hosts_found_encode(unsigned char *out, size_t room, uint8_t status, const void *addresses, size_t addresses_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, addresses, addresses_length))
+        return 0;
+    return at;
+}
+
+/* HostsName's answer: the name, as text; empty if the file has none for the address. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_hosts_named_encode(unsigned char *out, size_t room, uint8_t status, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, name, name_length))
         return 0;
     return at;
 }
@@ -489,6 +537,44 @@ static inline size_t net_stream_failed_encode(unsigned char *out, size_t room, u
     if (!taaj_put_u8(out, room, &at, what))
         return 0;
     if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    return at;
+}
+
+/* On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. `what` is always 4 (STREAM_RINGS). Handles: memory. Its length, or 0 if it does not fit. */
+static inline size_t net_stream_rings_encode(unsigned char *out, size_t room, uint8_t what)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, what))
+        return 0;
+    return at;
+}
+
+/* On a connection's channel, from the program, its first (K210): 1 if it took the rings, 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_stream_rings_taken_encode(unsigned char *out, size_t room, uint8_t what, uint8_t taken)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, what))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, taken))
+        return 0;
+    return at;
+}
+
+/* On a connection's channel, both ways (K210): records in the ring the receiver reads. `what` is always 5 (STREAM_READY). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_stream_ready_encode(unsigned char *out, size_t room, uint8_t what)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, what))
+        return 0;
+    return at;
+}
+
+/* On a connection's channel, both ways (K210): room in the ring the receiver writes. `what` is always 6 (STREAM_ROOM). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_stream_room_encode(unsigned char *out, size_t room, uint8_t what)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, what))
         return 0;
     return at;
 }

@@ -28,6 +28,24 @@
  *                                    and an IPv6 socket that takes an
  *                                    IPv4 machine's connection: "cnet:
  *                                    six: N checks, all passed"
+ *   cnet addrs NAME 4|6|any SERVER:PORT
+ *                                    NAME's addresses of that family,
+ *                                    by getaddrinfo (dns6-1), in its
+ *                                    order, on one line
+ *   cnet name ADDRESS SERVER:PORT    ADDRESS's name, by getnameinfo
+ *                                    with NI_NAMEREQD (dns6-1)
+ *   cnet host NAME SERVER:PORT       gethostbyname: the name and its
+ *                                    IPv4 addresses
+ *   cnet hostaddr ADDRESS SERVER:PORT
+ *                                    gethostbyaddr: an IPv4 address's
+ *                                    name
+ *   cnet loop NAME                   a connection to this machine by
+ *                                    a name (hosts-1: one /etc/hosts
+ *                                    gives, or localhost): listens on
+ *                                    a free port, connects to NAME's
+ *                                    first address there, and passes
+ *                                    a line across: "cnet: loop NAME:
+ *                                    ADDRESS, N bytes across"
  *
  * The same source compiles on Linux unchanged (try `cc cnet.c`): that
  * is the point of these calls. A program is given the network only by
@@ -465,12 +483,160 @@ static int self(void)
     return 0;
 }
 
+/* NAME's addresses of one family (or both), as getaddrinfo orders them. */
+static int addresses(const char *name, const char *family, const char *server)
+{
+    if (setenv("TAAJ_NAMESERVER", server, 1) != 0)
+        return 1;
+    struct addrinfo hints, *found;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = strcmp(family, "4") == 0 ? AF_INET : strcmp(family, "6") == 0 ? AF_INET6 : AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    int code = getaddrinfo(name, NULL, &hints, &found);
+    if (code != 0) {
+        printf("cnet: addrs %s %s: %s\n", name, family, gai_strerror(code));
+        return 1;
+    }
+    printf("cnet: addrs %s %s:", name, family);
+    for (struct addrinfo *at = found; at; at = at->ai_next) {
+        char text[INET6_ADDRSTRLEN];
+        const void *bytes = at->ai_family == AF_INET6 ? (const void *)&((struct sockaddr_in6 *)at->ai_addr)->sin6_addr
+                                                      : (const void *)&((struct sockaddr_in *)at->ai_addr)->sin_addr;
+        printf(" %s", inet_ntop(at->ai_family, bytes, text, sizeof text) ? text : "?");
+    }
+    printf("\n");
+    freeaddrinfo(found);
+    return 0;
+}
+
+/* ADDRESS's name, by getnameinfo: required (NI_NAMEREQD). */
+static int name_of(const char *address, const char *server)
+{
+    if (setenv("TAAJ_NAMESERVER", server, 1) != 0)
+        return 1;
+    struct sockaddr_storage storage;
+    memset(&storage, 0, sizeof storage);
+    socklen_t length;
+    if (strchr(address, ':')) {
+        struct sockaddr_in6 *in = (struct sockaddr_in6 *)&storage;
+        in->sin6_family = AF_INET6;
+        length = sizeof *in;
+        if (inet_pton(AF_INET6, address, &in->sin6_addr) != 1)
+            return 2;
+    } else {
+        struct sockaddr_in *in = (struct sockaddr_in *)&storage;
+        in->sin_family = AF_INET;
+        length = sizeof *in;
+        if (inet_pton(AF_INET, address, &in->sin_addr) != 1)
+            return 2;
+    }
+    char host[NI_MAXHOST];
+    int code = getnameinfo((struct sockaddr *)&storage, length, host, sizeof host, NULL, 0, NI_NAMEREQD);
+    if (code != 0) {
+        printf("cnet: name %s: %s\n", address, gai_strerror(code));
+        return 1;
+    }
+    printf("cnet: name %s: %s\n", address, host);
+    return 0;
+}
+
+/* gethostbyname's or gethostbyaddr's answer, on one line. */
+static int show_host(const char *asked, struct hostent *found)
+{
+    if (found == NULL) {
+        printf("cnet: host %s: h_errno %d\n", asked, h_errno);
+        return 1;
+    }
+    printf("cnet: host %s: %s,", asked, found->h_name);
+    for (char **address = found->h_addr_list; *address; address++) {
+        char text[INET_ADDRSTRLEN];
+        printf(" %s", inet_ntop(AF_INET, *address, text, sizeof text) ? text : "?");
+    }
+    printf("\n");
+    return 0;
+}
+
+/* A connection to this machine by name: whatever NAME is, it has to be
+ * this machine, which is listening on every address. */
+static int loop_by_name(const char *name)
+{
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here;
+    memset(&here, 0, sizeof here);
+    here.sin_family = AF_INET;
+    socklen_t length = sizeof here;
+    if (listener < 0 || bind(listener, (struct sockaddr *)&here, sizeof here) != 0 || listen(listener, 1) != 0
+        || getsockname(listener, (struct sockaddr *)&here, &length) != 0) {
+        printf("cnet: loop: cannot listen: %s\n", strerror(errno));
+        return 1;
+    }
+    char port[8];
+    snprintf(port, sizeof port, "%d", ntohs(here.sin_port));
+    struct addrinfo hints, *found;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    int code = getaddrinfo(name, port, &hints, &found);
+    if (code != 0) {
+        printf("cnet: loop %s: %s\n", name, gai_strerror(code));
+        close(listener);
+        return 1;
+    }
+    char shown[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &((struct sockaddr_in *)found->ai_addr)->sin_addr, shown, sizeof shown);
+    int out = socket(AF_INET, SOCK_STREAM, 0);
+    if (out < 0 || connect(out, found->ai_addr, found->ai_addrlen) != 0) {
+        printf("cnet: loop %s: cannot connect to %s: %s\n", name, shown, strerror(errno));
+        freeaddrinfo(found);
+        close(listener);
+        return 1;
+    }
+    freeaddrinfo(found);
+    static const char line[] = "across by name\n";
+    int in = accept(listener, NULL, NULL);
+    char got[64];
+    size_t total = 0;
+    if (in >= 0 && write_all(out, line, sizeof line - 1) == 0) {
+        shutdown(out, SHUT_WR);
+        ssize_t n;
+        while (total < sizeof got && (n = read(in, got + total, sizeof got - total)) > 0)
+            total += (size_t)n;
+    }
+    close(out);
+    if (in >= 0)
+        close(in);
+    close(listener);
+    if (total != sizeof line - 1 || memcmp(got, line, total) != 0) {
+        printf("cnet: loop %s: %zu bytes came, not the line sent\n", name, total);
+        return 1;
+    }
+    printf("cnet: loop %s: %s, %zu bytes across\n", name, shown, total);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "self") == 0)
         return self();
     if (argc == 3 && strcmp(argv[1], "six") == 0)
         return six(atoi(argv[2]));
+    if (argc == 5 && strcmp(argv[1], "addrs") == 0)
+        return addresses(argv[2], argv[3], argv[4]);
+    if (argc == 4 && strcmp(argv[1], "name") == 0)
+        return name_of(argv[2], argv[3]);
+    if (argc == 4 && strcmp(argv[1], "host") == 0) {
+        if (setenv("TAAJ_NAMESERVER", argv[3], 1) != 0)
+            return 1;
+        return show_host(argv[2], gethostbyname(argv[2]));
+    }
+    if (argc == 4 && strcmp(argv[1], "hostaddr") == 0) {
+        struct in_addr address;
+        if (inet_pton(AF_INET, argv[2], &address) != 1 || setenv("TAAJ_NAMESERVER", argv[3], 1) != 0)
+            return 2;
+        return show_host(argv[2], gethostbyaddr(&address, sizeof address, AF_INET));
+    }
+    if (argc == 3 && strcmp(argv[1], "loop") == 0)
+        return loop_by_name(argv[2]);
     if ((argc == 3 || argc == 4) && strcmp(argv[1], "resolve") == 0)
         return resolve(argv[2], argc == 4 ? argv[3] : NULL);
     if (argc >= 5 && strcmp(argv[1], "send") == 0) {

@@ -189,6 +189,29 @@ net.admin's, a test (K59): answered Status OK, then the service ends and init st
 
 Handles, in order: answer.
 
+## Hosts (request 16)
+
+The addresses /etc/hosts gives `name` (hosts-1), as the service reads it: for programs given the network and not the files. Answered HostsFound (none if the file does not name it), or Status.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 16 |
+| 1 | name | bytes |
+
+Handles, in order: answer.
+
+## HostsName (request 17)
+
+The name /etc/hosts gives `address` (dns6-1), an IPv4 one as ::ffff:a.b.c.d: the first name on the first line with it. Answered HostsNamed (no name if none), or Status.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 17 |
+| 1 | address_first | u64 |
+| 9 | address_last | u64 |
+
+Handles, in order: answer.
+
 ## Status (a reply)
 
 What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
@@ -261,6 +284,24 @@ What Info6 is answered: OK, the router and the name server a router named (all z
 | 17 | dns_first | u64 |
 | 25 | dns_last | u64 |
 | 33 | addresses | bytes |
+
+## HostsFound (a reply)
+
+Hosts's answer: each address 16 bytes, an IPv4 one as ::ffff:a.b.c.d; HOSTS_ADDRESSES_MAX at most.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | addresses | bytes |
+
+## HostsNamed (a reply)
+
+HostsName's answer: the name, as text; empty if the file has none for the address.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | name | bytes |
 
 ## Datagram6 (a reply)
 
@@ -395,4 +436,39 @@ On a connection's channel, to the program, and the last there: the connection fa
 |---|---|---|
 | 0 | what | u8 |
 | 1 | status | u8 |
+
+## StreamRings (a reply)
+
+On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. `what` is always 4 (STREAM_RINGS).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | what | u8 |
+
+Handles, in order: memory.
+
+## StreamRingsTaken (a reply)
+
+On a connection's channel, from the program, its first (K210): 1 if it took the rings, 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | what | u8 |
+| 1 | taken | u8 |
+
+## StreamReady (a reply)
+
+On a connection's channel, both ways (K210): records in the ring the receiver reads. `what` is always 5 (STREAM_READY).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | what | u8 |
+
+## StreamRoom (a reply)
+
+On a connection's channel, both ways (K210): room in the ring the receiver writes. `what` is always 6 (STREAM_ROOM).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | what | u8 |
 

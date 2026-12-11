@@ -12,7 +12,10 @@
 //!   - byte 0: `head`, u32 - the bytes ever written, by the producer;
 //!   - byte 64: `tail`, u32 - the bytes ever read, by the consumer;
 //!   - byte 128: `asleep`, u32 - 1 while the consumer sleeps, or is
-//!     about to; a producer that sees it rings, and sets it to 0.
+//!     about to; a producer that sees it rings, and sets it to 0;
+//!   - byte 136: `waiting`, u32 - 1 while the producer waits for room
+//!     (K210), or is about to; a consumer that sees it, having read,
+//!     rings the other way, and sets it to 0.
 //!
 //! (each on a cache line of its own: the two sides do not take one line
 //! back and forth for each other's position), then
@@ -46,6 +49,7 @@ pub const HEADER: usize = 192;
 const HEAD: usize = 0;
 const TAIL: usize = 64;
 const ASLEEP: usize = 128;
+const WAITING: usize = 136;
 /// A record's length and tag, before its bytes.
 const RECORD: usize = 8;
 /// The length that says "the rest of the data is unused".
@@ -94,7 +98,7 @@ impl Shared {
     }
 
     fn word(&self, at: usize) -> &AtomicU32 {
-        // SAFETY: `at` is HEAD, TAIL or ASLEEP: inside the header, and
+        // SAFETY: `at` is HEAD, TAIL, ASLEEP or WAITING: inside the header, and
         // 4-aligned (the base is 64-aligned). The memory is mapped while
         // the ring is used (the contract of `new`), and the header's
         // words are only ever reached through atomics.
@@ -143,6 +147,9 @@ pub struct Producer {
     shared: Shared,
     /// Where the next record goes: this side's, only published.
     head: u32,
+    /// The consumer's position when this side last looked: room has
+    /// come since if it has moved (`wait_room`).
+    seen: u32,
 }
 
 // SAFETY: a Producer is the only writer of its positions and its
@@ -159,29 +166,14 @@ impl Producer {
     /// this producer is used. Nothing but this producer and one
     /// `Consumer` (here, or in another program) touches them.
     pub unsafe fn new(base: *mut u8, capacity: usize) -> Option<Producer> {
-        Some(Producer { shared: Shared::new(base, capacity)?, head: 0 })
+        Some(Producer { shared: Shared::new(base, capacity)?, head: 0, seen: 0 })
     }
 
     /// Writes a record of `tag` and the bytes of `parts`, one after the
     /// other. Full: try again once the consumer has read some.
     pub fn push(&mut self, tag: u32, parts: &[&[u8]]) -> Result<(), Error> {
-        let capacity = self.shared.capacity();
         let length: usize = parts.iter().map(|part| part.len()).sum();
-        if length > record_max(capacity) {
-            return Err(Error::TooLong);
-        }
-        let need = padded(length);
-        let tail = self.shared.word(TAIL).load(Ordering::Acquire);
-        let used = self.head.wrapping_sub(tail) as usize;
-        if used > capacity {
-            return Err(Error::Broken);
-        }
-        // A record does not go round the end: the end's room is skipped.
-        let at = self.shared.offset(self.head);
-        let skip = if need > capacity - at { capacity - at } else { 0 };
-        if used + skip + need > capacity {
-            return Err(Error::Full);
-        }
+        let (at, skip, need) = self.room_for(length)?;
         if skip > 0 {
             self.shared.set_record(at, WRAP, 0);
         }
@@ -199,6 +191,54 @@ impl Producer {
         // position sees the record.
         self.shared.word(HEAD).store(self.head, Ordering::Release);
         Ok(())
+    }
+
+    /// Whether a record of `length` bytes would go in now. (Broken: the
+    /// consumer's position is impossible - `push` would say so too.)
+    pub fn fits(&mut self, length: usize) -> Result<bool, Error> {
+        match self.room_for(length) {
+            Ok(_) => Ok(true),
+            Err(Error::Full) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Where a record of `length` bytes goes - its offset, the end's
+    /// room skipped before it, and what it takes - or why it cannot.
+    fn room_for(&mut self, length: usize) -> Result<(usize, usize, usize), Error> {
+        let capacity = self.shared.capacity();
+        if length > record_max(capacity) {
+            return Err(Error::TooLong);
+        }
+        let need = padded(length);
+        let tail = self.shared.word(TAIL).load(Ordering::Acquire);
+        self.seen = tail;
+        let used = self.head.wrapping_sub(tail) as usize;
+        if used > capacity || used % 8 != 0 {
+            return Err(Error::Broken);
+        }
+        // A record does not go round the end: the end's room is skipped.
+        let at = self.shared.offset(self.head);
+        let skip = if need > capacity - at { capacity - at } else { 0 };
+        if used + skip + need > capacity {
+            return Err(Error::Full);
+        }
+        Ok((at, skip, need))
+    }
+
+    /// Full, before waiting for room (K210): says so, then looks once
+    /// more. True: wait - the consumer rings once it has read some.
+    /// False: room came meanwhile (the flag is taken back), try again.
+    pub fn wait_room(&self) -> bool {
+        let waiting = self.shared.word(WAITING);
+        waiting.store(1, Ordering::Relaxed);
+        // Against Consumer::room_needed's.
+        fence(Ordering::SeqCst);
+        if self.shared.word(TAIL).load(Ordering::Relaxed) != self.seen {
+            waiting.store(0, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 
     /// After writing: whether the consumer has said it sleeps, and must
@@ -301,6 +341,17 @@ impl Consumer {
     /// Woken, or done waiting: producers need not ring.
     pub fn awake(&self) {
         self.shared.word(ASLEEP).store(0, Ordering::Relaxed);
+    }
+
+    /// After reading: whether the producer has said it waits for room,
+    /// and must be told there is some - the caller rings the doorbell
+    /// the other way. True once a wait.
+    pub fn room_needed(&self) -> bool {
+        // Against Producer::wait_room's: either this sees its flag, or
+        // it sees the position this side moved.
+        fence(Ordering::SeqCst);
+        let waiting = self.shared.word(WAITING);
+        waiting.load(Ordering::Relaxed) != 0 && waiting.swap(0, Ordering::AcqRel) != 0
     }
 }
 
@@ -502,6 +553,107 @@ mod tests {
         assert!(!producer.wake_needed());
         consumer.awake();
         assert!(!producer.wake_needed());
+    }
+
+    #[test]
+    fn room_is_told_once_a_wait_and_only_when_waited_for() {
+        let capacity = 256;
+        let memory = Memory::new(capacity);
+        let (mut producer, mut consumer) = memory.pair(capacity);
+        let mut into = [0u8; 128];
+        // Nobody waits: reading rings nothing.
+        producer.push(0, &[&[0; 56]]).unwrap();
+        consumer.next(&mut into).unwrap();
+        assert!(!consumer.room_needed());
+        for n in 0..4 {
+            assert_eq!(producer.fits(56), Ok(true));
+            producer.push(n, &[&bytes_of(n, 56)]).unwrap();
+        }
+        assert_eq!(producer.fits(1), Ok(false));
+        assert_eq!(producer.fits(record_max(capacity) + 1), Err(Error::TooLong));
+        assert_eq!(producer.push(9, &[&[0; 1]]), Err(Error::Full));
+        // Full, and nothing read since: wait.
+        assert!(producer.wait_room());
+        // Reading rings, once.
+        consumer.next(&mut into).unwrap();
+        assert!(consumer.room_needed());
+        consumer.next(&mut into).unwrap();
+        assert!(!consumer.room_needed());
+        // Room came between the full push and the wait: do not wait.
+        producer.push(4, &[&[0; 56]]).unwrap();
+        producer.push(5, &[&[0; 56]]).unwrap();
+        assert_eq!(producer.push(6, &[&[0; 1]]), Err(Error::Full));
+        consumer.next(&mut into).unwrap();
+        assert!(!producer.wait_room());
+        assert!(!consumer.room_needed());
+        // The consumer's position impossible: fits says so.
+        memory.word(TAIL).store(capacity as u32 * 4, Ordering::Release);
+        assert_eq!(producer.fits(8), Err(Error::Broken));
+        memory.word(TAIL).store(producer.head.wrapping_sub(12), Ordering::Release);
+        assert_eq!(producer.fits(8), Err(Error::Broken));
+    }
+
+    /// Both doorbells at once, as a stream's ring has them (K210): the
+    /// producer waits for room whenever the ring is full, the consumer
+    /// sleeps whenever it is empty - either doorbell lost would leave
+    /// one side waiting for good.
+    #[test]
+    fn a_producer_waiting_for_room_is_never_left_waiting() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        const RECORDS: u32 = if cfg!(miri) { 1_000 } else { 100_000 };
+        let capacity = 1024;
+        let memory = Arc::new(Memory::new(capacity));
+        let (mut producer, mut consumer) = memory.pair(capacity);
+        let (data_bell, data_door) = mpsc::channel::<()>();
+        let (room_bell, room_door) = mpsc::channel::<()>();
+        let writer = std::thread::spawn({
+            let _memory = Arc::clone(&memory);
+            move || {
+                let mut waits = 0u32;
+                for n in 0..RECORDS {
+                    let record = bytes_of(n, (n as usize * 29) % 400);
+                    loop {
+                        match producer.push(n, &[&record]) {
+                            Ok(()) => break,
+                            Err(Error::Full) => {
+                                if producer.wait_room() {
+                                    waits += 1;
+                                    room_door.recv_timeout(Duration::from_secs(10)).expect("a room doorbell was lost");
+                                }
+                            }
+                            Err(error) => panic!("{error:?}"),
+                        }
+                    }
+                    if producer.wake_needed() {
+                        data_bell.send(()).unwrap();
+                    }
+                }
+                waits
+            }
+        });
+        let mut into = [0u8; 512];
+        let mut read = 0u32;
+        while read < RECORDS {
+            match consumer.next(&mut into).unwrap() {
+                Some((tag, length)) => {
+                    assert_eq!(tag, read);
+                    assert_eq!(&into[..length], &bytes_of(read, (read as usize * 29) % 400)[..]);
+                    read += 1;
+                    if consumer.room_needed() {
+                        room_bell.send(()).unwrap();
+                    }
+                }
+                None => {
+                    if consumer.sleep() {
+                        data_door.recv_timeout(Duration::from_secs(10)).expect("a data doorbell was lost");
+                        consumer.awake();
+                    }
+                }
+            }
+        }
+        let waits = writer.join().unwrap();
+        assert!(waits > 0 || cfg!(miri), "the producer never waited: the test tested no room doorbell");
     }
 
     /// Two threads, as two programs: every record through, in order,
