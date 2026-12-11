@@ -246,6 +246,25 @@ impl Ime {
     /// letters first, then the characters of the longest syllable it
     /// starts with. How many were written to `out`.
     pub fn candidates(&self, out: &mut [Candidate; CANDIDATES_MAX]) -> usize {
+        match self.method {
+            Method::Pinyin => {}
+            // Kana (ime-6): the kanji of a word read as the whole
+            // composition, standing for all its letters.
+            Method::Kana => {
+                let mut reading = [0u8; COMMIT_MAX];
+                let n = crate::kana::kana(self.composition(), true, false, &mut reading);
+                let mut words = [""; PAGE];
+                let found = crate::kanji::words(core::str::from_utf8(&reading[..n]).unwrap_or(""), &mut words);
+                for (at, word) in words[..found].iter().enumerate() {
+                    out[at] = Candidate { text: word, letters: self.count };
+                }
+                return found;
+            }
+            // Devanagari and Hangul have none: what the letters stand
+            // for is their preview. (Before ime-6 they were looked up as
+            // pinyin, and "nam" in Devanagari showed 1.那 2.拿 3.哪 - bug 1.)
+            Method::Devanagari | Method::Hangul => return 0,
+        }
         let letters = self.composition();
         let mut n = 0;
         let mut push = |c: Candidate| {
@@ -496,6 +515,8 @@ impl Ime {
                 self.commit_kana(false, "");
                 Outcome::CommitAndPass
             }
+            // A digit of a kanji candidate shown (ime-6): that word.
+            Key::Char(d @ '1'..='9') if (d as usize - '1' as usize) < self.candidate_count() => self.choose(d as usize - '1' as usize),
             // A digit or a sign: the kana, then it (Japanese punctuation
             // for . , [ ]).
             Key::Char(c) if !c.is_control() => {
@@ -540,6 +561,11 @@ impl Ime {
 
     /// Candidate `n` (of all) committed: none there, nothing happens -
     /// but space with no candidates commits the letters.
+    fn candidate_count(&self) -> usize {
+        let mut all = [EMPTY; CANDIDATES_MAX];
+        self.candidates(&mut all)
+    }
+
     fn choose(&mut self, n: usize) -> Outcome {
         let mut all = [EMPTY; CANDIDATES_MAX];
         let count = self.candidates(&mut all);
@@ -563,6 +589,93 @@ impl Ime {
         self.count -= letters;
         self.page = 0;
         Outcome::Commit { composing: self.count > 0 }
+    }
+
+    /// Turns to another method (ime-5). Letters being composed are not
+    /// lost: they are committed first, as a key that is no text commits
+    /// them - pinyin's letters as they are, the others' text - and the
+    /// new method starts with nothing composed. `Commit` if something
+    /// was committed (`committed` to be sent), else `Shown`.
+    pub fn switch(&mut self, to: Method) -> Outcome {
+        let mut committed = false;
+        if self.composing() {
+            // Key::Unknown(0) is no text in every method: CommitAndPass,
+            // with the key itself not passed on here.
+            committed = self.key(Key::Unknown(0)) == Outcome::CommitAndPass && !self.committed().is_empty();
+        }
+        if !committed {
+            self.committed_len = 0;
+        }
+        self.method = to;
+        self.count = 0;
+        self.page = 0;
+        self.preview_len = 0;
+        if committed {
+            Outcome::Commit { composing: false }
+        } else {
+            Outcome::Shown
+        }
+    }
+}
+
+/// The key that turns a running `ime` holding more than one method to
+/// the next (ime-5). F8: no window of TheTaaJ's uses it (Alt+F8, the
+/// window manager's resize, is another key), and F7 is kana's
+/// katakana. Taken only when there is a next method to turn to: with
+/// one, F8 reaches the window as before.
+pub const NEXT_METHOD: Key = Key::Function(8);
+
+/// The most methods one `ime` holds: every one there is.
+pub const METHODS_MAX: usize = 4;
+
+/// The methods a running `ime` holds, in the order F8 turns through
+/// them, and the one in use (ime-5). `ime hangul kana &`: Korean first,
+/// F8 for Japanese, F8 again for Korean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Methods {
+    list: [Method; METHODS_MAX],
+    count: usize,
+    at: usize,
+}
+
+impl Methods {
+    /// From the names given (`Method::from_name`'s): none is pinyin, as
+    /// `ime` alone always was; a method named twice is held once. Err
+    /// with the first name that is no method.
+    pub fn from_names<'a, I: IntoIterator<Item = &'a [u8]>>(names: I) -> Result<Methods, &'a [u8]> {
+        let mut methods = Methods { list: [Method::Pinyin; METHODS_MAX], count: 0, at: 0 };
+        for name in names {
+            let method = Method::from_name(name).ok_or(name)?;
+            if !methods.all().contains(&method) && methods.count < METHODS_MAX {
+                methods.list[methods.count] = method;
+                methods.count += 1;
+            }
+        }
+        if methods.count == 0 {
+            methods.count = 1;
+        }
+        Ok(methods)
+    }
+
+    /// The method in use.
+    pub fn current(&self) -> Method {
+        self.list[self.at]
+    }
+
+    pub fn all(&self) -> &[Method] {
+        &self.list[..self.count]
+    }
+
+    /// Whether F8 has another method to turn to.
+    pub fn several(&self) -> bool {
+        self.count > 1
+    }
+
+    /// Turns to the next method, after the last the first; the method
+    /// now in use.
+    pub fn next(&mut self) -> Method {
+        self.at = (self.at + 1) % self.count;
+        self.current()
     }
 }
 
@@ -1256,5 +1369,126 @@ mod tests {
         }
         assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
         assert!(ime.committed().ends_with(b" "));
+    }
+
+    #[test]
+    fn methods_are_named_in_order_once_and_pinyin_with_none() {
+        let methods = Methods::from_names([&b"hangul"[..], b"japanese", b"korean"]).unwrap();
+        assert_eq!(methods.all(), &[Method::Hangul, Method::Kana]);
+        assert_eq!(methods.current(), Method::Hangul);
+        assert!(methods.several());
+        let none: [&[u8]; 0] = [];
+        let alone = Methods::from_names(none).unwrap();
+        assert_eq!((alone.all(), alone.current(), alone.several()), (&[Method::Pinyin][..], Method::Pinyin, false));
+        assert_eq!(Methods::from_names([&b"pinyin"[..], b"klingon", b"kana"]), Err(&b"klingon"[..]));
+        let every = Methods::from_names([&b"pinyin"[..], b"hindi", b"hangul", b"kana", b"devanagari"]).unwrap();
+        assert_eq!(every.all().len(), METHODS_MAX);
+    }
+
+    #[test]
+    fn f8_turns_through_the_methods_and_back_to_the_first() {
+        let mut methods = Methods::from_names([&b"pinyin"[..], b"devanagari", b"kana"]).unwrap();
+        assert_eq!([methods.next(), methods.next(), methods.next(), methods.next()], [Method::Devanagari, Method::Kana, Method::Pinyin, Method::Devanagari]);
+        // One method: next stays on it.
+        let mut one = Methods::from_names([&b"hangul"[..]]).unwrap();
+        assert_eq!(one.next(), Method::Hangul);
+        assert_eq!(NEXT_METHOD, Key::Function(8));
+        assert_eq!(key_of(b"\x1b[19~"), Some(NEXT_METHOD), "F8 as terminal_bytes sends it");
+    }
+
+    #[test]
+    fn a_switch_commits_what_is_composed_and_starts_the_next_method_empty() {
+        // What each method commits when turned from mid-word: as a key
+        // that is no text would commit it (pinyin its letters).
+        for (from, letters, committed) in [(Method::Pinyin, "ni", "ni"), (Method::Devanagari, "nam", "नम"), (Method::Hangul, "rk", "가"), (Method::Kana, "kan", "かん")] {
+            for to in [Method::Pinyin, Method::Devanagari, Method::Hangul, Method::Kana] {
+                let mut ime = Ime::new(from);
+                let _ = typed(&mut ime, letters);
+                assert_eq!(ime.switch(to), Outcome::Commit { composing: false }, "{from:?} to {to:?}");
+                assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), committed, "{from:?} to {to:?}");
+                assert_eq!(ime.method(), to);
+                assert!(!ime.composing() && ime.preview().is_empty() && ime.page() == 0, "{from:?} to {to:?}: nothing left");
+            }
+        }
+        // Nothing composed: nothing committed, not even an older commit.
+        let mut ime = Ime::new(Method::Devanagari);
+        let _ = typed(&mut ime, "namaste");
+        ime.key(Key::Char(' '));
+        assert!(!ime.committed().is_empty());
+        assert_eq!(ime.switch(Method::Kana), Outcome::Shown);
+        assert!(ime.committed().is_empty());
+    }
+
+    #[test]
+    fn after_a_switch_the_new_method_types_as_it_does_alone() {
+        // `ime hangul kana`, as the boot test types it: 가, F8, か.
+        let mut methods = Methods::from_names([&b"hangul"[..], b"kana"]).unwrap();
+        let mut ime = Ime::new(methods.current());
+        let _ = typed(&mut ime, "rk");
+        assert_eq!(ime.switch(methods.next()), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "가".as_bytes());
+        let _ = typed(&mut ime, "ka");
+        assert_eq!(ime.preview(), "か");
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "か".as_bytes());
+        // And back: Hangul again, with its own state, not kana's.
+        assert_eq!(ime.switch(methods.next()), Outcome::Shown);
+        let _ = typed(&mut ime, "gks");
+        assert_eq!(ime.preview(), "한");
+        // Pinyin after Devanagari: candidates again, page 0.
+        let mut ime = Ime::new(Method::Devanagari);
+        let _ = typed(&mut ime, "na");
+        ime.switch(Method::Pinyin);
+        let _ = typed(&mut ime, "ni");
+        let mut out = [EMPTY; CANDIDATES_MAX];
+        assert!(!ime.shown(&mut out).is_empty());
+        assert_eq!(ime.page(), 0);
+    }
+
+    #[test]
+    fn kana_offers_the_kanji_of_the_whole_reading_and_a_digit_commits_one() {
+        let mut ime = Ime::new(Method::Kana);
+        let _ = typed(&mut ime, "nihon");
+        let mut out = [EMPTY; CANDIDATES_MAX];
+        let shown: Vec<&str> = ime.shown(&mut out).iter().map(|c| c.text).collect();
+        assert_eq!(shown, ["日本"], "only the dictionary's word - not pinyin's 你 for its \"ni\"");
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "日本".as_bytes());
+        assert!(!ime.composing());
+        // Three words for one reading; the third chosen.
+        let _ = typed(&mut ime, "kami");
+        assert_eq!(ime.key(Key::Char('3')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "神".as_bytes());
+        // A digit past the words shown: the kana, then the digit, as ime-4.
+        let _ = typed(&mut ime, "kami");
+        assert_eq!(ime.key(Key::Char('5')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "かみ5".as_bytes());
+        // No word: digits as before; space and Enter still the kana.
+        let _ = typed(&mut ime, "nuno");
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "ぬの1".as_bytes());
+        let _ = typed(&mut ime, "nihongo");
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "にほんご".as_bytes());
+        // A final n is ん for the reading: "kanji" and "hon".
+        let _ = typed(&mut ime, "hon");
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "本".as_bytes());
+    }
+
+    #[test]
+    fn devanagari_and_hangul_show_no_pinyin_candidates() {
+        // Bug 1 (ime-6): their letters were looked up as pinyin.
+        for (method, letters) in [(Method::Devanagari, "nam"), (Method::Devanagari, "ri"), (Method::Hangul, "rk")] {
+            let mut ime = Ime::new(method);
+            let _ = typed(&mut ime, letters);
+            let mut out = [EMPTY; CANDIDATES_MAX];
+            assert!(ime.shown(&mut out).is_empty(), "{method:?} {letters}");
+        }
+        // Pinyin's own still there.
+        let mut ime = Ime::new(Method::Pinyin);
+        let _ = typed(&mut ime, "nan");
+        let mut out = [EMPTY; CANDIDATES_MAX];
+        assert_eq!(ime.shown(&mut out)[0].text, "南");
     }
 }
