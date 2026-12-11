@@ -110,6 +110,40 @@ impl Structures {
     }
 }
 
+/// How a modern device on a PCI bus interrupts, from what the kernel
+/// gave its driver (K14, nic-pin-1): `line`, whether it gave one, and
+/// `msix`, whether that line is an MSI-X message (else its pin). The
+/// choice blk-pin-1 and gpu-pin-1 make in place, put in one tested
+/// function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wiring {
+    /// MSI-X: each queue told its vector; the ISR never read.
+    Msix,
+    /// Its pin: no vectors; the ISR, at this offset in the mapped BAR,
+    /// read after each interrupt to let the pin down.
+    Pin(u32),
+    /// A pin given, but its ISR cannot be read where it is mapped: the
+    /// line must be let go (it would stay up) and the device polled.
+    Unreadable(&'static str),
+    /// No interrupt: polled.
+    Polled,
+}
+
+impl Structures {
+    /// `Wiring`, for this device's structures mapped as BAR `bar`,
+    /// `bar_size` bytes long.
+    pub fn wiring(&self, line: bool, msix: bool, bar: u8, bar_size: u64) -> Wiring {
+        match (line, msix) {
+            (false, _) => Wiring::Polled,
+            (true, true) => Wiring::Msix,
+            (true, false) => match self.isr_at(bar, bar_size) {
+                Ok(offset) => Wiring::Pin(offset),
+                Err(why) => Wiring::Unreadable(why),
+            },
+        }
+    }
+}
+
 /// What a read of the interrupt status byte (ISR) said, for a device
 /// on its pin. Reading it clears it and lets the pin down. On a pin
 /// shared with other devices (K14: level-triggered, as a PCI pin is),
@@ -551,6 +585,26 @@ mod tests {
         // Reserved bits alone are not ours; with a defined bit, ignored.
         assert!(!isr_cause(0xFC).ours());
         assert_eq!(isr_cause(0xFD), IsrCause { queue: true, config: false });
+    }
+
+    #[test]
+    fn a_line_is_msix_a_readable_pin_or_let_go_and_polled() {
+        let found = structures(|at| qemu().read(at)).unwrap();
+        assert_eq!(found.wiring(false, false, 4, 0x4000), Wiring::Polled);
+        assert_eq!(found.wiring(false, true, 4, 0x4000), Wiring::Polled);
+        assert_eq!(found.wiring(true, true, 4, 0x4000), Wiring::Msix);
+        // On its pin, the ISR where QEMU puts it.
+        assert_eq!(found.wiring(true, false, 4, 0x4000), Wiring::Pin(0x1000));
+        // A BAR mapped too short for the ISR: let go, polled, with why.
+        assert_eq!(found.wiring(true, false, 4, 0x1000), Wiring::Unreadable("its ISR is past the end of its BAR"));
+        // MSI-X never needs the ISR, wherever it is.
+        assert_eq!(found.wiring(true, true, 4, 0x1000), Wiring::Msix);
+        // The ISR in another BAR than the one mapped.
+        let mut space = qemu();
+        space.virtio(0x60, 0x70, ISR, 2, 0x80, 0x4, None);
+        let other = structures(|at| space.read(at)).unwrap();
+        assert_eq!(other.wiring(true, false, 4, 0x4000), Wiring::Unreadable("its ISR is in another BAR than the one mapped"));
+        assert_eq!(other.wiring(true, true, 4, 0x4000), Wiring::Msix);
     }
 
     #[test]
