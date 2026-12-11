@@ -44,7 +44,8 @@ glibc keeps a "static TLS surplus" of 1664 bytes for libraries loaded later. **C
   - a thread is started *before* the load and checks after it;
   - the main thread checks the initial values;
   - a thread made after the load checks them, and that its writes are its own (and its address aligned);
-  - the main thread's value is unchanged by theirs.
+  - the main thread's value is unchanged by theirs;
+  - **the library's constructor sees its thread-locals already in place** (`late_tls_constructor_saw`: 5 + 11). This was TheJat-WSL's point (mailbox 26): the templates are copied into every live thread, under THREADS, before the library's constructors run and before dlopen returns. `dlopen` did so already (`add_late_parts`, then `__cxa_atexit`, then the constructors); this check holds it to that.
   - It says "dlopentest: liblatetls.so's thread-locals right in 3 threads".
 
 **Why the offsets can be constants:** every thread's area is laid out the same way, with the reserve at the same place from its thread pointer. A part placed once is at the same offset in every thread, present and future, as a start image's are (shlib-3).

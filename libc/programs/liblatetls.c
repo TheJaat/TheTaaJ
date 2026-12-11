@@ -34,3 +34,18 @@ int *late_tls_at(void)
 {
     return &late_tls;
 }
+
+/* What the library's constructor saw of its thread-locals (TheJat-WSL's
+ * point, mailbox 26): they must be in the thread's reserve before any of
+ * its code runs - its constructors first. -1 until it runs. */
+static int constructor_saw = -1;
+
+__attribute__((constructor)) static void late_tls_constructor(void)
+{
+    constructor_saw = late_tls + late_ie;
+}
+
+int late_tls_constructor_saw(void)
+{
+    return constructor_saw;
+}
