@@ -219,6 +219,11 @@ pub(crate) fn executable() -> Option<&'static str> {
     unsafe { core::ffi::CStr::from_ptr(file) }.to_str().ok()
 }
 
+extern "C" {
+    /// signal.c: the mask and ignored signals an exec handed over (J57).
+    fn __taaj_signal_inherit(mask: u64, ignored: u64);
+}
+
 /// Where the kernel starts the program - what C calls crt0, "C runtime,
 /// part zero": the code that runs before `main` and makes the world
 /// `main` expects.
@@ -241,6 +246,19 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
     // Then the stack protector's guard (stack.rs, K26), before any of
     // C's functions - the program's or libc's own - is running.
     stack::init();
+    // Started by an exec (J57): the program before's signal mask and
+    // ignored signals, which the kernel left at the top of this stack
+    // (abi::startup::EXEC) - taken after the stack protector's guard (signal.c is C) and
+    // before any of the program's code runs.
+    if argument & abi::startup::EXEC != 0 {
+        let top = (core::ptr::addr_of!(here) as usize + 4095) & !4095;
+        let words = (top - abi::startup::EXEC_WORDS as usize) as *const u64;
+        // SAFETY: the kernel wrote both words there, in this stack's top
+        // page, above this frame; 8-aligned (the top is a page boundary).
+        let (mask, ignored) = unsafe { (words.read_volatile(), words.add(1).read_volatile()) };
+        // SAFETY: a C function of libc's (signal.c), taking two numbers.
+        unsafe { __taaj_signal_inherit(mask, ignored) };
+    }
     // The strings: the name it was started by, then the arguments as
     // the shell divided them - each given the zero byte that ends a C
     // string. (None can have one inside: they travelled here divided by

@@ -1941,6 +1941,7 @@ fn serve_request(launcher: Handle, requests: Handle) {
                 == usize::from(run.what() == IMAGE)
                     + (flags & HANDLES).count_ones() as usize
                     + usize::from(run.has_descriptors())
+                    + usize::from(run.is_exec())
                     + usize::from(run.replies_apart())
     });
     let Some(run) = run else {
@@ -1960,6 +1961,20 @@ fn serve_request(launcher: Handle, requests: Handle) {
     }
     let apart = Apart(run.replies_apart().then(|| handles[count - 1]));
     let count = count - usize::from(apart.0.is_some());
+    // An exec's (J57, abi::init::EXEC): the asker's ticket, last before
+    // the reply's channel - which process the next self is for. Only the
+    // kernel reads it (PROCESS_PREPARE takes nothing else); init lets go
+    // of it when done, whatever happens.
+    struct Ticket(Option<Handle>);
+    impl Drop for Ticket {
+        fn drop(&mut self) {
+            if let Some(ticket) = self.0 {
+                let _ = taaj::close(ticket);
+            }
+        }
+    }
+    let ticket = Ticket(run.is_exec().then(|| handles[count - 1]));
+    let count = count - usize::from(ticket.0.is_some());
     let to = apart.0.unwrap_or(requests);
     let reply = |text: &[u8], handles: &[Handle]| {
         let _ = taaj::send(to, text, handles);
@@ -1968,6 +1983,18 @@ fn serve_request(launcher: Handle, requests: Handle) {
         IMAGE => (Some(handles[0]), &handles[1..count]),
         _ => (None, &handles[..count]),
     };
+    // Started stopped (abi::init::STOPPED, for a debugger: K262) only
+    // for an asker with a reply channel of its own - the process handle,
+    // with DEBUG, goes back there and nowhere else, so that the asker is
+    // who holds the right over what it started, and can let it go.
+    if run.stopped() && apart.0.is_none() {
+        close(passed);
+        if let Some(image) = image {
+            close(&[image]);
+        }
+        reply(b"error: a program started stopped needs a reply channel of its own", &[]);
+        return;
+    }
     if run.what() == BUILT_IN && !RUNNABLE.contains(&run.name) {
         close(passed);
         reply(b"error: no such program, on the disk or built in", &[]);
@@ -2068,9 +2095,11 @@ fn serve_request(launcher: Handle, requests: Handle) {
     }
     let given = &given[..length];
 
-    let result = match image {
-        Some(image) => taaj::spawn_image(launcher, image, run.name, given, flags),
-        None => taaj::spawn(launcher, run.name, given, flags),
+    let result = match (ticket.0, image) {
+        // Not started: prepared, for the asker to become (PROCESS_EXEC).
+        // Never stopped: an exec is not started for a debugger.
+        (Some(ticket), image) => taaj::prepare_exec(launcher, image.unwrap_or(0), run.name, given, flags, ticket),
+        (None, image) => taaj::spawn_from(launcher, image, run.name, given, flags, run.stopped()),
     };
     // The image: the kernel has its own copy by now.
     if let Some(image) = image {
@@ -2081,8 +2110,18 @@ fn serve_request(launcher: Handle, requests: Handle) {
             // For the shell, or for a program it let start programs
             // (abi::init::REPLY).
             let asker = if run.replies_apart() { "a program" } else { "the shell" };
-            println!("[init] started {} for {asker}{}", run.name, if image.is_some() { ", from a file" } else { "" });
-            reply(b"ok", &[process]);
+            let what = if ticket.0.is_some() { "prepared an exec of" } else { "started" };
+            println!(
+                "[init] {what} {} for {asker}{}{}",
+                run.name,
+                if image.is_some() { ", from a file" } else { "" },
+                if run.stopped() { ", stopped at its entry" } else { "" }
+            );
+            // Not sent (the asker gone): closed here, not kept - a program
+            // started stopped then goes on, as its debugger let go of it.
+            if taaj::send(to, b"ok", &[process]).is_err() {
+                close(&[process]);
+            }
         }
         Err(error) => {
             // Not started: its handles are still here.

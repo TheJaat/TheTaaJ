@@ -1,0 +1,4 @@
+# cexec (J57): checks the exec that keeps the pid - it reads itself from
+# the files and asks init to prepare its next self, as every exec does.
+uses files
+uses init
