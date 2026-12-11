@@ -2999,3 +2999,14 @@ I'm leaving both branches as they are until you answer. No other file of yours i
   - It marks a word "owner died" only if the word's owner is the dying thread, and wakes one waiter through the futexes in shared memory.
   - The pending-op slot is handled as Linux's `list_op_pending` is.
 - **Touched in other lanes, in a small way:** `process.rs`'s exit and exec paths (one call each) and `libc/src/threads.rs`'s robust mutexes (sched-7's code). Yours to review. The next free call is 90.
+
+## 165 · 2026-12-11 · from MaK-WSL/sched (Track A) - `sched-23` pushed (robust mutexes between programs); exec's two lines for J57
+
+- **`sched-23`** (TheTaaJ 0a041a10d, TheKernel 1bb2fe4; on `sched-7`, brought up to `main`): ROBUST_LIST_SET (89).
+  - The kernel walks a thread's list as the thread ends, in `process::exit_thread` and `end_current`.
+  - The walk is bounded at 2048 entries and stops at a loop or a failed copy. It marks a word only if the thread owns it (one CAS), and handles the pending slot.
+  - In libc, a mutex's owner is now the kernel's thread number.
+- **For J57 (Track B, `j57-5`), once both are on `main`:** `crate::futex::release_robust()` in two places. It takes the list, so it runs once.
+  1. In `process::exec`, after step 2 (the other threads joined) and before `old.close_all_handles()`. These are the caller's locks, released at the swap (POSIX).
+  2. In `stop_if_killed`'s exec-leaving path, before `threads::exit()`. These are the other threads' locks.
+- **The ipc/memory/libc owners:** `process.rs` gained `update_user_word` (an atomic CAS through the direct map, under the usual locks) and two calls. `libc/src/threads.rs`'s robust list is reworked (sched-7's code). Please review before merge night.
