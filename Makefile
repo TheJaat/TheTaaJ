@@ -1379,6 +1379,20 @@ debugserver64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/debugserver-test.sh $(ISO64_IMG) $(DEBUGSERVER64_LOG).disk $(DEBUGSERVER64_LOG) $(C_BIN)/debugee
 	@echo "debugserver64-test passed"
 
+# The host's LLDB debugging the same program through the same debugserver
+# (lldb-1; kernel64/scripts/lldb-test.sh): LLDB's gdb-remote plugin, and
+# what it asks beyond gdb - qRegisterInfo, qMemoryRegionInfo. LLDB is
+# the lldb to run (default lldb), LLDB_LIBRARY_PATH its libraries' if it
+# is not installed.
+LLDB64_LOG = $(BUILD_DIR)/lldb64.log
+lldb64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(LLDB64_LOG).disk)
+	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_BIN)/debugee.o
+	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugee.o $(LIBC_A) -o $(C_BIN)/debugee
+	@$(call put-program,$(LLDB64_LOG).disk,debugee,$(C_BIN)/debugee)
+	@$(KERNEL64_DIR)/scripts/lldb-test.sh $(ISO64_IMG) $(LLDB64_LOG).disk $(LLDB64_LOG) $(C_BIN)/debugee
+	@echo "lldb64-test passed"
+
 # The same ISO, the same kernel, booted by UEFI firmware instead.
 boot64-uefi-test: iso64 cprogs64 tfstool-rs | smp64-test
 ifneq ($(HAVE_CLANG),yes)
@@ -3706,6 +3720,7 @@ TEST64_PARTS = \
 	aarch64-profile-test \
 	debug64-test \
 	debugserver64-test \
+	lldb64-test \
 	aarch64-power-test \
 	aarch64-keys-test \
 	clang64-test \

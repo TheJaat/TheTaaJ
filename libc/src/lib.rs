@@ -219,16 +219,52 @@ pub(crate) fn executable() -> Option<&'static str> {
     unsafe { core::ffi::CStr::from_ptr(file) }.to_str().ok()
 }
 
-/// Where the kernel starts the program - what C calls crt0, "C runtime,
-/// part zero": the code that runs before `main` and makes the world
-/// `main` expects.
+// Where the kernel starts the program: `_start`, a few instructions that
+// end the call stack for debuggers and then call `__taaj_c_start` (lldb-1).
+// The return address is marked undefined in the unwind table
+// (.cfi_undefined), the frame pointer is zeroed, and the stack aligned
+// as a call expects - as glibc's and musl's crt1 do. Without it, a
+// debugger unwinding past `_start` read whatever the kernel left above
+// the first frame as a return address: lldb's `bt` showed frames at
+// 0xc and beyond.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined rip",
+    "xor ebp, ebp",
+    "and rsp, -16",
+    "call __taaj_c_start",
+    "ud2",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, %function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined x30",
+    "mov x29, xzr",
+    "mov x30, xzr",
+    "bl __taaj_c_start",
+    "brk #1",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+/// What C calls crt0, "C runtime, part zero": the code that runs before
+/// `main` and makes the world `main` expects, called by `_start` above.
 ///
 /// The kernel enters with the number of startup handles and the
 /// parent's flags as the two arguments (see taaj::program!). C's `main`
 /// wants something else: a count, and an array of pointers to strings
 /// that each end in a zero byte, with a null pointer after the last.
 #[no_mangle]
-pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
+pub extern "C" fn __taaj_c_start(startup_handles: u64, argument: u64) -> ! {
     // Where the stack ends (K25): no longer abi::stack::TOP, but a
     // random page below it. This frame is a few hundred bytes under the
     // top, which the kernel keeps page-aligned.
