@@ -3681,6 +3681,17 @@ smallfiles64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN)/fsbench $(A64_USER_BIN)/fsbench "$(SMALLFILES_LINUX)" $(SMALLFILES_MODULES)
 	@echo "smallfiles64-test passed"
 
+# A big copy (cp-big-1, journal entry NNN): cp of a 16 MiB file on a PC
+# (KVM where there is one), its commits counted by two files' stamps and
+# its time said; the copy byte for byte the file. Its megabyte requests
+# go 8 at a time and are committed together: 3 commits (the first
+# write's TRUNCATE, and one for each 8 MiB), with the audit and system
+# logs' in between at most 10 - it was 37.
+.PHONY: cpbig64-test
+cpbig64-test: iso64 user64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) TAAJ_ACCEL=$(TAAJ_ACCEL) tools/cpbig/cpbig-test.sh $(ISO64_IMG) $(BUILD_DIR)/cpbig64 $(USER_BIN)/cp $(USER_BIN)/write 10
+	@echo "cpbig64-test passed"
+
 # Attributes (J111): a file given attributes on the host (tfstool
 # setattr) and at the shell (attr), on both CPUs: read back, copied by
 # cp - to /tmp's memory too - kept by mv, refused where they cannot be,

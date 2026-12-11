@@ -55,6 +55,14 @@ use crate::{Error, Handle};
 /// Link is the answer - ELOOP.
 pub const LINKS_MAX: usize = 8;
 
+/// How many WRITE_FROMs (a megabyte each) one write sends before it
+/// takes their answers (cp-big-1). The file service serves the requests
+/// already waiting as one group, one commit (J71): sent one at a time,
+/// each waiting for its answer, they were a commit each. Each is still
+/// answered only once it is on the disk. Well under what a channel
+/// queues (CHANNEL_QUEUE_MAX, 32) and the service groups (32).
+pub const WRITES_IN_FLIGHT: usize = 8;
+
 /// Attribute types, and what a value of each may be (J111): TaajFS's.
 pub use taajfs::format::{attribute_type, valid_attribute_value, ATTRIBUTE_VALUE_MAX};
 
@@ -913,9 +921,10 @@ fn write_at(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]
 }
 
 /// More than one message holds: the bytes copied into a memory
-/// object, and written from there (protocol::WRITE_FROM) - one
-/// request, and one commit, for each WRITE_FROM_MAX of them, where
-/// WRITEs would make one a message (about 1 KB).
+/// object, and written from there (protocol::WRITE_FROM) - one request
+/// for each WRITE_FROM_MAX of them, where WRITEs would make one a
+/// message (about 1 KB); and the requests sent WRITES_IN_FLIGHT at a
+/// time, so the service commits each batch once.
 fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
     let memory = crate::memory_create(data.len() as u64).map_err(FileError::Unreachable)?;
     let filled = crate::memory_map(memory, true).map(|base| {
@@ -928,22 +937,50 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
         let _ = crate::close(memory);
         return Err(FileError::Unreachable(error));
     }
+    // In batches of WRITES_IN_FLIGHT: all of a batch sent, then its
+    // answers taken, in order (a channel's requests are served in the
+    // order sent). Not a window that sends one more as each answer
+    // comes: the service would then find one waiting at a time, and the
+    // groups would be of one again. A batch with a refusal in it: the
+    // pieces after it were sent and may be written all the same - as
+    // when a write fails part way - and the first refusal is the answer;
+    // no batch after it is sent.
     let mut written = Ok(0);
     let mut offset = offset;
-    for start in (0..data.len()).step_by(protocol::WRITE_FROM_MAX) {
-        let length = (data.len() - start).min(protocol::WRITE_FROM_MAX);
-        let place = [(start as u64).to_le_bytes(), (length as u64).to_le_bytes()].concat();
-        let request = Request { op: protocol::WRITE_FROM, name, number: offset, data: &place };
-        let mut reply = [0u8; MESSAGE_MAX];
-        written = crate::duplicate(memory, crate::rights::READ | crate::rights::TRANSFER)
-            .map_err(FileError::Unreachable)
-            .and_then(|lent| exchange(channel, patience, request, &[lent], &mut reply))
-            .and_then(|n| protocol::number(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest)));
-        if written.is_err() {
-            break;
+    let mut starts = (0..data.len()).step_by(protocol::WRITE_FROM_MAX).peekable();
+    while starts.peek().is_some() && written.is_ok() {
+        let mut answers: [Handle; WRITES_IN_FLIGHT] = [0; WRITES_IN_FLIGHT];
+        let mut sent = 0;
+        for start in starts.by_ref().take(WRITES_IN_FLIGHT) {
+            let length = (data.len() - start).min(protocol::WRITE_FROM_MAX);
+            let place = [(start as u64).to_le_bytes(), (length as u64).to_le_bytes()].concat();
+            let request = Request { op: protocol::WRITE_FROM, name, number: offset, data: &place };
+            match crate::duplicate(memory, crate::rights::READ | crate::rights::TRANSFER)
+                .map_err(FileError::Unreachable)
+                .and_then(|lent| send_request(channel, request, &[lent]))
+            {
+                Ok(answer) => {
+                    answers[sent] = answer;
+                    sent += 1;
+                }
+                Err(error) => {
+                    written = Err(error);
+                    break;
+                }
+            }
+            if offset != protocol::APPEND {
+                offset += length as u64;
+            }
         }
-        if offset != protocol::APPEND {
-            offset += length as u64;
+        let deadline = crate::ticks() + patience;
+        for &answer in &answers[..sent] {
+            let mut reply = [0u8; MESSAGE_MAX];
+            let answered = receive_answer(answer, deadline, &mut reply, &mut [])
+                .and_then(|(n, _)| protocol::number(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest)));
+            // The first refusal stays the answer; the size, the last one's.
+            if written.is_ok() {
+                written = answered;
+            }
         }
     }
     let _ = crate::close(memory);
@@ -965,6 +1002,16 @@ fn exchange(channel: Handle, patience: u64, request: Request, more: &[Handle], r
 /// `received.len()` of them, put there. Returns the payload's length
 /// and how many came. A refusal brings none: any that came are closed.
 fn exchange_for(channel: Handle, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), FileError> {
+    let answer = send_request(channel, request, more)?;
+    receive_answer(answer, crate::ticks() + patience, reply, received)
+}
+
+/// The first half of an exchange: the request sent, with a fresh
+/// channel for its answer and `more` handles (at most one) after it.
+/// Returns our end of the answer's channel, for `receive_answer`. The
+/// handles are the service's once sent; if sending fails they are
+/// closed here.
+fn send_request(channel: Handle, request: Request, more: &[Handle]) -> Result<Handle, FileError> {
     let mut message = [0u8; MESSAGE_MAX];
     let Some(length) = request.encode(&mut message) else {
         close_all(more);
@@ -979,13 +1026,19 @@ fn exchange_for(channel: Handle, patience: u64, request: Request, more: &[Handle
     };
     let mut handles = [theirs, 0];
     handles[1..=more.len()].copy_from_slice(more);
-    let sent = crate::send(channel, &message[..length], &handles[..=more.len()]);
-    if sent.is_err() {
+    if let Err(error) = crate::send(channel, &message[..length], &handles[..=more.len()]) {
         // not sent: still ours
         close_all(&handles[..=more.len()]);
+        let _ = crate::close(answer);
+        return Err(FileError::Unreachable(error));
     }
-    let deadline = crate::ticks() + patience;
-    let answered = sent.and_then(|()| crate::receive_until(answer, reply, received, deadline));
+    Ok(answer)
+}
+
+/// The second half: the answer on `answer` (closed here), waited for
+/// until `deadline`. As `exchange_for` returns.
+fn receive_answer(answer: Handle, deadline: u64, reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), FileError> {
+    let answered = crate::receive_until(answer, reply, received, deadline);
     let _ = crate::close(answer);
     let (n, count) = answered.map_err(FileError::Unreachable)?;
     match (n, Status::from_u8(reply[0])) {
