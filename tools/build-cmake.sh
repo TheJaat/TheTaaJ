@@ -1,37 +1,42 @@
 #!/bin/sh
-# build-cmake.sh - CMake 4.2.3 (ports/cmake, K263) for TheTaaJ.
+# build-cmake.sh - CMake 4.2.3 (ports/cmake, K263) for TheTaaJ: cmake,
+# ctest and cpack, built from CMake's own CMakeLists (cmake-2).
 #
 #   usage: build-cmake.sh ARCH OUT CFLAGS CXXFLAGS LDFLAGS LIBCXX_A LIBC_A
 #
 #   ARCH      x86_64 or aarch64
-#   OUT       where this CPU's cmake is built (OUT/cmake); the source and
+#   OUT       where this CPU's programs are built (OUT/cmake, OUT/ctest,
+#             OUT/cpack; OUT/build is CMake's build tree); the source and
 #             the host's half are kept beside it, in OUT/..
 #   CFLAGS    the Makefile's TAAJ_CFLAGS or TAAJ_A64_CFLAGS
 #   CXXFLAGS  its TAAJ_CXXFLAGS or TAAJ_A64_CXXFLAGS
 #   LDFLAGS   its TAAJ_CXX_LDFLAGS or TAAJ_A64_CXX_LDFLAGS (for ld.lld)
 #   LIBCXX_A  the C++ port's libc++.a for ARCH, LIBC_A the C library
 #
-# CMake is built the way its own bootstrap builds its first cmake: the
-# sources the bootstrap names (CMake's own, kwsys, a small libuv, librhash,
-# jsoncpp) and nothing more - no curl, no archives, no ctest or cpack.
-# That cmake configures projects and writes their builds (with the Ninja
-# generator), runs scripts (-P) and its -E commands; it is what CMake's
-# bootstrap then builds the rest of CMake with.
+# CMake builds itself the way it always does - a first, small cmake made
+# by its bootstrap script builds the whole of CMake with CMake's own
+# CMakeLists - only here the first cmake runs on the host, and the whole
+# CMake is for TheTaaJ (cross-compiled):
 #
 #   1. The release, downloaded once into host-tools/ (git ignores it) and
 #      checked against its SHA-256, is unpacked into OUT/.. and changed by
 #      ports/cmake/cmake-taaj.patch.
 #   2. CMake's bootstrap script, cut before it compiles anything, runs on
-#      the host with the host's clang: it writes the configured headers
-#      (cmConfigure.h, cmsys/) and a build.ninja of every source. Its
-#      checks are of the host's library; the two that differ on TheTaaJ
-#      are set here (no <ext/stdio_filebuf.h>: libc++; setenv and
-#      unsetenv, which TheTaaJ has too). It needs a ninja on the host: one
-#      is built from ports/ninja.
-#   3. That build.ninja, with TheTaaJ's compilers, flags and ld.lld in
-#      place of the host's, builds OUT/cmake.
+#      the host with the host's clang: it writes a build.ninja of the
+#      bootstrap's cmake, which a host ninja (built from ports/ninja)
+#      builds. That cmake is the host's, and only builds what follows.
+#   3. It configures CMake's CMakeLists for TheTaaJ - OUT/toolchain.cmake:
+#      CMAKE_SYSTEM_NAME TheTaaJ (so the patch's Platform/TheTaaJ.cmake),
+#      TheTaaJ's compilers and flags, ld.lld with libc++ and the C
+#      library, the host's llvm-ar - with what CMake bundles: libuv with
+#      its threads, curl (without TLS: CMAKE_USE_OPENSSL off), libarchive,
+#      zlib, zstd, liblzma, bzip2, expat, nghttp2, jsoncpp, librhash and
+#      cppdap, and nothing of the host's (each CMAKE_USE_SYSTEM_* off,
+#      CMake's default); no tests, no Qt or curses dialog. Ninja builds
+#      cmake, ctest and cpack, which are copied to OUT.
 #
-# A new patch, or a change to this script, unpacks the release again.
+# A new patch, or a change to this script, unpacks the release again; a
+# newer C library, or other flags, configures CMake again.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 absolute() { # the Makefile's relative -isystem and -T paths, from ROOT
@@ -43,6 +48,11 @@ absolute() { # the Makefile's relative -isystem and -T paths, from ROOT
             *) printf '%s ' "$word" ;;
         esac
         case $word in -T | -I | -isystem) after=option ;; *) after= ;; esac
+    done
+}
+plain() { # flags without -std= and -Werror: CMake chooses each target's standard
+    for word in $1; do
+        case $word in -std=* | -Werror) ;; *) printf '%s ' "$word" ;; esac
     done
 }
 ARCH=$1
@@ -61,6 +71,8 @@ case $ARCH in
     x86_64 | aarch64) ;;
     *) echo "build-cmake: no such machine: $ARCH (x86_64 or aarch64)" >&2; exit 2 ;;
 esac
+LLVM_AR=$(command -v llvm-ar) || { echo "build-cmake: no llvm-ar on the host (sudo apt install llvm)" >&2; exit 1; }
+LLVM_RANLIB=$(command -v llvm-ranlib) || { echo "build-cmake: no llvm-ranlib on the host (sudo apt install llvm)" >&2; exit 1; }
 
 mkdir -p "$ROOT/host-tools" "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -86,7 +98,7 @@ if [ ! -f "$SRC/.taaj-stamp" ] || [ "$(cat "$SRC/.taaj-stamp")" != "$stamp" ]; t
     echo "$stamp" > "$SRC/.taaj-stamp"
 fi
 
-# 2. The bootstrap's configuration, on the host, with a host ninja.
+# 2. The bootstrap's cmake, for the host, built with a host ninja.
 HOST_NINJA=$TOP/host-ninja
 if [ ! -x "$HOST_NINJA/ninja" ]; then
     echo "  NINJA   ninja for the host (ports/ninja)"
@@ -111,48 +123,54 @@ if [ ! -f "$HOST/Bootstrap.cmk/build.ninja" ]; then
     (cd "$HOST" && PATH="$HOST_NINJA:$PATH" CC=clang CXX=clang++ "$SRC/bootstrap-configure" --generator=Ninja > configure.log 2>&1) \
         || { tail -20 "$HOST/configure.log" >&2; echo "build-cmake: the bootstrap's configuration failed ($HOST/configure.log)" >&2; exit 1; }
 fi
+HOST_CMAKE=$HOST/Bootstrap.cmk/cmake
+if [ ! -x "$HOST_CMAKE" ]; then
+    echo "  CMAKE   the bootstrap's cmake, for the host"
+    "$HOST_NINJA/ninja" -C "$HOST/Bootstrap.cmk" -j"${JOBS:-4}" cmake > "$HOST/build.log" 2>&1 \
+        || { grep -E 'error|FAILED' "$HOST/build.log" | head -20 >&2; echo "build-cmake: the host's cmake did not build ($HOST/build.log)" >&2; exit 1; }
+fi
 
-# 3. The same build, for TheTaaJ.
-python3 -I - "$HOST" "$OUT" "$CFLAGS -std=gnu11 -D__TAAJ__ -w" \
-    "$CXXFLAGS -std=c++17 -w -DCMAKE_TAAJ_DATA_DIR=\\\"/share/cmake-${VERSION%.*}\\\"" \
-    "$LDFLAGS" "$LIBCXX_A $LIBC_A" <<'PYTHON'
-import os, re, shutil, sys
-host, out, cflags, cxxflags, ldflags, libs = sys.argv[1:7]
-made = os.path.join(host, 'Bootstrap.cmk')
-for name in ['cmConfigure.h', 'cmVersionConfig.h', 'cmThirdParty.h', 'cmSTL.hxx']:
-    shutil.copy(os.path.join(made, name), out)
-shutil.copytree(os.path.join(made, 'cmsys'), os.path.join(out, 'cmsys'), dirs_exist_ok=True)
-# libc++ has no <ext/stdio_filebuf.h> (libstdc++'s, which the host has).
-path = os.path.join(out, 'cmsys', 'Configure.hxx')
-text = open(path).read()
-text, n = re.subn(r'(#define cmsys_CXX_HAS_EXT_STDIO_FILEBUF_H\s*\\\s*)[01]', r'\g<1>0', text)
-assert n == 1, 'Configure.hxx has changed'
-open(path, 'w').write(text)
-text = open(os.path.join(made, 'build.ninja')).read().replace(os.path.abspath(made), os.path.abspath(out))
-lines = []
-for line in text.splitlines():
-    if line.startswith('cc = ') or line.startswith('cxx = '):
-        line = line.split(' = ')[0] + ' = clang'
-    elif line.startswith('cflags = '):
-        line = 'cflags = ' + cflags + ' ' + line[len('cflags = '):]
-    elif line.startswith('cxxflags = '):
-        line = 'cxxflags = ' + cxxflags + ' ' + line[len('cxxflags = '):]
-    elif line.startswith('ldflags = '):
-        line = 'ldflags = ' + ldflags
-    elif line.strip().startswith('command = $cxx $ldflags'):
-        line = '  command = ld.lld $ldflags $in $libs -o $out'
-    elif line.strip().startswith('libs = '):
-        line = '  libs = ' + libs
-    elif line.startswith('rule rebuild_cache') or line.startswith('build build.ninja') or \
-            ('bootstrap' in line and 'command = cd' in line) or line.strip() == 'generator = 1':
-        line = '# ' + line  # the bootstrap's own re-run: not here
-    elif '-DKWSYS_CXX_HAS_SETENV=' in line or '-DKWSYS_CXX_HAS_UNSETENV=' in line:
-        line = re.sub(r'-DKWSYS_CXX_HAS_(UN)?SETENV=0', r'-DKWSYS_CXX_HAS_\1SETENV=1', line)
-    lines.append(line)
-open(os.path.join(out, 'build.ninja.new'), 'w').write('\n'.join(lines) + '\n')
-PYTHON
-cmp -s "$OUT/build.ninja.new" "$OUT/build.ninja" 2>/dev/null && rm -f "$OUT/build.ninja.new" || mv "$OUT/build.ninja.new" "$OUT/build.ninja"
-echo "  CMAKE   cmake $VERSION ($ARCH)"
-"$HOST_NINJA/ninja" -C "$OUT" -j"${JOBS:-4}" cmake > "$OUT/build.log" 2>&1 \
-    || { grep -E 'error|FAILED' "$OUT/build.log" | head -30 >&2; echo "build-cmake: cmake did not build (all of it: $OUT/build.log)" >&2; exit 1; }
-echo "  CMAKE   $OUT/cmake ($(wc -c < "$OUT/cmake") bytes)"
+# 3. CMake for TheTaaJ, built by that cmake with CMake's own CMakeLists.
+{
+    echo "# TheTaaJ ($ARCH), for CMake's own build: tools/build-cmake.sh writes this."
+    echo "set(CMAKE_SYSTEM_NAME TheTaaJ)"
+    echo "set(CMAKE_SYSTEM_PROCESSOR $ARCH)"
+    echo "set(CMAKE_C_COMPILER clang)"
+    echo "set(CMAKE_CXX_COMPILER clang++)"
+    echo "set(CMAKE_C_FLAGS_INIT \"$(plain "$CFLAGS")-D__TAAJ__ -w\")"
+    echo "set(CMAKE_CXX_FLAGS_INIT \"$(plain "$CXXFLAGS")-w\")"
+    echo "set(CMAKE_AR $LLVM_AR)"
+    echo "set(CMAKE_RANLIB $LLVM_RANLIB)"
+    echo "set(CMAKE_C_LINK_EXECUTABLE \"ld.lld ${LDFLAGS}<LINK_FLAGS> <OBJECTS> -o <TARGET> <LINK_LIBRARIES> $LIBCXX_A $LIBC_A\")"
+    echo "set(CMAKE_CXX_LINK_EXECUTABLE \"\${CMAKE_C_LINK_EXECUTABLE}\")"
+    echo "# Nothing of the host's: no library, header or package is looked for"
+    echo "# but in a root that does not exist. Programs (the host's tools) are."
+    echo "set(CMAKE_FIND_ROOT_PATH $OUT/no-root)"
+    echo "set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)"
+    echo "set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)"
+    echo "set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)"
+    echo "set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)"
+} > "$OUT/toolchain.cmake.new"
+BUILD=$OUT/build
+# What CMake's checks find depends on the C library's headers: a newer
+# libc.a, or another toolchain, configures afresh.
+if ! cmp -s "$OUT/toolchain.cmake.new" "$OUT/toolchain.cmake" || [ ! -f "$BUILD/build.ninja" ] || [ "$LIBC_A" -nt "$BUILD/build.ninja" ]; then
+    mv "$OUT/toolchain.cmake.new" "$OUT/toolchain.cmake"
+    echo "  CMAKE   configuring CMake $VERSION for TheTaaJ ($ARCH)"
+    rm -rf "$BUILD"
+    mkdir -p "$BUILD"
+    (cd "$BUILD" && "$HOST_CMAKE" -G Ninja -DCMAKE_MAKE_PROGRAM="$HOST_NINJA/ninja" \
+        -DCMAKE_TOOLCHAIN_FILE="$OUT/toolchain.cmake" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/ \
+        -DCMAKE_USE_OPENSSL=OFF -DBUILD_TESTING=OFF -DBUILD_CursesDialog=OFF -DBUILD_QtDialog=OFF \
+        "$SRC" > configure.log 2>&1) \
+        || { grep -A8 'CMake Error' "$BUILD/configure.log" | head -30 >&2; echo "build-cmake: CMake's configuration failed ($BUILD/configure.log)" >&2; exit 1; }
+else
+    rm -f "$OUT/toolchain.cmake.new"
+fi
+echo "  CMAKE   cmake, ctest and cpack $VERSION ($ARCH)"
+"$HOST_NINJA/ninja" -C "$BUILD" -j"${JOBS:-4}" cmake ctest cpack > "$OUT/build.log" 2>&1 \
+    || { grep -E 'error|FAILED' "$OUT/build.log" | head -30 >&2; echo "build-cmake: CMake did not build (all of it: $OUT/build.log)" >&2; exit 1; }
+for program in cmake ctest cpack; do
+    cmp -s "$BUILD/bin/$program" "$OUT/$program" || cp "$BUILD/bin/$program" "$OUT/$program"
+done
+echo "  CMAKE   $OUT/cmake, ctest, cpack ($(wc -c < "$OUT/cmake") bytes, and about as much each)"

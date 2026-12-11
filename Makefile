@@ -3001,13 +3001,15 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 ninja boot is not run"
 endif
 
-# CMake 4.2.3 (ports/cmake, K263): the cmake CMake's own bootstrap
-# builds first - configuring projects, writing their Ninja builds,
-# scripts (-P) and -E - from the release, downloaded once into
-# host-tools/, checked by its SHA-256 and changed by
-# ports/cmake/cmake-taaj.patch (no fork: posix_spawn, in libuv and
-# kwsys). tools/build-cmake.sh says how. cmake64-test configures a
-# project with tcc there, builds it with ninja and runs it.
+# CMake 4.2.3 (ports/cmake, K263): cmake, ctest and cpack, built from
+# CMake's own CMakeLists (cmake-2) by a bootstrap cmake on the host,
+# from the release - downloaded once into host-tools/, checked by its
+# SHA-256 and changed by ports/cmake/cmake-taaj.patch (no fork:
+# posix_spawn, in libuv and kwsys) - with the libraries CMake bundles
+# (curl without TLS). tools/build-cmake.sh says how. cmake64-test
+# configures a project with tcc there - a static library and a program -
+# builds it with ninja, runs it, tests it with ctest and packs it with
+# cpack.
 .PHONY: cmake64 cmake-aarch64 cmake64-test aarch64-cmake-test
 CMAKE_X86_DIR = $(BUILD_DIR)/cmake/x86_64
 CMAKE_A64_DIR = $(BUILD_DIR)/cmake/aarch64

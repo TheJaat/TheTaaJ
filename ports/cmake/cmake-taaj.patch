@@ -1,3 +1,50 @@
+--- a/Modules/Platform/TheTaaJ.cmake
++++ b/Modules/Platform/TheTaaJ.cmake
+@@ -0,0 +1,44 @@
++# TheTaaJ (ports/cmake, K263): what CMake needs to know of the system
++# it runs on, when uname says "TheTaaJ".
++#
++# Programs are static ELF files (TheTaaJ has no shared libraries yet:
++# K216), found by name in the root and then /bin - where the system's
++# own are. A compiler's headers are in /include, its libraries in /lib.
++
++set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS FALSE)
++
++set(UNIX 1)
++set(CMAKE_DL_LIBS "")
++
++set(CMAKE_EXECUTABLE_SUFFIX "")
++set(CMAKE_STATIC_LIBRARY_PREFIX "lib")
++set(CMAKE_STATIC_LIBRARY_SUFFIX ".a")
++set(CMAKE_FIND_LIBRARY_PREFIXES "lib")
++set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
++
++# Where find_program, find_library and find_path look by default.
++list(APPEND CMAKE_SYSTEM_PREFIX_PATH /)
++list(APPEND CMAKE_SYSTEM_PROGRAM_PATH / /bin)
++list(APPEND CMAKE_SYSTEM_INCLUDE_PATH /include)
++list(APPEND CMAKE_SYSTEM_LIBRARY_PATH /lib)
++list(APPEND CMAKE_C_IMPLICIT_INCLUDE_DIRECTORIES /include)
++
++# Static libraries (cmake-2): TheTaaJ's archiver is TinyCC's, `tcc -ar`,
++# and there is no `ar`. If CMake found no archiver of its own, tcc is
++# it, with tcc's options. `tcc -ar` always writes the whole archive
++# anew - its r and c are taken but change nothing - so there is no way
++# to add to one: the rule for that (used by the Makefile generator on
++# long lists of objects; Ninja never does) fails rather than lose what
++# the archive held. It writes the symbol table itself: nothing to
++# finish. (A cross build, with an `ar` or `llvm-ar`, keeps its own.)
++if(NOT CMAKE_AR OR CMAKE_AR MATCHES "-NOTFOUND$")
++  find_program(CMAKE_TAAJ_TCC NAMES tcc PATHS / /bin NO_DEFAULT_PATH)
++  if(CMAKE_TAAJ_TCC)
++    set(CMAKE_AR "${CMAKE_TAAJ_TCC}" CACHE FILEPATH "The archiver: tcc, as tcc -ar" FORCE)
++    foreach(lang IN ITEMS C CXX ASM)
++      set(CMAKE_${lang}_ARCHIVE_CREATE "<CMAKE_AR> -ar rcs <TARGET> <OBJECTS>")
++      set(CMAKE_${lang}_ARCHIVE_APPEND "<CMAKE_COMMAND> -E echo \"tcc -ar cannot add to <TARGET>\" && <CMAKE_COMMAND> -E false")
++      set(CMAKE_${lang}_ARCHIVE_FINISH "")
++    endforeach()
++  endif()
++endif()
 --- a/Source/cmSystemTools.cxx
 +++ b/Source/cmSystemTools.cxx
 @@ -116,6 +116,9 @@
@@ -10,16 +57,17 @@
  
  #if defined(_WIN32) &&                                                        \
    (defined(_MSC_VER) || defined(__WATCOMC__) || defined(__MINGW32__))
-@@ -3165,7 +3168,27 @@
+@@ -3165,7 +3168,22 @@
  void cmSystemTools::FindCMakeResources(char const* argv0)
  {
    std::string exe = FindOwnExecutable(argv0);
 -#ifdef CMAKE_BOOTSTRAP
-+#if defined(CMAKE_BOOTSTRAP) && defined(__TAAJ__)
-+  // TheTaaJ (ports/cmake): this cmake is built as the bootstrap one is,
-+  // and installed - "<prefix>/bin/cmake", its files in
-+  // "<prefix>" CMAKE_TAAJ_DATA_DIR - so it looks for them as an
-+  // installed one does, from where it is: /proc/self/exe.
++#if defined(__TAAJ__)
++  // TheTaaJ (ports/cmake): where this program is, from /proc/self/exe -
++  // a program started by name ("cmake") is found in / or /bin, not on a
++  // PATH, so argv[0] does not say. cmake, ctest and cpack are installed
++  // - "<prefix>/bin/cmake", their files in "<prefix>/share/cmake-4.2" -
++  // and look for them from there, as installed ones do.
 +  {
 +    char self[PATH_MAX + 1];
 +    ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);
@@ -28,14 +76,8 @@
 +      exe = self;
 +    }
 +  }
-+  std::string exe_dir = cmSystemTools::GetFilenamePath(exe);
-+  std::string prefix = exe_dir;
-+  if (cmHasLiteralSuffix(prefix, "/bin")) {
-+    prefix.resize(prefix.size() - 4);
-+  }
-+  cmSystemToolsCMakeRoot = cmStrCat(prefix, CMAKE_TAAJ_DATA_DIR);
-+  cmSystemToolsCMakeCommand = exe;
-+#elif defined(CMAKE_BOOTSTRAP)
++#endif
++#if defined(CMAKE_BOOTSTRAP)
    // The bootstrap cmake knows its resource locations.
    cmSystemToolsCMakeRoot = CMAKE_BOOTSTRAP_SOURCE_DIR;
    cmSystemToolsCMakeCommand = exe;
@@ -125,27 +167,42 @@
  
  static void kwsysProcessDestroy(kwsysProcess* cp)
  {
---- a/Utilities/cmlibuv/src/uv-common.c
-+++ b/Utilities/cmlibuv/src/uv-common.c
-@@ -32,6 +32,10 @@
+--- a/Utilities/cmlibuv/CMakeLists.txt
++++ b/Utilities/cmlibuv/CMakeLists.txt
+@@ -311,6 +311,24 @@
+     )
+ endif()
  
- #if defined(_WIN32)
- # include <malloc.h> /* malloc */
-+#elif defined(__TAAJ__)
-+/* TheTaaJ (ports/cmake): no interfaces by name - a zone is ignored, as an
-+ * unknown interface is below. */
-+# include <sys/un.h> /* AF_UNIX, sockaddr_un */
- #else
- # include <net/if.h> /* if_nametoindex */
- # include <sys/un.h> /* AF_UNIX, sockaddr_un */
-@@ -256,6 +260,8 @@
-     /* NOTE: unknown interface (id=0) is silently ignored */
- #ifdef _WIN32
-     addr->sin6_scope_id = atoi(zone_index);
-+#elif defined(__TAAJ__)
-+    addr->sin6_scope_id = 0;
- #else
-     addr->sin6_scope_id = if_nametoindex(zone_index);
++if(CMAKE_SYSTEM_NAME STREQUAL "TheTaaJ")
++  # TheTaaJ (ports/cmake, cmake-2): POSIX's poll and clock, no fork (the
++  # patch's process.c uses posix_spawn), no file events, no process
++  # title. Its threads are pthreads, in its C library.
++  list(APPEND uv_headers
++    include/uv/posix.h
++    )
++  list(APPEND uv_defines
++    _XOPEN_SOURCE=700
++    )
++  list(APPEND uv_sources
++    src/unix/posix-hrtime.c
++    src/unix/posix-poll.c
++    src/unix/no-fsevents.c
++    src/unix/no-proctitle.c
++    )
++endif()
++
+ if(CMAKE_SYSTEM_NAME STREQUAL "QNX")
+   list(APPEND uv_headers
+     include/uv/posix.h
+--- a/Utilities/cmlibuv/include/uv/unix.h
++++ b/Utilities/cmlibuv/include/uv/unix.h
+@@ -74,6 +74,7 @@
+       defined(__MSYS__)   || \
+       defined(__HAIKU__)  || \
+       defined(__QNX__)    || \
++      defined(__TAAJ__)   || \
+       defined(__GNU__)
+ # include "posix.h"
  #endif
 --- a/Utilities/cmlibuv/src/unix/fs.c
 +++ b/Utilities/cmlibuv/src/unix/fs.c
@@ -309,30 +366,59 @@
  }
  
  
---- a/Modules/Platform/TheTaaJ.cmake
-+++ b/Modules/Platform/TheTaaJ.cmake
-@@ -0,0 +1,24 @@
-+# TheTaaJ (ports/cmake, K263): what CMake needs to know of the system
-+# it runs on, when uname says "TheTaaJ".
-+#
-+# Programs are static ELF files (TheTaaJ has no shared libraries yet:
-+# K216), found by name in the root and then /bin - where the system's
-+# own are. A compiler's headers are in /include, its libraries in /lib.
-+
-+set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS FALSE)
-+
-+set(UNIX 1)
-+set(CMAKE_DL_LIBS "")
-+
-+set(CMAKE_EXECUTABLE_SUFFIX "")
-+set(CMAKE_STATIC_LIBRARY_PREFIX "lib")
-+set(CMAKE_STATIC_LIBRARY_SUFFIX ".a")
-+set(CMAKE_FIND_LIBRARY_PREFIXES "lib")
-+set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
-+
-+# Where find_program, find_library and find_path look by default.
-+list(APPEND CMAKE_SYSTEM_PREFIX_PATH /)
-+list(APPEND CMAKE_SYSTEM_PROGRAM_PATH / /bin)
-+list(APPEND CMAKE_SYSTEM_INCLUDE_PATH /include)
-+list(APPEND CMAKE_SYSTEM_LIBRARY_PATH /lib)
-+list(APPEND CMAKE_C_IMPLICIT_INCLUDE_DIRECTORIES /include)
+--- a/Utilities/cmlibuv/src/unix/udp.c
++++ b/Utilities/cmlibuv/src/unix/udp.c
+@@ -944,6 +944,7 @@
+     !defined(__ANDROID__) &&                                        \
+     !defined(__DragonFly__) &&                                      \
+     !defined(__QNX__) &&                                            \
++    !defined(__TAAJ__) &&                                           \
+     !defined(__GNU__)
+ static int uv__udp_set_source_membership4(uv_udp_t* handle,
+                                           const struct sockaddr_in* multicast_addr,
+@@ -1137,6 +1138,7 @@
+     !defined(__ANDROID__) &&                                        \
+     !defined(__DragonFly__) &&                                      \
+     !defined(__QNX__) &&                                            \
++    !defined(__TAAJ__) &&                                           \
+     !defined(__GNU__)
+   int err;
+   union uv__sockaddr mcast_addr;
+@@ -1367,10 +1369,15 @@
+                        struct sockaddr* name,
+                        int* namelen) {
+ 
++#if defined(__TAAJ__)
++  /* TheTaaJ (ports/cmake): its library does not keep a socket's peer. */
++  return UV_ENOTSUP;
++#else
+   return uv__getsockpeername((const uv_handle_t*) handle,
+                              getpeername,
+                              name,
+                              namelen);
++#endif
+ }
+ 
+ int uv_udp_getsockname(const uv_udp_t* handle,
+--- a/Utilities/cmlibuv/src/uv-common.c
++++ b/Utilities/cmlibuv/src/uv-common.c
+@@ -32,6 +32,10 @@
+ 
+ #if defined(_WIN32)
+ # include <malloc.h> /* malloc */
++#elif defined(__TAAJ__)
++/* TheTaaJ (ports/cmake): no interfaces by name - a zone is ignored, as an
++ * unknown interface is below. */
++# include <sys/un.h> /* AF_UNIX, sockaddr_un */
+ #else
+ # include <net/if.h> /* if_nametoindex */
+ # include <sys/un.h> /* AF_UNIX, sockaddr_un */
+@@ -256,6 +260,8 @@
+     /* NOTE: unknown interface (id=0) is silently ignored */
+ #ifdef _WIN32
+     addr->sin6_scope_id = atoi(zone_index);
++#elif defined(__TAAJ__)
++    addr->sin6_scope_id = 0;
+ #else
+     addr->sin6_scope_id = if_nametoindex(zone_index);
+ #endif

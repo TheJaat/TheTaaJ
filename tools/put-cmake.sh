@@ -2,14 +2,16 @@
 # put-cmake.sh - puts CMake (ports/cmake, K263) on a TaajFS disk, where it
 # looks for itself on TheTaaJ:
 #
-#   /bin/cmake                    the program
+#   /bin/cmake, ctest, cpack      the programs (cmake-2: ctest and
+#                                 cpack beside cmake, as built)
 #   /share/cmake-4.2/Modules/...  CMake's modules (CMAKE_ROOT), with
 #                                 Platform/TheTaaJ.cmake from the patch
 #   /share/cmake-4.2/Templates/...
 #
 #   usage: put-cmake.sh DISK CMAKE SOURCE
 #
-# CMAKE is what tools/build-cmake.sh built for the disk's CPU, SOURCE the
+# CMAKE is the cmake tools/build-cmake.sh built for the disk's CPU (its
+# ctest and cpack are beside it), SOURCE the
 # patched release it built it from (build/cmake/cmake-4.2.3). A file
 # already on the disk is replaced.
 
@@ -44,5 +46,9 @@ for d in bin share "$DATA" "$DATA/Modules" "$DATA/Templates"; do
     directory "$d"
 done
 put bin/cmake "$CMAKE"
+for program in ctest cpack; do
+    [ -f "$(dirname "$CMAKE")/$program" ] || { echo "put-cmake: no $program beside $CMAKE" >&2; exit 1; }
+    put "bin/$program" "$(dirname "$CMAKE")/$program"
+done
 put_tree "$SOURCE/Modules" "$DATA/Modules"
 put_tree "$SOURCE/Templates" "$DATA/Templates"

@@ -23,17 +23,28 @@ here:
     Source/kwsys/ProcessUNIX.c
                      kwsys's processes (exec_program) by posix_spawnp
     Source/cmSystemTools.cxx
-                     the cmake built here finds its files as an
-                     installed one does: /proc/self/exe's
-                     <prefix>/bin/cmake, <prefix>/share/cmake-4.2
+                     cmake, ctest and cpack know where they are from
+                     /proc/self/exe (argv[0] has no path here), and so
+                     find their files as installed ones do:
+                     /bin/cmake, /share/cmake-4.2
     Utilities/cmlibuv/src/uv-common.c, unix/fs.c, unix/pipe.c,
-    unix/tcp.c       no interfaces by name (an IPv6 zone is ignored),
-                     statvfs for statfs, no socket peer names
+    unix/tcp.c, unix/udp.c
+                     no interfaces by name (an IPv6 zone is ignored),
+                     statvfs for statfs, no socket peer names, no
+                     source-specific multicast
+    Utilities/cmlibuv/CMakeLists.txt, include/uv/unix.h
+                     libuv's sources for TheTaaJ, as for QNX: POSIX's
+                     poll and clock, no file events or process title
     Modules/Platform/TheTaaJ.cmake
                      what CMake knows of TheTaaJ when uname says so:
-                     static programs, /bin, /include, /lib
+                     static programs, /bin, /include, /lib; with no
+                     ar, tcc's archiver (tcc -ar) for static libraries
 
-What is built is the cmake CMake's own bootstrap builds first (its own
-sources, kwsys, a small libuv, librhash, jsoncpp; the Ninja generator):
-it configures projects, writes their builds, runs scripts (-P) and -E.
-Not built: curl, the archive libraries, ctest, cpack, the full libuv.
+What is built (cmake-2) is the whole of CMake - cmake, ctest and cpack -
+from CMake's own CMakeLists, by a bootstrap cmake built on the host,
+with the libraries CMake bundles: libuv (with its threads), curl,
+libarchive, zlib, zstd, liblzma, bzip2, expat, nghttp2, jsoncpp,
+librhash and cppdap; none of the host's. curl has no TLS (CMake's
+CMAKE_USE_OPENSSL off): a download from https is refused as an
+unsupported protocol. Not built: the Qt and curses dialogs, CMake's
+tests, its documentation (--help's text is CMake's own, built in).
