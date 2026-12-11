@@ -5,7 +5,10 @@
 //! layout, `ime hangul &` (or `ime korean`), each key a jamo, the
 //! syllables committed as they are finished; or (ime-4) Japanese kana
 //! typed in romaji, `ime kana &` (or `ime japanese`), committed in
-//! hiragana, or katakana with F7 or Ctrl+K. `ime pinyin &` starts it: its window tells the
+//! hiragana, or katakana with F7 or Ctrl+K. Several at once (ime-5):
+//! `ime hangul kana &` holds both, the first in use, and F8 turns to the
+//! next - what is being composed committed first, so nothing typed is
+//! lost. `ime pinyin &` starts it: its window tells the
 //! display it is the input method (`Request::InputMethod`), and is put
 //! away until Ctrl+Space turns it on. While on, the keys meant for the
 //! window with the focus come here; the letters are composed, shown in
@@ -31,7 +34,7 @@ use core::fmt::Write;
 use gfx::Rect;
 use gui::protocol::Event;
 use gui::toolkit::{Looks, Theme, TEXT_SCALE};
-use input::ime::{Candidate, Ime, Method, Outcome, CANDIDATES_MAX};
+use input::ime::{Candidate, Ime, Method, Methods, Outcome, CANDIDATES_MAX, NEXT_METHOD};
 use input::Key;
 use taaj::window::{Window, MESSAGE};
 use taaj::eprintln;
@@ -56,6 +59,8 @@ struct Composer {
     theme: Theme,
     looks: Looks,
     ime: Ime,
+    /// The methods held, F8's order (ime-5).
+    methods: Methods,
     glyphs: Option<gui::glyphs::Glyphs>,
 }
 
@@ -89,6 +94,14 @@ impl Composer {
         if kana && !composition.is_empty() {
             let _ = write!(line, "space or Enter: {}   F7 or Ctrl+K: katakana", self.ime.preview());
         }
+        // Nothing composed, several methods held (ime-5): which F8 turns
+        // through, the one in use first.
+        if composition.is_empty() && self.methods.several() {
+            let _ = write!(line, "F8: next of");
+            for method in self.methods.all() {
+                let _ = write!(line, " {}", method.name());
+            }
+        }
         let mut surface = self.window.surface();
         surface.fill(bounds, theme.panel);
         let cells = (WIDTH / ((gui::toolkit::GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
@@ -112,16 +125,15 @@ impl Composer {
 }
 
 fn main() -> i64 {
-    let method = match taaj::arguments().first().map(String::as_str) {
-        None => Method::Pinyin,
-        Some(name) => match Method::from_name(name.as_bytes()) {
-            Some(method) => method,
-            None => {
-                eprintln!("ime: no input method \"{name}\" (there are: pinyin, devanagari, hangul, kana)");
-                return 1;
-            }
-        },
+    let arguments = taaj::arguments();
+    let methods = match Methods::from_names(arguments.iter().map(|name| name.as_bytes())) {
+        Ok(methods) => methods,
+        Err(name) => {
+            eprintln!("ime: no input method \"{}\" (there are: pinyin, devanagari, hangul, kana)", core::str::from_utf8(name).unwrap_or("?"));
+            return 1;
+        }
     };
+    let method = methods.current();
     let window = match Window::open(b"ime", WIDTH, HEIGHT) {
         Ok(window) => window,
         Err(error) => {
@@ -135,10 +147,18 @@ fn main() -> i64 {
         None => gui::glyphs::Glyphs::new(TEXT_SCALE as usize),
     };
     let theme = Theme::new(window.format());
-    let mut ime = Composer { window, theme, looks: Looks::default(), ime: Ime::new(method), glyphs };
+    let mut ime = Composer { window, theme, looks: Looks::default(), ime: Ime::new(method), methods, glyphs };
     ime.window.input_method();
     ime.draw();
-    log!("{} in window {}: Ctrl+Space to turn it on", method.name(), ime.window.id());
+    if methods.several() {
+        let mut then = String::new();
+        for other in &methods.all()[1..] {
+            let _ = write!(then, " {}", other.name());
+        }
+        log!("{} in window {}: Ctrl+Space to turn it on, F8 for{then}", method.name(), ime.window.id());
+    } else {
+        log!("{} in window {}: Ctrl+Space to turn it on", method.name(), ime.window.id());
+    }
     let mut buffer = [0u8; MESSAGE];
     let mut on = false;
     loop {
@@ -153,6 +173,18 @@ fn main() -> i64 {
             // Off, nothing is composed: a key that reaches it anyway is
             // given back as it came (ime-1's bug 3).
             Event::Key(bytes) if !on => ime.commit(bytes),
+            // F8 with several methods held (ime-5): the next one, what
+            // was composed committed first. Never passed to the window.
+            Event::Key(bytes) if ime.methods.several() && input::ime::key_of(bytes) == Some(NEXT_METHOD) => {
+                let to = ime.methods.next();
+                if let Outcome::Commit { .. } = ime.ime.switch(to) {
+                    let committed = ime.ime.committed();
+                    log!("committed \"{}\" before turning to {}", core::str::from_utf8(committed).unwrap_or("?"), to.name());
+                    ime.commit(committed);
+                }
+                log!("{} now", to.name());
+                ime.draw();
+            }
             Event::Key(bytes) => {
                 let outcome = match input::ime::key_of(bytes) {
                     Some(key) => ime.ime.key(key),
