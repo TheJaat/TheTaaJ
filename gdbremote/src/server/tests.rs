@@ -21,6 +21,16 @@ struct Pretend {
     exit: i64,
     killed: bool,
     resumed: usize,
+    /// Thread ids, if it has them; the one selected.
+    threads: Vec<u64>,
+    selected: Option<u64>,
+    /// Whether `step` works (the CPU's single-step), and a step asked.
+    can_step: bool,
+    stepping: bool,
+    /// Hardware slots (four, shared, as x86-64's): what each is set to.
+    hardware: Option<[(u64, Hardware, u64); 4]>,
+    /// One store the program makes: at this pc, to this address.
+    store: Option<(u64, u64)>,
 }
 
 impl Pretend {
@@ -33,7 +43,24 @@ impl Pretend {
             Arch::X86_64 => alloc::vec![0x90; 0x100],
             Arch::Aarch64 => [0x1f, 0x20, 0x03, 0xd5].repeat(0x40),
         };
-        Pretend { arch, code, stack: [0; 64], registers, running: false, forever: false, interrupted: false, exit: 42, killed: false, resumed: 0 }
+        Pretend {
+            arch,
+            code,
+            stack: [0; 64],
+            registers,
+            running: false,
+            forever: false,
+            interrupted: false,
+            exit: 42,
+            killed: false,
+            resumed: 0,
+            threads: Vec::new(),
+            selected: None,
+            can_step: false,
+            stepping: false,
+            hardware: None,
+            store: None,
+        }
     }
 
     fn memory(&mut self, address: u64, length: usize) -> Option<&mut [u8]> {
@@ -96,9 +123,15 @@ impl Debugee for Pretend {
                 return None;
             }
             self.running = false;
-            return Some(Stopped::At { breakpoint: None });
+            return Some(Stopped::At { thread: self.selected, why: Why::Asked });
         }
         self.running = false;
+        let thread = self.selected;
+        if self.stepping {
+            self.stepping = false;
+            self.registers.pc += if self.arch == Arch::X86_64 { 1 } else { 4 };
+            return Some(Stopped::At { thread, why: Why::Step });
+        }
         let instruction = self.arch.breakpoint();
         let step = match self.arch {
             Arch::X86_64 => 1,
@@ -106,11 +139,27 @@ impl Debugee for Pretend {
         };
         let mut at = usize::try_from(self.registers.pc - CODE).unwrap_or(usize::MAX);
         while at + instruction.len() <= self.code.len() {
+            let address = CODE + at as u64;
+            // A hardware slot: an execute one here, before the instruction
+            // (not the one it goes on from), or a watch on the store here.
+            if let Some(slots) = self.hardware {
+                for (slot, (watched, kind, _)) in slots.iter().enumerate() {
+                    let hit = match kind {
+                        Hardware::Execute => *watched == address && address != self.registers.pc,
+                        _ => self.store.is_some_and(|(pc, to)| pc == address && to == *watched && *watched != 0),
+                    };
+                    if hit && *watched != 0 {
+                        self.registers.pc = address + u64::from(*kind != Hardware::Execute);
+                        let address = if *kind == Hardware::Execute { address } else { *watched };
+                        return Some(Stopped::At { thread, why: Why::Hardware { slot: slot as u64, address } });
+                    }
+                }
+            }
             if self.code[at..].starts_with(instruction) {
                 let address = CODE + at as u64;
                 // x86: the pc after the int3; AArch64: at the brk.
                 self.registers.pc = address + if self.arch == Arch::X86_64 { 1 } else { 0 };
-                return Some(Stopped::At { breakpoint: Some(address) });
+                return Some(Stopped::At { thread, why: Why::Breakpoint(address) });
             }
             at += step;
         }
@@ -118,6 +167,36 @@ impl Debugee for Pretend {
     }
     fn kill(&mut self) {
         self.killed = true;
+    }
+    fn threads(&mut self) -> Vec<u64> {
+        self.threads.clone()
+    }
+    fn select(&mut self, thread: u64) -> bool {
+        let known = self.threads.contains(&thread);
+        if known {
+            self.selected = Some(thread);
+        }
+        known
+    }
+    fn step(&mut self) -> Stepping {
+        if !self.can_step {
+            return Stepping::Unsupported;
+        }
+        self.stepping = true;
+        self.running = true;
+        Stepping::Started
+    }
+    fn hardware_slots(&mut self) -> Option<Slots> {
+        self.hardware.map(|_| Slots { execute: alloc::vec![0, 1, 2, 3], watch: alloc::vec![0, 1, 2, 3] })
+    }
+    fn set_hardware(&mut self, slot: u64, address: u64, kind: Hardware, length: u64) -> bool {
+        match (&mut self.hardware, usize::try_from(slot)) {
+            (Some(slots), Ok(slot)) if slot < 4 => {
+                slots[slot] = (address, kind, length);
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -516,4 +595,105 @@ fn quiet_after_no_ack_mode_and_deaf_while_running() {
     assert_eq!(server.serve(&mut wire), Outcome::Closed);
     assert_eq!(String::from_utf8_lossy(&wire.output), "+$OK#9a$T02thread:1;#d4");
     assert!(server.debugee.killed, "the connection gone: killed");
+}
+
+#[test]
+fn threads_by_their_lasting_ids() {
+    let mut pretend = Pretend::new(Arch::X86_64);
+    pretend.threads = alloc::vec![5, 9];
+    let mut server = Server::new(pretend);
+    // gdb's ids are the debugee's plus one (gdb's 0 means "any").
+    assert_eq!(answer(&mut server, "?"), "T05thread:6;");
+    assert_eq!(answer(&mut server, "qC"), "QC6");
+    assert_eq!(answer(&mut server, "qfThreadInfo"), "m6,a");
+    assert_eq!(answer(&mut server, "qsThreadInfo"), "l");
+    assert_eq!(answer(&mut server, "Hga"), "OK");
+    assert_eq!(server.debugee.selected, Some(9));
+    assert_eq!(answer(&mut server, "qC"), "QCa");
+    assert_eq!(answer(&mut server, "Hg7"), "E01", "no thread 6");
+    assert_eq!(answer(&mut server, "Hg0"), "OK", "any");
+    assert_eq!(answer(&mut server, "Hc-1"), "OK", "all");
+    assert_eq!(answer(&mut server, "Hgzz"), "E01");
+    assert_eq!(answer(&mut server, "H"), "E01");
+    assert_eq!(answer(&mut server, "T6"), "OK");
+    assert_eq!(answer(&mut server, "T7"), "E01");
+    assert_eq!(answer(&mut server, "T0"), "E01");
+    // A stop names its thread: an entry stop, a breakpoint's.
+    assert_eq!(String::from_utf8(server.stopped(Stopped::At { thread: Some(5), why: Why::Entry })).unwrap(), "T05thread:6;");
+    assert_eq!(answer(&mut server, "?"), "T05thread:6;");
+    // Without lasting ids: one thread, 1.
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(answer(&mut server, "qfThreadInfo"), "m1");
+    assert_eq!(answer(&mut server, "Hg1"), "OK");
+    assert_eq!(answer(&mut server, "T1"), "OK");
+}
+
+#[test]
+fn the_cpus_single_step_and_the_fallback() {
+    let mut pretend = Pretend::new(Arch::X86_64);
+    pretend.can_step = true;
+    pretend.threads = alloc::vec![3, 4];
+    let mut server = Server::new(pretend);
+    // vCont;s:5 - thread 4 - by the CPU: no breakpoint written.
+    assert_eq!(server.handle(b"vCont;s:5;c"), Reply::Resumed);
+    assert_eq!(server.debugee.selected, Some(4));
+    assert!(server.debugee.code.iter().all(|&b| b == 0x90), "nothing written into the code");
+    assert_eq!(run_to_stop(&mut server), "T05thread:5;");
+    assert_eq!(server.debugee.registers.pc, CODE + 1);
+    assert_eq!(answer(&mut server, "vCont;s:63"), "E01", "no thread 0x62");
+    // A CPU without one: the first step finds out, and steps in software
+    // from then on, even if it is asked again.
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(server.handle(b"s"), Reply::Resumed);
+    assert_eq!(server.debugee.code[1], 0xcc, "a step's breakpoint");
+    assert_eq!(run_to_stop(&mut server), "T05thread:1;");
+    server.debugee.can_step = true;
+    assert_eq!(server.handle(b"s"), Reply::Resumed);
+    assert!(!server.debugee.stepping, "still in software");
+    assert_eq!(run_to_stop(&mut server), "T05thread:1;");
+    assert_eq!(server.debugee.registers.pc, CODE + 2);
+}
+
+#[test]
+fn hardware_breakpoints_and_watchpoints() {
+    let mut pretend = Pretend::new(Arch::X86_64);
+    pretend.hardware = Some([(0, Hardware::Execute, 0); 4]);
+    pretend.store = Some((CODE + 0x20, STACK + 0x10));
+    let mut server = Server::new(pretend);
+    assert!(answer(&mut server, "qSupported").contains("hwbreak+"));
+    // hbreak: a slot, no byte written; the stop says hwbreak.
+    assert_eq!(answer(&mut server, "Z1,400010,1"), "OK");
+    assert_eq!(server.debugee.hardware.unwrap()[0], (CODE + 0x10, Hardware::Execute, 0));
+    assert!(server.debugee.code.iter().all(|&b| b == 0x90));
+    assert_eq!(server.handle(b"c"), Reply::Resumed);
+    assert_eq!(run_to_stop(&mut server), "T05thread:1;hwbreak:;");
+    assert_eq!(server.debugee.registers.pc, CODE + 0x10);
+    assert_eq!(answer(&mut server, "z1,400010,1"), "OK");
+    assert_eq!(answer(&mut server, "z1,400010,1"), "E01", "not there");
+    // watch: the store at 0x400020 to the stack is caught.
+    assert_eq!(answer(&mut server, "Z2,7010,4"), "OK");
+    assert_eq!(server.debugee.hardware.unwrap()[0], (STACK + 0x10, Hardware::Write, 4));
+    assert_eq!(server.handle(b"c"), Reply::Resumed);
+    assert_eq!(run_to_stop(&mut server), "T05thread:1;watch:7010;");
+    assert_eq!(answer(&mut server, "z2,7010,4"), "OK");
+    // awatch, the same way.
+    assert_eq!(answer(&mut server, "Z4,7010,4"), "OK");
+    server.debugee.registers.pc = CODE;
+    assert_eq!(server.handle(b"c"), Reply::Resumed);
+    assert_eq!(run_to_stop(&mut server), "T05thread:1;awatch:7010;");
+    // Read watches: none here (gdb makes them of access watches).
+    assert_eq!(answer(&mut server, "Z3,7010,4"), "");
+    // Four slots, and the same one again is no new slot; a fifth: no.
+    for address in ["400030", "400034", "400038"] {
+        assert_eq!(answer(&mut server, &alloc::format!("Z1,{address},1")), "OK");
+    }
+    assert_eq!(answer(&mut server, "Z1,400030,1"), "OK", "already there");
+    assert_eq!(answer(&mut server, "Z1,40003c,1"), "E01", "no slot left");
+    // Detached: every slot cleared.
+    assert_eq!(server.handle(b"D"), Reply::End(Some(b"OK".to_vec()), Outcome::Detached));
+    assert!(server.debugee.hardware.unwrap().iter().all(|&(address, _, _)| address == 0));
+    // No slots at all: not supported.
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(answer(&mut server, "Z1,400010,1"), "");
+    assert_eq!(answer(&mut server, "Z2,7010,4"), "");
 }

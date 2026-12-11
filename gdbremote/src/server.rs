@@ -164,14 +164,60 @@ impl Registers {
     }
 }
 
+/// Why a thread stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// It was asked to (^C, or the program's start before ENTRY).
+    Asked,
+    /// It reached a software breakpoint at this address.
+    Breakpoint(u64),
+    /// It went one instruction on, by the CPU's single-step.
+    Step,
+    /// It was started stopped: before its first instruction.
+    Entry,
+    /// A hardware breakpoint or watchpoint: its slot, and the address -
+    /// the breakpoint's, or the one the program touched.
+    Hardware { slot: u64, address: u64 },
+}
+
 /// Why the program stopped, as the `Debugee` says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stopped {
-    /// A thread stopped: at a breakpoint's address, or (None) because it
-    /// was asked to.
-    At { breakpoint: Option<u64> },
+    /// A thread stopped: which (the debugee's thread id, if it has
+    /// them), and why.
+    At { thread: Option<u64>, why: Why },
     /// The program ended, with this exit code.
     Exited(i64),
+}
+
+/// What asking for a hardware single-step did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stepping {
+    /// The thread goes on for one instruction; its stop is `Why::Step`.
+    Started,
+    /// The CPU (or the kernel) has none: step in software instead.
+    Unsupported,
+    Failed,
+}
+
+/// A hardware slot's kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hardware {
+    /// An instruction fetched there: `hbreak`.
+    Execute,
+    /// A write there: `watch`.
+    Write,
+    /// A read or a write there: `awatch`.
+    Access,
+}
+
+/// The hardware slots there are, by the numbers `set_hardware` takes:
+/// those for breakpoints and those for watchpoints (the same numbers
+/// where the CPU shares them, as x86-64's DR0-DR3).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Slots {
+    pub execute: Vec<u64>,
+    pub watch: Vec<u64>,
 }
 
 /// The program being debugged: TheTaaJ's debugging calls in
@@ -194,6 +240,28 @@ pub trait Debugee {
     /// Waits a little for it to stop: None if it is still running.
     fn wait(&mut self) -> Option<Stopped>;
     fn kill(&mut self);
+    /// The threads' ids; none if the debugee has no ids that last.
+    fn threads(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
+    /// The thread `registers` and `step` are of, by id: false if there is
+    /// no such thread stopped.
+    fn select(&mut self, _thread: u64) -> bool {
+        false
+    }
+    /// One instruction of the selected thread, by the CPU.
+    fn step(&mut self) -> Stepping {
+        Stepping::Unsupported
+    }
+    /// The hardware slots; None if there are none.
+    fn hardware_slots(&mut self) -> Option<Slots> {
+        None
+    }
+    /// Sets slot `slot` to `kind` at `address`, `length` bytes (0: the
+    /// CPU's own for an instruction); address 0 clears it.
+    fn set_hardware(&mut self, _slot: u64, _address: u64, _kind: Hardware, _length: u64) -> bool {
+        false
+    }
 }
 
 /// The connection was closed.
@@ -230,6 +298,16 @@ struct Breakpoint {
     step: bool,
 }
 
+/// A hardware slot in use: gdb's type for it (1 hbreak, 2 watch, 4
+/// awatch), where, and how long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InUse {
+    slot: u64,
+    kind: u8,
+    address: u64,
+    length: u64,
+}
+
 /// What a packet asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Reply {
@@ -245,6 +323,12 @@ pub struct Server<D: Debugee> {
     pub debugee: D,
     acks: bool,
     breakpoints: Vec<Breakpoint>,
+    /// The thread of the last stop, or chosen with `H` (the debugee's id).
+    thread: Option<u64>,
+    /// Whether the CPU's single-step works: not known until the first
+    /// step asks; then for the rest of the session.
+    hardware_step: Option<bool>,
+    hardware: Vec<InUse>,
     running: bool,
     stepping: bool,
     interrupted: bool,
@@ -254,9 +338,11 @@ pub struct Server<D: Debugee> {
     last: Vec<u8>,
 }
 
-/// The thread every reply names: the debugging calls give no lasting
-/// thread numbers, so the program is shown as one thread.
-const THREAD: u64 = 1;
+/// gdb's thread id for a debugee's (`id + 1`: gdb's 0 means "any"), and
+/// back. Without ids, the program is one thread, 1.
+fn gdb_thread(thread: Option<u64>) -> u64 {
+    thread.map_or(1, |id| id.wrapping_add(1))
+}
 
 fn ok() -> Reply {
     Reply::Packet(b"OK".to_vec())
@@ -297,8 +383,21 @@ fn transfer(whole: &[u8], annex: &[u8]) -> Reply {
 
 impl<D: Debugee> Server<D> {
     /// A session with a program already stopped (at its start).
-    pub fn new(debugee: D) -> Server<D> {
-        Server { debugee, acks: true, breakpoints: Vec::new(), running: false, stepping: false, interrupted: false, stop: format!("T05thread:{THREAD:x};").into_bytes(), last: Vec::new() }
+    pub fn new(mut debugee: D) -> Server<D> {
+        let thread = debugee.threads().first().copied();
+        Server {
+            debugee,
+            acks: true,
+            breakpoints: Vec::new(),
+            thread,
+            hardware_step: None,
+            hardware: Vec::new(),
+            running: false,
+            stepping: false,
+            interrupted: false,
+            stop: format!("T05thread:{:x};", gdb_thread(thread)).into_bytes(),
+            last: Vec::new(),
+        }
     }
 
     /// Memory as the program has it, breakpoints' original bytes in their
@@ -416,6 +515,20 @@ impl<D: Debugee> Server<D> {
                 return error();
             }
         }
+        // The CPU's single-step, if it has one: asked once, and known after.
+        if step && self.hardware_step != Some(false) {
+            match self.debugee.step() {
+                Stepping::Started => {
+                    self.hardware_step = Some(true);
+                    self.running = true;
+                    self.stepping = true;
+                    self.interrupted = false;
+                    return Reply::Resumed;
+                }
+                Stepping::Unsupported => self.hardware_step = Some(false),
+                Stepping::Failed => return error(),
+            }
+        }
         if step {
             let Some(targets) = self.next() else { return error() };
             for target in targets {
@@ -447,7 +560,15 @@ impl<D: Debugee> Server<D> {
                 // Ended otherwise: as by SIGKILL.
                 Err(_) => alloc::string::String::from("X09"),
             },
-            Stopped::At { breakpoint } => {
+            Stopped::At { thread, why } => {
+                if thread.is_some() {
+                    self.thread = thread;
+                }
+                let at = format!("thread:{:x};", gdb_thread(self.thread));
+                let breakpoint = match why {
+                    Why::Breakpoint(address) => Some(address),
+                    _ => None,
+                };
                 let ours = breakpoint.and_then(|address| self.breakpoints.iter().find(|b| b.address == address).map(|b| (address, b.gdb, b.step)));
                 if let (Some((address, _, _)), Some(mut registers)) = (ours, self.debugee.registers()) {
                     registers.pc = address;
@@ -456,17 +577,70 @@ impl<D: Debugee> Server<D> {
                 let stepped = self.stepping;
                 self.remove_steps();
                 self.stepping = false;
-                match ours {
+                match why {
+                    Why::Hardware { slot, address } => match self.hardware.iter().find(|h| h.slot == slot).map(|h| h.kind) {
+                        Some(1) => format!("T05{at}hwbreak:;"),
+                        Some(2) => format!("T05{at}watch:{address:x};"),
+                        Some(4) => format!("T05{at}awatch:{address:x};"),
+                        _ => format!("T05{at}"),
+                    },
                     // A breakpoint gdb set, reached by going on: swbreak,
                     // so that gdb does not move the pc back itself.
-                    Some((_, true, false)) | Some((_, true, true)) if !stepped => format!("T05thread:{THREAD:x};swbreak:;"),
-                    _ if self.interrupted && breakpoint.is_none() => format!("T02thread:{THREAD:x};"),
-                    _ => format!("T05thread:{THREAD:x};"),
+                    Why::Breakpoint(_) if !stepped && ours.is_some_and(|(_, gdb, _)| gdb) => format!("T05{at}swbreak:;"),
+                    Why::Asked if self.interrupted => format!("T02{at}"),
+                    _ => format!("T05{at}"),
                 }
             }
         };
         self.stop = reply.clone().into_bytes();
         reply.into_bytes()
+    }
+
+    /// Z1/z1, Z2/z2, Z4/z4: a hardware breakpoint or watchpoint (gdb's
+    /// type 1, 2 or 4) put in a free slot, or taken out. Empty (not
+    /// supported) where there are no slots.
+    fn hardware(&mut self, insert: bool, kind: u8, address: u64, length: u64) -> Reply {
+        let Some(slots) = self.debugee.hardware_slots() else { return empty() };
+        let (hardware, length) = match kind {
+            1 => (Hardware::Execute, 0),
+            2 => (Hardware::Write, length),
+            _ => (Hardware::Access, length),
+        };
+        let found = self.hardware.iter().position(|h| h.kind == kind && h.address == address && h.length == length);
+        if !insert {
+            let Some(at) = found else { return error() };
+            let used = self.hardware.remove(at);
+            return if self.debugee.set_hardware(used.slot, 0, hardware, 0) { ok() } else { error() };
+        }
+        if found.is_some() {
+            return ok();
+        }
+        let candidates = if kind == 1 { &slots.execute } else { &slots.watch };
+        let Some(&slot) = candidates.iter().find(|&&slot| self.hardware.iter().all(|h| h.slot != slot)) else { return error() };
+        if !self.debugee.set_hardware(slot, address, hardware, length) {
+            return error();
+        }
+        self.hardware.push(InUse { slot, kind, address, length });
+        ok()
+    }
+
+    /// gdb's thread id (hex; 0 any, -1 all) as the debugee's: None for
+    /// "any" or "all".
+    fn thread_of(text: &[u8]) -> Result<Option<u64>, ()> {
+        match text {
+            b"0" | b"-1" | b"" => Ok(None),
+            _ => packet::number(text).filter(|&n| n != 0).map(|n| Some(n - 1)).ok_or(()),
+        }
+    }
+
+    /// The threads, by gdb's ids.
+    fn thread_list(&mut self) -> Vec<u64> {
+        let threads = self.debugee.threads();
+        if threads.is_empty() {
+            alloc::vec![gdb_thread(self.thread)]
+        } else {
+            threads.into_iter().map(|id| gdb_thread(Some(id))).collect()
+        }
     }
 
     /// The registers, as `g` sends them.
@@ -485,7 +659,7 @@ impl<D: Debugee> Server<D> {
     fn query(&mut self, text: &[u8]) -> Reply {
         let arch = self.debugee.arch();
         if text.starts_with(b"qSupported") {
-            return Reply::Packet(format!("PacketSize={:x};QStartNoAckMode+;swbreak+;vContSupported+;qXfer:features:read+;qXfer:exec-file:read+", packet::PACKET_MAX).into_bytes());
+            return Reply::Packet(format!("PacketSize={:x};QStartNoAckMode+;swbreak+;hwbreak+;vContSupported+;qXfer:features:read+;qXfer:exec-file:read+", packet::PACKET_MAX).into_bytes());
         }
         if let Some(annex) = text.strip_prefix(b"qXfer:features:read:target.xml:") {
             let xml = format!("<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\"><target><architecture>{}</architecture></target>", arch.name());
@@ -498,8 +672,11 @@ impl<D: Debugee> Server<D> {
         }
         let pid = self.debugee.pid();
         let reply: Vec<u8> = match text {
-            b"qC" => format!("QC{THREAD:x}").into_bytes(),
-            b"qfThreadInfo" => format!("m{THREAD:x}").into_bytes(),
+            b"qC" => format!("QC{:x}", gdb_thread(self.thread)).into_bytes(),
+            b"qfThreadInfo" => {
+                let ids: Vec<alloc::string::String> = self.thread_list().into_iter().map(|id| format!("{id:x}")).collect();
+                format!("m{}", ids.join(",")).into_bytes()
+            }
             b"qsThreadInfo" => b"l".to_vec(),
             // Started by this server: killed when gdb quits.
             b"qAttached" => b"0".to_vec(),
@@ -581,12 +758,16 @@ impl<D: Debugee> Server<D> {
                 }
             }
             b'Z' | b'z' => {
-                // Z0,ADDRESS,KIND: software breakpoints only.
+                // Z0,ADDRESS,KIND: software; Z1 hardware; Z2 write and Z4
+                // access watchpoints. (Z3, read only: no CPU kind here -
+                // gdb makes read watches of access ones itself.)
                 let Some((kind, place)) = split(rest, b',') else { return error() };
-                if kind != b"0" {
-                    return empty();
+                let Some((address, length)) = range(place, 16) else { return error() };
+                match kind {
+                    b"0" => {}
+                    b"1" | b"2" | b"4" => return self.hardware(command == b'Z', kind[0] - b'0', address, length as u64),
+                    _ => return empty(),
                 }
-                let Some((address, _)) = range(place, 16) else { return error() };
                 let done = if command == b'Z' { self.insert(address, true) } else { self.remove(address, true) };
                 if done {
                     ok()
@@ -612,6 +793,20 @@ impl<D: Debugee> Server<D> {
                     if !known {
                         return error();
                     }
+                    // The thread to step, if one is named: s:ID.
+                    if let Some(action) = actions.split(|&b| b == b';').find(|action| matches!(action.first(), Some(b's' | b'S'))) {
+                        if let Some((_, id)) = split(action, b':') {
+                            match Self::thread_of(id) {
+                                Ok(Some(thread)) => {
+                                    if !self.debugee.select(thread) && !self.debugee.threads().is_empty() {
+                                        return error();
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(()) => return error(),
+                            }
+                        }
+                    }
                     return self.resume(step, None);
                 }
                 if data.starts_with(b"vKill") {
@@ -625,6 +820,9 @@ impl<D: Debugee> Server<D> {
                 Reply::End(None, Outcome::Killed)
             }
             b'D' => {
+                for used in core::mem::take(&mut self.hardware) {
+                    self.debugee.set_hardware(used.slot, 0, Hardware::Execute, 0);
+                }
                 let addresses: Vec<u64> = self.breakpoints.iter().map(|b| b.address).collect();
                 for address in addresses {
                     self.remove(address, true);
@@ -633,7 +831,26 @@ impl<D: Debugee> Server<D> {
                 self.debugee.resume();
                 Reply::End(Some(b"OK".to_vec()), Outcome::Detached)
             }
-            b'H' | b'T' => ok(),
+            // Hg/Hc: the thread registers and steps are of.
+            b'H' => {
+                let Some((_, id)) = rest.split_first() else { return error() };
+                match Self::thread_of(id) {
+                    Ok(Some(thread)) if self.debugee.select(thread) => {
+                        self.thread = Some(thread);
+                        ok()
+                    }
+                    Ok(Some(_)) if self.debugee.threads().is_empty() => ok(),
+                    Ok(Some(_)) => error(),
+                    Ok(None) => ok(),
+                    Err(()) => error(),
+                }
+            }
+            // T: whether a thread is there.
+            b'T' => match Self::thread_of(rest) {
+                Ok(Some(thread)) if self.thread_list().contains(&gdb_thread(Some(thread))) => ok(),
+                Ok(_) => error(),
+                Err(()) => error(),
+            },
             b'q' => self.query(data),
             b'Q' if data == b"QStartNoAckMode" => ok(),
             _ => empty(),
