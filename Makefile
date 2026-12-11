@@ -2234,7 +2234,9 @@ endif
 
 # The AIA and PCI on RISC-V (rv-aia-1): `virt,aia=aplic-imsic` with
 # the disk on NVMe and a virtio network card on PCI. By name only, as
-# riscv64-disk-test.
+# riscv64-disk-test. IOMMU=1 boots it behind the RISC-V IOMMU on the
+# system bus (rv-iommu-1), IOMMU=pci behind the same as a PCI function
+# (rv-iommu-2).
 riscv64-pci-test: kernel-riscv64 riscv64-disk
 ifeq ($(HAVE_RV64),yes)
 	$(KERNEL64_DIR)/scripts/riscv64-pci-test.sh $(KERNEL_RV64_IMAGE) $(RV64_DISK)
