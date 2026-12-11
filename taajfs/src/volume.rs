@@ -12886,7 +12886,7 @@ mod tests {
         // (flushes, commits) for each change: two flushes a commit - the
         // tree durable before the superblock, the superblock after - and
         // one commit a change.
-        let mut each = |v: &mut Volume<CachingDisk>, op: &mut dyn FnMut(&mut Volume<CachingDisk>)| {
+        let each = |v: &mut Volume<CachingDisk>, op: &mut dyn FnMut(&mut Volume<CachingDisk>)| {
             let (flushes, generation) = (v.device.flushes, v.sb.generation);
             op(v);
             (v.device.flushes - flushes, v.sb.generation - generation)

@@ -37,15 +37,17 @@
 //! blocks to thousands, and a scan of them all at every miss would
 //! have cost more than the reads it saves).
 
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::alloc::Layout;
+use core::ptr::NonNull;
 
 use crate::device::{BlockDevice, DeviceError};
-use crate::format::Block;
+use crate::format::{Block, BLOCK_SIZE};
 
 struct Entry {
-    data: Box<Block>,
+    /// Where its bytes are in the arena.
+    slot: u32,
     /// The cache's clock when this block was last read or written.
     used: u64,
     /// Written here, and not yet to the device.
@@ -55,9 +57,87 @@ struct Entry {
 /// The longest run of blocks written in one request: 64 blocks, 256 KiB.
 const RUN_MAX: usize = 64;
 
+/// Where the arena's slots start past a page boundary: 0, so each block
+/// is one page of its own (block-arena-1 measured 64 too: every block
+/// across two pages).
+const OFFSET: usize = 0;
+
+/// The cache's blocks, all in one piece of memory (block-arena-1): a slot
+/// for each block the cache may hold, a page each, taken in order and
+/// given back for others to take. One allocation, made with the cache,
+/// where each block was a `Box` of its own wherever the heap had room.
+/// The heap gives a page its frame only when it is first touched, so the
+/// arena costs what the cache has held, not what it may hold; it is not
+/// zeroed, for that reason, and a slot is written before it is read.
+struct Arena {
+    base: NonNull<u8>,
+    layout: Layout,
+    slots: usize,
+    /// Slots never taken start here.
+    fresh: usize,
+    /// Slots given back, to take again.
+    free: Vec<u32>,
+}
+
+// SAFETY: the arena's memory is its own, reached only through it.
+unsafe impl Send for Arena {}
+
+impl Arena {
+    fn new(slots: usize) -> Arena {
+        let layout = Layout::from_size_align(OFFSET + slots * BLOCK_SIZE, BLOCK_SIZE).expect("a cache's arena");
+        // SAFETY: the layout has a size (slots is at least 1).
+        let base = unsafe { alloc::alloc::alloc(layout) };
+        let base = NonNull::new(base).unwrap_or_else(|| alloc::alloc::handle_alloc_error(layout));
+        Arena { base, layout, slots, fresh: 0, free: Vec::new() }
+    }
+
+    /// A slot to hold a block; None if every one holds one.
+    fn take(&mut self) -> Option<u32> {
+        if let Some(slot) = self.free.pop() {
+            return Some(slot);
+        }
+        (self.fresh < self.slots).then(|| {
+            self.fresh += 1;
+            (self.fresh - 1) as u32
+        })
+    }
+
+    fn give(&mut self, slot: u32) {
+        self.free.push(slot);
+    }
+
+    fn at(&self, slot: u32) -> *mut Block {
+        debug_assert!((slot as usize) < self.slots);
+        // SAFETY: the slot is inside the allocation (taken from it).
+        unsafe { self.base.as_ptr().add(OFFSET + slot as usize * BLOCK_SIZE).cast() }
+    }
+
+    fn get(&self, slot: u32) -> &Block {
+        // SAFETY: a slot an entry holds was written when it was taken
+        // (`put`), and only this arena reaches it.
+        unsafe { &*self.at(slot) }
+    }
+
+    /// Writes `data` into `slot`: the first write of a slot newly taken,
+    /// or over what it held.
+    fn put(&mut self, slot: u32, data: &Block) {
+        // SAFETY: inside the allocation; `write` reads nothing there, so
+        // a slot never written is fine.
+        unsafe { self.at(slot).write(*data) }
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        // SAFETY: allocated with this layout in `new`.
+        unsafe { alloc::alloc::dealloc(self.base.as_ptr(), self.layout) }
+    }
+}
+
 pub struct Cache<D: BlockDevice> {
     device: D,
     blocks: BTreeMap<u32, Entry>,
+    arena: Arena,
     /// Every entry, by when it was last used (`Entry::used`, a clock
     /// that only grows, so each key is one entry's): the oldest first.
     order: BTreeMap<u64, u32>,
@@ -70,7 +150,8 @@ pub struct Cache<D: BlockDevice> {
 impl<D: BlockDevice> Cache<D> {
     /// A cache of up to `capacity` blocks (at least one) over `device`.
     pub fn new(device: D, capacity: usize) -> Cache<D> {
-        Cache { device, blocks: BTreeMap::new(), order: BTreeMap::new(), capacity: capacity.max(1), clock: 0, hits: 0, misses: 0 }
+        let capacity = capacity.max(1);
+        Cache { device, blocks: BTreeMap::new(), arena: Arena::new(capacity), order: BTreeMap::new(), capacity, clock: 0, hits: 0, misses: 0 }
     }
 
     /// Reads answered from memory, and reads that went to the device.
@@ -94,7 +175,7 @@ impl<D: BlockDevice> Cache<D> {
     fn remember(&mut self, number: u32, data: &Block, dirty: bool) -> Result<(), DeviceError> {
         self.clock += 1;
         if let Some(entry) = self.blocks.get_mut(&number) {
-            *entry.data = *data;
+            self.arena.put(entry.slot, data);
             self.order.remove(&entry.used);
             entry.used = self.clock;
             self.order.insert(self.clock, number);
@@ -109,14 +190,26 @@ impl<D: BlockDevice> Cache<D> {
             // a commit's) are passed over.
             let blocks = &self.blocks;
             let oldest = self.order.iter().find(|(_, number)| blocks.get(number).is_some_and(|entry| !entry.dirty)).map(|(&used, &number)| (used, number));
-            if let Some((used, oldest)) = oldest {
-                self.order.remove(&used);
-                self.blocks.remove(&oldest);
+            if let Some((_, oldest)) = oldest {
+                self.forget(oldest);
             }
         }
-        self.blocks.insert(number, Entry { data: Box::new(*data), used: self.clock, dirty });
+        // (Every slot taken: only if none could be let go above, which
+        // writing them all back makes sure of.)
+        let slot = self.arena.take().ok_or_else(|| DeviceError::new("the block cache is full of blocks held to be written"))?;
+        self.arena.put(slot, data);
+        self.blocks.insert(number, Entry { slot, used: self.clock, dirty });
         self.order.insert(self.clock, number);
         Ok(())
+    }
+
+    /// Block `number` no longer kept: its entry, its place in the order
+    /// of use, and its slot, all let go together.
+    fn forget(&mut self, number: u32) {
+        if let Some(entry) = self.blocks.remove(&number) {
+            self.order.remove(&entry.used);
+            self.arena.give(entry.slot);
+        }
     }
 
     /// How many blocks wait to be written.
@@ -136,7 +229,7 @@ impl<D: BlockDevice> Cache<D> {
         let size = core::mem::size_of::<Block>();
         let mut runs: alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)> = alloc::vec::Vec::new();
         for &number in &held {
-            let data = &self.blocks[&number].data[..];
+            let data = &self.arena.get(self.blocks[&number].slot)[..];
             match runs.last_mut() {
                 Some((first, bytes)) if *first as usize + bytes.len() / size == number as usize && bytes.len() / size < RUN_MAX => bytes.extend_from_slice(data),
                 _ => runs.push((number, data.to_vec())),
@@ -154,9 +247,7 @@ impl<D: BlockDevice> Cache<D> {
             }
             Err(error) => {
                 for number in held {
-                    if let Some(entry) = self.blocks.remove(&number) {
-                        self.order.remove(&entry.used);
-                    }
+                    self.forget(number);
                 }
                 Err(error)
             }
@@ -171,7 +262,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
             self.order.remove(&entry.used);
             entry.used = self.clock;
             self.order.insert(self.clock, number);
-            *buffer = *entry.data;
+            *buffer = *self.arena.get(entry.slot);
             self.hits += 1;
             return Ok(());
         }
@@ -194,7 +285,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
                 self.order.remove(&entry.used);
                 entry.used = self.clock;
                 self.order.insert(self.clock, first + n as u32);
-                buffer[n * size..(n + 1) * size].copy_from_slice(&entry.data[..]);
+                buffer[n * size..(n + 1) * size].copy_from_slice(&self.arena.get(entry.slot)[..]);
                 self.hits += 1;
                 n += 1;
                 continue;
@@ -232,11 +323,11 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
         match self.blocks.get(&number) {
             Some(entry) if entry.dirty => {
-                *buffer = *entry.data;
+                *buffer = *self.arena.get(entry.slot);
                 Ok(())
             }
             _ => {
-                self.blocks.remove(&number);
+                self.forget(number);
                 self.device.read_medium(number, buffer)
             }
         }
@@ -248,7 +339,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         let end = first.saturating_add(count);
         let gone: Vec<u32> = self.blocks.range(first..end).map(|(&number, _)| number).collect();
         for number in gone {
-            self.blocks.remove(&number);
+            self.forget(number);
         }
         self.device.discard(first, count)
     }
@@ -614,7 +705,7 @@ mod tests {
             assert_eq!(cache.held(), 0, "after {allowed} writes: blocks still held");
             for (number, entry) in &cache.blocks {
                 assert!(
-                    *entry.data == cache.device.blocks[*number as usize],
+                    *cache.arena.get(entry.slot) == cache.device.blocks[*number as usize],
                     "after {allowed} writes: cached block {number} differs from the disk"
                 );
             }
@@ -624,6 +715,76 @@ mod tests {
             if done {
                 break;
             }
+        }
+    }
+
+    // ---- block-arena-1 --------------------------------------------------------
+
+    /// The order of use and the blocks agree: one key for each block, its
+    /// own; and no more slots taken than the cache holds.
+    fn consistent<D: BlockDevice>(cache: &Cache<D>) {
+        assert_eq!(cache.order.len(), cache.blocks.len(), "a key in the order of use for each block, no more");
+        for (used, number) in &cache.order {
+            assert_eq!(cache.blocks.get(number).map(|entry| entry.used), Some(*used), "block {number}'s key is its own");
+        }
+        assert!(cache.arena.fresh <= cache.capacity);
+        let mut slots: Vec<u32> = cache.blocks.values().map(|entry| entry.slot).chain(cache.arena.free.iter().copied()).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), cache.blocks.len() + cache.arena.free.len(), "no slot held twice");
+    }
+
+    #[test]
+    fn a_block_forgotten_by_discard_or_read_medium_leaves_no_key_behind() {
+        // Discard and read_medium (fstools-1, J116) took a block from the
+        // cache but left its key in the order of use (smallfiles-2): read
+        // again, the block had two keys, and the stale one could evict it
+        // first - a block just used.
+        let mut cache = Cache::new(Counting::new(16), 3);
+        let mut block = empty_block();
+        for number in [1, 2, 3] {
+            cache.read_block(number, &mut block).unwrap();
+        }
+        cache.discard(1, 1).unwrap();
+        consistent(&cache);
+        cache.read_block(1, &mut block).unwrap(); // the newest now
+        cache.read_medium(2, &mut block).unwrap();
+        consistent(&cache);
+        cache.read_block(2, &mut block).unwrap(); // newer than 1
+        consistent(&cache);
+        // Full: 3 is the oldest, and goes - not 1, whose stale key was the
+        // oldest of all.
+        cache.read_block(4, &mut block).unwrap();
+        consistent(&cache);
+        let mut kept: Vec<u32> = cache.blocks.keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [1, 2, 4]);
+    }
+
+    #[test]
+    fn the_arena_takes_no_more_slots_than_the_cache_holds_and_keeps_each_block() {
+        // Many blocks through a small cache, read and written, some
+        // discarded: every slot given back is taken again, and every block
+        // read back is what was written.
+        let mut cache = Cache::new(Counting::new(64), 5);
+        let mut block = empty_block();
+        for round in 0..200u32 {
+            let number = (round * 7) % 40;
+            let mut data = empty_block();
+            data[0] = round as u8;
+            data[BLOCK_SIZE - 1] = number as u8;
+            cache.write_block(number, &data).unwrap();
+            if round % 3 == 0 {
+                cache.flush().unwrap();
+            }
+            if round % 11 == 0 {
+                cache.discard(number, 1).unwrap();
+            } else {
+                cache.read_block(number, &mut block).unwrap();
+                assert_eq!((block[0], block[BLOCK_SIZE - 1]), (round as u8, number as u8));
+            }
+            consistent(&cache);
+            assert!(cache.arena.fresh <= 5);
         }
     }
 }
