@@ -2,7 +2,10 @@
 //! that has neither - in user mode.
 //!
 //! QEMU's AArch64 machine, started without a window, has one way in and
-//! out: a serial port, an Arm PL011. What is typed at the terminal on
+//! out: a serial port, an Arm PL011. RISC-V's `virt` (K169) has a
+//! 16550 instead - the PC's kind, its registers in memory, a byte each -
+//! and the same driver speaks to it (`Port`, by the CPU: each machine
+//! QEMU makes for one has the one kind). What is typed at the terminal on
 //! its other end arrives there a byte at a time; what the system says
 //! leaves through it. So one program does here what two do on the PC -
 //! `kbd` and `display` - and speaks both their protocols, so that init,
@@ -49,20 +52,10 @@ use taaj::{println, Error, Handle};
 
 taaj::program!(main);
 
-// The PL011's registers, as byte offsets; each 32 bits.
-const DATA: usize = 0x00;
-const FLAGS: usize = 0x18;
-const INTERRUPT_MASK: usize = 0x38;
-const INTERRUPT_CLEAR: usize = 0x44;
-
-/// Flag: nothing has arrived that has not been read.
-const RECEIVE_EMPTY: u32 = 1 << 4;
-/// Interrupt: the receive queue has filled to its mark.
-const RECEIVED: u32 = 1 << 4;
-/// Interrupt: bytes have sat in the receive queue for a while without
-/// reaching the mark. Without this one a single typed letter would
-/// wait for more to arrive.
-const RECEIVE_TIMEOUT: u32 = 1 << 6;
+#[cfg(not(target_arch = "riscv64"))]
+use pl011::Port;
+#[cfg(target_arch = "riscv64")]
+use ns16550::Port;
 
 /// How long an ESC is held for the rest of its sequence, in ticks.
 const SEQUENCE_WAIT: u64 = 3;
@@ -72,24 +65,124 @@ const RETRY_WAIT: u64 = 1;
 /// After how many interrupts the driver says that they arrive.
 const INTERRUPTS_SAID: u32 = 8;
 
-struct Port(*mut u32);
+/// An Arm PL011 (AArch64's QEMU machine).
+#[cfg(not(target_arch = "riscv64"))]
+mod pl011 {
+    // The PL011's registers, as byte offsets; each 32 bits.
+    const DATA: usize = 0x00;
+    const FLAGS: usize = 0x18;
+    const INTERRUPT_MASK: usize = 0x38;
+    const INTERRUPT_CLEAR: usize = 0x44;
 
-impl Port {
-    fn read(&self, register: usize) -> u32 {
-        // SAFETY: a register of the PL011 this process was given, inside
-        // the page it mapped. Volatile: reading the data register takes
-        // a byte out of the queue.
-        unsafe { self.0.byte_add(register).read_volatile() }
+    /// Flag: nothing has arrived that has not been read.
+    const RECEIVE_EMPTY: u32 = 1 << 4;
+    /// Interrupt: the receive queue has filled to its mark.
+    const RECEIVED: u32 = 1 << 4;
+    /// Interrupt: bytes have sat in the receive queue for a while without
+    /// reaching the mark. Without this one a single typed letter would
+    /// wait for more to arrive.
+    const RECEIVE_TIMEOUT: u32 = 1 << 6;
+
+    pub struct Port(*mut u32);
+
+    impl Port {
+        fn read(&self, register: usize) -> u32 {
+            // SAFETY: a register of the PL011 this process was given, inside
+            // the page it mapped. Volatile: reading the data register takes
+            // a byte out of the queue.
+            unsafe { self.0.byte_add(register).read_volatile() }
+        }
+
+        fn write(&self, register: usize, value: u32) {
+            // SAFETY: as for `read`.
+            unsafe { self.0.byte_add(register).write_volatile(value) }
+        }
+
+        /// The next byte that has arrived, if any.
+        pub fn next(&self) -> Option<u8> {
+            (self.read(FLAGS) & RECEIVE_EMPTY == 0).then(|| self.read(DATA) as u8)
+        }
     }
 
-    fn write(&self, register: usize, value: u32) {
-        // SAFETY: as for `read`.
-        unsafe { self.0.byte_add(register).write_volatile(value) }
-    }
+    impl Port {
+        pub fn new(registers: *mut u8) -> Port {
+            Port(registers.cast())
+        }
 
-    /// The next byte that has arrived, if any.
-    fn next(&self) -> Option<u8> {
-        (self.read(FLAGS) & RECEIVE_EMPTY == 0).then(|| self.read(DATA) as u8)
+        /// Interrupts for bytes arriving, and for nothing else: the
+        /// kernel set the line up (speed, queues) and still sends on it.
+        /// (Only the timeout is ever cleared by hand: the other clears
+        /// itself when the queue has been read empty, and must stay up
+        /// while it has not.)
+        pub fn start(&self) {
+            self.write(INTERRUPT_CLEAR, RECEIVE_TIMEOUT);
+            self.write(INTERRUPT_MASK, RECEIVED | RECEIVE_TIMEOUT);
+        }
+
+        /// Before reading: the timeout's interrupt, cleared.
+        pub fn acknowledge(&self) {
+            self.write(INTERRUPT_CLEAR, RECEIVE_TIMEOUT);
+        }
+    }
+}
+
+/// A 16550 (RISC-V's `virt`, "ns16550a"; K169): one byte a register.
+/// The firmware set the speed; the kernel writes its log through the
+/// transmit register, polling, and never touches the others - so the
+/// interrupts are this driver's alone.
+#[cfg(target_arch = "riscv64")]
+mod ns16550 {
+    /// Received data (read), the interrupts let in, the modem's
+    /// outputs, the line's status.
+    const DATA: usize = 0;
+    const INTERRUPT_ENABLE: usize = 1;
+    const MODEM_CONTROL: usize = 4;
+    const LINE_STATUS: usize = 5;
+    /// Interrupt: data has arrived - with the queues on, also when a
+    /// byte has waited in it a while (the 16550's "timeout"), so one
+    /// typed letter does not wait for more.
+    const RECEIVED: u8 = 1 << 0;
+    /// OUT2: on a PC's port it lets the interrupt out of the chip. Set,
+    /// so the driver does not depend on a 16550 that ignores it.
+    const OUT2: u8 = 1 << 3;
+    /// Line status: a byte is waiting.
+    const DATA_READY: u8 = 1 << 0;
+
+    pub struct Port(*mut u8);
+
+    impl Port {
+        pub fn new(registers: *mut u8) -> Port {
+            Port(registers)
+        }
+
+        fn read(&self, register: usize) -> u8 {
+            // SAFETY: a register of the 16550 this process was given,
+            // inside the page it mapped. Volatile: reading the data
+            // register takes a byte out of the queue.
+            unsafe { self.0.add(register).read_volatile() }
+        }
+
+        fn write(&self, register: usize, value: u8) {
+            // SAFETY: as for `read`.
+            unsafe { self.0.add(register).write_volatile(value) }
+        }
+
+        /// The next byte that has arrived, if any.
+        pub fn next(&self) -> Option<u8> {
+            (self.read(LINE_STATUS) & DATA_READY != 0).then(|| self.read(DATA))
+        }
+
+        /// Interrupts for bytes arriving, and for nothing else: not for
+        /// room to send (the kernel writes, polling), nor for the line
+        /// or the modem.
+        pub fn start(&self) {
+            self.write(MODEM_CONTROL, self.read(MODEM_CONTROL) | OUT2);
+            self.write(INTERRUPT_ENABLE, RECEIVED);
+        }
+
+        /// Nothing to clear by hand: the interrupt stops when the queue
+        /// has been read empty.
+        pub fn acknowledge(&self) {}
     }
 }
 
@@ -134,19 +227,14 @@ fn main() -> i64 {
     };
     let mut pings = taaj::startup_handle(4);
     let port = match taaj::memory_map(registers, true) {
-        Ok(page) => Port(page.cast()),
+        Ok(page) => Port::new(page.cast()),
         Err(error) => {
             println!("[serial] cannot map the port's registers: {error:?}");
             return 2;
         }
     };
-    // Interrupts for bytes arriving, and for nothing else: the kernel
-    // set the line up (speed, queues) and still sends on it.
-    // (Only the timeout is ever cleared by hand: the other clears
-    // itself when the queue has been read empty, and must stay up
-    // while it has not.)
-    port.write(INTERRUPT_CLEAR, RECEIVE_TIMEOUT);
-    port.write(INTERRUPT_MASK, RECEIVED | RECEIVE_TIMEOUT);
+    // Interrupts for bytes arriving, and for nothing else (`Port::start`).
+    port.start();
     println!("[serial] serial port ready: keys in, text out (driver in user mode, process {})", taaj::process_id());
 
     // How often the port's interrupt was taken. Said once, a little
@@ -192,7 +280,7 @@ fn main() -> i64 {
         // not read here stays in the port's queue; when that is full
         // the port stops taking bytes, and the other end holds on to
         // them. Nothing typed is lost, however long the shell is busy.
-        port.write(INTERRUPT_CLEAR, RECEIVE_TIMEOUT);
+        port.acknowledge();
         unsent.flush(&mut send);
         // And unless the line discipline has no room left for keys typed
         // while nobody waits for them: those too stay in the port.

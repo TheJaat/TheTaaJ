@@ -12,7 +12,13 @@ taaj::program!(main);
 fn main() -> i64 {
     let pid = taaj::process_id();
     // The CPU's name for "least privileged".
-    let level = if cfg!(target_arch = "aarch64") { "at exception level 0" } else { "in ring 3" };
+    let level = if cfg!(target_arch = "aarch64") {
+        "at exception level 0"
+    } else if cfg!(target_arch = "riscv64") {
+        "in user mode"
+    } else {
+        "in ring 3"
+    };
     println!("[hello] hello from user mode! I am process {pid}, running {level}");
 
     taaj::yield_now();

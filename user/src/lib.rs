@@ -107,6 +107,27 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
     result
 }
 
+/// The raw system call with six arguments, on RISC-V 64 (K169):
+/// `ecall`, the number in a7 and the arguments in a0 to a5, the answer
+/// in a0 - the RISC-V convention. `ecall` changes no register by
+/// itself, and the kernel returns every one but a0 as it found it
+/// (arch/riscv64/traps.rs).
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        asm!("ecall",
+             in("a7") number,
+             inlateout("a0") a => result,
+             in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f,
+             options(nostack));
+    }
+    result
+}
+
 pub fn exit(code: i64) -> ! {
     syscall(call::EXIT, code as u64, 0, 0);
     unreachable!("exit returned")

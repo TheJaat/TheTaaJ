@@ -159,10 +159,17 @@ struct Disk {
     cache: bool,
     /// Whether it speaks the modern interface (K81): said on the log.
     modern: bool,
+    /// Whether its DMA goes through the IOMMU (ACCESS_PLATFORM accepted,
+    /// K221): only then may it be given a client's memory mapped for it.
+    translated: bool,
     /// Slots (K10): how many, and the queue id each one's request has
     /// while it is in flight.
     depth: usize,
     heads: [Option<u16>; DEPTH_MAX],
+    /// The device's handle, for clients' memory to be mapped for it
+    /// (K80); None if its DMA does not see the caches - its transfers
+    /// are then copied through the slots, which are synced.
+    direct: Option<Handle>,
 }
 
 impl Disk {
@@ -218,9 +225,11 @@ impl Disk {
                 sectors,
                 read_only: offered & virtio::block::FEATURE_READ_ONLY != 0,
                 cache: offered & virtio::block::FEATURE_FLUSH != 0,
+                translated: false,
                 modern: false,
                 depth: 1,
                 heads: [None; DEPTH_MAX],
+                direct: None,
             })
         }
     }
@@ -261,7 +270,7 @@ impl Disk {
                 2 => {
                     // SAFETY: as in `start_modern`: not yet the device's.
                     memory.write_bytes(0, QUEUE_AREA);
-                    let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY);
+                    let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY) | virtio::modern::FEATURE_ACCESS_PLATFORM;
                     let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: None };
                     let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
                     let place = Mapped::new(registers.cast(), info.registers_size);
@@ -276,9 +285,11 @@ impl Disk {
                         sectors,
                         read_only: accepted & u64::from(virtio::block::FEATURE_READ_ONLY) != 0,
                         cache: accepted & u64::from(virtio::block::FEATURE_FLUSH) != 0,
+                        translated: accepted & virtio::modern::FEATURE_ACCESS_PLATFORM != 0,
                         modern: true,
                         depth: 1,
                         heads: [None; DEPTH_MAX],
+                        direct: None,
                     });
                 }
                 _ => return Err("a version of the register interface not known here"),
@@ -316,9 +327,11 @@ impl Disk {
                 sectors,
                 read_only: offered & virtio::block::FEATURE_READ_ONLY != 0,
                 cache: offered & virtio::block::FEATURE_FLUSH != 0,
+                translated: false,
                 modern: false,
                 depth: 1,
                 heads: [None; DEPTH_MAX],
+                direct: None,
             })
         }
     }
@@ -356,7 +369,7 @@ impl Disk {
         // zeroed, so that it never sees an old ring.
         // SAFETY: the DMA memory, mapped here, QUEUE_AREA bytes and more.
         unsafe { memory.write_bytes(0, QUEUE_AREA) };
-        let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY);
+        let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY) | virtio::modern::FEATURE_ACCESS_PLATFORM;
         let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: interrupt.map(|_| 0) };
         let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
         let accepted = modern::start(&mut modern::Pci(common), wanted, &[queue], &mut given)?;
@@ -381,10 +394,49 @@ impl Disk {
             sectors,
             read_only: accepted & u64::from(virtio::block::FEATURE_READ_ONLY) != 0,
             cache: accepted & u64::from(virtio::block::FEATURE_FLUSH) != 0,
+            translated: accepted & virtio::modern::FEATURE_ACCESS_PLATFORM != 0,
             modern: true,
             depth: 1,
             heads: [None; DEPTH_MAX],
+            direct: None,
         })
+    }
+}
+
+impl Disk {
+    /// `count` sectors (1 to SECTORS_MAX, checked by the service), in or
+    /// out of `data` (the device's address: the slot's buffer, or a
+    /// client's memory mapped for it - K80), as one request to the
+    /// device: started, and finished later (`finished`).
+    fn start_on(&mut self, slot: usize, write: bool, sector: u64, count: u32, data: u64) -> u8 {
+        if slot >= self.depth || self.heads[slot].is_some() {
+            return block::IO_ERROR; // cannot be: the service keeps the slots
+        }
+        let kind = if write { virtio::block::WRITE } else { virtio::block::READ };
+        let header = virtio::block::header(kind, sector, self.modern);
+        let place = HEADER + slot * SLOT_HEADER;
+        let status = place + virtio::block::HEADER_SIZE;
+        // SAFETY: inside the DMA memory, the slot's own header and status,
+        // not the device's while the slot is free. Volatile: the device
+        // reads them behind the compiler's back.
+        unsafe {
+            for (n, &byte) in header.iter().enumerate() {
+                self.memory.add(place + n).write_volatile(byte);
+            }
+            self.memory.add(status).write_volatile(0xFF);
+        }
+        let at = |offset: usize| self.physical + offset as u64;
+        let buffers = [
+            Buffer { physical: at(place), length: virtio::block::HEADER_SIZE as u32, device_writes: false },
+            Buffer { physical: data, length: count * block::SECTOR as u32, device_writes: !write },
+            Buffer { physical: at(status), length: 1, device_writes: true },
+        ];
+        let Some(head) = self.queue.submit(&buffers) else {
+            return block::IO_ERROR; // cannot be: `depth_for` left room
+        };
+        self.heads[slot] = Some(head);
+        self.transport.notify();
+        block::OK
     }
 }
 
@@ -411,38 +463,19 @@ impl Queued for Disk {
         unsafe { core::slice::from_raw_parts_mut(self.memory.add(DATA + slot * DATA_MAX), length.min(DATA_MAX)) }
     }
 
-    /// `count` sectors (1 to SECTORS_MAX, checked by the service), in or
-    /// out of `slot`'s data, as one request to the device: started, and
-    /// finished later (`finished`).
+    /// `slot`'s data in or out: `start_on` its buffer.
     fn start(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> u8 {
-        if slot >= self.depth || self.heads[slot].is_some() {
-            return block::IO_ERROR; // cannot be: the service keeps the slots
-        }
-        let kind = if write { virtio::block::WRITE } else { virtio::block::READ };
-        let header = virtio::block::header(kind, sector, self.modern);
-        let place = HEADER + slot * SLOT_HEADER;
-        let status = place + virtio::block::HEADER_SIZE;
-        // SAFETY: inside the DMA memory, the slot's own header and status,
-        // not the device's while the slot is free. Volatile: the device
-        // reads them behind the compiler's back.
-        unsafe {
-            for (n, &byte) in header.iter().enumerate() {
-                self.memory.add(place + n).write_volatile(byte);
-            }
-            self.memory.add(status).write_volatile(0xFF);
-        }
-        let at = |offset: usize| self.physical + offset as u64;
-        let buffers = [
-            Buffer { physical: at(place), length: virtio::block::HEADER_SIZE as u32, device_writes: false },
-            Buffer { physical: at(DATA + slot * DATA_MAX), length: count * block::SECTOR as u32, device_writes: !write },
-            Buffer { physical: at(status), length: 1, device_writes: true },
-        ];
-        let Some(head) = self.queue.submit(&buffers) else {
-            return block::IO_ERROR; // cannot be: `depth_for` left room
-        };
-        self.heads[slot] = Some(head);
-        self.transport.notify();
-        block::OK
+        let data = self.physical + (DATA + slot * DATA_MAX) as u64;
+        self.start_on(slot, write, sector, count, data)
+    }
+
+    fn direct(&self) -> Option<Handle> {
+        self.direct
+    }
+
+    /// K80: the request's data descriptor at the client's memory.
+    fn start_at(&mut self, slot: usize, write: bool, sector: u64, count: u32, at: u64) -> Option<u8> {
+        Some(self.start_on(slot, write, sector, count, at))
     }
 
     /// A request the device has given back: its slot, and how it went.
@@ -740,6 +773,10 @@ fn main() -> i64 {
     if taaj::device::sync_queues(handle, dma, disk.memory, disk.physical, &mut [&mut disk.queue]) {
         println!("[blk] its DMA does not see the caches: memory synced around every request (K164)");
     }
+    // Only a disk whose DMA the IOMMU translates (ACCESS_PLATFORM): a
+    // legacy virtio disk uses physical addresses whatever the IOMMU,
+    // and would write a client's mapping's address as memory's.
+    disk.direct = (disk.translated && taaj::device::coherent(handle)).then_some(handle);
 
     block_service::serve_queued(&mut disk, "blk", writers, readers)
 }

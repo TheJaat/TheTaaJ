@@ -42,6 +42,10 @@ lint kernel/kernel64 --target "$A64"
 export RUSTC_BOOTSTRAP=1
 lint libc
 lint libc --target "$USER_A64"
+# The kernel for RISC-V 64 too (K169): its arch/riscv64 is code no other
+# target compiles; and libc's Rust half, for the programs (user-riscv64-1).
+lint kernel/kernel64 --target riscv64imac-unknown-none-elf
+lint libc --target riscv64gc-unknown-none-elf
 # user/ for AArch64: only the programs built for it (the Makefile's
 # USER_A64_BINS) - the PC's port programs are not.
 lint user

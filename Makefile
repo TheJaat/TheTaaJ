@@ -7,7 +7,7 @@ KERNEL_DIR = kernel
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 riscv64-disk riscv64-disk-test riscv64-pci-test run-riscv64 run-riscv64-screen
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -1280,6 +1280,22 @@ endif
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).disk $(IOMMU64_LOG)
 	@echo "iommu64-test passed"
 
+# AMD's IOMMU (K221): the same checks on a q35 with QEMU's AMD-Vi, twice
+# at once - the system disk on q35's own SATA controller (ahci), and on
+# a virtio disk (blk) - so that every PC disk driver is seen giving its
+# controller the clients' memory through an IOMMU (K80's rest).
+IOMMU_AMD64_LOG = $(BUILD_DIR)/iommu64-amd.log
+iommu64-amd-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(IOMMU_AMD64_LOG).disk)
+	@cp $(IOMMU_AMD64_LOG).disk $(IOMMU_AMD64_LOG).blk.disk
+	@IOMMU=amd DISK_ON=blk OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU_AMD64_LOG).blk.disk $(IOMMU_AMD64_LOG).blk & blk=$$!; \
+	IOMMU=amd DISK_ON=ahci OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU_AMD64_LOG).disk $(IOMMU_AMD64_LOG).ahci; ahci=$$?; \
+	wait $$blk && [ $$ahci = 0 ]
+	@echo "iommu64-amd-test passed"
+
 # The installer (K12) and where an installed system's kernel lives (K134,
 # the EFI system partition): a PC booted from the ISO with its test disk
 # (and /boot on it) and an empty NVMe disk of 64 MiB; `install` writes a
@@ -2255,6 +2271,142 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run (sudo apt install qemu-system-arm llvm)"
 endif
 
+# RISC-V 64 (K169, Era 28): the kernel as far as the port has come -
+# traps, memory, the PLIC and the timer, threads, on one hart; no
+# programs yet. Built on every machine (so a change that breaks the
+# RISC-V build shows at once), booted where QEMU for RISC-V is installed
+# (qemu-system-misc's qemu-system-riscv64, with OpenSBI as its firmware).
+KERNEL_RV64_TARGET = riscv64imac-unknown-none-elf
+KERNEL_RV64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_RV64_TARGET)/release/kernel64
+KERNEL_RV64_IMAGE  = $(BUILD_DIR)/riscv64/Image
+HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n "$(LLVM_OBJCOPY)" ] && echo yes)
+
+# The programs first: the kernel embeds them (programs.rs), as
+# AArch64's does - every one built for RISC-V, and ctls for the boot's
+# check of the C library's thread-locals.
+kernel-riscv64: user-riscv64
+	$(MAKE) --no-print-directory cprogs-riscv64 C_RV64_PROGRAMS=ctls
+	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_RV64_TARGET)
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_RV64_ELF)
+	@mkdir -p $(BUILD_DIR)/riscv64
+	$(LLVM_OBJCOPY) -O binary $(KERNEL_RV64_ELF) $(KERNEL_RV64_IMAGE).new && mv -f $(KERNEL_RV64_IMAGE).new $(KERNEL_RV64_IMAGE)
+
+riscv64-test: kernel-riscv64
+ifeq ($(HAVE_RV64),yes)
+	$(KERNEL64_DIR)/scripts/riscv64-test.sh $(KERNEL_RV64_IMAGE) $(LLVM_OBJCOPY)
+else
+	@echo "qemu-system-riscv64 not found: the RISC-V kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
+endif
+
+# RISC-V's disk (K169, rv-disk-1): AArch64's test disk made for the
+# third CPU - every program a package (make-test-disk-from), built for
+# RISC-V, and the apps and the fonts for the screen - 128 MiB, made
+# afresh each time. Asked for by name only (riscv64-disk,
+# riscv64-disk-test, run-riscv64, run-riscv64-screen): not on `make`'s
+# default path nor test64's until the RISC-V branches are merged, since
+# building every program for RISC-V would slow the other CPUs' builds.
+RV64_USER_BIN = user/target/riscv64-cc/$(USER_RV64_TARGET)/release
+RV64_DISK     = $(BUILD_DIR)/riscv64/taaj-disk.img
+riscv64-disk: user-riscv64 cprogs-riscv64 tfstool-rs
+	@mkdir -p $(BUILD_DIR)/riscv64
+	$(call make-test-disk-from,$(RV64_DISK),$(RV64_USER_BIN),$(C_RV64_BIN),$(RUN_DISK_BLOCKS),$(APP_PROGRAMS))
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RV64_DISK)
+	@echo "riscv64-disk: $(RV64_DISK)"
+
+riscv64-disk-test: kernel-riscv64 riscv64-disk
+ifeq ($(HAVE_RV64),yes)
+	$(KERNEL64_DIR)/scripts/riscv64-disk-test.sh $(KERNEL_RV64_IMAGE) $(RV64_DISK)
+else
+	@echo "qemu-system-riscv64 not found: the RISC-V disk was made, its boots are not run"
+endif
+
+# The AIA and PCI on RISC-V (rv-aia-1): `virt,aia=aplic-imsic` with
+# the disk on NVMe and a virtio network card on PCI. By name only, as
+# riscv64-disk-test. IOMMU=1 boots it behind the RISC-V IOMMU on the
+# system bus (rv-iommu-1), IOMMU=pci behind the same as a PCI function
+# (rv-iommu-2).
+riscv64-pci-test: kernel-riscv64 riscv64-disk
+ifeq ($(HAVE_RV64),yes)
+	$(KERNEL64_DIR)/scripts/riscv64-pci-test.sh $(KERNEL_RV64_IMAGE) $(RV64_DISK)
+else
+	@echo "qemu-system-riscv64 not found: the RISC-V kernel and disk were made, the PCI boot is not run"
+endif
+
+# As run-aarch64 and run-aarch64-screen, on RISC-V's `virt`, with its disk.
+RUN_RV64_DEVICES = -drive file=$(RV64_DISK),if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0
+run-riscv64: kernel-riscv64 riscv64-disk
+	@echo "(to leave QEMU: Ctrl+A, then X)"
+	qemu-system-riscv64 -M virt -smp 4 -m $(RUN_MEMORY) -nographic -kernel $(KERNEL_RV64_IMAGE) $(RUN_RV64_DEVICES)
+run-riscv64-screen: kernel-riscv64 riscv64-disk
+	qemu-system-riscv64 -M virt -smp 4 -m $(RUN_MEMORY) -serial stdio -kernel $(KERNEL_RV64_IMAGE) \
+	    -device ramfb -device virtio-keyboard-device -device virtio-tablet-device $(RUN_RV64_DEVICES)
+
+# RISC-V 64's programs (K169, user-riscv64-1): the user/ crate and the C
+# library for the third CPU, hard float as the other two (hardfloat-1):
+# rv64gc, the lp64d ABI - doubles in fa0-fa7, long double IEEE's 128
+# bits in software, as on AArch64. The same programs as AArch64's, and
+# the same link (a static PIE for Rust, C at 4 MiB, segments 64 KiB
+# apart). The RISC-V kernel embeds its first ones (kernel-riscv64).
+USER_RV64_TARGET = riscv64gc-unknown-none-elf
+USER_RV64_BINS  := $(USER_A64_BINS)
+# In a target directory of their own (target/riscv64-cc, in user/ and
+# libc/): before crypto/build.rs knew RISC-V (user-riscv64-1), a build
+# for it compiled crypto's C for the host, and cargo - which does not
+# see a build script's output go wrong - would take that again. Nothing
+# made before the arm is in these directories.
+RV64_CARGO     = CARGO_TARGET_DIR=target/riscv64-cc $(USER_CARGO)
+user-riscv64:
+	cd user && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(USER_RV64_BINS))
+
+C_RV64_BIN      = $(BUILD_DIR)/c-riscv64
+LIBC_RV64_RUST  = $(LIBC_DIR)/target/riscv64-cc/$(USER_RV64_TARGET)/release/libc.a
+LIBC_C_RV64     = $(LIBC_C_A64)
+# ctls: the C library's thread-locals checked by exit code (K169's first
+# programs, embedded in the RISC-V kernel); written for any CPU.
+C_RV64_PROGRAMS = $(C_A64_PROGRAMS) ctls
+# medany: code and data anywhere within 2 GiB of each other - the
+# model the Rust half is compiled for; clang's default (medlow) would
+# also hold for programs at 4 MiB, but not for one placed higher.
+TAAJ_RV64_CFLAGS = --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mcmodel=medany \
+                   -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding \
+                   $(TAAJ_STACK_FLAGS) -fno-pic \
+                   -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_RV64_LDFLAGS = $(TAAJ_A64_LDFLAGS)
+cprogs-riscv64:
+ifeq ($(HAVE_CC),yes)
+	cd $(LIBC_DIR) && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET)
+	@if $(call libc-stale,$(C_RV64_BIN)/libc.a,$(LIBC_RV64_RUST)); then \
+	    mkdir -p $(C_RV64_BIN)/lib/libm/ld128 $(C_RV64_BIN)/lib/musl && \
+	    for part in $(LIBC_C_RV64); do \
+	        clang $(TAAJ_RV64_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; libm/ld128/*) echo -Wno-missing-braces -Wno-unused-variable;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_RV64_BIN)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(LIBC_RV64_RUST) $(C_RV64_BIN)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_RV64_BIN)/libc.a.new && \
+	    ar rs $(C_RV64_BIN)/libc.a.new $(addprefix $(C_RV64_BIN)/lib/,$(addsuffix .o,$(LIBC_C_RV64))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_RV64_BIN)/libc.a.new && \
+	    { $(call replace-if-changed,$(C_RV64_BIN)/libc.a); }; \
+	else echo "  libc.a (RISC-V 64) is up to date"; fi
+	@for program in $(C_RV64_PROGRAMS); do \
+	    echo "  CC      $$program.c (RISC-V 64)"; \
+	    clang $(TAAJ_RV64_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_RV64_BIN)/$$program.o || exit 1; \
+	    ld.lld $(TAAJ_RV64_LDFLAGS) $(C_RV64_BIN)/$$program.o $(C_RV64_BIN)/libc.a -o $(C_RV64_BIN)/$$program || exit 1; \
+	done
+	@# ctls again, its thread-local template 32 bytes past a multiple of
+	@# 64 (libc/programs/ctls.c says why): the linker would otherwise
+	@# put it on its alignment. lld says so, as it should ("not a
+	@# multiple of alignment"); that warning is the point here.
+	@if echo " $(C_RV64_PROGRAMS) " | grep -q " ctls "; then \
+	    sed 's/^    \.tdata :/    .tdata ALIGN(64) + 32 :/' user/user.ld > $(C_RV64_BIN)/ctls.ld && \
+	    grep -q 'ALIGN(64) + 32' $(C_RV64_BIN)/ctls.ld && \
+	    clang $(TAAJ_RV64_CFLAGS) -DCTLS_OFFSET=32 -c $(LIBC_DIR)/programs/ctls.c -o $(C_RV64_BIN)/ctls.o && \
+	    ld.lld $(filter-out -T user/user.ld,$(TAAJ_RV64_LDFLAGS)) -T $(C_RV64_BIN)/ctls.ld $(C_RV64_BIN)/ctls.o $(C_RV64_BIN)/libc.a -o $(C_RV64_BIN)/ctls 2>&1 \
+	        | grep -v "is not a multiple of alignment" || true; \
+	    test $(C_RV64_BIN)/ctls -nt $(C_RV64_BIN)/ctls.o || { echo "ctls: the link with its offset template failed"; exit 1; }; \
+	fi
+else
+	@echo "Clang or lld not found: no C programs for RISC-V 64 (sudo apt install clang lld)"
+endif
+
 # The whole system on AArch64, used: the disk the PC's boot test gets
 # (with the programs compiled for this CPU), the keys the PC's test
 # types (as the bytes a terminal sends for them), and the PC's own
@@ -2521,6 +2673,22 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(PCI_ITS_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@GIC=3 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/aarch64-pci-test.sh $(KERNEL_A64_IMAGE) $(PCI_ITS_A64_LOG).disk $(PCI_ITS_A64_LOG)
 	@echo "aarch64-its-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# The same four through ARM's IOMMU (K221): QEMU virt's SMMUv3 in front
+# of the PCI bus - each controller's DMA, and its messages, through it;
+# the disk drivers giving their controllers the clients' memory (K80);
+# and QEMU's edu device on the AHCI machine, whose write after its
+# mapping closed must be refused.
+PCI_SMMU_A64_LOG = $(BUILD_DIR)/aarch64/pci-smmu.log
+aarch64-smmu-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(PCI_SMMU_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@SMMU=1 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/aarch64-pci-test.sh $(KERNEL_A64_IMAGE) $(PCI_SMMU_A64_LOG).disk $(PCI_SMMU_A64_LOG)
+	@echo "aarch64-smmu-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -3857,6 +4025,7 @@ TEST64_PARTS = \
 	ahci64-test \
 	nvme64-test \
 	iommu64-test \
+	iommu64-amd-test \
 	install64-test \
 	ab64-test \
 	audio64-test \
@@ -3907,6 +4076,7 @@ TEST64_PARTS = \
 	aarch64-menu-test \
 	aarch64-secureboot-test \
 	aarch64-crashrec-test \
+	riscv64-test \
 	net64-test \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
@@ -3918,6 +4088,7 @@ TEST64_PARTS = \
 	aarch64-pci-test \
 	aarch64-noncoherent-test \
 	aarch64-its-test \
+	aarch64-smmu-test \
 	swap64-test \
 	keyring64-test \
 	aarch64-keyring-test \

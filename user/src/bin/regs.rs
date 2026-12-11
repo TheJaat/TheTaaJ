@@ -16,14 +16,14 @@
 //! program's is a register of its own on AArch64 (`SP_EL0`), saved
 //! and restored apart from the rest.
 //!
-//! AArch64 only, for now. On x86_64 this would need its own assembly;
+//! AArch64 and RISC-V 64 (K169). On x86_64 this would need its own assembly;
 //! there the `gs` program checks the one thing most likely to go
 //! wrong on that CPU's way in and out.
 
 #![no_std]
 #![no_main]
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 taaj::program!(main);
 
 #[cfg(target_arch = "aarch64")]
@@ -118,30 +118,155 @@ regs_round_trip:
 "#
 );
 
-#[cfg(target_arch = "aarch64")]
+// RISC-V 64 (K169): the same two checks. RISC-V compares no register
+// with an immediate, so each check subtracts the value it expects
+// (`addi`, which takes 12 bits: hence 0x400 + n and 0x600 + n, not
+// AArch64's 0xA00 and 0xB00), turns the difference into 0 or 1
+// (`snez`) and adds that to the count - using up the register, which
+// is reloaded before it is needed again.
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    r#"
+    // Where the kernel starts this program: counts the registers other
+    // than the two arguments (a0, a1) and the stack pointer that are not
+    // zero - 28: ra, gp, tp, t0-t6, s0-s11, a2-a7 - adds 100 if the
+    // stack pointer is not a multiple of 16, and goes on to Rust with
+    // the count as a third argument, in a2.
+    .section .text._start, "ax"
+    .global _start
+_start:
+    snez    a2, a2
+    .irp    n, 1,3,4,5,6,7,8,9,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    snez    x\n, x\n
+    add     a2, a2, x\n
+    .endr
+    andi    t0, sp, 15
+    beqz    t0, 1f
+    addi    a2, a2, 100
+1:
+    tail    regs_start
+
+    // u64 regs_round_trip(u64 ticks_call, u64 wait)
+    //
+    // Register n gets 0x400 + n - ra, gp, tp, t1, t2, s0 and s2, s5 to
+    // s11, t3 to t6: 18 - all but the four the loop needs (t0 counts,
+    // s1 is the call number, s3 the stack pointer as it was, s4 the
+    // tick to wait for). Then system calls - "what time is it?" - until
+    // `wait` more ticks have passed, so that timer interrupts arrive in
+    // between as well. a1 to a6 get 0x600 + n before every call and are
+    // checked after it, with a7 (the call number): the kernel promises
+    // to change a0 and nothing else. Returns how many registers changed,
+    // plus 100 if the stack pointer did. ra, gp, tp and s0-s11 are put
+    // back as they were (gp and tp are Rust's, for its thread-locals).
+    .section .text.regs_round_trip, "ax"
+    .global regs_round_trip
+regs_round_trip:
+    addi    sp, sp, -128
+    sd      ra, 0(sp)
+    sd      gp, 8(sp)
+    sd      tp, 16(sp)
+    sd      s0, 24(sp)
+    sd      s1, 32(sp)
+    sd      s2, 40(sp)
+    sd      s3, 48(sp)
+    sd      s4, 56(sp)
+    sd      s5, 64(sp)
+    sd      s6, 72(sp)
+    sd      s7, 80(sp)
+    sd      s8, 88(sp)
+    sd      s9, 96(sp)
+    sd      s10, 104(sp)
+    sd      s11, 112(sp)
+    mv      s1, a0                  // the call number
+    mv      s3, sp
+    mv      s4, a1
+    mv      a7, s1
+    ecall
+    add     s4, a0, s4              // the tick to wait for
+    .irp    n, 1,3,4,6,7,8,18,21,22,23,24,25,26,27,28,29,30,31
+    li      x\n, (0x400 + \n)
+    .endr
+    li      t0, 0                   // t0 counts what the calls changed
+2:
+    .irp    n, 11,12,13,14,15,16
+    li      x\n, (0x600 + \n)
+    .endr
+    mv      a7, s1
+    ecall
+    .irp    n, 11,12,13,14,15,16
+    addi    x\n, x\n, -(0x600 + \n)
+    snez    x\n, x\n
+    add     t0, t0, x\n
+    .endr
+    xor     a7, a7, s1
+    snez    a7, a7
+    add     t0, t0, a7
+    bltu    a0, s4, 2b
+    mv      a0, t0
+    .irp    n, 1,3,4,6,7,8,18,21,22,23,24,25,26,27,28,29,30,31
+    addi    x\n, x\n, -(0x400 + \n)
+    snez    x\n, x\n
+    add     a0, a0, x\n
+    .endr
+    beq     sp, s3, 3f
+    addi    a0, a0, 100
+    mv      sp, s3
+3:
+    ld      ra, 0(sp)
+    ld      gp, 8(sp)
+    ld      tp, 16(sp)
+    ld      s0, 24(sp)
+    ld      s1, 32(sp)
+    ld      s2, 40(sp)
+    ld      s3, 48(sp)
+    ld      s4, 56(sp)
+    ld      s5, 64(sp)
+    ld      s6, 72(sp)
+    ld      s7, 80(sp)
+    ld      s8, 88(sp)
+    ld      s9, 96(sp)
+    ld      s10, 104(sp)
+    ld      s11, 112(sp)
+    addi    sp, sp, 128
+    ret
+"#
+);
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 extern "C" {
     fn regs_round_trip(ticks_call: u64, wait: u64) -> u64;
 }
 
 /// The rest of what `taaj::program!` would have done.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 #[no_mangle]
 extern "C" fn regs_start(startup_handles: u64, argument: u64, not_fresh: u64) -> ! {
     taaj::set_startup(startup_handles, argument);
     taaj::exit(main(not_fresh))
 }
 
+/// What the two checks look at, as the messages say it: the registers
+/// `_start` counts, and those the round trip fills.
 #[cfg(target_arch = "aarch64")]
+const AT_START: u32 = 29;
+#[cfg(target_arch = "aarch64")]
+const ROUND_TRIP: u32 = 26;
+#[cfg(target_arch = "riscv64")]
+const AT_START: u32 = 28;
+#[cfg(target_arch = "riscv64")]
+const ROUND_TRIP: u32 = 25;
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn main(not_fresh: u64) -> i64 {
     if not_fresh != 0 {
         taaj::println!("[regs] FAILED at the start: {not_fresh} (registers that were not zero, plus 100 for a misaligned stack pointer)");
         return 2;
     }
-    taaj::println!("[regs] at the start: 29 registers zero, the stack pointer a multiple of 16");
+    taaj::println!("[regs] at the start: {AT_START} registers zero, the stack pointer a multiple of 16");
     // SAFETY: the function keeps to the calling convention.
     let changed = unsafe { regs_round_trip(taaj::call::TICKS, 5) };
     if changed == 0 {
-        taaj::println!("[regs] 26 registers and the stack pointer, through system calls and timer interrupts for 5 ticks: none changed");
+        taaj::println!("[regs] {ROUND_TRIP} registers and the stack pointer, through system calls and timer interrupts for 5 ticks: none changed");
         0
     } else {
         taaj::println!("[regs] FAILED: {changed} (the number of registers that changed, plus 100 for the stack pointer)");
@@ -149,7 +274,7 @@ fn main(not_fresh: u64) -> i64 {
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 fn main() -> i64 {
     taaj::println!("[regs] not written for this CPU yet");
     0

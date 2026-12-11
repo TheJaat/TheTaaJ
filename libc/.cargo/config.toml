@@ -19,3 +19,8 @@ rustflags = ["-C", "relocation-model=static"]
 # aarch64-unknown-none, hard float, as user/'s.
 [target.aarch64-unknown-none]
 rustflags = ["-C", "relocation-model=static"]
+
+# RISC-V 64 (K169): hard float as the other two (lp64d: "gc" has F and
+# D); static code, as theirs, for the C programs linked at 4 MiB.
+[target.riscv64gc-unknown-none-elf]
+rustflags = ["-C", "relocation-model=static"]

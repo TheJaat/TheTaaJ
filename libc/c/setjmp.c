@@ -104,6 +104,80 @@ __asm__(
     "1:  mov w0, w1\n"
     "    br x30\n");
 
+#elif defined(__riscv)
+
+/* RISC-V 64 (K169), lp64d: jmp_buf is s0 to s11, ra (where setjmp
+ * returns to), sp, and fs0 to fs11 - the callee-saved FP registers of
+ * the hard-float ABI. With the FP registers still off for this thread
+ * (sstatus.FS), the first fsd traps and the kernel turns them on,
+ * zeroed: setjmp works either way. */
+__asm__(
+    ".text\n"
+    ".global setjmp\n"
+    ".type setjmp, %function\n"
+    "setjmp:\n"
+    "    sd s0, 0(a0)\n"
+    "    sd s1, 8(a0)\n"
+    "    sd s2, 16(a0)\n"
+    "    sd s3, 24(a0)\n"
+    "    sd s4, 32(a0)\n"
+    "    sd s5, 40(a0)\n"
+    "    sd s6, 48(a0)\n"
+    "    sd s7, 56(a0)\n"
+    "    sd s8, 64(a0)\n"
+    "    sd s9, 72(a0)\n"
+    "    sd s10, 80(a0)\n"
+    "    sd s11, 88(a0)\n"
+    "    sd ra, 96(a0)\n"
+    "    sd sp, 104(a0)\n"
+    "    fsd fs0, 112(a0)\n"
+    "    fsd fs1, 120(a0)\n"
+    "    fsd fs2, 128(a0)\n"
+    "    fsd fs3, 136(a0)\n"
+    "    fsd fs4, 144(a0)\n"
+    "    fsd fs5, 152(a0)\n"
+    "    fsd fs6, 160(a0)\n"
+    "    fsd fs7, 168(a0)\n"
+    "    fsd fs8, 176(a0)\n"
+    "    fsd fs9, 184(a0)\n"
+    "    fsd fs10, 192(a0)\n"
+    "    fsd fs11, 200(a0)\n"
+    "    li a0, 0\n"
+    "    ret\n"
+    ".global longjmp\n"
+    ".type longjmp, %function\n"
+    "longjmp:\n"
+    "    ld s0, 0(a0)\n"
+    "    ld s1, 8(a0)\n"
+    "    ld s2, 16(a0)\n"
+    "    ld s3, 24(a0)\n"
+    "    ld s4, 32(a0)\n"
+    "    ld s5, 40(a0)\n"
+    "    ld s6, 48(a0)\n"
+    "    ld s7, 56(a0)\n"
+    "    ld s8, 64(a0)\n"
+    "    ld s9, 72(a0)\n"
+    "    ld s10, 80(a0)\n"
+    "    ld s11, 88(a0)\n"
+    "    ld ra, 96(a0)\n"
+    "    ld sp, 104(a0)\n"
+    "    fld fs0, 112(a0)\n"
+    "    fld fs1, 120(a0)\n"
+    "    fld fs2, 128(a0)\n"
+    "    fld fs3, 136(a0)\n"
+    "    fld fs4, 144(a0)\n"
+    "    fld fs5, 152(a0)\n"
+    "    fld fs6, 160(a0)\n"
+    "    fld fs7, 168(a0)\n"
+    "    fld fs8, 176(a0)\n"
+    "    fld fs9, 184(a0)\n"
+    "    fld fs10, 192(a0)\n"
+    "    fld fs11, 200(a0)\n"
+    /* value, or 1 if it is 0 */
+    "    seqz a0, a1\n"
+    "    add a0, a0, a1\n"
+    "    ret\n");
+
 #else
-#error "setjmp and longjmp are written for x86_64 and AArch64 only"
+#error "setjmp and longjmp are written for x86_64, AArch64 and RISC-V 64 only"
 #endif
