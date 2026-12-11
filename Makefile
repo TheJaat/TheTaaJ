@@ -2994,17 +2994,20 @@ endif
 # throughout, one FAT16 partition - read and written by the machine's
 # programs, then checked here by mtools and fsck.fat. Then exFAT (J119,
 # tools/mnt-exfat-test.sh): a volume made by the fat crate's builder
-# (exfatmake), whole and in an MBR partition, read and not written.
+# (exfatmake) on the whole disk, read and written there, then held to
+# fsck.exfat and read back by fattool; and one in an MBR partition with
+# its dirty flag set, which mnt must serve read only.
 MNT64_LOG = $(BUILD_DIR)/mnt64.log
 EXFATMAKE = fat/target/release/examples/exfatmake
+FATTOOL = fat/target/release/examples/fattool
 mnt64-test: iso64 cprogs64 tfstool-rs exfatmake
 	$(call make-test-disk,$(MNT64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/mnt-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG)
-	@sh tools/mnt-exfat-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts
+	@sh tools/mnt-exfat-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts $(FATTOOL)
 	@echo "mnt64-test passed"
 
 exfatmake:
-	cd fat && cargo build --release --features make --example exfatmake
+	cd fat && cargo build --release --features make --example exfatmake --example fattool
 
 # The same on AArch64 (K168).
 MNT_A64_LOG = $(BUILD_DIR)/aarch64/mnt.log
@@ -3013,7 +3016,7 @@ ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(MNT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@$(KERNEL64_DIR)/scripts/mnt-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG)
-	@sh tools/mnt-exfat-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts
+	@sh tools/mnt-exfat-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts $(FATTOOL)
 	@echo "aarch64-mnt-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"

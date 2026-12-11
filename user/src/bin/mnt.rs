@@ -3,8 +3,11 @@
 //! throughout (as sticks and SD cards are made), or a FAT partition on
 //! it (MBR's or GPT's), through the file protocol every file service
 //! speaks (J61), on `fileserver`'s FatStore (J68) - or an exFAT volume,
-//! as sticks and cards of more than 32 GiB come, read only, on its
-//! ExFatStore (J119). The volume's boot sector says which.
+//! as sticks and cards of more than 32 GiB come, on its ExFatStore
+//! (J119). The volume's boot sector says which. An exFAT volume is read
+//! only when the disk is (a stick's lock switch), or when its dirty flag
+//! was set when it was mounted (cut off while it was written): it says
+//! so, and why.
 //!
 //! Its startup handles are fs's:
 //!
@@ -168,12 +171,8 @@ enum Volume {
 /// The FAT or exFAT volume on disk `name`, if there is one.
 fn mount(name: &str, disk: Handle) -> Option<Volume> {
     let disk = Disk::new(disk);
-    let sectors = match disk.info() {
-        Ok((sectors, false)) => sectors,
-        Ok((_, true)) => {
-            println!("[mnt] {name} is read-only: not mounted");
-            return None;
-        }
+    let (sectors, read_only) = match disk.info() {
+        Ok(info) => info,
         // No such disk: its channel is closed (init's way of saying so).
         Err(_) => return None,
     };
@@ -206,16 +205,17 @@ fn mount(name: &str, disk: Handle) -> Option<Volume> {
     }
     let device = DiskSectors { disk, window, start, sectors: count, boot };
     if fat::exfat::is_exfat(&boot) {
-        return match ExFatStore::mount(device) {
+        return match ExFatStore::mount(device, !read_only) {
             Ok(mut store) => {
+                store.set_clock(taaj::realtime_ns);
                 println!(
-                    "[mnt] ready: {name}'s exFAT at sectors {start} to {}, {} of {} KiB free, at /mnt, read only",
+                    "[mnt] ready: {name}'s exFAT at sectors {start} to {}, {} of {} KiB free, at /mnt",
                     start + count - 1,
                     store.free_bytes() / 1024,
                     store.total_bytes() / 1024
                 );
-                if store.dirty() {
-                    println!("[mnt] {name}'s exFAT volume was not put away cleanly: what it holds may be partly written");
+                if let Some(why) = store.read_only_because() {
+                    println!("[mnt] {name}'s exFAT volume is read only: {why}");
                 }
                 Some(Volume::ExFat(store))
             }
@@ -224,6 +224,10 @@ fn mount(name: &str, disk: Handle) -> Option<Volume> {
                 None
             }
         };
+    }
+    if read_only {
+        println!("[mnt] {name} is read-only: not mounted (FAT is mounted only to be written)");
+        return None;
     }
     match FatStore::mount(device) {
         Ok(mut store) => {
