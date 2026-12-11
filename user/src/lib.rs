@@ -495,8 +495,9 @@ pub fn sched_affinity_set(target: u64, id: u64, bits: &[u8]) -> Result<(), Error
     abi::decode(syscall5(call::SCHED_AFFINITY, target, id, op, bits.as_ptr() as u64, bits.len() as u64)).map(|_| ())
 }
 
-/// SCHED_AFFINITY's get (K258): its CPUs into `bits`, as many as fit
-/// (abi::sched::AFFINITY_BYTES at most); the bytes written.
+/// SCHED_AFFINITY's get (K258): its CPUs into `bits` (the bytes written,
+/// abi::sched::AFFINITY_BYTES at most); InvalidArgument if one of them
+/// does not fit - never a set cut short.
 pub fn sched_affinity_get(target: u64, id: u64, bits: &mut [u8]) -> Result<usize, Error> {
     let op = abi::sched::AFFINITY_GET;
     abi::decode(syscall5(call::SCHED_AFFINITY, target, id, op, bits.as_mut_ptr() as u64, bits.len() as u64)).map(|n| n as usize)

@@ -97,8 +97,9 @@ pub extern "C" fn nice(increment: c_int) -> c_int {
 }
 
 /// Reads the affinity of a thread (`target` THREAD) or process into
-/// `set`; `bytes` is its size - any size, as Linux's: the kernel fills
-/// what it has CPUs for (call::SCHED_AFFINITY, K258), the rest is 0.
+/// `set`; `bytes` is its size - any size that holds every CPU of the
+/// set (call::SCHED_AFFINITY, K258), the rest 0; EINVAL if one does not
+/// fit, as Linux's, rather than a set cut short.
 ///
 /// # Safety
 /// `set` must be valid for `bytes` bytes.
@@ -111,6 +112,7 @@ unsafe fn get_affinity(target: u64, id: u64, bytes: usize, set: *mut CpuSet) -> 
     buffer.fill(0);
     match taaj::sched_affinity_get(target, id, buffer) {
         Ok(_) => 0,
+        Err(Error::InvalidArgument) => EINVAL, // a CPU of the set past the buffer
         Err(_) => ESRCH,
     }
 }

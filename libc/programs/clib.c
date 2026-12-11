@@ -580,6 +580,17 @@ static void scheduling(void)
           "sched_setaffinity with an 8-byte set: CPU 0");
     errno = 0;
     check(sched_getaffinity(0, 0, &read) == -1 && errno == EINVAL, "sched_getaffinity of 0 bytes: EINVAL");
+    /* A get too short for a CPU of the set is refused, not cut: kept to
+     * CPU 8 (if there is one), a 1-byte buffer cannot say so. */
+    if (CPU_COUNT(&all) > 8) {
+        CPU_ZERO(&one);
+        CPU_SET(8, &one);
+        unsigned char byte = 0;
+        errno = 0;
+        check(sched_setaffinity(0, sizeof one, &one) == 0
+                  && sched_getaffinity(0, sizeof byte, (cpu_set_t *)&byte) == -1 && errno == EINVAL,
+              "sched_getaffinity too short for CPU 8: EINVAL");
+    }
     check(pthread_setaffinity_np(pthread_self(), sizeof all, &all) == 0
               && pthread_getaffinity_np(pthread_self(), sizeof read, &read) == 0 && CPU_COUNT(&read) == CPU_COUNT(&all),
           "pthread_setaffinity_np: every CPU again");
