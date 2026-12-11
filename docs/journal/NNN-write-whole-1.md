@@ -93,4 +93,4 @@ Counted on the host, on a `CachingDisk` that counts what it is asked (`a_commit_
 
 - `cd taajfs && cargo test`: "286 passed". `cd fileserver && cargo test`: "107 passed".
 - `make idl-check`: "every protocol is what idl/ says".
-- boot64, aarch64, fsbench64, tools64, watch64: each "passed".
+- boot64, aarch64, fsbench64, tools64, watch64: each "passed". boot64's first run failed on the known stale screen ("4901 sampled pixels of text, more than the 700 a cleared screen should have", the line after `cat`'s 300 not run), as MaK-WSL has seen; the rerun passed.
