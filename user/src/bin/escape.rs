@@ -482,7 +482,13 @@ fn child(arguments: &[String]) -> i64 {
     let page = taaj::page_size();
     // Its startup handles still open (the arguments' channel was closed
     // as they were read).
-    let startup: Vec<Handle> = (0..64).map_while(taaj::startup_handle).filter(|&h| !matches!(call6(call::MEMORY_SIZE, [h, 0, 0, 0, 0, 0]), Err(Error::InvalidHandle))).collect();
+    let mut startup: Vec<Handle> = (0..64).map_while(taaj::startup_handle).filter(|&h| !matches!(call6(call::MEMORY_SIZE, [h, 0, 0, 0, 0, 0]), Err(Error::InvalidHandle))).collect();
+    // And its group of processes (K100): init hands every program it
+    // starts on request one, as the last handle (abi::startup::GROUP),
+    // which `startup_handle` no longer counts (night-b1). Given, not
+    // escaped to: without it here, a guess that found it would be
+    // called an escape.
+    startup.extend(taaj::startup_group());
     let Some(stdin) = taaj::stdin() else { return 3 };
     let mut message = [0u8; 16];
     let mut handed = [0u64; 3];
