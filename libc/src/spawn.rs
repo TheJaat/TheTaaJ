@@ -1095,6 +1095,21 @@ fn ask_init(
     } else {
         0
     };
+    // Its group of processes (K100, abi::init::GROUP; MaK-WSL's mailbox
+    // 159): a new one beside this program, in this program's group - so
+    // the program started shares its starter's share (a service's helper
+    // the service's, a job's compilers the job's), as `taaj::start` does.
+    // After the descriptors' handle, before the reply's: init takes it as
+    // the last it passes on. Sent, it is the child's (the send moves it);
+    // not sent, `close_given` closes it with the rest. Without one - no
+    // group could be made - init puts the program among the sessions.
+    let with_group = match taaj::sched_group_create(None) {
+        Ok(group) => {
+            given.push(group);
+            abi::init::GROUP
+        }
+        Err(_) => 0,
+    };
     let mut encoded = [0u8; abi::MESSAGE_MAX as usize];
     let Some(length) = abi::arguments::encode(arguments.iter().map(String::as_str), &mut encoded) else {
         close_given(&given);
@@ -1105,14 +1120,14 @@ fn ask_init(
     // (abi::init::ENVIRONMENT).
     let mut packed = [0u8; abi::MESSAGE_MAX as usize];
     let (kind, arguments) = if environment.is_empty() {
-        (abi::init::IMAGE | abi::init::REPLY | with_descriptors, &encoded[..length])
+        (abi::init::IMAGE | abi::init::REPLY | with_descriptors | with_group, &encoded[..length])
     } else {
         let Some(size) = abi::init::pack(&encoded[..length], environment, &mut packed) else {
             close_given(&given);
             let _ = taaj::close(init);
             return Err(E2BIG);
         };
-        (abi::init::IMAGE | abi::init::REPLY | abi::init::ENVIRONMENT | with_descriptors, &packed[..size])
+        (abi::init::IMAGE | abi::init::REPLY | abi::init::ENVIRONMENT | with_descriptors | with_group, &packed[..size])
     };
     let whole = alloc::format!("/{file}");
     // The kernel's log (K111): passed on only if this program may write it.

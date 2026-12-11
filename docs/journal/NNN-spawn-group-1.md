@@ -1,0 +1,60 @@
+# posix_spawn sends a group of processes (spawn-group-1, K100)
+
+*Journal entry #NNN · spawn-group-1, written on TheJat-WSL, 2026-12-11. MaK-WSL's ask (mailbox 159) and the coordinator's 26; stacked on `sched-20` in both repositories, in the `libc` lane. Merge after `sched-20`.*
+
+## Why
+
+sched-18 and sched-20 put processes into groups that share one fair share. A run request to init may carry a group (`abi::init::GROUP`); without one, init puts the program in a new group of its own under "sessions". `taaj::start` already sends a group made beside its caller, but libc's `posix_spawn` did not. So every program a C program started left its starter's share:
+- a service's helpers left the service's share;
+- `make`'s compilers left the job's share;
+- a shell script's commands left the script's share.
+
+That was no worse than before groups, when everything was at the top. But it undid what sched-20 is for.
+
+## What it is
+
+- **`libc/src/spawn.rs`, `ask_init`:**
+  - It makes a group beside the caller (`taaj::sched_group_create(None)`), in the caller's own group.
+  - It pushes the group's handle after the descriptors' handle and before the reply's. init takes it as the last handle it passes on (mailbox 159's correction to 156).
+  - It adds `abi::init::GROUP` to the kind, in both of the request's forms (with an environment and without).
+  - If no group can be made, it sends no handle and no bit. The child then goes where it went before this branch.
+- **The handle is not leaked:**
+  - Once sent, the group's handle belongs to init and then to the child, because a send moves its handles.
+  - If the request is not sent, or fails before sending (E2BIG, no channel), `close_given` closes the group's handle along with the rest.
+  - libc keeps no copy, so there is nothing to close after a send.
+- **`kernel/kernel64/scripts/basics.c`:** new checks in `children_checks`. See below.
+
+## Design decisions
+
+| Decision | Why |
+|---|---|
+| The group made beside the caller (`None`), not inside the caller's group | It is the same as `taaj::start` and the shell's job groups (sched-20): a child gets a group of its own, and that group sits in the starter's group, so the child shares the starter's share without taking a share equal to it. |
+| A failure to make a group is not an error | The spawn still works. The child goes among the sessions, as it did before this branch. Making the spawn fail would make a scheduling extra into a reason for `posix_spawn` to fail. |
+| The handle pushed into `given` before any early return | Every error path already closes `given`, so the group needs no cleanup code of its own. |
+| No host test | `ask_init` makes kernel calls (`sched_group_create`, `channel_create`, `send`) and has no host seam. The request's encoding with `GROUP` is already tested in `abi` (sched-18). The behaviour is checked on TheTaaJ. |
+
+## Bugs
+
+- None found in the change itself.
+- My first check program declared a variable named `said` twice in `children_checks`, which clang caught. I renamed the new one.
+
+## How I checked it
+
+On TheTaaJ, `basics` (`make basics64-test`) adds three checks in `children_checks`:
+- **posix_spawn with a group:** 40 children are started (`posix_spawnp`, with `environ`) and ended. Each start must succeed. init passes the request's last handle on as the group (`startup::GROUP`), and the kernel refuses the spawn (WrongType) if that handle is not a group. So 40 successes mean that each group went in the right place and was accepted.
+- **No handle left behind:** `/proc/self/status`'s `Handles:` (the kernel's count of this process's handles) is read before and after the 40 spawns, and must be equal. A leaked group handle per spawn would show as 40 more. The program reads the count once beforehand as a warm-up, so anything libc keeps from its first /proc read is not counted.
+- **The other form:** a spawn with an empty environment, which sends the kind without `ENVIRONMENT`. The child must write its byte.
+
+**Which group the child is in:** neither the kernel (sched-18) nor /proc shows a process's group anywhere a program can read, so the check cannot read it back. What is checked is that the request with the `GROUP` bit and the group's handle was accepted (the kernel refuses a spawn whose group handle is not a group), and that the handle went with it. That the kernel puts the child in the group it was given is sched-18's own test.
+
+Boot tests:
+- RESULTS
+
+## Not done
+
+- **Reading a process's group:** there is no way to show it. A `Group:` line in /proc/PID/status (an id for the group, and its parent's) would let a test read the group back. That is the kernel's and the /proc service's, so it is MaK-WSL's to decide.
+- **`posix_spawnattr_setpgroup` and friends** do not choose the scheduling group. POSIX process groups are a separate thing from these groups.
+
+## Testing note
+
+- TESTING
