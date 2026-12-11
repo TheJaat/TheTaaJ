@@ -27,7 +27,7 @@ use abi::debug::{op, reason, Stop};
 use abi::signal::Context;
 use alloc::string::String;
 use alloc::vec::Vec;
-use gdbremote::server::{Arch, Closed, Debugee, Link, Outcome, Registers, Server, Stopped};
+use gdbremote::server::{Arch, Closed, Debugee, Hardware, Link, Outcome, Registers, Server, Slots, Stepping, Stopped, Why};
 use taaj::net::{Ip, Ipv4, Net, TcpStream};
 use taaj::{eprintln, println, Handle};
 
@@ -40,6 +40,8 @@ const ARCH: Arch = Arch::Aarch64;
 
 /// How many ticks the program has to stop after it is started.
 const START_PATIENCE: u64 = 300;
+/// How many ticks each other thread has to stop after one has.
+const OTHERS_PATIENCE: u64 = 50;
 /// The most the debugging calls read or write at once.
 const CHUNK: usize = 4096;
 
@@ -48,8 +50,23 @@ struct Program {
     process: Handle,
     pid: u64,
     path: String,
-    /// The stopped thread whose registers are shown: the last WAIT's.
+    /// The thread whose registers are shown and which steps: the last
+    /// stop's, or the one gdb chose (`H`) - the kernel's lasting id.
     thread: Option<u64>,
+    /// Whether a step by the CPU has been done yet (said once).
+    stepped: bool,
+}
+
+/// Why, from a stop's reason (abi::debug::reason; HARDWARE's slot in bits
+/// 8-15).
+fn why(stop: &Stop) -> Why {
+    match stop.reason & 0xff {
+        reason::BREAKPOINT => Why::Breakpoint(stop.address),
+        reason::STEP => Why::Step,
+        reason::ENTRY => Why::Entry,
+        reason::HARDWARE => Why::Hardware { slot: (stop.reason >> 8) & 0xff, address: stop.address },
+        _ => Why::Asked,
+    }
 }
 
 impl Program {
@@ -118,7 +135,6 @@ impl Debugee for Program {
     }
 
     fn resume(&mut self) -> bool {
-        self.thread = None;
         taaj::process_debug(self.process, op::CONTINUE, 0, 0, 0).is_ok()
     }
 
@@ -128,10 +144,74 @@ impl Debugee for Program {
 
     fn wait(&mut self) -> Option<Stopped> {
         if let Some(stop) = self.stopped(1) {
-            let breakpoint = (stop.reason == reason::BREAKPOINT).then_some(stop.address);
-            return Some(Stopped::At { breakpoint });
+            let thread = self.thread;
+            // All-stop, as gdb expects: one thread's stop stops the others at
+            // their next return to the program; each says so once. Taken
+            // here, so that every thread is stopped when gdb reads it.
+            // (After a STEP the others never went on.)
+            if stop.reason & 0xff != reason::STEP {
+                for _ in 1..self.threads().len() {
+                    if self.stopped(OTHERS_PATIENCE).is_none() {
+                        break;
+                    }
+                }
+            }
+            self.thread = thread;
+            return Some(Stopped::At { thread, why: why(&stop) });
         }
         self.ended().map(Stopped::Exited)
+    }
+
+    fn threads(&mut self) -> Vec<u64> {
+        let mut ids = [0u64; abi::THREADS_MAX];
+        match taaj::process_debug(self.process, op::THREADS, 0, ids.as_mut_ptr() as u64, ids.len() as u64) {
+            Ok(count) => ids[..(count as usize).min(ids.len())].to_vec(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn select(&mut self, thread: u64) -> bool {
+        let known = self.threads().contains(&thread);
+        if known {
+            self.thread = Some(thread);
+        }
+        known
+    }
+
+    fn step(&mut self) -> Stepping {
+        let Some(thread) = self.thread else { return Stepping::Failed };
+        match taaj::process_debug(self.process, op::STEP, thread, 0, 0) {
+            Ok(_) => {
+                if !self.stepped {
+                    self.stepped = true;
+                    println!("debugserver: stepping by the CPU (op::STEP)");
+                }
+                Stepping::Started
+            }
+            // A CPU (or a kernel) without single-step: gdbremote steps in
+            // software instead.
+            Err(abi::Error::UnknownCall) => Stepping::Unsupported,
+            Err(_) => Stepping::Failed,
+        }
+    }
+
+    fn hardware_slots(&mut self) -> Option<Slots> {
+        let slots = taaj::process_debug(self.process, op::HW_SLOTS, 0, 0, 0).ok()?;
+        let (execute, watch) = (slots & 0xffff_ffff, slots >> 32);
+        // x86-64's DR0-DR3 serve both kinds, the same numbers; AArch64's
+        // watchpoints are numbered from hw::WATCH_SLOTS.
+        let first_watch = if ARCH == Arch::Aarch64 { abi::debug::hw::WATCH_SLOTS } else { 0 };
+        Some(Slots { execute: (0..execute).collect(), watch: (first_watch..first_watch + watch).collect() })
+    }
+
+    fn set_hardware(&mut self, slot: u64, address: u64, kind: Hardware, length: u64) -> bool {
+        use abi::debug::hw;
+        let kind = match kind {
+            Hardware::Execute => hw::EXECUTE,
+            Hardware::Write => hw::WRITE,
+            Hardware::Access => hw::READ_WRITE,
+        };
+        taaj::process_debug(self.process, op::HW_SET, slot, address, hw::kind_and_length(kind, length)).is_ok()
     }
 
     fn kill(&mut self) {
@@ -174,7 +254,9 @@ fn address(text: &str) -> Option<Ipv4> {
 fn start(name: &str, arguments: &[String]) -> Result<Handle, String> {
     // This program's output and errors, and whether they are the screen
     // (without that, a program printed into nothing: start-stdout-1).
-    let given = taaj::start::Given::inherited();
+    // Stopped before its first instruction (debug-server-2): gdb sees the
+    // program from its entry.
+    let given = taaj::start::Given { stopped: true, ..taaj::start::Given::inherited() };
     if given.output.is_none() {
         return Err(String::from("no output to give it"));
     }
@@ -221,14 +303,8 @@ fn main() -> i64 {
             return 1;
         }
     };
-    let mut program = Program { process, pid: 0, path: name.clone(), thread: None };
-    // Stopped at once: each thread at its next return to the program -
-    // its start, or its first system call's return if it already ran.
-    if taaj::process_debug(process, op::STOP, 0, 0, 0).is_err() {
-        eprintln!("debugserver: {name} cannot be debugged");
-        program.kill();
-        return 1;
-    }
+    let mut program = Program { process, pid: 0, path: name.clone(), thread: None, stepped: false };
+    // Started stopped: its first stop is its entry (reason::ENTRY).
     let Some(stop) = program.stopped(START_PATIENCE) else {
         match program.ended() {
             Some(code) => eprintln!("debugserver: {name} ended (code {code}) before it could be stopped"),
@@ -238,7 +314,8 @@ fn main() -> i64 {
         return 1;
     };
     program.pid = stop.pid;
-    println!("debugserver: {name} (pid {}) stopped at {:#x}; waiting for gdb on port {port}", stop.pid, stop.address);
+    let at = if stop.reason & 0xff == reason::ENTRY { "at its entry" } else { "at" };
+    println!("debugserver: {name} (pid {}) stopped {at} {:#x}; waiting for gdb on port {port}", stop.pid, stop.address);
     let stream = loop {
         match listener.accept_until(u64::MAX) {
             Ok(Some(stream)) => {

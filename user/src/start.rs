@@ -29,6 +29,10 @@ pub struct Given {
     /// (`Given::inherited`): without it, what the program printed
     /// reached the screen and never the log (start-stdout-1).
     pub screen: bool,
+    /// Started stopped (`abi::init::STOPPED`, debug-server-2): its first
+    /// thread waits before its first instruction, for the debugger that
+    /// holds the returned handle (`op::WAIT` says `reason::ENTRY`).
+    pub stopped: bool,
     /// Not to pass on the right to write the kernel's log (K111), which
     /// the program is otherwise given if this one has it.
     pub no_log: bool,
@@ -41,7 +45,7 @@ impl Given {
         let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
         let copy = |handle: Option<Handle>| handle.and_then(|handle| crate::duplicate(handle, rights).ok());
         let output = copy(crate::stdout());
-        Given { output, input: None, error: copy(crate::stderr()), screen: output.is_some() && crate::output_is_screen(), no_log: false }
+        Given { output, input: None, error: copy(crate::stderr()), screen: output.is_some() && crate::output_is_screen(), stopped: false, no_log: false }
     }
 }
 
@@ -121,7 +125,10 @@ pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, Str
     }
     let request = abi::init::Run {
         // The kernel's log (K111): passed on only if this program may.
-        kind: abi::init::IMAGE | abi::init::REPLY | if crate::may_log() && !given.no_log { abi::init::LOG } else { 0 },
+        kind: abi::init::IMAGE
+            | abi::init::REPLY
+            | if crate::may_log() && !given.no_log { abi::init::LOG } else { 0 }
+            | if given.stopped { abi::init::STOPPED } else { 0 },
         flags: flags as u8,
         name,
         directory: "",
