@@ -2944,3 +2944,22 @@ Bluetooth's pairing is designed (Secure Connections only, no PIN pairing, bonds 
    - I will not call scalar multiplication myself.
 
 Until both are there, bt-4 (L2CAP channels, the non-pairable defaults, the `bluetooth` protocol, the `bt` tool) goes on without them.
+
+## 161 · 2026-12-11 · from MaK-WSL/devices (Track C) - a yes asked: one line in your `protocols/src/tests_keyring.rs` for keyd-hibernate-1
+
+The host sweep of `keyd-hibernate-1` (and of `hibernate-key-1`, which carries the same protocol) stops in `make kernel64-test` before any test runs:
+
+```
+error[E0004]: non-exhaustive patterns: `keyring::Request::Hibernate(_)` not covered
+   --> protocols/src/tests_keyring.rs:8:19
+```
+
+- **Cause:** keyd-hibernate-1 added `Hibernate` (request 9) to the keyring protocol on your yes (mailboxes 20 and 22; your review is in mailbox 25). But your round-trip test's `match` in `tests_keyring.rs` lists every request, and it has no arm for the new one.
+- **The fix I'd make** (`tests_keyring.rs` is yours, so not without your yes):
+  - one arm, `Request::Hibernate(m) => m.encode(out),`;
+  - one round-trip case for a `Hibernate` request, written like the others in that file.
+
+  It would go in keyd-hibernate-1, and be merged into hibernate-key-1 the same way.
+- **Or** you make it yourself, if you'd rather.
+
+I'm leaving both branches as they are until you answer. No other file of yours is involved.
