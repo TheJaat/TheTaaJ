@@ -110,6 +110,30 @@ impl Structures {
     }
 }
 
+/// What a read of the interrupt status byte (ISR) said, for a device
+/// on its pin. Reading it clears it and lets the pin down. On a pin
+/// shared with other devices (K14: level-triggered, as a PCI pin is),
+/// a 0 means the line was raised by another device, "not ours".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsrCause {
+    /// Bit 0: a queue has used buffers.
+    pub queue: bool,
+    /// Bit 1: the device's configuration changed.
+    pub config: bool,
+}
+
+impl IsrCause {
+    /// Whether this device raised the line at all.
+    pub fn ours(self) -> bool {
+        self.queue || self.config
+    }
+}
+
+/// The ISR byte, read: its two defined bits (the rest are reserved).
+pub fn isr_cause(byte: u8) -> IsrCause {
+    IsrCause { queue: byte & 1 != 0, config: byte & 2 != 0 }
+}
+
 /// Why a device's structures could not be found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Missing {
@@ -513,6 +537,20 @@ mod tests {
         assert_eq!(found.notify, Region { bar: 4, offset: 0x3000, length: 0x1000 });
         assert_eq!(found.notify_multiplier, 4);
         assert_eq!(found.one_bar(), Some(4));
+    }
+
+    #[test]
+    fn the_isr_says_queue_config_or_not_ours_on_a_shared_pin() {
+        // Another device raised the shared pin: nothing of ours.
+        let none = isr_cause(0);
+        assert!(!none.ours() && !none.queue && !none.config);
+        assert_eq!(isr_cause(1), IsrCause { queue: true, config: false });
+        assert_eq!(isr_cause(2), IsrCause { queue: false, config: true });
+        assert!(isr_cause(2).ours());
+        assert_eq!(isr_cause(3), IsrCause { queue: true, config: true });
+        // Reserved bits alone are not ours; with a defined bit, ignored.
+        assert!(!isr_cause(0xFC).ours());
+        assert_eq!(isr_cause(0xFD), IsrCause { queue: true, config: false });
     }
 
     #[test]
