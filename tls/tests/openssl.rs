@@ -194,7 +194,10 @@ fn our_client_by_group() {
         return;
     }
     fn each<S: Suite>() {
-        for groups in ["P-256", "X25519", "P-256:X25519", "X25519:P-256"] {
+        // X25519MLKEM768 alone (mlkem-1): our first share, so no retry;
+        // with P-256 alone, the retry's transcript holds the hash of a
+        // ClientHello of 1.5 KB.
+        for groups in ["X25519MLKEM768", "X25519MLKEM768:X25519", "P-256", "X25519", "P-256:X25519", "X25519:P-256"] {
             let (_server, port) = s_server("TLS_AES_128_GCM_SHA256", &["-groups", groups]);
             let anchors = Anchors::new(vec![std::fs::read(certs("root.der")).unwrap()]).unwrap();
             let config = ClientConfig { name: "taaj.test".into(), trust: Trust::Anchors(anchors), now: now(), random: random::<CLIENT_RANDOM>(9) };
@@ -277,6 +280,8 @@ fn s_client_to_a_server(suite: &str, ecdsa: bool, groups: Option<&str>) {
     if let Some(groups) = groups {
         let p256 = said.contains("prime256v1") || said.contains("secp256r1") || said.contains("P-256");
         assert_eq!(p256, groups.starts_with("P-256"), "the group, for -groups {groups}: {said}");
+        let hybrid = said.contains("Negotiated TLS1.3 group: X25519MLKEM768");
+        assert_eq!(hybrid, groups.starts_with("X25519MLKEM768"), "the group, for -groups {groups}: {said}");
     }
     if ecdsa {
         // OpenSSL names what our CertificateVerify was signed with.
@@ -293,15 +298,15 @@ fn openssls_client_to_our_ecdsa_server() {
     s_client_to_a_server("TLS_CHACHA20_POLY1305_SHA256", true, None);
 }
 
-/// s_client with only P-256, with P-256 first, and with only X25519
-/// (tls-4): our server takes the share it is sent. OpenSSL names the
-/// group it used.
+/// s_client with only X25519MLKEM768 (mlkem-1), with it first, with only
+/// P-256, with P-256 first, and with only X25519 (tls-4): our server takes
+/// the share it is sent. OpenSSL names the group it used.
 #[test]
 fn openssls_client_to_our_server_by_group() {
     if !have_openssl() {
         return;
     }
-    for groups in ["P-256", "P-256:X25519", "X25519"] {
+    for groups in ["X25519MLKEM768", "X25519MLKEM768:X25519", "P-256", "P-256:X25519", "X25519"] {
         s_client_to_a_server("TLS_AES_128_GCM_SHA256", false, Some(groups));
     }
 }
