@@ -86,7 +86,10 @@ pub fn short_basis(name: &str) -> (Vec<u8>, Vec<u8>) {
         part.chars()
             .filter(|&c| c != ' ' && c != '.')
             .map(|c| {
-                let c = c.to_ascii_uppercase();
+                // In capitals by the same table as long names are
+                // compared by; none past ASCII has one in it, so those
+                // stay underscores.
+                let c = if (c as u32) < 0x10000 { char::from_u32(u32::from(upper(c as u16))).unwrap_or(c) } else { c };
                 if c.is_ascii() && short_char(c as u8) { c as u8 } else { b'_' }
             })
             .take(most)
