@@ -246,6 +246,13 @@ request Live 98
     handle answer
     handle events
 
+# How big the volume `name` is on is, and how much room is left (K227: df, statvfs): an Answer of the block size (u32), the blocks, the free blocks and those a program may use (u64 each), the longest name (u32) and flags (u32: 1 read-only), little-endian. NotSupported where the store cannot say.
+request Space 99
+    name: text16
+    number: u64
+    data: bytes
+    handle answer
+
 # What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says.
 reply Answer
     status: u8

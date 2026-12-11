@@ -46,7 +46,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub use fileserver::path;
-pub use fileserver::protocol::{open, Kind, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, NAME_MAX, PATH_ROOM};
+pub use fileserver::protocol::{open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, NAME_MAX, PATH_ROOM, SPACE_READ_ONLY};
 use fileserver::protocol::{self, Request, MESSAGE_MAX};
 
 use crate::{Error, Handle};
@@ -645,6 +645,15 @@ impl Files {
         self.with_channel_data(protocol::LIVE, dir, 0, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
     }
 
+    /// How big the volume `path` is on is, and how much room is left
+    /// (K227). NotSupported where the service cannot say (files in
+    /// memory, /proc).
+    pub fn space(&self, path: &str) -> Result<Space, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(protocol::SPACE, path, 0, &[], &mut reply)?;
+        Space::decode(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
     /// The attributes indexed on the volume `path` is on, and the type
     /// each index holds.
     pub fn indexes(&self, path: &str) -> Result<Vec<(String, u32)>, FileError> {
@@ -968,6 +977,14 @@ impl File {
 
     fn call(&self, request: Request, reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
         exchange(self.channel, self.patience, request, &[], reply)
+    }
+
+    /// How big the volume the file is on is, and how much room is left
+    /// (K227), as `Files::space`.
+    pub fn space(&self) -> Result<Space, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(Request::new(protocol::SPACE, "", 0), &mut reply)?;
+        Space::decode(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
     }
 
     /// The attributes of the file (J111), as `Files::attributes`.

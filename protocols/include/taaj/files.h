@@ -41,6 +41,7 @@
 #define FILES_OP_MKINDEX 96
 #define FILES_OP_RMINDEX 97
 #define FILES_OP_LIVE 98
+#define FILES_OP_SPACE 99
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -553,6 +554,21 @@ static inline size_t files_live_encode(unsigned char *out, size_t room, const vo
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 98))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* How big the volume `name` is on is, and how much room is left (K227: df, statvfs): an Answer of the block size (u32), the blocks, the free blocks and those a program may use (u64 each), the longest name (u32) and flags (u32: 1 read-only), little-endian. NotSupported where the store cannot say. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_space_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 99))
         return 0;
     if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
