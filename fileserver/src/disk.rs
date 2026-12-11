@@ -398,6 +398,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.has_held_changes()
     }
 
+    fn cache_counts(&self) -> Option<(u64, u64)> {
+        self.volume.device().cache_counts()
+    }
+
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
         // TaajFS does it in one commit, replacing what was there if
         // POSIX allows it: see Volume::rename.

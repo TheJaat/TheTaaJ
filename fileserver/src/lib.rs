@@ -53,7 +53,7 @@ pub use ext4::Ext4Store;
 pub use ntfs::NtfsStore;
 pub use fat::FatStore;
 pub use proc::ProcStore;
-pub use nodes::{NodeId, Nodes};
+pub use nodes::{NodeId, Nodes, Opened};
 pub use packages::PackageStore;
 pub use ram::RamStore;
 
@@ -1091,6 +1091,11 @@ pub trait Store {
     /// is answered at once. By default yes - it always looks, as before.
     fn holds_changes(&self) -> bool {
         true
+    }
+    /// Reads of the store's block cache so far, if it has one: from
+    /// memory, and from the disk (the file service's times).
+    fn cache_counts(&self) -> Option<(u64, u64)> {
+        None
     }
     /// The attributes of what `path` names (J111), by name. A store that
     /// keeps none: none, as a directory has.

@@ -1115,17 +1115,32 @@ pub extern "C" fn dup2(fd: c_int, to: c_int) -> c_int {
     })
 }
 
-/// `fsync(fd)`: every write was committed by the file service before it
-/// returned - and a commit flushes the disk's cache, before and after
-/// its superblock (TaajFS's Volume::commit) - so there is nothing left
-/// to write out: it is on the medium already. 0 for an open descriptor;
-/// EBADF otherwise.
+/// `fsync(fd)`: every write is committed by the file service before it
+/// is answered - and a commit flushes the disk's cache, before and after
+/// its superblock (TaajFS's Volume::commit). What it may still hold is a
+/// file made by `open` and not yet written to (smallfiles-3): the
+/// service answers that OPEN at once, and commits it with the next
+/// change. Any request on an open file's own channel is answered only
+/// after everything held is on the disk - so a file asks its status
+/// (`fstat`'s request), and when the answer comes, the file and the
+/// directory entry that names it are on the medium. 0 then; EIO if the
+/// service could not say so; EBADF for no such descriptor. A pipe, a
+/// socket or the console has nothing to put on a disk: 0.
 #[no_mangle]
 pub extern "C" fn fsync(fd: c_int) -> c_int {
-    with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
-        Some(_) => 0,
-        None => fail(EBADF),
-    })
+    let found = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
+        Some(Open::File(file)) => Ok(Some(file.clone())),
+        Some(_) => Ok(None),
+        None => Err(EBADF),
+    });
+    match found {
+        Ok(Some(file)) => match file.lock().file.stat() {
+            Ok(_) => 0,
+            Err(_) => fail(EIO),
+        },
+        Ok(None) => 0,
+        Err(code) => fail(code),
+    }
 }
 
 // fcntl's commands and flags (fcntl.h).

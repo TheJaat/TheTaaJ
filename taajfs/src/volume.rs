@@ -1119,6 +1119,11 @@ impl<D: BlockDevice> Volume<D> {
         self.device
     }
 
+    /// The device, to look at (its cache's counts, say).
+    pub fn device(&self) -> &D {
+        &self.device
+    }
+
     // ---- block helpers ----------------------------------------------
 
     fn read(&mut self, number: u32) -> Result<Block> {

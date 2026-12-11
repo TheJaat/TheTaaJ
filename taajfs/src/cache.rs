@@ -256,6 +256,10 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     fn blocks(&mut self) -> Option<u32> {
         self.device.blocks()
     }
+
+    fn cache_counts(&self) -> Option<(u64, u64)> {
+        Some(self.stats())
+    }
 }
 
 #[cfg(test)]

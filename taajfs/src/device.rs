@@ -122,6 +122,13 @@ pub trait BlockDevice {
     fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
         self.read_block(number, buffer)
     }
+
+    /// A cache's reads so far: answered from memory, and gone to the
+    /// device under it (`Cache::stats`). None for a device that is not
+    /// a cache. For the file service's times (smallfiles-3).
+    fn cache_counts(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// What MemDevice leaves in a block it is told to discard: bytes no
