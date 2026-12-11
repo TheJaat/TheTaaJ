@@ -264,21 +264,193 @@ impl Sampler<'_> {
     }
 }
 
-/// CRC-32 (ISO 3309, as zlib's), bit by bit: chunks are small.
+/// CRC-32 (ISO 3309, as zlib's), a byte at a time from a table made at
+/// compile time: a saved picture's IDAT is megabytes (paint-1), more
+/// than bit by bit should take.
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
+        crc = CRC_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
+}
+
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut n = 0;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            k += 1;
+        }
+        table[n] = c;
+        n += 1;
+    }
+    table
+};
+
+/// The largest IDAT chunk `encode` writes: the data is split, as most
+/// writers do, so a reader never needs one huge chunk.
+const IDAT_MAX: usize = 64 * 1024;
+
+/// A picture as a PNG file (paint-1): 8 bits a sample, not interlaced;
+/// RGB when every pixel is opaque, else RGBA. Each row gets the filter
+/// (None, Sub, Up, Average or Paeth) whose bytes are smallest taken as
+/// signed - the usual guess at what compresses best - then the rows are
+/// compressed with `deflate::zlib`.
+pub fn encode(picture: &Picture) -> Vec<u8> {
+    let (width, height) = (picture.width as usize, picture.height as usize);
+    let opaque = picture.pixels.iter().all(|p| p[3] == 255);
+    let channels = if opaque { 3 } else { 4 };
+    let stride = width * channels;
+    let mut raw = Vec::with_capacity(height * (stride + 1));
+    let mut previous = alloc::vec![0u8; stride];
+    let mut row = alloc::vec![0u8; stride];
+    let mut trial = alloc::vec![0u8; stride];
+    let mut best = alloc::vec![0u8; stride];
+    for y in 0..height {
+        for (x, p) in picture.pixels[y * width..(y + 1) * width].iter().enumerate() {
+            row[x * channels..(x + 1) * channels].copy_from_slice(&p[..channels]);
+        }
+        let mut best_filter = 0u8;
+        let mut best_cost = u64::MAX;
+        for filter in 0..5u8 {
+            for i in 0..stride {
+                let a = if i >= channels { row[i - channels] } else { 0 };
+                let b = previous[i];
+                let c = if i >= channels { previous[i - channels] } else { 0 };
+                let predicted = match filter {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                    _ => paeth(a, b, c),
+                };
+                trial[i] = row[i].wrapping_sub(predicted);
+            }
+            let cost: u64 = trial.iter().map(|&v| u64::from((v as i8).unsigned_abs())).sum();
+            if cost < best_cost {
+                (best_cost, best_filter) = (cost, filter);
+                best.copy_from_slice(&trial);
+            }
+        }
+        raw.push(best_filter);
+        raw.extend_from_slice(&best);
+        core::mem::swap(&mut previous, &mut row);
+    }
+    let mut out = SIGNATURE.to_vec();
+    let mut header = Vec::with_capacity(13);
+    header.extend_from_slice(&picture.width.to_be_bytes());
+    header.extend_from_slice(&picture.height.to_be_bytes());
+    header.extend_from_slice(&[8, if opaque { 2 } else { 6 }, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &header);
+    for part in crate::deflate::zlib(&raw).chunks(IDAT_MAX) {
+        chunk(&mut out, b"IDAT", part);
+    }
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    let crc = crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture of `width` x `height` from a seed: patches of one colour
+    /// (as painted) with noise, opaque or not.
+    pub(crate) fn picture(width: u32, height: u32, seed: u32, opaque: bool) -> Picture {
+        let mut x = seed | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let pixels = (0..width * height)
+            .map(|i| {
+                let r = next();
+                let flat = (i / 7) as u8;
+                if r % 3 == 0 {
+                    [flat, flat.wrapping_mul(3), 90, if opaque { 255 } else { flat }]
+                } else {
+                    let b = r.to_le_bytes();
+                    [b[0], b[1], b[2], if opaque { 255 } else { b[3] }]
+                }
+            })
+            .collect();
+        Picture { width, height, pixels }
+    }
+
+    #[test]
+    fn what_encode_writes_decodes_to_the_same_picture() {
+        for (width, height) in [(1, 1), (1, 9), (9, 1), (37, 29), (64, 64), (300, 7)] {
+            for opaque in [true, false] {
+                for seed in [1, 2, 3] {
+                    let p = picture(width, height, seed, opaque);
+                    let file = encode(&p);
+                    assert_eq!(decode(&file, Limits::default()).unwrap(), p, "{width}x{height}, opaque {opaque}");
+                    // RGB when opaque (colour type 2), else RGBA (6).
+                    assert_eq!(file[25], if opaque { 2 } else { 6 });
+                }
+            }
+        }
+        // Every test picture this crate has, decoded, written, read again.
+        let cases: [(&str, &[u8]); 21] = [
+        ("grey1", include_bytes!("../testdata/grey1.png")),
+        ("grey16", include_bytes!("../testdata/grey16.png")),
+        ("grey2", include_bytes!("../testdata/grey2.png")),
+        ("grey2-adam7", include_bytes!("../testdata/grey2-adam7.png")),
+        ("grey4", include_bytes!("../testdata/grey4.png")),
+        ("grey8", include_bytes!("../testdata/grey8.png")),
+        ("grey8-trns", include_bytes!("../testdata/grey8-trns.png")),
+        ("greya16", include_bytes!("../testdata/greya16.png")),
+        ("greya8", include_bytes!("../testdata/greya8.png")),
+        ("palette1", include_bytes!("../testdata/palette1.png")),
+        ("palette2", include_bytes!("../testdata/palette2.png")),
+        ("palette4", include_bytes!("../testdata/palette4.png")),
+        ("palette4-trns", include_bytes!("../testdata/palette4-trns.png")),
+        ("palette8", include_bytes!("../testdata/palette8.png")),
+        ("palette8-adam7", include_bytes!("../testdata/palette8-adam7.png")),
+        ("rgb16", include_bytes!("../testdata/rgb16.png")),
+        ("rgb8", include_bytes!("../testdata/rgb8.png")),
+        ("rgb8-trns", include_bytes!("../testdata/rgb8-trns.png")),
+        ("rgba16", include_bytes!("../testdata/rgba16.png")),
+        ("rgba8", include_bytes!("../testdata/rgba8.png")),
+        ("rgba8-adam7", include_bytes!("../testdata/rgba8-adam7.png")),
+        ];
+        for (name, bytes) in cases {
+            let p = decode(bytes, Limits::default()).unwrap();
+            assert_eq!(decode(&encode(&p), Limits::default()).unwrap(), p, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_painted_canvas_is_small_and_split_into_idat_chunks() {
+        // 1024x768 of one colour with a line across it.
+        let mut p = Picture { width: 1024, height: 768, pixels: vec![[255, 255, 255, 255]; 1024 * 768] };
+        for x in 0..1024 {
+            p.pixels[400 * 1024 + x] = [0, 0, 200, 255];
+        }
+        let file = encode(&p);
+        assert!(file.len() < 40_000, "{} bytes", file.len());
+        assert_eq!(decode(&file, Limits::default()).unwrap(), p);
+        // Noise does not compress: its IDAT is more than one chunk.
+        let noisy = picture(512, 512, 9, false);
+        let file = encode(&noisy);
+        let idats = file.windows(4).filter(|w| w == b"IDAT").count();
+        assert!(idats > 1, "{idats} IDAT chunks");
+        assert_eq!(decode(&file, Limits::default()).unwrap(), noisy);
+    }
 
     macro_rules! case {
         ($name:literal) => {

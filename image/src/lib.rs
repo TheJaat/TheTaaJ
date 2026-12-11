@@ -3,8 +3,11 @@
 //!
 //! - `inflate`: DEFLATE (RFC 1951) and its zlib wrapper (RFC 1950) -
 //!   what PNG compresses with.
+//! - `deflate`: the other way, for `png::encode` (paint-1): one block of
+//!   fixed codes, greedy LZ77.
 //! - `png`: every colour type and bit depth, the five filters, Adam7
 //!   interlacing, transparency (`tRNS`); every chunk's CRC checked.
+//!   `png::encode` writes one: RGB or RGBA, a filter chosen per row.
 //! - `jpeg`: baseline and progressive, Huffman-coded, any sampling of
 //!   one or three components, restart intervals; YCbCr to RGB.
 //!
@@ -23,6 +26,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 pub mod avi;
+pub mod deflate;
 pub mod inflate;
 pub mod jpeg;
 pub mod png;

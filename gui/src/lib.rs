@@ -3,6 +3,8 @@
 //! - `protocol`: what a program and the window server say to each other,
 //!   as bytes - opening a window, damage, keys, clicks, focus, closing.
 //! - `calc`: the calculator's arithmetic (K121).
+//! - `canvas`: the drawing program's picture - a round brush along the
+//!   pointer's path, and a bounded undo history (paint-1, K236).
 //! - `desktop`: the server's bookkeeping - where each window is, which
 //!   is on top, which has the keys, what a press, a drag or a click on
 //!   a close box means.
@@ -30,6 +32,7 @@ extern crate alloc;
 
 pub mod animation;
 pub mod calc;
+pub mod canvas;
 pub mod desktop;
 pub mod drag;
 pub mod gesture;

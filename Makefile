@@ -752,6 +752,8 @@ APP_PROGRAMS += greet
 # Films in a window (K236, video-1): Motion JPEG AVI with PCM sound,
 # read a chunk at a time. Its test film is made by tools/make-test-avi.py.
 APP_PROGRAMS += video
+# A drawing program (K236, paint-1): PNG files, saved with image::png::encode.
+APP_PROGRAMS += paint
 # The video player's test film (video-1): made here, never downloaded -
 # 3 s of 160x120 Motion JPEG at 10 frames a second with a 440 Hz tone.
 TEST_CLIP = $(BUILD_DIR)/test-clip.avi
