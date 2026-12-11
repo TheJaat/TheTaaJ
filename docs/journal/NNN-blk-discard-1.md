@@ -54,6 +54,7 @@ An SSD that is not told which blocks are free keeps copying dead data around as 
   - `[ahci] takes discards: TRIM, up to 4194240 sectors each`;
   - `[discardcheck] install.disk`, `.2` and `.3`, each: `2048 sectors from 4096 discarded; the wrong ones refused`, then `3 disk(s), every check held`;
   - each image zeros in sectors 4096-6143 and unchanged elsewhere: `discard: blk, nvme and ahci each threw away 2048 sectors, and nothing else`.
+- Regression, as the protocol and blk changed every boot: `make boot64-test aarch64-test` passed (x86 PCI and AArch64 MMIO virtio-blk).
 
 ## Bugs
 
@@ -64,3 +65,22 @@ An SSD that is not told which blocks are free keeps copying dead data around as 
 - TaajFS sending it (J117, TheJat-WSL's trim-1).
 - usbstorage's SCSI UNMAP, and sdhci's erase.
 - Several ranges a request, for a free list with holes (virtio's `max_discard_seg`, NVMe's 256 ranges, ATA's blocks of 64). One range a request is what TaajFS's extents need first.
+
+## Testing note
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- Host tests:
+  - `nvme`: 26, with `a_discard_deallocates_the_whole_blocks_inside_it` (the simulator takes Dataset Management only from a controller that says it has it, zeroes the range, and checks one range with Deallocate).
+  - `ahci`: 28, with `a_discard_is_a_trim_of_ranges` (ranges split at 65535, the limits, the simulator zeroing each range, an error past the end and the port going on).
+  - `protocols`: 41 (version 3's `Described` and `Discard` match `abi::block`).
+  - `abi`: 62. `virtio`: 26.
+  - `idl check`: clean.
+- `cargo check --release` of blk, ahci, nvme and discardcheck: clean.
+- Boot: `make discard64-test` (new; KVM, under the test lock) passed on its first run:
+  - `[blk] takes discards: up to 4194303 sectors each, aligned to 1` (the system disk's too);
+  - `[nvme] takes discards: Dataset Management, in blocks of 512 bytes`;
+  - `[ahci] takes discards: TRIM, up to 4194240 sectors each`;
+  - `[discardcheck] install.disk`, `.2` and `.3`, each: `2048 sectors from 4096 discarded; the wrong ones refused`, then `3 disk(s), every check held`;
+  - each image zeros in sectors 4096-6143 and unchanged elsewhere: `discard: blk, nvme and ahci each threw away 2048 sectors, and nothing else`.
+- Regression, as the protocol and blk changed every boot: `make boot64-test aarch64-test` passed (x86 PCI and AArch64 MMIO virtio-blk).
