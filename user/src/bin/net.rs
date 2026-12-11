@@ -33,6 +33,12 @@
 //!     other machine shrinks to nothing: the sender across the network
 //!     has to wait. The program's slowness travels all the way back.
 //!
+//! Since K210 a connection's bytes go both ways through two rings in
+//! memory this service makes and gives the program - offered first on
+//! its channel, used once the program says it took them. The channel
+//! then carries only doorbells, a failure, and its closing; the same
+//! holding back is done by rings that fill instead of channels.
+//!
 //! The address is asked of the network first (K30, DHCP): what its
 //! server gives - address, network, router, name server - is taken. If
 //! no server answers in a second and a half, the fixed one: 10.0.2.15
@@ -129,6 +135,150 @@ struct Stream {
     shut: bool,
     /// The program has been told the other side has no more to send.
     end_told: bool,
+    /// Whether its bytes go through rings (K210), in `Service::rings`.
+    ringed: Ringed,
+}
+
+/// A stream's way (K210).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ringed {
+    /// Messages: STREAM_DATA and STREAM_END.
+    No,
+    /// Rings offered, the program's answer not come: nothing is passed
+    /// on until it has.
+    Offered,
+    /// Through the rings.
+    Yes,
+}
+
+/// A stream's rings (K210), in memory this service made and gave its
+/// program: what arrived, written here, and what is to be sent, read
+/// here. Unmapped when dropped (the program's mapping keeps the memory
+/// for it).
+struct StreamRings {
+    base: *mut u8,
+    to_program: ring::Producer,
+    from_program: ring::Consumer,
+    /// A record from the program the connection had no room for all of
+    /// yet: `carry[at..end]`.
+    carry: alloc::boxed::Box<[u8]>,
+    at: usize,
+    end: usize,
+    /// The program has gone: what its ring holds is still sent, and
+    /// then the connection closed. (Its channel is closed.)
+    gone: bool,
+}
+
+impl StreamRings {
+    /// New rings, offered on `channel` (abi::net's STREAM_RINGS, the
+    /// first message there) - or None, and the stream left to messages,
+    /// if there is no memory for them.
+    fn offer(channel: Handle) -> Option<StreamRings> {
+        let memory = taaj::memory_create(protocol::STREAM_RING_MEMORY as u64).ok()?;
+        let Ok(base) = taaj::memory_map(memory, true) else {
+            let _ = taaj::close(memory);
+            return None;
+        };
+        // SAFETY: the mapping is STREAM_RING_MEMORY bytes, page-aligned,
+        // zeroed (new), and kept until this is dropped. STREAM_RING_IN
+        // and STREAM_RING_OUT are 64-aligned and each ring lies inside
+        // (abi::net's sums, checked in taaj::net). This service is the
+        // one producer of the one and the one consumer of the other; the
+        // program, of the others.
+        let rings = unsafe {
+            ring::Producer::new(base.add(protocol::STREAM_RING_IN), protocol::STREAM_RING_CAPACITY)
+                .zip(ring::Consumer::new(base.add(protocol::STREAM_RING_OUT), protocol::STREAM_RING_CAPACITY))
+        };
+        let given = rings.is_some() && taaj::send(channel, &[protocol::STREAM_RINGS], &[memory]).is_ok();
+        let Some((to_program, from_program)) = rings.filter(|_| given) else {
+            let _ = taaj::close(memory);
+            let _ = taaj::memory_unmap(base);
+            return None;
+        };
+        let carry = alloc::vec![0u8; protocol::STREAM_RECORD_MAX].into_boxed_slice();
+        Some(StreamRings { base, to_program, from_program, carry, at: 0, end: 0, gone: false })
+    }
+
+    /// Passes on what the program wrote, while connection `n` has room
+    /// for it - and its end, once read. Ok(true): nothing is left of it
+    /// for now. Err: the program's ring is wrong.
+    fn send_out(&mut self, stack: &mut Stack, wire: &mut Card<'_>, n: usize, stream: &mut Stream, channel: Handle, ms: u64) -> Result<bool, ()> {
+        loop {
+            if self.at < self.end {
+                self.at += stack.tcp_write(n, &self.carry[self.at..self.end], ms, wire);
+                if self.at < self.end {
+                    // No room: more at the next look, after the other
+                    // side has acknowledged some (not asleep: the
+                    // program need not ring).
+                    return Ok(false);
+                }
+            }
+            if stream.shut {
+                return Ok(true);
+            }
+            let next = self.from_program.next(&mut self.carry);
+            if self.from_program.room_needed() && !self.gone {
+                let _ = taaj::send(channel, &[protocol::STREAM_ROOM], &[]);
+            }
+            match next {
+                Ok(Some((protocol::STREAM_RECORD_DATA, length))) => (self.at, self.end) = (0, length),
+                Ok(Some((protocol::STREAM_RECORD_END, _))) => {
+                    stream.shut = true;
+                    stack.tcp_shutdown(n, ms, wire);
+                }
+                Ok(Some(_)) => {}
+                // All read: the program rings when it writes more - or,
+                // if it has gone, nothing more will come.
+                Ok(None) if self.gone || self.from_program.sleep() => return Ok(true),
+                Ok(None) => {}
+                Err(_) => return Err(()),
+            }
+        }
+    }
+
+    /// Passes on to the program what arrived on connection `n`, while
+    /// its ring has room - and the end, once all of that has gone. Ok(false)
+    /// if the ring is full (the program says when it has read some); Err
+    /// if the program's position in it is wrong.
+    fn send_in(&mut self, stack: &mut Stack, wire: &mut Card<'_>, n: usize, stream: &mut Stream, channel: Handle, record: &mut [u8], ms: u64) -> Result<bool, ()> {
+        let mut pushed = false;
+        let mut room = Ok(true);
+        loop {
+            let count = stack.tcp_peek(n, record);
+            let finished = count == 0 && !stream.end_told && stack.tcp(n).is_some_and(|connection| connection.finished());
+            if count == 0 && !finished {
+                break;
+            }
+            let (tag, bytes) = if count > 0 { (protocol::STREAM_RECORD_DATA, &record[..count]) } else { (protocol::STREAM_RECORD_END, &record[..0]) };
+            match self.to_program.push(tag, &[bytes]) {
+                Ok(()) if count > 0 => stack.tcp_consume(n, count, ms, wire),
+                Ok(()) => stream.end_told = true,
+                // Room came meanwhile: again.
+                Err(ring::Error::Full) if !self.to_program.wait_room() => continue,
+                Err(ring::Error::Full) => {
+                    room = Ok(false);
+                    break;
+                }
+                Err(_) => {
+                    room = Err(());
+                    break;
+                }
+            }
+            pushed = true;
+        }
+        if pushed && self.to_program.wake_needed() {
+            // A full or closed channel: the program has messages to
+            // read, or has gone (`stream` finds out).
+            let _ = taaj::send(channel, &[protocol::STREAM_READY], &[]);
+        }
+        room
+    }
+}
+
+impl Drop for StreamRings {
+    fn drop(&mut self) {
+        let _ = taaj::memory_unmap(self.base);
+    }
 }
 
 /// What is being waited on, besides the card and the requests.
@@ -320,6 +470,10 @@ struct Service {
     sockets: [Option<Socket>; SOCKETS],
     listeners: [Option<Listener>; LISTENERS],
     streams: [Option<Stream>; TCP_CONNECTIONS],
+    /// Each stream's rings, if it has them (K210).
+    rings: alloc::vec::Vec<Option<StreamRings>>,
+    /// A record's bytes on their way to a stream's ring.
+    record: alloc::boxed::Box<[u8]>,
     /// A program's channel was full: try again at this tick.
     retry: Option<u64>,
     pings: [Option<Waiting>; PINGS],
@@ -883,7 +1037,7 @@ impl Service {
         match self.stack.tcp_connect(port, to, to_port, now * MS_PER_TICK, &mut wire) {
             // The answer comes when the connection is made, or is
             // known not to be (`pump`).
-            Ok(n) => self.streams[n] = Some(Stream { channel, connecting: Some(reply), shut: false, end_told: false }),
+            Ok(n) => self.streams[n] = Some(Stream { channel, connecting: Some(reply), shut: false, end_told: false, ringed: Ringed::No }),
             Err(why) => {
                 let _ = taaj::close(channel);
                 answer(reply, &[if why == Sent::NoRoute { protocol::NO_ROUTE } else { protocol::NO_ROOM }]);
@@ -954,17 +1108,32 @@ impl Service {
                 for &handle in &handles[..count] {
                     let _ = taaj::close(handle);
                 }
-                match &message[..length] {
+                match (&message[..length], stream.ringed) {
                     // (It is only taken from the channel when the
                     // connection has room for a whole message.)
-                    [protocol::STREAM_DATA, data @ ..] if !stream.shut => {
+                    ([protocol::STREAM_DATA, data @ ..], Ringed::No) if !stream.shut => {
                         self.stack.tcp_write(n, data, now * MS_PER_TICK, &mut wire);
                     }
-                    [protocol::STREAM_END] if !stream.shut => {
+                    ([protocol::STREAM_END], Ringed::No) if !stream.shut => {
                         stream.shut = true;
                         self.stack.tcp_shutdown(n, now * MS_PER_TICK, &mut wire);
                     }
+                    // The program's answer to the rings (K210).
+                    ([protocol::STREAM_RINGS, 1], Ringed::Offered) => stream.ringed = Ringed::Yes,
+                    ([protocol::STREAM_RINGS, _], Ringed::Offered) => {
+                        stream.ringed = Ringed::No;
+                        self.rings[n] = None;
+                    }
+                    // A doorbell: `pump`, next, looks at the rings.
                     _ => {}
+                }
+            }
+            // The program has gone, with its rings: what it wrote in
+            // them is still sent (`pump`), then the connection closed.
+            Err(_) if stream.ringed == Ringed::Yes && self.rings[n].is_some() => {
+                let _ = taaj::close(stream.channel);
+                if let Some(rings) = self.rings[n].as_mut() {
+                    rings.gone = true;
                 }
             }
             // The program has gone: what it wrote is still sent, and
@@ -972,6 +1141,7 @@ impl Service {
             Err(_) => {
                 let _ = taaj::close(stream.channel);
                 self.streams[n] = None;
+                self.rings[n] = None;
                 self.stack.tcp_close(n, now * MS_PER_TICK, &mut wire);
             }
         }
@@ -1010,14 +1180,22 @@ impl Service {
                     }
                 };
                 listener.wanted -= 1;
+                // The rings first on the channel (K210), before the
+                // program has it.
+                let mut offered = None;
                 let handed = taaj::channel_create().and_then(|(ours, theirs)| {
+                    offered = StreamRings::offer(ours);
                     taaj::send(listener.channel, &message, &[theirs]).map(|()| ours).inspect_err(|_| {
                         let _ = taaj::close(ours);
                         let _ = taaj::close(theirs);
                     })
                 });
                 match handed {
-                    Ok(ours) => self.streams[n] = Some(Stream { channel: ours, connecting: None, shut: false, end_told: false }),
+                    Ok(ours) => {
+                        let ringed = if offered.is_some() { Ringed::Offered } else { Ringed::No };
+                        self.rings[n] = offered;
+                        self.streams[n] = Some(Stream { channel: ours, connecting: None, shut: false, end_told: false, ringed });
+                    }
                     // Its program is not reading, or has gone (which
                     // `listener` will notice): nobody to give it to.
                     Err(_) => self.stack.tcp_abort(n, ms, &mut wire),
@@ -1060,11 +1238,75 @@ impl Service {
                         continue;
                     }
                     _ => {
+                        // The rings first on the channel (K210), before
+                        // the program knows the connection is made.
+                        let offered = StreamRings::offer(stream.channel);
+                        stream.ringed = if offered.is_some() { Ringed::Offered } else { Ringed::No };
+                        self.rings[n] = offered;
                         let [low, high] = self.stack.tcp_local_port(n).unwrap_or(0).to_le_bytes();
                         answer(reply, &[protocol::OK, low, high]);
                         stream.connecting = None;
                     }
                 }
+            }
+            match stream.ringed {
+                // Nothing passed on until the program has answered.
+                Ringed::Offered => {
+                    if state == State::Closed {
+                        over(&mut self.stack, &mut wire, &stream, status);
+                        self.rings[n] = None;
+                        self.streams[n] = None;
+                    } else {
+                        self.streams[n] = Some(stream);
+                    }
+                    continue;
+                }
+                Ringed::Yes => {
+                    let channel = stream.channel;
+                    let Some(rings) = self.rings[n].as_mut() else { continue };
+                    let out = rings.send_out(&mut self.stack, &mut wire, n, &mut stream, channel, ms);
+                    if rings.gone {
+                        // Its channel closed already: the connection
+                        // closed once all the ring held is sent (or
+                        // cut off, if the ring was wrong).
+                        let sent = out != Ok(false);
+                        if out.is_err() {
+                            self.stack.tcp_abort(n, ms, &mut wire);
+                        } else if sent || state == State::Closed {
+                            self.stack.tcp_close(n, ms, &mut wire);
+                        }
+                        if sent || state == State::Closed {
+                            self.rings[n] = None;
+                            self.streams[n] = None;
+                        } else {
+                            self.streams[n] = Some(stream);
+                        }
+                        continue;
+                    }
+                    // Over once all that arrived is in the ring, and
+                    // the end: if the ring is full, the program says
+                    // when it has read some.
+                    let room = out.and_then(|_| rings.send_in(&mut self.stack, &mut wire, n, &mut stream, channel, &mut self.record, ms));
+                    if room.is_err() {
+                        // The program wrote in a ring what cannot be:
+                        // cut off.
+                        let _ = taaj::send(stream.channel, &[protocol::STREAM_FAILED, protocol::RESET], &[]);
+                        let _ = taaj::close(stream.channel);
+                        self.stack.tcp_abort(n, ms, &mut wire);
+                        self.rings[n] = None;
+                        self.streams[n] = None;
+                        continue;
+                    }
+                    if room == Ok(true) && state == State::Closed {
+                        over(&mut self.stack, &mut wire, &stream, status);
+                        self.rings[n] = None;
+                        self.streams[n] = None;
+                    } else {
+                        self.streams[n] = Some(stream);
+                    }
+                    continue;
+                }
+                Ringed::No => {}
             }
             // What arrived, a message at a time, for as long as the
             // program's channel takes it.
@@ -1122,7 +1364,15 @@ impl Service {
         let streams = self.streams.iter().enumerate().filter_map(|(n, stream)| {
             let stream = stream.as_ref()?;
             let room = self.stack.tcp(n).map_or(0, |connection| connection.writable());
-            (stream.connecting.is_none() && (stream.shut || room >= protocol::STREAM_DATA_MAX)).then_some((stream.channel, Watched::Stream(n)))
+            let watched = match stream.ringed {
+                // Its answer, then its doorbells and its going - never
+                // its bytes, which are in the ring (K210). Once it has
+                // gone, nothing: the channel is closed.
+                Ringed::Offered => true,
+                Ringed::Yes => self.rings[n].as_ref().is_some_and(|rings| !rings.gone),
+                Ringed::No => stream.shut || room >= protocol::STREAM_DATA_MAX,
+            };
+            (stream.connecting.is_none() && watched).then_some((stream.channel, Watched::Stream(n)))
         });
         wanted.extend(sockets.chain(listeners).chain(streams).map(|(handle, what)| (what.key(), handle)));
     }
@@ -1348,6 +1598,8 @@ fn main() -> i64 {
         sockets: [None; SOCKETS],
         listeners: [None; LISTENERS],
         streams: [None; TCP_CONNECTIONS],
+        rings: (0..TCP_CONNECTIONS).map(|_| None).collect(),
+        record: alloc::vec![0u8; protocol::STREAM_RECORD_MAX].into_boxed_slice(),
         retry: None,
         next_tcp_port: FIRST_FREE_PORT,
         pings: [None; PINGS],

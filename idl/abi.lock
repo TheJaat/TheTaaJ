@@ -297,3 +297,7 @@ files 2 QuotaSet 103 name:text16 number:u64 data:bytes &answer
 files 2 Resize 104 name:text16 number:u64 data:bytes &answer
 files 2 WriteWhole 107 name:text16 number:u64 data:bytes &answer
 files 2 ReadIntoAt 108 name:text16 number:u64 data:bytes &answer &memory
+net 1 StreamRings reply what:u8 &memory
+net 1 StreamRingsTaken reply what:u8 taken:u8
+net 1 StreamReady reply what:u8
+net 1 StreamRoom reply what:u8

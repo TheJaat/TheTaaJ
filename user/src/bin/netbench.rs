@@ -19,6 +19,10 @@
 //!   - TCP through loopback (K33): MIB from this program to itself,
 //!     the network service and its stack alone, no card.
 //!
+//! Each TCP measurement says, in brackets, what its streams' bytes went
+//! through between this program and the service: shared rings (K210),
+//! or messages.
+//!
 //! Only the numbers are printed, and "netbench: done": whether they are
 //! good is for the journal.
 
@@ -55,7 +59,9 @@ fn send_all(stream: &mut TcpStream, count: u64) -> Result<(), NetError> {
 
 /// Everything until the end: how many bytes.
 fn read_all(stream: &mut TcpStream) -> Result<u64, NetError> {
-    let mut buffer = [0u8; 16 << 10];
+    // Room for a whole record of the stream's ring (K210): read straight
+    // from it.
+    let mut buffer = [0u8; 64 << 10];
     let mut total = 0u64;
     loop {
         match stream.read(&mut buffer)? {
@@ -65,7 +71,12 @@ fn read_all(stream: &mut TcpStream) -> Result<u64, NetError> {
     }
 }
 
-fn to_sink(net: &Net, host: Ipv4, port: u16, bulk: u64) -> Result<u64, NetError> {
+/// What a stream's bytes went through: shared rings (K210), or messages.
+fn way(stream: &TcpStream) -> &'static str {
+    if stream.ringed() { "rings" } else { "messages" }
+}
+
+fn to_sink(net: &Net, host: Ipv4, port: u16, bulk: u64) -> Result<(u64, &'static str), NetError> {
     let mut stream = net.tcp_connect(host, port)?;
     let start = taaj::monotonic_ns();
     send_all(&mut stream, bulk)?;
@@ -82,7 +93,7 @@ fn to_sink(net: &Net, host: Ipv4, port: u16, bulk: u64) -> Result<u64, NetError>
     if u64::from_le_bytes(count) != bulk {
         return Err(NetError::Refused(abi::net::BAD_REQUEST));
     }
-    Ok(megabytes_per_second(bulk, ns))
+    Ok((megabytes_per_second(bulk, ns), way(&stream)))
 }
 
 fn from_source(net: &Net, host: Ipv4, port: u16, bulk: u64) -> Result<u64, NetError> {
@@ -120,11 +131,18 @@ fn pings(net: &Net, host: Ipv4) -> Option<(u64, u64)> {
     Some((*times.get(times.len() / 2)?, *times.last()?))
 }
 
-fn loopback(net: &Net, bulk: u64) -> Result<u64, NetError> {
+/// MB/s, and what each end's bytes went through: the writer's, then the
+/// reader's.
+fn loopback(net: &Net, bulk: u64) -> Result<(u64, &'static str, &'static str), NetError> {
     let mut listener = net.tcp_listen(LOOPBACK_PORT)?;
-    let reader = taaj::thread::spawn(move || {
-        if let Ok(Some(mut stream)) = listener.accept_until(u64::MAX) {
-            let _ = read_all(&mut stream);
+    let read_way = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let reader = taaj::thread::spawn({
+        let read_way = alloc::sync::Arc::clone(&read_way);
+        move || {
+            if let Ok(Some(mut stream)) = listener.accept_until(u64::MAX) {
+                read_way.store(stream.ringed(), core::sync::atomic::Ordering::Relaxed);
+                let _ = read_all(&mut stream);
+            }
         }
     })
     .map_err(NetError::Unreachable)?;
@@ -132,10 +150,12 @@ fn loopback(net: &Net, bulk: u64) -> Result<u64, NetError> {
     let start = taaj::monotonic_ns();
     send_all(&mut stream, bulk)?;
     stream.shutdown()?;
+    let write_way = way(&stream);
     drop(stream);
     reader.join();
     let ns = taaj::monotonic_ns() - start;
-    Ok(megabytes_per_second(bulk, ns))
+    let read_way = if read_way.load(core::sync::atomic::Ordering::Relaxed) { "rings" } else { "messages" };
+    Ok((megabytes_per_second(bulk, ns), write_way, read_way))
 }
 
 fn main() -> i64 {
@@ -159,7 +179,7 @@ fn main() -> i64 {
     };
     let bulk = mib << 20;
     match to_sink(&net, host, *sink, bulk) {
-        Ok(rate) => println!("netbench: TCP out, {mib} MiB: {rate} MB/s"),
+        Ok((rate, way)) => println!("netbench: TCP out, {mib} MiB: {rate} MB/s ({way})"),
         Err(error) => println!("netbench: TCP out: FAILED - {}", error.describe()),
     }
     match from_source(&net, host, *source, bulk) {
@@ -175,7 +195,7 @@ fn main() -> i64 {
         None => println!("netbench: ping: FAILED - no answer"),
     }
     match loopback(&net, bulk) {
-        Ok(rate) => println!("netbench: TCP through loopback, {mib} MiB: {rate} MB/s"),
+        Ok((rate, written, read)) => println!("netbench: TCP through loopback, {mib} MiB: {rate} MB/s ({written}, {read})"),
         Err(error) => println!("netbench: loopback: FAILED - {}", error.describe()),
     }
     println!("netbench: done");

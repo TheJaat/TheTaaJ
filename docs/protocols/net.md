@@ -396,3 +396,38 @@ On a connection's channel, to the program, and the last there: the connection fa
 | 0 | what | u8 |
 | 1 | status | u8 |
 
+## StreamRings (a reply)
+
+On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. `what` is always 4 (STREAM_RINGS).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | what | u8 |
+
+Handles, in order: memory.
+
+## StreamRingsTaken (a reply)
+
+On a connection's channel, from the program, its first (K210): 1 if it took the rings, 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | what | u8 |
+| 1 | taken | u8 |
+
+## StreamReady (a reply)
+
+On a connection's channel, both ways (K210): records in the ring the receiver reads. `what` is always 5 (STREAM_READY).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | what | u8 |
+
+## StreamRoom (a reply)
+
+On a connection's channel, both ways (K210): room in the ring the receiver writes. `what` is always 6 (STREAM_ROOM).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | what | u8 |
+

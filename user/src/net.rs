@@ -516,24 +516,98 @@ impl Drop for TcpListener {
 /// A TCP connection: what is written at one end can be read at the
 /// other, in order, all of it - or the connection fails, and says so.
 ///
+/// Its bytes go both ways through rings the service shares with this
+/// program (K210), or, if it offered none, as messages.
+///
 /// Dropping it closes the connection: what was written is still sent.
 pub struct TcpStream {
     channel: Handle,
     local_port: u16,
     peer: (Ip, u16),
-    /// Bytes that arrived in one message and were not all asked for
-    /// yet: `held[start..end]`.
-    held: [u8; net::STREAM_DATA_MAX],
+    /// Bytes that arrived in one message or record and were not all
+    /// asked for yet: `held[start..end]`.
+    held: alloc::boxed::Box<[u8]>,
     start: usize,
     end: usize,
     /// The other side has said it has no more to send.
     ended: bool,
     failed: Option<u8>,
+    rings: Option<StreamRings>,
+}
+
+/// The longest a message or a record brings.
+const HELD_MAX: usize = max(net::STREAM_DATA_MAX, net::STREAM_RECORD_MAX);
+
+const _: () = assert!(net::STREAM_RING_HEADER == ring::HEADER);
+const _: () = assert!(net::STREAM_RING_OUT + ring::size(net::STREAM_RING_CAPACITY) == net::STREAM_RING_MEMORY);
+const _: () = assert!(ring::record_max(net::STREAM_RING_CAPACITY) >= net::STREAM_RECORD_MAX);
+
+/// A connection's rings (K210), in the memory the service made and
+/// this program has mapped: what arrived, and what is to be sent.
+struct StreamRings {
+    base: *mut u8,
+    arrived: ring::Consumer,
+    to_send: ring::Producer,
+}
+
+// SAFETY: the mapping is this value's alone (its address only unmapped
+// by its drop), and the ring's ends are Send: a stream may move to
+// another thread.
+unsafe impl Send for StreamRings {}
+
+impl StreamRings {
+    /// The rings in `memory` (closed here: the mapping keeps it), or
+    /// None if it is not STREAM_RING_MEMORY bytes that map.
+    fn take(memory: Handle) -> Option<StreamRings> {
+        let big_enough = crate::memory_size(memory).is_ok_and(|size| size >= net::STREAM_RING_MEMORY as u64);
+        let base = if big_enough { crate::memory_map(memory, true).ok() } else { None };
+        let _ = crate::close(memory);
+        let base = base?;
+        // SAFETY: the mapping is STREAM_RING_MEMORY bytes or more (its
+        // size, above), page-aligned, and kept until this is dropped.
+        // STREAM_RING_IN and STREAM_RING_OUT are 64-aligned, and each
+        // ring lies inside it (abi::net's sums, checked above). This
+        // program is the one consumer of the one and the one producer of
+        // the other: the memory came on this connection's channel alone.
+        let rings = unsafe {
+            ring::Consumer::new(base.add(net::STREAM_RING_IN), net::STREAM_RING_CAPACITY)
+                .zip(ring::Producer::new(base.add(net::STREAM_RING_OUT), net::STREAM_RING_CAPACITY))
+        };
+        match rings {
+            Some((arrived, to_send)) => Some(StreamRings { base, arrived, to_send }),
+            None => {
+                let _ = crate::memory_unmap(base);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for StreamRings {
+    fn drop(&mut self) {
+        let _ = crate::memory_unmap(self.base);
+    }
 }
 
 impl TcpStream {
+    /// The connection on `channel`: its rings taken, if the service
+    /// sent them - first, before anything else (abi::net's
+    /// STREAM_RINGS) - and answered.
     fn new(channel: Handle, local_port: u16, to: Ip, port: u16) -> TcpStream {
-        TcpStream { channel, local_port, peer: (to, port), held: [0; net::STREAM_DATA_MAX], start: 0, end: 0, ended: false, failed: None }
+        let mut stream = TcpStream {
+            channel,
+            local_port,
+            peer: (to, port),
+            held: alloc::vec![0u8; HELD_MAX].into_boxed_slice(),
+            start: 0,
+            end: 0,
+            ended: false,
+            failed: None,
+            rings: None,
+        };
+        // Already there, if at all: no wait.
+        let _ = stream.receive_one(0);
+        stream
     }
 
     /// The port of this machine the connection uses.
@@ -553,6 +627,11 @@ impl TcpStream {
         self.channel
     }
 
+    /// Whether the bytes go through rings (K210), not messages.
+    pub fn ringed(&self) -> bool {
+        self.rings.is_some()
+    }
+
     /// Reads into `out`: how many bytes - at least one, and no more
     /// than there are, which may be fewer than `out` holds. `Some(0)`
     /// is the end: the other side has no more to send. None if nothing
@@ -568,6 +647,19 @@ impl TcpStream {
             if out.is_empty() || self.ended {
                 return Ok(Some(0));
             }
+            // Room for any record: straight from the ring, not through
+            // `held`.
+            if out.len() >= net::STREAM_RECORD_MAX {
+                if let Some(count) = self.from_ring(Some(out)) {
+                    return Ok(Some(count));
+                }
+                if self.ended {
+                    return Ok(Some(0));
+                }
+            }
+            if self.start < self.end {
+                continue;
+            }
             if let Some(status) = self.failed {
                 return Err(NetError::Refused(status));
             }
@@ -577,21 +669,86 @@ impl TcpStream {
         }
     }
 
-    /// One message from the service, if one comes by tick `deadline`:
-    /// its bytes held, or the end or the failure noted. False if none
-    /// came.
+    /// The next record from the ring of what arrived: its bytes copied
+    /// to `out` if given (their count returned), else held; or the end
+    /// noted. None if it brought no bytes to `out`.
+    fn from_ring(&mut self, out: Option<&mut [u8]>) -> Option<usize> {
+        let rings = self.rings.as_mut()?;
+        let direct = out.is_some();
+        let into: &mut [u8] = match out {
+            Some(out) => out,
+            None => &mut self.held,
+        };
+        let taken = rings.arrived.next(into);
+        if rings.arrived.room_needed() {
+            let _ = crate::send(self.channel, &[net::STREAM_ROOM], &[]);
+        }
+        match taken {
+            Ok(Some((net::STREAM_RECORD_DATA, count))) if count > 0 => {
+                if direct {
+                    return Some(count);
+                }
+                (self.start, self.end) = (0, count);
+            }
+            Ok(Some((net::STREAM_RECORD_END, _))) => self.ended = true,
+            // Nothing, or nothing known: as nothing.
+            Ok(_) => {}
+            // The service wrote what cannot be: the connection is cut
+            // off, as by a reset.
+            Err(_) => {
+                self.failed.get_or_insert(net::RESET);
+                self.rings = None;
+            }
+        }
+        None
+    }
+
+    /// Something from the service, if it comes by tick `deadline`: a
+    /// record from the ring, or a message - its bytes held, the end or
+    /// the failure noted, or only a doorbell. False if nothing came.
     fn take(&mut self, deadline: u64) -> Result<bool, NetError> {
+        if let Some(rings) = self.rings.as_ref() {
+            if rings.arrived.pending() {
+                self.from_ring(None);
+                return Ok(true);
+            }
+            // Said before looking a last time: from now on a record
+            // rings the doorbell. Left said when nothing comes, so that
+            // whoever waits on the channel next (poll) is woken by one.
+            if !rings.arrived.sleep() {
+                return Ok(true);
+            }
+        }
+        self.receive_one(deadline)
+    }
+
+    /// One message from the service, if one comes by tick `deadline`:
+    /// its bytes held, the end or the failure noted, the rings taken,
+    /// or only a doorbell. False if none came.
+    fn receive_one(&mut self, deadline: u64) -> Result<bool, NetError> {
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        match crate::receive_until(self.channel, &mut message, &mut [], deadline) {
-            Ok((length, _)) => {
-                match &message[..length] {
-                    [net::STREAM_DATA, data @ ..] => {
+        let mut handles = [0 as Handle; 1];
+        match crate::receive_until(self.channel, &mut message, &mut handles, deadline) {
+            Ok((length, count)) => {
+                match (&message[..length], count) {
+                    ([net::STREAM_RINGS], 1) if self.rings.is_none() => {
+                        self.rings = StreamRings::take(handles[0]);
+                        let taken = self.rings.is_some() as u8;
+                        // Gone meanwhile: the next read or write finds out.
+                        let _ = crate::send(self.channel, &[net::STREAM_RINGS, taken], &[]);
+                    }
+                    ([net::STREAM_DATA, data @ ..], 0) => {
                         self.held[..data.len()].copy_from_slice(data);
                         (self.start, self.end) = (0, data.len());
                     }
-                    [net::STREAM_END] => self.ended = true,
-                    [net::STREAM_FAILED, status] => self.failed = Some(*status),
-                    _ => {}
+                    ([net::STREAM_END], 0) => self.ended = true,
+                    ([net::STREAM_FAILED, status], 0) => self.failed = Some(*status),
+                    // A doorbell, or nothing known.
+                    _ => {
+                        for &handle in &handles[..count] {
+                            let _ = crate::close(handle);
+                        }
+                    }
                 }
                 Ok(true)
             }
@@ -622,7 +779,8 @@ impl TcpStream {
     }
 
     /// Whether a read would not wait (K49): bytes held or come, the end,
-    /// or a failure to report. Takes in a message that has come.
+    /// or a failure to report. Takes in a message or record that has
+    /// come. False leaves the service to ring when one does.
     pub fn readable(&mut self) -> bool {
         while self.start >= self.end && !self.ended && self.failed.is_none() {
             match self.take(0) {
@@ -634,26 +792,39 @@ impl TcpStream {
         true
     }
 
-    /// Whether a write of one message would not wait (K49).
-    pub fn writable(&self) -> bool {
-        crate::wait_writable(self.channel, Some(0)).unwrap_or(true)
+    /// Whether a write of one message or record would not wait (K49).
+    /// False leaves the service to say when there is room.
+    pub fn writable(&mut self) -> bool {
+        let Some(rings) = self.rings.as_mut() else {
+            return crate::wait_writable(self.channel, Some(0)).unwrap_or(true);
+        };
+        loop {
+            match rings.to_send.fits(net::STREAM_RECORD_MAX) {
+                Ok(true) | Err(_) => return true,
+                Ok(false) if rings.to_send.wait_room() => return false,
+                Ok(false) => {}
+            }
+        }
+    }
+
+    /// What to wait for on `channel` until `writable` may be true: with
+    /// rings, the service's doorbell (abi::wait::READY); with messages,
+    /// room on the channel (WRITABLE).
+    pub fn write_wait(&self) -> u64 {
+        if self.rings.is_some() { abi::wait::READY } else { abi::wait::WRITABLE }
     }
 
     /// Writes what can be written without waiting (K33's non-blocking
-    /// sockets): whole messages while the service has room for them.
-    /// How many bytes; 0 if none could be.
+    /// sockets): whole messages or records while there is room for
+    /// them. How many bytes; 0 if none could be.
     pub fn try_write(&mut self, data: &[u8]) -> Result<usize, NetError> {
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        message[0] = net::STREAM_DATA;
+        let piece_max = if self.rings.is_some() { net::STREAM_RECORD_MAX } else { net::STREAM_DATA_MAX };
         let mut written = 0;
-        for piece in data.chunks(net::STREAM_DATA_MAX) {
-            message[1..1 + piece.len()].copy_from_slice(piece);
-            match crate::send(self.channel, &message[..1 + piece.len()], &[]) {
-                Ok(()) => written += piece.len(),
-                Err(Error::QueueFull) => break,
-                Err(Error::PeerClosed) => return Err(self.closed()),
-                Err(error) => return Err(NetError::Unreachable(error)),
+        for piece in data.chunks(piece_max) {
+            if !self.send(net::STREAM_RECORD_DATA, piece, false)? {
+                break;
             }
+            written += piece.len();
         }
         Ok(written)
     }
@@ -663,13 +834,31 @@ impl TcpStream {
         Ok(self.read_until(out, u64::MAX)?.unwrap_or(0))
     }
 
-    /// One message to the service - waiting while it has no room for
-    /// one, which is how a program is held back to the speed of the
-    /// network and of whoever is reading at the other end.
-    fn send(&mut self, message: &[u8]) -> Result<(), NetError> {
+    /// The next bytes (tag STREAM_RECORD_DATA), or the end (STREAM_
+    /// RECORD_END), to the service - waiting while it has no room for
+    /// them if `wait`, which is how a program is held back to the speed
+    /// of the network and of whoever is reading at the other end. False
+    /// if not `wait` and there was no room.
+    fn send(&mut self, tag: u32, piece: &[u8], wait: bool) -> Result<bool, NetError> {
+        if self.rings.is_some() {
+            return self.send_to_ring(tag, piece, wait);
+        }
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let length = match tag {
+            net::STREAM_RECORD_END => {
+                message[0] = net::STREAM_END;
+                1
+            }
+            _ => {
+                message[0] = net::STREAM_DATA;
+                message[1..1 + piece.len()].copy_from_slice(piece);
+                1 + piece.len()
+            }
+        };
         loop {
-            match crate::send(self.channel, message, &[]) {
-                Ok(()) => return Ok(()),
+            match crate::send(self.channel, &message[..length], &[]) {
+                Ok(()) => return Ok(true),
+                Err(Error::QueueFull) if !wait => return Ok(false),
                 // Until there is room (K64), not a tick at a time.
                 Err(Error::QueueFull) => {
                     let _ = crate::wait_writable(self.channel, None);
@@ -683,15 +872,51 @@ impl TcpStream {
         }
     }
 
+    /// As `send`, through the ring of what is to be sent.
+    fn send_to_ring(&mut self, tag: u32, piece: &[u8], wait: bool) -> Result<bool, NetError> {
+        loop {
+            if let Some(status) = self.failed {
+                return Err(NetError::Refused(status));
+            }
+            let Some(rings) = self.rings.as_mut() else { return Err(NetError::Refused(net::RESET)) };
+            match rings.to_send.push(tag, &[piece]) {
+                Ok(()) => {
+                    if rings.to_send.wake_needed() {
+                        match crate::send(self.channel, &[net::STREAM_READY], &[]) {
+                            // Full of messages: the service has some to
+                            // read, and will look at the ring.
+                            Ok(()) | Err(Error::QueueFull) => {}
+                            Err(Error::PeerClosed) => return Err(self.closed()),
+                            Err(error) => return Err(NetError::Unreachable(error)),
+                        }
+                    }
+                    return Ok(true);
+                }
+                Err(ring::Error::Full) if !wait => return Ok(false),
+                Err(ring::Error::Full) => {
+                    // Woken by the service's doorbell for room - or by
+                    // any message, after which the ring is tried again.
+                    if rings.to_send.wait_room() && self.receive_one(u64::MAX).is_err() {
+                        return Err(self.closed());
+                    }
+                }
+                // Too long cannot be (pieces are at most a record); the
+                // service moved its position where it cannot be.
+                Err(_) => {
+                    self.failed.get_or_insert(net::RESET);
+                    self.rings = None;
+                }
+            }
+        }
+    }
+
     /// Writes all of `data`. That it returned says the bytes are on
     /// their way - not that they arrived: a failure of the connection
     /// shows at a later write, or at a read.
     pub fn write(&mut self, data: &[u8]) -> Result<(), NetError> {
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        message[0] = net::STREAM_DATA;
-        for piece in data.chunks(net::STREAM_DATA_MAX) {
-            message[1..1 + piece.len()].copy_from_slice(piece);
-            self.send(&message[..1 + piece.len()])?;
+        let piece_max = if self.rings.is_some() { net::STREAM_RECORD_MAX } else { net::STREAM_DATA_MAX };
+        for piece in data.chunks(piece_max) {
+            self.send(net::STREAM_RECORD_DATA, piece, true)?;
         }
         Ok(())
     }
@@ -699,12 +924,14 @@ impl TcpStream {
     /// No more will be written: the other side reads to the end and
     /// is told it is the end. Reading goes on.
     pub fn shutdown(&mut self) -> Result<(), NetError> {
-        self.send(&[net::STREAM_END])
+        self.send(net::STREAM_RECORD_END, &[], true).map(|_| ())
     }
 }
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
+        // The channel first: the service, seeing it closed, sends what
+        // the ring still holds, then lets the memory go.
         let _ = crate::close(self.channel);
     }
 }

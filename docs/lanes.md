@@ -112,8 +112,7 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 |---|---|---|
 | K203 | 3 | The network service with a pool of threads (K73's other half): the stack's connections served apart (the user, 2026-12-02); a branch of its own after `net-6b`, whose journal says what it needs |
 | K209 | 3 | Routes and interfaces from a program (after K57) |
-| K210 | 3 | A stream's bytes through shared rings, the service and a program (after K54) |
-| K228 | 3 | The network faster than Linux's: K210 first, then measured beside a Linux guest on the same QEMU card. Never at the microkernel's cost (the user's condition): a table of the goals kept in each step's entry |
+| K228 | 3 | The network faster than Linux's: K210 first (done, `net-rings-1`), then measured beside a Linux guest on the same QEMU card. Never at the microkernel's cost (the user's condition): a table of the goals kept in each step's entry |
 
 ### `services` - TheJat-WSL/services · Era 23, and the service parts of Era 18
 
