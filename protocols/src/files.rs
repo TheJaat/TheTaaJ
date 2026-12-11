@@ -48,6 +48,8 @@ pub const OP_TRIM: u8 = 101;
 pub const OP_QUOTA_GET: u8 = 102;
 pub const OP_QUOTA_SET: u8 = 103;
 pub const OP_RESIZE: u8 = 104;
+pub const OP_FLOCK: u8 = 105;
+pub const OP_LOCK: u8 = 106;
 pub const OP_WRITE_WHOLE: u8 = 107;
 pub const OP_READ_INTO_AT: u8 = 108;
 
@@ -1562,6 +1564,80 @@ impl<'a> Resize<'a> {
     }
 }
 
+/// flock's lock of the whole of what this channel has open, held by the channel (locks-1): `number` 1 shared or 2 exclusive, + 4 not to wait; or 8 to let go. Ok when held; WouldBlock (26) when another's is in the way and it may not wait; Deadlock (27) when waiting would never end. Otherwise the answer waits until the lock can be had. Let go when the channel closes. (105: after every number version 2 uses.)
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flock<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> Flock<'a> {
+    pub const OP: u8 = 105;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Flock { name, number, data })
+    }
+}
+
+/// fcntl's record locks on this channel's open file, held by the channel: `number` 0 GET, 1 SET, 2 SET_WAIT; `data` the lock, a type (u8: 0 read, 1 write, 2 unlock), its start and length (u64 LE each, length 0 to the end), and optionally the process's key (u64 LE): then the key owns it, on any of its channels, and a close of one lets go of all it holds on the file (POSIX's); else the channel does. GET: an Answer of the first lock in the way, the same three fields (type 2 if none). SET and SET_WAIT: as Flock.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lock<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> Lock<'a> {
+    pub const OP: u8 = 106;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Lock { name, number, data })
+    }
+}
+
 /// `name`'s whole contents made `data`, the file made if it is not there (write-whole-1): a TRUNCATE to 0 and a WRITE at 0 in one request, so one commit. A Written: the size. Refused as Write is. (105 and 106 are locks-1's.)
 ///
 /// Its handles, in order: answer.
@@ -1636,7 +1712,7 @@ impl<'a> ReadIntoAt<'a> {
     }
 }
 
-/// What most requests are answered: a Status (0 Ok ... 25 NameTooLong), then what the request says.
+/// What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
     pub status: u8,
@@ -1821,6 +1897,8 @@ pub enum Request<'a> {
     QuotaGet(QuotaGet<'a>),
     QuotaSet(QuotaSet<'a>),
     Resize(Resize<'a>),
+    Flock(Flock<'a>),
+    Lock(Lock<'a>),
     WriteWhole(WriteWhole<'a>),
     ReadIntoAt(ReadIntoAt<'a>),
 }
@@ -1870,6 +1948,8 @@ impl<'a> Request<'a> {
             QuotaGet::OP => QuotaGet::decode(message).map(Request::QuotaGet),
             QuotaSet::OP => QuotaSet::decode(message).map(Request::QuotaSet),
             Resize::OP => Resize::decode(message).map(Request::Resize),
+            Flock::OP => Flock::decode(message).map(Request::Flock),
+            Lock::OP => Lock::decode(message).map(Request::Lock),
             WriteWhole::OP => WriteWhole::decode(message).map(Request::WriteWhole),
             ReadIntoAt::OP => ReadIntoAt::decode(message).map(Request::ReadIntoAt),
             _ => None,
@@ -2049,6 +2129,14 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Resize::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Resize(sent)));
+        let sent = Flock { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Flock::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Flock(sent)));
+        let sent = Lock { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Lock::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Lock(sent)));
         let sent = WriteWhole { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(WriteWhole::decode(&out[..n]), Some(sent));

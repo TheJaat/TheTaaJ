@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <sys/file.h>
+#include <unistd.h>
 
 int __taaj_open(const char *path, int flags);
 int __taaj_openat(int dirfd, const char *path, int flags);
@@ -39,11 +40,39 @@ int fcntl(int fd, int command, ...)
     return __taaj_fcntl(fd, command, argument);
 }
 
-/* BSD's whole-file locks: none are kept here (sys/file.h). */
+int __taaj_flock(int fd, int operation);
+
+/* BSD's whole-file locks (sys/file.h): the file service keeps them
+ * (locks-1, libc/src/descriptors.rs). */
 int flock(int fd, int operation)
 {
-    (void)fd;
-    (void)operation;
-    errno = ENOLCK;
+    return __taaj_flock(fd, operation);
+}
+
+/* lockf (unistd.h): fcntl's record locks from the offset on, `length`
+ * bytes of them (0: to the end; negative: before the offset), as POSIX
+ * says - musl's way. F_TEST is 0 if nobody else holds a lock there, or
+ * -1 with EACCES. */
+int lockf(int fd, int command, off_t length)
+{
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_CUR, .l_start = 0, .l_len = length};
+    switch (command) {
+    case F_TEST:
+        lock.l_type = F_RDLCK;
+        if (fcntl(fd, F_GETLK, &lock) < 0)
+            return -1;
+        if (lock.l_type == F_UNLCK)
+            return 0;
+        errno = EACCES;
+        return -1;
+    case F_ULOCK:
+        lock.l_type = F_UNLCK;
+        return fcntl(fd, F_SETLK, &lock);
+    case F_TLOCK:
+        return fcntl(fd, F_SETLK, &lock);
+    case F_LOCK:
+        return fcntl(fd, F_SETLKW, &lock);
+    }
+    errno = EINVAL;
     return -1;
 }

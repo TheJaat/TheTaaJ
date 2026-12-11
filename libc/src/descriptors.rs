@@ -357,6 +357,10 @@ pub(crate) fn reason(error: FileError) -> c_int {
         FileError::Refused(No::NameTooLong) => crate::errno::ENAMETOOLONG,
         // Still a link after LINKS_MAX of them were followed (J77).
         FileError::Refused(No::Link) => crate::errno::ELOOP,
+        // Locks (locks-1): another's in the way, and not to wait; or a
+        // wait that would never end.
+        FileError::Refused(No::WouldBlock) => crate::errno::EAGAIN,
+        FileError::Refused(No::Deadlock) => crate::errno::EDEADLK,
         FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned | No::OldProtocol) => EIO,
         FileError::Unreachable(Error::TimedOut) => ETIMEDOUT,
         FileError::Unreachable(_) => EIO,
@@ -1167,10 +1171,155 @@ const FD_CLOEXEC: c_long = 1;
 const O_NONBLOCK: c_int = 0o4000;
 const O_CLOEXEC: c_int = 0o2000000;
 
+/// fcntl.h's struct flock.
+#[repr(C)]
+pub struct Flock {
+    l_type: core::ffi::c_short,
+    l_whence: core::ffi::c_short,
+    l_start: c_long,
+    l_len: c_long,
+    l_pid: c_int,
+}
+
+/// A lock's request on descriptor `fd`'s file (locks-1): `ask` is given a
+/// copy of the file's channel - the table is not held while it waits,
+/// and a close meanwhile cannot take the channel from under it - and the
+/// file's offset and size (the size only if `size` is wanted: SEEK_END).
+/// EBADF for no descriptor, EINVAL for one that is not a file.
+fn lock_request<T>(fd: c_int, size: bool, ask: impl FnOnce(taaj::Handle, u64, u64) -> Result<T, FileError>) -> Result<T, c_int> {
+    let (channel, offset, length) = with(|state| match state.entry(fd) {
+        Some(Open::File(shared)) => {
+            let file = shared.lock();
+            let length = if size { file.file.stat().map_err(reason)?.1 } else { 0 };
+            let channel = taaj::duplicate(file.file.channel(), taaj::rights::SEND).map_err(|_| crate::errno::EMFILE)?;
+            Ok((channel, file.offset, length))
+        }
+        Some(_) => Err(EINVAL),
+        None => Err(EBADF),
+    })?;
+    let result = ask(channel, offset, length);
+    let _ = taaj::close(channel);
+    result.map_err(|error| match error {
+        // The descriptor closed while it waited.
+        FileError::Unreachable(Error::PeerClosed) => EBADF,
+        FileError::Refused(taaj::files::Status::BadRequest) => EINVAL,
+        // A write lock on a file open only to read (POSIX's EBADF).
+        FileError::Refused(taaj::files::Status::ReadOnly) => EBADF,
+        error => reason(error),
+    })
+}
+
+/// What the C function `flock` (libc/c/fcntl.c) calls: sys/file.h's
+/// LOCK_SH, LOCK_EX (with LOCK_NB) or LOCK_UN - the protocol's own
+/// numbers (protocol::flock) - on the whole file, held by the open file
+/// (every descriptor sharing it) until let go, or its last descriptor
+/// closed. 0, or -1 with EWOULDBLOCK, EDEADLK, EINVAL, EBADF.
+#[no_mangle]
+pub extern "C" fn __taaj_flock(fd: c_int, operation: c_int) -> c_int {
+    match lock_request(fd, false, |channel, _, _| taaj::files::flock_on(channel, operation as u64)) {
+        Ok(()) => 0,
+        Err(code) => fail(code),
+    }
+}
+
+/// This program's key for fcntl's locks (fileserver's `locks`): 64 random
+/// bits, made the first time it is asked for. With it the file service
+/// holds a lock as this process's, whichever descriptor took it, as
+/// POSIX says - it cannot tell processes apart itself. A program this
+/// one starts makes its own, so it does not share this one's locks.
+fn process_key() -> u64 {
+    use core::sync::atomic::AtomicU64;
+    static KEY: AtomicU64 = AtomicU64::new(0);
+    let known = KEY.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let mut bytes = [0u8; 8];
+    let mut key = 0;
+    while key == 0 {
+        let _ = taaj::random(&mut bytes);
+        key = u64::from_le_bytes(bytes);
+    }
+    match KEY.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => key,
+        Err(first) => first,
+    }
+}
+
+/// fcntl's F_GETLK, F_SETLK and F_SETLKW: record locks on a range of the
+/// file, kept by the file service (locks-1). Owned by this process - its
+/// key goes with each - as POSIX says: one descriptor's lock is not in
+/// another's way, and closing any descriptor of the file lets go of
+/// every lock the process holds on it. F_GETLK says l_pid -1: the
+/// service knows the holder's key, not its process number (which is only
+/// its parent's number for it here).
+fn record_lock(fd: c_int, command: c_int, lock: *mut Flock) -> c_int {
+    use taaj::files::lock as wire;
+    if lock.is_null() {
+        return fail(crate::errno::EFAULT);
+    }
+    // SAFETY: the caller's struct flock.
+    let asked = unsafe { &mut *lock };
+    let kind = match asked.l_type {
+        0 => wire::READ,
+        1 => wire::WRITE,
+        2 if command != F_GETLK => wire::UNLOCK,
+        _ => return fail(EINVAL),
+    };
+    let whence = asked.l_whence;
+    if !(0..=2).contains(&whence) {
+        return fail(EINVAL);
+    }
+    let (from, length) = (asked.l_start, asked.l_len);
+    let answer = lock_request(fd, whence == 2, |channel, offset, size| {
+        // From the start of the file; a negative length is the bytes
+        // before `start`, as POSIX lets it be.
+        let base = match whence {
+            0 => 0,
+            1 => offset as i128,
+            _ => size as i128,
+        };
+        let mut start = base + from as i128;
+        let mut count = length as i128;
+        if count < 0 {
+            start += count;
+            count = -count;
+        }
+        if start < 0 || start > i64::MAX as i128 {
+            return Err(FileError::Refused(taaj::files::Status::BadRequest));
+        }
+        let wire_command = match command {
+            F_GETLK => wire::GET,
+            F_SETLK => wire::SET,
+            _ => wire::SET_WAIT,
+        };
+        taaj::files::lock_on(channel, wire_command, kind, start as u64, count as u64, Some(process_key()))
+    });
+    match answer {
+        Ok(None) if command == F_GETLK => {
+            asked.l_type = 2; // F_UNLCK: nothing in the way
+            0
+        }
+        Ok(Some((kind, start, length))) => {
+            asked.l_type = core::ffi::c_short::from(kind);
+            asked.l_whence = 0;
+            asked.l_start = start as c_long;
+            asked.l_len = length as c_long;
+            asked.l_pid = -1;
+            0
+        }
+        Ok(None) => 0,
+        Err(code) => fail(code),
+    }
+}
+
 /// What the C function `fcntl` (libc/c/fcntl.c) calls, its argument
 /// already taken out: fcntl.h says what each command does here.
 #[no_mangle]
 pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c_int {
+    if matches!(command, F_GETLK | F_SETLK | F_SETLKW) {
+        return record_lock(fd, command, argument as *mut Flock);
+    }
     if command == F_DUPFD || command == F_DUPFD_CLOEXEC {
         return with(|state| {
             let copy = match copy_of(state, fd) {
@@ -1228,7 +1377,6 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
                 0
             }
             (F_SETFL, _) => 0,
-            (F_GETLK | F_SETLK | F_SETLKW, _) => fail(ENOLCK),
             _ => fail(EINVAL),
         }
     })

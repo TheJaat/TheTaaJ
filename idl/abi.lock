@@ -305,3 +305,5 @@ net 1 Hosts 16 name:bytes &answer
 net 1 HostsFound reply status:u8 addresses:bytes
 net 1 HostsName 17 address_first:u64 address_last:u64 &answer
 net 1 HostsNamed reply status:u8 name:bytes
+files 2 Flock 105 name:text16 number:u64 data:bytes &answer
+files 2 Lock 106 name:text16 number:u64 data:bytes &answer

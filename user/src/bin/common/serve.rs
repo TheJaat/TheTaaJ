@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 
 use fileserver::live::Live;
 use fileserver::mapcache::MapCache;
+use fileserver::locks::{Locks, Outcome};
 use fileserver::nodes::{NodeId, ROOT, ROOT_READ_ONLY};
 use fileserver::protocol::{self, Request, Status, MESSAGE_MAX};
 use fileserver::watch::{Change, Sent, WatchChannels, Watcher, Watchers, What};
@@ -364,6 +365,11 @@ struct Service<'a, S: Store> {
     scrub: Option<Scrubbing>,
     /// A whole-volume trim under way (fstools-1): answered when done.
     trim: Option<Trimming>,
+    /// The advisory locks its clients hold (FLOCK, LOCK: `locks`), and
+    /// the requests waiting for one: each its token and the channel its
+    /// answer goes on when the lock can be had.
+    locks: Locks,
+    lock_waiters: Vec<(u64, Handle)>,
 }
 
 /// A trim under way: whom to answer, and how its steps went.
@@ -634,6 +640,8 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         reply: [0u8; MESSAGE_MAX],
         scrub: None,
         trim: None,
+        locks: Locks::new(),
+        lock_waiters: Vec::new(),
     };
     // The record of requests that crashed this service (K148): whether
     // the last process died serving one.
@@ -1030,6 +1038,10 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             }
             let _ = taaj::port_unbind(port(), NODE | id);
             let _ = taaj::close(channel);
+            // Its locks let go (and its waits ended) while the node is
+            // still in the table: the others' are found by its path.
+            let (woken, ended) = service.locks.release(nodes, node);
+            answer_waiters(&mut service.lock_waiters, &woken, &ended);
             nodes.close(store, node);
             return Served::Nothing;
         }
@@ -1254,6 +1266,20 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         };
         return Served::Answer(answer(handles[0], &[status as u8]));
     }
+    // A lock (FLOCK, LOCK): nothing changes on the disk. Answered now,
+    // or kept waiting - its answer goes when the lock can be had; and
+    // any it let go of, others waiting have now.
+    if Locks::asks(&message[..n]) {
+        let (outcome, woken) = service.locks.serve(nodes, node, &message[..n], reply);
+        answer_waiters(&mut service.lock_waiters, &woken, &[]);
+        return match outcome {
+            Outcome::Answer(length) => Served::Answer(answer(handles[0], &reply[..length])),
+            Outcome::Wait(token) => {
+                service.lock_waiters.push((token, handles[0]));
+                Served::Nothing
+            }
+        };
+    }
     if message[0] == protocol::MAP {
         let (length, handle) = map(store, nodes, &mut service.maps, node, &message[..n], reply);
         return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle });
@@ -1348,6 +1374,20 @@ fn trim_step<S: Store>(service: &mut Service<S>) {
         Err(status) => {
             println!("[{name}] the trim stopped: {}", status.describe());
             answer.refuse(status);
+        }
+    }
+}
+
+/// The lock waiters `woken` have their locks: each is answered Ok. Those
+/// `ended` - their channel closed - are let go unanswered.
+fn answer_waiters(waiters: &mut Vec<(u64, Handle)>, woken: &[u64], ended: &[u64]) {
+    for (token, ok) in woken.iter().map(|t| (t, true)).chain(ended.iter().map(|t| (t, false))) {
+        if let Some(at) = waiters.iter().position(|(waiting, _)| waiting == token) {
+            let (_, channel) = waiters.remove(at);
+            if ok {
+                let _ = taaj::send(channel, &[Status::Ok as u8], &[]);
+            }
+            let _ = taaj::close(channel);
         }
     }
 }

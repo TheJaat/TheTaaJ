@@ -76,9 +76,13 @@ rm -f "$OUT/lib/libunwind.a"
 "$LLVM/llvm-ar" rcs "$OUT/lib/libunwind.a" "$ROOT"/build/cxx/x86_64/obj/unwind/*.o
 for l in m rt pthread; do rm -f "$OUT/lib/lib$l.a"; "$LLVM/llvm-ar" rc "$OUT/lib/lib$l.a"; done
 # cargo tracks its sources, not the libraries it is linked with: a new C
-# library makes it link again.
+# library makes it link again. The program cargo makes is in its build
+# directory (build/cargo/HASH/out/cargo); target/.../cargo is a hard link
+# to it, which cargo would only make again: every link of it goes.
 BUILT=$OUT/target/$TARGET/release/cargo
-[ ! -f "$BUILT" ] || [ ! "$ROOT/build/c/libc.a" -nt "$BUILT" ] || rm -f "$BUILT"
+if [ -f "$BUILT" ] && [ "$ROOT/build/c/libc.a" -nt "$BUILT" ]; then
+    find "$OUT/target/$TARGET/release" -samefile "$BUILT" -delete
+fi
 # The release's vendored crates, and nothing from the network.
 cat > "$OUT/home/config.toml" <<EOF
 [source.crates-io]

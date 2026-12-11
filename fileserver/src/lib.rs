@@ -38,6 +38,7 @@ mod long_names;
 pub mod ntfs;
 pub mod fat;
 pub mod live;
+pub mod locks;
 pub mod mapcache;
 pub mod nodes;
 pub mod packages;
@@ -502,6 +503,46 @@ pub mod protocol {
         })
     }
 
+    /// FLOCK, on an open file's or directory's own channel (`nodes`):
+    /// flock's lock of the whole of it (`locks`), held by that channel -
+    /// every descriptor sharing it - and let go when it closes.
+    /// `number` is `flock` flags: SHARED or EXCLUSIVE, with NOWAIT, or
+    /// UNLOCK. Answered Ok when it is held (or let go); WouldBlock with
+    /// NOWAIT if another channel holds a lock in the way; Deadlock if
+    /// waiting would never end. Without NOWAIT the answer waits until
+    /// the lock can be had. (105: after every number the file protocol
+    /// uses, version 2's 65-104 among them.)
+    pub const FLOCK: u8 = 105;
+    pub mod flock {
+        pub const SHARED: u64 = 1;
+        pub const EXCLUSIVE: u64 = 2;
+        pub const NOWAIT: u64 = 4;
+        pub const UNLOCK: u64 = 8;
+    }
+    /// LOCK, on an open file's own channel: fcntl's record locks - a
+    /// range of bytes, to read or to write. `number` is the command,
+    /// `data` the lock: [type u8: READ, WRITE, UNLOCK] [start u64 LE]
+    /// [length u64 LE, 0: to the end, however far it grows], and then,
+    /// optionally, [key u64 LE]: the process's own (`locks`), which then
+    /// owns the lock whichever of its channels took it, as POSIX says.
+    /// Without one the channel owns it, as Linux's open file description
+    /// locks. GET answers Ok and the first lock in its way, the same
+    /// three fields (type UNLOCK if there is none); SET and SET_WAIT as
+    /// FLOCK does without and with waiting.
+    pub const LOCK: u8 = 106;
+    pub mod lock {
+        pub const GET: u64 = 0;
+        pub const SET: u64 = 1;
+        pub const SET_WAIT: u64 = 2;
+        pub const READ: u8 = 0;
+        pub const WRITE: u8 = 1;
+        pub const UNLOCK: u8 = 2;
+        /// The data's length.
+        pub const DATA: usize = 1 + 8 + 8;
+        /// With the process's key after it.
+        pub const DATA_OWNED: usize = DATA + 8;
+    }
+
     /// ATTR_WRITE's data: the name, then the value; its length, or None
     /// if the name is empty or too long, or it does not fit `out`.
     pub fn attribute_data(out: &mut [u8], name: &str, value: &[u8]) -> Option<usize> {
@@ -772,6 +813,14 @@ pub mod protocol {
         /// ENAMETOOLONG): a name a FAT, exFAT or NTFS volume can hold -
         /// 255 UTF-16 units - can be longer than that in UTF-8.
         NameTooLong = 25,
+        /// A lock another channel holds is in the way, and the request
+        /// said not to wait (FLOCK, LOCK). C's EAGAIN (EWOULDBLOCK).
+        /// (26: after 21-25, which version 2's branches took - 23 Quota,
+        /// 24 OldProtocol, 25 NameTooLong.)
+        WouldBlock = 26,
+        /// Waiting for the lock would never end: what holds it waits,
+        /// in the end, for this channel (`locks`). C's EDEADLK.
+        Deadlock = 27,
     }
 
     impl Status {
@@ -802,6 +851,8 @@ pub mod protocol {
                 23 => Status::Quota,
                 24 => Status::OldProtocol,
                 25 => Status::NameTooLong,
+                26 => Status::WouldBlock,
+                27 => Status::Deadlock,
                 _ => Status::BadRequest,
             }
         }
@@ -834,6 +885,8 @@ pub mod protocol {
                 Status::Quota => "over the disk quota",
                 Status::OldProtocol => "the program speaks an older file protocol: it needs building again",
                 Status::NameTooLong => "a name is longer than 255 bytes",
+                Status::WouldBlock => "a lock is in the way",
+                Status::Deadlock => "waiting for the lock would never end",
             }
         }
     }

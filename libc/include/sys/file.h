@@ -1,5 +1,8 @@
-/* sys/file.h - BSD's whole-file locks. TheTaaJ keeps no locks between
- * programs: flock fails with ENOLCK, "no locks available". */
+/* sys/file.h - BSD's whole-file locks, kept by the file service
+ * (locks-1): held by the open file - every descriptor sharing it - until
+ * LOCK_UN or its last descriptor closes. LOCK_NB: EWOULDBLOCK rather
+ * than wait; EDEADLK if waiting would never end. Apart from fcntl's
+ * record locks, as on Linux. */
 
 #ifndef _SYS_FILE_H
 #define _SYS_FILE_H

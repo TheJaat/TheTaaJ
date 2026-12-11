@@ -537,6 +537,32 @@ The volume `name` is on made bigger, online (fstools-1: growfs): to `number` blo
 
 Handles, in order: answer.
 
+## Flock (request 105)
+
+flock's lock of the whole of what this channel has open, held by the channel (locks-1): `number` 1 shared or 2 exclusive, + 4 not to wait; or 8 to let go. Ok when held; WouldBlock (26) when another's is in the way and it may not wait; Deadlock (27) when waiting would never end. Otherwise the answer waits until the lock can be had. Let go when the channel closes. (105: after every number version 2 uses.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 105 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Lock (request 106)
+
+fcntl's record locks on this channel's open file, held by the channel: `number` 0 GET, 1 SET, 2 SET_WAIT; `data` the lock, a type (u8: 0 read, 1 write, 2 unlock), its start and length (u64 LE each, length 0 to the end), and optionally the process's key (u64 LE): then the key owns it, on any of its channels, and a close of one lets go of all it holds on the file (POSIX's); else the channel does. GET: an Answer of the first lock in the way, the same three fields (type 2 if none). SET and SET_WAIT: as Flock.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 106 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## WriteWhole (request 107)
 
 `name`'s whole contents made `data`, the file made if it is not there (write-whole-1): a TRUNCATE to 0 and a WRITE at 0 in one request, so one commit. A Written: the size. Refused as Write is. (105 and 106 are locks-1's.)
@@ -565,7 +591,7 @@ Handles, in order: answer, memory.
 
 ## Answer (a reply)
 
-What most requests are answered: a Status (0 Ok ... 25 NameTooLong), then what the request says.
+What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock), then what the request says.
 
 | Byte | Field | Type |
 |---|---|---|

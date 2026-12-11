@@ -288,6 +288,20 @@ request Resize 104
     data: bytes
     handle answer
 
+# flock's lock of the whole of what this channel has open, held by the channel (locks-1): `number` 1 shared or 2 exclusive, + 4 not to wait; or 8 to let go. Ok when held; WouldBlock (26) when another's is in the way and it may not wait; Deadlock (27) when waiting would never end. Otherwise the answer waits until the lock can be had. Let go when the channel closes. (105: after every number version 2 uses.)
+request Flock 105
+    name: text16
+    number: u64
+    data: bytes
+    handle answer
+
+# fcntl's record locks on this channel's open file, held by the channel: `number` 0 GET, 1 SET, 2 SET_WAIT; `data` the lock, a type (u8: 0 read, 1 write, 2 unlock), its start and length (u64 LE each, length 0 to the end), and optionally the process's key (u64 LE): then the key owns it, on any of its channels, and a close of one lets go of all it holds on the file (POSIX's); else the channel does. GET: an Answer of the first lock in the way, the same three fields (type 2 if none). SET and SET_WAIT: as Flock.
+request Lock 106
+    name: text16
+    number: u64
+    data: bytes
+    handle answer
+
 # `name`'s whole contents made `data`, the file made if it is not there (write-whole-1): a TRUNCATE to 0 and a WRITE at 0 in one request, so one commit. A Written: the size. Refused as Write is. (105 and 106 are locks-1's.)
 request WriteWhole 107
     name: text16
@@ -303,7 +317,7 @@ request ReadIntoAt 108
     handle answer
     handle memory
 
-# What most requests are answered: a Status (0 Ok ... 25 NameTooLong), then what the request says.
+# What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock), then what the request says.
 reply Answer
     status: u8
     payload: bytes
