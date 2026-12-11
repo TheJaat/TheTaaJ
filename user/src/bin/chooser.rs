@@ -50,6 +50,7 @@ use gui::chooser::{self, Browser, Chosen, Ending, Forward, Outcome, Status};
 use gui::text::Key;
 use gui::toolkit::{text_height, TEXT_SCALE};
 use taaj::app::{App, AppEvent};
+use fileserver::save;
 use taaj::files::{open, Files, Kind};
 use taaj::{Buffer, Handle};
 
@@ -70,15 +71,19 @@ macro_rules! log {
     }};
 }
 
-/// A save picked: the choice's channel, and the file being written.
+/// A save picked: the choice's channel, the path picked, and where the
+/// save goes (`fileserver::save`: a link followed, TARGET.saving beside
+/// its target).
 struct Saving {
     number: u64,
     channel: Handle,
     path: String,
+    place: save::Place,
 }
 
-fn shown(folder: &str) -> String {
-    format!("/{folder}")
+/// A path as the log shows it, from the root.
+fn shown(path: &str) -> String {
+    format!("/{}", path.trim_start_matches('/'))
 }
 
 /// The folder's entries, or None if it cannot be listed.
@@ -241,10 +246,14 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                 *last = String::from(chooser::parent(&path));
                 let name = String::from(path.rsplit('/').next().unwrap_or(&path));
                 // Only the rights asked for: to read for an open; for a
-                // save, to write the file beside the one chosen.
-                let (opened, saving) = if forward.save {
-                    let saving = format!("{path}{}", chooser::SAVING);
-                    (files.open(&saving, open::WRITE | open::CREATE | open::TRUNCATE), Some(saving))
+                // save, to write the file beside the one chosen - beside
+                // its target, if it is a symbolic link, so the link stays
+                // (fileserver::save; the same SAVING as gui::chooser's).
+                let (opened, place) = if forward.save {
+                    match save::place(&mut &*files, &path) {
+                        Ok(place) => (files.open(&place.saving, open::WRITE | open::CREATE | open::TRUNCATE), Some(place)),
+                        Err(error) => (Err(error), None),
+                    }
                 } else {
                     (files.open(&path, open::READ), None)
                 };
@@ -253,12 +262,12 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                     Ok(handle) => {
                         log!("choice {number}: picked {}", shown(&path));
                         answer(channel, Status::Picked, &name, Some(handle));
-                        saving.map(|_| Saving { number, channel, path })
+                        place.map(|place| Saving { number, channel, path, place })
                     }
                     Err(error) => {
                         log!("choice {number}: could not open {}: {}", shown(&path), error.describe());
-                        if let Some(saving) = saving {
-                            let _ = files.remove(&saving);
+                        if let Some(place) = &place {
+                            save::give_up(&mut &*files, place);
                         }
                         answer(channel, Status::Failed, "", None);
                         None
@@ -269,20 +278,20 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
     }
 }
 
-/// A save's end: NAME.saving renamed over NAME only when kept.
+/// A save's end: TARGET.saving put in place of TARGET only when kept -
+/// the old file's mode and attributes given to it first, then renamed
+/// over it (fileserver::save); otherwise removed.
 fn end_save(files: &Files, saving: Saving, message: Option<&[u8]>) {
-    let temporary = format!("{}{}", saving.path, chooser::SAVING);
+    let place = &saving.place;
     match chooser::ending(message) {
-        Ending::Rename => match files.rename(&temporary, &saving.path) {
-            Ok(()) => log!("choice {}: {} saved", saving.number, shown(&saving.path)),
-            Err(error) => {
-                let _ = files.remove(&temporary);
-                log!("choice {}: {} not saved: {}", saving.number, shown(&saving.path), error.describe());
-            }
+        Ending::Rename => match save::put_in_place(&mut &*files, place) {
+            Ok(()) if place.target.trim_start_matches('/') == saving.path => log!("choice {}: {} saved", saving.number, shown(&saving.path)),
+            Ok(()) => log!("choice {}: {} saved (through the link, to {})", saving.number, shown(&saving.path), shown(&place.target)),
+            Err(error) => log!("choice {}: {} not saved: {}", saving.number, shown(&saving.path), error.describe()),
         },
         Ending::Remove => {
-            let _ = files.remove(&temporary);
-            log!("choice {}: {} not saved: {} removed", saving.number, shown(&saving.path), shown(&temporary));
+            save::give_up(&mut &*files, place);
+            log!("choice {}: {} not saved: {} removed", saving.number, shown(&saving.path), shown(&place.saving));
         }
     }
     let _ = taaj::close(saving.channel);
