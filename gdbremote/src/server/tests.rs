@@ -34,6 +34,8 @@ struct Pretend {
     /// The CPU's step fails; the CPU refuses every slot.
     step_fails: bool,
     hardware_refuses: bool,
+    /// The region it says it knows, if any (`Debugee::region`).
+    known: Option<Region>,
 }
 
 impl Pretend {
@@ -64,6 +66,7 @@ impl Pretend {
             hardware: None,
             store: None,
             step_fails: false,
+            known: None,
             hardware_refuses: false,
         }
     }
@@ -193,6 +196,9 @@ impl Debugee for Pretend {
         self.stepping = true;
         self.running = true;
         Stepping::Started
+    }
+    fn region(&mut self, address: u64) -> Option<Region> {
+        self.known.filter(|r| (r.start..r.start + r.size).contains(&address))
     }
     fn hardware_slots(&mut self) -> Option<Slots> {
         self.hardware.map(|_| Slots { execute: alloc::vec![0, 1, 2, 3], watch: alloc::vec![0, 1, 2, 3] })
@@ -832,4 +838,60 @@ fn a_connection_that_takes_nothing_ends_the_session() {
     // A bad packet's "-" cannot be sent.
     let mut server = Server::new(Pretend::new(Arch::X86_64));
     assert_eq!(server.serve(&mut Deaf { input: alloc::vec![b"$?#00".to_vec()].into(), sends: 0 }), Outcome::Closed);
+}
+
+/// What lldb asks beyond gdb (lldb-1): the registers by qRegisterInfo,
+/// in `g`'s order with their DWARF and generic numbers, E45 after the
+/// last; and qMemoryRegionInfo - exact if the debugee knows, unmapped
+/// for a page that cannot be read, E01 (unknown) for one that can.
+#[test]
+fn what_lldb_asks_beyond_gdb() {
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(
+        answer(&mut server, "qRegisterInfo0"),
+        "name:rax;bitsize:64;offset:0;encoding:uint;format:hex;set:General Purpose Registers;gcc:0;ehframe:0;dwarf:0;"
+    );
+    assert_eq!(
+        answer(&mut server, "qRegisterInfo5"),
+        "name:rdi;bitsize:64;offset:40;encoding:uint;format:hex;set:General Purpose Registers;gcc:5;ehframe:5;dwarf:5;generic:arg1;"
+    );
+    assert!(answer(&mut server, "qRegisterInfo7").contains("name:rsp;bitsize:64;offset:56;") && answer(&mut server, "qRegisterInfo7").ends_with("dwarf:7;generic:sp;"));
+    assert!(answer(&mut server, "qRegisterInfo10").starts_with("name:rip;bitsize:64;offset:128;"));
+    assert!(answer(&mut server, "qRegisterInfo10").ends_with("dwarf:16;generic:pc;"));
+    assert!(answer(&mut server, "qRegisterInfo11").starts_with("name:eflags;bitsize:32;offset:136;"));
+    let gs = answer(&mut server, "qRegisterInfo17");
+    assert!(gs.starts_with("name:gs;bitsize:32;offset:160;"), "the last, 24 registers in all: {gs}");
+    assert_eq!(answer(&mut server, "qRegisterInfo18"), "E45", "past the last");
+    assert_eq!(answer(&mut server, "qRegisterInfoz"), "E45");
+    // Every register's size and offset add up to what `g` sends.
+    let g = answer(&mut server, "g").len() / 2;
+    let last = answer(&mut server, "qRegisterInfo17");
+    assert_eq!(g, 164, "{last}");
+
+    let mut server = Server::new(Pretend::new(Arch::Aarch64));
+    assert!(answer(&mut server, "qRegisterInfo0").ends_with("dwarf:0;generic:arg1;"));
+    assert!(answer(&mut server, "qRegisterInfo8").ends_with("dwarf:8;"), "x8: no role");
+    assert!(answer(&mut server, "qRegisterInfo1d").starts_with("name:x29;") && answer(&mut server, "qRegisterInfo1d").ends_with("generic:fp;"));
+    assert!(answer(&mut server, "qRegisterInfo1e").ends_with("dwarf:30;generic:ra;"));
+    assert!(answer(&mut server, "qRegisterInfo1f").starts_with("name:sp;bitsize:64;offset:248;"));
+    assert!(answer(&mut server, "qRegisterInfo20").starts_with("name:pc;bitsize:64;offset:256;"));
+    assert_eq!(
+        answer(&mut server, "qRegisterInfo21"),
+        "name:cpsr;bitsize:32;offset:264;encoding:uint;format:hex;set:General Purpose Registers;generic:flags;",
+        "cpsr has no DWARF number"
+    );
+    assert_eq!(answer(&mut server, "qRegisterInfo22"), "E45");
+    assert_eq!(answer(&mut server, "g").len() / 2, 268);
+
+    // Regions: the null page cannot be read - unmapped; the code can -
+    // unknown; an exact answer when the debugee has one.
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(answer(&mut server, "qMemoryRegionInfo:c"), "start:0;size:1000;");
+    assert_eq!(answer(&mut server, "qMemoryRegionInfo:123456789"), "start:123456000;size:1000;");
+    assert_eq!(answer(&mut server, &alloc::format!("qMemoryRegionInfo:{:x}", CODE + 5)), "E01");
+    assert_eq!(answer(&mut server, "qMemoryRegionInfo:zz"), "E01");
+    server.debugee.known = Some(Region { start: CODE, size: 0x1000, read: true, write: false, execute: true });
+    assert_eq!(answer(&mut server, &alloc::format!("qMemoryRegionInfo:{:x}", CODE + 5)), "start:400000;size:1000;permissions:rx;");
+    server.debugee.known = Some(Region { start: 0, size: 0x10000, read: false, write: false, execute: false });
+    assert_eq!(answer(&mut server, "qMemoryRegionInfo:c"), "start:0;size:10000;", "known and unmapped: no permissions");
 }

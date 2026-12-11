@@ -15,6 +15,8 @@
 //! | `qXfer:exec-file:read` | the program's name |
 //! | `qC`, `qfThreadInfo`, `qsThreadInfo`, `qAttached`, `H`, `T` | one thread |
 //! | `qHostInfo`, `qProcessInfo` | for lldb |
+//! | `qRegisterInfo<n>` | for lldb: register n, its size, place in `g`, DWARF and generic numbers (lldb-1) |
+//! | `qMemoryRegionInfo:ADDRESS` | for lldb: the region there - exactly if the debugee knows it, else unmapped for a page it cannot read, unknown (E01) for one it can (lldb-1) |
 //!
 //! Anything else gets the empty answer, "not supported".
 
@@ -76,6 +78,73 @@ impl Arch {
                 _ => None,
             },
         }
+    }
+
+    /// LLDB's description of register `n` (gdb's number) for
+    /// `qRegisterInfo`: name, DWARF number (also eh_frame's and gcc's -
+    /// the same numbering on both CPUs), and LLDB's generic role, if it
+    /// has one. Only those `g` sends.
+    fn lldb_register(self, n: usize) -> Option<(&'static str, u32, Option<&'static str>)> {
+        const X86: [(&str, u32, Option<&str>); 24] = [
+            ("rax", 0, None),
+            ("rbx", 3, None),
+            ("rcx", 2, Some("arg4")),
+            ("rdx", 1, Some("arg3")),
+            ("rsi", 4, Some("arg2")),
+            ("rdi", 5, Some("arg1")),
+            ("rbp", 6, Some("fp")),
+            ("rsp", 7, Some("sp")),
+            ("r8", 8, Some("arg5")),
+            ("r9", 9, Some("arg6")),
+            ("r10", 10, None),
+            ("r11", 11, None),
+            ("r12", 12, None),
+            ("r13", 13, None),
+            ("r14", 14, None),
+            ("r15", 15, None),
+            ("rip", 16, Some("pc")),
+            ("eflags", 49, Some("flags")),
+            ("cs", 51, None),
+            ("ss", 52, None),
+            ("ds", 53, None),
+            ("es", 50, None),
+            ("fs", 54, None),
+            ("gs", 55, None),
+        ];
+        const ARGS: [&str; 8] = ["arg1", "arg2", "arg3", "arg4", "arg5", "arg6", "arg7", "arg8"];
+        const X: [&str; 31] = [
+            "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18",
+            "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30",
+        ];
+        match self {
+            Arch::X86_64 => X86.get(n).copied(),
+            Arch::Aarch64 => match n {
+                0..=7 => Some((X[n], n as u32, Some(ARGS[n]))),
+                29 => Some(("x29", 29, Some("fp"))),
+                30 => Some(("x30", 30, Some("ra"))),
+                8..=30 => Some((X[n], n as u32, None)),
+                31 => Some(("sp", 31, Some("sp"))),
+                32 => Some(("pc", 32, Some("pc"))),
+                33 => Some(("cpsr", 33, Some("flags"))),
+                _ => None,
+            },
+        }
+    }
+
+    /// `qRegisterInfo` for register `n`, or None past the last.
+    fn lldb_register_info(self, n: usize) -> Option<alloc::string::String> {
+        let (name, dwarf, generic) = self.lldb_register(n)?;
+        let offset: usize = (0..n).map(|r| self.register(r).map_or(0, |(size, _)| size)).sum();
+        let (size, _) = self.register(n)?;
+        let mut info = format!("name:{name};bitsize:{};offset:{offset};encoding:uint;format:hex;set:General Purpose Registers;", size * 8);
+        // cpsr has no DWARF number on AArch64.
+        if !(self == Arch::Aarch64 && n == 33) {
+            info.push_str(&format!("gcc:{dwarf};ehframe:{dwarf};dwarf:{dwarf};"));
+        }
+        if let Some(generic) = generic {
+            info.push_str(&format!("generic:{generic};"));
+        }
+        Some(info)
     }
 
     /// How many registers `g` sends: those the target has.
@@ -220,6 +289,19 @@ pub struct Slots {
     pub watch: Vec<u64>,
 }
 
+/// A region of the program's memory, as the debugee knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    pub start: u64,
+    pub size: u64,
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+}
+
+/// The page size `qMemoryRegionInfo` probes by.
+const PAGE: u64 = 4096;
+
 /// The program being debugged: TheTaaJ's debugging calls in
 /// `debugserver`, a pretend one in the tests. Each says false or None if
 /// it could not.
@@ -252,6 +334,12 @@ pub trait Debugee {
     /// One instruction of the selected thread, by the CPU.
     fn step(&mut self) -> Stepping {
         Stepping::Unsupported
+    }
+    /// The region of memory `address` is in, with its permissions; None
+    /// if the debugee cannot say (then the server probes: see
+    /// `memory_region`).
+    fn region(&mut self, _address: u64) -> Option<Region> {
+        None
     }
     /// The hardware slots; None if there are none.
     fn hardware_slots(&mut self) -> Option<Slots> {
@@ -670,6 +758,15 @@ impl<D: Debugee> Server<D> {
             let path = alloc::string::String::from(self.debugee.path());
             return transfer(path.as_bytes(), annex);
         }
+        if let Some(address) = text.strip_prefix(b"qMemoryRegionInfo:") {
+            let Some(address) = packet::number(address) else { return error() };
+            return self.memory_region(address);
+        }
+        if let Some(n) = text.strip_prefix(b"qRegisterInfo") {
+            let n = packet::number(n).and_then(|n| usize::try_from(n).ok());
+            // E45: past the last, as LLDB's own server says it.
+            return Reply::Packet(n.and_then(|n| arch.lldb_register_info(n)).map_or_else(|| b"E45".to_vec(), |info| info.into_bytes()));
+        }
         let pid = self.debugee.pid();
         let reply: Vec<u8> = match text {
             b"qC" => format!("QC{:x}", gdb_thread(self.thread)).into_bytes(),
@@ -686,6 +783,31 @@ impl<D: Debugee> Server<D> {
             _ => Vec::new(),
         };
         Reply::Packet(reply)
+    }
+
+    /// `qMemoryRegionInfo`: the region `address` is in. If the debugee
+    /// knows it, exactly. If not, what reading can tell: a page that
+    /// cannot be read is not mapped (lldb's reply with no permissions); a
+    /// page that can be read is mapped, but whether it may be written or
+    /// run is not known - and lldb has no way to be told "readable,
+    /// otherwise unknown", so that is E01, which it takes as no answer for
+    /// that address (an empty reply would turn the packet off).
+    fn memory_region(&mut self, address: u64) -> Reply {
+        if let Some(region) = self.debugee.region(address) {
+            let permissions: alloc::string::String =
+                [(region.read, 'r'), (region.write, 'w'), (region.execute, 'x')].iter().filter(|(on, _)| *on).map(|(_, c)| *c).collect();
+            let mut reply = format!("start:{:x};size:{:x};", region.start, region.size);
+            if !permissions.is_empty() {
+                reply.push_str(&format!("permissions:{permissions};"));
+            }
+            return Reply::Packet(reply.into_bytes());
+        }
+        let page = address & !(PAGE - 1);
+        let mut byte = [0u8; 1];
+        if self.debugee.read(page, &mut byte) {
+            return error();
+        }
+        Reply::Packet(format!("start:{page:x};size:{PAGE:x};").into_bytes())
     }
 
     /// One packet's answer.

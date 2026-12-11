@@ -227,16 +227,79 @@ extern "C" {
     fn __taaj_signal_inherit(mask: u64, ignored: u64);
 }
 
-/// Where the kernel starts the program - what C calls crt0, "C runtime,
-/// part zero": the code that runs before `main` and makes the world
-/// `main` expects.
+// Where the kernel starts the program: `_start`, a few instructions that
+// end the call stack for debuggers and then call `__taaj_c_start` (lldb-1).
+// The stack is aligned as a call expects, and the end of the stack is
+// said the way each CPU's frame chain says it, which a debugger follows
+// without unwind tables (user/user.ld throws .eh_frame away for C
+// programs, and x86_64-unknown-none emits none for this assembly):
+//   - x86-64: rbp zero, as glibc's and musl's crt1 do;
+//   - AArch64: x29 pointing at a frame record of zeros {fp 0, lr 0},
+//     AAPCS64's last record.
+// .cfi_undefined says it too, where .eh_frame is kept (C++, cxx.ld).
+// Without this, a debugger unwinding past `_start` read whatever the
+// kernel left above the first frame as a return address: lldb's `bt`
+// showed frames at 0xc and beyond.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined rip",
+    "xor ebp, ebp",
+    "and rsp, -16",
+    "call __taaj_c_start",
+    "ud2",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, %function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined x30",
+    "stp xzr, xzr, [sp, #-16]!",
+    "mov x29, sp",
+    "mov x30, xzr",
+    "bl __taaj_c_start",
+    "brk #1",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+// RISC-V (night-b7's merge: lldb-1 was written before libc was built
+// for RISC-V, so it had no `_start` there and the C programs - ctls,
+// which the RISC-V kernel embeds - would not link): the frame pointer
+// s0 and the return address zero, the RISC-V psABI's end of the frame
+// chain; the stack aligned to 16 as a call expects. a0 and a1 - the
+// startup handles and the argument - pass through untouched.
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined ra",
+    "li s0, 0",
+    "li ra, 0",
+    "andi sp, sp, -16",
+    "call __taaj_c_start",
+    "unimp",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+/// What C calls crt0, "C runtime, part zero": the code that runs before
+/// `main` and makes the world `main` expects, called by `_start` above.
 ///
 /// The kernel enters with the number of startup handles and the
 /// parent's flags as the two arguments (see taaj::program!). C's `main`
 /// wants something else: a count, and an array of pointers to strings
 /// that each end in a zero byte, with a null pointer after the last.
 #[no_mangle]
-pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
+pub extern "C" fn __taaj_c_start(startup_handles: u64, argument: u64) -> ! {
     // Where the stack ends (K25): no longer abi::stack::TOP, but a
     // random page below it. This frame is a few hundred bytes under the
     // top, which the kernel keeps page-aligned.
