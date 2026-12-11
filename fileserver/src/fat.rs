@@ -117,6 +117,7 @@ impl<D: Sectors> Store for FatStore<D> {
             available: free,
             name_max: 255,
             flags: 0,
+            volume_id: None,
         })
     }
 

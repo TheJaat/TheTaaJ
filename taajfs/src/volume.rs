@@ -57,7 +57,7 @@ use crate::format::{
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
     hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES, VERSION_LIMITS, FEATURE_COPIES,
     OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, Quota,
-    FEATURE_COMPRESSION, FEATURE_INLINE, VERSION_INLINE, INLINE_MAX, INLINE_DEPTH, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
+    FEATURE_COMPRESSION, FEATURE_INLINE, VERSION_INLINE, FEATURE_VOLUME_ID, VERSION_VOLUME_ID, VOLUME_ID_SIZE, INLINE_MAX, INLINE_DEPTH, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
     quotas_from_bytes, quotas_to_bytes,
 };
 use crate::btree::{self, Record, Tree};
@@ -906,6 +906,12 @@ pub struct Volume<D: BlockDevice> {
     /// raise the volume to 19 for it (`set_inline_raise`): the file
     /// service's, not the host's tool's.
     inline_raise: bool,
+    /// Where a volume id comes from for a volume that has none, at its
+    /// first change (`set_volume_id_source`: the file service's random
+    /// source); None, the host's tool's, which writes one only when told.
+    id_source: Option<fn() -> [u8; VOLUME_ID_SIZE]>,
+    /// While the id is being written: its own commits are no first change.
+    giving_id: bool,
     /// While true, changes are counted against the quotas but no limit
     /// refuses them: a roll back.
     over_quota_allowed: bool,
@@ -1021,6 +1027,8 @@ impl<D: BlockDevice> Volume<D> {
             compression: false,
             inline: false,
             inline_raise: false,
+            id_source: None,
+            giving_id: false,
             copies: false,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
@@ -2372,6 +2380,60 @@ impl<D: BlockDevice> Volume<D> {
         result
     }
 
+    /// The volume's id (version 20, volid-1), if it has one.
+    pub fn volume_id(&self) -> Option<[u8; VOLUME_ID_SIZE]> {
+        self.sb.volume_id()
+    }
+
+    /// The volume's id made `id` (volid-1): the volume raised to 20 and
+    /// the id in both slots - two commits, the tree unchanged, as every
+    /// raise. One it had is replaced (`tfstool clone-id`: a copy told
+    /// apart on purpose). All zeros is no id: BadSize.
+    pub fn set_volume_id(&mut self, id: [u8; VOLUME_ID_SIZE]) -> Result<()> {
+        if id == [0; VOLUME_ID_SIZE] {
+            return Err(Error::BadSize);
+        }
+        self.giving_id = true;
+        let result = (|| {
+            self.allow_checksums()?;
+            self.raise_version(VERSION_VOLUME_ID)?;
+            self.commit_held_first()?;
+            let before = self.sb.volume_id;
+            self.sb.volume_id = id;
+            let result = self.commit_as(self.committed_root(), self.sb.version).and_then(|()| self.commit_as(self.committed_root(), self.sb.version));
+            if result.is_err() && self.sb.volume_id() != Some(id) {
+                self.sb.volume_id = before;
+            }
+            result
+        })();
+        self.giving_id = false;
+        result
+    }
+
+    /// Where a volume without an id gets one, at its first change (the
+    /// file service: TheTaaJ's random source). Nothing is written now: a
+    /// volume only mounted, or only read, keeps its version byte for byte.
+    pub fn set_volume_id_source(&mut self, source: fn() -> [u8; VOLUME_ID_SIZE]) {
+        self.id_source = Some(source);
+    }
+
+    /// Before a change: a volume with no id given one, if it may be
+    /// (`set_volume_id_source`), in commits of its own before the change's
+    /// - raise_version's way: a power cut leaves no id, or the id and not
+    /// the change.
+    fn id_first_use(&mut self) -> Result<()> {
+        if self.giving_id || self.repairing || self.sb.volume_id().is_some() {
+            return Ok(());
+        }
+        let Some(source) = self.id_source else { return Ok(()) };
+        // A source that gave nothing (all zeros: no random bytes to be
+        // had) gives no id this time; the change is not refused for it.
+        match source() {
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => Ok(()),
+            id => self.set_volume_id(id),
+        }
+    }
+
     /// Whether a file of `size` bytes is kept in its inode: on a volume
     /// that allows it, every file of at most INLINE_MAX.
     fn inlined(&self, size: u64) -> bool {
@@ -2808,6 +2870,9 @@ impl<D: BlockDevice> Volume<D> {
             }
             if version >= VERSION_INLINE && self.inline {
                 reserved[1] |= FEATURE_INLINE;
+            }
+            if version >= VERSION_VOLUME_ID && self.sb.volume_id != [0; VOLUME_ID_SIZE] {
+                reserved[1] |= FEATURE_VOLUME_ID;
             }
         }
         let mut map_check = 0;
@@ -3633,6 +3698,7 @@ impl<D: BlockDevice> Volume<D> {
     /// takes the volume. The change itself is written inline at each
     /// call site; this wrapper supplies the cleanup, once.
     fn change<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.id_first_use()?;
         let before = (self.used.clone(), self.used_count, self.fresh.len(), self.sb.generation);
         let result = operation(self);
         if result.is_err() {
@@ -12251,5 +12317,125 @@ mod tests {
         v.truncate("tiny", 5).unwrap();
         assert_eq!(v.superblock().version, version);
         assert_eq!(inline_of(&mut v, "tiny"), (false, 1));
+    }
+
+    // ---- the volume id (version 20, volid-1) --------------------------------
+
+    use crate::format::{FEATURE_VOLUME_ID, VERSION_VOLUME_ID, VOLUME_ID_AT};
+
+    const ID: [u8; 16] = *b"a volume's id!!!";
+
+    fn some_id() -> [u8; 16] {
+        *b"given at a write"
+    }
+
+    /// The id the other slot says, read from the disk.
+    fn other_slot_id(v: &Volume<MemDevice>) -> Option<[u8; 16]> {
+        let other = if v.slot == SUPER_A { SUPER_B } else { SUPER_A };
+        let block = &v.device.blocks[other as usize];
+        Superblock::block_is_valid(block).then(|| Superblock::parse(block).volume_id()).flatten()
+    }
+
+    #[test]
+    fn a_volume_keeps_its_id_through_everything_it_goes_through() {
+        let mut device = MemDevice::new(8192);
+        format(&mut device, 4096).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.put("a", &bytes(5000, 1)).unwrap();
+        assert_eq!(v.volume_id(), None);
+        v.set_volume_id(ID).unwrap();
+        assert_eq!(v.superblock().version, VERSION_VOLUME_ID);
+        assert_ne!(v.superblock().features() & FEATURE_VOLUME_ID, 0);
+        assert_eq!((v.volume_id(), other_slot_id(&v)), (Some(ID), Some(ID)), "in both slots");
+        assert_eq!(&v.device.blocks[v.slot as usize][VOLUME_ID_AT..VOLUME_ID_AT + 16], &ID);
+        assert!(matches!(v.set_volume_id([0; 16]), Err(Error::BadSize)));
+        // Changes, a resize, copies, a snapshot and a roll back.
+        v.put("b", b"after the id").unwrap();
+        v.resize(6000).unwrap();
+        v.allow_copies().unwrap();
+        v.snapshot("s").unwrap();
+        v.delete("a").unwrap();
+        v.roll_back("s").unwrap();
+        v.allow_inline().unwrap();
+        v.set_quota(0, 0, 0).unwrap();
+        assert_eq!(v.volume_id(), Some(ID));
+        let mut v = clean(v);
+        assert_eq!((v.volume_id(), other_slot_id(&v)), (Some(ID), Some(ID)));
+        // A repair (a damaged file removed): the id kept.
+        let file = v.lookup("b").unwrap();
+        let mut device = v.into_device();
+        device.blocks[file.inode as usize][300] ^= 1;
+        let copy = crate::format::copy_of(6000, file.inode);
+        device.blocks[copy as usize][300] ^= 1;
+        let (device, done, report) = crate::check::repair(device).map_err(|(_, why)| why).unwrap();
+        assert!(!done.is_empty() && report.is_clean(), "{done:?} {:?}", report.problems);
+        let v = Volume::mount(device).unwrap();
+        assert_eq!((v.volume_id(), other_slot_id(&v)), (Some(ID), Some(ID)), "after repair");
+        // Given anew on purpose (clone-id): both slots say the new one.
+        let mut v = v;
+        v.set_volume_id(some_id()).unwrap();
+        assert_eq!((v.volume_id(), other_slot_id(&v)), (Some(some_id()), Some(some_id())));
+        // An id not what was written: that slot is not trusted.
+        let live = v.slot;
+        let mut device = v.into_device();
+        device.blocks[live as usize][VOLUME_ID_AT + 3] ^= 0x20;
+        assert!(!Superblock::block_is_valid(&device.blocks[live as usize]));
+        let v = Volume::mount(device).unwrap();
+        assert_ne!(v.slot, live, "the other slot, whole");
+        assert_eq!(v.volume_id(), Some(some_id()));
+    }
+
+    #[test]
+    fn a_volume_without_an_id_gets_one_at_its_first_change_and_not_before() {
+        let mut v = checked();
+        v.put("f", &bytes(300, 1)).unwrap();
+        let version = v.superblock().version;
+        let device = v.into_device();
+        let before = device.blocks.clone();
+        let mut v = Volume::mount(device).unwrap();
+        v.set_volume_id_source(some_id);
+        assert_eq!(read(&mut v, "f"), bytes(300, 1));
+        names(&mut v, "");
+        v.metadata("f").unwrap();
+        assert!(v.device.blocks == before, "mounted and read: nothing written");
+        assert_eq!(v.superblock().version, version);
+        v.put("g", b"the first change").unwrap();
+        assert_eq!(v.volume_id(), Some(some_id()));
+        assert_eq!(other_slot_id(&v), Some(some_id()));
+        assert_eq!(v.superblock().version, VERSION_VOLUME_ID);
+        clean(v);
+        // No source (the host's tool): no id.
+        let mut v = checked();
+        v.put("g", b"x").unwrap();
+        assert_eq!(v.volume_id(), None);
+    }
+
+    #[test]
+    fn a_power_cut_while_a_volume_is_given_its_id_leaves_none_or_the_id() {
+        let mut v = checked();
+        v.put("keep", &bytes(300, 9)).unwrap();
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            v.set_volume_id_source(some_id);
+            let done = v.put("new", b"after the id").is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = crate::check::check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(read(&mut v, "keep"), bytes(300, 9));
+            match v.volume_id() {
+                None => assert!(v.lookup("new").is_err(), "the change before its id, after {writes_allowed} writes"),
+                Some(id) => assert_eq!(id, some_id()),
+            }
+            if done {
+                assert_eq!(read(&mut v, "new"), b"after the id");
+                assert_eq!(other_slot_id(&v), Some(some_id()));
+                break;
+            }
+            assert!(writes_allowed < 10_000, "never done");
+        }
     }
 }

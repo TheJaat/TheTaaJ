@@ -78,9 +78,10 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             11..=14 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, and indexes of them",
             15 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, and snapshots",
             16 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block",
+            19 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files and small files in their inodes",
             18 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas and compressed files",
             17 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block if its features say so",
-            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files and small files in their inodes",
+            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes and a volume id",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
         if live.version >= taajfs::format::VERSION_LIMITS {
@@ -97,9 +98,17 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             if live.features() & taajfs::format::FEATURE_INLINE != 0 {
                 said.push("small files in their inodes");
             }
+            if live.features() & taajfs::format::FEATURE_VOLUME_ID != 0 {
+                said.push("a volume id");
+            }
             let said = if said.is_empty() { "none".to_string() } else { said.join(", ") };
             writeln!(out, "features: {said}")?;
         }
+    }
+
+    // The volume's id (version 20, volid-1): its own for life.
+    if let Some(id) = live.volume_id() {
+        writeln!(out, "volume id: {}", volume_id_text(&id))?;
     }
 
     writeln!(out, "\ntree:")?;
@@ -437,4 +446,10 @@ tree:
         let text = dump_text(&mut device);
         assert!(text.ends_with(&format!("{} of 4096 free\n", free)), "{text}");
     }
+}
+
+/// A volume id as a UUID is written: 8-4-4-4-12 hex digits (volid-1).
+pub fn volume_id_text(id: &[u8; 16]) -> String {
+    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }

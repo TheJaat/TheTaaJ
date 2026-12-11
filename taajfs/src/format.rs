@@ -161,8 +161,12 @@ pub const VERSION_QUOTAS: u32 = 18;
 /// in its inode (`FEATURE_INLINE`), as ext4's inline_data. Code of 18
 /// would read such a file as holes; it refuses the volume by its version.
 pub const VERSION_INLINE: u32 = 19;
+/// Version 20 (volid-1): a volume id (`FEATURE_VOLUME_ID`), 16 random
+/// bytes in the superblock after version 8's extension, with a CRC32 of
+/// its own: the volume's for life, whichever disk or partition holds it.
+pub const VERSION_VOLUME_ID: u32 = 20;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_INLINE;
+pub const VERSION_NEWEST: u32 = VERSION_VOLUME_ID;
 /// A version-17 feature (`Superblock::features`): every metadata block
 /// has its copy, as on every volume of version 16.
 pub const FEATURE_COPIES: u32 = 1;
@@ -172,15 +176,19 @@ pub const FEATURE_QUOTAS: u32 = 2;
 /// for them (COMPRESS_ATTRIBUTE).
 pub const FEATURE_COMPRESSION: u32 = 4;
 /// The features this code knows: a volume saying any other is refused.
-pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE;
+pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE | FEATURE_VOLUME_ID;
+/// A version-20 feature: the superblock holds a volume id (volid-1).
+pub const FEATURE_VOLUME_ID: u32 = 16;
 /// A version-19 feature: files of at most INLINE_MAX bytes kept in their
 /// inode (inline-1).
 pub const FEATURE_INLINE: u32 = 8;
 
 /// The features a volume of `version` may say.
 pub const fn features_of(version: u32) -> u32 {
-    if version >= VERSION_INLINE {
+    if version >= VERSION_VOLUME_ID {
         FEATURES_KNOWN
+    } else if version >= VERSION_INLINE {
+        FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE
     } else if version >= VERSION_QUOTAS {
         FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION
     } else if version >= VERSION_LIMITS {
@@ -582,12 +590,21 @@ pub struct Superblock {
     /// (SUPER8_SIZE). 0 below version 8.
     pub root_check: u32,
     pub map_check: u32,
+    /// Version 20 (volid-1): the volume's id, if its features say it has
+    /// one; all zeros if not.
+    pub volume_id: [u8; VOLUME_ID_SIZE],
 }
 
 /// A version-8 superblock's bytes: the old 36, then the root and the
 /// map as pointers, the block count (u64), and the CRC32 of the 68
 /// before it. Still inside one 512-byte sector.
 pub const SUPER8_SIZE: usize = SUPER_SIZE + 2 * POINTER + 8 + 4;
+/// Where a version-20 superblock keeps its volume id (FEATURE_VOLUME_ID):
+/// right after version 8's extension, at byte 72, 16 bytes; then a CRC32
+/// of the 88 bytes before it, at 88. 92 bytes in all, inside one sector.
+pub const VOLUME_ID_AT: usize = SUPER8_SIZE;
+pub const VOLUME_ID_SIZE: usize = 16;
+pub const SUPER20_SIZE: usize = VOLUME_ID_AT + VOLUME_ID_SIZE + 4;
 
 impl Superblock {
     /// A new superblock, already sealed with its checksum.
@@ -603,6 +620,7 @@ impl Superblock {
             root_check: 0,
             map_check: 0,
             checksum: 0,
+            volume_id: [0; VOLUME_ID_SIZE],
         }
         .sealed()
     }
@@ -638,7 +656,16 @@ impl Superblock {
             checksum: get_u32(bytes, CHECKSUM_AT),
             root_check,
             map_check,
+            volume_id: match bytes.get(VOLUME_ID_AT..VOLUME_ID_AT + VOLUME_ID_SIZE) {
+                Some(id) if version >= VERSION_VOLUME_ID && get_u32(bytes, 28) & FEATURE_VOLUME_ID != 0 => id.try_into().expect("16 bytes"),
+                _ => [0; VOLUME_ID_SIZE],
+            },
         }
+    }
+
+    /// The volume's id (version 20), if it has one.
+    pub fn volume_id(&self) -> Option<[u8; VOLUME_ID_SIZE]> {
+        (self.features() & FEATURE_VOLUME_ID != 0).then_some(self.volume_id)
     }
 
     /// Version 8's 36 bytes more (see SUPER8_SIZE).
@@ -667,7 +694,10 @@ impl Superblock {
     /// ones (`is_valid`), and version 8's extension.
     pub fn block_is_valid(block: &[u8]) -> bool {
         let sb = Superblock::parse(block);
-        sb.is_valid() && (sb.version < VERSION_CHECKSUMS || Self::extension_holds(block))
+        sb.is_valid()
+            && (sb.version < VERSION_CHECKSUMS || Self::extension_holds(block))
+            && (sb.volume_id().is_none()
+                || (block.len() >= SUPER20_SIZE && get_u32(block, VOLUME_ID_AT + VOLUME_ID_SIZE) == block_check(&block[..VOLUME_ID_AT + VOLUME_ID_SIZE])))
     }
 
     /// Encodes the superblock exactly as it goes on disk.
@@ -690,6 +720,13 @@ impl Superblock {
         let mut block = empty_block();
         if self.version >= VERSION_CHECKSUMS {
             block[..SUPER8_SIZE].copy_from_slice(&self.extension());
+            // The volume id (version 20), checked on its own: a slot whose
+            // id is not what was written is not trusted.
+            if let Some(id) = self.volume_id() {
+                block[VOLUME_ID_AT..VOLUME_ID_AT + VOLUME_ID_SIZE].copy_from_slice(&id);
+                let check = block_check(&block[..VOLUME_ID_AT + VOLUME_ID_SIZE]);
+                put_u32(&mut block, VOLUME_ID_AT + VOLUME_ID_SIZE, check);
+            }
         } else {
             block[..SUPER_SIZE].copy_from_slice(&self.to_bytes());
         }

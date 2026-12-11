@@ -4,7 +4,9 @@
 //! reference implementation, and `crosscheck.sh` checks that each tool
 //! reads what the other writes - and that both write identical bytes.
 //!
-//!   tfstool mkfs  <image> [blocks]
+//!   tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id]
+//!                                             a random volume id (version 20, volid-1) unless told
+//!   tfstool clone-id <image> [HEX]            a copied image given an id of its own (volid-1)
 //!   tfstool dump  <image>
 //!   tfstool fsck  <image> [--repair] [--upgrade]   check every block; exit 0 clean, 1 problems, 2 not checkable
 //!   tfstool ls    <image> [dir]
@@ -42,12 +44,13 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 
 use tfstool::device::FileDevice;
-use tfstool::dump::dump;
+use tfstool::dump::{dump, volume_id_text};
 use tfstool::format::{BLOCK_SIZE, TYPE_DIR, TYPE_SYMLINK};
 use tfstool::volume::{self, Volume};
 
 const USAGE: &str = "\
-usage: tfstool mkfs  <image> [blocks]
+usage: tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id]
+       tfstool clone-id <image> [HEX]     a copy given a volume id of its own
        tfstool dump  <image>
        tfstool fsck  <image> [--repair] [--upgrade]
        tfstool ls    <image> [dir]
@@ -99,15 +102,32 @@ fn main() -> ExitCode {
 /// wrong number of arguments simply matches no arm and gets the usage.
 fn run(args: &[&str]) -> Result<ExitCode, String> {
     match args {
-        ["mkfs", image] => mkfs(image, 4096),
+        ["mkfs", image, options @ ..] if options.first().is_none_or(|o| o.starts_with("--")) => {
+            mkfs(image, 4096, volume_id_option(options)?)
+        }
         ["gpt", disk, image] => gpt(disk, image, None),
         ["gpt", disk, image, esp] => gpt(disk, image, Some(esp)),
         ["bios", disk, mbr, stage1, stage2] => bios(disk, mbr, stage1, stage2),
-        ["mkfs", image, blocks] => {
+        ["mkfs", image, blocks, options @ ..] => {
             let blocks = blocks
                 .parse::<u32>()
                 .map_err(|_| format!("mkfs: '{blocks}' is not a block count"))?;
-            mkfs(image, blocks)
+            mkfs(image, blocks, volume_id_option(options)?)
+        }
+
+        ["clone-id", image, given @ ..] if given.len() <= 1 => {
+            let id = match given.first() {
+                Some(hex) => parse_volume_id(hex)?,
+                None => random_volume_id()?,
+            };
+            let mut v = open(image)?;
+            let old = v.volume_id();
+            v.set_volume_id(id).map_err(|e| format!("clone-id: {e}"))?;
+            match old {
+                Some(old) => println!("clone-id: {} -> {}", volume_id_text(&old), volume_id_text(&id)),
+                None => println!("clone-id: none -> {}", volume_id_text(&id)),
+            }
+            Ok(ExitCode::SUCCESS)
         }
 
         ["dump", image] => {
@@ -495,7 +515,44 @@ fn bios(disk: &str, mbr: &str, stage1: &str, stage2: &str) -> Result<ExitCode, S
     Ok(ExitCode::SUCCESS)
 }
 
-fn mkfs(image: &str, blocks: u32) -> Result<ExitCode, String> {
+/// mkfs's id option: `--volume-id HEX` that one, `--no-volume-id` none
+/// (a volume of version 1, as the C tool makes - crosscheck.sh), nothing
+/// a random one.
+fn volume_id_option(options: &[&str]) -> Result<Option<[u8; 16]>, String> {
+    match options {
+        [] => random_volume_id().map(Some),
+        ["--no-volume-id"] => Ok(None),
+        ["--volume-id", hex] => parse_volume_id(hex).map(Some),
+        _ => Err(format!("mkfs: not an option: {}", options.join(" "))),
+    }
+}
+
+/// 16 random bytes from the host (/dev/urandom, as getrandom).
+fn random_volume_id() -> Result<[u8; 16], String> {
+    let mut id = [0u8; 16];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut id)).map_err(|e| format!("no random bytes for a volume id: {e}"))?;
+    Ok(id)
+}
+
+/// A volume id from 32 hex digits, dashes anywhere among them allowed
+/// (as `volume_id_text` writes it).
+fn parse_volume_id(text: &str) -> Result<[u8; 16], String> {
+    let digits: String = text.chars().filter(|&c| c != '-').collect();
+    let bad = || format!("not a volume id (32 hex digits): {text}");
+    if digits.len() != 32 {
+        return Err(bad());
+    }
+    let mut id = [0u8; 16];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digits[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    if id == [0; 16] {
+        return Err(String::from("a volume id of all zeros is none"));
+    }
+    Ok(id)
+}
+
+fn mkfs(image: &str, blocks: u32, id: Option<[u8; 16]>) -> Result<ExitCode, String> {
     let file = File::create(image).map_err(|e| format!("mkfs: cannot create {image}: {e}"))?;
     let mut device = FileDevice::new(file);
 
@@ -511,8 +568,17 @@ fn mkfs(image: &str, blocks: u32) -> Result<ExitCode, String> {
         .map_err(|e| format!("mkfs: {e}"))?;
     file.set_len(u64::from(blocks) * BLOCK_SIZE as u64)
         .map_err(|e| format!("mkfs: {e}"))?;
+    // The volume's id (volid-1): version 20, in both slots - on the image
+    // opened again for reading too.
+    if let Some(id) = id {
+        let mut v = open(image)?;
+        v.set_volume_id(id).map_err(|e| format!("mkfs: the volume id: {e}"))?;
+    }
 
-    println!("mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}");
+    match id {
+        Some(id) => println!("mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}, volume id {}", volume_id_text(&id)),
+        None => println!("mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}"),
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -582,3 +648,47 @@ fn host_time() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image in the host's temporary directory, removed when dropped.
+    struct Image(String);
+
+    impl Drop for Image {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn image(name: &str) -> Image {
+        Image(std::env::temp_dir().join(format!("tfstool-volid-{}-{name}.img", std::process::id())).to_string_lossy().into_owned())
+    }
+
+    fn id_of(image: &Image) -> Option<[u8; 16]> {
+        open(&image.0).unwrap().volume_id()
+    }
+
+    #[test]
+    fn mkfs_gives_each_volume_a_random_id_of_its_own() {
+        let (a, b, c) = (image("a"), image("b"), image("c"));
+        mkfs(&a.0, 256, Some(random_volume_id().unwrap())).unwrap();
+        mkfs(&b.0, 256, volume_id_option(&[]).unwrap()).unwrap();
+        let (ida, idb) = (id_of(&a).unwrap(), id_of(&b).unwrap());
+        assert_ne!(ida, idb, "two mkfs, two ids");
+        assert_ne!(ida, [0; 16]);
+        // Given, and none.
+        mkfs(&c.0, 256, volume_id_option(&["--volume-id", "00112233-4455-6677-8899-aabbccddeeff"]).unwrap()).unwrap();
+        assert_eq!(volume_id_text(&id_of(&c).unwrap()), "00112233-4455-6677-8899-aabbccddeeff");
+        mkfs(&c.0, 256, volume_id_option(&["--no-volume-id"]).unwrap()).unwrap();
+        assert_eq!(id_of(&c), None);
+        assert_eq!(open(&c.0).unwrap().superblock().version, 1, "as the C tool makes");
+        // Wrong forms.
+        assert!(parse_volume_id("0011").is_err());
+        assert!(parse_volume_id(&"0".repeat(32)).is_err());
+        assert!(parse_volume_id(&"g".repeat(32)).is_err());
+        assert!(volume_id_option(&["--sideways"]).is_err());
+    }
+}
+

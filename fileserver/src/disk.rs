@@ -114,7 +114,15 @@ impl<D: BlockDevice> DiskStore<D> {
         // file written. A volume only mounted, or only read, is not
         // written: it keeps its version byte for byte.
         volume.set_inline_raise(true);
+        // A volume with no id (volid-1) gets one at its first change, from
+        // the source the service gives (`set_volume_id_source`); not now.
         Ok(DiskStore { volume, scrub: None, trim: None })
+    }
+
+    /// Where a volume without an id gets one, at its first change
+    /// (volid-1): on TheTaaJ, its random source. Nothing is written now.
+    pub fn set_volume_id_source(&mut self, source: fn() -> [u8; 16]) {
+        self.volume.set_volume_id_source(source);
     }
 
     /// Where the times of files written from now on come from:
@@ -259,6 +267,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
             available: free,
             name_max: taajfs::format::LONG_NAME_MAX as u32,
             flags: 0,
+            volume_id: self.volume.volume_id(),
         })
     }
 

@@ -85,6 +85,16 @@ const CACHE_BLOCKS: usize = 256;
 /// installer uses it too).
 type DiskDevice = Region;
 
+/// A new volume id (volid-1): 16 random bytes - all zeros, which gives
+/// none this time, if the kernel had none to give.
+fn new_volume_id() -> [u8; 16] {
+    let mut id = [0u8; 16];
+    if taaj::random(&mut id).is_err() {
+        id = [0; 16];
+    }
+    id
+}
+
 /// The volume on the disk, if there is one this service can use.
 fn mount(disk: Handle) -> Option<DiskStore<Cache<DiskDevice>>> {
     let disk = Disk::new(disk);
@@ -130,6 +140,9 @@ fn mount(disk: Handle) -> Option<DiskStore<Cache<DiskDevice>>> {
             // A file's time is the machine's (TaajFS version 6): the
             // real-time clock at boot, and the counter since.
             store.set_clock(taaj::realtime_ns);
+            // A volume with no id (volid-1) is given one at its first
+            // change, from the kernel's random source - not at mount.
+            store.set_volume_id_source(new_volume_id);
             // Blocks freed are told to a disk that takes discards, once
             // no tree a crash could fall back to needs them.
             if let Some((granularity, max)) = discards {

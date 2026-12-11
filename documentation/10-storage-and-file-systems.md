@@ -1,6 +1,6 @@
 # 10. Storage and file systems
 
-This chapter is about how TheTaaJ keeps data on a disk and gives it to programs as files. It starts at the bottom: a disk as a row of numbered blocks, the protocol that moves them, and the cache in front of them. Then it builds TaajFS, TheTaaJ's own file system, from first principles: two superblocks, copy-on-write, and the single write that commits a change. After that it follows the file system through its nineteen format versions, and the file service through everything it learned to do: directories, a current directory, moves, read-only access, fast writes, group commits, open files as channels, per-program namespaces, `/tmp`, `/dev`, `/proc`, `/bin`, FAT and `/mnt`, change notification, and a page cache shared between programs. It ends with the tools that check all of it.
+This chapter is about how TheTaaJ keeps data on a disk and gives it to programs as files. It starts at the bottom: a disk as a row of numbered blocks, the protocol that moves them, and the cache in front of them. Then it builds TaajFS, TheTaaJ's own file system, from first principles: two superblocks, copy-on-write, and the single write that commits a change. After that it follows the file system through its twenty format versions, and the file service through everything it learned to do: directories, a current directory, moves, read-only access, fast writes, group commits, open files as channels, per-program namespaces, `/tmp`, `/dev`, `/proc`, `/bin`, FAT and `/mnt`, change notification, and a page cache shared between programs. It ends with the tools that check all of it.
 
 Read [07-ipc-and-capabilities.md](07-ipc-and-capabilities.md) first: channels, handles, rights and memory objects are used on every page here. [08-services-and-supervision.md](08-services-and-supervision.md) explains how init starts, watches and restarts services, and [09-drivers-and-devices.md](09-drivers-and-devices.md) explains the disk drivers under the block protocol. The shell that types the commands is in [11-shell-terminal-and-tools.md](11-shell-terminal-and-tools.md), the C library's view of files (`open`, `stat`, descriptors) in [12-the-c-library.md](12-the-c-library.md), and the test machinery in [19-testing-and-workflow.md](19-testing-and-workflow.md).
 
@@ -254,7 +254,7 @@ The protocol, from the crate's header:
 
 **One store trait, several stores.** The service is generic over a trait, `Store`. Each method is one request's worth of work, and "a refused request must change nothing":
 
-`fileserver/src/lib.rs:916-929`
+`fileserver/src/lib.rs:929-942`
 
 ```rust
 /// Wherever files are kept. Each method is one request's worth of work;
@@ -279,7 +279,7 @@ Today there are five stores: `RamStore` (files in memory), `DiskStore` (a TaajFS
 
 **Never formatting.** `fs` asks the registry for `disk`, finds the volume, and mounts it. If there is no volume, it serves files from memory and says so. It never formats a disk: "a disk with something else on it is not this service's to erase" (the comment at the top of `fs.rs`). Volumes are made on the host with `tfstool`.
 
-`user/src/bin/fs.rs:110-129`
+`user/src/bin/fs.rs:120-139`
 
 ```rust
     let found = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
@@ -396,7 +396,7 @@ The layout of a volume (blocks of 4096 bytes):
 
 The superblock is plain data with explicit fields:
 
-`taajfs/src/format.rs:567-585`
+`taajfs/src/format.rs:575-596`
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,14 +417,17 @@ pub struct Superblock {
     /// (SUPER8_SIZE). 0 below version 8.
     pub root_check: u32,
     pub map_check: u32,
+    /// Version 20 (volid-1): the volume's id, if its features say it has
+    /// one; all zeros if not.
+    pub volume_id: [u8; VOLUME_ID_SIZE],
 }
 ```
 
-`#[derive(...)]` asks the compiler to write standard code for the type: `Debug` for printing, `Clone, Copy` so it can be copied like a number, `PartialEq, Eq` so two superblocks can be compared with `==`. The on-disk bytes are 36 (version 8 adds 36 more, still inside one 512-byte sector). Every field is read and written at an explicit offset, little-endian, rather than trusting a compiler's struct layout as the original C version did; "the layout is written down rather than implied" (entry 015). The magic number is `0x5346_414A`, which reads `JAFS` as bytes on disk.
+`#[derive(...)]` asks the compiler to write standard code for the type: `Debug` for printing, `Clone, Copy` so it can be copied like a number, `PartialEq, Eq` so two superblocks can be compared with `==`. The on-disk bytes are 36 (version 8 adds 36 more, and version 20 a volume id and its check, 20 more: 92, still inside one 512-byte sector). Every field is read and written at an explicit offset, little-endian, rather than trusting a compiler's struct layout as the original C version did; "the layout is written down rather than implied" (entry 015). The magic number is `0x5346_414A`, which reads `JAFS` as bytes on disk.
 
 **Mounting: choose the newest valid slot.** The checksum covers every other field. A superblock torn by a power cut fails it, and the other slot, the previous state, is used:
 
-`taajfs/src/volume.rs:968-994`
+`taajfs/src/volume.rs:974-1000`
 
 ```rust
         for slot in [SUPER_A, SUPER_B] {
@@ -462,7 +465,7 @@ pub struct Superblock {
 
 **Committing.** Every change ends with a call to `commit` with the first block of a new root directory. `commit_as` writes it with `commit_now`, then tells the device which blocks became free (TRIM, section 10.36):
 
-`taajfs/src/volume.rs:2737-2844`
+`taajfs/src/volume.rs:2802-2909`
 
 ```rust
     fn commit_now(&mut self, new_root: Ptr, version: u32) -> Result<()> {
@@ -587,7 +590,7 @@ The test disk is a vector of blocks in memory with a write counter. When it reac
 
 The test tries every cut point:
 
-`taajfs/src/volume.rs:6991-7023`
+`taajfs/src/volume.rs:7057-7089`
 
 ```rust
         for writes_allowed in 0.. {
@@ -726,7 +729,7 @@ pub const VERSION_DIRECTORIES: u32 = 2;
 
 The fix commits the current tree, unchanged, **twice** as the new version, once into each slot, before the new kind of thing is written (changes still held are committed first, by a commit of their own, `commit_held_first`):
 
-`taajfs/src/volume.rs:3206-3229`
+`taajfs/src/volume.rs:3271-3294`
 
 ```rust
     fn raise_version(&mut self, version: u32) -> Result<()> {
@@ -759,7 +762,7 @@ Cut the power at each point (entry 026's table):
 
 **Version 4: change stamps (entry 078).** `make` decides what to rebuild by asking which file changed last. TheTaaJ had no clock that survives a power cut, so a stamp is the **generation of the commit** the inode goes into:
 
-`taajfs/src/volume.rs:3194-3197`
+`taajfs/src/volume.rs:3259-3262`
 
 ```rust
     /// The stamp the next commit gives what it changes: its generation.
@@ -772,7 +775,7 @@ Generations only grow, so a file written later has a higher stamp, across reboot
 
 **Version 6: file times (entry 101).** A stamp orders changes but is not a time of day. A timed inode adds the time of the change in **nanoseconds since 1970** (32-byte header, 1016 slots). Two clocks write to the same disk: the host's `tfstool` with the host's clock, and TheTaaJ with one that starts from the real-time clock's whole seconds. So the volume never stores a time that goes backwards:
 
-`taajfs/src/volume.rs:3156-3161`
+`taajfs/src/volume.rs:3221-3226`
 
 ```rust
     fn time_now(&mut self) -> u64 {
@@ -843,7 +846,7 @@ The analogy weakens because paper drawings cannot point; disk blocks can, which 
 
 **What a directory is.** A directory entry already had a `kind` field. Entry 026 gave it a second value:
 
-`taajfs/src/format.rs:218-222`
+`taajfs/src/format.rs:226-230`
 
 ```rust
 pub const TYPE_FILE: u32 = 1;
@@ -876,7 +879,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
 
 **Walking down** returns the first block of every directory on the way, not just the last, because a change needs all of them:
 
-`taajfs/src/volume.rs:3663-3674`
+`taajfs/src/volume.rs:3729-3740`
 
 ```rust
     fn descend_from(&mut self, root: Ptr, dirs: &[&str]) -> Result<Vec<Ptr>> {
@@ -897,7 +900,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
 
 **Path copying.** The bottom directory gets a new copy with one entry changed, then each parent gets a new copy pointing at its child's new first block, up to a new root:
 
-`taajfs/src/volume.rs:3850-3886`
+`taajfs/src/volume.rs:3916-3952`
 
 ```rust
     fn rewrite_path_from(&mut self, root: Ptr, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
@@ -984,7 +987,7 @@ That is exactly the danger, which is why the binder's version sticker (section 1
 
 A directory block has a 16-byte header and 102 slots of 40 bytes. A slot holds 28 bytes of name (NUL-terminated, so 27 usable), then the inode, size and type. Version 5 (entry 094) lets a name of 28 to 64 bytes continue in the **next slot of the same block**:
 
-`taajfs/src/format.rs:859-867`
+`taajfs/src/format.rs:896-904`
 
 ```rust
 /// One name in a directory. On disk, a slot of 40 bytes: 28 bytes of
@@ -1059,7 +1062,7 @@ Entry 190's benchmark measured what to bring down: mounting read about 2,100 blo
 - what only the new tree reaches becomes used;
 - the map's own new blocks are used, the ones they replace free. A new block for one chunk can change another chunk, so this repeats until nothing more changes.
 
-`taajfs/src/volume.rs:934-942`
+`taajfs/src/volume.rs:940-948`
 
 ```rust
     pub fn mount(device: D) -> Result<Volume<D>> {
@@ -1152,7 +1155,7 @@ The analogy breaks for "wrong parcel": a CRC catches accidents, not someone forg
 
 **Pointers carry checks.** At version 8 a pointer is 12 bytes: the block number (u64) and the CRC32 of the block. Every read through a pointer is verified:
 
-`taajfs/src/volume.rs:1063-1086`
+`taajfs/src/volume.rs:1071-1094`
 
 ```rust
     /// A block read through a pointer: checked against the CRC32 the
@@ -1254,7 +1257,7 @@ Entry 321 added an **inode table**: a hidden directory in the root, whose entrie
 - A write through any name is redirected to the table's entry, in the one place where paths are rewritten (`rewrite_path_from`), so every name sees it.
 - Removing a name lowers the count; at the last, the table's entry goes, and its blocks are freed at the commit.
 
-`taajfs/src/volume.rs:3788-3801`
+`taajfs/src/volume.rs:3854-3867`
 
 ```rust
     pub fn link(&mut self, from: &str, to: &str) -> Result<()> {
@@ -1325,7 +1328,7 @@ It stops short because a bank can see your face. A channel request carries no id
 
 The kernel knows nothing about files, so it cannot tell a "read" message from a "remove" message. Entry 022 weighed three options: the client says "I am read-only" (useless; a cheat leaves it out), the service keeps a table of clients (channels are anonymous on purpose), or **a different channel for each kind of access**. The third was chosen. `fs` listens on two request channels; requests on the second may only read.
 
-The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1413-1439`, shown in full:
+The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1426-1452`, shown in full:
 
 ```rust
 pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &Request, out: &mut [u8], hidden: Option<(&str, usize)>) -> Result<usize, Status> {
@@ -1531,7 +1534,7 @@ The analogy misses what makes a two-directory move hard: both catalogue cards mu
 
 **Rename in one commit.** A move between two directories changes two paths of the tree. Entry 029 rejected a clever "find the fork and patch both branches" in favour of two plain steps on an **uncommitted** tree: remove the entry from the old directory (producing a new root, written but not committed), then add it to the new directory *starting from that root*, then commit once. This is the end of `Volume::rename`:
 
-`taajfs/src/volume.rs:6022-6030`
+`taajfs/src/volume.rs:6088-6096`
 
 ```rust
                 // (What it replaces is taken out first here too: put
@@ -1549,7 +1552,7 @@ Why it is safe: the intermediate tree, where the file is in neither place, reall
 
 **What a move refuses**, checked before anything is written:
 
-`taajfs/src/volume.rs:5979-5989`
+`taajfs/src/volume.rs:6045-6055`
 
 ```rust
         if entry.kind == TYPE_DIR {
@@ -1665,7 +1668,7 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
 
 The service checks everything before touching the store, inside a closure called at once so that `?` can be used for every early refusal:
 
-`fileserver/src/lib.rs:1241-1254`
+`fileserver/src/lib.rs:1254-1267`
 
 ```rust
     let written = (|| {
@@ -1791,7 +1794,7 @@ The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds t
 
 Inside TaajFS, `hold` makes `commit` record the new root as **pending** instead of writing a superblock; the next change builds on the pending tree, and `commit_held` publishes the last one:
 
-`taajfs/src/volume.rs:2064-2080`
+`taajfs/src/volume.rs:2072-2088`
 
 ```rust
     fn commit(&mut self, new_root: Ptr) -> Result<()> {
@@ -2490,7 +2493,7 @@ The analogy stops at repair: an auditor reports, while `fsck --repair` also fixe
 
 **`tfstool`** (`tools/tfstool-rs`) is the host's tool for images: `mkfs`, `dump`, `fsck`, `ls`, `mkdir`, `put`, `get`, `rm`, `mv`, `link`, `touch`, `write`, `snapshot`, `copies`, `grow`, `shrink`, `trim`, `quota`, `compress`, `gpt`, `bios`. It uses the same `taajfs` crate as the file service, so "a format read and written by the same code on both sides cannot drift" (`taajfs/src/lib.rs`). Its command line is a `match` on **slice patterns**: each arm matches the exact shape of the arguments:
 
-`tools/tfstool-rs/src/main.rs:124-129`
+`tools/tfstool-rs/src/main.rs:144-149`
 
 ```rust
         ["fsck", image, flags @ ..] if flags.iter().all(|f| matches!(*f, "--repair" | "--upgrade")) => {
@@ -2613,7 +2616,7 @@ Entry 358 (`attrs-1`) added version 10:
 
 Setting one is one commit, like any change. The volume writes a new attribute block, a new copy of the inode, and the path above it. The file's stamp stays the same, so `make` does not rebuild because a tag was added.
 
-`taajfs/src/volume.rs:4410-4429`
+`taajfs/src/volume.rs:4476-4495`
 
 ```rust
     pub fn set_attribute(&mut self, path: &str, attribute: Attribute) -> Result<()> {
@@ -2702,7 +2705,7 @@ Entry NNN (`query-1`) added version 11:
 
 A query is parsed, then **planned**: which records of which indexes hold every file it can find. A term on an indexed attribute gives a range of keys; `&&` takes the files both sides find, or one side's if only it has an index; `||` needs both sides to have one. A query with no such term - only `name == "x"`, or `!(rating > 3)` - is refused, not answered by walking. Then each file the plan names is checked against the whole query.
 
-`taajfs/src/volume.rs:4803-4818`
+`taajfs/src/volume.rs:4869-4884`
 
 ```rust
     fn run_plan(&mut self, indexes: &mut Indexes, plan: &Plan) -> Result<BTreeSet<u32>> {
@@ -2841,7 +2844,7 @@ Entry NNN (`index-tree-1`) added version 12:
 - **Version 11's lists still read.** A list on a volume raised to version 12 is written as a tree the next time it changes, and making an index makes every index again, as trees. `tfstool mkindex` and `index make` raise a volume to 12.
 - **The check** reads a tree whole and checks it as a tree: each node reached once, every leaf at the same depth, each record within its parent's bounds, the count right, the free list free, and no node lost.
 
-`taajfs/src/volume.rs:4849-4865`
+`taajfs/src/volume.rs:4915-4931`
 
 ```rust
     fn write_tree(&mut self, name: &str, tree: &mut Tree, inode: Option<&Inode>) -> Result<DirEntry> {
@@ -3031,7 +3034,7 @@ Entry NNN (`snap-1`) added version 15.
 - **Rolling back** makes the live root the snapshot's root with the snapshots' directory put back. The inode table and the indexes are inside the root, so they go back too, and every snapshot stays.
 - **The check** walks each snapshot after the live tree. Damage in one is reported as one problem, and repair deletes that snapshot, which it cannot mend.
 
-`taajfs/src/volume.rs:1650-1666`
+`taajfs/src/volume.rs:1658-1674`
 
 ```rust
     fn tree_changes(&mut self, old_root: Ptr, new_root: Ptr) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
@@ -3091,7 +3094,7 @@ Entry NNN (`copies-1`) added version 16.
 - **Turning copies on** writes every metadata block again with its copy, in the commit that raises the version. On a volume of 16, every one has a copy.
 - **The check is the scrub.** It reads each copy too, and says which of a pair is bad. Repair writes it again from the other, in place: the same bytes the pointer's check already names.
 
-`taajfs/src/volume.rs:1071-1086`
+`taajfs/src/volume.rs:1079-1094`
 
 ```rust
     fn read_checked(&mut self, (number, check): Ptr) -> Result<Block> {
@@ -3169,7 +3172,7 @@ Entry NNN (`names255-1`) added version 17.
 - **`Volume::resize`** changes the block count in one commit, the tree unchanged. Growing needs the device to have the blocks. Shrinking needs every block past the new end free; otherwise it fails with how many are in use, changing nothing. Copies are placed by the volume's size (`copy_of`), so a volume with them has them dropped, resized, and made again at their new places.
 - **Growing while mounted** (entry NNN, `fstools-1`): the file protocol's RESIZE (104) and the program `growfs` make the volume as big as its disk or partition, or a number of blocks given, while programs use it. Never smaller: shrinking is `tfstool shrink`'s, on a volume nothing has mounted. A volume with copies has them dropped and made again, as `Volume::resize` does offline; the service refuses while a scrub or a trim runs, whose places would move.
 
-`taajfs/src/format.rs:943-953`
+`taajfs/src/format.rs:980-990`
 
 ```rust
     /// How many version-8 slots it takes: 1 for a name shorter than 40
@@ -3229,7 +3232,7 @@ Entry NNN (`trim-1`) added version 18.
 - **Checked.** `fsck` counts each owner's files as it walks and compares the count with the file. Repair counts again and keeps the limits.
 - **Compressed clusters.** A file with the attribute `taaj:compress` has its data written 8 blocks (32 KiB) at a time through an LZ4 encoder written for TaajFS (`taajfs/src/lz4.rs`). A cluster that compresses into fewer blocks keeps its stream in its first slots and a **marker** in each slot after: a pointer to no block whose check says how many blocks the stream takes. A hole is `(0, 0)`, so a marker cannot be mistaken for one. A cluster that saves nothing is written plain. `fsck` checks each cluster's shape and decompresses its stream.
 
-`taajfs/src/format.rs:1803-1808`
+`taajfs/src/format.rs:1840-1845`
 
 ```rust
 impl Quota {
@@ -3281,7 +3284,7 @@ Entry NNN (`df-1`, K227) added the file protocol's request 35, **SPACE** (99 sin
 
 The service adds the read-only flag when the channel the request came on can only look:
 
-`fileserver/src/lib.rs:1582-1587`
+`fileserver/src/lib.rs:1595-1600`
 
 ```rust
         protocol::SPACE => {
@@ -3336,7 +3339,7 @@ Entry NNN (`inline-1`) added version 19.
 - **Everything else follows the inode:** a snapshot keeps the old inode and so the old bytes; a copy of the inode holds them; the scrub mends them with it. A quota counts an inline file as its inode alone. A small file is kept inline rather than compressed. The free map, TRIM and `check` see no data block.
 - **`check`** finds an inline file whose size is more than the inode can hold, and repair cuts it to the bytes the inode has.
 
-`taajfs/src/format.rs:391-398`
+`taajfs/src/format.rs:399-406`
 
 ```rust
 /// The most bytes a file keeps in its inode (version 19, inline-1): the
@@ -3368,6 +3371,53 @@ After a boot test has written small files, its disk is version 19 and `tfstool d
 
 ---
 
+## 10.39 Version 20: a volume id
+
+### The idea
+
+A disk has an identity of its own: an MBR's signature, a GPT's GUID. Those describe the disk, not what is on it. A volume copied to another disk, or a partition moved, would lose its identity, and two images made from one keep the same. A **volume id** is 16 random bytes kept in the volume itself, as ext4's UUID is.
+
+### An analogy
+
+A serial number engraved on a book rather than written on the shelf it stands on: move the book, and the number goes with it.
+
+### How TheTaaJ does it
+
+Entry NNN (`volid-1`) added version 20.
+- **Where:** in the superblock, right after version 8's extension: 16 bytes at byte 72, then a CRC32 of the 88 bytes before it at byte 88. Feature bit 16 says it is there. A slot whose id is not what was written is not trusted, as any damaged superblock.
+- **Made:** `tfstool mkfs` gives a new volume a random id. `--volume-id` sets one, and `--no-volume-id` gives none, for a version-1 image the C tool can read. The file service gives a volume without an id one at its first change, from the kernel's random source. A volume only mounted or only read keeps its version.
+- **Kept:** every commit carries it over, so it survives a resize, copies, snapshots, a roll back and repair. `tfstool clone-id` gives a copied image a new one, so two copies can be told apart.
+- **Said:** by `tfstool dump`, by the file protocol's SPACE after its first 36 bytes, and by `statvfs`'s `f_fsid`.
+
+`taajfs/src/format.rs:602-607`
+
+```rust
+/// Where a version-20 superblock keeps its volume id (FEATURE_VOLUME_ID):
+/// right after version 8's extension, at byte 72, 16 bytes; then a CRC32
+/// of the 88 bytes before it, at 88. 92 bytes in all, inside one sector.
+pub const VOLUME_ID_AT: usize = SUPER8_SIZE;
+pub const VOLUME_ID_SIZE: usize = 16;
+pub const SUPER20_SIZE: usize = VOLUME_ID_AT + VOLUME_ID_SIZE + 4;
+```
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where | After version 8's extension, with a check of its own | In a file of the tree: a loader would have to walk the tree to find it |
+| A copy told apart | `tfstool clone-id` | A new id at every mount: a volume's id would not be its own for life |
+| Said to programs | SPACE's answer, 16 bytes more | A new request: SPACE already says what a volume is |
+
+### See it work
+
+`tfstool mkfs a.img 1024` twice gives two ids, which `tfstool dump` shows; `tfstool clone-id copy.img` gives a copy its own. `cargo test` in `taajfs/` keeps one id through a resize, copies, a snapshot and a roll back, and a repair, and cuts the power at every write while a volume is given one.
+
+### Read more
+
+- Entry NNN, volid-1: a volume id, version 20 ([the journal's list](../docs/journal/README.md))
+
+---
+
 ## Summary
 
 - A disk is numbered sectors; TaajFS uses 4 KiB blocks through the `BlockDevice` trait, so the same code runs on a real disk, an image file and a disk in memory.
@@ -3376,7 +3426,7 @@ After a boot test has written small files, its disk is version 19 and `tfstool d
 - The file system is a program, `fs`, not part of the kernel. Each request carries its own reply channel. `fs` never formats a disk, and init restarts it; open files and watches survive the restart.
 - TaajFS is copy-on-write: a committed block is never written; a change writes new blocks, then one superblock into the slot that is not live, with a higher generation. A torn superblock fails its checksum and the other slot wins.
 - Crash safety is tested by cutting the power at every write of every operation, on a plain disk and on one whose cache reorders writes.
-- Nineteen format versions, each raised in both superblock slots before the first new thing is written, so old readers refuse rather than corrupt: directories, big files, stamps, long names, times, free map and hashed directories, checksums and metadata and symbolic links, hard links, attributes, indexes, index trees, names trees, indexes of a file's own fields, snapshots, copies of metadata, longer names and bigger volumes, quotas and compression, and small files in their inodes.
+- Twenty format versions, each raised in both superblock slots before the first new thing is written, so old readers refuse rather than corrupt: directories, big files, stamps, long names, times, free map and hashed directories, checksums and metadata and symbolic links, hard links, attributes, indexes, index trees, names trees, indexes of a file's own fields, snapshots, copies of metadata, longer names and bigger volumes, quotas and compression, small files in their inodes, and a volume id.
 - Freed blocks are told to the device (TRIM) one commit later, once no slot's tree needs them.
 - Attributes can be indexed, and a query on a directory is answered from the indexes, never by walking the tree. An index is a B+tree, so a change writes a few of its blocks; the names map is one too, kept a directory at a time, so renaming a directory changes two records. A file's own name, size and time can be indexed too.
 - A live query stays open and is told, after each commit, which files started or stopped matching.

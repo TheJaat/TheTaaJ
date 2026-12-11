@@ -8,8 +8,9 @@
 //!
 //! TaajFS has no fixed table of files: an inode takes a block like
 //! anything else. So f_files and f_ffree say the blocks, as btrfs does:
-//! as many files as there are blocks for. f_fsid is 0: TheTaaJ has no
-//! device numbers a program could give.
+//! as many files as there are blocks for. f_fsid is the volume's id's
+//! first eight bytes (volid-1), or 0 for a volume without one: TheTaaJ
+//! has no device numbers a program could give.
 
 use core::ffi::{c_char, c_int, c_ulong};
 
@@ -55,7 +56,7 @@ fn from_space(space: &Space) -> Statvfs {
         f_files: space.blocks,
         f_ffree: space.free,
         f_favail: space.available,
-        f_fsid: 0,
+        f_fsid: space.volume_id.map_or(0, |id| c_ulong::from_le_bytes(id[..8].try_into().unwrap_or([0; 8]))),
         f_flag: ST_NOSUID | if space.flags & SPACE_READ_ONLY != 0 { ST_RDONLY } else { 0 },
         f_namemax: c_ulong::from(space.name_max),
     }
