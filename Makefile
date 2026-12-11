@@ -7,7 +7,7 @@ KERNEL_DIR = kernel
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 riscv64-disk riscv64-disk-test riscv64-pci-test run-riscv64 run-riscv64-screen
+        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 riscv64-disk riscv64-disk-test riscv64-pci-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -2296,6 +2296,31 @@ ifeq ($(HAVE_RV64),yes)
 	$(KERNEL64_DIR)/scripts/riscv64-test.sh $(KERNEL_RV64_IMAGE) $(LLVM_OBJCOPY)
 else
 	@echo "qemu-system-riscv64 not found: the RISC-V kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
+endif
+
+# LoongArch64 (K170): the fourth CPU's first step - exceptions, its own
+# page tables and TLB refill, the constant timer, threads, on one CPU;
+# no programs yet. Asked for by name only (kernel-loongarch64,
+# loongarch64-test): not on `make`'s default path nor test64's until the
+# port has come further. The target is added to the pinned toolchain
+# here, not in rust-toolchain.toml, so that no other build fetches it.
+# QEMU's `-kernel` takes the ELF file itself (hw/loongarch/boot.c), so
+# there is no flat image.
+KERNEL_LA64_TARGET = loongarch64-unknown-none-softfloat
+KERNEL_LA64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_LA64_TARGET)/release/kernel64
+HAVE_LA64          := $(shell command -v qemu-system-loongarch64 >/dev/null && echo yes)
+
+kernel-loongarch64:
+	@cd $(KERNEL64_DIR) && rustup target list --installed | grep -qx $(KERNEL_LA64_TARGET) \
+	    || rustup target add $(KERNEL_LA64_TARGET)
+	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_LA64_TARGET)
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_LA64_ELF)
+
+loongarch64-test: kernel-loongarch64
+ifeq ($(HAVE_LA64),yes)
+	$(KERNEL64_DIR)/scripts/loongarch64-test.sh $(KERNEL_LA64_ELF) $(BUILD_DIR)/loongarch64
+else
+	@echo "qemu-system-loongarch64 not found: the LoongArch kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
 endif
 
 # RISC-V's disk (K169, rv-disk-1): AArch64's test disk made for the
