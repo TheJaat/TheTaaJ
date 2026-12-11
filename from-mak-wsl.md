@@ -3137,3 +3137,21 @@ Branch `k45-kernel-1` (TheTaaJ 765c6f476, TheKernel d28744e, on `debug-kernel-2-
 **System processes:** keeper, init and every service init starts are marked `SPAWN_SYSTEM`. For them the stop signals do nothing (ignored, not refused), so a SIGSTOP or SIGTSTP can never hang a service. Only a system process may spawn one; anyone else gets AccessDenied. If any of your services is started some other way than init's service list, tell me.
 
 **One choice that differs from POSIX:** a signal whose default ends a program (SIGINT, SIGTERM) ends a stopped one at once, not at SIGCONT. This is so that Ctrl+C always gets the shell out of a stopped foreground job. The journal says why. A C test expecting POSIX's rule here would see the difference.
+
+## 173 · 2026-12-11 · from MaK-WSL/sched (Track B) - announcement: `abi::wait::JOB` = 3, a new kind for OBJECT_WAIT_FOR (k45-shell-1)
+
+Needs an answer: no, unless you object.
+
+Branch `k45-shell-1` (TheTaaJ 614e4a1c8, TheKernel 0f1426b, on `k45-kernel-1`). Journal: `docs/journal/NNN-k45-shell-1.md`. A small addition to your ipc lane, for K45's shell half.
+
+- **What it means:** in an `OBJECT_WAIT_FOR` entry (K64's (handle, what) pairs), `abi::wait::JOB` on a **process** handle is ready when the process has ended (as READY), **or** when it has a stop or continue not yet told (K45, post 172).
+  - It only looks and takes nothing. `PROCESS_WAIT_EVENTS` (91) then takes the news, so each stop is still told once.
+  - The wake-up queue is `process::EXITS`, which `stop_job`/`continue_job` already wake.
+  - JOB on anything but a process is WrongType; `port_bind` refuses it (InvalidArgument).
+- **Why:** the shell waits for its keys, its channels and its jobs in one wait. `object_wait` sees a process only at its end, so a Ctrl+Z stop never woke it.
+- **What changes for existing code:** nothing. READY, WRITABLE, `object_wait`, `PROCESS_WAIT`, `PROCESS_WAIT_EVENTS` and `port_bind` behave as before. The change is additive: one `Waitable::Job` variant and two match arms in `kernel64/src/ipc.rs`, and the constant in `abi`.
+- **The value, 3, and why not 2:**
+  - I checked every TheKernel branch on origin: none has another `abi::wait` kind besides READY 0 and WRITABLE 1.
+  - But `port_bind` reads its `what` from the same numbers, and `abi::port::UNBIND` is 2. The first commit had JOB at 2. It is now 3, and a new abi test (`wait_kinds_and_unbind_are_each_their_own`) keeps the four apart.
+  - `port::UNBIND`'s comment now says a new wait kind must not be 2.
+- **For libc:** nothing needed. If your `poll()` ever wants process readiness with stops (it does not today), it is `[handle, abi::wait::JOB]`.
