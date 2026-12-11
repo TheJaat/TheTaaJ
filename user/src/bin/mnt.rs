@@ -316,7 +316,10 @@ fn open(name: &str, handle: Handle, at: &str, stick: bool, look_only: bool) -> O
         return match Ext4Store::mount(device) {
             Ok(store) => {
                 println!("[mnt] ready: {name}'s ext4 at sectors {start} to {last}, {} of {} KiB free, at {at}, read only", store.free_bytes() / 1024, store.total_bytes() / 1024);
-                if !store.clean() {
+                if let Some(transactions) = store.replayed() {
+                    let s = if transactions == 1 { "" } else { "s" };
+                    println!("[mnt] {name}'s ext4 volume was not unmounted cleanly: its journal ({transactions} transaction{s}) replayed in memory, read only");
+                } else if !store.clean() {
                     println!("[mnt] {name}'s ext4 volume was not unmounted cleanly (its journal needs nothing replayed): what it holds may be partly written");
                 }
                 if store.has_errors() {
