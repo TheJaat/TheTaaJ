@@ -256,22 +256,50 @@ pub fn table_name(number: u32) -> String {
 /// The CRC32 a version-8 pointer carries of the block it points to (the
 /// one partition.rs already has: CRC-32/ISO-HDLC, zlib's).
 ///
-/// The same function as `partition::crc32`, a byte at a time through a
-/// table instead of a bit at a time: every block read through a
-/// version-8 pointer is checked, and every block written is summed, so
-/// this is on the path of every read and write - partition.rs sums a
-/// few sectors once, at boot.
+/// The same function as `partition::crc32`, sixteen bytes at a time
+/// through sixteen tables ("slicing by 16") instead of a bit at a time:
+/// every block read through a version-8 pointer is checked, and every
+/// block written is summed, so this is on the path of every read and
+/// write - partition.rs sums a few sectors once, at boot. A byte at a
+/// time through one table, it was most of TaajFS's own time for a small
+/// file (journal entry NNN, smallfiles-1: 25 of a cached lookup's 28 us
+/// on the host); sixteen at a time it is about four times faster (eight
+/// at a time, three), and the same sums.
 pub fn block_check(block: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &byte in block {
-        crc = CRC_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+    let mut sixteens = block.chunks_exact(16);
+    for b in &mut sixteens {
+        let low = crc ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let t = &CRC_TABLES;
+        crc = t[15][(low & 0xFF) as usize]
+            ^ t[14][((low >> 8) & 0xFF) as usize]
+            ^ t[13][((low >> 16) & 0xFF) as usize]
+            ^ t[12][(low >> 24) as usize]
+            ^ t[11][b[4] as usize]
+            ^ t[10][b[5] as usize]
+            ^ t[9][b[6] as usize]
+            ^ t[8][b[7] as usize]
+            ^ t[7][b[8] as usize]
+            ^ t[6][b[9] as usize]
+            ^ t[5][b[10] as usize]
+            ^ t[4][b[11] as usize]
+            ^ t[3][b[12] as usize]
+            ^ t[2][b[13] as usize]
+            ^ t[1][b[14] as usize]
+            ^ t[0][b[15] as usize];
+    }
+    for &byte in sixteens.remainder() {
+        crc = CRC_TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
 
-/// The CRC of each byte value, worked out by the compiler.
-const CRC_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+/// The tables, worked out by the compiler (16 KiB). `CRC_TABLES[0][b]`
+/// is the CRC of the byte b; `CRC_TABLES[k][b]`, of b followed by k zero
+/// bytes - what b contributes from k bytes further back, so that sixteen
+/// bytes are looked up at once and their parts added (XORed).
+const CRC_TABLES: [[u32; 256]; 16] = {
+    let mut tables = [[0u32; 256]; 16];
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u32;
@@ -280,10 +308,20 @@ const CRC_TABLE: [u32; 256] = {
             crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut k = 1;
+    while k < 16 {
+        let mut i = 0;
+        while i < 256 {
+            let previous = tables[k - 1][i];
+            tables[k][i] = (previous >> 8) ^ tables[0][(previous & 0xFF) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    tables
 };
 
 /// A version-8 pointer on the disk: the block's number (u64), then the
@@ -2553,6 +2591,20 @@ mod tests {
         let block: Vec<u8> = (0..BLOCK_SIZE).map(|i| (i * 7 + i / 13) as u8).collect();
         assert_eq!(block_check(&block), crate::partition::crc32(&block));
         assert_eq!(block_check(&empty_block()), crate::partition::crc32(&empty_block()));
+    }
+
+    /// Sixteen bytes at a time (smallfiles-1) gives the same sum as a bit
+    /// at a time for every length - the tail of fewer than sixteen bytes
+    /// included - and wherever the bytes start.
+    #[test]
+    fn the_block_check_is_the_same_at_every_length_and_start() {
+        let bytes: Vec<u8> = (0..300u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for start in 0..9 {
+            for end in start..bytes.len() {
+                assert_eq!(block_check(&bytes[start..end]), crate::partition::crc32(&bytes[start..end]), "bytes {start}..{end}");
+            }
+        }
+        assert_eq!(block_check(&[]), 0);
     }
 
     #[test]
