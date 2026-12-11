@@ -299,9 +299,10 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         disk.sectors_per_command() / 2,
         disk.depth().min(DEPTH_MAX),
         disk.queues(),
-        match (info.msix, info.msi) {
-            (true, _) => "MSI-X interrupts",
-            (_, true) => "MSI interrupts",
+        match (info.msix, info.msi, interrupt.is_some()) {
+            (true, ..) => "MSI-X interrupts",
+            (_, true, _) => "MSI interrupts",
+            (.., true) => "its pin's interrupts (wired)",
             _ => "polled",
         }
     );
@@ -333,8 +334,14 @@ fn main() -> i64 {
         println!("[nvme] no usable device description");
         return 2;
     };
-    // An NVMe controller: its registers in BAR 0, MSI-X if it has it, else MSI, else none.
-    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSIX, abi::device::MSI], "nvme") {
+    // An NVMe controller: its registers in BAR 0, MSI-X if it has it,
+    // else MSI, else its pin (K14: where init told the kernel the
+    // firmware's `_PRT` says it arrives), else none. A pin is level and
+    // may be shared: the controller holds it up while a completion
+    // queue has entries past its head, and the doorbell this driver
+    // rings for what it took lets it down; a wake that was another
+    // device's finds no new entry and costs one look.
+    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSIX, abi::device::MSI, abi::device::WIRED], "nvme") {
         Ok(claimed) => claimed,
         Err(error) => {
             println!("[nvme] the controller's registers or interrupt: {error:?}");

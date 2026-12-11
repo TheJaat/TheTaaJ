@@ -133,7 +133,13 @@ impl Transport {
     /// be noticed.
     fn interrupt_seen(self) {
         match self {
-            Transport::Ports(_) => {}
+            // A legacy device's pin (K14: WIRED, when it has no MSI-X)
+            // stays up until ISR is read; reading it lets the pin down.
+            // With MSI-X it reads 0 and changes nothing.
+            Transport::Ports(ports) => {
+                // SAFETY: the device's ISR port, inside the ports given.
+                let _ = unsafe { taaj::port::in8(ports + legacy::ISR) };
+            }
             Transport::Notify(_) => {}
             // SAFETY: the two interrupt registers.
             Transport::Memory(registers) => unsafe {
@@ -566,7 +572,7 @@ fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Opt
         if disk.cache { ", a write cache (flushed on commit)" } else { "" },
         disk.queue.size(),
         disk.depth,
-        if interrupt.is_some() { "MSI-X interrupts" } else { "polled" }
+        match (info.msix, interrupt.is_some()) { (true, _) => "MSI-X interrupts", (_, true) => "its pin's interrupts (wired)", _ => "polled" }
     );
     Ok(disk)
 }
@@ -712,7 +718,10 @@ fn main() -> i64 {
             }
         }
     } else if let Some(mut info) = PciDeviceInfo::from_bytes(described) {
-        match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSIX], "blk") {
+        // MSI-X, else its pin (K14: a legacy device's INTx, let down by
+        // reading ISR - `interrupt_seen`), else polled. Not for a modern
+        // one yet: its ISR is a structure of its own, not mapped here.
+        match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSIX, abi::device::WIRED], "blk") {
             Ok((ports, interrupt)) => start_on_pci(&info, ports, dma, interrupt),
             Err(error) => {
                 println!("[blk] the device's ports or interrupt: {error:?}");

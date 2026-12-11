@@ -1283,6 +1283,18 @@ kill64-test: iso64 cprogs64 tfstool-rs
 
 # poweroff and reboot: a PC and a q35 (ACPI), and a PC without ACPI
 # (scripts/power-test.sh).
+# K14's swizzle (k14-prt-3): a q35 with an e1000 and the system disk
+# behind a PCI bridge, neither with MSI - their pins followed up through
+# the bridge to the q35's _PRT (scripts/prt-test.sh).
+PRT64_LOG = $(BUILD_DIR)/prt64.log
+prt64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(PRT64_LOG).disk)
+	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/prt-test.sh $(ISO64_IMG) $(PRT64_LOG).disk $(PRT64_LOG)
+	@echo "prt64-test passed"
+
 POWER64_LOG = $(BUILD_DIR)/power64.log
 power64-test: iso64 cprogs64 tfstool-rs
 ifneq ($(HAVE_CLANG),yes)
@@ -3694,6 +3706,7 @@ TEST64_PARTS = \
 	speech64-test \
 	kill64-test \
 	power64-test \
+	prt64-test \
 	log64-test \
 	aarch64-log-test \
 	top64-test \

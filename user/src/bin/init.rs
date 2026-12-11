@@ -147,6 +147,11 @@ struct Held<'a> {
     info: PciDeviceInfo,
     device: Handle,
     pin: u8,
+    /// Where the pin arrives on a root bus, through the bridges above
+    /// the device (K14's swizzle, worked out by the kernel when power
+    /// is asked): (bus, slot, pin, bridges). Power's `_PRT` routes are
+    /// for root buses only.
+    root: Option<(u8, u8, u8, u8)>,
 }
 
 enum HeldDriver<'a> {
@@ -186,8 +191,11 @@ impl<'a> Routes<'a> {
     fn ask(&mut self, power: Option<Handle>) -> alloc::vec::Vec<Held<'a>> {
         let mut unasked = alloc::vec::Vec::new();
         let mut asked = alloc::collections::VecDeque::new();
-        for held in self.held.drain(..) {
-            let question = [abi::power::ROUTE, held.info.bus, held.info.device, held.pin - 1];
+        for mut held in self.held.drain(..) {
+            // Behind a bridge, the pin it becomes on the root bus.
+            held.root = taaj::device::pin_at_root(held.device, held.pin);
+            let (bus, slot, pin, _) = held.root.unwrap_or((held.info.bus, held.info.device, held.pin, 0));
+            let question = [abi::power::ROUTE, bus, slot, pin - 1];
             match power.map(|power| taaj::send(power, &question, &[])) {
                 Some(Ok(())) => asked.push_back(held),
                 _ => unasked.push(held),
@@ -254,7 +262,16 @@ fn tell_route(held: &Held, route: Result<u64, &str>) {
     let (driver, pin) = (held.name(), (b'A' + held.pin - 1) as char);
     match route {
         Ok(route) => match taaj::device::route(held.device, route) {
-            Ok(()) => println!("[init] {driver}: {bus:02x}:{slot:02x}.{function} has no MSI: INT{pin}# arrives at GSI {}", route & u64::from(u32::MAX)),
+            Ok(()) => match held.root.filter(|&(.., bridges)| bridges > 0) {
+                // Behind bridges: which root slot and pin it became.
+                Some((root_bus, root_slot, root_pin, bridges)) => println!(
+                    "[init] {driver}: {bus:02x}:{slot:02x}.{function} has no MSI: INT{pin}# arrives at GSI {}, through {bridges} bridge{} as INT{}# of {root_bus:02x}:{root_slot:02x}",
+                    route & u64::from(u32::MAX),
+                    if bridges == 1 { "" } else { "s" },
+                    (b'A' + root_pin - 1) as char
+                ),
+                None => println!("[init] {driver}: {bus:02x}:{slot:02x}.{function} has no MSI: INT{pin}# arrives at GSI {}", route & u64::from(u32::MAX)),
+            },
             Err(error) => println!("[init] {driver}: the kernel refused {bus:02x}:{slot:02x}.{function}'s route: {error:?}"),
         },
         Err(why) => println!("[init] {driver}: {bus:02x}:{slot:02x}.{function} has no MSI, and {why}: started without INT{pin}#"),
@@ -1085,7 +1102,7 @@ fn main() -> i64 {
             Some(_) if recovering => {}
             Some((name, info, [device, dma, _])) => {
                 match taaj::device::wired_only_pin(device) {
-                    Some(pin) => routes.held.push_back(Held { driver: HeldDriver::Target { number, name, dma, requests: target_in }, info, device, pin }),
+                    Some(pin) => routes.held.push_back(Held { driver: HeldDriver::Target { number, name, dma, requests: target_in }, info, device, pin, root: None }),
                     None => start_target(launcher, number, name, &info, device, dma, target_in),
                 }
                 // The driver's copy is now the only reading end:
@@ -1801,7 +1818,7 @@ fn main() -> i64 {
     ] {
         let Some((info, device)) = held.filter(|_| !recovering) else { continue };
         if let Some(pin) = taaj::device::wired_only_pin(device) {
-            routes.held.push_back(Held { driver: HeldDriver::Service(name), info, device, pin });
+            routes.held.push_back(Held { driver: HeldDriver::Service(name), info, device, pin, root: None });
         }
     }
     let start = |service: &mut Service| match launch(service) {

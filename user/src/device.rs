@@ -74,6 +74,15 @@ pub fn route(handle: Handle, route: u64) -> Result<(), Error> {
     device(handle, op::ROUTE, route, 0).map(|_| ())
 }
 
+/// Where the device's pin `pin` (1-4) arrives on a root bus (K14),
+/// followed by the kernel up through the PCI-to-PCI bridges above it:
+/// (the root bus, the slot there, the pin there, the bridges crossed).
+/// The firmware's `_PRT` describes root buses only, so this is what
+/// power is asked about. None if the kernel cannot say.
+pub fn pin_at_root(handle: Handle, pin: u8) -> Option<(u8, u8, u8, u8)> {
+    device(handle, op::PIN_AT_ROOT, u64::from(pin), 0).ok().and_then(abi::device::at_root_of)
+}
+
 /// The pin (1-4: INTA#-INTD#) of a PCI function that has neither MSI-X
 /// nor MSI (K14) - its only interrupt then - or None: it has one of
 /// them, or no pin. Read from its configuration space: the status
@@ -222,9 +231,11 @@ pub fn claim_pci(handle: Handle, info: &mut PciDeviceInfo, n: u64, kinds: &[u64]
         bar.size,
         info.dma_size / 1024,
         info.dma_physical,
-        match (info.msix, info.msi) {
-            (true, _) => "MSI-X",
-            (_, true) => "MSI",
+        match (info.msix, info.msi, interrupt.is_some()) {
+            (true, ..) => "MSI-X",
+            (_, true, _) => "MSI",
+            // WIRED (K14): its pin, where init told the kernel it arrives.
+            (.., true) => "its pin, wired",
             _ => "no interrupt (polled)",
         }
     );
