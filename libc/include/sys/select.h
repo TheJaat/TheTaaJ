@@ -27,6 +27,11 @@ typedef struct {
  * set; 0 on the timeout; -1 with EBADF, EINTR or EINVAL. */
 int select(int n, fd_set *read, fd_set *write, fd_set *except, struct timeval *timeout);
 
+#include <signal.h>
+/* select with a timespec (not changed; null: no limit), and with mask,
+ * if not null, as the blocked signals while it waits, as ppoll (poll.h). */
+int pselect(int n, fd_set *read, fd_set *write, fd_set *except, const struct timespec *timeout, const sigset_t *mask);
+
 #ifdef __cplusplus
 }
 #endif

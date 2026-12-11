@@ -33,6 +33,15 @@ struct pollfd {
  * goes in ticks of 10 ms. */
 int poll(struct pollfd *fds, nfds_t n, int timeout);
 
+#include <signal.h>
+#include <time.h>
+/* poll with a timespec for the timeout (null: no limit), and with mask,
+ * if not null, as the blocked signals while it waits - the mask as it
+ * was after. A signal mask lets through, already pending or come while
+ * waiting, ends it with -1 and EINTR once its handler has run. (Linux's
+ * and the BSDs'; POSIX 2024's.) */
+int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *timeout, const sigset_t *mask);
+
 #ifdef __cplusplus
 }
 #endif

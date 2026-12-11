@@ -101,6 +101,10 @@ double atof(const char *text);
  * the shell, which has none - nothing. What it sets with setenv or
  * putenv, getenv finds, environ lists, and a program it starts gets. */
 char *getenv(const char *name);
+/* The load averages over 1, 5 and 15 minutes, up to n of them, from
+ * /proc/loadavg; how many, or -1 if there are none to read (BSD's and
+ * glibc's). */
+int getloadavg(double loads[], int n);
 int setenv(const char *name, const char *value, int overwrite);
 int unsetenv(const char *name);
 /* Every variable gone (J86). */

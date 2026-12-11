@@ -15,12 +15,19 @@
  *   getopt              option lists, grouped, with arguments joined
  *                       and apart, unknown, missing, after "--", and
  *                       started again with optind = 0
+ *   getopt_long        long options: whole, a prefix, ambiguous, with
+ *                       "=value" and apart, optional, a flag, unknown,
+ *                       missing; getopt_long_only's "-name"; against the
+ *                       host's (glibc's, POSIXLY_CORRECT: no reordering)
+ *   getloadavg          the host's /proc/loadavg read: what the host's
+ *                       says, give or take what changed in between
  *   setenv and the rest set, replaced, kept, removed, and listed
  *
  * Built and run by `make libc-test`. */
 
 #define _GNU_SOURCE
 #include <fnmatch.h>
+#include <getopt.h>
 #include <libgen.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +46,9 @@ char *taaj_basename(char *path);
 char *taaj_dirname(char *path);
 int taaj_fnmatch(const char *pattern, const char *string, int flags);
 int taaj_getopt(int argc, char *const argv[], const char *optstring);
+int taaj_getopt_long(int argc, char *const argv[], const char *optstring, const struct option *longopts, int *longindex);
+int taaj_getloadavg(double loads[], int n);
+int taaj_getopt_long_only(int argc, char *const argv[], const char *optstring, const struct option *longopts, int *longindex);
 extern char *taaj_optarg;
 extern int taaj_optind, taaj_opterr, taaj_optopt;
 char *taaj_getenv(const char *name);
@@ -191,6 +201,96 @@ static void getopts(void)
     check(strcmp(out, "a |") == 0, "optind = 0 starts again, even in the middle of \"-ab\"");
 }
 
+/* Runs a getopt_long (mine or the host's) over words, writing what it
+ * says: "v", "C=dir", "L3" (a long option's index), "F" (a flag set),
+ * "?", ":", then "|" and the words left. */
+typedef int long_function(int, char *const[], const char *, const struct option *, int *);
+static int flag;
+static const struct option longs[] = {
+    {"version", no_argument, NULL, 'V'},
+    {"verbose", no_argument, NULL, 'v'},
+    {"directory", required_argument, NULL, 'C'},
+    {"color", optional_argument, NULL, 'c'},
+    {"quiet", no_argument, &flag, 7},
+    {"help", no_argument, NULL, 'h'},
+    {NULL, 0, NULL, 0},
+};
+
+static void long_options(long_function *get, int *ind, char **opt_arg, const char *optstring, char **words, char *out)
+{
+    int argc = 0;
+    while (words[argc] != NULL)
+        argc++;
+    *out = '\0';
+    int c, index;
+    flag = 0;
+    while ((index = -1, c = get(argc, words, optstring, longs, &index)) != -1) {
+        char one[64];
+        if (c == '?' || c == ':')
+            snprintf(one, sizeof one, "%c ", c);
+        else if (c == 0)
+            snprintf(one, sizeof one, "F%d ", flag);
+        else if (*opt_arg != NULL && (strchr("Cco", c) != NULL))
+            snprintf(one, sizeof one, "%c=%s ", c, *opt_arg);
+        else
+            snprintf(one, sizeof one, "%c ", c);
+        strcat(out, one);
+        if (index >= 0) {
+            snprintf(one, sizeof one, "L%d ", index);
+            strcat(out, one);
+        }
+    }
+    strcat(out, "|");
+    for (int n = *ind; n < argc; n++) {
+        strcat(out, " ");
+        strcat(out, words[n]);
+    }
+}
+
+static void long_getopts(void)
+{
+    struct {
+        int only;
+        const char *optstring;
+        char *words[8];
+    } cases[] = {
+        {0, "vC:", {"p", "--version", "-v", "x", NULL}},
+        {0, "vC:", {"p", "--verb", "--vers", NULL}},
+        {0, "vC:", {"p", "--ver", "x", NULL}},
+        {0, "vC:", {"p", "--directory=out", "--directory", "in", "rest", NULL}},
+        {0, "vC:", {"p", "--dir", NULL}},
+        {0, ":vC:", {"p", "--dir", NULL}},
+        {0, "vC:", {"p", "--color", "--color=always", "x", NULL}},
+        {0, "vC:", {"p", "--quiet", "-C", "d", NULL}},
+        {0, "vC:", {"p", "--nothing", "-v", NULL}},
+        {0, "vC:", {"p", "--help=yes", NULL}},
+        {0, "vC:", {"p", "-v", "--", "--help", NULL}},
+        {0, "vC:", {"p", "-vCdir", "--help", NULL}},
+        {0, "vC:", {"p", "x", "--help", NULL}},
+        {1, "vC:", {"p", "-help", "-v", "-dir", "d", NULL}},
+        {1, "vC:", {"p", "-vC", "d", "--quiet", NULL}},
+        {1, "vhC:", {"p", "-h", "-he", "-x", NULL}},
+        {1, "vC:", {"p", "-h", "-q", NULL}},
+    };
+    for (size_t n = 0; n < sizeof cases / sizeof *cases; n++) {
+        char mine[256], theirs[256];
+        taaj_optind = 0;
+        taaj_opterr = 0;
+        long_options(cases[n].only ? taaj_getopt_long_only : taaj_getopt_long, &taaj_optind, &taaj_optarg, cases[n].optstring, cases[n].words, mine);
+        /* The host's, told not to reorder ("+"), and started again. */
+        char host_optstring[16];
+        snprintf(host_optstring, sizeof host_optstring, "+%s", cases[n].optstring);
+        if (cases[n].optstring[0] == ':')
+            snprintf(host_optstring, sizeof host_optstring, ":+%s", cases[n].optstring + 1);
+        optind = 0;
+        opterr = 0;
+        long_options(cases[n].only ? getopt_long_only : getopt_long, &optind, &optarg, host_optstring, cases[n].words, theirs);
+        char what[600];
+        snprintf(what, sizeof what, "getopt_long case %zu: \"%s\", the host's \"%s\"", n, mine, theirs);
+        check(strcmp(mine, theirs) == 0, what);
+    }
+}
+
 static int listed(const char *entry)
 {
     for (char **e = taaj_environ; *e != NULL; e++)
@@ -235,6 +335,16 @@ int main(void)
     paths();
     patterns();
     getopts();
+    long_getopts();
+    {
+        double mine[3] = {-1, -1, -1}, theirs[3];
+        check(taaj_getloadavg(mine, 3) == 3 && getloadavg(theirs, 3) == 3, "getloadavg reads three");
+        for (int i = 0; i < 3; i++)
+            check(mine[i] >= 0 && mine[i] - theirs[i] < 2 && theirs[i] - mine[i] < 2, "getloadavg says what the host's does");
+        double one[3] = {-1, -1, -1};
+        check(taaj_getloadavg(one, 1) == 1 && one[1] == -1, "getloadavg(loads, 1) fills one");
+        check(taaj_getloadavg(one, 0) == 0, "getloadavg(loads, 0) is 0");
+    }
     environment();
     if (failures) {
         printf("unix: %d of %d checks failed\n", failures, checks);

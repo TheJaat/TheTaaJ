@@ -1,0 +1,22 @@
+Ninja 1.12.1, a small build system with a focus on speed
+(https://ninja-build.org), by Evan Martin and Ninja's contributors,
+under the Apache License 2.0 (COPYING).
+
+  from     https://github.com/ninja-build/ninja/archive/refs/tags/v1.12.1.tar.gz
+           sha256 821bdff48a3f683bc4bb3b6f0b5fe7b2d647cf65d52aeb63328c91a6c6df285a
+           (of the archive as downloaded on 2026-12-09; tag v1.12.1)
+
+Here, as they are upstream, unchanged: the sources ninja itself is made
+of on a POSIX system (src/*.cc and *.h, configure.py's list for
+"ninja"), the README and the licence. Not here: the Windows sources
+(*-win32, msvc_helper, minidump, getopt.c), the browse tool (it needs
+Python), the tests and benchmarks (*_test.cc, *_perftest.cc,
+gtest-based), the generators of lexer.cc and depfile_parser.cc (re2c;
+the generated files are upstream's own), configure.py, CMakeLists.txt,
+doc/ and misc/.
+
+TheTaaJ's Makefile builds it (ninja64, ninja-aarch64) with the C++
+port, as upstream's configure.py would for a POSIX system with ppoll
+(-DUSE_PPOLL). What it needed of the C library and did not find was
+added there (journal entry NNN, ninja-1): getopt_long (getopt.h),
+ppoll (poll.h), pselect (sys/select.h), getloadavg (stdlib.h).

@@ -22,11 +22,14 @@
  * including a change to them. */
 
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h> /* TCC: __atomic_load_n, __atomic_store_n, __ATOMIC_SEQ_CST */
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/select.h>
 #include <unistd.h>
 
 int __taaj_signal_setup(uint64_t entry, uint64_t caught, uint64_t ignored, uint64_t on_stack);
@@ -35,6 +38,9 @@ int __taaj_signal_child(int id, int signal);
 void __taaj_signal_entry(void);
 
 static struct sigaction actions[NSIG];
+/* How many handlers have run: sigsuspend, ppoll and pselect tell by it
+ * that one ran as their mask let a pending signal through. */
+static unsigned long handled;
 static sigset_t blocked;
 static sigset_t pending;
 
@@ -152,6 +158,7 @@ static void deliver(int signal, void *context)
     sigset_t before = __atomic_fetch_or(&blocked, extra, __ATOMIC_SEQ_CST);
     if (extra & ~before)
         tell_kernel();
+    __atomic_fetch_add(&handled, 1, __ATOMIC_SEQ_CST);
     if (action.sa_flags & SA_SIGINFO) {
         siginfo_t info = {0};
         info.si_signo = signal;
@@ -442,16 +449,96 @@ int pthread_sigmask(int how, const sigset_t *set, sigset_t *old)
 
 /* Waits, with `mask` as the mask, until a handler has run; the mask is
  * then as it was. Always -1 with EINTR. One that was pending and is
- * unblocked by `mask` runs at once. */
+ * unblocked by `mask` runs at once - and is the handler waited for: no
+ * waiting after it. */
 int sigsuspend(const sigset_t *mask)
 {
     sigset_t was;
+    unsigned long before = __atomic_load_n(&handled, __ATOMIC_SEQ_CST);
     sigprocmask(SIG_SETMASK, mask, &was);
-    int ran = pause();
+    if (__atomic_load_n(&handled, __ATOMIC_SEQ_CST) == before)
+        pause();
     sigprocmask(SIG_SETMASK, &was, 0);
-    (void)ran;
     errno = EINTR;
     return -1;
+}
+
+/* ppoll and pselect's part: `mask` set (if not null), and 1 with EINTR
+ * if a pending signal it lets through ran its handler then - the wait
+ * then is not made; else 0, and `was` the mask to put back. */
+static int mask_for_wait(const sigset_t *mask, sigset_t *was)
+{
+    if (mask == 0)
+        return 0;
+    unsigned long before = __atomic_load_n(&handled, __ATOMIC_SEQ_CST);
+    sigprocmask(SIG_SETMASK, mask, was);
+    if (__atomic_load_n(&handled, __ATOMIC_SEQ_CST) != before) {
+        sigprocmask(SIG_SETMASK, was, 0);
+        errno = EINTR;
+        return 1;
+    }
+    return 0;
+}
+
+static void unmask_after_wait(const sigset_t *mask, const sigset_t *was)
+{
+    if (mask == 0)
+        return;
+    int saved = errno;
+    sigprocmask(SIG_SETMASK, was, 0);
+    errno = saved;
+}
+
+/* A timespec as poll's milliseconds, rounded up; -1 for none; -2 for
+ * one that is not a time. */
+static int milliseconds_of(const struct timespec *timeout)
+{
+    if (timeout == 0)
+        return -1;
+    if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L)
+        return -2;
+    if (timeout->tv_sec > (INT_MAX - 1000) / 1000)
+        return INT_MAX;
+    return (int)(timeout->tv_sec * 1000 + (timeout->tv_nsec + 999999) / 1000000);
+}
+
+int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *timeout, const sigset_t *mask)
+{
+    int milliseconds = milliseconds_of(timeout);
+    if (milliseconds == -2) {
+        errno = EINVAL;
+        return -1;
+    }
+    sigset_t was;
+    if (mask_for_wait(mask, &was))
+        return -1;
+    int ready = poll(fds, n, milliseconds);
+    unmask_after_wait(mask, &was);
+    return ready;
+}
+
+int pselect(int n, fd_set *read, fd_set *write, fd_set *except, const struct timespec *timeout, const sigset_t *mask)
+{
+    struct timeval tv, *limit = 0;
+    if (timeout != 0) {
+        if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L) {
+            errno = EINVAL;
+            return -1;
+        }
+        tv.tv_sec = timeout->tv_sec;
+        tv.tv_usec = (timeout->tv_nsec + 999) / 1000;
+        if (tv.tv_usec == 1000000) {
+            tv.tv_sec++;
+            tv.tv_usec = 0;
+        }
+        limit = &tv;
+    }
+    sigset_t was;
+    if (mask_for_wait(mask, &was))
+        return -1;
+    int ready = select(n, read, write, except, limit);
+    unmask_after_wait(mask, &was);
+    return ready;
 }
 
 /* strsignal: each signal's name, in words. */

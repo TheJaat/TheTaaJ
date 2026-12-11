@@ -1746,7 +1746,7 @@ FORMAT_RENAMED = -Dvsnprintf=taaj_vsnprintf -Dsnprintf=taaj_snprintf -Dvsprintf=
                  -Dvasprintf=taaj_vasprintf -Dasprintf=taaj_asprintf
 # What unix.c defines, renamed taaj_NAME for its test on the host (its
 # calls to malloc, fprintf and the rest go to the host's).
-UNIX_NAMES = __errno_location basename dirname getopt optarg optind opterr optopt environ getenv setenv unsetenv putenv \
+UNIX_NAMES = __errno_location basename dirname getopt getopt_long getopt_long_only getloadavg optarg optind opterr optopt environ getenv setenv unsetenv putenv \
              fnmatch glob globfree popen pclose errno
 # wide.c's functions, renamed for the host (wide_test.c).
 WIDE_RENAMED = $(foreach f,swprintf vswprintf fwprintf vfwprintf wprintf vwprintf wcscoll wcsxfrm wcstol wcstoul wcstoll \
@@ -2897,6 +2897,65 @@ else
 	@echo "FAIL: tcc needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
+# Ninja 1.12.1 (ports/ninja, K263): the build system CMake and Meson
+# write for, upstream's C++ as it is, built with the C++ port (entry
+# 072) - TheTaaJ is POSIX enough that only its file list is ours. It
+# starts each command through /bin/sh with posix_spawn, as on Linux, and
+# waits with ppoll. ninja64-test builds a program with tcc on TheTaaJ.
+.PHONY: ninja64 ninja-aarch64 ninja64-test aarch64-ninja-test
+NINJA_PARTS = build build_log clean clparser debug_flags deps_log disk_interface dyndep dyndep_parser \
+              edit_distance eval_env graph graphviz json line_printer manifest_parser metrics missing_deps \
+              parser state status string_piece_util util version depfile_parser lexer subprocess-posix ninja
+# Upstream's flags for a POSIX system with ppoll; its warnings are its own
+# (no -Werror: one function only Windows calls is unused here).
+NINJA_FLAGS = -DUSE_PPOLL -DNINJA_PYTHON=\"python3\" -Wno-unused-function
+NINJA_X86_DIR = $(BUILD_DIR)/ninja/x86_64
+NINJA_A64_DIR = $(BUILD_DIR)/ninja/aarch64
+NINJA64_LOG   = $(BUILD_DIR)/ninja64.log
+NINJA_A64_LOG = $(BUILD_DIR)/aarch64/ninja.log
+ninja64: cxx64
+ifeq ($(HAVE_CC),yes)
+	@mkdir -p $(NINJA_X86_DIR)
+	@for part in $(NINJA_PARTS); do \
+	    [ $(NINJA_X86_DIR)/$$part.o -nt ports/ninja/$$part.cc ] && [ $(NINJA_X86_DIR)/$$part.o -nt $(CXX_X86_DIR)/libc++.a ] && continue; \
+	    echo "  CXX     ports/ninja/$$part.cc"; \
+	    clang $(subst -Werror,,$(subst -Wextra,,$(TAAJ_CXXFLAGS))) $(NINJA_FLAGS) -c ports/ninja/$$part.cc -o $(NINJA_X86_DIR)/$$part.o || exit 1; \
+	done
+	@ld.lld $(TAAJ_CXX_LDFLAGS) $(addprefix $(NINJA_X86_DIR)/,$(addsuffix .o,$(NINJA_PARTS))) $(CXX_X86_DIR)/libc++.a $(LIBC_A) -o $(NINJA_X86_DIR)/ninja
+else
+	@echo "Clang or lld not found: no ninja (sudo apt install clang lld)"
+endif
+
+ninja-aarch64: cxx-aarch64
+ifeq ($(HAVE_CC),yes)
+	@mkdir -p $(NINJA_A64_DIR)
+	@for part in $(NINJA_PARTS); do \
+	    [ $(NINJA_A64_DIR)/$$part.o -nt ports/ninja/$$part.cc ] && [ $(NINJA_A64_DIR)/$$part.o -nt $(CXX_A64_DIR)/libc++.a ] && continue; \
+	    echo "  CXX     ports/ninja/$$part.cc (AArch64)"; \
+	    clang $(subst -Werror,,$(subst -Wextra,,$(TAAJ_A64_CXXFLAGS))) $(NINJA_FLAGS) -c ports/ninja/$$part.cc -o $(NINJA_A64_DIR)/$$part.o || exit 1; \
+	done
+	@ld.lld $(TAAJ_A64_CXX_LDFLAGS) $(addprefix $(NINJA_A64_DIR)/,$(addsuffix .o,$(NINJA_PARTS))) $(CXX_A64_DIR)/libc++.a $(C_A64_BIN)/libc.a -o $(NINJA_A64_DIR)/ninja
+else
+	@echo "Clang or lld not found: no ninja for AArch64 (sudo apt install clang lld)"
+endif
+
+ninja64-test: iso64 user64 cprogs64 tcc64 ninja64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/ninja-test.sh x86_64 $(ISO64_IMG) $(NINJA64_LOG).disk $(NINJA64_LOG) $(TCC_X86_DIR) $(LIBC_A) $(NINJA_X86_DIR)/ninja
+	@echo "ninja64-test passed"
+else
+	@echo "FAIL: ninja needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-ninja-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tcc-aarch64 ninja-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(A64_USER_BIN)/append SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/ninja-test.sh aarch64 $(KERNEL_A64_IMAGE) $(NINJA_A64_LOG).disk $(NINJA_A64_LOG) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a $(NINJA_A64_DIR)/ninja
+	@echo "aarch64-ninja-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 ninja boot is not run"
+endif
+
 # make on TheTaaJ: pdpmake builds a program with tcc there, and then
 # only what each change puts out of date (journal entry 078).
 MAKE64_LOG   = $(BUILD_DIR)/make64.log
@@ -3762,6 +3821,8 @@ TEST64_PARTS = \
 	tcc64-test \
 	nasm64-test \
 	aarch64-nasm-test \
+	ninja64-test \
+	aarch64-ninja-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \
