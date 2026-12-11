@@ -26,9 +26,9 @@ use taaj::{eprintln, Buffer};
 taaj::program!(main);
 
 const WIDTH: u32 = 440;
-/// Six rows of settings, the About button and the status line, each row
-/// as tall as when there were five (theme-1).
-const HEIGHT: u32 = 380;
+/// Seven rows of settings, the About button and the status line, each
+/// row as tall as when there were five (theme-1, then settings-layouts-1).
+const HEIGHT: u32 = 420;
 
 /// Each row: its name, and its buttons - their words, and the setting
 /// each asks for (the display's message, and its value).
@@ -36,12 +36,22 @@ const HEIGHT: u32 = 380;
 /// "Theme" (K231, theme-1; asked for by Track F, the desktop's): the light
 /// theme, which desktop-4 made and told every window of, chosen here
 /// rather than only from the shell. High contrast, when on, still wins.
-const ROWS: [(&str, &[(&str, u8, u8)]); 6] = [
+///
+/// "More layouts" (K234, settings-layouts-1): desktop-5's German and
+/// French and layouts-1's UK, Spanish and Italian, their places in
+/// `input::Layout::ALL` (2 to 6). A row of their own: seven buttons
+/// beside a label in 440 pixels would be too narrow for "dvorak". A
+/// display without layouts-1 refuses 4 to 6 and keeps its layout.
+const ROWS: [(&str, &[(&str, u8, u8)]); 7] = [
     ("Pointer speed", &[("0", abi::display::ACCEL, 0), ("1", abi::display::ACCEL, 1), ("2", abi::display::ACCEL, 2), ("3", abi::display::ACCEL, 3)]),
     ("High contrast", &[("off", abi::display::CONTRAST, 0), ("on", abi::display::CONTRAST, 1)]),
     ("Theme", &[("dark", abi::display::THEME, 0), ("light", abi::display::THEME, 1)]),
     ("Magnifier", &[("1", abi::display::ZOOM, 1), ("2", abi::display::ZOOM, 2), ("3", abi::display::ZOOM, 3)]),
     ("Keyboard", &[("us", abi::display::LAYOUT, 0), ("dvorak", abi::display::LAYOUT, 1)]),
+    (
+        "More layouts",
+        &[("de", abi::display::LAYOUT, 2), ("fr", abi::display::LAYOUT, 3), ("uk", abi::display::LAYOUT, 4), ("es", abi::display::LAYOUT, 5), ("it", abi::display::LAYOUT, 6)],
+    ),
     ("Screen reader", &[("off", abi::display::READER, 0), ("on", abi::display::READER, 1)]),
 ];
 

@@ -2184,7 +2184,7 @@ pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect> {
 | Program | What it does |
 |---|---|
 | `calc` | A calculator: buttons or keys; Enter or = works out the sum with the usual precedence (`gui::calc`, 64-bit floating point, twelve significant digits) |
-| `settings` | The pointer's speed, high contrast, the theme (dark or light), the magnifier, the keyboard's layout, each sent to the display as `Request::Setting` (preferences, any window may ask) |
+| `settings` | The pointer's speed, high contrast, the theme (dark or light), the magnifier, the keyboard's layout (us and dvorak, and a row of more: de, fr, uk, es, it), each sent to the display as `Request::Setting` (preferences, any window may ask) |
 | `view [FILE]` | A PNG or JPEG fitted to the screen; `+` at its own size, the arrows to move, `-` back; without FILE (and `o`), picked in the file chooser |
 | `fileman [DIR]` | Entries with icons, a preview of the selected one; Enter goes in, Backspace up, Delete removes after a dialog asks |
 | `counter` | The first window program (entry 067): a count and two buttons |
