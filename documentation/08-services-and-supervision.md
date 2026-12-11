@@ -624,13 +624,15 @@ finish between-requests files.look.out
 
 The line kinds, from the `servicefile` crate's documentation:
 
-`servicefile/src/lib.rs:26-51`
+`servicefile/src/lib.rs:26-53`
 ```rust
 //! - `program NAME`: the program to run - the file's own name if there
 //!   is no such line. `$disk` and `$card` are whichever drives the disk
 //!   and the network card, which only init knows.
 //! - `when FACT`, `unless FACT`: whether it runs at all. Every such line
 //!   must hold. A fact is something init finds at boot (`FACTS`).
+//!   `when FACT FACT...` holds if any of them does (net-usb-1: `when
+//!   card usb`, a network card or a USB bus that may have an adapter).
 //! - `grant HANDLE RIGHTS...`: one of init's handles, copied with those
 //!   rights, in the order the program expects them. `names` is the
 //!   service's own channel to the registry, made for it; `crashes` is
@@ -695,13 +697,13 @@ start usbstorage
 start power
 ```
 
-**Facts** are what init finds at boot: a framebuffer, a serial terminal, a disk, a USB stick as the disk, a network card, PS/2, power, a recovery start, and so on (`servicefile::FACTS`). A service file says `when ps2` or `unless serial-terminal`; init leaves out what does not hold on this machine. `tmp.service` runs the `fs` program (`program fs`), so the same file-service code serves both the disk and `/tmp`.
+**Facts** are what init finds at boot: a framebuffer, a serial terminal, a disk, a USB stick as the disk, a network card, PS/2, power, a recovery start, and so on (`servicefile::FACTS`). A service file says `when ps2` or `unless serial-terminal`; init leaves out what does not hold on this machine. A `when` of several facts holds if any of them does: `net.service`'s `when card usb` (net-usb-1). `tmp.service` runs the `fs` program (`program fs`), so the same file-service code serves both the disk and `/tmp`.
 
 The files are **built into init** by `user/build.rs`, which writes them into a table init includes. init reads them at boot with the `servicefile` crate. A file it cannot read, or a handle it does not have, is said in the log and that service is left out; everything else still starts.
 
 The crate is host-tested at 100% coverage, and its tests read the very files init is built with. Among the checks: every file parses; every file is started and every start names a file; only the shell's screen and the file channels may be delegable; everything the shell uses is served by someone; and the order is right:
 
-`servicefile/src/tests.rs:171-177`
+`servicefile/src/tests.rs:194-200`
 ```rust
     // A PC with a disk, a card and a screen: the disk's driver before
     // the file service, the shell before the keyboard, power last.
@@ -950,7 +952,7 @@ uses proc
 
 `uses files from files.look` gives the program the registry's "files.look" under the name "files": the files, to read only. The parser is small:
 
-`servicefile/src/lib.rs:450-461`
+`servicefile/src/lib.rs:458-469`
 ```rust
 pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     let mut uses = Vec::new();
@@ -1314,7 +1316,7 @@ fn let_go_of_hold(keeper: &Keeper, service: &str) {
 
 **Sockets that outlive the network service** (entry 323, K59). The network service uses the same hold:
 
-`user/services/net.service:10-14`
+`user/services/net.service:11-15`
 ```
 # Its crash record (K148) - unused, but the hold is found right after
 # it - and its hold (K146): where its sockets and listeners wait while

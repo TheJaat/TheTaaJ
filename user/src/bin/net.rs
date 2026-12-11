@@ -1785,13 +1785,16 @@ fn main() -> i64 {
     let mut card: alloc::vec::Vec<Nic> = Services::new(registry).lookup("nic").ok().map(Nic::new).into_iter().collect();
     let described = match card.first().map(Nic::info) {
         Some(Ok(info)) => Some(info),
+        // The name there, its channel closed: init has no card for it
+        // (and keeps none of its requests) - as no name at all.
+        Some(Err(taaj::nic::NicError::Unreachable(Error::PeerClosed))) | None => {
+            card.clear();
+            println!("[net] no network card's driver: waiting for a USB adapter (nic.usb)");
+            None
+        }
         Some(Err(error)) => {
             println!("[net] {}", error.describe());
             return 3;
-        }
-        None => {
-            println!("[net] no network card's driver: waiting for a USB adapter (nic.usb)");
-            None
         }
     };
     let mut frames: alloc::vec::Vec<Option<Frames>> = card.iter_mut().map(|first| Some(listen(first))).collect();
@@ -1901,6 +1904,9 @@ fn main() -> i64 {
             card.push(second);
             service.link_up[1] = info.link_up;
             let on = service.stack.add_interface(Config { mac: info.address, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE }).unwrap_or(1);
+            // What it does itself (K58): its own, not the first card's.
+            let checksum = info.offloads & abi::nic::OFFLOAD_CHECKSUM != 0;
+            service.stack.set_offloads_on(on, Offloads { checksum, segment: checksum && info.offloads & abi::nic::OFFLOAD_SEGMENT != 0 });
             let lease = service.ask_dhcp(&mut card, on, &mut listened);
             frames.push(Some(listened));
             if let Some(lease) = lease {
