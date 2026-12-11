@@ -190,6 +190,32 @@ for kind in 12 16 32; do
     "$TOOL" "$image" cat "case/éCLAIR.TXT" > got || fail "FAT$kind: mtools' name not found in other letters"
     cmp -s got data.2049 || fail "FAT$kind: mtools' file read by another case of its name"
     checks=$((checks + 5))
+    # Short names past ASCII in code page 437, as Windows writes them
+    # (fat-short-1), mtools reading in 437 too (its own default is 850):
+    # in capitals, no "~1" for one with nothing lost, "_" for what 437
+    # has not. And mtools' own, made of the same long names, the same.
+    printf 'default_codepage=437\n' > mtoolsrc
+    run mkdir "short"
+    MTOOLSRC=$PWD/mtoolsrc mmd -i "$image" "::/short/theirs"
+    for name in "äpfel.txt" "ölgemälde schön.jpeg" "café+x.txt" "Ωmega.bin" "Mixed Case.Txt" "Ψ.txt"; do
+        run put "short/$name" data.1
+        MTOOLSRC=$PWD/mtoolsrc mcopy -i "$image" data.1 "::/short/theirs/$name"
+    done
+    MTOOLSRC=$PWD/mtoolsrc mdir -i "$image" ::/short | grep -a ' 1 [0-9]\{4\}-[0-9][0-9]-' | cut -c1-12 | LC_ALL=C sort > got
+    printf '%s\n' "ÄPFEL    TXT" "ÖLGEMÄ~1 JPE" "CAFÉ_X~1 TXT" "ΩMEGA    BIN" "MIXEDC~1 TXT" "_~1      TXT" | LC_ALL=C sort > want
+    cmp -s got want || { diff want got >&2; fail "FAT$kind: short names past ASCII not in code page 437"; }
+    # mtools' own (all but Ψ.txt's: mtools gives a lossy name no "~1",
+    # Windows does).
+    MTOOLSRC=$PWD/mtoolsrc mdir -i "$image" ::/short/theirs | grep -a ' 1 [0-9]\{4\}-[0-9][0-9]-' | cut -c1-12 | grep -v '^_' | LC_ALL=C sort > theirs
+    grep -v '^_' got | grep -v '^ÄPFEL' > ours
+    grep -v '^äpfel' theirs > theirs.long
+    cmp -s ours theirs.long || { diff ours theirs.long >&2; fail "FAT$kind: short names not mtools' own"; }
+    # A short name only (mtools'), read by ours: 437's bytes as Unicode.
+    MTOOLSRC=$PWD/mtoolsrc mcopy -i "$image" data.511 "::/short/ÖL.TXT"
+    "$TOOL" "$image" cat "short/ÖL.TXT" > got || fail "FAT$kind: a short name past ASCII not found"
+    cmp -s got data.511 || fail "FAT$kind: a short name past ASCII not read"
+    "$TOOL" "$image" tree | grep -q '^f short/ÖL.TXT ' || fail "FAT$kind: a short name past ASCII not listed as Unicode"
+    checks=$((checks + 4))
     # Everything removed: the space comes back.
     free_before=$("$TOOL" "$image" free)
     run put "spare" data.70000
