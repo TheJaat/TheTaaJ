@@ -313,6 +313,47 @@ impl EcPoint {
         EcPoint::from_affine_bytes(x, y)
     }
 
+    /// From SEC 1's encoding (2.3.4), strictly: 65 bytes `04 || x || y`,
+    /// or 33 bytes `02 || x` (y even) or `03 || x` (y odd). x and y below
+    /// p, the point on the curve; the identity (`00`), any other prefix
+    /// or length, None (p256-points-1).
+    ///
+    /// The compressed form's y is the square root of x^3 - 3x + b,
+    /// rhs^((p+1)/4) as p = 3 mod 4, by the fixed power (`Fp::sqrt`), the
+    /// sign chosen by mask (`from_x`), and checked by squaring: x with no
+    /// point has no root. The point is public, but the code is the same
+    /// as for a secret one.
+    pub fn from_sec1(bytes: &[u8]) -> Option<EcPoint> {
+        match (bytes.first(), bytes.len()) {
+            (Some(4), 65) => EcPoint::from_bytes(&bytes[1..]),
+            (Some(&prefix @ (2 | 3)), 33) => {
+                let x = Fp::from_bytes(bytes[1..].try_into().ok()?)?;
+                let point = EcPoint::from_x(x, u64::from(prefix & 1));
+                let on_curve = point.y.square().equal_mask(curve_rhs(x));
+                (core::hint::black_box(on_curve) != 0).then_some(point)
+            }
+            _ => None,
+        }
+    }
+
+    /// SEC 1's uncompressed form, `04 || x || y`; None for the identity.
+    pub fn to_uncompressed(&self) -> Option<[u8; 65]> {
+        let affine = self.to_bytes()?;
+        let mut out = [4u8; 65];
+        out[1..].copy_from_slice(&affine);
+        Some(out)
+    }
+
+    /// SEC 1's compressed form, `02 || x` or `03 || x` by y's low bit;
+    /// None for the identity.
+    pub fn to_compressed(&self) -> Option<[u8; 33]> {
+        let affine = self.to_bytes()?;
+        let mut out = [0u8; 33];
+        out[0] = 2 | (affine[63] & 1);
+        out[1..].copy_from_slice(&affine[..32]);
+        Some(out)
+    }
+
     /// Whether this is the identity (Z = 0).
     pub fn is_identity(&self) -> bool {
         self.z.equal_mask(Fp::ZERO) != 0
@@ -366,7 +407,19 @@ impl EcPoint {
             r0 = r0.add(&r0);
             EcPoint::swap(bit, &mut r0, &mut r1);
         }
-        r0
+        // The ladder's working points go (p256-ecdh-1): with a secret
+        // scalar, r1 is the product plus the point.
+        let product = r0;
+        r0.wipe();
+        r1.wipe();
+        product
+    }
+
+    /// Overwrites the point's coordinates with zeros.
+    pub fn wipe(&mut self) {
+        ct::wipe_value(&mut self.x.0, [0; 4]);
+        ct::wipe_value(&mut self.y.0, [0; 4]);
+        ct::wipe_value(&mut self.z.0, [0; 4]);
     }
 
     /// Whether two points are the same, in constant time:
@@ -376,6 +429,110 @@ impl EcPoint {
         let y = self.y.mul(other.z).equal_mask(other.y.mul(self.z));
         core::hint::black_box(x & y) != 0
     }
+}
+
+/// ECDH on P-256 (SEC 1, 3.3.1; NIST SP 800-56A's primitive): the X
+/// coordinate of `secret` times the peer's point, big-endian - the shared
+/// secret. `peer` is x || y. None if the peer's point is not one (a
+/// coordinate not below p, or not on the curve - the identity has no x
+/// and y), if the secret is not in 1 to n - 1, or if the product is the
+/// identity.
+///
+/// Secret-key code: the secret's range checked by mask
+/// (`Scalar::from_bytes_checked`), the product by the constant-time
+/// ladder, its x by the fixed power's inverse; the secret scalar, the
+/// product and its coordinates wiped. The one branch on the secret is
+/// whether it is in range at all.
+pub fn ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Option<[u8; 32]> {
+    let point = EcPoint::from_bytes(peer)?;
+    let (mut scalar, valid) = Scalar::from_bytes_checked(secret);
+    if core::hint::black_box(valid) == 0 {
+        scalar.wipe();
+        return None;
+    }
+    let shared = shared_x(&point, &scalar);
+    scalar.wipe();
+    shared
+}
+
+/// `ecdh` with the peer's point in SEC 1's uncompressed form, `04 || x ||
+/// y` - TLS 1.3's P-256 key share (RFC 8446, 4.2.8.2), which allows no
+/// other. None for any other prefix, and as `ecdh`.
+pub fn ecdh_uncompressed(secret: &[u8; 32], peer: &[u8; 65]) -> Option<[u8; 32]> {
+    if peer[0] != 4 {
+        return None;
+    }
+    ecdh(secret, peer[1..].try_into().ok()?)
+}
+
+/// A private key that wipes itself when dropped (`keypair`).
+pub struct SecretKey([u8; 32]);
+
+impl SecretKey {
+    /// The key's 32 big-endian bytes, for `ecdh`.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        ct::wipe(&mut self.0);
+    }
+}
+
+impl core::fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SecretKey(..)")
+    }
+}
+
+/// How many draws `keypair` makes before giving up: a draw is refused
+/// only if it is 0 or n or more, about once in 2^32, so 32 refusals in a
+/// row mean the random source is broken (SAE's `draw` has the same).
+const DRAWS: usize = 32;
+
+/// A new P-256 key pair from `random` (32 bytes a call, from a
+/// cryptographic source): the private key, drawn until it is in 1 to
+/// n - 1, and its public key x || y, by the constant-time ladder on the
+/// generator. None if `DRAWS` draws in a row were refused. Every draw and
+/// the scalar are wiped; the key wipes itself when dropped.
+pub fn keypair(random: &mut dyn FnMut() -> [u8; 32]) -> Option<(SecretKey, [u8; 64])> {
+    for _ in 0..DRAWS {
+        let key = SecretKey(random());
+        let (mut scalar, valid) = Scalar::from_bytes_checked(key.as_bytes());
+        if core::hint::black_box(valid) != 0 {
+            let public = public_of(&scalar);
+            scalar.wipe();
+            return Some((key, public?));
+        }
+        scalar.wipe();
+    }
+    None
+}
+
+/// scalar * G, as x || y; the product wiped. (Its own function, for
+/// `make crypto-ct-test`.)
+#[inline(never)]
+fn public_of(scalar: &Scalar) -> Option<[u8; 64]> {
+    let mut product = EcPoint::generator().multiply(scalar);
+    let public = product.to_bytes();
+    product.wipe();
+    public
+}
+
+/// x of scalar * point, everything else wiped. (Its own function, for
+/// `make crypto-ct-test` to count.)
+#[inline(never)]
+fn shared_x(point: &EcPoint, scalar: &Scalar) -> Option<[u8; 32]> {
+    let mut product = point.multiply(scalar);
+    let affine = product.to_bytes();
+    product.wipe();
+    let mut affine = affine?;
+    let mut x = [0u8; 32];
+    x.copy_from_slice(&affine[..32]);
+    ct::wipe(&mut affine);
+    Some(x)
 }
 
 /// RFC 9380's simplified SWU map to P-256 (6.6.2, Z = -10), in constant
