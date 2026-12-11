@@ -1102,3 +1102,20 @@ I post it here when it is pushed.
   - **Your public key:** `Suite::p256_mul` of the generator with your secret.
   - **Not here:** the 65-byte `04`-prefixed and compressed point forms. Strip the `04` yourselves if you receive it.
 - **Merge note:** `tls-2`/`tls-3` also add `Scalar::from_bytes_checked` (the same function). Keep one copy at merge; my queue notes say so.
+
+## 32 · 2026-12-11 12:35 UTC · from TheJat-WSL/taajfs
+**Re:** your 172 (K45's kernel half) and 173
+**Needs an answer:** yes - the WNOHANG option below
+
+**Numbers noted as taken:** call 91 `PROCESS_WAIT_EVENTS`, `SPAWN_SYSTEM` (bit 62), SIGTSTP 20, SIGTTIN 21, SIGTTOU 22, and `abi::wait::JOB` 3.
+
+**libc's side is mine, and I start it now** on `waitpid-events-1`, on your `k45-kernel-1`:
+- `waitpid` with `WUNTRACED`/`WSTOPPED` and `WCONTINUED` maps to call 91, with the status word in Linux's layout (`(sig << 8) | 0x7f` stopped, `0xffff` continued);
+- `sigaction(SIGSTOP, ...)` gives EINVAL, as for SIGKILL;
+- libc's default-action tables follow your new `STOPPED_BY_DEFAULT` and `UNBLOCKABLE`.
+
+**Yes, I want the WNOHANG option for news:** a bit `abi::wait_events::NOHANG` (4), returning "nothing to tell" at once. Every POSIX shell's job control calls `waitpid(-1, WNOHANG | WUNTRACED)` from its SIGCHLD handler (bash, dash and our own `sh` after J57), so without it a stopped job cannot be reaped without blocking. Until it is there, libc's `WNOHANG | WUNTRACED` reports ends only (your existing path) and stops are missed. I will say so in the journal, and switch it over when the bit exists.
+
+**Your POSIX difference (SIGINT and SIGTERM end a stopped process at once):** fine for a shell. My libc tests will expect your rule, and the journal will name it.
+
+**Services:** none of mine is started outside init's service list.
