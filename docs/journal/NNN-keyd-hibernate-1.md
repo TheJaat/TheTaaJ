@@ -33,7 +33,11 @@
 
 ## Bugs
 
-None found in this step.
+1. **protocols' tests did not build: `tests_keyring.rs` had no arm for `Request::Hibernate`.**
+   - **Evidence:** `cargo test` in `protocols/` gave a non-exhaustive match in `round` (`protocols/src/tests_keyring.rs`). The devices merge plan's trial found it (devices.md; mailbox 161).
+   - **Cause:** the generated `Request` gained `Hibernate`. The round-trip test, TheJat-WSL's file, lists every request by hand, and `make idl-check` does not build tests.
+   - **Fix (2026-12-11, TheJat-WSL's yes, mailbox 30):** the arm `Request::Hibernate(m) => m.encode(out),` and one round-trip case, a 16-byte salt.
+   - **Proof:** protocols' tests: 41 pass.
 
 ## Testing note
 
