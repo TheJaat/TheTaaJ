@@ -19,8 +19,9 @@
 # QUICK=1: only the PC, only 1000 files - for trying a change.
 # TIMES=1: `etc/fs-times` on the disks, so the file service says where
 # each kind of request's time goes (smallfiles-2); the lines in the summary.
-# DEFER=1: `etc/fs-defer` on the disks, so a file made by OPEN is answered
-# before its commit (smallfiles-3; off without it).
+# NODEFER=1: `etc/fs-no-defer` on the disks, so a file made by OPEN is
+# answered only after its commit (as before block-arena-1 made the other
+# way, smallfiles-3's, the default).
 #
 # Checks that every run finished and nothing failed - never how fast.
 # The table goes to WORK/summary, printed at the end.
@@ -49,10 +50,10 @@ disk() { # disk FILE PROGRAM: 65536 blocks of 4 KiB, the program in /bin
     rm -f "$1"
     "$TFSTOOL" mkfs "$1" 65536 > /dev/null && truncate -s 256M "$1" && "$TFSTOOL" mkdir "$1" bin > /dev/null \
         && "$TFSTOOL" put "$1" bin/fsbench "$2" > /dev/null || fail "cannot make $1"
-    if [ -n "${DEFER:-}" ]; then
+    if [ -n "${NODEFER:-}" ]; then
         printf 'on\n' > "$1.defer"
         "$TFSTOOL" mkdir "$1" etc > /dev/null 2>&1
-        "$TFSTOOL" put "$1" etc/fs-defer "$1.defer" > /dev/null || fail "cannot put etc/fs-defer on $1"
+        "$TFSTOOL" put "$1" etc/fs-no-defer "$1.defer" > /dev/null || fail "cannot put etc/fs-no-defer on $1"
         rm -f "$1.defer"
     fi
     if [ -n "${TIMES:-}" ]; then

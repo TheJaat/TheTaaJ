@@ -75,9 +75,10 @@ const GROUP_MAX: usize = 32;
 /// The longest a file made by OPEN waits for its commit, if no request
 /// commits it first (smallfiles-3): two ticks, 10 to 20 ms.
 const DEFER_TICKS: u64 = 2;
-/// A file that, there when the service starts, lets a file made by OPEN
-/// be answered before its commit (smallfiles-3; off by default).
-const DEFER_FILE: &str = "etc/fs-defer";
+/// A file that, there when the service starts, keeps a file made by OPEN
+/// from being answered before its commit (smallfiles-3; on by default
+/// since block-arena-1).
+const NO_DEFER_FILE: &str = "etc/fs-no-defer";
 
 /// An answer kept until its group's commit is on the disk.
 struct Answer {
@@ -329,10 +330,10 @@ struct Service<'a, S: Store> {
     /// This group made a file with OPEN (`Opened::Made`).
     made: bool,
     /// Whether a file made by OPEN may be answered before its commit:
-    /// only where `DEFER_FILE` is on the store when the service starts
-    /// (smallfiles-3: measured, it made a small file faster and every
-    /// later request in the guest slower, for a reason not yet found -
-    /// so it is not the default).
+    /// unless `NO_DEFER_FILE` is on the store when the service starts.
+    /// It makes a small file faster to make (smallfiles-3); the later
+    /// requests it slowed in the guest were the block cache's scattered
+    /// blocks, gone with its arena (block-arena-1).
     defer: bool,
     store: &'a mut S,
     nodes: Nodes,
@@ -599,9 +600,9 @@ fn bind(channel: Handle, key: u64) {
 pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>) -> i64 {
     let nodes = Nodes::new(store);
     let times = Times::new(store.stat(TIMES_FILE).is_ok());
-    let defer = store.stat(DEFER_FILE).is_ok();
-    if defer {
-        println!("[{name}] files made by OPEN answered before their commit ({DEFER_FILE} is there)");
+    let defer = store.stat(NO_DEFER_FILE).is_err();
+    if !defer {
+        println!("[{name}] files made by OPEN answered only after their commit ({NO_DEFER_FILE} is there)");
     }
     if times.on {
         // A clock read is a system call: what each step's number has in
@@ -817,7 +818,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
             // (Nor where this group has nothing of its own to commit:
             // only reads - whatever the store says it may hold, /dev and
             // memory saying yes - or only files made while they may wait
-            // (etc/fs-defer). A change, or a file made while they may
+            // (the default; not with etc/fs-no-defer). A change, or a file made while they may
             // not, looks - smallfiles-3.)
             let commits = service.must_commit || (service.made && !service.defer);
             if !commits || !service.store.holds_changes() {
