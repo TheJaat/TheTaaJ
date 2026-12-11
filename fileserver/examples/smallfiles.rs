@@ -4,7 +4,8 @@
 //! store the way `fs` sends them:
 //!   made:      OPEN with CREATE and TRUNCATE (a WRITE of nothing at the
 //!              end, which makes the file), then WRITE at 0 (C's write)
-//!   looked up: STAT, in a mixed order
+//!   looked up: STAT, in a mixed order (`Store::stat_all`, what STAT
+//!              asks the store: the inode read too)
 //!   read:      READ, 64 KiB at a time, to the end
 //!   removed:   REMOVE
 //! on the store `fs` serves from (DiskStore over a cache of 256 blocks),
@@ -31,7 +32,8 @@ use taajfs::format::{Block, BLOCK_SIZE};
 
 /// The volume: 256 MiB, as smallfiles-test's disk.
 const BLOCKS: u32 = 65536;
-/// fs's cache.
+/// fs's smallest cache (on a machine of 512 MiB it has about 3800
+/// blocks: smallfiles-2). The smallest shows what a miss costs.
 const CACHE_BLOCKS: usize = 256;
 
 #[derive(Default)]
@@ -102,7 +104,7 @@ fn run(size: usize, count: usize) {
         }
     });
     let looked = step(&mut store, &counts, count, |s, n| {
-        ok(s.stat(&name(n * 7919 % count)), "stat");
+        ok(s.stat_all(&name(n * 7919 % count), true), "stat");
     });
     let mut buffer = vec![0u8; 64 << 10];
     let read = step(&mut store, &counts, count, |s, n| {

@@ -32,8 +32,10 @@
 //! channel, so it is.
 //!
 //! When full, the block used longest ago makes room (LRU: least
-//! recently used). Finding it scans every entry - fine for a few
-//! hundred, and far cheaper than the disk read it saves.
+//! recently used). An index by last use finds it without looking at
+//! every entry (smallfiles-2: the file service's cache grew from 256
+//! blocks to thousands, and a scan of them all at every miss would
+//! have cost more than the reads it saves).
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -56,6 +58,9 @@ const RUN_MAX: usize = 64;
 pub struct Cache<D: BlockDevice> {
     device: D,
     blocks: BTreeMap<u32, Entry>,
+    /// Every entry, by when it was last used (`Entry::used`, a clock
+    /// that only grows, so each key is one entry's): the oldest first.
+    order: BTreeMap<u64, u32>,
     capacity: usize,
     clock: u64,
     hits: u64,
@@ -65,7 +70,7 @@ pub struct Cache<D: BlockDevice> {
 impl<D: BlockDevice> Cache<D> {
     /// A cache of up to `capacity` blocks (at least one) over `device`.
     pub fn new(device: D, capacity: usize) -> Cache<D> {
-        Cache { device, blocks: BTreeMap::new(), capacity: capacity.max(1), clock: 0, hits: 0, misses: 0 }
+        Cache { device, blocks: BTreeMap::new(), order: BTreeMap::new(), capacity: capacity.max(1), clock: 0, hits: 0, misses: 0 }
     }
 
     /// Reads answered from memory, and reads that went to the device.
@@ -90,7 +95,9 @@ impl<D: BlockDevice> Cache<D> {
         self.clock += 1;
         if let Some(entry) = self.blocks.get_mut(&number) {
             *entry.data = *data;
+            self.order.remove(&entry.used);
             entry.used = self.clock;
+            self.order.insert(self.clock, number);
             entry.dirty |= dirty;
             return Ok(());
         }
@@ -98,12 +105,17 @@ impl<D: BlockDevice> Cache<D> {
             if self.blocks.values().all(|entry| entry.dirty) {
                 self.write_back()?;
             }
-            let oldest = self.blocks.iter().filter(|(_, entry)| !entry.dirty).min_by_key(|(_, entry)| entry.used).map(|(&number, _)| number);
-            if let Some(oldest) = oldest {
+            // The oldest that is written already: the held ones (few -
+            // a commit's) are passed over.
+            let blocks = &self.blocks;
+            let oldest = self.order.iter().find(|(_, number)| blocks.get(number).is_some_and(|entry| !entry.dirty)).map(|(&used, &number)| (used, number));
+            if let Some((used, oldest)) = oldest {
+                self.order.remove(&used);
                 self.blocks.remove(&oldest);
             }
         }
         self.blocks.insert(number, Entry { data: Box::new(*data), used: self.clock, dirty });
+        self.order.insert(self.clock, number);
         Ok(())
     }
 
@@ -142,7 +154,9 @@ impl<D: BlockDevice> Cache<D> {
             }
             Err(error) => {
                 for number in held {
-                    self.blocks.remove(&number);
+                    if let Some(entry) = self.blocks.remove(&number) {
+                        self.order.remove(&entry.used);
+                    }
                 }
                 Err(error)
             }
@@ -154,7 +168,9 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
         if let Some(entry) = self.blocks.get_mut(&number) {
             self.clock += 1;
+            self.order.remove(&entry.used);
             entry.used = self.clock;
+            self.order.insert(self.clock, number);
             *buffer = *entry.data;
             self.hits += 1;
             return Ok(());
@@ -175,7 +191,9 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         while n < count {
             if let Some(entry) = self.blocks.get_mut(&(first + n as u32)) {
                 self.clock += 1;
+                self.order.remove(&entry.used);
                 entry.used = self.clock;
+                self.order.insert(self.clock, first + n as u32);
                 buffer[n * size..(n + 1) * size].copy_from_slice(&entry.data[..]);
                 self.hits += 1;
                 n += 1;
@@ -403,6 +421,104 @@ mod tests {
         assert_eq!((cache.device().written_runs, cache.device().writes, cache.held()), (3, 5, 0));
         for n in [3, 4, 5, 9, 12] {
             assert_eq!(cache.device().inner.blocks[n], filled(n as u8));
+        }
+    }
+
+    /// smallfiles-2: the index by last use evicts exactly what the scan
+    /// of every entry did. Random reads (one block and runs), writes and
+    /// flushes through a cache of 5 over 24 blocks, each step checked
+    /// against a model of the scan - which blocks are kept, and what a
+    /// read gives back - and the index against the entries.
+    #[test]
+    fn the_index_evicts_what_a_scan_of_every_entry_did() {
+        // The model: (number, last used, held), and the old eviction.
+        struct Model {
+            entries: alloc::vec::Vec<(u32, u64, bool)>,
+            clock: u64,
+        }
+        impl Model {
+            fn touch(&mut self, number: u32) -> bool {
+                match self.entries.iter_mut().find(|e| e.0 == number) {
+                    Some(entry) => {
+                        self.clock += 1;
+                        entry.1 = self.clock;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            fn remember(&mut self, number: u32, held: bool) {
+                self.clock += 1;
+                if let Some(entry) = self.entries.iter_mut().find(|e| e.0 == number) {
+                    entry.1 = self.clock;
+                    entry.2 |= held;
+                    return;
+                }
+                if self.entries.len() >= 5 {
+                    if self.entries.iter().all(|e| e.2) {
+                        self.entries.iter_mut().for_each(|e| e.2 = false);
+                    }
+                    let oldest = self.entries.iter().enumerate().filter(|(_, e)| !e.2).min_by_key(|(_, e)| e.1).map(|(i, _)| i);
+                    if let Some(i) = oldest {
+                        self.entries.remove(i);
+                    }
+                }
+                self.entries.push((number, self.clock, held));
+            }
+        }
+        let mut cache = Cache::new(Counting::new(24), 5);
+        let mut model = Model { entries: alloc::vec::Vec::new(), clock: 0 };
+        let mut truth = alloc::vec![0u8; 24];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut block = empty_block();
+        for step in 0..5000 {
+            let number = next(24) as u32;
+            match next(10) {
+                0..=4 => {
+                    cache.read_block(number, &mut block).unwrap();
+                    assert_eq!(block, filled(truth[number as usize]), "step {step}: block {number} read");
+                    if !model.touch(number) {
+                        model.remember(number, false);
+                    }
+                }
+                5 => {
+                    let count = 1 + next(4) as u32;
+                    let first = number.min(24 - count);
+                    let mut run = alloc::vec![0u8; count as usize * BLOCK_SIZE];
+                    cache.read_blocks(first, &mut run).unwrap();
+                    for k in 0..count {
+                        let at = k as usize * BLOCK_SIZE;
+                        assert_eq!(run[at..at + BLOCK_SIZE], filled(truth[(first + k) as usize])[..], "step {step}: block {} in a run", first + k);
+                        // A run's blocks are not kept; those kept are used.
+                        model.touch(first + k);
+                    }
+                }
+                6..=8 => {
+                    let byte = next(250) as u8 + 1;
+                    cache.write_block(number, &filled(byte)).unwrap();
+                    truth[number as usize] = byte;
+                    model.remember(number, true);
+                }
+                _ => {
+                    cache.flush().unwrap();
+                    model.entries.iter_mut().for_each(|e| e.2 = false);
+                }
+            }
+            let mut kept: alloc::vec::Vec<u32> = cache.blocks.keys().copied().collect();
+            let mut expected: alloc::vec::Vec<u32> = model.entries.iter().map(|e| e.0).collect();
+            expected.sort_unstable();
+            kept.sort_unstable();
+            assert_eq!(kept, expected, "step {step}: the blocks kept");
+            assert_eq!(cache.order.len(), cache.blocks.len(), "step {step}: an index entry for each block");
+            for (&used, &number) in &cache.order {
+                assert_eq!(cache.blocks[&number].used, used, "step {step}: block {number}'s index entry");
+            }
         }
     }
 

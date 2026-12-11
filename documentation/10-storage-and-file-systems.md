@@ -150,7 +150,7 @@ The analogy hides the danger: if the building loses power, the out-tray is lost,
 
 Entry 018 made it write-through on purpose: a write reached the device before `write_block` returned. Entry 322 (J78) changed that. Writes are now held until the volume flushes, and then written in block order, neighbours merged into runs:
 
-`taajfs/src/cache.rs:196-205`
+`taajfs/src/cache.rs:214-223`
 
 ```rust
     fn flush(&mut self) -> Result<(), DeviceError> {
@@ -196,7 +196,7 @@ cd taajfs && cargo test cache
 
 The cache tests check that a second read does not reach the device, that the least recently used block is evicted, that held writes are written in runs at a flush, and a power cut at every request through a small cache (entry 322).
 
-On TheTaaJ, the fs ready line at boot names the cache: `[fs] ready: TaajFS on the disk, N of M blocks free; a cache of 256 blocks; mounted in X ms` (the pattern `\[fs\] ready: TaajFS on the disk` is in the Makefile's `EXPECT_FILES`).
+On TheTaaJ, the fs ready line at boot names the cache: `[fs] ready: TaajFS on the disk, N of M blocks free; a cache of C blocks; mounted in X ms`. C is a thirty-second of the memory the service may use, from 256 blocks (1 MiB) to 4096 (16 MiB): about 3800 on a 512 MiB machine (entry NNN, smallfiles-2, which found that 256 blocks could not hold a thousand files' inodes). The pattern `\[fs\] ready: TaajFS on the disk` is in the Makefile's `EXPECT_FILES`.
 
 ### Read more
 
@@ -230,7 +230,7 @@ The service is split the way the kernel is. The **logic** is a library crate, `f
 
 The protocol, from the crate's header:
 
-`fileserver/src/lib.rs:52-66`
+`fileserver/src/lib.rs:60-74`
 
 ```rust
 /// The protocol: one request per message, one reply per request.
@@ -254,7 +254,7 @@ The protocol, from the crate's header:
 
 **One store trait, several stores.** The service is generic over a trait, `Store`. Each method is one request's worth of work, and "a refused request must change nothing":
 
-`fileserver/src/lib.rs:929-942`
+`fileserver/src/lib.rs:953-966`
 
 ```rust
 /// Wherever files are kept. Each method is one request's worth of work;
@@ -279,7 +279,7 @@ Today there are five stores: `RamStore` (files in memory), `DiskStore` (a TaajFS
 
 **Never formatting.** `fs` asks the registry for `disk`, finds the volume, and mounts it. If there is no volume, it serves files from memory and says so. It never formats a disk: "a disk with something else on it is not this service's to erase" (the comment at the top of `fs.rs`). Volumes are made on the host with `tfstool`.
 
-`user/src/bin/fs.rs:120-139`
+`user/src/bin/fs.rs:129-148`
 
 ```rust
     let found = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
@@ -293,7 +293,7 @@ Today there are five stores: `RamStore` (files in memory), `DiskStore` (a TaajFS
     // ...
     let mut region = Region::new(disk, window, start, sectors);
     let discards = region.discard_info();
-    match DiskStore::mount(Cache::new(region, CACHE_BLOCKS)) {
+    match DiskStore::mount(Cache::new(region, cache_blocks())) {
         Ok(mut store) if u64::from(store.total_blocks()) * SECTORS_PER_BLOCK <= sectors => {
 ```
 
@@ -1325,7 +1325,7 @@ It stops short because a bank can see your face. A channel request carries no id
 
 The kernel knows nothing about files, so it cannot tell a "read" message from a "remove" message. Entry 022 weighed three options: the client says "I am read-only" (useless; a cheat leaves it out), the service keeps a table of clients (channels are anonymous on purpose), or **a different channel for each kind of access**. The third was chosen. `fs` listens on two request channels; requests on the second may only read.
 
-The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1426-1452`, shown in full:
+The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1473-1499`, shown in full:
 
 ```rust
 pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &Request, out: &mut [u8], hidden: Option<(&str, usize)>) -> Result<usize, Status> {
@@ -1665,7 +1665,7 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
 
 The service checks everything before touching the store, inside a closure called at once so that `?` can be used for every early refusal:
 
-`fileserver/src/lib.rs:1254-1267`
+`fileserver/src/lib.rs:1301-1314`
 
 ```rust
     let written = (|| {
@@ -1742,7 +1742,7 @@ The analogy stops at failure: if the lift breaks down, everyone in it is affecte
 
 The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds the store, serves the request that woke it and every request already waiting, up to 32, then commits once and only then sends the answers:
 
-`user/src/bin/common/serve.rs:569-608`
+`user/src/bin/common/serve.rs:710-762`
 
 ```rust
         // The group: this request, and every one already waiting.
@@ -1765,14 +1765,27 @@ The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds t
             if stall.is_some() || end.is_some() || served >= GROUP_MAX {
                 break;
             }
-            match taaj::port_wait(port, &mut keys, Some(taaj::ticks())) {
+            // Requests waiting share this group's commit. With nothing
+            // held there is no commit to share: answered now, without the
+            // look - a system call, 17 us under KVM (smallfiles-2). The
+            // next ones are the next group's, served as soon.
+            if !service.store.holds_changes() {
+                break;
+            }
+            let more = taaj::port_wait(port, &mut keys, Some(taaj::ticks()));
+            service.times.lap(POLL);
+            match more {
                 Ok(Some(_)) => from = keys[0],
                 _ => break,
             }
         }
+        // (A group of more than one: the steps after it are counted to
+        // its last request.)
 
         // On the disk, then answered.
-        if let Err(status) = service.store.commit_held() {
+        let committed = service.store.commit_held();
+        service.times.lap(COMMIT);
+        if let Err(status) = committed {
             // Every answer said what its request did, and none of it is
             // on the disk: each is told so instead. What this service
             // keeps in memory - the open files' paths, renamed with the
@@ -1787,7 +1800,7 @@ The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds t
         for answer in answers.drain(..) {
 ```
 
-`port_wait` with a deadline of "now" (`Some(taaj::ticks())`) asks "is anything else already waiting?" without sleeping. A program alone never waits for a group: its next request comes only after its answer, so its group is a group of one.
+`port_wait` with a deadline of "now" (`Some(taaj::ticks())`) asks "is anything else already waiting?" without sleeping. A program alone never waits for a group: its next request comes only after its answer, so its group is a group of one. The look is asked only while the group holds a change to commit (`holds_changes`, entry NNN, smallfiles-2): a group of reads has no commit to share, and the look is a system call that cost 17 µs under KVM, at every request. The steps of each request can be timed: with a file `etc/fs-times` on the store when the service starts, it says every 1000 requests where each kind of request's time went (`[fs] times, STAT x1000: receive N, outputs N, serve N, ...`).
 
 Inside TaajFS, `hold` makes `commit` record the new root as **pending** instead of writing a superblock; the next change builds on the pending tree, and `commit_held` publishes the last one:
 

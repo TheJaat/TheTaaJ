@@ -17,6 +17,8 @@
 #    with no disk and no messages.
 #
 # QUICK=1: only the PC, only 1000 files - for trying a change.
+# TIMES=1: `etc/fs-times` on the disks, so the file service says where
+# each kind of request's time goes (smallfiles-2); the lines in the summary.
 #
 # Checks that every run finished and nothing failed - never how fast.
 # The table goes to WORK/summary, printed at the end.
@@ -45,6 +47,11 @@ disk() { # disk FILE PROGRAM: 65536 blocks of 4 KiB, the program in /bin
     rm -f "$1"
     "$TFSTOOL" mkfs "$1" 65536 > /dev/null && truncate -s 256M "$1" && "$TFSTOOL" mkdir "$1" bin > /dev/null \
         && "$TFSTOOL" put "$1" bin/fsbench "$2" > /dev/null || fail "cannot make $1"
+    if [ -n "${TIMES:-}" ]; then
+        printf 'on\n' > "$1.times"
+        "$TFSTOOL" mkdir "$1" etc > /dev/null && "$TFSTOOL" put "$1" etc/fs-times "$1.times" > /dev/null || fail "cannot put etc/fs-times on $1"
+        rm -f "$1.times"
+    fi
 }
 runs() { # runs COUNT...: the keys for every size at those counts
     for count in "$@"; do
@@ -122,6 +129,11 @@ done
     echo
     echo "A request's floor on TheTaaJ (STAT of dev/null; STAT on an open file), us each:"
     grep -a "a request's floor" "$WORK/x86_64.log.text" | sed "s/.*fsbench: small \([0-9]*\) B x \([0-9]*\): a request's floor - STAT of dev\/null \([0-9.a-z]*\) us, STAT on an open file \([0-9.]*\) us.*/- \1 B x \2: \3; \4/"
+    if [ -n "${TIMES:-}" ]; then
+        echo
+        echo "The file service's steps (TIMES=1), each line the last 1000 requests of a kind:"
+        grep -a "\[fs\] times" "$WORK/x86_64.log.text" | sed 's/^.*\[fs\] /- /'
+    fi
     echo
     echo "TaajFS's code inside TheTaaJ (fsbench, a volume in its own memory), after each run:"
     grep -a "fsbench: TaajFS's code here" "$WORK/x86_64.log.text" | sed 's/.*fsbench: /- /'
