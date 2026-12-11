@@ -1,5 +1,7 @@
-//! Windows' NTFS, read only (TheTaaJ J119): the file system of Windows'
-//! own disks, and of the sticks and external disks people carry from it.
+//! Windows' NTFS (TheTaaJ J119): the file system of Windows' own disks,
+//! and of the sticks and external disks people carry from it. Read, and
+//! since ntfs-2 written in part (`write.rs`, `create.rs`): files changed
+//! in place, grown and shrunk, made and removed in a directory there.
 //!
 //! NTFS keeps everything in files - its table of files ($MFT) too - and
 //! everything about a file in **attributes** of a 1 KiB record in that
@@ -36,6 +38,10 @@
 //! error. Every size, offset and count read from the disk is checked
 //! before it is used: damage is an error that says what, never a panic,
 //! never an allocation bigger than the volume could need.
+//!
+//! Written only when the volume is clean (not marked dirty) and its log
+//! empty: no log records are written, and the writes go in an order a
+//! cut leaves mountable (see `write.rs`).
 //!
 //! Core and alloc only, no unsafe: the same code serves TheTaaJ's /mnt
 //! (fileserver's NtfsStore) and runs on the host (`examples/ntfstool.rs`,
