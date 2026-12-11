@@ -537,6 +537,19 @@ The volume `name` is on made bigger, online (fstools-1: growfs): to `number` blo
 
 Handles, in order: answer.
 
+## WriteWhole (request 107)
+
+`name`'s whole contents made `data`, the file made if it is not there (write-whole-1): a TRUNCATE to 0 and a WRITE at 0 in one request, so one commit. A Written: the size. Refused as Write is. (105 and 106 are locks-1's.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 107 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says.
@@ -548,7 +561,7 @@ What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what t
 
 ## Written (a reply)
 
-What Write, WriteFrom and ReadInto are answered: the new size, or how many bytes.
+What Write, WriteWhole, WriteFrom and ReadInto are answered: the new size, or how many bytes.
 
 | Byte | Field | Type |
 |---|---|---|

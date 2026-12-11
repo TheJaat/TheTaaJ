@@ -482,8 +482,21 @@ impl Files {
     }
 
     /// Replaces the file's contents with `data`, creating it if needed.
+    ///
+    /// Data that fits one message goes in one request, WRITE_WHOLE: one
+    /// commit (write-whole-1). More, or a service from before that
+    /// answers it BadRequest: a TRUNCATE, then the writes - a commit
+    /// each, as before.
     pub fn write(&self, name: &str, data: &[u8]) -> Result<u64, FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
+        let followed = self.follow_if(name, protocol::STAT)?;
+        let (channel, sent, _) = self.route(&followed);
+        if data.len() <= protocol::write_max(&sent) && sent.len() <= protocol::NAME_MAX {
+            match exchange(channel, self.patience, Request { op: protocol::WRITE_WHOLE, name: &sent, number: 0, data }, &[], &mut reply) {
+                Err(FileError::Refused(Status::BadRequest)) => {}
+                answered => return answered.and_then(|n| protocol::number(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))),
+            }
+        }
         self.call(protocol::TRUNCATE, name, 0, &[], &mut reply)?;
         self.write_from(name, 0, data)
     }

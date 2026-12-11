@@ -216,7 +216,7 @@ impl Nodes {
         }
         // Watched (J69): whether a WRITE or TRUNCATE makes the file, asked
         // before it does.
-        let existed = self.watching && matches!(request.op, protocol::WRITE | protocol::TRUNCATE) && store.stat(&path).is_ok();
+        let existed = self.watching && matches!(request.op, protocol::WRITE | protocol::WRITE_WHOLE | protocol::TRUNCATE) && store.stat(&path).is_ok();
         // RENAME's and LINK's second path, through this client's places
         // as the first is.
         let renamed_to = match request.op {
@@ -229,10 +229,10 @@ impl Nodes {
         let answered = self.dispatch(store, &path, access, &request, renamed_to.as_deref(), out);
         if self.watching && answered.is_ok() {
             let change = match request.op {
-                protocol::WRITE | protocol::TRUNCATE if !existed => Some(Change::new(What::Made, &path)),
+                protocol::WRITE | protocol::WRITE_WHOLE | protocol::TRUNCATE if !existed => Some(Change::new(What::Made, &path)),
                 // An attribute given or taken (J111): the file changed,
                 // for whoever watches it - and, later, live queries.
-                protocol::WRITE | protocol::TRUNCATE | protocol::TOUCH | protocol::ATTR_WRITE | protocol::ATTR_REMOVE => Some(Change::new(What::Changed, &path)),
+                protocol::WRITE | protocol::WRITE_WHOLE | protocol::TRUNCATE | protocol::TOUCH | protocol::ATTR_WRITE | protocol::ATTR_REMOVE => Some(Change::new(What::Changed, &path)),
                 protocol::MKDIR => Some(Change::new(What::Made, &path)),
                 protocol::REMOVE => Some(Change::new(What::Removed, &path)),
                 protocol::RENAME => renamed_to.as_deref().map(|to| Change::renamed(&path, to)),

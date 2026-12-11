@@ -346,6 +346,12 @@ pub mod protocol {
     /// the old count and the new (u64 each). Never smaller - that is
     /// tfstool's, on a volume nothing has mounted: BadRequest.
     pub const RESIZE: u8 = LONG + 40;
+    /// The file's whole contents made `data`, the file made if it is not
+    /// there (write-whole-1): TRUNCATE to 0 and WRITE at 0, in one request
+    /// - so one commit, where the two were two. Answered as WRITE: the
+    /// size. Refused as WRITE is: read-only, a directory, a quota, a name
+    /// too long. (105 and 106 are locks-1's.)
+    pub const WRITE_WHOLE: u8 = LONG + 43;
     /// QUOTA_GET's `number` for every owner.
     pub const ALL_OWNERS: u64 = u64::MAX;
     /// One owner's quota in QUOTA_GET's answer: the owner (u32), then the
@@ -1022,6 +1028,13 @@ pub trait Store {
     /// Writes at `offset` (or protocol::APPEND), creating the file if
     /// needed and filling any gap with zeros; returns the new size.
     fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<u64, Status>;
+    /// The file's whole contents made `data`, made if it is not there
+    /// (WRITE_WHOLE): its size. As a TRUNCATE to 0 and a WRITE at 0 -
+    /// a store that commits does it in one commit (DiskStore).
+    fn write_whole(&mut self, name: &str, data: &[u8]) -> Result<u64, Status> {
+        self.truncate(name, 0)?;
+        self.write(name, 0, data)
+    }
     /// Sets the size, creating the file if needed.
     fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status>;
     /// Removes a file, or a directory with nothing in it.
@@ -1430,6 +1443,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
     let changes = matches!(
         request.op,
         protocol::WRITE
+            | protocol::WRITE_WHOLE
             | protocol::TRUNCATE
             | protocol::REMOVE
             | protocol::STALL
@@ -1483,6 +1497,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         }
         protocol::READ => store.read(name, request.number, out),
         protocol::WRITE => Ok(put_number(out, store.write(name, request.number, request.data)?)),
+        protocol::WRITE_WHOLE => Ok(put_number(out, store.write_whole(name, request.data)?)),
         protocol::TRUNCATE => store.truncate(name, request.number).map(|()| 0),
         protocol::REMOVE => store.remove(name).map(|()| 0),
         protocol::STAT => {
@@ -1674,6 +1689,7 @@ mod idl_tests {
             Space = protocol::SPACE,
             Scrub = protocol::SCRUB,
             Trim = protocol::TRIM, QuotaGet = protocol::QUOTA_GET, QuotaSet = protocol::QUOTA_SET, Resize = protocol::RESIZE,
+            WriteWhole = protocol::WRITE_WHOLE,
         );
     }
 
