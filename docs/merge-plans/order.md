@@ -24,7 +24,7 @@
 | # | Lines | Owners | Needs first | State |
 |---|---|---|---|---|
 | 1 | tools, the plans, `sched-15` to `-23`, `smp-selftest` (19) | A, F, D | `main` | **tried: merges, checks clean** |
-| 2 | `boot-arch-join`, the boot lane's strays, K45, TheJat-WSL's 4 on them (14) | D, A, B, TheJat-WSL | 1 | **tried: merges, checks clean.** Held: `stepcheck` (Track D, tonight) |
+| 2 | `boot-arch-join`, the boot lane's strays, K45, TheJat-WSL's 4 on them (14) | D, A, B, TheJat-WSL | 1 | **tried: merges, checks clean.** `stepcheck` fixed (below) |
 | 3 | TheJat-WSL's foundations: `spawn-1`, `lanes-1`, `sh-1`, ipc, small ones (13) | TheJat-WSL, A | 1 | independent of 2 |
 | 4 | TheJat-WSL's TaajFS chain, first half (12) | TheJat-WSL | 3 | |
 | 5 | TheJat-WSL's other file systems and small files (10) | TheJat-WSL | 4 | |
@@ -87,7 +87,11 @@
   - `sched.md`'s "The init request's bits", and `terminal-shell.md`'s L and M, as **R3**: this is where `sched-20` and `sched-23` meet J57;
   - R4 to R9 for the strays, K45 and TheJat-WSL's lines;
   - `boot-arch.md`'s "K45's job control": a ready patch for `riscv64-disk-test`. Apply it after line 10.
-- **Held:** `debug-kernel-2`'s `stepcheck` fails `boot64-test` at every CPU count (TheJat-WSL's posts 28 and 33). So does every branch on it: lines 1, 9, 10, 13 and 14. Track D fixes it tonight on `debug-kernel-2`, carried up through `debug-kernel-2-j57` and `boot-arch-join`. Post 28's second failure goes with that fix: `check-boot.sh`'s "mov ss check" line is to be expected on x86 only. Until then, batch 3 may go first.
+- **`stepcheck`: fixed (2026-12-11, after this plan's trial).** It failed `boot64-test` at every CPU count (TheJat-WSL's posts 28 and 33). The cause was two bugs, never booted until then: a stepped system call's stop showed the trap flag, and stepcheck checked x86's watchpoint slot wrongly.
+  - Fixed on `debug-kernel-2` (TheTaaJ 37b979398, TheKernel aca3bab) and merged up into `debug-kernel-2-j57` (106c825bd, 91eb8bc) and `boot-arch-join` (ef82e9f22, 73de50c). Each merge-up had no conflict but the `kernel` pointer.
+  - `check-boot.sh` now expects the `mov ss` line on the PC only, for `aarch64-keys-test` (post 28).
+  - Booted under the lock: stepcheck passes under KVM with 1, 4 and 20 CPUs and under TCG with 2.
+  - Lines 9, 10, 13 and 14 are built on the old `debug-kernel-2`. Merged after line 1, they get the fix with it: none of them touches the two files.
 - **Boot tests that matter most:**
   - **the whole `test64`:** J57 changes every program's start, and `hardfloat-1` changes every program's ABI;
   - **the debugger and gdb:** `debug-test`, `stepcheck` (in `boot64-test`, `smp64-test`), `debugserver64-test`, `debug64-test`;
