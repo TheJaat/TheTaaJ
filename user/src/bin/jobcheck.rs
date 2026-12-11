@@ -20,6 +20,9 @@
 //! 4. Only a system process may start one: spawn_system from here is
 //!    refused (AccessDenied) - the kernel says so before it looks at the
 //!    launcher, so none is needed.
+//! 5. NOHANG (POSIX's WNOHANG, taaj::wait_events_now): nothing to
+//!    tell is said at once; a SIGSTOP's stop (decided as it is sent) is
+//!    told once; then nothing again.
 //!
 //! Each check prints "jobcheck: <n> passed" or "jobcheck: <n> FAILED:
 //! why"; the last line is "jobcheck: all passed" or "jobcheck: FAILED".
@@ -88,6 +91,28 @@ fn interrupt_ends_stopped() -> Result<(), String> {
     expect(child, OPTIONS, Event::Ended(exit_code(SIGINT)))
 }
 
+fn nohang() -> Result<(), String> {
+    let child = start(&["spin"])?;
+    let now = |options| taaj::wait_events_now(&[child], options).map_err(|e| format!("wait_events_now: {e:?}"));
+    let result = (|| {
+        if let Some(told) = now(STOPPED)? {
+            return Err(format!("told {told:?} before any stop"));
+        }
+        send(child, SIGSTOP)?;
+        match now(STOPPED)? {
+            Some((0, Event::Stopped(SIGSTOP))) => {}
+            other => return Err(format!("after SIGSTOP: {other:?}, not Stopped(19)")),
+        }
+        match now(OPTIONS)? {
+            None => Ok(()),
+            Some(told) => Err(format!("told again: {told:?}")),
+        }
+    })();
+    send(child, SIGKILL)?;
+    expect(child, OPTIONS, Event::Ended(exit_code(SIGKILL)))?;
+    result
+}
+
 fn system_refused() -> Result<(), String> {
     match taaj::spawn_system(0, "forever", &[], 0) {
         Err(taaj::Error::AccessDenied) => Ok(()),
@@ -99,11 +124,12 @@ fn system_refused() -> Result<(), String> {
 type Check = (&'static str, fn() -> Result<(), String>);
 
 fn main() -> i64 {
-    let checks: [Check; 4] = [
+    let checks: [Check; 5] = [
         ("held until killed", held_until_killed),
         ("stop, continue, stop", stop_continue_stop),
         ("SIGINT ends a stopped job", interrupt_ends_stopped),
         ("SPAWN_SYSTEM refused", system_refused),
+        ("NOHANG", nohang),
     ];
     let mut failed = false;
     for (n, (what, check)) in checks.iter().enumerate() {

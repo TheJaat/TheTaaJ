@@ -991,6 +991,18 @@ pub fn wait_events(processes: &[Handle], options: u64) -> Result<(usize, abi::wa
     Ok((index as usize, event))
 }
 
+/// `wait_events` that never waits (abi::wait_events::NOHANG, POSIX's
+/// WNOHANG - a shell's SIGCHLD handler, or a shell that saw a job ready
+/// in `object_wait_for` with abi::wait::JOB): None if none of
+/// `processes` has ended or has news that `options` asks for.
+pub fn wait_events_now(processes: &[Handle], options: u64) -> Result<Option<(usize, abi::wait_events::Event)>, Error> {
+    match wait_events(processes, options | abi::wait_events::NOHANG) {
+        Ok(told) => Ok(Some(told)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// The debugger's call (K142, abi::debug): `op` on `process`, a handle
 /// with DEBUG - which only whoever started it holds.
 pub fn process_debug(process: Handle, op: u64, a: u64, b: u64, c: u64) -> Result<u64, Error> {

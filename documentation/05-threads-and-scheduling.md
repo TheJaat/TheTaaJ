@@ -1897,7 +1897,7 @@ The state of a stopped process is one atomic word, in `kernel64::job` (`kernel/k
 
 `job_checkpoint` (`process.rs:2495`) waits in the queue `JOB` while `exec::stays_stopped(job.stopped(), must_stop())` - the same rule as the debugger's (j57-4): **never held while the process must stop**, that is, while it is being killed or replaced by an exec. The wait holds no lock and reads only two atomics, so a held thread blocks nobody (a debugger, a kill, a `ps`). SIGCONT wakes `JOB`; a kill wakes every thread of the process (`stop_other_threads`) and sets `must_stop`, so the thread leaves and the return path ends it. Rust note: `while f() { g() }` runs `g` each time `f` returns true - here: held, then let go, then the debugger's checkpoint again, in case a debugger stopped it meanwhile.
 
-**Who is told.** `PROCESS_WAIT_EVENTS` (call 91, `ipc::wait_events`, `ipc.rs:1189`) is `PROCESS_WAIT` that can also return a stop or a continue, as the options `abi::wait_events::STOPPED` and `CONTINUED` ask. A program uses `taaj::wait_events`; C's `waitpid` with WUNTRACED and WCONTINUED will use it too.
+**Who is told.** `PROCESS_WAIT_EVENTS` (call 91, `ipc::wait_events`, `ipc.rs:1189`) is `PROCESS_WAIT` that can also return a stop or a continue, as the options `abi::wait_events::STOPPED` and `CONTINUED` ask. A program uses `taaj::wait_events`; C's `waitpid` with WUNTRACED and WCONTINUED will use it too. The option `NOHANG` (POSIX's WNOHANG) never waits: with nothing to tell it returns TimedOut at once (`taaj::wait_events_now`), which is what a shell's SIGCHLD handler calls. The decision of one look - an end, else news, else nothing or a wait - is `job::look`, pure and host-tested.
 
 **Never stopped.** keeper, init and every service init starts are **system processes**. The kernel starts keeper as one (`process::spawn_system`, marked before it runs), and keeper and init start theirs with `abi::SPAWN_SYSTEM`, which only a system process may give. For them the stop signals do nothing, as if ignored (`job::defaults`). A stopped file service or display would hang every program that asks it.
 
@@ -1923,6 +1923,7 @@ The boot test runs `jobcheck` (`user/src/bin/jobcheck.rs`), which ends with `job
 ### Read more
 
 - [K45: holding a job stopped (k45-kernel-1)](../docs/journal/NNN-k45-kernel-1.md)
+- [K45: NOHANG for the wait (k45-kernel-2)](../docs/journal/NNN-k45-kernel-2.md)
 - [K45's first part: job specs, `fg`, Ctrl+Z sent (k45-prep-1)](../docs/journal/NNN-k45-prep-1.md)
 
 ---
