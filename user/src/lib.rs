@@ -919,6 +919,14 @@ pub fn process_list(system: Handle, out: &mut [abi::ProcessEntry]) -> Result<usi
     Ok(total as usize)
 }
 
+/// CPU_STATE (K256): a CPU's state (`op` abi::cpu_state::GET, any
+/// system handle; InvalidArgument past the last CPU), or a CPU taken
+/// offline (OFF) or brought back (ON), which needs the system handle
+/// with rights::POWER.
+pub fn cpu_state(system: Handle, op: u64, cpu: u64) -> Result<u64, Error> {
+    abi::decode(syscall(call::CPU_STATE, system, op, cpu))
+}
+
 /// Waits until one of `processes` ends: returns its index and exit code.
 pub fn wait_any(processes: &[Handle]) -> Result<(usize, i64), Error> {
     let mut code = 0i64;

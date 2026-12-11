@@ -1,0 +1,5 @@
+# cpus: lists the CPUs and their states with the system's handle (K256).
+# Taking one offline or bringing it back needs that handle with the
+# power right, "system.power", which only init gives, and only to the
+# power service: cpus does not ask for it, and says so when refused.
+uses system
