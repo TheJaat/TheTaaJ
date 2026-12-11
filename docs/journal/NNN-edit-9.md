@@ -27,7 +27,7 @@
   - `a|a.*b` on the same line: done, 100,000 replaced, using about a million steps;
   - `find_within`: refuses when out of budget, and finds within it;
   - the message.
-- **`cargo test` in `gui/`:** 192 pass. The new `a_replace_all_too_slow_changes_nothing` covers the editor: the action "too slow", the message, the text unchanged, and Ctrl+Z with nothing to undo. Then `a|a.*b` replaces all 100,000.
+- **`cargo test` in `gui/`:** 196 pass (192 in the library, 4 in its other test target; edit-8 had 191 + 4 = 195: one test added, none lost). The new `a_replace_all_too_slow_changes_nothing` covers the editor: the action "too slow", the message, the text unchanged, and Ctrl+Z with nothing to undo. Then `a|a.*b` replaces all 100,000.
 - The editor (`edit`) builds; the fuzz target compiles.
 
 ## Not done
@@ -40,4 +40,4 @@
 
 ## Testing note
 
-- `cargo test` in `pattern/`: 12 pass (the work budget: `a.*b|a` on 100k a's stops TooSlow). `cargo test` in `gui/`: 192 pass (Replace All too slow leaves the text and undo untouched). Boot tests: for the night.
+- `cargo test` in `pattern/`: 12 pass (the work budget: `a.*b|a` on 100k a's stops TooSlow). `cargo test` in `gui/`: 196 pass, 192 + 4 (Replace All too slow leaves the text and undo untouched). Boot tests: for the night.
