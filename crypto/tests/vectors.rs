@@ -570,7 +570,7 @@ fn p256_keypair() {
     let mut seed = 1u8;
     let mut random = || {
         seed = seed.wrapping_mul(37).wrapping_add(11);
-        core::array::from_fn(|i| seed.wrapping_add(i as u8 * 13))
+        core::array::from_fn(|i| seed.wrapping_add((i as u8).wrapping_mul(13)))
     };
     let (a, a_public) = keypair(&mut random).unwrap();
     let (b, b_public) = keypair(&mut random).unwrap();
