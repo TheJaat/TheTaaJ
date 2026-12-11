@@ -234,3 +234,17 @@ power 2 Watch 8 &events
 power 2 Event 9 kind:u8 value:u32 text:text
 power 2 Hold 10 name:text
 power 2 Ready 11
+block 3 Version 0 version:u16 &answer
+block 3 Info 1 &answer
+block 3 Read 2 sector:u64 &answer
+block 3 Write 3 sector:u64 data:bytes &answer
+block 3 ReadMany 4 first:u64 count:u32 &answer &memory
+block 3 WriteMany 5 first:u64 count:u32 &answer &memory
+block 3 Stall 6 ticks:u64 &answer
+block 3 Flush 7 &answer
+block 3 Crash 8 writes:u64 &answer
+block 3 CrashAt 9 sector:u64 &answer
+block 3 ShutDown 10 &answer
+block 3 Discard 11 first:u64 count:u32 &answer
+block 3 Described reply status:u8 sectors:u64 read_only:u8 depth:u8 discard:u8 discard_granularity:u32 discard_max:u32
+block 3 Answer reply status:u8 payload:bytes

@@ -58,6 +58,36 @@ pub trait Device {
     fn depth(&self) -> usize {
         1
     }
+    /// Whether it takes DISCARD (J117, TRIM): its granularity in
+    /// sectors and the most one request names. None: it takes none, and
+    /// every DISCARD is answered UNSUPPORTED.
+    fn discard_limits(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// `count` sectors from `first` (checked: inside the disk, within the
+    /// limits) no longer needed: told to the disk. Returns a block
+    /// status. Called only with nothing else in flight.
+    fn discard(&mut self, _first: u64, _count: u32) -> u8 {
+        block::UNSUPPORTED
+    }
+}
+
+/// Checks a DISCARD against the disk and its limits, then does it.
+/// Not aligned to the granularity is not refused: the disk throws away
+/// what it can (a client is best aligned, and the driver need not be).
+fn discard(device: &mut impl Device, request: &[u8]) -> u8 {
+    let Some((first, count)) = block::discard_range(request) else { return block::BAD_REQUEST };
+    let Some((_, most)) = device.discard_limits() else { return block::UNSUPPORTED };
+    if count == 0 || count > most {
+        return block::BAD_REQUEST;
+    }
+    if !first.checked_add(u64::from(count)).is_some_and(|end| end <= device.sectors()) {
+        return block::OUT_OF_RANGE;
+    }
+    if device.read_only() {
+        return block::READ_ONLY;
+    }
+    device.discard(first, count)
 }
 
 /// Checks a transfer against the disk, then does it.
@@ -119,7 +149,7 @@ fn answer(device: &mut impl Device, request: &[u8], reply: &mut [u8], may_write:
         return 1;
     }
     let op = request.first().copied();
-    if matches!(op, Some(block::WRITE | block::WRITE_MANY | block::FLUSH | block::SHUT_DOWN)) && !may_write {
+    if matches!(op, Some(block::WRITE | block::WRITE_MANY | block::FLUSH | block::SHUT_DOWN | block::DISCARD)) && !may_write {
         reply[0] = block::READ_ONLY;
         return 1;
     }
@@ -137,12 +167,21 @@ fn answer(device: &mut impl Device, request: &[u8], reply: &mut [u8], may_write:
     let sector = request.get(1..9).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
     let (status, length) = match (op, sector) {
         (Some(block::FLUSH), _) if request.len() == 1 => (device.flush(), 0),
+        (Some(block::DISCARD), _) => (discard(device, request), 0),
         (Some(block::SHUT_DOWN), _) if request.len() == 1 => (device.shut_down(), 0),
         (Some(block::INFO), _) => {
             reply[1..9].copy_from_slice(&device.sectors().to_le_bytes());
             reply[9] = u8::from(device.read_only());
             // K10: how many requests it takes at once.
             reply[10] = device.depth().clamp(1, usize::from(u8::MAX)) as u8;
+            // J117: whether it takes DISCARD, and its limits.
+            // (A granularity of at least 1, as the protocol says, even
+            // for a disk that takes none.)
+            let limits = device.discard_limits();
+            let (granularity, most) = limits.unwrap_or((1, 0));
+            reply[11] = u8::from(limits.is_some());
+            reply[12..16].copy_from_slice(&granularity.max(1).to_le_bytes());
+            reply[16..20].copy_from_slice(&most.to_le_bytes());
             (block::OK, block::INFO_SIZE)
         }
         (Some(block::READ), Some(sector)) if request.len() == block::REQUEST_SIZE => {
@@ -385,6 +424,18 @@ pub trait Queued {
     fn shut_down(&mut self) -> u8 {
         self.flush()
     }
+    /// Whether it takes DISCARD (J117, TRIM): its granularity in
+    /// sectors and the most one request names. None: it takes none, and
+    /// every DISCARD is answered UNSUPPORTED.
+    fn discard_limits(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// `count` sectors from `first` (checked: inside the disk, within the
+    /// limits) no longer needed: told to the disk. Returns a block
+    /// status. Called only with nothing else in flight.
+    fn discard(&mut self, _first: u64, _count: u32) -> u8 {
+        block::UNSUPPORTED
+    }
 }
 
 /// A queued disk used one transfer at a time, in slot 0: as a `Device`,
@@ -433,6 +484,12 @@ impl<Q: Queued> Device for OneAtATime<'_, Q> {
     }
     fn depth(&self) -> usize {
         self.0.depth()
+    }
+    fn discard_limits(&self) -> Option<(u32, u32)> {
+        self.0.discard_limits()
+    }
+    fn discard(&mut self, first: u64, count: u32) -> u8 {
+        self.0.discard(first, count)
     }
 }
 
@@ -666,7 +723,7 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
         let lent = (received == 2).then_some(handles[1]);
         let request = &message[..n];
         let op = request.first().copied();
-        let writes = matches!(op, Some(block::WRITE | block::WRITE_MANY | block::FLUSH | block::SHUT_DOWN));
+        let writes = matches!(op, Some(block::WRITE | block::WRITE_MANY | block::FLUSH | block::SHUT_DOWN | block::DISCARD));
         if writes && !may_write {
             send_answer(reply, lent, &[block::READ_ONLY]);
             continue;
@@ -684,6 +741,15 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
                     Ok(answer) => slots[slot] = Some(InFlight { reply, lent, answer }),
                     Err(status) => send_answer(reply, lent, &[status]),
                 }
+            }
+            // J117: with nothing in flight - a discard is ordered like a
+            // write, and the drivers send it as a command of its own.
+            // The client waits for answers before discarding what it
+            // wrote, so draining here costs only this request's wait.
+            Some(block::DISCARD) => {
+                drain(device, &mut slots);
+                let status = discard(&mut OneAtATime(device), request);
+                send_answer(reply, lent, &[status]);
             }
             Some(block::FLUSH | block::SHUT_DOWN) if n == 1 => {
                 if busy == 0 {

@@ -262,6 +262,14 @@ pub mod ata {
     pub const SATA_ENABLE: u8 = 0x10;
     pub const SATA_DISABLE: u8 = 0x90;
     pub const SATA_DIPM: u8 = 0x03;
+    /// DATA SET MANAGEMENT (J117): with the feature TRIM, the sectors
+    /// named in its data - blocks of 512 bytes of ranges, `trim_ranges` -
+    /// are no longer needed. A DMA write of those blocks.
+    pub const DATA_SET_MANAGEMENT: u8 = 0x06;
+    pub const FEATURE_TRIM: u8 = 0x01;
+    /// Ranges in one 512-byte block, and the most sectors one names.
+    pub const TRIM_RANGES: usize = 64;
+    pub const TRIM_RANGE_MAX: u32 = 0xFFFF;
     /// The queued reads and writes (NCQ, K9): 48-bit sector numbers, the
     /// sector count in the features register and the slot's tag in the
     /// count register's bits 7:3.
@@ -407,6 +415,32 @@ pub fn queued_fis(write: bool, lba: u64, count: u32, tag: u8) -> [u8; 20] {
     fis
 }
 
+/// The most sectors one discard names: one block of TRIM ranges.
+pub const TRIM_SECTORS_MAX: u32 = ata::TRIM_RANGES as u32 * ata::TRIM_RANGE_MAX;
+
+/// `count` sectors from `first` as TRIM ranges, into one 512-byte block:
+/// eight bytes each, the LBA in the low 48 bits and the length (1 to
+/// 65535) in the high 16; the rest of the block zeros (a length of 0 is
+/// no range). None if they do not fit in one block (more than
+/// TRIM_SECTORS_MAX) or the LBA needs more than 48 bits.
+pub fn trim_ranges(first: u64, count: u32) -> Option<[u8; SECTOR]> {
+    if count > TRIM_SECTORS_MAX || (first + u64::from(count)) >> 48 != 0 {
+        return None;
+    }
+    let mut block = [0u8; SECTOR];
+    let (mut at, mut left) = (first, count);
+    for entry in block.chunks_exact_mut(8) {
+        if left == 0 {
+            break;
+        }
+        let length = left.min(ata::TRIM_RANGE_MAX);
+        entry.copy_from_slice(&(at | u64::from(length) << 48).to_le_bytes());
+        at += u64::from(length);
+        left -= length;
+    }
+    Some(block)
+}
+
 /// A command header, as eight little-endian words: the FIS length, the
 /// direction ("write" = the HBA reads memory and sends it), how many PRD
 /// entries the table has, and where the table is.
@@ -465,6 +499,9 @@ pub struct Identity {
     pub lba48: bool,
     /// How many queued commands (NCQ) it takes at once; 0 if none.
     pub queue_depth: u32,
+    /// It takes DATA SET MANAGEMENT's TRIM (word 169 bit 0; J117) - and
+    /// with the 48-bit commands only, as the command is one of them.
+    pub trim: bool,
     /// Link power management (ahci-alpm-1): it accepts the host's
     /// requests to sleep the link (HIPM, word 76 bit 9), and can ask
     /// itself (DIPM, word 78 bit 3).
@@ -580,7 +617,9 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
     let filled = |w: u16| w != 0 && w != 0xFFFF;
     let hipm = filled(sata) && sata & (1 << 9) != 0;
     let dipm = filled(word(78)) && word(78) & (1 << 3) != 0;
-    Ok(Identity { sectors, logical, lba48, queue_depth, hipm, dipm, sata_capability: sata, model, model_length, firmware, firmware_length })
+    // TRIM (J117): DATA SET MANAGEMENT is a 48-bit command.
+    let trim = lba48 && word(169) & 1 != 0;
+    Ok(Identity { sectors, logical, lba48, queue_depth, trim, hipm, dipm, sata_capability: sata, model, model_length, firmware, firmware_length })
 }
 
 /// Link power management (ahci-alpm-1, K83): a SATA link idle long
@@ -1021,6 +1060,7 @@ impl<H: Hba> Disk<H> {
             logical: SECTOR as u32,
             lba48: false,
             queue_depth: 0,
+            trim: false,
             hipm: false,
             dipm: false,
             sata_capability: 0,
@@ -1208,6 +1248,34 @@ impl<H: Hba> Disk<H> {
     pub fn flush(&mut self) -> Result<(), Failure> {
         let command = if self.identity.lba48 { ata::FLUSH_CACHE_EXT } else { ata::FLUSH_CACHE };
         self.issue(command, 0, 0, 0, false)
+    }
+
+    /// `count` sectors from `first` no longer needed (J117): DATA SET
+    /// MANAGEMENT, TRIM, one block of ranges from slot 0's data. Only
+    /// with nothing in flight; the caller checks the disk takes it
+    /// (`identity.trim`) and the range against the disk.
+    ///
+    /// On a 4Kn disk (ahci-4kn-1) the ranges name its own sectors, and
+    /// only those wholly inside the request are trimmed: one half in it
+    /// still holds the client's other bytes. None whole: nothing is sent.
+    pub fn discard(&mut self, first: u64, count: u32) -> Result<(), Failure> {
+        assert!(self.idle(), "a discard with others in flight");
+        let per = u64::from(self.per_block.max(1));
+        let (start, end) = (first.div_ceil(per), (first + u64::from(count)) / per);
+        if end <= start {
+            return Ok(());
+        }
+        // (None only for a range the caller should have refused: more than
+        // one block of ranges names, or past 48 bits - the disk refuses it.)
+        let Ok(blocks) = u32::try_from(end - start) else { return Err(Failure::Disk { status: 0, error: 0, interrupt_status: 0 }) };
+        let Some(ranges) = trim_ranges(start, blocks) else { return Err(Failure::Disk { status: 0, error: 0, interrupt_status: 0 }) };
+        self.dma.write_bytes(layout::data(0), &ranges);
+        self.settle_lpm();
+        let mut fis = command_fis(ata::DATA_SET_MANAGEMENT, 0, 1, true);
+        fis[3] = ata::FEATURE_TRIM;
+        // The block of ranges is 512 bytes whatever the disk's sectors
+        // are: DATA SET MANAGEMENT counts its data in 512-byte blocks.
+        self.issue_fis(&fis, SECTOR as u32, true)
     }
 
     /// Before the power goes (K8): FLUSH CACHE, then STANDBY IMMEDIATE.

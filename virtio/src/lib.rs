@@ -209,6 +209,14 @@ pub mod block {
     /// on the medium before it is answered - which is safe and slow:
     /// QEMU then has its host write every request out at once.
     pub const FEATURE_FLUSH: u32 = 1 << 9;
+    /// Feature bit: the disk takes DISCARD requests (J117), its limits
+    /// in the configuration at DISCARD_CONFIG.
+    pub const FEATURE_DISCARD: u32 = 1 << 13;
+    /// Where in the configuration: the most sectors one discard names,
+    /// the most segments one request has, the alignment (sectors) -
+    /// three u32s (virtio 1.1's `max_discard_sectors`,
+    /// `max_discard_seg`, `discard_sector_alignment`).
+    pub const DISCARD_CONFIG: u32 = 36;
 
     /// Request types.
     pub const READ: u32 = 0;
@@ -216,6 +224,10 @@ pub mod block {
     /// Everything written so far onto the medium. No data buffer: the
     /// header and the status byte only.
     pub const FLUSH: u32 = 4;
+    /// Sectors no longer needed (J117): the data buffer is one segment,
+    /// `discard_segment`'s 16 bytes, which the device reads.
+    pub const DISCARD: u32 = 11;
+    pub const DISCARD_SEGMENT_SIZE: usize = 16;
     /// Status the device writes in the request's last byte.
     pub const OK: u8 = 0;
     pub const IO_ERROR: u8 = 1;
@@ -236,6 +248,30 @@ pub mod block {
         // 4..8 reserved
         header[8..16].copy_from_slice(&sector);
         header
+    }
+
+    /// One discard segment: the first sector (u64), how many (u32), and
+    /// flags (u32, 0: no "unmap" or zeroing promised) - in the device's
+    /// byte order, as `header`.
+    pub fn discard_segment(sector: u64, count: u32, little_endian: bool) -> [u8; DISCARD_SEGMENT_SIZE] {
+        let mut segment = [0u8; DISCARD_SEGMENT_SIZE];
+        if little_endian {
+            segment[0..8].copy_from_slice(&sector.to_le_bytes());
+            segment[8..12].copy_from_slice(&count.to_le_bytes());
+        } else {
+            segment[0..8].copy_from_slice(&sector.to_ne_bytes());
+            segment[8..12].copy_from_slice(&count.to_ne_bytes());
+        }
+        segment
+    }
+
+    /// The disk's discard limits from the three configuration words at
+    /// DISCARD_CONFIG (most sectors, most segments, alignment), where
+    /// the feature was accepted: (granularity, most) for the block
+    /// protocol - None for a device that offers it with no room (a most
+    /// of 0, or no segment).
+    pub fn discard_limits(most_sectors: u32, most_segments: u32, alignment: u32) -> Option<(u32, u32)> {
+        (most_sectors > 0 && most_segments > 0).then_some((alignment.max(1), most_sectors))
     }
 }
 

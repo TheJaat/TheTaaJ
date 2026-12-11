@@ -136,7 +136,7 @@ impl Disk {
         if n < 9 {
             return Err(DiskError::Refused(block::BAD_REQUEST));
         }
-        let depth = if n >= block::INFO_SIZE { usize::from(reply[10]).max(1) } else { 1 };
+        let depth = if n >= block::INFO_SIZE_V2 { usize::from(reply[10]).max(1) } else { 1 };
         Ok((u64::from_le_bytes(reply[1..9].try_into().unwrap_or([0; 8])), reply[9] != 0, depth))
     }
 
@@ -159,6 +159,26 @@ impl Disk {
     pub fn flush(&self) -> Result<(), DiskError> {
         let mut reply = [0u8; REPLY_MAX];
         self.call(&[block::FLUSH], &mut reply).map(|_| ())
+    }
+
+    /// Whether the disk takes DISCARD (J117): its granularity and the
+    /// most sectors one names, or None - also for a driver from before
+    /// the protocol's version 3, which does not say.
+    pub fn discard_info(&self) -> Result<Option<(u32, u32)>, DiskError> {
+        let mut reply = [0u8; REPLY_MAX];
+        let n = self.call(&[block::INFO], &mut reply)?;
+        if n < block::INFO_SIZE || reply[11] == 0 {
+            return Ok(None);
+        }
+        let word = |at: usize| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap_or([0; 4]));
+        Ok(Some((word(12).max(1), word(16))))
+    }
+
+    /// `count` sectors from `first` no longer needed (block::DISCARD).
+    /// Refused(UNSUPPORTED) by a disk that takes none.
+    pub fn discard(&self, first: u64, count: u32) -> Result<(), DiskError> {
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&block::discard_request(first, count), &mut reply).map(|_| ())
     }
 
     /// A request as raw bytes, with whatever handle the caller chooses

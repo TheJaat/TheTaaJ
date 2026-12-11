@@ -1,0 +1,5 @@
+# discardcheck: the discard test (J117) - the installer's disks, which
+# it discards a range of.
+uses install.disk
+uses install.disk.2
+uses install.disk.3
