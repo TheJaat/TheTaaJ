@@ -27,7 +27,7 @@ use gui::text::Key;
 use image::{Limits, Picture};
 use taaj::app::{App, AppEvent};
 use gui::chooser::Status;
-use taaj::files::{File, Files, Kind};
+use taaj::files::{Files, Kind};
 use taaj::{eprintln, Buffer};
 
 taaj::program!(main);
@@ -61,25 +61,6 @@ fn read(files: &Files, name: &str) -> Result<Vec<u8>, &'static str> {
     }
     let mut bytes = Vec::new();
     files.read(name, |piece| bytes.extend_from_slice(piece)).map_err(|e| e.describe())?;
-    Ok(bytes)
-}
-
-/// All of a file the chooser gave, at most FILE_MAX.
-fn read_file(file: &File) -> Result<Vec<u8>, &'static str> {
-    let size = file.size().map_err(|e| e.describe())?;
-    if size > FILE_MAX {
-        return Err("it is too big");
-    }
-    let mut bytes = alloc::vec![0u8; size as usize];
-    let mut at = 0;
-    while at < bytes.len() {
-        match file.read_at(at as u64, &mut bytes[at..]) {
-            Ok(0) => break,
-            Ok(n) => at += n,
-            Err(e) => return Err(e.describe()),
-        }
-    }
-    bytes.truncate(at);
     Ok(bytes)
 }
 
@@ -226,7 +207,7 @@ fn run(mut app: App, mut shown: Option<Shown>, mut asked: bool) -> i64 {
             AppEvent::Chosen { status, name, file } if asked => {
                 asked = false;
                 match (status, file) {
-                    (Status::Picked, Some(file)) => match read_file(&file).and_then(|bytes| image::decode(&bytes, Limits::default()).map_err(|e| e.describe())) {
+                    (Status::Picked, Some(file)) => match taaj::chosen::read_whole(&file, FILE_MAX).map_err(|e| e.describe()).and_then(|bytes| image::decode(&bytes, Limits::default()).map_err(|e| e.describe())) {
                         Ok(picture) => {
                             let s = Shown::new(name, picture);
                             log!("chose {}: {}x{}, shown at {}x{} in window {}", s.name, s.picture.width, s.picture.height, s.fitted.width, s.fitted.height, app.window.id());

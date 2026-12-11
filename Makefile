@@ -1357,6 +1357,18 @@ chooser-view64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/chooser-view-test.sh $(ISO64_IMG) $(CHOOSER_VIEW64_LOG).disk $(CHOOSER_VIEW64_LOG)
 	@echo "chooser-view64-test passed"
 
+# player and video with no FILE (chooser-media-1, K279): a sound and a
+# film picked in the chooser and played through the handles it gave; a
+# cancel ending video (scripts/chooser-media-test.sh). The HD Audio card
+# as in audio64-test: player needs one.
+CHOOSER_MEDIA64_LOG = $(BUILD_DIR)/chooser-media64.log
+.PHONY: chooser-media64-test
+chooser-media64-test: iso64 cprogs64 tfstool-rs $(TEST_CLIP)
+	$(call make-test-disk,$(CHOOSER_MEDIA64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),player video)
+	@$(TFSTOOL_RS) put $(CHOOSER_MEDIA64_LOG).disk test-clip.avi $(TEST_CLIP) > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/chooser-media-test.sh $(ISO64_IMG) $(CHOOSER_MEDIA64_LOG).disk $(CHOOSER_MEDIA64_LOG)
+	@echo "chooser-media64-test passed"
+
 # Each disk driver killed in the middle of its I/O (K82, Era 15's
 # measure): four PCs at once - virtio, SATA, NVMe and USB disks - each
 # driver made to die mid-write three times; every write acknowledged
@@ -3812,6 +3824,7 @@ TEST64_PARTS = \
 	paint64-test \
 	chooser64-test \
 	chooser-view64-test \
+	chooser-media64-test \
 	kill64-test \
 	power64-test \
 	log64-test \

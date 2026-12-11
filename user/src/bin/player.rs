@@ -2,6 +2,11 @@
 //! the toolkit, K118): `player FILE` plays a WAV file (16-bit PCM, one or
 //! two channels, `taaj::wav`) on the sound card.
 //!
+//! **`player` alone** (chooser-media-1, K279) has no files of its own: its
+//! window opens and asks the file chooser for the sound, and it is given
+//! that one file, open only to read. Cancelled, it ends (`the chooser:
+//! cancelled` in the log).
+//!
 //! The window shows the file's name, where the playing is and how long
 //! the file is; its buttons play or pause, and stop (back to the start).
 //! Keys: space plays or pauses, Escape stops, Tab and Enter as in every
@@ -161,6 +166,15 @@ impl Player {
     }
 }
 
+/// The file the chooser gave, whole, and its format; or why not.
+fn load_chosen(file: &taaj::files::File) -> Result<(Format, Vec<u8>), String> {
+    let bytes = taaj::chosen::read_whole(file, FILE_MAX as u64).map_err(|why| match why {
+        taaj::files::FileError::Refused(taaj::files::Status::TooBig) => alloc::format!("bigger than {} MiB", FILE_MAX >> 20),
+        why => String::from(why.describe()),
+    })?;
+    samples_of(&bytes)
+}
+
 /// The file, whole, and its format; or why not.
 fn load(name: &str) -> Result<(Format, Vec<u8>), String> {
     let files = taaj::file_service().ok_or_else(|| String::from("started without the file service"))?;
@@ -178,6 +192,11 @@ fn load(name: &str) -> Result<(Format, Vec<u8>), String> {
     if too_big {
         return Err(alloc::format!("bigger than {} MiB", FILE_MAX >> 20));
     }
+    samples_of(&bytes)
+}
+
+/// A WAV file's samples, in whole frames, and its format.
+fn samples_of(bytes: &[u8]) -> Result<(Format, Vec<u8>), String> {
     let (format, start) = header(&bytes).map_err(String::from)?.ok_or_else(|| String::from("no samples in it (no \"data\" chunk)"))?;
     // No more than the data chunk says (a file may go on after it), in
     // whole frames.
@@ -190,29 +209,61 @@ fn load(name: &str) -> Result<(Format, Vec<u8>), String> {
 
 fn main() -> i64 {
     let arguments = taaj::arguments();
-    let [name] = &arguments[..] else {
-        eprintln!("usage: player FILE");
-        return 2;
-    };
-    let (format, samples) = match load(name) {
-        Ok(loaded) => loaded,
-        Err(why) => {
-            eprintln!("player: {name}: {why}");
-            return 1;
-        }
-    };
-    let card = match Audio::find() {
-        Ok(card) => card,
-        Err(why) => {
-            eprintln!("player: {}", why.describe());
-            return 1;
-        }
-    };
-    let app = match App::open(b"player", WIDTH, HEIGHT) {
-        Ok(app) => app,
+    let open_window = || match App::open(b"player", WIDTH, HEIGHT) {
+        Ok(app) => Some(app),
         Err(error) => {
             eprintln!("player: no window: {}", error.describe());
-            return 1;
+            None
+        }
+    };
+    let find_card = || match Audio::find() {
+        Ok(card) => Some(card),
+        Err(why) => {
+            eprintln!("player: {}", why.describe());
+            None
+        }
+    };
+    let (name, format, samples, card, app) = match &arguments[..] {
+        // No file: no files either - the sound comes from the chooser
+        // (K279), into the window opened to ask.
+        [] => {
+            let Some(mut app) = open_window() else { return 1 };
+            log!("asked for a sound");
+            let (name, file) = match taaj::chosen::open_one(&mut app, "Play a sound") {
+                Ok(chosen) => chosen,
+                Err(status) => {
+                    log!("the chooser: {}", taaj::chosen::said(status));
+                    return if status == gui::chooser::Status::Cancelled { 0 } else { 1 };
+                }
+            };
+            match load_chosen(&file) {
+                Ok((format, samples)) => {
+                    let Some(card) = find_card() else { return 1 };
+                    (name, format, samples, card, app)
+                }
+                Err(why) => {
+                    log!("{name}: {why}");
+                    eprintln!("player: {name}: {why}");
+                    return 1;
+                }
+            }
+        }
+        [name] => {
+            let (format, samples) = match load(name) {
+                Ok(loaded) => loaded,
+                Err(why) => {
+                    eprintln!("player: {name}: {why}");
+                    return 1;
+                }
+            };
+            // As before chooser-media-1: the card, then the window.
+            let Some(card) = find_card() else { return 1 };
+            let Some(app) = open_window() else { return 1 };
+            (name.clone(), format, samples, card, app)
+        }
+        _ => {
+            eprintln!("usage: player [FILE]");
+            return 2;
         }
     };
     let parts = column(inset(app.bounds(), 12), &[Size::Fixed(24), Size::Fixed(24), Size::Fill(1)], 8);

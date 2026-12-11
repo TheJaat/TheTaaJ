@@ -21,6 +21,16 @@
 //! without one says so). The window is the film's size, made smaller to
 //! fit (`MOST`), its proportions kept.
 //!
+//! **`video` alone** (chooser-media-1, K279) has no files of its own: a
+//! small window opens to ask the file chooser for the film, and `video`
+//! is given that one file, open only to read. Its handle reads at any
+//! offset (`File::read_at` sends the offset with each read; nothing on
+//! the handle keeps a place), so the reader's jumps - the index at the
+//! end, then each chunk, and Left and Right - work as on a file it opened
+//! itself. The film then plays in a window of its own size, as with
+//! FILE; the asking window closes. Cancelled, `video` ends (`the
+//! chooser: cancelled`).
+//!
 //! For the tests, to the kernel's log: `[video] FILE: 160x120, 10.0
 //! frames a second, sound 22050 Hz 1 channel(s)`, `... playing`, and at
 //! the end `... played to the end: N frames shown, M passed over`.
@@ -321,21 +331,54 @@ impl Player {
 
 fn main() -> i64 {
     let arguments = taaj::arguments();
-    let [name] = &arguments[..] else {
-        eprintln!("usage: video FILE");
-        return 2;
-    };
-    let Some(files) = taaj::file_service() else {
-        eprintln!("video: started without the file service");
-        return 1;
-    };
-    let (file, length) = match files.open(name, open::READ).and_then(|file| Ok((file, files.size(name)?))) {
-        Ok(opened) => opened,
-        Err(why) => {
-            eprintln!("video: {name}: {}", why.describe());
-            return 1;
+    let (name, file, length) = match &arguments[..] {
+        // No file: no files either - the film comes from the chooser
+        // (K279), asked for from a window of its own, dropped once it
+        // answered (an open needs nothing more of it).
+        [] => {
+            let mut asking = match App::open(b"video", LEAST.0, LEAST.1) {
+                Ok(app) => app,
+                Err(error) => {
+                    eprintln!("video: no window: {}", error.describe());
+                    return 1;
+                }
+            };
+            log!("asked for a film");
+            let (name, file) = match taaj::chosen::open_one(&mut asking, "Play a film") {
+                Ok(chosen) => chosen,
+                Err(status) => {
+                    log!("the chooser: {}", taaj::chosen::said(status));
+                    return if status == gui::chooser::Status::Cancelled { 0 } else { 1 };
+                }
+            };
+            drop(asking);
+            match file.size() {
+                Ok(length) => (name, file, length),
+                Err(why) => {
+                    eprintln!("video: {name}: {}", why.describe());
+                    return 1;
+                }
+            }
+        }
+        [name] => {
+            let Some(files) = taaj::file_service() else {
+                eprintln!("video: started without the file service");
+                return 1;
+            };
+            match files.open(name, open::READ).and_then(|file| Ok((file, files.size(name)?))) {
+                Ok((file, length)) => (name.clone(), file, length),
+                Err(why) => {
+                    eprintln!("video: {name}: {}", why.describe());
+                    return 1;
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: video [FILE]");
+            return 2;
         }
     };
+    let name = &name;
     let mut source = FileSource { file, length };
     let avi = match avi::open(&mut source) {
         Ok(avi) => avi,

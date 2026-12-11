@@ -37,6 +37,8 @@ pub mod window;
 pub mod wav;
 /// What every application with a window does (K121).
 pub mod app;
+/// The file chooser's one file, waited for and read (K279).
+pub mod chosen;
 
 use core::arch::asm;
 use core::fmt::{self, Write};

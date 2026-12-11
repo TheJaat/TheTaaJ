@@ -92,25 +92,6 @@ fn decode(bytes: &[u8]) -> Result<Canvas, String> {
         .map_err(|_| format!("too big to paint ({}x{}; at most {} pixels)", picture.width, picture.height, canvas::PIXELS_MAX))
 }
 
-/// All of a file the chooser gave, at most FILE_MAX.
-fn read_file(file: &File) -> Result<Vec<u8>, String> {
-    let size = file.size().map_err(|e| String::from(e.describe()))?;
-    if size > FILE_MAX {
-        return Err("it is too big".into());
-    }
-    let mut bytes = alloc::vec![0u8; size as usize];
-    let mut at = 0;
-    while at < bytes.len() {
-        match file.read_at(at as u64, &mut bytes[at..]) {
-            Ok(0) => break,
-            Ok(n) => at += n,
-            Err(e) => return Err(e.describe().into()),
-        }
-    }
-    bytes.truncate(at);
-    Ok(bytes)
-}
-
 /// The canvas from FILE, or `None` when there is no such file.
 fn read(files: &Files, name: &str) -> Result<Option<Canvas>, String> {
     match files.stat(name) {
@@ -266,7 +247,7 @@ impl Paint {
             }
             return;
         }
-        match read_file(&file).and_then(|bytes| decode(&bytes)) {
+        match taaj::chosen::read_whole(&file, FILE_MAX).map_err(|e| String::from(e.describe())).and_then(|bytes| decode(&bytes)) {
             Ok(canvas) => {
                 log!("chose {name}: {}x{}", canvas.width(), canvas.height());
                 self.canvas = canvas;

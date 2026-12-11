@@ -1003,6 +1003,30 @@ mod tests {
         assert_eq!(ask(&mut ram_nodes, &mut ram, ROOT, protocol::SYMLINK, "l", 0, b"g").0, Status::BadRequest);
     }
 
+    /// The file the chooser hands out (chooser-media-1, K279): a channel
+    /// opened to read, read at any offset in any order - `video` reads an
+    /// AVI's index at its end first, then chunk after chunk, and jumps on
+    /// Left and Right - nothing on the channel keeping a place; and never
+    /// written through.
+    #[test]
+    fn a_file_opened_to_read_is_read_at_any_offset_in_any_order() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        let bytes: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "film.avi", &bytes), Status::Ok);
+        let film = open_node(&mut nodes, &mut store, ROOT, "film.avi", open::READ).unwrap();
+        for offset in [8990u64, 0, 4096, 17, 8999, 4000, 9000] {
+            let (status, payload) = ask(&mut nodes, &mut store, film, protocol::READ, "", offset, &[]);
+            assert_eq!(status, Status::Ok, "at {offset}");
+            let end = (offset as usize + payload.len()).min(bytes.len());
+            assert!(!payload.is_empty() || offset == 9000, "at {offset}");
+            assert_eq!(payload, &bytes[offset as usize..end], "at {offset}");
+        }
+        assert_ne!(ask(&mut nodes, &mut store, film, protocol::WRITE, "", 0, b"x").0, Status::Ok, "opened to read only");
+        let (status, payload) = ask(&mut nodes, &mut store, film, protocol::READ, "", 0, &[]);
+        assert_eq!((status, payload[0]), (Status::Ok, 0), "the file as it was");
+    }
+
     #[test]
     fn a_path_through_a_link_is_answered_with_the_link() {
         let mut store = disk();
