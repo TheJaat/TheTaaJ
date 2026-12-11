@@ -78,7 +78,8 @@ Writing the lock refuses a version that does not fit the change.
 | Version | What changed |
 |---|---|
 | 1.0 | The first stable interface (K275, `toolkit-1`). |
-| 1.1 | Added (desktop-9, for K236's `clock` and `calendar`): `widgets::Grid` and `GridOutcome` (cells of text, one selected, one marked; drawn beside a form, not in it); `toolkit::Label::draw_large`; `App::attention`, `App::notify`, `App::draw_with` (a form, then what the program draws over it) and `App::next_until` (an event or a deadline). Also `toolkit::Looks` and `App::looks`, made by desktop-4/desktop-5 before the lock knew them. |
+| 1.1 | Added: `toolkit::Looks` and `App::looks` (the light theme), made by desktop-4 and merged into `toolkit-1` with desktop-5 after the lock was written. |
+| 1.2 | Added (desktop-9, for K236's `clock` and `calendar`): `widgets::Grid` and `GridOutcome` (cells of text, one selected, one marked; drawn beside a form, not in it); `toolkit::Label::draw_large`; `App::attention`, `App::notify`, `App::draw_with` (a form, then what the program draws over it) and `App::next_until` (an event or a deadline). First written as a second 1.1, with other contents than `toolkit-1`'s - two different interfaces must not share a version, so this is 1.2 (Track B found it, 2026-12-10). |
 | 2.0 | Added (chooser-1, K279: the file chooser): `App::choose_open`, `App::choose_save` and `App::saved` (a file asked of the chooser; a save's file written, or given up), `App::open_on` (a window on a channel given - the chooser's own), and `AppEvent::Chosen { status, name, file }` (the answer: `gui::chooser::Status`, the plain name, the one file). A variant added to `AppEvent` is a change by the table above - a program's `match` with no `_` arm no longer covers it - so the major goes up. A program written for 1.x needs only `AppEvent::Chosen { .. }` in an arm it ignores. |
 
 ## Later

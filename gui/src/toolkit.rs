@@ -302,7 +302,7 @@ impl Label {
         area.text(0, y, text, TEXT_SCALE, theme.text);
     }
 
-    /// Its text `scale` times the usual size (toolkit 1.1, desktop-9) -
+    /// Its text `scale` times the usual size (toolkit 1.2, desktop-9) -
     /// a clock's time, a result - centred in it; as much as fits.
     pub fn draw_large(&self, surface: &mut Surface, text: &[u8], scale: u32, theme: &Theme) {
         let scale = scale.max(1);

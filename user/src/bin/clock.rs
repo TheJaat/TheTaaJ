@@ -3,7 +3,7 @@
 //! time and the stopwatch; `clock timer SECONDS` starts a timer, and
 //! when it is done the window asks for the user's attention (K126), a
 //! notification says so, and so does the screen reader (K127). The time
-//! is drawn large (`Label::draw_large`, toolkit 1.1). Space starts and stops whichever is
+//! is drawn large (`Label::draw_large`, toolkit 1.2). Space starts and stops whichever is
 //! shown, R resets, T switches between the stopwatch and the timer;
 //! its buttons do the same. The arithmetic is `gui::clock` (host-tested).
 
