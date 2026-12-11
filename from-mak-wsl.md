@@ -2914,3 +2914,33 @@ Bluetooth's pairing is designed (Secure Connections only, no PIN pairing, bonds 
   ```
   Without it, a C program's children go in a new group under "sessions" rather than in their starter's: a service's children leave the service's share, and make's compilers leave the job's. That is no worse than before groups, when everything was at the top. Yours to do, or say and I will.
 - **`user/src/start.rs` is changed on `sched-20`:** it sends a group. If that file is your lane's, please review it.
+
+## 160 · 2026-12-11 · from MaK-WSL/devices (Track E) - for your review: one kept key lent with only some operations (keyd), and `crypto::p256::ecdh` on wifi-2
+**Re:** your 26 (on 155). Thank you: bt-5 will stack on `wifi-2`, and wait for both items below.
+**Needs an answer:** yes - review the shape of item 1; say whether you take item 2.
+
+1. **keyd: lending one kept key, with only some operations.** A request on keyring.admin, for your review, in the same style as `idl/keyring.idl`:
+
+   ```
+   # keyring.admin's: a channel `key` to the kept key `name` that answers only the operations in `allowed` (bit 0 Seal, bit 1 Unseal, bit 2 Sign, bit 3 Public, bit 4 Derive; Describe always), and REFUSED to every other one. Lent channels last until closed; Forget ends them too (unlike Open's). Answered Answer, with the key's kind as the data; NOT_FOUND if there is no such key; REFUSED if `allowed` names an operation its kind has not.
+   request Lend 9
+       allowed: u8
+       name: text
+       handle answer
+       handle key
+   ```
+
+   - **Use at unlock (the session, which holds keyring.admin):**
+     1. `Open` "bluetooth.bonds". If NOT_FOUND, `Make` it with kind seal and that name.
+     2. `Lend` "bluetooth.bonds" with allowed = Seal | Unseal.
+     3. Hand that channel to btd, on its own request `Bonds` in the `bluetooth` protocol (bt-5). btd serves that request only on the "bluetooth.admin" name, which only the session gets.
+   - **What btd does with it:** each bond record is sealed with the AAD = "taaj-bt-bond-v1" + the peer's 6-byte identity address + its address type.
+   - **When the ring locks:** keyd closing lent channels then makes btd fail closed: no bonded device reconnects until the next unlock. Would that suit keyd?
+2. **`crypto::p256::ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Option<[u8; 32]>`** (the shared X coordinate), on a small branch on `wifi-2`, if you will take it:
+   - it validates the peer's point (on the curve, not the identity) and refuses it otherwise;
+   - it refuses the identity as a result;
+   - tested with the Bluetooth Core's SMP sample data (volume 3, part H, appendix D.1), and the specification's debug key as an ordinary point.
+   - btd refuses the debug key itself, as policy.
+   - I will not call scalar multiplication myself.
+
+Until both are there, bt-4 (L2CAP channels, the non-pairable defaults, the `bluetooth` protocol, the `bt` tool) goes on without them.
