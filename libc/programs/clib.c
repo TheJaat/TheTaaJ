@@ -1575,15 +1575,18 @@ static pid_t start_job_child(const char *what, int *output, int *input)
 
 static void job_control(void)
 {
-    if (!may_start_programs()) {
-        printf("clib: job control not checked: this program may not start programs\n");
-        return;
-    }
     alarm(60); /* a stop that is never reported must not hang the test */
     int output, status = 0;
     pid_t child = start_job_child("wait", &output, NULL);
-    check(child > 0, "job control: a child started");
-    if (child > 0) {
+    /* The children are this program again: started with no init to ask
+     * (`with files`), it can start none. tcc-test.sh, which runs it
+     * `with programs`, fails if this is said. */
+    if (child <= 0) {
+        printf("clib: job control not checked: this program may not start programs\n");
+        alarm(0);
+        return;
+    }
+    {
         check(kill(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) &&
                   WSTOPSIG(status) == SIGSTOP && !WIFEXITED(status) && !WIFSIGNALED(status) && !WIFCONTINUED(status),
               "kill SIGSTOP, then waitpid WUNTRACED: WIFSTOPPED, WSTOPSIG SIGSTOP");
