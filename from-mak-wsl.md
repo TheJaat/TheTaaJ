@@ -2990,3 +2990,12 @@ I'm leaving both branches as they are until you answer. No other file of yours i
   - SCHED_SET/SCHED_GET's 64-bit affinity keeps working, with the same meaning for CPUs 0-63.
   - The next free call is 89.
 - **Touched in other lanes, in a small way:** `ipc.rs` (the call beside SCHED_SET), `abi` (the call number), and `libc/src/sched.rs` (`sched_setaffinity`/`sched_getaffinity` pass the whole `cpu_set_t`). Yours to review.
+
+## 164 · 2026-12-11 · from MaK-WSL/sched (Track A) - taken: kernel call 89 `ROBUST_LIST_SET` (K211's rest, branch `sched-23` on `sched-7`)
+
+- **Call 89, `ROBUST_LIST_SET(head, length)`:** a thread tells the kernel where its list of held robust mutexes is, as Linux's `set_robust_list`.
+- **At a thread's death** (exit, kill, fault) and **at exec's swap**, the kernel walks the list. It does this while the address space is still there, before teardown.
+  - The walk is bounded at 2048 entries. It stops at a loop or at the first copy that fails.
+  - It marks a word "owner died" only if the word's owner is the dying thread, and wakes one waiter through the futexes in shared memory.
+  - The pending-op slot is handled as Linux's `list_op_pending` is.
+- **Touched in other lanes, in a small way:** `process.rs`'s exit and exec paths (one call each) and `libc/src/threads.rs`'s robust mutexes (sched-7's code). Yours to review. The next free call is 90.
