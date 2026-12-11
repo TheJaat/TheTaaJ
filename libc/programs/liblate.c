@@ -7,9 +7,9 @@
  *
  * Its references, each kind of relocation a late image has:
  *   - into the program (dlopentest_value): "the base of image 0, plus"
- *   - into libc.so (strcmp): the same, image 0 holds libc.so (not
- *     strlen: libc.so does not export the memory and string helpers
- *     compiler_builtins gives it - shlib-8's journal, Bugs)
+ *   - into libc.so (strcmp; and memcpy and strlen, which libc.so
+ *     exports since shlib-11 - shlib-8's journal, Bugs): the same,
+ *     image 0 holds libc.so
  *   - into liblatedep.so, loaded with it: RELATIVE
  *   - its own (late_self): RELATIVE */
 
@@ -17,6 +17,8 @@ extern int dlopentest_value;
 extern int dep_constructed;
 extern int dep_add(int);
 extern int strcmp(const char *, const char *);
+extern void *memcpy(void *, const void *, unsigned long);
+extern unsigned long strlen(const char *);
 extern void *dlsym(void *, const char *);
 
 int late_constructed;
@@ -31,6 +33,15 @@ __attribute__((constructor)) static void construct(void)
 {
     late_constructed++;
     late_saw_dep = dep_constructed;
+}
+
+/* Copies `from` into `to` with libc.so's strlen and memcpy (shlib-11):
+ * a library loaded later has only libc.so's, no libc_nonshared.a. */
+unsigned long late_copy(char *to, const char *from)
+{
+    unsigned long length = strlen(from);
+    memcpy(to, from, length + 1);
+    return length;
 }
 
 int late_add(int x)

@@ -1802,6 +1802,13 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/inet.o $(LIBC_DIR)/target/host/inet_test.o \
 	    -o $(LIBC_DIR)/target/host/inet-test
 	$(LIBC_DIR)/target/host/inet-test
+	@# shlib-11: libc.so's own memcpy family (libc/c/mem.c) against the host's.
+	clang $(HOST_CFLAGS) -ffreestanding -fno-builtin -c $(LIBC_DIR)/c/mem.c -o $(LIBC_DIR)/target/host/mem.o
+	objcopy $(foreach name,memcpy memmove memset memcmp bcmp strlen,--redefine-sym $(name)=taaj_$(name)) $(LIBC_DIR)/target/host/mem.o
+	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/mem_test.c -o $(LIBC_DIR)/target/host/mem_test.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/mem.o $(LIBC_DIR)/target/host/mem_test.o \
+	    -o $(LIBC_DIR)/target/host/mem-test
+	$(LIBC_DIR)/target/host/mem-test
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
 	    -c $(LIBC_DIR)/c/math.c -o $(LIBC_DIR)/target/host/math.o
 	{ $(LLVM_NM) --defined-only --extern-only -j $(LIBC_DIR)/target/host/math.o | grep -v '^__\(asan\|ubsan\|odr\)'; \
