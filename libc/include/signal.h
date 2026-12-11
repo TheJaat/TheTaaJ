@@ -90,10 +90,15 @@ typedef struct {
 } siginfo_t;
 
 /* si_code for SIGCHLD and waitid: the child exited, or a signal ended
- * it (CLD_DUMPED is never said: nothing is dumped). */
+ * it (CLD_DUMPED is never said: nothing is dumped); and, for waitid
+ * with WSTOPPED or WCONTINUED (K45), a signal stopped it or SIGCONT
+ * continued it. */
 #define CLD_EXITED 1
 #define CLD_KILLED 2
 #define CLD_DUMPED 3
+#define CLD_TRAPPED 4
+#define CLD_STOPPED 5
+#define CLD_CONTINUED 6
 
 /* A signal stack (sigaltstack): where handlers installed with
  * SA_ONSTACK run - the only place one can when the thread's own stack
