@@ -107,4 +107,4 @@ ECDH is secret-key code, held to the same rules as tls-3's signing:
 
 - `cd crypto && cargo test --release --features c,audited`; `make crypto-ct-test`.
 - `cd crypto && python3 tools/vectors.py --ecdh DIR` remakes the two files from `KAS_ECC_CDH_PrimitiveTest.txt` (in NIST's `ecccdhtestvectors.zip`) and Wycheproof's `testvectors_v1/ecdh_secp256r1_ecpoint_test.json`, both put in DIR.
-- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`: BOOTRESULTS
+- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock` (touched-parts: crypto-ct, boot64, aarch64): crypto-ct-test passed, boot64-test passed ("disk check: all 10 checks passed"), aarch64-test "all passed".
