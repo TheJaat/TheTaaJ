@@ -1359,6 +1359,7 @@ pub fn memory_used() -> u64 {
 
 static STARTUP_HANDLES: AtomicU64 = AtomicU64::new(0);
 static STARTUP_ARGUMENT: AtomicU64 = AtomicU64::new(0);
+static STARTUP_GROUP: AtomicU64 = AtomicU64::new(0);
 
 /// The startup handle a flag stands for, if the parent set that flag:
 /// flagged handles come first, in the order of the flags' bits
@@ -1529,8 +1530,25 @@ pub fn crash_record() -> Option<(servicefile::crashes::Crashes<'static>, Option<
     Some(servicefile::crashes::Crashes::open(words))
 }
 
+/// The `n`th handle this program was started with - never its group
+/// (`startup_group`): a group handed over with abi::startup::GROUP is
+/// the last handle, after every one a program looks for by number.
+/// Counted in, it was taken for one of them: usbstorage, started by init
+/// with a group and without a disk's channels, took the group for the
+/// disk's channel (startup handle 2), waited on it, was refused
+/// (WrongType) and ended with code 3, five times (night-b1's usb64-test).
 pub fn startup_handle(n: u64) -> Option<Handle> {
     (n < STARTUP_HANDLES.load(Ordering::Relaxed)).then_some(n + 1)
+}
+
+/// The group of processes this program was started in, if its starter
+/// handed one over (abi::startup::GROUP, K100): the last startup handle,
+/// kept apart from `startup_handle`'s.
+pub fn startup_group() -> Option<Handle> {
+    match STARTUP_GROUP.load(Ordering::Relaxed) {
+        0 => None,
+        group => Some(group),
+    }
 }
 
 /// The bootstrap channel: by convention, the first startup handle. 0 if
@@ -1541,7 +1559,14 @@ pub fn bootstrap() -> Handle {
 
 #[doc(hidden)]
 pub fn set_startup(count: u64, argument: u64) {
+    // A group handed over is the last handle (abi::startup::GROUP): not
+    // one of those `startup_handle` numbers.
+    let (count, group) = match argument & abi::startup::GROUP != 0 && count > 0 {
+        true => (count - 1, count),
+        false => (count, 0),
+    };
     STARTUP_HANDLES.store(count, Ordering::Relaxed);
+    STARTUP_GROUP.store(group, Ordering::Relaxed);
     STARTUP_ARGUMENT.store(argument, Ordering::Relaxed);
     // The version of the system calls this program was built against
     // (K153), stated first. A kernel too old for it refuses: then nothing

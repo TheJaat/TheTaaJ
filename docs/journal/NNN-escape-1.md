@@ -74,6 +74,12 @@ None in the kernel: the first run had 0 escapes. Two in the fuzzer, found while 
 
 - **`docs/items/era-18.md`, the K248 and K249 rows:** `main` had added a short "first step done" note to each; this branch added its own, longer one. This branch's rows were taken, with the facts only `main`'s had: K248's "~1.58M probes". K249's items are now named as K277 and K278, rows `main` has. `main`'s "chapter 16" is in this branch's text already.
 - **`user/src/bin/escape.rs` met `sched-20`; found by `cargo check`.** `sched-20` (night-b1) made a run request's `flags` two bytes, `u16`, and `start` wrote `abi::startup::STDIN as u8`. It is now `as u16`. Proof: `cargo check` of the user programs for x86-64 and AArch64 is clean.
+- **The child's own group, after night-b1's `startup_handle` fix (d50b02921); found by reading.**
+  - The child's `known` handles, the ones a guess may find without counting as an escape, began with `startup_handle(0..)`.
+  - Since `sched-20`, init gives every program it starts on request a group of processes as its last handle (abi::startup::GROUP). Since night-b1's fix, `startup_handle` no longer counts that handle; `taaj::startup_group` gives it.
+  - So the group was a real handle missing from `known`. The guesses (every slot of a small table) would have found it and called it an escape: `escape64-test` would have failed with a false ESCAPE.
+  - Fix: `known` takes `taaj::startup_group()` too.
+  - Proof: `cargo check` for both CPUs. The night's `escape64-test` and `aarch64-escape-test` are the test.
 
 ## How I checked it
 
