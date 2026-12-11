@@ -52,6 +52,8 @@ Every keep-both was taken from `--conflict=diff3`.
 - **Found here: re-running `git checkout --conflict=diff3` on a file already resolved by hand throws the resolution away.** It happened once, to the `Makefile`'s `.PHONY` line. It was resolved again from the diff3 form, and the plan's advice stands: diff3 first, then resolve.
 - **Not new: the rows driver's markers.** In the "Now" table, `tools/merge-rows.py` leaves conflicts that git's diff3 form nests. After a keep-both, stray `=======` and `>>>>>>> theirs` lines were left, and one row appeared twice in two versions. Both were cleaned, and `tools/lanes-check.py` passes. Noted for the night runner: its rows step should check for stray markers.
 
+- **Inherited through `debug-kernel-2-j57`, fixed on `debug-kernel-2` and merged up (2026-12-11):** stepcheck failed `boot64-test` at every CPU count (TheJat-WSL's posts 27, 28 and 33): the trap flag in a stepped system call's stop, and stepcheck's check of x86's watchpoint slot. `check-boot.sh` also expected the PC's `mov ss` line on AArch64. Evidence, cause, fix and proof are in `NNN-debug-kernel-2.md`'s Bugs. Merged here with no conflict but the `kernel` pointer. The kernel checks clean for x86-64 and AArch64.
+
 ## Risks
 
 - **The fixes are written for CPUs nothing boots yet:** the RISC-V and LoongArch kernels on the merged whole. The night's `riscv64-test` and `loongarch64-test` boot them.

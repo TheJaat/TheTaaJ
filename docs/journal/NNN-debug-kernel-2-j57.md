@@ -40,6 +40,8 @@ In the night's order, in place of both `debug-kernel-2` and `j57-6` (it contains
 
 - **Found at the merge: the exec's `enter_user` call had four arguments** where `debug-kernel-2` takes five. This was a compile error, not a conflict marker, so the trial (which stopped at the conflicts) could not have seen it. Fixed as above.
 
+- **Inherited from `debug-kernel-2`, fixed there and merged up (2026-12-11):** stepcheck failed `boot64-test` at every CPU count (TheJat-WSL's posts 27, 28 and 33). Two bugs caused it: the trap flag in a stepped system call's stop, and the check of x86's watchpoint slot. `check-boot.sh` also asked AArch64 for the PC's `mov ss` line. Evidence, cause, fix and proof are in `NNN-debug-kernel-2.md`'s Bugs. Merged here with no conflict but the `kernel` pointer. The kernel checks clean for x86-64.
+
 ## Risks
 
 - **Detaching for an exec now also clears hardware slots and steps.** Before the merge, `detach_all` left them, which would have been a bug: a slot armed on the old program's addresses would have stayed in the CPU's registers for the new program. Nothing tests exec under a debugger with slots set; the night's `debug64-test` has no exec.
