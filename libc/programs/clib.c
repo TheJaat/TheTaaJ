@@ -72,6 +72,9 @@ extern uintptr_t __stack_chk_guard;
 #include <fs_attr.h>
 #include <fs_index.h>
 #include <fs_query.h>
+#include <langinfo.h>
+#include <sys/param.h>
+#include <sys/times.h>
 
 static int checks;
 static int failures;
@@ -622,7 +625,7 @@ static void scheduling(void)
     check(sched_get_priority_min(SCHED_OTHER) == 0 && sched_get_priority_max(SCHED_FIFO) == 99, "sched_get_priority_*");
 }
 
-static void times(void)
+static void clocks_and_dates(void)
 {
     time_t first = time(NULL);
     time_t stored = -1;
@@ -1282,6 +1285,104 @@ static void big_reads(void)
  * readv and writev, posix_memalign, a condition's monotonic clock,
  * setgroups, sysconf's host name length, the socket options getsockopt
  * says and TCP_NODELAY, and posix_spawn's attributes. */
+/* What CPython needs (K264): clock_getres, times, linkat following a
+ * symbolic link (os.link's default), and names it counts on. */
+static void for_python(void)
+{
+    struct timespec step = {7, 7};
+    check(clock_getres(CLOCK_MONOTONIC, &step) == 0 && step.tv_sec == 0 && step.tv_nsec == 1, "clock_getres: a nanosecond");
+    check(clock_getres(CLOCK_PROCESS_CPUTIME_ID, NULL) == 0, "clock_getres with no timespec");
+    errno = 0;
+    check(clock_getres(99, &step) == -1 && errno == EINVAL, "clock_getres of no clock: EINVAL");
+
+    long tick = sysconf(_SC_CLK_TCK);
+    struct tms before, after;
+    clock_t start = times(&before);
+    long long until = now_ns(CLOCK_MONOTONIC) + 100000000LL;
+    while (now_ns(CLOCK_MONOTONIC) < until)
+        ;
+    clock_t end = times(&after);
+    /* 100 ms busy: a tenth of a second's ticks - more if this thread
+     * waited for a CPU after the loop (a busy machine). */
+    check(tick > 0 && end - start >= tick / 10 - 1 && end - start <= tick / 5, "times: the ticks since it was last asked");
+    check(after.tms_utime - before.tms_utime >= tick / 20 && after.tms_utime - before.tms_utime <= tick / 10 + 2,
+          "times: the processor time used busy");
+    check(after.tms_stime == 0 && after.tms_cutime == 0 && after.tms_cstime == 0, "times: no system or children's time kept");
+    check(times(NULL) >= end, "times(NULL)");
+
+    check(strcmp(nl_langinfo(CRNCYSTR), "-") == 0 && strcmp(nl_langinfo(YESEXPR), "^[yY]") == 0 &&
+              strcmp(nl_langinfo(NOEXPR), "^[nN]") == 0,
+          "nl_langinfo: CRNCYSTR, YESEXPR, NOEXPR");
+    check(RLIM_NLIMITS > RLIMIT_AS && RLIM_NLIMITS > RLIMIT_NOFILE, "RLIM_NLIMITS counts the limits");
+    check(INADDR_BROADCAST == 0xffffffffU && MAXPATHLEN == PATH_MAX && MIN(3, 4) == 3 && howmany(10, 4) == 3,
+          "INADDR_BROADCAST, sys/param.h");
+
+    /* linkat: AT_SYMLINK_FOLLOW links the file a chain of links leads
+     * to; with no flags, the link itself. */
+    int file = open("clibpy", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(file >= 0 && write(file, "target", 6) == 6, "a file to link to");
+    if (file >= 0)
+        close(file);
+    mkdir("clibpydir", 0755);
+    check(symlink("../clibpy", "clibpydir/up") == 0 && symlink("clibpydir/up", "clibpylink") == 0, "two links, one through the other");
+    struct stat found;
+    check(linkat(AT_FDCWD, "clibpylink", AT_FDCWD, "clibpyhard", AT_SYMLINK_FOLLOW) == 0 && lstat("clibpyhard", &found) == 0 &&
+              S_ISREG(found.st_mode) && found.st_size == 6,
+          "linkat AT_SYMLINK_FOLLOW: through both links to the file");
+    check(stat("clibpy", &found) == 0 && found.st_nlink == 2, "and the file has two names");
+    check(linkat(AT_FDCWD, "clibpylink", AT_FDCWD, "clibpysame", 0) == 0 && lstat("clibpysame", &found) == 0 && S_ISLNK(found.st_mode),
+          "linkat with no flags: the link itself");
+    check(symlink("clibpynowhere", "clibpydangling") == 0, "a link to nothing");
+    errno = 0;
+    check(linkat(AT_FDCWD, "clibpydangling", AT_FDCWD, "clibpyx", AT_SYMLINK_FOLLOW) == -1 && errno == ENOENT,
+          "linkat AT_SYMLINK_FOLLOW of a link to nothing: ENOENT");
+    check(symlink("clibpyloop2", "clibpyloop1") == 0 && symlink("clibpyloop1", "clibpyloop2") == 0, "two links to each other");
+    errno = 0;
+    check(linkat(AT_FDCWD, "clibpyloop1", AT_FDCWD, "clibpyx", AT_SYMLINK_FOLLOW) == -1 && errno == ELOOP,
+          "linkat AT_SYMLINK_FOLLOW round a loop: ELOOP");
+    errno = 0;
+    check(linkat(AT_FDCWD, "clibpy", AT_FDCWD, "clibpyx", 0x8000) == -1 && errno == EINVAL, "linkat with an unknown flag: EINVAL");
+    unlink("clibpyloop1");
+    unlink("clibpyloop2");
+    unlink("clibpydangling");
+    unlink("clibpysame");
+    unlink("clibpyhard");
+    unlink("clibpylink");
+    unlink("clibpydir/up");
+    rmdir("clibpydir");
+    check(unlink("clibpy") == 0 && access("clibpy", F_OK) == -1, "the files for linkat are gone again");
+
+    /* posix_spawn_file_actions_addclosefrom_np (subprocess's close_fds):
+     * a child shell writes to descriptor 9, which it has without the
+     * action and has not with it. */
+    if (!may_start_programs())
+        return;
+    int nine = open("clibpyfd", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(nine >= 0 && dup2(nine, 9) == 9, "a file as descriptor 9");
+    if (nine >= 0 && nine != 9)
+        close(nine);
+    char *arguments[] = {"sh", "-c", "echo given >&9", NULL};
+    for (int closing = 0; closing <= 1; closing++) {
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        check(!closing || posix_spawn_file_actions_addclosefrom_np(&actions, 3) == 0, "posix_spawn_file_actions_addclosefrom_np");
+        pid_t child;
+        int status = -1;
+        check(posix_spawnp(&child, "sh", &actions, NULL, arguments, environ) == 0 && waitpid(child, &status, 0) == child,
+              "a shell started to write to descriptor 9");
+        posix_spawn_file_actions_destroy(&actions);
+        check(closing ? WIFEXITED(status) && WEXITSTATUS(status) != 0 : WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              closing ? "with descriptors from 3 closed it has no 9" : "without, it has 9");
+    }
+    close(9);
+    char given[16] = {0};
+    int back = open("clibpyfd", O_RDONLY);
+    check(back >= 0 && read(back, given, sizeof given - 1) == 6 && strcmp(given, "given\n") == 0, "only the first shell wrote");
+    if (back >= 0)
+        close(back);
+    unlink("clibpyfd");
+}
+
 static void for_rust_std(void)
 {
     /* writev three buffers, readv them back into two. */
@@ -1959,7 +2060,7 @@ int main(int argc, char **argv)
     }
     jumps();
     numbers();
-    times();
+    clocks_and_dates();
     cpu_time();
     scheduling();
     timers();
@@ -1977,6 +2078,7 @@ int main(int argc, char **argv)
     for_rust_std();
     job_control();
     big_reads();
+    for_python();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

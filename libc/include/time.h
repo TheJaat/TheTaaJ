@@ -99,6 +99,10 @@ typedef int clockid_t;
 #define CLOCK_MONOTONIC 1
 #define CLOCK_PROCESS_CPUTIME_ID 2
 int clock_gettime(clockid_t clock, struct timespec *t);
+/* clock_getres(clock, t): how fine the clock's steps are: a nanosecond
+ * for each of the three (each is counted from the CPU's counter in
+ * nanoseconds). `t` may be null. 0, or -1 with EINVAL. (system.rs) */
+int clock_getres(clockid_t clock, struct timespec *t);
 
 /* timespec_get(t, TIME_UTC): C11's way to the same time as
  * CLOCK_REALTIME. Returns TIME_UTC, or 0 for another base. */
