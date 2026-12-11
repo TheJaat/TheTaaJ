@@ -30,6 +30,31 @@ It does, stopping at the first thing that fails:
 Only lines this branch added are renumbered: the rules in
 who-does-what.md and start-here.md say "entry `NNN`" as instructions, and
 stay as they are.
+
+merge-item.py --batch [--row-file FILE] - the same for a batch: a branch
+that brings several unnumbered entries (the night's integration branch:
+main and several plan lines merged in order, one make test64 for all).
+
+  - The entries are numbered N, N+1, ... in the order of each entry's
+    first commit (the commit that added its file; git rev-list
+    --topo-order). Each `NNN` on an added line - in TheTaaJ and TheKernel
+    - takes the number of the entry that line belongs to: the line's
+    commit (git blame) belongs to the first entry whose first commit
+    has it in its history (an item's work comes before or with its
+    entry), else to the last entry it has in its own (a fix after the
+    entry). A TheKernel commit belongs to the first TheTaaJ commit whose
+    `kernel` pointer has it. A link to an entry, `NNN-slug.md`, becomes
+    `N-slug.md` on the added lines.
+  - One README row per entry: its title (its first line), or the line
+    `slug: ROW` of FILE (slug: the file's name without `NNN-` and `.md`),
+    with the entry's own last commit.
+  - New K?/J? items are numbered as for one entry. One commit and one
+    push for the whole batch, undone the same way if refused.
+  - Before anything changes: tools/marker-check.py and
+    tools/journal-check.py (no stray marker line; no entry whose name is
+    another's, no entry holding two).
+
+With one entry, use the first form: it is unchanged.
 """
 import os
 import re
@@ -123,6 +148,8 @@ def renumber(cwd, base, number, also=()):
 
 
 def main():
+    if sys.argv[1:2] == ["--batch"]:
+        return batch_main(sys.argv[2:])
     if len(sys.argv) != 2 or not sys.argv[1].strip():
         stop('usage: merge-item.py "README ROW" (the row\'s text)')
     row_text = sys.argv[1].strip()
@@ -137,7 +164,8 @@ def main():
             stop(f"{cwd} has changes not committed:\n" + "\n".join(dirty))
     entries = [f for f in os.listdir(os.path.join(ROOT, "docs/journal")) if f.startswith(MARK + "-") and f.endswith(".md")]
     if len(entries) != 1:
-        stop(f"want one docs/journal/NNN-*.md, found {entries or 'none'}")
+        stop(f"want one docs/journal/NNN-*.md, found {entries or 'none'}"
+             + (" - several: merge-item.py --batch" if len(entries) > 1 else ""))
     entry = entries[0]
     git("fetch", "-q", "origin")
     git("fetch", "-q", "origin", cwd=KERNEL)
@@ -156,6 +184,13 @@ def main():
             stop(f"TheKernel has changes, but is not on a branch named {branch}")
         if not is_ancestor("origin/main", "HEAD", KERNEL):
             stop("TheKernel's main has moved: merge it into the branch, test again, and run this again")
+    # No conflict marker left by a hand merge, in TheTaaJ or TheKernel
+    # (tools/marker-check.py): a stray `=======` in a table builds and
+    # tests as well as any line, so only this finds it before main has it.
+    markers = subprocess.run(["python3", "tools/marker-check.py"], cwd=ROOT, capture_output=True, text=True)
+    if markers.returncode != 0:
+        say(markers.stdout + markers.stderr)
+        stop("conflict markers left (above) - resolve them in the branch, and run this again")
 
     # ---- 2. numbers -------------------------------------------------------
     readme_main = git("show", "origin/main:docs/journal/README.md")
@@ -283,6 +318,301 @@ def main():
         subprocess.run(["git", "branch", "-q", "-D", branch], cwd=cwd, capture_output=True)
     git("submodule", "update", "-q", "kernel")
     say(f"entry {number} merged: {said}")
+
+
+# ---- a batch (--batch) ---------------------------------------------------
+
+def slug_of(entry):
+    return entry[len(MARK) + 1:-len(".md")]
+
+
+def rev_list(cwd, base="origin/main"):
+    """The commits since `base`, oldest first (topological)."""
+    return git("rev-list", "--topo-order", "--reverse", f"{base}..HEAD", cwd=cwd).split()
+
+
+def entry_order(entries, commits):
+    """The entries in the order of their first commits, and that commit of
+    each: the oldest in `commits` that added its file."""
+    position = {c: n for n, c in enumerate(commits)}
+    first = {}
+    for entry in entries:
+        added = git("log", "--format=%H", "--diff-filter=A", "origin/main..HEAD", "--", f"docs/journal/{entry}").split()
+        added = [c for c in added if c in position]
+        if not added:
+            stop(f"{entry}: no commit since main added it - is it main's own?")
+        first[entry] = min(added, key=position.get)
+    return sorted(entries, key=lambda e: (position[first[e]], e)), first
+
+
+class Owners:
+    """Which entry a commit belongs to (see the docstring: before or with
+    its entry, else after it)."""
+
+    def __init__(self, order, first):
+        self.order, self.first, self.known = order, first, {}
+
+    def of(self, commit, cwd=ROOT):
+        if commit not in self.known:
+            before = [e for e in self.order if is_ancestor(commit, self.first[e], cwd)]
+            after = [e for e in self.order if is_ancestor(self.first[e], commit, cwd)]
+            self.known[commit] = before[0] if before else (after[-1] if after else None)
+        return self.known[commit]
+
+
+def kernel_owners(taaj_commits, owners):
+    """A function: TheKernel commit -> entry, through the first TheTaaJ
+    commit (oldest first) whose `kernel` pointer has it."""
+    pointers = []
+    for commit in taaj_commits:
+        found = git("ls-tree", commit, "kernel").split()
+        if len(found) >= 3 and (not pointers or pointers[-1][0] != found[2]):
+            pointers.append((found[2], commit))
+    known = {}
+
+    def of(kernel_commit):
+        if kernel_commit not in known:
+            known[kernel_commit] = next((owners.of(t) for k, t in pointers
+                                         if subprocess.run(["git", "cat-file", "-e", k], cwd=KERNEL).returncode == 0
+                                         and is_ancestor(kernel_commit, k, KERNEL)), None)
+        return known[kernel_commit]
+    return of
+
+
+def blamed(cwd, name):
+    """[(commit, line)] of `name` as HEAD has it (git blame)."""
+    out = git("blame", "--line-porcelain", "HEAD", "--", name, cwd=cwd)
+    lines, commit = [], None
+    for line in out.split("\n"):
+        if line.startswith("\t"):
+            lines.append((commit, line[1:]))
+        elif re.match(r"^[0-9a-f]{40} ", line):
+            commit = line[:40]
+    return lines
+
+
+def renumber_batch(cwd, commits, owner_of, numbers, also, skip=()):
+    """Every line a commit of `commits` brought (git blame): `NNN` becomes
+    the number of the entry its commit belongs to, and each pair of `also`
+    is replaced. The files changed."""
+    in_range = set(commits)
+    changed = []
+    # Blamed only where an added line has something to change: blame is
+    # slow on a long file, and a batch changes hundreds.
+    wanted = [MARK] + [old for old, _ in also]
+    for name, lines in added_lines(cwd, "origin/main").items():
+        if upstream(name) or name in skip or not any(w in l for l in lines for w in wanted):
+            continue
+        path = os.path.join(cwd, name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        try:
+            text = open(path).read()
+        except UnicodeDecodeError:
+            continue
+        if text.endswith("\n"):
+            body, end = text[:-1].split("\n"), "\n"
+        else:
+            body, end = text.split("\n"), ""
+        lines = blamed(cwd, name)
+        if len(lines) != len(body):
+            stop(f"{name}: git blame and the file disagree - is the tree clean?")
+        new = []
+        for (commit, line), here in zip(lines, body):
+            if commit in in_range:
+                if PLACEHOLDER.search(here):
+                    owner = owner_of(commit)
+                    if owner is None:
+                        stop(f"{name}: a line `{here.strip()[:60]}` brought by {commit[:8]} belongs to no entry")
+                    here = PLACEHOLDER.sub(str(numbers[owner]), here)
+                for old, replacement in also:
+                    here = here.replace(old, replacement)
+            new.append(here)
+        new_text = "\n".join(new) + end
+        if new_text != text:
+            open(path, "w").write(new_text)
+            changed.append(name)
+    return changed
+
+
+def title_of(path):
+    for line in open(path):
+        if line.startswith("# "):
+            return line[2:].strip()
+    return os.path.basename(path)
+
+
+def batch_main(args):
+    rows = {}
+    if args[:1] == ["--row-file"] and len(args) == 2:
+        for line in open(args[1]):
+            if line.strip() and not line.startswith("#"):
+                slug, _, text = line.partition(":")
+                if not text.strip():
+                    stop(f"--row-file: want `slug: ROW`, found {line.strip()!r}")
+                rows[slug.strip()] = text.strip()
+    elif args:
+        stop("usage: merge-item.py --batch [--row-file FILE]")
+    branch = git("branch", "--show-current")
+    if not branch or branch == "main":
+        stop("not on an item's branch")
+
+    # ---- 1. checks --------------------------------------------------------
+    for cwd in (ROOT, KERNEL):
+        dirty = [l for l in git("status", "--porcelain", cwd=cwd).splitlines() if not l.endswith(" bootloader")]
+        if dirty:
+            stop(f"{cwd} has changes not committed:\n" + "\n".join(dirty))
+    entries = [f for f in os.listdir(os.path.join(ROOT, "docs/journal")) if f.startswith(MARK + "-") and f.endswith(".md")]
+    if not entries:
+        stop("no docs/journal/NNN-*.md")
+    unknown = sorted(set(rows) - {slug_of(e) for e in entries})
+    if unknown:
+        stop(f"--row-file names no entry here: {', '.join(unknown)}")
+    git("fetch", "-q", "origin")
+    git("fetch", "-q", "origin", cwd=KERNEL)
+    if not is_ancestor("origin/main", "HEAD"):
+        stop("TheTaaJ's main has moved: merge it into the branch, test again (rule 15), and run this again")
+    pointer_main = git("ls-tree", "origin/main", "kernel").split()[2]
+    kernel_head = git("rev-parse", "HEAD", cwd=KERNEL)
+    kernel_changed = not is_ancestor(kernel_head, "origin/main", KERNEL)
+    kernel_moved = kernel_head != pointer_main
+    if kernel_changed:
+        if git("branch", "--show-current", cwd=KERNEL) != branch:
+            stop(f"TheKernel has changes, but is not on a branch named {branch}")
+        if not is_ancestor("origin/main", "HEAD", KERNEL):
+            stop("TheKernel's main has moved: merge it into the branch, test again, and run this again")
+    for tool in ("tools/marker-check.py", "tools/journal-check.py"):
+        done = subprocess.run(["python3", tool], cwd=ROOT, capture_output=True, text=True)
+        if done.returncode != 0:
+            say(done.stdout + done.stderr)
+            stop(f"{tool} found problems (above) - fix them in the branch, and run this again")
+
+    # ---- 2. numbers -------------------------------------------------------
+    commits = rev_list(ROOT)
+    order, first = entry_order(entries, commits)
+    readme_main = git("show", "origin/main:docs/journal/README.md")
+    number = max(int(n) for n in re.findall(r"^\| (\d+) \|", readme_main, re.M)) + 1
+    numbers = {entry: number + n for n, entry in enumerate(order)}
+    owners = Owners(order, first)
+    listed = ["docs/who-does-what.md"] + [f for f in git("ls-tree", "--name-only", "origin/main", "docs/items/").split()
+                                          if f.endswith(".md")]
+    work_main = "\n".join(git("show", f"origin/main:{f}") for f in listed)
+    next_k = max([int(n) for n in re.findall(r"^\| K(\d+) \|", work_main, re.M)] or [0]) + 1
+    next_j = max([int(n) for n in re.findall(r"^\| J(\d+) \|", work_main, re.M)] or [0]) + 1
+    items = []
+    added = added_lines(ROOT, "origin/main")
+    for line in [l for f, ls in added.items() if f == "docs/who-does-what.md" or f.startswith("docs/items/") for l in ls]:
+        found = re.match(r"^\| ([KJ])\?-([a-z0-9-]+) \|", line)
+        if found and re.search(rf"^\| {found.group(1)}\?-{re.escape(found.group(2))} \|", work_main, re.M):
+            continue
+        if found and found.groups() not in items:
+            items.append(found.groups())
+    renames = []
+    for kind, word in items:
+        if kind == "K":
+            renames += [(f"`K?-{word}`", f"K{next_k}"), (f"K?-{word}", f"K{next_k}")]
+            next_k += 1
+        else:
+            renames += [(f"`J?-{word}`", f"J{next_j}"), (f"J?-{word}", f"J{next_j}")]
+            next_j += 1
+    links = [(f"{MARK}-{slug_of(e)}.md", f"{numbers[e]}-{slug_of(e)}.md") for e in order]
+    span = f"{number}-{number + len(order) - 1}" if len(order) > 1 else str(number)
+    say(f"entries {span}: " + ", ".join(f"{numbers[e]} {slug_of(e)}" for e in order)
+        + (f"; new items: {', '.join(n for _, n in renames[1::2])}" if renames else ""))
+    lanes = subprocess.run(["python3", "tools/lanes-check.py"], cwd=ROOT, capture_output=True, text=True)
+    if lanes.returncode != 0:
+        say(lanes.stdout + lanes.stderr)
+        stop("lanes-check failed (above), before anything was changed - fix the lanes in the branch, and run this again")
+
+    # ---- 3. TheKernel -----------------------------------------------------
+    kernel_commit = kernel_head
+    if kernel_changed:
+        of_kernel = kernel_owners(commits, owners)
+        changed = renumber_batch(KERNEL, rev_list(KERNEL), of_kernel, numbers, ())
+        if changed:
+            git("add", *changed, cwd=KERNEL)
+            git("commit", "-q", "-m", f"{branch}: TheTaaJ's journal entries are {span}", cwd=KERNEL)
+        git("switch", "-q", "main", cwd=KERNEL)
+        git("merge", "-q", "--ff-only", "origin/main", cwd=KERNEL)
+        git("merge", "-q", "--ff-only", branch, cwd=KERNEL)
+        pushed = subprocess.run(["git", "push", "-q", "origin", "main"], cwd=KERNEL, capture_output=True, text=True)
+        if pushed.returncode != 0:
+            git("reset", "-q", "--hard", "origin/main", cwd=KERNEL)
+            git("switch", "-q", branch, cwd=KERNEL)
+            if changed:
+                git("reset", "-q", "--hard", "HEAD~1", cwd=KERNEL)
+            stop("TheKernel's push was refused - another session merged first. Nothing of TheTaaJ's was changed. "
+                 "Merge TheKernel's main into the branch, test again, and run this again")
+        kernel_commit = git("rev-parse", "HEAD", cwd=KERNEL)
+        say(f"TheKernel's main is {kernel_commit[:7]}")
+
+    # ---- 4. TheTaaJ -------------------------------------------------------
+    # Each entry's own last commit, for its row: the newest that belongs
+    # to it (known before the merge, as for one entry).
+    last = {}
+    for commit in commits:
+        owner = owners.of(commit)
+        if owner:
+            last[owner] = commit
+    journal = [f"docs/journal/{e}" for e in order]
+    numbered_files = renumber_batch(ROOT, commits, owners.of, numbers, renames + links, skip=journal)
+    readme = os.path.join(ROOT, "docs/journal/README.md")
+    lines = open(readme).read().split("\n")
+    at = max(i for i, l in enumerate(lines) if re.match(r"^\| \d+ \|", l)) + 1
+    for entry in order:
+        numbered = entry.replace(MARK + "-", f"{numbers[entry]}-", 1)
+        path = os.path.join(ROOT, "docs/journal", entry)
+        row_text = rows.get(slug_of(entry)) or title_of(path)
+        git("mv", f"docs/journal/{entry}", f"docs/journal/{numbered}")
+        path = os.path.join(ROOT, "docs/journal", numbered)
+        text = PLACEHOLDER.sub(str(numbers[entry]), open(path).read())
+        for old, new in renames + links:
+            text = text.replace(old, new)
+        open(path, "w").write(text)
+        said = f"`{last.get(entry, git('rev-parse', 'HEAD'))[:8]}`" + (f" (TheKernel `{kernel_commit[:7]}`)" if kernel_moved else "")
+        lines.insert(at, f"| {numbers[entry]} | [{row_text}]({numbered}) | written | {said} |")
+        at += 1
+    open(readme, "w").write("\n".join(lines))
+    subprocess.run(["python3", "tools/testing-notes.py"], cwd=ROOT, check=True)
+    lanes = subprocess.run(["python3", "tools/lanes-check.py"], cwd=ROOT, capture_output=True, text=True)
+    if lanes.returncode != 0:
+        say(lanes.stdout + lanes.stderr)
+        stop("lanes-check failed (above); the numbering is done but not committed - fix the lanes, commit, and run this again")
+    if kernel_moved:
+        git("checkout", "-q", kernel_commit, cwd=KERNEL)
+        git("add", "kernel")
+    git("add", "-A", "docs")
+    if numbered_files:
+        git("add", *numbered_files)
+    git("commit", "-q", "-m", f"{branch}, entries {span}: the journal numbers given at merge ("
+        + ", ".join(f"{numbers[e]} {slug_of(e)}" for e in order) + "); README rows; testing notes rebuilt"
+        + (f"; the kernel at TheKernel's main ({kernel_commit[:7]})" if kernel_moved else ""))
+    git("switch", "-q", "--detach", "HEAD")
+    head = git("rev-parse", "HEAD")
+    if not is_ancestor("origin/main", head):
+        stop("TheTaaJ's main moved while this ran")
+    pushed = subprocess.run(["git", "push", "-q", "origin", f"{head}:refs/heads/main"], cwd=ROOT, capture_output=True, text=True)
+    if pushed.returncode != 0:
+        git("switch", "-q", branch)
+        git("reset", "-q", "--hard", "HEAD~1")
+        git("submodule", "update", "-q", "kernel")
+        if kernel_changed:
+            git("switch", "-q", branch, cwd=KERNEL)
+            git("add", "kernel")
+            git("commit", "-q", "-m", f"{branch}: the kernel at TheKernel's main ({kernel_commit[:7]}), merged there before TheTaaJ's push was refused")
+        stop(f"TheTaaJ's push was refused - another session merged first. Its numbering is undone"
+             + (f"; TheKernel's main already has this batch ({kernel_commit[:7]}), its comments saying entries {span} - "
+                f"if those numbers go to the other session, correct them with the next merge; this run will point at it"
+                if kernel_changed else "")
+             + ". Merge TheTaaJ's main into the branch, test again, and run this again")
+    say(f"TheTaaJ's main is {head[:8]}")
+
+    # ---- 5. the branches --------------------------------------------------
+    for cwd in (ROOT, KERNEL) if kernel_moved else (ROOT,):
+        subprocess.run(["git", "push", "-q", "origin", "--delete", branch], cwd=cwd, capture_output=True)
+        subprocess.run(["git", "branch", "-q", "-D", branch], cwd=cwd, capture_output=True)
+    git("submodule", "update", "-q", "kernel")
+    say(f"entries {span} merged: TheTaaJ {head[:8]}" + (f", TheKernel {kernel_commit[:7]}" if kernel_moved else ""))
 
 
 main()
