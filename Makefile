@@ -241,6 +241,10 @@ UEFI64_LOG   = $(BUILD_DIR)/serial64-uefi.log
 # script as the Rust programs, and put on the disk as files. Without
 # Clang and lld there are none, and the tests do not ask for them.
 HAVE_CC     := $(shell command -v clang >/dev/null && command -v ld.lld >/dev/null && echo yes)
+# The host's lldb, for lldb64-test and aarch64-lldb-test: LLDB if given,
+# else lldb on the PATH. Without one, both say so and pass, building
+# nothing.
+HAVE_LLDB   := $(shell command -v "$(or $(LLDB),lldb)" >/dev/null && echo yes)
 LIBC_DIR     = libc
 # The library is made in two halves: the Rust half by cargo, and the
 # half written in C (libc/c: printf) by Clang, added to a copy of it.
@@ -1383,8 +1387,12 @@ debugserver64-test: iso64 cprogs64 tfstool-rs
 # (lldb-1; kernel64/scripts/lldb-test.sh): LLDB's gdb-remote plugin, and
 # what it asks beyond gdb - qRegisterInfo, qMemoryRegionInfo. LLDB is
 # the lldb to run (default lldb), LLDB_LIBRARY_PATH its libraries' if it
-# is not installed.
+# is not installed. No lldb on this host: skipped, and passed.
 LLDB64_LOG = $(BUILD_DIR)/lldb64.log
+ifneq ($(HAVE_LLDB),yes)
+lldb64-test:
+	@echo "lldb64-test skipped: no lldb (sudo apt install lldb, or LLDB=PATH)"
+else
 lldb64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(LLDB64_LOG).disk)
 	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_BIN)/debugee.o
@@ -1392,6 +1400,7 @@ lldb64-test: iso64 cprogs64 tfstool-rs
 	@$(call put-program,$(LLDB64_LOG).disk,debugee,$(C_BIN)/debugee)
 	@$(KERNEL64_DIR)/scripts/lldb-test.sh x86_64 $(ISO64_IMG) $(LLDB64_LOG).disk $(LLDB64_LOG) $(C_BIN)/debugee
 	@echo "lldb64-test passed"
+endif
 
 # The same ISO, the same kernel, booted by UEFI firmware instead.
 boot64-uefi-test: iso64 cprogs64 tfstool-rs | smp64-test
@@ -3442,6 +3451,10 @@ endif
 # lldb64-test's on AArch64: debugserver there, lldb here (lldb-1). After
 # HAVE_A64, which the ifeq reads as the Makefile is read.
 LLDB_A64_LOG = $(BUILD_DIR)/aarch64/lldb.log
+ifneq ($(HAVE_LLDB),yes)
+aarch64-lldb-test:
+	@echo "aarch64-lldb-test skipped: no lldb (sudo apt install lldb, or LLDB=PATH)"
+else
 aarch64-lldb-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -3453,6 +3466,7 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@echo "aarch64-lldb-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 lldb boot is not run"
+endif
 endif
 
 # C++ (journal entry 072): LLVM's runtimes - libunwind, libc++abi and
