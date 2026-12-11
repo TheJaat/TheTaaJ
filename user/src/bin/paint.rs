@@ -5,7 +5,9 @@
 //! else a new white canvas, 640x400 or the size given. Saved back to it
 //! as a PNG (`image::png::encode`) with Ctrl+S: written beside it first
 //! (FILE.saving), then renamed over it in one step - the old picture or
-//! the new one is there whatever happens.
+//! the new one is there whatever happens. A FILE that is a symbolic link
+//! is followed, so the link stays and its target changes; the old
+//! file's mode and attributes are kept (`fileserver::save`).
 //!
 //! **Without FILE** (chooser-1, K279) - a new canvas, 640x400 or the
 //! size given - it has no files at all: Ctrl+O asks
@@ -44,6 +46,7 @@ use gui::text::Key;
 use image::{Limits, Picture};
 use taaj::app::{App, AppEvent};
 use gui::chooser::Status;
+use fileserver::save;
 use taaj::files::{File, Files, Kind};
 use taaj::{eprintln, Buffer};
 
@@ -293,8 +296,20 @@ impl Paint {
         // and /tmp replace too, though FAT promises nothing across a
         // crash. Not remove, then rename: a crash between them lost the
         // picture.
-        let saving = format!("{}.saving", self.name);
-        let done = files.write(&saving, &bytes).and_then(|_| files.rename(&saving, &self.name));
+        //
+        // And beside the file FILE *is* (fileserver::save, chooser-1): a
+        // symbolic link followed first - renaming over the link's name
+        // would leave a plain file where the link was - and the old
+        // file's mode and attributes put on the new one before the
+        // rename. A failed step removes FILE.saving.
+        let mut beside = files;
+        let done = save::place(&mut beside, &self.name).and_then(|place| match files.write(&place.saving, &bytes) {
+            Ok(_) => save::put_in_place(&mut beside, &place),
+            Err(error) => {
+                save::give_up(&mut beside, &place);
+                Err(error)
+            }
+        });
         match done {
             Ok(()) => {
                 self.canvas.saved();

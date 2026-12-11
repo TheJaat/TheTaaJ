@@ -147,6 +147,42 @@ Enter or `y` yes, Escape or `n` back) before the file is opened.
    chooser's (`video: the last frame drawn again ...`), written up in
    video-1's journal, bug 2.
 
+6. **`opacity`'s doc comment swallowed by the chooser's** (Track B
+   found it). *Cause:* `Window::choose`, `chosen` and `done` were put in
+   `user/src/window.rs` between `opacity`'s comment and `opacity`, so the
+   first five lines of its comment sat above `choose`'s and `opacity` was
+   left with none. *Fix:* the comment back above `opacity` (its own
+   commit). *Proof:* read; it builds.
+7. **A save replaced a symbolic link with a plain file, and dropped the
+   file's mode and attributes** (the coordinator, 2026-12-11). *Cause:*
+   paint's save (and the chooser's, and edit's by the same pattern) wrote
+   `NAME.saving` beside the *name* and renamed it over the name: if NAME
+   was a link, the link's own name became a plain file and the link's
+   target was left unchanged; and the new file was made with the default
+   mode and no attributes, which the rename then put in place of the old
+   file's. *Fix:* `fileserver::save` (new), used by paint and the
+   chooser: `place` follows the name through every link (the last one
+   too; a link to nothing yet is followed, and the save makes its
+   target) and puts `TARGET.saving` beside the target; `put_in_place`
+   copies the old file's mode and attributes onto `TARGET.saving`, then
+   renames it over TARGET; any failed step removes `TARGET.saving`. A
+   store that keeps no modes or attributes (FAT: NotSupported) has
+   nothing to lose. `taaj::files::Files` implements its `Beside` trait.
+   *Proof:* three host tests on a real TaajFS volume in memory
+   (`fileserver::save::tests`: a save through a link, a link to a link,
+   a linked directory and a dangling link; the mode 0o600 and an
+   attribute kept, a new file given only the defaults; a given-up save
+   and a failed rename leave the file and no `.saving`), and a boot step
+   in `paint-test.sh` (written, not booted): `ln -s art/old.png lnk.png`,
+   `paint lnk.png`, Ctrl+S - lnk.png must still be the link, art/old.png
+   the saved PNG with its `tag` attribute, no `.saving` left.
+   **For `chooser-edit-1` (Track B, stacked on this branch):** edit's
+   `edit FILE` save follows the same write-beside-then-rename pattern,
+   so it has the same two faults. Once this commit is merged in, edit's
+   save should go through `fileserver::save::place` / `put_in_place` /
+   `give_up` with `&Files` (as `paint`'s `save` does), and the chooser's
+   own save path needs nothing more.
+
 ## Limits
 
 - One chooser window at a time: the chooser serves the display's requests
@@ -164,10 +200,15 @@ Enter or `y` yes, Escape or `n` back) before the file is opened.
   the chooser is K279's rest.
 - A save always writes a new file: an application cannot append to, or
   read, the file it saves over.
+- A save keeps the old file's mode and attributes, not its owner and
+  group (TheTaaJ has no users yet, K108) and not its other hard links: a
+  file with a second name (J109) is replaced under the name saved to
+  only, as with every editor that saves by renaming.
 
 ## Testing note
 
-- Host: `gui` 212 (`gui::chooser` 8: plain names, joins, messages both
+- Host: `fileserver` save 3 (links, mode and attributes, failures);
+  `gui` 212 (`gui::chooser` 8: plain names, joins, messages both
   ways, the browser's keys, the replace question, the type-ahead, the
   save's ending; the window protocol's Choose, Done and Chosen and their
   refusals), `protocols` 43 (the generated encoders against gui's),
