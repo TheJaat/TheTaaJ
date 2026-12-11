@@ -362,7 +362,8 @@ impl<D: Device> Store for NtfsStore<D> {
             return Err(Status::IsDirectory);
         }
         let start = if offset == protocol::APPEND { stat.size } else { offset };
-        let result = self.volume.write(record, start, data).map_err(status).map(|()| data.len() as u64);
+        // The file's size after, as every store answers.
+        let result = self.volume.write(record, start, data).map_err(status).map(|()| stat.size.max(start + data.len() as u64));
         if result.is_ok() {
             self.changed(record);
         }
@@ -376,7 +377,8 @@ impl<D: Device> Store for NtfsStore<D> {
         if !valid_path(name) {
             return Err(Status::BadName);
         }
-        let record = self.record(name)?;
+        // Made if it is not there, as every store does.
+        let record = self.file(name)?;
         let result = self.volume.truncate(record, length).map_err(status);
         if result.is_ok() {
             self.changed(record);
@@ -487,8 +489,8 @@ mod tests {
         assert!(!s.read_only());
         let stamp = s.stamp("hello.txt").unwrap();
         // In place, appended, past the end.
-        assert_eq!(s.write("hello.txt", 0, b"HELLO"), Ok(5));
-        assert_eq!(s.write("hello.txt", protocol::APPEND, b"more\n"), Ok(5));
+        assert_eq!(s.write("hello.txt", 0, b"HELLO"), Ok(20), "the size after, not the bytes written");
+        assert_eq!(s.write("hello.txt", protocol::APPEND, b"more\n"), Ok(25), "the size after");
         assert_eq!(contents(&mut s, "hello.txt"), b"HELLO from the host\nmore\n");
         assert_eq!(contents(&mut s, "also hello"), b"HELLO from the host\nmore\n", "a hard link is the same file");
         assert!(s.stamp("hello.txt").unwrap() > stamp);
@@ -516,7 +518,11 @@ mod tests {
         assert_eq!(s.set_mode("nothing", 0o600), Err(Status::NotFound));
         // What is not a file, or not there, or not a name.
         assert_eq!(s.write("docs", 0, b"x"), Err(Status::IsDirectory));
-        assert_eq!(s.truncate("nothing", 0), Err(Status::NotFound));
+        // Cutting a file that is not there makes it (the client's `write`
+        // cuts first, then writes).
+        assert_eq!(s.truncate("made by a cut", 0), Ok(()));
+        assert_eq!(s.stat("made by a cut"), Ok((Kind::File, 0)));
+        assert_eq!(s.truncate("no/such/dir", 0), Err(Status::NotFound));
         assert_eq!(s.remove("nothing"), Err(Status::NotFound));
         assert_eq!(s.rename("nothing", "x"), Err(Status::NotFound));
         assert_eq!(s.write("no/such/dir/file", 0, b"x"), Err(Status::NotFound));

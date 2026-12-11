@@ -77,6 +77,8 @@ The disks and sticks people carry from Windows are NTFS. ntfs-1 let TheTaaJ read
 3. **A panic on a cut device.** After a cut the device took no more writes, so a file grown out of its record was still resident when read back, and the write indexed past its value. Fix: the resident write checks its bounds (Corrupt, never a panic).
 4. **In the tests, `fusermount -u` failed now and then** just after a mount or a write ("busy"). Fix: retried, up to 5 seconds.
 5. **Stamps went backwards without a clock.** NtfsStore's first stamp for a changed file was 1, below the one its time on the volume gave it, so a change looked older. Fix: a new stamp is past the file's old one too.
+6. **The boot's `write /mnt/made.txt` said "no such file"**, though every host test made files (mnt64-test's first run). The client's `write` sends TRUNCATE before it writes, and the Store contract is that TRUNCATE makes a file that is not there. NtfsStore's `truncate` looked the file up and stopped at NotFound. Fix: `truncate` makes it, as `write` does. Proof: the store test cuts a file that is not there, and the second boot.
+7. **WRITE answered the bytes written, not the file's size after**, which is what the contract and every other store answer. Found while reading the contract for Bug 6. Fix, with the store test asking for 20 after writing 5 bytes over a file of 20.
 
 ## How I checked it
 
