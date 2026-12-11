@@ -11,7 +11,7 @@ K278 (TheJat-WSL 9, agreed 2026-12-09) asks for three things:
 
 A bounds check is a branch the CPU can guess wrong. Past it, a program's number reads `table[n]` from anywhere, and a second load whose address depends on what was read leaves a trace in the cache that the program can time.
 
-Earlier work, from searching every branch (`K278`, `nospec`, `speculation`): K110's `arch/*/spec.rs` (entry 140-ish: IBRS, IBPB, MDS - Spectre v2 and its kin, not v1). Nothing on v1.
+Earlier work, from searching every branch (`K278`, `nospec`, `speculation`): K110's `arch/*/spec.rs` (entry 274, memory-6: IBRS, IBPB, MDS - Spectre v2 and its kin, not v1). Nothing on v1.
 
 ## The survey
 
