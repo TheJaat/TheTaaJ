@@ -29,7 +29,7 @@ Counted on the host, on a `CachingDisk` that counts what it is asked (`a_commit_
   - `DiskStore::write_whole` is one `Volume::put`: one commit.
   - Other stores (RAM, packages) get the `Store` trait's default, a truncate and a write.
   - It is refused as WRITE is: read-only, a directory, a quota, a name too long, a missing directory, a file too big.
-  - Watches see it as WRITE: made when the file was not there, changed when it was.
+  - **Watches:** for a new file, watchers keep the same sequence as before, Made and then Changed, as TRUNCATE and WRITE told it. A watcher that reads a file again only on Changed (the shell's watch of /bin, fileman's of a directory) still sees a new file's contents. A rewrite of a file that is there now gives one Changed instead of two. Events are only notifications: the commit is one either way.
 - **The client** (`user/src/files.rs`): `Files::write` sends WRITE_WHOLE when the data fits one message (`protocol::write_max` of the name). Bigger data still takes a TRUNCATE, then WRITE_FROM or WRITEs.
   - A service from before answers an unknown request BadRequest. The client then does what it did before, TRUNCATE and WRITE.
 - **`cp`** made an empty file, then appended the pieces a megabyte at a time: two commits for every small copy. Now its first write makes the copy whole (`Files::write`), and only a file past a megabyte is appended to. A copy that fits a message is one request and one commit.
@@ -62,19 +62,21 @@ Counted on the host, on a `CachingDisk` that counts what it is asked (`a_commit_
 ## Bugs
 
 1. **My first fileserver test failed after a remount** (Evidence: "left: Quota, right: Ok" on the RAM and remount half). Cause: the test's quota of one block was still set when it went on to write. My test's mistake, not the code's. Fix: the quota is lifted after its refusal is checked.
-2. **My first `cp` change would have said "is incomplete, and could not be removed"** when the source could not be read before anything was written. Evidence: the failure path removes the copy, and with nothing written the remove answers NotFound. Cause: the empty file that used to be made first is no longer made. Fix: NotFound counts as nothing to remove. Found by reading the change, before it was built.
+2. **watch64 failed: "watchcheck: FAILED - heard nothing, not Changed("a")".** Cause: watchcheck spelled out the two requests, a Made and then a Changed for a file made by `Files::write`, two Changeds for one rewritten, and 400 events for 200 writes. My first fix changed watchcheck to one event for a new file too. The coordinator ruled that a new file must keep Made then Changed, since a watcher may wait for Changed to read it. Fix: the file service tells a file made whole Made, then Changed, and a rewrite one Changed. watchcheck expects that, and nothing after; a host test (`a_file_made_whole_is_made_then_changed_and_a_rewrite_changed_once`) checks it and fails without the fix.
+3. **My first `cp` change would have said "is incomplete, and could not be removed"** when the source could not be read before anything was written. Evidence: the failure path removes the copy, and with nothing written the remove answers NotFound. Cause: the empty file that used to be made first is no longer made. Fix: NotFound counts as nothing to remove. Found by reading the change, before it was built.
 
 ## How I checked it
 
 - `taajfs`: 286 tests, 1 new. It counts the flushes and commits of every change in the table above.
-- `fileserver`: 106 tests, 1 new.
+- `fileserver`: 107 tests, 2 new.
   - A whole write is two flushes, one commit, for a file there and one not there. The old contents are gone past the new end, an empty write makes an empty file, and the mode is kept.
   - Every refusal: read-only, a directory, a name of 256 bytes, a missing directory, a quota.
   - An unknown request is answered BadRequest, which is what the client falls back on. A RAM store answers WRITE_WHOLE too.
   - `idl_tests` checks the request's layout against `idl/files.idl`.
+  - Watches: a file made whole is Made then Changed; a rewrite one Changed; a refusal nothing.
 - `make idl-check`.
 - The measurement above.
-- Boot tests, one at a time under the lock: boot64 and aarch64 (all `touched-parts` names), fsbench64, tools64 (`cp -r` on both machines), watch64.
+- Boot tests, one at a time under the lock: boot64 and aarch64 (all `touched-parts` names), fsbench64, tools64 (`cp -r` on both machines), watch64 (after the fix in Bugs).
 
 ## Not done
 
@@ -89,6 +91,6 @@ Counted on the host, on a `CachingDisk` that counts what it is asked (`a_commit_
 
 ## Testing note
 
-- `cd taajfs && cargo test`: "286 passed". `cd fileserver && cargo test`: "106 passed".
+- `cd taajfs && cargo test`: "286 passed". `cd fileserver && cargo test`: "107 passed".
 - `make idl-check`: "every protocol is what idl/ says".
 - boot64, aarch64, fsbench64, tools64, watch64: each "passed".

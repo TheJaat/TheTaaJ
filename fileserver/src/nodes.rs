@@ -229,7 +229,15 @@ impl Nodes {
         let answered = self.dispatch(store, &path, access, &request, renamed_to.as_deref(), out);
         if self.watching && answered.is_ok() {
             let change = match request.op {
-                protocol::WRITE | protocol::WRITE_WHOLE | protocol::TRUNCATE if !existed => Some(Change::new(What::Made, &path)),
+                // A file made whole (write-whole-1): Made, then Changed, as
+                // the TRUNCATE and WRITE it replaces told - a watcher that
+                // reads a file again only on Changed still sees a new
+                // file's contents. A rewrite is one Changed (it was two).
+                protocol::WRITE_WHOLE if !existed => {
+                    self.changes.push(Change::new(What::Made, &path));
+                    Some(Change::new(What::Changed, &path))
+                }
+                protocol::WRITE | protocol::TRUNCATE if !existed => Some(Change::new(What::Made, &path)),
                 // An attribute given or taken (J111): the file changed,
                 // for whoever watches it - and, later, live queries.
                 protocol::WRITE | protocol::WRITE_WHOLE | protocol::TRUNCATE | protocol::TOUCH | protocol::ATTR_WRITE | protocol::ATTR_REMOVE => Some(Change::new(What::Changed, &path)),
@@ -1195,5 +1203,23 @@ mod tests {
         );
         assert!(nodes.take_changes().is_empty(), "taken");
     }
-}
 
+    #[test]
+    fn a_file_made_whole_is_made_then_changed_and_a_rewrite_changed_once() {
+        let mut store = RamStore::new();
+        let mut nodes = Nodes::new(&mut store);
+        nodes.watching = true;
+        // New: Made, then Changed - as TRUNCATE and WRITE told, so a
+        // watcher that reads again on Changed sees the new contents.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::WRITE_WHOLE, "w", 0, b"one").0, Status::Ok);
+        assert_eq!(nodes.take_changes(), vec![Change::new(What::Made, "w"), Change::new(What::Changed, "w")]);
+        // There: one Changed (TRUNCATE and WRITE told two).
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::WRITE_WHOLE, "w", 0, b"two").0, Status::Ok);
+        assert_eq!(nodes.take_changes(), vec![Change::new(What::Changed, "w")]);
+        // Refused: nothing.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        nodes.take_changes();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::WRITE_WHOLE, "d", 0, b"x").0, Status::IsDirectory);
+        assert!(nodes.take_changes().is_empty());
+    }
+}
