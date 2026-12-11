@@ -135,17 +135,21 @@ pub fn find_esp(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) 
 }
 
 /// The MBR types a FAT partition may have: FAT12, FAT16 (small and
-/// big), FAT32 (by CHS and by LBA), FAT16 by LBA, and EFI's system
-/// partition in an MBR.
-pub const FAT_TYPES: [u8; 7] = [0x01, 0x04, 0x06, 0x0B, 0x0C, 0x0E, ESP_TYPE];
+/// big), FAT32 (by CHS and by LBA), FAT16 by LBA, EFI's system
+/// partition in an MBR - and exFAT's (J119), 0x07, which it shares with
+/// NTFS: the caller tells them apart by the boot sector.
+pub const FAT_TYPES: [u8; 8] = [0x01, 0x04, 0x06, 0x0B, 0x0C, 0x0E, ESP_TYPE, EXFAT_TYPE];
+
+/// The MBR type of an exFAT partition (and of NTFS's, and once HPFS's).
+pub const EXFAT_TYPE: u8 = 0x07;
 
 /// GPT's "basic data" partition, EBD0A0A2-B9E5-4433-87C0-68B6B72699C7:
 /// what Windows and most tools give a FAT (or NTFS, or exFAT) partition.
 pub const BASIC_DATA_GUID: [u8; 16] = [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7];
 
-/// Where the first FAT partition is (J67): of an MBR type of FAT_TYPES,
-/// or GPT's EFI system or basic data type - which may hold something
-/// else; the caller looks at its boot sector. None if there is none (a
+/// Where the first FAT or exFAT partition is (J67, J119): of an MBR
+/// type of FAT_TYPES, or GPT's EFI system or basic data type - which
+/// may hold something else; the caller looks at its boot sector. None if there is none (a
 /// stick that is one FAT volume throughout has no table: the caller
 /// looks at sector 0 itself first).
 pub fn find_fat(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
@@ -505,6 +509,9 @@ mod tests {
         }
         disk[0] = mbr(&[(0x83, 100, 200)]);
         assert_eq!(fat_on(&disk), None, "Linux's type is not FAT");
+        // exFAT's type, after one that is not FAT's (J119).
+        disk[0] = mbr(&[(0x83, 100, 200), (EXFAT_TYPE, 300, 400)]);
+        assert_eq!(fat_on(&disk), Some((300, 400)));
         // GPT: an EFI system partition, and a basic data one.
         for kind in [ESP_GUID, BASIC_DATA_GUID] {
             let mut disk = vec![[0u8; SECTOR]; 8192];

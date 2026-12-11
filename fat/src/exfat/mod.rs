@@ -32,6 +32,8 @@ use alloc::vec::Vec;
 use crate::device::{Sectors, SECTOR};
 use crate::volume::{fat_to_unix, Error};
 
+#[cfg(any(test, feature = "make"))]
+pub mod make;
 #[cfg(test)]
 mod tests;
 
@@ -208,6 +210,13 @@ struct Boot {
     serial: u32,
     flags: u16,
     fats: u8,
+}
+
+/// Whether `boot_sector`, a volume's first sector, says it is exFAT's
+/// (its name at bytes 3 to 10) - to choose the reader by, before
+/// mounting checks the rest.
+pub fn is_exfat(boot_sector: &[u8]) -> bool {
+    boot_sector.get(3..11) == Some(b"EXFAT   ")
 }
 
 impl<D: Sectors> ExFat<D> {
@@ -740,7 +749,7 @@ fn read_boot_at<D: Sectors>(device: &mut D, start: u64, shift: Option<u32>) -> R
         return Err(Error::NotFat("the volume is too small for a boot sector"));
     }
     device.read(start, &mut first)?;
-    if first[3..11] != *b"EXFAT   " {
+    if !is_exfat(&first) {
         return Err(Error::NotFat("no exFAT boot sector"));
     }
     if shift.is_some_and(|shift| u32::from(first[108]) != shift) {

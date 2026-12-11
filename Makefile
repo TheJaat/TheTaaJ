@@ -2,7 +2,7 @@
 BOOTLOADER_DIR = bootloader
 KERNEL_DIR = kernel
 
-.PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck \
+.PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck exfatmake \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
@@ -2992,20 +2992,28 @@ endif
 # /mnt (J67, J68, kernel64/scripts/mnt-test.sh): FAT volumes made on
 # this host with mkfs.fat and mtools, on a second disk - one FAT32
 # throughout, one FAT16 partition - read and written by the machine's
-# programs, then checked here by mtools and fsck.fat.
+# programs, then checked here by mtools and fsck.fat. Then exFAT (J119,
+# tools/mnt-exfat-test.sh): a volume made by the fat crate's builder
+# (exfatmake), whole and in an MBR partition, read and not written.
 MNT64_LOG = $(BUILD_DIR)/mnt64.log
-mnt64-test: iso64 cprogs64 tfstool-rs
+EXFATMAKE = fat/target/release/examples/exfatmake
+mnt64-test: iso64 cprogs64 tfstool-rs exfatmake
 	$(call make-test-disk,$(MNT64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/mnt-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG)
+	@sh tools/mnt-exfat-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts
 	@echo "mnt64-test passed"
+
+exfatmake:
+	cd fat && cargo build --release --features make --example exfatmake
 
 # The same on AArch64 (K168).
 MNT_A64_LOG = $(BUILD_DIR)/aarch64/mnt.log
-aarch64-mnt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+aarch64-mnt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs exfatmake
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(MNT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@$(KERNEL64_DIR)/scripts/mnt-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG)
+	@sh tools/mnt-exfat-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts
 	@echo "aarch64-mnt-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
