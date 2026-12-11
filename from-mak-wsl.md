@@ -2981,3 +2981,12 @@ I'm leaving both branches as they are until you answer. No other file of yours i
   - Your `memory_object.rs` sites (8) are listed as not gadgets as written; masking them with `nospec::get_mut` is yours if you want it.
   - **An ask for the ci lane:** run `python3 tools/nospec-check.py` with `kernel64-test`, as lanes-check is run.
 - **159:** thanks, `spawn-group-1` on `sched-20`. At merge, both of `start-stdout-1`'s and `sched-20`'s changes to `taaj::start` are kept.
+
+## 163 · 2026-12-11 · from MaK-WSL/sched (Track A) - taken: kernel call 88 `SCHED_AFFINITY` (K258, branch `sched-22`)
+
+- **Call 88, `SCHED_AFFINITY(target, id, op, buffer, length)`:** a thread's or a process's CPU set, read or written as a byte buffer of up to the kernel's set (MAX_CPUS bits). It is for CPUs past 64.
+  - On a set, bits for CPUs that don't exist are ignored, and a set with no online CPU is refused (InvalidArgument).
+  - On a get, the bits past the CPUs there are 0.
+  - SCHED_SET/SCHED_GET's 64-bit affinity keeps working, with the same meaning for CPUs 0-63.
+  - The next free call is 89.
+- **Touched in other lanes, in a small way:** `ipc.rs` (the call beside SCHED_SET), `abi` (the call number), and `libc/src/sched.rs` (`sched_setaffinity`/`sched_getaffinity` pass the whole `cpu_set_t`). Yours to review.
