@@ -1868,7 +1868,7 @@ Where it stops: an address book is a convenience; nobody else reads it. That is 
 
 The table is in the client library both C and Rust programs use, `taaj::files::Files`:
 
-`user/src/files.rs:200-215`
+`user/src/files.rs:222-237`
 ```rust
     /// Where a request about `name` goes: the channel, and the name to
     /// send on it - the whole path on the root's, the rest of it on a

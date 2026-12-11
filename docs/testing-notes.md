@@ -7806,3 +7806,39 @@ Automated: the night test (`llvm64-test`, `clang64-test`, `rustc64-test` among t
 [The entry](journal/354-documentation.md)
 
 Documentation only: no code changed. Read `documentation/README.md` and follow a chapter's "See it work" commands. The night test runs the usual `make test64`.
+
+---
+
+## 355 · The layers on one page, and the stale lines the book found
+
+[The entry](journal/355-docs-fixes.md)
+
+No code changed: comments in three source files and one header, the rest is Markdown. The night test's builds compile the touched files.
+
+---
+
+## 356 · Moving by words at the shell's prompt (word-move)
+
+[The entry](journal/356-word-move.md)
+
+- `make kernel64-test` runs the host tests of `lineedit`, `input` and `gui`.
+- `boot64-test` and the AArch64 boots type the word movement line: "wm abc de" is expected in the log.
+
+---
+
+## 357 · Packages kept whole and shown read-only at /system: packagefs (pkgfs-1)
+
+[The entry](journal/357-pkgfs-1.md)
+
+- `make packages64-test`: "packages64-test passed". Its logs are `build/packages64.log.x86_64` and `.aarch64`.
+- On TheTaaJ: `pkg add FILE.pkg`, `pkg list`, `pkg remove NAME`; `ls /system`.
+
+---
+
+## 358 · Attributes: small typed values kept with a file, TaajFS version 10 (attrs-1)
+
+[The entry](journal/358-attrs-1.md)
+
+- `make attrs64-test`: "attrs64-test passed". Its logs are `build/attrs64.log.x86_64` and `.aarch64`, with the disks' `fsck`, `attrs` and `ls` beside them.
+- On TheTaaJ: `attr set -t int32 FILE rating 5`, `attr FILE`, `attr get FILE rating`, `attr rm FILE rating`. In C: `#include <sys/xattr.h>`.
+- On the host: `tfstool attrs IMAGE PATH`, `tfstool setattr IMAGE PATH NAME TEXT`.

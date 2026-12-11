@@ -1,0 +1,7 @@
+# pkg: puts packages in /packages and changes the list of those in use
+# (J99) - the disk's files, to change. A package may come from a USB
+# stick (/mnt) or /tmp; /system shows what is in use.
+uses files
+uses tmp
+uses mnt
+uses packages

@@ -6,7 +6,7 @@
 //! replaced: if a copy's path names something, cp says so and goes on
 //! with the next (exit status 1). With -r, a directory is copied with
 //! everything in it (J47); without, it is refused. A directory is never
-//! copied into itself.
+//! copied into itself. A file's attributes (J111) go with it.
 //!
 //! Unlike mv, this is not one step. The file service has no "copy": cp
 //! reads the file a message's worth at a time, gathers the pieces, and
@@ -78,7 +78,15 @@ fn copy_file(files: &Files, from: &str, to: &str) -> bool {
     }
     match (read, copied) {
         (Ok(_), Ok(size)) => {
-            println!("{to}: {size} bytes");
+            // Its attributes too (J111). Where the copy's store keeps
+            // none, the bytes are copied all the same, and that is said.
+            match files.copy_attributes(from, to) {
+                Ok(()) => println!("{to}: {size} bytes"),
+                Err(error) => {
+                    println!("{to}: {size} bytes");
+                    eprintln!("cp: {to}: its attributes were not copied: {}", error.describe());
+                }
+            }
             true
         }
         (read, copied) => {

@@ -336,6 +336,9 @@ pub(crate) fn reason(error: FileError) -> c_int {
         FileError::Refused(No::MountPoint) => crate::errno::EBUSY,
         // No hard links on this file system (J109): as Linux says of FAT.
         FileError::Refused(No::NotPermitted) => crate::errno::EPERM,
+        // Attributes (J111): none of that name; none kept here.
+        FileError::Refused(No::NoAttribute) => crate::errno::ENODATA,
+        FileError::Refused(No::NotSupported) => crate::errno::ENOTSUP,
         // Still a link after LINKS_MAX of them were followed (J77).
         FileError::Refused(No::Link) => crate::errno::ELOOP,
         FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned) => EIO,

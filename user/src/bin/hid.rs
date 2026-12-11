@@ -317,7 +317,7 @@ impl Device {
                 if value != 2 {
                     out.code(code, event.pressed);
                 }
-                if let Some(text) = terminal_bytes(event, self.keys.control_held()) {
+                if let Some(text) = terminal_bytes(event, self.keys.control_held(), self.keys.alt_held()) {
                     // A reader that lags gets its keys later (held), not
                     // never (K?-lost-key).
                     out.bytes(text.as_bytes());

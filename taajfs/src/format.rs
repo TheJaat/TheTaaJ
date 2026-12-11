@@ -89,8 +89,15 @@ pub const VERSION_CHECKSUMS: u32 = 8;
 /// would take a linked entry's number for the block of an inode, and
 /// the table for a directory of the user's.
 pub const VERSION_LINKS: u32 = 9;
+/// Version 10 (J111): a file or symbolic link may carry attributes -
+/// small named, typed values kept with it (`MAIL:from`, `rating`). A
+/// version-8 inode's last eight bytes, spare until now, name the
+/// file's attribute block (`Attributes`, "JAA8") and its CRC32; 0 is
+/// none. Older code would not know the block is in use, and give it to
+/// another file.
+pub const VERSION_ATTRIBUTES: u32 = 10;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_LINKS;
+pub const VERSION_NEWEST: u32 = VERSION_ATTRIBUTES;
 pub const BLOCK_SIZE: usize = 4096;
 /// The name field of a slot. A name shorter than this has a NUL after
 /// it there and takes one slot; one this long or longer takes two.
@@ -270,9 +277,12 @@ pub const DIR8_ENTRIES: usize = (BLOCK_SIZE - DIR8_HEADER) / DIR8_ENTRY_SIZE;
 pub const MAGIC_INODE8: u32 = 0x3849_414A;
 /// Its header: magic, type (u32 each), size, stamp, time, block count
 /// (u64 each, from 8), the metadata (at 40), the link count and the
-/// depth (u16 each, at 68), 8 spare; then pointers - or a symbolic
-/// link's target.
+/// depth (u16 each, at 68), the attribute block and its check (u32
+/// each, at 72; version 10, before it spare and 0); then pointers - or
+/// a symbolic link's target.
 pub const INODE8_HEADER: usize = 40 + META_SIZE + 4 + 8;
+/// Where a version-8 inode names its attribute block (version 10).
+pub const INODE8_ATTRIBUTES_AT: usize = 72;
 /// 334 pointers fit after it.
 pub const INODE8_POINTERS: usize = (BLOCK_SIZE - INODE8_HEADER) / POINTER;
 /// The longest symbolic link: what fits after the header.
@@ -1047,6 +1057,9 @@ pub struct Inode {
     pub links: u16,
     /// A symbolic link's target (version 8); empty for anything else.
     pub target: Vec<u8>,
+    /// Version 10: the file's attribute block and its check; (0, 0)
+    /// when it has no attributes.
+    pub attributes: (u32, u32),
 }
 
 impl Inode {
@@ -1065,6 +1078,7 @@ impl Inode {
             meta: Meta::new(MODE_FILE),
             links: 1,
             target: Vec::new(),
+            attributes: (0, 0),
         }
     }
 
@@ -1090,6 +1104,7 @@ impl Inode {
             meta,
             links: 1,
             target: Vec::new(),
+            attributes: (0, 0),
         }
     }
 
@@ -1187,6 +1202,7 @@ impl Inode {
         let meta = Meta::parse(block, 40);
         let mut inode = Inode::new8(size, kind, block_count, depth, Vec::new(), meta, get_u64(block, 16), get_u64(block, 24));
         inode.links = links;
+        inode.attributes = (get_u32(block, INODE8_ATTRIBUTES_AT), get_u32(block, INODE8_ATTRIBUTES_AT + 4));
         if kind == TYPE_SYMLINK {
             let length = (size as usize).min(SYMLINK_MAX);
             inode.target = block[INODE8_HEADER..INODE8_HEADER + length].to_vec();
@@ -1214,6 +1230,8 @@ impl Inode {
         put_u64(&mut block, 32, self.block_count);
         self.meta.write(&mut block, 40);
         put_u32(&mut block, 68, u32::from(self.depth) << 16 | u32::from(self.links));
+        put_u32(&mut block, INODE8_ATTRIBUTES_AT, self.attributes.0);
+        put_u32(&mut block, INODE8_ATTRIBUTES_AT + 4, self.attributes.1);
         if self.kind == TYPE_SYMLINK {
             assert!(self.target.len() <= SYMLINK_MAX, "a symbolic link's target too long");
             block[INODE8_HEADER..INODE8_HEADER + self.target.len()].copy_from_slice(&self.target);
@@ -1287,6 +1305,140 @@ impl Inode {
         }
         block
     }
+}
+
+// ---- attributes (version 10) ---------------------------------------
+
+/// An attribute block's magic, "JAA8".
+pub const MAGIC_ATTRIBUTES: u32 = 0x3841_414A;
+/// Its header: the magic and how many attributes (u32 each).
+pub const ATTRIBUTES_HEADER: usize = 8;
+/// Each attribute: its type (u32), the lengths of its name and value
+/// (u16 each), then the name's bytes and the value's, unpadded.
+pub const ATTRIBUTE_HEAD: usize = 8;
+/// The bytes a file's attributes may take in all, heads included:
+/// everything after the header. All of them are in one block.
+pub const ATTRIBUTES_ROOM: usize = BLOCK_SIZE - ATTRIBUTES_HEADER;
+/// The longest name, in bytes of UTF-8.
+pub const ATTRIBUTE_NAME_MAX: usize = 255;
+/// The longest value: one attribute with a name of one byte, alone.
+pub const ATTRIBUTE_VALUE_MAX: usize = ATTRIBUTES_ROOM - ATTRIBUTE_HEAD - 1;
+
+/// What an attribute's value is, said as four letters - the values
+/// Haiku's BFS gives the same types, so that a value read from one
+/// says what it is on the other. Numbers are little-endian.
+pub mod attribute_type {
+    /// Text, UTF-8, without a NUL.
+    pub const STRING: u32 = u32::from_be_bytes(*b"CSTR");
+    /// A signed 32-bit number.
+    pub const INT32: u32 = u32::from_be_bytes(*b"LONG");
+    /// A signed 64-bit number.
+    pub const INT64: u32 = u32::from_be_bytes(*b"LLNG");
+    /// A 64-bit IEEE 754 number.
+    pub const DOUBLE: u32 = u32::from_be_bytes(*b"DBLE");
+    /// One byte: 0 or 1.
+    pub const BOOL: u32 = u32::from_be_bytes(*b"BOOL");
+    /// A time: seconds since 1970, a signed 64-bit number.
+    pub const TIME: u32 = u32::from_be_bytes(*b"TIME");
+    /// Bytes, nothing said about them. What `setxattr` writes.
+    pub const RAW: u32 = u32::from_be_bytes(*b"RAWT");
+
+    /// The value's length a type wants: None for any.
+    pub fn length(kind: u32) -> Option<usize> {
+        match kind {
+            INT32 => Some(4),
+            INT64 | DOUBLE | TIME => Some(8),
+            BOOL => Some(1),
+            _ => None,
+        }
+    }
+}
+
+/// One attribute of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribute {
+    pub name: String,
+    pub kind: u32,
+    pub value: Vec<u8>,
+}
+
+impl Attribute {
+    pub fn new(name: &str, kind: u32, value: &[u8]) -> Attribute {
+        Attribute { name: String::from(name), kind, value: value.to_vec() }
+    }
+
+    /// The bytes it takes in its block.
+    pub fn room(&self) -> usize {
+        ATTRIBUTE_HEAD + self.name.len() + self.value.len()
+    }
+}
+
+/// Whether `name` may name an attribute: 1 to ATTRIBUTE_NAME_MAX bytes,
+/// no NUL.
+pub fn valid_attribute_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= ATTRIBUTE_NAME_MAX && !name.contains('\0')
+}
+
+/// Whether a value of `kind` may be `length` bytes long.
+pub fn valid_attribute_value(kind: u32, length: usize) -> bool {
+    length <= ATTRIBUTE_VALUE_MAX && attribute_type::length(kind).is_none_or(|wanted| wanted == length)
+}
+
+/// The block holding `list` - sorted by name, one of each - or None if
+/// it does not fit.
+pub fn attributes_block(list: &[Attribute]) -> Option<Block> {
+    if list.iter().map(Attribute::room).sum::<usize>() > ATTRIBUTES_ROOM {
+        return None;
+    }
+    let mut block = empty_block();
+    put_u32(&mut block, 0, MAGIC_ATTRIBUTES);
+    put_u32(&mut block, 4, list.len() as u32);
+    let mut at = ATTRIBUTES_HEADER;
+    for attribute in list {
+        put_u32(&mut block, at, attribute.kind);
+        put_u32(&mut block, at + 4, attribute.name.len() as u32 | (attribute.value.len() as u32) << 16);
+        at += ATTRIBUTE_HEAD;
+        block[at..at + attribute.name.len()].copy_from_slice(attribute.name.as_bytes());
+        at += attribute.name.len();
+        block[at..at + attribute.value.len()].copy_from_slice(&attribute.value);
+        at += attribute.value.len();
+    }
+    Some(block)
+}
+
+/// The attributes an attribute block holds, or what is wrong with it:
+/// another magic, a length past the block, a name that is not one, two
+/// of one name or out of order.
+pub fn parse_attributes(block: &Block) -> Result<Vec<Attribute>, String> {
+    if get_u32(block, 0) != MAGIC_ATTRIBUTES {
+        return Err(String::from("not an attribute block"));
+    }
+    let count = get_u32(block, 4) as usize;
+    let mut list: Vec<Attribute> = Vec::new();
+    let mut at = ATTRIBUTES_HEADER;
+    for _ in 0..count {
+        if at + ATTRIBUTE_HEAD > BLOCK_SIZE {
+            return Err(String::from("its attributes run past the block"));
+        }
+        let kind = get_u32(block, at);
+        let lengths = get_u32(block, at + 4);
+        let (name_length, value_length) = ((lengths & 0xFFFF) as usize, (lengths >> 16) as usize);
+        at += ATTRIBUTE_HEAD;
+        if at + name_length + value_length > BLOCK_SIZE {
+            return Err(String::from("its attributes run past the block"));
+        }
+        let name = core::str::from_utf8(&block[at..at + name_length]).map_err(|_| String::from("an attribute's name is not UTF-8"))?;
+        if !valid_attribute_name(name) {
+            return Err(String::from("an attribute's name is not one"));
+        }
+        if list.last().is_some_and(|last| last.name.as_str() >= name) {
+            return Err(String::from("its attributes are not in order, or one is there twice"));
+        }
+        at += name_length;
+        list.push(Attribute { name: String::from(name), kind, value: block[at..at + value_length].to_vec() });
+        at += value_length;
+    }
+    Ok(list)
 }
 
 // ---- tests ----------------------------------------------------------
@@ -1625,5 +1777,69 @@ mod tests {
         assert_eq!(map8_range(2), (INLINE8_BITS + MAP_BITS, MAP_BITS));
         // About 32 GiB.
         assert_eq!(u64::from(MAX_BLOCKS8) * BLOCK_SIZE as u64 >> 30, 32);
+    }
+
+    #[test]
+    fn attributes_round_trip_in_one_block() {
+        let list = vec![
+            Attribute::new("MAIL:from", attribute_type::STRING, b"alice"),
+            Attribute::new("empty", attribute_type::RAW, b""),
+            Attribute::new("rating", attribute_type::INT32, &4i32.to_le_bytes()),
+        ];
+        let block = attributes_block(&list).unwrap();
+        assert_eq!(get_u32(&block, 0), MAGIC_ATTRIBUTES);
+        assert_eq!(parse_attributes(&block).unwrap(), list);
+        assert_eq!(parse_attributes(&attributes_block(&[]).unwrap()).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn attributes_that_do_not_fit_are_refused_and_the_largest_fits() {
+        let one = vec![Attribute::new("x", attribute_type::RAW, &[7u8; ATTRIBUTE_VALUE_MAX])];
+        assert_eq!(parse_attributes(&attributes_block(&one).unwrap()).unwrap(), one);
+        let over = vec![Attribute::new("xy", attribute_type::RAW, &[7u8; ATTRIBUTE_VALUE_MAX])];
+        assert!(attributes_block(&over).is_none());
+    }
+
+    #[test]
+    fn a_damaged_attribute_block_is_refused() {
+        let list = vec![Attribute::new("a", attribute_type::RAW, b"1"), Attribute::new("b", attribute_type::RAW, b"2")];
+        let good = attributes_block(&list).unwrap();
+        let mut other = good;
+        put_u32(&mut other, 0, MAGIC_INODE8);
+        assert!(parse_attributes(&other).is_err());
+        let mut long = good;
+        put_u32(&mut long, ATTRIBUTES_HEADER + 4, 1 | 0xFFFF << 16);
+        assert!(parse_attributes(&long).is_err());
+        let mut twice = good;
+        twice[ATTRIBUTES_HEADER + ATTRIBUTE_HEAD + 1 + 1 + ATTRIBUTE_HEAD] = b'a';
+        assert!(parse_attributes(&twice).is_err(), "two of one name");
+        let mut nul = good;
+        nul[ATTRIBUTES_HEADER + ATTRIBUTE_HEAD] = 0;
+        assert!(parse_attributes(&nul).is_err());
+    }
+
+    #[test]
+    fn names_and_values_are_checked_against_their_types() {
+        assert!(valid_attribute_name("Audio:artist"));
+        assert!(!valid_attribute_name(""));
+        assert!(!valid_attribute_name("a\0b"));
+        assert!(!valid_attribute_name(&"n".repeat(ATTRIBUTE_NAME_MAX + 1)));
+        assert!(valid_attribute_value(attribute_type::INT32, 4));
+        assert!(!valid_attribute_value(attribute_type::INT32, 8));
+        assert!(valid_attribute_value(attribute_type::STRING, 100));
+        assert!(!valid_attribute_value(attribute_type::RAW, ATTRIBUTE_VALUE_MAX + 1));
+        assert_eq!(attribute_type::STRING.to_be_bytes(), *b"CSTR");
+    }
+
+    #[test]
+    fn a_version_8_inode_keeps_its_attribute_block() {
+        let mut inode = Inode::new8(10, TYPE_FILE, 1, 0, vec![(9, 0x1234)], Meta::new(MODE_FILE), 1, 2);
+        inode.attributes = (77, 0xABCD);
+        let block = inode.to_block();
+        assert_eq!(get_u32(&block, INODE8_ATTRIBUTES_AT), 77);
+        assert_eq!(Inode::parse(&block), inode);
+        let mut link = Inode::symlink(b"target", Meta::new(MODE_SYMLINK), 3, 4);
+        link.attributes = (5, 6);
+        assert_eq!(Inode::parse(&link.to_block()), link);
     }
 }

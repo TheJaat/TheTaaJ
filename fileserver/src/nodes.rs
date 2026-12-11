@@ -230,7 +230,9 @@ impl Nodes {
         if self.watching && answered.is_ok() {
             let change = match request.op {
                 protocol::WRITE | protocol::TRUNCATE if !existed => Some(Change::new(What::Made, &path)),
-                protocol::WRITE | protocol::TRUNCATE | protocol::TOUCH => Some(Change::new(What::Changed, &path)),
+                // An attribute given or taken (J111): the file changed,
+                // for whoever watches it - and, later, live queries.
+                protocol::WRITE | protocol::TRUNCATE | protocol::TOUCH | protocol::ATTR_WRITE | protocol::ATTR_REMOVE => Some(Change::new(What::Changed, &path)),
                 protocol::MKDIR => Some(Change::new(What::Made, &path)),
                 protocol::REMOVE => Some(Change::new(What::Removed, &path)),
                 protocol::RENAME => renamed_to.as_deref().map(|to| Change::renamed(&path, to)),
@@ -1023,6 +1025,9 @@ mod tests {
             (protocol::STAT, "alias/f", 0),
             (protocol::STAT, "alias", protocol::STAT_FOLLOW),
             (protocol::READ, "abs", 0),
+            // A link's attributes are its target's (J111).
+            (protocol::ATTRS, "abs", 0),
+            (protocol::ATTR_READ, "abs", 0),
         ] {
             let (status, payload) = ask(&mut nodes, &mut store, ROOT, op, name, number, &[]);
             assert_eq!(status, Status::Link, "{name}");

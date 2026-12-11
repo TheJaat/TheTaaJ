@@ -220,3 +220,19 @@ fn every_error_says_something() {
         assert!(!alloc::format!("{error}").is_empty());
     }
 }
+
+#[test]
+fn packagefs_directory_is_kept_out() {
+    for path in ["packages", "packages/active", "packages/trusted/k.pub"] {
+        assert!(!valid_path(path), "{path}");
+    }
+    assert!(valid_path("packagesx") && valid_path("bin/packages") && valid_path("share/packages/x"));
+}
+
+#[test]
+fn a_header_peeked() {
+    let bytes = build::<Ours>(&header(), "", &files(), &SEED).unwrap();
+    assert_eq!(peek_header(&bytes[..200]), Ok(header()));
+    assert_eq!(peek_header(b"TAAJPKG0"), Err(Error::NotAPackage));
+    assert_eq!(peek_header(&bytes[..12]), Err(Error::Truncated));
+}

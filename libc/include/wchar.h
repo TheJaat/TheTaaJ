@@ -1,8 +1,8 @@
-/* wchar.h - wide characters. TheTaaJ's text is UTF-8 in plain chars,
- * and the C library has none of the wchar_t functions yet; this is
- * here for the types, which other headers use: C++'s strings keep an
- * mbstate_t ("where a multibyte conversion has got to") in every
- * stream position, wide characters or not. */
+/* wchar.h - wide characters. TheTaaJ's text is UTF-8 in plain chars;
+ * a wchar_t is one Unicode code point (J11, below). The types are also
+ * used by other headers: C++'s strings keep an mbstate_t ("where a
+ * multibyte conversion has got to") in every stream position, wide
+ * characters or not. */
 #ifndef _WCHAR_H
 #define _WCHAR_H
 

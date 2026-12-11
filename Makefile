@@ -436,10 +436,14 @@ EXPECT_LANGUAGE = ^got inner\s*$$;^loop a\s*$$;^loop b\s*$$;^unknown command: no
 # the older of two lines, then changed ("histonesr"); Tab filling in a
 # file's name, then listing the two that start so (the list is on the
 # screen; the log has "[shell] Tab listed 2 names: ...");
-# Tab filling in a command's name ("cmdtab").
+# Tab filling in a command's name ("cmdtab"); words: Ctrl+Left, Alt+B,
+# Ctrl+Right and Alt+F each taking the cursor to where a letter goes in
+# ("wm b d" becomes "wm abc de" - through the keyboard's driver, which
+# sends Ctrl and Alt with them since word-move).
 EDIT_KEYS     = e c h o spc h i s t o n e ret \
                 up backspace backspace backspace t w o ret \
                 e c h o spc a r r o o k left left w ret \
+                e c h o spc w m spc b spc d ctrl-left alt-b a ctrl-right c alt-f e ret \
                 c h o spc s t a r t e d home e ret \
                 ctrl-r h i s t o end s r ret \
                 w r i t e spc t a b f i l e q spc a ret w r i t e spc t a b f i l e z spc a ret \
@@ -447,7 +451,7 @@ EDIT_KEYS     = e c h o spc h i s t o n e ret \
                 e c h tab spc c m d t a b ret \
                 r m spc t a b f i l e q spc t a b f i l e z ret \
                 h e l p spc l e s s ret h e l p spc n o s u c h ret
-EXPECT_EDIT   = ^histone\s*$$;^histtwo\s*$$;^arrowok\s*$$;^started\s*$$;^histonesr\s*$$;\[shell\] Tab listed 2 names: tabfileq tabfilez\s*$$;^tabfileq\s*$$;^cmdtab\s*$$;^less FILE, COMMAND \| less ;^help: nothing on nosuch - help lists the names
+EXPECT_EDIT   = ^histone\s*$$;^histtwo\s*$$;^arrowok\s*$$;^wm abc de\s*$$;^started\s*$$;^histonesr\s*$$;\[shell\] Tab listed 2 names: tabfileq tabfilez\s*$$;^tabfileq\s*$$;^cmdtab\s*$$;^less FILE, COMMAND \| less ;^help: nothing on nosuch - help lists the names
 TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e ret \
                p s ret m e m ret r u n spc h e l l o ret r u n spc p e e k ret \
                w r i t e spc n o t e s spc h e l l o ret \
@@ -588,7 +592,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^syntax error: the end where a command should be;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\] running  forever sleep > flog;^\[3\] running  forever yield;^\[3\] stopped  forever yield;^\[2\] stopped  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin packages\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;^dev stopped\s*$$;\[init\] started dev, when asked;^dev started\s*$$;^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -713,6 +717,8 @@ DISK_PROGRAMS += install kernels
 DISK_PROGRAMS += pagecheck swapcheck
 # The keyring (K182): the program, and its boot test's.
 DISK_PROGRAMS += keyring keycheck
+# Attributes (J111): a file's named, typed values.
+DISK_PROGRAMS += attr
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -2987,6 +2993,16 @@ fsbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN)/fsbench $(A64_USER_BIN)/fsbench
 	@echo "fsbench64-test passed"
 
+# Attributes (J111): a file given attributes on the host (tfstool
+# setattr) and at the shell (attr), on both CPUs: read back, copied by
+# cp - to /tmp's memory too - kept by mv, refused where they cannot be,
+# and on the disk afterwards, which checks clean.
+ATTRS64_LOG = $(BUILD_DIR)/attrs64.log
+attrs64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/attrs-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(ATTRS64_LOG).disk $(ATTRS64_LOG) \
+	    $(USER_BIN) $(A64_USER_BIN)
+	@echo "attrs64-test passed"
+
 # Change notification (J69): watchcheck - every event a watch on a
 # directory and on a file hears, and the overflow - on both CPUs
 # (scripts/watch-test.sh).
@@ -2995,6 +3011,16 @@ watch64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/watch-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(WATCH64_LOG).disk $(WATCH64_LOG) \
 	    $(USER_BIN)/watchcheck $(A64_USER_BIN)/watchcheck
 	@echo "watch64-test passed"
+
+# packagefs (J99): packages shown at /system, never unpacked - one put
+# in use on the host and one changed after it was signed, then pkg add,
+# an update, two refusals and pkg remove, each checked by pkgcheck - on
+# both CPUs (scripts/packages-test.sh).
+PACKAGES64_LOG = $(BUILD_DIR)/packages64.log
+packages64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/packages-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) \
+	    $(PACKAGES64_LOG).disk $(PACKAGES64_LOG) $(USER_BIN)/pkg $(USER_BIN)/pkgcheck $(A64_USER_BIN)/pkg $(A64_USER_BIN)/pkgcheck
+	@echo "packages64-test passed"
 
 # The everyday tools on TheTaaJ (J47): head, tail, sort, grep, find and
 # diff as their host build says (tools-check holds that to GNU's), and
@@ -3745,8 +3771,10 @@ TEST64_PARTS = \
 	schedbench64-test \
 	ipcbench64-test \
 	fsbench64-test \
+	attrs64-test \
 	tools64-test \
 	watch64-test \
+	packages64-test \
 	conformance64-test \
 	aarch64-conformance-test \
 	aarch64-thread-test \

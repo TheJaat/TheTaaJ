@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::protocol::{self, Kind, Status, DEPTH_MAX};
-use crate::{names, valid_directory, valid_path, Store};
+use crate::{names, valid_directory, valid_path, Attribute, Store};
 
 /// Limits, so that one client cannot take all of the service's memory.
 pub const FILE_MAX: usize = 1 << 20;
@@ -37,6 +37,9 @@ pub struct RamStore {
     /// Each file's change stamp (Store::stamp), and the last one given.
     stamps: BTreeMap<String, u64>,
     clock: u64,
+    /// Each file's attributes (J111), by name: as many as fit TaajFS's
+    /// one block, so that a file copied either way keeps them all.
+    attributes: BTreeMap<String, Vec<Attribute>>,
 }
 
 /// The one spelling of a path that the map uses: its names, joined by
@@ -259,6 +262,44 @@ impl Store for RamStore {
             self.bytes -= file.len();
         }
         self.stamps.remove(&key);
+        self.attributes.remove(&key);
+        Ok(())
+    }
+
+    fn attributes(&mut self, path: &str) -> Result<Vec<Attribute>, Status> {
+        self.stat(path)?;
+        Ok(self.attributes.get(&key(path)).cloned().unwrap_or_default())
+    }
+
+    fn set_attribute(&mut self, path: &str, attribute: Attribute) -> Result<(), Status> {
+        use taajfs::format::{valid_attribute_name, valid_attribute_value, ATTRIBUTES_ROOM};
+        self.file(path)?;
+        if !valid_attribute_name(&attribute.name) {
+            return Err(Status::BadName);
+        }
+        if !valid_attribute_value(attribute.kind, attribute.value.len()) {
+            return Err(Status::BadRequest);
+        }
+        let mut list = self.attributes.get(&key(path)).cloned().unwrap_or_default();
+        match list.binary_search_by(|a| a.name.as_str().cmp(&attribute.name)) {
+            Ok(at) => list[at] = attribute,
+            Err(at) => list.insert(at, attribute),
+        }
+        if list.iter().map(Attribute::room).sum::<usize>() > ATTRIBUTES_ROOM {
+            return Err(Status::TooBig);
+        }
+        self.attributes.insert(key(path), list);
+        Ok(())
+    }
+
+    fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
+        self.file(path)?;
+        let list = self.attributes.get_mut(&key(path)).ok_or(Status::NoAttribute)?;
+        let at = list.iter().position(|a| a.name == name).ok_or(Status::NoAttribute)?;
+        list.remove(at);
+        if list.is_empty() {
+            self.attributes.remove(&key(path));
+        }
         Ok(())
     }
 
@@ -314,6 +355,7 @@ impl Store for RamStore {
                     self.bytes -= file.len();
                 }
                 self.stamps.remove(&new);
+                self.attributes.remove(&new);
             }
         }
         // There is no tree to re-hang: every key under the old path is
@@ -340,6 +382,9 @@ impl Store for RamStore {
                 moved.push_str(&path[old.len()..]);
                 if let Some(stamp) = self.stamps.remove(&path) {
                     self.stamps.insert(moved.clone(), stamp);
+                }
+                if let Some(list) = self.attributes.remove(&path) {
+                    self.attributes.insert(moved.clone(), list);
                 }
                 self.nodes.insert(moved, node);
             }

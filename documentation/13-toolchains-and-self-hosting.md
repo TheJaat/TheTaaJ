@@ -1132,7 +1132,7 @@ The driver is a head chef who reads the order ("one program from x.c") and hands
 
 **A program knows its name and its file.** Until entry 075 a C program's `argv[0]` was the placeholder word `program`, and LLVM's `getMainExecutable` returned nothing. Now the shell tells init the program's file as a path from the root, init passes it on the program's arguments channel, and the C library keeps it:
 
-`libc/src/lib.rs:199-207`
+`libc/src/lib.rs:200-208`
 ```rust
 /// The program's own file - "/clang" - or null: what a program on Linux
 /// learns from /proc/self/exe. LLVM's sys::fs::getMainExecutable asks
