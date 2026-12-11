@@ -94,7 +94,8 @@ Linux's way does not fit: its read-only mount of an unclean ext4 still replays t
 - `make ext4check`: 21279 checks as before, plus 141 of three unclean volumes. There, debugfs dumps (`rdump`) a copy that e2fsck has replayed and finds clean, and ext4tool's tree and every file of the unclean volume must match that dump byte for byte. This compares the crate with debugfs, not with itself.
 - `cd fileserver && cargo test`: passes (Ext4Store's statuses for the new errors).
 - `tools/coverage.py`: ext4 90.1% (floor 87; it was 87.9%), fileserver 88.3% (floor 88).
-- `make mnt64-test`'s ext4 step boots a second time, with an unclean volume: one transaction holding a rewritten hello.txt and a new directory. mnt says it replayed it, `ls` and `cat` read what only the journal holds, and the disk is unchanged after. BOOTS
+- `make mnt64-test`'s ext4 step boots a second time, with an unclean volume: one transaction holding a rewritten hello.txt and a new directory. mnt says it replayed it, `ls` and `cat` read what only the journal holds, and the disk is unchanged after.
+- Boots, one at a time under the lock, all passed: mnt64 (its unclean boot printed `its journal (1 transaction) replayed in memory, read only`), aarch64-mnt (the same two ext4 boots on AArch64), and touched-parts' boot64 and aarch64. ext4check, the third touched part, is above.
 
 ## Not done
 
@@ -102,7 +103,6 @@ Linux's way does not fit: its read-only mount of an unclean ext4 still replays t
 - **Commit checksum v1** (COMPAT_CHECKSUM) is not checked; v2 and v3 are.
 - **The orphan list** is not processed. Files deleted while open, which Linux's mount would free, are already unlinked, so they are not seen; only their blocks stay counted as used.
 - **An external journal device** is refused. Reading it would need mnt to find a second disk by UUID.
-- **AArch64:** the unclean boot is in `mnt-ext4-test.sh`, which `aarch64-mnt-test` runs too. See the boots above.
 
 ## Testing note
 
