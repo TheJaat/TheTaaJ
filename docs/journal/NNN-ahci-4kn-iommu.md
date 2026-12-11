@@ -88,7 +88,7 @@ No boots today (development only).
 4. **A resend would have lost a client's memory.**
    - Evidence: `ahci-ncq-log-1` resends a failed queued command by rebuilding it from `issued[n]` (`queue(n)`), always from the slot's buffer. A `begin_at` transfer resent like that would read or write the slot's stale bytes instead of the client's.
    - Fix: `issued_at[n]`.
-   - Proof: read in `queue`. No host test makes a queued `begin_at` fail: the sim's queued-error path is Track C's, and a test there is for their branch.
+   - Proof: Track C's host test `a_begin_at_transfer_sent_again_after_a_queued_error_uses_the_clients_memory`, on `ahci-4kn-iommu-resend` (951d2bb38, stacked on this branch: it merges right after it). It fails when `issued_at` is ignored (its journal, `NNN-ahci-4kn-iommu-resend.md`).
 
 ## Testing note
 
