@@ -1,18 +1,23 @@
 //! Names to addresses (K31): getaddrinfo, freeaddrinfo, gai_strerror
 //! (netdb.h).
 //!
-//! The lookup itself is `taaj::net::Net::resolve`: an address written as
-//! one is itself, "localhost" is 127.0.0.1, anything else is asked of a
-//! name server - the environment's TAAJ_NAMESERVER ("ADDRESS" or
-//! "ADDRESS:PORT") if set, else the one DHCP named, else QEMU's. Here
+//! The lookup: an address written as one is itself; then `/etc/hosts`
+//! and `localhost` (`taaj::net::Net::known`: the file as the network
+//! service reads it, again whenever it changes - or as this program
+//! does, given no network; `localhost` both loopbacks if the file does
+//! not name it), with no name server needed; anything else is asked of a name server by
+//! `taaj::net::Net::resolve` - the environment's TAAJ_NAMESERVER
+//! ("ADDRESS" or "ADDRESS:PORT") if set, else the one DHCP named, else
+//! QEMU's. Here
 //! the answer is made into C's list: one entry per address, and per
 //! socket type unless the hints ask for one, each with its struct
 //! sockaddr_in, all from malloc in one piece each.
 //!
 //! IPv6 (K36): an IPv6 address written as one is itself, with a struct
-//! sockaddr_in6, for AF_INET6 or AF_UNSPEC; with AF_INET6, "localhost" is
-//! ::1. Names are looked up for their IPv4 addresses only (no AAAA
-//! questions yet): with AF_INET6 a name other than localhost has none.
+//! sockaddr_in6, for AF_INET6 or AF_UNSPEC; so is an IPv6 address
+//! /etc/hosts gives (and ::1 for "localhost"). A name server is asked for
+//! IPv4 addresses only (no AAAA questions yet): with AF_INET6 a name
+//! /etc/hosts does not give an IPv6 address has none.
 
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 
@@ -163,15 +168,25 @@ pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char
             (AF_INET, Some(Ip::V6(_))) | (AF_INET6, Some(Ip::V4(_))) => return EAI_ADDRFAMILY,
             _ => {}
         }
-        // What needs no lookup needs no network either.
-        let local = written.or_else(|| name.trim_end_matches('.').eq_ignore_ascii_case("localhost").then_some(loopback));
-        let looked_up = match (local, crate::sockets::net()) {
-            (Some(address), _) => Ok(alloc::vec![address]),
+        // What needs no lookup needs no network either: an address, or
+        // a name /etc/hosts gives addresses of the family asked for.
+        let local = match written {
+            Some(address) => alloc::vec![address],
+            None => match crate::sockets::net() {
+                Ok(net) => net.known(name),
+                Err(_) => taaj::net::hosts(name),
+            }
+            .into_iter()
+                .filter(|ip| matches!((family, ip), (AF_UNSPEC, _) | (AF_INET, Ip::V4(_)) | (AF_INET6, Ip::V6(_))))
+                .collect(),
+        };
+        let looked_up = match (local.is_empty(), crate::sockets::net()) {
+            (false, _) => Ok(local),
             // Only IPv4 addresses are looked up.
-            (None, _) if family == AF_INET6 => return EAI_NODATA,
-            (None, Ok(net)) => net.resolve(name, named_server()).map(|found| found.into_iter().map(Ip::V4).collect()),
-            // Not given the network: no name can be looked up.
-            (None, Err(_)) => return EAI_FAIL,
+            (true, _) if family == AF_INET6 => return EAI_NODATA,
+            (true, Ok(net)) => net.resolve(name, named_server()).map(|found| found.into_iter().map(Ip::V4).collect()),
+            // Not given the network: no other name can be looked up.
+            (true, Err(_)) => return EAI_FAIL,
         };
         match looked_up {
             Ok(addresses) => (addresses, Some(name)),

@@ -22,6 +22,7 @@
 #define NET_OP_TCP_LISTEN6 13
 #define NET_OP_INFO6 14
 #define NET_OP_RESTART 15
+#define NET_OP_HOSTS 16
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t net_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -213,6 +214,17 @@ static inline size_t net_restart_encode(unsigned char *out, size_t room)
     return at;
 }
 
+/* The addresses /etc/hosts gives `name` (hosts-1), as the service reads it: for programs given the network and not the files. Answered HostsFound (none if the file does not name it), or Status. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_hosts_encode(unsigned char *out, size_t room, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 16))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
 /* What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t net_status_encode(unsigned char *out, size_t room, uint8_t status)
 {
@@ -318,6 +330,17 @@ static inline size_t net_described6_encode(unsigned char *out, size_t room, uint
     if (!taaj_put_u64(out, room, &at, dns_first))
         return 0;
     if (!taaj_put_u64(out, room, &at, dns_last))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, addresses, addresses_length))
+        return 0;
+    return at;
+}
+
+/* Hosts's answer: each address 16 bytes, an IPv4 one as ::ffff:a.b.c.d; HOSTS_ADDRESSES_MAX at most. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_hosts_found_encode(unsigned char *out, size_t room, uint8_t status, const void *addresses, size_t addresses_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
         return 0;
     if (!taaj_put_bytes(out, room, &at, addresses, addresses_length))
         return 0;
