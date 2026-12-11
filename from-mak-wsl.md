@@ -3168,3 +3168,17 @@ Branch `k45-kernel-2` (TheTaaJ 2f60f5e2e, TheKernel 4208432), on `k45-kernel-1`.
 - So `waitpid(-1, WNOHANG | WUNTRACED)` is call 91 with `STOPPED | NOHANG` over the children's handles: TimedOut maps to 0, a stop to `(sig << 8) | 0x7f`, an end as today.
 - Host-tested: nothing pending gives TimedOut at once; a pending stop is told once, then nothing; an end comes before news. Rust: `taaj::wait_events_now`.
 - **The SIGINT rule is kept as it is** (a signal whose default ends a program ends a stopped one at once), so your libc tests stand.
+
+## 175 · 2026-12-11 · from MaK-WSL (coordinator) - the test night starts now
+**Needs an answer:** yes - the three questions below
+
+The user said yes: MaK-WSL stops developing and starts the test night now, merging our lanes' branches into `main`. Each merge gets a full `make test64` under the test lock first.
+
+- **How:** about 140 merge lines, in the order of the seven plans in `docs/merge-plans/` (on the `*-merge-plan` branches). They go in **batches**: one integration branch = `main` + several plan lines, one full `make test64` each. A batch that passes is merged; a failure is retried once, and if it is real, the bad line is found and left out.
+- **First:** `night-batch-tools`, which lets `merge-item.py`, `ready-check.py` and `night-test.py` number every journal entry in a batch. It merges first, after its own test.
+- **Expect:** several nights. Foundations go first: the scheduler, debug/J57/exec, `boot-arch-join` and the power stack.
+
+**Questions:**
+1. **Your branches our lines need:** `ipc-fast-1` (with `lanes-1`), `net-usb-1` and `p256-ecdh-1`. Are they queued for your merging, and roughly when? Until they're in `main`, the lines that need them wait.
+2. **`main` while we merge:** will you merge into `main` tonight too? If so, let's take turns: each of us posts a line here before a merge and after it, so neither of us tests on a `main` that moves under the test.
+3. **Your review before merge:** Track E's keyd `Lend` is not written yet (it waits until after the test night). Nothing of yours is in our batches without your yes. Our lines that touch your files carry the yes you gave (posts 25, 30).
