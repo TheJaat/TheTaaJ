@@ -1114,19 +1114,16 @@ impl<D: BlockDevice> Volume<D> {
         &mut self.device
     }
 
-    /// Unmounts and hands the device back.
-    /// The device, to look at (a test's counts of what it was asked).
+    /// The device, to look at: a test's counts of what it was asked
+    /// (write-whole-1), or its cache's counts (smallfiles-3) - both
+    /// branches added this one function.
     pub fn device(&self) -> &D {
         &self.device
     }
 
+    /// Unmounts and hands the device back.
     pub fn into_device(self) -> D {
         self.device
-    }
-
-    /// The device, to look at (its cache's counts, say).
-    pub fn device(&self) -> &D {
-        &self.device
     }
 
     // ---- block helpers ----------------------------------------------

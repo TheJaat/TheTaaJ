@@ -1184,7 +1184,7 @@ mod tests {
         // Refused as WRITE is.
         assert_eq!(whole(&mut s, crate::Access::ReadOnly, "ro", b"x").0, Status::ReadOnly);
         assert_eq!(whole(&mut s, rw, "docs", b"x").0, Status::IsDirectory);
-        assert_eq!(whole(&mut s, rw, &"n".repeat(256), b"x").0, Status::BadName);
+        assert_eq!(whole(&mut s, rw, &"n".repeat(256), b"x").0, Status::NameTooLong, "as WRITE: longnames-stores-1's status");
         assert_eq!(whole(&mut s, rw, "nowhere/x", b"x").0, Status::NotFound);
         s.volume.set_quota(0, 1, 0).unwrap();
         assert_eq!(whole(&mut s, rw, "quota", &[1; 5000]).0, Status::Quota);
