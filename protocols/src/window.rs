@@ -23,6 +23,8 @@ pub const OP_MOTION: u8 = 12;
 pub const OP_WALLPAPER: u8 = 13;
 pub const OP_DRAG: u8 = 14;
 pub const OP_OPACITY: u8 = 15;
+pub const OP_CHOOSE: u8 = 16;
+pub const OP_DONE: u8 = 17;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -511,6 +513,70 @@ impl Opacity {
         }
         let opacity = get_u8(message, &mut at)?;
         (at == message.len()).then_some(Opacity { opacity })
+    }
+}
+
+/// Program to server: a file asked of the file chooser (K279) - `save` 1 for a save, 0 an open; a title of at most 48 bytes (gui::chooser::TITLE_MAX) shown in the chooser's window; a suggested name, for a save, a plain name (no '/', not . or .., at most NAME_MAX 64 bytes, not ending .saving) - never a path: where the chooser starts is its own choice. One at a time per window: a second while one is open is answered Chosen (Refused). The answer is the event Chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choose<'a> {
+    pub save: u8,
+    pub title: &'a str,
+    pub name: &'a str,
+}
+
+impl<'a> Choose<'a> {
+    pub const OP: u8 = 16;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.save)?;
+        put_text8(out, &mut at, self.title)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let save = get_u8(message, &mut at)?;
+        let title = get_text8(message, &mut at)?;
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Choose { save, title, name })
+    }
+}
+
+/// Program to server: the file a save was given is written (`kept` 1), and the chooser may put it in place of the old one in one step; 0, given up - the chooser removes it, and the old file stays as it was. A window that closes first has given up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Done {
+    pub kept: u8,
+}
+
+impl Done {
+    pub const OP: u8 = 17;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.kept)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let kept = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Done { kept })
     }
 }
 
@@ -1121,6 +1187,38 @@ impl<'a> SpeakAfter<'a> {
     }
 }
 
+/// Server to program: kind 21 (CHOSEN), the file chooser's answer to Choose (K279) - `status` 0 picked, 1 cancelled, 2 failed, 3 refused - and, when picked, the plain name the user chose and the one file: open only to read for an open, only to write for a save (an empty file beside the one chosen, put in place on Done). No handle when not picked.
+///
+/// Its handles, in order: file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chosen<'a> {
+    pub kind: u8,
+    pub status: u8,
+    pub name: &'a str,
+}
+
+impl<'a> Chosen<'a> {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.status)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let status = get_u8(message, &mut at)?;
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Chosen { kind, status, name })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -1140,6 +1238,8 @@ pub enum Request<'a> {
     Wallpaper(Wallpaper),
     Drag(Drag),
     Opacity(Opacity),
+    Choose(Choose<'a>),
+    Done(Done),
 }
 
 impl<'a> Request<'a> {
@@ -1162,6 +1262,8 @@ impl<'a> Request<'a> {
             Wallpaper::OP => Wallpaper::decode(message).map(Request::Wallpaper),
             Drag::OP => Drag::decode(message).map(Request::Drag),
             Opacity::OP => Opacity::decode(message).map(Request::Opacity),
+            Choose::OP => Choose::decode(message).map(Request::Choose),
+            Done::OP => Done::decode(message).map(Request::Done),
             _ => None,
         }
     }
@@ -1251,6 +1353,15 @@ mod written_tests {
         assert_eq!(Opacity::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Opacity(sent)));
         assert_eq!(Opacity::decode(&out[..n + 1]), None);
+        let sent = Choose { save: 7, title: "x", name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Choose::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Choose(sent)));
+        let sent = Done { kept: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Done::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Done(sent)));
+        assert_eq!(Done::decode(&out[..n + 1]), None);
         let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Open::decode(&out[..n]), Some(sent));
@@ -1328,5 +1439,8 @@ mod written_tests {
         let sent = SpeakAfter { kind: 7, text: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SpeakAfter::decode(&out[..n]), Some(sent));
+        let sent = Chosen { kind: 7, status: 7, name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Chosen::decode(&out[..n]), Some(sent));
     }
 }

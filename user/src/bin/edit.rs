@@ -1,4 +1,4 @@
-//! edit FILE - a text editor in a window.
+//! edit [FILE] - a text editor in a window.
 //! edit +LINE[:COLUMN] FILE, edit FILE:LINE[:COLUMN] - opened at that
 //! place (edit-3; clamped to the text), as vi and compilers write it.
 //!
@@ -26,6 +26,9 @@
 //!   Ctrl+W                      wrap long lines, or cut them
 //!   Escape                      drop the question, or the selection
 //!   Ctrl+S                      save
+//!   Ctrl+O                      open another file, in the file chooser
+//!                               (twice, with unsaved changes)
+//!   File, Save as...            save under a name picked in the chooser
 //!   Ctrl+Q                      quit (twice, with unsaved changes)
 //!   a click in the text         puts the cursor there; a drag selects
 //!   the close box               as Ctrl+Q
@@ -34,6 +37,16 @@
 //! file, draws, and passes the window's events on. It is given two
 //! services by the shell: "files", the channel that can change them,
 //! and "windows".
+//!
+//! With no FILE (K279's rest, chooser-edit-1) it never uses "files": it
+//! starts empty, and every file it opens or saves is one the user picked
+//! in the file chooser (taaj::window's `choose`), which hands it that one
+//! file and nothing else - a bug in the editor, or a file made to break
+//! it, then reaches no other file. A file opened or saved through the
+//! chooser is saved through it again, each time (the chooser gives a
+//! file, never a path to write to later). `edit FILE` works as it always
+//! has, through "files", FILE saved beside itself and renamed over it
+//! (`fileserver::save`: a link followed, the mode and attributes kept).
 //!
 //! What it says for the record goes to the kernel's log (its standard
 //! output is the terminal window, which a test does not read): the file
@@ -50,12 +63,14 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use gfx::Rect;
+use fileserver::save;
+use gui::chooser::Status;
 use gui::protocol::{Event, TITLE_MAX};
 use gui::glyphs::Glyphs;
 use gui::text::{Damage, Editor, Keys, Outcome, Prompt, Replace, FILE_MAX};
 use gui::widgets::{text_laid_out, text_line, BarOutcome, Dialog, MenuBar};
 use gui::toolkit::{Looks, Theme};
-use taaj::files::{FileError, Files, Kind, Status};
+use taaj::files::{File, FileError, Files, Kind};
 use taaj::window::{Window, MESSAGE};
 use taaj::{eprintln, Buffer};
 
@@ -83,7 +98,7 @@ const ANSWER_MAX: usize = 200;
 
 /// The menus: each entry's key beside it, and what it does.
 const MENUS: &[(&str, &[&str])] = &[
-    ("File", &["Save        ctrl+s", "Quit        ctrl+q"]),
+    ("File", &["Open...     ctrl+o", "Save        ctrl+s", "Save as...", "Quit        ctrl+q"]),
     ("Edit", &["Undo        ctrl+z", "Redo        ctrl+y", "Cut   ctrl+shift+x", "Copy  ctrl+shift+c", "Select all  ctrl+a", "Wrap lines  ctrl+w"]),
     ("Search", &["Find        ctrl+f", "Find next   ctrl+n", "Go to line  ctrl+l", "Replace     ctrl+r"]),
 ];
@@ -93,13 +108,21 @@ const MENUS: &[(&str, &[&str])] = &[
 enum Command {
     Byte(u8),
     Copy { cut: bool },
+    /// Save as (K279's rest): always through the file chooser.
+    SaveAs,
 }
+
+/// Ctrl+O's byte: open, through the file chooser. Not `gui::text`'s: the
+/// editing knows nothing of files.
+const OPEN: u8 = b'o' - b'a' + 1;
 
 fn command(menu: usize, entry: usize) -> Option<Command> {
     let control = |c: u8| Some(Command::Byte(c - b'a' + 1));
     match (menu, entry) {
-        (0, 0) => control(b's'),
-        (0, 1) => control(b'q'),
+        (0, 0) => Some(Command::Byte(OPEN)),
+        (0, 1) => control(b's'),
+        (0, 2) => Some(Command::SaveAs),
+        (0, 3) => control(b'q'),
         (1, 0) => control(b'z'),
         (1, 1) => control(b'y'),
         (1, 2) => Some(Command::Copy { cut: true }),
@@ -137,10 +160,18 @@ struct Edit {
     /// needs one.
     glyphs: Option<Glyphs>,
     editor: Editor,
-    files: Files,
-    /// The file's name as given, and as a whole path.
+    /// The file service and the file's whole path: `edit FILE`'s. None
+    /// with no FILE, or once a file came from the chooser - from then on
+    /// it is saved through the chooser (K279's rest).
+    files: Option<Files>,
+    path: Option<String>,
+    /// The file's name: as given, or as picked in the chooser (a plain
+    /// name), or "untitled.txt" for a new text not saved yet.
     name: String,
-    path: String,
+    /// The chooser's window is open for us: to save (true) or to open.
+    asked: Option<bool>,
+    /// Ctrl+O pressed once with unsaved changes: a second drops them.
+    open_warned: bool,
     focused: bool,
     /// The screen reader is on (K127): each key's effect is said.
     reader: bool,
@@ -391,6 +422,12 @@ impl Edit {
 
     /// A byte for the editor, and what it says to do.
     fn feed(&mut self, byte: u8) -> Option<i64> {
+        if byte == OPEN {
+            self.open();
+            return None;
+        }
+        // Any other key: a later Ctrl+O warns again.
+        self.open_warned = false;
         match self.editor.feed(byte) {
             Outcome::Nothing => {}
             Outcome::Save => self.save(),
@@ -414,22 +451,150 @@ impl Edit {
                 self.copy(cut);
                 None
             }
+            Command::SaveAs => {
+                self.ask(true);
+                None
+            }
         }
     }
 
+    /// Ctrl+S: to FILE, for `edit FILE`; else through the chooser.
     fn save(&mut self) {
+        let (Some(files), Some(path)) = (&self.files, &self.path) else { return self.ask(true) };
         let text = self.editor.text();
-        match self.files.write(&self.name, text.as_bytes()) {
+        // Beside it first, then renamed over it in one step: a crash at
+        // any point leaves the old text or the new one under FILE, never
+        // neither nor half (every write is committed before the file
+        // service answers it, and TaajFS's rename replaces a file in one
+        // commit). Before chooser-edit-1, the file was written over in
+        // place. And beside the file FILE *is* - a symbolic link
+        // followed, so the link stays - with the old file's mode and
+        // attributes put on the new one before the rename: the same three
+        // calls as paint's save (fileserver::save, chooser-1's bug 7),
+        // one copy of the logic. A failed step removes the .saving file.
+        let mut beside = files;
+        let done = save::place(&mut beside, &self.name).and_then(|place| match files.write(&place.saving, text.as_bytes()) {
+            Ok(size) => save::put_in_place(&mut beside, &place).map(|()| size),
+            Err(error) => {
+                save::give_up(&mut beside, &place);
+                Err(error)
+            }
+        });
+        match done {
             Ok(size) => {
                 self.editor.saved();
                 self.editor.set_message(&format!("saved, {size} bytes"));
-                log!("saved {}: {} bytes, {} lines", self.path, size, self.editor.line_count());
+                log!("saved {}: {} bytes, {} lines", path, size, self.editor.line_count());
             }
             Err(error) => {
                 self.editor.set_message(&format!("not saved: {}", error.describe()));
-                log!("{} not saved: {}", self.path, error.describe());
+                log!("{} not saved: {}", path, error.describe());
             }
         }
+    }
+
+    /// Ctrl+O: another file, picked in the chooser - with unsaved
+    /// changes, only when pressed a second time (as Ctrl+Q).
+    fn open(&mut self) {
+        if self.editor.modified() && !self.open_warned {
+            self.open_warned = true;
+            self.editor.set_message("unsaved changes: ctrl+o again to drop them");
+            log!("unsaved changes: ctrl+o again to drop them");
+            return;
+        }
+        self.open_warned = false;
+        self.ask(false);
+    }
+
+    /// Asks the file chooser (K279) for a file to open, or where to save
+    /// - one request at a time: its window is open meanwhile.
+    fn ask(&mut self, save: bool) {
+        if self.asked.is_some() {
+            self.editor.set_message("the file chooser is open");
+            return;
+        }
+        let asked = if save { self.window.choose(true, "Save the text", plain(&self.name)) } else { self.window.choose(false, "Open a text", "") };
+        if asked {
+            self.asked = Some(save);
+            log!("asked for a file to {}", if save { "save" } else { "open" });
+        } else {
+            self.editor.set_message("the file chooser cannot be asked");
+            log!("the file chooser cannot be asked");
+        }
+    }
+
+    /// The chooser's answer (`Event::Chosen`): the file picked, open to
+    /// write for a save, to read for an open - only that one file.
+    fn file_chosen(&mut self, status: Status, name: &str) {
+        let file = self.window.chosen().and_then(|handle| File::from_handle(handle).ok());
+        let Some(save) = self.asked.take() else {
+            // Nothing asked: a save's file given up all the same.
+            if file.is_some() {
+                self.window.done(false);
+            }
+            return;
+        };
+        let file = match (status, file) {
+            (Status::Picked, Some(file)) => file,
+            (status, file) => {
+                // Picked, but no file came with it: a save given up.
+                if save && file.is_some() {
+                    self.window.done(false);
+                }
+                let said = match status {
+                    Status::Cancelled => "cancelled",
+                    Status::Refused => "refused",
+                    _ => "failed",
+                };
+                self.editor.set_message(&format!("the file chooser: {said}"));
+                log!("the chooser: {said}");
+                return;
+            }
+        };
+        if save {
+            let text = self.editor.text();
+            let written = file.write_at(0, text.as_bytes());
+            drop(file);
+            // Only now does the chooser put it in place, or remove it.
+            self.window.done(written.is_ok());
+            match written {
+                Ok(_) => {
+                    self.editor.saved();
+                    self.editor.set_message(&format!("saved, {} bytes", text.len()));
+                    log!("saved {name} through the chooser: {} bytes, {} lines", text.len(), self.editor.line_count());
+                    self.chosen_name(name);
+                }
+                Err(error) => {
+                    self.editor.set_message(&format!("not saved: {}", error.describe()));
+                    log!("{name} not saved: {}", error.describe());
+                }
+            }
+            return;
+        }
+        let read = read_file(&file);
+        drop(file);
+        let mut editor = Editor::new(ROWS, COLUMNS);
+        match read.and_then(|bytes| editor.load(&bytes).map(|()| bytes.len()).map_err(|_| "it is not text (not UTF-8)")) {
+            Ok(size) => {
+                log!("opened {name} through the chooser: {} lines, {size} bytes", editor.line_count());
+                self.editor = editor;
+                self.chosen_name(name);
+                self.whole = true;
+            }
+            Err(why) => {
+                self.editor.set_message(&format!("not opened: {why}"));
+                log!("{name} not opened: {why}");
+            }
+        }
+    }
+
+    /// The text is now the file picked as `name`: saved through the
+    /// chooser from now on, and the title says so.
+    fn chosen_name(&mut self, name: &str) {
+        self.name = String::from(name);
+        self.files = None;
+        self.path = None;
+        self.window.set_title(title(name).as_bytes());
     }
 
     /// A pointer event: a press of the left button in the text puts
@@ -481,6 +646,44 @@ impl Edit {
     }
 }
 
+/// The name suggested to the chooser: the last part of `name`, which is
+/// a path for `edit FILE` (the chooser takes plain names only).
+fn plain(name: &str) -> &str {
+    name.rsplit('/').next().filter(|part| !part.is_empty()).unwrap_or("untitled.txt")
+}
+
+/// The window's title: "edit NAME", as much of it as fits - cut at a
+/// character's start, so what is left is still text.
+fn title(name: &str) -> String {
+    let mut title = String::from("edit ");
+    for c in name.chars() {
+        if title.len() + c.len_utf8() > TITLE_MAX {
+            break;
+        }
+        title.push(c);
+    }
+    title
+}
+
+/// A file the chooser handed over, read whole - at most FILE_MAX.
+fn read_file(file: &File) -> Result<Vec<u8>, &'static str> {
+    let size = file.size().map_err(FileError::describe)?;
+    if size > FILE_MAX as u64 {
+        return Err("it is too big for the editor");
+    }
+    let mut bytes = alloc::vec![0u8; size as usize];
+    let mut at = 0;
+    while at < bytes.len() {
+        match file.read_at(at as u64, &mut bytes[at..]) {
+            Ok(0) => break,
+            Ok(n) => at += n,
+            Err(error) => return Err(error.describe()),
+        }
+    }
+    bytes.truncate(at);
+    Ok(bytes)
+}
+
 /// The file, read whole; None, with the reason said, if it cannot be
 /// edited. A file that is not there is a new one: empty.
 fn read(files: &Files, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
@@ -492,51 +695,112 @@ fn read(files: &Files, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
             files.read(name, |piece| bytes.extend_from_slice(piece)).map_err(FileError::describe)?;
             Ok(Some(bytes))
         }
-        Err(FileError::Refused(Status::NotFound)) => Ok(None),
+        Err(FileError::Refused(taaj::files::Status::NotFound)) => Ok(None),
         Err(error) => Err(error.describe()),
     }
 }
 
 fn main() -> i64 {
     let arguments = taaj::arguments();
-    // `edit FILE`, `edit +LINE[:COLUMN] FILE` (edit-3, as vi), or
-    // `edit FILE:LINE[:COLUMN]`, as compilers and grep write a place.
-    let (name, mut place) = match arguments.as_slice() {
-        [name] => (name.as_str(), None),
-        [place, name] => match gui::text::place_argument(place) {
-            Some(place) => (name.as_str(), Some(place)),
-            None => {
-                eprintln!("edit: {place}: not +LINE or +LINE:COLUMN");
-                return 1;
+    let mut editor = Editor::new(ROWS, COLUMNS);
+    // `edit` (K279's rest), `edit FILE`, `edit +LINE[:COLUMN] FILE`
+    // (edit-3, as vi), or `edit FILE:LINE[:COLUMN]`, as compilers and
+    // grep write a place. night-b8's merge: edit-3's place and
+    // chooser-edit-1's no-FILE in one match (terminal-shell.md's F).
+    let (name, files, path) = match arguments.as_slice() {
+        // No file (K279's rest): an empty text, and no file service at
+        // all - files only through the chooser.
+        [] => {
+            editor.set_message("a new text: ctrl+s saves it, ctrl+o opens one, in the file chooser");
+            log!("a new text, no file: files through the chooser only");
+            (String::from("untitled.txt"), None, None)
+        }
+        [name] | [_, name] => {
+            let mut place = None;
+            if let [given, _] = arguments.as_slice() {
+                match gui::text::place_argument(given) {
+                    Some(given) => place = Some(given),
+                    None => {
+                        eprintln!("edit: {given}: not +LINE or +LINE:COLUMN");
+                        return 1;
+                    }
+                }
             }
-        },
+            let Some(files) = taaj::file_service() else {
+                eprintln!("edit: there is no file service for it");
+                return 1;
+            };
+            // FILE:LINE - unless a file has that whole name, or the name
+            // before the place is not a file either (then it is a new
+            // file so named).
+            let is_file = |name: &str| matches!(files.stat(name), Ok((kind, _)) if kind != Kind::Directory);
+            let mut name = name.as_str();
+            if place.is_none() && !is_file(name) {
+                if let Some((base, line, column)) = gui::text::split_place(name) {
+                    if is_file(base) {
+                        (name, place) = (base, Some((line, column)));
+                    }
+                }
+            }
+            let path = files.resolve(name);
+            if let Err(code) = open_given(&files, name, &path, place, &mut editor) {
+                return code;
+            }
+            (String::from(name), Some(files), Some(path))
+        }
         _ => {
-            eprintln!("usage: edit [+LINE[:COLUMN]] FILE");
+            eprintln!("usage: edit [[+LINE[:COLUMN]] FILE]");
             return 1;
         }
     };
-    let Some(files) = taaj::file_service() else {
-        eprintln!("edit: there is no file service for it");
-        return 1;
-    };
-    // FILE:LINE - unless a file has that whole name, or the name before
-    // the place is not a file either (then it is a new file so named).
-    let is_file = |name: &str| matches!(files.stat(name), Ok((kind, _)) if kind != Kind::Directory);
-    let mut name = name;
-    if place.is_none() && !is_file(name) {
-        if let Some((base, line, column)) = gui::text::split_place(name) {
-            if is_file(base) {
-                (name, place) = (base, Some((line, column)));
-            }
+    let window = match Window::open(title(&name).as_bytes(), WIDTH, HEIGHT) {
+        Ok(window) => window,
+        Err(error) => {
+            eprintln!("edit: no window: {}", error.describe());
+            return 1;
         }
-    }
-    let path = files.resolve(name);
-    let mut editor = Editor::new(ROWS, COLUMNS);
-    match read(&files, name) {
+    };
+    let theme = Theme::new(window.format());
+    let bounds = Rect::new(0, 0, WIDTH, HEIGHT);
+    let bar = MenuBar::new(Rect::new(0, 0, WIDTH, BAR), bounds, MENUS);
+    // The disk's fonts (K117) need the file service: with none, the
+    // built-in ones, and the scripts only the disk has drawn as boxes.
+    let glyphs = match &files {
+        Some(files) => taaj::fonts::toolkit_glyphs(files, "edit"),
+        None => Glyphs::new(gui::toolkit::TEXT_SCALE as usize),
+    };
+    let mut edit = Edit {
+        looks: Looks::default(),
+        window,
+        theme,
+        glyphs,
+        editor,
+        files,
+        path,
+        name,
+        asked: None,
+        open_warned: false,
+        focused: true,
+        reader: false,
+        buttons: 0,
+        bar,
+        dialog: None,
+        keys: Keys::new(),
+        shift: false,
+        whole: true,
+    };
+    run(&mut edit, bounds, theme)
+}
+
+/// `edit FILE`'s file, read into `editor` - or a new one; the exit code
+/// if it cannot be edited. At `place` if one was given (edit-3); a new
+/// file is not moved.
+fn open_given(files: &Files, name: &str, path: &str, place: Option<(usize, Option<usize>)>, editor: &mut Editor) -> Result<(), i64> {
+    match read(files, name) {
         Ok(Some(bytes)) => {
             if editor.load(&bytes).is_err() {
                 eprintln!("edit: {name}: it is not text (not UTF-8)");
-                return 1;
+                return Err(1);
             }
             log!("opened {}: {} lines, {} bytes", path, editor.line_count(), bytes.len());
             if let Some((line, column)) = place {
@@ -551,31 +815,14 @@ fn main() -> i64 {
         }
         Err(why) => {
             eprintln!("edit: {name}: {why}");
-            return 1;
+            return Err(1);
         }
     }
+    Ok(())
+}
 
-    // The title: "edit NAME", as much of it as fits - cut at a
-    // character's start, so what is left is still text.
-    let mut title = String::from("edit ");
-    for c in name.chars() {
-        if title.len() + c.len_utf8() > TITLE_MAX {
-            break;
-        }
-        title.push(c);
-    }
-    let window = match Window::open(title.as_bytes(), WIDTH, HEIGHT) {
-        Ok(window) => window,
-        Err(error) => {
-            eprintln!("edit: no window: {}", error.describe());
-            return 1;
-        }
-    };
-    let theme = Theme::new(window.format());
-    let bounds = Rect::new(0, 0, WIDTH, HEIGHT);
-    let bar = MenuBar::new(Rect::new(0, 0, WIDTH, BAR), bounds, MENUS);
-    let glyphs = taaj::fonts::toolkit_glyphs(&files, "edit");
-    let mut edit = Edit { looks: Looks::default(), window, theme, glyphs, editor, files, name: String::from(name), path, focused: true, reader: false, buttons: 0, bar, dialog: None, keys: Keys::new(), shift: false, whole: true };
+/// The window's life: its events until it quits.
+fn run(edit: &mut Edit, bounds: Rect, theme: Theme) -> i64 {
     edit.window.surface().fill(bounds, theme.panel);
     edit.redraw();
     log!("window {} open, {}x{}: {} x {} characters", edit.window.id(), WIDTH, HEIGHT, COLUMNS, ROWS);
@@ -689,6 +936,11 @@ fn main() -> i64 {
                 edit.window.surface().fill(Rect::new(0, 0, WIDTH, HEIGHT), edit.theme.panel);
                 edit.whole = true;
                 log!("asked to draw again");
+            }
+            // The file chooser's answer (K279's rest).
+            Event::Chosen { status, name } => {
+                let name = String::from(name);
+                edit.file_chosen(status, &name);
             }
             Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) => {}
         }

@@ -507,7 +507,29 @@ struct Client {
     /// Where its caret is, in its pixels, if it said (K234): an input
     /// method's window goes under it.
     caret: Option<(u16, u16, u16)>,
+    /// The file chooser's window (K279), opened on a choice's channel:
+    /// only the user's own keys and clicks reach it - no input method's
+    /// text, nothing dropped on it.
+    chooser: bool,
 }
+
+/// A request for a file (K279) passed to the chooser: the window that
+/// asked, the choice's channel (this end), the chooser's window once it
+/// opened one, whether it is a save, and whether the chooser answered.
+struct Choice {
+    app: Id,
+    channel: Handle,
+    window: Option<Id>,
+    save: bool,
+    answered: bool,
+}
+
+/// Requests for files waiting at once, for all windows together - one
+/// per window at most.
+const CHOICES_MAX: usize = 4;
+// The chooser's answer is display message 27 (abi), as gui's chooser
+// writes it.
+const _: () = assert!(abi::display::CHOSEN == gui::chooser::CHOSEN);
 
 /// Key events held for one window, at most; past it the program has
 /// stopped reading.
@@ -800,6 +822,10 @@ struct Server {
     /// program gave one; whether it is on (Ctrl+Space); and the window
     /// its text goes to - the one with the focus when it was turned on.
     ime: Option<Id>,
+    /// The file chooser's requests (K279): startup handle 11, a channel
+    /// only the display and the chooser have.
+    chooser: Option<Handle>,
+    choices: Vec<Choice>,
     ime_on: bool,
     ime_target: Option<Id>,
     /// What the system's screen said last (its heading, the length of
@@ -1914,7 +1940,7 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None };
+        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false };
         client.send(Event::Opened { id, format: self.screen.format });
         // High contrast already on: the new window's program draws in it
         // from the start (K127).
@@ -2032,6 +2058,9 @@ impl Server {
                 }
             }
             Some(Request::Copied(_) | Request::Resized { .. } | Request::Wallpaper { .. } | Request::Drag(_)) => {} // above
+            // A file asked for (K279): passed to the chooser.
+            Some(Request::Choose { save, title, name }) => self.choose(id, save, title, name),
+            Some(Request::Done(kept)) => self.choice_done(id, kept),
             // An input method's window (K234): one at a time.
             Some(Request::InputMethod) => match self.ime.filter(|&ime| ime != id && self.client(ime).is_some()) {
                 Some(other) => println!("[display] window {id} wants to be the input method: window {other} is"),
@@ -2048,6 +2077,9 @@ impl Server {
             // What the input method typed, to the window its keys were
             // meant for, as keys - a key event holds KEY_EVENT_MAX bytes,
             // so longer text goes in pieces, whole characters each.
+            Some(Request::Commit(_)) if self.ime == Some(id) && self.ime_target.and_then(|target| self.client(target)).is_some_and(|c| c.chooser) => {
+                println!("[display] the input method's text is not let into the file chooser's window");
+            }
             Some(Request::Commit(text)) if self.ime == Some(id) => {
                 let target = self.ime_target.and_then(|target| self.client(target));
                 match (target, core::str::from_utf8(text)) {
@@ -2237,6 +2269,11 @@ impl Server {
         let (x, y) = self.pointer_at;
         let from = drag.from;
         match self.desktop.at(x, y) {
+            Some((to, Part::Content)) if to != from && self.client(to).is_some_and(|c| c.chooser) => {
+                let _ = taaj::close(drag.memory);
+                println!("[display] drag from window {from}: nothing is dropped on the file chooser's window");
+                self.say("nothing dropped");
+            }
             Some((to, Part::Content)) if to != from && self.client(to).is_some() => {
                 // Exactly a paste's message (`gui::drag::as_paste`), so the
                 // window takes it as it takes Ctrl+Shift+V.
@@ -2421,6 +2458,12 @@ impl Server {
             return;
         }
         let (Some(window), Some(client)) = (self.desktop.window(id), self.client(id)) else { return };
+        // Nor the file chooser's (K279): its choice dies with this
+        // display, and a window brought back would not be known as the
+        // chooser's - the chooser sees its window gone, and gives up.
+        if client.chooser {
+            return;
+        }
         hold.keep(&kept_name(id), &window.kept(), &[client.channel, client.memory]);
     }
 
@@ -2477,7 +2520,7 @@ impl Server {
             }
             self.desktop.set_motion(id, motion);
             self.desktop.set_opacity(id, opacity);
-            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None };
+            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false };
             // Told the display's state, as a new window is after
             // `Opened` - every one, on or off: the program may have had
             // it on with the old display, and this one's may differ if
@@ -2509,6 +2552,129 @@ impl Server {
         }
     }
 
+    /// A window asks for a file (K279): checked, and passed to the file
+    /// chooser with a channel of its own for this choice. Refused - the
+    /// window told `Refused` - when it has one open already, too many
+    /// are open, or there is no chooser. The title and name were checked
+    /// as the request was read (`Request::decode`: a plain name only).
+    fn choose(&mut self, id: Id, save: bool, title: &str, name: &str) {
+        let refuse = |server: &Self, why: &str| {
+            if let Some(client) = server.client(id) {
+                client.send(Event::Chosen { status: gui::chooser::Status::Refused, name: "" });
+            }
+            println!("[display] window {id} asks for a file: refused, {why}");
+        };
+        if self.choices.iter().any(|c| c.app == id) {
+            return refuse(self, "it has one open already");
+        }
+        // The chooser's own window does not ask the chooser.
+        if self.client(id).is_some_and(|c| c.chooser) {
+            return refuse(self, "it is the file chooser's");
+        }
+        if self.choices.len() >= CHOICES_MAX {
+            return refuse(self, "too many are open");
+        }
+        let Some(chooser) = self.chooser else { return refuse(self, "there is no file chooser") };
+        let Ok((ours, theirs)) = taaj::channel_create() else { return refuse(self, "no channel for it") };
+        let mut message = [0u8; 8 + gui::chooser::TITLE_MAX + gui::chooser::NAME_MAX];
+        let Some(n) = (gui::chooser::Forward { window: id, save, title, name }).encode(&mut message) else {
+            let _ = taaj::close(ours);
+            let _ = taaj::close(theirs);
+            return refuse(self, "the request does not fit");
+        };
+        // The channel outlives a chooser that ends (init keeps it, and
+        // starts the chooser again): a request waits there for it.
+        if taaj::send(chooser, &message[..n], &[theirs]).is_err() {
+            let _ = taaj::close(ours);
+            let _ = taaj::close(theirs);
+            return refuse(self, "the file chooser's channel did not take it");
+        }
+        self.choices.push(Choice { app: id, channel: ours, window: None, save, answered: false });
+        println!("[display] window {id} asks for a file to {}: passed to the file chooser", if save { "save" } else { "open" });
+    }
+
+    /// A message on choice `at`'s channel, from the chooser: the OPEN of
+    /// its window - which is then the chooser's, protected - or its
+    /// answer (CHOSEN, display message 27), passed to the window that
+    /// asked with the file. False when the choice is over.
+    fn choice_message(&mut self, at: usize) -> bool {
+        let channel = self.choices[at].channel;
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let (n, given) = match taaj::receive(channel, &mut message, &mut handles) {
+            Ok(received) => received,
+            Err(_) => {
+                // The chooser ended. Before it answered: failed.
+                let choice = &self.choices[at];
+                if !choice.answered {
+                    if let Some(client) = self.client(choice.app) {
+                        client.send(Event::Chosen { status: gui::chooser::Status::Failed, name: "" });
+                    }
+                    println!("[display] window {}: the file chooser ended before it answered", choice.app);
+                }
+                return false;
+            }
+        };
+        let handles = &handles[..given];
+        if Open::decode(&message[..n]).is_some() && self.choices[at].window.is_none() && !self.choices[at].answered {
+            let before: Vec<Id> = self.clients.iter().flatten().map(|c| c.id).collect();
+            self.open(&message[..n], handles, false);
+            let opened = self.clients.iter_mut().flatten().find(|c| !before.contains(&c.id)).map(|client| {
+                client.chooser = true;
+                client.id
+            });
+            if let Some(id) = opened {
+                if let Some(hold) = &self.hold {
+                    hold.forget(&kept_name(id));
+                }
+                self.choices[at].window = Some(id);
+                println!("[display] window {id} is the file chooser's, for window {}", self.choices[at].app);
+            }
+            return true;
+        }
+        let chosen = gui::chooser::Chosen::decode(&message[..n]).filter(|_| !self.choices[at].answered);
+        let (status, file) = match (chosen, handles) {
+            (Some(chosen), [file]) if chosen.status == gui::chooser::Status::Picked => (chosen, Some(*file)),
+            (Some(chosen), []) if chosen.status != gui::chooser::Status::Picked => (chosen, None),
+            _ => {
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                return true; // nothing that means anything: ignored
+            }
+        };
+        let choice = &mut self.choices[at];
+        choice.answered = true;
+        let (app, save) = (choice.app, choice.save);
+        match self.client(app) {
+            Some(client) => {
+                let event = Event::Chosen { status: status.status, name: status.name };
+                match file {
+                    Some(file) => client.send_with(event, file),
+                    None => client.send(event),
+                }
+            }
+            None => {
+                if let Some(file) = file {
+                    let _ = taaj::close(file);
+                }
+            }
+        }
+        println!("[display] window {app}: the file chooser answered {:?} {}", status.status, status.name);
+        // A save stays open until the window says it is done.
+        save && file.is_some()
+    }
+
+    /// A window is done with the file it was given to save (K279):
+    /// told to the chooser, which puts it in place, or removes it.
+    fn choice_done(&mut self, id: Id, kept: bool) {
+        let Some(at) = self.choices.iter().position(|c| c.app == id && c.save && c.answered) else { return };
+        let choice = self.choices.remove(at);
+        let _ = taaj::send(choice.channel, &[gui::chooser::DONE, u8::from(kept)], &[]);
+        let _ = taaj::close(choice.channel);
+        println!("[display] window {id}: its save {}", if kept { "is done" } else { "is given up" });
+    }
+
     /// Closes a program's window: its handles, its mapping, its place.
     fn close(&mut self, slot: usize) {
         let Some(client) = self.clients[slot].take() else { return };
@@ -2516,6 +2682,14 @@ impl Server {
         let _ = taaj::close(client.memory);
         let _ = taaj::close(client.channel);
         println!("[display] window {} closed", client.id);
+        // A file it asked for and has not finished with (K279): given up -
+        // the chooser leaves the file as it was.
+        if let Some(at) = self.choices.iter().position(|c| c.app == client.id) {
+            let choice = self.choices.remove(at);
+            let _ = taaj::send(choice.channel, &[gui::chooser::ABANDONED], &[]);
+            let _ = taaj::close(choice.channel);
+            println!("[display] window {}: its file choice given up", client.id);
+        }
         // Its press, and a drag it started (K233), end with it: the
         // manager may never send their release, and a later click's
         // release must not drop this window's text.
@@ -3219,6 +3393,8 @@ fn main() -> i64 {
         reader: false,
         acceleration: Acceleration::DEFAULT,
         ime: None,
+        chooser: None,
+        choices: Vec::new(),
         ime_on: false,
         ime_target: None,
         trusted_last: ("", 0),
@@ -3238,6 +3414,9 @@ fn main() -> i64 {
     // in the loop. Startup handle 10, the display's names (its service
     // file's last grant).
     server.ask_reduce_motion(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    // The file chooser's channel (K279), its service file's grant after
+    // the names.
+    server.chooser = taaj::startup_handle(11);
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
     if layout.monitors().len() > 1 {
         print!("[display] {} monitors:", layout.monitors().len());
@@ -3282,6 +3461,7 @@ fn main() -> i64 {
         Pings,
         Setting,
         Client(usize),
+        Choice(usize),
     }
     const FIXED: usize = 8;
     loop {
@@ -3291,8 +3471,8 @@ fn main() -> i64 {
                 pings = None;
             }
         }
-        let mut waited = [0 as Handle; FIXED + WINDOWS_MAX];
-        let mut from = [From::Messages; FIXED + WINDOWS_MAX];
+        let mut waited = [0 as Handle; FIXED + WINDOWS_MAX + CHOICES_MAX];
+        let mut from = [From::Messages; FIXED + WINDOWS_MAX + CHOICES_MAX];
         let mut count = 0;
         let mut wait_on = |handle: Handle, what: From| {
             waited[count] = handle;
@@ -3318,6 +3498,9 @@ fn main() -> i64 {
             if let Some(client) = client {
                 wait_on(client.channel, From::Client(slot));
             }
+        }
+        for (at, choice) in server.choices.iter().enumerate() {
+            wait_on(choice.channel, From::Choice(at));
         }
         let waited = &waited[..count];
         // Key events a window had no room for, again; while any are held,
@@ -3420,11 +3603,26 @@ fn main() -> i64 {
                 // Reduce motion, as kept or as changed (K231).
                 From::Setting => server.setting_event(waited[ready]),
                 From::Client(slot) => {
+                    let choices = server.choices.len();
                     if !server.request(slot) {
                         server.close(slot);
                         // The list of handles changed: wait again with the new one.
                         break;
                     }
+                    // A choice begun or ended (K279): its channel waited on.
+                    if server.choices.len() != choices {
+                        break;
+                    }
+                }
+                // The file chooser, about one choice (K279).
+                From::Choice(at) => {
+                    if !server.choice_message(at) {
+                        let choice = server.choices.remove(at);
+                        let _ = taaj::close(choice.channel);
+                    }
+                    // Its window opened, or the choice ended: the
+                    // handles changed.
+                    break;
                 }
             }
         }

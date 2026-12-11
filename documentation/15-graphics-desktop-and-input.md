@@ -1423,6 +1423,14 @@ What is not built (entry 284): a lock tied to user accounts waits for the servic
 | Japanese input (ime-4) | Romaji to kana by a table and the n and doubled-consonant rules, the kana committed (hiragana, or katakana by F7 or Ctrl+K) | Kanji now: a dictionary of readings to kanji is large (SKK's or Mozc's), a later step. Kana keys (the JIS kana layout): few type on it, and it needs a Japanese keyboard's extra keys |
 | Touchscreens (touch-1) | The drivers say only where fingers are (one frame form for every touchscreen); the display reads gestures from them in one place and makes pointer reports, taken as a mouse's | Gestures in each driver: virtio's and USB's touchscreens would behave differently, and the thresholds would be in two places. A pointer path of its own for touch: everything a pointer does (drags, the window manager, the wheel) would be done twice |
 | The screen reader's order (reader-queue-1) | The display's own words first, never cut off by a window's text, which waits for them; newer text of the same kind still cuts off older | One queue saying everything in order: a reader that is behind says what the user has already left. Newest-cuts-off for everything (as before): a window's line drowned the display's "Window: ...", and the user did not know where they were |
+| More keyboard layouts (layouts-1) | UK, Spanish and Italian as Linux's xkb has them, three levels (plain, Shift, AltGr), on the same 87-key tables and dead keys as German and French | Windows' variants (Italian's { } on AltGr+Shift, the UK's AltGr vowels): a fourth level for rare signs; xkb's is what a Linux user of these keyboards already knows. A layout file read at run time: the tables are small, checked by host tests, and the display must not wait on the disk |
+| Films (video-1) | Motion JPEG in AVI with PCM sound, read a chunk at a time, every size checked against what holds it; frames timed by the clock, late ones passed over undecoded | A modern codec (H.264, VP9, AV1) first: thousands of lines and patents for H.264; MJPEG needs only the JPEG decoder TheTaaJ has, and webcams send it (Track E's `usb::uvc`). The whole file read first, as the WAV player does: a film is gigabytes |
+| Saving a picture (paint-1) | Written beside it, then renamed over it in one commit | Removing the old file, then renaming the new one: a crash between the two left neither. Writing over the file in place: a crash half way left half a picture |
+| Who opens the file a program is given (chooser-1) | The file chooser, a service of its own, with the files; the program gets one open file | A dialog in the toolkit, in the program's own process: the program would need every file to show them, and could pick for the user |
+| How the display knows the chooser's window (chooser-1) | It is opened on the choice's own channel, made by the display for that request | A name in the registry, or a flag in OPEN: any program can look a name up, or set a flag, and pose as the chooser |
+| Saving over a symbolic link (chooser-1) | The link followed; the target replaced, with its mode and attributes | Renaming over the name saved to: the link became a plain file, and the file lost its mode and attributes |
+| Saving through the chooser (chooser-1) | The program writes FILE.saving; the chooser renames it over FILE when the program says it is done | Giving the program FILE itself, emptied: a program that crashed half way would leave half a file |
+| PNG compression (paint-1) | One DEFLATE block of fixed codes, greedy LZ77 over a hash of three bytes | zlib's dynamic codes and lazy matching: much more code, for little on pictures that are mostly runs of one colour (a 640x400 one with a line: 5.9 KB as written) |
 
 ### See it work
 
@@ -1608,6 +1616,13 @@ The display waits for messages *or* the next repeat, with the deadline wait from
 ```
 
 **German and French** (desktop-5, K234). The layouts' tables are characters, not ASCII bytes, and reach the ISO keyboards' extra key (scancode 0x56). `de` (QWERTZ) and `fr` (AZERTY) have a third layer, **AltGr** (the right Alt, which on those layouts makes characters instead of being an Alt): AltGr+Q is `@` on a German keyboard. **Dead keys** (keys that make no character but mark the next one) are combining marks in the tables: the decoder keeps the mark and `input::compose` joins it with the next letter (^ then e is ê), a space makes the accent alone, and anything else comes as it is. `display layout de` or `fr` chooses them.
+
+**The UK, Spain and Italy** (layouts-1, K234), on the same tables, as Linux's xkb has them:
+- **`uk`:** £ on Shift+3, `"` and `@` swapped from the US's, `#` `~` beside Enter, `\` `|` on the ISO key, and AltGr+4 for €. The right Alt is AltGr, as on every UK keyboard.
+- **`es`:** ñ, ç, º and ¡ on their own keys, and ¿ ª with Shift. The dead keys are ` and ´, then ^ and ¨ with Shift, and ~ on AltGr: ´ then a is á, and AltGr+¡ then n is ñ. AltGr gives `|` `@` `#` `~` `€` `[` `]` `{` `}` `\`.
+- **`it`:** è ò à ù ì on their own keys, and é ç ° § with Shift. AltGr gives `[` `]` on è and +, `@` `#` on ò and à, `{` `[` `]` `}` on 7 to 0, and €. It has no dead keys.
+
+xkb's fourth level, AltGr with Shift, is not kept: these layouts need it only for rare signs. `search` offers "keyboard uk", "es" and "it".
 
 ### Why this way
 
@@ -2175,6 +2190,22 @@ pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect> {
 Pictures come from the `image` crate, TheTaaJ's own PNG and JPEG decoders (DEFLATE, every PNG colour type and filter, baseline and progressive JPEG), with every size bounded before memory is taken and fuzz targets for both. The icons (`user/icons/`: folder, file, picture, 16 x 16) are PNGs drawn pixel by pixel by `tools/make-icons.py` (entry 239).
 
 **A media player** (desktop-5, K236): `player FILE` plays a WAV file in a window, with Play/Pause and Stop. It has no thread: it sends the card one message of samples, then looks for a window event without waiting (`Window::event_by(now)`), so the card's own pace - it takes a message when it has room - keeps the window answering. The WAV header is read by `taaj::wav`, shared with `play`.
+
+**Films** (video-1, K236): `video FILE` plays an AVI of Motion JPEG frames, each frame a JPEG the image crate already decodes, with its PCM sound.
+- **The file is not trusted, and never read whole.** `image::avi` reads the headers, then one chunk at a time through the file service, into one buffer used again and again. A film of any length plays in the memory of its biggest frame.
+- **Every size is checked first.** Each chunk and each index entry is checked against what holds it before anything is read. A frame is at most 4K (3840x2160 pixels) and 8 MiB of JPEG; there are at most 8 streams; the frame rate is 1 to 120 a second; the sound is 8 to 192 kHz, one or two channels, 8 or 16 bits.
+- **Fuzzed:** the AVI reader and the JPEG decoder (`tools/fuzz.sh run 600 avi jpeg`).
+- **The clock keeps the time.** Frame n is due n frame-times after the start. An early frame waits, the window still answering. A frame already a frame-time late is passed over without being decoded, so a slow machine shows fewer frames but never drifts behind the sound.
+- **Keys:** space pauses and plays, Escape stops, Left and Right go back or on 10 s by the file's index.
+- **The test film is made, not downloaded:** `tools/make-test-avi.py` (`make test-clip`) writes real baseline JPEGs whose 8x8 blocks are each one colour, so it needs no DCT and nothing outside Python.
+
+**A drawing program** (paint-1, K236): `paint FILE.png [WIDTHxHEIGHT]` paints on a picture with the mouse and saves it as a PNG.
+- **The canvas is bounded** (`gui::canvas`, host-tested): at most 1920x1200 pixels and 4096 a side. A PNG bigger than that is refused when opened, not made smaller, because saving it would lose what was there. A PNG is read within the decoder's own limits first.
+- **Undo is bounded too:** each stroke keeps only the rectangle it changed, as it was before. At most 64 strokes and 16 MiB are kept; the oldest go first.
+- **The brush** is round, radius 0 to 32 (`[` and `]`). A dab is put at every pixel along the pointer's path, so a fast drag leaves no gaps. The bar at the top holds eight colours (clicked, or keys 1 to 8).
+- **PNG is written by TheTaaJ's own encoder** (`image::png::encode`, `image::deflate`): one DEFLATE block of the fixed Huffman codes with greedy LZ77, a filter chosen per row, RGB when every pixel is opaque. A white 1024x768 canvas with a line across it is under 40 KB. Host tests read every written file back with the decoder; the `png_encode` fuzz target writes random pictures and requires the same picture back.
+- **Saving cannot lose the picture:** the PNG is written to `FILE.saving`, then renamed over `FILE` in one step. TaajFS's rename replaces a file in one commit, and every write is committed before the file service answers it, so a crash leaves either the old picture or the new one. The file written beside is the *target's*: a FILE that is a symbolic link is followed first, so the link stays, and the old file's mode and attributes are put on the new one before the rename (`fileserver::save`, chooser-1) - the file chooser saves the same way.
+- **Which file:** the one named on the command line, as `edit` does - or, with no FILE (`paint`, `paint 800x600`), one picked in the file chooser (chooser-1, below): then `paint` has no files at all.
 
 ### Why this way
 
@@ -2791,6 +2822,10 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 ## Web pages, in brief
 
 `html` (browse-1, K235) reads HTML as the standard's tokenizer and tree builder do for the common cases, and lays it out in blocks and lines at a width with a browser's default style; `browse FILE.html` shows a local page in a window, follows links inside its site (keys or clicks) and goes back. No scripts yet (browse-1 had no CSS or pictures either), and no HTTP until the network service has it (K228); the browser itself is NetSurf's engine, ported ([docs/browser.md](../docs/browser.md)). browse-2 adds the page's own style - its linked sheets and `<style>`s in a CSS subset (type, class, id and descendant selectors; colour, background, font size and weight, margin, padding, display, width), the cascade's specificity and order - and its PNG and JPEG pictures, set inline at their size; Left and Right go back and forward. browse-3 reaches the web: `browse http://HOST/PATH` (or `https://`, or a link to one) is fetched through the network service's TCP - at most a megabyte a page, ten seconds an exchange, five redirects - its sheets and pictures with it, names from `/etc/hosts` then the name server, HTTPS by the `tls` crate trusting the certificates in `/etc/tls`; and a page's forms are filled in (Tab to a field, type, Enter) and sent by GET. `browse64-test` fetches from a server on the host and from `openssl s_server`. Read more: [NNN HTML read and laid out](../docs/journal/NNN-browse-1.md), [NNN a CSS subset and pictures](../docs/journal/NNN-browse-2.md), [NNN pages from the web, and forms](../docs/journal/NNN-browse-3.md).
+
+## A file chooser, in brief
+
+A program that asks for a file should get that file and nothing else. `chooser` (chooser-1, K279) is a service of its own, started by init, that holds the files; a program asks the display (window request Choose: open or save, a title, a suggested plain name - never a path), the display passes the request to the chooser on a channel only the two of them have, and the chooser opens its own window **on a channel the display made for that one request**. That is how the display knows the window is the chooser's: it then lets only the user's own keys and clicks into it - no input method's text, nothing dropped on it - and the program has no way to pick for the user. The user's pick comes back to the program as `AppEvent::Chosen`, with one open file: only to read for an open, only to write for a save. A save is written to `NAME.saving`, and renamed over NAME in one commit only when the program says it is done (`App::saved`); a program that gives up, or ends first, leaves NAME as it was. Replacing a file is asked first, in the chooser's window. `paint` with no FILE works this way; the other applications are K279's rest. The display message the chooser answers with is 27; the window event is 21 (journal NNN, chooser-1).
 
 ## A clock and a calendar, in brief
 

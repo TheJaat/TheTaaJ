@@ -1,0 +1,568 @@
+//! The file chooser (K279, chooser-1): what it decides, tested on the
+//! host. The `chooser` service shows it and does the files; the display
+//! carries the requests (`display.rs`); `taaj::app` asks.
+//!
+//! **Why a process of its own:** an application asks for a file and gets
+//! one open file - the one the user picked in the chooser's window - and
+//! nothing else: not a path, not a directory, not the file service. The
+//! chooser has the files; the application need not.
+//!
+//! The way a choice goes:
+//! 1. The application sends its window's `Request::Choose` (window
+//!    request 16): open or save, a title, and for a save a suggested
+//!    name - a plain name (`plain_name`), never a path. Where the chooser
+//!    starts is its own choice (the last folder used), not the
+//!    application's.
+//! 2. The display checks it (one choice per window at a time, the name
+//!    plain), makes a channel for this choice, and passes one end to the
+//!    chooser service with `Forward` - the window's number, so the
+//!    chooser can say whose request it is.
+//! 3. The chooser opens its window on that channel - so the display
+//!    knows that window is the chooser's, and lets nothing but the user's
+//!    own keys and clicks into it (no input method's text, no drop).
+//! 4. The user picks. The chooser opens the file at the file service -
+//!    to read for open; for a save `NAME.saving`, to write, emptied - and
+//!    sends `CHOSEN` (display message 27, `Chosen`) with that file's
+//!    channel and its name. The display passes them to the application as
+//!    `Event::Chosen` (window event 21).
+//! 5. For a save, the application writes, then says `Request::Done`
+//!    (window request 17); the display passes `DONE` on; the chooser
+//!    renames `NAME.saving` over NAME (TaajFS: one commit, paint-1). A
+//!    save the application gives up (`Done(false)`), or a window closed or
+//!    an application ended before it is done (`ABANDONED`, or the channel
+//!    closed), leaves NAME as it was and removes `NAME.saving`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// The longest name the chooser takes or suggests, in bytes.
+pub const NAME_MAX: usize = 64;
+/// The longest path it goes to, and how deep.
+pub const PATH_MAX: usize = 255;
+pub const DEPTH_MAX: usize = 16;
+/// The most entries of a folder it lists: the rest are not shown (and
+/// the window says so).
+pub const ENTRIES_MAX: usize = 1000;
+/// The longest title an application gives the chooser's window.
+pub const TITLE_MAX: usize = 48;
+/// What the name being saved is written as first.
+pub const SAVING: &str = ".saving";
+
+/// Display message 27, `abi::display::CHOSEN` (the display checks the two
+/// agree): the chooser's answer, on the choice's channel.
+pub const CHOSEN: u8 = 27;
+/// On the chooser service's channel, from the display: a choice to show.
+pub const FORWARD: u8 = 1;
+/// On the choice's channel, from the display: the application is done
+/// with a save (1: keep it, 0: give it up).
+pub const DONE: u8 = 2;
+/// On the choice's channel, from the display: the application's window
+/// closed before it was done.
+pub const ABANDONED: u8 = 3;
+
+/// How a choice ended, as `Chosen` and `Event::Chosen` carry it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    /// The user picked: a file comes with it.
+    Picked = 0,
+    /// The user closed the chooser, or pressed Escape.
+    Cancelled = 1,
+    /// The file could not be opened (or the chooser ended).
+    Failed = 2,
+    /// The display refused the request: one is open for this window, the
+    /// name is not plain, or there is no chooser.
+    Refused = 3,
+}
+
+impl Status {
+    pub fn from_byte(byte: u8) -> Option<Status> {
+        [Status::Picked, Status::Cancelled, Status::Failed, Status::Refused].into_iter().find(|s| *s as u8 == byte)
+    }
+}
+
+/// A name a file may have: 1 to NAME_MAX bytes of UTF-8, no `/`, no
+/// control character, not `.` or `..`, and not one of the chooser's own
+/// `.saving` names - so an application's suggestion can never point
+/// anywhere but at a file in the folder the user chose.
+pub fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= NAME_MAX
+        && name != "."
+        && name != ".."
+        && !name.ends_with(SAVING)
+        && !name.chars().any(|c| c == '/' || c.is_control())
+}
+
+/// `name` in `folder` ("" is the top), if the path is not too long or
+/// too deep.
+pub fn join(folder: &str, name: &str) -> Option<String> {
+    if !plain_name(name) {
+        return None;
+    }
+    let path = if folder.is_empty() { String::from(name) } else { alloc::format!("{folder}/{name}") };
+    (path.len() <= PATH_MAX && path.split('/').count() <= DEPTH_MAX).then_some(path)
+}
+
+/// The folder `folder` is in ("" for one at the top, and for the top).
+pub fn parent(folder: &str) -> &str {
+    folder.rfind('/').map_or("", |at| &folder[..at])
+}
+
+/// The display's request to the chooser service: FORWARD, the window
+/// (u32 LE), save (0 or 1), the title's length, the title, the name. The
+/// choice's channel comes with it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Forward<'a> {
+    pub window: u32,
+    pub save: bool,
+    pub title: &'a str,
+    pub name: &'a str,
+}
+
+impl<'a> Forward<'a> {
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let (title, name) = (self.title.as_bytes(), self.name.as_bytes());
+        if title.len() > TITLE_MAX || name.len() > NAME_MAX {
+            return None;
+        }
+        let length = 7 + title.len() + name.len();
+        let out = out.get_mut(..length)?;
+        out[0] = FORWARD;
+        out[1..5].copy_from_slice(&self.window.to_le_bytes());
+        out[5] = u8::from(self.save);
+        out[6] = title.len() as u8;
+        out[7..7 + title.len()].copy_from_slice(title);
+        out[7 + title.len()..].copy_from_slice(name);
+        Some(length)
+    }
+
+    pub fn decode(bytes: &'a [u8]) -> Option<Forward<'a>> {
+        let [FORWARD, a, b, c, d, save, title_length, rest @ ..] = bytes else { return None };
+        let (title, name) = rest.split_at_checked(usize::from(*title_length))?;
+        let (title, name) = (core::str::from_utf8(title).ok()?, core::str::from_utf8(name).ok()?);
+        if *save > 1 || title.len() > TITLE_MAX || (!name.is_empty() && !plain_name(name)) || (*save == 1 && name.is_empty()) {
+            return None;
+        }
+        Some(Forward { window: u32::from_le_bytes([*a, *b, *c, *d]), save: *save == 1, title, name })
+    }
+}
+
+/// The chooser's answer: CHOSEN, the status, and the name picked (empty
+/// unless picked). A picked one brings the file's channel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Chosen<'a> {
+    pub status: Status,
+    pub name: &'a str,
+}
+
+impl<'a> Chosen<'a> {
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let name = self.name.as_bytes();
+        if name.len() > NAME_MAX {
+            return None;
+        }
+        let out = out.get_mut(..2 + name.len())?;
+        out[0] = CHOSEN;
+        out[1] = self.status as u8;
+        out[2..].copy_from_slice(name);
+        Some(2 + name.len())
+    }
+
+    pub fn decode(bytes: &'a [u8]) -> Option<Chosen<'a>> {
+        let [CHOSEN, status, name @ ..] = bytes else { return None };
+        let status = Status::from_byte(*status)?;
+        let name = core::str::from_utf8(name).ok()?;
+        let fits = if status == Status::Picked { plain_name(name) } else { name.is_empty() };
+        fits.then_some(Chosen { status, name })
+    }
+}
+
+/// A key, as far as the chooser cares.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Key {
+    Up,
+    Down,
+    Enter,
+    Backspace,
+    Escape,
+    Char(char),
+}
+
+/// What a key asked for.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    /// Nothing to do but draw again.
+    Drawn,
+    /// List this folder (and `set_entries` with what is in it).
+    Go(String),
+    /// The user picked this path - for a save, confirmed if it was there.
+    Pick(String),
+    /// Closed without a pick.
+    Cancel,
+}
+
+/// One entry of a folder.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub folder: bool,
+}
+
+/// The chooser's window's state: the folder shown, its entries (folders
+/// first, then by name), the one selected, and for a save the name typed
+/// and whether replacing a file is being asked.
+pub struct Browser {
+    pub save: bool,
+    pub folder: String,
+    pub entries: Vec<Entry>,
+    /// More entries than ENTRIES_MAX: the rest not shown.
+    pub cut: bool,
+    pub selected: usize,
+    /// For a save: the name being typed. For an open: the letters typed
+    /// so far, the first entry they begin selected (cleared by the
+    /// arrows and by another folder).
+    pub name: String,
+    /// For a save: replacing this path was asked (Enter or `y` again
+    /// replaces it; Escape or `n` goes back).
+    pub asking: Option<String>,
+}
+
+impl Browser {
+    /// A browser at `folder`; for a save, `name` suggested.
+    pub fn new(save: bool, folder: &str, name: &str) -> Browser {
+        let name = if save && plain_name(name) { String::from(name) } else { String::new() };
+        Browser { save, folder: String::from(folder), entries: Vec::new(), cut: false, selected: 0, name, asking: None }
+    }
+
+    /// The folder's entries, as listed: sorted, folders first, at most
+    /// ENTRIES_MAX; names that are not plain (and `.saving` ones) left
+    /// out. The entry `..` leads up, except at the top.
+    pub fn set_entries(&mut self, listed: impl IntoIterator<Item = (String, bool)>) {
+        let mut entries: Vec<Entry> = Vec::new();
+        self.cut = false;
+        for (name, folder) in listed {
+            if !plain_name(&name) {
+                continue;
+            }
+            if entries.len() == ENTRIES_MAX {
+                self.cut = true;
+                break;
+            }
+            entries.push(Entry { name, folder });
+        }
+        entries.sort_by(|a, b| b.folder.cmp(&a.folder).then_with(|| a.name.cmp(&b.name)));
+        if !self.folder.is_empty() {
+            entries.insert(0, Entry { name: String::from(".."), folder: true });
+        }
+        self.entries = entries;
+        self.selected = 0;
+        if !self.save {
+            self.name.clear();
+        }
+    }
+
+    fn exists(&self, name: &str) -> bool {
+        self.entries.iter().any(|e| !e.folder && e.name == name)
+    }
+
+    /// A key, from the user (the display lets nothing else reach the
+    /// chooser's window).
+    pub fn key(&mut self, key: Key) -> Outcome {
+        if let Some(path) = self.asking.clone() {
+            return match key {
+                Key::Enter | Key::Char('y' | 'Y') => {
+                    self.asking = None;
+                    Outcome::Pick(path)
+                }
+                Key::Escape | Key::Char('n' | 'N') => {
+                    self.asking = None;
+                    Outcome::Drawn
+                }
+                _ => Outcome::Drawn,
+            };
+        }
+        match key {
+            Key::Escape => Outcome::Cancel,
+            Key::Up => {
+                if !self.save {
+                    self.name.clear();
+                }
+                self.selected = self.selected.saturating_sub(1);
+                self.copy_selected();
+                Outcome::Drawn
+            }
+            Key::Down => {
+                if !self.save {
+                    self.name.clear();
+                }
+                if self.selected + 1 < self.entries.len() {
+                    self.selected += 1;
+                }
+                self.copy_selected();
+                Outcome::Drawn
+            }
+            Key::Backspace if !self.name.is_empty() => {
+                self.name.pop();
+                Outcome::Drawn
+            }
+            Key::Backspace => self.up(),
+            Key::Char(c) if self.save && !c.is_control() => {
+                if self.name.len() + c.len_utf8() <= NAME_MAX {
+                    self.name.push(c);
+                }
+                Outcome::Drawn
+            }
+            // An open: to the first entry that begins with what is typed.
+            Key::Char(c) if !c.is_control() => {
+                self.name.push(c);
+                if let Some(at) = self.entries.iter().position(|e| e.name.starts_with(self.name.as_str())) {
+                    self.selected = at;
+                }
+                Outcome::Drawn
+            }
+            Key::Char(_) => Outcome::Drawn,
+            Key::Enter => self.enter(),
+        }
+    }
+
+    /// For a save, the file selected is the name to save as.
+    fn copy_selected(&mut self) {
+        if let Some(entry) = self.entries.get(self.selected).filter(|e| self.save && !e.folder) {
+            self.name = entry.name.clone();
+        }
+    }
+
+    fn up(&mut self) -> Outcome {
+        if self.folder.is_empty() {
+            return Outcome::Drawn;
+        }
+        Outcome::Go(String::from(parent(&self.folder)))
+    }
+
+    fn enter(&mut self) -> Outcome {
+        // A folder selected (in a save, while no name is typed, or the
+        // name is the folder's): into it.
+        let selected = self.entries.get(self.selected).cloned();
+        if let Some(entry) = &selected {
+            if entry.folder && (!self.save || self.name.is_empty() || self.name == entry.name) {
+                if entry.name == ".." {
+                    return self.up();
+                }
+                return match join(&self.folder, &entry.name) {
+                    Some(path) => Outcome::Go(path),
+                    None => Outcome::Drawn,
+                };
+            }
+        }
+        if self.save {
+            let Some(path) = join(&self.folder, &self.name) else { return Outcome::Drawn };
+            if self.entries.iter().any(|e| e.folder && e.name == self.name) {
+                return Outcome::Drawn; // a folder's name: not a file to save over
+            }
+            if self.exists(&self.name) {
+                self.asking = Some(path);
+                return Outcome::Drawn;
+            }
+            return Outcome::Pick(path);
+        }
+        match selected {
+            Some(entry) if !entry.folder => join(&self.folder, &entry.name).map_or(Outcome::Drawn, Outcome::Pick),
+            _ => Outcome::Drawn,
+        }
+    }
+}
+
+/// What the chooser does with a save's `NAME.saving` when the choice
+/// ends: renamed over NAME only when the application said it is done
+/// and keeps it; removed in every other case.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ending {
+    Rename,
+    Remove,
+}
+
+/// The message that ended a save (None: the channel closed - the display
+/// or the application went): what to do with `NAME.saving`.
+pub fn ending(message: Option<&[u8]>) -> Ending {
+    match message {
+        Some([DONE, 1]) => Ending::Rename,
+        _ => Ending::Remove,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    #[test]
+    fn only_plain_names_are_names() {
+        for good in ["picture.png", "a", "Grüße.txt", "with space", ".hidden"] {
+            assert!(plain_name(good), "{good}");
+        }
+        let long = "x".repeat(NAME_MAX + 1);
+        for bad in ["", ".", "..", "a/b", "/etc", "../up", "tab\there", "nl\n", "x.saving", long.as_str()] {
+            assert!(!plain_name(bad), "{bad:?}");
+        }
+        assert_eq!(join("", "a"), Some("a".to_string()));
+        assert_eq!(join("docs/pics", "a.png"), Some("docs/pics/a.png".to_string()));
+        assert_eq!(join("docs", "../etc"), None);
+        let deep = ["d"; DEPTH_MAX].join("/");
+        assert_eq!(join(&deep, "f"), None);
+        assert_eq!(parent("docs/pics"), "docs");
+        assert_eq!(parent("docs"), "");
+        assert_eq!(parent(""), "");
+    }
+
+    #[test]
+    fn typing_in_an_open_goes_to_the_name() {
+        let mut b = Browser::new(false, "", "ignored.png");
+        assert_eq!(b.name, "");
+        b.set_entries([("pics".to_string(), true), ("picture.png".to_string(), false), ("a.txt".to_string(), false), ("pict".to_string(), false)]);
+        // pics/, a.txt, pict, picture.png
+        for c in "pictu".chars() {
+            assert_eq!(b.key(Key::Char(c)), Outcome::Drawn);
+        }
+        assert_eq!(b.entries[b.selected].name, "picture.png");
+        assert_eq!(b.key(Key::Enter), Outcome::Pick("picture.png".to_string()));
+        // Nothing that begins so: the selection stays.
+        b.key(Key::Char('z'));
+        assert_eq!(b.entries[b.selected].name, "picture.png");
+        // Backspace takes a letter off first; the arrows start again.
+        b.key(Key::Backspace);
+        assert_eq!(b.name, "pictu");
+        b.key(Key::Up);
+        assert_eq!(b.name, "");
+        assert_eq!(b.entries[b.selected].name, "pict");
+        // Another folder: nothing typed.
+        b.key(Key::Char('p'));
+        b.set_entries([("x".to_string(), false)]);
+        assert_eq!(b.name, "");
+    }
+
+    #[test]
+    fn the_messages_go_there_and_back_and_paths_never_do() {
+        let mut out = [0u8; 200];
+        for f in [
+            Forward { window: 7, save: true, title: "Save the picture", name: "pic.png" },
+            Forward { window: u32::MAX, save: false, title: "", name: "" },
+        ] {
+            let n = f.encode(&mut out).unwrap();
+            assert_eq!(Forward::decode(&out[..n]), Some(f));
+        }
+        // A path in the name: refused both ways.
+        let n = Forward { window: 1, save: true, title: "t", name: "ok" }.encode(&mut out).unwrap();
+        let mut bytes = out[..n].to_vec();
+        bytes.truncate(n - 2);
+        bytes.extend_from_slice(b"../x");
+        assert_eq!(Forward::decode(&bytes), None);
+        // A save with no name, a broken length, a save flag of 2.
+        assert_eq!(Forward::decode(&[FORWARD, 1, 0, 0, 0, 1, 0]), None);
+        assert_eq!(Forward::decode(&[FORWARD, 1, 0, 0, 0, 0, 9, b'a']), None);
+        assert_eq!(Forward::decode(&[FORWARD, 1, 0, 0, 0, 2, 0]), None);
+        for c in [Chosen { status: Status::Picked, name: "pic.png" }, Chosen { status: Status::Cancelled, name: "" }, Chosen { status: Status::Refused, name: "" }] {
+            let n = c.encode(&mut out).unwrap();
+            assert_eq!(Chosen::decode(&out[..n]), Some(c));
+        }
+        assert_eq!(Chosen::decode(&[CHOSEN, 0]), None, "picked, with no name");
+        assert_eq!(Chosen::decode(&[CHOSEN, 0, b'a', b'/', b'b']), None, "a path");
+        assert_eq!(Chosen::decode(&[CHOSEN, 1, b'a']), None, "cancelled, with a name");
+        assert_eq!(Chosen::decode(&[CHOSEN, 9]), None);
+    }
+
+    fn listed() -> Vec<(String, bool)> {
+        [("b.png", false), ("docs", true), ("a.png", false), ("x.png.saving", false), ("bad/name", false)].into_iter().map(|(n, f)| (n.to_string(), f)).collect()
+    }
+
+    #[test]
+    fn open_walks_folders_and_picks_a_file() {
+        let mut b = Browser::new(false, "", "ignored");
+        assert_eq!(b.name, "", "an open has no name");
+        b.set_entries(listed());
+        let names: Vec<&str> = b.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["docs", "a.png", "b.png"], "folders first, sorted, no .saving, no bad names, no .. at the top");
+        assert_eq!(b.key(Key::Enter), Outcome::Go("docs".to_string()));
+        b.folder = "docs".to_string();
+        b.set_entries([("c.png".to_string(), false)]);
+        assert_eq!(b.entries[0].name, "..");
+        assert_eq!(b.key(Key::Down), Outcome::Drawn);
+        assert_eq!(b.key(Key::Enter), Outcome::Pick("docs/c.png".to_string()));
+        assert_eq!(b.key(Key::Backspace), Outcome::Go(String::new()));
+        assert_eq!(b.key(Key::Up), Outcome::Drawn);
+        assert_eq!(b.key(Key::Enter), Outcome::Go(String::new()), ".. goes up");
+        assert_eq!(b.key(Key::Escape), Outcome::Cancel);
+    }
+
+    #[test]
+    fn a_save_over_a_file_is_asked_first() {
+        let mut b = Browser::new(true, "", "new.png");
+        b.set_entries(listed());
+        // The suggested name, not there: picked at once - even with a
+        // folder selected, as the name is not the folder's.
+        assert_eq!(b.entries[0].name, "docs");
+        assert_eq!(b.key(Key::Enter), Outcome::Pick("new.png".to_string()));
+        // The folder's own name typed: into it, not a file to save.
+        let mut b = Browser::new(true, "", "docs");
+        b.set_entries(listed());
+        assert_eq!(b.key(Key::Enter), Outcome::Go("docs".to_string()));
+        // A file selected: its name, and replacing it is asked.
+        let mut b = Browser::new(true, "", "new.png");
+        b.set_entries(listed());
+        b.key(Key::Down);
+        assert_eq!(b.name, "a.png");
+        assert_eq!(b.key(Key::Enter), Outcome::Drawn);
+        assert_eq!(b.asking.as_deref(), Some("a.png"));
+        assert_eq!(b.key(Key::Char('n')), Outcome::Drawn);
+        assert_eq!(b.asking, None);
+        b.key(Key::Enter);
+        assert_eq!(b.key(Key::Char('y')), Outcome::Pick("a.png".to_string()));
+        // Typing: a name of its own; Backspace edits it, then goes up.
+        let mut b = Browser::new(true, "docs", "");
+        b.set_entries([]);
+        for c in "z.png".chars() {
+            b.key(Key::Char(c));
+        }
+        assert_eq!(b.name, "z.png");
+        b.key(Key::Backspace);
+        assert_eq!(b.name, "z.pn");
+        for _ in 0..4 {
+            b.key(Key::Backspace);
+        }
+        assert_eq!(b.key(Key::Backspace), Outcome::Go(String::new()));
+        // A name that is not plain is never picked.
+        let mut b = Browser::new(true, "", "");
+        b.set_entries([]);
+        b.key(Key::Char('.'));
+        b.key(Key::Char('.'));
+        assert_eq!(b.key(Key::Enter), Outcome::Drawn);
+        // Too long a name stops growing.
+        for _ in 0..NAME_MAX + 5 {
+            b.key(Key::Char('a'));
+        }
+        assert!(b.name.len() <= NAME_MAX);
+    }
+
+    #[test]
+    fn a_suggested_path_is_not_taken() {
+        assert_eq!(Browser::new(true, "", "../etc/passwd").name, "");
+        assert_eq!(Browser::new(true, "", "a/b").name, "");
+    }
+
+    #[test]
+    fn a_long_folder_is_cut() {
+        let mut b = Browser::new(false, "", "");
+        b.set_entries((0..ENTRIES_MAX + 10).map(|i| (alloc::format!("f{i:05}"), false)));
+        assert_eq!(b.entries.len(), ENTRIES_MAX);
+        assert!(b.cut);
+    }
+
+    #[test]
+    fn only_done_keeps_a_save() {
+        assert_eq!(ending(Some(&[DONE, 1])), Ending::Rename);
+        assert_eq!(ending(Some(&[DONE, 0])), Ending::Remove);
+        assert_eq!(ending(Some(&[ABANDONED])), Ending::Remove);
+        assert_eq!(ending(Some(&[DONE, 1, 0])), Ending::Remove);
+        assert_eq!(ending(None), Ending::Remove, "the channel closed: the display or the application went");
+        assert_eq!(Status::from_byte(4), None);
+    }
+}

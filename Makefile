@@ -886,6 +886,19 @@ DISK_PROGRAMS += query index
 DISK_PROGRAMS += scrub
 # TRIM, quotas and growth on TheTaaJ (fstools-1): fstrim, quota, growfs.
 DISK_PROGRAMS += fstrim quota growfs
+# Films in a window (K236, video-1): Motion JPEG AVI with PCM sound,
+# read a chunk at a time. Its test film is made by tools/make-test-avi.py.
+APP_PROGRAMS += video
+# A drawing program (K236, paint-1): PNG files, saved with image::png::encode.
+APP_PROGRAMS += paint
+# The video player's test film (video-1): made here, never downloaded -
+# 3 s of 160x120 Motion JPEG at 10 frames a second with a 440 Hz tone.
+TEST_CLIP = $(BUILD_DIR)/test-clip.avi
+$(TEST_CLIP): tools/make-test-avi.py
+	@mkdir -p $(dir $@)
+	python3 -I tools/make-test-avi.py $@
+.PHONY: test-clip
+test-clip: $(TEST_CLIP)
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -1488,6 +1501,42 @@ speech64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SPEECH64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/speech-test.sh $(ISO64_IMG) $(SPEECH64_LOG).disk $(SPEECH64_LOG)
 	@echo "speech64-test passed"
+
+# Films in a window (K236, video-1): the same card, recorded; `video`
+# plays test-clip.avi - made by tools/make-test-avi.py (`make
+# test-clip`), never downloaded - to the end, and the recording is
+# measured on the host for the film's 440 Hz (scripts/video-test.sh).
+# BOOT_TEST_DISK_BLOCKS, as audio64-test's: `video` is an application.
+VIDEO64_LOG = $(BUILD_DIR)/video64.log
+.PHONY: video64-test
+video64-test: iso64 cprogs64 tfstool-rs $(TEST_CLIP)
+	$(call make-test-disk,$(VIDEO64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),video)
+	@$(TFSTOOL_RS) put $(VIDEO64_LOG).disk test-clip.avi $(TEST_CLIP) > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/video-test.sh $(ISO64_IMG) $(VIDEO64_LOG).disk $(VIDEO64_LOG)
+	@echo "video64-test passed"
+
+# The drawing program (K236, paint-1): two strokes dragged with the
+# mouse, one undone, the picture saved and opened again; the PNG read off
+# the disk and checked on the host with Python's zlib, not TheTaaJ's
+# decoder (scripts/paint-test.sh).
+PAINT64_LOG = $(BUILD_DIR)/paint64.log
+.PHONY: paint64-test
+paint64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(PAINT64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),paint)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/paint-test.sh $(ISO64_IMG) $(PAINT64_LOG).disk $(PAINT64_LOG)
+	@echo "paint64-test passed"
+
+# The file chooser (K279, chooser-1): paint with no files saves, replaces
+# (asked first) and opens through the chooser's window; a second request
+# at once refused; a program that ends before its save is done leaves
+# the file as it was, and no FILE.saving (scripts/chooser-test.sh).
+# choosecheck is the test's own program, on its disk only.
+CHOOSER64_LOG = $(BUILD_DIR)/chooser64.log
+.PHONY: chooser64-test
+chooser64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(CHOOSER64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),paint choosecheck)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/chooser-test.sh $(ISO64_IMG) $(CHOOSER64_LOG).disk $(CHOOSER64_LOG)
+	@echo "chooser64-test passed"
 
 # Each disk driver killed in the middle of its I/O (K82, Era 15's
 # measure): four PCs at once - virtio, SATA, NVMe and USB disks - each
@@ -4696,6 +4745,9 @@ TEST64_PARTS = \
 	ab64-test \
 	audio64-test \
 	speech64-test \
+	video64-test \
+	paint64-test \
+	chooser64-test \
 	kill64-test \
 	power64-test \
 	log64-test \

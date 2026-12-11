@@ -129,6 +129,8 @@ The boot test `make boot64-test` (run on the host; it boots TheTaaJ and types a 
 
 `ls` is given only the read-only ("look") channels of the file services. Chapter 07 has the full story.
 
+A program that needs one file need not be given the files at all (chooser-1, K279): it asks the display, and the file chooser - a service of its own, which holds the files - shows the user a window that only the user's keys and clicks reach. The program gets one open file, with only the right it asked for (read, or write), and the name: never a path, never a directory. `paint` started without a file runs so; its manifest still lists `files` for `paint FILE.png`. Chapter 15, "A file chooser, in brief".
+
 ### Read more
 
 - [327 The keyring: keys a program may use but never read](../docs/journal/327-crypto-2b.md) (the manifest check at build time)
@@ -858,7 +860,7 @@ A new lock tested by a locksmith tries the picks they know. A fuzzer is a thousa
 
 The verdict is simple: the kernel must survive. A panic (the machine stops) or a hang (the shell no longer answers) fails the test. Calls that end the child itself (`exit`, returning from a signal to a made-up context) are drawn only 1 time in 4,096, so their argument checks are fuzzed too without every child dying at once. The first runs found bugs only in the fuzzer, never in the kernel: about half a million calls from 200 programs on two CPUs. The journal is careful: "That is a result, not a guarantee".
 
-**The parser fuzzers** (entry 162) run on the host with LLVM's own libFuzzer and rustc's stable coverage flags, no outside crates. Each program in `fuzz/src/bin/` is one target; the current list is `acpi_aml`, `acpi_tables`, `devicetree`, `elf`, `fileserver`, `http`, `jpeg`, `net_wire`, `png`, `taajfs` and `usb_descriptors`. A crash found becomes a host test beside the parser's others. Chapter 19 has the details.
+**The parser fuzzers** (entry 162) run on the host with LLVM's own libFuzzer and rustc's stable coverage flags, no outside crates. Each program in `fuzz/src/bin/` is one target; the current list is `acpi_aml`, `acpi_tables`, `avi` (video-1), `devicetree`, `elf`, `fileserver`, `http`, `jpeg`, `net_wire`, `png`, `png_encode` (paint-1: a picture written and read back must be the same), `taajfs` and `usb_descriptors`. A crash found becomes a host test beside the parser's others. Chapter 19 has the details.
 
 ### Why this way
 

@@ -56,7 +56,7 @@ const SHOWN_MAX: usize = 200;
 /// window server (the display's message, and its value) - the settings
 /// window's rows (settings.rs, another lane's) and the shell's `display`
 /// commands, as words.
-const SETTINGS: [(&str, u8, u8); 22] = [
+const SETTINGS: [(&str, u8, u8); 25] = [
     ("pointer speed 0", abi::display::ACCEL, 0),
     ("pointer speed 1", abi::display::ACCEL, 1),
     ("pointer speed 2", abi::display::ACCEL, 2),
@@ -72,6 +72,10 @@ const SETTINGS: [(&str, u8, u8); 22] = [
     // in input::Layout::ALL).
     ("keyboard de", abi::display::LAYOUT, 2),
     ("keyboard fr", abi::display::LAYOUT, 3),
+    // layouts-1's (K234), the same way.
+    ("keyboard uk", abi::display::LAYOUT, 4),
+    ("keyboard es", abi::display::LAYOUT, 5),
+    ("keyboard it", abi::display::LAYOUT, 6),
     ("screen reader off", abi::display::READER, 0),
     ("screen reader on", abi::display::READER, 1),
     ("theme dark", abi::display::THEME, 0),
@@ -324,7 +328,7 @@ fn main() -> i64 {
             }
             AppEvent::Gone => return 2,
             AppEvent::Theme => search.show(),
-            AppEvent::Copy | AppEvent::Focus(_) => {}
+            AppEvent::Copy | AppEvent::Focus(_) | AppEvent::Chosen { .. } => {}
         }
     }
 }

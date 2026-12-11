@@ -271,7 +271,7 @@ fn main() -> i64 {
             }
             AppEvent::Gone => return 2,
             AppEvent::Theme => player.show(),
-            AppEvent::Wheel { .. } | AppEvent::Focus(_) | AppEvent::Copy | AppEvent::Paste(_) => {}
+            AppEvent::Wheel { .. } | AppEvent::Focus(_) | AppEvent::Copy | AppEvent::Paste(_) | AppEvent::Chosen { .. } => {}
         }
     }
 }

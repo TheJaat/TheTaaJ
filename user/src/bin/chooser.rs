@@ -1,0 +1,354 @@
+//! chooser - the file chooser (K279, chooser-1): a service of its own,
+//! started by init, that the display passes applications' requests for a
+//! file to. What it decides is `gui::chooser` (host-tested); this is the
+//! window and the files.
+//!
+//! **What an application gets** is one open file - the one the user
+//! picked here - and its name: to read for an open; for a save,
+//! `NAME.saving`, to write, emptied. Never a path or a directory, and
+//! never the file service: the chooser has that (startup handle 1), the
+//! application need not.
+//!
+//! **Only the user picks.** The chooser's window is opened on the choice's
+//! own channel (`App::open_on`), so the display knows it is the chooser's
+//! and lets only the user's keys and clicks into it: no input method's
+//! text, nothing dropped on it. The application's request carries only a
+//! title, open or save, and a suggested plain name; where the chooser
+//! starts is its own choice - the folder last used (the top at first:
+//! there are no users' homes until K108).
+//!
+//! **A save is put in place only when the application says so.** After
+//! the pick, the chooser waits - with the next requests - for `DONE`
+//! from the display: kept, and `NAME.saving` is renamed over NAME, in one
+//! commit on TaajFS (paint-1's journal); given up, or the window closed,
+//! or the application or the display gone (the channel closed), and
+//! `NAME.saving` is removed, NAME left as it was. Replacing a file that
+//! is there is asked in the chooser's window first.
+//!
+//! The log, for tests, each line with the choice's number (from 1, in
+//! the order the display passed them): `[chooser] choice C for window
+//! N: open|save "TITLE", starting in /FOLDER`, `choice C: picked /PATH`,
+//! `choice C: asks to replace /PATH`, `choice C: cancelled`,
+//! `choice C: /PATH saved`, `choice C: /PATH not
+//! saved: /PATH.saving removed`.
+//!
+//! Startup handles (chooser.service): 0 its requests (`chooser.in`), 1
+//! the file service (`files.out`).
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use gfx::Rect;
+use gui::chooser::{self, Browser, Chosen, Ending, Forward, Outcome, Status};
+use gui::text::Key;
+use gui::toolkit::{text_height, TEXT_SCALE};
+use taaj::app::{App, AppEvent};
+use fileserver::save;
+use taaj::files::{open, Files, Kind};
+use taaj::{Buffer, Handle};
+
+taaj::program!(main);
+
+const WIDTH: u32 = 520;
+const HEIGHT: u32 = 380;
+/// Saves picked and not yet done with, at most (the display allows as
+/// many choices at once).
+const SAVES_MAX: usize = 4;
+
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        let mut line = Buffer::<200>::new();
+        let _ = write!(line, "[chooser] ");
+        let _ = writeln!(line, $($arg)*);
+        let _ = taaj::debug_write(line.as_bytes());
+    }};
+}
+
+/// A save picked: the choice's channel, the path picked, and where the
+/// save goes (`fileserver::save`: a link followed, TARGET.saving beside
+/// its target).
+struct Saving {
+    number: u64,
+    channel: Handle,
+    path: String,
+    place: save::Place,
+}
+
+/// A path as the log shows it, from the root.
+fn shown(path: &str) -> String {
+    format!("/{}", path.trim_start_matches('/'))
+}
+
+/// The folder's entries, or None if it cannot be listed.
+fn list(files: &Files, folder: &str) -> Option<Vec<(String, bool)>> {
+    let mut entries = Vec::new();
+    let name = if folder.is_empty() { "." } else { folder };
+    files
+        .list(name, |entry, kind, _| {
+            if entries.len() <= chooser::ENTRIES_MAX {
+                entries.push((String::from(entry), kind == Kind::Directory));
+            }
+        })
+        .ok()?;
+    Some(entries)
+}
+
+fn draw(app: &mut App, browser: &Browser, heading: &str) {
+    let bounds = app.bounds();
+    let theme = app.theme;
+    let line = text_height() + 4;
+    let mut surface = app.window.surface();
+    surface.fill(bounds, theme.panel);
+    let mut y = 6;
+    let text = |surface: &mut gfx::Surface, y: i32, s: &str, pixel: u32| {
+        // The toolkit's font is ASCII: other characters as '?'.
+        let bytes: Vec<u8> = s.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c as u8 } else { b'?' }).collect();
+        surface.text(8, y, &bytes, TEXT_SCALE, pixel);
+    };
+    text(&mut surface, y, heading, theme.text);
+    y += line as i32;
+    text(&mut surface, y, &format!("Folder: {}", shown(&browser.folder)), theme.text);
+    y += line as i32 + 4;
+    // The rows that fit, the selected one among them.
+    let bottom = HEIGHT as i32 - 3 * line as i32 - 8;
+    let rows = ((bottom - y) / line as i32).max(1) as usize;
+    let first = browser.selected.saturating_sub(rows - 1);
+    for (n, entry) in browser.entries.iter().enumerate().skip(first).take(rows) {
+        let row = Rect::new(4, y - 2, WIDTH - 8, line);
+        if n == browser.selected {
+            surface.fill(row, theme.button_pressed);
+        }
+        let name = if entry.folder { format!("{}/", entry.name) } else { entry.name.clone() };
+        text(&mut surface, y, &name, theme.text);
+        y += line as i32;
+    }
+    if browser.entries.is_empty() {
+        text(&mut surface, y, "(empty)", theme.text);
+    }
+    if browser.cut {
+        text(&mut surface, bottom, &format!("(only the first {} shown)", chooser::ENTRIES_MAX), theme.text);
+    }
+    let mut y = HEIGHT as i32 - 2 * line as i32 - 6;
+    if browser.save {
+        let prompt = match &browser.asking {
+            Some(path) => format!("Replace {}? Enter or y: yes; Escape or n: no", shown(path)),
+            None => format!("Name: {}_", browser.name),
+        };
+        text(&mut surface, y, &prompt, theme.text);
+    }
+    y += line as i32;
+    let hint = if browser.save { "Enter: save here  Backspace: up  Escape: cancel" } else { "Type: find  Enter: open  Backspace: up  Escape: cancel" };
+    text(&mut surface, y, hint, theme.text);
+    app.window.damage(bounds);
+}
+
+/// Sends the answer on the choice's channel; a picked one with the file.
+fn answer(channel: Handle, status: Status, name: &str, file: Option<Handle>) {
+    let mut message = [0u8; 2 + chooser::NAME_MAX];
+    let Some(n) = (Chosen { status, name }).encode(&mut message) else { return };
+    let handles: Vec<Handle> = file.into_iter().collect();
+    if taaj::send(channel, &message[..n], &handles).is_err() {
+        for handle in handles {
+            let _ = taaj::close(handle);
+        }
+    }
+}
+
+/// One choice, shown until the user picks or cancels. A save picked is
+/// returned, to wait for the application's DONE.
+fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, number: u64) -> Option<Saving> {
+    let mut browser = Browser::new(forward.save, last, forward.name);
+    let listed = match list(files, &browser.folder) {
+        Some(listed) => listed,
+        None => {
+            browser.folder = String::new();
+            list(files, "").unwrap_or_default()
+        }
+    };
+    browser.set_entries(listed);
+    let heading = format!("{}: {}", if forward.save { "Save" } else { "Open" }, forward.title);
+    let mut app = match App::open_on(channel, heading.as_bytes(), WIDTH, HEIGHT) {
+        Ok(app) => app,
+        Err(error) => {
+            log!("choice {number} for window {}: no window ({})", forward.window, error.describe());
+            answer(channel, Status::Failed, "", None);
+            return None;
+        }
+    };
+    log!("choice {number} for window {}: {} \"{}\", starting in {}", forward.window, if forward.save { "save" } else { "open" }, forward.title, shown(&browser.folder));
+    draw(&mut app, &browser, &heading);
+    loop {
+        let key = match app.next() {
+            AppEvent::Key(Key::Up) => chooser::Key::Up,
+            AppEvent::Key(Key::Down) => chooser::Key::Down,
+            AppEvent::Key(Key::Enter) => chooser::Key::Enter,
+            AppEvent::Key(Key::Backspace) => chooser::Key::Backspace,
+            AppEvent::Key(Key::Char(c)) => chooser::Key::Char(c),
+            AppEvent::Escape => chooser::Key::Escape,
+            // A click on a row selects it.
+            AppEvent::Pointer { y, buttons, .. } if buttons & 1 != 0 => {
+                let line = (text_height() + 4) as i32;
+                let top = 6 + 2 * line + 4;
+                if y >= top {
+                    let rows = (HEIGHT as i32 - 3 * line - 8 - top) / line;
+                    let first = browser.selected.saturating_sub(rows.max(1) as usize - 1);
+                    let row = first + ((y - top) / line) as usize;
+                    if row < browser.entries.len() && (y - top) / line < rows {
+                        browser.selected = row;
+                        if browser.save && !browser.entries[row].folder {
+                            browser.name = browser.entries[row].name.clone();
+                        }
+                        draw(&mut app, &browser, &heading);
+                    }
+                }
+                continue;
+            }
+            AppEvent::Close => chooser::Key::Escape,
+            AppEvent::Gone => {
+                answer(channel, Status::Failed, "", None);
+                return None;
+            }
+            AppEvent::Theme => {
+                draw(&mut app, &browser, &heading);
+                continue;
+            }
+            _ => continue,
+        };
+        let was_asking = browser.asking.is_some();
+        match browser.key(key) {
+            Outcome::Drawn => {
+                if let Some(path) = browser.asking.as_ref().filter(|_| !was_asking) {
+                    log!("choice {number}: asks to replace {}", shown(path));
+                }
+                draw(&mut app, &browser, &heading);
+            }
+            Outcome::Go(folder) => match list(files, &folder) {
+                Some(listed) => {
+                    browser.folder = folder;
+                    browser.set_entries(listed);
+                    draw(&mut app, &browser, &heading);
+                }
+                None => log!("choice {number}: {} cannot be listed", shown(&folder)),
+            },
+            Outcome::Cancel => {
+                log!("choice {number}: cancelled");
+                answer(channel, Status::Cancelled, "", None);
+                return None;
+            }
+            Outcome::Pick(path) => {
+                *last = String::from(chooser::parent(&path));
+                let name = String::from(path.rsplit('/').next().unwrap_or(&path));
+                // Only the rights asked for: to read for an open; for a
+                // save, to write the file beside the one chosen - beside
+                // its target, if it is a symbolic link, so the link stays
+                // (fileserver::save; the same SAVING as gui::chooser's).
+                let (opened, place) = if forward.save {
+                    match save::place(&mut &*files, &path) {
+                        Ok(place) => (files.open(&place.saving, open::WRITE | open::CREATE | open::TRUNCATE), Some(place)),
+                        Err(error) => (Err(error), None),
+                    }
+                } else {
+                    (files.open(&path, open::READ), None)
+                };
+                let handle = opened.and_then(|file| if file.kind() == Kind::File { file.share() } else { Err(taaj::files::FileError::Refused(taaj::files::Status::IsDirectory)) });
+                return match handle {
+                    Ok(handle) => {
+                        log!("choice {number}: picked {}", shown(&path));
+                        answer(channel, Status::Picked, &name, Some(handle));
+                        place.map(|place| Saving { number, channel, path, place })
+                    }
+                    Err(error) => {
+                        log!("choice {number}: could not open {}: {}", shown(&path), error.describe());
+                        if let Some(place) = &place {
+                            save::give_up(&mut &*files, place);
+                        }
+                        answer(channel, Status::Failed, "", None);
+                        None
+                    }
+                };
+            }
+        }
+    }
+}
+
+/// A save's end: TARGET.saving put in place of TARGET only when kept -
+/// the old file's mode and attributes given to it first, then renamed
+/// over it (fileserver::save); otherwise removed.
+fn end_save(files: &Files, saving: Saving, message: Option<&[u8]>) {
+    let place = &saving.place;
+    match chooser::ending(message) {
+        Ending::Rename => match save::put_in_place(&mut &*files, place) {
+            Ok(()) if place.target.trim_start_matches('/') == saving.path => log!("choice {}: {} saved", saving.number, shown(&saving.path)),
+            Ok(()) => log!("choice {}: {} saved (through the link, to {})", saving.number, shown(&saving.path), shown(&place.target)),
+            Err(error) => log!("choice {}: {} not saved: {}", saving.number, shown(&saving.path), error.describe()),
+        },
+        Ending::Remove => {
+            save::give_up(&mut &*files, place);
+            log!("choice {}: {} not saved: {} removed", saving.number, shown(&saving.path), shown(&place.saving));
+        }
+    }
+    let _ = taaj::close(saving.channel);
+}
+
+fn main() -> i64 {
+    let (Some(requests), Some(files)) = (taaj::startup_handle(0), taaj::startup_handle(1)) else {
+        log!("not started as a service: no requests or files");
+        return 1;
+    };
+    let files = Files::new(files);
+    let mut last = String::new();
+    let mut saves: Vec<Saving> = Vec::new();
+    let mut number = 0u64;
+    log!("ready");
+    loop {
+        let mut waited: Vec<Handle> = alloc::vec![requests];
+        waited.extend(saves.iter().map(|s| s.channel));
+        let Ok(ready) = taaj::object_wait(&waited) else { return 5 };
+        if ready > 0 {
+            // A save's DONE, ABANDONED, or its channel closed.
+            let saving = saves.remove(ready - 1);
+            let mut message = [0u8; 8];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            let received = taaj::receive(saving.channel, &mut message, &mut handles);
+            if let Ok((_, given)) = received {
+                for &handle in &handles[..given] {
+                    let _ = taaj::close(handle);
+                }
+            }
+            end_save(&files, saving, received.ok().map(|(n, _)| &message[..n]));
+            continue;
+        }
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let (n, given) = match taaj::receive(requests, &mut message, &mut handles) {
+            Ok(received) => received,
+            Err(_) => return 0,
+        };
+        let (Some(forward), &[channel]) = (Forward::decode(&message[..n]), &handles[..given]) else {
+            for &handle in &handles[..given] {
+                let _ = taaj::close(handle);
+            }
+            continue;
+        };
+        number += 1;
+        if forward.save && saves.len() >= SAVES_MAX {
+            log!("choice {number} for window {}: refused, {SAVES_MAX} saves are waiting", forward.window);
+            answer(channel, Status::Failed, "", None);
+            let _ = taaj::close(channel);
+            continue;
+        }
+        match serve(&files, &forward, channel, &mut last, number) {
+            Some(saving) => saves.push(saving),
+            None => {
+                let _ = taaj::close(channel);
+            }
+        }
+    }
+}

@@ -318,6 +318,14 @@ fn read_sof(body: &[u8], progressive: bool, limits: Limits) -> Result<Frame, Err
     }
     let h_max = components.iter().map(|c| c.h).max().unwrap_or(1);
     let v_max = components.iter().map(|c| c.v).max().unwrap_or(1);
+    // Each component's sampling must divide the largest: `finish`
+    // enlarges a plane by the whole ratio. A 3 under a largest 2 (or a
+    // 2 under a 3) made its plane smaller than the ratio says, and the
+    // enlarging read past its end (video-1's fuzzing). libjpeg refuses
+    // them too ("fractional sampling"); no encoder writes them.
+    if components.iter().any(|c| h_max % c.h != 0 || v_max % c.v != 0) {
+        return Err(Error::Unsupported("a JPEG sampled in fractions"));
+    }
     let (mcus_x, mcus_y) = (width.div_ceil(8 * h_max), height.div_ceil(8 * v_max));
     let mut coefficients = Vec::new();
     for c in &mut components {
@@ -748,6 +756,16 @@ mod tests {
                 let _ = decode(&jpeg[..end], Limits::default());
             }
         }
+    }
+
+    #[test]
+    fn fractional_sampling_is_refused() {
+        // Found by fuzzing the AVI reader (video-1): components sampled
+        // 1x1, 3x3 and 3x2 - the third's 2 does not divide the largest
+        // vertical 3, its plane is two thirds of the picture's height, and
+        // the enlarging read past its end. libjpeg refuses these too.
+        let jpeg = include_bytes!("../testdata/fractional.jpg");
+        assert_eq!(decode(jpeg, Limits::default()), Err(Error::Unsupported("a JPEG sampled in fractions")));
     }
 
     #[test]

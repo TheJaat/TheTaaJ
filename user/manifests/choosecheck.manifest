@@ -1,0 +1,3 @@
+# choosecheck: a test of the file chooser (K279, chooser-1). It opens a
+# window, and has no files: what it writes comes from the chooser.
+uses windows

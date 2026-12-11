@@ -45,6 +45,7 @@ pub mod packages;
 pub mod path;
 pub mod proc;
 pub mod ram;
+pub mod save;
 pub mod watch;
 
 pub use dev::DevStore;

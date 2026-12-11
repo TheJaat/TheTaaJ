@@ -88,6 +88,18 @@ const DE_ALTGR: &str = "\0\0\0²³\0\0\0{[]}\\\0\0\0@\0€\0\0\0\0\0\0\0\0~\0\0\
 const FR_PLAIN: &str = "\0\x1b&é\"'(-è_çà)=\x08\tazertyuiop\u{0302}$\n\0qsdfghjklmù²\0*wxcvbn,;:!\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
 const FR_SHIFTED: &str = "\0\x1b1234567890°+\x08\tAZERTYUIOP\u{0308}£\n\0QSDFGHJKLM%\0\0µWXCVBN?./§\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
 const FR_ALTGR: &str = "\0\0\0\u{0303}#{[|\u{0300}\\^@]}\0\0\0\0€\0\0\0\0\0\0\0\0¤\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+// layouts-1 (K234): the UK's, Spain's and Italy's, as Linux's xkb has
+// them (the third level on AltGr; xkb's fourth, AltGr with Shift, is
+// not kept - nothing in these needs it but rare signs).
+const GB_PLAIN: &str = "\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0#zxcvbnm,./\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\\";
+const GB_SHIFTED: &str = "\0\x1b!\"£$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:@¬\0~ZXCVBNM<>?\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
+const GB_ALTGR: &str = "\0\0\0\0\0€\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
+const ES_PLAIN: &str = "\0\x1b1234567890'¡\x08\tqwertyuiop\u{0300}+\n\0asdfghjklñ\u{0301}º\0çzxcvbnm,.-\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
+const ES_SHIFTED: &str = "\0\x1b!\"·$%&/()=?¿\x08\tQWERTYUIOP\u{0302}*\n\0ASDFGHJKLÑ\u{0308}ª\0ÇZXCVBNM;:_\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
+const ES_ALTGR: &str = "\0\0|@#~\0¬\0\0\0\0\\\u{0303}\0\0\0\0€\0\0\0\0\0\0\0[]\0\0\0\0\0\0\0\0\0\0\0~{\\\0}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|";
+const IT_PLAIN: &str = "\0\x1b1234567890'ì\x08\tqwertyuiopè+\n\0asdfghjklòà\\\0ùzxcvbnm,.-\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0<";
+const IT_SHIFTED: &str = "\0\x1b!\"£$%&/()=?^\x08\tQWERTYUIOPé*\n\0ASDFGHJKLç°|\0§ZXCVBNM;:_\0*\0 \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0>";
+const IT_ALTGR: &str = "\0\0\0\0\0\0\0\0{[]}`~\0\0\0\0€\0\0\0\0\0\0\0[]\0\0\0\0\0\0\0\0\0\0\0@#¬\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
 /// Which character each key makes (K116, K234): chosen in user space, by
 /// the display (`display layout NAME`), not built into a driver.
@@ -102,10 +114,19 @@ pub enum Layout {
     /// French, AZERTY: é è ç à ù on their keys, the digits with Shift,
     /// AltGr's ~ # { [ | ` \\ ^ @ ] } €, dead ^ ¨ (and ~ ` on AltGr).
     Fr,
+    /// The UK's: £ on Shift+3, " and @ swapped, # ~ beside Enter, \\ |
+    /// beside the left Shift; AltGr's € on 4.
+    Uk,
+    /// Spanish: ñ ç º ¡ on their keys, ¿ ª with Shift; dead ` ´ (and ^ ¨
+    /// with Shift, ~ on AltGr); AltGr's | @ # ~ € [ ] { } \\.
+    Es,
+    /// Italian: è ò à ù ì on their keys, é ç ° § with Shift; AltGr's
+    /// [ ] on è +, @ # on ò à, { [ ] } on 7-0, €. No dead keys.
+    It,
 }
 
 impl Layout {
-    pub const ALL: [Layout; 4] = [Layout::Us, Layout::Dvorak, Layout::De, Layout::Fr];
+    pub const ALL: [Layout; 7] = [Layout::Us, Layout::Dvorak, Layout::De, Layout::Fr, Layout::Uk, Layout::Es, Layout::It];
 
     /// Its name, as `display layout` takes it.
     pub fn name(self) -> &'static str {
@@ -114,6 +135,9 @@ impl Layout {
             Layout::Dvorak => "dvorak",
             Layout::De => "de",
             Layout::Fr => "fr",
+            Layout::Uk => "uk",
+            Layout::Es => "es",
+            Layout::It => "it",
         }
     }
 
@@ -128,6 +152,9 @@ impl Layout {
             Layout::Dvorak => (DVORAK_PLAIN, DVORAK_SHIFTED, None),
             Layout::De => (DE_PLAIN, DE_SHIFTED, Some(DE_ALTGR)),
             Layout::Fr => (FR_PLAIN, FR_SHIFTED, Some(FR_ALTGR)),
+            Layout::Uk => (GB_PLAIN, GB_SHIFTED, Some(GB_ALTGR)),
+            Layout::Es => (ES_PLAIN, ES_SHIFTED, Some(ES_ALTGR)),
+            Layout::It => (IT_PLAIN, IT_SHIFTED, Some(IT_ALTGR)),
         }
     }
 
@@ -652,6 +679,79 @@ mod tests {
         // Dead keys: ^ then e is ê; ´ then e is é; ´ then space is ´;
         // ^ then x is x, the mark dropped.
         assert_eq!(typed(&mut d, &[0x29, 0x12, 0x0D, 0x12, 0x0D, 0x39, 0x29, 0x2D]), "êé´x");
+    }
+
+    #[test]
+    fn the_uk_layout_has_its_pound_hash_and_backslash() {
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Uk);
+        // Beside Enter, beside the left Shift (the ISO key), and the
+        // letters as the US's.
+        assert_eq!(typed(&mut d, &[0x2B, 0x56, 0x10, 0x28]), "#\\q'");
+        d.feed(0x2A);
+        assert_eq!(typed(&mut d, &[0x03, 0x04, 0x28, 0x2B, 0x56, 0x29]), "\"£@~|¬");
+        d.feed(0xAA);
+        press(&mut d, &[0xE0, 0x38]);
+        assert!(!d.alt_held(), "the right Alt is AltGr");
+        assert_eq!(typed(&mut d, &[0x05]), "€");
+        press(&mut d, &[0xE0, 0xB8]);
+    }
+
+    #[test]
+    fn spanish_has_its_letters_and_dead_accents() {
+        assert_eq!(typed_on(Layout::Es, &[0x27, 0x2B, 0x29, 0x0D, 0x35]), "ñçº¡-");
+        let mut d = Decoder::new();
+        d.set_layout(Layout::Es);
+        // Dead ´ then a, ` then e; Shift: ¨ then u, ^ then o.
+        assert_eq!(typed(&mut d, &[0x28, 0x1E, 0x1A, 0x12]), "áè");
+        d.feed(0x2A);
+        assert_eq!(typed(&mut d, &[0x0D, 0x0C, 0x27, 0x04]), "¿?Ñ·");
+        d.feed(0x28);
+        d.feed(0xA8);
+        d.feed(0xAA);
+        assert_eq!(typed(&mut d, &[0x16]), "ü");
+        // Caps Lock: ñ and ç are letters, upper case too.
+        press(&mut d, &[0x3A, 0xBA]);
+        assert_eq!(typed(&mut d, &[0x27, 0x2B]), "ÑÇ");
+        press(&mut d, &[0x3A, 0xBA]);
+        // AltGr: @ on 2, € on E, [ ] { } and the dead ~ (then n: ñ).
+        press(&mut d, &[0xE0, 0x38]);
+        assert_eq!(typed(&mut d, &[0x03, 0x12, 0x1A, 0x1B, 0x28, 0x2B]), "@€[]{}");
+        typed(&mut d, &[0x0D]);
+        press(&mut d, &[0xE0, 0xB8]);
+        assert_eq!(typed(&mut d, &[0x31]), "ñ");
+    }
+
+    #[test]
+    fn italian_has_its_accented_letters_and_altgr_signs() {
+        assert_eq!(typed_on(Layout::It, &[0x1A, 0x27, 0x28, 0x2B, 0x0D]), "èòàùì");
+        let mut d = Decoder::new();
+        d.set_layout(Layout::It);
+        d.feed(0x2A);
+        assert_eq!(typed(&mut d, &[0x1A, 0x27, 0x28, 0x2B, 0x04, 0x0C]), "éç°§£?");
+        d.feed(0xAA);
+        press(&mut d, &[0xE0, 0x38]);
+        assert_eq!(typed(&mut d, &[0x27, 0x28, 0x1A, 0x1B, 0x08, 0x0B, 0x12]), "@#[]{}€");
+        press(&mut d, &[0xE0, 0xB8]);
+        // No dead keys: every key makes its character at once.
+        assert_eq!(typed(&mut d, &[0x0C, 0x12]), "'e");
+    }
+
+    #[test]
+    fn every_layout_has_a_name_it_is_found_by_and_whole_tables() {
+        for layout in Layout::ALL {
+            assert_eq!(Layout::from_name(layout.name().as_bytes()), Some(layout));
+            let (plain, shifted, altgr) = layout.tables();
+            assert_eq!(plain.chars().count(), TABLE, "{}", layout.name());
+            assert_eq!(shifted.chars().count(), TABLE, "{}", layout.name());
+            if let Some(altgr) = altgr {
+                assert_eq!(altgr.chars().count(), TABLE, "{}", layout.name());
+            }
+            // The letters' keys: a letter on each, in either case.
+            for code in [0x1E, 0x2E] {
+                assert!(plain.chars().nth(code).unwrap().is_alphabetic(), "{}", layout.name());
+            }
+        }
     }
 
     #[test]

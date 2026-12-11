@@ -42,6 +42,11 @@ pub enum AppEvent {
     /// drawn again (`Event::Redraw`: it was started again after a crash,
     /// desktop-19), the theme then unchanged.
     Theme,
+    /// The file chooser's answer to `App::choose_open`/`choose_save`
+    /// (K279): how it ended, the name picked, and the file - open to read
+    /// for an open, to write (empty) for a save. After a save is written,
+    /// `App::saved` says so; until then the file chosen is not touched.
+    Chosen { status: gui::chooser::Status, name: String, file: Option<crate::files::File> },
 }
 
 /// An application's window, its colours and fonts, and its keys.
@@ -66,6 +71,36 @@ pub struct App {
 impl App {
     pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open(title, width, height)?;
+        let format = window.format();
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new() })
+    }
+
+    /// Asks the user for a file to open (K279), under `title`: the
+    /// answer comes as `AppEvent::Chosen`. Where the chooser starts is
+    /// its own choice. False if the request is not one to send.
+    pub fn choose_open(&self, title: &str) -> bool {
+        self.window.choose(false, title, "")
+    }
+
+    /// Asks the user where to save (K279), `name` suggested - a plain
+    /// name, never a path. The answer: `AppEvent::Chosen` with a file open
+    /// to write; written, then `saved(true)` - or `saved(false)` to give
+    /// it up, which leaves the file chosen as it was.
+    pub fn choose_save(&self, title: &str, name: &str) -> bool {
+        self.window.choose(true, title, name)
+    }
+
+    /// A save's file written (`kept`), or given up.
+    pub fn saved(&self, kept: bool) {
+        self.window.done(kept);
+    }
+
+    /// As `open`, on `server` - a channel the program was given for
+    /// opening windows, not the registry's "windows": the file chooser
+    /// opens its window on its choice's channel (K279), so the display
+    /// knows the window is the chooser's.
+    pub fn open_on(server: crate::Handle, title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
+        let window = Window::open_on(server, title, width, height, crate::window::OPEN_WAIT)?;
         let format = window.format();
         Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new() })
     }
@@ -174,6 +209,12 @@ impl App {
                 Event::Reader(on) => {
                     self.reader = on;
                     self.read_last = None;
+                }
+                Event::Chosen { status, name } => {
+                    let file = self.window.chosen().and_then(|handle| crate::files::File::from_handle(handle).ok());
+                    // Picked, but the file not there to use: failed.
+                    let status = if status == gui::chooser::Status::Picked && file.is_none() { gui::chooser::Status::Failed } else { status };
+                    return AppEvent::Chosen { status, name: String::from(name), file };
                 }
                 Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) => {}
             }

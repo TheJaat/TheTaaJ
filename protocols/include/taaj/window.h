@@ -22,6 +22,8 @@
 #define WINDOW_OP_WALLPAPER 13
 #define WINDOW_OP_DRAG 14
 #define WINDOW_OP_OPACITY 15
+#define WINDOW_OP_CHOOSE 16
+#define WINDOW_OP_DONE 17
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -207,6 +209,32 @@ static inline size_t window_opacity_encode(unsigned char *out, size_t room, uint
     if (!taaj_put_u8(out, room, &at, 15))
         return 0;
     if (!taaj_put_u8(out, room, &at, opacity))
+        return 0;
+    return at;
+}
+
+/* Program to server: a file asked of the file chooser (K279) - `save` 1 for a save, 0 an open; a title of at most 48 bytes (gui::chooser::TITLE_MAX) shown in the chooser's window; a suggested name, for a save, a plain name (no '/', not . or .., at most NAME_MAX 64 bytes, not ending .saving) - never a path: where the chooser starts is its own choice. One at a time per window: a second while one is open is answered Chosen (Refused). The answer is the event Chosen. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_choose_encode(unsigned char *out, size_t room, uint8_t save, const void *title, size_t title_length, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 16))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, save))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, title, title_length))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* Program to server: the file a save was given is written (`kept` 1), and the chooser may put it in place of the old one in one step; 0, given up - the chooser removes it, and the old file stays as it was. A window that closes first has given up. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_done_encode(unsigned char *out, size_t room, uint8_t kept)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 17))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, kept))
         return 0;
     return at;
 }
@@ -462,6 +490,19 @@ static inline size_t window_speak_after_encode(unsigned char *out, size_t room, 
     if (!taaj_put_u8(out, room, &at, kind))
         return 0;
     if (!taaj_put_bytes(out, room, &at, text, text_length))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 21 (CHOSEN), the file chooser's answer to Choose (K279) - `status` 0 picked, 1 cancelled, 2 failed, 3 refused - and, when picked, the plain name the user chose and the one file: open only to read for an open, only to write for a save (an empty file beside the one chosen, put in place on Done). No handle when not picked. Handles: file. Its length, or 0 if it does not fit. */
+static inline size_t window_chosen_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t status, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
         return 0;
     return at;
 }

@@ -186,7 +186,7 @@ fn main() -> i64 {
             }
             AppEvent::Gone => return 2,
             AppEvent::Theme => calendar.show(),
-            AppEvent::Copy | AppEvent::Paste(_) | AppEvent::Wheel { .. } | AppEvent::Focus(_) => {}
+            AppEvent::Copy | AppEvent::Paste(_) | AppEvent::Wheel { .. } | AppEvent::Focus(_) | AppEvent::Chosen { .. } => {}
         }
     }
 }

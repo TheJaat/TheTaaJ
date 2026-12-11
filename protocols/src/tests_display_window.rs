@@ -135,7 +135,7 @@ fn display_messages_the_shell_writes() {
 
 #[test]
 fn window_requests_are_gui_s() {
-    let cases: [(gp::Request, window::Request); 22] = [
+    let cases: [(gp::Request, window::Request); 26] = [
         (gp::Request::Damage(Rect::new(4, 5, 100, 30)), window::Request::Damage(window::Damage { x: 4, y: 5, width: 100, height: 30 })),
         (gp::Request::Damage(Rect::new(0, 2048, 2048, 0)), window::Request::Damage(window::Damage { x: 0, y: 2048, width: 2048, height: 0 })),
         (gp::Request::Title(b"counter: 3"), window::Request::Title(window::Title { title: b"counter: 3" })),
@@ -158,6 +158,10 @@ fn window_requests_are_gui_s() {
         (gp::Request::Drag(65536), window::Request::Drag(window::Drag { length: 65536 })),
         (gp::Request::Opacity(200), window::Request::Opacity(window::Opacity { opacity: 200 })),
         (gp::Request::Opacity(255), window::Request::Opacity(window::Opacity { opacity: 255 })),
+        (gp::Request::Choose { save: true, title: "Save the picture", name: "picture.png" }, window::Request::Choose(window::Choose { save: 1, title: "Save the picture", name: "picture.png" })),
+        (gp::Request::Choose { save: false, title: "Open", name: "" }, window::Request::Choose(window::Choose { save: 0, title: "Open", name: "" })),
+        (gp::Request::Done(true), window::Request::Done(window::Done { kept: 1 })),
+        (gp::Request::Done(false), window::Request::Done(window::Done { kept: 0 })),
     ];
     for (real, described) in cases {
         let real_bytes = generated(|out| real.encode(out));
@@ -177,6 +181,8 @@ fn window_requests_are_gui_s() {
             window::Request::Wallpaper(m) => m.encode(out),
             window::Request::Drag(m) => m.encode(out),
             window::Request::Opacity(m) => m.encode(out),
+            window::Request::Choose(m) => m.encode(out),
+            window::Request::Done(m) => m.encode(out),
             window::Request::Version(m) => m.encode(out),
         });
         assert_eq!(described_bytes, real_bytes, "{real:?}");
@@ -228,8 +234,32 @@ fn window_events_are_gui_s() {
     check(gp::Event::Reader(false), &|o| window::Reader { kind: 15, on: 0 }.encode(o));
     check(gp::Event::Speak(b"terminal, window"), &|o| window::Speak { kind: 16, text: b"terminal, window" }.encode(o));
     check(gp::Event::Speak(b""), &|o| window::Speak { kind: 16, text: b"" }.encode(o));
+    // The file chooser's answer (K279): the status, the name.
+    check(gp::Event::Chosen { status: gui::chooser::Status::Picked, name: "picture.png" }, &|o| window::Chosen { kind: 21, status: 0, name: "picture.png" }.encode(o));
+    check(gp::Event::Chosen { status: gui::chooser::Status::Refused, name: "" }, &|o| window::Chosen { kind: 21, status: 3, name: "" }.encode(o));
+    assert_eq!(window::Chosen::HANDLES, 1);
     assert_eq!(window::Paste::HANDLES, 1);
     // And back: what the server sends reads as the described reply.
     let n = gp::Event::Wheel { x: -5, y: 300, clicks: -2 }.encode(&mut out).unwrap();
     assert_eq!(window::Wheel::decode(&out[..n]), Some(window::Wheel { kind: 8, x: -5i32 as u32, y: 300, clicks: 0xFE }));
+}
+
+/// The file chooser's messages (K279) as gui::chooser writes them: the
+/// display's Forward, the chooser's answer (display message 27), and a
+/// save's end.
+#[test]
+fn chooser_messages_are_gui_s() {
+    use crate::chooser;
+    use gui::chooser as gc;
+    let real = generated(|out| gc::Forward { window: 7, save: true, title: "Save the picture", name: "picture.png" }.encode(out));
+    let described = chooser::Forward { window: 7, save: 1, title: "Save the picture", name: "picture.png" };
+    assert_eq!(generated(|out| described.encode(out)), real);
+    assert_eq!(chooser::Forward::decode(&real), Some(described));
+    assert_eq!(chooser::Forward::HANDLES, 1);
+    let real = generated(|out| gc::Chosen { status: gc::Status::Picked, name: "picture.png" }.encode(out));
+    let described = display::Chosen { status: 0, name: "picture.png" };
+    assert_eq!(generated(|out| described.encode(out)), real);
+    assert_eq!(display::Chosen::OP, hand::CHOSEN);
+    assert_eq!(generated(|out| chooser::Done { kept: 1 }.encode(out)), [gc::DONE, 1]);
+    assert_eq!(generated(|out| chooser::Abandoned.encode(out)), [gc::ABANDONED]);
 }

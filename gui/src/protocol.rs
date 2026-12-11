@@ -164,6 +164,7 @@ const LIGHT: u8 = 17;
 const INPUT_METHOD_ON: u8 = 18;
 const SPEAK_AFTER: u8 = 19;
 const REDRAW: u8 = 20;
+const CHOSEN: u8 = 21;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -256,8 +257,7 @@ pub enum Event<'a> {
     /// display ended. Sent to every window it took back from its hold,
     /// after any `Contrast`, `Light` or `Reader` it is to be told. A
     /// program that does not know it shows what it kept until it draws
-    /// next, as before. Window event 20 (19 is `SpeakAfter`'s, on
-    /// reader-queue-1).
+    /// next, as before. Window event 20 (19 is `SpeakAfter`'s).
     Redraw,
     /// To the terminal only (K127): text for the screen reader's voice,
     /// at most SAY_MAX bytes - empty to stop what is being said. The
@@ -274,6 +274,12 @@ pub enum Event<'a> {
     /// it if it still waits (`taaj::speaker::say_after`). At most
     /// SAY_MAX bytes, never empty.
     SpeakAfter(&'a [u8]),
+    /// The file chooser's answer to `Request::Choose` (K279, chooser-1):
+    /// a `chooser::Status` and, when picked, the file's name (a plain
+    /// name, never a path). A picked one brings one handle: the file,
+    /// open to read (an open) or to write (a save) - nothing more.
+    /// Window event 21.
+    Chosen { status: crate::chooser::Status, name: &'a str },
 }
 
 impl<'a> Event<'a> {
@@ -366,6 +372,12 @@ impl<'a> Event<'a> {
                 writer.byte(SPEAK_AFTER)?;
                 writer.bytes(text)?;
             }
+            Event::Chosen { status, name } => {
+                let mut bytes = [0u8; 2 + crate::chooser::NAME_MAX];
+                let n = crate::chooser::Chosen { status, name }.encode(&mut bytes)?;
+                writer.byte(CHOSEN)?;
+                writer.bytes(&bytes[1..n])?;
+            }
         }
         Some(writer.length)
     }
@@ -406,6 +418,14 @@ impl<'a> Event<'a> {
             (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
             (INPUT_METHOD_ON, 1) if rest[0] <= 1 => Some(Event::InputMethod(rest[0] == 1)),
             (REDRAW, 0) => Some(Event::Redraw),
+            (CHOSEN, 1..) => {
+                // The same checks as the chooser's own message's: a name,
+                // plain, only with a pick.
+                let status = crate::chooser::Status::from_byte(rest[0])?;
+                let name = core::str::from_utf8(&rest[1..]).ok()?;
+                let fits = if status == crate::chooser::Status::Picked { crate::chooser::plain_name(name) } else { name.is_empty() };
+                fits.then_some(Event::Chosen { status, name })
+            }
             (SPEAK, 0..=SAY_MAX) => Some(Event::Speak(rest)),
             (SPEAK_AFTER, 1..=SAY_MAX) => Some(Event::SpeakAfter(rest)),
             (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
@@ -434,6 +454,8 @@ const MOTION: u8 = 12;
 const WALLPAPER: u8 = 13;
 const DRAG: u8 = 14;
 const OPACITY: u8 = 15;
+const CHOOSE: u8 = 16;
+const DONE: u8 = 17;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -518,6 +540,21 @@ pub enum Request<'a> {
     /// bar and border stay solid. Any value is a request - none is
     /// refused.
     Opacity(u8),
+    /// Ask the user for a file (K279, chooser-1): in the chooser's window,
+    /// to open or to save, under `title`; for a save, `name` suggested -
+    /// a plain name (`chooser::plain_name`), never a path. Where the
+    /// chooser starts is its choice, not the application's. Answered by
+    /// `Event::Chosen`. One at a time per window. Window request 16.
+    Choose { save: bool, title: &'a str, name: &'a str },
+    /// A save's file is written (true) or given up (false): the chooser
+    /// then puts it in place, or removes it. Window request 17.
+    Done(bool),
+}
+
+/// A `Request::Choose` the display passes on: a title of at most
+/// `chooser::TITLE_MAX` bytes; for a save a plain name, for an open none.
+fn choose_valid(save: bool, title: &str, name: &str) -> bool {
+    title.len() <= crate::chooser::TITLE_MAX && if save { crate::chooser::plain_name(name) } else { name.is_empty() }
 }
 
 /// A wallpaper's sides as `Request::Wallpaper` takes them: both 0 (none),
@@ -616,6 +653,20 @@ impl<'a> Request<'a> {
                 writer.byte(OPACITY)?;
                 writer.byte(opacity)?;
             }
+            Request::Choose { save, title, name } => {
+                if !choose_valid(save, title, name) {
+                    return None;
+                }
+                writer.byte(CHOOSE)?;
+                writer.byte(u8::from(save))?;
+                writer.byte(title.len() as u8)?;
+                writer.bytes(title.as_bytes())?;
+                writer.bytes(name.as_bytes())?;
+            }
+            Request::Done(kept) => {
+                writer.byte(DONE)?;
+                writer.byte(u8::from(kept))?;
+            }
         }
         Some(writer.length)
     }
@@ -655,6 +706,13 @@ impl<'a> Request<'a> {
                 (1..=CLIPBOARD_MAX).contains(&length).then_some(Request::Drag(length))
             }
             (OPACITY, 1) => Some(Request::Opacity(rest[0])),
+            (CHOOSE, 2..) => {
+                let (&[save, title_length], rest) = rest.split_first_chunk::<2>()?;
+                let (title, name) = rest.split_at_checked(usize::from(title_length))?;
+                let (title, name) = (core::str::from_utf8(title).ok()?, core::str::from_utf8(name).ok()?);
+                (save <= 1 && choose_valid(save == 1, title, name)).then_some(Request::Choose { save: save == 1, title, name })
+            }
+            (DONE, 1) if rest[0] <= 1 => Some(Request::Done(rest[0] == 1)),
             _ => None,
         }
     }
@@ -787,6 +845,9 @@ mod tests {
             Event::InputMethod(true),
             Event::InputMethod(false),
             Event::Redraw,
+            Event::SpeakAfter(b"after"),
+            Event::Chosen { status: crate::chooser::Status::Picked, name: "pic.png" },
+            Event::Chosen { status: crate::chooser::Status::Refused, name: "" },
         ];
         let mut out = [0u8; 64];
         for event in events {
@@ -819,6 +880,10 @@ mod tests {
             b"\x0e",                             // CONTRAST cut short
             b"\x0b",                             // no such event
             b"\x14\x00",                         // REDRAW with something after it
+            b"\x13",                             // SPEAK_AFTER with no words
+            b"\x15\x00",                         // CHOSEN: picked, with no name
+            b"\x15\x00a/b",                      // CHOSEN: a path
+            b"\x15\x01x",                        // CHOSEN: cancelled, with a name
         ] {
             assert_eq!(Event::decode(bytes), None, "{bytes:?}");
         }
@@ -827,12 +892,23 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255)] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png" }, Request::Choose { save: false, title: "", name: "" }, Request::Done(true), Request::Done(false)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
         // Motion is 0 or 1, nothing else.
         assert_eq!(Request::decode(&[MOTION, 2]), None);
+        // A choice (K279): an application's suggestion is a plain name,
+        // never a path; an open has none; too long a title is refused.
+        let mut out = [0u8; 200];
+        assert_eq!(Request::Choose { save: true, title: "t", name: "../etc/passwd" }.encode(&mut out), None);
+        assert_eq!(Request::Choose { save: true, title: "t", name: "" }.encode(&mut out), None);
+        assert_eq!(Request::Choose { save: false, title: "t", name: "a" }.encode(&mut out), None);
+        assert_eq!(Request::Choose { save: false, title: &"t".repeat(crate::chooser::TITLE_MAX + 1), name: "" }.encode(&mut out), None);
+        assert_eq!(Request::decode(&[CHOOSE, 1, 0, b'a', b'/', b'b']), None);
+        assert_eq!(Request::decode(&[CHOOSE, 2, 0]), None);
+        assert_eq!(Request::decode(&[CHOOSE, 0, 5, b'a']), None);
+        assert_eq!(Request::decode(&[DONE, 2]), None);
         assert_eq!(Request::decode(&[MOTION]), None);
         // A wallpaper is both sides or neither, each at most SIZE_MAX.
         assert_eq!(Request::Wallpaper { width: 0, height: 10 }.encode(&mut out), None);

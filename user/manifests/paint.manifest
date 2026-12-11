@@ -1,0 +1,6 @@
+# paint: it opens a window on the picture it was given, and saves it
+# there (paint-1, K236).
+uses windows
+uses files
+uses tmp
+uses mnt

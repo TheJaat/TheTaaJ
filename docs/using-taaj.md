@@ -101,7 +101,7 @@ A program you start by name can open **no files at all**: it gets its arguments,
 | `ls`, `cat`, `wc`, `write`, `append`, `mkdir`, `mv`, `cp`, `rm` | Files (above) |
 | `yes [TEXT]` | Prints TEXT (`y`) for ever - try `yes \| wc`, then Ctrl+C |
 | `primes` | Counts primes; it uses the heap |
-| `edit FILE` | A text editor in a window (below) |
+| `edit [FILE]` | A text editor in a window (below); with no FILE, files only through the file chooser |
 | `counter` | A window with a count and two buttons |
 | `ping`, `netinfo`, `httpd`, `udpecho`, `udpsend`, `tcpecho`, `tcpsend` | The network (below) |
 | `chello`, `cwords`, `cprimes`, `cask`, `cfloat`, ... | C programs (`libc/programs/`) |
@@ -139,7 +139,7 @@ Text is UTF-8 everywhere, in every language (K117): the terminal, the editor and
 
 `terminal` opens another terminal, in a window of its own, with a shell of its own: run a program in one while you work in the other. Click a terminal to type in it. `exit`, or its close box, ends it.
 
-**`edit FILE`** (or `edit +LINE[:COLUMN] FILE`, or `edit FILE:LINE[:COLUMN]` as compilers and grep write a place: opened there) - a text editor in a window, 76 by 23 characters under a menu bar (File, Edit, Search: F10 or a click opens it, the arrows move in it and between its menus, Enter chooses, Escape closes):
+**`edit [FILE]`** (or `edit +LINE[:COLUMN] FILE`, or `edit FILE:LINE[:COLUMN]` as compilers and grep write a place: opened there) - a text editor in a window, 76 by 23 characters under a menu bar (File, Edit, Search: F10 or a click opens it, the arrows move in it and between its menus, Enter chooses, Escape closes). With no FILE it starts empty and never touches your files itself: every file it opens or saves is one you pick in the file chooser's window, which gives it that file and nothing else. A text opened or saved that way is saved through the chooser again at each Ctrl+S:
 
 | Key | What it does |
 |---|---|
@@ -158,7 +158,9 @@ Text is UTF-8 everywhere, in every language (K117): the terminal, the editor and
 | Ctrl+R | Replace: what, then with what (each asked in a dialog); then at each match, Replace (Enter), Stop (Escape) or All - all of them at once, one Ctrl+Z. A match is within a line, and whole letters: "e" is not found in an é written as e and its accent. Find and replace are smart about case: typed all in lower case they match any case ("taaj" finds TaaJ); with a capital, exactly |
 | Ctrl+T (while asked what to find or replace) | A pattern instead of text, and back (the question says "find pattern:" / "replace pattern:"): `.` `[a-z]` `[^...]` `[[:digit:]]` (ASCII) `\d \w \s` (any script's digits, letters, spaces) `\p{Greek}` `\p{Lu}` `\P{L}` (Unicode scripts and categories) `^ $ \b` `( )` `(?: )` `|` `* + ? {m,n}` (lazy with a `?` after); in the replacement `\1`..`\9` are the groups, `\0` the whole match. Matched in linear time, and a Find or Replace All that would take more than about half a second stops with "pattern too slow on this text: nothing changed", so no pattern can hang the editor; back-references in a pattern are refused. Empty matches are passed over |
 | Ctrl+W | Long lines wrapped onto the rows below, or cut at the window's edge |
-| Ctrl+S | Save |
+| Ctrl+S | Save: to FILE (written beside it, then renamed over it, so a crash never leaves half a file; a symbolic link is followed and stays, and the file's mode and attributes are kept), or through the file chooser |
+| Ctrl+O | Open another file, picked in the file chooser (twice, if there are unsaved changes) |
+| File, Save as... | Save under a name picked in the file chooser |
 | Ctrl+Q | Quit (twice, if there are unsaved changes) |
 
 ## Writing a program on TheTaaJ

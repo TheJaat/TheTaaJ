@@ -164,6 +164,39 @@ fn under<'a>(at: &str, whole: &'a str) -> Option<&'a str> {
     }
 }
 
+/// Saving beside a file (fileserver::save, chooser-1): what it needs,
+/// through the file service. A store that keeps no modes or attributes
+/// (NotSupported) has nothing to keep, and is not an error.
+impl fileserver::save::Beside for &Files {
+    type Error = FileError;
+    fn follow(&mut self, name: &str) -> Result<String, FileError> {
+        Files::follow(self, name)
+    }
+    fn mode(&mut self, path: &str) -> Option<u32> {
+        self.metadata(path, false).ok().filter(|m| m.kind == Kind::File).map(|m| m.meta.mode)
+    }
+    fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), FileError> {
+        Files::set_mode(self, path, mode & 0o7777).or_else(not_kept)
+    }
+    fn copy_attributes(&mut self, from: &str, to: &str) -> Result<(), FileError> {
+        Files::copy_attributes(self, from, to).or_else(not_kept)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), FileError> {
+        Files::rename(self, from, to)
+    }
+    fn remove(&mut self, path: &str) -> Result<(), FileError> {
+        Files::remove(self, path)
+    }
+}
+
+/// NotSupported: the store keeps none of it - nothing lost.
+fn not_kept(error: FileError) -> Result<(), FileError> {
+    match error {
+        FileError::Refused(Status::NotSupported) => Ok(()),
+        error => Err(error),
+    }
+}
+
 impl Files {
     pub fn new(requests: Handle) -> Files {
         Files { requests, patience: crate::ANSWER_WAIT, directory: String::new(), mounts: Vec::new() }

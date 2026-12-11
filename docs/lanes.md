@@ -253,6 +253,7 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K273 | 3 | **The mouse in the terminal** (the user, 2026-12-09: for later): selecting by dragging (and double-click a word), and xterm's mouse reporting for programs that ask |
 | K274 | 3 | **Search and links** (the user, 2026-12-09: for later): finding text in the output and scrollback; addresses and paths shown as links that open |
 | K275 | 3 | **For app makers: a stable toolkit and a guide** (the user, 2026-12-09: for later): the toolkit's interface (`gui::toolkit`, entries 231, 239) given a version and kept stable as the protocols are (the IDL's versions and ABI check, entries 303-304); a guide - a first app step by step, its manifest, packing and signing it (`pkgtool`), testing it on the host; example apps; later, GTK or Qt ported onto the display (after K216, K230) so existing apps can come |
+| K279 | 3 | A file chooser for every application (split from paint-1): the chooser service and `paint` in `chooser-1`, `edit` in `chooser-edit-1`; then `view`, `video` and `player` moved onto it |
 
 ### `files` - TheJat-VM/files · Era 14's VFS, then users
 

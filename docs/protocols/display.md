@@ -245,6 +245,18 @@ From a touchscreen's driver (K232): every finger on the screen now, five bytes e
 | 0 | (what it is) | u8 = 26 |
 | 1 | contacts | bytes |
 
+## Chosen (request 27)
+
+From the file chooser, on a choice's own channel only (K279) - the channel the display made for one window's Choose, never "display": the user's answer, `status` as the window protocol's Chosen, the plain name picked, and when picked the one file, passed on to the window that asked. On that channel the chooser also opens its window (window protocol OPEN), which the display then keeps for the user's own keys and clicks.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 27 |
+| 1 | status | u8 |
+| 2 | name | text |
+
+Handles, in order: file.
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
