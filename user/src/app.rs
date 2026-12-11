@@ -38,7 +38,9 @@ pub enum AppEvent {
     Gone,
     /// High contrast (K127) or the light theme (K231) turned on or off:
     /// `theme` is already the new one - the application draws
-    /// everything again.
+    /// everything again. Also when the display asks for everything
+    /// drawn again (`Event::Redraw`: it was started again after a crash,
+    /// desktop-19), the theme then unchanged.
     Theme,
 }
 
@@ -146,6 +148,14 @@ impl App {
                     let n = self.window.pasted(length, &mut text).len();
                     text.truncate(n);
                     return AppEvent::Paste(text);
+                }
+                // Told what it already has (a display started again tells
+                // each window it took back every setting): nothing to draw.
+                Event::Contrast(on) if on == self.looks.contrast => {}
+                Event::Light(on) if on == self.looks.light => {}
+                Event::Redraw => {
+                    let _ = crate::debug_write(b"[app] asked to draw again\n");
+                    return AppEvent::Theme;
                 }
                 Event::Contrast(on) => {
                     self.looks.contrast = on;

@@ -412,6 +412,13 @@ struct Backdrop {
 /// The hold's name for the wallpaper (K204): not "window.", so that
 /// `restore_windows` never takes it for a window.
 const WALLPAPER_KEPT: &str = "wallpaper";
+/// The display's own state in its hold (K204's rest, desktop-19):
+/// `gui::desktop::Session`. Not under `window.`, so `restore_windows`
+/// never takes it for a window.
+const SESSION_KEPT: &str = "display.session";
+// A kept session's limits are the display's own.
+const _: () = assert!(gui::desktop::ACCEL_MAX == abi::display::ACCEL_MAX && gui::desktop::ACCEL_MAX == Acceleration::MAX);
+const _: () = assert!(gui::desktop::ZOOM_MAX == 3);
 
 /// A wallpaper: the giving program's pixels, in a sealed memory object
 /// (`Window::wallpaper`), mapped read-only - drawn from in place, not
@@ -786,6 +793,9 @@ struct Server {
     /// The screen reader (K127): on or off. What it says goes to the
     /// terminal, which has the voice (`Event::Speak`).
     reader: bool,
+    /// The pointer's acceleration level, as `Mouse::acceleration` has it:
+    /// here too, for the session kept in the hold (desktop-19).
+    acceleration: u8,
     /// The input method's window (K234, `Request::InputMethod`), if a
     /// program gave one; whether it is on (Ctrl+Space); and the window
     /// its text goes to - the one with the focus when it was turned on.
@@ -1318,6 +1328,7 @@ impl Server {
             self.say("Screen reader off.");
         }
         self.reader = on;
+        self.keep_session();
         println!("[display] screen reader {}", if on { "on" } else { "off" });
         let mut told = 0;
         for client in self.clients.iter().flatten() {
@@ -1532,6 +1543,7 @@ impl Server {
             return;
         }
         self.light = on;
+        self.keep_session();
         self.theme = Theme::chosen(self.format, self.contrast, on);
         self.backdrop.light = on;
         println!("[display] light theme {}", if on { "on" } else { "off" });
@@ -1547,6 +1559,7 @@ impl Server {
 
     fn set_contrast(&mut self, on: bool) {
         self.contrast = on;
+        self.keep_session();
         let format = self.format;
         self.theme = Theme::chosen(format, on, self.light);
         (self.backdrop.band, self.backdrop.navy) = if on { (format.pixel(0xFF, 0xFF, 0), format.pixel(0, 0, 0)) } else { (format.pixel(0xE8, 0xA8, 0x38), format.pixel(0x10, 0x18, 0x30)) };
@@ -1716,6 +1729,7 @@ impl Server {
 
     fn set_zoom(&mut self, zoom: u32, mouse: &mut Mouse) {
         self.zoom = zoom.clamp(1, 3);
+        self.keep_session();
         self.screen.hide_arrow(&mut mouse.arrow);
         let format = self.format;
         // (The magnifier shows on the first monitor: K232.)
@@ -2292,6 +2306,67 @@ impl Server {
         self.damage.add(screen);
     }
 
+    /// Leaves the display's own state in the hold (desktop-19): high
+    /// contrast, the light theme, the screen reader, zoom, acceleration,
+    /// the desk shown - kept again at each change, so that a display
+    /// started after a crash is as the user left it.
+    fn keep_session(&self) {
+        let Some(hold) = &self.hold else { return };
+        let session = gui::desktop::Session {
+            contrast: self.contrast,
+            light: self.light,
+            reader: self.reader,
+            zoom: self.zoom as u8,
+            acceleration: self.acceleration,
+            desk: self.desktop.desk(),
+        };
+        hold.keep(SESSION_KEPT, &session.write(), &[]);
+    }
+
+    /// The state a display before this one kept (desktop-19), back -
+    /// before its windows are, so that each is told it as it comes back.
+    /// Zoom and acceleration are the pointer's, set by the caller once
+    /// there is one. Bytes that do not read as a session are let go: the
+    /// display starts as it always has.
+    fn restore_session(&mut self) -> Option<gui::desktop::Session> {
+        let hold = self.hold.as_ref()?;
+        let (data, handles) = hold.take(SESSION_KEPT)?;
+        for handle in handles {
+            let _ = taaj::close(handle);
+        }
+        let Some(session) = gui::desktop::Session::read(&data) else {
+            hold.forget(SESSION_KEPT);
+            println!("[display] the kept session cannot be read: let go, starting afresh");
+            return None;
+        };
+        println!(
+            "[display] session kept across the restart: contrast {}, light {}, reader {}, zoom {}, acceleration {}, desktop {}",
+            u8::from(session.contrast),
+            u8::from(session.light),
+            u8::from(session.reader),
+            session.zoom,
+            session.acceleration,
+            session.desk + 1
+        );
+        if session.contrast {
+            self.set_contrast(true);
+        }
+        if session.light {
+            self.set_light(true);
+        }
+        if session.reader {
+            // Its voice is the terminal's, back once it opens its window
+            // again; what is said till then is not heard.
+            self.set_reader(true);
+        }
+        if session.desk != 0 {
+            let response = self.desktop.switch_desk(session.desk);
+            self.apply(response);
+        }
+        self.acceleration = session.acceleration;
+        Some(session)
+    }
+
     /// Leaves the wallpaper in the hold (K204, K231): its sides and its
     /// memory, so that a display started again shows it - the program
     /// that gave it may have ended long before.
@@ -2403,10 +2478,17 @@ impl Server {
             self.desktop.set_motion(id, motion);
             self.desktop.set_opacity(id, opacity);
             let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None };
-            // Paint again: a program draws everything when its colours
-            // change (`taaj::app`'s Theme), and a new display has high
-            // contrast off.
-            client.send(Event::Contrast(false));
+            // Told the display's state, as a new window is after
+            // `Opened` - every one, on or off: the program may have had
+            // it on with the old display, and this one's may differ if
+            // its session could not be kept - then asked to draw it all
+            // again (desktop-19, `Event::Redraw`: before, a `Contrast`
+            // stood in for it, which only `taaj::app`'s programs drew
+            // again on).
+            client.send(Event::Contrast(self.contrast));
+            client.send(Event::Light(self.light));
+            client.send(Event::Reader(self.reader));
+            client.send(Event::Redraw);
             self.clients[slot] = Some(client);
             let frame = self.desktop.window(id).map(|window| window.frame()).unwrap_or_default();
             self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised, desk });
@@ -2589,6 +2671,7 @@ impl Server {
             // Virtual desktops (K233): this copy follows the manager's.
             Decision::Desk { desk } => {
                 let response = self.desktop.switch_desk(desk);
+                self.keep_session();
                 println!("[display] desktop {} of {}", desk + 1, gui::desktop::DESKS);
                 self.say(&format!("desktop {}", desk + 1));
                 response
@@ -3134,6 +3217,7 @@ fn main() -> i64 {
         hover: None,
         search: gui::launcher::Search::new(),
         reader: false,
+        acceleration: Acceleration::DEFAULT,
         ime: None,
         ime_on: false,
         ime_target: None,
@@ -3144,7 +3228,9 @@ fn main() -> i64 {
     server.compose(server.desktop.screen());
     // A new screen, with no windows: the manager forgets those it knew.
     let screen = server.desktop.screen();
-    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8, desk: 0 });
+    // The display's own state, as the one before it left it (desktop-19).
+    let session = server.restore_session();
+    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8, desk: server.desktop.desk() });
     // The windows the display before this one kept (K204).
     server.restore_windows();
     server.restore_wallpaper();
@@ -3178,8 +3264,12 @@ fn main() -> i64 {
         y: height as i32 / 2,
         buttons: 0,
         arrow: Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), screen_scale),
-        acceleration: Acceleration::default(),
+        acceleration: Acceleration::new(server.acceleration),
     };
+    // A kept session's zoom (desktop-19): the arrow is the mouse's.
+    if let Some(session) = session.filter(|session| session.zoom > 1) {
+        server.set_zoom(u32::from(session.zoom), &mut mouse);
+    }
 
     /// What each handle waited on is.
     #[derive(Clone, Copy)]
@@ -3605,6 +3695,8 @@ impl Server {
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
             [abi::display::ACCEL, level] if level <= abi::display::ACCEL_MAX => {
                 mouse.acceleration.set_level(level);
+                self.acceleration = level;
+                self.keep_session();
                 println!("[display] pointer acceleration {level}");
             }
             // The test of a window manager that crashes: passed on to it.

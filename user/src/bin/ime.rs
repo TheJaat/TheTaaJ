@@ -211,6 +211,8 @@ fn main() -> i64 {
                 ime.theme = Theme::of(ime.window.format(), ime.looks);
                 ime.draw();
             }
+            // A display started again (desktop-19): drawn again.
+            Event::Redraw => ime.draw(),
             Event::Resize { .. } | Event::Pointer { .. } | Event::Wheel { .. } | Event::KeyCode { .. } | Event::Focus(_) | Event::Copy | Event::Cut | Event::Paste(_) | Event::Reader(_) | Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) => {}
         }
     }

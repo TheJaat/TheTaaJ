@@ -706,6 +706,11 @@ fn main() -> i64 {
                 log!("closed");
                 return 0;
             }
+            // A display started again (desktop-19): the page drawn again.
+            Event::Redraw => {
+                browser.draw();
+                log!("asked to draw again");
+            }
             _ => {}
         }
     }
