@@ -46,6 +46,14 @@ Two of lid-setting-1's leftovers:
 
   Boots 6 and 7 (lid-setting-1's `power.lid`) are unchanged and must still pass with the shared watch.
 
+
+## The retry's schedule, host-tested (2026-12-11, from lid-setting-2)
+
+`lid-setting-2` repeated this branch's watch-again work: I built it without searching the other branches first. It is now marked superseded, and is not to merge. The coordinator asked me to compare the two and bring over anything it had that this branch lacked:
+- **Taking the value read on return:** already here. `Settings::watch` reads `power.*` after watching, and `take`s each setting.
+- **The loop's deadline:** already here. The wait includes the retry's time, and the loop waits with a deadline whenever a look is due (`settings.retry.waiting()`).
+- **A host-tested schedule:** missing here, and now added. `devices::acpi_lid::Retry` holds the gap and the next look: `gone`, `due`, `waiting`, `failed` (the gap doubled up to `most`), `back` (the gap reset), `wake`. `Settings` uses it in place of its two fields, with the same numbers: 2 s first, 60 s at most. The test is `settingsd_is_looked_for_again_with_a_doubling_gap_until_it_is_back`: due times, the gaps 400, 800, 1600, 3200, then 6000 at the cap, the reset after `back`, and no wrap at the end of time. devices has 49 tests, all passing; power builds for both CPUs with no warnings.
+
 ## Bugs
 
 None found while writing it. Two that the design avoids, written here so they are not brought back:

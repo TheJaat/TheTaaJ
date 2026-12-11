@@ -998,14 +998,14 @@ struct Settings {
     events: Option<Handle>,
     /// The button's action. (The lid's is the Firmware's: the lids are.)
     button: acpi_lid::Action,
-    /// While settingsd is away: when to look again, and the gap after.
-    retry_at: Option<u64>,
-    retry_gap: u64,
+    /// While settingsd is away: when to look again, the gap doubling
+    /// (`acpi_lid::Retry`, host-tested).
+    retry: acpi_lid::Retry,
 }
 
 impl Settings {
     fn new() -> Settings {
-        Settings { events: None, button: acpi_lid::BUTTON_DEFAULT, retry_at: None, retry_gap: SETTINGS_RETRY_FIRST }
+        Settings { events: None, button: acpi_lid::BUTTON_DEFAULT, retry: acpi_lid::Retry::new(SETTINGS_RETRY_FIRST, SETTINGS_RETRY_MOST) }
     }
 
     /// The watch, and both settings as they are now. False without
@@ -1034,8 +1034,7 @@ impl Settings {
         }
         let _ = taaj::close(settings);
         self.events = Some(events);
-        self.retry_at = None;
-        self.retry_gap = SETTINGS_RETRY_FIRST;
+        self.retry.back();
         true
     }
 
@@ -1088,18 +1087,17 @@ impl Settings {
         if let Some(events) = self.events.take() {
             let _ = taaj::close(events);
         }
-        println!("[power] settingsd {why} - {}* not watched; looking again in {} s", acpi_lid::PREFIX, self.retry_gap / abi::TICKS_PER_SECOND);
-        self.retry_at = Some(taaj::ticks() + self.retry_gap);
+        println!("[power] settingsd {why} - {}* not watched; looking again in {} s", acpi_lid::PREFIX, self.retry.gap() / abi::TICKS_PER_SECOND);
+        self.retry.gone(taaj::ticks());
     }
 
     /// Time to look again: done, and the gap doubled if it failed.
     fn retry(&mut self, firmware: Option<&mut Firmware>) {
-        if self.retry_at.is_some_and(|at| taaj::ticks() >= at) {
+        if self.retry.due(taaj::ticks()) {
             if self.watch(firmware) {
                 println!("[power] settingsd is back: {}* watched again", acpi_lid::PREFIX);
             } else {
-                self.retry_gap = (self.retry_gap * 2).min(SETTINGS_RETRY_MOST);
-                self.retry_at = Some(taaj::ticks() + self.retry_gap);
+                self.retry.failed(taaj::ticks());
             }
         }
     }
@@ -1262,14 +1260,14 @@ fn main() -> i64 {
         }
         settings.retry(firmware.as_mut());
         let deadline = if watching { next_look } else { u64::MAX };
-        let deadline = settings.retry_at.map_or(deadline, |at| at.min(deadline));
+        let deadline = settings.retry.wake(deadline);
         // The SCI and the settings' changes as well as requests: whichever
         // comes. (`waits`: requests first, then the SCI's line, then
         // the setting's channel - each only when there.)
         let mut waits = alloc::vec![requests];
         waits.extend(button.as_ref().map(|(_, line)| *line));
         waits.extend(settings.events);
-        if waits.len() > 1 || settings.retry_at.is_some() {
+        if waits.len() > 1 || settings.retry.waiting() {
             let line = button.as_ref().map(|(_, line)| *line);
             match taaj::object_wait_until(&waits, deadline) {
                 Ok(None) => continue,

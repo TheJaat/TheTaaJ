@@ -126,8 +126,98 @@ impl Watch {
     }
 }
 
+/// When power looks for settingsd again after it has gone (init starts
+/// it again; power-setting-2): `first` ticks on, then each failed look
+/// doubles the gap, up to `most` - and back to `first` once watching.
+/// Its arithmetic, kept here to be tested on the host (from
+/// lid-setting-2, superseded by power-setting-2 but for this).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retry {
+    first: u64,
+    most: u64,
+    gap: u64,
+    /// The next look, or None: watching.
+    at: Option<u64>,
+}
+
+impl Retry {
+    pub const fn new(first: u64, most: u64) -> Retry {
+        Retry { first, most, gap: first, at: None }
+    }
+
+    /// The gap before the next look, in ticks (said in the log).
+    pub fn gap(&self) -> u64 {
+        self.gap
+    }
+
+    /// The watch's channel went at `now`: look again a gap on.
+    pub fn gone(&mut self, now: u64) {
+        self.at = Some(now.saturating_add(self.gap));
+    }
+
+    /// Whether a look is due at `now`.
+    pub fn due(&self, now: u64) -> bool {
+        self.at.is_some_and(|at| now >= at)
+    }
+
+    /// Whether looks are still to come (settingsd away).
+    pub fn waiting(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// A look failed at `now`: the gap doubled (up to `most`), the next
+    /// look that far on.
+    pub fn failed(&mut self, now: u64) {
+        self.gap = self.gap.saturating_mul(2).min(self.most);
+        self.gone(now);
+    }
+
+    /// Watching again: no more looks, and the next loss starts at `first`.
+    pub fn back(&mut self) {
+        self.at = None;
+        self.gap = self.first;
+    }
+
+    /// The loop's wait ends by `deadline`, or by the next look if sooner.
+    pub fn wake(&self, deadline: u64) -> u64 {
+        self.at.map_or(deadline, |at| at.min(deadline))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settingsd_is_looked_for_again_with_a_doubling_gap_until_it_is_back() {
+        use super::Retry;
+        let mut retry = Retry::new(200, 6000);
+        // Watching: nothing due, the loop's own deadline kept.
+        assert!(!retry.waiting() && !retry.due(u64::MAX));
+        assert_eq!(retry.wake(777), 777);
+        // Gone at 1000: the first look at 1200, and the loop wakes for it.
+        retry.gone(1000);
+        assert!(retry.waiting() && !retry.due(1199) && retry.due(1200));
+        assert_eq!(retry.wake(u64::MAX), 1200);
+        assert_eq!(retry.wake(1100), 1100);
+        // Each failure doubles the gap: 400, 800, ... up to 6000.
+        let mut now = 1200;
+        let mut gaps = Vec::new();
+        for _ in 0..7 {
+            retry.failed(now);
+            gaps.push(retry.gap());
+            now += retry.gap();
+            assert!(retry.due(now) && !retry.due(now - 1));
+        }
+        assert_eq!(gaps, [400, 800, 1600, 3200, 6000, 6000, 6000]);
+        // Back: nothing more due, and the next loss starts at 200 again.
+        retry.back();
+        assert!(!retry.waiting());
+        retry.gone(50_000);
+        assert!(retry.due(50_200) && !retry.due(50_199));
+        // Near the end of time: no wrap.
+        retry.gone(u64::MAX - 1);
+        assert!(!retry.due(u64::MAX - 2) && retry.due(u64::MAX));
+    }
+
     extern crate std;
     use super::*;
 
