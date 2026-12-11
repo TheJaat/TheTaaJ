@@ -1851,6 +1851,82 @@ With more CPUs: `SCHEDBENCH_CPUS="8 12" make schedbench64-test` (entry 291).
 
 ---
 
+## 16. Stopping a job: SIGSTOP, SIGTSTP and SIGCONT
+
+### The idea
+
+**Job control** lets you pause a program and carry on with it later. Ctrl+Z sends SIGTSTP to the program in the foreground; unless it catches the signal, it **stops**: none of its threads runs again until it is sent SIGCONT. Its parent is told that it stopped, and later that it continued. SIGSTOP does the same, and cannot be caught, ignored or blocked.
+
+### An analogy
+
+A pause button on a music player. The song is still loaded, the place in it is kept; nothing plays until you press play again. Pulling the plug (SIGKILL) works whether it is paused or not.
+
+It stops being accurate in one way: a paused player is still, but a stopped program's thread may be stopped halfway through a request to the kernel. It finishes that request first, and stops on its way back to the program.
+
+### How TheTaaJ does it
+
+The decision is made where every signal's is, in `exec::decide` (`kernel/kernel64/src/exec.rs:337`). It has a new answer, `Decision::Stop`, for a signal in `abi::signal::STOPPED_BY_DEFAULT` that the program neither catches, ignores nor blocks:
+
+`kernel/kernel64/src/exec.rs:337-349`
+```rust
+pub fn decide(bit: u64, caught: u64, ignored: u64, held: u64, ignored_by_default: u64, stopping: u64) -> Decision {
+    if ignored & bit != 0 {
+        Decision::Nothing
+    } else if (caught | held) & bit != 0 {
+        Decision::Pending
+    } else if stopping & bit != 0 {
+        Decision::Stop
+    } else if ignored_by_default & bit != 0 {
+        Decision::Nothing
+    } else {
+        Decision::End
+    }
+}
+```
+
+The state of a stopped process is one atomic word, in `kernel64::job` (`kernel/kernel64/src/job.rs`): stopped or not, the signal that stopped it, and two bits of "news" - a stop and a continue nobody has been told of yet. `Job::stop` and `Job::resume` change it with a compare-and-swap, and `Job::take` hands each piece of news to exactly one waiter. Being pure, it is host-tested with real threads racing (`many_waiters_one_is_told`, `stops_and_continues_racing_leave_one_state_and_its_news`).
+
+**Where a thread stops.** Every thread passes `signals::on_return` on its way back to the program - after a system call, a fault, or the timer's interrupt, so a thread computing in a loop passes it at the next tick. The debugger's stop is there already (`debug::checkpoint`); the job's is right after it:
+
+`kernel/kernel64/src/signals.rs:111-113`
+```rust
+    while process::job_checkpoint() {
+        crate::debug::checkpoint(frame);
+    }
+```
+
+`job_checkpoint` (`process.rs:2495`) waits in the queue `JOB` while `exec::stays_stopped(job.stopped(), must_stop())` - the same rule as the debugger's (j57-4): **never held while the process must stop**, that is, while it is being killed or replaced by an exec. The wait holds no lock and reads only two atomics, so a held thread blocks nobody (a debugger, a kill, a `ps`). SIGCONT wakes `JOB`; a kill wakes every thread of the process (`stop_other_threads`) and sets `must_stop`, so the thread leaves and the return path ends it. Rust note: `while f() { g() }` runs `g` each time `f` returns true - here: held, then let go, then the debugger's checkpoint again, in case a debugger stopped it meanwhile.
+
+**Who is told.** `PROCESS_WAIT_EVENTS` (call 91, `ipc::wait_events`, `ipc.rs:1189`) is `PROCESS_WAIT` that can also return a stop or a continue, as the options `abi::wait_events::STOPPED` and `CONTINUED` ask. A program uses `taaj::wait_events`; C's `waitpid` with WUNTRACED and WCONTINUED will use it too.
+
+**Never stopped.** keeper, init and every service init starts are **system processes**. The kernel starts keeper as one (`process::spawn_system`, marked before it runs), and keeper and init start theirs with `abi::SPAWN_SYSTEM`, which only a system process may give. For them the stop signals do nothing, as if ignored (`job::defaults`). A stopped file service or display would hang every program that asks it.
+
+**Two choices.** A signal whose default ends a program (SIGINT, SIGTERM) ends a stopped one at once - POSIX would keep it until SIGCONT. So Ctrl+C always gets you out of a stopped job. And SIGCONT drops any stop signal still waiting, as a new stop drops a waiting SIGCONT (POSIX).
+
+### Why this way
+
+From the K45 kernel journal (`k45-kernel-1`):
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where a thread stops | On its way back to the program, beside the debugger's stop | Inside the kernel, wherever it is: it might hold a lock, and everyone waiting on that lock would stop too |
+| The wait while stopped | No lock, two atomics | Under the process's lock: a kill or a debugger would wait for SIGCONT |
+| A kill of a stopped process | Always ends it (`must_stop` releases the hold) | Kept stopped until SIGCONT: SIGKILL must always work |
+| SIGSTOP to init or a service | Does nothing (ignored) | Refused with an error: a signal to a group would fail halfway |
+| SIGINT to a stopped job | Ends it at once | Pending until SIGCONT (POSIX): a stopped foreground job would leave the shell stuck |
+| Telling the parent | A new call, each event once | Changing `PROCESS_WAIT`: every program that waits would see events it never asked for |
+
+### See it work
+
+The boot test runs `jobcheck` (`user/src/bin/jobcheck.rs`), which ends with `jobcheck: all passed`. It stops `forever for 300` and keeps it stopped for 5 seconds: had it run, it would have ended by itself with 0. Its end comes from SIGKILL instead. Host tests: `job::tests` (`sigkill_always_ends_a_stopped_process`, `sigcont_lets_every_held_thread_go`, `the_stop_signals_stop_unless_caught_ignored_or_the_process_is_a_systems`) and `exec::tests`.
+
+### Read more
+
+- [K45: holding a job stopped (k45-kernel-1)](../docs/journal/NNN-k45-kernel-1.md)
+- [K45's first part: job specs, `fg`, Ctrl+Z sent (k45-prep-1)](../docs/journal/NNN-k45-prep-1.md)
+
+---
+
 ## Summary
 
 - A thread is saved registers plus a stack. The switch (`switch_context`) saves only the six callee-saved registers and RSP, because the calling convention makes the caller save the rest. A new thread starts through a faked stack and `thread_trampoline`.
@@ -1869,6 +1945,7 @@ With more CPUs: `SCHEDBENCH_CPUS="8 12" make schedbench64-test` (entry 291).
 - A call lends the caller's priority to the server and wakes it on the caller's CPU (7-9 us per call on 2 CPUs).
 - A yielding thread gives way to anyone in its level, whatever its deadline.
 - `make schedbench64-test` measures yield, hand-off, create, spawn, wake, scale and fairness on 1, 2 and 4 CPUs.
+- SIGSTOP (and SIGTSTP, SIGTTIN, SIGTTOU not caught) stops every thread of a process on its way back to the program, holding no lock; SIGCONT lets them go; a kill always ends it. keeper, init and the services are never stopped. `PROCESS_WAIT_EVENTS` tells a parent of each stop and continue, once.
 
 ## Glossary
 
@@ -1882,6 +1959,7 @@ With more CPUs: `SCHEDBENCH_CPUS="8 12" make schedbench64-test` (entry 291).
 - **EOI**: End Of Interrupt; telling the interrupt controller that an interrupt has been handled.
 - **Futex**: a kernel wait queue keyed by a user memory address; sleep only if the word still holds a value.
 - **Guard page**: an unmapped page below a stack, so an overflow faults.
+- **Job control**: stopping a program (Ctrl+Z, SIGTSTP) and continuing it later (SIGCONT), in the foreground or the background.
 - **Idle thread**: the thread a CPU runs when nothing else is ready; it halts.
 - **IPI**: inter-processor interrupt; one CPU interrupting another.
 - **Key**: a 64-bit number packing a level and a virtual time, so one comparison orders threads.
@@ -1896,6 +1974,7 @@ With more CPUs: `SCHEDBENCH_CPUS="8 12" make schedbench64-test` (entry 291).
 - **Round-robin**: running ready threads in turn, each for a slice.
 - **Run queue**: the list of threads ready to run, one per CPU in TheTaaJ.
 - **Scheduling context**: a kernel object holding a budget, which threads run on.
+- **System process**: keeper, init or a service init started (`abi::SPAWN_SYSTEM`); never stopped by job control.
 - **Slice**: how long a thread runs before others get a turn (2 ticks, 20 ms).
 - **SMP**: symmetric multiprocessing; several equal CPUs sharing memory.
 - **Sync wake-up**: waking a server on the CPU of the client that will wait for it.

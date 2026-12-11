@@ -700,7 +700,7 @@ export MKISO = $(CURDIR)/tools/mkiso/target/release/mkiso
 PKGTOOL         = tools/pkgtool/target/release/pkgtool
 SIGNING_KEY     = $(BUILD_DIR)/signing
 PACKAGE_VERSION = 0.1.0
-DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo netbench netfilter timesync service poisoned askoff survive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
+DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo netbench netfilter timesync service poisoned askoff survive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.

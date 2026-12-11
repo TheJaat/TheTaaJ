@@ -748,6 +748,18 @@ pub fn spawn_from(
     argument: u64,
     stopped: bool,
 ) -> Result<Handle, Error> {
+    spawn_with(launcher, image, name, handles, argument, if stopped { abi::SPAWN_STOPPED } else { 0 })
+}
+
+/// `spawn`, of a system process (abi::SPAWN_SYSTEM, K45): never stopped
+/// by job control. Only a system process may (AccessDenied otherwise):
+/// keeper for init, init for its services.
+pub fn spawn_system(launcher: Handle, name: &str, handles: &[(Handle, u32)], argument: u64) -> Result<Handle, Error> {
+    spawn_with(launcher, None, name, handles, argument, abi::SPAWN_SYSTEM)
+}
+
+/// `spawn_from` with the count's flags (abi::SPAWN_STOPPED, SPAWN_SYSTEM).
+pub fn spawn_with(launcher: Handle, image: Option<Handle>, name: &str, handles: &[(Handle, u32)], argument: u64, flags: u64) -> Result<Handle, Error> {
     let mut pairs = [0u64; 2 * abi::SPAWN_HANDLES_MAX as usize];
     if handles.len() > abi::SPAWN_HANDLES_MAX as usize {
         return Err(Error::InvalidArgument);
@@ -756,7 +768,7 @@ pub fn spawn_from(
         pairs[2 * n] = handle;
         pairs[2 * n + 1] = u64::from(rights);
     }
-    let count = handles.len() as u64 | if stopped { abi::SPAWN_STOPPED } else { 0 };
+    let count = handles.len() as u64 | (flags & (abi::SPAWN_STOPPED | abi::SPAWN_SYSTEM));
     match image {
         None => abi::decode(syscall6(call::PROCESS_SPAWN, launcher, name.as_ptr() as u64, name.len() as u64, pairs.as_ptr() as u64, count, argument)),
         Some(image) => {
@@ -964,15 +976,31 @@ pub fn wait_any(processes: &[Handle]) -> Result<(usize, i64), Error> {
     Ok((index as usize, code))
 }
 
-/// Asks the kernel to end `process` (the handle needs the KILL right).
-/// It ends soon, not at once: wait for it, as for any other. Its exit
-/// code will be abi::STOPPED.
+/// `wait_any`, also told when one of `processes` is stopped by a
+/// signal or continued (K45, job control), as `options` asks:
+/// abi::wait_events::STOPPED, CONTINUED, or both. Each stop and continue
+/// is told once. The shell's `fg` and `bg`: wait with STOPPED, and a
+/// job that stops goes to the background; SIGCONT (signal_send) to
+/// continue it.
+pub fn wait_events(processes: &[Handle], options: u64) -> Result<(usize, abi::wait_events::Event), Error> {
+    let mut out = [0u64; abi::wait_events::OUT_WORDS];
+    let index = restarting(|| {
+        syscall5(call::PROCESS_WAIT_EVENTS, processes.as_ptr() as u64, processes.len() as u64, out.as_mut_ptr() as u64, options, 0)
+    })?;
+    let event = abi::wait_events::Event::from_words(out).ok_or(Error::InvalidArgument)?;
+    Ok((index as usize, event))
+}
+
 /// The debugger's call (K142, abi::debug): `op` on `process`, a handle
 /// with DEBUG - which only whoever started it holds.
 pub fn process_debug(process: Handle, op: u64, a: u64, b: u64, c: u64) -> Result<u64, Error> {
     abi::decode(syscall5(call::PROCESS_DEBUG, process, op, a, b, c))
 }
 
+/// Asks the kernel to end `process` (the handle needs the KILL right).
+/// It ends soon, not at once: wait for it, as for any other. Its exit
+/// code will be abi::STOPPED. A process stopped by job control (K45)
+/// ends too: a kill always lets it go.
 pub fn kill(process: Handle) -> Result<(), Error> {
     abi::decode(syscall(call::PROCESS_KILL, process, 0, 0)).map(|_| ())
 }

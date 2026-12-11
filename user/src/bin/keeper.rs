@@ -180,7 +180,8 @@ fn spawn_init(given: &[(Handle, u32)], from_keeper: Handle, inits: Handle) -> Re
     handles.push((taaj::duplicate(inits, SEND | RECEIVE | TRANSFER)?, SEND | RECEIVE));
     // With the right to write the kernel's log (K111), which init passes
     // on to the services.
-    let init = taaj::spawn(given[0].0, "init", &handles, abi::startup::LOG).inspect_err(|_| {
+    // A system process, as keeper is (K45): never stopped by job control.
+    let init = taaj::spawn_system(given[0].0, "init", &handles, abi::startup::LOG).inspect_err(|_| {
         for &(handle, _) in &handles {
             let _ = taaj::close(handle);
         }

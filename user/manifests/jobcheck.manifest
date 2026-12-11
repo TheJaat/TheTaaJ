@@ -1,0 +1,4 @@
+# jobcheck: job control's kernel half (K45). It starts `forever` from the
+# disk through init, as debug does, and stops, continues and kills it.
+uses init
+uses files from files.look

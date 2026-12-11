@@ -525,8 +525,11 @@ fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) 
         }
     }
     let copies = &copies[..grants.len()];
-    // Every service init starts may write the kernel's log (K111).
-    taaj::spawn(launcher, name, copies, argument | abi::startup::LOG).inspect_err(|_| {
+    // Every service init starts may write the kernel's log (K111). And
+    // is a system process (K45): never stopped by job control - a
+    // SIGSTOP or SIGTSTP that reached a service (fs, the display, the
+    // shell's own session) would hang everyone who asks it.
+    taaj::spawn_system(launcher, name, copies, argument | abi::startup::LOG).inspect_err(|_| {
         // Not started: the copies are still ours.
         for &(copy, _) in copies {
             let _ = taaj::close(copy);
