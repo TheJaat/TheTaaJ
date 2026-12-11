@@ -34,17 +34,40 @@ impl NetError {
     }
 }
 
-/// Why a name has no address (`Net::resolve`, K31).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why a name has no address (`Net::resolve`, K31). In the order of how
+/// much each says: of two lookups' failures, the first in it is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Lookup {
     /// The name server says there is no such name (or it is not a name).
     NoSuchName,
-    /// The name has no IPv4 address.
+    /// The name has no address of the family asked for (or the address
+    /// no name).
     NoAddress,
     /// No answer came.
     NoAnswer,
     /// The server failed, or the network service could not be asked.
     Failed,
+}
+
+/// Which addresses a lookup wants (`Net::resolve_family`, dns6-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    V4,
+    V6,
+    Both,
+}
+
+/// All of `out` from `stream` by tick `deadline`: NoAnswer if it ends or
+/// the time runs out first.
+fn read_exactly(stream: &mut TcpStream, out: &mut [u8], deadline: u64) -> Result<(), Lookup> {
+    let mut got = 0;
+    while got < out.len() {
+        match stream.read_until(&mut out[got..], deadline) {
+            Ok(Some(0)) | Ok(None) | Err(_) => return Err(Lookup::NoAnswer),
+            Ok(Some(count)) => got += count,
+        }
+    }
+    Ok(())
 }
 
 /// A ping's answer.
@@ -61,7 +84,7 @@ pub struct Net {
     requests: Handle,
 }
 
-const REPLY_MAX: usize = 1 + max(max(max(Info::SIZE, FILTER_MAX), INFO6_MAX), net::HOSTS_ADDRESSES_MAX * 16);
+const REPLY_MAX: usize = 1 + max(max(max(Info::SIZE, FILTER_MAX), INFO6_MAX), max(net::HOSTS_ADDRESSES_MAX * 16, ::net::dns::NAME_MAX + 2));
 const INFO6_MAX: usize = 32 + net::INFO6_ADDRESSES_MAX * net::INFO6_ADDRESS;
 
 const fn max(a: usize, b: usize) -> usize {
@@ -88,6 +111,18 @@ impl HostsFile {
     /// What the file gives `name`, as it is now: empty if it does not
     /// name it, or there is no file (`localhost` is not added here).
     pub fn lookup(&mut self, name: &str) -> alloc::vec::Vec<Ip> {
+        self.text().map(|text| ::net::hosts::lookup(text, name)).unwrap_or_default()
+    }
+
+    /// The name the file gives `address`, as it is now (dns6-1): the
+    /// first name on the first line with it.
+    pub fn name_of(&mut self, address: Ip) -> Option<alloc::string::String> {
+        self.text().and_then(|text| ::net::hosts::name_of(text, address)).map(alloc::string::String::from)
+    }
+
+    /// The file's text as it is now: looked at (one STAT), and read again
+    /// if it changed. None if there is no file.
+    fn text(&mut self) -> Option<&str> {
         let now = self.files.as_ref().and_then(|files| files.stat_stamped(::net::hosts::PATH).ok());
         match now {
             Some((crate::files::Kind::File, size, stamp)) => {
@@ -101,7 +136,7 @@ impl HostsFile {
             // Gone, or never there: forgotten.
             _ => self.text = None,
         }
-        self.text.as_deref().map(|text| ::net::hosts::lookup(text, name)).unwrap_or_default()
+        self.text.as_deref()
     }
 }
 
@@ -116,11 +151,26 @@ fn hosts_here(name: &str) -> alloc::vec::Vec<Ip> {
     held.get_or_insert_with(|| HostsFile::new(crate::file_service())).lookup(name)
 }
 
+fn name_here(address: Ip) -> Option<alloc::string::String> {
+    let mut held = HOSTS.lock();
+    held.get_or_insert_with(|| HostsFile::new(crate::file_service())).name_of(address)
+}
+
 /// What this machine knows of `name` without asking a name server
 /// (`::net::hosts`, hosts-1): `/etc/hosts`'s addresses for it, in the
 /// file's order - asked of the network service if there is one
 /// (`Net::known`), else read here - or, if the file does not name it,
 /// both loopbacks for `localhost`. Empty: not known here.
+/// `address`'s name (dns6-1): `Net::name_of` with the network service
+/// if there is one; else `/etc/hosts`'s, read here, or `localhost` for a
+/// loopback address.
+pub fn address_name(address: Ip) -> Result<alloc::string::String, Lookup> {
+    match Net::find() {
+        Some(net) => net.name_of(address, None),
+        None => ::net::hosts::name_or_localhost(name_here(address), address).ok_or(Lookup::NoAddress),
+    }
+}
+
 pub fn hosts(name: &str) -> alloc::vec::Vec<Ip> {
     match Net::find() {
         Some(net) => net.known(name),
@@ -356,26 +406,122 @@ impl Net {
     /// itself; then what `known` knows (`/etc/hosts`, and `localhost`);
     /// and anything else is asked of a name server - `server` if given,
     /// else the one DHCP named (K30), else QEMU's (10.0.2.3) - over UDP,
-    /// twice at most, two seconds each.
+    /// twice at most, two seconds each, and over TCP if the answer is cut
+    /// short.
     pub fn resolve(&self, name: &str, server: Option<(Ipv4, u16)>) -> Result<alloc::vec::Vec<Ipv4>, Lookup> {
+        let found = self.resolve_family(name, server, Family::V4)?;
+        Ok(found.into_iter().filter_map(|ip| if let Ip::V4(v4) = ip { Some(v4) } else { None }).collect())
+    }
+
+    /// `name`'s addresses of the family asked for (dns6-1): as `resolve`,
+    /// with IPv6's too - an address written as one, `/etc/hosts`'s in the
+    /// file's order, or a name server's: A records for V4, AAAA for V6,
+    /// both for Both. Both's are in the order `prefers_ipv6` says (RFC
+    /// 6724's simplest rule: IPv6 first only if this machine has a route
+    /// for it); a name with addresses of one family only has those.
+    pub fn resolve_family(&self, name: &str, server: Option<(Ipv4, u16)>, family: Family) -> Result<alloc::vec::Vec<Ip>, Lookup> {
         use ::net::dns;
-        if let Some(address) = Ipv4::parse(name) {
-            return Ok(alloc::vec![address]);
+        let wanted = |ip: &Ip| match family {
+            Family::V4 => matches!(ip, Ip::V4(_)),
+            Family::V6 => matches!(ip, Ip::V6(_)),
+            Family::Both => true,
+        };
+        if let Some(address) = Ip::parse(name) {
+            return if wanted(&address) { Ok(alloc::vec![address]) } else { Err(Lookup::NoAddress) };
         }
         // The file first, as glibc's own order is (files, then dns). A
-        // name it gives IPv6 addresses alone is asked of DNS for IPv4's.
-        let known: alloc::vec::Vec<Ipv4> = self.known(name).into_iter().filter_map(|ip| if let Ip::V4(v4) = ip { Some(v4) } else { None }).collect();
+        // name it gives addresses of the other family alone is asked of
+        // DNS for this one's.
+        let known: alloc::vec::Vec<Ip> = self.known(name).into_iter().filter(wanted).collect();
         if !known.is_empty() {
             return Ok(known);
         }
-        let (to, port) = match server {
-            Some(server) => server,
-            None => {
-                let named = self.info().map_or(Ipv4::NONE, |info| Ipv4(info.dns));
-                (if named == Ipv4::NONE { Ipv4([10, 0, 2, 3]) } else { named }, dns::PORT)
-            }
+        let server = self.name_server(server);
+        let kinds: &[u16] = match family {
+            Family::V4 => &[dns::TYPE_A],
+            Family::V6 => &[dns::TYPE_AAAA],
+            Family::Both if self.prefers_ipv6() => &[dns::TYPE_AAAA, dns::TYPE_A],
+            Family::Both => &[dns::TYPE_A, dns::TYPE_AAAA],
         };
-        let socket = self.udp_bind(0).map_err(|_| Lookup::Failed)?;
+        let mut found = alloc::vec::Vec::new();
+        let mut why = None;
+        for &kind in kinds {
+            match self.ask(server, name, kind, |reply, id| dns::addresses(reply, id, name, kind)) {
+                Ok(addresses) => found.extend(addresses),
+                // No such name: the other type will not have it either.
+                Err(Lookup::NoSuchName) => return Err(Lookup::NoSuchName),
+                // Of two failures, the one that says most: no address
+                // over no answer over a failure.
+                Err(failure) => why = Some(why.map_or(failure, |before: Lookup| before.min(failure))),
+            }
+        }
+        if found.is_empty() {
+            return Err(why.unwrap_or(Lookup::NoAddress));
+        }
+        Ok(found)
+    }
+
+    /// `address`'s name (dns6-1): `/etc/hosts`'s, as the network service
+    /// reads it (the first name on the first line with the address);
+    /// `localhost` for a loopback address the file does not name; else a
+    /// name server's (PTR, in-addr.arpa or ip6.arpa), through the same
+    /// server `resolve` asks.
+    pub fn name_of(&self, address: Ip, server: Option<(Ipv4, u16)>) -> Result<alloc::string::String, Lookup> {
+        use ::net::dns;
+        if let Some(name) = ::net::hosts::name_or_localhost(self.name_known(address), address) {
+            return Ok(name);
+        }
+        let name = dns::reverse_name(address);
+        self.ask(self.name_server(server), &name, dns::TYPE_PTR, |reply, id| dns::pointer(reply, id, &name))
+    }
+
+    /// The name `/etc/hosts` gives `address`, as the network service
+    /// reads it - or this program, if the service does not answer
+    /// HOSTS_NAME.
+    fn name_known(&self, address: Ip) -> Option<alloc::string::String> {
+        let mut request = alloc::vec![net::HOSTS_NAME];
+        request.extend_from_slice(&address.to_ipv6().0);
+        let mut reply = [0u8; REPLY_MAX];
+        match self.call(&request, None, 0, &mut reply) {
+            Ok(0) => None,
+            Ok(length) => core::str::from_utf8(&reply[1..1 + length]).ok().map(alloc::string::String::from),
+            Err(_) => name_here(address),
+        }
+    }
+
+    /// Whether IPv6 addresses go first (RFC 6724's simplest rule, as
+    /// glibc's AI_ADDRCONFIG has it): only if this machine has an IPv6
+    /// address beyond its own wire (not link-local) that is ready, and a
+    /// router to send through.
+    pub fn prefers_ipv6(&self) -> bool {
+        let Ok(info) = self.info6() else { return false };
+        let routed = info.router != [0; 16];
+        let global = info.addresses[..info.count.min(net::INFO6_ADDRESSES_MAX)]
+            .iter()
+            .any(|(address, _, state)| *state == net::ADDRESS_PREFERRED && !Ipv6(*address).is_link_local() && !Ipv6(*address).is_loopback());
+        routed && global
+    }
+
+    /// The name server: `server` if given, else the one DHCP named (K30),
+    /// else QEMU's (10.0.2.3).
+    fn name_server(&self, server: Option<(Ipv4, u16)>) -> (Ipv4, u16) {
+        server.unwrap_or_else(|| {
+            let named = self.info().map_or(Ipv4::NONE, |info| Ipv4(info.dns));
+            (if named == Ipv4::NONE { Ipv4([10, 0, 2, 3]) } else { named }, ::net::dns::PORT)
+        })
+    }
+
+    /// One question - `name`, of type `kind` - asked of `server`, and its
+    /// answer read by `read` (given the reply and the question's id): over
+    /// UDP, twice at most, two seconds each; and once more over TCP if the
+    /// answer was cut short (TC).
+    fn ask<T>(&self, (to, port): (Ipv4, u16), name: &str, kind: u16, read: impl Fn(&[u8], u16) -> Result<T, ::net::dns::Failure>) -> Result<T, Lookup> {
+        use ::net::dns::{self, Failure};
+        let failed = |failure: Failure| match failure {
+            Failure::NoSuchName => Lookup::NoSuchName,
+            Failure::NoAddress => Lookup::NoAddress,
+            _ => Lookup::Failed,
+        };
         // Random (K29): an answer with the wrong id is not taken, so one
         // forged by someone who cannot see the question must guess it.
         let mut random = [0u8; 2];
@@ -383,24 +529,30 @@ impl Net {
             Ok(()) => u16::from_le_bytes(random),
             Err(_) => (crate::ticks() as u16) ^ (crate::process_id() as u16).rotate_left(8),
         };
-        let mut question = [0u8; dns::MESSAGE_MAX];
-        let length = dns::query(&mut question, id, name).ok_or(Lookup::NoSuchName)?;
+        // Room for TCP's two bytes of length before it.
+        let mut question = [0u8; 2 + dns::MESSAGE_MAX];
+        let length = dns::query_for(&mut question[2..], id, name, kind).ok_or(Lookup::NoSuchName)?;
+        question[..2].copy_from_slice(&(length as u16).to_be_bytes());
+        let socket = self.udp_bind(0).map_err(|_| Lookup::Failed)?;
         let mut data = [0u8; net::DATAGRAM_MAX];
-        for _ in 0..2 {
-            socket.send_to(to, port, &question[..length]).map_err(|_| Lookup::Failed)?;
+        let mut cut_short = false;
+        'tries: for _ in 0..2 {
+            socket.send_to(to, port, &question[2..2 + length]).map_err(|_| Lookup::Failed)?;
             let deadline = crate::ticks() + 2 * abi::TICKS_PER_SECOND;
             loop {
                 match socket.arrival_until(&mut data, deadline) {
                     // Nobody there has the port, or the server cannot be
                     // reached (K34): no use waiting for its answer.
                     Ok(Some(Arrival::Undelivered { to: there, port: their_port, .. })) if there == Ip::V4(to) && their_port == port => return Err(Lookup::NoAnswer),
-                    Ok(Some(Arrival::Datagram { from, port: from_port, length: count })) if from == Ip::V4(to) && from_port == port => match dns::answer(&data[..count], id, name) {
-                        Ok(addresses) => return Ok(addresses),
+                    Ok(Some(Arrival::Datagram { from, port: from_port, length: count })) if from == Ip::V4(to) && from_port == port => match read(&data[..count], id) {
+                        Ok(answer) => return Ok(answer),
                         // Not the answer to this question: another may come.
-                        Err(dns::Failure::Malformed) => {}
-                        Err(dns::Failure::NoSuchName) => return Err(Lookup::NoSuchName),
-                        Err(dns::Failure::NoAddress) => return Err(Lookup::NoAddress),
-                        Err(dns::Failure::Server) => return Err(Lookup::Failed),
+                        Err(Failure::Malformed) => {}
+                        Err(Failure::Truncated) => {
+                            cut_short = true;
+                            break 'tries;
+                        }
+                        Err(failure) => return Err(failed(failure)),
                     },
                     Ok(Some(_)) => {}
                     Ok(None) => break,
@@ -408,7 +560,24 @@ impl Net {
                 }
             }
         }
-        Err(Lookup::NoAnswer)
+        if !cut_short {
+            return Err(Lookup::NoAnswer);
+        }
+        drop(socket);
+        // Over TCP (RFC 1035 4.2.2, RFC 7766): the message after its
+        // length, both ways; at most TCP_MESSAGE_MAX of the answer read.
+        let mut stream = self.tcp_connect(to, port).map_err(|_| Lookup::NoAnswer)?;
+        stream.write(&question[..2 + length]).map_err(|_| Lookup::Failed)?;
+        let deadline = crate::ticks() + 4 * abi::TICKS_PER_SECOND;
+        let mut head = [0u8; 2];
+        read_exactly(&mut stream, &mut head, deadline)?;
+        let size = usize::from(u16::from_be_bytes(head));
+        if size > dns::TCP_MESSAGE_MAX {
+            return Err(Lookup::Failed);
+        }
+        let mut reply = alloc::vec![0u8; size];
+        read_exactly(&mut stream, &mut reply, deadline)?;
+        read(&reply, id).map_err(failed)
     }
 }
 

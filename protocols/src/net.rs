@@ -24,6 +24,7 @@ pub const OP_TCP_LISTEN6: u8 = 13;
 pub const OP_INFO6: u8 = 14;
 pub const OP_RESTART: u8 = 15;
 pub const OP_HOSTS: u8 = 16;
+pub const OP_HOSTS_NAME: u8 = 17;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -569,6 +570,40 @@ impl<'a> Hosts<'a> {
     }
 }
 
+/// The name /etc/hosts gives `address` (dns6-1), an IPv4 one as ::ffff:a.b.c.d: the first name on the first line with it. Answered HostsNamed (no name if none), or Status.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostsName {
+    pub address_first: u64,
+    pub address_last: u64,
+}
+
+impl HostsName {
+    pub const OP: u8 = 17;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u64(out, &mut at, self.address_first)?;
+        put_u64(out, &mut at, self.address_last)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let address_first = get_u64(message, &mut at)?;
+        let address_last = get_u64(message, &mut at)?;
+        (at == message.len()).then_some(HostsName { address_first, address_last })
+    }
+}
+
 /// What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
@@ -812,6 +847,33 @@ impl<'a> HostsFound<'a> {
         let status = get_u8(message, &mut at)?;
         let addresses = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(HostsFound { status, addresses })
+    }
+}
+
+/// HostsName's answer: the name, as text; empty if the file has none for the address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostsNamed<'a> {
+    pub status: u8,
+    pub name: &'a [u8],
+}
+
+impl<'a> HostsNamed<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_bytes(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let name = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(HostsNamed { status, name })
     }
 }
 
@@ -1330,6 +1392,7 @@ pub enum Request<'a> {
     Info6(Info6),
     Restart(Restart),
     Hosts(Hosts<'a>),
+    HostsName(HostsName),
 }
 
 impl<'a> Request<'a> {
@@ -1353,6 +1416,7 @@ impl<'a> Request<'a> {
             Info6::OP => Info6::decode(message).map(Request::Info6),
             Restart::OP => Restart::decode(message).map(Request::Restart),
             Hosts::OP => Hosts::decode(message).map(Request::Hosts),
+            HostsName::OP => HostsName::decode(message).map(Request::HostsName),
             _ => None,
         }
     }
@@ -1448,6 +1512,11 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Hosts::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Hosts(sent)));
+        let sent = HostsName { address_first: 0x1234_5678_9abc_def0, address_last: 0x1234_5678_9abc_def0 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(HostsName::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::HostsName(sent)));
+        assert_eq!(HostsName::decode(&out[..n + 1]), None);
         let sent = Status { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Status::decode(&out[..n]), Some(sent));
@@ -1470,6 +1539,9 @@ mod written_tests {
         let sent = HostsFound { status: 7, addresses: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(HostsFound::decode(&out[..n]), Some(sent));
+        let sent = HostsNamed { status: 7, name: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(HostsNamed::decode(&out[..n]), Some(sent));
         let sent = Datagram6 { address_first: 0x1234_5678_9abc_def0, address_last: 0x1234_5678_9abc_def0, port: 0x1234, data: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Datagram6::decode(&out[..n]), Some(sent));

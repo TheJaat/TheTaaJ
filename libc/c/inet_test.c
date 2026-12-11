@@ -42,6 +42,30 @@ int taaj_getnameinfo(const struct sockaddr *address, socklen_t length, char *hos
 
 static int checks, failures;
 
+#define TAAJ_EAI_AGAIN -3
+
+/* What libc's Rust side does on TheTaaJ (dns6-1: /etc/hosts, then a
+ * name server), made up here: 10.0.2.99 is taaj.test, ::1 localhost,
+ * 10.0.2.98's name server does not answer; nothing else has a name. */
+int __taaj_name_of(int family, const void *bytes, char *host, socklen_t host_size)
+{
+    static const unsigned char named[4] = { 10, 0, 2, 99 }, silent[4] = { 10, 0, 2, 98 };
+    static const unsigned char loopback6[16] = { [15] = 1 };
+    const char *name = NULL;
+    if (family == AF_INET && memcmp(bytes, named, 4) == 0)
+        name = "taaj.test";
+    else if (family == AF_INET && memcmp(bytes, silent, 4) == 0)
+        return TAAJ_EAI_AGAIN;
+    else if (family == AF_INET6 && memcmp(bytes, loopback6, 16) == 0)
+        name = "localhost";
+    if (name == NULL)
+        return TAAJ_EAI_NONAME;
+    if (strlen(name) + 1 > host_size)
+        return TAAJ_EAI_OVERFLOW;
+    memcpy(host, name, strlen(name) + 1);
+    return 0;
+}
+
 static void check(int passed, const char *what, const char *text)
 {
     checks++;
@@ -189,6 +213,34 @@ int main(void)
         check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, NULL, 0, NULL, 0, 0) == TAAJ_EAI_NONAME, "getnameinfo: nothing asked", "");
         in.sin_family = 99;
         check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, host, sizeof host, NULL, 0, 0) == TAAJ_EAI_FAMILY, "getnameinfo: a family not known", "");
+    }
+
+    /* getnameinfo with names (dns6-1): the name when there is one; the
+     * numbers when there is none, or NI_NUMERICHOST; with NI_NAMEREQD,
+     * no name is EAI_NONAME, and a name server that did not answer
+     * EAI_AGAIN; a name that does not fit is EAI_OVERFLOW. */
+    {
+        struct sockaddr_in in;
+        memset(&in, 0, sizeof in);
+        in.sin_family = AF_INET;
+        in.sin_port = htons(80);
+        char host[NI_MAXHOST], service[NI_MAXSERV], small[8];
+        inet_pton(AF_INET, "10.0.2.99", &in.sin_addr);
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, host, sizeof host, service, sizeof service, 0) == 0 && strcmp(host, "taaj.test") == 0 && strcmp(service, "80") == 0, "getnameinfo: a name", "10.0.2.99");
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, host, sizeof host, NULL, 0, NI_NAMEREQD) == 0 && strcmp(host, "taaj.test") == 0, "getnameinfo: a name required, and found", "10.0.2.99");
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, host, sizeof host, NULL, 0, NI_NUMERICHOST) == 0 && strcmp(host, "10.0.2.99") == 0, "getnameinfo: numbers asked for", "10.0.2.99");
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, small, sizeof small, NULL, 0, 0) == TAAJ_EAI_OVERFLOW, "getnameinfo: a name that does not fit", "10.0.2.99");
+        inet_pton(AF_INET, "10.0.2.98", &in.sin_addr);
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, host, sizeof host, NULL, 0, 0) == 0 && strcmp(host, "10.0.2.98") == 0, "getnameinfo: no answer, so the numbers", "10.0.2.98");
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, host, sizeof host, NULL, 0, NI_NAMEREQD) == TAAJ_EAI_AGAIN, "getnameinfo: no answer, a name required", "10.0.2.98");
+        inet_pton(AF_INET, "10.0.2.96", &in.sin_addr);
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, host, sizeof host, NULL, 0, 0) == 0 && strcmp(host, "10.0.2.96") == 0, "getnameinfo: no name, the numbers", "10.0.2.96");
+        check(taaj_getnameinfo((struct sockaddr *)&in, sizeof in, host, sizeof host, NULL, 0, NI_NAMEREQD) == TAAJ_EAI_NONAME, "getnameinfo: no name, a name required", "10.0.2.96");
+        struct sockaddr_in6 in6;
+        memset(&in6, 0, sizeof in6);
+        in6.sin6_family = AF_INET6;
+        inet_pton(AF_INET6, "::1", &in6.sin6_addr);
+        check(taaj_getnameinfo((struct sockaddr *)&in6, sizeof in6, host, sizeof host, NULL, 0, NI_NAMEREQD) == 0 && strcmp(host, "localhost") == 0, "getnameinfo: IPv6's name", "::1");
     }
 
     if (failures) {

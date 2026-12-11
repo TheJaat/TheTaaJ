@@ -94,6 +94,12 @@ request Hosts 16
     name: bytes
     handle answer
 
+# The name /etc/hosts gives `address` (dns6-1), an IPv4 one as ::ffff:a.b.c.d: the first name on the first line with it. Answered HostsNamed (no name if none), or Status.
+request HostsName 17
+    address_first: u64
+    address_last: u64
+    handle answer
+
 # What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
 reply Status
     status: u8
@@ -151,6 +157,11 @@ reply Described6
 reply HostsFound
     status: u8
     addresses: bytes
+
+# HostsName's answer: the name, as text; empty if the file has none for the address.
+reply HostsNamed
+    status: u8
+    name: bytes
 
 # On an IPv6 socket's channel, both ways: one datagram, as Datagram.
 reply Datagram6
