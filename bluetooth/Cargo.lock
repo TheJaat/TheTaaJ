@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "bluetooth"
 version = "0.1.0"
+dependencies = [
+ "hid",
+]
+
+[[package]]
+name = "hid"
+version = "0.1.0"

@@ -152,6 +152,35 @@ open(sys.argv[1] + "/sdp", "wb").write(steps)
 le = bytes([0, 4]) + acl(bytes([1, 3, 0, 0x2D, 16, 7, 7]), cid=6) + acl(signal(0x14, 1, bytes(10)), cid=5)
 open(sys.argv[1] + "/le", "wb").write(le)' "$2"
         ;;
+    bt_sdp)
+        # bt-sdp-1: a HID mouse's record as elements (chooser 0), as an
+        # answer (1), and as an answer in two pieces with a continuation
+        # state between them (2).
+        python3 -I -c '
+import struct, sys
+def el(kind, data, fixed=True):
+    sizes = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4}
+    if fixed and len(data) in sizes:
+        return bytes([kind << 3 | sizes[len(data)]]) + data
+    return bytes([kind << 3 | 5, len(data)]) + data
+seq = lambda *items: el(6, b"".join(items), False)
+u16 = lambda v: el(1, struct.pack(">H", v))
+u8 = lambda v: el(1, bytes([v]))
+uuid = lambda v: el(3, struct.pack(">H", v))
+text = lambda b: el(4, b, False)
+boolean = lambda b: bytes([5 << 3, b])
+mouse = bytes.fromhex("05010902a1010901a100050919012903150025019503750181029501750581010501093009311581257f750895028106c0c0")
+record = seq(u16(1), seq(uuid(0x1124)), u16(4), seq(seq(uuid(0x100), u16(0x11)), seq(uuid(0x11))),
+             u16(0xD), seq(seq(seq(uuid(0x100), u16(0x13)), seq(uuid(0x11)))), u16(0x100), text(b"Mouse"),
+             u16(0x202), u8(0x80), u16(0x206), seq(seq(u8(0x22), text(mouse))), u16(0x20E), boolean(1))
+answer = seq(record)
+open(sys.argv[1] + "/elements", "wb").write(bytes([0]) + answer)
+open(sys.argv[1] + "/record", "wb").write(bytes([1]) + answer)
+cut = 60
+first = bytes([1 | 1 << 6]) + answer[:cut] + bytes([0xC0])
+second = bytes([1]) + answer[cut:]
+open(sys.argv[1] + "/pieces", "wb").write(bytes([2, len(first)]) + first + bytes([len(second)]) + second)' "$2"
+        ;;
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;

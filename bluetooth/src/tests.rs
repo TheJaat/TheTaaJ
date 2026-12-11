@@ -1178,3 +1178,296 @@ mod policy_tests {
         assert!(codes.contains(&ev::PIN_CODE_REQUEST), "{codes:?}");
     }
 }
+
+/// SDP (bt-sdp-1): elements, PDUs, an answer in pieces, a HID record.
+mod sdp_tests {
+    use crate::sdp::{self, attribute, kind, Budget, Collector, Element, Error, HidRecord, Sequence, Uuid};
+    use std::vec;
+    use std::vec::Vec;
+
+    // Elements written as SDP writes them.
+    fn element(kind: u8, data: &[u8]) -> Vec<u8> {
+        let fixed = !matches!(kind, sdp::kind::TEXT | sdp::kind::SEQUENCE | sdp::kind::ALTERNATIVE | sdp::kind::URL);
+        let mut out = match data.len() {
+            n @ (1 | 2 | 4 | 8 | 16) if fixed => vec![kind << 3 | n.trailing_zeros() as u8],
+            n if n < 256 => vec![kind << 3 | 5, n as u8],
+            n => {
+                let mut v = vec![kind << 3 | 6];
+                v.extend_from_slice(&(n as u16).to_be_bytes());
+                v
+            }
+        };
+        out.extend_from_slice(data);
+        out
+    }
+    fn seq(items: &[Vec<u8>]) -> Vec<u8> {
+        element(kind::SEQUENCE, &items.concat())
+    }
+    fn u8e(v: u8) -> Vec<u8> {
+        element(kind::UINT, &[v])
+    }
+    fn u16e(v: u16) -> Vec<u8> {
+        element(kind::UINT, &v.to_be_bytes())
+    }
+    fn uuid16(v: u16) -> Vec<u8> {
+        element(kind::UUID, &v.to_be_bytes())
+    }
+    fn text(bytes: &[u8]) -> Vec<u8> {
+        element(kind::TEXT, bytes)
+    }
+    fn boolean(b: bool) -> Vec<u8> {
+        vec![kind::BOOL << 3, u8::from(b)]
+    }
+
+    const KEYBOARD: &[u8] = &[
+        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01,
+        0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06,
+        0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0,
+    ];
+    const MOUSE: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01,
+        0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06,
+        0xC0, 0xC0,
+    ];
+
+    /// A HID device's record, as a real one lays it out (a few
+    /// attributes this host does not read among them).
+    fn hid_record(descriptor: &[u8], subclass: u8) -> Vec<u8> {
+        seq(&[
+            u16e(0x0000),
+            element(kind::UINT, &0x0001_0000u32.to_be_bytes()),
+            u16e(attribute::SERVICE_CLASS_ID_LIST),
+            seq(&[uuid16(sdp::uuid::HUMAN_INTERFACE_DEVICE)]),
+            u16e(attribute::PROTOCOL_DESCRIPTOR_LIST),
+            seq(&[seq(&[uuid16(sdp::uuid::L2CAP), u16e(0x0011)]), seq(&[uuid16(sdp::uuid::HIDP)])]),
+            u16e(0x0006), // language base: not read, checked
+            seq(&[u16e(0x656E), u16e(0x006A), u16e(0x0100)]),
+            u16e(attribute::ADDITIONAL_PROTOCOL_DESCRIPTOR_LISTS),
+            seq(&[seq(&[seq(&[uuid16(sdp::uuid::L2CAP), u16e(0x0013)]), seq(&[uuid16(sdp::uuid::HIDP)])])]),
+            u16e(attribute::SERVICE_NAME),
+            text(b"Keyboard K1"),
+            u16e(attribute::HID_DEVICE_SUBCLASS),
+            u8e(subclass),
+            u16e(attribute::HID_VIRTUAL_CABLE),
+            boolean(true),
+            u16e(attribute::HID_RECONNECT_INITIATE),
+            boolean(true),
+            u16e(attribute::HID_DESCRIPTOR_LIST),
+            seq(&[seq(&[u8e(0x22), text(descriptor)])]),
+            u16e(attribute::HID_NORMALLY_CONNECTABLE),
+            boolean(false),
+            u16e(attribute::HID_BOOT_DEVICE),
+            boolean(true),
+        ])
+    }
+
+    fn answer(records: &[Vec<u8>]) -> Vec<u8> {
+        seq(records)
+    }
+
+    #[test]
+    fn elements_of_every_type_are_read() {
+        let mut bytes = Vec::new();
+        bytes.push(0); // nil
+        bytes.extend(u8e(7));
+        bytes.extend(element(kind::UINT, &0x0102_0304_0506_0708u64.to_be_bytes()));
+        bytes.extend([kind::INT << 3 | 1, 0xFF, 0xFE]);
+        bytes.extend([kind::UINT << 3 | 4]);
+        bytes.extend([9; 16]);
+        bytes.extend(uuid16(0x1124));
+        bytes.extend([kind::UUID << 3 | 2, 0x12, 0x34, 0x56, 0x78]);
+        bytes.extend(text(b"hi"));
+        bytes.extend(boolean(true));
+        bytes.extend([kind::URL << 3 | 5, 1, b'u']);
+        bytes.extend([kind::ALTERNATIVE << 3 | 5, 0]);
+        let mut all = Vec::new();
+        let mut top = Sequence::top(&bytes);
+        let budget = &mut Budget::default();
+        while let Some(e) = top.next(budget) {
+            all.push(e.unwrap());
+        }
+        assert_eq!(all[0], Element::Nil);
+        assert_eq!(all[1], Element::Uint(7));
+        assert_eq!(all[2], Element::Uint(0x0102_0304_0506_0708));
+        assert_eq!(all[3], Element::Int(-2));
+        assert_eq!(all[4], Element::Wide([9; 16]));
+        assert_eq!(all[5], Element::Uuid(Uuid::short(0x1124)));
+        assert!(matches!(all[5], Element::Uuid(u) if u.is(0x1124) && u.as_short() == Some(0x1124)));
+        assert_eq!(all[6], Element::Uuid(Uuid::short(0x1234_5678)));
+        assert_eq!(all[7], Element::Text(b"hi"));
+        assert_eq!(all[8], Element::Bool(true));
+        assert_eq!(all[9], Element::Url(b"u"));
+        assert!(matches!(all[10], Element::Alternative(s) if s.is_empty()));
+        // Long lengths: a 16-bit and a 32-bit one.
+        let mut long = vec![kind::TEXT << 3 | 6, 0x01, 0x00];
+        long.extend([b'a'; 256]);
+        assert!(matches!(sdp::read(&long, 0), Ok((Element::Text(t), rest)) if t.len() == 256 && rest.is_empty()));
+        let mut long = vec![kind::TEXT << 3 | 7, 0, 0, 0, 3];
+        long.extend(b"abc");
+        assert!(matches!(sdp::read(&long, 0), Ok((Element::Text(b"abc"), _))));
+    }
+
+    #[test]
+    fn elements_that_break_the_rules_are_refused() {
+        for bad in [
+            vec![kind::NIL << 3 | 1, 0, 0],       // nil with a size
+            vec![kind::BOOL << 3 | 1, 0, 0],      // a two-byte bool
+            vec![kind::UUID << 3 | 3, 0, 0, 0, 0, 0, 0, 0, 0], // an 8-byte UUID
+            vec![kind::TEXT << 3, b'a'],          // text of a fixed size
+            vec![kind::SEQUENCE << 3 | 2, 0, 0, 0, 0], // a sequence of a fixed size
+            vec![9 << 3 | 5, 0],                  // a type not known
+            vec![kind::UINT << 3 | 5, 1, 1],      // an integer with a length byte
+        ] {
+            assert_eq!(sdp::read(&bad, 0).map(|_| ()), Err(Error::Malformed), "{bad:?}");
+        }
+        for short in [vec![], vec![kind::UINT << 3 | 1, 0], vec![kind::TEXT << 3 | 5, 3, b'a'], vec![kind::TEXT << 3 | 6, 0], vec![kind::TEXT << 3 | 7, 0xFF, 0xFF, 0xFF, 0xFF]] {
+            assert_eq!(sdp::read(&short, 0).map(|_| ()), Err(Error::Short), "{short:?}");
+        }
+    }
+
+    #[test]
+    fn nesting_and_walks_are_bounded() {
+        let nested = |depth: usize| (0..depth).fold(u8e(1), |inner, _| seq(&[inner]));
+        assert_eq!(Sequence::top(&nested(8)).check(&mut Budget::default()), Ok(9));
+        assert_eq!(Sequence::top(&nested(9)).check(&mut Budget::default()), Err(Error::TooDeep));
+        // 2000 elements in one walk: past ELEMENTS_MAX.
+        let many: Vec<u8> = (0..2000).flat_map(|_| u8e(0)).collect();
+        assert_eq!(Sequence::top(&many).check(&mut Budget::default()), Err(Error::TooMany));
+        assert_eq!(Sequence::top(&many[..2 * sdp::ELEMENTS_MAX]).check(&mut Budget::default()), Ok(sdp::ELEMENTS_MAX));
+    }
+
+    #[test]
+    fn a_search_is_asked_as_the_specification_writes_it() {
+        let mut out = [0u8; sdp::REQUEST_MAX];
+        let n = sdp::search_attributes(0x0102, 0x1124, 0xFFFF, 0x0000, 0xFFFF, &[], &mut out);
+        assert_eq!(
+            out[..n],
+            [0x06, 0x01, 0x02, 0x00, 0x0F, 0x35, 0x03, 0x19, 0x11, 0x24, 0xFF, 0xFF, 0x35, 0x05, 0x0A, 0x00, 0x00, 0xFF, 0xFF, 0x00]
+        );
+        let n = sdp::search_attributes(0x0103, 0x1124, 0xFFFF, 0, 0xFFFF, &[0xAA, 0xBB], &mut out);
+        assert_eq!(out[n - 3..n], [2, 0xAA, 0xBB]);
+        assert_eq!(usize::from(u16::from_be_bytes([out[3], out[4]])), n - 5);
+    }
+
+    fn response(transaction: u16, lists: &[u8], state: &[u8]) -> Vec<u8> {
+        let mut p = (lists.len() as u16).to_be_bytes().to_vec();
+        p.extend_from_slice(lists);
+        p.push(state.len() as u8);
+        p.extend_from_slice(state);
+        let mut out = vec![sdp::pdu::SERVICE_SEARCH_ATTRIBUTE_RESPONSE];
+        out.extend(transaction.to_be_bytes());
+        out.extend((p.len() as u16).to_be_bytes());
+        out.extend(p);
+        out
+    }
+
+    #[test]
+    fn answers_are_read_strictly() {
+        let good = response(7, &[1, 2, 3], &[]);
+        assert_eq!(sdp::piece(&good, 7), Ok(sdp::Piece { lists: &[1, 2, 3], continuation: &[] }));
+        assert_eq!(sdp::piece(&good, 8), Err(Error::Unexpected), "another transaction's");
+        assert_eq!(sdp::piece(&good[..good.len() - 1], 7), Err(Error::Short));
+        let mut longer = good.clone();
+        longer.push(0);
+        assert_eq!(sdp::piece(&longer, 7), Err(Error::Short), "the header's length is not the PDU's");
+        let mut other = good.clone();
+        other[0] = 0x05;
+        assert_eq!(sdp::piece(&other, 7), Err(Error::Unexpected));
+        assert_eq!(sdp::piece(&response(7, &[1], &[0; 17]), 7), Err(Error::TooLong), "a continuation state of 17 bytes");
+        // The byte count past the parameters.
+        let mut lying = response(7, &[1, 2, 3], &[]);
+        lying[6] = 9;
+        assert_eq!(sdp::piece(&lying, 7), Err(Error::Short));
+        // The server's error.
+        let error = [sdp::pdu::ERROR_RESPONSE, 0, 7, 0, 2, 0, 3];
+        assert_eq!(sdp::piece(&error, 7), Err(Error::Server(3)));
+    }
+
+    #[test]
+    fn an_answer_in_pieces_is_joined_and_its_state_only_echoed() {
+        let whole = answer(&[hid_record(KEYBOARD, 0x40)]);
+        let cuts = [0, 40, 100, whole.len()];
+        let mut collector = Collector::default();
+        let mut out = [0u8; sdp::REQUEST_MAX];
+        for (n, w) in cuts.windows(2).enumerate() {
+            let length = collector.request(n as u16, sdp::uuid::HUMAN_INTERFACE_DEVICE, &mut out).unwrap().unwrap();
+            // The state sent back is the last piece's, byte for byte.
+            let expected: &[u8] = if n == 0 { &[] } else { &[0xC0, n as u8 - 1, 0x55] };
+            assert_eq!(&out[length - 1 - expected.len()..length], [&[expected.len() as u8][..], expected].concat());
+            let last = w[1] == whole.len();
+            let state: &[u8] = if last { &[] } else { &[0xC0, n as u8, 0x55] };
+            assert_eq!(collector.take(&response(n as u16, &whole[w[0]..w[1]], state), n as u16), Ok(last));
+        }
+        assert_eq!(collector.request(9, 0x1124, &mut out), Ok(None), "whole: nothing more asked");
+        assert_eq!(collector.rounds(), 3);
+        let record = HidRecord::find(collector.lists().unwrap()).unwrap().unwrap();
+        assert_eq!((record.control, record.interrupt), (Some(0x11), Some(0x13)));
+        assert_eq!(record.descriptor, Some(KEYBOARD));
+        assert_eq!(record.name, Some(&b"Keyboard K1"[..]));
+        assert!(record.boot_device && record.reconnect_initiate && record.virtual_cable && !record.normally_connectable);
+        assert!(record.offers_keyboard());
+        // An answer to a request not sent.
+        assert_eq!(collector.take(&response(9, &[], &[]), 9), Err(Error::Unexpected));
+    }
+
+    #[test]
+    fn a_server_cannot_keep_this_host_asking_or_keeping() {
+        // Always "there is more".
+        let mut collector = Collector::default();
+        let mut out = [0u8; sdp::REQUEST_MAX];
+        for n in 0..sdp::ROUNDS_MAX as u16 {
+            collector.request(n, 0x1124, &mut out).unwrap().unwrap();
+            assert_eq!(collector.take(&response(n, &[0], &[1]), n), Ok(false));
+        }
+        assert_eq!(collector.request(99, 0x1124, &mut out), Err(Error::TooManyRounds));
+        // More than COLLECTED_MAX bytes in all.
+        let mut collector = Collector::default();
+        let big = vec![0u8; 3000];
+        let mut result = Ok(false);
+        for n in 0..4u16 {
+            collector.request(n, 0x1124, &mut out).unwrap();
+            result = collector.take(&response(n, &big, &[1]), n);
+            if result.is_err() {
+                break;
+            }
+        }
+        assert_eq!(result, Err(Error::TooLong));
+        assert_eq!(collector.lists(), None);
+    }
+
+    #[test]
+    fn a_hid_record_is_read_and_its_descriptor_judged() {
+        // A mouse: no keyboard.
+        let mouse = answer(&[hid_record(MOUSE, 0x80)]);
+        let record = HidRecord::find(&mouse).unwrap().unwrap();
+        assert!(matches!(record.report(), Some(Ok(_))));
+        assert!(!record.offers_keyboard());
+        // A "mouse" whose subclass says keyboard, or whose descriptor
+        // cannot be read: counted as a keyboard.
+        assert!(HidRecord::find(&answer(&[hid_record(MOUSE, 0xC0)])).unwrap().unwrap().offers_keyboard());
+        assert!(HidRecord::find(&answer(&[hid_record(&[0xA1, 0x01], 0x80)])).unwrap().unwrap().offers_keyboard());
+        // A descriptor longer than the HID parser takes.
+        let huge = vec![0u8; hid::report::DESCRIPTOR_MAX + 1];
+        assert_eq!(HidRecord::find(&answer(&[hid_record(&huge, 0x80)])), Err(Error::TooLong));
+        // A record that is not HID's, before one that is: the HID one.
+        let other = seq(&[u16e(attribute::SERVICE_CLASS_ID_LIST), seq(&[uuid16(0x1101)])]);
+        assert_eq!(HidRecord::find(&answer(&[other.clone()])), Ok(None));
+        assert_eq!(HidRecord::find(&answer(&[other, hid_record(MOUSE, 0x80)])).unwrap().unwrap().descriptor, Some(MOUSE));
+        // Wrong shapes: refused, not skipped.
+        for bad in [
+            seq(&[u16e(attribute::HID_BOOT_DEVICE), u8e(1)]),
+            seq(&[u16e(attribute::PROTOCOL_DESCRIPTOR_LIST), u8e(1)]),
+            seq(&[u16e(attribute::HID_DESCRIPTOR_LIST), seq(&[seq(&[u8e(0x22)])])]),
+            seq(&[u16e(attribute::HID_DESCRIPTOR_LIST), seq(&[seq(&[u8e(0x22), text(MOUSE), u8e(0)])])]),
+            seq(&[u16e(attribute::SERVICE_NAME), u8e(1)]),
+            seq(&[u16e(attribute::HID_BOOT_DEVICE)]),
+            seq(&[text(b"not an id"), boolean(true)]),
+            seq(&[u16e(0x0009), seq(&[vec![0x48, 0]])]), // malformed inside one not read
+        ] {
+            assert!(HidRecord::find(&answer(&[bad.clone()])).is_err(), "{bad:?}");
+        }
+        assert_eq!(HidRecord::find(&[]), Ok(None));
+        assert_eq!(HidRecord::find(&u8e(1)), Err(Error::Malformed), "not a sequence of records");
+        assert_eq!(HidRecord::find(&[answer(&[]), u8e(1)].concat()), Err(Error::Malformed), "something after the answer");
+    }
+}
