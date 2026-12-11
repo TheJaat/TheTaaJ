@@ -148,10 +148,43 @@ pub fn short_text(short: &[u8; 11], flags: u8) -> String {
     text
 }
 
-/// Whether two names are the same name on FAT: equal but for the case
-/// of ASCII letters.
+/// A UTF-16 unit's capital, as Windows compares FAT's long names:
+/// NTFS's default up-case table (`upcase.rs`), one unit to one - "ä" is
+/// "Ä", "ß" stays "ß" (it has no capital of one unit).
+pub fn upper(unit: u16) -> u16 {
+    let runs = &crate::upcase::RUNS;
+    // The last run starting at or before the unit: runs do not overlap.
+    let at = runs.partition_point(|&(first, _, _, _)| first <= unit);
+    if at == 0 {
+        return unit;
+    }
+    let (first, count, delta, step) = runs[at - 1];
+    let n = unit - first;
+    if n % u16::from(step) != 0 || n / u16::from(step) >= count {
+        return unit;
+    }
+    (i32::from(unit) + delta) as u16
+}
+
+/// A name in capitals, as FAT compares it: the key two names that are
+/// one name on FAT share.
+pub fn fold(name: &str) -> String {
+    let units: Vec<u16> = name.encode_utf16().map(upper).collect();
+    from_utf16(&units)
+}
+
+/// Whether two names are the same name on FAT: equal unit for unit in
+/// capitals, by `upper` (fat-case-1; before, ASCII letters only, so that
+/// "Ä.TXT" and "ä.txt" could both be made, which Windows reads as one).
 pub fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| x.eq_ignore_ascii_case(&y))
+    let (mut a, mut b) = (a.encode_utf16(), b.encode_utf16());
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if upper(x) == upper(y) => {}
+            _ => return false,
+        }
+    }
 }
 
 /// The UTF-16 of a long name.
@@ -168,6 +201,50 @@ pub fn from_utf16(units: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn up(c: char) -> char {
+        char::from_u32(u32::from(upper(c as u16))).unwrap()
+    }
+
+    #[test]
+    fn capitals_as_windows_compares_fat_names() {
+        // ASCII, Latin-1, past it; Greek; Cyrillic.
+        for (small, capital) in [('a', 'A'), ('z', 'Z'), ('ä', 'Ä'), ('é', 'É'), ('ø', 'Ø'), ('ÿ', 'Ÿ'), ('ā', 'Ā'), ('ł', 'Ł'), ('α', 'Α'), ('ω', 'Ω'), ('ά', 'Ά'), ('а', 'А'), ('я', 'Я'), ('ё', 'Ё'), ('ж', 'Ж')] {
+            assert_eq!(up(small), capital, "{small}");
+            assert_eq!(up(capital), capital, "{capital} stays");
+        }
+        // No capital of one unit: itself.
+        for c in ['ß', '1', '.', ' ', '_', 'ς', '中', 'ﬁ'] {
+            assert_eq!(up(c), c, "{c}");
+        }
+        assert_eq!(upper(0xFFFF), 0xFFFF);
+        assert_eq!(upper(0), 0);
+        assert!(same("Ä.TXT", "ä.txt"));
+        assert!(same("Привет", "ПРИВЕТ"));
+        assert!(same("Ωμέγα", "ΩΜΈΓΑ"));
+        assert!(!same("straße", "STRASSE"), "ß is not SS: one unit to one");
+        assert!(same("straße", "STRAßE"));
+        assert!(!same("ä", "a"));
+        assert!(!same("ab", "a"));
+        assert_eq!(fold("Mixed Ä.txt"), "MIXED Ä.TXT");
+        // A pair (an emoji) is two units, each its own capital.
+        assert!(same("😀a", "😀A"));
+    }
+
+    #[test]
+    fn the_table_is_ordered_and_its_runs_apart() {
+        let runs = &crate::upcase::RUNS;
+        for pair in runs.windows(2) {
+            let (first, count, _, step) = pair[0];
+            let last = u32::from(first) + (u32::from(count) - 1) * u32::from(step);
+            assert!(last < u32::from(pair[1].0), "{pair:?}");
+        }
+        // Every capital is a unit; nothing maps to a surrogate.
+        for unit in 0..=u16::MAX {
+            let capital = upper(unit);
+            assert!(!(0xD800..0xE000).contains(&capital) || capital == unit, "{unit:#x}");
+        }
+    }
 
     #[test]
     fn exact_short_names_need_no_long_name() {
@@ -213,7 +290,8 @@ mod tests {
         assert!(valid_long(&"x".repeat(255)));
         assert_eq!(from_utf16(&utf16("ünïcødé 🙂")), "ünïcødé 🙂");
         assert!(same("Read Me.TXT", "read me.txt"));
-        assert!(!same("Ä", "ä"));
+        // One name to Windows, so one to this too (fat-case-1).
+        assert!(same("Ä", "ä"));
         assert_eq!(short_text(b"README  TXT", 0), "README.TXT");
         assert_eq!(short_text(b"README  TXT", 0x18), "readme.txt");
         assert_eq!(short_text(b"NOEXT      ", 0), "NOEXT");

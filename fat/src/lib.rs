@@ -29,6 +29,7 @@ pub mod boot;
 pub mod device;
 pub mod exfat;
 pub mod name;
+mod upcase;
 pub mod volume;
 
 pub use boot::{format, Kind};
