@@ -468,3 +468,18 @@ fn saving_adds_the_lines_typed_here_to_what_the_file_has_now() {
     assert_eq!(kept.lines().last(), Some("pwd"));
     assert_eq!(kept.lines().next(), Some("1"), "the oldest went");
 }
+
+/// Ctrl+Z at the shell's own prompt (K45's first part; the coordinator's
+/// condition (a)): the terminal sends it alone, as Ctrl+C, and the
+/// editor takes it as nothing - no character, no change to the line,
+/// nothing shown. No signal is sent from the prompt: there is no
+/// foreground job there (`jobs::signal_targets(None)`).
+#[test]
+fn ctrl_z_at_the_prompt_changes_nothing() {
+    let mut editor = Editor::new();
+    editor.begin(PROMPT, 80);
+    let mut out = Vec::new();
+    assert_eq!(editor.feed(b"ls\x1a", &mut out), (Step::Going, 3));
+    assert_eq!(out, b"ls");
+    assert_eq!(editor.feed(b"\x1a\n", &mut out).0, Step::Line("ls".to_string()));
+}

@@ -33,7 +33,7 @@ To stop it from inside: `poweroff` (or `reboot`). The services are stopped first
 | `ls`, `cat notes`, `wc notes` | Run a program from the disk, with its arguments |
 | `cat notes > copy`, `>> log`, `< input` | Output into a file, added to one; input from one |
 | `cat long \| wc` | What the first prints is what the second reads |
-| `primes &` | Run in the background; `jobs` lists those, `kill 1` ends job 1, `wait` waits for them all |
+| `primes &` | Run in the background; `jobs` lists those (`+` the current job, `-` the previous), `fg` brings the current one back to the foreground (`fg %2`, `fg %primes`), `kill 1` or `kill %1` ends job 1, `wait` waits for them all. A job is named `N`, `%N`, `%%`, `%-`, `%NAME` (its line starts so) or `%?TEXT`. **Ctrl+Z stops nothing yet**: it sends the foreground job SIGTSTP, which nothing acts on until stopping a program is built (K45's kernel half) - the job goes on, the shell says so, and Ctrl+C ends it; `bg` has nothing to continue |
 | `time cat long` | Run it, and say how long it took |
 | `cd docs`, `cd ..`, `cd`, `pwd` | Move around the directories; `cd` alone goes to the root |
 | `source script` | Run a file's lines as commands; stop at the first that fails |

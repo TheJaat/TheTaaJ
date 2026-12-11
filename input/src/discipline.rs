@@ -71,6 +71,9 @@ pub use abi::stream::LITERAL;
 
 const CTRL_C: u8 = 0x03;
 const CTRL_D: u8 = 0x04;
+/// Ctrl+Z (K45): under SIGNALS sent alone, as Ctrl+C - the shell turns
+/// it into SIGTSTP for the job in the foreground (ISIG's VSUSP).
+const CTRL_Z: u8 = 0x1A;
 const CTRL_U: u8 = 0x15;
 const BACKSPACE: u8 = 0x08;
 const DELETE: u8 = 0x7F;
@@ -176,15 +179,16 @@ impl Discipline {
     /// a control code, or an escape sequence. `echo` is given what to
     /// show, `send` what goes to the reader.
     pub fn key(&mut self, key: &[u8], echo: &mut impl FnMut(&[u8]), send: &mut impl FnMut(&[u8])) {
-        if self.mode & SIGNALS != 0 && key == [CTRL_C] {
+        if self.mode & SIGNALS != 0 && (key == [CTRL_C] || key == [CTRL_Z]) {
             // At once, waited for or not; what was typed before it was
-            // for what it stops.
+            // for what it stops. Ctrl+Z the same (K45): POSIX's VSUSP
+            // drops the line as VINTR does.
             self.kept_length = 0;
             self.length = 0;
             if self.mode & ECHO != 0 {
-                echo(b"^C\n");
+                echo(if key == [CTRL_C] { b"^C\n" } else { b"^Z\n" });
             }
-            send(&[CTRL_C]);
+            send(key);
             return;
         }
         if !self.waited {
@@ -561,6 +565,22 @@ mod tests {
         discipline.set_mode(ECHO, &mut |_: &[u8]| {});
         let (shown, _) = run(&mut discipline, &[b"a", b"\x08", b"\x1b[A", b"\n"]);
         assert_eq!(shown, b"a\n");
+    }
+
+    /// K45: Ctrl+Z is a signal key as Ctrl+C is - sent alone, the line
+    /// typed so far dropped, "^Z" shown - and only under SIGNALS.
+    #[test]
+    fn ctrl_z_is_a_signal_key_under_signals_only() {
+        let mut discipline = Discipline::new();
+        let (shown, sent) = run(&mut discipline, &[b"a", b"b", b"\x1a"]);
+        assert_eq!(shown, b"ab^Z\n");
+        assert_eq!(sent, vec![b"\x1a".to_vec()]);
+        assert!(discipline.line().is_empty());
+        // Without SIGNALS it is a key like any other.
+        discipline.set_mode(0, &mut |_: &[u8]| {});
+        let (shown, sent) = run(&mut discipline, &[b"\x1a"]);
+        assert!(shown.is_empty());
+        assert_eq!(sent, vec![b"\x1a".to_vec()]);
     }
 
     #[test]

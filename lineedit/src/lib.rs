@@ -55,6 +55,8 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub mod jobs;
+
 /// The longest line, in bytes - the shell's LINE_MAX, as the line
 /// discipline's: keys past it are not taken.
 pub const LINE_MAX: usize = 256;
