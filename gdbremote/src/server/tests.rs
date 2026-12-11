@@ -31,6 +31,9 @@ struct Pretend {
     hardware: Option<[(u64, Hardware, u64); 4]>,
     /// One store the program makes: at this pc, to this address.
     store: Option<(u64, u64)>,
+    /// The CPU's step fails; the CPU refuses every slot.
+    step_fails: bool,
+    hardware_refuses: bool,
 }
 
 impl Pretend {
@@ -60,6 +63,8 @@ impl Pretend {
             stepping: false,
             hardware: None,
             store: None,
+            step_fails: false,
+            hardware_refuses: false,
         }
     }
 
@@ -179,6 +184,9 @@ impl Debugee for Pretend {
         known
     }
     fn step(&mut self) -> Stepping {
+        if self.step_fails {
+            return Stepping::Failed;
+        }
         if !self.can_step {
             return Stepping::Unsupported;
         }
@@ -191,7 +199,7 @@ impl Debugee for Pretend {
     }
     fn set_hardware(&mut self, slot: u64, address: u64, kind: Hardware, length: u64) -> bool {
         match (&mut self.hardware, usize::try_from(slot)) {
-            (Some(slots), Ok(slot)) if slot < 4 => {
+            (Some(slots), Ok(slot)) if slot < 4 && !self.hardware_refuses => {
                 slots[slot] = (address, kind, length);
                 true
             }
@@ -207,6 +215,70 @@ struct Wire {
     output: Vec<u8>,
     /// Closed when the input runs out.
     close: bool,
+}
+
+/// A connection that takes nothing sent after `sends` sends.
+struct Deaf {
+    input: VecDeque<Vec<u8>>,
+    sends: usize,
+}
+
+impl Link for Deaf {
+    fn receive(&mut self, buffer: &mut [u8]) -> Result<usize, Closed> {
+        match self.input.pop_front() {
+            Some(bytes) => {
+                buffer[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            None => Ok(0),
+        }
+    }
+    fn send(&mut self, _bytes: &[u8]) -> Result<(), Closed> {
+        if self.sends == 0 {
+            return Err(Closed);
+        }
+        self.sends -= 1;
+        Ok(())
+    }
+}
+
+/// A program with none of the optional calls: every default of the trait.
+struct Bare(Pretend);
+
+impl Debugee for Bare {
+    fn arch(&self) -> Arch {
+        self.0.arch()
+    }
+    fn pid(&self) -> u64 {
+        self.0.pid()
+    }
+    fn path(&self) -> &str {
+        self.0.path()
+    }
+    fn registers(&mut self) -> Option<Registers> {
+        self.0.registers()
+    }
+    fn set_registers(&mut self, registers: &Registers) -> bool {
+        self.0.set_registers(registers)
+    }
+    fn read(&mut self, address: u64, out: &mut [u8]) -> bool {
+        self.0.read(address, out)
+    }
+    fn write(&mut self, address: u64, data: &[u8]) -> bool {
+        self.0.write(address, data)
+    }
+    fn resume(&mut self) -> bool {
+        self.0.resume()
+    }
+    fn interrupt(&mut self) -> bool {
+        self.0.interrupt()
+    }
+    fn wait(&mut self) -> Option<Stopped> {
+        self.0.wait()
+    }
+    fn kill(&mut self) {
+        self.0.kill()
+    }
 }
 
 impl Link for Wire {
@@ -696,4 +768,68 @@ fn hardware_breakpoints_and_watchpoints() {
     let mut server = Server::new(Pretend::new(Arch::X86_64));
     assert_eq!(answer(&mut server, "Z1,400010,1"), "");
     assert_eq!(answer(&mut server, "Z2,7010,4"), "");
+}
+
+#[test]
+fn what_a_program_without_the_new_calls_gets() {
+    let mut server = Server::new(Bare(Pretend::new(Arch::X86_64)));
+    let mut answer = |packet: &str| match server.handle(packet.as_bytes()) {
+        Reply::Packet(reply) => String::from_utf8(reply).unwrap(),
+        Reply::Resumed => String::from("resumed"),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(answer("qfThreadInfo"), "m1");
+    assert_eq!(answer("Hg2"), "OK", "no ids: any thread is the one");
+    assert_eq!(answer("Z1,400010,1"), "", "no slots");
+    assert_eq!(answer("s"), "resumed", "stepped in software");
+    assert_eq!(server.debugee.0.code[1], 0xcc);
+    assert!(!Bare(Pretend::new(Arch::X86_64)).set_hardware(0, 1, Hardware::Write, 4));
+}
+
+#[test]
+fn steps_slots_and_threads_that_fail() {
+    // The CPU's step fails: an error, nothing changed.
+    let mut pretend = Pretend::new(Arch::X86_64);
+    pretend.step_fails = true;
+    let mut server = Server::new(pretend);
+    assert_eq!(answer(&mut server, "s"), "E01");
+    assert_eq!(server.debugee.resumed, 0);
+    // A slot the CPU will not take; a stop on a slot that is not ours.
+    let mut pretend = Pretend::new(Arch::X86_64);
+    pretend.hardware = Some([(0, Hardware::Execute, 0); 4]);
+    pretend.hardware_refuses = true;
+    let mut server = Server::new(pretend);
+    assert_eq!(answer(&mut server, "Z2,7010,4"), "E01");
+    assert!(server.hardware.is_empty());
+    assert_eq!(String::from_utf8(server.stopped(Stopped::At { thread: None, why: Why::Hardware { slot: 3, address: 9 } })).unwrap(), "T05thread:1;");
+    // A step whose next instruction already has gdb's breakpoint: shared,
+    // and gdb's is still there after the step.
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(answer(&mut server, "Z0,400001,1"), "OK");
+    assert_eq!(server.handle(b"s"), Reply::Resumed);
+    assert_eq!(run_to_stop(&mut server), "T05thread:1;");
+    assert_eq!(server.debugee.code[1], 0xcc, "gdb's breakpoint stays");
+    assert_eq!(answer(&mut server, "Z0,400001,1"), "OK", "set again: the same one");
+    // Thread ids that are not.
+    let mut pretend = Pretend::new(Arch::X86_64);
+    pretend.threads = alloc::vec![1];
+    let mut server = Server::new(pretend);
+    assert_eq!(answer(&mut server, "vCont;s:zz"), "E01");
+    assert_eq!(answer(&mut server, "Tzz"), "E01");
+    assert_eq!(server.handle(b"vCont;s:-1"), Reply::Resumed, "any thread: the current one");
+}
+
+#[test]
+fn a_connection_that_takes_nothing_ends_the_session() {
+    // The ack cannot be sent; the reply cannot; the stop reply cannot.
+    for (input, sends) in [(alloc::vec![b"$?#3f".to_vec()], 0), (alloc::vec![b"$?#3f".to_vec()], 1), (alloc::vec![b"$c#63".to_vec()], 1)] {
+        let mut server = Server::new(Pretend::new(Arch::X86_64));
+        server.debugee.exit = 0;
+        server.debugee.code[0x80] = 0xcc;
+        assert_eq!(server.serve(&mut Deaf { input: input.into(), sends }), Outcome::Closed);
+        assert!(server.debugee.killed);
+    }
+    // A bad packet's "-" cannot be sent.
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    assert_eq!(server.serve(&mut Deaf { input: alloc::vec![b"$?#00".to_vec()].into(), sends: 0 }), Outcome::Closed);
 }
