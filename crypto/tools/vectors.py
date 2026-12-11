@@ -19,6 +19,10 @@ rsa_signature_2048_sha256_test and rsa_pss_2048_sha256_mgf1_32_test).
 
 `vectors.py --signing` makes only host-ecdsa-sign.txt (it needs no files).
 
+`vectors.py --ecdh DIR` makes only the ECDH files, from NIST's
+KAS_ECC_CDH_PrimitiveTest.txt and Wycheproof's
+ecdh_secp256r1_ecpoint_test.json in DIR.
+
 Run it again only to change the vectors; the tests read the files.
 """
 
@@ -312,6 +316,46 @@ def signing():
     write("host-ecdsa-sign.txt", lines)
 
 
+def ecdh(directory):
+    """ECDH on P-256 (p256-ecdh-1): NIST CAVS's KAS ECC CDH primitive cases
+    for P-256 (KAS_ECC_CDH_PrimitiveTest.txt, from ecccdhtestvectors.zip)
+    and Wycheproof's ecdh_secp256r1_ecpoint_test.json - the cases whose
+    public key is an uncompressed point (04 x y), which is what
+    p256::ecdh takes, and as "none" the others Wycheproof calls invalid,
+    which a caller with 64 bytes cannot even give."""
+    lines = []
+    section = False
+    case = {}
+    with open(os.path.join(directory, "KAS_ECC_CDH_PrimitiveTest.txt")) as f:
+        for raw in f:
+            line = raw.strip()
+            if line.startswith("["):
+                section = line == "[P-256]"
+                continue
+            if not section or " = " not in line:
+                continue
+            name, value = line.split(" = ")
+            case[name] = value
+            if name == "ZIUT":
+                lines.append(f"{case['dIUT']} {case['QCAVSx']}{case['QCAVSy']} {case['ZIUT']}")
+                case = {}
+    write("nist-ecdh-p256.txt", lines)
+    with open(os.path.join(directory, "ecdh_secp256r1_ecpoint_test.json")) as f:
+        data = json.load(f)
+    lines = []
+    for group in data["testGroups"]:
+        for t in group["tests"]:
+            public = bytes.fromhex(t["public"])
+            private = int(t["private"], 16).to_bytes(33, "big")[-32:] if len(t["private"]) <= 66 else None
+            if private is None:
+                continue
+            if len(public) == 65 and public[0] == 4:
+                lines.append(f"{private.hex()} {public[1:].hex()} {h(bytes.fromhex(t['shared']))} {t['result']}")
+            elif t["result"] == "invalid":
+                lines.append(f"{private.hex()} none - invalid")
+    write("wycheproof-ecdh-p256.txt", lines)
+
+
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--signing":
         os.makedirs(OUT, exist_ok=True)
@@ -320,6 +364,10 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--signatures":
         os.makedirs(OUT, exist_ok=True)
         signatures(sys.argv[2])
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "--ecdh":
+        os.makedirs(OUT, exist_ok=True)
+        ecdh(sys.argv[2])
         return
     if len(sys.argv) != 2:
         sys.exit(__doc__)

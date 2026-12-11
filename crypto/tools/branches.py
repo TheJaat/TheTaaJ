@@ -61,6 +61,9 @@ FUNCTIONS = {
     "p256 Scalar::invert": "Scalar6invert",
     "p256 Scalar::mul": "Scalar3mul",
     "p256 Scalar::is_zero": "Scalar7is_zero",
+    "p256 ecdh": "p2564ecdh",
+    "p256 shared_x": "8shared_x",
+    "p256 Scalar::from_bytes_checked": "18from_bytes_checked",
 }
 
 CONDITIONAL = {

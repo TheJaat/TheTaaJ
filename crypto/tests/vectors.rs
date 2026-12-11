@@ -543,3 +543,61 @@ fn ecdsa_p256_signing<S: Suite>() {
 fn ecdsa_p256_signs_exactly() {
     for_each_suite!(ecdsa_p256_signing);
 }
+
+/// ECDH on P-256 (p256-ecdh-1), for each suite: NIST CAVS's KAS ECC CDH
+/// primitive cases, Wycheproof's ecdh_secp256r1_ecpoint cases, the
+/// Bluetooth Core Specification's sample data, and the refusals.
+fn p256_ecdh<S: Suite>() {
+    let mut count = 0;
+    for fields in lines(include_str!("vectors/nist-ecdh-p256.txt")) {
+        let (secret, peer, shared) = (array::<32>(&hex(fields[0])).unwrap(), array::<64>(&hex(fields[1])).unwrap(), hex(fields[2]));
+        assert_eq!(S::p256_ecdh(&secret, &peer).map(|z| z.to_vec()), Ok(shared), "{}: NIST case {count}", S::NAME);
+        count += 1;
+    }
+    assert_eq!(count, 25);
+    let mut results = Vec::new();
+    for fields in lines(include_str!("vectors/wycheproof-ecdh-p256.txt")) {
+        let secret = array::<32>(&hex(fields[0])).unwrap();
+        let got = match fields[1] {
+            "none" => None,
+            peer => S::p256_ecdh(&secret, &array::<64>(&hex(peer)).unwrap()).ok(),
+        };
+        let ok = match fields[3] {
+            "valid" => got.map(|z| z.to_vec()) == Some(hex(fields[2])),
+            "invalid" => got.is_none(),
+            _ => got.is_none_or(|z| z.to_vec() == hex(fields[2])),
+        };
+        results.push((format!("{} {}", fields[1], fields[3]), ok));
+    }
+    tally(S::NAME, &results);
+    // The Bluetooth Core Specification's P-256 sample data (Vol 3, Part H,
+    // Appendix D.1): the two private keys, their public keys, the DHKey.
+    // Device A's key is the specification's debug key: an ordinary point
+    // to the arithmetic (Bluetooth refuses it by policy, not here).
+    let a = array::<32>(&hex("3f49f6d4a3c55f3874c9b3e3d2103f504aff607beb40b7995899b8a6cd3c1abd")).unwrap();
+    let b = array::<32>(&hex("55188b3d32f6bb9a900afcfbeed4e72a59cb9ac2f19d7cfb6b4fdd49f47fc5fd")).unwrap();
+    let a_public = array::<64>(&hex("20b003d2f297be2c5e2c83a7e9f9a5b9eff49111acf4fddbcc0301480e359de6dc809c49652aeb6d63329abf5a52155c766345c28fed3024741c8ed01589d28b")).unwrap();
+    let b_public = array::<64>(&hex("1ea1f0f01faf1d9609592284f19e4c0047b58afd8615a69f559077b22faaa1904c55f33e429dad377356703a9ab85160472d1130e28e36765f89aff915b1214a")).unwrap();
+    let dhkey = hex("ec0234a357c8ad05341010a60a397d9b99796b13b4f866f1868d34f373bfa698");
+    let g = array::<64>(&crypto::p256::EcPoint::generator().to_bytes().unwrap()).unwrap();
+    assert_eq!(S::p256_mul(&g, &a), Ok(a_public), "{}: A's public key", S::NAME);
+    assert_eq!(S::p256_mul(&g, &b), Ok(b_public), "{}: B's public key", S::NAME);
+    assert_eq!(S::p256_ecdh(&a, &b_public).map(|z| z.to_vec()), Ok(dhkey.clone()), "{}: DHKey from A", S::NAME);
+    assert_eq!(S::p256_ecdh(&b, &a_public).map(|z| z.to_vec()), Ok(dhkey), "{}: DHKey from B, with the debug key as the point", S::NAME);
+    // Refused: a point off the curve, all zeros (the identity has no x
+    // and y), a coordinate of p; a secret of 0, n, or more.
+    let mut off = b_public;
+    off[63] ^= 1;
+    let p = hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
+    let mut big_x = b_public;
+    big_x[..32].copy_from_slice(&p);
+    let n = array::<32>(&hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")).unwrap();
+    for (secret, peer, what) in [(a, off, "off the curve"), (a, [0; 64], "the identity's zeros"), (a, big_x, "x = p"), ([0; 32], b_public, "secret 0"), (n, b_public, "secret n"), ([0xff; 32], b_public, "secret above n")] {
+        assert_eq!(S::p256_ecdh(&secret, &peer), Err(Error::BadKey), "{}: {what}", S::NAME);
+    }
+}
+
+#[test]
+fn p256_ecdh_as_the_standards_have_it() {
+    for_each_suite!(p256_ecdh);
+}

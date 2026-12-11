@@ -64,6 +64,10 @@ pub trait Suite {
     fn ecdsa_p256_sign(private: &[u8; 32], hashed: &[u8], digest: crate::rsa::Digest) -> Result<[u8; 64], Error>;
     /// ECDSA on P-384, as `ecdsa_p256_verify`; the key x || y, 96 bytes.
     fn ecdsa_p384_verify(public: &[u8; 96], hashed: &[u8], signature: &[u8]) -> Result<(), Error>;
+    /// ECDH on P-256: the shared secret, x of `secret` times the peer's
+    /// point x || y. BadKey for a point not on the curve, a secret not in 1
+    /// to n - 1, or an identity product.
+    fn p256_ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Result<[u8; 32], Error>;
     /// BadKey for an all-zero result.
     fn x25519_shared(secret: &[u8; 32], their_public: &[u8; 32]) -> Result<[u8; 32], Error> {
         let shared = Self::x25519(secret, their_public);
@@ -147,6 +151,9 @@ impl Suite for Ours {
     }
     fn ecdsa_p256_sign(private: &[u8; 32], hashed: &[u8], digest: crate::rsa::Digest) -> Result<[u8; 64], Error> {
         crate::ecdsa::sign_p256(private, hashed, digest)
+    }
+    fn p256_ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Result<[u8; 32], Error> {
+        crate::p256::ecdh(secret, peer).ok_or(Error::BadKey)
     }
     fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
         crate::ed25519::public(seed)
