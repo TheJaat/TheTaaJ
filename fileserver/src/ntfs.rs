@@ -509,8 +509,30 @@ mod tests {
         assert_eq!(s.remove("docs"), Err(Status::NotSupported));
         assert_eq!(s.remove("also hello"), Err(Status::NotSupported));
         assert_eq!(s.make_directory("docs"), Err(Status::Exists));
-        // Modes and times: taken, kept nowhere.
+        // Modes, owners and times: taken, kept nowhere.
         assert_eq!(s.set_mode("big", 0o600), Ok(()));
+        assert_eq!(s.set_owner("big", 1, 1), Ok(()));
+        assert_eq!(s.set_times("big", Some(1), None), Ok(()));
+        assert_eq!(s.set_mode("nothing", 0o600), Err(Status::NotFound));
+        // What is not a file, or not there, or not a name.
+        assert_eq!(s.write("docs", 0, b"x"), Err(Status::IsDirectory));
+        assert_eq!(s.truncate("nothing", 0), Err(Status::NotFound));
+        assert_eq!(s.remove("nothing"), Err(Status::NotFound));
+        assert_eq!(s.rename("nothing", "x"), Err(Status::NotFound));
+        assert_eq!(s.write("no/such/dir/file", 0, b"x"), Err(Status::NotFound));
+        assert_eq!(s.touch("bad:name"), Err(Status::BadName));
+        assert_eq!(s.write("", 0, b"x"), Err(Status::BadName));
+        // touch of a file that is there: its stamp moves on, its bytes
+        // stay.
+        let before = s.stamp("big").unwrap();
+        s.touch("big").unwrap();
+        assert!(s.stamp("big").unwrap() > before);
+        assert_eq!(contents(&mut s, "big").len(), 20);
+        // A group: written as it goes, flushed at its end.
+        s.hold();
+        assert_eq!(s.write("held", 0, b"in a group"), Ok(10));
+        s.commit_held().unwrap();
+        assert_eq!(contents(&mut s, "held"), b"in a group");
         // Mounted again: all of it there.
         let mut again = NtfsStore::mount(s.into_device(), true).unwrap();
         assert_eq!(contents(&mut again, "docs/new file"), [3u8; 9000]);
