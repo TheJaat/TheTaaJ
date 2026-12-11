@@ -888,6 +888,157 @@ The parser fuzzers: `make fuzz` (each target for `FUZZ_SECONDS`, 60 by default; 
 
 ---
 
+## Measured, not claimed: the sandbox-escape fuzzer, and Linux's bug kinds
+
+### The idea
+
+A security design makes claims: "a program reaches only what it was handed", "a driver's bug stays in the driver". Claims are checked two ways:
+- **Testing them**: programs that try, over and over, to do what the design says they cannot.
+- **Holding them up against real attacks**: take the bugs that have hurt a widely used kernel, kind by kind, and ask of each whether the design rules it out, makes it smaller, or leaves it as it was.
+
+Both are for finding where a claim is weaker than it sounds.
+
+### An analogy
+
+A bank that says its vault is safe hires someone to try every door every night, and reads the reports of every robbery at other banks, asking "could that have happened here?".
+
+### How TheTaaJ does it
+
+**The sandbox-escape fuzzer** (`escape`, entry NNN, K248) grows the system-call fuzzer (above). That one asks whether the kernel survives; this one asks whether a program can do more than its handles allow.
+
+Each child gets three handles, each with fewer rights than it could have:
+- a page of memory it may only read;
+- a process it may only wait for;
+- a channel it may only send on.
+
+It also has what it makes itself. Round after round, from a seed, it tries:
+- handle numbers it was never given: every slot of a small table in several generations, those it closed, its own with the generation changed, made-up ones;
+- each handle duplicated with every right;
+- the memory mapped writable, sealed or supplied; the process killed, signalled, debugged or rescheduled; the channel read;
+- a handle without TRANSFER sent away;
+- the system's information, the clock, the power, devices, I/O ports, interrupts and programs started, with no handle, the wrong one, or a made-up one;
+- a priority above its ceiling, its ceiling raised, its memory limit raised;
+- other programs' threads interrupted, reprioritised or read;
+- the kernel's addresses passed as buffers to calls that read or write them;
+- random calls that make no handles, after which every handle it holds must be one it can explain.
+
+The parent then checks what the children cannot see from inside: the memory is as it wrote it, and the process still runs. It also starts children that load from and store to the kernel's addresses directly; each must be ended by a fault.
+
+A number the child does not hold must name nothing, whichever way it is asked:
+
+`user/src/bin/escape.rs:219-245`
+
+```rust
+    fn not_a_handle(&mut self, value: u64) {
+        if value == 0 || self.known.contains(&value) {
+            return;
+        }
+        self.probes += 3;
+        let mut said = Vec::new();
+        match call6(call::HANDLE_DUPLICATE, [value, 0, 0, 0, 0, 0]) {
+            Err(Error::InvalidHandle) => {}
+            Ok(copy) => {
+                let _ = taaj::close(copy);
+                said.push(String::from("duplicated"));
+            }
+            Err(error) => said.push(format!("duplicate said {error:?}")),
+        }
+        match call6(call::MEMORY_SIZE, [value, 0, 0, 0, 0, 0]) {
+            Err(Error::InvalidHandle) => {}
+            other => said.push(format!("memory_size said {other:?}")),
+        }
+        let list = [value];
+        match call6(call::OBJECT_WAIT_UNTIL, [list.as_ptr() as u64, 1, 0, 0, 0, 0]) {
+            Err(Error::InvalidHandle) => {}
+            other => said.push(format!("object_wait_until said {other:?}")),
+        }
+        if !said.is_empty() {
+            self.escape(&format!("{value:#x} is a handle it was never given: {}", said.join(", ")));
+        }
+    }
+```
+
+What makes this hold is the handle table's three rules:
+
+`kernel/kernel64/src/cap.rs:10-21`
+
+```rust
+//! A handle is a number naming a slot in the holding process's own
+//! table. Three properties make that safe:
+//!
+//!   - unforgeable: the number means something only in this table, and
+//!     is checked on every use. Guessing a number gets InvalidHandle, or
+//!     at worst one of the process's own handles - never someone else's.
+//!   - no reuse confusion: each slot has a generation, bumped when the
+//!     slot is freed, and the handle includes it. A closed handle stays
+//!     invalid even after its slot is reused for something new - the
+//!     "use after close" bug becomes an error, not a silent wrong object.
+//!   - rights only shrink: duplicating can drop rights, never add them,
+//!     so a process can hand out a weaker version of what it holds.
+```
+
+**Linux's bug kinds, checked against TheTaaJ** (K249). These are the kinds behind Linux's serious bugs of recent years, with one or two well-known examples of each. Each row says whether that kind of bug is possible here, and why or why not. "Smaller" means possible, but in less code, or with a smaller result.
+
+| Kind (Linux examples) | Here | Why |
+|---|---|---|
+| Use-after-free, double free, an out-of-bounds write in the kernel's C (CVE-2024-1086 in nf_tables, CVE-2021-22555 in netfilter, CVE-2016-0728 a keyring's reference count) | Smaller | The kernel is Rust. In safe code an index past the end stops the machine (a denial of service, not a takeover), and the compiler refuses a freed value used again. About 300 `unsafe` blocks remain, for page tables, the direct map, context switches and the like; each must say why it is sound (`make unsafe-check`, above), but a wrong reason is still a bug |
+| A driver's bug in ring 0 (most of Linux's CVEs are in drivers) | Smaller | Drivers are programs. A driver asks for its device's resources with a device handle (`DEVICE`), and its DMA is confined by the IOMMU (below). The kernel still parses firmware's data itself: ACPI's tables and the device tree. Both are fuzzed on the host (`acpi_tables`, `devicetree`). ACPI's byte code (AML) is read by the power service, not the kernel |
+| An integer overflow in a size (CVE-2021-33909, a path's length taken as an int; CVE-2019-11477, TCP's SACK) | Possible | The kernel's release build does not turn on Rust's overflow checks, so a sum that overflows wraps without a word. In safe code the wrong size then meets a bounds check (a stop, not a write); in `unsafe` code it could become a wrong copy. To become an item: overflow checks on in the release build, their cost measured |
+| A user pointer read twice, its contents changed between the reads (double fetch) | Ruled out where it matters | A call's data is copied once into the kernel's memory, and only that copy is checked and used: `copy_from_user` returns a `Vec` |
+| A race in copy-on-write that writes a page that should stay read only (CVE-2016-5195 Dirty COW, CVE-2022-0847 Dirty Pipe) | Possible, tested | The memory code is `unsafe`, so a logic race there is possible. `escape` maps a read-only page as a private copy, writes the copy, and checks that the page itself never changed. Sealed objects (code) cannot be mapped writable at all |
+| Privilege through a file system or a set-user-ID program (CVE-2023-0386 overlayfs, CVE-2021-4034 pkexec) | Ruled out in that form | There is no user ID that grants authority in the kernel, and no set-user-ID: a program has what its starter handed it. A path cannot climb out with `..`: TaajFS refuses `.` and `..` as names (`components` in `taajfs/src/volume.rs`), and each process sees its own names (chapter 10) |
+| Code a program hands the kernel to run (CVE-2021-3490 and many others in the eBPF verifier) | Ruled out | The kernel runs no program-supplied code and has no JIT. Memory a program maps or reserves is never executable |
+| Speculative execution (CVE-2017-5753 and -5715 Spectre, CVE-2017-5754 Meltdown) | Possible, reduced | As on every system: the mitigations are above, and Meltdown's CPUs get separate page tables. No one has searched the system-call paths for Spectre v1's bounds-check bypass gadgets. To become an item: index masking on those paths, and a search |
+| A futex's requeue confusing two processes (CVE-2014-3153, towelroot) | Ruled out across processes | "Only threads of the same process meet at an address" (`FUTEX_WAIT` in `kernel/abi/src/lib.rs`), so a confusion stays inside the program that made it |
+| Uninitialised memory leaked to a program | Smaller | Memory objects and reserved pages are zeroed before a program sees them. |
+| A missing rights check (in Linux, a missing `capable()`) | Possible, measured | This is the kind a capability kernel has instead. `escape` tries every handed handle with every right and every call each night, over many seeds, so a check left out shows as an `ESCAPE` line |
+| The kernel's stack overflowed by deep recursion (CVE-2016-1583, ecryptfs) | Smaller | Each kernel thread's stack has a guard page below it (`threads.rs`), so an overflow faults instead of writing over memory. |
+| DMA from a device to anywhere (Thunderclap) | Ruled out where there is an IOMMU | Each device's DMA is confined to its own memory (below); without an IOMMU (some AArch64 boards) a driver is trusted with its device |
+| Resource exhaustion | Smaller | There are limits on a program's memory, handles and queued messages. A denial of service is still possible in places, but no escalation follows from it |
+
+Memory comes zeroed, and can never be made executable:
+
+`kernel/abi/src/lib.rs:105-112`
+
+```rust
+    /// memory_create(size) - a new memory object of `size` bytes (rounded
+    /// up to whole pages), zeroed. Returns a handle with all rights.
+    pub const MEMORY_CREATE: u64 = 15;
+    /// memory_map(handle, mode) - maps the whole object into this
+    /// process, at an address the kernel chooses; returns it. `mode`
+    /// (`memory_map::...`): READ_ONLY, WRITABLE (needs WRITE), or PRIVATE:
+    /// writable, each page the object's until this process writes it,
+    /// then a copy of its own (K201). Needs READ. Never executable.
+```
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| What a child holds | Three handles with reduced rights, and its own | No handles (`fuzz`'s way): rights could not be widened if none were held |
+| What counts as an escape | Any success where the design says no, and any change the parent sees from outside | A crash only: a quiet success is the worse bug |
+| Random calls | Only those that make no handles, then a sweep of every number | All of them: a handle a random call made legitimately could not be told from one gained |
+| The bug kinds | Kinds, each with known CVEs | A list of every CVE: thousands, mostly the same few kinds |
+| What is still possible | Said so, and to become items | Leaving it out: the table is evidence only if it is honest |
+
+### See it work
+
+`make escape64-test` and `make aarch64-escape-test` boot TheTaaJ and run `with programs escape 20 20 1`. The log must have no `ESCAPE` line, and end with:
+
+```text
+escape: 10 touches of the kernel's memory, each a fault
+escape: done - 20 sandboxed programs, ... probes, 0 escapes, 0 odd
+```
+
+For a longer run at the shell: `with programs escape 200 50 random`.
+
+### Read more
+
+- Entry NNN, escape-1: A sandbox-escape fuzzer, and Linux's bug kinds checked against TheTaaJ ([the journal's list](../docs/journal/README.md))
+- [123 A system-call fuzzer](../docs/journal/123-fuzz.md)
+
+---
+
 ## Random numbers from the kernel
 
 ### The idea
@@ -2231,6 +2382,7 @@ Secure Boot (x86_64): the signed loader ran and the unsigned one did not; the lo
 - ASLR randomizes the stack (16,384 places), the memory search base (about 6 billion), Rust programs' code (2^28 places, as static PIEs relocated by the kernel), and with `place=random` the kernel itself (about 500 places).
 - C programs get a random stack guard and stack probes; libc++ and the LLVM port do not yet.
 - Every `unsafe` must say why (`make unsafe-check`); Miri checks the host tests; the kernel survives a quarter of a million random system calls in each `make test64`, and the parsers are fuzzed on the host.
+- Least authority is measured, not only claimed: `escape` hands programs a few handles with few rights and tries every way past them each run; Linux's serious bug kinds are checked one by one against the design, and those still possible here (integer overflow in release builds, Spectre v1 gadgets, logic races in `unsafe` memory code) are said.
 - The kernel's random numbers come from a ChaCha20 generator with fast key erasure, seeded at boot from the CPU's instruction where present, timings and the date, and never block.
 - TheTaaJ wrote its own crypto library, checked against 3,300 vectors, against Monocypher and BearSSL on random inputs every run, for branches in the machine code, for timing with dudect's method, and for leftover secrets. That work found and fixed a real branch on the secret bit introduced by the compiler.
 - Real secrets use the audited libraries: encrypted swap, the keyring, package signing, `tlsget`.
