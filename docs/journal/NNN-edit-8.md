@@ -61,15 +61,15 @@ edit-1's "Not done": regular expressions in the editor's find and replace. The c
 ## How I checked it
 
 - **`cargo test` in `pattern/`:** 11 pass, run three times in a row:
-  - `replace_all_is_one_pass_over_a_long_line`: a 1 MB line with 100,000 matches, each replaced with its groups swapped, within seconds unoptimised. 10 times the text takes at most 12 times as long (each size's best of three runs). It also agrees with the one-at-a-time walk on empty matches;
-  - `a_losing_lower_priority_thread_is_dropped_at_the_match`: `a|a.*b` on 1 MB of a's, a million matches; 10 times the text in at most 12 times the time;
+  - `replace_all_is_one_pass_over_a_long_line`: a 1 MB line with 100,000 matches, each replaced with its groups swapped, with 10 times the text taking at most 10 times the steps (counted, since edit-9: first checked as at most 12 times the time, which a loaded machine breaks). It also agrees with the one-at-a-time walk on empty matches;
+  - `a_losing_lower_priority_thread_is_dropped_at_the_match`: `a|a.*b` on 1 MB of a's, a million matches; 10 times the text in at most 10 times the steps (edit-9; first timed);
   - literals, classes, anchors and edges;
   - leftmost and first-alternative preference, greedy and lazy, empty matches stepping on;
   - captures and `expand`, including the last iteration's capture and a group that took no part;
   - cluster boundaries;
   - each refusal;
   - smart case;
-  - **pathological patterns** on 100,000 a's (`(a*)*b`, `(a+)+b`, `(a|a)*b`, `(.*)*x`, `(a?){30}a{30}b`, `((a*)*)*c`, ...): each ends within seconds in an unoptimised test build, and `(a?){30}a{30}b` on 10k against 40k characters scales linearly (under 8×, never quadratic);
+  - **pathological patterns** on 100,000 a's (`(a*)*b`, `(a+)+b`, `(a|a)*b`, `(.*)*x`, `(a?){30}a{30}b`, `((a*)*)*c`, ...): each ends within (text × program) steps, and `(a?){30}a{30}b` on 10k against 40k characters scales linearly (since edit-9 counted in steps, at most 4.04×; first timed: under 8×, never quadratic);
   - every pattern up to 4 characters over the 19 characters that mean something (130,000 patterns): refused or compiled and run, never a panic.
 - **`cargo test` in `gui/`:** 191 + 4 pass, four of them new:
   - find and replace with groups, and one undo for a replace-all;
@@ -95,4 +95,4 @@ edit-1's "Not done": regular expressions in the editor's find and replace. The c
 
 ## Testing note
 
-- `cargo test` in `pattern/`: 11 pass (replace-all one pass: 1 MB, 100k matches, and `a|a.*b` on 1 MB of a's, both scaling 10× text ≤ 12× time; pathological patterns on 100k characters finish within seconds; linear scaling; 130,000 short patterns refused or run). `cargo test` in `gui/`: 195 pass. Fuzzed 120 s: no crash, no timeout. Boot tests: for the night.
+- `cargo test` in `pattern/`: 11 pass (replace-all one pass: 1 MB, 100k matches, and `a|a.*b` on 1 MB of a's, both linear (edit-9: counted in steps); pathological patterns on 100k characters finish within seconds; linear scaling; 130,000 short patterns refused or run). `cargo test` in `gui/`: 195 pass. Fuzzed 120 s: no crash, no timeout. Boot tests: for the night.

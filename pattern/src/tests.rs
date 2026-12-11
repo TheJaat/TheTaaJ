@@ -2,10 +2,19 @@ extern crate std;
 
 use super::*;
 use alloc::string::String;
-use std::time::{Duration, Instant};
 
 fn chars(text: &str) -> Vec<char> {
     text.chars().collect()
+}
+
+/// The work `run` did, in the matcher's thread steps (its budget's
+/// unit): a count, the same on a busy machine as on an idle one - what
+/// the tests bound instead of wall time, which a loaded night run makes
+/// flaky (one full run here took 7.1 s against a 5 s limit).
+fn steps(run: impl FnOnce(&mut u64)) -> u64 {
+    let mut budget = u64::MAX;
+    run(&mut budget);
+    u64::MAX - budget
 }
 
 fn regex(pattern: &str) -> Regex {
@@ -129,24 +138,22 @@ fn pathological_patterns_finish_fast() {
     let cases = ["(a*)*b", "(a+)+b", "(a|a)*b", "(a|aa)+$b", "(.*)*x", "(a?){30}a{30}b", "((a*)*)*c"];
     for pattern in cases {
         let regex = regex(pattern);
-        let started = Instant::now();
-        assert_eq!(regex.find_at(&text, 0, |_| true), None, "{pattern}");
-        let took = started.elapsed();
-        // An unoptimised test build: seconds at most, where a
-        // backtracking matcher would take longer than the universe.
-        assert!(took < Duration::from_secs(5), "{pattern}: {took:?}");
+        // At most one step per instruction per position (and one for
+        // the position): (text x program), where a backtracking matcher
+        // would take longer than the universe. Counted, not timed.
+        let used = steps(|budget| assert_eq!(regex.find_within(&text, 0, |_| true, budget), Ok(None), "{pattern}"));
+        let bound = (text.len() as u64 + 1) * (regex.size() as u64 + 1);
+        assert!(used <= bound, "{pattern}: {used} steps, over {bound}");
     }
-    // Linear: four times the text, about four times the time - never
-    // sixteen (quadratic) or worse.
-    let timed = |length: usize| {
+    // Linear: four times the text, four times the steps (and a little:
+    // the ends) - never sixteen (quadratic) or worse.
+    let counted = |length: usize| {
         let text = chars(&"a".repeat(length));
         let regex = regex("(a?){30}a{30}b");
-        let started = Instant::now();
-        assert_eq!(regex.find_at(&text, 0, |_| true), None);
-        started.elapsed()
+        steps(|budget| assert_eq!(regex.find_within(&text, 0, |_| true, budget), Ok(None)))
     };
-    let (short, long) = (timed(10_000), timed(40_000));
-    assert!(long < short * 8, "10k: {short:?}, 40k: {long:?}");
+    let (short, long) = (counted(10_000), counted(40_000));
+    assert!(long * 100 <= short * 4 * 101, "10k: {short}, 40k: {long}");
     // And one that matches, all of it.
     let regex = regex("(a*)*$");
     let found = regex.find_at(&text, 0, |_| true).unwrap();
@@ -204,26 +211,19 @@ fn replace_all_is_one_pass_over_a_long_line() {
         long.push(' ');
     }
     let regex = regex("(k\\d)=(v)");
-    let (out, count) = regex.replace_all(&long, |_| true, &chars("\\2:\\1"), &mut { u64::MAX }).unwrap();
-    assert_eq!(count, 100_000);
+    let (out, count) = regex.replace_all(&long[..1000], |_| true, &chars("\\2:\\1"), &mut { u64::MAX }).unwrap();
+    assert_eq!(count, 200);
     assert!(out.iter().collect::<String>().starts_with("v:k0 v:k1 "));
-    // Linear: ten times the text, at most about twelve times the time
-    // (each size's best of three runs).
-    let best = |text: &[char], expected: usize| {
-        (0..3)
-            .map(|_| {
-                let started = Instant::now();
-                let (_, count) = regex.replace_all(text, |_| true, &chars("\\2:\\1"), &mut { u64::MAX }).unwrap();
-                assert_eq!(count, expected);
-                started.elapsed()
-            })
-            .min()
-            .unwrap()
-    };
-    let took = best(&long, 100_000);
-    let small_took = best(&long[..100_000], 20_000);
-    assert!(took < Duration::from_secs(5), "{took:?}");
-    assert!(took.as_secs_f64() <= small_took.as_secs_f64() * 12.0, "100k: {small_took:?}, 1M: {took:?}");
+    // Linear, counted (not timed: even a ratio of two timings, the
+    // quicker of three each, came out 23 times for 10 times the text
+    // with 32 busy loops on 16 CPUs): ten times the text, ten times the
+    // steps - nothing scanned twice. Beyond the steps, a match costs its
+    // own captures and its replacement, no more.
+    let work = |text: &[char], expected: usize| steps(|budget| assert_eq!(regex.replace_all(text, |_| true, &chars("\\2:\\1"), budget).unwrap().1, expected));
+    let (small, large) = (work(&long[..100_000], 20_000), work(&long, 100_000));
+    assert!(large <= small * 10 + 10, "100k: {small} steps, 1M: {large}");
+    assert!(large <= long.len() as u64 * 4, "{large} steps for {} characters", long.len());
+    assert!(large <= long.len() as u64 * 4, "{large} steps for {} characters", long.len());
     // The same as one match at a time.
     assert_eq!(all("x*", "axxbx"), ["", "xx", "", "x", ""]);
     let (out, count) = regex_any("x*").replace_all(&chars("axxbx"), |_| true, &chars("-"), &mut { u64::MAX }).unwrap();
@@ -238,27 +238,16 @@ fn regex_any(pattern: &str) -> Regex {
 /// of lower priority is dropped - they can never win. So `a|a.*b`
 /// never scans past its match: its `.*b` thread is the lower one.
 /// (The coordinator's review of edit-8.) One pass over a 1 MB line of
-/// a's, a million matches, the time growing with the text: 10 times
-/// the text in at most about 12 times the time (each size's best of
-/// three runs, against a loaded machine's noise).
+/// a's, a million matches, the work growing with the text: 10 times
+/// the text in at most 10 times the steps.
 #[test]
 fn a_losing_lower_priority_thread_is_dropped_at_the_match() {
     let regex = regex("a|a.*b");
-    let best = |length: usize| {
-        let text = chars(&"a".repeat(length));
-        (0..3)
-            .map(|_| {
-                let started = Instant::now();
-                let (_, count) = regex.replace_all(&text, |_| true, &chars("x"), &mut { u64::MAX }).unwrap();
-                assert_eq!(count, length);
-                started.elapsed()
-            })
-            .min()
-            .unwrap()
-    };
-    let (small, large) = (best(100_000), best(1_000_000));
-    assert!(large < Duration::from_secs(10), "{large:?}");
-    assert!(large.as_secs_f64() <= small.as_secs_f64() * 12.0, "100k: {small:?}, 1M: {large:?}");
+    // Counted, not timed (see replace_all_is_one_pass_over_a_long_line):
+    // ten times the a's, ten times the steps.
+    let work = |length: usize| steps(|budget| assert_eq!(regex.replace_all(&chars(&"a".repeat(length)), |_| true, &chars("x"), budget).unwrap().1, length));
+    let (small, large) = (work(100_000), work(1_000_000));
+    assert!(large <= small * 10 + 10, "100k: {small} steps, 1M: {large}");
 }
 
 /// The work budget (the coordinator's review, edit-9): a pattern whose
@@ -272,9 +261,7 @@ fn a_replace_all_over_its_budget_stops_with_too_slow() {
     // these tests are not).
     let text = chars(&"a".repeat(100_000));
     let mut budget = 2_000_000;
-    let started = Instant::now();
     assert_eq!(regex("a.*b|a").replace_all(&text, |_| true, &chars("x"), &mut budget), Err(Error::TooSlow));
-    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     assert!(budget < 100_000);
     let mut budget = 2_000_000;
     let (_, count) = regex("a|a.*b").replace_all(&text, |_| true, &chars("x"), &mut budget).unwrap();
@@ -338,8 +325,8 @@ fn property_classes_stay_small() {
     let regex = Regex::new(&chars(&pattern), false).unwrap();
     assert!(regex.size() <= 200, "{}", regex.size());
     let text: Vec<char> = "aβ1 ".chars().cycle().take(20_000).collect();
-    let started = Instant::now();
-    let (_, count) = regex.replace_all(&text, |_| true, &chars("x"), &mut { u64::MAX }).unwrap();
+    let mut count = 0;
+    let used = steps(|budget| count = regex.replace_all(&text, |_| true, &chars("x"), budget).unwrap().1);
     assert_eq!(count, 800);
-    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(used <= (text.len() as u64 + 1) * (regex.size() as u64 + 1), "{used}");
 }

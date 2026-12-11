@@ -47,7 +47,7 @@
 ## How I checked it
 
 - **`cargo test` in `pattern/`:** 12 pass, run twice. The new `a_replace_all_over_its_budget_stops_with_too_slow` covers:
-  - `a.*b|a` on 100,000 a's with a 2 million budget: `TooSlow` within seconds, the budget spent;
+  - `a.*b|a` on 100,000 a's with a 2 million budget: `TooSlow`, the budget spent;
   - `a|a.*b` on the same line: done, 100,000 replaced, using about a million steps;
   - `find_within`: refuses when out of budget, and finds within it;
   - the message.
@@ -58,7 +58,14 @@
   - `cargo test` in `gui/`: 197 pass, 193 + 4. New: `a_pattern_finds_other_scripts_by_property`, covering Replace All with `\p{Devanagari}+`, group swaps under Unicode `\b\w`, and Find of `\p{Greek}+`.
 - **Fuzzed 180 s** (`FUZZ_JOBS=2`): 3.48 million runs, coverage 3,598, no crash, no timeout, no out-of-memory.
 - **Size:** the `edit` program (x86_64, release) grew from 579,896 to 652,960 bytes (+71 KB): the four new tables.
-- **A timing test under load:** in one full run, `pathological_patterns_finish_fast` took 7.1 s against its 5 s limit (2.1 s alone, then and on the commit before). It was load on the machine; three full runs after that passed, in about 5 s each.
+- **The timing tests made load-proof** (step 3; the coordinator's review). In one full run, `pathological_patterns_finish_fast` took 7.1 s against its 5 s limit while the machine was busy (2.1 s alone). A night run would flake the same way.
+  - So pattern/'s tests count work instead of timing it. `steps(run)` returns the thread steps a search or replace used: the budget's unit, the same count on a busy machine as on an idle one.
+    - Each pathological pattern on 100,000 a's must stay within (text + 1) × (program + 1) steps: the linear bound itself.
+    - `(a?){30}a{30}b` on 4 times the text takes at most 4.04 times the steps.
+    - Both 1 MB replace-alls (`(k\d)=(v)`, and `a|a.*b`) take at most 10 times the steps (+10) for 10 times the text; the first also at most 4 steps a character.
+  - The time ratios (best of three) came out too. With 32 busy loops on the 16 CPUs, `a|a.*b` measured 533 ms for 100k and 12.5 s for 1M (23×) and failed: a ratio of two timings is not load-proof either. Steps show linearity and the single pass. Past the steps, a match costs only its own captures and replacement.
+  - The editor's two tests lost their wall-clock limits. Ending is guaranteed by the budget, and pattern/ counts the steps.
+  - Checked: `pattern/`'s 14 tests pass idle (2.2 s, down from about 6) and twice under 32 busy loops (load average 27; 21 s and 22 s, all passing). gui: 197 pass.
 - The editor (`edit`) builds; the fuzz target compiles.
 
 ## Not done
@@ -74,4 +81,4 @@
 
 ## Testing note
 
-- `cargo test` in `script/`: 19 pass (properties, sorted tables). `cargo test` in `pattern/`: 14 pass (the work budget: `a.*b|a` on 100k a's stops TooSlow; Unicode classes and `\p{..}`). `cargo test` in `gui/`: 197 pass, 193 + 4 (Replace All too slow leaves the text and undo untouched; scripts by property). Fuzzed 180 s with non-ASCII input: no crash, no timeout. Boot tests: for the night.
+- `cargo test` in `script/`: 19 pass (properties, sorted tables). `cargo test` in `pattern/`: 14 pass, with no wall-clock limits: work is counted in steps, so a loaded night machine cannot flake them (the work budget: `a.*b|a` on 100k a's stops TooSlow; Unicode classes and `\p{..}`). `cargo test` in `gui/`: 197 pass, 193 + 4 (Replace All too slow leaves the text and undo untouched; scripts by property). Fuzzed 180 s with non-ASCII input: no crash, no timeout. Boot tests: for the night.

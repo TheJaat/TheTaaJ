@@ -2598,10 +2598,11 @@ mod tests {
     fn a_pathological_pattern_on_a_long_line_ends() {
         let line = "a".repeat(20_000);
         let mut e = editor(&line);
-        let started = std::time::Instant::now();
+        // Ends: linear, and within the editor's budget (pattern/'s
+        // tests count the steps; no wall-clock limit here to flake on a
+        // loaded machine).
         ask_replace_pattern(&mut e, "(a*)*b", "x");
         assert_eq!(e.take_action(), Some("nothing more to replace"));
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -2631,11 +2632,9 @@ mod tests {
         let line = "a".repeat(100_000);
         let mut e = editor(&line);
         e.steps = 2_000_000;
-        let started = std::time::Instant::now();
         ask_replace_pattern(&mut e, "a.*b|a", "x");
         assert_eq!(e.selection(), Some(((0, 0), (0, 1))));
         type_bytes(&mut e, b"a");
-        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
         assert_eq!(e.take_action(), Some("too slow"));
         assert_eq!(e.message(), "pattern too slow on this text: nothing changed");
         assert_eq!(e.text(), line);
