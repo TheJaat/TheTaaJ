@@ -85,6 +85,7 @@ fn main() -> i64 {
     // Before the timing checks: a K98 bound missed on a loaded host
     // must not hide it.
     shared_futexes();
+    robust_lists();
     lent_priority();
     classes();
     client_pays();
@@ -134,6 +135,151 @@ fn shared_futexes() {
     let _ = taaj::memory_unmap(two as *mut u8);
     let _ = taaj::close(memory);
     println!("threadcheck: a futex word met through two mappings of one object, all passed (K211)");
+}
+
+/// K211: a thread's robust list walked by the kernel as the thread
+/// ends - here by THREAD_EXIT, with no C library to mark anything. Its
+/// words are in a memory object mapped twice, as a mutex shared with
+/// another program would be; the waiter sleeps through the other
+/// mapping, so the kernel's wake meets it by the object.
+/// - a word it owns, waited on: marked "owner died", the waiter woken;
+/// - a word another thread owns: untouched;
+/// - the pending slot, owned (taken, not yet on the list): marked;
+/// - a list that loops, and one with a bad pointer: walked as far as it
+///   goes, the thread and the program none the worse.
+fn robust_lists() {
+    use abi::robust::{owner_of, OWNER_DIED, WAITING};
+    use core::sync::atomic::AtomicU32;
+    let memory = taaj::memory_create(taaj::page_size()).expect("a memory object");
+    let one = taaj::memory_map(memory, true).expect("the object mapped") as usize;
+    let two = taaj::memory_map(memory, true).expect("the object mapped again") as usize;
+    /// Word `n` of the object, through the mapping at `base`.
+    fn word(base: usize, n: usize) -> &'static AtomicU32 {
+        // SAFETY: the object's words, through one of its mappings, which
+        // stay mapped while the checks run.
+        unsafe { &*((base + 4 * n) as *const AtomicU32) }
+    }
+    let main_owner = owner_of(taaj::sched_get(abi::sched::THREAD, 0, abi::sched::THREAD_ID).expect("this thread's number"));
+
+    /// A list as abi::robust lays it out: the head, then the entries.
+    #[repr(C)]
+    struct List {
+        first: u64,
+        pending: u64,
+        entries: [[u64; 2]; 4],
+    }
+
+    // One thread's end, its list made by `make` (given its owner, the
+    // list's address, and its words' base): Some(the waiter's wait) if
+    // `waited`, a word the thread owns that someone sleeps on.
+    let ends = |make: fn(u32, u64, usize) -> List, waited: Option<usize>| {
+        let ready = Arc::new(AtomicBool::new(false));
+        let go = Arc::new(AtomicBool::new(false));
+        let (r, g) = (ready.clone(), go.clone());
+        let make_list = move |owner: u32| {
+            let mut list = alloc::boxed::Box::new(List { first: 0, pending: 0, entries: [[0; 2]; 4] });
+            let at = &*list as *const List as u64;
+            *list = make(owner, at, one);
+            list
+        };
+        let dying = taaj::thread::spawn(move || {
+            let tid = taaj::sched_get(abi::sched::THREAD, 0, abi::sched::THREAD_ID).expect("its number");
+            let list = make_list(owner_of(tid));
+            taaj::robust_list_set(&*list as *const List as u64).expect("ROBUST_LIST_SET");
+            r.store(true, Ordering::SeqCst);
+            while !g.load(Ordering::SeqCst) {
+                taaj::sleep(1);
+            }
+            // Ends here, by THREAD_EXIT, its list still set: the kernel
+            // walks it. The list is leaked, as a killed thread's is.
+            core::mem::forget(list);
+        })
+        .expect("a thread");
+        while !ready.load(Ordering::SeqCst) {
+            taaj::sleep(1);
+        }
+        let woken = Arc::new(AtomicBool::new(false));
+        let waiter = waited.map(|n| {
+            let woken = woken.clone();
+            taaj::thread::spawn(move || {
+                let w = word(two, n);
+                let deadline = taaj::monotonic_ns() + 5_000_000_000;
+                loop {
+                    let value = w.load(Ordering::SeqCst);
+                    if value & OWNER_DIED != 0 {
+                        woken.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    if taaj::futex_wait_shared(w, value, deadline) == Err(taaj::Error::TimedOut) {
+                        return;
+                    }
+                }
+            })
+            .expect("a thread")
+        });
+        taaj::sleep(20); // the waiter asleep, as far as can be told
+        go.store(true, Ordering::SeqCst);
+        dying.join();
+        waiter.map(|w| {
+            w.join();
+            woken.load(Ordering::SeqCst)
+        })
+    };
+
+    // 1. Owned and waited on, another's, and pending.
+    for n in 0..4 {
+        word(one, n).store(0, Ordering::SeqCst);
+    }
+    word(one, 1).store(main_owner, Ordering::SeqCst);
+    let woken = ends(
+        |owner, at, base| {
+            word(base, 0).store(owner | WAITING, Ordering::SeqCst);
+            word(base, 2).store(owner, Ordering::SeqCst);
+            let entry = |n: usize| at + 16 + 16 * n as u64;
+            List {
+                first: entry(0),
+                pending: (base + 8) as u64,
+                entries: [[entry(1), (base) as u64], [at, (base + 4) as u64], [0; 2], [0; 2]],
+            }
+        },
+        Some(0),
+    );
+    assert_eq!(woken, Some(true), "the waiter on a robust word was not woken by its owner's end (K211)");
+    assert_eq!(word(two, 0).load(Ordering::SeqCst), OWNER_DIED | WAITING, "an owned robust word marked");
+    assert_eq!(word(two, 1).load(Ordering::SeqCst), main_owner, "another thread's word touched");
+    assert_eq!(word(two, 2).load(Ordering::SeqCst), OWNER_DIED, "the pending slot's word marked");
+
+    // 2. A loop: the two entries point at each other.
+    word(one, 3).store(0, Ordering::SeqCst);
+    ends(
+        |owner, at, base| {
+            word(base, 3).store(owner, Ordering::SeqCst);
+            let entry = |n: usize| at + 16 + 16 * n as u64;
+            List { first: entry(0), pending: 0, entries: [[entry(1), (base + 12) as u64], [entry(0), (base + 12) as u64], [0; 2], [0; 2]] }
+        },
+        None,
+    );
+    assert_eq!(word(two, 3).load(Ordering::SeqCst), OWNER_DIED, "a looping list's word marked once, the walk ended");
+
+    // 3. A bad pointer after the first entry: what came before is done.
+    word(one, 3).store(0, Ordering::SeqCst);
+    word(one, 1).store(0, Ordering::SeqCst);
+    ends(
+        |owner, at, base| {
+            word(base, 3).store(owner, Ordering::SeqCst);
+            word(base, 1).store(owner, Ordering::SeqCst);
+            let entry = |n: usize| at + 16 + 16 * n as u64;
+            List { first: entry(0), pending: 0, entries: [[0xDEAD_0000, (base + 12) as u64], [at, (base + 4) as u64], [0; 2], [0; 2]] }
+        },
+        None,
+    );
+    assert_eq!(word(two, 3).load(Ordering::SeqCst), OWNER_DIED, "before the bad pointer: marked");
+    assert_ne!(word(two, 1).load(Ordering::SeqCst) & OWNER_DIED, OWNER_DIED, "past the bad pointer: untouched");
+
+    let _ = taaj::memory_unmap(one as *mut u8);
+    let _ = taaj::memory_unmap(two as *mut u8);
+    let _ = taaj::close(memory);
+    println!("threadcheck: robust lists walked as their threads ended - owned words marked, a waiter woken, another's word kept, a loop and a bad pointer survived (K211)");
 }
 
 /// What a busy thread in `compete` runs as.

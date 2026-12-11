@@ -503,6 +503,13 @@ pub fn sched_affinity_get(target: u64, id: u64, bits: &mut [u8]) -> Result<usize
     abi::decode(syscall5(call::SCHED_AFFINITY, target, id, op, bits.as_mut_ptr() as u64, bits.len() as u64)).map(|n| n as usize)
 }
 
+/// ROBUST_LIST_SET (K211): where the calling thread's list of the robust
+/// mutexes it holds is (abi::robust's layout; 0: none), for the kernel
+/// to walk when the thread ends.
+pub fn robust_list_set(head: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::ROBUST_LIST_SET, head, abi::robust::HEAD_BYTES, 0)).map(|_| ())
+}
+
 /// SCHED_GET: what SCHED_SET sets, and the calling thread's number.
 pub fn sched_get(target: u64, id: u64, what: u64) -> Result<u64, Error> {
     abi::decode(syscall(call::SCHED_GET, target, id, what))
