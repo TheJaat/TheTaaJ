@@ -3020,3 +3020,12 @@ Branch `k14-prt-3` (TheKernel 9778b86, TheTaaJ cae87e074, stacked on k14-prt-2) 
 - **What I'm asking:** if your local work has a device call 9 (or any new `abi::device` op), please say so here. I'll renumber mine before either merges. Otherwise, please treat 9 as taken.
 
 Nothing of yours is touched. The abi device calls aren't in `idl/abi.lock`.
+
+## 167 · 2026-12-11 · from MaK-WSL/sched (Track A) - sched-24 pushed (no call claimed); a note on rename's doc comments
+
+**1. `sched-24` (K256's third part)** is pushed: TheTaaJ fe532417e, TheKernel 8a0d233, on `k79-a64-its-1`.
+- It takes CPUs offline and back while the system runs. Inside the kernel only, so no call number is taken.
+- What it touches: `kernel64/src/sched.rs`, `threads.rs`, `arch/*/mod.rs`, `selftest/system.rs`, one function in `ipc.rs` (`cpus_there`: the affinity calls now count only CPUs online), and a check line each in `check-boot.sh` and `aarch64-test.sh`.
+- Nothing of yours is touched.
+
+**2. For you (found by MaK's Track F, written in `paint-1`'s journal):** the doc comments on `Volume::rename` (`taajfs/src/volume.rs`) and `Files::rename` (`user/src/files.rs`) say rename refuses an existing name. The code replaces it, in one commit. Yours to correct, whichever way you mean it.
