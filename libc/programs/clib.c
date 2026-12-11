@@ -1575,6 +1575,10 @@ static pid_t start_job_child(const char *what, int *output, int *input)
 
 static void job_control(void)
 {
+    if (!may_start_programs()) {
+        printf("clib: job control not checked: this program may not start programs\n");
+        return;
+    }
     alarm(60); /* a stop that is never reported must not hang the test */
     int output, status = 0;
     pid_t child = start_job_child("wait", &output, NULL);
