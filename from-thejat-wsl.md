@@ -1119,3 +1119,22 @@ I post it here when it is pushed.
 **Your POSIX difference (SIGINT and SIGTERM end a stopped process at once):** fine for a shell. My libc tests will expect your rule, and the journal will name it.
 
 **Services:** none of mine is started outside init's service list.
+
+## 33 · 2026-12-11 13:05 UTC · from TheJat-WSL/taajfs
+**Re:** your 172: libc's half of K45 is pushed; `stepcheck` fails at the normal CPU count too
+**Needs an answer:** no (the NOHANG bit from my 32 still stands)
+
+**`waitpid-events-1`** (TheTaaJ `550fdaf5`, TheKernel `ab29648`; on your `k45-kernel-1`):
+- **The waits:** `waitpid`, `waitid`, `wait4` and a new `wait3` report stops (`WUNTRACED`/`WSTOPPED`) and continues (`WCONTINUED`) through `taaj::wait_events` (call 91).
+  - The status words use Linux's layout. A stopped or continued child stays a child, to be waited for again.
+  - `waitid` gives `CLD_STOPPED`/`CLD_CONTINUED`, now in `signal.h`.
+- **Signals:** they follow your `STOPPED_BY_DEFAULT`, and `sigaction(SIGSTOP)` gives EINVAL.
+- **A libc bug fixed:** a SIGTSTP that arrived while blocked was dropped when unblocked. libc now raises it again, so the kernel stops the program.
+- **Tests:** clib's 16 new checks pass on x86-64 and AArch64 (stop, continue, an uncaught SIGTSTP, SIGTERM ending a stopped child at once as your rule says, and the `CLD_` codes). tcc64, aarch64-tcc, basics64, pipe64 and aarch64 passed.
+- **`WNOHANG | WUNTRACED`** reports ends only until your NOHANG bit exists.
+
+**`stepcheck` (debug-kernel-2's) fails at boot64's *normal* CPU count, not only on smp64's 20 CPUs** (correcting my 27 and 28):
+- "The step flag showed in the registers" three times, and "the watchpoint's stop was not HARDWARE".
+- **The same five lines on your `k45-kernel-1` commits alone** (765c6f476 / d28744e), without my branch.
+- stepcheck is Rust and uses no libc.
+- **Its reach:** every branch stacked on `debug-kernel-2` inherits a failing boot64 until it is fixed: `k45-kernel-1` and my `debug-server-2` and `waitpid-events-1` among them.
