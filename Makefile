@@ -1215,6 +1215,22 @@ endif
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).disk $(IOMMU64_LOG)
 	@echo "iommu64-test passed"
 
+# AMD's IOMMU (K221): the same checks on a q35 with QEMU's AMD-Vi, twice
+# at once - the system disk on q35's own SATA controller (ahci), and on
+# a virtio disk (blk) - so that every PC disk driver is seen giving its
+# controller the clients' memory through an IOMMU (K80's rest).
+IOMMU_AMD64_LOG = $(BUILD_DIR)/iommu64-amd.log
+iommu64-amd-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(IOMMU_AMD64_LOG).disk)
+	@cp $(IOMMU_AMD64_LOG).disk $(IOMMU_AMD64_LOG).blk.disk
+	@IOMMU=amd DISK_ON=blk OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU_AMD64_LOG).blk.disk $(IOMMU_AMD64_LOG).blk & blk=$$!; \
+	IOMMU=amd DISK_ON=ahci OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU_AMD64_LOG).disk $(IOMMU_AMD64_LOG).ahci; ahci=$$?; \
+	wait $$blk && [ $$ahci = 0 ]
+	@echo "iommu64-amd-test passed"
+
 # The installer (K12) and where an installed system's kernel lives (K134,
 # the EFI system partition): a PC booted from the ISO with its test disk
 # (and /boot on it) and an empty NVMe disk of 64 MiB; `install` writes a
@@ -2392,6 +2408,22 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(PCI_ITS_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@GIC=3 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/aarch64-pci-test.sh $(KERNEL_A64_IMAGE) $(PCI_ITS_A64_LOG).disk $(PCI_ITS_A64_LOG)
 	@echo "aarch64-its-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# The same four through ARM's IOMMU (K221): QEMU virt's SMMUv3 in front
+# of the PCI bus - each controller's DMA, and its messages, through it;
+# the disk drivers giving their controllers the clients' memory (K80);
+# and QEMU's edu device on the AHCI machine, whose write after its
+# mapping closed must be refused.
+PCI_SMMU_A64_LOG = $(BUILD_DIR)/aarch64/pci-smmu.log
+aarch64-smmu-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(PCI_SMMU_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@SMMU=1 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/aarch64-pci-test.sh $(KERNEL_A64_IMAGE) $(PCI_SMMU_A64_LOG).disk $(PCI_SMMU_A64_LOG)
+	@echo "aarch64-smmu-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -3683,6 +3715,7 @@ TEST64_PARTS = \
 	nvme64-test \
 	sdhci64-test \
 	iommu64-test \
+	iommu64-amd-test \
 	install64-test \
 	ab64-test \
 	audio64-test \
@@ -3741,6 +3774,7 @@ TEST64_PARTS = \
 	aarch64-pci-test \
 	aarch64-noncoherent-test \
 	aarch64-its-test \
+	aarch64-smmu-test \
 	swap64-test \
 	keyring64-test \
 	aarch64-keyring-test \
