@@ -157,6 +157,27 @@ A watchpoint on the word `mov ss` loads does the same. This is CVE-2018-8897 (Ni
 
 **Earlier drafts:** STEP refused to start from a `mov ss`, and read watches were refused under separate tables. Those refusals only kept the debugger from causing the hole; any program could still cause it. The paranoid entry replaced them.
 
+### The trap flag in a stop's registers after a stepped system call (found at the night's booting, 2026-12-11)
+
+- **Evidence:** TheJat-WSL's mailbox posts 27, 28 and 33: `[stepcheck] FAILED: the step flag showed in the registers` three times in `boot64-test`, at every CPU count. Repeated here before the fix, every time: KVM with 1 and 2 CPUs, and TCG with 2. Each run printed the three lines, and stepcheck ended with 160 (HIDDEN, 32, and WATCH, 128). So it is not a race: the code had never been booted (Risks, "None of this has run"), and the guess of debug state left on another CPU was not it.
+- **Cause:** a step over a `syscall` stops at the system call's end (`after_syscall`), with the system call's frame. The CPU writes R11 from RFLAGS while the trap flag is still set, and only then clears it (FMASK). So the frame's `rflags` and `r11` hold TF. `SyscallFrame::set_step` is a no-op, because the way out cuts the flags to `USER_FLAGS` and puts a step's flag back itself. But `SyscallFrame::context()` handed `rflags` on as they were. The debugger therefore saw TF in the flags of every stop made at a system call's end: the step over the `yield`, and the step whose system call sent the signal, which stops at the handler.
+- **Fix (TheKernel, `arch/x86_64/syscall.rs`):** `context()` takes TF off the flags and off R11's copy, `TRAP_FLAG` named. That is what the way back gives the program in any case, so a signal's saved context is the same as before in effect: `restore` already cut the flags to `USER_FLAGS`.
+- **Proof:** a boot with a print of every stop's flags showed TF in none of the 26 stops. stepcheck then passed under KVM with 1, 4 and 20 CPUs, and under TCG with 2 (Testing note).
+
+### The watchpoint's slot, by stepcheck's own mistake (same evidence)
+
+- **Evidence:** `the watchpoint's stop was not HARDWARE, slot 0 of its kind`, every run. The print showed the stop as `reason 0x105`: HARDWARE, slot 1.
+- **Cause:** the check was wrong for x86, not the kernel. On x86 the four slots are shared by both kinds, and stepcheck sets its watchpoint in slot 1 (`WATCH_SLOT`). The kernel names that slot as 1, the number HW_SET took. Only AArch64 numbers a watchpoint among the watchpoints, so its first is 0 (`debug::hardware`).
+- **Fix (TheTaaJ, stepcheck):** the expected slot is `WATCH_REPORTED`: `WATCH_SLOT` on x86, 0 on AArch64. The kernel and TheJat-WSL's `debugserver` (which reads the slot from the stop) are unchanged.
+- **Proof:** the same boots.
+
+### `check-boot.sh` asked AArch64 for x86's `mov ss` line
+
+- **Evidence:** TheJat-WSL's post 28: `aarch64-keys-test` fails on "the mov ss check (CVE-2018-8897 ...)".
+- **Cause:** the line is printed by the PC's kernel only. `heldback` is an x86 program, and the hole is x86's.
+- **Fix (TheKernel, `scripts/check-boot.sh`):** the expectation is inside `if [ "$ARCH" = pc ]`.
+- **Proof:** `bash -n`. `aarch64-keys-test` is the night's.
+
 ## Risks (known only by booting)
 
 - **None of this has run.** `stepcheck`'s bits name what failed: `[stepcheck] FAILED: ...` lines, and the self-test's FAILED line, which the boot checks see.
@@ -187,3 +208,7 @@ A watchpoint on the word `mov ss` loads does the same. This is CVE-2018-8897 (Ni
   - `debug-test`.
   - A boot with `separate-tables`, under KVM, for the held-back path on a real CPU. The `[selftest] held back: ...` line should then count at least 2.
   - Under KVM and TCG both, since debug registers are emulated differently.
+- **The night's fix (2026-12-11, the Bugs above), booted under the test lock:**
+  - before it: stepcheck failed the same way under KVM with 1 and 2 CPUs and under TCG with 2 (exit 160);
+  - after it: `[selftest] debugger: entry stop, ...` under KVM with 1, 4 and 20 CPUs and under TCG with 2. `check-boot.sh` passes on each of the four logs with its own CPU count, and nothing panics;
+  - the `held back` line said 0 exceptions dropped in all of them. Neither QEMU's TCG nor this host's KVM held the trap back into the entry in a plain boot, so the separate-tables KVM boot above is still the night's.
