@@ -1795,3 +1795,63 @@ fn one_prd_entry_says_only_even_runs_up_to_4_mib() {
     assert!(!prd_can_say(0x1000, 511), "an odd count");
     assert!(!prd_can_say(0x1000, 0), "nothing");
 }
+
+/// ahci-4kn-iommu with ahci-ncq-log-1: a queued `begin_at` transfer the
+/// disk aborted when another command failed is sent again at the
+/// client's memory (`issued_at`), not at its slot's buffer. The log is
+/// read through the lowest failed slot (0 here), which rewrites that
+/// slot's table; the resend must build it again from what was issued.
+/// Slot 0 writes from the client, slot 1 reads into it, slot 2 (through
+/// its slot) fails, slot 3 finished first - on a 512-byte disk and on a
+/// 4Kn one.
+#[test]
+fn a_begin_at_transfer_sent_again_after_a_queued_error_uses_the_clients_memory() {
+    const PIECE: usize = 8 * SECTOR;
+    for kn in [false, true] {
+        let sim = if kn { kn_machine(4) } else { ncq_machine(4) };
+        let (mut disk, client) = start_with_client(&sim, 3 * PIECE);
+        let (written_from, read_into, also_read_into) = (client, client + PIECE as u64, client + 2 * PIECE as u64);
+        let pattern: Vec<u8> = (0..PIECE).map(|i| (i * 13 + 5) as u8).collect();
+        let on_disk: Vec<u8> = (0..PIECE).map(|i| (i * 3 + 1) as u8).collect();
+        {
+            let mut s = sim.0.borrow_mut();
+            s.at(written_from, PIECE).copy_from_slice(&pattern);
+            s.at(read_into, 2 * PIECE).fill(0);
+            s.disk[64 * SECTOR..72 * SECTOR].copy_from_slice(&on_disk);
+            s.disk[96 * SECTOR..104 * SECTOR].copy_from_slice(&on_disk);
+            s.hold_queued = true;
+        }
+        for slot in 0..4 {
+            slot_data(&mut disk, slot, PIECE).fill(0xEE);
+        }
+        disk.begin_at(0, true, 40, 8, written_from);
+        disk.begin_at(1, false, 64, 8, read_into);
+        disk.begin(2, false, 24, 8);
+        disk.begin_at(3, false, 96, 8, also_read_into);
+        assert!(sim.finish_one(), "slot 3 finishes");
+        sim.0.borrow_mut().fail_next = Some(0x40); // UNC, on slot 2
+        sim.finish_held();
+        let mut first = ended(&sim, &mut disk, 2);
+        first.sort_by_key(|&(slot, _)| slot);
+        assert!(matches!(first[0], (2, Err(Failure::Disk { error: 0x40, .. }))), "4Kn: {kn}: {:?}", first[0]);
+        assert_eq!(first[1], (3, Ok(())), "4Kn: {kn}");
+        assert!(sim.0.borrow().done.iter().any(|&(command, _, _)| command == ata::READ_LOG_EXT), "the log was read");
+        // Sent again, each with one PRD entry at the client's memory.
+        let mut resent: Vec<(usize, Vec<(u64, usize)>)> = sim.0.borrow().held.iter().map(|q| (q.slot, q.buffer.clone())).collect();
+        resent.sort_by_key(|&(slot, _)| slot);
+        assert_eq!(resent, [(0, vec![(written_from, PIECE)]), (1, vec![(read_into, PIECE)])], "4Kn: {kn}");
+        sim.finish_held();
+        assert!(ended_ok(&sim, &mut disk, 2), "4Kn: {kn}");
+        assert_eq!(disk.poll(), None);
+        let s = sim.0.borrow_mut();
+        assert_eq!(s.disk[40 * SECTOR..48 * SECTOR], pattern[..], "4Kn: {kn}: the write came from the client");
+        drop(s);
+        assert_eq!(client_bytes(&sim, read_into, PIECE), on_disk, "4Kn: {kn}: the read went to the client");
+        assert_eq!(client_bytes(&sim, also_read_into, PIECE), on_disk, "4Kn: {kn}");
+        // No slot's buffer held a begin_at transfer's data. (Slot 0's
+        // took the log's page: that is the log's, at layout::LOG.)
+        for slot in [0, 1, 3] {
+            assert!(slot_data(&mut disk, slot, PIECE).iter().all(|&b| b == 0xEE), "4Kn: {kn}: slot {slot}'s buffer");
+        }
+    }
+}
