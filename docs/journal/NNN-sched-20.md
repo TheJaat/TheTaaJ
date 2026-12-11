@@ -44,6 +44,16 @@ init is MaK-WSL's (TheJat-WSL, mailbox 25). The shell's job start is in `user/sr
   - **Cause:** both branches took the next free bit of `kind` on the same day, unmerged. After `EXEC` (0x04, J57) and `STOPPED`, `kind` has no bit left.
   - **Fix:** the group moved to `flags`, where it is the startup flag it stands for (above). `STOPPED` keeps 0x08.
   - **Proof:** `abi`'s new host test (every combination decodes, `kind`'s 0x04 and 0x08 untouched). With `j57-5` and `debug-init-stopped` merged in a throwaway tree, the same test with `EXEC` and `STOPPED` in its list passed (`docs/merge-plans/sched.md`).
+- **3. usbstorage took its group for the disk's channel, and ended with code 3 (found by the night test of 2026-12-11, batch `night-b1`).**
+  - **Evidence:** `usb64-test` failed twice, the same way (the first try and `make test64-again`). The log (`build/usb-64.pc`, lines 262-300) shows usbstorage finding port 3's stick, then port 4's ("another stick, not the disk"), then `[process] "usbstorage" exited with code 3`. init started it again five times, then gave up. `boot64-test` and every other part passed.
+  - **Cause:**
+    - Since this branch, init hands every service a group of its own, as the last startup handle (`abi::startup::GROUP`).
+    - usbstorage finds its optional handles by number: `taaj::startup_handle(2)` and `(3)` are the disk's two channels, given only when a stick is the system's disk.
+    - In this test the system's disk is not a stick, so usbstorage had no disk channels, and handle 2 was the group.
+    - Once usb's Welcome came, usbstorage waited on that "channel". The kernel refused a wait on a group (WrongType), and usbstorage's main loop ends with 3 on any wait error but PeerClosed.
+    - The bug was in this branch's contract, not in usbstorage. `startup::GROUP` says the group is the last handle so that grants keep their places. But `taaj::startup_handle` still counted it among the numbered handles, so any program probing for an optional trailing handle could take the group for it. `hold.rs` and `crash_record` probe the same way.
+  - **Fix:** `taaj::set_startup` keeps the group out of the numbered handles. When the argument has `GROUP`, the last handle is the group, and `startup_handle` stops before it. The new `taaj::startup_group()` gives the group to a program that wants it. One place, for every Rust program and libc's C programs (libc calls `set_startup` too).
+  - **Proof:** `usb64-test` on `night-b1` with the fix, under the test64 lock (below), and the night's retest of the whole `night-b1`.
 
 ## The goals
 
