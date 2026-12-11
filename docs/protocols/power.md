@@ -41,13 +41,13 @@ From power to init, unasked: the power button was pressed (K15). init switches o
 |---|---|---|
 | 0 | (what it is) | u8 = 3 |
 
-## Route (request 4)
+## Route (request 12)
 
 Where a PCI pin's interrupt arrives (K14), as the firmware's _PRT says: the bus, the slot (device number) and the pin (0-3 for INTA#-INTD#). Answered with Route, or with nothing (no fields) where the firmware says nothing. Whoever holds the device's handle tells the kernel (abi::device::ROUTE).
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 4 |
+| 0 | (what it is) | u8 = 12 |
 | 1 | bus | u8 |
 | 2 | device | u8 |
 | 3 | pin | u8 |

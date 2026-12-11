@@ -11,7 +11,7 @@ request Reset 2
 request Button 3
 
 # Where a PCI pin's interrupt arrives (K14), as the firmware's _PRT says: the bus, the slot (device number) and the pin (0-3 for INTA#-INTD#). Answered with Route, or with nothing (no fields) where the firmware says nothing. Whoever holds the device's handle tells the kernel (abi::device::ROUTE).
-request Route 4
+request Route 12
     bus: u8
     device: u8
     pin: u8

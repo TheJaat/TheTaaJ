@@ -11,7 +11,7 @@ pub const OP_VERSION: u8 = 0;
 pub const OP_OFF: u8 = 1;
 pub const OP_RESET: u8 = 2;
 pub const OP_BUTTON: u8 = 3;
-pub const OP_ROUTE: u8 = 4;
+pub const OP_ROUTE: u8 = 12;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -128,7 +128,7 @@ pub struct Route {
 }
 
 impl Route {
-    pub const OP: u8 = 4;
+    pub const OP: u8 = 12;
     pub const HANDLES: usize = 0;
 
     /// Written into `out`: its length, or None if it does not fit.

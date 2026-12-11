@@ -10,7 +10,7 @@
 #define POWER_OP_OFF 1
 #define POWER_OP_RESET 2
 #define POWER_OP_BUTTON 3
-#define POWER_OP_ROUTE 4
+#define POWER_OP_ROUTE 12
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t power_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -54,7 +54,7 @@ static inline size_t power_button_encode(unsigned char *out, size_t room)
 static inline size_t power_route_encode(unsigned char *out, size_t room, uint8_t bus, uint8_t device, uint8_t pin)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 4))
+    if (!taaj_put_u8(out, room, &at, 12))
         return 0;
     if (!taaj_put_u8(out, room, &at, bus))
         return 0;
