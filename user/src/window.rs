@@ -459,11 +459,6 @@ impl Window {
         }
     }
 
-    /// How opaque the window's content is (K231): 255 solid, as a window
-    /// starts; less, and the windows and desk behind show through. The
-    /// display takes the nearest of its steps and never goes below a
-    /// little over half (`gui::desktop::opacity`); the title bar and
-    /// border stay solid.
     /// Asks the user for a file, in the file chooser's window (K279):
     /// to open, or to save with `name` suggested (a plain name, never a
     /// path). The answer is `Event::Chosen`, then `chosen` gives the file.
@@ -492,6 +487,11 @@ impl Window {
         }
     }
 
+    /// How opaque the window's content is (K231): 255 solid, as a window
+    /// starts; less, and the windows and desk behind show through. The
+    /// display takes the nearest of its steps and never goes below a
+    /// little over half (`gui::desktop::opacity`); the title bar and
+    /// border stay solid.
     pub fn opacity(&self, opacity: u8) {
         let mut message = [0u8; 4];
         if let Some(n) = Request::Opacity(opacity).encode(&mut message) {
