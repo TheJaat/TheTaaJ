@@ -2735,7 +2735,7 @@ impl Shell {
             // asked at each key.
             if until == Until::Key {
                 for (_, directory) in self.command_watches.borrow().iter() {
-                    watch(directory.channel(), Source::Bin);
+                    watch(directory.channel(), abi::wait::READY, Source::Bin);
                 }
             }
             for (at, job) in jobs.iter().enumerate() {
@@ -2769,7 +2769,7 @@ impl Shell {
                 (Some(soon), Some(grace)) => Some(soon.min(grace)),
                 (soon, grace) => soon.or(grace),
             };
-            let ready = match taaj::object_wait_or_signal(&handles, deadline) {
+            let ready = match taaj::object_wait_for_or_signal(&handles, deadline) {
                 Err(Error::Interrupted) => None,
                 other => other?,
             };
@@ -4371,7 +4371,7 @@ impl Shell {
         let mut jobs = self.jobs.borrow_mut();
         let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
         tell!(self, "[{number}] {text}\n");
-        jobs.push(Job { number, text, names: alloc::vec![String::from(program)], processes: alloc::vec![process], codes: alloc::vec![None], output: None, sink: None, feed: None, failed: None });
+        jobs.push(Job { number, text, names: alloc::vec![String::from(program)], processes: alloc::vec![process], codes: alloc::vec![None], stopped: alloc::vec![None], told_stopped: false, output: None, sink: None, feed: None, failed: None });
     }
 
     /// The two clocks `time` reads: the ticks since boot, and the work
