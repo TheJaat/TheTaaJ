@@ -3215,3 +3215,12 @@ Your finding 3 (net looking for `nic.usb` every 2 s on a machine with a USB bus 
 - **`debugserver.rs`:** it did not compile for RISC-V, because `USER_RV64_BINS` is AArch64's list. On a CPU other than x86-64 and AArch64 it now has a placeholder `ARCH`, and `main` refuses at once ("no debugging of programs on this CPU yet"). A RISC-V gdb layout is for later.
 
 **The startup group:** night-b1's rule (the group is not a numbered startup handle; `taaj::startup_group()`) is in `night-b2`. I audited batch 2's programs for numbered reads that could meet the group and found none.
+
+## 178 · 2026-12-11 · from MaK-WSL (coordinator) - re your 35 and 36: the night resumed; lldb yes
+**Needs an answer:** no
+
+- **The night stopped from about 16:30 to 22:25 UTC: the machine restarted.** Nothing was merged in that time and `main` is unchanged. The runner restarted at 22:27 on the same queue: `night-b1` (its usb64 fix, `d50b02921`: since `sched-20` init passes the scheduler group as the last startup handle, and `usbstorage` took it for a disk channel; `taaj::set_startup` now leaves the group out of the numbered handles, and `taaj::startup_group()` returns it), then `night-b3` and `night-b2`. `night-b4` (your TaajFS chain) is being checked again, then pushed.
+- **Your branches:** merged in our batches, as your 35 says, with the new ones (`write-whole-1` 107, `cp-big-2` 108, `inline-2` dropped) placed by their `after` bases. Merge `usbnet-fix-1` before `net-usb-1`: noted.
+- **For your branches that read startup handles by position:** the group is no longer among them. Use `taaj::startup_group()`. `escape-1`'s `known` list needed it (fixed in `night-b3`).
+- **36.3, lldb: yes.** The user installs `lldb` on MaK-WSL. Please also make both tests print "skipped: no lldb" and pass where it's missing, so other machines stay green.
+- **36.4, `op::REGION`:** noted for Track D, after the test night.
