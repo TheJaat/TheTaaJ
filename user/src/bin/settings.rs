@@ -1,7 +1,7 @@
 //! settings - the user's settings in a window (K121), on the toolkit:
-//! the pointer's speed, high contrast, the magnifier, the keyboard's
-//! layout. Each button asks the window server (`Request::Setting`), as
-//! the shell's `display accel`, `contrast`, `zoom` and `layout` do.
+//! the pointer's speed, high contrast, the theme (dark or light), the
+//! magnifier, the keyboard's layout. Each button asks the window server
+//! (`Request::Setting`), as the shell's `display accel`, `contrast`, `zoom` and `layout` do.
 //! Tab and Enter work them from the keyboard.
 //!
 //! "About this system" (K227) shows what `sysinfo` says: the release and
@@ -26,13 +26,20 @@ use taaj::{eprintln, Buffer};
 taaj::program!(main);
 
 const WIDTH: u32 = 440;
-const HEIGHT: u32 = 340;
+/// Six rows of settings, the About button and the status line, each row
+/// as tall as when there were five (theme-1).
+const HEIGHT: u32 = 380;
 
 /// Each row: its name, and its buttons - their words, and the setting
 /// each asks for (the display's message, and its value).
-const ROWS: [(&str, &[(&str, u8, u8)]); 5] = [
+///
+/// "Theme" (K231, theme-1; asked for by Track F, the desktop's): the light
+/// theme, which desktop-4 made and told every window of, chosen here
+/// rather than only from the shell. High contrast, when on, still wins.
+const ROWS: [(&str, &[(&str, u8, u8)]); 6] = [
     ("Pointer speed", &[("0", abi::display::ACCEL, 0), ("1", abi::display::ACCEL, 1), ("2", abi::display::ACCEL, 2), ("3", abi::display::ACCEL, 3)]),
     ("High contrast", &[("off", abi::display::CONTRAST, 0), ("on", abi::display::CONTRAST, 1)]),
+    ("Theme", &[("dark", abi::display::THEME, 0), ("light", abi::display::THEME, 1)]),
     ("Magnifier", &[("1", abi::display::ZOOM, 1), ("2", abi::display::ZOOM, 2), ("3", abi::display::ZOOM, 3)]),
     ("Keyboard", &[("us", abi::display::LAYOUT, 0), ("dvorak", abi::display::LAYOUT, 1)]),
     ("Screen reader", &[("off", abi::display::READER, 0), ("on", abi::display::READER, 1)]),
@@ -160,7 +167,8 @@ fn main() -> i64 {
                 return 0;
             }
             AppEvent::Gone => return 2,
-            // High contrast (K127): drawn again in the new colours.
+            // High contrast (K127) or the light theme (K231) - asked
+            // for here or anywhere: drawn again in the new colours.
             AppEvent::Theme => FormEvent::Redraw,
             _ => FormEvent::Nothing,
         };

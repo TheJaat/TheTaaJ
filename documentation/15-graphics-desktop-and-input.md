@@ -1992,7 +1992,7 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 
 Of each kind only the newest waits. The rule is `user/src/speaker_queue.rs`, tested on the host. The voice's rate, pitch and volume are settings, read and watched by the voice (voice-1, Track B's).
 
-**A light theme** (desktop-4, K231): `Theme::light`, dark text on pale panels with the amber title bar kept, switched while running by `abi::display::THEME` (0 dark, 1 light) - from any window's `Request::Setting`, as the settings window sends the others. The display redraws its frames, panel and a pale desktop, and tells every window `Event::Light`, as it tells them `Contrast`. High contrast wins over both (`Theme::chosen`), and each program keeps both choices (`Looks`), so turning high contrast off goes back to whichever of light and dark was chosen. A host test holds every theme to WCAG's 4.5:1 for its text; it found the dark theme's unfocused title at 4.38:1, now 4.88:1.
+**A light theme** (desktop-4, K231): `Theme::light`, dark text on pale panels with the amber title bar kept, switched while running by `abi::display::THEME` (0 dark, 1 light) - from any window's `Request::Setting`; the settings window has a row for it, "Theme: dark / light" (theme-1). The display redraws its frames, panel and a pale desktop, and tells every window `Event::Light`, as it tells them `Contrast`. High contrast wins over both (`Theme::chosen`), and each program keeps both choices (`Looks`), so turning high contrast off goes back to whichever of light and dark was chosen. A host test holds every theme to WCAG's 4.5:1 for its text; it found the dark theme's unfocused title at 4.38:1, now 4.88:1.
 
 **Window shadows** (desktop-10, K231). Each window casts a soft shadow, right of and below its frame, over the windows and the desktop beneath it.
 - **The shape:** the frame's shape moved 3 pixels right and down, fading to nothing 8 pixels out (`SHADOW`).
@@ -2184,7 +2184,7 @@ pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect> {
 | Program | What it does |
 |---|---|
 | `calc` | A calculator: buttons or keys; Enter or = works out the sum with the usual precedence (`gui::calc`, 64-bit floating point, twelve significant digits) |
-| `settings` | The pointer's speed, high contrast, the magnifier, the keyboard's layout, each sent to the display as `Request::Setting` (preferences, any window may ask) |
+| `settings` | The pointer's speed, high contrast, the theme (dark or light), the magnifier, the keyboard's layout, each sent to the display as `Request::Setting` (preferences, any window may ask) |
 | `view [FILE]` | A PNG or JPEG fitted to the screen; `+` at its own size, the arrows to move, `-` back; without FILE (and `o`), picked in the file chooser |
 | `fileman [DIR]` | Entries with icons, a preview of the selected one; Enter goes in, Backspace up, Delete removes after a dialog asks |
 | `counter` | The first window program (entry 067): a count and two buttons |
