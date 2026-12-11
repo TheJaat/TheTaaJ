@@ -288,7 +288,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
 
 and ends the same way for every call:
 
-`kernel/kernel64/src/syscall.rs:133-148`
+`kernel/kernel64/src/syscall.rs:140-155`
 ```rust
     // A call that woke a thread more important than this one, here on
     // this CPU (a futex, a channel), has asked this CPU to choose again:

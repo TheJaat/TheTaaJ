@@ -1908,7 +1908,7 @@ The public address system in a station. Staff can announce; a passenger cannot w
 
 The system call `DEBUG_WRITE` is refused unless the process was given the right when it started:
 
-`kernel/kernel64/src/syscall.rs:163-172`
+`kernel/kernel64/src/syscall.rs:170-179`
 
 ```rust
 fn debug_write(pointer: u64, length: u64) -> Result<u64, Error> {

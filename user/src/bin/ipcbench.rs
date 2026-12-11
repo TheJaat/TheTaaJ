@@ -481,12 +481,80 @@ fn paced_calls() -> i64 {
         .collect();
     let (median, p99) = spread(&mut empty);
     println!("ipcbench: an empty system call (process_id), timed from the program: median {median} ns, 99% {p99} ns (100 at a time)");
+    match deadline_gone() {
+        Ok(()) => println!("ipcbench: with its deadline gone, a ready port gave its key, an empty one and an empty channel timed out"),
+        Err(why) => {
+            eprintln!("ipcbench: with its deadline gone, {why}");
+            return 1;
+        }
+    }
+    // Waits whose deadline is gone (portwait-1): a file service asking
+    // "any more requests?" with the deadline now. 100 at a time.
+    let (Ok(port), Ok((_, empty_end))) = (taaj::port_create(), taaj::channel_create()) else {
+        eprintln!("ipcbench: no port");
+        return 1;
+    };
+    let _ = taaj::port_bind(port, empty_end, 1, abi::wait::READY);
+    let mut keys = [0u64; 4];
+    let hundred = |wait: &mut dyn FnMut()| {
+        let mut times: Vec<u64> = (0..ROUND_TRIPS / 100)
+            .map(|_| {
+                let before = taaj::monotonic_ns();
+                for _ in 0..100 {
+                    wait();
+                }
+                (taaj::monotonic_ns() - before) / 100
+            })
+            .collect();
+        spread(&mut times).0
+    };
+    let by_port = hundred(&mut || {
+        let _ = core::hint::black_box(taaj::port_wait(port, &mut keys, Some(0)));
+    });
+    let by_object = hundred(&mut || {
+        let _ = core::hint::black_box(taaj::object_wait_until(&[empty_end], 0));
+    });
+    let by_sleep = hundred(&mut || {
+        let _ = core::hint::black_box(taaj::sleep_until_ns(0));
+    });
+    println!("ipcbench: a wait with its deadline gone, nothing ready: port_wait median {by_port} ns, object_wait_until median {by_object} ns, sleep_until median {by_sleep} ns (100 at a time)");
+    let _ = taaj::close(port);
+    let _ = taaj::close(empty_end);
     let _ = send(to_it, &[QUIT], &[]);
     let _ = taaj::wait_any(&[process]);
     for end in [to_it, from_it] {
         let _ = taaj::close(end);
     }
     0
+}
+
+/// Waits with their deadline gone (portwait-1) give what a wait gives:
+/// a ready port its key, an empty port and an empty channel a time-out.
+fn deadline_gone() -> Result<(), &'static str> {
+    let port = taaj::port_create().map_err(|_| "no port")?;
+    let (to, end) = taaj::channel_create().map_err(|_| "no channel")?;
+    taaj::port_bind(port, end, 7, abi::wait::READY).map_err(|_| "no binding")?;
+    let mut keys = [0u64; 4];
+    let result = (|| {
+        if taaj::port_wait(port, &mut keys, Some(0)) != Ok(None) {
+            return Err("an empty port did not time out");
+        }
+        if taaj::object_wait_until(&[end], 0) != Ok(None) {
+            return Err("an empty channel did not time out");
+        }
+        send(to, b"x", &[]).map_err(|_| "no send")?;
+        if taaj::port_wait(port, &mut keys, Some(0)) != Ok(Some(1)) || keys[0] != 7 {
+            return Err("a ready port did not give its key");
+        }
+        if taaj::object_wait_until(&[end], 0) != Ok(Some(0)) {
+            return Err("a ready channel was not named");
+        }
+        Ok(())
+    })();
+    for handle in [port, to, end] {
+        let _ = taaj::close(handle);
+    }
+    result
 }
 
 /// The same requests both ways (K251): by channel_call - the kernel's

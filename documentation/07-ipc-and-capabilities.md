@@ -2225,7 +2225,7 @@ pub fn set_startup(count: u64, argument: u64) {
 
 and the kernel notes it per process:
 
-`kernel/kernel64/src/syscall.rs:153-161`
+`kernel/kernel64/src/syscall.rs:160-168`
 ```rust
 fn abi_version(version: u64) -> Result<u64, Error> {
     if version == 0 || version > abi::SYSCALLS_VERSION {

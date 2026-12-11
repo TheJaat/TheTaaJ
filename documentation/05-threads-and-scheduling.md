@@ -1344,7 +1344,7 @@ Where it stops: the kernel does not know what the number means. It only compares
 
 The kernel keeps 64 **buckets**. A waiter goes into the bucket chosen by a hash of (process id, address). Since entry 253 (K70) each bucket has its own lock, and each waiter has its own wait queue and an atomic address (so requeue can move it).
 
-`kernel/kernel64/src/futex.rs:74-115` (trimmed)
+`kernel/kernel64/src/futex.rs:74-116` (trimmed)
 ```rust
 pub fn wait(address: u64, expected: u64, deadline: Deadline) -> Result<u64, Error> {
     let expected = u32::try_from(expected).map_err(|_| Error::InvalidArgument)?;
@@ -1365,8 +1365,9 @@ pub fn wait(address: u64, expected: u64, deadline: Deadline) -> Result<u64, Erro
 
     let woken = || !waiter.woken.load(Ordering::Acquire);
     let how = match deadline {
-        Deadline::Tick(at) => threads::wait_any_until(&[&waiter.queue], (at != 0).then_some(at), woken),
-        Deadline::Nanoseconds(at) => threads::wait_any_until_ns(&[&waiter.queue], (at != 0).then_some(at), woken),
+        // A deadline gone answers at once (portwait-1): no timer set.
+        Deadline::Tick(at) => crate::ipc::wait_until(&[&waiter.queue], (at != 0).then_some(at), woken),
+        Deadline::Nanoseconds(at) => crate::ipc::wait_until_ns(&[&waiter.queue], (at != 0).then_some(at), woken),
     };
     if how == Waited::Done {
         return Ok(0);
