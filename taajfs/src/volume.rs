@@ -52,10 +52,11 @@ use crate::format::{
     HASH_BUCKETS_MAX, HASH_BUCKETS_MIN, HASH_FROM_BLOCKS, HASH_HEADER, HASH_MAGIC,
     block_check, dir_meta, get_pointer, put_dir_meta, put_pointer, map8_chunks, map8_range, Meta, DIR8_ENTRIES, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_MAGIC8, INDEX8_POINTERS, INODE8_POINTERS, MAGIC_DIR8, MAP8_HEADER, MAP_MAGIC8, MODE_DIR, MODE_FILE,
-    POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MODE_SYMLINK, SYMLINK_MAX, table_name, TABLE_NAME, TYPE_LINKED,
+    POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MAX_BLOCKS17, MODE_SYMLINK, SYMLINK_MAX, table_name, TABLE_NAME, TYPE_LINKED,
     VERSION_LINKS, attributes_block, parse_attributes, valid_attribute_name, valid_attribute_value, Attribute, VERSION_ATTRIBUTES,
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
-    hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES,
+    hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES, VERSION_LIMITS, FEATURE_COPIES,
+    OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks,
 };
 use crate::btree::{self, Record, Tree};
 use crate::names::NameTree;
@@ -119,6 +120,9 @@ pub enum Error {
     /// A query no index can answer: none of its terms an index holds
     /// every match of (J112).
     NotIndexed,
+    /// A volume made smaller over blocks still in use (`resize`, J118):
+    /// how many there are at or past the new end.
+    InUse(u32),
 }
 
 impl fmt::Display for Error {
@@ -132,7 +136,7 @@ impl fmt::Display for Error {
             Error::Exists => f.write_str("already exists"),
             Error::Name => write!(f, "each name in a path must be 1 to {LONG_NAME_MAX} bytes, and not . or ..; at most {MAX_DEPTH} deep"),
             Error::TooBig => f.write_str("file would exceed the maximum size"),
-            Error::BadSize => write!(f, "a volume must be 8 to {MAX_BLOCKS} blocks ({MAX_BLOCKS8} at version 8)"),
+            Error::BadSize => write!(f, "a volume must be 8 to {MAX_BLOCKS} blocks ({MAX_BLOCKS8} at version 8, {MAX_BLOCKS17} at 17)"),
             Error::NotDirectory => f.write_str("not a directory"),
             Error::IsDirectory => f.write_str("is a directory"),
             Error::NotEmpty => f.write_str("directory is not empty"),
@@ -142,6 +146,7 @@ impl fmt::Display for Error {
             Error::NotLink => f.write_str("not a symbolic link"),
             Error::Query(why) => write!(f, "not a query: {why}"),
             Error::NotIndexed => f.write_str("no index answers the query"),
+            Error::InUse(count) => write!(f, "{count} blocks at or past the new end are in use: a volume is made smaller only over free blocks"),
             Error::Checksum(block) => write!(f, "volume is damaged: block {block} is not what was written there (its checksum does not match)"),
         }
     }
@@ -344,10 +349,10 @@ pub const MAX_DEPTH: usize = 16;
 /// notes. Slashes at either end, and doubled ones, mean nothing - "/a",
 /// "a/" and "a" are the same - and no names at all is the root itself.
 ///
-/// Each name must be at most LONG_NAME_MAX (64) bytes. One that does
+/// Each name must be at most LONG_NAME_MAX (255) bytes. One that does
 /// not fit a slot's 28-byte field with a NUL after it - the rule
-/// `TfsCreate` enforces - makes the volume version 5 when it is written
-/// (`allow_name`). "." and ".." are refused: nothing on the
+/// `TfsCreate` enforces - makes the volume version 5 when it is written,
+/// and one longer than 64 bytes version 17 (`allow_name`). "." and ".." are refused: nothing on the
 /// disk has those names, and a path that climbs is the caller's to
 /// resolve before it gets here.
 ///
@@ -478,13 +483,24 @@ pub fn format<D: BlockDevice>(device: &mut D, total_blocks: u32) -> Result<()> {
 /// names no free map, so the first mount walks the tree (a block) and
 /// the first commit writes a map.
 pub fn format8<D: BlockDevice>(device: &mut D, total_blocks: u32) -> Result<()> {
-    if !(8..=MAX_BLOCKS8).contains(&total_blocks) {
+    format_as(device, total_blocks, VERSION_CHECKSUMS)
+}
+
+/// The same, of version 17 (J118): up to MAX_BLOCKS17 (about 10.6 TiB),
+/// and names up to 255 bytes. No copies: `Volume::allow_copies` asks
+/// for them.
+pub fn format17<D: BlockDevice>(device: &mut D, total_blocks: u32) -> Result<()> {
+    format_as(device, total_blocks, VERSION_LIMITS)
+}
+
+fn format_as<D: BlockDevice>(device: &mut D, total_blocks: u32, version: u32) -> Result<()> {
+    if !(8..=max_blocks(version)).contains(&total_blocks) {
         return Err(Error::BadSize);
     }
     let root = DirBlock::new8(Vec::new(), 0, 0, Some((Meta::new(MODE_DIR), 0))).to_block();
     device.write_block(FIRST_DATA, &root)?;
     device.flush()?;
-    let sb = Superblock { version: VERSION_CHECKSUMS, root_check: block_check(&root), ..Superblock::new(total_blocks, 1, FIRST_DATA) };
+    let sb = Superblock { version, root_check: block_check(&root), ..Superblock::new(total_blocks, 1, FIRST_DATA) };
     device.write_block(SUPER_A, &sb.sealed().to_block())?;
     device.write_block(SUPER_B, &empty_block())?;
     device.flush()?;
@@ -505,6 +521,9 @@ struct FreeMap {
     index: u32,
     eight: bool,
     chunks: Vec<(u32, u32, Block)>,
+    /// A map of two levels (version 17, `MAP_MAGIC9`): its group blocks,
+    /// each with its CRC32, in order. Empty for one level.
+    groups: Vec<Ptr>,
     /// Whether its blocks have copies (version 16).
     copies: bool,
 }
@@ -539,6 +558,16 @@ const REMOVAL_SPARE: u32 = 32;
 
 fn chunk_count(eight: bool, total: u32) -> usize {
     if eight { map8_chunks(total) } else { map_chunks(total) }
+}
+
+/// The magic of a map's index: the older layout's, version 8's, or -
+/// more chunks than its index names - version 17's of two levels.
+fn map_magic(eight: bool, chunks: usize) -> u32 {
+    match (eight, map9_groups(chunks)) {
+        (false, _) => MAP_MAGIC,
+        (true, 0) => MAP_MAGIC8,
+        (true, _) => MAP_MAGIC9,
+    }
 }
 
 /// Which blocks are in use: a bit a block, laid out as the map on the
@@ -590,6 +619,20 @@ impl Bitmap {
             n += 1;
         }
         None
+    }
+
+    /// The same bits for a volume of `len` blocks: those past the old
+    /// end free, those past the new one gone.
+    pub(crate) fn resized(&self, len: usize) -> Bitmap {
+        let mut bitmap = Bitmap::new(len);
+        let shared = self.bytes.len().min(bitmap.bytes.len());
+        bitmap.bytes[..shared].copy_from_slice(&self.bytes[..shared]);
+        if len % 8 != 0 {
+            if let Some(last) = bitmap.bytes.last_mut() {
+                *last &= (1u8 << (len % 8)) - 1;
+            }
+        }
+        bitmap
     }
 
     /// How many blocks are in use.
@@ -674,6 +717,7 @@ struct WrittenMap {
     check: u32,
     eight: bool,
     chunks: Vec<(u32, u32, Block)>,
+    groups: Vec<Ptr>,
     used: Bitmap,
     count: u32,
 }
@@ -761,6 +805,10 @@ pub struct Volume<D: BlockDevice> {
     /// writing half a gigabyte.
     #[cfg(test)]
     depths: (usize, usize),
+    /// Test builds: where allocation looks for a free block first (then
+    /// from the start), so a test can put blocks high up.
+    #[cfg(test)]
+    low_mark: usize,
 }
 
 impl<D: BlockDevice> Volume<D> {
@@ -852,8 +900,10 @@ impl<D: BlockDevice> Volume<D> {
             copies: false,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
+            #[cfg(test)]
+            low_mark: 0,
         };
-        volume.copies = volume.sb.version >= VERSION_COPIES;
+        volume.copies = volume.sb.copies();
         Ok(volume)
     }
 
@@ -895,7 +945,7 @@ impl<D: BlockDevice> Volume<D> {
     fn read_checked(&mut self, (number, check): Ptr) -> Result<Block> {
         let primary = self.read(number).and_then(|block| verify(number, check, &block).map(|()| block));
         match primary {
-            Err(error) if self.sb.version >= VERSION_COPIES && check != 0 && number < self.sb.total_blocks => {
+            Err(error) if self.sb.copies() && check != 0 && number < self.sb.total_blocks => {
                 let copy = copy_of(self.sb.total_blocks, number);
                 match self.read(copy) {
                     Ok(block) if block_check(&block) == check => Ok(block),
@@ -1178,7 +1228,8 @@ impl<D: BlockDevice> Volume<D> {
         let total = self.sb.total_blocks;
         let mut blocks = Vec::new();
         if let Some(map) = &self.map {
-            for number in core::iter::once(map.index).chain(map.chunks.iter().map(|c| c.0)) {
+            let groups = map.groups.iter().map(|g| g.0);
+            for number in core::iter::once(map.index).chain(map.chunks.iter().map(|c| c.0)).chain(groups) {
                 blocks.push(number);
                 if map.copies {
                     blocks.push(copy_of(total, number));
@@ -1207,10 +1258,20 @@ impl<D: BlockDevice> Volume<D> {
         let index = self.read_checked((index_number, self.sb.map_check))?;
         // Version 8's layout, or the one before: a volume raised to 8
         // keeps its map in the old layout until the next commit.
-        let eight = get_u32(&index, 0) == MAP_MAGIC8 && self.sb.version >= VERSION_CHECKSUMS;
+        let magic = get_u32(&index, 0);
+        let eight = (magic == MAP_MAGIC8 || magic == MAP_MAGIC9) && self.sb.version >= VERSION_CHECKSUMS;
         let chunks = chunk_count(eight, total);
-        if !(eight || get_u32(&index, 0) == MAP_MAGIC) || get_u32(&index, 4) as usize != chunks {
+        if magic != map_magic(eight, chunks) || get_u32(&index, 4) as usize != chunks {
             return Err(bad("its index is not one"));
+        }
+        // Two levels (version 17): the group blocks first.
+        let mut groups = Vec::new();
+        for group in 0..if eight { map9_groups(chunks) } else { 0 } {
+            let pointer = get_pointer(&index, 16 + POINTER * group).unwrap_or((u32::MAX, 0));
+            if !in_volume(pointer.0) {
+                return Err(bad("a group of chunks is outside the volume"));
+            }
+            groups.push((pointer, self.read_checked(pointer)?));
         }
         let newest = get_u64(&index, 8);
         let mut used = Bitmap::new(total as usize);
@@ -1219,6 +1280,10 @@ impl<D: BlockDevice> Volume<D> {
         let mut read_chunks = Vec::with_capacity(chunks);
         for chunk in 1..=chunks {
             let (number, check) = match eight {
+                true if !groups.is_empty() => {
+                    let (_, group) = &groups[(chunk - 1) / MAP9_GROUP];
+                    get_pointer(group, POINTER * ((chunk - 1) % MAP9_GROUP)).unwrap_or((u32::MAX, 0))
+                }
                 true => get_pointer(&index, 16 + POINTER * (chunk - 1)).unwrap_or((u32::MAX, 0)),
                 false => (get_u32(&index, 16 + 4 * (chunk - 1)), 0),
             };
@@ -1232,7 +1297,8 @@ impl<D: BlockDevice> Volume<D> {
             let check = if eight && check == 0 { block_check(&block) } else { check };
             read_chunks.push((number, check, block));
         }
-        let own = [SUPER_A, SUPER_B, index_number].into_iter().chain(read_chunks.iter().map(|c| c.0));
+        let groups: Vec<Ptr> = groups.into_iter().map(|(pointer, _)| pointer).collect();
+        let own = [SUPER_A, SUPER_B, index_number].into_iter().chain(read_chunks.iter().map(|c| c.0)).chain(groups.iter().map(|g| g.0));
         if own.into_iter().any(|n| used.get(n as usize) != Some(true)) {
             return Err(bad("it does not mark the superblocks and its own blocks"));
         }
@@ -1240,7 +1306,7 @@ impl<D: BlockDevice> Volume<D> {
         self.used = used;
         self.fresh.clear();
         self.newest = newest;
-        self.map = Some(FreeMap { index: index_number, eight, chunks: read_chunks, copies: self.sb.version >= VERSION_COPIES });
+        self.map = Some(FreeMap { index: index_number, eight, chunks: read_chunks, groups, copies: self.sb.copies() });
         Ok(())
     }
 
@@ -1254,14 +1320,32 @@ impl<D: BlockDevice> Volume<D> {
             return Vec::new();
         }
         let mut named = vec![index];
+        let inside = |number: u32| (FIRST_DATA..total).contains(&number) && number != index;
         if let Ok(block) = self.read(index) {
-            let eight = get_u32(&block, 0) == MAP_MAGIC8;
-            for chunk in 1..=chunk_count(eight, total) {
+            let magic = get_u32(&block, 0);
+            let eight = magic == MAP_MAGIC8 || magic == MAP_MAGIC9;
+            let chunks = chunk_count(eight, total);
+            if magic == MAP_MAGIC9 {
+                // Two levels: the groups, and the chunks they name.
+                for group in 0..map9_groups(chunks) {
+                    let number = get_pointer(&block, 16 + POINTER * group).map_or(0, |p| p.0);
+                    if !inside(number) {
+                        continue;
+                    }
+                    named.push(number);
+                    if let Ok(pointers) = self.read(number) {
+                        let here = (chunks - group * MAP9_GROUP).min(MAP9_GROUP);
+                        named.extend((0..here).filter_map(|i| get_pointer(&pointers, POINTER * i)).map(|p| p.0).filter(|&n| inside(n)));
+                    }
+                }
+                return named;
+            }
+            for chunk in 1..=chunks {
                 let number = match eight {
                     true => get_pointer(&block, 16 + POINTER * (chunk - 1)).map_or(0, |p| p.0),
                     false => get_u32(&block, 16 + 4 * (chunk - 1)),
                 };
-                if (FIRST_DATA..total).contains(&number) && number != index {
+                if inside(number) {
                     named.push(number);
                 }
             }
@@ -1328,7 +1412,7 @@ impl<D: BlockDevice> Volume<D> {
     fn tree_changes(&mut self, old_root: Ptr, new_root: Ptr) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
         // The tree written with copies, the one before without (the
         // commit that raises the volume to version 16): walked.
-        if self.repairing || self.copies != (self.sb.version >= VERSION_COPIES) {
+        if self.repairing || self.copies != self.sb.copies() {
             return Ok(None);
         }
         let snapshots = self.snapshots_dir(new_root)?;
@@ -1420,7 +1504,8 @@ impl<D: BlockDevice> Volume<D> {
     /// that a full volume can still be made emptier.
     fn reserve(&self, spending: Spending) -> u32 {
         let total = self.sb.total_blocks;
-        let mut map = 1 + map_chunks(total).max(map8_chunks(total)) as u32;
+        let chunks = map_chunks(total).max(map8_chunks(total));
+        let mut map = (1 + chunks + map9_groups(chunks)) as u32;
         if self.copies {
             map *= 2;
         }
@@ -1448,11 +1533,26 @@ impl<D: BlockDevice> Volume<D> {
         if self.free_blocks() <= self.reserve(self.spending) {
             return Err(Error::Full);
         }
-        let index = self.used.first_free(FIRST_DATA as usize).ok_or(Error::Full)?;
+        let index = self.first_free().ok_or(Error::Full)?;
         self.used.set(index, true);
         self.used_count += 1;
         self.fresh.push(index as u32);
         Ok(index as u32)
+    }
+
+    /// Where allocation looks first: the start of the data, or (a test
+    /// build) where a test asked.
+    fn first_place(&self) -> usize {
+        #[cfg(test)]
+        if self.low_mark > FIRST_DATA as usize && self.low_mark < self.sb.total_blocks as usize {
+            return self.low_mark;
+        }
+        FIRST_DATA as usize
+    }
+
+    /// The lowest free block from `first_place`, or else from the start.
+    fn first_free(&self) -> Option<usize> {
+        self.used.first_free(self.first_place()).or_else(|| self.used.first_free(FIRST_DATA as usize))
     }
 
     /// A block for metadata: with its copy's free too, both taken
@@ -1465,7 +1565,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::Full);
         }
         let total = self.sb.total_blocks;
-        let mut from = FIRST_DATA as usize;
+        let mut from = self.first_place();
         loop {
             let index = self.used.first_free(from).ok_or(Error::Full)?;
             let copy = copy_of(total, index as u32);
@@ -1805,6 +1905,11 @@ impl<D: BlockDevice> Volume<D> {
             written_map = Some(self.spending(Spending::Commit, |v| v.write_free_map((new_root.0, root_check)))?);
         }
         let mut reserved = self.sb.reserved;
+        // Version 17: the features word says whether the tree committed
+        // keeps copies.
+        if version >= VERSION_LIMITS {
+            reserved[1] = if self.copies { FEATURE_COPIES } else { 0 };
+        }
         let mut map_check = 0;
         if let Some(map) = &written_map {
             reserved[0] = map.index;
@@ -1848,7 +1953,7 @@ impl<D: BlockDevice> Volume<D> {
             self.used = map.used;
             self.used_count = map.count;
             self.fresh.clear();
-            self.map = Some(FreeMap { index: map.index, eight: map.eight, chunks: map.chunks, copies: self.copies });
+            self.map = Some(FreeMap { index: map.index, eight: map.eight, chunks: map.chunks, groups: map.groups, copies: self.copies });
             self.stale_map.clear();
             #[cfg(test)]
             self.check_against_walk("the free map written is not the rebuilt one")?;
@@ -1924,42 +2029,63 @@ impl<D: BlockDevice> Volume<D> {
         for &number in &came {
             set(&mut used, number, true);
         }
+        // The map on the disk, borrowed while this one is worked out (not
+        // copied: on a big volume its chunks are many), and put back.
+        let on_disk = self.map.take();
+        let result = self.write_map_blocks(on_disk.as_ref(), used, count);
+        self.map = on_disk;
+        result
+    }
+
+    /// The rest of `write_free_map`: the map's own blocks, given the bits
+    /// of the tree it is for (`used`, `count` of them) and the map on the
+    /// disk, which it replaces.
+    fn write_map_blocks(&mut self, on_disk: Option<&FreeMap>, mut used: Bitmap, mut count: u32) -> Result<WrittenMap> {
         let eight = self.checksumming();
-        let chunks = chunk_count(eight, self.sb.total_blocks);
         let total = self.sb.total_blocks;
+        let chunks = chunk_count(eight, total);
+        let groups = if eight { map9_groups(chunks) } else { 0 };
         let copies = self.copies;
-        let on_disk: Option<(u32, bool, Vec<(u32, u32, Block)>, bool)> = self.map.as_ref().map(|m| (m.index, m.eight, m.chunks.clone(), m.copies));
         // Each block of the map with its copy, on a volume that keeps
         // them (`copies` for the new map; the old one's own flag).
         let mut set_map = |used: &mut Bitmap, number: u32, value: bool, with_copy: bool| {
-            set(used, number, value);
-            if with_copy {
-                set(used, copy_of(total, number), value);
+            for number in core::iter::once(number).chain(with_copy.then(|| copy_of(total, number))) {
+                if used.set(number as usize, value) {
+                    if value {
+                        count += 1;
+                    } else {
+                        count -= 1;
+                    }
+                }
             }
         };
         // A new index, always: the change is nearly always in its bits,
         // and it holds the chunk numbers.
         let index = self.allocate_meta()?;
         set_map(&mut used, index, true, copies);
-        if let Some((old_index, old_eight, old_chunks, old_copies)) = &on_disk {
-            set_map(&mut used, *old_index, false, *old_copies);
-            // A map of the other layout, or without the copies this one
-            // keeps: none of its chunks is kept.
-            if *old_eight != eight || *old_copies != copies {
-                for chunk in old_chunks {
-                    set_map(&mut used, chunk.0, false, *old_copies);
+        // The old map's chunks and groups are kept where they are the same
+        // - only in the same layout, with the same copies, of as many
+        // chunks (a volume grown or shrunk has a new map throughout).
+        let old_copies = on_disk.is_some_and(|m| m.copies);
+        let inside = |m: &&FreeMap| m.chunks.iter().map(|c| c.0).chain(m.groups.iter().map(|g| g.0)).all(|n| n < total);
+        let old = on_disk.filter(|m| m.eight == eight && m.copies == copies && m.chunks.len() == chunks && m.groups.len() == groups && inside(m));
+        if let Some(map) = on_disk {
+            set_map(&mut used, map.index, false, map.copies);
+            if old.is_none() {
+                for number in map.chunks.iter().map(|c| c.0).chain(map.groups.iter().map(|g| g.0)) {
+                    set_map(&mut used, number, false, map.copies);
                 }
             }
         }
-        let old_copies = on_disk.as_ref().is_some_and(|m| m.3);
-        let old: Option<Vec<(u32, u32, Block)>> = on_disk.filter(|m| m.1 == eight && m.3 == copies).map(|m| m.2);
         // A map that was not believed: replaced by this one.
         for &number in &self.stale_map.clone() {
             set_map(&mut used, number, false, false);
         }
         // The chunks after it that differ from the disk's, each to a new
-        // block (moved[c - 1] for chunk c).
+        // block (moved[c - 1] for chunk c); and the groups (two levels)
+        // naming a chunk that moved.
         let mut moved: Vec<Option<u32>> = vec![None; chunks];
+        let mut moved_groups: Vec<Option<u32>> = vec![None; groups];
         let mut bits = empty_block();
         loop {
             let mut again = false;
@@ -1968,15 +2094,28 @@ impl<D: BlockDevice> Volume<D> {
                     continue;
                 }
                 used.bits_of(chunk_range(eight, chunk), &mut bits);
-                if old.as_ref().is_some_and(|on_disk| on_disk[chunk - 1].2 == bits) {
+                if old.is_some_and(|on_disk| on_disk.chunks[chunk - 1].2 == bits) {
                     continue;
                 }
                 let block = self.allocate_meta()?;
                 set_map(&mut used, block, true, copies);
-                if let Some(on_disk) = &old {
-                    set_map(&mut used, on_disk[chunk - 1].0, false, old_copies);
+                if let Some(on_disk) = old {
+                    set_map(&mut used, on_disk.chunks[chunk - 1].0, false, old_copies);
                 }
                 moved[chunk - 1] = Some(block);
+                again = true;
+            }
+            for group in 0..groups {
+                let named = group * MAP9_GROUP..((group + 1) * MAP9_GROUP).min(chunks);
+                if moved_groups[group].is_some() || (old.is_some() && !moved[named].iter().any(Option::is_some)) {
+                    continue;
+                }
+                let block = self.allocate_meta()?;
+                set_map(&mut used, block, true, copies);
+                if let Some(on_disk) = old {
+                    set_map(&mut used, on_disk.groups[group].0, false, old_copies);
+                }
+                moved_groups[group] = Some(block);
                 again = true;
             }
             if !again {
@@ -1985,9 +2124,11 @@ impl<D: BlockDevice> Volume<D> {
         }
         let mut written = Vec::with_capacity(chunks);
         let mut index_block = empty_block();
-        put_u32(&mut index_block, 0, if eight { MAP_MAGIC8 } else { MAP_MAGIC });
+        put_u32(&mut index_block, 0, map_magic(eight, chunks));
         put_u32(&mut index_block, 4, chunks as u32);
         put_u64(&mut index_block, 8, self.newest);
+        let mut group_block = empty_block();
+        let mut written_groups = Vec::with_capacity(groups);
         for chunk in 1..=chunks {
             used.bits_of(chunk_range(eight, chunk), &mut bits);
             let (number, check) = match moved[chunk - 1] {
@@ -1995,9 +2136,25 @@ impl<D: BlockDevice> Volume<D> {
                     self.write_meta_at(number, &bits)?;
                     (number, if eight { block_check(&bits) } else { 0 })
                 }
-                None => old.as_ref().map(|on_disk| (on_disk[chunk - 1].0, on_disk[chunk - 1].1)).expect("an unmoved chunk is on the disk"),
+                None => old.map(|on_disk| (on_disk.chunks[chunk - 1].0, on_disk.chunks[chunk - 1].1)).expect("an unmoved chunk is on the disk"),
             };
-            if eight {
+            if groups > 0 {
+                put_pointer(&mut group_block, POINTER * ((chunk - 1) % MAP9_GROUP), number, check);
+                // A group's last chunk: the group, written if it moved.
+                if chunk % MAP9_GROUP == 0 || chunk == chunks {
+                    let group = (chunk - 1) / MAP9_GROUP;
+                    let pointer = match moved_groups[group] {
+                        Some(number) => {
+                            self.write_meta_at(number, &group_block)?;
+                            (number, block_check(&group_block))
+                        }
+                        None => old.map(|on_disk| on_disk.groups[group]).expect("an unmoved group is on the disk"),
+                    };
+                    put_pointer(&mut index_block, 16 + POINTER * group, pointer.0, pointer.1);
+                    written_groups.push(pointer);
+                    group_block = empty_block();
+                }
+            } else if eight {
                 put_pointer(&mut index_block, 16 + POINTER * (chunk - 1), number, check);
             } else {
                 put_u32(&mut index_block, 16 + 4 * (chunk - 1), number);
@@ -2010,7 +2167,7 @@ impl<D: BlockDevice> Volume<D> {
         // The superblock's check of it: wanted from the first commit of
         // version 8, which may still write the older layout.
         let check = block_check(&index_block);
-        Ok(WrittenMap { index, check, eight, chunks: written, used, count })
+        Ok(WrittenMap { index, check, eight, chunks: written, groups: written_groups, used, count })
     }
 
     /// Makes the volume one that keeps its free map on the disk (version
@@ -2056,10 +2213,13 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Makes the volume one that may hold `name`: version 5 in both
-    /// slots if it is too long for one directory slot. Called before the
-    /// change that writes it, never inside one: raising commits.
+    /// slots if it is too long for one directory slot, 17 if it is
+    /// longer than 64 bytes (J118). Called before the change that writes
+    /// it, never inside one: raising commits.
     fn allow_name(&mut self, name: &str) -> Result<()> {
-        if name.len() >= NAME_MAX {
+        if name.len() > OLD_LONG_NAME_MAX {
+            self.raise_version(VERSION_LIMITS)?;
+        } else if name.len() >= NAME_MAX {
             self.raise_version(VERSION_LONG_NAMES)?;
         }
         Ok(())
@@ -2194,22 +2354,24 @@ impl<D: BlockDevice> Volume<D> {
     /// blocks stay where they are, with none. Asked for, as the other
     /// raises are: it costs a block for every block of metadata.
     pub fn allow_copies(&mut self) -> Result<()> {
-        if self.sb.version >= VERSION_COPIES {
+        if self.copies {
             return Ok(());
         }
         // (Raised straight to 16 by the one commit: a volume too full
         // for the copies is left as it was, version and all - but for one
-        // below 8, raised to 8 first, whose layouts the copies are in.)
+        // below 8, raised to 8 first, whose layouts the copies are in. A
+        // volume of 17 stays 17, its features word saying copies.)
         self.allow_checksums()?;
         self.commit_held_first()?;
+        let version = self.sb.version.max(VERSION_COPIES);
         self.copies = true;
         let result = self.change(|v| {
             let root = v.committed_root();
             let new = v.upgrade_directory(root, 0)?;
-            v.commit_as(new, VERSION_COPIES)
+            v.commit_as(new, version)
         });
         if let Err(error) = result {
-            if self.sb.version < VERSION_COPIES {
+            if !self.sb.copies() {
                 self.copies = false;
                 // What the failed rewrite took is free again; walked, as
                 // the rule for copies changed back.
@@ -2218,9 +2380,111 @@ impl<D: BlockDevice> Volume<D> {
             return Err(error);
         }
         // The other slot too, as `raise_version` does.
-        self.commit_as(self.committed_root(), VERSION_COPIES)?;
-        self.lowest = VERSION_COPIES;
+        self.commit_as(self.committed_root(), version)?;
+        self.lowest = version;
         Ok(())
+    }
+
+    /// Makes the volume one without copies of its metadata (version 17,
+    /// J118): the copies are free blocks once it commits. A volume of 16
+    /// has them by its number, so it is raised to 17 first, whose
+    /// features word says whether there are copies. Both slots, as
+    /// `allow_copies` does. Nothing is written but the free map.
+    pub fn drop_copies(&mut self) -> Result<()> {
+        if !self.copies {
+            return Ok(());
+        }
+        self.raise_version(VERSION_LIMITS)?;
+        self.commit_held_first()?;
+        self.copies = false;
+        let version = self.sb.version;
+        if let Err(error) = self.commit_as(self.committed_root(), version) {
+            if self.sb.copies() {
+                self.copies = true;
+                let _ = self.rebuild_free_map();
+            }
+            return Err(error);
+        }
+        self.commit_as(self.committed_root(), version)
+    }
+
+    /// Makes the volume `total` blocks (J118): bigger, the blocks past
+    /// the old end free; or smaller, if every block at or past the new
+    /// end is free (`Error::InUse` says how many are not - moving them
+    /// is not done). The device must already have them. One commit, the
+    /// tree unchanged: only the superblock's count and the free map
+    /// differ. A power cut leaves the old size or the new.
+    ///
+    /// A volume bigger than its version allows is raised first: to 8
+    /// past 4 GiB, to 17 past about 32 GiB. Copies (version 16) are
+    /// where `copy_of` says for the size, so a volume with them has them
+    /// dropped first and made again after, at their new places - in
+    /// between, a power cut leaves a sound volume without them, and
+    /// `allow_copies` makes them again.
+    pub fn resize(&mut self, total: u32) -> Result<()> {
+        if total == self.sb.total_blocks {
+            return Ok(());
+        }
+        if !(8..=MAX_BLOCKS17).contains(&total) {
+            return Err(Error::BadSize);
+        }
+        if total > max_blocks(self.sb.version) {
+            if total > MAX_BLOCKS8 {
+                self.raise_version(VERSION_LIMITS)?;
+            } else {
+                self.allow_checksums()?;
+            }
+        }
+        self.commit_held_first()?;
+        if !self.copies {
+            return self.resize_now(total);
+        }
+        let old = self.sb.total_blocks;
+        self.drop_copies()?;
+        if let Err(error) = self.resize_now(total) {
+            self.allow_copies()?;
+            return Err(error);
+        }
+        if let Err(error) = self.allow_copies() {
+            // Too small for the copies: the old size again, which had
+            // room for them.
+            self.resize_now(old)?;
+            self.allow_copies()?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// `resize`'s commit, on a volume without copies.
+    ///
+    /// (On one with them, `resize` gives back the old size, its copies
+    /// made again, if the new one has no room for them: `Error::Full`.)
+    fn resize_now(&mut self, total: u32) -> Result<()> {
+        let old = self.sb.total_blocks;
+        if total < old {
+            // The map's own blocks are written again below the end.
+            let map = self.map_blocks();
+            let in_use = (total..old).filter(|&n| self.used.get(n as usize) == Some(true) && !map.contains(&n)).count();
+            if in_use > 0 {
+                return Err(Error::InUse(in_use as u32));
+            }
+        }
+        if total > old {
+            // The device has them: its last block reads.
+            let mut block = empty_block();
+            self.device.read_block(total - 1, &mut block).map_err(Error::Device)?;
+        }
+        let saved = (self.sb, self.used.clone(), self.used_count, core::mem::take(&mut self.fresh));
+        self.pinned = None;
+        self.sb.total_blocks = total;
+        self.used = self.used.resized(total as usize);
+        self.used_count = self.used.count();
+        let version = self.sb.version;
+        let result = self.commit_as(self.committed_root(), version);
+        if result.is_err() {
+            (self.sb, self.used, self.used_count, self.fresh) = saved;
+        }
+        result
     }
 
     // ---- a file's blocks --------------------------------------------
@@ -5168,7 +5432,7 @@ mod tests {
 
         let mut v = Volume::mount(device).unwrap();
         let file = long_name(1, 40);
-        let most = long_name(2, LONG_NAME_MAX);
+        let most = long_name(2, OLD_LONG_NAME_MAX);
         let directory = long_name(3, NAME_MAX);
         v.put(&file, b"forty").unwrap();
         v.create(&most).unwrap();
@@ -6886,7 +7150,7 @@ mod tests {
         v.make_directory("d/e").unwrap();
         v.put("d/e/deep", b"deep").unwrap();
         v.create("empty").unwrap();
-        v.put(&long_name(1, LONG_NAME_MAX), b"a long name, two slots").unwrap();
+        v.put(&long_name(1, OLD_LONG_NAME_MAX), b"a long name, two slots").unwrap();
         // Across the end of the first index block, and in a small file.
         let at = INDEX8_POINTERS * BLOCK_SIZE - 3;
         v.write_at("big", at as u64, b"straddles").unwrap();
@@ -6909,7 +7173,7 @@ mod tests {
         assert_eq!(contents(&mut v, "d/moved"), small);
         assert_eq!(contents(&mut v, "big"), big);
         assert_eq!(contents(&mut v, "d/e/deep"), b"deep");
-        assert_eq!(contents(&mut v, &long_name(1, LONG_NAME_MAX)), b"a long name, two slots");
+        assert_eq!(contents(&mut v, &long_name(1, OLD_LONG_NAME_MAX)), b"a long name, two slots");
         assert!(v.lookup("small").is_err() && v.lookup("empty").is_err());
         assert_eq!(names(&mut v, "d"), ["e/", "moved"]);
         for n in 0..400 {
@@ -6936,7 +7200,7 @@ mod tests {
         for n in 0..400 {
             v.delete(&format!("h/name{n:04}")).unwrap();
         }
-        for path in ["h", "big", "d/moved", "d/e/deep", "d/e", "d", &long_name(1, LONG_NAME_MAX)] {
+        for path in ["h", "big", "d/moved", "d/e/deep", "d/e", "d", &long_name(1, OLD_LONG_NAME_MAX)] {
             v.delete(path).unwrap();
         }
         assert_eq!(v.free_blocks(), free);
@@ -9411,6 +9675,337 @@ mod tests {
         assert_eq!((v.free_blocks(), v.superblock().version), (free, version));
         v.put("after", b"still writable").unwrap();
         clean(v);
+    }
+
+
+    // ---- bigger limits and resizing (J118) -------------------------------
+
+    /// The last part of each path `list_in` gives.
+    fn names_in(v: &mut Volume<MemDevice>, path: &str) -> Vec<String> {
+        let mut names: Vec<String> = v.list_in(path).unwrap().into_iter().map(|f| f.path.rsplit('/').next().unwrap().to_string()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn names_of_255_bytes_raise_the_volume_to_17_and_read_back() {
+        let mut v = checked();
+        // 64 bytes: version 8's two slots, nothing raised.
+        v.put(&long_name(0, OLD_LONG_NAME_MAX), b"64").unwrap();
+        assert_eq!(v.superblock().version, VERSION_CHECKSUMS);
+        let longest = long_name(1, LONG_NAME_MAX);
+        let middle = long_name(2, 101);
+        v.put(&longest, b"255").unwrap();
+        assert_eq!((v.superblock().version, v.lowest), (VERSION_LIMITS, VERSION_LIMITS));
+        assert!(!v.superblock().copies(), "no copies asked for");
+        v.make_directory(&middle).unwrap();
+        // Enough of them for more than one block (12 of five slots fit).
+        for i in 0..30 {
+            v.put(&format!("{middle}/{}", long_name(i, 200 + i)), &bytes(i, i as u8)).unwrap();
+        }
+        v.rename(&longest, &format!("{middle}/{}", long_name(99, LONG_NAME_MAX))).unwrap();
+        v.symlink(&long_name(3, 250), longest.as_bytes()).unwrap();
+        assert!(matches!(v.put(&"n".repeat(LONG_NAME_MAX + 1), b"x"), Err(Error::Name)));
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, &format!("{middle}/{}", long_name(99, LONG_NAME_MAX))), b"255");
+        assert_eq!(read(&mut v, &long_name(0, OLD_LONG_NAME_MAX)), b"64");
+        for i in 0..30 {
+            assert_eq!(read(&mut v, &format!("{middle}/{}", long_name(i, 200 + i))), bytes(i, i as u8));
+        }
+        let names = names_in(&mut v, &middle);
+        assert_eq!(names.len(), 31);
+        assert!(names.iter().all(|n| n.len() >= 200));
+        assert!(matches!(v.lookup(&longest), Err(Error::NotFound)));
+        for i in 0..30 {
+            v.delete(&format!("{middle}/{}", long_name(i, 200 + i))).unwrap();
+        }
+        clean(v);
+    }
+
+    #[test]
+    fn a_long_name_raises_a_volume_of_version_1_straight_to_17() {
+        let mut v = fresh();
+        v.put("old", b"version 1").unwrap();
+        v.put(&long_name(1, 150), b"long").unwrap();
+        assert_eq!(slot_versions(&v.device), [VERSION_LIMITS, VERSION_LIMITS]);
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, &long_name(1, 150)), b"long");
+        assert_eq!(read(&mut v, "old"), b"version 1");
+    }
+
+    #[test]
+    fn a_hashed_directory_of_255_byte_names_with_its_names_indexed() {
+        use crate::format::attribute_type;
+        let mut v = checked();
+        v.make_directory("h").unwrap();
+        v.make_index("name", attribute_type::STRING).unwrap();
+        let name = |n: usize| format!("{n:03}{}", "h".repeat(LONG_NAME_MAX - 3));
+        // Twelve to a block: hashed after a few blocks.
+        for n in 0..80 {
+            v.put(&format!("h/{}", name(n)), &[n as u8]).unwrap();
+        }
+        assert!(is_hashed(&mut v, "h"));
+        assert_eq!(v.superblock().version, VERSION_LIMITS);
+        assert_eq!(v.query("h", &format!(r#"name == "{}""#, name(42))).unwrap(), [name(42)]);
+        let mut v = clean(v);
+        for n in 0..80 {
+            assert_eq!(read(&mut v, &format!("h/{}", name(n))), [n as u8]);
+        }
+        v.rename("h", "renamed").unwrap();
+        assert_eq!(v.query("renamed", &format!(r#"name == "{}""#, name(7))).unwrap(), [name(7)]);
+        for n in 0..80 {
+            v.delete(&format!("renamed/{}", name(n))).unwrap();
+        }
+        clean(v);
+    }
+
+    #[test]
+    fn a_long_name_on_a_volume_with_copies_keeps_them() {
+        let mut v = with_copies();
+        assert_eq!(v.superblock().version, VERSION_COPIES);
+        v.put(&long_name(1, 180), b"long").unwrap();
+        assert_eq!(v.superblock().version, VERSION_LIMITS);
+        assert!(v.superblock().copies(), "the features word says copies");
+        let mut v = clean(v);
+        assert!(v.copies);
+        assert_eq!(read(&mut v, &long_name(1, 180)), b"long");
+    }
+
+    #[test]
+    fn copies_dropped_and_made_again_on_a_volume_of_17() {
+        let mut v = with_copies();
+        let free = v.free_blocks();
+        v.drop_copies().unwrap();
+        assert_eq!(v.superblock().version, VERSION_LIMITS);
+        assert!(!v.superblock().copies() && !v.copies);
+        assert!(v.free_blocks() > free, "the copies are free again");
+        let mut v = clean(v);
+        assert!(!v.copies);
+        v.put("more", b"without copies").unwrap();
+        v.allow_copies().unwrap();
+        assert_eq!(v.superblock().version, VERSION_LIMITS, "17 stays 17");
+        assert!(v.superblock().copies());
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "more"), b"without copies");
+        assert_eq!(read(&mut v, "big"), bytes(30 * BLOCK_SIZE + 5, 7));
+    }
+
+    #[test]
+    fn a_superblock_with_a_feature_this_code_does_not_know_is_refused() {
+        let mut v = checked();
+        v.put(&long_name(1, 100), b"x").unwrap();
+        let mut device = v.into_device();
+        for slot in [SUPER_A, SUPER_B] {
+            let mut sb = Superblock::parse(&device.blocks[slot as usize]);
+            sb.reserved[1] |= 2;
+            device.blocks[slot as usize] = sb.sealed().to_block();
+        }
+        assert!(matches!(Volume::mount(device), Err(Error::NoSuper)));
+    }
+
+    /// The device of `v`, `blocks` long: the end cut off, or zeros after.
+    fn device_of(v: Volume<MemDevice>, blocks: u32) -> MemDevice {
+        let mut device = v.into_device();
+        device.blocks.resize(blocks as usize, empty_block());
+        device
+    }
+
+    #[test]
+    fn a_volume_grows_and_shrinks_over_free_blocks() {
+        let mut v = checked();
+        v.make_directory("d").unwrap();
+        v.put("d/a", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        let total = v.superblock().total_blocks;
+        let free = v.free_blocks();
+        // Not past the device's end.
+        assert!(matches!(v.resize(2 * total), Err(Error::Device(_))));
+        assert_eq!((v.superblock().total_blocks, v.free_blocks()), (total, free));
+        let mut v = Volume::mount(device_of(v, 2 * total)).unwrap();
+        let map = v.map_blocks().len() as u32;
+        v.resize(2 * total).unwrap();
+        // (The map has a chunk more for the new blocks.)
+        let more = v.map_blocks().len() as u32 - map;
+        assert_eq!((v.superblock().total_blocks, v.free_blocks()), (2 * total, free + total - more));
+        let mut v = clean(v);
+        // The new room used: a file bigger than the old volume's free.
+        let past = (free as usize + 100) * BLOCK_SIZE;
+        v.put("huge", &bytes(past, 2)).unwrap();
+        assert!(matches!(v.resize(total), Err(Error::InUse(n)) if n > 0));
+        assert_eq!(v.superblock().total_blocks, 2 * total);
+        v.delete("huge").unwrap();
+        v.resize(total + 8).unwrap();
+        v.resize(total).unwrap();
+        assert_eq!((v.superblock().total_blocks, v.free_blocks()), (total, free));
+        let mut v = Volume::mount(device_of(clean(v), total)).unwrap();
+        assert_eq!(read(&mut v, "d/a"), bytes(3 * BLOCK_SIZE, 1));
+        assert!(matches!(v.resize(7), Err(Error::BadSize)));
+        clean(v);
+    }
+
+    #[test]
+    fn a_volume_with_copies_and_snapshots_grows_with_its_copies_moved() {
+        let mut v = with_copies();
+        v.snapshot("s2").unwrap();
+        v.put("after", b"after the snapshot").unwrap();
+        let total = v.superblock().total_blocks;
+        let mut v = Volume::mount(device_of(v, total + 1000)).unwrap();
+        v.resize(total + 1000).unwrap();
+        assert!(v.superblock().copies() && v.copies);
+        assert_eq!(v.superblock().total_blocks, total + 1000);
+        // The check reads every copy where copy_of says for the new size.
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "big"), bytes(30 * BLOCK_SIZE + 5, 7));
+        assert_eq!(snapshot_bytes(&mut v, "s2", "big"), bytes(30 * BLOCK_SIZE + 5, 7));
+        v.resize(total).unwrap();
+        clean(v);
+    }
+
+    #[test]
+    fn a_volume_too_small_for_its_copies_is_not_shrunk() {
+        let mut v = with_copies();
+        let (total, free) = (v.superblock().total_blocks, v.free_blocks());
+        // Every block past the end free, but too few left for the copies.
+        let used = total - free;
+        assert!(matches!(v.resize(used + 4), Err(Error::Full)));
+        assert_eq!((v.superblock().total_blocks, v.free_blocks()), (total, free));
+        assert!(v.copies && v.superblock().copies());
+        clean(v);
+    }
+
+    #[test]
+    fn a_power_cut_while_a_volume_grows_or_shrinks_leaves_old_or_new() {
+        let mut v = with_copies();
+        v.snapshot("s2").unwrap();
+        let total = v.superblock().total_blocks;
+        let base = device_of(v, total + 600);
+        for (target, name) in [(total + 600, "grown"), (total - 64, "shrunk")] {
+            for writes_allowed in 0.. {
+                let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+                let mut v = Volume::mount(device).unwrap();
+                let done = v.resize(target).is_ok();
+                let mut device = v.into_device();
+                device.writes_left = None;
+                let report = check(&mut device).unwrap();
+                assert!(report.is_clean(), "{name}, after {writes_allowed} writes: {:?}", report.problems);
+                let mut v = Volume::mount(device).unwrap();
+                assert!([total, target].contains(&v.superblock().total_blocks), "{name}");
+                assert_eq!(read(&mut v, "big"), bytes(30 * BLOCK_SIZE + 5, 7), "{name}, after {writes_allowed} writes");
+                if done {
+                    assert_eq!(v.superblock().total_blocks, target);
+                    assert!(v.copies, "{name}: copies made again");
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_power_cut_while_a_long_name_raises_the_volume_leaves_old_or_new() {
+        let mut v = checked();
+        v.put("a", b"a").unwrap();
+        let base = v.into_device();
+        let name = long_name(1, 200);
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.put(&name, b"long").is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(read(&mut v, "a"), b"a");
+            if done {
+                assert_eq!(read(&mut v, &name), b"long");
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_past_32_gib_keeps_a_free_map_of_two_levels() {
+        use crate::format::{INLINE8_BITS, MAP8_CHUNKS_MAX, MAP_BITS};
+        // A sparse disk: 8 GiB, grown past what one level of map reaches
+        // - to two groups of chunks, about 43 GiB.
+        let small = 2 << 20;
+        let total = (INLINE8_BITS + (MAP9_GROUP + 4) * MAP_BITS) as u32;
+        let mut device = Sparse { blocks: Default::default(), total };
+        format8(&mut device, small).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.put("a", &bytes(5 * BLOCK_SIZE, 1)).unwrap();
+        let free = v.free_blocks();
+        let map = v.map_blocks().len() as u32;
+        v.resize(total).unwrap();
+        let more = v.map_blocks().len() as u32 - map;
+        assert_eq!((v.superblock().version, v.free_blocks()), (VERSION_LIMITS, free + (total - small) - more));
+        let map = v.map.as_ref().unwrap();
+        assert_eq!((map.chunks.len(), map.groups.len()), (MAP9_GROUP + 4, 2));
+        let index = map.index;
+        assert_eq!(magic_of_sparse(&mut v, index), MAP_MAGIC9);
+        // Blocks past the index's own bits: chunk 1 moves, and the first
+        // group with it; the second stays.
+        let groups = v.map.as_ref().unwrap().groups.clone();
+        let far: u64 = 5 << 30;
+        v.create("far").unwrap();
+        v.write_at("far", far, b"far in").unwrap();
+        v.put("b", &bytes(INLINE8_BITS * BLOCK_SIZE, 2)).unwrap();
+        let now = &v.map.as_ref().unwrap().groups;
+        assert_ne!(now[0], groups[0], "the group of a chunk that moved");
+        assert_eq!(now[1], groups[1], "a group none of whose chunks moved is kept");
+        let mut v = remount_sparse(v);
+        assert!(v.map.as_ref().is_some_and(|m| m.groups.len() == 2), "the map read, not walked");
+        let a = v.lookup("a").unwrap();
+        assert_eq!(v.read_all(&a).unwrap(), bytes(5 * BLOCK_SIZE, 1));
+        let mut device = v.into_device();
+        let report = check(&mut device).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        // Back under 32 GiB: one level again.
+        let mut v = Volume::mount(device).unwrap();
+        v.delete("far").unwrap();
+        v.delete("b").unwrap();
+        v.resize(MAX_BLOCKS8).unwrap();
+        assert!(v.map.as_ref().is_some_and(|m| m.groups.is_empty() && m.chunks.len() == MAP8_CHUNKS_MAX));
+        let mut device = remount_sparse(v).into_device();
+        assert!(check(&mut device).unwrap().is_clean());
+    }
+
+    #[test]
+    fn a_shrink_writes_again_a_chunk_of_the_map_left_past_the_new_end() {
+        use crate::format::{INLINE8_BITS, MAP_BITS};
+        // Two chunks, as many before the shrink as after it.
+        let (total, end) = (70_000u32, 50_000u32);
+        assert_eq!((map8_chunks(total), map8_chunks(end)), (2, 2));
+        let mut device = Sparse { blocks: Default::default(), total };
+        format8(&mut device, total).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        // A file in the first chunk's blocks, then gone while blocks are
+        // given out past the new end: the first chunk moves there.
+        v.low_mark = INLINE8_BITS + 1000;
+        v.put("low", &bytes(4 * BLOCK_SIZE, 2)).unwrap();
+        v.low_mark = end as usize + 100;
+        v.delete("low").unwrap();
+        // The tree back low: the second chunk moves down with it, and
+        // the first - its bits the same - stays past the end.
+        v.low_mark = 0;
+        v.put("x", b"x").unwrap();
+        let first = v.map.as_ref().unwrap().chunks[0].0;
+        assert!(first >= end, "the first chunk is at {first}, not past the end");
+        assert!(first as usize >= INLINE8_BITS + MAP_BITS, "in the second chunk's blocks");
+        v.resize(end).unwrap();
+        let map = v.map.as_ref().unwrap();
+        assert!(map.chunks.iter().all(|c| c.0 < end) && map.index < end, "the map's blocks inside the volume");
+        let mut v = remount_sparse(v);
+        assert!(v.map.is_some(), "the map read, not walked");
+        let keep = v.lookup("keep").unwrap();
+        assert_eq!(v.read_all(&keep).unwrap(), bytes(3 * BLOCK_SIZE, 1));
+        let mut device = v.into_device();
+        let report = check(&mut device).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+    }
+
+    fn magic_of_sparse(v: &mut Volume<Sparse>, number: u32) -> u32 {
+        get_u32(&v.read(number).unwrap(), 0)
     }
 
 }

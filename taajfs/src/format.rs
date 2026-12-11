@@ -36,7 +36,7 @@ pub const VERSION_BIG_FILES: u32 = 3;
 /// take a stamped inode for a damaged one.
 pub const VERSION_STAMPS: u32 = 4;
 /// Version 5: a name may be longer than a slot's 28 bytes - up to
-/// LONG_NAME_MAX, in a second slot (see `DirEntry`) - and there may be
+/// OLD_LONG_NAME_MAX, in a second slot (see `DirEntry`) - and there may be
 /// stamps, big files and directories. A volume becomes this before the
 /// first long name is written, and stays it. Older code would take the
 /// second slot for an entry of its own, a file whose inode number is
@@ -137,15 +137,37 @@ pub const VERSION_SNAPSHOTS: u32 = 15;
 /// check of the volume mends either from the other. Data blocks have
 /// none. Older code would give the copies out as free blocks.
 pub const VERSION_COPIES: u32 = 16;
+/// Version 17 (bigger limits, J118):
+///   - a name may be up to LONG_NAME_MAX (255) bytes: an entry of a
+///     version-8 directory block takes up to five slots, the first's 40
+///     bytes of name and then 60 in each slot after (`DirEntry`). Older
+///     code reads only 24 bytes of a second slot, and takes a third for
+///     an entry of its own;
+///   - the free map may have a second level (`MAP_MAGIC9`), so a volume
+///     may be up to MAX_BLOCKS17, about 10.6 TiB;
+///   - the superblock's second reserved word is a word of features
+///     (`Superblock::features`): copies of the metadata (version 16's)
+///     are one, kept or not - a volume of 17 has them only if it says so.
+///     Older code takes the word for nothing.
+pub const VERSION_LIMITS: u32 = 17;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_COPIES;
+pub const VERSION_NEWEST: u32 = VERSION_LIMITS;
+/// A version-17 feature (`Superblock::features`): every metadata block
+/// has its copy, as on every volume of version 16.
+pub const FEATURE_COPIES: u32 = 1;
+/// The features this code knows: a volume saying any other is refused.
+pub const FEATURES_KNOWN: u32 = FEATURE_COPIES;
 pub const BLOCK_SIZE: usize = 4096;
 /// The name field of a slot. A name shorter than this has a NUL after
 /// it there and takes one slot; one this long or longer takes two.
 pub const NAME_MAX: usize = 28;
-/// The longest name: the 28 bytes of the first slot and 36 of a second
-/// (protocol::COMPONENT_MAX, the file service's own limit, is the same).
-pub const LONG_NAME_MAX: usize = NAME_MAX + MORE_NAME;
+/// The longest name before version 17: the 28 bytes of the first slot
+/// and 36 of a second (protocol::COMPONENT_MAX, the file service's own
+/// limit, is the same).
+pub const OLD_LONG_NAME_MAX: usize = NAME_MAX + MORE_NAME;
+/// The longest name (version 17): POSIX's NAME_MAX on Linux and the BSDs,
+/// in up to DIR8_NAME_SLOTS version-8 slots.
+pub const LONG_NAME_MAX: usize = 255;
 /// The name bytes a second slot holds: all of it but the type field.
 pub const MORE_NAME: usize = 36;
 /// The most blocks a volume may have: 4 GiB. Until version 6's code it
@@ -312,6 +334,12 @@ pub const DIR8_HEADER: usize = 4 + 4 + POINTER + META_SIZE + 8;
 /// the type.
 pub const DIR8_ENTRY_SIZE: usize = 64;
 pub const NAME8: usize = 40;
+/// The name bytes a version-8 slot after the first holds: all of it but
+/// the type field (version 17; version 8 wrote 24 there, NUL padded -
+/// the same bytes).
+pub const MORE_NAME8: usize = DIR8_ENTRY_SIZE - 4;
+/// The most slots one version-8 entry takes: 40 + 4 * 60 >= 255.
+pub const DIR8_NAME_SLOTS: usize = 1 + (LONG_NAME_MAX - NAME8).div_ceil(MORE_NAME8);
 /// 63 slots fit in one block.
 pub const DIR8_ENTRIES: usize = (BLOCK_SIZE - DIR8_HEADER) / DIR8_ENTRY_SIZE;
 /// A version-8 inode's magic, "JAI8".
@@ -369,8 +397,43 @@ pub const MAP8_HEADER: usize = 16 + POINTER * MAP8_CHUNKS_MAX;
 pub const INLINE8_BITS: usize = (BLOCK_SIZE - MAP8_HEADER) * 8;
 /// The most blocks a version-8 volume has: what its free map holds,
 /// with the index's own bits - about 32 GiB. (Past that a map needs a
-/// second level of index: not yet.)
+/// second level of index: version 17's, `MAP_MAGIC9`.)
 pub const MAX_BLOCKS8: u32 = (INLINE8_BITS + MAP8_CHUNKS_MAX * MAP_BITS) as u32;
+
+/// The free map's index with a second level (version 17), "JAM9": as
+/// "JAM8", but each of its pointers names a group block - nothing but
+/// pointers, MAP9_GROUP of them, to chunks - instead of a chunk. Only a
+/// map of more than MAP8_CHUNKS_MAX chunks is written so: a smaller one
+/// is "JAM8", whatever the version.
+///
+/// ```text
+///  index:  [ "JAM9" ][ chunks ][ newest ][ 256 pointers to groups ][ bits of blocks 0.. ]
+///  group:  [ 341 pointers to chunks                                                   ]
+/// ```
+pub const MAP_MAGIC9: u32 = 0x394D_414A;
+/// The chunks a group block names.
+pub const MAP9_GROUP: usize = INDEX8_POINTERS;
+/// The most blocks a version-17 volume has: what a map of two levels
+/// holds - about 10.6 TiB, under what a u32 block number reaches.
+pub const MAX_BLOCKS17: u32 = (INLINE8_BITS + MAP8_CHUNKS_MAX * MAP9_GROUP * MAP_BITS) as u32;
+
+/// How many group blocks a version-8 map of `chunks` chunks has: none
+/// for one of MAP8_CHUNKS_MAX or fewer (its index names them), else one
+/// for each MAP9_GROUP.
+pub const fn map9_groups(chunks: usize) -> usize {
+    if chunks <= MAP8_CHUNKS_MAX { 0 } else { chunks.div_ceil(MAP9_GROUP) }
+}
+
+/// The most blocks a volume of `version` may have.
+pub const fn max_blocks(version: u32) -> u32 {
+    if version >= VERSION_LIMITS {
+        MAX_BLOCKS17
+    } else if version >= VERSION_CHECKSUMS {
+        MAX_BLOCKS8
+    } else {
+        MAX_BLOCKS
+    }
+}
 
 /// How many chunks after the index a version-8 map of `total_blocks`
 /// has.
@@ -623,13 +686,26 @@ impl Superblock {
         }
     }
 
+    /// The features word (version 17): the second reserved word, which
+    /// older versions do not read. 0 below 17.
+    pub fn features(&self) -> u32 {
+        if self.version >= VERSION_LIMITS { self.reserved[1] } else { 0 }
+    }
+
+    /// Whether every metadata block has its copy: on every volume of
+    /// version 16, and on one of 17 or later that says so.
+    pub fn copies(&self) -> bool {
+        self.version == VERSION_COPIES || self.features() & FEATURE_COPIES != 0
+    }
+
     /// The same checks `TfsMount` applies before trusting a slot.
     pub fn is_valid(&self) -> bool {
         self.magic == MAGIC
             && (VERSION..=VERSION_NEWEST).contains(&self.version)
             && self.block_size == BLOCK_SIZE as u32
             && self.total_blocks != 0
-            && self.total_blocks <= if self.version >= VERSION_CHECKSUMS { MAX_BLOCKS8 } else { MAX_BLOCKS }
+            && self.total_blocks <= max_blocks(self.version)
+            && self.features() & !FEATURES_KNOWN == 0
             && self.checksum == self.compute_checksum()
     }
 }
@@ -749,6 +825,17 @@ const _: () = assert!(HASH_HEADER + 4 * HASH_BUCKETS_MAX <= BLOCK_SIZE);
 ///  slot:   [ name 0..28            ][ inode ][ size ][ type 1|2 ]
 ///  second: [ name 28..64                              ][ type 3  ]
 /// ```
+///
+/// A version-8 slot is 64 bytes: 40 of name, then the inode's pointer,
+/// the size, the type. A name of 40 bytes or more goes on in the slots
+/// after it, each 60 bytes of name and TYPE_MORE: one of them up to 64
+/// bytes (version 8, which wrote 24 there), up to four of them, 255
+/// bytes, from version 17.
+///
+/// ```text
+///  slot8:  [ name 0..40      ][ inode, check ][ size ][ type ]
+///  more:   [ name 40..100                         ][ type 3 ]   (up to four)
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirEntry {
     /// NUL-padded. Not a `String`: on disk it is just bytes, and
@@ -788,8 +875,8 @@ impl DirEntry {
         DirEntry { check, ..self }
     }
 
-    /// A version-8 slot's entry (see DIR8_ENTRY_SIZE); a second slot's
-    /// bytes are added by `DirBlock`.
+    /// A version-8 slot's entry (see DIR8_ENTRY_SIZE); the bytes of the
+    /// slots after it are added by `DirBlock`.
     pub fn parse8(bytes: &[u8]) -> DirEntry {
         let mut name = [0u8; LONG_NAME_MAX];
         name[..NAME8].copy_from_slice(&bytes[..NAME8]);
@@ -804,17 +891,25 @@ impl DirEntry {
         put_pointer(bytes, NAME8, self.inode, self.check);
         put_u64(bytes, NAME8 + POINTER, self.size);
         put_u32(bytes, DIR8_ENTRY_SIZE - 4, self.kind);
-        if self.slots8() == 2 {
-            let more = &mut bytes[DIR8_ENTRY_SIZE..2 * DIR8_ENTRY_SIZE];
-            more[..LONG_NAME_MAX - NAME8].copy_from_slice(&self.name[NAME8..]);
+        for slot in 1..self.slots8() {
+            let more = &mut bytes[slot * DIR8_ENTRY_SIZE..(slot + 1) * DIR8_ENTRY_SIZE];
+            let from = NAME8 + (slot - 1) * MORE_NAME8;
+            let to = (from + MORE_NAME8).min(LONG_NAME_MAX);
+            more[..MORE_NAME8].fill(0);
+            more[..to - from].copy_from_slice(&self.name[from..to]);
             put_u32(more, DIR8_ENTRY_SIZE - 4, TYPE_MORE);
         }
     }
 
-    /// How many version-8 slots it takes: 2 for a name of 40 bytes or
-    /// more.
+    /// How many version-8 slots it takes: 1 for a name shorter than 40
+    /// bytes (a NUL after it in the slot); else 1 and a slot for each 60
+    /// bytes after the 40 - at least one, which for a name of 40 holds
+    /// only its end.
     pub fn slots8(&self) -> usize {
-        if self.name_bytes().len() >= NAME8 { 2 } else { 1 }
+        match self.name_bytes().len() {
+            short if short < NAME8 => 1,
+            long => 1 + (long - NAME8).div_ceil(MORE_NAME8).max(1),
+        }
     }
 
     /// One slot's entry; a second slot's bytes are added by `DirBlock`.
@@ -838,7 +933,7 @@ impl DirEntry {
         put_u32(bytes, 36, self.kind);
         if self.slots() == 2 {
             let more = &mut bytes[DIR_ENTRY_SIZE..2 * DIR_ENTRY_SIZE];
-            more[..MORE_NAME].copy_from_slice(&self.name[NAME_MAX..]);
+            more[..MORE_NAME].copy_from_slice(&self.name[NAME_MAX..OLD_LONG_NAME_MAX]);
             put_u32(more, MORE_NAME, TYPE_MORE);
         }
     }
@@ -939,7 +1034,7 @@ impl DirBlock {
             }
             let mut entry = DirEntry::parse(slot(i));
             if is_more(i + 1) {
-                entry.name[NAME_MAX..].copy_from_slice(&slot(i + 1)[..MORE_NAME]);
+                entry.name[NAME_MAX..OLD_LONG_NAME_MAX].copy_from_slice(&slot(i + 1)[..MORE_NAME]);
                 i += 1;
             }
             entries.push(entry);
@@ -970,8 +1065,14 @@ impl DirBlock {
                 continue;
             }
             let mut entry = DirEntry::parse8(slot(i));
-            if is_more(i + 1) {
-                entry.name[NAME8..].copy_from_slice(&slot(i + 1)[..LONG_NAME_MAX - NAME8]);
+            // The slots after it that go on with its name: each 60 bytes
+            // of it (a version-8 one 24, NUL padded), up to 255 bytes.
+            let mut more = 0;
+            while more + 1 < DIR8_NAME_SLOTS && is_more(i + 1) {
+                let from = NAME8 + more * MORE_NAME8;
+                let to = (from + MORE_NAME8).min(LONG_NAME_MAX);
+                entry.name[from..to].copy_from_slice(&slot(i + 1)[..to - from]);
+                more += 1;
                 i += 1;
             }
             entries.push(entry);
@@ -2029,7 +2130,7 @@ mod tests {
     #[test]
     fn a_long_name_takes_a_second_slot() {
         let long = "a-name-longer-than-twenty-seven-bytes-up-to-sixty-four.c";
-        let full = "x".repeat(LONG_NAME_MAX);
+        let full = "x".repeat(OLD_LONG_NAME_MAX);
         let entries = vec![
             DirEntry::new("short", 5, 1, TYPE_FILE),
             DirEntry::new(long, 6, 2, TYPE_FILE),
@@ -2049,6 +2150,51 @@ mod tests {
         assert_eq!(back.entries[1].name_lossy(), long);
         assert!(back.entries[3].is_named(&full));
         assert!(!back.entries[3].is_named(&full[..NAME_MAX]), "the first slot alone is not the name");
+    }
+
+    #[test]
+    fn names_of_up_to_255_bytes_take_up_to_five_version_8_slots() {
+        let lengths = [39, 40, 64, 100, 101, 160, 161, 220, 221, LONG_NAME_MAX];
+        let entries: Vec<DirEntry> = lengths.iter().enumerate().map(|(i, &n)| DirEntry::new(&"abcdefghij".repeat(26)[..n], i as u32 + 5, n as u64, TYPE_FILE)).collect();
+        assert_eq!(entries.iter().map(DirEntry::slots8).collect::<Vec<_>>(), [1, 2, 2, 2, 3, 3, 4, 4, 5, 5]);
+        assert_eq!(DIR8_NAME_SLOTS, 5);
+        let dir = DirBlock::new8(entries.clone(), 0, 0, None);
+        assert_eq!(dir.count, 31);
+        let back = DirBlock::parse(&dir.to_block());
+        assert_eq!(back.entries, entries);
+        assert_eq!(back.entries[9].name_bytes().len(), LONG_NAME_MAX);
+        // Twelve names of 255 bytes fill a block of 63 slots.
+        assert_eq!(DIR8_ENTRIES / DIR8_NAME_SLOTS, 12);
+    }
+
+    #[test]
+    fn a_name_of_up_to_64_bytes_is_written_as_version_8_wrote_it() {
+        // Version 8 put 24 bytes of name in the second slot, NUL padded:
+        // the same bytes, so a volume below 17 reads what this writes.
+        let name = "x".repeat(OLD_LONG_NAME_MAX);
+        let block = DirBlock::new8(vec![DirEntry::new(&name, 9, 1, TYPE_FILE)], 0, 0, None).to_block();
+        let second = &block[DIR8_HEADER + DIR8_ENTRY_SIZE..DIR8_HEADER + 2 * DIR8_ENTRY_SIZE];
+        assert_eq!(&second[..OLD_LONG_NAME_MAX - NAME8], &name.as_bytes()[NAME8..]);
+        assert!(second[OLD_LONG_NAME_MAX - NAME8..MORE_NAME8].iter().all(|&b| b == 0));
+        assert_eq!(get_u32(second, MORE_NAME8), TYPE_MORE);
+    }
+
+    #[test]
+    fn the_features_word_is_read_from_version_17_on() {
+        let mut sb = Superblock::new(4096, 1, 2);
+        sb.reserved[1] = FEATURE_COPIES;
+        for (version, copies) in [(15, false), (16, true), (17, true)] {
+            assert_eq!(Superblock { version, ..sb }.copies(), copies, "version {version}");
+        }
+        assert!(!Superblock { version: 17, reserved: [0, 0], ..sb }.copies());
+        // A feature not known: refused, from 17 on only.
+        let unknown = Superblock { version: 17, reserved: [0, 4], ..sb }.sealed();
+        assert!(!unknown.is_valid());
+        assert!(Superblock { version: 16, ..unknown }.sealed().is_valid());
+        assert_eq!(max_blocks(17), MAX_BLOCKS17);
+        assert_eq!(u64::from(MAX_BLOCKS17) * BLOCK_SIZE as u64 >> 30, 10912, "about 10.6 TiB");
+        assert_eq!((map9_groups(MAP8_CHUNKS_MAX), map9_groups(MAP8_CHUNKS_MAX + 1)), (0, 1));
+        assert_eq!(map9_groups(map8_chunks(MAX_BLOCKS17)), MAP8_CHUNKS_MAX);
     }
 
     #[test]
