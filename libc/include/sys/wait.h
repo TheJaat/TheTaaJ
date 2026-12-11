@@ -15,8 +15,8 @@ extern "C" {
 
 /* waitpid's options: WNOHANG - do not wait; WUNTRACED - report a child
  * stopped by a signal too; WCONTINUED - and one continued by SIGCONT
- * (K45, job control). With WNOHANG, only ends are reported: the kernel
- * cannot yet be asked for a stop without waiting for one. */
+ * (K45, job control). With WNOHANG, 0 if nothing asked for has happened
+ * (waitpid-events-2). */
 #define WNOHANG 1
 #define WUNTRACED 2
 /* waitid's options: which changes to report - WEXITED, WSTOPPED,

@@ -1843,6 +1843,21 @@ static pid_t start_job_child(const char *what, int *output, int *input)
     return child;
 }
 
+/* waitpid(child, status, WNOHANG | news) until it says something: a
+ * signal's stop or continue comes a little after kill returns, and
+ * WNOHANG must not wait for it (waitpid-events-2). The child, or 0 if
+ * two seconds went by with nothing; -1 for an error. */
+static pid_t poll_change(pid_t child, int *status, int news)
+{
+    for (int i = 0; i < 200; i++) {
+        pid_t got = waitpid(child, status, WNOHANG | news);
+        if (got != 0)
+            return got;
+        usleep(10000);
+    }
+    return 0;
+}
+
 static void job_control(void)
 {
     alarm(60); /* a stop that is never reported must not hang the test */
@@ -1857,6 +1872,20 @@ static void job_control(void)
         return;
     }
     {
+        /* WNOHANG with news (waitpid-events-2: call 91 with NOHANG). */
+        check(waitpid(child, &status, WNOHANG | WUNTRACED) == 0, "waitpid WNOHANG|WUNTRACED: 0 while the child runs");
+        siginfo_t now;
+        now.si_pid = -1;
+        check(waitid(P_PID, child, &now, WNOHANG | WSTOPPED | WCONTINUED) == 0 && now.si_pid == 0,
+              "waitid WNOHANG|WSTOPPED|WCONTINUED: si_pid 0 while the child runs");
+        check(kill(child, SIGSTOP) == 0 && poll_change(child, &status, WUNTRACED) == child && WIFSTOPPED(status) &&
+                  WSTOPSIG(status) == SIGSTOP,
+              "kill SIGSTOP, then waitpid WNOHANG|WUNTRACED: the stop, without waiting for it");
+        check(waitpid(child, &status, WNOHANG | WUNTRACED) == 0, "asked again, 0: a stop is told once");
+        check(kill(child, SIGCONT) == 0 && poll_change(child, &status, WCONTINUED) == child && WIFCONTINUED(status),
+              "kill SIGCONT, then waitpid WNOHANG|WCONTINUED: the continue");
+        check(waitpid(child, &status, WNOHANG | WUNTRACED | WCONTINUED) == 0, "asked again, 0: a continue is told once");
+
         check(kill(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) &&
                   WSTOPSIG(status) == SIGSTOP && !WIFEXITED(status) && !WIFSIGNALED(status) && !WIFCONTINUED(status),
               "kill SIGSTOP, then waitpid WUNTRACED: WIFSTOPPED, WSTOPSIG SIGSTOP");
