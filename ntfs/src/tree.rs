@@ -500,68 +500,154 @@ impl<D: Device> Ntfs<D> {
         }
     }
 
-    /// The entry at the end of `path` (in a leaf) taken out; a block left
-    /// empty filled from a sibling, or merged into it.
+    /// The entry at the end of `path` (in a leaf) taken out; a node left
+    /// with no names mended (`mend`).
     fn remove_in_leaf(&mut self, plan: &mut Plan, path: &[(Node, usize)]) -> Result<(), Error> {
         let (leaf, li) = *path.last().expect("a leaf");
         let depth = path.len() - 1;
         let mut ents = self.entries(plan, leaf, depth)?;
         ents.remove(li);
-        let Node::Block(leaf_vcn) = leaf else {
-            Self::set(plan, leaf, ents, depth);
-            return Ok(());
-        };
-        if ents.len() > 1 {
-            Self::set(plan, leaf, ents, depth);
-            return Ok(());
+        let empty = ents.len() == 1;
+        Self::set(plan, leaf, ents, depth);
+        if empty && leaf != Node::Root {
+            self.mend(plan, path)?;
         }
-        // Empty: its parent, and the entry that leads to it.
-        let (parent, pi) = path[path.len() - 2];
+        Ok(())
+    }
+
+    /// The node at the end of `path`, a block left with no names (its
+    /// last entry only, perhaps leading down): a name lent it by a
+    /// neighbour through their parent's entry between them, or it merged
+    /// into the neighbour - and then the parent mended in turn, if that
+    /// left it with none. Leaves and inner nodes alike; every leaf stays
+    /// as deep as every other.
+    fn mend(&mut self, plan: &mut Plan, path: &[(Node, usize)]) -> Result<(), Error> {
+        let depth = path.len() - 1;
+        let (node, _) = path[depth];
+        let Node::Block(vcn) = node else { return Ok(()) };
+        let ents = self.entries(plan, node, depth)?;
+        let below = ents[0].child;
+        let (parent, pi) = path[depth - 1];
         let mut pents = self.entries(plan, parent, depth - 1)?;
         if pents.len() == 1 {
-            // Its parent's only way down: the parent leads nowhere now.
+            // Its parent's only way down (the root's: no other node has no
+            // names): the parent leads to what it led to.
             if parent != Node::Root {
-                return Err(Error::NotWritten("an index node that would be left with nothing below it (the tree would have to shrink a level)"));
+                return Err(Error::Corrupt("an index node with no names above another"));
             }
-            self.give_block(plan, leaf_vcn);
-            Self::set(plan, Node::Root, vec![Ent::end(None)], 0);
+            self.give_block(plan, vcn);
+            Self::set(plan, Node::Root, vec![Ent::end(below)], 0);
             return Ok(());
         }
         let right = pi + 1 < pents.len();
-        let (k, s) = if right { (pi, pi + 1) } else { (pi - 1, pi - 1) };
-        let sibling_vcn = if right { pents[s].child } else { pents[k].child }.ok_or(Error::Corrupt("an index node's neighbour leads nowhere"))?;
+        let k = if right { pi } else { pi - 1 };
+        let sibling_vcn = if right { pents[pi + 1].child } else { pents[k].child }.ok_or(Error::Corrupt("an index node's neighbour leads nowhere"))?;
         let mut sib = self.entries(plan, Node::Block(sibling_vcn), depth)?;
-        if sib.iter().any(|e| e.child.is_some()) {
-            return Err(Error::Corrupt("an index block's neighbour is not a leaf"));
-        }
-        let separator = Ent { reference: pents[k].reference, key: pents[k].key.clone(), child: None };
         let real = sib.len() - 1;
+        if real == 0 {
+            return Err(Error::Corrupt("an index node's neighbour holds no names"));
+        }
+        let sib_end = sib[real].child;
         if real >= 2 {
-            // Borrow: the separator down into the empty leaf, the
-            // sibling's nearest name up in its place.
-            let lent = if right { sib.remove(0) } else { sib.remove(real - 1) };
-            let leaf_ents = vec![separator, Ent::end(None)];
+            // Borrow: the parent's entry between them comes down; the
+            // neighbour's nearest name goes up in its place.
+            let (new_node, lent) = if right {
+                let lent = sib.remove(0);
+                let down = Ent { reference: pents[k].reference, key: pents[k].key.clone(), child: below };
+                (vec![down, Ent::end(lent.child)], lent)
+            } else {
+                let lent = sib.remove(real - 1);
+                let last = sib.len() - 1;
+                sib[last].child = lent.child;
+                let down = Ent { reference: pents[k].reference, key: pents[k].key.clone(), child: sib_end };
+                (vec![down, Ent::end(below)], lent)
+            };
             pents[k] = Ent { reference: lent.reference, key: lent.key, child: pents[k].child };
             self.must_fit(parent, &pents)?;
-            Self::set(plan, leaf, leaf_ents, depth);
+            Self::set(plan, node, new_node, depth);
             Self::set(plan, Node::Block(sibling_vcn), sib, depth);
             Self::set(plan, parent, pents, depth - 1);
+            return Ok(());
+        }
+        // Merge: the neighbour's one name and the parent's entry between
+        // them in the neighbour; this node given back.
+        let merged = if right {
+            let down = Ent { reference: pents[k].reference, key: pents[k].key.clone(), child: below };
+            vec![down, sib[0].clone(), Ent::end(sib_end)]
         } else {
-            // Merge: the separator and the sibling's one name in one block;
-            // the empty leaf given back.
-            let merged = if right { vec![separator, sib[0].clone(), Ent::end(None)] } else { vec![sib[0].clone(), separator, Ent::end(None)] };
-            pents.remove(k);
-            if !right {
-                // The last entry now leads to the sibling.
-                let last = pents.len() - 1;
-                pents[last].child = Some(sibling_vcn);
+            let down = Ent { reference: pents[k].reference, key: pents[k].key.clone(), child: sib_end };
+            vec![sib[0].clone(), down, Ent::end(below)]
+        };
+        pents.remove(k);
+        if !right {
+            // The entry that led here leads to the neighbour now.
+            pents[k].child = Some(sibling_vcn);
+        }
+        Self::set(plan, Node::Block(sibling_vcn), merged, depth);
+        self.give_block(plan, vcn);
+        let parent_empty = pents.len() == 1;
+        Self::set(plan, parent, pents, depth - 1);
+        if parent_empty && parent != Node::Root {
+            self.mend(plan, &path[..depth])?;
+        }
+        Ok(())
+    }
+
+    /// Checks directory `number`'s index as a B+ tree: names in order
+    /// (as NTFS orders them), every leaf as deep as every other, no block
+    /// reached twice, each block's bit set in the block bitmap. Its depth
+    /// and blocks.
+    pub fn check_directory(&mut self, number: u64) -> Result<(usize, usize), Error> {
+        let mut plan = self.plan(number)?;
+        let mut leaves = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut last: Option<Vec<u16>> = None;
+        self.check_node(&mut plan, Node::Root, 0, &mut leaves, &mut seen, &mut last)?;
+        if leaves.len() > 1 {
+            return Err(Error::Corrupt("a directory's leaves are not all as deep"));
+        }
+        let per_block = (self.index_block_size >> self.vcn_shift()) as u64;
+        for &vcn in &seen {
+            let block = vcn / per_block;
+            if plan.bitmap.get((block / 8) as usize).is_none_or(|b| b & (1 << (block % 8)) == 0) {
+                return Err(Error::Corrupt("a block in a directory's index is not marked in its bitmap"));
             }
-            if pents.len() == 1 && parent != Node::Root {
-                return Err(Error::NotWritten("an index node that would be left with no names (the tree would have to shrink a level)"));
+        }
+        Ok((leaves.into_iter().next().unwrap_or(0), seen.len()))
+    }
+
+    fn check_node(&mut self, plan: &mut Plan, node: Node, depth: usize, leaves: &mut BTreeSet<usize>, seen: &mut BTreeSet<u64>, last: &mut Option<Vec<u16>>) -> Result<(), Error> {
+        if depth > DEPTH_MAX {
+            return Err(Error::Corrupt("a directory's index is deeper than any"));
+        }
+        let ents = self.entries(plan, node, depth)?;
+        let inner = ents[0].child.is_some();
+        if ents.iter().any(|e| e.child.is_some() != inner) {
+            return Err(Error::Corrupt("an index node both leads down and does not"));
+        }
+        if node != Node::Root && ents.len() < 2 {
+            return Err(Error::Corrupt("an index block holds no names"));
+        }
+        if !inner {
+            leaves.insert(depth);
+        }
+        for e in &ents {
+            if let Some(vcn) = e.child {
+                if !seen.insert(vcn) {
+                    return Err(Error::Corrupt("a directory's index reaches one block twice"));
+                }
+                self.check_node(plan, Node::Block(vcn), depth + 1, leaves, seen, last)?;
             }
-            Self::set(plan, Node::Block(sibling_vcn), merged, depth);
-            Self::set(plan, parent, pents, depth - 1);
-            self.give_block(plan, leaf_vcn);
+            if !e.is_end() {
+                let units = e.units()?;
+                if let Some(before) = last.as_ref() {
+                    let up = |u: &[u16]| -> Vec<u16> { u.iter().map(|&x| self.up(x)).collect() };
+                    if up(before).cmp(&up(&units)).then_with(|| before.as_slice().cmp(units.as_slice())) != Ordering::Less {
+                        return Err(Error::Corrupt("a directory's names are not in order"));
+                    }
+                }
+                *last = Some(units);
+            }
         }
         Ok(())
     }
