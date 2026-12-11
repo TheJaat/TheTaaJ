@@ -46,6 +46,7 @@
 
 extern crate alloc;
 
+mod create;
 mod data;
 mod index;
 mod lznt1;
@@ -142,8 +143,10 @@ pub enum Error {
     /// A change this crate does not make, by what it is about: refused,
     /// and nothing written.
     NotWritten(&'static str),
-    /// No free clusters for it.
+    /// No free clusters, or no free record, for it.
     Full,
+    /// A name that is there already (in any case).
+    Exists,
 }
 
 impl From<DeviceError> for Error {
@@ -170,6 +173,7 @@ impl fmt::Display for Error {
             Error::ReadOnly(why) => write!(f, "not written: {why}"),
             Error::NotWritten(what) => write!(f, "{what}: not written here"),
             Error::Full => f.write_str("no free space"),
+            Error::Exists => f.write_str("already exists"),
         }
     }
 }

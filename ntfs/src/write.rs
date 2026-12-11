@@ -48,15 +48,15 @@ const END: u32 = 0xFFFF_FFFF;
 const ENTRY_NODE: u16 = 0x1;
 const ENTRY_END: u16 = 0x2;
 
-fn put16(b: &mut [u8], at: usize, v: u16) {
+pub(crate) fn put16(b: &mut [u8], at: usize, v: u16) {
     b[at..at + 2].copy_from_slice(&v.to_le_bytes());
 }
 
-fn put32(b: &mut [u8], at: usize, v: u32) {
+pub(crate) fn put32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-fn put64(b: &mut [u8], at: usize, v: u64) {
+pub(crate) fn put64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
@@ -118,7 +118,7 @@ pub(crate) fn encode_runs(runs: &[Run]) -> Vec<u8> {
 }
 
 /// Where an attribute is in a record's bytes: its offset and length.
-fn find_attribute(record: &[u8], kind: u32, name: &[u16]) -> Option<(usize, usize)> {
+pub(crate) fn find_attribute(record: &[u8], kind: u32, name: &[u16]) -> Option<(usize, usize)> {
     let used = u32_at(record, 0x18) as usize;
     let mut at = usize::from(u16_at(record, 0x14));
     while at + 8 <= used {
@@ -230,7 +230,7 @@ impl<D: Device> Ntfs<D> {
     // ---- clusters ----------------------------------------------------------
 
     /// Marks `length` clusters from `lcn` used or free in $Bitmap.
-    fn mark(&mut self, lcn: u64, length: u64, used: bool) -> Result<(), Error> {
+    pub(crate) fn mark(&mut self, lcn: u64, length: u64, used: bool) -> Result<(), Error> {
         let bitmap = self.record(BITMAP)?;
         let runs = self.data_runs(&bitmap, AT_DATA, &[])?;
         let (first, last) = (lcn / 8, (lcn + length - 1) / 8);
@@ -323,7 +323,7 @@ impl<D: Device> Ntfs<D> {
         Ok((record, at))
     }
 
-    fn begin_check(&self) -> Result<(), Error> {
+    pub(crate) fn begin_check(&self) -> Result<(), Error> {
         match self.read_only_because() {
             Some(why) => Err(Error::ReadOnly(why)),
             None => Ok(()),

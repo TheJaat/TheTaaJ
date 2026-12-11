@@ -208,6 +208,93 @@ fn what_ours_writes_ntfs_3g_reads() {
     }
 }
 
+/// The names ntfs-3g lists in `paths`' directories, each directory's
+/// sorted.
+fn ntfs3g_lists(dir: &Path, image: &[u8], dirs: &[&str]) -> BTreeMap<String, Vec<String>> {
+    let path = dir.join("check.img");
+    fs::write(&path, image).unwrap();
+    let mounted = Command::new(tool("ntfs-3g").unwrap()).arg(&path).arg(dir.join("m")).args(["-o", "ro"]).output().unwrap();
+    assert!(mounted.status.success(), "ntfs-3g does not mount it: {}", String::from_utf8_lossy(&mounted.stderr));
+    let out = dirs
+        .iter()
+        .map(|d| {
+            let mut names: Vec<String> = fs::read_dir(dir.join("m").join(d)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            (d.to_string(), names)
+        })
+        .collect();
+    unmount(dir);
+    out
+}
+
+#[test]
+fn files_ours_makes_and_removes_ntfs_3g_sees() {
+    if !have_tools() {
+        return;
+    }
+    let dir = scratch("w-make");
+    let image = make(&dir, &["-c", "4096"], 16, &fill_files);
+    let (_, _, free_before) = ntfsfix_and_free(&dir, &image);
+    let mut v = Ntfs::mount(MemDevice(image)).unwrap();
+    v.set_clock(|| 1_765_432_100_000_000_000);
+    let root = v.lookup("").unwrap();
+    let sub = v.lookup("dir").unwrap();
+    let many = v.lookup("many").unwrap();
+    // In a small index (dir's: its root only), in the root's (blocks),
+    // and in a deep one; in an order that is not the index's.
+    let made = [(sub, "zebra"), (sub, "Apple"), (sub, "new.txt"), (root, "fresh"), (many, "name number 2005"), (many, "aaa first"), (root, "dé jà vu")];
+    for (parent, name) in made {
+        let n = v.create(parent, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        v.write(n, 0, name.as_bytes()).unwrap();
+    }
+    let new = v.lookup("dir/new.txt").unwrap();
+    v.write(new, 0, &bytes(5000, 7)).unwrap();
+    // A name there in other letters; one Windows cannot have.
+    assert_eq!(v.create(sub, "INNER.TXT"), Err(Error::Exists));
+    assert_eq!(v.create(sub, "a:b"), Err(Error::Name));
+    // Removed: from the root's blocks, a deep index, a small one.
+    v.remove(root, "tozero.bin").unwrap();
+    v.remove(many, "name number 100").unwrap();
+    v.remove(sub, "inner.txt").unwrap();
+    // A hard link, a directory: refused.
+    assert_eq!(v.remove(sub, "hard link"), Err(Error::NotWritten("a file with other names (hard links)")));
+    assert_eq!(v.remove(root, "dir"), Err(Error::NotWritten("removing a directory")));
+    v.flush().unwrap();
+    let image = v.into_device().0;
+    let lists = ntfs3g_lists(&dir, &image, &["", "dir", "many"]);
+    assert_eq!(lists["dir"], ["Apple", "hard link", "new.txt", "zebra"]);
+    assert!(lists[""].contains(&"fresh".to_string()) && lists[""].contains(&"dé jà vu".to_string()) && !lists[""].contains(&"tozero.bin".to_string()));
+    assert_eq!(lists["many"].len(), 400 + 2 - 1);
+    assert!(lists["many"].contains(&"aaa first".to_string()) && !lists["many"].contains(&"name number 100".to_string()));
+    let reads = ntfs3g_reads(&dir, &image, &["dir/new.txt", "dir/zebra", "fresh", "many/name number 2005", "dé jà vu", "small.txt"]);
+    assert_eq!(reads["dir/new.txt"].as_ref().unwrap(), &bytes(5000, 7));
+    assert_eq!(reads["dir/zebra"].as_ref().unwrap(), b"zebra");
+    assert_eq!(reads["many/name number 2005"].as_ref().unwrap(), b"name number 2005");
+    assert_eq!(reads["dé jà vu"].as_ref().unwrap(), "dé jà vu".as_bytes());
+    let (ok, said, free_after) = ntfsfix_and_free(&dir, &image);
+    assert!(ok, "ntfsfix -n: {said}");
+    // new.txt's 2 clusters taken, tozero.bin's 13 freed.
+    assert_eq!(free_after as i64, free_before as i64 - 2 + 13, "$Bitmap");
+    // ntfs-3g writes on after: new files take records and clusters of
+    // their own (ours were marked used), and ours reads it all.
+    let path = dir.join("after.img");
+    fs::write(&path, &image).unwrap();
+    assert!(Command::new(tool("ntfs-3g").unwrap()).arg(&path).arg(dir.join("m")).status().unwrap().success());
+    for n in 0..30 {
+        fs::write(dir.join("m").join(format!("dir/theirs {n}")), bytes(9000, n as u8)).unwrap();
+    }
+    fs::write(dir.join("m/dir/new.txt"), b"rewritten by ntfs-3g").unwrap();
+    unmount(&dir);
+    let mut v = Ntfs::mount(MemDevice(fs::read(&path).unwrap())).unwrap();
+    for (path, want) in [("dir/zebra", b"zebra".to_vec()), ("fresh", b"fresh".to_vec()), ("dir/new.txt", b"rewritten by ntfs-3g".to_vec()), ("dir/theirs 29", bytes(9000, 29))] {
+        let n = v.lookup(path).unwrap();
+        let mut got = vec![0u8; want.len() + 1];
+        assert_eq!(v.read(n, 0, &mut got).unwrap(), want.len(), "{path}");
+        assert_eq!(&got[..want.len()], &want[..], "{path}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A device that takes only the first `allowed` writes: a cut after them.
 struct Cut {
     bytes: Vec<u8>,
@@ -243,7 +330,16 @@ fn a_cut_at_any_write_leaves_a_volume_ntfs_3g_mounts() {
     let image = make(&dir, &["-c", "4096"], 16, &fill_files);
     // Each operation: what it is, done on a mounted volume.
     type Op = fn(&mut Ntfs<Cut>) -> Result<(), Error>;
-    let ops: [(&str, Op); 4] = [
+    let ops: [(&str, Op); 6] = [
+        ("make", |v| {
+            let parent = v.lookup("dir")?;
+            let n = v.create(parent, "made")?;
+            v.write(n, 0, b"made here")
+        }),
+        ("remove", |v| {
+            let parent = v.lookup("many")?;
+            v.remove(parent, "name number 007")
+        }),
         ("grow", |v| {
             let n = v.lookup("big.bin")?;
             v.write(n, 600_000, b"past the end")
