@@ -10,11 +10,12 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use fileserver::live::Live;
 use fileserver::mapcache::MapCache;
 use fileserver::nodes::{NodeId, ROOT, ROOT_READ_ONLY};
 use fileserver::protocol::{self, Request, Status, MESSAGE_MAX};
 use fileserver::watch::{Change, Sent, WatchChannels, Watcher, Watchers, What};
-use fileserver::{Nodes, Opened, Store, Stream};
+use fileserver::{Access, Nodes, Opened, Store, Stream};
 use taaj::{println, Error, Handle};
 
 /// A READ_INTO: the file's bytes, straight into the memory object the
@@ -127,6 +128,17 @@ enum Served {
     End,
     /// Waiting or receiving failed: the service ends with this code.
     Fail(i64),
+}
+
+/// A live query a client asked for (J113): the end of its channel the
+/// service keeps, the query and what it finds now.
+struct Liver {
+    channel: Handle,
+    live: Live,
+    /// Its name in the hold (K146): "live.KEY".
+    key: u64,
+    /// As a watch's: OVERFLOWED goes first, once there is room.
+    overflowed: bool,
 }
 
 /// The sealed copies of files this service keeps for MAP (J79), and
@@ -335,6 +347,8 @@ struct Service<'a, S: Store> {
     /// The watches (J69): each its channel, what it watches, and
     /// whether events were lost on it since the last that went.
     watchers: Watchers,
+    /// The live queries (J113).
+    lives: Vec<Liver>,
     /// The requests this service died serving (K148), if init keeps a
     /// record for it.
     crashes: Option<servicefile::crashes::Crashes<'static>>,
@@ -346,7 +360,37 @@ struct Service<'a, S: Store> {
     maps: Maps,
     message: [u8; MESSAGE_MAX],
     reply: [u8; MESSAGE_MAX],
+    /// A scrub under way (J116): answered when it is done.
+    scrub: Option<Scrubbing>,
+    /// A whole-volume trim under way (fstools-1): answered when done.
+    trim: Option<Trimming>,
 }
+
+/// A trim under way: whom to answer, and how its steps went.
+struct Trimming {
+    answer: Answer,
+    steps: u64,
+    longest: u64,
+    began: u64,
+}
+
+/// Blocks a trim step looks at, at most: a step's discards are few
+/// requests to the disk beside a commit (the free runs among them).
+const TRIM_BUDGET: u32 = 4096;
+
+/// A scrub under way: whom to answer, and how its steps went.
+struct Scrubbing {
+    answer: Answer,
+    steps: u64,
+    /// The longest step, in nanoseconds: how long other requests can
+    /// wait behind the scrub.
+    longest: u64,
+    began: u64,
+}
+
+/// Metadata pairs a scrub step reads at most: two block reads each, so a
+/// step is short beside a commit (entry NNN measures it).
+const SCRUB_BUDGET: usize = 32;
 
 // Every channel the service waits on is bound to one port (K?-port), each
 // under a key that says what it is: the root's two, then a kind in the
@@ -582,11 +626,14 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         streams: Vec::new(),
         opened: Vec::new(),
         watchers: Watchers::new(),
+        lives: Vec::new(),
         crashes: None,
         hold: taaj::hold::Hold::find(),
         maps: Maps::new(),
         message: [0u8; MESSAGE_MAX],
         reply: [0u8; MESSAGE_MAX],
+        scrub: None,
+        trim: None,
     };
     // The record of requests that crashed this service (K148): whether
     // the last process died serving one.
@@ -657,8 +704,31 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
                 }
             }
         }
-        if nodes_back + watches_back + lost > 0 {
-            println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches; {lost} gone");
+        // Live queries (J113): asked again. What changed while the
+        // service was not there is not told; what changes now is.
+        let mut lives_back = 0;
+        for name in hold.list("live.") {
+            let taken = hold.take(&name);
+            hold.forget(&name);
+            let Some((bytes, handles)) = taken else { continue };
+            let live = Live::parts(&bytes).and_then(|(dir, text)| Live::new(service.store, dir, text).ok());
+            match (live, &handles[..]) {
+                (Some(live), &[channel]) => {
+                    let key = next_id();
+                    hold.keep(&alloc::format!("live.{key}"), &bytes, &[channel]);
+                    service.lives.push(Liver { channel, live, key, overflowed: false });
+                    lives_back += 1;
+                }
+                _ => {
+                    for handle in handles {
+                        let _ = taaj::close(handle);
+                    }
+                    lost += 1;
+                }
+            }
+        }
+        if nodes_back + watches_back + lives_back + lost > 0 {
+            println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches, {lives_back} live queries; {lost} gone");
         }
     }
     let mut answers: Vec<Answer> = Vec::new();
@@ -686,7 +756,13 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
             );
         }
         service.times.done(name, service.store.cache_counts());
-        let mut from = match taaj::port_wait(port, &mut keys, deferred) {
+        // A commit held back (smallfiles-3) is waited for. Otherwise a
+        // scrub or trim under way (J116, J117) goes on while nothing
+        // else is asked: the wait gives up at once, and a step is
+        // taken - never while a commit is held back, with changes on
+        // the volume not yet on the disk.
+        let wait = deferred.or_else(|| (service.scrub.is_some() || service.trim.is_some()).then(taaj::ticks));
+        let mut from = match taaj::port_wait(port, &mut keys, wait) {
             Ok(Some(_)) => keys[0],
             Ok(None) => {
                 // No request in time to carry the files made: committed
@@ -699,7 +775,10 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
                     let changes = service.nodes.take_changes();
                     service.maps.seen = 0;
                     service.watchers.tell(&changes, &mut Channels { hold: service.hold.as_ref() });
+                    tell_lives(&mut service.lives, service.store, &changes, service.hold.as_ref());
                 }
+                scrub_step(&mut service);
+                trim_step(&mut service);
                 continue;
             }
             Err(error) => {
@@ -805,10 +884,15 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         let changes = service.nodes.take_changes();
         service.maps.seen = 0;
         service.watchers.tell(&changes, &mut Channels { hold: service.hold.as_ref() });
+        tell_lives(&mut service.lives, service.store, &changes, service.hold.as_ref());
         service.times.lap(UPKEEP);
         if let Some(code) = end {
             return code;
         }
+        // A scrub goes on between groups too: a service kept busy still
+        // finishes it. So does a trim.
+        scrub_step(&mut service);
+        trim_step(&mut service);
         // The test of a service that stops answering: answered - so
         // the one who asked is not the one kept waiting - then silence.
         if let Some(ticks) = stall {
@@ -828,7 +912,7 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
     service.times.op = 0;
     // Changes are noted only while someone watches (J69), or copies are
     // kept that they could make stale (J79).
-    service.nodes.watching = !service.watchers.is_empty() || !service.maps.cache.is_empty();
+    service.nodes.watching = !service.watchers.is_empty() || !service.lives.is_empty() || !service.maps.cache.is_empty();
     match key & KIND {
         STREAM => {
             service.must_commit = true;
@@ -999,6 +1083,53 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         }
         return Served::Answer(answer(handles[0], &reply[..length]));
     }
+    // A live query (J113): its channel kept, what it finds sent at once,
+    // and what changes after each commit.
+    if count == 2 && message[0] == protocol::LIVE {
+        if service.lives.len() >= protocol::WATCHES_MAX {
+            service.lives.retain(|liver| {
+                let gone = closed(liver.channel);
+                if gone {
+                    if let Some(hold) = service.hold.as_ref() {
+                        hold.forget(&alloc::format!("live.{}", liver.key));
+                    }
+                    let _ = taaj::close(liver.channel);
+                }
+                !gone
+            });
+        }
+        let (length, live) = if service.lives.len() >= protocol::WATCHES_MAX {
+            reply[0] = Status::Busy as u8;
+            (1, None)
+        } else {
+            nodes.live(store, node, &message[..n], reply)
+        };
+        match live {
+            Some(live) => {
+                let key = next_id();
+                if let Some(hold) = service.hold.as_ref() {
+                    hold.keep(&alloc::format!("live.{key}"), &live.to_bytes(), &[handles[1]]);
+                }
+                let mut liver = Liver { channel: handles[1], live, key, overflowed: false };
+                let mut open = true;
+                for event in liver.live.first() {
+                    open &= send_on(liver.channel, &mut liver.overflowed, &event);
+                }
+                if open {
+                    service.lives.push(liver);
+                } else {
+                    if let Some(hold) = service.hold.as_ref() {
+                        hold.forget(&alloc::format!("live.{key}"));
+                    }
+                    let _ = taaj::close(liver.channel);
+                }
+            }
+            None => {
+                let _ = taaj::close(handles[1]);
+            }
+        }
+        return Served::Answer(answer(handles[0], &reply[..length]));
+    }
     if count == 2 && message[0] == protocol::OPEN {
         let (length, opened) = nodes.open(store, node, &message[..n], reply);
         // A file emptied is a change to what was there: committed first.
@@ -1065,6 +1196,59 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         }
         return Served::Nothing;
     }
+    // A scrub (J116): answered when it is done, its steps taken between
+    // requests (`scrub_step`). It writes the volume, so only on the
+    // channel that may change files.
+    if message[0] == protocol::SCRUB {
+        let status = if node != ROOT {
+            Status::ReadOnly
+        } else if service.scrub.is_some() {
+            Status::Busy
+        } else {
+            // (How long the start takes is a pause like a step's: said.)
+            let began = taaj::monotonic_ns();
+            let started = store.scrub_start();
+            let took = taaj::monotonic_ns().saturating_sub(began) / 1000;
+            match started {
+                Ok(()) => {
+                    println!("[{name}] scrubbing: each metadata block read with its copy (the start took {took} us)");
+                    service.scrub = Some(Scrubbing { answer: answer(handles[0], &[]), steps: 0, longest: 0, began: taaj::monotonic_ns() });
+                    return Served::Nothing;
+                }
+                Err(status) => status,
+            }
+        };
+        return Served::Answer(answer(handles[0], &[status as u8]));
+    }
+    // QUOTA_GET, QUOTA_SET and RESIZE (fstools-1): only on the root
+    // channel that may change files (`fileserver::serve_admin` says why
+    // not to any other).
+    let root = node == ROOT || node == ROOT_READ_ONLY;
+    let access = if node == ROOT { Access::ReadWrite } else { Access::ReadOnly };
+    if let Some(length) = fileserver::serve_admin(store, access, root, &message[..n], reply) {
+        if message[0] == protocol::RESIZE && reply[0] == Status::Ok as u8 {
+            let (old, new) = (protocol::number(&reply[1..]).unwrap_or(0), protocol::number(&reply[9..]).unwrap_or(0));
+            println!("[{name}] the volume grown: {old} -> {new} blocks");
+        }
+        return Served::Answer(answer(handles[0], &reply[..length]));
+    }
+    // A whole-volume trim (fstools-1): answered when it is done, its
+    // steps taken between requests (`trim_step`), as a scrub's.
+    if message[0] == protocol::TRIM {
+        let status = match fileserver::admin_allowed(access, root) {
+            Err(status) => status,
+            Ok(()) if service.trim.is_some() => Status::Busy,
+            Ok(()) => match store.trim_start() {
+                Ok(()) => {
+                    println!("[{name}] trimming: every free block told to the disk");
+                    service.trim = Some(Trimming { answer: answer(handles[0], &[]), steps: 0, longest: 0, began: taaj::monotonic_ns() });
+                    return Served::Nothing;
+                }
+                Err(status) => status,
+            },
+        };
+        return Served::Answer(answer(handles[0], &[status as u8]));
+    }
     if message[0] == protocol::MAP {
         let (length, handle) = map(store, nodes, &mut service.maps, node, &message[..n], reply);
         return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle });
@@ -1091,6 +1275,76 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         }
     }
     Served::Answer(kept)
+}
+
+/// One step of the scrub under way, if there is one; its answer sent when
+/// it is done - or fails, with why.
+fn scrub_step<S: Store>(service: &mut Service<S>) {
+    let Some(scrub) = service.scrub.as_mut() else {
+        return;
+    };
+    let began = taaj::monotonic_ns();
+    let result = service.store.scrub_step(SCRUB_BUDGET);
+    let took = taaj::monotonic_ns().saturating_sub(began);
+    scrub.steps += 1;
+    scrub.longest = scrub.longest.max(took);
+    let finished = match result {
+        Ok(None) => return,
+        Ok(Some(counts)) => Ok(counts),
+        Err(status) => Err(status),
+    };
+    let Some(Scrubbing { answer, steps, longest, began }) = service.scrub.take() else {
+        return;
+    };
+    let name = service.name;
+    let ms = taaj::monotonic_ns().saturating_sub(began) / 1_000_000;
+    match finished {
+        Ok([pairs, mended, lost, unknown]) => {
+            println!("[{name}] scrubbed: {pairs} pairs, {mended} mended, {lost} lost, {unknown} unknown; {steps} steps in {ms} ms, the longest {} us", longest / 1000);
+            let mut bytes = alloc::vec![Status::Ok as u8];
+            bytes.extend_from_slice(&protocol::scrub_payload([pairs, mended, lost, unknown]));
+            Answer { bytes, ..answer }.send();
+        }
+        Err(status) => {
+            println!("[{name}] the scrub stopped: {}", status.describe());
+            answer.refuse(status);
+        }
+    }
+}
+
+/// One step of the trim under way, if there is one; its answer sent when
+/// it is done - or fails, with why.
+fn trim_step<S: Store>(service: &mut Service<S>) {
+    let Some(trim) = service.trim.as_mut() else {
+        return;
+    };
+    let began = taaj::monotonic_ns();
+    let result = service.store.trim_step(TRIM_BUDGET);
+    let took = taaj::monotonic_ns().saturating_sub(began);
+    trim.steps += 1;
+    trim.longest = trim.longest.max(took);
+    let finished = match result {
+        Ok(None) => return,
+        Ok(Some(told)) => Ok(told),
+        Err(status) => Err(status),
+    };
+    let Some(Trimming { answer, steps, longest, began }) = service.trim.take() else {
+        return;
+    };
+    let name = service.name;
+    let ms = taaj::monotonic_ns().saturating_sub(began) / 1_000_000;
+    match finished {
+        Ok(told) => {
+            println!("[{name}] trimmed: {told} blocks told to the disk; {steps} steps in {ms} ms, the longest {} us", longest / 1000);
+            let mut bytes = alloc::vec![Status::Ok as u8];
+            bytes.extend_from_slice(&told.to_le_bytes());
+            Answer { bytes, ..answer }.send();
+        }
+        Err(status) => {
+            println!("[{name}] the trim stopped: {}", status.describe());
+            answer.refuse(status);
+        }
+    }
 }
 
 /// A number for a new stream's or open node's keys.
@@ -1272,4 +1526,49 @@ impl WatchChannels for Channels<'_> {
         }
         let _ = taaj::close(channel);
     }
+}
+
+/// Sends one event on `channel`, OVERFLOWED first if one was lost
+/// (`overflowed`); false if its client has gone.
+fn send_on(channel: Handle, overflowed: &mut bool, event: &[u8]) -> bool {
+    if *overflowed {
+        match taaj::send(channel, &[protocol::event::OVERFLOWED], &[]) {
+            Ok(()) => *overflowed = false,
+            Err(Error::QueueFull) => return true,
+            Err(_) => return false,
+        }
+    }
+    match taaj::send(channel, event, &[]) {
+        Ok(()) => true,
+        Err(Error::QueueFull) => {
+            *overflowed = true;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Every live query told what `changes` changed in what it finds
+/// (J113). One that cannot be answered any more hears ENDED and ends;
+/// one whose client has gone ends.
+fn tell_lives<S: Store>(lives: &mut Vec<Liver>, store: &mut S, changes: &[Change], hold: Option<&taaj::hold::Hold>) {
+    if changes.is_empty() {
+        return;
+    }
+    lives.retain_mut(|liver| {
+        let keep = match liver.live.update(store, changes) {
+            Ok(events) => events.iter().all(|event| send_on(liver.channel, &mut liver.overflowed, event)),
+            Err(_) => {
+                let _ = send_on(liver.channel, &mut liver.overflowed, &[protocol::event::ENDED]);
+                false
+            }
+        };
+        if !keep {
+            if let Some(hold) = hold {
+                hold.forget(&alloc::format!("live.{}", liver.key));
+            }
+            let _ = taaj::close(liver.channel);
+        }
+        keep
+    });
 }

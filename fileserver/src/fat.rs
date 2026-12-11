@@ -106,6 +106,21 @@ impl<D: Sectors> FatStore<D> {
 }
 
 impl<D: Sectors> Store for FatStore<D> {
+    /// The data clusters, and the table's count of the free ones (FSInfo's,
+    /// if the volume keeps one). A long name is up to 255 characters.
+    fn space(&mut self) -> Result<crate::protocol::Space, Status> {
+        let free = u64::from(self.volume.free_clusters().map_err(status)?);
+        Ok(crate::protocol::Space {
+            block_size: self.volume.cluster_bytes(),
+            blocks: u64::from(self.volume.clusters()),
+            free,
+            available: free,
+            name_max: 255,
+            flags: 0,
+            volume_id: None,
+        })
+    }
+
     fn list(&mut self, directory: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
         let mut entries = self.volume.list(check_directory(directory)?).map_err(status)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -268,6 +283,20 @@ mod tests {
             })
             .unwrap();
         out
+    }
+
+    /// SPACE (K227) on each kind of FAT: its clusters, and fewer free
+    /// once a file has some.
+    #[test]
+    fn a_fat_volume_says_its_space() {
+        for mut s in all() {
+            let before = s.space().unwrap();
+            assert!(before.block_size >= 512 && before.blocks > 0 && before.free > 0 && before.free <= before.blocks, "{before:?}");
+            assert_eq!((before.available, before.name_max, before.flags), (before.free, 255, 0));
+            let data = alloc::vec![1u8; 3 * before.block_size as usize];
+            s.write("three", 0, &data).unwrap();
+            assert_eq!(s.space().unwrap().free, before.free - 3, "three clusters taken");
+        }
     }
 
     #[test]

@@ -1,0 +1,6 @@
+# df (K227): it only asks each volume how big it is - the channels that
+# cannot change anything, as cat's.
+uses files from files.look
+uses tmp from tmp.look
+uses mnt from mnt.look
+uses proc

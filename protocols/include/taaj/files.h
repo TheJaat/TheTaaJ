@@ -1,41 +1,54 @@
-/* The `files` protocol, version 1. The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
+/* The `files` protocol, version 2. The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory, its length in two bytes), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
  * Written by tools/idl from idl/files.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_FILES_H
 #define TAAJ_PROTOCOL_FILES_H
 
 #include <taaj/wire.h>
 
-#define FILES_VERSION 1
+#define FILES_VERSION 2
 #define FILES_OP_VERSION 0
-#define FILES_OP_LIST 1
-#define FILES_OP_READ 2
-#define FILES_OP_WRITE 3
-#define FILES_OP_TRUNCATE 4
-#define FILES_OP_REMOVE 5
-#define FILES_OP_STAT 6
-#define FILES_OP_STALL 7
-#define FILES_OP_ACCESS 8
-#define FILES_OP_MKDIR 9
-#define FILES_OP_RENAME 10
-#define FILES_OP_READ_INTO 11
-#define FILES_OP_TOUCH 12
-#define FILES_OP_STREAM_OUT 13
-#define FILES_OP_STREAM_IN 14
-#define FILES_OP_WRITE_FROM 15
-#define FILES_OP_OPEN 16
-#define FILES_OP_WATCH 17
-#define FILES_OP_CHMOD 18
-#define FILES_OP_CHOWN 19
-#define FILES_OP_UTIMES 20
-#define FILES_OP_SYMLINK 21
-#define FILES_OP_READLINK 22
-#define FILES_OP_CRASH 23
-#define FILES_OP_LINK 24
-#define FILES_OP_MAP 25
-#define FILES_OP_ATTRS 26
-#define FILES_OP_ATTR_READ 27
-#define FILES_OP_ATTR_WRITE 28
-#define FILES_OP_ATTR_REMOVE 29
+#define FILES_OP_LIST 65
+#define FILES_OP_READ 66
+#define FILES_OP_WRITE 67
+#define FILES_OP_TRUNCATE 68
+#define FILES_OP_REMOVE 69
+#define FILES_OP_STAT 70
+#define FILES_OP_STALL 71
+#define FILES_OP_ACCESS 72
+#define FILES_OP_MKDIR 73
+#define FILES_OP_RENAME 74
+#define FILES_OP_READ_INTO 75
+#define FILES_OP_TOUCH 76
+#define FILES_OP_STREAM_OUT 77
+#define FILES_OP_STREAM_IN 78
+#define FILES_OP_WRITE_FROM 79
+#define FILES_OP_OPEN 80
+#define FILES_OP_WATCH 81
+#define FILES_OP_CHMOD 82
+#define FILES_OP_CHOWN 83
+#define FILES_OP_UTIMES 84
+#define FILES_OP_SYMLINK 85
+#define FILES_OP_READLINK 86
+#define FILES_OP_CRASH 87
+#define FILES_OP_LINK 88
+#define FILES_OP_MAP 89
+#define FILES_OP_ATTRS 90
+#define FILES_OP_ATTR_READ 91
+#define FILES_OP_ATTR_WRITE 92
+#define FILES_OP_ATTR_REMOVE 93
+#define FILES_OP_QUERY 94
+#define FILES_OP_INDEXES 95
+#define FILES_OP_MKINDEX 96
+#define FILES_OP_RMINDEX 97
+#define FILES_OP_LIVE 98
+#define FILES_OP_SPACE 99
+#define FILES_OP_SCRUB 100
+#define FILES_OP_TRIM 101
+#define FILES_OP_QUOTA_GET 102
+#define FILES_OP_QUOTA_SET 103
+#define FILES_OP_RESIZE 104
+#define FILES_OP_WRITE_WHOLE 107
+#define FILES_OP_READ_INTO_AT 108
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -52,9 +65,9 @@ static inline size_t files_version_encode(unsigned char *out, size_t room, uint1
 static inline size_t files_list_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 1))
+    if (!taaj_put_u8(out, room, &at, 65))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -67,9 +80,9 @@ static inline size_t files_list_encode(unsigned char *out, size_t room, const vo
 static inline size_t files_read_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 2))
+    if (!taaj_put_u8(out, room, &at, 66))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -82,9 +95,9 @@ static inline size_t files_read_encode(unsigned char *out, size_t room, const vo
 static inline size_t files_write_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 3))
+    if (!taaj_put_u8(out, room, &at, 67))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -97,9 +110,9 @@ static inline size_t files_write_encode(unsigned char *out, size_t room, const v
 static inline size_t files_truncate_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 4))
+    if (!taaj_put_u8(out, room, &at, 68))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -112,9 +125,9 @@ static inline size_t files_truncate_encode(unsigned char *out, size_t room, cons
 static inline size_t files_remove_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 5))
+    if (!taaj_put_u8(out, room, &at, 69))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -127,9 +140,9 @@ static inline size_t files_remove_encode(unsigned char *out, size_t room, const 
 static inline size_t files_stat_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 6))
+    if (!taaj_put_u8(out, room, &at, 70))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -142,9 +155,9 @@ static inline size_t files_stat_encode(unsigned char *out, size_t room, const vo
 static inline size_t files_stall_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 7))
+    if (!taaj_put_u8(out, room, &at, 71))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -157,9 +170,9 @@ static inline size_t files_stall_encode(unsigned char *out, size_t room, const v
 static inline size_t files_access_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 8))
+    if (!taaj_put_u8(out, room, &at, 72))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -172,9 +185,9 @@ static inline size_t files_access_encode(unsigned char *out, size_t room, const 
 static inline size_t files_mkdir_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 9))
+    if (!taaj_put_u8(out, room, &at, 73))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -187,9 +200,9 @@ static inline size_t files_mkdir_encode(unsigned char *out, size_t room, const v
 static inline size_t files_rename_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 10))
+    if (!taaj_put_u8(out, room, &at, 74))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -202,9 +215,9 @@ static inline size_t files_rename_encode(unsigned char *out, size_t room, const 
 static inline size_t files_read_into_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 11))
+    if (!taaj_put_u8(out, room, &at, 75))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -217,9 +230,9 @@ static inline size_t files_read_into_encode(unsigned char *out, size_t room, con
 static inline size_t files_touch_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 12))
+    if (!taaj_put_u8(out, room, &at, 76))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -232,9 +245,9 @@ static inline size_t files_touch_encode(unsigned char *out, size_t room, const v
 static inline size_t files_stream_out_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 13))
+    if (!taaj_put_u8(out, room, &at, 77))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -247,9 +260,9 @@ static inline size_t files_stream_out_encode(unsigned char *out, size_t room, co
 static inline size_t files_stream_in_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 14))
+    if (!taaj_put_u8(out, room, &at, 78))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -262,9 +275,9 @@ static inline size_t files_stream_in_encode(unsigned char *out, size_t room, con
 static inline size_t files_write_from_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 15))
+    if (!taaj_put_u8(out, room, &at, 79))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -277,9 +290,9 @@ static inline size_t files_write_from_encode(unsigned char *out, size_t room, co
 static inline size_t files_open_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 16))
+    if (!taaj_put_u8(out, room, &at, 80))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -292,9 +305,9 @@ static inline size_t files_open_encode(unsigned char *out, size_t room, const vo
 static inline size_t files_watch_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 17))
+    if (!taaj_put_u8(out, room, &at, 81))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -307,9 +320,9 @@ static inline size_t files_watch_encode(unsigned char *out, size_t room, const v
 static inline size_t files_chmod_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 18))
+    if (!taaj_put_u8(out, room, &at, 82))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -322,9 +335,9 @@ static inline size_t files_chmod_encode(unsigned char *out, size_t room, const v
 static inline size_t files_chown_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 19))
+    if (!taaj_put_u8(out, room, &at, 83))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -337,9 +350,9 @@ static inline size_t files_chown_encode(unsigned char *out, size_t room, const v
 static inline size_t files_utimes_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 20))
+    if (!taaj_put_u8(out, room, &at, 84))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -352,9 +365,9 @@ static inline size_t files_utimes_encode(unsigned char *out, size_t room, const 
 static inline size_t files_symlink_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 21))
+    if (!taaj_put_u8(out, room, &at, 85))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -367,9 +380,9 @@ static inline size_t files_symlink_encode(unsigned char *out, size_t room, const
 static inline size_t files_readlink_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 22))
+    if (!taaj_put_u8(out, room, &at, 86))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -382,9 +395,9 @@ static inline size_t files_readlink_encode(unsigned char *out, size_t room, cons
 static inline size_t files_crash_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 23))
+    if (!taaj_put_u8(out, room, &at, 87))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -397,9 +410,9 @@ static inline size_t files_crash_encode(unsigned char *out, size_t room, const v
 static inline size_t files_link_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 24))
+    if (!taaj_put_u8(out, room, &at, 88))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -412,9 +425,9 @@ static inline size_t files_link_encode(unsigned char *out, size_t room, const vo
 static inline size_t files_map_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 25))
+    if (!taaj_put_u8(out, room, &at, 89))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -427,9 +440,9 @@ static inline size_t files_map_encode(unsigned char *out, size_t room, const voi
 static inline size_t files_attrs_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 26))
+    if (!taaj_put_u8(out, room, &at, 90))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -442,9 +455,9 @@ static inline size_t files_attrs_encode(unsigned char *out, size_t room, const v
 static inline size_t files_attr_read_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 27))
+    if (!taaj_put_u8(out, room, &at, 91))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -457,9 +470,9 @@ static inline size_t files_attr_read_encode(unsigned char *out, size_t room, con
 static inline size_t files_attr_write_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 28))
+    if (!taaj_put_u8(out, room, &at, 92))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -472,9 +485,9 @@ static inline size_t files_attr_write_encode(unsigned char *out, size_t room, co
 static inline size_t files_attr_remove_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
-    if (!taaj_put_u8(out, room, &at, 29))
+    if (!taaj_put_u8(out, room, &at, 93))
         return 0;
-    if (!taaj_put_text8(out, room, &at, name, name_length))
+    if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;
     if (!taaj_put_u64(out, room, &at, number))
         return 0;
@@ -483,7 +496,202 @@ static inline size_t files_attr_remove_encode(unsigned char *out, size_t room, c
     return at;
 }
 
-/* What most requests are answered: a Status (0 Ok ... 20 NotSupported), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
+/* The files under the directory `name` that match the query in `data` (J112: `MAIL:from == "alice" && rating > 3`): an Answer of their paths from that directory, each a text16, from the `number`th match on, as many as fit - none when there are no more. Answered from the volume's indexes: BadQuery if it is not a query, NotIndexed if no index can answer it, NotSupported where the store keeps none. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_query_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 94))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The attributes indexed on the volume `name` is on: an Answer of, for each, a text8 name and the type the index holds (u32). Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_indexes_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 95))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The attribute named in `data` indexed, of type `number`, on the volume `name` is on. Exists if it is already; BadName for name, size and modified, which a query takes for a file's own. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_mkindex_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 96))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The index of the attribute named in `data` dropped; NoAttribute if there is none. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_rmindex_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 97))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A live query (J113): the files under the directory `name` that match the query in `data`, told on `events` - ENTERED (6) and the path from the directory for each, then CURRENT (8) - and after each commit that changes the answer, ENTERED and LEFT (7); ENDED (9) when it cannot be answered any more. Refused as Query is; Busy when the service keeps as many as it may. A Status alone. Handles: answer, events. Its length, or 0 if it does not fit. */
+static inline size_t files_live_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 98))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* How big the volume `name` is on is, and how much room is left (K227: df, statvfs): an Answer of the block size (u32), the blocks, the free blocks and those a program may use (u64 each), the longest name (u32) and flags (u32: 1 read-only), little-endian; then (volid-1) the volume's id, 16 bytes, zeros where it has none - a client of before reads the first 36. NotSupported where the store cannot say. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_space_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 99))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A scrub of the volume `name` is on (J116): each metadata block read with its copy, and the bad one of a pair written again from the good one - in steps, between other requests. Answered when it is done: an Answer whose payload is four u64s - pairs read, mended, lost (neither good), unknown (no check to tell). A volume without copies: NotSupported; a channel for reading: ReadOnly; a scrub already running: Busy. (99 is left for Space, df-1's request 35 under version 1.) Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_scrub_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 100))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* Every free block of the volume `name` is on told to its disk (fstools-1: fstrim), but those a tree a crash could come back to reaches - in steps, between other requests. Answered when done: an Answer of how many (u64). NotSupported for a disk that takes no discards; Busy while one runs. Only on the root channel that may change files (ReadOnly on one for reading, NotPermitted on an opened file's), as QuotaGet, QuotaSet and Resize. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_trim_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 101))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The quotas of the volume `name` is on (fstools-1): `number` an owner, or all (u64 max). An Answer of, for each, the owner (u32), the limits in blocks and files and the blocks and files used (u64 each). NotSupported where the volume keeps none. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_quota_get_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 102))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* An owner's limits set (fstools-1): `number` the owner, `data` the limits in blocks and in files (u64 each, 0 for none). Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_quota_set_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 103))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The volume `name` is on made bigger, online (fstools-1: growfs): to `number` blocks, or (0) as many as its disk or partition holds. An Answer of the old count and the new (u64 each). Smaller: BadRequest (tfstool's, offline); past the disk: TooBig. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_resize_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 104))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* `name`'s whole contents made `data`, the file made if it is not there (write-whole-1): a TRUNCATE to 0 and a WRITE at 0 in one request, so one commit. A Written: the size. Refused as Write is. (105 and 106 are locks-1's.) Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_write_whole_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 107))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* ReadInto with the object's place named (cp-big-2): `name`'s bytes from offset `number` into the memory object at `data`'s place - where, u64, and how many, u64, up to READ_INTO_MAX - so a big file is read through a window. A Written of how many; a place past the object a BadRequest. Handles: answer, memory. Its length, or 0 if it does not fit. */
+static inline size_t files_read_into_at_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 108))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t files_answer_encode(unsigned char *out, size_t room, uint8_t status, const void *payload, size_t payload_length)
 {
     size_t at = 0;
@@ -494,7 +702,7 @@ static inline size_t files_answer_encode(unsigned char *out, size_t room, uint8_
     return at;
 }
 
-/* What Write, WriteFrom and ReadInto are answered: the new size, or how many bytes. Handles: none. Its length, or 0 if it does not fit. */
+/* What Write, WriteWhole, WriteFrom, ReadInto and ReadIntoAt are answered: the new size, or how many bytes. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t files_written_encode(unsigned char *out, size_t room, uint8_t status, uint64_t count)
 {
     size_t at = 0;

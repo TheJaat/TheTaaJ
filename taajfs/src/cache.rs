@@ -39,6 +39,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use crate::device::{BlockDevice, DeviceError};
 use crate::format::Block;
@@ -224,6 +225,41 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     fn cache_counts(&self) -> Option<(u64, u64)> {
         Some(self.stats())
     }
+
+    /// A block held to be written: what is held (it is what the medium
+    /// will have). Any other: forgotten here, and read from the device -
+    /// a scrub asks what the disk holds, not what this cache remembers.
+    fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        match self.blocks.get(&number) {
+            Some(entry) if entry.dirty => {
+                *buffer = *entry.data;
+                Ok(())
+            }
+            _ => {
+                self.blocks.remove(&number);
+                self.device.read_medium(number, buffer)
+            }
+        }
+    }
+
+    /// The blocks forgotten here too - what the device has there is no
+    /// longer known - then the device told.
+    fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+        let end = first.saturating_add(count);
+        let gone: Vec<u32> = self.blocks.range(first..end).map(|(&number, _)| number).collect();
+        for number in gone {
+            self.blocks.remove(&number);
+        }
+        self.device.discard(first, count)
+    }
+
+    fn discards(&mut self) -> bool {
+        self.device.discards()
+    }
+
+    fn blocks(&mut self) -> Option<u32> {
+        self.device.blocks()
+    }
 }
 
 #[cfg(test)]
@@ -279,6 +315,25 @@ mod tests {
 
     fn filled(byte: u8) -> Block {
         [byte; BLOCK_SIZE]
+    }
+
+    #[test]
+    fn a_discarded_block_is_forgotten_here_and_told_to_the_device() {
+        let mut cache = Cache::new(MemDevice::new(8), 8);
+        for n in 0..8 {
+            cache.write_block(n, &filled(n as u8 + 1)).unwrap();
+        }
+        cache.flush().unwrap();
+        let mut block = empty_block();
+        cache.read_block(3, &mut block).unwrap();
+        cache.discard(2, 3).unwrap();
+        // 2, 3 and 4 read as the device has them now, not as kept here.
+        for n in 2..5 {
+            cache.read_block(n, &mut block).unwrap();
+            assert_eq!(block, filled(crate::device::DISCARDED), "block {n}");
+        }
+        cache.read_block(5, &mut block).unwrap();
+        assert_eq!(block, filled(6));
     }
 
     #[test]

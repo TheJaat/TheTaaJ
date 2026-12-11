@@ -1,6 +1,6 @@
-/* sys/statvfs.h - how big a file system is and how much room is left.
- * TheTaaJ's file service does not say yet: statvfs and fstatvfs fail
- * with ENOSYS. */
+/* sys/statvfs.h - how big a file system is and how much room is left
+ * (K227): the file service's SPACE, in libc/src/statvfs.rs. ENOSYS
+ * where the service cannot say (/tmp's files in memory, /proc, /dev). */
 
 #ifndef _SYS_STATVFS_H
 #define _SYS_STATVFS_H

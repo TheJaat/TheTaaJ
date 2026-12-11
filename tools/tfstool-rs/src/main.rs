@@ -4,7 +4,9 @@
 //! reference implementation, and `crosscheck.sh` checks that each tool
 //! reads what the other writes - and that both write identical bytes.
 //!
-//!   tfstool mkfs  <image> [blocks]
+//!   tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id]
+//!                                             a random volume id (version 20, volid-1) unless told
+//!   tfstool clone-id <image> [HEX]            a copied image given an id of its own (volid-1)
 //!   tfstool dump  <image>
 //!   tfstool fsck  <image> [--repair] [--upgrade]   check every block; exit 0 clean, 1 problems, 2 not checkable
 //!   tfstool ls    <image> [dir]
@@ -15,7 +17,20 @@
 //!   tfstool touch <image> <name>              an empty file, or a newer stamp for one that is there
 //!   tfstool attrs <image> <name>              its attributes: name, type, size, value (J111)
 //!   tfstool setattr <image> <name> <attribute> <text>   a string attribute (version 10)
+//!   tfstool indexes <image>                   the attributes indexed, and their types (J112)
+//!   tfstool mkindex <image> <attribute> <type>  an index made (version 13; 14 for name, size, modified)
+//!   tfstool query <image> <dir> <query>       the files under <dir> that match
 //!   tfstool write <image> <name> <offset> <file>
+//!   tfstool copies <image>                    a copy of every metadata block from now on (version 16, J116)
+//!   tfstool grow <image> <blocks>             the volume made <blocks> long, the new blocks free (J118)
+//!   tfstool trim <image>                      every free block's space given back to the host (J117)
+//!   tfstool compress <image> <name>           the file compressed: its clusters LZ4 where that saves a block (J117)
+//!   tfstool quota <image> [<owner> <blocks> <files>]  each owner's limits and use; or one's limits set, 0 none (J117)
+//!   tfstool shrink <image> <blocks>           the same, smaller: only over free blocks
+//!   tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15, J114)
+//!   tfstool snapshot <image> list                 the snapshots' names
+//!   tfstool snapshot <image> ls <snapshot> [dir]  a directory as the snapshot keeps it
+//!   tfstool snapshot <image> get <snapshot> <name>  a file as the snapshot keeps it, to stdout
 //!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
 //!   tfstool bios  <disk> <mbr> <stage1> <stage2>  that GPT disk made to boot by BIOS too: the loader's boot code in the gap before its first partition (K134)
 //!
@@ -29,12 +44,13 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 
 use tfstool::device::FileDevice;
-use tfstool::dump::dump;
+use tfstool::dump::{dump, volume_id_text};
 use tfstool::format::{BLOCK_SIZE, TYPE_DIR, TYPE_SYMLINK};
 use tfstool::volume::{self, Volume};
 
 const USAGE: &str = "\
-usage: tfstool mkfs  <image> [blocks]
+usage: tfstool mkfs  <image> [blocks] [--volume-id HEX | --no-volume-id]
+       tfstool clone-id <image> [HEX]     a copy given a volume id of its own
        tfstool dump  <image>
        tfstool fsck  <image> [--repair] [--upgrade]
        tfstool ls    <image> [dir]
@@ -47,7 +63,21 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool touch <image> <name>
        tfstool attrs <image> <name>       its attributes (J111)
        tfstool setattr <image> <name> <attribute> <text>   a string attribute (version 10)
+       tfstool indexes <image>            the attributes indexed (J112)
+       tfstool mkindex <image> <attribute> <type>   an index made (version 13; 14 for name, size, modified)
+       tfstool query <image> <dir> <query>   the files under <dir> that match
        tfstool write <image> <name> <offset> <file>
+       tfstool copies <image>              a copy of every metadata block (version 16)
+       tfstool grow <image> <blocks>       the volume made bigger (17 past 32 GiB)
+       tfstool trim <image>                every free block's space given back (a hole in the image)
+       tfstool compress <image> <name>     the file compressed, now and as it is written
+       tfstool quota <image> [<owner> <blocks> <files>]
+                                           each owner's limits and use; or one owner's limits set (0: none)
+       tfstool shrink <image> <blocks>     the volume made smaller, over free blocks
+       tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15)
+       tfstool snapshot <image> list
+       tfstool snapshot <image> ls <snapshot> [dir]
+       tfstool snapshot <image> get <snapshot> <name>
        tfstool gpt   <disk> <image> [esp]
        tfstool bios  <disk> <mbr> <stage1> <stage2>";
 
@@ -72,15 +102,32 @@ fn main() -> ExitCode {
 /// wrong number of arguments simply matches no arm and gets the usage.
 fn run(args: &[&str]) -> Result<ExitCode, String> {
     match args {
-        ["mkfs", image] => mkfs(image, 4096),
+        ["mkfs", image, options @ ..] if options.first().is_none_or(|o| o.starts_with("--")) => {
+            mkfs(image, 4096, volume_id_option(options)?)
+        }
         ["gpt", disk, image] => gpt(disk, image, None),
         ["gpt", disk, image, esp] => gpt(disk, image, Some(esp)),
         ["bios", disk, mbr, stage1, stage2] => bios(disk, mbr, stage1, stage2),
-        ["mkfs", image, blocks] => {
+        ["mkfs", image, blocks, options @ ..] => {
             let blocks = blocks
                 .parse::<u32>()
                 .map_err(|_| format!("mkfs: '{blocks}' is not a block count"))?;
-            mkfs(image, blocks)
+            mkfs(image, blocks, volume_id_option(options)?)
+        }
+
+        ["clone-id", image, given @ ..] if given.len() <= 1 => {
+            let id = match given.first() {
+                Some(hex) => parse_volume_id(hex)?,
+                None => random_volume_id()?,
+            };
+            let mut v = open(image)?;
+            let old = v.volume_id();
+            v.set_volume_id(id).map_err(|e| format!("clone-id: {e}"))?;
+            match old {
+                Some(old) => println!("clone-id: {} -> {}", volume_id_text(&old), volume_id_text(&id)),
+                None => println!("clone-id: none -> {}", volume_id_text(&id)),
+            }
+            Ok(ExitCode::SUCCESS)
         }
 
         ["dump", image] => {
@@ -100,6 +147,63 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
 
         ["ls", image] => ls(image, ""),
         ["ls", image, directory] => ls(image, directory),
+
+        ["snapshot", image, rest @ ..] => snapshot(image, rest),
+
+        ["grow" | "shrink", image, blocks] => {
+            let blocks = blocks.parse::<u32>().map_err(|_| format!("{}: '{blocks}' is not a block count", args[0]))?;
+            resize(image, blocks, args[0] == "grow")
+        }
+
+        ["trim", image] => {
+            let mut v = open(image)?;
+            let free = v.free_blocks();
+            let told = v.trim().map_err(|e| format!("trim: {e}"))?;
+            println!("trim: {told} of {free} free blocks given back to the host");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        ["compress", image, name] => {
+            let mut v = open(image)?;
+            let saved = v.compress_file(name).map_err(|e| format!("compress: {e}"))?;
+            println!("compress: {name}: {saved} blocks saved");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        ["quota", image] => {
+            let v = open(image)?;
+            match v.quotas() {
+                None => println!("quota: none kept"),
+                Some(quotas) => {
+                    let limit = |n: u64| if n == 0 { "-".to_string() } else { n.to_string() };
+                    println!("{:>10} {:>12} {:>12} {:>10} {:>10}", "owner", "blocks", "limit", "files", "limit");
+                    for (owner, q) in quotas {
+                        let over = if q.over() { "  over" } else { "" };
+                        println!("{owner:>10} {:>12} {:>12} {:>10} {:>10}{over}", q.blocks, limit(q.block_limit), q.files, limit(q.file_limit));
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        ["quota", image, owner, blocks, files] => {
+            let number = |what: &str, text: &str| text.parse::<u64>().map_err(|_| format!("quota: {what} {text:?} is not a number"));
+            let owner = u32::try_from(number("owner", owner)?).map_err(|_| "quota: no such owner".to_string())?;
+            let (blocks, files) = (number("blocks", blocks)?, number("files", files)?);
+            let mut v = open(image)?;
+            v.set_quota(owner, blocks, files).map_err(|e| format!("quota: {e}"))?;
+            let q = v.quotas().and_then(|q| q.get(&owner).copied()).unwrap_or_default();
+            println!("quota: owner {owner} uses {} blocks and {} files; limits {blocks} and {files} (0: none)", q.blocks, q.files);
+            Ok(ExitCode::SUCCESS)
+        }
+
+        ["copies", image] => {
+            let mut v = open(image)?;
+            let free = v.free_blocks();
+            v.allow_copies().map_err(|e| format!("copies: {e}"))?;
+            println!("copies: version {}; every metadata block has its copy ({} blocks taken)", v.superblock().version, free - v.free_blocks());
+            Ok(ExitCode::SUCCESS)
+        }
 
         ["mkdir", image, name] => {
             open(image)?
@@ -176,6 +280,28 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
+        // Indexes and queries (J112): the volume becomes version 13 at
+        // its first index, 14 at its first of a file's own name, size or
+        // time. A type is named as `attr set -t` names it.
+        ["indexes", image] => {
+            for (name, kind) in open(image)?.indexes().map_err(|e| format!("indexes: {e}"))? {
+                println!("{name}  {}", tfstool::format::attribute_type::name_of(kind));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ["mkindex", image, attribute, kind] => {
+            let kind = tfstool::format::attribute_type::named(kind).ok_or_else(|| format!("mkindex: {kind}: not a type (string, int32, int64, double, bool, time)"))?;
+            open(image)?.make_index(attribute, kind).map_err(|e| format!("mkindex: {attribute}: {e}"))?;
+            println!("mkindex: ok");
+            Ok(ExitCode::SUCCESS)
+        }
+        ["query", image, dir, query] => {
+            for path in open(image)?.query(dir, query).map_err(|e| format!("query: {e}"))? {
+                println!("{path}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
         ["touch", image, name] => {
             // As Unix's touch: a file that is there is marked changed (a
             // new stamp, on a volume that keeps them); one that is not is
@@ -222,6 +348,55 @@ fn fsck(image: &str, repair: bool, upgrade: bool) -> Result<ExitCode, String> {
 
 /// What is in one directory. Without directories in it, the output is
 /// what it always was - and what the C tool prints.
+/// The snapshots of a volume (J114): taken, deleted, rolled back to,
+/// listed, and read inside.
+fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
+    let mut v = open(image)?;
+    match args {
+        ["take", name] => {
+            v.snapshot(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            println!("snapshot: {name} taken");
+        }
+        ["delete", name] => {
+            v.delete_snapshot(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            println!("snapshot: {name} deleted, {} blocks free", v.free_blocks());
+        }
+        ["rollback", name] => {
+            v.roll_back(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            println!("snapshot: the volume is {name} again");
+        }
+        ["list"] => {
+            let mut names = v.snapshots().map_err(|e| format!("snapshot: {e}"))?;
+            names.sort();
+            for name in &names {
+                println!("  {name}");
+            }
+            println!("  {} snapshots", names.len());
+        }
+        ["ls", name, directory @ ..] if directory.len() <= 1 => {
+            let directory = directory.first().copied().unwrap_or("");
+            let mut entries = v.snapshot_list(name, directory).map_err(|e| format!("snapshot: {name}: {directory}: {e}"))?;
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            for entry in &entries {
+                match entry.kind {
+                    TYPE_DIR => println!("  {:<24} {:>8}", format!("{}/", entry.name), "dir"),
+                    TYPE_SYMLINK => println!("  {:<24} {:>8}", entry.name, "link"),
+                    _ => println!("  {:<24} {:>8}", entry.name, entry.size),
+                }
+            }
+        }
+        ["get", name, path] => {
+            let file = v.snapshot_lookup(name, path).map_err(|e| format!("snapshot: {name}: {path}: {e}"))?;
+            let mut data = vec![0; file.size as usize];
+            let read = v.snapshot_read_at(&file, 0, &mut data).map_err(|e| format!("snapshot: {name}: {path}: {e}"))?;
+            data.truncate(read);
+            io::stdout().lock().write_all(&data).map_err(|e| format!("snapshot: {e}"))?;
+        }
+        _ => return Err(USAGE.to_string()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn ls(image: &str, directory: &str) -> Result<ExitCode, String> {
     let mut v = open(image)?;
     let entries = v.list_in(directory).map_err(|e| format!("ls: {directory}: {e}"))?;
@@ -340,7 +515,44 @@ fn bios(disk: &str, mbr: &str, stage1: &str, stage2: &str) -> Result<ExitCode, S
     Ok(ExitCode::SUCCESS)
 }
 
-fn mkfs(image: &str, blocks: u32) -> Result<ExitCode, String> {
+/// mkfs's id option: `--volume-id HEX` that one, `--no-volume-id` none
+/// (a volume of version 1, as the C tool makes - crosscheck.sh), nothing
+/// a random one.
+fn volume_id_option(options: &[&str]) -> Result<Option<[u8; 16]>, String> {
+    match options {
+        [] => random_volume_id().map(Some),
+        ["--no-volume-id"] => Ok(None),
+        ["--volume-id", hex] => parse_volume_id(hex).map(Some),
+        _ => Err(format!("mkfs: not an option: {}", options.join(" "))),
+    }
+}
+
+/// 16 random bytes from the host (/dev/urandom, as getrandom).
+fn random_volume_id() -> Result<[u8; 16], String> {
+    let mut id = [0u8; 16];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut id)).map_err(|e| format!("no random bytes for a volume id: {e}"))?;
+    Ok(id)
+}
+
+/// A volume id from 32 hex digits, dashes anywhere among them allowed
+/// (as `volume_id_text` writes it).
+fn parse_volume_id(text: &str) -> Result<[u8; 16], String> {
+    let digits: String = text.chars().filter(|&c| c != '-').collect();
+    let bad = || format!("not a volume id (32 hex digits): {text}");
+    if digits.len() != 32 {
+        return Err(bad());
+    }
+    let mut id = [0u8; 16];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digits[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    if id == [0; 16] {
+        return Err(String::from("a volume id of all zeros is none"));
+    }
+    Ok(id)
+}
+
+fn mkfs(image: &str, blocks: u32, id: Option<[u8; 16]>) -> Result<ExitCode, String> {
     let file = File::create(image).map_err(|e| format!("mkfs: cannot create {image}: {e}"))?;
     let mut device = FileDevice::new(file);
 
@@ -356,8 +568,59 @@ fn mkfs(image: &str, blocks: u32) -> Result<ExitCode, String> {
         .map_err(|e| format!("mkfs: {e}"))?;
     file.set_len(u64::from(blocks) * BLOCK_SIZE as u64)
         .map_err(|e| format!("mkfs: {e}"))?;
+    // The volume's id (volid-1): version 20, in both slots - on the image
+    // opened again for reading too.
+    if let Some(id) = id {
+        let mut v = open(image)?;
+        v.set_volume_id(id).map_err(|e| format!("mkfs: the volume id: {e}"))?;
+    }
 
-    println!("mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}");
+    match id {
+        Some(id) => println!("mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}, volume id {}", volume_id_text(&id)),
+        None => println!("mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `grow` and `shrink` (J118): the volume in a whole image (not one in
+/// a partition, whose table would need changing too) made `blocks`
+/// long, after a check: a volume with copies has them dropped and made
+/// again, and a block whose copy alone was good then would be lost.
+fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
+    let command = if grow { "grow" } else { "shrink" };
+    let file = OpenOptions::new().read(true).write(true).open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
+    let (mut device, partition) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
+    if partition.is_some() {
+        return Err(format!("{command}: {image} holds the volume in a partition; only a whole image is resized"));
+    }
+    let report = taajfs::check::check(&mut device).map_err(|e| format!("{command}: {e}"))?;
+    if !report.is_clean() {
+        return Err(format!("{command}: the volume has problems: `tfstool fsck {image} --repair` first"));
+    }
+    let mut v = Volume::mount(device).map_err(|e| format!("mount: {e}"))?;
+    let old = v.superblock().total_blocks;
+    if grow != (blocks > old) {
+        return Err(format!("{command}: the volume is {old} blocks; {blocks} is not {}", if grow { "more" } else { "fewer" }));
+    }
+    let length = |blocks: u32| u64::from(blocks) * BLOCK_SIZE as u64;
+    let set_length = |blocks: u32| {
+        File::options().write(true).open(image).and_then(|f| f.set_len(length(blocks))).map_err(|e| format!("{command}: {e}"))
+    };
+    // The image first, when growing (sparse: no disk space until used);
+    // after, when shrinking - and back, if the volume could not change.
+    if grow {
+        set_length(blocks)?;
+    }
+    if let Err(error) = v.resize(blocks) {
+        if grow && v.superblock().total_blocks == old {
+            set_length(old)?;
+        }
+        return Err(format!("{command}: {error}"));
+    }
+    if !grow {
+        set_length(blocks)?;
+    }
+    println!("{command}: {old} -> {blocks} blocks; version {}; {} free", v.superblock().version, v.free_blocks());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -385,3 +648,47 @@ fn host_time() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image in the host's temporary directory, removed when dropped.
+    struct Image(String);
+
+    impl Drop for Image {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn image(name: &str) -> Image {
+        Image(std::env::temp_dir().join(format!("tfstool-volid-{}-{name}.img", std::process::id())).to_string_lossy().into_owned())
+    }
+
+    fn id_of(image: &Image) -> Option<[u8; 16]> {
+        open(&image.0).unwrap().volume_id()
+    }
+
+    #[test]
+    fn mkfs_gives_each_volume_a_random_id_of_its_own() {
+        let (a, b, c) = (image("a"), image("b"), image("c"));
+        mkfs(&a.0, 256, Some(random_volume_id().unwrap())).unwrap();
+        mkfs(&b.0, 256, volume_id_option(&[]).unwrap()).unwrap();
+        let (ida, idb) = (id_of(&a).unwrap(), id_of(&b).unwrap());
+        assert_ne!(ida, idb, "two mkfs, two ids");
+        assert_ne!(ida, [0; 16]);
+        // Given, and none.
+        mkfs(&c.0, 256, volume_id_option(&["--volume-id", "00112233-4455-6677-8899-aabbccddeeff"]).unwrap()).unwrap();
+        assert_eq!(volume_id_text(&id_of(&c).unwrap()), "00112233-4455-6677-8899-aabbccddeeff");
+        mkfs(&c.0, 256, volume_id_option(&["--no-volume-id"]).unwrap()).unwrap();
+        assert_eq!(id_of(&c), None);
+        assert_eq!(open(&c.0).unwrap().superblock().version, 1, "as the C tool makes");
+        // Wrong forms.
+        assert!(parse_volume_id("0011").is_err());
+        assert!(parse_volume_id(&"0".repeat(32)).is_err());
+        assert!(parse_volume_id(&"g".repeat(32)).is_err());
+        assert!(volume_id_option(&["--sideways"]).is_err());
+    }
+}
+

@@ -232,7 +232,7 @@ impl Nodes {
         }
         // Watched (J69): whether a WRITE or TRUNCATE makes the file, asked
         // before it does.
-        let existed = self.watching && matches!(request.op, protocol::WRITE | protocol::TRUNCATE) && store.stat(&path).is_ok();
+        let existed = self.watching && matches!(request.op, protocol::WRITE | protocol::WRITE_WHOLE | protocol::TRUNCATE) && store.stat(&path).is_ok();
         // RENAME's and LINK's second path, through this client's places
         // as the first is.
         let renamed_to = match request.op {
@@ -245,10 +245,18 @@ impl Nodes {
         let answered = self.dispatch(store, &path, access, &request, renamed_to.as_deref(), out);
         if self.watching && answered.is_ok() {
             let change = match request.op {
+                // A file made whole (write-whole-1): Made, then Changed, as
+                // the TRUNCATE and WRITE it replaces told - a watcher that
+                // reads a file again only on Changed still sees a new
+                // file's contents. A rewrite is one Changed (it was two).
+                protocol::WRITE_WHOLE if !existed => {
+                    self.changes.push(Change::new(What::Made, &path));
+                    Some(Change::new(What::Changed, &path))
+                }
                 protocol::WRITE | protocol::TRUNCATE if !existed => Some(Change::new(What::Made, &path)),
                 // An attribute given or taken (J111): the file changed,
                 // for whoever watches it - and, later, live queries.
-                protocol::WRITE | protocol::TRUNCATE | protocol::TOUCH | protocol::ATTR_WRITE | protocol::ATTR_REMOVE => Some(Change::new(What::Changed, &path)),
+                protocol::WRITE | protocol::WRITE_WHOLE | protocol::TRUNCATE | protocol::TOUCH | protocol::ATTR_WRITE | protocol::ATTR_REMOVE => Some(Change::new(What::Changed, &path)),
                 protocol::MKDIR => Some(Change::new(What::Made, &path)),
                 protocol::REMOVE => Some(Change::new(What::Removed, &path)),
                 protocol::RENAME => renamed_to.as_deref().map(|to| Change::renamed(&path, to)),
@@ -275,7 +283,7 @@ impl Nodes {
             protocol::LINK => store.link(&path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             // A file's removal or replacement is the service's business
             // alone: the bytes of REMOVED itself are not for listing.
-            protocol::LIST if path.is_empty() => {
+            protocol::LIST | protocol::QUERY if path.is_empty() => {
                 let hidden = self.hidden_place(store);
                 crate::answer_request(store, access, &Request { name: &path, ..request }, out, hidden.map(|place| (REMOVED, place)))
             }
@@ -477,6 +485,39 @@ impl Nodes {
         }
     }
 
+    /// A LIVE that came on node `id`'s channel (J113): the live query,
+    /// its first answer found, if it may be - its directory a path from
+    /// the root. Writes the reply (a Status alone) and returns its length.
+    /// Like a watch, it changes nothing: a channel for reading may ask.
+    pub fn live(&self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<crate::live::Live>) {
+        let answer = Request::decode(message)
+            .filter(|request| request.op == protocol::LIVE)
+            .ok_or(Status::BadRequest)
+            .and_then(|request| {
+                let (path, _) = self.resolve(id, request.name)?;
+                match store.stat(&path)?.0 {
+                    Kind::Symlink => return Err(Status::Link),
+                    Kind::File => return Err(Status::NotDirectory),
+                    Kind::Directory => {}
+                }
+                let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;
+                crate::live::Live::new(store, &path, text)
+            });
+        match answer {
+            Ok(live) => {
+                reply[0] = Status::Ok as u8;
+                (1, Some(live))
+            }
+            Err(status) => {
+                if let Some(length) = self.link_reply(store, id, status, message, reply) {
+                    return (length, None);
+                }
+                reply[0] = status as u8;
+                (1, None)
+            }
+        }
+    }
+
     /// Node `id`'s channel was closed: the node is let go - and if it was
     /// the last on a file removed while open, the file goes now.
     /// Open node `id`, in a few bytes (K146): for a service to keep with
@@ -534,7 +575,7 @@ impl Nodes {
 
     /// A READ_INTO on node `id`'s channel: as `crate::serve_into`.
     pub fn serve_into(&self, store: &mut impl Store, id: NodeId, message: &[u8], into: &mut [u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
-        let request = Request::decode(message).filter(|request| request.op == protocol::READ_INTO)?;
+        let request = Request::decode(message).filter(|request| matches!(request.op, protocol::READ_INTO | protocol::READ_INTO_AT))?;
         Some(match self.resolve(id, request.name) {
             Ok((path, _)) => crate::serve_into_request(store, &Request { name: &path, ..request }, into, reply),
             Err(status) => {
@@ -1098,6 +1139,38 @@ mod tests {
     }
 
     #[test]
+    fn a_query_finds_what_its_directory_reaches_and_never_what_waits_removed() {
+        use taajfs::format::attribute_type::INT32;
+        let mut device = MemDevice::new(512);
+        taajfs::format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        let mut data = [0u8; 64];
+        for name in ["a", "d/b", "gone"] {
+            assert_eq!(write(&mut nodes, &mut store, ROOT, name, b"."), Status::Ok);
+            let length = protocol::attribute_data(&mut data, "rating", &3i32.to_le_bytes()).unwrap();
+            assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, name, u64::from(INT32), &data[..length]).0, Status::Ok);
+        }
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKINDEX, "", u64::from(INT32), b"rating").0, Status::Ok);
+        let open = open_node(&mut nodes, &mut store, ROOT, "gone", open::READ).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "gone", 0, &[]).0, Status::Ok);
+        let query = |nodes: &mut Nodes, store: &mut DiskStore<MemDevice>, id, dir: &str| {
+            let (status, payload) = ask(nodes, store, id, protocol::QUERY, dir, 0, b"rating == 3");
+            assert_eq!(status, Status::Ok);
+            protocol::query_entries(&payload).map(String::from).collect::<Vec<_>>()
+        };
+        assert_eq!(query(&mut nodes, &mut store, ROOT, ""), ["a", "d/b"]);
+        // Asked on a directory's own channel: only what it reaches, by
+        // paths from it.
+        let d = open_node(&mut nodes, &mut store, ROOT, "d", open::READ | open::DIRECTORY).unwrap();
+        assert_eq!(query(&mut nodes, &mut store, d, ""), ["b"]);
+        nodes.close(&mut store, open);
+        nodes.close(&mut store, d);
+        assert_eq!(query(&mut nodes, &mut store, ROOT, ""), ["a", "d/b"]);
+    }
+
+    #[test]
     fn open_files_are_counted() {
         let mut store = RamStore::new();
         let mut nodes = Nodes::new(&mut store);
@@ -1273,5 +1346,44 @@ mod tests {
         assert_eq!(store.stat("synced"), Ok((Kind::File, 0)), "fsynced: there, empty");
         assert_eq!(store.stat("unanswered"), Err(Status::NotFound), "never answered: gone, whole");
         assert_eq!(store.read("kept", 0, &mut data), Ok(6));
+    }
+
+    #[test]
+    fn a_file_made_whole_is_made_then_changed_and_a_rewrite_changed_once() {
+        let mut store = RamStore::new();
+        let mut nodes = Nodes::new(&mut store);
+        nodes.watching = true;
+        // New: Made, then Changed - as TRUNCATE and WRITE told, so a
+        // watcher that reads again on Changed sees the new contents.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::WRITE_WHOLE, "w", 0, b"one").0, Status::Ok);
+        assert_eq!(nodes.take_changes(), vec![Change::new(What::Made, "w"), Change::new(What::Changed, "w")]);
+        // There: one Changed (TRUNCATE and WRITE told two).
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::WRITE_WHOLE, "w", 0, b"two").0, Status::Ok);
+        assert_eq!(nodes.take_changes(), vec![Change::new(What::Changed, "w")]);
+        // Refused: nothing.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        nodes.take_changes();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::WRITE_WHOLE, "d", 0, b"x").0, Status::IsDirectory);
+        assert!(nodes.take_changes().is_empty());
+    }
+
+    #[test]
+    fn a_window_read_comes_through_a_node_as_from_the_root() {
+        // READ_INTO_AT on a directory's channel, its name from there
+        // (cp-big-2): the file's bytes at the object's place.
+        let mut store = RamStore::new();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "d/f", b"hello, window"), Status::Ok);
+        let dir = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY).unwrap();
+        let mut message = [0u8; MESSAGE_MAX];
+        let place = [3u64.to_le_bytes(), 8u64.to_le_bytes()].concat();
+        let length = Request { op: protocol::READ_INTO_AT, name: "f", number: 7, data: &place }.encode(&mut message).unwrap();
+        let mut into = [b'.'; 12];
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = nodes.serve_into(&mut store, dir, &message[..length], &mut into, &mut reply).expect("a READ_INTO_AT");
+        assert_eq!((Status::from_u8(reply[0]), n), (Status::Ok, 9));
+        assert_eq!(u64::from_le_bytes(reply[1..9].try_into().unwrap()), 6);
+        assert_eq!(&into, b"...window...");
     }
 }

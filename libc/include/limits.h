@@ -45,8 +45,10 @@ extern "C" {
 #define PATH_MAX 4096
 
 /* The longest name in a path, not counting a zero: a file's or a
-   directory's own name. A longer one fails with ENAMETOOLONG. */
-#define NAME_MAX 64
+   directory's own name. A longer one fails with ENAMETOOLONG. The file
+   protocol's COMPONENT_MAX (J118): libc/src/descriptors.rs says it from
+   there, and must say the same. */
+#define NAME_MAX 255
 
 /* Regular expressions (regex.h): the longest name of a character class
    ("alpha", "xdigit", ...) and the most a {m,n} may repeat - musl's. */

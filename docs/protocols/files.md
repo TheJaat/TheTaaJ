@@ -1,10 +1,10 @@
 # The `files` protocol
 
-*Version 1. Written by `tools/idl` from `idl/files.idl`.*
+*Version 2. Written by `tools/idl` from `idl/files.idl`.*
 
-The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
+The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory, its length in two bytes), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
 
-Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
+Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
 ## Version (request 0)
 
@@ -17,386 +17,555 @@ The client's version of the protocol; the service answers with its own (a reply 
 
 Handles, in order: answer.
 
-## List (request 1)
+## List (request 65)
 
 The entries of the directory `name`, from entry `number` on: an Answer whose payload is, for each, a text8 name, its kind (u8) and size (u64), as many as fit; an empty payload is the end.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 1 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 65 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Read (request 2)
+## Read (request 66)
 
 Up to READ_MAX bytes of `name` from offset `number`: fewer means the end of the file.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 2 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 66 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Write (request 3)
+## Write (request 67)
 
 `data` written into `name` at offset `number` (or APPEND), made if not there: a Written.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 3 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 67 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Truncate (request 4)
+## Truncate (request 68)
 
 `name`'s size set to `number`, made if not there; growing fills with zeros.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 4 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 68 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Remove (request 5)
+## Remove (request 69)
 
 `name` removed; a directory only if empty.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 5 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 69 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Stat (request 6)
+## Stat (request 70)
 
 What `name` is: a Described. `number` 1 (STAT_FOLLOW) follows a symbolic link it ends in.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 6 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 70 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Stall (request 7)
+## Stall (request 71)
 
 A test: answered, then nothing for `number` ticks (STALL_MAX at most). Only where files may be changed.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 7 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 71 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Access (request 8)
+## Access (request 72)
 
 What this channel allows: an Answer of one byte, 1 if it is read-only.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 8 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 72 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Mkdir (request 9)
+## Mkdir (request 73)
 
 An empty directory made at `name`, in a directory that exists.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 9 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 73 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Rename (request 10)
+## Rename (request 74)
 
 `name` given the path in `data` instead, in one step, replacing what is there as POSIX's rename does.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 10 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 74 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## ReadInto (request 11)
+## ReadInto (request 75)
 
 The memory object fills with `name`'s bytes from offset `number`, at the same offset in it, up to READ_INTO_MAX: a Written of how many.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 11 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 75 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer, memory.
 
-## Touch (request 12)
+## Touch (request 76)
 
 `name` marked changed now, nothing in it changed.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 12 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 76 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## StreamOut (request 13)
+## StreamOut (request 77)
 
 `name` as a program's output: each stream DATA on `stream` added to its end until it closes; `number` 0 empties it first, 1 keeps it.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 13 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 77 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer, stream.
 
-## StreamIn (request 14)
+## StreamIn (request 78)
 
 `name` as a program's input: its bytes from offset `number` sent on `stream` as DATA, which closes at the end.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 14 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 78 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer, stream.
 
-## WriteFrom (request 15)
+## WriteFrom (request 79)
 
 Bytes from the memory object written into `name` at offset `number` (or APPEND): `data` is where in the object, u64, and how many, u64; up to WRITE_FROM_MAX. A Written.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 15 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 79 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer, memory.
 
-## Open (request 16)
+## Open (request 80)
 
 What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 16 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 80 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer, node.
 
-## Watch (request 17)
+## Watch (request 81)
 
 Each change to `name`, told on `events` after it is on the disk (J69). A Described of it.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 17 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 81 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer, events.
 
-## Chmod (request 18)
+## Chmod (request 82)
 
 `name`'s mode set to `number` (0o7777 at most; kept, not enforced).
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 18 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 82 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Chown (request 19)
+## Chown (request 83)
 
 `name`'s owner set to `number`'s low 32 bits, its group to the high.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 19 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 83 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Utimes (request 20)
+## Utimes (request 84)
 
 `name`'s times set: `data` is when it was read, then when it changed, u64 nanoseconds since 1970 each; TIME_LEAVE leaves one.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 20 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 84 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Symlink (request 21)
+## Symlink (request 85)
 
 A symbolic link made at `name`, pointing at `data` (1 to SYMLINK_MAX bytes).
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 21 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 85 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Readlink (request 22)
+## Readlink (request 86)
 
 What the symbolic link `name` points at: an Answer of those bytes; BadRequest if it is no link.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 22 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 86 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Crash (request 23)
+## Crash (request 87)
 
 A test of K148: the service dies serving it, unanswered; refused (Poisoned) after it has twice. Only where files may be changed.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 23 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 87 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Link (request 24)
+## Link (request 88)
 
 `name`'s file given a second name (J109), the path in `data`: as Rename. Not a directory (IsDirectory); NotPermitted where the store has no hard links.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 24 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 88 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Map (request 25)
+## Map (request 89)
 
 `name`'s bytes from offset `number` (a multiple of 4096), for the length in `data` (u64 LE, at most 4 MiB), as a sealed memory object - the same one for everyone asking for the same bytes of the same, unchanged file (J79): a Written of how many of its bytes are the file's, and the object. NotPermitted where the store keeps none; Busy when the service holds all it may.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 25 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 89 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## Attrs (request 26)
+## Attrs (request 90)
 
 `name`'s attributes (J111), by name: an Answer whose payload is, for each, a text8 name, its type (u32, four letters) and its value's size (u16). None where the store keeps none, and for a directory.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 26 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 90 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## AttrRead (request 27)
+## AttrRead (request 91)
 
 One attribute of `name`, its name in `data`: an Answer of its type (u32) and value; NoAttribute if there is none.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 27 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 91 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## AttrWrite (request 28)
+## AttrWrite (request 92)
 
 `name` given an attribute of type `number`: `data` is its name (text8) and then its value. In place of one of the same name; TooBig if they no longer fit; NotSupported where the store keeps none.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 28 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 92 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
-## AttrRemove (request 29)
+## AttrRemove (request 93)
 
 An attribute taken from `name`, its name in `data`; NoAttribute if there was none.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 29 |
-| 1 | name | text8 |
+| 0 | (what it is) | u8 = 93 |
+| 1 | name | text16 |
 | after | number | u64 |
 | after | data | bytes |
 
 Handles, in order: answer.
 
+## Query (request 94)
+
+The files under the directory `name` that match the query in `data` (J112: `MAIL:from == "alice" && rating > 3`): an Answer of their paths from that directory, each a text16, from the `number`th match on, as many as fit - none when there are no more. Answered from the volume's indexes: BadQuery if it is not a query, NotIndexed if no index can answer it, NotSupported where the store keeps none.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 94 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Indexes (request 95)
+
+The attributes indexed on the volume `name` is on: an Answer of, for each, a text8 name and the type the index holds (u32).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 95 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Mkindex (request 96)
+
+The attribute named in `data` indexed, of type `number`, on the volume `name` is on. Exists if it is already; BadName for name, size and modified, which a query takes for a file's own.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 96 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Rmindex (request 97)
+
+The index of the attribute named in `data` dropped; NoAttribute if there is none.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 97 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Live (request 98)
+
+A live query (J113): the files under the directory `name` that match the query in `data`, told on `events` - ENTERED (6) and the path from the directory for each, then CURRENT (8) - and after each commit that changes the answer, ENTERED and LEFT (7); ENDED (9) when it cannot be answered any more. Refused as Query is; Busy when the service keeps as many as it may. A Status alone.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 98 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer, events.
+
+## Space (request 99)
+
+How big the volume `name` is on is, and how much room is left (K227: df, statvfs): an Answer of the block size (u32), the blocks, the free blocks and those a program may use (u64 each), the longest name (u32) and flags (u32: 1 read-only), little-endian; then (volid-1) the volume's id, 16 bytes, zeros where it has none - a client of before reads the first 36. NotSupported where the store cannot say.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 99 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Scrub (request 100)
+
+A scrub of the volume `name` is on (J116): each metadata block read with its copy, and the bad one of a pair written again from the good one - in steps, between other requests. Answered when it is done: an Answer whose payload is four u64s - pairs read, mended, lost (neither good), unknown (no check to tell). A volume without copies: NotSupported; a channel for reading: ReadOnly; a scrub already running: Busy. (99 is left for Space, df-1's request 35 under version 1.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 100 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Trim (request 101)
+
+Every free block of the volume `name` is on told to its disk (fstools-1: fstrim), but those a tree a crash could come back to reaches - in steps, between other requests. Answered when done: an Answer of how many (u64). NotSupported for a disk that takes no discards; Busy while one runs. Only on the root channel that may change files (ReadOnly on one for reading, NotPermitted on an opened file's), as QuotaGet, QuotaSet and Resize.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 101 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## QuotaGet (request 102)
+
+The quotas of the volume `name` is on (fstools-1): `number` an owner, or all (u64 max). An Answer of, for each, the owner (u32), the limits in blocks and files and the blocks and files used (u64 each). NotSupported where the volume keeps none.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 102 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## QuotaSet (request 103)
+
+An owner's limits set (fstools-1): `number` the owner, `data` the limits in blocks and in files (u64 each, 0 for none).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 103 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Resize (request 104)
+
+The volume `name` is on made bigger, online (fstools-1: growfs): to `number` blocks, or (0) as many as its disk or partition holds. An Answer of the old count and the new (u64 each). Smaller: BadRequest (tfstool's, offline); past the disk: TooBig.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 104 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## WriteWhole (request 107)
+
+`name`'s whole contents made `data`, the file made if it is not there (write-whole-1): a TRUNCATE to 0 and a WRITE at 0 in one request, so one commit. A Written: the size. Refused as Write is. (105 and 106 are locks-1's.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 107 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## ReadIntoAt (request 108)
+
+ReadInto with the object's place named (cp-big-2): `name`'s bytes from offset `number` into the memory object at `data`'s place - where, u64, and how many, u64, up to READ_INTO_MAX - so a big file is read through a window. A Written of how many; a place past the object a BadRequest.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 108 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer, memory.
+
 ## Answer (a reply)
 
-What most requests are answered: a Status (0 Ok ... 20 NotSupported), then what the request says.
+What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -405,7 +574,7 @@ What most requests are answered: a Status (0 Ok ... 20 NotSupported), then what 
 
 ## Written (a reply)
 
-What Write, WriteFrom and ReadInto are answered: the new size, or how many bytes.
+What Write, WriteWhole, WriteFrom, ReadInto and ReadIntoAt are answered: the new size, or how many bytes.
 
 | Byte | Field | Type |
 |---|---|---|

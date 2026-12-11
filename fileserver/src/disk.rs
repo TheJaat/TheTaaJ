@@ -27,6 +27,10 @@ use crate::{names, valid_directory, valid_path, Store};
 
 pub struct DiskStore<D: BlockDevice> {
     volume: Volume<D>,
+    /// A scrub under way (J116).
+    scrub: Option<taajfs::Scrub>,
+    /// A whole-volume trim under way (fstools-1).
+    trim: Option<taajfs::Trim>,
 }
 
 /// What a TaajFS error means to a client.
@@ -47,6 +51,12 @@ fn status(error: Error) -> Status {
         // READLINK of something that is not one: EINVAL.
         Error::IsLink => Status::Link,
         Error::NotLink => Status::BadRequest,
+        // Queries (J112).
+        Error::Query(_) => Status::BadQuery,
+        Error::NotIndexed => Status::NotIndexed,
+        Error::InUse(_) => Status::Full,
+        Error::Quota(_) => Status::Quota,
+        Error::NoCopies => Status::NotSupported,
         // A block that is not what was written (J74) is the disk's fault
         // too: an error, never wrong data.
         Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) | Error::Checksum(_) => Status::DiskError,
@@ -99,13 +109,32 @@ impl<D: BlockDevice> DiskStore<D> {
         let _ = volume.allow_times();
         let _ = volume.allow_free_map();
         let _ = volume.allow_checksums();
-        Ok(DiskStore { volume })
+        // Small files in their inodes (version 19, inline-1): a data
+        // block less to write and read for each - from the first small
+        // file written. A volume only mounted, or only read, is not
+        // written: it keeps its version byte for byte.
+        volume.set_inline_raise(true);
+        // A volume with no id (volid-1) gets one at its first change, from
+        // the source the service gives (`set_volume_id_source`); not now.
+        Ok(DiskStore { volume, scrub: None, trim: None })
+    }
+
+    /// Where a volume without an id gets one, at its first change
+    /// (volid-1): on TheTaaJ, its random source. Nothing is written now.
+    pub fn set_volume_id_source(&mut self, source: fn() -> [u8; 16]) {
+        self.volume.set_volume_id_source(source);
     }
 
     /// Where the times of files written from now on come from:
     /// nanoseconds since 1970 (the machine's clock, on TheTaaJ).
     pub fn set_clock(&mut self, clock: fn() -> u64) {
         self.volume.set_clock(clock);
+    }
+
+    /// Whether the blocks commits free are told to the device (J117):
+    /// for a disk that takes discards.
+    pub fn set_discard(&mut self, on: bool) {
+        self.volume.set_discard(on);
     }
 
     pub fn free_blocks(&self) -> u32 {
@@ -244,6 +273,42 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         }
     }
 
+    fn query(&mut self, path: &str, text: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        self.volume.query(check_directory(path)?, text).map_err(status)
+    }
+
+    fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
+        self.volume.indexes().map_err(status)
+    }
+
+    /// The volume's blocks, and the free map's count of the free ones.
+    /// Every free block is a program's to have: TaajFS keeps none back
+    /// (a commit that would not fit is refused, Full, and the volume is
+    /// left as it was).
+    fn space(&mut self) -> Result<crate::protocol::Space, Status> {
+        let free = u64::from(self.volume.free_blocks());
+        Ok(crate::protocol::Space {
+            block_size: taajfs::format::BLOCK_SIZE as u32,
+            blocks: u64::from(self.volume.superblock().total_blocks),
+            free,
+            available: free,
+            name_max: taajfs::format::LONG_NAME_MAX as u32,
+            flags: 0,
+            volume_id: self.volume.volume_id(),
+        })
+    }
+
+    fn make_index(&mut self, name: &str, kind: u32) -> Result<(), Status> {
+        self.volume.make_index(name, kind).map_err(status)
+    }
+
+    fn remove_index(&mut self, name: &str) -> Result<(), Status> {
+        match self.volume.remove_index(name).map_err(status)? {
+            true => Ok(()),
+            false => Err(Status::NoAttribute),
+        }
+    }
+
     fn link(&mut self, from: &str, to: &str) -> Result<(), Status> {
         self.volume.link(check(from)?, check(to)?).map_err(status)
     }
@@ -307,6 +372,18 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         }
     }
 
+    /// One commit (`Volume::put`): the old contents replaced, the file's
+    /// owner, group, mode and attributes kept, or the file made.
+    fn write_whole(&mut self, name: &str, data: &[u8]) -> Result<u64, Status> {
+        let name = check(name)?;
+        self.existing(name)?;
+        if data.len() as u64 > self.volume.max_file_size() {
+            return Err(Status::TooBig);
+        }
+        self.volume.put(name, data).map_err(status)?;
+        Ok(data.len() as u64)
+    }
+
     fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status> {
         let name = check(name)?;
         // Cut or grown in place - what it keeps is not read - or, not
@@ -341,6 +418,97 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         // TaajFS does it in one commit, replacing what was there if
         // POSIX allows it: see Volume::rename.
         self.volume.rename(check(from)?, check(to)?).map_err(status)
+    }
+
+    /// One scrub at a time: a second one asked for while it runs is
+    /// Busy.
+    fn scrub_start(&mut self) -> Result<(), Status> {
+        if self.scrub.is_some() {
+            return Err(Status::Busy);
+        }
+        self.scrub = Some(self.volume.scrub_start().map_err(status)?);
+        Ok(())
+    }
+
+    /// The scrub's next step; it is over, done or not, if the step fails.
+    fn scrub_step(&mut self, budget: usize) -> Result<Option<[u64; 4]>, Status> {
+        let Some(mut scrub) = self.scrub.take() else {
+            return Err(Status::BadRequest);
+        };
+        let done = match self.volume.scrub_step(&mut scrub, budget) {
+            Ok(done) => done,
+            Err(error) => {
+                // Over: commits stop telling it what they free.
+                self.volume.scrub_stop();
+                return Err(status(error));
+            }
+        };
+        if !done {
+            self.scrub = Some(scrub);
+            return Ok(None);
+        }
+        let counts = scrub.counts();
+        Ok(Some([counts.pairs, counts.mended, counts.lost, counts.unknown]))
+    }
+
+    /// One trim at a time; none on a disk that takes no discards (its
+    /// count would be of blocks nothing was told of).
+    fn trim_start(&mut self) -> Result<(), Status> {
+        if self.trim.is_some() {
+            return Err(Status::Busy);
+        }
+        if !self.volume.takes_discards() {
+            return Err(Status::NotSupported);
+        }
+        self.trim = Some(self.volume.trim_start().map_err(status)?);
+        Ok(())
+    }
+
+    /// The trim's next step; it is over, done or not, if the step fails.
+    fn trim_step(&mut self, budget: u32) -> Result<Option<u64>, Status> {
+        let Some(mut trim) = self.trim.take() else {
+            return Err(Status::BadRequest);
+        };
+        if !self.volume.trim_step(&mut trim, budget).map_err(status)? {
+            self.trim = Some(trim);
+            return Ok(None);
+        }
+        Ok(Some(u64::from(trim.told())))
+    }
+
+    fn quotas(&mut self, owner: Option<u32>) -> Result<alloc::vec::Vec<(u32, [u64; 4])>, Status> {
+        let quotas = self.volume.quotas().ok_or(Status::NotSupported)?;
+        let said = |q: &taajfs::format::Quota| [q.block_limit, q.file_limit, q.blocks, q.files];
+        Ok(match owner {
+            Some(owner) => alloc::vec![(owner, quotas.get(&owner).map_or([0; 4], said))],
+            None => quotas.iter().map(|(&owner, q)| (owner, said(q))).collect(),
+        })
+    }
+
+    fn set_quota(&mut self, owner: u32, blocks: u64, files: u64) -> Result<(), Status> {
+        self.volume.set_quota(owner, blocks, files).map_err(status)
+    }
+
+    /// Bigger only, and not past what the device holds; not while a scrub
+    /// or a trim runs, whose places the new size would move (a volume
+    /// with copies has them dropped and made again, `Volume::resize`).
+    fn grow(&mut self, blocks: Option<u32>) -> Result<(u32, u32), Status> {
+        if self.scrub.is_some() || self.trim.is_some() {
+            return Err(Status::Busy);
+        }
+        let old = self.volume.superblock().total_blocks;
+        let room = self.volume.device_blocks();
+        let new = match (blocks, room) {
+            (Some(blocks), Some(room)) if blocks > room => return Err(Status::TooBig),
+            (Some(blocks), _) => blocks,
+            (None, Some(room)) => room,
+            (None, None) => return Err(Status::NotSupported),
+        };
+        if new < old {
+            return Err(Status::BadRequest);
+        }
+        self.volume.resize(new).map_err(status)?;
+        Ok((old, new))
     }
 }
 
@@ -462,6 +630,54 @@ mod tests {
     }
 
     #[test]
+    fn a_scrub_runs_in_steps_one_at_a_time_and_says_what_it_mended() {
+        // No copies: not this store's to scrub.
+        let mut store = fresh();
+        assert_eq!(store.scrub_start(), Err(Status::NotSupported));
+        // With copies, and a directory block damaged on the medium.
+        store.write("a", 0, b"one").unwrap();
+        store.make_directory("d").unwrap();
+        store.write("d/b", 0, b"two").unwrap();
+        store.volume.allow_copies().unwrap();
+        let mut device = store.into_device();
+        let mut volume = taajfs::Volume::mount(device).unwrap();
+        let dir = volume.lookup("d").unwrap().inode;
+        device = volume.into_device();
+        device.blocks[dir as usize][100] ^= 0x40;
+        let mut store = DiskStore::mount(device).unwrap();
+        store.scrub_start().unwrap();
+        assert_eq!(store.scrub_start(), Err(Status::Busy));
+        let mut steps = 0;
+        let counts = loop {
+            steps += 1;
+            if let Some(counts) = store.scrub_step(2).unwrap() {
+                break counts;
+            }
+        };
+        assert!(steps > 2, "{steps} steps");
+        assert_eq!(counts[1..], [1, 0, 0], "{counts:?}");
+        // Done: no scrub left to step, and a new one may start.
+        assert_eq!(store.scrub_step(2), Err(Status::BadRequest));
+        store.scrub_start().unwrap();
+        assert_eq!(contents(&mut store, "d/b"), b"two");
+    }
+
+    #[test]
+    fn a_quota_refused_is_said_as_quota() {
+        // (J117: EDQUOT in libc.)
+        let mut s = fresh();
+        s.write("mine", 0, b"x").unwrap();
+        s.set_owner("mine", 1000, 1000).unwrap();
+        s.volume.set_quota(1000, 2, 0).unwrap();
+        let block = vec![7u8; BLOCK_SIZE];
+        assert_eq!(s.write("mine", 0, &block), Ok(BLOCK_SIZE as u64));
+        assert_eq!(s.write("mine", BLOCK_SIZE as u64, &block), Err(Status::Quota));
+        assert_eq!(s.size("mine"), Ok(BLOCK_SIZE as u64), "nothing written");
+        assert_eq!(Status::from_u8(Status::Quota as u8), Status::Quota);
+        assert_eq!(Status::Quota.describe(), "over the disk quota");
+    }
+
+    #[test]
     fn files_survive_a_remount() {
         let mut s = fresh();
         assert_eq!(s.write("notes", 0, b"hello\n"), Ok(6));
@@ -518,7 +734,8 @@ mod tests {
         let free = s.free_blocks();
         assert_eq!(s.write(&"n".repeat(27), 0, b"x").map(|_| ()), Ok(()), "27 bytes fit a slot");
         assert_eq!(s.write(&"m".repeat(64), 0, b"x").map(|_| ()), Ok(()), "64 fit two");
-        assert_eq!(s.write(&"n".repeat(65), 0, b"x"), Err(Status::BadName), "65 do not");
+        assert_eq!(s.write(&"l".repeat(255), 0, b"x").map(|_| ()), Ok(()), "255 fit five (version 17)");
+        assert_eq!(s.write(&"n".repeat(256), 0, b"x"), Err(Status::BadName), "256 do not");
         assert_eq!(s.write("a/b", 0, b"x"), Err(Status::NotFound), "no directory a");
         assert_eq!(s.write("keep/b", 0, b"x"), Err(Status::NotDirectory));
         assert_eq!(s.write("a/..", 0, b"x"), Err(Status::BadName));
@@ -532,6 +749,7 @@ mod tests {
         assert_eq!(s.remove("nothing"), Err(Status::NotFound));
         s.remove(&"n".repeat(27)).unwrap();
         s.remove(&"m".repeat(64)).unwrap();
+        s.remove(&"l".repeat(255)).unwrap();
         assert_eq!(s.free_blocks(), free, "every block of the refused writes came back");
         assert_eq!(contents(&mut remount(s), "keep"), b"safe");
     }
@@ -594,7 +812,7 @@ mod tests {
         assert_eq!(call(&mut s, rw, "notes", "nowhere/x"), Status::NotFound);
         assert_eq!(call(&mut s, rw, "docs", "notes/today/x"), Status::NotDirectory);
         assert_eq!(call(&mut s, rw, "notes", "a/../b"), Status::BadName);
-        assert_eq!(call(&mut s, rw, "notes", &"n".repeat(65)), Status::BadName, "too long for TaajFS");
+        assert_eq!(call(&mut s, rw, "notes", &"n".repeat(256)), Status::BadName, "too long for TaajFS");
         assert_eq!(call(&mut s, rw, "notes", &"a-name-of-forty-bytes-for-the-notes-dir."), Status::Ok);
         assert_eq!(call(&mut s, rw, "a-name-of-forty-bytes-for-the-notes-dir.", "notes"), Status::Ok);
         assert_eq!(call(&mut s, rw, "notes", ""), Status::BadName);
@@ -742,4 +960,252 @@ mod tests {
         }
         assert!(commit_failed > 0, "no cut came at the commit");
     }
+
+    // ---- a big write in groups (cp-big-1) ---------------------------------------
+
+    /// A big file's pieces, as `write_through_memory` sends them: each a
+    /// request, WRITES_IN_FLIGHT of them waiting together, so served in
+    /// one group with the store holding (the request loop's J71 groups).
+    /// Smaller pieces than its megabytes, the same shape: several blocks
+    /// and a part of one each.
+    const PIECE: usize = 3 * BLOCK_SIZE + 100;
+    const PIECES: usize = 16;
+    const IN_FLIGHT: usize = 8;
+
+    fn piece_bytes() -> Vec<u8> {
+        (0..PIECE * PIECES).map(|i| (i * 7 + i / BLOCK_SIZE) as u8).collect()
+    }
+
+    /// The pieces written in groups of IN_FLIGHT, each group committed
+    /// once; how many groups were committed before something failed.
+    fn write_in_groups(s: &mut DiskStore<MemDevice>, data: &[u8]) -> usize {
+        for (group, pieces) in data.chunks(PIECE * IN_FLIGHT).enumerate() {
+            s.hold();
+            for (n, piece) in pieces.chunks(PIECE).enumerate() {
+                let offset = (group * IN_FLIGHT + n) * PIECE;
+                if s.write("copy", offset as u64, piece).is_err() {
+                    return group;
+                }
+            }
+            if s.commit_held().is_err() {
+                return group;
+            }
+        }
+        data.len().div_ceil(PIECE * IN_FLIGHT)
+    }
+
+    #[test]
+    fn a_big_write_sent_in_groups_is_a_commit_a_group_and_the_same_bytes() {
+        let data = piece_bytes();
+        // One at a time, as before: a commit a piece.
+        let mut s = fresh();
+        s.write("copy", 0, &[]).unwrap();
+        let before = s.stamp("copy").unwrap();
+        for (n, piece) in data.chunks(PIECE).enumerate() {
+            s.write("copy", (n * PIECE) as u64, piece).unwrap();
+        }
+        assert_eq!(s.stamp("copy").unwrap() - before, PIECES as u64);
+        // In groups: a commit a group.
+        let mut s = fresh();
+        s.write("copy", 0, &[]).unwrap();
+        let before = s.stamp("copy").unwrap();
+        assert_eq!(write_in_groups(&mut s, &data), PIECES / IN_FLIGHT);
+        assert_eq!(s.stamp("copy").unwrap() - before, (PIECES / IN_FLIGHT) as u64);
+        let mut s = remount(s);
+        assert_eq!(contents(&mut s, "copy"), data, "byte for byte");
+    }
+
+    #[test]
+    fn a_power_cut_in_a_big_grouped_write_leaves_a_group_boundary() {
+        // The old file, shorter, then the new bytes over it in groups;
+        // the power cut after every possible number of writes. What the
+        // disk holds is the old file or the file after a whole group -
+        // what had been answered - never part of a group, or a block
+        // half one and half the other.
+        let data = piece_bytes();
+        let old: Vec<u8> = vec![0xee; BLOCK_SIZE + 10];
+        let mut base = fresh();
+        base.write("copy", 0, &old).unwrap();
+        let base = base.into_device();
+        let after = |groups: usize| {
+            let mut file = old.clone();
+            let end = (groups * IN_FLIGHT * PIECE).min(data.len());
+            if file.len() < end {
+                file.resize(end, 0);
+            }
+            file[..end].copy_from_slice(&data[..end]);
+            file
+        };
+        let mut seen = [false; PIECES / IN_FLIGHT + 1];
+        for allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(allowed) };
+            let mut s = DiskStore::mount(device).unwrap();
+            let committed = write_in_groups(&mut s, &data);
+            let mut device = s.into_device();
+            device.writes_left = None;
+            let mut s = DiskStore::mount(device).expect("always mountable");
+            let file = contents(&mut s, "copy");
+            let groups = (0..=PIECES / IN_FLIGHT).find(|&g| file == after(g));
+            let Some(groups) = groups else { panic!("after {allowed} writes: not the old file nor a group's end") };
+            assert!(groups >= committed, "after {allowed} writes: a committed group lost");
+            seen[groups] = true;
+            if committed == PIECES / IN_FLIGHT {
+                assert_eq!(file, data);
+                break;
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "a cut came before, between and after the groups: {seen:?}");
+    }
+
+    // ---- READ_INTO_AT (cp-big-2) ------------------------------------------------
+
+    /// A READ_INTO_AT of `name` from `offset` into `into` at `start`, for
+    /// `length` (the place as raw `place` bytes if given): the status and
+    /// how many.
+    fn into_at(s: &mut DiskStore<MemDevice>, name: &str, offset: u64, into: &mut [u8], place: &[u8]) -> (Status, Option<u64>) {
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request { op: protocol::READ_INTO_AT, name, number: offset, data: place }.encode(&mut message).unwrap();
+        let mut reply = [0u8; MESSAGE_MAX];
+        let length = crate::serve_into(s, &message[..n], into, &mut reply).expect("a READ_INTO_AT");
+        (Status::from_u8(reply[0]), (length == 9).then(|| u64::from_le_bytes(reply[1..9].try_into().unwrap())))
+    }
+
+    fn place(start: u64, length: u64) -> Vec<u8> {
+        [start.to_le_bytes(), length.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn a_big_read_through_a_window_crosses_blocks_and_stops_at_the_end() {
+        let mut s = fresh();
+        let data: Vec<u8> = (0..3 * BLOCK_SIZE + 100).map(|i| (i * 13 + i / BLOCK_SIZE) as u8).collect();
+        s.write("big", 0, &data).unwrap();
+        // Windows that start and end inside blocks, placed 7 bytes into
+        // the object: the file's bytes in order, each window where the
+        // request put it, nothing outside it touched.
+        let window = BLOCK_SIZE + 10;
+        let mut into = vec![0xaau8; 7 + window + 3];
+        let mut read = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let (status, got) = into_at(&mut s, "big", offset, &mut into, &place(7, window as u64));
+            assert_eq!(status, Status::Ok);
+            let got = got.unwrap() as usize;
+            assert!(into[..7].iter().chain(&into[7 + window..]).all(|&b| b == 0xaa), "outside the place");
+            read.extend_from_slice(&into[7..7 + got]);
+            offset += got as u64;
+            if got < window {
+                break;
+            }
+        }
+        assert_eq!(read, data, "byte for byte");
+        // At the end: what is left, then nothing; past it, nothing.
+        let mut into = vec![0u8; 100];
+        assert_eq!(into_at(&mut s, "big", data.len() as u64 - 5, &mut into, &place(0, 100)), (Status::Ok, Some(5)));
+        assert_eq!(&into[..5], &data[data.len() - 5..]);
+        assert_eq!(into_at(&mut s, "big", data.len() as u64, &mut into, &place(0, 100)), (Status::Ok, Some(0)));
+        assert_eq!(into_at(&mut s, "big", data.len() as u64 + 1000, &mut into, &place(0, 100)), (Status::Ok, Some(0)));
+    }
+
+    #[test]
+    fn a_window_read_of_a_sparse_or_short_file_and_a_bad_place() {
+        let mut s = fresh();
+        // Sparse: a hole of two blocks, then ten bytes. The hole reads
+        // as zeros, over a window that held something else.
+        s.write("sparse", 2 * BLOCK_SIZE as u64, b"0123456789").unwrap();
+        let mut into = vec![0xaau8; 3 * BLOCK_SIZE];
+        assert_eq!(into_at(&mut s, "sparse", 0, &mut into, &place(0, 3 * BLOCK_SIZE as u64)), (Status::Ok, Some(2 * BLOCK_SIZE as u64 + 10)));
+        assert!(into[..2 * BLOCK_SIZE].iter().all(|&b| b == 0), "the hole is zeros");
+        assert_eq!(&into[2 * BLOCK_SIZE..2 * BLOCK_SIZE + 10], b"0123456789");
+        // Short: ten bytes in a big window, the rest of it untouched.
+        s.write("short", 0, b"ten bytes!").unwrap();
+        let mut into = vec![0xaau8; 1000];
+        assert_eq!(into_at(&mut s, "short", 0, &mut into, &place(0, 1000)), (Status::Ok, Some(10)));
+        assert_eq!(&into[..10], b"ten bytes!");
+        assert!(into[10..].iter().all(|&b| b == 0xaa));
+        // Not there, a directory: said so.
+        assert_eq!(into_at(&mut s, "nothing", 0, &mut into, &place(0, 10)), (Status::NotFound, None));
+        s.make_directory("d").unwrap();
+        assert_eq!(into_at(&mut s, "d", 0, &mut into, &place(0, 10)).0, Status::IsDirectory);
+        // A place past the object, one longer than READ_INTO_MAX, or not
+        // a place at all: refused, the object untouched.
+        let before = into.clone();
+        assert_eq!(into_at(&mut s, "short", 0, &mut into, &place(995, 10)), (Status::BadRequest, None));
+        assert_eq!(into_at(&mut s, "short", 0, &mut into, &place(u64::MAX, 2)), (Status::BadRequest, None));
+        let mut huge = vec![0u8; protocol::READ_INTO_MAX + 1];
+        assert_eq!(into_at(&mut s, "short", 0, &mut huge, &place(0, protocol::READ_INTO_MAX as u64 + 1)), (Status::BadRequest, None));
+        assert_eq!(into_at(&mut s, "short", 0, &mut into, &[0u8; 8]), (Status::BadRequest, None));
+        assert_eq!(into, before);
+        // Without its memory object, on the ordinary path: refused.
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request { op: protocol::READ_INTO_AT, name: "short", number: 0, data: &place(0, 10) }.encode(&mut message).unwrap();
+        let mut reply = [0u8; MESSAGE_MAX];
+        serve(&mut s, Access::ReadWrite, &message[..n], &mut reply);
+        assert_eq!(Status::from_u8(reply[0]), Status::BadRequest);
+    }
+
+    // ---- WRITE_WHOLE (write-whole-1) ------------------------------------------
+
+    #[test]
+    fn a_whole_write_is_one_commit_and_refused_as_a_write() {
+        let mut device = taajfs::CachingDisk::new(vec![[0u8; BLOCK_SIZE]; 512], None);
+        format_volume(&mut device, 512).unwrap();
+        let mut s = DiskStore::mount(device).unwrap();
+        s.make_directory("docs").unwrap();
+        s.write("old", 0, b"what was here before, longer").unwrap();
+        let whole = |s: &mut DiskStore<taajfs::CachingDisk>, access: crate::Access, name: &str, data: &[u8]| {
+            let mut message = [0u8; protocol::MESSAGE_MAX];
+            let n = Request { op: protocol::WRITE_WHOLE, name, number: 0, data }.encode(&mut message).unwrap();
+            let mut reply = [0u8; protocol::MESSAGE_MAX];
+            let length = serve(s, access, &message[..n], &mut reply);
+            (Status::from_u8(reply[0]), protocol::number(&reply[1..length]))
+        };
+        let rw = crate::Access::ReadWrite;
+        let contents = |s: &mut DiskStore<taajfs::CachingDisk>, name: &str| {
+            let mut data = vec![0u8; s.size(name).unwrap() as usize];
+            let n = s.read(name, 0, &mut data).unwrap();
+            data.truncate(n);
+            data
+        };
+        // One commit, two flushes - TRUNCATE and WRITE were two and four.
+        let flushes = s.volume.device().flushes;
+        assert_eq!(whole(&mut s, rw, "old", b"new"), (Status::Ok, Some(3)));
+        assert_eq!(s.volume.device().flushes - flushes, 2);
+        assert_eq!(contents(&mut s, "old"), b"new", "the old contents gone, not kept past the new end");
+        let flushes = s.volume.device().flushes;
+        assert_eq!(whole(&mut s, rw, "made", b"made whole"), (Status::Ok, Some(10)));
+        assert_eq!(s.volume.device().flushes - flushes, 2);
+        assert_eq!(contents(&mut s, "made"), b"made whole");
+        assert_eq!(whole(&mut s, rw, "empty", b""), (Status::Ok, Some(0)));
+        assert_eq!(s.size("empty"), Ok(0));
+        // Its owner and mode kept, as a write's.
+        s.set_mode("made", 0o600).unwrap();
+        whole(&mut s, rw, "made", b"again");
+        assert_eq!(s.metadata("made").unwrap().mode, 0o600);
+        // Refused as WRITE is.
+        assert_eq!(whole(&mut s, crate::Access::ReadOnly, "ro", b"x").0, Status::ReadOnly);
+        assert_eq!(whole(&mut s, rw, "docs", b"x").0, Status::IsDirectory);
+        assert_eq!(whole(&mut s, rw, &"n".repeat(256), b"x").0, Status::BadName);
+        assert_eq!(whole(&mut s, rw, "nowhere/x", b"x").0, Status::NotFound);
+        s.volume.set_quota(0, 1, 0).unwrap();
+        assert_eq!(whole(&mut s, rw, "quota", &[1; 5000]).0, Status::Quota);
+        s.volume.set_quota(0, 0, 0).unwrap();
+        assert_eq!(s.size("ro"), Err(Status::NotFound));
+        // A service from before: the request unknown, BadRequest - what
+        // makes the client fall back to TRUNCATE and WRITE.
+        let mut message = [0u8; protocol::MESSAGE_MAX];
+        let n = Request { op: protocol::LONG + 120, name: "made", number: 0, data: b"x" }.encode(&mut message).unwrap();
+        let mut reply = [0u8; protocol::MESSAGE_MAX];
+        serve(&mut s, rw, &message[..n], &mut reply);
+        assert_eq!(Status::from_u8(reply[0]), Status::BadRequest);
+        // Other stores: a TRUNCATE and a WRITE, the same answer.
+        let mut ram = crate::ram::RamStore::new();
+        assert_eq!(whole(&mut DiskStore::mount(s.into_device()).unwrap(), rw, "x", b"1").0, Status::Ok);
+        let mut message = [0u8; protocol::MESSAGE_MAX];
+        let n = Request { op: protocol::WRITE_WHOLE, name: "r", number: 0, data: b"in memory" }.encode(&mut message).unwrap();
+        let mut reply = [0u8; protocol::MESSAGE_MAX];
+        serve(&mut ram, rw, &message[..n], &mut reply);
+        assert_eq!(Status::from_u8(reply[0]), Status::Ok);
+        assert_eq!(ram.size("r"), Ok(9));
+    }
 }
+

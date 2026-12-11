@@ -1,6 +1,6 @@
 /* users.c - users and groups, of which TheTaaJ has none (pwd.h says
  * why): no user is found, and every program's user and group are 0.
- * And the size of the file system (sys/statvfs.h), not known yet. */
+ */
 
 #include <pwd.h>
 #include <stddef.h>
@@ -56,25 +56,4 @@ gid_t getgid(void)
 gid_t getegid(void)
 {
     return 0;
-}
-
-/* ---- the file system's size (sys/statvfs.h): not known yet ---- */
-
-#include <errno.h>
-#include <sys/statvfs.h>
-
-int statvfs(const char *path, struct statvfs *out)
-{
-    (void)path;
-    (void)out;
-    errno = ENOSYS;
-    return -1;
-}
-
-int fstatvfs(int fd, struct statvfs *out)
-{
-    (void)fd;
-    (void)out;
-    errno = ENOSYS;
-    return -1;
 }

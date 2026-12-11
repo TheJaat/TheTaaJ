@@ -36,7 +36,7 @@ pub const VERSION_BIG_FILES: u32 = 3;
 /// take a stamped inode for a damaged one.
 pub const VERSION_STAMPS: u32 = 4;
 /// Version 5: a name may be longer than a slot's 28 bytes - up to
-/// LONG_NAME_MAX, in a second slot (see `DirEntry`) - and there may be
+/// OLD_LONG_NAME_MAX, in a second slot (see `DirEntry`) - and there may be
 /// stamps, big files and directories. A volume becomes this before the
 /// first long name is written, and stays it. Older code would take the
 /// second slot for an entry of its own, a file whose inode number is
@@ -96,15 +96,118 @@ pub const VERSION_LINKS: u32 = 9;
 /// none. Older code would not know the block is in use, and give it to
 /// another file.
 pub const VERSION_ATTRIBUTES: u32 = 10;
+/// Version 11 (J112): attributes may be indexed, and a directory asked
+/// a query the indexes answer. The indexes and the map of the names of
+/// the files in them are files in a hidden directory of the root
+/// (INDEX_DIR); a file in an index has a number in the inode table even
+/// with one name. Older code would take that directory for one of the
+/// user's, and change attributes, names and files without keeping the
+/// indexes true.
+pub const VERSION_INDEXES: u32 = 11;
+/// Version 12 (index trees): an index file may be a B+tree of its own
+/// blocks (`btree`), which a change writes a few blocks of, not whole.
+/// Older code would take one for a damaged list. A list still reads,
+/// and is written as a tree the next time it changes.
+pub const VERSION_INDEX_TREES: u32 = 12;
+/// Version 13 (names tree): the names map may be a B+tree too
+/// (`names`), its paths kept a directory at a time, so a rename of a
+/// directory changes two records, not the path of every file under it.
+/// Older code would take it for a damaged list. A list still reads, and
+/// is written as a tree the next time it changes.
+pub const VERSION_NAME_TREES: u32 = 13;
+/// Version 14 (own indexes): an index may hold a file's own name, size
+/// or time (`query::built_in_kind`), and then every regular file is
+/// numbered, and every write, truncation and rename keeps it true.
+/// Older code would keep only attributes' indexes, and leave these
+/// wrong. Raised only when the first such index is made: a volume with
+/// attributes' indexes alone stays 13.
+pub const VERSION_OWN_INDEXES: u32 = 14;
+/// Version 15 (snapshots, J114): a tree may be kept, read only, as a
+/// snapshot - a directory of a hidden directory of the root
+/// (SNAPSHOTS_DIR) that is a root directory itself, sharing every block
+/// it did not change with the live tree. A block is free only when
+/// neither the live tree nor a snapshot reaches it. Older code would
+/// free a block a snapshot still reaches the first time the live tree
+/// stopped reaching it.
+pub const VERSION_SNAPSHOTS: u32 = 15;
+/// Version 16 (copies, J116): every metadata block - a directory's, an
+/// inode, a file's index and attribute blocks, the free map's - has a
+/// copy at `copy_of` its number, written with it. A block that is not
+/// what its pointer's check says is read from its copy instead, and a
+/// check of the volume mends either from the other. Data blocks have
+/// none. Older code would give the copies out as free blocks.
+pub const VERSION_COPIES: u32 = 16;
+/// Version 17 (bigger limits, J118):
+///   - a name may be up to LONG_NAME_MAX (255) bytes: an entry of a
+///     version-8 directory block takes up to five slots, the first's 40
+///     bytes of name and then 60 in each slot after (`DirEntry`). Older
+///     code reads only 24 bytes of a second slot, and takes a third for
+///     an entry of its own;
+///   - the free map may have a second level (`MAP_MAGIC9`), so a volume
+///     may be up to MAX_BLOCKS17, about 10.6 TiB;
+///   - the superblock's second reserved word is a word of features
+///     (`Superblock::features`): copies of the metadata (version 16's)
+///     are one, kept or not - a volume of 17 has them only if it says so.
+///     Older code takes the word for nothing.
+pub const VERSION_LIMITS: u32 = 17;
+/// Version 18 (J117): features of the features word older code does not
+/// know - quotas (`FEATURE_QUOTAS`): a limit per owner, in blocks and
+/// files, with what each owner uses, kept in a hidden file of the root
+/// (QUOTAS_FILE) and brought up to date by every commit. A volume of 17
+/// saying one of them is not valid; code of 17 refuses the volume by
+/// its version first.
+pub const VERSION_QUOTAS: u32 = 18;
+/// Version 19 (inline-1, J115's plan item 3): a small file's bytes kept
+/// in its inode (`FEATURE_INLINE`), as ext4's inline_data. Code of 18
+/// would read such a file as holes; it refuses the volume by its version.
+pub const VERSION_INLINE: u32 = 19;
+/// Version 20 (volid-1): a volume id (`FEATURE_VOLUME_ID`), 16 random
+/// bytes in the superblock after version 8's extension, with a CRC32 of
+/// its own: the volume's for life, whichever disk or partition holds it.
+pub const VERSION_VOLUME_ID: u32 = 20;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_ATTRIBUTES;
+pub const VERSION_NEWEST: u32 = VERSION_VOLUME_ID;
+/// A version-17 feature (`Superblock::features`): every metadata block
+/// has its copy, as on every volume of version 16.
+pub const FEATURE_COPIES: u32 = 1;
+/// A version-18 feature: quotas (J117), kept in QUOTAS_FILE.
+pub const FEATURE_QUOTAS: u32 = 2;
+/// A version-18 feature: compressed clusters (J117) in files that ask
+/// for them (COMPRESS_ATTRIBUTE).
+pub const FEATURE_COMPRESSION: u32 = 4;
+/// The features this code knows: a volume saying any other is refused.
+pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE | FEATURE_VOLUME_ID;
+/// A version-20 feature: the superblock holds a volume id (volid-1).
+pub const FEATURE_VOLUME_ID: u32 = 16;
+/// A version-19 feature: files of at most INLINE_MAX bytes kept in their
+/// inode (inline-1).
+pub const FEATURE_INLINE: u32 = 8;
+
+/// The features a volume of `version` may say.
+pub const fn features_of(version: u32) -> u32 {
+    if version >= VERSION_VOLUME_ID {
+        FEATURES_KNOWN
+    } else if version >= VERSION_INLINE {
+        FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION | FEATURE_INLINE
+    } else if version >= VERSION_QUOTAS {
+        FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION
+    } else if version >= VERSION_LIMITS {
+        FEATURE_COPIES
+    } else {
+        0
+    }
+}
 pub const BLOCK_SIZE: usize = 4096;
 /// The name field of a slot. A name shorter than this has a NUL after
 /// it there and takes one slot; one this long or longer takes two.
 pub const NAME_MAX: usize = 28;
-/// The longest name: the 28 bytes of the first slot and 36 of a second
-/// (protocol::COMPONENT_MAX, the file service's own limit, is the same).
-pub const LONG_NAME_MAX: usize = NAME_MAX + MORE_NAME;
+/// The longest name before version 17: the 28 bytes of the first slot
+/// and 36 of a second (protocol::COMPONENT_MAX, the file service's own
+/// limit, is the same).
+pub const OLD_LONG_NAME_MAX: usize = NAME_MAX + MORE_NAME;
+/// The longest name (version 17): POSIX's NAME_MAX on Linux and the BSDs,
+/// in up to DIR8_NAME_SLOTS version-8 slots.
+pub const LONG_NAME_MAX: usize = 255;
 /// The name bytes a second slot holds: all of it but the type field.
 pub const MORE_NAME: usize = 36;
 /// The most blocks a volume may have: 4 GiB. Until version 6's code it
@@ -309,6 +412,12 @@ pub const DIR8_HEADER: usize = 4 + 4 + POINTER + META_SIZE + 8;
 /// the type.
 pub const DIR8_ENTRY_SIZE: usize = 64;
 pub const NAME8: usize = 40;
+/// The name bytes a version-8 slot after the first holds: all of it but
+/// the type field (version 17; version 8 wrote 24 there, NUL padded -
+/// the same bytes).
+pub const MORE_NAME8: usize = DIR8_ENTRY_SIZE - 4;
+/// The most slots one version-8 entry takes: 40 + 4 * 60 >= 255.
+pub const DIR8_NAME_SLOTS: usize = 1 + (LONG_NAME_MAX - NAME8).div_ceil(MORE_NAME8);
 /// 63 slots fit in one block.
 pub const DIR8_ENTRIES: usize = (BLOCK_SIZE - DIR8_HEADER) / DIR8_ENTRY_SIZE;
 /// A version-8 inode's magic, "JAI8".
@@ -325,6 +434,14 @@ pub const INODE8_ATTRIBUTES_AT: usize = 72;
 pub const INODE8_POINTERS: usize = (BLOCK_SIZE - INODE8_HEADER) / POINTER;
 /// The longest symbolic link: what fits after the header.
 pub const SYMLINK_MAX: usize = BLOCK_SIZE - INODE8_HEADER;
+/// The most bytes a file keeps in its inode (version 19, inline-1): the
+/// room after the header, where a bigger file's pointers go and a
+/// symbolic link's target - 4016 bytes.
+pub const INLINE_MAX: usize = BLOCK_SIZE - INODE8_HEADER;
+/// The depth an inline file's inode says (its high byte): no pointers,
+/// no blocks - its bytes after the header. No other inode has a depth
+/// past 2.
+pub const INLINE_DEPTH: u16 = 0xFF00;
 /// A version-8 index block: nothing but pointers, 341 of them. Its
 /// parent's pointer checks it.
 pub const INDEX8_POINTERS: usize = BLOCK_SIZE / POINTER;
@@ -366,8 +483,43 @@ pub const MAP8_HEADER: usize = 16 + POINTER * MAP8_CHUNKS_MAX;
 pub const INLINE8_BITS: usize = (BLOCK_SIZE - MAP8_HEADER) * 8;
 /// The most blocks a version-8 volume has: what its free map holds,
 /// with the index's own bits - about 32 GiB. (Past that a map needs a
-/// second level of index: not yet.)
+/// second level of index: version 17's, `MAP_MAGIC9`.)
 pub const MAX_BLOCKS8: u32 = (INLINE8_BITS + MAP8_CHUNKS_MAX * MAP_BITS) as u32;
+
+/// The free map's index with a second level (version 17), "JAM9": as
+/// "JAM8", but each of its pointers names a group block - nothing but
+/// pointers, MAP9_GROUP of them, to chunks - instead of a chunk. Only a
+/// map of more than MAP8_CHUNKS_MAX chunks is written so: a smaller one
+/// is "JAM8", whatever the version.
+///
+/// ```text
+///  index:  [ "JAM9" ][ chunks ][ newest ][ 256 pointers to groups ][ bits of blocks 0.. ]
+///  group:  [ 341 pointers to chunks                                                   ]
+/// ```
+pub const MAP_MAGIC9: u32 = 0x394D_414A;
+/// The chunks a group block names.
+pub const MAP9_GROUP: usize = INDEX8_POINTERS;
+/// The most blocks a version-17 volume has: what a map of two levels
+/// holds - about 10.6 TiB, under what a u32 block number reaches.
+pub const MAX_BLOCKS17: u32 = (INLINE8_BITS + MAP8_CHUNKS_MAX * MAP9_GROUP * MAP_BITS) as u32;
+
+/// How many group blocks a version-8 map of `chunks` chunks has: none
+/// for one of MAP8_CHUNKS_MAX or fewer (its index names them), else one
+/// for each MAP9_GROUP.
+pub const fn map9_groups(chunks: usize) -> usize {
+    if chunks <= MAP8_CHUNKS_MAX { 0 } else { chunks.div_ceil(MAP9_GROUP) }
+}
+
+/// The most blocks a volume of `version` may have.
+pub const fn max_blocks(version: u32) -> u32 {
+    if version >= VERSION_LIMITS {
+        MAX_BLOCKS17
+    } else if version >= VERSION_CHECKSUMS {
+        MAX_BLOCKS8
+    } else {
+        MAX_BLOCKS
+    }
+}
 
 /// How many chunks after the index a version-8 map of `total_blocks`
 /// has.
@@ -476,12 +628,21 @@ pub struct Superblock {
     /// (SUPER8_SIZE). 0 below version 8.
     pub root_check: u32,
     pub map_check: u32,
+    /// Version 20 (volid-1): the volume's id, if its features say it has
+    /// one; all zeros if not.
+    pub volume_id: [u8; VOLUME_ID_SIZE],
 }
 
 /// A version-8 superblock's bytes: the old 36, then the root and the
 /// map as pointers, the block count (u64), and the CRC32 of the 68
 /// before it. Still inside one 512-byte sector.
 pub const SUPER8_SIZE: usize = SUPER_SIZE + 2 * POINTER + 8 + 4;
+/// Where a version-20 superblock keeps its volume id (FEATURE_VOLUME_ID):
+/// right after version 8's extension, at byte 72, 16 bytes; then a CRC32
+/// of the 88 bytes before it, at 88. 92 bytes in all, inside one sector.
+pub const VOLUME_ID_AT: usize = SUPER8_SIZE;
+pub const VOLUME_ID_SIZE: usize = 16;
+pub const SUPER20_SIZE: usize = VOLUME_ID_AT + VOLUME_ID_SIZE + 4;
 
 impl Superblock {
     /// A new superblock, already sealed with its checksum.
@@ -497,6 +658,7 @@ impl Superblock {
             root_check: 0,
             map_check: 0,
             checksum: 0,
+            volume_id: [0; VOLUME_ID_SIZE],
         }
         .sealed()
     }
@@ -532,7 +694,16 @@ impl Superblock {
             checksum: get_u32(bytes, CHECKSUM_AT),
             root_check,
             map_check,
+            volume_id: match bytes.get(VOLUME_ID_AT..VOLUME_ID_AT + VOLUME_ID_SIZE) {
+                Some(id) if version >= VERSION_VOLUME_ID && get_u32(bytes, 28) & FEATURE_VOLUME_ID != 0 => id.try_into().expect("16 bytes"),
+                _ => [0; VOLUME_ID_SIZE],
+            },
         }
+    }
+
+    /// The volume's id (version 20), if it has one.
+    pub fn volume_id(&self) -> Option<[u8; VOLUME_ID_SIZE]> {
+        (self.features() & FEATURE_VOLUME_ID != 0).then_some(self.volume_id)
     }
 
     /// Version 8's 36 bytes more (see SUPER8_SIZE).
@@ -561,7 +732,10 @@ impl Superblock {
     /// ones (`is_valid`), and version 8's extension.
     pub fn block_is_valid(block: &[u8]) -> bool {
         let sb = Superblock::parse(block);
-        sb.is_valid() && (sb.version < VERSION_CHECKSUMS || Self::extension_holds(block))
+        sb.is_valid()
+            && (sb.version < VERSION_CHECKSUMS || Self::extension_holds(block))
+            && (sb.volume_id().is_none()
+                || (block.len() >= SUPER20_SIZE && get_u32(block, VOLUME_ID_AT + VOLUME_ID_SIZE) == block_check(&block[..VOLUME_ID_AT + VOLUME_ID_SIZE])))
     }
 
     /// Encodes the superblock exactly as it goes on disk.
@@ -584,6 +758,13 @@ impl Superblock {
         let mut block = empty_block();
         if self.version >= VERSION_CHECKSUMS {
             block[..SUPER8_SIZE].copy_from_slice(&self.extension());
+            // The volume id (version 20), checked on its own: a slot whose
+            // id is not what was written is not trusted.
+            if let Some(id) = self.volume_id() {
+                block[VOLUME_ID_AT..VOLUME_ID_AT + VOLUME_ID_SIZE].copy_from_slice(&id);
+                let check = block_check(&block[..VOLUME_ID_AT + VOLUME_ID_SIZE]);
+                put_u32(&mut block, VOLUME_ID_AT + VOLUME_ID_SIZE, check);
+            }
         } else {
             block[..SUPER_SIZE].copy_from_slice(&self.to_bytes());
         }
@@ -620,13 +801,26 @@ impl Superblock {
         }
     }
 
+    /// The features word (version 17): the second reserved word, which
+    /// older versions do not read. 0 below 17.
+    pub fn features(&self) -> u32 {
+        if self.version >= VERSION_LIMITS { self.reserved[1] } else { 0 }
+    }
+
+    /// Whether every metadata block has its copy: on every volume of
+    /// version 16, and on one of 17 or later that says so.
+    pub fn copies(&self) -> bool {
+        self.version == VERSION_COPIES || self.features() & FEATURE_COPIES != 0
+    }
+
     /// The same checks `TfsMount` applies before trusting a slot.
     pub fn is_valid(&self) -> bool {
         self.magic == MAGIC
             && (VERSION..=VERSION_NEWEST).contains(&self.version)
             && self.block_size == BLOCK_SIZE as u32
             && self.total_blocks != 0
-            && self.total_blocks <= if self.version >= VERSION_CHECKSUMS { MAX_BLOCKS8 } else { MAX_BLOCKS }
+            && self.total_blocks <= max_blocks(self.version)
+            && self.features() & !features_of(self.version) == 0
             && self.checksum == self.compute_checksum()
     }
 }
@@ -746,6 +940,17 @@ const _: () = assert!(HASH_HEADER + 4 * HASH_BUCKETS_MAX <= BLOCK_SIZE);
 ///  slot:   [ name 0..28            ][ inode ][ size ][ type 1|2 ]
 ///  second: [ name 28..64                              ][ type 3  ]
 /// ```
+///
+/// A version-8 slot is 64 bytes: 40 of name, then the inode's pointer,
+/// the size, the type. A name of 40 bytes or more goes on in the slots
+/// after it, each 60 bytes of name and TYPE_MORE: one of them up to 64
+/// bytes (version 8, which wrote 24 there), up to four of them, 255
+/// bytes, from version 17.
+///
+/// ```text
+///  slot8:  [ name 0..40      ][ inode, check ][ size ][ type ]
+///  more:   [ name 40..100                         ][ type 3 ]   (up to four)
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirEntry {
     /// NUL-padded. Not a `String`: on disk it is just bytes, and
@@ -785,8 +990,8 @@ impl DirEntry {
         DirEntry { check, ..self }
     }
 
-    /// A version-8 slot's entry (see DIR8_ENTRY_SIZE); a second slot's
-    /// bytes are added by `DirBlock`.
+    /// A version-8 slot's entry (see DIR8_ENTRY_SIZE); the bytes of the
+    /// slots after it are added by `DirBlock`.
     pub fn parse8(bytes: &[u8]) -> DirEntry {
         let mut name = [0u8; LONG_NAME_MAX];
         name[..NAME8].copy_from_slice(&bytes[..NAME8]);
@@ -801,17 +1006,25 @@ impl DirEntry {
         put_pointer(bytes, NAME8, self.inode, self.check);
         put_u64(bytes, NAME8 + POINTER, self.size);
         put_u32(bytes, DIR8_ENTRY_SIZE - 4, self.kind);
-        if self.slots8() == 2 {
-            let more = &mut bytes[DIR8_ENTRY_SIZE..2 * DIR8_ENTRY_SIZE];
-            more[..LONG_NAME_MAX - NAME8].copy_from_slice(&self.name[NAME8..]);
+        for slot in 1..self.slots8() {
+            let more = &mut bytes[slot * DIR8_ENTRY_SIZE..(slot + 1) * DIR8_ENTRY_SIZE];
+            let from = NAME8 + (slot - 1) * MORE_NAME8;
+            let to = (from + MORE_NAME8).min(LONG_NAME_MAX);
+            more[..MORE_NAME8].fill(0);
+            more[..to - from].copy_from_slice(&self.name[from..to]);
             put_u32(more, DIR8_ENTRY_SIZE - 4, TYPE_MORE);
         }
     }
 
-    /// How many version-8 slots it takes: 2 for a name of 40 bytes or
-    /// more.
+    /// How many version-8 slots it takes: 1 for a name shorter than 40
+    /// bytes (a NUL after it in the slot); else 1 and a slot for each 60
+    /// bytes after the 40 - at least one, which for a name of 40 holds
+    /// only its end.
     pub fn slots8(&self) -> usize {
-        if self.name_bytes().len() >= NAME8 { 2 } else { 1 }
+        match self.name_bytes().len() {
+            short if short < NAME8 => 1,
+            long => 1 + (long - NAME8).div_ceil(MORE_NAME8).max(1),
+        }
     }
 
     /// One slot's entry; a second slot's bytes are added by `DirBlock`.
@@ -835,7 +1048,7 @@ impl DirEntry {
         put_u32(bytes, 36, self.kind);
         if self.slots() == 2 {
             let more = &mut bytes[DIR_ENTRY_SIZE..2 * DIR_ENTRY_SIZE];
-            more[..MORE_NAME].copy_from_slice(&self.name[NAME_MAX..]);
+            more[..MORE_NAME].copy_from_slice(&self.name[NAME_MAX..OLD_LONG_NAME_MAX]);
             put_u32(more, MORE_NAME, TYPE_MORE);
         }
     }
@@ -936,7 +1149,7 @@ impl DirBlock {
             }
             let mut entry = DirEntry::parse(slot(i));
             if is_more(i + 1) {
-                entry.name[NAME_MAX..].copy_from_slice(&slot(i + 1)[..MORE_NAME]);
+                entry.name[NAME_MAX..OLD_LONG_NAME_MAX].copy_from_slice(&slot(i + 1)[..MORE_NAME]);
                 i += 1;
             }
             entries.push(entry);
@@ -967,8 +1180,14 @@ impl DirBlock {
                 continue;
             }
             let mut entry = DirEntry::parse8(slot(i));
-            if is_more(i + 1) {
-                entry.name[NAME8..].copy_from_slice(&slot(i + 1)[..LONG_NAME_MAX - NAME8]);
+            // The slots after it that go on with its name: each 60 bytes
+            // of it (a version-8 one 24, NUL padded), up to 255 bytes.
+            let mut more = 0;
+            while more + 1 < DIR8_NAME_SLOTS && is_more(i + 1) {
+                let from = NAME8 + more * MORE_NAME8;
+                let to = (from + MORE_NAME8).min(LONG_NAME_MAX);
+                entry.name[from..to].copy_from_slice(&slot(i + 1)[..to - from]);
+                more += 1;
                 i += 1;
             }
             entries.push(entry);
@@ -1098,9 +1317,23 @@ pub struct Inode {
     /// Version 10: the file's attribute block and its check; (0, 0)
     /// when it has no attributes.
     pub attributes: (u32, u32),
+    /// A file's bytes, kept in the inode (version 19, inline-1): at most
+    /// INLINE_MAX of them, and no blocks. None: its bytes are in blocks.
+    pub inline: Option<Vec<u8>>,
 }
 
 impl Inode {
+    /// What the file is charged against its owner's quota (version 18,
+    /// J117): its owner, and blocks - its inode, its attribute block, and
+    /// its length in blocks (a hole counted as a block; index blocks, 1
+    /// in 341, not) - and one file. A symbolic link: its inode alone.
+    ///
+    /// An inline file (version 19) uses no data block: its inode alone.
+    pub fn charge(&self) -> (u32, u64) {
+        let data = if self.kind == TYPE_SYMLINK || self.inline.is_some() { 0 } else { self.size.div_ceil(BLOCK_SIZE as u64) };
+        (self.meta.owner, 1 + u64::from(self.attributes.0 != 0) + data)
+    }
+
     /// An unstamped inode, as before version 4.
     pub fn new(size: u64, kind: u32, blocks: Vec<u32>) -> Inode {
         Inode {
@@ -1117,6 +1350,7 @@ impl Inode {
             links: 1,
             target: Vec::new(),
             attributes: (0, 0),
+            inline: None,
         }
     }
 
@@ -1143,6 +1377,7 @@ impl Inode {
             links: 1,
             target: Vec::new(),
             attributes: (0, 0),
+            inline: None,
         }
     }
 
@@ -1246,6 +1481,13 @@ impl Inode {
             inode.target = block[INODE8_HEADER..INODE8_HEADER + length].to_vec();
             return inode;
         }
+        // An inline file (version 19): its bytes, as many as the room
+        // holds - a size past it is damage `check` finds.
+        if depth == INLINE_DEPTH {
+            let length = (size as usize).min(INLINE_MAX);
+            inode.inline = Some(block[INODE8_HEADER..INODE8_HEADER + length].to_vec());
+            return inode;
+        }
         // Damage - a count its pointers cannot reach, a depth past 2 -
         // reads as many pointers as fit, and the volume finds the rest
         // missing.
@@ -1273,6 +1515,12 @@ impl Inode {
         if self.kind == TYPE_SYMLINK {
             assert!(self.target.len() <= SYMLINK_MAX, "a symbolic link's target too long");
             block[INODE8_HEADER..INODE8_HEADER + self.target.len()].copy_from_slice(&self.target);
+            return block;
+        }
+        if let Some(data) = &self.inline {
+            assert!(data.len() <= INLINE_MAX && self.blocks.is_empty() && self.block_count == 0, "an inline file overfilled");
+            put_u32(&mut block, 68, u32::from(INLINE_DEPTH) << 16 | u32::from(self.links));
+            block[INODE8_HEADER..INODE8_HEADER + data.len()].copy_from_slice(data);
             return block;
         }
         assert!(self.blocks.len() <= INODE8_POINTERS && self.checks.len() == self.blocks.len(), "inode overfilled");
@@ -1381,6 +1629,31 @@ pub mod attribute_type {
     /// Bytes, nothing said about them. What `setxattr` writes.
     pub const RAW: u32 = u32::from_be_bytes(*b"RAWT");
 
+    /// The names programs give the types (`attr set -t`, `index make
+    /// -t`), and the types they are.
+    pub const NAMES: [(&str, u32); 7] = [
+        ("string", STRING),
+        ("int32", INT32),
+        ("int64", INT64),
+        ("double", DOUBLE),
+        ("bool", BOOL),
+        ("time", TIME),
+        ("raw", RAW),
+    ];
+
+    /// The type a name says: None if it says none.
+    pub fn named(name: &str) -> Option<u32> {
+        NAMES.iter().find(|(n, _)| *n == name).map(|(_, kind)| *kind)
+    }
+
+    /// A type's name: ours, or its four letters if it is another's.
+    pub fn name_of(kind: u32) -> alloc::string::String {
+        match NAMES.iter().find(|(_, k)| *k == kind) {
+            Some((name, _)) => alloc::string::String::from(*name),
+            None => kind.to_be_bytes().iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '?' }).collect(),
+        }
+    }
+
     /// The value's length a type wants: None for any.
     pub fn length(kind: u32) -> Option<usize> {
         match kind {
@@ -1477,6 +1750,479 @@ pub fn parse_attributes(block: &Block) -> Result<Vec<Attribute>, String> {
         at += value_length;
     }
     Ok(list)
+}
+
+// ---- indexes (version 11, J112) --------------------------------------
+//
+// An index lists, for one attribute name, every file that has an
+// attribute of that name and of the index's type, ordered by value: a
+// query reads the part of it its values fall in, and never walks the
+// tree. A file in an index is known by a number that does not change
+// when it is renamed or moved - its number in the inode table (J109),
+// which it is given, with one name, when it is first indexed. The
+// names map says the paths each number has.
+//
+// Both are files in a hidden directory of the root, INDEX_DIR: the
+// names map is NAMES_FILE, and each index a file named by a number in
+// hex. They are rewritten whole by the commit that changes them, as
+// any file is.
+
+/// The hidden directory in the root that holds the indexes (version
+/// 11): DEL first, as the inode table's name, so no path names it.
+pub const INDEX_DIR: &str = "\x7findexes";
+/// The names map's name in INDEX_DIR.
+pub const NAMES_FILE: &str = "names";
+/// Where the copy of metadata block `number` is, on a volume of version
+/// 16 of `total` blocks: half the data area further on, wrapping - far
+/// from it, so one damaged stretch of the disk does not take both. Never
+/// `number` itself (a volume has at least two data blocks).
+pub fn copy_of(total: u32, number: u32) -> u32 {
+    let span = total.saturating_sub(FIRST_DATA).max(2);
+    FIRST_DATA + (number.saturating_sub(FIRST_DATA) % span + span / 2) % span
+}
+
+/// The hidden directory in the root that holds the snapshots (version
+/// 15), each under its own name: the root directory of the tree it
+/// keeps, as the live root was when it was taken, less this directory
+/// itself - so a snapshot holds no snapshots, and deleting one frees
+/// what only it reached.
+pub const SNAPSHOTS_DIR: &str = "\x7fsnapshots";
+
+/// Whether `name`, in the root, is one of the volume's own hidden
+/// directories - the inode table, the indexes, the snapshots - not a
+/// user's.
+pub fn hidden_in_root(name: &str) -> bool {
+    name == TABLE_NAME || name == INDEX_DIR || name == SNAPSHOTS_DIR || name == QUOTAS_FILE
+}
+
+/// The quotas' file in the root (version 18, J117): DEL first, as the
+/// other hidden names.
+pub const QUOTAS_FILE: &str = "\x7fquotas";
+/// Its start, "JQT1": then the count of owners (u32), then for each, in
+/// order of owner, QUOTA_RECORD bytes - the owner (u32), a spare word,
+/// the limits in blocks and in files (u64 each, 0 for none), and what the
+/// owner uses, in blocks and in files (u64 each).
+pub const MAGIC_QUOTAS: u32 = u32::from_be_bytes(*b"JQT1");
+pub const QUOTA_RECORD: usize = 40;
+
+// ---- compression (version 18, J117) ---------------------------------
+
+/// A file with an attribute of this name (any type, any value) has its
+/// data compressed as it is written: each cluster of CLUSTER_BLOCKS
+/// blocks that LZ4 makes at least a block smaller.
+pub const COMPRESS_ATTRIBUTE: &str = "taaj:compress";
+/// The blocks of a file compressed together: 32 KiB.
+pub const CLUSTER_BLOCKS: usize = 8;
+/// A compressed cluster of `n` slots kept in `m` blocks (m < n): its
+/// first `m` pointers name the blocks of its stream, the others are
+/// markers - no block, and a check of COMPRESSED_MARK | m, which no
+/// hole (0, 0) is. Older code would read a marker as a hole; the
+/// feature bit keeps it from the volume.
+pub const COMPRESSED_MARK: u32 = 0xC1D5_0000;
+/// The start of a compressed cluster's stream, "JLZ1"; then the bytes of
+/// LZ4 that follow (u32) and the bytes they make (u32).
+pub const MAGIC_COMPRESSED: u32 = u32::from_be_bytes(*b"JLZ1");
+pub const COMPRESSED_HEADER: usize = 12;
+
+/// The marker for a cluster kept in `m` blocks.
+pub const fn marker(m: usize) -> (u32, u32) {
+    (0, COMPRESSED_MARK | m as u32)
+}
+
+/// How many blocks a cluster's stream takes, if `pointer` is a marker.
+pub fn marker_of(pointer: (u32, u32)) -> Option<usize> {
+    let m = (pointer.1 & 0xFFFF) as usize;
+    (pointer.0 == 0 && pointer.1 & 0xFFFF_0000 == COMPRESSED_MARK && (1..CLUSTER_BLOCKS).contains(&m)).then_some(m)
+}
+
+/// A cluster's `data` (`slots` blocks of it) as the blocks of a
+/// compressed stream - its zeros at the end left out, the header first -
+/// if that takes fewer blocks than `slots`; else None.
+pub fn cluster_packed(data: &[u8], slots: usize) -> Option<Vec<u8>> {
+    let size = data.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
+    let packed = crate::lz4::compress(&data[..size]);
+    let blocks = (COMPRESSED_HEADER + packed.len()).div_ceil(BLOCK_SIZE);
+    if blocks >= slots {
+        return None;
+    }
+    let mut raw = alloc::vec![0u8; blocks * BLOCK_SIZE];
+    put_u32(&mut raw, 0, MAGIC_COMPRESSED);
+    put_u32(&mut raw, 4, packed.len() as u32);
+    put_u32(&mut raw, 8, size as u32);
+    raw[COMPRESSED_HEADER..COMPRESSED_HEADER + packed.len()].copy_from_slice(&packed);
+    Some(raw)
+}
+
+/// What a compressed stream - `raw`, its blocks - makes, for a cluster of
+/// `slots` blocks; or why it is not one.
+pub fn cluster_stream(raw: &[u8], slots: usize) -> Result<Vec<u8>, String> {
+    if raw.len() < COMPRESSED_HEADER || get_u32(raw, 0) != MAGIC_COMPRESSED {
+        return Err(String::from("a compressed cluster's first block is not its start"));
+    }
+    let (packed, size) = (get_u32(raw, 4) as usize, get_u32(raw, 8) as usize);
+    if size > slots * BLOCK_SIZE || packed > raw.len() - COMPRESSED_HEADER || (COMPRESSED_HEADER + packed).div_ceil(BLOCK_SIZE) != raw.len() / BLOCK_SIZE {
+        return Err(alloc::format!("a compressed cluster says {packed} bytes making {size}, in {} blocks of {slots}", raw.len() / BLOCK_SIZE));
+    }
+    crate::lz4::decompress(&raw[COMPRESSED_HEADER..COMPRESSED_HEADER + packed], size).ok_or_else(|| String::from("a compressed cluster's stream is not LZ4"))
+}
+
+/// One owner's quota: its limits (0: none) and what it uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Quota {
+    pub block_limit: u64,
+    pub file_limit: u64,
+    pub blocks: u64,
+    pub files: u64,
+}
+
+impl Quota {
+    /// Whether it uses more than a limit allows.
+    pub fn over(&self) -> bool {
+        (self.block_limit != 0 && self.blocks > self.block_limit) || (self.file_limit != 0 && self.files > self.file_limit)
+    }
+}
+
+/// The quotas' file's bytes.
+pub fn quotas_to_bytes(quotas: &alloc::collections::BTreeMap<u32, Quota>) -> Vec<u8> {
+    let mut bytes = alloc::vec![0u8; 8 + QUOTA_RECORD * quotas.len()];
+    put_u32(&mut bytes, 0, MAGIC_QUOTAS);
+    put_u32(&mut bytes, 4, quotas.len() as u32);
+    for (i, (&owner, quota)) in quotas.iter().enumerate() {
+        let at = 8 + QUOTA_RECORD * i;
+        put_u32(&mut bytes, at, owner);
+        put_u64(&mut bytes, at + 8, quota.block_limit);
+        put_u64(&mut bytes, at + 16, quota.file_limit);
+        put_u64(&mut bytes, at + 24, quota.blocks);
+        put_u64(&mut bytes, at + 32, quota.files);
+    }
+    bytes
+}
+
+/// The quotas a file of `bytes` holds; None if it is not one - the
+/// wrong start or length, owners out of order.
+pub fn quotas_from_bytes(bytes: &[u8]) -> Option<alloc::collections::BTreeMap<u32, Quota>> {
+    if bytes.len() < 8 || get_u32(bytes, 0) != MAGIC_QUOTAS {
+        return None;
+    }
+    let count = get_u32(bytes, 4) as usize;
+    if bytes.len() != 8 + QUOTA_RECORD * count {
+        return None;
+    }
+    let mut quotas = alloc::collections::BTreeMap::new();
+    let mut last = None;
+    for i in 0..count {
+        let at = 8 + QUOTA_RECORD * i;
+        let owner = get_u32(bytes, at);
+        if last.is_some_and(|last| owner <= last) {
+            return None;
+        }
+        last = Some(owner);
+        let quota = Quota {
+            block_limit: get_u64(bytes, at + 8),
+            file_limit: get_u64(bytes, at + 16),
+            blocks: get_u64(bytes, at + 24),
+            files: get_u64(bytes, at + 32),
+        };
+        quotas.insert(owner, quota);
+    }
+    Some(quotas)
+}
+/// The start of an index file, "JIX1".
+pub const MAGIC_INDEX: u32 = u32::from_be_bytes(*b"JIX1");
+/// The start of the names map, "JNM1".
+pub const MAGIC_NAMES: u32 = u32::from_be_bytes(*b"JNM1");
+/// The most bytes of a text value an index keeps: a longer one is
+/// indexed by its first INDEX_KEY_MAX bytes (and a query checks the
+/// whole value of each file the index gives it).
+pub const INDEX_KEY_MAX: usize = 255;
+
+/// An index file's name in INDEX_DIR.
+pub fn index_file_name(number: u32) -> String {
+    alloc::format!("{number:x}")
+}
+
+/// Whether attributes of `kind` can be indexed: every type but RAW,
+/// whose bytes have no order.
+pub fn indexable(kind: u32) -> bool {
+    use attribute_type::*;
+    matches!(kind, STRING | INT32 | INT64 | DOUBLE | BOOL | TIME)
+}
+
+/// A value of `kind` as an index orders it: bytes that compare as the
+/// values do. A number's sign bit is flipped and it is written big
+/// end first; a double's bits are turned so that negative ones come
+/// first, in order; text is its bytes, at most INDEX_KEY_MAX of them.
+/// None for a type that is not indexed, or a value of the wrong size.
+pub fn index_key(kind: u32, value: &[u8]) -> Option<Vec<u8>> {
+    use attribute_type::*;
+    if !indexable(kind) || !valid_attribute_value(kind, value.len()) {
+        return None;
+    }
+    Some(match kind {
+        INT32 => (i32::from_le_bytes(value.try_into().ok()?) as u32 ^ 0x8000_0000).to_be_bytes().to_vec(),
+        INT64 | TIME => (i64::from_le_bytes(value.try_into().ok()?) as u64 ^ (1 << 63)).to_be_bytes().to_vec(),
+        DOUBLE => double_key(f64::from_le_bytes(value.try_into().ok()?)).to_vec(),
+        BOOL => alloc::vec![value[0]],
+        _ => value[..value.len().min(INDEX_KEY_MAX)].to_vec(),
+    })
+}
+
+/// A double's key: its bits, the sign flipped for a positive one and
+/// every bit for a negative one, so that the bytes order as the values.
+pub fn double_key(value: f64) -> [u8; 8] {
+    let bits = value.to_bits();
+    let turned = if bits >> 63 == 1 { !bits } else { bits | (1 << 63) };
+    turned.to_be_bytes()
+}
+
+/// One index: the attribute it is of, the type, and a record - key and
+/// file number - for each file that has it, ordered by key, then number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Index {
+    pub name: String,
+    pub kind: u32,
+    pub records: Vec<(Vec<u8>, u32)>,
+}
+
+impl Index {
+    pub fn new(name: &str, kind: u32) -> Index {
+        Index { name: String::from(name), kind, records: Vec::new() }
+    }
+
+    /// Puts the record (key, number) in its place; false if it was
+    /// there.
+    pub fn insert(&mut self, key: Vec<u8>, number: u32) -> bool {
+        let record = (key, number);
+        match self.records.binary_search(&record) {
+            Ok(_) => false,
+            Err(at) => {
+                self.records.insert(at, record);
+                true
+            }
+        }
+    }
+
+    /// Takes the record (key, number) out; whether it was there.
+    pub fn remove(&mut self, key: &[u8], number: u32) -> bool {
+        match self.records.binary_search_by(|(k, n)| (k.as_slice(), *n).cmp(&(key, number))) {
+            Ok(at) => {
+                self.records.remove(at);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Takes every record of file `number` out; whether there was one.
+    pub fn remove_number(&mut self, number: u32) -> bool {
+        let before = self.records.len();
+        self.records.retain(|(_, n)| *n != number);
+        self.records.len() != before
+    }
+
+    /// The numbers of the records whose keys are from `from` to `to`,
+    /// both included (None: no bound).
+    pub fn range<'a>(&'a self, from: Option<&[u8]>, to: Option<&'a [u8]>) -> impl Iterator<Item = u32> + 'a {
+        let start = match from {
+            Some(from) => self.records.partition_point(|(k, _)| k.as_slice() < from),
+            None => 0,
+        };
+        self.records[start..].iter().take_while(move |(k, _)| to.is_none_or(|to| k.as_slice() <= to)).map(|(_, n)| *n)
+    }
+
+    /// The file's bytes: magic, type, name length (u16) and name,
+    /// record count (u32), then each record - key length (u16), key,
+    /// number (u32). Little-endian, as the rest of the volume.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(14 + self.name.len() + self.records.len() * 16);
+        out.extend_from_slice(&MAGIC_INDEX.to_le_bytes());
+        out.extend_from_slice(&self.kind.to_le_bytes());
+        out.extend_from_slice(&(self.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(self.name.as_bytes());
+        out.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
+        for (key, number) in &self.records {
+            out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+            out.extend_from_slice(key);
+            out.extend_from_slice(&number.to_le_bytes());
+        }
+        out
+    }
+
+    /// An index file read back: refused if it is not one, if a key is
+    /// not one its type can have, or if its records are out of order.
+    pub fn parse(bytes: &[u8]) -> Result<Index, String> {
+        let (mut index, mut at) = Index::header(bytes)?;
+        let kind = index.kind;
+        let count = at.u32()? as usize;
+        let mut records: Vec<(Vec<u8>, u32)> = Vec::with_capacity(count.min(bytes.len() / 6));
+        for _ in 0..count {
+            let length = at.u16()? as usize;
+            let key = at.take(length)?.to_vec();
+            let number = at.u32()?;
+            // A number's key is as long as its value; text's, at most
+            // INDEX_KEY_MAX.
+            let fits = attribute_type::length(kind).map_or(length <= INDEX_KEY_MAX, |wanted| length == wanted);
+            if !fits || number == 0 {
+                return Err(alloc::format!("a record of {length} bytes, file {number}, which an index of its type cannot hold"));
+            }
+            if records.last().is_some_and(|last| *last >= (key.clone(), number)) {
+                return Err("its records are out of order".into());
+            }
+            records.push((key, number));
+        }
+        if at.at != bytes.len() {
+            return Err(alloc::format!("{} bytes after its last record", bytes.len() - at.at));
+        }
+        index.records = records;
+        Ok(index)
+    }
+
+    /// Only which attribute an index file is of, and its type: its
+    /// records not read (repair, which makes them again).
+    pub fn parse_header(bytes: &[u8]) -> Result<Index, String> {
+        Index::header(bytes).map(|(index, _)| index)
+    }
+
+    fn header(bytes: &[u8]) -> Result<(Index, Reader<'_>), String> {
+        let mut at = Reader { bytes, at: 0 };
+        if at.u32()? != MAGIC_INDEX {
+            return Err("not an index".into());
+        }
+        let kind = at.u32()?;
+        if !indexable(kind) {
+            return Err(alloc::format!("an index of type {kind:#x}, which is not indexed"));
+        }
+        let length = at.u16()? as usize;
+        let name = core::str::from_utf8(at.take(length)?).map_err(|_| String::from("its attribute's name is not UTF-8"))?;
+        if !valid_attribute_name(name) {
+            return Err("its attribute's name is not one".into());
+        }
+        Ok((Index::new(name, kind), at))
+    }
+}
+
+/// The names map: for each indexed or linked file, by number, its
+/// paths from the root ("a/b", no '/' first), ordered by number, then
+/// path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Names {
+    pub entries: Vec<(u32, String)>,
+}
+
+impl Names {
+    /// Adds a name; false if it was there.
+    pub fn insert(&mut self, number: u32, path: &str) -> bool {
+        let entry = (number, String::from(path));
+        match self.entries.binary_search(&entry) {
+            Ok(_) => false,
+            Err(at) => {
+                self.entries.insert(at, entry);
+                true
+            }
+        }
+    }
+
+    /// Takes a name out; whether it was there.
+    pub fn remove(&mut self, number: u32, path: &str) -> bool {
+        match self.entries.binary_search_by(|(n, p)| (*n, p.as_str()).cmp(&(number, path))) {
+            Ok(at) => {
+                self.entries.remove(at);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The paths of file `number`.
+    pub fn paths(&self, number: u32) -> impl Iterator<Item = &str> + '_ {
+        let start = self.entries.partition_point(|(n, _)| *n < number);
+        self.entries[start..].iter().take_while(move |(n, _)| *n == number).map(|(_, p)| p.as_str())
+    }
+
+    /// A rename: the path `from`, and every path under it if it is a
+    /// directory's, is `to` instead. Whether any was.
+    pub fn moved(&mut self, from: &str, to: &str) -> bool {
+        let under = alloc::format!("{from}/");
+        let mut changed = false;
+        for (_, path) in self.entries.iter_mut() {
+            if path == from {
+                *path = String::from(to);
+                changed = true;
+            } else if let Some(rest) = path.strip_prefix(&under) {
+                *path = alloc::format!("{to}/{rest}");
+                changed = true;
+            }
+        }
+        if changed {
+            self.entries.sort();
+        }
+        changed
+    }
+
+    /// The bytes of the file: magic, count (u32), then each name -
+    /// number (u32), path length (u16), path.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.entries.len() * 24);
+        out.extend_from_slice(&MAGIC_NAMES.to_le_bytes());
+        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for (number, path) in &self.entries {
+            out.extend_from_slice(&number.to_le_bytes());
+            out.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
+        }
+        out
+    }
+
+    /// The names map read back: refused if it is not one or its names
+    /// are out of order.
+    pub fn parse(bytes: &[u8]) -> Result<Names, String> {
+        let mut at = Reader { bytes, at: 0 };
+        if at.u32()? != MAGIC_NAMES {
+            return Err("not a names map".into());
+        }
+        let count = at.u32()? as usize;
+        let mut entries: Vec<(u32, String)> = Vec::with_capacity(count.min(bytes.len() / 6));
+        for _ in 0..count {
+            let number = at.u32()?;
+            let length = at.u16()? as usize;
+            let path = core::str::from_utf8(at.take(length)?).map_err(|_| String::from("a path that is not UTF-8"))?;
+            if number == 0 || path.is_empty() || path.starts_with('/') {
+                return Err(alloc::format!("a name {path:?} for file {number}, which cannot be"));
+            }
+            let entry = (number, String::from(path));
+            if entries.last().is_some_and(|last| *last >= entry) {
+                return Err("its names are out of order".into());
+            }
+            entries.push(entry);
+        }
+        if at.at != bytes.len() {
+            return Err(alloc::format!("{} bytes after its last name", bytes.len() - at.at));
+        }
+        Ok(Names { entries })
+    }
+}
+
+/// Bytes read in order, each read refused past the end.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, length: usize) -> Result<&'a [u8], String> {
+        let end = self.at.checked_add(length).filter(|&end| end <= self.bytes.len()).ok_or_else(|| String::from("it ends early"))?;
+        let taken = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(taken)
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+    }
 }
 
 // ---- tests ----------------------------------------------------------
@@ -1661,7 +2407,7 @@ mod tests {
     #[test]
     fn a_long_name_takes_a_second_slot() {
         let long = "a-name-longer-than-twenty-seven-bytes-up-to-sixty-four.c";
-        let full = "x".repeat(LONG_NAME_MAX);
+        let full = "x".repeat(OLD_LONG_NAME_MAX);
         let entries = vec![
             DirEntry::new("short", 5, 1, TYPE_FILE),
             DirEntry::new(long, 6, 2, TYPE_FILE),
@@ -1681,6 +2427,51 @@ mod tests {
         assert_eq!(back.entries[1].name_lossy(), long);
         assert!(back.entries[3].is_named(&full));
         assert!(!back.entries[3].is_named(&full[..NAME_MAX]), "the first slot alone is not the name");
+    }
+
+    #[test]
+    fn names_of_up_to_255_bytes_take_up_to_five_version_8_slots() {
+        let lengths = [39, 40, 64, 100, 101, 160, 161, 220, 221, LONG_NAME_MAX];
+        let entries: Vec<DirEntry> = lengths.iter().enumerate().map(|(i, &n)| DirEntry::new(&"abcdefghij".repeat(26)[..n], i as u32 + 5, n as u64, TYPE_FILE)).collect();
+        assert_eq!(entries.iter().map(DirEntry::slots8).collect::<Vec<_>>(), [1, 2, 2, 2, 3, 3, 4, 4, 5, 5]);
+        assert_eq!(DIR8_NAME_SLOTS, 5);
+        let dir = DirBlock::new8(entries.clone(), 0, 0, None);
+        assert_eq!(dir.count, 31);
+        let back = DirBlock::parse(&dir.to_block());
+        assert_eq!(back.entries, entries);
+        assert_eq!(back.entries[9].name_bytes().len(), LONG_NAME_MAX);
+        // Twelve names of 255 bytes fill a block of 63 slots.
+        assert_eq!(DIR8_ENTRIES / DIR8_NAME_SLOTS, 12);
+    }
+
+    #[test]
+    fn a_name_of_up_to_64_bytes_is_written_as_version_8_wrote_it() {
+        // Version 8 put 24 bytes of name in the second slot, NUL padded:
+        // the same bytes, so a volume below 17 reads what this writes.
+        let name = "x".repeat(OLD_LONG_NAME_MAX);
+        let block = DirBlock::new8(vec![DirEntry::new(&name, 9, 1, TYPE_FILE)], 0, 0, None).to_block();
+        let second = &block[DIR8_HEADER + DIR8_ENTRY_SIZE..DIR8_HEADER + 2 * DIR8_ENTRY_SIZE];
+        assert_eq!(&second[..OLD_LONG_NAME_MAX - NAME8], &name.as_bytes()[NAME8..]);
+        assert!(second[OLD_LONG_NAME_MAX - NAME8..MORE_NAME8].iter().all(|&b| b == 0));
+        assert_eq!(get_u32(second, MORE_NAME8), TYPE_MORE);
+    }
+
+    #[test]
+    fn the_features_word_is_read_from_version_17_on() {
+        let mut sb = Superblock::new(4096, 1, 2);
+        sb.reserved[1] = FEATURE_COPIES;
+        for (version, copies) in [(15, false), (16, true), (17, true)] {
+            assert_eq!(Superblock { version, ..sb }.copies(), copies, "version {version}");
+        }
+        assert!(!Superblock { version: 17, reserved: [0, 0], ..sb }.copies());
+        // A feature not known: refused, from 17 on only.
+        let unknown = Superblock { version: 17, reserved: [0, 4], ..sb }.sealed();
+        assert!(!unknown.is_valid());
+        assert!(Superblock { version: 16, ..unknown }.sealed().is_valid());
+        assert_eq!(max_blocks(17), MAX_BLOCKS17);
+        assert_eq!(u64::from(MAX_BLOCKS17) * BLOCK_SIZE as u64 >> 30, 10912, "about 10.6 TiB");
+        assert_eq!((map9_groups(MAP8_CHUNKS_MAX), map9_groups(MAP8_CHUNKS_MAX + 1)), (0, 1));
+        assert_eq!(map9_groups(map8_chunks(MAX_BLOCKS17)), MAP8_CHUNKS_MAX);
     }
 
     #[test]
@@ -1893,5 +2684,79 @@ mod tests {
         let mut link = Inode::symlink(b"target", Meta::new(MODE_SYMLINK), 3, 4);
         link.attributes = (5, 6);
         assert_eq!(Inode::parse(&link.to_block()), link);
+    }
+
+    #[test]
+    fn an_index_or_names_map_that_is_not_one_is_refused_and_says_why() {
+        use attribute_type::*;
+        let mut index = Index::new("rating", INT32);
+        index.insert(index_key(INT32, &5i32.to_le_bytes()).unwrap(), 7);
+        index.insert(index_key(INT32, &9i32.to_le_bytes()).unwrap(), 3);
+        let good = index.to_bytes();
+        assert_eq!(Index::parse(&good), Ok(index.clone()));
+        let refused = |bytes: &[u8], why: &str| {
+            let error = Index::parse(bytes).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        };
+        let mut bad = good.clone();
+        bad[0] ^= 1;
+        refused(&bad, "not an index");
+        let mut bad = good.clone();
+        bad[4..8].copy_from_slice(&RAW.to_le_bytes());
+        refused(&bad, "not indexed");
+        let mut bad = good.clone();
+        bad[10] = 0;
+        refused(&bad, "name is not one");
+        let mut bad = good.clone();
+        bad.push(0);
+        refused(&bad, "1 bytes after");
+        // A key as long as no INT32's is, and a record of file 0.
+        let header = 4 + 4 + 2 + 6 + 4;
+        let mut bad = good.clone();
+        bad[header..header + 2].copy_from_slice(&3u16.to_le_bytes());
+        assert!(Index::parse(&bad).is_err());
+        let mut bad = good.clone();
+        bad[header + 2 + 4..header + 2 + 4 + 4].copy_from_slice(&0u32.to_le_bytes());
+        refused(&bad, "cannot hold");
+        // The two records swapped.
+        let (first, second) = (header..header + 10, header + 10..header + 20);
+        let mut bad = good.clone();
+        bad[first.clone()].copy_from_slice(&good[second.clone()]);
+        bad[second].copy_from_slice(&good[first]);
+        refused(&bad, "out of order");
+        assert_eq!(Index::parse_header(&good).map(|i| (i.name, i.kind)), Ok((String::from("rating"), INT32)));
+
+        let mut names = Names::default();
+        names.insert(3, "a/b");
+        names.insert(7, "c");
+        let good = names.to_bytes();
+        assert_eq!(Names::parse(&good), Ok(names));
+        let refused = |bytes: &[u8], why: &str| {
+            let error = Names::parse(bytes).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        };
+        let mut bad = good.clone();
+        bad[0] ^= 1;
+        refused(&bad, "not a names map");
+        let mut bad = good.clone();
+        bad.extend_from_slice(b"xy");
+        refused(&bad, "2 bytes after");
+        let mut bad = good.clone();
+        bad[8..12].copy_from_slice(&0u32.to_le_bytes());
+        refused(&bad, "cannot be");
+        let mut bad = good.clone();
+        bad[8..12].copy_from_slice(&9u32.to_le_bytes());
+        refused(&bad, "out of order");
+    }
+
+    #[test]
+    fn a_type_is_named_and_a_name_is_a_type() {
+        use attribute_type::*;
+        for (name, kind) in NAMES {
+            assert_eq!((named(name), name_of(kind)), (Some(kind), String::from(name)));
+        }
+        assert_eq!(named("no such type"), None);
+        assert_eq!(name_of(u32::from_be_bytes(*b"AB\x01C")), "AB?C");
+        assert_eq!(index_key(BOOL, &[1]), Some(alloc::vec![1]));
     }
 }

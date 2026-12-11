@@ -43,6 +43,11 @@ pub fn put_text8(out: &mut [u8], at: &mut usize, value: &str) -> Option<()> {
     put_bytes8(out, at, value.as_bytes())
 }
 
+pub fn put_text16(out: &mut [u8], at: &mut usize, value: &str) -> Option<()> {
+    put_u16(out, at, u16::try_from(value.len()).ok()?)?;
+    put(out, at, value.as_bytes())
+}
+
 pub fn put_bytes(out: &mut [u8], at: &mut usize, value: &[u8]) -> Option<()> {
     put(out, at, value)
 }
@@ -78,6 +83,11 @@ pub fn get_bytes8<'a>(message: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
 
 pub fn get_text8<'a>(message: &'a [u8], at: &mut usize) -> Option<&'a str> {
     core::str::from_utf8(get_bytes8(message, at)?).ok()
+}
+
+pub fn get_text16<'a>(message: &'a [u8], at: &mut usize) -> Option<&'a str> {
+    let length = usize::from(get_u16(message, at)?);
+    core::str::from_utf8(get(message, at, length)?).ok()
 }
 
 pub fn get_bytes<'a>(message: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {

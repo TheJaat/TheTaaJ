@@ -1,0 +1,3 @@
+# quota (fstools-1): asks the file service about the volume a path is on.
+# The volume is the files service's: that is all it needs.
+uses files

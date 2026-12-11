@@ -119,6 +119,8 @@ pub mod sched;
 pub mod semaphores;
 pub mod spawn;
 pub mod status;
+pub mod statvfs;
+pub mod quota;
 pub mod string;
 pub mod words;
 pub mod sh;
@@ -128,6 +130,7 @@ pub mod system;
 pub mod terminal;
 pub mod threads;
 pub mod timers;
+pub mod fsquery;
 pub mod xattr;
 
 use alloc::string::String;

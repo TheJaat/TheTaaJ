@@ -46,7 +46,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub use fileserver::path;
-pub use fileserver::protocol::{open, Kind, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX};
+pub use fileserver::protocol::{open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, NAME_MAX, PATH_ROOM, SPACE_READ_ONLY};
 use fileserver::protocol::{self, Request, MESSAGE_MAX};
 
 use crate::{Error, Handle};
@@ -54,6 +54,14 @@ use crate::{Error, Handle};
 /// Most symbolic links one path is followed through (J77): past it,
 /// Link is the answer - ELOOP.
 pub const LINKS_MAX: usize = 8;
+
+/// How many WRITE_FROMs (a megabyte each) one write sends before it
+/// takes their answers (cp-big-1). The file service serves the requests
+/// already waiting as one group, one commit (J71): sent one at a time,
+/// each waiting for its answer, they were a commit each. Each is still
+/// answered only once it is on the disk. Well under what a channel
+/// queues (CHANNEL_QUEUE_MAX, 32) and the service groups (32).
+pub const WRITES_IN_FLIGHT: usize = 8;
 
 /// Attribute types, and what a value of each may be (J111): TaajFS's.
 pub use taajfs::format::{attribute_type, valid_attribute_value, ATTRIBUTE_VALUE_MAX};
@@ -333,12 +341,17 @@ impl Files {
     /// answer's payload. Through a symbolic link it goes again, with a
     /// new channel - the first went with the first request.
     fn with_channel(&self, op: u8, name: &str, number: u64) -> Result<(Handle, Vec<u8>), FileError> {
+        self.with_channel_data(op, name, number, &[])
+    }
+
+    /// The same, with data.
+    fn with_channel_data(&self, op: u8, name: &str, number: u64, data: &[u8]) -> Result<(Handle, Vec<u8>), FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
             let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
             let mut reply = [0u8; MESSAGE_MAX];
             let (channel, sent, _) = self.route(&name);
-            match exchange(channel, self.patience, Request::new(op, &sent, number), &[theirs], &mut reply) {
+            match exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[theirs], &mut reply) {
                 Ok(n) => return Ok((ours, reply[1..=n].to_vec())),
                 Err(FileError::Refused(Status::Link)) => {
                     let _ = crate::close(ours);
@@ -421,11 +434,17 @@ impl Files {
     }
 
     /// The whole file, a piece at a time. Returns its size.
+    ///
+    /// A file that fits a message - most - is one READ. One that does
+    /// not goes on through a window of memory (cp-big-2): READ_INTO_AT,
+    /// up to READ_INTO_MAX bytes an exchange, where READs were a message
+    /// each. A service from before refuses that, and the READs go on.
     pub fn read(&self, name: &str, mut each: impl FnMut(&[u8])) -> Result<u64, FileError> {
         let name = self.follow_if(name, protocol::READ)?;
         let (channel, name, _) = self.route(&name);
         let mut reply = [0u8; MESSAGE_MAX];
         let mut offset = 0u64;
+        let mut window = true;
         loop {
             let n = exchange(channel, self.patience, Request::new(protocol::READ, &name, offset), &[], &mut reply)?;
             if n > 0 {
@@ -434,6 +453,12 @@ impl Files {
             offset += n as u64;
             if n < protocol::READ_MAX {
                 return Ok(offset);
+            }
+            if window {
+                match read_through_window(channel, self.patience, &name, offset, &mut each)? {
+                    Some(size) => return Ok(size),
+                    None => window = false,
+                }
             }
         }
     }
@@ -477,8 +502,21 @@ impl Files {
     }
 
     /// Replaces the file's contents with `data`, creating it if needed.
+    ///
+    /// Data that fits one message goes in one request, WRITE_WHOLE: one
+    /// commit (write-whole-1). More, or a service from before that
+    /// answers it BadRequest: a TRUNCATE, then the writes - a commit
+    /// each, as before.
     pub fn write(&self, name: &str, data: &[u8]) -> Result<u64, FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
+        let followed = self.follow_if(name, protocol::STAT)?;
+        let (channel, sent, _) = self.route(&followed);
+        if data.len() <= protocol::write_max(&sent) && sent.len() <= protocol::NAME_MAX {
+            match exchange(channel, self.patience, Request { op: protocol::WRITE_WHOLE, name: &sent, number: 0, data }, &[], &mut reply) {
+                Err(FileError::Refused(Status::BadRequest)) => {}
+                answered => return answered.and_then(|n| protocol::number(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))),
+            }
+        }
         self.call(protocol::TRUNCATE, name, 0, &[], &mut reply)?;
         self.write_from(name, 0, data)
     }
@@ -612,6 +650,118 @@ impl Files {
             self.write_attribute(to, &info.name, kind, &value)?;
         }
         Ok(())
+    }
+
+    /// The files under the directory `dir` that match `query` (J112:
+    /// `MAIL:from == "alice" && rating > 3`, as taajfs::query says), as
+    /// paths from `dir`, in order. Answered from the indexes of the
+    /// volume `dir` is on: BadQuery if it is not a query, NotIndexed if
+    /// no index can answer it, NotSupported where the store keeps none.
+    pub fn query(&self, dir: &str, query: &str) -> Result<Vec<String>, FileError> {
+        let mut found = Vec::new();
+        let mut reply = [0u8; MESSAGE_MAX];
+        loop {
+            let n = self.call_with(protocol::QUERY, dir, found.len() as u64, query.as_bytes(), &mut reply)?;
+            let before = found.len();
+            found.extend(protocol::query_entries(&reply[1..=n]).map(String::from));
+            if found.len() == before {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// A live query (J113): `query` on the directory `dir`, kept open.
+    /// Its events say each file that matches now (Entered, then Current),
+    /// and after that each that starts or stops matching. Refused as
+    /// `query` is.
+    pub fn live_query(&self, dir: &str, query: &str) -> Result<LiveQuery, FileError> {
+        self.with_channel_data(protocol::LIVE, dir, 0, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
+    }
+
+    /// How big the volume `path` is on is, and how much room is left
+    /// (K227). NotSupported where the service cannot say (files in
+    /// memory, /proc).
+    pub fn space(&self, path: &str) -> Result<Space, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(protocol::SPACE, path, 0, &[], &mut reply)?;
+        Space::decode(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
+    /// The attributes indexed on the volume `path` is on, and the type
+    /// each index holds.
+    pub fn indexes(&self, path: &str) -> Result<Vec<(String, u32)>, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(protocol::INDEXES, path, 0, &[], &mut reply)?;
+        Ok(protocol::index_entries(&reply[1..=n]).map(|(name, kind)| (String::from(name), kind)).collect())
+    }
+
+    /// Indexes the attribute `name` of type `kind` on the volume `path`
+    /// is on: every file with one of that type is found by a query from
+    /// then on, those that have one already too. Exists if it is.
+    pub fn make_index(&self, path: &str, name: &str, kind: u32) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::MKINDEX, path, u64::from(kind), name.as_bytes(), &mut reply).map(|_| ())
+    }
+
+    /// Drops the index of the attribute `name` on the volume `path` is
+    /// on. NoAttribute if there is none.
+    pub fn remove_index(&self, path: &str, name: &str) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::RMINDEX, path, 0, name.as_bytes(), &mut reply).map(|_| ())
+    }
+
+    /// A scrub of the volume `path` is on (J116): each metadata block
+    /// read with its copy, and the bad one of a pair written again from
+    /// the good one. Waits until it is done, up to `patience` ticks (a
+    /// big volume takes longer than a request's usual wait): pairs read,
+    /// mended, lost, unknown. NotSupported where there are no copies.
+    pub fn scrub(&self, path: &str, patience: u64) -> Result<[u64; 4], FileError> {
+        let (channel, sent, _) = self.route(path);
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = exchange(channel, patience, Request::new(protocol::SCRUB, &sent, 0), &[], &mut reply)?;
+        protocol::scrub_counts(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
+    /// Every free block of the volume `path` is on told to its disk
+    /// (fstools-1: `fstrim`), but those a tree a crash could come back to
+    /// reaches. Waits until it is done, up to `patience` ticks: how many.
+    pub fn trim(&self, path: &str, patience: u64) -> Result<u64, FileError> {
+        let (channel, sent, _) = self.route(path);
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = exchange(channel, patience, Request::new(protocol::TRIM, &sent, 0), &[], &mut reply)?;
+        protocol::number(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
+    /// The quotas of the volume `path` is on (fstools-1): `owner`'s, or
+    /// every owner's - each owner with its limits in blocks and files and
+    /// the blocks and files it uses.
+    pub fn quotas(&self, path: &str, owner: Option<u32>) -> Result<Vec<(u32, [u64; 4])>, FileError> {
+        let number = owner.map_or(protocol::ALL_OWNERS, u64::from);
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call_with(protocol::QUOTA_GET, path, number, &[], &mut reply)?;
+        Ok(protocol::quota_records(&reply[1..=n]).collect())
+    }
+
+    /// An owner's limits on the volume `path` is on (fstools-1): in blocks
+    /// and in files, 0 for none.
+    pub fn set_quota(&self, path: &str, owner: u32, blocks: u64, files: u64) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let data = [blocks.to_le_bytes(), files.to_le_bytes()].concat();
+        self.call_with(protocol::QUOTA_SET, path, u64::from(owner), &data, &mut reply).map(|_| ())
+    }
+
+    /// The volume `path` is on made bigger (fstools-1: `growfs`): to
+    /// `blocks`, or to what its disk holds. The old count and the new.
+    pub fn grow(&self, path: &str, blocks: Option<u32>, patience: u64) -> Result<(u64, u64), FileError> {
+        let (channel, sent, _) = self.route(path);
+        let mut reply = [0u8; MESSAGE_MAX];
+        let number = blocks.map_or(0, u64::from);
+        let n = exchange(channel, patience, Request::new(protocol::RESIZE, &sent, number), &[], &mut reply)?;
+        let payload = &reply[1..=n];
+        match (protocol::number(payload), payload.get(8..).and_then(protocol::number)) {
+            (Some(old), Some(new)) => Ok((old, new)),
+            _ => Err(FileError::Refused(Status::BadRequest)),
+        }
     }
 
     /// What the symbolic link at `path` points to.
@@ -777,10 +927,155 @@ fn write_at(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]
     size.ok_or(FileError::Refused(Status::BadRequest))
 }
 
+/// One READ_INTO_AT: `name`'s bytes from `offset` into `memory`'s first
+/// `length` bytes (at most READ_INTO_MAX). Returns how many came, fewer
+/// at the end of the file.
+fn read_into_at(channel: Handle, patience: u64, name: &str, offset: u64, memory: Handle, length: usize) -> Result<usize, FileError> {
+    let place = [0u64.to_le_bytes(), (length as u64).to_le_bytes()].concat();
+    let request = Request { op: protocol::READ_INTO_AT, name, number: offset, data: &place };
+    let mut reply = [0u8; MESSAGE_MAX];
+    let n = crate::duplicate(memory, crate::rights::READ | crate::rights::WRITE | crate::rights::TRANSFER)
+        .map_err(FileError::Unreachable)
+        .and_then(|lent| exchange(channel, patience, request, &[lent], &mut reply))?;
+    if n < 8 {
+        return Err(FileError::Refused(Status::BadRequest));
+    }
+    Ok((u64::from_le_bytes(reply[1..9].try_into().expect("8 bytes")) as usize).min(length))
+}
+
+/// Whether a READ_INTO_AT's failure says the service does not know it:
+/// BadRequest or NotSupported; or the answer's channel closed, as a
+/// file service from before READ_INTO_AT does with a request with a
+/// memory object it does not know. (If the service is gone instead, the
+/// READ the caller falls back on says so.)
+fn not_known(error: &FileError) -> bool {
+    matches!(error, FileError::Refused(Status::BadRequest | Status::NotSupported) | FileError::Unreachable(_))
+}
+
+/// A memory object an open file's big reads come through (READ_INTO_AT,
+/// fread-big-1), kept between them: made at the first read of more than
+/// a message, made again bigger for a bigger one - the largest asked
+/// for, at most READ_INTO_MAX - and let go when this is dropped. An
+/// object's frames are made and zeroed whole, so it is made once, not
+/// for every read. It also remembers a service that does not know
+/// READ_INTO_AT, so that is found out once.
+pub struct ReadWindow {
+    memory: Handle,
+    base: *mut u8,
+    size: usize,
+    /// None until a READ_INTO_AT is answered or refused: whether the
+    /// service knows it.
+    known: Option<bool>,
+}
+
+// SAFETY: the mapping is this program's, whichever thread holds the
+// window; it is only touched through &mut self.
+unsafe impl Send for ReadWindow {}
+
+impl ReadWindow {
+    pub const fn new() -> ReadWindow {
+        ReadWindow { memory: 0, base: core::ptr::null_mut(), size: 0, known: None }
+    }
+
+    /// How big the object is now: 0 before the first big read.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// At least `length` bytes (at most READ_INTO_MAX), mapped to read.
+    fn ensure(&mut self, length: usize) -> Result<(), FileError> {
+        if self.size >= length {
+            return Ok(());
+        }
+        self.release();
+        let memory = crate::memory_create(length as u64).map_err(FileError::Unreachable)?;
+        match crate::memory_map(memory, false) {
+            Ok(base) => {
+                (self.memory, self.base, self.size) = (memory, base, length);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = crate::close(memory);
+                Err(FileError::Unreachable(error))
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        if self.memory != 0 {
+            let _ = crate::memory_unmap(self.base);
+            let _ = crate::close(self.memory);
+        }
+        (self.memory, self.base, self.size) = (0, core::ptr::null_mut(), 0);
+    }
+}
+
+impl Default for ReadWindow {
+    fn default() -> ReadWindow {
+        ReadWindow::new()
+    }
+}
+
+impl Drop for ReadWindow {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The rest of a file from `offset`, through a memory object it is read
+/// into, READ_INTO_AT a window's worth at a time, each given to `each`
+/// (cp-big-2). Returns the file's size; None if the service does not
+/// know READ_INTO_AT (from before it, or a store of another kind), and
+/// nothing was given to `each`: the caller reads on with READs.
+///
+/// The window is what is left of the file, at least a message and at
+/// most READ_INTO_MAX: an object's frames are its own, and zeroed, from
+/// the start. If the file grows meanwhile, the window is read again
+/// until a read comes up short. One request at a time: no commit to
+/// share, and a request of READ_INTO_MAX bytes is long next to a round
+/// trip.
+fn read_through_window(channel: Handle, patience: u64, name: &str, mut offset: u64, each: &mut impl FnMut(&[u8])) -> Result<Option<u64>, FileError> {
+    let mut reply = [0u8; MESSAGE_MAX];
+    let n = exchange(channel, patience, Request::new(protocol::STAT, name, 0), &[], &mut reply)?;
+    let (_, size) = protocol::stat(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))?;
+    let window = usize::try_from(size.saturating_sub(offset)).unwrap_or(usize::MAX).clamp(protocol::READ_MAX, protocol::READ_INTO_MAX);
+    let memory = crate::memory_create(window as u64).map_err(FileError::Unreachable)?;
+    let base = match crate::memory_map(memory, false) {
+        Ok(base) => base,
+        Err(error) => {
+            let _ = crate::close(memory);
+            return Err(FileError::Unreachable(error));
+        }
+    };
+    let mut first = true;
+    let read = loop {
+        let got = match read_into_at(channel, patience, name, offset, memory, window) {
+            Ok(got) => got,
+            Err(error) if first && not_known(&error) => break Ok(None),
+            Err(error) => break Err(error),
+        };
+        first = false;
+        if got > 0 {
+            // SAFETY: the object is `window` bytes, mapped here for
+            // reading; the service wrote its `got` bytes and let it go
+            // before it answered.
+            each(unsafe { core::slice::from_raw_parts(base, got) });
+        }
+        offset += got as u64;
+        if got < window {
+            break Ok(Some(offset));
+        }
+    };
+    let _ = crate::memory_unmap(base);
+    let _ = crate::close(memory);
+    read
+}
+
 /// More than one message holds: the bytes copied into a memory
-/// object, and written from there (protocol::WRITE_FROM) - one
-/// request, and one commit, for each WRITE_FROM_MAX of them, where
-/// WRITEs would make one a message (about 1 KB).
+/// object, and written from there (protocol::WRITE_FROM) - one request
+/// for each WRITE_FROM_MAX of them, where WRITEs would make one a
+/// message (about 1 KB); and the requests sent WRITES_IN_FLIGHT at a
+/// time, so the service commits each batch once.
 fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
     let memory = crate::memory_create(data.len() as u64).map_err(FileError::Unreachable)?;
     let filled = crate::memory_map(memory, true).map(|base| {
@@ -793,22 +1088,50 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
         let _ = crate::close(memory);
         return Err(FileError::Unreachable(error));
     }
+    // In batches of WRITES_IN_FLIGHT: all of a batch sent, then its
+    // answers taken, in order (a channel's requests are served in the
+    // order sent). Not a window that sends one more as each answer
+    // comes: the service would then find one waiting at a time, and the
+    // groups would be of one again. A batch with a refusal in it: the
+    // pieces after it were sent and may be written all the same - as
+    // when a write fails part way - and the first refusal is the answer;
+    // no batch after it is sent.
     let mut written = Ok(0);
     let mut offset = offset;
-    for start in (0..data.len()).step_by(protocol::WRITE_FROM_MAX) {
-        let length = (data.len() - start).min(protocol::WRITE_FROM_MAX);
-        let place = [(start as u64).to_le_bytes(), (length as u64).to_le_bytes()].concat();
-        let request = Request { op: protocol::WRITE_FROM, name, number: offset, data: &place };
-        let mut reply = [0u8; MESSAGE_MAX];
-        written = crate::duplicate(memory, crate::rights::READ | crate::rights::TRANSFER)
-            .map_err(FileError::Unreachable)
-            .and_then(|lent| exchange(channel, patience, request, &[lent], &mut reply))
-            .and_then(|n| protocol::number(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest)));
-        if written.is_err() {
-            break;
+    let mut starts = (0..data.len()).step_by(protocol::WRITE_FROM_MAX).peekable();
+    while starts.peek().is_some() && written.is_ok() {
+        let mut answers: [Handle; WRITES_IN_FLIGHT] = [0; WRITES_IN_FLIGHT];
+        let mut sent = 0;
+        for start in starts.by_ref().take(WRITES_IN_FLIGHT) {
+            let length = (data.len() - start).min(protocol::WRITE_FROM_MAX);
+            let place = [(start as u64).to_le_bytes(), (length as u64).to_le_bytes()].concat();
+            let request = Request { op: protocol::WRITE_FROM, name, number: offset, data: &place };
+            match crate::duplicate(memory, crate::rights::READ | crate::rights::TRANSFER)
+                .map_err(FileError::Unreachable)
+                .and_then(|lent| send_request(channel, request, &[lent]))
+            {
+                Ok(answer) => {
+                    answers[sent] = answer;
+                    sent += 1;
+                }
+                Err(error) => {
+                    written = Err(error);
+                    break;
+                }
+            }
+            if offset != protocol::APPEND {
+                offset += length as u64;
+            }
         }
-        if offset != protocol::APPEND {
-            offset += length as u64;
+        let deadline = crate::ticks() + patience;
+        for &answer in &answers[..sent] {
+            let mut reply = [0u8; MESSAGE_MAX];
+            let answered = receive_answer(answer, deadline, &mut reply, &mut [])
+                .and_then(|(n, _)| protocol::number(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest)));
+            // The first refusal stays the answer; the size, the last one's.
+            if written.is_ok() {
+                written = answered;
+            }
         }
     }
     let _ = crate::close(memory);
@@ -830,6 +1153,16 @@ fn exchange(channel: Handle, patience: u64, request: Request, more: &[Handle], r
 /// `received.len()` of them, put there. Returns the payload's length
 /// and how many came. A refusal brings none: any that came are closed.
 fn exchange_for(channel: Handle, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), FileError> {
+    let answer = send_request(channel, request, more)?;
+    receive_answer(answer, crate::ticks() + patience, reply, received)
+}
+
+/// The first half of an exchange: the request sent, with a fresh
+/// channel for its answer and `more` handles (at most one) after it.
+/// Returns our end of the answer's channel, for `receive_answer`. The
+/// handles are the service's once sent; if sending fails they are
+/// closed here.
+fn send_request(channel: Handle, request: Request, more: &[Handle]) -> Result<Handle, FileError> {
     let mut message = [0u8; MESSAGE_MAX];
     let Some(length) = request.encode(&mut message) else {
         close_all(more);
@@ -844,13 +1177,19 @@ fn exchange_for(channel: Handle, patience: u64, request: Request, more: &[Handle
     };
     let mut handles = [theirs, 0];
     handles[1..=more.len()].copy_from_slice(more);
-    let sent = crate::send(channel, &message[..length], &handles[..=more.len()]);
-    if sent.is_err() {
+    if let Err(error) = crate::send(channel, &message[..length], &handles[..=more.len()]) {
         // not sent: still ours
         close_all(&handles[..=more.len()]);
+        let _ = crate::close(answer);
+        return Err(FileError::Unreachable(error));
     }
-    let deadline = crate::ticks() + patience;
-    let answered = sent.and_then(|()| crate::receive_until(answer, reply, received, deadline));
+    Ok(answer)
+}
+
+/// The second half: the answer on `answer` (closed here), waited for
+/// until `deadline`. As `exchange_for` returns.
+fn receive_answer(answer: Handle, deadline: u64, reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), FileError> {
+    let answered = crate::receive_until(answer, reply, received, deadline);
     let _ = crate::close(answer);
     let (n, count) = answered.map_err(FileError::Unreachable)?;
     match (n, Status::from_u8(reply[0])) {
@@ -911,6 +1250,14 @@ impl File {
         exchange(self.channel, self.patience, request, &[], reply)
     }
 
+    /// How big the volume the file is on is, and how much room is left
+    /// (K227), as `Files::space`.
+    pub fn space(&self) -> Result<Space, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(Request::new(protocol::SPACE, "", 0), &mut reply)?;
+        Space::decode(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
     /// The attributes of the file (J111), as `Files::attributes`.
     pub fn attributes(&self) -> Result<Vec<AttributeInfo>, FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
@@ -948,6 +1295,36 @@ impl File {
         let taken = n.min(out.len());
         out[..taken].copy_from_slice(&reply[1..=taken]);
         Ok(taken)
+    }
+
+    /// `read_at`, a big read through `window` (fread-big-1): up to a
+    /// message is a READ, as `read_at`; more is one READ_INTO_AT of up to
+    /// READ_INTO_MAX bytes into the window, then copied to `out`. Returns
+    /// how many came - fewer at the end of the file, and no more than
+    /// READ_INTO_MAX: a caller wanting more asks again. A service that
+    /// does not know READ_INTO_AT is read with READs from then on.
+    pub fn read_at_with(&self, offset: u64, out: &mut [u8], window: &mut ReadWindow) -> Result<usize, FileError> {
+        if out.len() <= protocol::READ_MAX || window.known == Some(false) {
+            return self.read_at(offset, out);
+        }
+        let length = out.len().min(protocol::READ_INTO_MAX);
+        window.ensure(length)?;
+        match read_into_at(self.channel, self.patience, "", offset, window.memory, length) {
+            Ok(got) => {
+                window.known = Some(true);
+                // SAFETY: the window is at least `length` bytes, mapped
+                // to read; the service wrote its `got` bytes and let the
+                // object go before it answered.
+                out[..got].copy_from_slice(unsafe { core::slice::from_raw_parts(window.base, got) });
+                Ok(got)
+            }
+            Err(error) if window.known.is_none() && not_known(&error) => {
+                window.known = Some(false);
+                window.release();
+                self.read_at(offset, out)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// `length` bytes of the file from `offset` (a multiple of
@@ -1100,6 +1477,63 @@ pub struct Watch {
     channel: Handle,
 }
 
+/// A live query (J113): its events come on its channel; dropping it
+/// ends it.
+pub struct LiveQuery {
+    channel: Handle,
+}
+
+/// What a live query says. Paths are from its directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveEvent {
+    /// A file matches that did not - or, before Current, matches now.
+    Entered(String),
+    /// A file that matched does not, or is gone.
+    Left(String),
+    /// Every file that matched when it was asked has been told.
+    Current,
+    /// Events were lost, the channel being full: ask `query` again for
+    /// the whole answer.
+    Overflowed,
+    /// It cannot be answered any more (its directory gone, its index
+    /// dropped), and has ended.
+    Ended,
+}
+
+impl LiveQuery {
+    /// The channel: to wait on it with others.
+    pub fn channel(&self) -> Handle {
+        self.channel
+    }
+
+    /// The next event, waiting up to `ticks` for one (100 a second):
+    /// None if none came. A service gone says Ended.
+    pub fn next(&self, ticks: u64) -> Option<LiveEvent> {
+        crate::object_wait_until(&[self.channel], crate::ticks().saturating_add(ticks)).ok()??;
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = match crate::receive(self.channel, &mut message, &mut []) {
+            Ok((n, _)) => n,
+            Err(crate::Error::PeerClosed) => return Some(LiveEvent::Ended),
+            Err(_) => return None,
+        };
+        let (&code, rest) = message[..n].split_first()?;
+        let path = String::from_utf8_lossy(rest).into_owned();
+        Some(match code {
+            protocol::event::ENTERED => LiveEvent::Entered(path),
+            protocol::event::LEFT => LiveEvent::Left(path),
+            protocol::event::CURRENT => LiveEvent::Current,
+            protocol::event::OVERFLOWED => LiveEvent::Overflowed,
+            _ => LiveEvent::Ended,
+        })
+    }
+}
+
+impl Drop for LiveQuery {
+    fn drop(&mut self) {
+        let _ = crate::close(self.channel);
+    }
+}
+
 /// What a watch hears. A name is of what changed in a watched directory;
 /// empty for the watched file or directory itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1127,7 +1561,7 @@ impl Watch {
     /// The next event, waiting up to `ticks` for one (100 a second):
     /// None if none came - or the service is gone.
     pub fn next(&self, ticks: u64) -> Option<Event> {
-        crate::object_wait_until(&[self.channel], crate::ticks() + ticks).ok()??;
+        crate::object_wait_until(&[self.channel], crate::ticks().saturating_add(ticks)).ok()??;
         let mut message = [0u8; MESSAGE_MAX];
         let (n, _) = crate::receive(self.channel, &mut message, &mut []).ok()?;
         let (&code, rest) = message[..n].split_first()?;

@@ -114,9 +114,18 @@ pub(crate) struct File {
     pub(crate) path: String,
     pub(crate) offset: u64,
     pub(crate) flags: c_int,
+    /// What a `read` of more than a message comes through (fread-big-1):
+    /// one memory object, kept while the file is open, grown to the
+    /// largest read (at most 4 MiB), let go when the File is.
+    pub(crate) window: taaj::files::ReadWindow,
 }
 
 impl File {
+    /// A file newly open, at its start or `offset`.
+    pub(crate) fn new(file: taaj::files::File, path: String, offset: u64, flags: c_int) -> File {
+        File { file, path, offset, flags, window: taaj::files::ReadWindow::new() }
+    }
+
     fn reads(&self) -> bool {
         self.flags & O_ACCMODE != O_WRONLY
     }
@@ -220,7 +229,7 @@ impl State {
                 // The file itself: a program given no file service can
                 // still use one it was handed.
                 (Entry::File { flags, offset, path, .. }, Some(handle)) => match taaj::files::File::from_handle(handle) {
-                    Ok(handle) => file(File { file: handle, path: String::from(path), offset, flags }),
+                    Ok(handle) => file(File::new(handle, String::from(path), offset, flags)),
                     Err(_) => continue, // from_handle's File closed it
                 },
                 (Entry::Read { .. }, Some(handle)) => Open::PipeRead(Arc::new(crate::pipes::Reader::new(handle))),
@@ -339,9 +348,13 @@ pub(crate) fn reason(error: FileError) -> c_int {
         // Attributes (J111): none of that name; none kept here.
         FileError::Refused(No::NoAttribute) => crate::errno::ENODATA,
         FileError::Refused(No::NotSupported) => crate::errno::ENOTSUP,
+        // A query (J112) that is not one, or that no index answers.
+        FileError::Refused(No::BadQuery) => EINVAL,
+        FileError::Refused(No::NotIndexed) => crate::errno::ENOTSUP,
+        FileError::Refused(No::Quota) => crate::errno::EDQUOT,
         // Still a link after LINKS_MAX of them were followed (J77).
         FileError::Refused(No::Link) => crate::errno::ELOOP,
-        FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned) => EIO,
+        FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned | No::OldProtocol) => EIO,
         FileError::Unreachable(Error::TimedOut) => ETIMEDOUT,
         FileError::Unreachable(_) => EIO,
     }
@@ -366,8 +379,9 @@ pub(crate) unsafe fn text<'a>(path: *const c_char) -> Result<&'a str, c_int> {
     Ok(path)
 }
 
-/// limits.h's NAME_MAX: the longest name in a path. The file service's
-/// limit, which TaajFS (since version 5) and its memory store share.
+/// limits.h's NAME_MAX: the longest name in a path. The file protocol's
+/// limit (255 since its version 2, J118), which TaajFS (since version
+/// 17) and its memory store share.
 pub const NAME_MAX: usize = taaj::files::COMPONENT_MAX;
 
 /// `open(path, flags)`: what the C function `open` calls (libc/c/fcntl.c
@@ -431,12 +445,7 @@ pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags:
                 opened => opened,
             },
         };
-        let opened = opened.map(|handle| File {
-            file: handle,
-            path: place.shown.clone(),
-            offset: 0,
-            flags: flags & !O_CLOEXEC,
-        });
+        let opened = opened.map(|handle| File::new(handle, place.shown.clone(), 0, flags & !O_CLOEXEC));
         let file = match opened {
             Ok(file) => file,
             Err(error) => return fail(reason(error)),
@@ -530,7 +539,11 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
             if !file.reads() {
                 return fail(EBADF);
             }
-            match file.file.read_at(file.offset, out) {
+            // More than a message: through the file's window, one
+            // request (fread-big-1). (`file` is a guard: its fields
+            // borrowed apart through one &mut.)
+            let file = &mut *file;
+            match file.file.read_at_with(file.offset, out, &mut file.window) {
                 Ok(taken) => {
                     file.offset += taken as u64;
                     taken as isize
@@ -693,11 +706,12 @@ pub unsafe extern "C" fn pread(fd: c_int, buffer: *mut c_void, count: usize, off
     }
     // SAFETY: the caller's promise, and `buffer` is not null.
     let out = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
-    let file = file.lock();
+    let mut file = file.lock();
     if !file.reads() {
         return fail(EBADF);
     }
-    match file.file.read_at(offset, out) {
+    let file = &mut *file;
+    match file.file.read_at_with(offset, out, &mut file.window) {
         Ok(taken) => taken as isize,
         Err(error) => fail(reason(error)),
     }
@@ -893,8 +907,9 @@ fn fail_null(code: c_int) -> *mut c_char {
 }
 
 /// The room a path needs, its zero byte included: limits.h's PATH_MAX
-/// (libc/include/limits.h), which must say the same.
-const PATH_MAX: usize = 4096;
+/// (libc/include/limits.h), which must say the same - the file
+/// protocol's room for a path (J118).
+pub const PATH_MAX: usize = taaj::files::PATH_ROOM;
 
 /// `unlink(path)`: removes a file. (A directory is `rmdir`'s to remove.)
 ///

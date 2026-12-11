@@ -9,7 +9,8 @@
  * aligned_alloc, the locale, constructors and atexit - and of what
  * LLVM needs of it: stat and directories, chdir, truncate, dup2 and
  * fcntl, mmap, signals, pthreads, sysconf, nanosleep,
- * rand - and of what make needs: change times, and utimensat.
+ * rand - and of what make needs: change times, and utimensat - and
+ * attributes with their types, indexes and queries (fs_query.h).
  *
  *   with files clib     every check; "library: N checks, all passed",
  *                       then, from the atexit handlers, "library: atexit
@@ -68,6 +69,9 @@
 extern uintptr_t __stack_chk_guard;
 #include <utime.h>
 #include <sys/xattr.h>
+#include <fs_attr.h>
+#include <fs_index.h>
+#include <fs_query.h>
 
 static int checks;
 static int failures;
@@ -1133,6 +1137,101 @@ static void words(void)
     }
 }
 
+/* Big reads (fread-big-1): a read of more than a message goes through
+ * the open file's window, one READ_INTO_AT, where it was a READ of a
+ * message at a time. The bytes are the file's wherever the read starts
+ * and ends; small reads, pipes and devices read as before. */
+#define BIG_FILE (300000 + 123)
+
+static unsigned char big_byte(long at)
+{
+    return (unsigned char)(at * 7 + at / 4093);
+}
+
+static int big_matches(const unsigned char *got, long from, long count)
+{
+    for (long i = 0; i < count; i++)
+        if (got[i] != big_byte(from + i))
+            return 0;
+    return 1;
+}
+
+static void big_reads(void)
+{
+    unsigned char *buffer = malloc(BIG_FILE + 2000);
+    check(buffer != NULL, "memory for the big reads");
+    if (buffer == NULL)
+        return;
+    for (long i = 0; i < BIG_FILE; i++)
+        buffer[i] = big_byte(i);
+    int fd = open("clibbig", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(fd >= 0 && write(fd, buffer, BIG_FILE) == BIG_FILE, "a file of 300 KB for the big reads");
+    if (fd < 0) {
+        free(buffer);
+        return;
+    }
+    memset(buffer, 0, BIG_FILE + 2000);
+    check(lseek(fd, 0, SEEK_SET) == 0 && read(fd, buffer, BIG_FILE + 1000) == BIG_FILE && big_matches(buffer, 0, BIG_FILE),
+          "read of more than the file: all of it, in one call, byte for byte");
+    check(lseek(fd, 0, SEEK_CUR) == BIG_FILE && read(fd, buffer, 100000) == 0, "and then the end: nothing");
+    memset(buffer, 0, BIG_FILE);
+    check(lseek(fd, 70001, SEEK_SET) == 70001 && read(fd, buffer, 100000) == 100000 && big_matches(buffer, 70001, 100000),
+          "a big read after lseek: from there, inside the blocks");
+    check(lseek(fd, BIG_FILE - 1000, SEEK_SET) == BIG_FILE - 1000 && read(fd, buffer, 65536) == 1000 && big_matches(buffer, BIG_FILE - 1000, 1000),
+          "a big read across the end: what is left");
+    memset(buffer, 0, BIG_FILE);
+    check(pread(fd, buffer, 50000, 12345) == 50000 && big_matches(buffer, 12345, 50000) && lseek(fd, 0, SEEK_CUR) == BIG_FILE,
+          "pread of 50 KB: the bytes from there, the offset not moved");
+    check(read(fd, buffer, 100) == 0 && pread(fd, buffer, 100, 0) == 100 && big_matches(buffer, 0, 100), "a small read and pread: as before");
+    close(fd);
+
+    /* fread: a small one fills the stream's buffer; a big one after it
+     * takes what the buffer holds, then reads straight into the
+     * caller's memory. */
+    FILE *stream = fopen("clibbig", "r");
+    check(stream != NULL, "fopen for fread");
+    if (stream != NULL) {
+        memset(buffer, 0, BIG_FILE + 2000);
+        size_t first = fread(buffer, 1, 10, stream);
+        size_t rest = fread(buffer + 10, 1, BIG_FILE + 500, stream);
+        check(first == 10 && rest == BIG_FILE - 10 && big_matches(buffer, 0, BIG_FILE), "fread of 10 bytes, then of more than the rest: every byte, in order");
+        check(feof(stream) && !ferror(stream), "and the end said");
+        fclose(stream);
+    }
+    unlink("clibbig");
+
+    /* A short file read with a big count. */
+    fd = open("clibshort", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(fd >= 0 && write(fd, "a hundred bytes? no: thirty-two.", 32) == 32 && lseek(fd, 0, SEEK_SET) == 0 && read(fd, buffer, 200000) == 32 &&
+              memcmp(buffer, "a hundred bytes? no: thirty-two.", 32) == 0,
+          "a short file read with a big count: what it holds");
+    if (fd >= 0)
+        close(fd);
+    unlink("clibshort");
+
+    /* A pipe and devices: no window - a pipe is not a file, /dev's are
+     * served as files - and a big count reads what there is. */
+    int ends[2];
+    check(pipe(ends) == 0 && write(ends[1], "through the pipe", 16) == 16 && read(ends[0], buffer, 200000) == 16 && memcmp(buffer, "through the pipe", 16) == 0,
+          "a big read of a pipe: what was written");
+    close(ends[0]);
+    close(ends[1]);
+    fd = open("/dev/zero", O_RDONLY);
+    memset(buffer, 0xaa, 100000);
+    ssize_t zeros = fd >= 0 ? read(fd, buffer, 100000) : -1;
+    int all_zero = zeros > 0;
+    for (ssize_t i = 0; i < zeros; i++)
+        all_zero &= buffer[i] == 0;
+    check(all_zero, "a big read of /dev/zero: zeros");
+    if (fd >= 0)
+        close(fd);
+    fd = open("/dev/urandom", O_RDONLY);
+    check(fd >= 0 && read(fd, buffer, 100000) > 0, "a big read of /dev/urandom: some bytes");
+    if (fd >= 0)
+        close(fd);
+    free(buffer);
+}
+
 /* Time zones (J103): TZ as POSIX writes it. */
 /* What Rust's std (J15) asks of the C library, each checked here too:
  * readv and writev, posix_memalign, a condition's monotonic clock,
@@ -1502,6 +1601,129 @@ static void attributes(void)
     check(unlink("clibattr") == 0, "the file with attributes is gone again");
 }
 
+/* A file in clibq with a typed rating (fs_attr.h): its descriptor
+ * closed again. */
+static int rated(const char *path, int32_t rating)
+{
+    int fd = open(path, O_CREAT | O_RDWR, 0644);
+    int ok = fd >= 0 && fs_write_attr(fd, "clibrating", B_INT32_TYPE, 0, &rating, sizeof rating) == (ssize_t)sizeof rating;
+    if (fd >= 0)
+        close(fd);
+    return ok;
+}
+
+/* The names a query (or an attribute or index DIR) reads, joined by
+ * spaces, into `out`. */
+static const char *names_of(DIR *dir, char *out, size_t size)
+{
+    out[0] = 0;
+    for (struct dirent *e; dir != NULL && (e = readdir(dir)) != NULL;) {
+        if (out[0])
+            strncat(out, " ", size - strlen(out) - 1);
+        strncat(out, e->d_name, size - strlen(out) - 1);
+    }
+    return out;
+}
+
+/* Attributes with their types, indexes and queries (fs_attr.h,
+ * fs_index.h, fs_query.h: J112, J113, after Haiku's): a value's type
+ * kept and read back, an index made and listed, a query answered from
+ * it - and one kept open, told what starts and stops matching, and
+ * ended when its index goes. */
+static void queries(void)
+{
+    char got[256], path[256];
+    struct attr_info attr;
+    struct index_info index;
+    struct query_update update;
+    fs_remove_index(".", "clibrating"); /* a run before that stopped halfway */
+    check(mkdir("clibq", 0755) == 0 && mkdir("clibq/sub", 0755) == 0, "a directory for queries");
+    check(rated("clibq/a", 5) && rated("clibq/b", 1) && rated("clibq/sub/c", 7), "fs_write_attr: three int32 ratings");
+
+    int fd = open("clibq/a", O_RDWR);
+    check(fs_stat_attr(fd, "clibrating", &attr) == 0 && attr.type == B_INT32_TYPE && attr.size == 4, "fs_stat_attr: its type and size");
+    int32_t rating = 0;
+    check(fs_read_attr(fd, "clibrating", B_INT32_TYPE, 0, &rating, sizeof rating) == 4 && rating == 5, "fs_read_attr");
+    check(fs_write_attr(fd, "clibnote", B_STRING_TYPE, 0, "ab", 2) == 2 && fs_write_attr(fd, "clibnote", B_STRING_TYPE, 2, "cd", 2) == 2 &&
+              fs_read_attr(fd, "clibnote", 0, 1, got, sizeof got) == 3 && memcmp(got, "bcd", 3) == 0,
+          "fs_write_attr at a position: written into the value; fs_read_attr from one");
+    check(getxattr("clibq/a", "clibnote", got, sizeof got) == 4, "sys/xattr.h sees the same attributes");
+    errno = 0;
+    check(fs_write_attr(fd, "clibrating", B_INT32_TYPE, 0, "xy", 2) == -1 && errno == EINVAL, "two bytes are not an int32: EINVAL");
+    DIR *attrs = fs_fopen_attr_dir(fd);
+    check(strcmp(names_of(attrs, got, sizeof got), "clibnote clibrating") == 0, "fs_fopen_attr_dir: the names");
+    if (attrs)
+        fs_close_attr_dir(attrs);
+    check(fs_remove_attr(fd, "clibnote") == 0, "fs_remove_attr");
+    errno = 0;
+    check(fs_remove_attr(fd, "clibnote") == -1 && errno == ENOENT, "fs_remove_attr of none: ENOENT");
+    close(fd);
+
+    check(fs_create_index(".", "clibrating", B_INT32_TYPE, 0) == 0, "fs_create_index");
+    errno = 0;
+    check(fs_create_index(".", "clibrating", B_INT32_TYPE, 0) == -1 && errno == EEXIST, "fs_create_index again: EEXIST");
+    errno = 0;
+    check(fs_create_index(".", "clibblob", B_RAW_TYPE, 0) == -1 && errno == EINVAL, "an index of raw values: EINVAL");
+    check(fs_stat_index("clibq", "clibrating", &index) == 0 && index.type == B_INT32_TYPE, "fs_stat_index: its type");
+    DIR *indexes = fs_open_index_dir("/");
+    int listed = 0;
+    for (struct dirent *e; indexes != NULL && (e = fs_read_index_dir(indexes)) != NULL;)
+        listed += strcmp(e->d_name, "clibrating") == 0;
+    check(indexes != NULL && listed == 1 && fs_close_index_dir(indexes) == 0, "fs_open_index_dir lists it");
+
+    DIR *q = fs_open_query("clibq", "clibrating > 3", 0);
+    struct dirent *first = q ? fs_read_query(q) : NULL;
+    check(first != NULL && strcmp(first->d_name, "a") == 0 && get_path_for_dirent(first, path, sizeof path) == 0 &&
+              strcmp(path, "/clibq/a") == 0,
+          "fs_open_query, fs_read_query, get_path_for_dirent");
+    errno = 0;
+    check(first != NULL && get_path_for_dirent(first, path, 4) == -1 && errno == ERANGE, "get_path_for_dirent into too little: ERANGE");
+    struct dirent *second = q ? fs_read_query(q) : NULL;
+    check(second != NULL && strcmp(second->d_name, "sub/c") == 0 && fs_read_query(q) == NULL, "and the one below, then the end");
+    if (q)
+        fs_close_query(q);
+    check(strcmp(names_of(q = fs_open_query("clibq/sub", "clibrating >= 1 && name == \"c\"", 0), got, sizeof got), "c") == 0,
+          "a query of a directory below: what is under it, by name too");
+    if (q)
+        fs_close_query(q);
+    errno = 0;
+    check(fs_open_query("clibq", "clibrating >", 0) == NULL && errno == EINVAL, "not a query: EINVAL");
+    errno = 0;
+    check(fs_open_query("clibq", "clibnone == 1", 0) == NULL && errno == ENOTSUP, "nothing indexed answers it: ENOTSUP");
+    errno = 0;
+    check(fs_open_query("clibq/a", "clibrating > 3", 0) == NULL && errno == ENOTDIR, "a query of a file: ENOTDIR");
+
+    DIR *live = fs_open_query("clibq", "clibrating > 3", B_LIVE_QUERY);
+    check(strcmp(names_of(live, got, sizeof got), "a sub/c") == 0, "a live query: what matches when it is opened");
+    check(live != NULL && fs_read_query_update(live, &update, 0) == 0, "then no change until there is one");
+    check(rated("clibq/b", 9) && live != NULL && fs_read_query_update(live, &update, 3000) == 1 &&
+              update.opcode == B_ENTRY_CREATED && strcmp(update.path, "b") == 0,
+          "a value into range: B_ENTRY_CREATED");
+    check(rated("clibq/a", 0) && live != NULL && fs_read_query_update(live, &update, 3000) == 1 &&
+              update.opcode == B_ENTRY_REMOVED && strcmp(update.path, "a") == 0,
+          "a value out of range: B_ENTRY_REMOVED");
+    check(unlink("clibq/sub/c") == 0 && live != NULL && fs_read_query_update(live, &update, 3000) == 1 &&
+              update.opcode == B_ENTRY_REMOVED && strcmp(update.path, "sub/c") == 0,
+          "a file removed: B_ENTRY_REMOVED");
+    q = fs_open_query("clibq", "clibrating > 3", 0);
+    errno = 0;
+    check(q != NULL && fs_read_query_update(q, &update, 0) == -1 && errno == EINVAL, "fs_read_query_update of a query not live: EINVAL");
+    if (q)
+        fs_close_query(q);
+    check(fs_remove_index("clibq", "clibrating") == 0, "fs_remove_index");
+    check(rated("clibq/b", 8) && live != NULL && fs_read_query_update(live, &update, 3000) == 1 && update.opcode == B_QUERY_ENDED,
+          "its index gone: B_QUERY_ENDED");
+    if (live)
+        fs_close_query(live);
+    errno = 0;
+    check(fs_remove_index("clibq", "clibrating") == -1 && errno == ENOENT, "fs_remove_index of none: ENOENT");
+
+    unlink("clibq/a");
+    unlink("clibq/b");
+    rmdir("clibq/sub");
+    check(rmdir("clibq") == 0, "the query's directory is gone again");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "smash") == 0) {
@@ -1522,6 +1744,7 @@ int main(int argc, char **argv)
     timers();
     files();
     attributes();
+    queries();
     for_cxx();
     for_llvm();
     text();
@@ -1530,6 +1753,7 @@ int main(int argc, char **argv)
     words();
     zones();
     for_rust_std();
+    big_reads();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

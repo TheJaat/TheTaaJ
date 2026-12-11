@@ -32,6 +32,7 @@ extern crate alloc;
 pub mod dev;
 pub mod disk;
 pub mod fat;
+pub mod live;
 pub mod mapcache;
 pub mod nodes;
 pub mod packages;
@@ -50,8 +51,13 @@ pub use ram::RamStore;
 
 /// The protocol: one request per message, one reply per request.
 ///
-/// A request:   [op: u8] [path length: u8] [path] [number: u64 LE] [data]
+/// A request:   [op: u8] [path length: u16 LE] [path] [number: u64 LE] [data]
 /// A reply:     [status: u8] [payload]
+///
+/// That is version 2 of the protocol (J118, names255-2). Version 1 said
+/// a path's length in one byte, and numbered its requests from 1; version
+/// 2 numbers them from LONG + 1, so a request of version 1 is never read
+/// as one of 2 - it is answered OldProtocol, and nothing else is done.
 ///
 /// `number` is an offset, a length or an index, depending on `op`. Each
 /// request carries a channel end for its reply as its one handle, so a
@@ -61,21 +67,36 @@ pub use ram::RamStore;
 pub mod protocol {
     pub const MESSAGE_MAX: usize = abi::MESSAGE_MAX as usize;
 
+    /// The protocol's version (idl/files.idl): what VERSION is answered.
+    pub const VERSION: u16 = 2;
+    /// VERSION (op 0, every protocol's - K153): the client's version, a
+    /// u16, in `number`; answered with the service's, the same way.
+    pub const VERSION_OP: u8 = 0;
+    /// Version 2's requests are numbered from here on: a first byte of 1
+    /// to LONG is a request of version 1, whose path's length was one
+    /// byte (`old_form`).
+    pub const LONG: u8 = 64;
+
+    /// Whether `message` is a request of the protocol's version 1.
+    pub fn old_form(message: &[u8]) -> bool {
+        message.first().is_some_and(|&op| (1..=LONG).contains(&op))
+    }
+
     /// What is in the directory the path names ("" is the root), from
     /// the `number`th entry on: payload is entries of
     /// [name length: u8] [name] [kind: u8] [size: u64 LE], as many as
     /// fit. An empty payload means there are no more.
-    pub const LIST: u8 = 1;
+    pub const LIST: u8 = LONG + 1;
     /// Up to READ_MAX bytes from `number` (an offset). Fewer than asked
     /// for means the end of the file.
-    pub const READ: u8 = 2;
+    pub const READ: u8 = LONG + 2;
     /// Writes the data at `number` (an offset, or APPEND), creating the
     /// file if needed. Payload: the new size, u64 LE.
-    pub const WRITE: u8 = 3;
+    pub const WRITE: u8 = LONG + 3;
     /// Sets the size to `number`, creating the file if needed; growing
     /// fills with zeros.
-    pub const TRUNCATE: u8 = 4;
-    pub const REMOVE: u8 = 5;
+    pub const TRUNCATE: u8 = LONG + 4;
+    pub const REMOVE: u8 = LONG + 5;
     /// Payload: the size, u64 LE, then the kind, u8, then the change
     /// stamp, u64 LE: of two files, the one changed later has the higher
     /// stamp (0: not since stamping began, and always for a directory);
@@ -83,19 +104,19 @@ pub mod protocol {
     /// (0: not known - a directory, a file not changed since times
     /// began (TaajFS version 6), the memory store). 25 bytes in all; an
     /// older service sends the first 17.
-    pub const STAT: u8 = 6;
+    pub const STAT: u8 = LONG + 6;
     /// A test of what happens when the service stops answering: it
     /// answers this, then does nothing for `number` ticks (at most
     /// STALL_MAX). Only for clients that may change files - they can
     /// keep the service busy as long by other means. The service loop
     /// acts on it; `serve` only checks it.
-    pub const STALL: u8 = 7;
+    pub const STALL: u8 = LONG + 7;
     /// What this channel allows. Payload: one byte, 1 if it is
     /// read-only, 0 if files can be changed through it.
-    pub const ACCESS: u8 = 8;
+    pub const ACCESS: u8 = LONG + 8;
 
     /// Makes an empty directory. The directory it goes in must exist.
-    pub const MKDIR: u8 = 9;
+    pub const MKDIR: u8 = LONG + 9;
 
     /// Gives what the path names a new path instead: the data is the
     /// new path. A new name, a new directory, or both; a file, or a
@@ -103,14 +124,14 @@ pub mod protocol {
     /// path names already is replaced, as POSIX's rename does - a file
     /// by a file, an empty directory by a directory - in one step; other
     /// pairs are refused (IsDirectory, NotDirectory, NotEmpty).
-    pub const RENAME: u8 = 10;
+    pub const RENAME: u8 = LONG + 10;
     /// Fills the memory object that comes with the request - its second
     /// handle, after the reply channel - with the file's bytes from
     /// `number` (an offset) on, at the same offset in the object: up to
     /// READ_INTO_MAX of them, the end of the object or the end of the
     /// file. Payload: how many, u64 LE. For reading a big file - a
     /// program - in a few exchanges instead of one per READ_MAX bytes.
-    pub const READ_INTO: u8 = 11;
+    pub const READ_INTO: u8 = LONG + 11;
     /// The most one READ_INTO reads: 4 MiB. The service does nothing
     /// else meanwhile, and init stops a service that does not answer it
     /// for 4 seconds: llc's 34 MB at once took longer than that, in
@@ -119,19 +140,19 @@ pub mod protocol {
 
     /// Marks the file changed now - a new, higher stamp (STAT) - and
     /// changes nothing in it, as `touch` does.
-    pub const TOUCH: u8 = 12;
+    pub const TOUCH: u8 = LONG + 12;
     /// STREAM_OUT name, number: a file as a program's output. The
     /// request carries, after its reply channel, one end of a channel:
     /// every stream DATA message that arrives on it is added to the end
     /// of the file, until the other end is closed. `number` 0 empties
     /// the file first (`>`), 1 keeps it (`>>`); either makes it if it is
     /// not there. A change, so refused on the read-only channel.
-    pub const STREAM_OUT: u8 = 13;
+    pub const STREAM_OUT: u8 = LONG + 13;
     /// STREAM_IN name, number: a file as a program's input. As
     /// STREAM_OUT, but the service sends the file's bytes, from offset
     /// `number`, as DATA messages on the channel, and closes it at the
     /// end (`<`). Allowed on either channel.
-    pub const STREAM_IN: u8 = 14;
+    pub const STREAM_IN: u8 = LONG + 14;
     /// Most streams the service keeps open at once.
     pub const STREAMS_MAX: usize = 16;
     /// WRITE_FROM name, number: writes bytes that come in the memory
@@ -141,7 +162,7 @@ pub mod protocol {
     /// where WRITE carries at most a message's worth. The data field is
     /// where they are in the object and how many: [from: u64 LE]
     /// [length: u64 LE]. Payload: the new size, u64 LE, as WRITE's.
-    pub const WRITE_FROM: u8 = 15;
+    pub const WRITE_FROM: u8 = LONG + 15;
     /// The most one WRITE_FROM writes: 1 MiB. As READ_INTO_MAX, small
     /// enough that the service answers everyone else soon enough; and
     /// a write is slower than a read - every block goes to the disk.
@@ -152,7 +173,7 @@ pub mod protocol {
     /// one end of a new channel: the service keeps it, and every request
     /// that comes on it is about what was opened (`nodes`). `number` is
     /// a set of `open` flags. Payload: STAT's, of what was opened.
-    pub const OPEN: u8 = 16;
+    pub const OPEN: u8 = LONG + 16;
     /// What OPEN's `number` may say.
     pub mod open {
         /// To read. Every open allows that; the flag is for clarity.
@@ -191,7 +212,7 @@ pub mod protocol {
     /// the disk: events go out after the commit, with the answers.
     /// Closing the channel ends the watch. Payload: STAT's, of what is
     /// watched.
-    pub const WATCH: u8 = 17;
+    pub const WATCH: u8 = LONG + 17;
     /// Most watches one service keeps at once.
     pub const WATCHES_MAX: usize = 16;
 
@@ -199,34 +220,34 @@ pub mod protocol {
     /// mode (0o7777 at most; TaajFS version 8, J76). Kept, not enforced:
     /// that waits for users (K108). A store that keeps no modes (memory,
     /// /dev) says yes and forgets.
-    pub const CHMOD: u8 = 18;
+    pub const CHMOD: u8 = LONG + 18;
     /// Sets who owns it: `number` is the owner, and the group above 32
     /// bits.
-    pub const CHOWN: u8 = 19;
+    pub const CHOWN: u8 = LONG + 19;
     /// Sets its times: the data is the time it was last read, then the
     /// time it last changed, u64 LE each, nanoseconds since 1970;
     /// TIME_LEAVE for one not to change.
-    pub const UTIMES: u8 = 20;
+    pub const UTIMES: u8 = LONG + 20;
     pub const TIME_LEAVE: u64 = u64::MAX;
     /// Makes a symbolic link (J77): the path names the link, the data is
     /// what it points to - any bytes, 1 to SYMLINK_MAX of them, looked
     /// at only when the link is followed.
-    pub const SYMLINK: u8 = 21;
+    pub const SYMLINK: u8 = LONG + 21;
     pub const SYMLINK_MAX: usize = 1024;
     /// What the symbolic link the path names points to. Payload: those
     /// bytes. BadRequest if it is not a link.
-    pub const READLINK: u8 = 22;
+    pub const READLINK: u8 = LONG + 22;
     /// A test of K148 (a request that crashes the service): the service
     /// dies serving it, unanswered. Only for clients that may change
     /// files, as STALL. The service loop acts on it; `serve` only checks
     /// it. The third time it is refused: Status::Poisoned.
-    pub const CRASH: u8 = 23;
+    pub const CRASH: u8 = LONG + 23;
     /// Gives the file the path names a second name (J109): the second
     /// path travels where a WRITE's data does, as RENAME's. Not a
     /// directory (IsDirectory); not to a name there already (Exists); a
     /// store with no hard links (FAT, files in memory) refuses with
     /// NotPermitted.
-    pub const LINK: u8 = 24;
+    pub const LINK: u8 = LONG + 24;
     /// The file the path names, from `number` (an offset, a multiple of
     /// MAP_ALIGN) for the length the data says (u64 LE, 1 to MAP_MAX), as
     /// a sealed memory object (J79): the reply's handle, which may be
@@ -238,7 +259,7 @@ pub mod protocol {
     /// NotPermitted where the store keeps no such objects (the client
     /// reads the file itself instead); Busy when the service holds as
     /// much of them as it may.
-    pub const MAP: u8 = 25;
+    pub const MAP: u8 = LONG + 25;
     /// MAP's offsets are multiples of this: the smallest page size
     /// (abi::PAGE_SIZE_MIN), of which every machine's is a multiple. The
     /// object's size is the length rounded up to the service's pages.
@@ -252,22 +273,226 @@ pub mod protocol {
     /// taajfs::format::attribute_type) and its value's size (u16 LE) -
     /// all of them fit (a file's attributes take one 4 KiB block). A
     /// store that keeps none: none. A directory has none.
-    pub const ATTRS: u8 = 26;
+    pub const ATTRS: u8 = LONG + 26;
     /// One attribute: the data is its name. Payload: its type (u32 LE),
     /// then its value. NoAttribute if the file has no such one.
-    pub const ATTR_READ: u8 = 27;
+    pub const ATTR_READ: u8 = LONG + 27;
     /// Gives the file an attribute, in place of one of the same name:
     /// `number` is its type, the data its name (u8 length, then the
     /// bytes) and then its value (`attribute_data`). TooBig if the
     /// file's attributes would no longer fit; BadRequest for a value its
     /// type does not allow (an INT32 of 3 bytes); IsDirectory for a
     /// directory; NotSupported where the store keeps none.
-    pub const ATTR_WRITE: u8 = 28;
+    pub const ATTR_WRITE: u8 = LONG + 28;
     /// Takes an attribute from the file: the data is its name.
     /// NoAttribute if it had no such one.
-    pub const ATTR_REMOVE: u8 = 29;
+    pub const ATTR_REMOVE: u8 = LONG + 29;
     /// The longest attribute name, as TaajFS's.
     pub const ATTR_NAME_MAX: usize = 255;
+    /// The files under the directory the path names that match a query
+    /// (J112): the data is its text (`MAIL:from == "alice" && rating >
+    /// 3`, as taajfs::query). Payload: from the `number`th match on, the
+    /// path of each from that directory (u16 LE length, then the bytes),
+    /// as many as fit; an empty payload means there are no more. Only
+    /// what the directory reaches is found. Answered from the volume's
+    /// indexes, never by walking the tree: BadQuery if the text is not a
+    /// query, NotIndexed if no index can answer it, NotSupported where
+    /// the store keeps none.
+    pub const QUERY: u8 = LONG + 30;
+    /// The attributes indexed on the volume the path is on. Payload: for
+    /// each, its name (u8 length, then the bytes) and the type the index
+    /// holds (u32 LE) - the layout of ATTRS without the sizes.
+    pub const INDEXES: u8 = LONG + 31;
+    /// Indexes an attribute on the volume the path is on: `number` is
+    /// its type, the data its name. Exists if it is indexed already;
+    /// BadName for `name`, `size` and `modified`, which a query takes
+    /// for a file's own; BadRequest for a type with no order (RAW).
+    pub const MKINDEX: u8 = LONG + 32;
+    /// Drops the index of the attribute the data names; NoAttribute if
+    /// there is none.
+    pub const RMINDEX: u8 = LONG + 33;
+
+    /// A live query (J113): QUERY's directory and text, with a channel
+    /// end for events, as WATCH's. The files that match are told at once
+    /// (event::ENTERED each, then CURRENT), and after each commit that
+    /// changes what it finds, the differences (ENTERED, LEFT); ENDED if
+    /// it cannot be answered any more. Refused as QUERY is; Busy when
+    /// the service keeps WATCHES_MAX of them. Closing the channel ends
+    /// it. A channel for reading may ask one.
+    pub const LIVE: u8 = LONG + 34;
+    /// A scrub (J116, copies-2): answered when every metadata block of
+    /// the volume has been read with its copy, and the bad one of each
+    /// pair written again. Its answer is `scrub_counts`. (LONG + 35 is
+    /// left for SPACE, df-1's request.)
+    pub const SCRUB: u8 = LONG + 36;
+    /// Every free block of the volume the path is on told to its disk
+    /// (fstools-1: `fstrim`), but those a tree a crash could come back to
+    /// reaches: in steps between other requests, like SCRUB, and answered
+    /// when done with how many (a u64). NotSupported for a disk that takes
+    /// no discards; Busy while one runs. Only on the root channel that may
+    /// change files, as QUOTA_GET, QUOTA_SET and RESIZE.
+    pub const TRIM: u8 = LONG + 37;
+    /// The quotas (fstools-1): `number` an owner, or ALL_OWNERS. Payload:
+    /// a QUOTA_RECORD for it (limits and use, a zero one if it has none),
+    /// or one for each owner with a limit or anything charged.
+    /// NotSupported where the volume keeps none.
+    pub const QUOTA_GET: u8 = LONG + 38;
+    /// An owner's limits set (fstools-1): `number` the owner, `data` the
+    /// limits in blocks and in files (u64 each, 0 for none). The first
+    /// makes the volume keep quotas.
+    pub const QUOTA_SET: u8 = LONG + 39;
+    /// The volume made bigger, online (fstools-1: `growfs`): to `number`
+    /// blocks, or (0) to as many as its disk or partition holds. Payload:
+    /// the old count and the new (u64 each). Never smaller - that is
+    /// tfstool's, on a volume nothing has mounted: BadRequest.
+    pub const RESIZE: u8 = LONG + 40;
+    /// The file's whole contents made `data`, the file made if it is not
+    /// there (write-whole-1): TRUNCATE to 0 and WRITE at 0, in one request
+    /// - so one commit, where the two were two. Answered as WRITE: the
+    /// size. Refused as WRITE is: read-only, a directory, a quota, a name
+    /// too long. (105 and 106 are locks-1's.)
+    pub const WRITE_WHOLE: u8 = LONG + 43;
+    /// READ_INTO with the object's place named (cp-big-2): the file's
+    /// bytes from `number` into the memory object at `data`'s place -
+    /// where, u64 LE, and how many, u64 LE, up to READ_INTO_MAX - as
+    /// WRITE_FROM names its. Answered as READ_INTO: how many, fewer at the
+    /// end of the file. A place past the object, or longer than
+    /// READ_INTO_MAX, is a BadRequest. READ_INTO puts each byte at its own
+    /// offset in the object, so a big file read through it needs an object
+    /// as big; this one reads it through a window.
+    pub const READ_INTO_AT: u8 = LONG + 44;
+    /// QUOTA_GET's `number` for every owner.
+    pub const ALL_OWNERS: u64 = u64::MAX;
+    /// One owner's quota in QUOTA_GET's answer: the owner (u32), then the
+    /// limits in blocks and in files, and the blocks and files it uses
+    /// (u64 each).
+    pub const QUOTA_RECORD: usize = 4 + 4 * 8;
+
+    /// QUOTA_GET's records: owner, and limits and use.
+    pub fn quota_records(payload: &[u8]) -> impl Iterator<Item = (u32, [u64; 4])> + '_ {
+        payload.chunks_exact(QUOTA_RECORD).map(|record| {
+            let word = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().expect("8 bytes"));
+            (u32::from_le_bytes(record[..4].try_into().expect("4 bytes")), [word(4), word(12), word(20), word(28)])
+        })
+    }
+
+    /// One QUOTA_GET record, at the end of `out`.
+    pub fn quota_record(out: &mut alloc::vec::Vec<u8>, owner: u32, quota: [u64; 4]) {
+        out.extend_from_slice(&owner.to_le_bytes());
+        for value in quota {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    /// How big the volume the path is on is, and how much room is left
+    /// (K227: `df`, libc's statvfs). Payload: a `Space`, SPACE_BYTES
+    /// long. NotSupported where the store cannot say (files in memory,
+    /// /proc). A channel for reading may ask it; its answer says
+    /// read-only.
+    pub const SPACE: u8 = LONG + 35;
+
+    /// SPACE's payload: the block size (u32), the blocks, the free
+    /// blocks and those a program may use (u64 each), the longest name
+    /// (u32) and flags (u32, `SPACE_READ_ONLY`), all LE - then, from
+    /// volid-1, the volume's id (VOLUME_ID_BYTES, zeros for none). A
+    /// client of before reads the first SPACE_BYTES, as `decode` takes
+    /// what is longer.
+    pub const SPACE_BYTES: usize = 4 + 8 * 3 + 4 + 4;
+    /// The volume id after SPACE's first SPACE_BYTES (volid-1).
+    pub const VOLUME_ID_BYTES: usize = 16;
+    /// The volume cannot be changed through this channel.
+    pub const SPACE_READ_ONLY: u32 = 1;
+
+    /// A volume's size and room, as SPACE says it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Space {
+        /// The size of a block, in bytes.
+        pub block_size: u32,
+        /// How many blocks the volume has.
+        pub blocks: u64,
+        /// How many are free.
+        pub free: u64,
+        /// How many of those a program may have (the same, unless the
+        /// store keeps some back).
+        pub available: u64,
+        /// The longest name a file may have, in bytes.
+        pub name_max: u32,
+        /// SPACE_READ_ONLY.
+        pub flags: u32,
+        /// The volume's id (volid-1: TaajFS's, version 20), if it has one.
+        pub volume_id: Option<[u8; VOLUME_ID_BYTES]>,
+    }
+
+    impl Space {
+        /// SPACE's payload.
+        pub fn encode(&self) -> [u8; SPACE_BYTES + VOLUME_ID_BYTES] {
+            let mut out = [0; SPACE_BYTES + VOLUME_ID_BYTES];
+            out[0..4].copy_from_slice(&self.block_size.to_le_bytes());
+            out[4..12].copy_from_slice(&self.blocks.to_le_bytes());
+            out[12..20].copy_from_slice(&self.free.to_le_bytes());
+            out[20..28].copy_from_slice(&self.available.to_le_bytes());
+            out[28..32].copy_from_slice(&self.name_max.to_le_bytes());
+            out[32..36].copy_from_slice(&self.flags.to_le_bytes());
+            out[SPACE_BYTES..].copy_from_slice(&self.volume_id.unwrap_or_default());
+            out
+        }
+
+        /// SPACE's payload read: None if it is too short. Longer is
+        /// taken: a later service may say more after it.
+        pub fn decode(payload: &[u8]) -> Option<Space> {
+            let bytes = payload.get(..SPACE_BYTES)?;
+            let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            // The id, from a service that says one (zeros: none).
+            let volume_id = payload
+                .get(SPACE_BYTES..SPACE_BYTES + VOLUME_ID_BYTES)
+                .map(|id| <[u8; VOLUME_ID_BYTES]>::try_from(id).expect("16 bytes"))
+                .filter(|id| *id != [0; VOLUME_ID_BYTES]);
+            Some(Space { block_size: u32_at(0), blocks: u64_at(4), free: u64_at(12), available: u64_at(20), name_max: u32_at(28), flags: u32_at(32), volume_id })
+        }
+    }
+
+    /// The paths of a QUERY payload.
+    pub fn query_entries(payload: &[u8]) -> impl Iterator<Item = &str> {
+        let mut rest = payload;
+        core::iter::from_fn(move || {
+            let (length, tail) = rest.split_at_checked(2)?;
+            let (path, tail) = tail.split_at_checked(usize::from(u16::from_le_bytes(length.try_into().ok()?)))?;
+            rest = tail;
+            core::str::from_utf8(path).ok()
+        })
+    }
+
+    /// SCRUB's answer (J116): pairs read, mended, lost, unknown - four
+    /// u64s, little-endian.
+    pub fn scrub_counts(payload: &[u8]) -> Option<[u64; 4]> {
+        let mut counts = [0u64; 4];
+        for (n, count) in counts.iter_mut().enumerate() {
+            *count = u64::from_le_bytes(payload.get(n * 8..n * 8 + 8)?.try_into().ok()?);
+        }
+        Some(counts)
+    }
+
+    /// The payload `scrub_counts` reads.
+    pub fn scrub_payload(counts: [u64; 4]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (n, count) in counts.iter().enumerate() {
+            out[n * 8..n * 8 + 8].copy_from_slice(&count.to_le_bytes());
+        }
+        out
+    }
+
+    /// The indexes of an INDEXES payload: each one's attribute and type.
+    pub fn index_entries(payload: &[u8]) -> impl Iterator<Item = (&str, u32)> {
+        let mut rest = payload;
+        core::iter::from_fn(move || {
+            let (&length, tail) = rest.split_first()?;
+            let (name, tail) = tail.split_at_checked(usize::from(length))?;
+            let (kind, tail) = tail.split_at_checked(4)?;
+            rest = tail;
+            Some((core::str::from_utf8(name).ok()?, u32::from_le_bytes(kind.try_into().ok()?)))
+        })
+    }
 
     /// ATTR_WRITE's data: the name, then the value; its length, or None
     /// if the name is empty or too long, or it does not fit `out`.
@@ -405,6 +630,17 @@ pub mod protocol {
         /// Events were lost: the channel was full. What is watched may
         /// have changed in any way since the last event read.
         pub const OVERFLOWED: u8 = 5;
+        /// A live query's (J113): a file, its path from the directory,
+        /// that matches now and did not.
+        pub const ENTERED: u8 = 6;
+        /// A live query's: a file that matched and does not, or is gone.
+        pub const LEFT: u8 = 7;
+        /// A live query's: every file that matched when it was asked has
+        /// been told (ENTERED); what comes after is change.
+        pub const CURRENT: u8 = 8;
+        /// A live query's: it cannot be answered any more - its
+        /// directory gone, its index dropped - and has ended.
+        pub const ENDED: u8 = 9;
     }
 
     /// The longest STALL: 30 seconds of 100 Hz ticks.
@@ -413,10 +649,15 @@ pub mod protocol {
     /// As a WRITE offset: the end of the file.
     pub const APPEND: u64 = u64::MAX;
 
-    /// The longest path, in bytes. (Its length travels in one byte.)
-    pub const NAME_MAX: usize = 200;
-    /// The longest single name in a path.
-    pub const COMPONENT_MAX: usize = 64;
+    /// The room a path needs in C, its zero byte included: POSIX's
+    /// PATH_MAX, as Linux has it (libc's PATH_MAX is this). 4 KiB.
+    pub const PATH_ROOM: usize = 4 << 10;
+    /// The longest path, in bytes: PATH_ROOM less C's zero byte. (Its
+    /// length travels in two bytes, from version 2 on - J118.)
+    pub const NAME_MAX: usize = PATH_ROOM - 1;
+    /// The longest single name in a path: TaajFS's (version 17), and
+    /// POSIX's usual NAME_MAX. libc's NAME_MAX is this.
+    pub const COMPONENT_MAX: usize = 255;
     /// How many directories a path may go through.
     pub const DEPTH_MAX: usize = 16;
 
@@ -440,7 +681,7 @@ pub mod protocol {
         }
     }
 
-    const HEADER: usize = 1 + 1 + 8;
+    const HEADER: usize = 1 + 2 + 8;
     /// Most bytes one READ returns.
     pub const READ_MAX: usize = MESSAGE_MAX - 1;
 
@@ -505,8 +746,20 @@ pub mod protocol {
         /// The file has no attribute of that name (J111). C's ENODATA.
         NoAttribute = 19,
         /// What this store does not keep: attributes outside TaajFS
-        /// (J111). C's ENOTSUP.
+        /// (J111), indexes outside TaajFS (J112). C's ENOTSUP.
         NotSupported = 20,
+        /// The text of a QUERY is not a query (J112). C's EINVAL.
+        BadQuery = 21,
+        /// No index can answer the QUERY: none of its terms is on an
+        /// indexed attribute that every match must have (J112).
+        NotIndexed = 22,
+        /// The change would take the owner of a file past its quota on
+        /// the volume (J117). C's EDQUOT.
+        Quota = 23,
+        /// A request of the protocol's version 1 (J118): its path's length
+        /// was one byte. Not read, and nothing done: the client must be
+        /// built again.
+        OldProtocol = 24,
     }
 
     impl Status {
@@ -532,6 +785,10 @@ pub mod protocol {
                 18 => Status::NotPermitted,
                 19 => Status::NoAttribute,
                 20 => Status::NotSupported,
+                21 => Status::BadQuery,
+                22 => Status::NotIndexed,
+                23 => Status::Quota,
+                24 => Status::OldProtocol,
                 _ => Status::BadRequest,
             }
         }
@@ -559,6 +816,10 @@ pub mod protocol {
                 Status::NotPermitted => "not possible on this file system",
                 Status::NoAttribute => "no such attribute",
                 Status::NotSupported => "this file system keeps no attributes",
+                Status::BadQuery => "not a query",
+                Status::NotIndexed => "no index answers the query",
+                Status::Quota => "over the disk quota",
+                Status::OldProtocol => "the program speaks an older file protocol: it needs building again",
             }
         }
     }
@@ -584,8 +845,8 @@ pub mod protocol {
                 return None;
             }
             out[0] = self.op;
-            out[1] = self.name.len() as u8;
-            let mut at = 2;
+            out[1..3].copy_from_slice(&(self.name.len() as u16).to_le_bytes());
+            let mut at = 3;
             for part in [self.name.as_bytes(), &self.number.to_le_bytes(), self.data] {
                 out[at..at + part.len()].copy_from_slice(part);
                 at += part.len();
@@ -596,9 +857,14 @@ pub mod protocol {
         /// Reads a request; None if it is malformed. The name is only
         /// checked to be UTF-8 - whether it is a good name is for the
         /// file table to say.
+        /// A request of version 1 (`old_form`) is not one.
         pub fn decode(bytes: &'a [u8]) -> Option<Request<'a>> {
+            if old_form(bytes) {
+                return None;
+            }
             let (&op, rest) = bytes.split_first()?;
-            let (&name_length, rest) = rest.split_first()?;
+            let (length, rest) = rest.split_at_checked(2)?;
+            let name_length = u16::from_le_bytes([length[0], length[1]]);
             let (name, rest) = rest.split_at_checked(name_length as usize)?;
             let (number, data) = rest.split_at_checked(8)?;
             Some(Request {
@@ -797,6 +1063,13 @@ pub trait Store {
     /// Writes at `offset` (or protocol::APPEND), creating the file if
     /// needed and filling any gap with zeros; returns the new size.
     fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<u64, Status>;
+    /// The file's whole contents made `data`, made if it is not there
+    /// (WRITE_WHOLE): its size. As a TRUNCATE to 0 and a WRITE at 0 -
+    /// a store that commits does it in one commit (DiskStore).
+    fn write_whole(&mut self, name: &str, data: &[u8]) -> Result<u64, Status> {
+        self.truncate(name, 0)?;
+        self.write(name, 0, data)
+    }
     /// Sets the size, creating the file if needed.
     fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status>;
     /// Removes a file, or a directory with nothing in it.
@@ -849,6 +1122,135 @@ pub trait Store {
         self.stat(path)?;
         Err(Status::NoAttribute)
     }
+    /// The paths of the files under the directory `path` that match the
+    /// query `text` (J112), from that directory, in order. A store that
+    /// keeps no indexes: NotSupported.
+    fn query(&mut self, path: &str, _text: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        self.stat(path)?;
+        Err(Status::NotSupported)
+    }
+    /// The attributes indexed on the store, and their types.
+    fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
+        Ok(alloc::vec::Vec::new())
+    }
+    /// Indexes the attribute `name` of type `kind`.
+    fn make_index(&mut self, _name: &str, _kind: u32) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// Drops the index of the attribute `name`: NoAttribute if none.
+    fn remove_index(&mut self, _name: &str) -> Result<(), Status> {
+        Err(Status::NoAttribute)
+    }
+    /// How big the store is and how much room is left (SPACE, K227);
+    /// the read-only flag is the service's to add. A store that cannot
+    /// say: NotSupported.
+    fn space(&mut self) -> Result<protocol::Space, Status> {
+        Err(Status::NotSupported)
+    }
+    /// Starts a scrub (J116): each metadata block read with its copy,
+    /// the bad one of a pair written again (`scrub_step`). A store with
+    /// no copies to read - memory, /dev, /proc, FAT - NotSupported.
+    fn scrub_start(&mut self) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// Up to `budget` more pairs of the scrub started: the counts - pairs,
+    /// mended, lost, unknown - once it is done, else None.
+    fn scrub_step(&mut self, _budget: usize) -> Result<Option<[u64; 4]>, Status> {
+        Err(Status::NotSupported)
+    }
+    /// Starts a whole-volume trim (fstools-1, TRIM). A store with no disk
+    /// that takes discards: NotSupported.
+    fn trim_start(&mut self) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// Up to `budget` more blocks of the trim started looked at: how many
+    /// were told, once it is done, else None.
+    fn trim_step(&mut self, _budget: u32) -> Result<Option<u64>, Status> {
+        Err(Status::NotSupported)
+    }
+    /// The quotas (QUOTA_GET): `owner`'s, or every owner's. NotSupported
+    /// where none are kept.
+    fn quotas(&mut self, _owner: Option<u32>) -> Result<alloc::vec::Vec<(u32, [u64; 4])>, Status> {
+        Err(Status::NotSupported)
+    }
+    /// An owner's limits set (QUOTA_SET).
+    fn set_quota(&mut self, _owner: u32, _blocks: u64, _files: u64) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// The volume grown, online (RESIZE): to `blocks`, or to what its
+    /// device holds. The old count and the new.
+    fn grow(&mut self, _blocks: Option<u32>) -> Result<(u32, u32), Status> {
+        Err(Status::NotSupported)
+    }
+}
+
+/// Whether an administrative request (fstools-1: TRIM, QUOTA_GET,
+/// QUOTA_SET, RESIZE) may be answered: only on the root channel that may
+/// change files. A channel for reading: ReadOnly; an opened file's or
+/// directory's own channel: NotPermitted.
+pub fn admin_allowed(access: Access, root: bool) -> Result<(), Status> {
+    if !root {
+        return Err(Status::NotPermitted);
+    }
+    if access == Access::ReadOnly {
+        return Err(Status::ReadOnly);
+    }
+    Ok(())
+}
+
+/// QUOTA_GET, QUOTA_SET and RESIZE answered (fstools-1), `root` whether
+/// the message came on a root channel: the reply's length - or None if
+/// the message is none of them, for the rest of the service to answer.
+/// (TRIM, in steps, is the request loop's: `admin_allowed`, then
+/// `Store::trim_start`.)
+pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+    let op = *message.first()?;
+    if ![protocol::QUOTA_GET, protocol::QUOTA_SET, protocol::RESIZE].contains(&op) {
+        return None;
+    }
+    let answered = (|| -> Result<alloc::vec::Vec<u8>, Status> {
+        let request = Request::decode(message).ok_or(Status::BadRequest)?;
+        admin_allowed(access, root)?;
+        match op {
+            protocol::QUOTA_GET => {
+                let owner = match request.number {
+                    protocol::ALL_OWNERS => None,
+                    number => Some(u32::try_from(number).map_err(|_| Status::BadRequest)?),
+                };
+                let mut out = alloc::vec::Vec::new();
+                for (owner, quota) in store.quotas(owner)? {
+                    if out.len() + protocol::QUOTA_RECORD > MESSAGE_MAX - 1 {
+                        break;
+                    }
+                    protocol::quota_record(&mut out, owner, quota);
+                }
+                Ok(out)
+            }
+            protocol::QUOTA_SET => {
+                let owner = u32::try_from(request.number).map_err(|_| Status::BadRequest)?;
+                let limit = |at: usize| request.data.get(at..at + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+                let (Some(blocks), Some(files), 16) = (limit(0), limit(8), request.data.len()) else { return Err(Status::BadRequest) };
+                store.set_quota(owner, blocks, files).map(|()| alloc::vec::Vec::new())
+            }
+            _ => {
+                let blocks = match request.number {
+                    0 => None,
+                    number => Some(u32::try_from(number).map_err(|_| Status::TooBig)?),
+                };
+                let (old, new) = store.grow(blocks)?;
+                let mut out = u64::from(old).to_le_bytes().to_vec();
+                out.extend_from_slice(&u64::from(new).to_le_bytes());
+                Ok(out)
+            }
+        }
+    })();
+    let (status, payload) = match answered {
+        Ok(payload) => (Status::Ok, payload),
+        Err(status) => (status, alloc::vec::Vec::new()),
+    };
+    reply[0] = status as u8;
+    reply[1..1 + payload.len()].copy_from_slice(&payload);
+    Some(1 + payload.len())
 }
 
 /// One attribute of a file (J111): TaajFS's, which every store uses.
@@ -872,17 +1274,36 @@ pub fn serve(store: &mut impl Store, access: Access, message: &[u8], reply: &mut
 /// READ_INTO (and so is no business of this function). Reading needs
 /// no permission beyond either channel's.
 pub fn serve_into(store: &mut impl Store, message: &[u8], into: &mut [u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
-    let request = Request::decode(message).filter(|request| request.op == protocol::READ_INTO)?;
+    let request = Request::decode(message).filter(|request| matches!(request.op, protocol::READ_INTO | protocol::READ_INTO_AT))?;
     Some(serve_into_request(store, &request, into, reply))
 }
 
 /// `serve_into`, for a request already read, whose name is a path from
 /// the root (`nodes` works it out).
 pub(crate) fn serve_into_request(store: &mut impl Store, request: &Request, into: &mut [u8], reply: &mut [u8; MESSAGE_MAX]) -> usize {
-    // The window: from the offset, at most READ_INTO_MAX, and none of
-    // it past the object's end.
-    let start = usize::try_from(request.number).unwrap_or(usize::MAX).min(into.len());
-    let end = start + (into.len() - start).min(protocol::READ_INTO_MAX);
+    // The window. READ_INTO: from the offset, at most READ_INTO_MAX,
+    // and none of it past the object's end. READ_INTO_AT: the place the
+    // request names, whole within the object and READ_INTO_MAX.
+    let window = if request.op == protocol::READ_INTO_AT {
+        let place = (request.data.len() == 16).then(|| {
+            let start = u64::from_le_bytes(request.data[..8].try_into().expect("8 bytes"));
+            let length = u64::from_le_bytes(request.data[8..].try_into().expect("8 bytes"));
+            (start, length)
+        });
+        place.and_then(|(start, length)| {
+            let start = usize::try_from(start).ok()?;
+            let length = usize::try_from(length).ok().filter(|&length| length <= protocol::READ_INTO_MAX)?;
+            let end = start.checked_add(length).filter(|&end| end <= into.len())?;
+            Some((start, end))
+        })
+    } else {
+        let start = usize::try_from(request.number).unwrap_or(usize::MAX).min(into.len());
+        Some((start, start + (into.len() - start).min(protocol::READ_INTO_MAX)))
+    };
+    let Some((start, end)) = window else {
+        reply[0] = Status::BadRequest as u8;
+        return 1;
+    };
     match store.read(request.name, request.number, &mut into[start..end]) {
         Ok(n) => {
             reply[0] = Status::Ok as u8;
@@ -963,7 +1384,8 @@ pub fn open_stream(store: &mut impl Store, access: Access, message: &[u8], reply
     match Request::decode(message) {
         Some(request) => open_stream_request(store, access, &request, reply),
         None => {
-            reply[0] = Status::BadRequest as u8;
+            let status = if protocol::old_form(message) { Status::OldProtocol } else { Status::BadRequest };
+            reply[0] = status as u8;
             (1, None)
         }
     }
@@ -1064,6 +1486,14 @@ pub enum Access {
 
 /// The payload of the reply, written into `out`.
 fn answer(store: &mut impl Store, access: Access, message: &[u8], out: &mut [u8]) -> Result<usize, Status> {
+    if protocol::old_form(message) {
+        return Err(Status::OldProtocol);
+    }
+    // VERSION (K153): the service's, whatever the client's.
+    if message.first() == Some(&protocol::VERSION_OP) {
+        out[..2].copy_from_slice(&protocol::VERSION.to_le_bytes());
+        return Ok(2);
+    }
     let request = Request::decode(message).ok_or(Status::BadRequest)?;
     answer_request(store, access, &request, out, None)
 }
@@ -1079,6 +1509,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
     let changes = matches!(
         request.op,
         protocol::WRITE
+            | protocol::WRITE_WHOLE
             | protocol::TRUNCATE
             | protocol::REMOVE
             | protocol::STALL
@@ -1093,6 +1524,8 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             | protocol::LINK
             | protocol::ATTR_WRITE
             | protocol::ATTR_REMOVE
+            | protocol::MKINDEX
+            | protocol::RMINDEX
     );
     if changes && access == Access::ReadOnly {
         return Err(Status::ReadOnly);
@@ -1130,6 +1563,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         }
         protocol::READ => store.read(name, request.number, out),
         protocol::WRITE => Ok(put_number(out, store.write(name, request.number, request.data)?)),
+        protocol::WRITE_WHOLE => Ok(put_number(out, store.write_whole(name, request.data)?)),
         protocol::TRUNCATE => store.truncate(name, request.number).map(|()| 0),
         protocol::REMOVE => store.remove(name).map(|()| 0),
         protocol::STAT => {
@@ -1169,7 +1603,8 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         }
         // Attributes (J111) are of what a symbolic link points to: the
         // client follows it (J77), as for a READ.
-        protocol::ATTRS | protocol::ATTR_READ | protocol::ATTR_WRITE | protocol::ATTR_REMOVE
+        // So is the directory a QUERY asks (J112).
+        protocol::ATTRS | protocol::ATTR_READ | protocol::ATTR_WRITE | protocol::ATTR_REMOVE | protocol::QUERY
             if matches!(store.stat(name), Ok((Kind::Symlink, _))) =>
         {
             Err(Status::Link)
@@ -1210,6 +1645,68 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             let attribute = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
             store.remove_attribute(name, attribute).map(|()| 0)
         }
+        // Indexes and queries (J112). A QUERY's paths are from the
+        // directory; one past `hidden` (REMOVED, at the root) is no
+        // match a client may see.
+        protocol::QUERY => {
+            let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;
+            let from = usize::try_from(request.number).unwrap_or(usize::MAX);
+            let mut at = 0;
+            let hidden = hidden.map(|(hidden, _)| hidden);
+            let shown = |path: &&alloc::string::String| !hidden.is_some_and(|h| path.strip_prefix(h).is_some_and(|rest| rest.starts_with('/')));
+            for path in store.query(name, text)?.iter().filter(shown).skip(from) {
+                let entry = 2 + path.len();
+                if path.len() > usize::from(u16::MAX) {
+                    return Err(Status::TooBig);
+                }
+                if at + entry > out.len() {
+                    break;
+                }
+                out[at..at + 2].copy_from_slice(&(path.len() as u16).to_le_bytes());
+                out[at + 2..at + entry].copy_from_slice(path.as_bytes());
+                at += entry;
+            }
+            Ok(at)
+        }
+        protocol::SPACE => {
+            store.stat(name)?;
+            let mut space = store.space()?;
+            if access == Access::ReadOnly || store.read_only() {
+                space.flags |= protocol::SPACE_READ_ONLY;
+            }
+            let bytes = space.encode();
+            out.get_mut(..bytes.len()).ok_or(Status::TooBig)?.copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+        protocol::INDEXES => {
+            store.stat(name)?;
+            let mut at = 0;
+            for (attribute, kind) in store.indexes()? {
+                let entry = 1 + attribute.len() + 4;
+                if at + entry > out.len() {
+                    return Err(Status::TooBig);
+                }
+                out[at] = attribute.len() as u8;
+                out[at + 1..at + 1 + attribute.len()].copy_from_slice(attribute.as_bytes());
+                out[at + 1 + attribute.len()..at + entry].copy_from_slice(&kind.to_le_bytes());
+                at += entry;
+            }
+            Ok(at)
+        }
+        protocol::MKINDEX => {
+            store.stat(name)?;
+            let attribute = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
+            let kind = u32::try_from(request.number).map_err(|_| Status::BadRequest)?;
+            if attribute.is_empty() || attribute.len() > protocol::ATTR_NAME_MAX {
+                return Err(Status::BadName);
+            }
+            store.make_index(attribute, kind).map(|()| 0)
+        }
+        protocol::RMINDEX => {
+            store.stat(name)?;
+            let attribute = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
+            store.remove_index(attribute).map(|()| 0)
+        }
         protocol::STALL if request.number <= protocol::STALL_MAX => Ok(0),
         protocol::CRASH => Ok(0),
         protocol::ACCESS => {
@@ -1248,7 +1745,12 @@ mod idl_tests {
             Open = protocol::OPEN, Watch = protocol::WATCH, Chmod = protocol::CHMOD, Chown = protocol::CHOWN,
             Utimes = protocol::UTIMES, Symlink = protocol::SYMLINK, Readlink = protocol::READLINK, Crash = protocol::CRASH,
             Link = protocol::LINK, Map = protocol::MAP, Attrs = protocol::ATTRS, AttrRead = protocol::ATTR_READ,
-            AttrWrite = protocol::ATTR_WRITE, AttrRemove = protocol::ATTR_REMOVE,
+            AttrWrite = protocol::ATTR_WRITE, AttrRemove = protocol::ATTR_REMOVE, Query = protocol::QUERY,
+            Indexes = protocol::INDEXES, Mkindex = protocol::MKINDEX, Rmindex = protocol::RMINDEX, Live = protocol::LIVE,
+            Space = protocol::SPACE,
+            Scrub = protocol::SCRUB,
+            Trim = protocol::TRIM, QuotaGet = protocol::QUOTA_GET, QuotaSet = protocol::QUOTA_SET, Resize = protocol::RESIZE,
+            WriteWhole = protocol::WRITE_WHOLE, ReadIntoAt = protocol::READ_INTO_AT,
         );
     }
 
@@ -1575,6 +2077,144 @@ mod tests {
         assert_eq!(listed(&mut store, "d/kept").len(), 1);
     }
 
+    fn queried(store: &mut impl Store, dir: &str, from: u64, text: &str) -> (Status, Vec<String>) {
+        let (status, payload) = ask_number(store, Access::ReadOnly, protocol::QUERY, dir, from, text.as_bytes());
+        (status, protocol::query_entries(&payload).map(String::from).collect())
+    }
+
+    /// Files in memory have no size of their own to say: SPACE is
+    /// refused, NotSupported, and a payload is never made up.
+    #[test]
+    fn space_in_memory_is_not_said() {
+        let mut store = RamStore::new();
+        let (status, payload) = ask(&mut store, Access::ReadWrite, protocol::SPACE, "", &[]);
+        assert_eq!((status, payload.len()), (Status::NotSupported, 0));
+        assert_eq!(protocol::Space::decode(&[0; protocol::SPACE_BYTES - 1]), None, "too short");
+        let space = protocol::Space { block_size: 512, blocks: 9, free: 8, available: 7, name_max: 255, flags: 1, volume_id: None };
+        let bytes = space.encode();
+        assert_eq!(protocol::Space::decode(&bytes), Some(space));
+        let mut longer = bytes.to_vec();
+        longer.push(0xff);
+        assert_eq!(protocol::Space::decode(&longer), Some(space), "a later service may say more");
+    }
+
+    /// On a disk of its own: 400 files, too slow under Miri, whose
+    /// big-endian run skips `disk::` (as the store's own tests).
+    mod disk {
+        use super::*;
+
+        /// SPACE (K227): the volume's blocks and the free ones, which
+        /// fall as a file is written and come back when it is removed;
+        /// read-only said on a channel for reading; refused on a name
+        /// that is not there.
+        #[test]
+        fn a_volume_says_its_space() {
+            let mut device = MemDevice::new(512);
+            format_volume(&mut device, 512).unwrap();
+            let mut store = DiskStore::mount(device).unwrap();
+            let space = |store: &mut DiskStore<MemDevice>, access, name: &str| {
+                let (status, payload) = ask(store, access, protocol::SPACE, name, &[]);
+                (status, protocol::Space::decode(&payload))
+            };
+            let (status, Some(before)) = space(&mut store, Access::ReadWrite, "") else { panic!("no space said") };
+            assert_eq!(status, Status::Ok);
+            assert_eq!((before.block_size as usize, before.blocks, before.flags), (taajfs::format::BLOCK_SIZE, 512, 0));
+            assert!(before.free > 0 && before.free < before.blocks && before.available == before.free, "{before:?}");
+            assert_eq!(before.name_max as usize, taajfs::format::LONG_NAME_MAX);
+
+            let big = alloc::vec![7u8; 10 * taajfs::format::BLOCK_SIZE];
+            // In pieces a message holds.
+            const PIECE: usize = 1024;
+            assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "big", &big[..PIECE]).0, Status::Ok);
+            let mut at = PIECE;
+            while at < big.len() {
+                let end = (at + PIECE).min(big.len());
+                assert_eq!(ask_number(&mut store, Access::ReadWrite, WRITE, "big", at as u64, &big[at..end]).0, Status::Ok);
+                at = end;
+            }
+            let (_, Some(after)) = space(&mut store, Access::ReadWrite, "big") else { panic!("no space said") };
+            assert!(after.free + 10 <= before.free, "ten blocks of data taken at least: {before:?} then {after:?}");
+            assert_eq!(ask(&mut store, Access::ReadWrite, protocol::REMOVE, "big", &[]).0, Status::Ok);
+            let (_, Some(removed)) = space(&mut store, Access::ReadWrite, "") else { panic!("no space said") };
+            assert_eq!(removed.free, before.free, "every block came back");
+
+            let (status, Some(look)) = space(&mut store, Access::ReadOnly, "") else { panic!("no space said") };
+            assert_eq!((status, look.flags), (Status::Ok, protocol::SPACE_READ_ONLY));
+            assert_eq!(space(&mut store, Access::ReadWrite, "nothing").0, Status::NotFound);
+        }
+
+        #[test]
+        fn queries_on_disk_are_answered_from_indexes_and_page() {
+            use taajfs::format::attribute_type::{INT32, RAW, STRING};
+            let mut device = MemDevice::new(4096);
+            format_volume(&mut device, 4096).unwrap();
+            let mut store = DiskStore::mount(device).unwrap();
+            assert_eq!(ask(&mut store, Access::ReadWrite, protocol::MKDIR, "mail", &[]).0, Status::Ok);
+            let long = "x".repeat(50);
+            for i in 0..400 {
+                let path = format!("mail/{long}{i:03}");
+                assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, &path, b"m").0, Status::Ok);
+                assert_eq!(give(&mut store, Access::ReadWrite, &path, "rating", INT32, &(i as i32).to_le_bytes()), Status::Ok, "{path}");
+            }
+            assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "top", b"t").0, Status::Ok);
+            assert_eq!(give(&mut store, Access::ReadWrite, "top", "rating", INT32, &999i32.to_le_bytes()), Status::Ok);
+            assert_eq!(queried(&mut store, "", 0, "rating > 1").0, Status::NotIndexed);
+            // Made; refused as it should be.
+            let mkindex = |store: &mut DiskStore<MemDevice>, access, name: &str, kind: u32| ask_number(store, access, protocol::MKINDEX, "", u64::from(kind), name.as_bytes()).0;
+            assert_eq!(mkindex(&mut store, Access::ReadOnly, "rating", INT32), Status::ReadOnly);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "rating", INT32), Status::Ok);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "rating", INT32), Status::Exists);
+            // A file's own size: an int64, and no other type.
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "size", INT32), Status::BadRequest);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "", INT32), Status::BadName);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "blob", RAW), Status::BadRequest);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "from", STRING), Status::Ok);
+            let (status, payload) = ask(&mut store, Access::ReadOnly, protocol::INDEXES, "mail", &[]);
+            assert_eq!(status, Status::Ok);
+            assert_eq!(protocol::index_entries(&payload).collect::<Vec<_>>(), [("from", STRING), ("rating", INT32)]);
+            // Answered, from the directory asked; paged past what fits (a
+            // reply holds 16 KiB).
+            assert_eq!(queried(&mut store, "", 0, "rating > 500"), (Status::Ok, vec![String::from("top")]));
+            assert_eq!(queried(&mut store, "mail", 0, "rating == 7"), (Status::Ok, vec![format!("{long}007")]));
+            assert_eq!(queried(&mut store, "mail", 0, "rating > 500").1, Vec::<String>::new());
+            let (status, first) = queried(&mut store, "mail", 0, "rating >= 0");
+            assert_eq!(status, Status::Ok);
+            assert!(first.len() > 5 && first.len() < 400, "{} fit", first.len());
+            let mut all = first.clone();
+            loop {
+                let (_, more) = queried(&mut store, "mail", all.len() as u64, "rating >= 0");
+                if more.is_empty() {
+                    break;
+                }
+                all.extend(more);
+            }
+            assert_eq!(all.len(), 400);
+            assert!(all.windows(2).all(|w| w[0] < w[1]), "in order, once each");
+            assert_eq!(queried(&mut store, "", 0, "rating >").0, Status::BadQuery);
+            assert_eq!(queried(&mut store, "", 0, "other == 1").0, Status::NotIndexed);
+            assert_eq!(queried(&mut store, "top", 0, "rating > 1").0, Status::NotDirectory);
+            assert_eq!(queried(&mut store, "none", 0, "rating > 1").0, Status::NotFound);
+            // Dropped.
+            assert_eq!(ask(&mut store, Access::ReadOnly, protocol::RMINDEX, "", b"rating").0, Status::ReadOnly);
+            assert_eq!(ask(&mut store, Access::ReadWrite, protocol::RMINDEX, "", b"rating").0, Status::Ok);
+            assert_eq!(ask(&mut store, Access::ReadWrite, protocol::RMINDEX, "", b"rating").0, Status::NoAttribute);
+            assert_eq!(queried(&mut store, "", 0, "rating > 1").0, Status::NotIndexed);
+            for status in [Status::BadQuery, Status::NotIndexed] {
+                assert_eq!(Status::from_u8(status as u8), status);
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_without_indexes_says_so() {
+        let mut store = RamStore::new();
+        assert_eq!(ask(&mut store, Access::ReadWrite, protocol::MKDIR, "d", &[]).0, Status::Ok);
+        assert_eq!(queried(&mut store, "d", 0, "rating > 1").0, Status::NotSupported);
+        assert_eq!(ask_number(&mut store, Access::ReadWrite, protocol::MKINDEX, "", 0, b"rating").0, Status::NotSupported);
+        let (status, payload) = ask(&mut store, Access::ReadOnly, protocol::INDEXES, "", &[]);
+        assert_eq!((status, payload.len()), (Status::Ok, 0));
+    }
+
     #[test]
     fn a_store_without_attributes_lists_none_and_refuses_them() {
         let mut store = crate::dev::DevStore::new(|_| false);
@@ -1584,5 +2224,288 @@ mod tests {
         assert_eq!(ask(&mut store, Access::ReadOnly, protocol::ATTR_READ, "null", b"a").0, Status::NoAttribute);
         assert_eq!(Status::from_u8(Status::NotSupported as u8), Status::NotSupported);
         assert_eq!(Status::from_u8(Status::NoAttribute as u8), Status::NoAttribute);
+    }
+
+    // ---- names of 255 bytes, paths of 4095 (J118, names255-2) --------------
+
+    /// Through the protocol, on `store`: names of 64, 65, 200 and 255
+    /// bytes made, listed, stated, renamed and removed; 256 refused; a path
+    /// of NAME_MAX bytes - 4095 - through 16 directories of 255, and one
+    /// of NAME_MAX + 1 refused, by the client and by the service.
+    fn long_names_and_paths(store: &mut impl Store) {
+        let rw = Access::ReadWrite;
+        for length in [64, 65, 200, 255] {
+            let name = "a".repeat(length);
+            let renamed = "b".repeat(length);
+            assert_eq!(ask(store, rw, WRITE, &name, b"long").0, Status::Ok, "{length}");
+            let (status, listing) = ask(store, rw, protocol::LIST, "", &[]);
+            assert_eq!(status, Status::Ok);
+            assert!(protocol::entries(&listing).any(|(n, _, size)| n == name && size == 4), "{length} listed");
+            assert_eq!(ask(store, rw, STAT, &name, &[]).0, Status::Ok, "{length}");
+            assert_eq!(ask(store, rw, protocol::RENAME, &name, renamed.as_bytes()).0, Status::Ok, "{length}");
+            let (status, data) = ask(store, rw, protocol::READ, &renamed, &[]);
+            assert_eq!((status, &data[..]), (Status::Ok, &b"long"[..]), "{length} read back");
+            assert_eq!(ask(store, rw, protocol::REMOVE, &renamed, &[]).0, Status::Ok, "{length}");
+        }
+        assert_eq!(ask(store, rw, WRITE, &"c".repeat(256), b"x").0, Status::BadName, "256");
+        assert_eq!(ask(store, rw, protocol::RENAME, "nothing", "d".repeat(256).as_bytes()).0, Status::BadName);
+        // 15 directories of 255 bytes and a name of 255: 15 * 256 + 255.
+        let mut path = String::new();
+        for depth in 0..15 {
+            if depth > 0 {
+                path.push('/');
+            }
+            path.push_str(&format!("{depth:x}").repeat(255)[..255]);
+            assert_eq!(ask(store, rw, protocol::MKDIR, &path, &[]).0, Status::Ok, "depth {depth}");
+        }
+        let deepest = format!("{path}/{}", "z".repeat(255));
+        assert_eq!(deepest.len(), protocol::NAME_MAX);
+        assert_eq!(ask(store, rw, WRITE, &deepest, b"deep").0, Status::Ok);
+        assert_eq!(ask(store, rw, protocol::READ, &deepest, &[]).1, b"deep");
+        // One byte more: the client does not send it...
+        let over = format!("{path}/y/{}", "z".repeat(254));
+        assert_eq!(over.len(), protocol::NAME_MAX + 1);
+        let mut message = [0u8; MESSAGE_MAX];
+        assert_eq!(Request { op: WRITE, name: &over, number: 0, data: b"x" }.encode(&mut message), None);
+        // ...and the service refuses it, made by hand.
+        message[0] = WRITE;
+        message[1..3].copy_from_slice(&(over.len() as u16).to_le_bytes());
+        message[3..3 + over.len()].copy_from_slice(over.as_bytes());
+        let mut reply = [0u8; MESSAGE_MAX];
+        serve(store, rw, &message[..3 + over.len() + 8], &mut reply);
+        assert_eq!(Status::from_u8(reply[0]), Status::BadName);
+    }
+
+    #[test]
+    fn names_of_255_bytes_and_paths_of_4095_in_memory_and_on_a_disk() {
+        long_names_and_paths(&mut ram::RamStore::new());
+        let mut device = MemDevice::new(1024);
+        format_volume(&mut device, 1024).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        long_names_and_paths(&mut store);
+        // On the disk, as written.
+        let mut store = DiskStore::mount(store.into_device()).unwrap();
+        let rw = Access::ReadWrite;
+        let path: Vec<String> = (0..15).map(|d: usize| format!("{d:x}").repeat(255)[..255].to_string()).collect();
+        let deepest = format!("{}/{}", path.join("/"), "z".repeat(255));
+        assert_eq!(ask(&mut store, rw, protocol::READ, &deepest, &[]).1, b"deep", "after a remount");
+    }
+
+    #[test]
+    fn a_request_of_version_1_is_refused_and_does_nothing() {
+        let mut store = ram::RamStore::new();
+        // Version 1's WRITE: op 3, the path's length in one byte.
+        let mut old = vec![3u8, 5];
+        old.extend_from_slice(b"notes");
+        old.extend_from_slice(&0u64.to_le_bytes());
+        old.extend_from_slice(b"hello");
+        let mut reply = [0u8; MESSAGE_MAX];
+        assert_eq!(serve(&mut store, Access::ReadWrite, &old, &mut reply), 1);
+        assert_eq!(Status::from_u8(reply[0]), Status::OldProtocol);
+        assert_eq!(Status::OldProtocol.describe(), "the program speaks an older file protocol: it needs building again");
+        assert_eq!(ask(&mut store, Access::ReadWrite, STAT, "notes", &[]).0, Status::NotFound, "nothing written");
+        // Every op of version 1, and a stream's, the same.
+        for op in 1..=protocol::LONG {
+            old[0] = op;
+            serve(&mut store, Access::ReadWrite, &old, &mut reply);
+            assert_eq!(Status::from_u8(reply[0]), Status::OldProtocol, "op {op}");
+            assert!(Request::decode(&old).is_none());
+        }
+        old[0] = 14;
+        let (n, stream) = open_stream(&mut store, Access::ReadWrite, &old, &mut reply);
+        assert_eq!((n, Status::from_u8(reply[0]), stream.is_none()), (1, Status::OldProtocol, true));
+        // VERSION, of any client: the service's, 2.
+        let n = serve(&mut store, Access::ReadOnly, &[protocol::VERSION_OP, 1, 0], &mut reply);
+        assert_eq!((Status::from_u8(reply[0]), &reply[1..n]), (Status::Ok, &2u16.to_le_bytes()[..]));
+        assert_eq!(protocol::VERSION, protocols::files::VERSION);
+    }
+
+    // ---- TRIM, quotas and growth on the protocol (fstools-1) ---------------
+
+    /// An administrative request answered through `serve_admin`: status
+    /// and payload.
+    fn admin(store: &mut impl Store, access: Access, root: bool, op: u8, number: u64, data: &[u8]) -> (Status, Vec<u8>) {
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request { op, name: "", number, data }.encode(&mut message).unwrap();
+        let mut reply = [0u8; MESSAGE_MAX];
+        let length = serve_admin(store, access, root, &message[..n], &mut reply).expect("one of them");
+        (Status::from_u8(reply[0]), reply[1..length].to_vec())
+    }
+
+    fn limits(blocks: u64, files: u64) -> Vec<u8> {
+        [blocks.to_le_bytes(), files.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn quotas_are_set_and_said_and_held_to_through_the_protocol() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let rw = Access::ReadWrite;
+        assert_eq!(admin(&mut store, rw, true, protocol::QUOTA_GET, 0, &[]).0, Status::NotSupported, "none kept yet");
+        ask(&mut store, rw, WRITE, "mine", &[7; 3000]);
+        assert_eq!(admin(&mut store, rw, true, protocol::QUOTA_SET, 0, &limits(1000, 0)).0, Status::Ok);
+        let (status, payload) = admin(&mut store, rw, true, protocol::QUOTA_GET, 0, &[]);
+        assert_eq!(status, Status::Ok);
+        let records: Vec<(u32, [u64; 4])> = protocol::quota_records(&payload).collect();
+        assert_eq!(records.len(), 1);
+        let (owner, [block_limit, file_limit, blocks, files]) = records[0];
+        assert_eq!((owner, block_limit, file_limit), (0, 1000, 0));
+        // (3000 bytes: in its inode, on a volume of 19 - the inode alone.)
+        assert!(blocks >= 1 && files >= 1, "{blocks} blocks, {files} files");
+        // An owner with nothing: zeros. All: each with a limit or use.
+        assert_eq!(protocol::quota_records(&admin(&mut store, rw, true, protocol::QUOTA_GET, 77, &[]).1).next(), Some((77, [0; 4])));
+        admin(&mut store, rw, true, protocol::QUOTA_SET, 5, &limits(9, 9));
+        let all: Vec<u32> = protocol::quota_records(&admin(&mut store, rw, true, protocol::QUOTA_GET, protocol::ALL_OWNERS, &[]).1).map(|r| r.0).collect();
+        assert_eq!(all, [0, 5]);
+        // Held to: a write past the limit is Quota (EDQUOT in libc).
+        admin(&mut store, rw, true, protocol::QUOTA_SET, 0, &limits(blocks, 0));
+        assert_eq!(ask(&mut store, rw, WRITE, "more", &[1; 5000]).0, Status::Quota);
+        // Wrong forms.
+        assert_eq!(admin(&mut store, rw, true, protocol::QUOTA_SET, 0, &[1, 2, 3]).0, Status::BadRequest);
+        assert_eq!(admin(&mut store, rw, true, protocol::QUOTA_SET, 1 << 40, &limits(1, 1)).0, Status::BadRequest);
+        // Elsewhere: not kept.
+        assert_eq!(admin(&mut ram::RamStore::new(), rw, true, protocol::QUOTA_GET, 0, &[]).0, Status::NotSupported);
+    }
+
+    #[test]
+    fn a_volume_grows_online_to_its_disk_and_never_shrinks() {
+        let mut device = MemDevice::new(1024);
+        format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let rw = Access::ReadWrite;
+        ask(&mut store, rw, WRITE, "kept", b"through the growth");
+        let size = |payload: &[u8]| (protocol::number(payload).unwrap(), protocol::number(&payload[8..]).unwrap());
+        let (status, payload) = admin(&mut store, rw, true, protocol::RESIZE, 600, &[]);
+        assert_eq!((status, size(&payload)), (Status::Ok, (512, 600)));
+        assert_eq!(admin(&mut store, rw, true, protocol::RESIZE, 2000, &[]).0, Status::TooBig, "past the disk");
+        assert_eq!(admin(&mut store, rw, true, protocol::RESIZE, 300, &[]).0, Status::BadRequest, "smaller: tfstool's");
+        let (status, payload) = admin(&mut store, rw, true, protocol::RESIZE, 0, &[]);
+        assert_eq!((status, size(&payload)), (Status::Ok, (600, 1024)), "to the disk's size");
+        assert_eq!(store.total_blocks(), 1024);
+        let mut store = DiskStore::mount(store.into_device()).unwrap();
+        assert_eq!(store.total_blocks(), 1024);
+        assert_eq!(ask(&mut store, rw, protocol::READ, "kept", &[]).1, b"through the growth");
+        assert_eq!(admin(&mut ram::RamStore::new(), rw, true, protocol::RESIZE, 0, &[]).0, Status::NotSupported);
+    }
+
+    #[test]
+    fn a_trim_runs_in_steps_and_says_how_many_it_told() {
+        let mut device = MemDevice::new(1024);
+        format_volume(&mut device, 1024).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let rw = Access::ReadWrite;
+        for name in ["g1", "g2", "g3", "g4"] {
+            assert_eq!(ask(&mut store, rw, WRITE, name, &[3; 12_000]).0, Status::Ok);
+            ask(&mut store, rw, protocol::REMOVE, name, &[]);
+        }
+        ask(&mut store, rw, WRITE, "after", b"x");
+        store.trim_start().unwrap();
+        assert_eq!(store.trim_start(), Err(Status::Busy));
+        let mut steps = 0;
+        let told = loop {
+            steps += 1;
+            if let Some(told) = store.trim_step(100).unwrap() {
+                break told;
+            }
+        };
+        assert!(steps >= 10 && told > 900, "{steps} steps, {told} told");
+        assert_eq!(store.trim_step(100), Err(Status::BadRequest), "none under way");
+        // A store with no disk that takes discards.
+        assert_eq!(ram::RamStore::new().trim_start(), Err(Status::NotSupported));
+    }
+
+    #[test]
+    fn administrative_requests_only_on_the_root_channel_that_may_change_files() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 256).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        for op in [protocol::QUOTA_GET, protocol::QUOTA_SET, protocol::RESIZE] {
+            let data = if op == protocol::QUOTA_SET { limits(1, 1) } else { Vec::new() };
+            assert_eq!(admin(&mut store, Access::ReadOnly, true, op, 0, &data).0, Status::ReadOnly, "op {op}: read-only");
+            assert_eq!(admin(&mut store, Access::ReadWrite, false, op, 0, &data).0, Status::NotPermitted, "op {op}: an opened node's channel");
+        }
+        assert_eq!(store.total_blocks(), 256, "nothing grown");
+        assert_eq!(admin_allowed(Access::ReadOnly, true), Err(Status::ReadOnly));
+        assert_eq!(admin_allowed(Access::ReadWrite, false), Err(Status::NotPermitted));
+        assert_eq!(admin_allowed(Access::ReadWrite, true), Ok(()));
+        // Other requests are not serve_admin's.
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request::new(STAT, "", 0).encode(&mut message).unwrap();
+        assert!(serve_admin(&mut store, Access::ReadWrite, true, &message[..n], &mut [0u8; MESSAGE_MAX]).is_none());
+    }
+
+    // ---- the raise to 19 at the first small write (inline-1) ----------------
+
+    #[test]
+    fn a_volume_of_18_mounted_and_read_stays_18_until_a_small_file_is_written() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut volume = taajfs::Volume::mount(device).unwrap();
+        volume.put("notes", b"written at 18").unwrap();
+        volume.set_quota(0, 0, 0).unwrap();
+        assert_eq!(volume.superblock().version, 18);
+        let device = volume.into_device();
+        let before = device.blocks.clone();
+        // Mounted by the file service, read every way: not written.
+        let mut store = DiskStore::mount(device).unwrap();
+        assert_eq!(ask(&mut store, Access::ReadOnly, protocol::READ, "notes", &[]).1, b"written at 18");
+        assert_eq!(ask(&mut store, Access::ReadWrite, protocol::READ, "notes", &[]).1, b"written at 18");
+        assert_eq!(ask(&mut store, Access::ReadWrite, STAT, "notes", &[]).0, Status::Ok);
+        assert_eq!(ask(&mut store, Access::ReadWrite, protocol::LIST, "", &[]).0, Status::Ok);
+        // A read-only channel's write is refused before the store: still
+        // nothing written.
+        assert_eq!(ask(&mut store, Access::ReadOnly, WRITE, "small", b"no").0, Status::ReadOnly);
+        let device = store.into_device();
+        assert!(device.blocks == before, "a mount, reads and a refused write wrote nothing");
+        let mut store = DiskStore::mount(device).unwrap();
+        // The first small file raises it.
+        assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "small", b"yes").0, Status::Ok);
+        let volume = taajfs::Volume::mount(store.into_device()).unwrap();
+        assert_eq!(volume.superblock().version, 19);
+    }
+
+    // ---- the volume id (volid-1) ----------------------------------------------
+
+    fn test_id() -> [u8; 16] {
+        *b"from the service"
+    }
+
+    #[test]
+    fn a_volume_gets_its_id_at_its_first_change_and_space_says_it() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut volume = taajfs::Volume::mount(device).unwrap();
+        volume.put("notes", b"before any id").unwrap();
+        // (Of 18: the mount raises a volume below 8 to it, as it always
+        // has - this is about what is written past that.)
+        volume.set_quota(0, 0, 0).unwrap();
+        let device = volume.into_device();
+        let before = device.blocks.clone();
+        let mut store = DiskStore::mount(device).unwrap();
+        store.set_volume_id_source(test_id);
+        // Read every way, SPACE asked, a read-only write refused: no id,
+        // nothing written.
+        assert_eq!(ask(&mut store, Access::ReadOnly, protocol::READ, "notes", &[]).1, b"before any id");
+        assert_eq!(ask(&mut store, Access::ReadWrite, STAT, "notes", &[]).0, Status::Ok);
+        let (status, payload) = ask(&mut store, Access::ReadOnly, protocol::SPACE, "", &[]);
+        assert_eq!(status, Status::Ok);
+        assert_eq!(protocol::Space::decode(&payload).unwrap().volume_id, None);
+        assert_eq!(ask(&mut store, Access::ReadOnly, WRITE, "new", b"no").0, Status::ReadOnly);
+        let device = store.into_device();
+        assert!(device.blocks == before, "nothing written before a change");
+        // The first change: the id, said by SPACE, and after a remount.
+        let mut store = DiskStore::mount(device).unwrap();
+        store.set_volume_id_source(test_id);
+        assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "new", b"yes").0, Status::Ok);
+        let payload = ask(&mut store, Access::ReadOnly, protocol::SPACE, "", &[]).1;
+        assert_eq!(payload.len(), protocol::SPACE_BYTES + protocol::VOLUME_ID_BYTES);
+        assert_eq!(protocol::Space::decode(&payload).unwrap().volume_id, Some(test_id()));
+        let mut store = DiskStore::mount(store.into_device()).unwrap();
+        let payload = ask(&mut store, Access::ReadOnly, protocol::SPACE, "", &[]).1;
+        assert_eq!(protocol::Space::decode(&payload).unwrap().volume_id, Some(test_id()));
+        // A client of before reads SPACE's first bytes as they were.
+        let old = protocol::Space::decode(&payload[..protocol::SPACE_BYTES]).unwrap();
+        assert_eq!((old.blocks, old.volume_id), (512, None));
     }
 }

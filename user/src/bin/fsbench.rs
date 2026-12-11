@@ -167,9 +167,17 @@ fn big_file(files: &Files) -> Result<(), (&'static str, FileError)> {
     let got = files.read_into("fsbench/big", memory).map_err(|e| ("reading the big file into memory", e))?;
     let into = taaj::monotonic_ns() - start;
     let _ = taaj::close(memory);
+    // A READ a message (read_from): Files::read goes through memory for
+    // a big file now (cp-big-2), as fast as read_into.
     let mut by_messages = 0usize;
     let start = taaj::monotonic_ns();
-    files.read("fsbench/big", |piece| by_messages += piece.len()).map_err(|e| ("reading the big file by messages", e))?;
+    loop {
+        let n = files.read_from("fsbench/big", by_messages as u64, |_| {}).map_err(|e| ("reading the big file by messages", e))?;
+        by_messages += n;
+        if n < fileserver::protocol::READ_MAX {
+            break;
+        }
+    }
     let messages = taaj::monotonic_ns() - start;
     if got != BIG as u64 || by_messages != BIG {
         return Err(("reading the big file back: not every byte came", FileError::Refused(taaj::files::Status::BadRequest)));
