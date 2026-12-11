@@ -27,7 +27,8 @@
 #   cat /mnt/ppp...                      a name of 100 bytes (J118)
 #   write /mnt/made.txt by taaj          refused: read only
 #
-# Then here: the disk is byte for byte as it was.
+# Then here: the disk is byte for byte as it was. And a second boot, of
+# an unclean volume (ext4-2): see below.
 
 set -u
 ARCH=$1
@@ -121,4 +122,68 @@ said 'made\.txt: the files are read-only here' "write was not refused as read-on
 cmp -s "$file" "$file.before" || fail "ext4: the disk was changed"
 rm -f "$file" "$file.before" "$LOG.mkfs" "$LOG.fsck"
 echo "mnt-ext4: read through a Linux partition - a hashed directory, a deep tree, fast and slow links - every change refused, the disk unchanged"
+
+# 2. Unclean (ext4-2): a volume Linux did not unmount, its last changes
+# in its journal only - made by debugfs: a copy changed in place, the
+# blocks that changed written into the first's journal as one
+# transaction (jo, jw, jc). mnt reads it as the journal's replay leaves
+# it, in memory, and the disk stays as it was.
+#
+#   ls /mnt/newdir                       a directory only the journal has
+#   cat /mnt/hello.txt                   rewritten in the journal
+#   cat /mnt/newdir/after.txt
+if debugfs -w -R "jo" /dev/null 2>&1 | grep -q "Unknown request"; then
+    echo "mnt-ext4: this debugfs has no jo/jw: the unclean volume not checked"
+    exit 0
+fi
+TREE=$LOG.tree
+rm -rf "$TREE"
+mkdir -p "$TREE/dir"
+printf 'hello from before\n' > "$TREE/hello.txt"
+i=0
+while [ $i -lt 40 ]; do
+    printf '%s\n' $i > "$TREE/dir/$i"
+    i=$((i + 1))
+done
+VOLUME=$LOG.volume.img
+rm -f "$VOLUME"
+mkfs.ext4 -q -F -b 4096 -N 256 -L unclean -d "$TREE" "$VOLUME" 8M > "$LOG.mkfs" 2>&1 || { cat "$LOG.mkfs"; fail "mkfs.ext4 could not make the unclean volume"; }
+rm -rf "$TREE"
+cp "$VOLUME" "$VOLUME.b"
+printf 'hello from the journal\n' > "$LOG.hello"
+printf 'written after, kept in the journal only\n' > "$LOG.after"
+printf 'rm hello.txt\nwrite %s hello.txt\nmkdir newdir\ncd newdir\nwrite %s after.txt\n' "$LOG.hello" "$LOG.after" | debugfs -w -f - "$VOLUME.b" > "$LOG.debugfs" 2>&1 || fail "debugfs could not change the copy"
+cmp -l "$VOLUME" "$VOLUME.b" | awk '{ b = int(($1 - 1) / 4096); if (b != last) print b; last = b }' > "$LOG.blocks"
+: > "$LOG.data"
+while read -r n; do
+    dd if="$VOLUME.b" bs=4096 skip="$n" count=1 2> /dev/null >> "$LOG.data"
+done < "$LOG.blocks"
+printf 'jo -c\njw -b %s %s\njc\n' "$(paste -sd, "$LOG.blocks")" "$LOG.data" | debugfs -w -f - "$VOLUME" > "$LOG.debugfs" 2>&1 || fail "debugfs could not write the journal"
+dumpe2fs -h "$VOLUME" 2>/dev/null | grep -q needs_recovery || fail "the volume was not left needing recovery"
+rm -f "$VOLUME.b" "$LOG.hello" "$LOG.after" "$LOG.blocks" "$LOG.data" "$LOG.debugfs" "$LOG.mkfs"
+
+file=$LOG.unclean.img
+dd if=/dev/zero of="$file" bs=1M count=10 2>/dev/null
+printf 'label: dos\nstart=2048, size=%s, type=83\n' $(($(wc -c < "$VOLUME") / 512)) | sfdisk -q "$file" || fail "sfdisk could not make the partition table"
+dd if="$VOLUME" of="$file" bs=512 seek=2048 conv=notrunc 2>/dev/null
+rm -f "$VOLUME"
+cp "$file" "$file.before"
+KEYS="$(keys 'ls /mnt/newdir') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'cat /mnt/newdir/after.txt') ret ~"
+log=$LOG.unclean
+echo "Booting $ARCH with an unclean ext4 on a second disk (log: $log)..."
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$file,format=raw,if=none,id=m0 -device $DEVICE,drive=m0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 150
+else
+    DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-drive file=$file,format=raw,if=none,id=m0 -device $DEVICE,drive=m0" \
+        "$HERE/qemu-boot.sh" "$IMAGE" "$log" 100
+fi
+said "\[mnt\] ready: install\.disk's ext4 at sectors 2048 to [0-9]+, [0-9]+ of [0-9]+ KiB free, at /mnt, read only" "mnt did not mount the unclean volume"
+said "\[mnt\] install\.disk's ext4 volume was not unmounted cleanly: its journal \(1 transaction\) replayed in memory, read only" "mnt did not say it replayed the journal"
+said ' after\.txt.?$' "ls /mnt/newdir did not list the journal's file"
+said '^hello from the journal' "cat read hello.txt as it was before the journal"
+said '^written after, kept in the journal only' "cat did not read the journal's file"
+cmp -s "$file" "$file.before" || fail "ext4: the unclean disk was changed"
+rm -f "$file" "$file.before"
+echo "mnt-ext4: an unclean volume read as its journal's replay leaves it, in memory; the disk unchanged"
 exit 0
