@@ -369,6 +369,8 @@ const NODE: u64 = 3 << 32;
 const WATCH: u64 = 4 << 32;
 /// The power.watch channel: an event from power (fs-suspend-1).
 const POWER: u64 = 5 << 32;
+/// The power watch's name in the hold (K146).
+const POWER_HOLD: &str = "power";
 /// Power not there yet: asked again after this many ticks (a second),
 const POWER_TRY: u64 = 100;
 /// at most this many times (a minute) - then served without holding.
@@ -557,7 +559,6 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
 /// service among them - so it is asked again once a second (POWER_TRY),
 /// up to POWER_TRIES times, until it is there.
 pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>, find_power: Option<fn() -> Option<Handle>>) -> i64 {
-    let power = find_power.and_then(|find| find());
     let nodes = Nodes::new(store);
     let times = Times::new(store.stat(TIMES_FILE).is_ok());
     let defer = store.stat(DEFER_FILE).is_ok();
@@ -577,7 +578,7 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
     let mut service = Service {
         name,
         times,
-        power,
+        power: None,
         must_commit: false,
         made: false,
         defer,
@@ -613,9 +614,6 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
     bind(requests, REQUESTS);
     if let Some(look) = look {
         bind(look, LOOK);
-    }
-    if let Some(power) = power {
-        bind(power, POWER);
     }
     // What the last process left in the hold (K146), once the port is
     // there to bind them to: its open nodes and watches, served again -
@@ -670,6 +668,31 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
             println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches; {lost} gone");
         }
     }
+    // The power watch (fs-suspend-1), kept in the hold as open files
+    // are: a service started again takes back the one it held suspends
+    // on - power, which has its HOLD already, sees one watcher, not one
+    // more at every start.
+    if find_power.is_some() {
+        let kept = service.hold.as_ref().and_then(|hold| hold.take(POWER_HOLD)).and_then(|(_, handles)| match handles[..] {
+            [watch] => Some(watch),
+            _ => {
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                None
+            }
+        });
+        if kept.is_some() {
+            println!("[{name}] took back its power watch from the last one");
+        }
+        service.power = kept.or_else(|| find_power.and_then(|find| find()));
+        if let Some(power) = service.power {
+            if let Some(hold) = service.hold.as_ref() {
+                hold.keep(POWER_HOLD, &[], &[power]);
+            }
+            bind(power, POWER);
+        }
+    }
     let mut answers: Vec<Answer> = Vec::new();
     let mut keys = [0u64; 1];
     // Files made by OPEN and not yet committed (smallfiles-3): by when
@@ -687,6 +710,9 @@ pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: O
                 power_try = match find() {
                     Some(power) => {
                         service.power = Some(power);
+                        if let Some(hold) = service.hold.as_ref() {
+                            hold.keep(POWER_HOLD, &[], &[power]);
+                        }
                         bind(power, POWER);
                         println!("[{name}] holds suspends: what it holds committed and the disk flushed before each");
                         None
@@ -1304,6 +1330,9 @@ fn power_events<S: Store>(service: &mut Service<S>) -> Served {
             Ok((n, _)) => n,
             Err(_) => {
                 println!("[{name}] power is gone: suspends are no longer held");
+                if let Some(hold) = service.hold.as_ref() {
+                    hold.forget(POWER_HOLD);
+                }
                 let _ = taaj::port_unbind(port(), POWER);
                 let _ = taaj::close(channel);
                 service.power = None;
