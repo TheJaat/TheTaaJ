@@ -16,7 +16,8 @@ The lane's own lines (1 to 14 below) need nothing from another lane: each is on 
 | `touch-2` (5f2c60648), `usb-touch-1` (ff0104df1) | need `touch-1` (85846bb55, on `ime-4`) | Track F | `usb-touch-1` is on `touch-1`, `hub-suspend-1` and `usb-hid-report-1`. After lines 1 to 14: Q |
 | `power-usb-1` (473645846) | needs `pss-2`, the top of Track C's power stack | Track C | It is `usb-suspend-1`'s other half (power's policy to the bus). Its journal says `usb.service`'s `grant usb.power.rx receive` waits for TheJat-WSL's yes (mailbox 123). After lines 1 to 14: R |
 | `net-usb-1` (5a3a21828) | needs `usbnet-1` (line 13 brings it) | TheJat-WSL | After lines 1 to 14: rows and `idl/abi.lock` only (keep both) |
-| Track C's ahci stack: `ahci-ports-1` to `-3`, `ahci-alpm-1`, `ahci-ncq-log-1`, `ahci-4kn-1` (21c3663ba, the top) | meets lines 5 and 11 to 12 | Track C | **Not mechanical: S.** Same in either order |
+| `usb-iso-1`, `watchdog-1` (on `debug-1`) | add USB class messages and a kind in `usb/src/class.rs`, this lane's file | Track C | U: their numbers collide with line 13's. The yes for `devices.md`'s J (`ISO` 17, `DUMP` 18) is given here, with one more: `SPEAKER` 9 |
+| Track C's ahci stack: `ahci-ports-1` to `-3`, `ahci-alpm-1`, `ahci-ncq-log-1`, `ahci-4kn-1` (21c3663ba, the top) | meets lines 5 and 11 to 12. **It is not a stack of its own:** `ahci-4kn-1` (116 commits on `main`) is built on Track C's whole power stack - `ahci-ports-1` on `cst-1`, on `power-setting-2`'s old tip, with `thermal-1`, `suspend-1` to `-3`, `power-1` to `-5`, `battery-*`, `lid-*`, `ec-1`, `gpe-1`, `devpower-*`, `power-events-1` - and on `nvme-apst-1`, `dmi-quirks-1`, and Track A's `sysinfo-1` and `boot-5` | Track C | **Not mechanical: S.** `ahci-4kn-iommu` (S) is on `ahci-4kn-1`, so it brings all of that in: it merges at `ahci-4kn-1`'s place in `devices.md`'s order (its line 29, after the power stack), never before |
 | Track D's RISC-V stack: `rv-iommu-1`, `rv-iommu-2` (d457aca6e), `rv-asid-1`, `rv-fill-fence-1`, `arch-loongarch64` | carries `iommu-2` to `iommu-4` (line 11's and 12's) | Track D | After lines 1 to 14: H, I, T. Checked: kernel for x86-64, AArch64 and RISC-V, and the kernel library's host tests |
 | Track C's power stack (`thermal-1` and above, `sched-14`) | carries `acpi-aml-1` (line 4) | Track C | `thermal-1` merged `acpi-aml-1`. Whichever comes first, the other then brings nothing new from it |
 | `usb-suspend-1`, `hub-suspend-1` | (in line 13) | Track C's, on this lane's `usbserial-1` | They come in with line 13. The night tests are this plan's |
@@ -132,6 +133,7 @@ Everything not named here merged by itself, the rows included: `docs/who-does-wh
 
   Take `desktop-8`'s `Vec` form, reading `fb` from `screen_now.get()`. Write the comment above the wait list once, naming the GPU's driver too.
 - **R. `user/src/bin/init.rs` (`power-usb-1`, Track C's power stack).** The `system` handle split in three (`system`, `system.debug`, `system.power`) sits right before `named`. Keep it, then `named` with its count made again, as in E.
+- **U. `usb/src/class.rs`'s numbers (`usb-iso-1`, `watchdog-1`: Track C's `devices.md` J).** Line 13 numbers the messages 10 to 16 (`SERIAL_OUT`, `NET_IN`, `NET_OUT`, `NET_DROPPED`, `COMMAND`, `ACL_IN`, `ACL_OUT`) and the kinds of device 4 to 8 (`SERIAL_FTDI`, `SERIAL_CDC_ACM`, `REPORT_DEVICE`, `NETWORK`, `RADIO`). Written on `main`, `usb-iso-1` took message 10 for `ISO` and kind 4 for `SPEAKER`, and `watchdog-1` message 10 for `DUMP`. Keep every message and kind, with **`ISO` 17, `DUMP` 18 and `SPEAKER` 9**: Track E's yes (2026-12-11). The kind's collision is not a textual conflict - two `const`s of one value, each matched in `decode` - and `cargo check` gives only a warning (an unreachable pattern): a speaker would be read as an FTDI adapter. The other branches of this plan that touch the file (`usb-touch-1`, `net-usb-1`, `usb-suspend-1`, `hub-suspend-1`) add only line 13's own numbers.
 - **S. Track C's ahci stack against lines 5, 11 and 12: not mechanical.**
   - `ahci-4kn-1` rewrote how a command is sent:
     - `issue` became `issue_fis`, `issue_list` and `wait_for_end`;
@@ -147,6 +149,8 @@ Everything not named here merged by itself, the rows included: `docs/who-does-wh
   - give `Identity` and the `nvme` structures both sides' fields.
 
   `rv-iommu-2` carries `iommu-2` to `-4`, so the same work falls to whichever of the three stacks comes second. It wants host tests: `ahci`'s `cargo test`, with a 4Kn disk through `begin_at`. **Proposal:** a small branch before the night, `ahci-4kn-iommu` on `ahci-4kn-1` with lines 5, 11 and 12 merged in and this port done and tested. Then the night's merges of the three stacks are mechanical. Until then, the runner should merge Track C's ahci stack and this lane's lines 11 and 12 on different nights, not one after the other.
+
+  **The branch's place (corrected 2026-12-11).** `ahci-4kn-1` carries Track C's power stack (row above), so `ahci-4kn-iommu` does too. It takes `ahci-4kn-1`'s line in `devices.md` (29), after that plan's lines 1 to 28, and after this plan's lines 5, 11 and 12, which it contains. Merged earlier, it would bring the power stack in out of its order.
 
 ## What the merged whole was checked with
 
