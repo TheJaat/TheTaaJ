@@ -12,6 +12,7 @@
 //! | ECDSA P-256 signed (RFC 6979) | BearSSL (`ecdsa_i31_sign_raw`, `hmac_drbg`) |
 //! | RSA-PSS checked | BearSSL's RSA (`rsa_i31_public`), the PSS block read by ours (BearSSL 0.6 has none) |
 //! | BLAKE2s | neither: `Error::Unsupported` |
+//! | SHA-3, SHAKE, ML-KEM-768 | neither: ours (`Suite`'s own methods), for TLS's X25519MLKEM768, beside the audited X25519 |
 //!
 //! The lengths each refuses are checked here, before C is called, so
 //! that both suites refuse the same things - the libraries assume their

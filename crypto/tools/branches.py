@@ -36,7 +36,7 @@ FUNCTIONS = {
     "x25519::x25519": "6x255196x25519",
     "ed25519 Point::multiply": "Point8multiply",
     "scalar25519::reduce": "11scalar255196reduce",
-    "scalar25519::multiply_add": "12multiply_add",
+    "scalar25519::multiply_add": "11scalar2551912multiply_add",
     "Fe::pow": "Fe3pow",
     "Fe::to_bytes": "Fe8to_bytes",
     "ct::equal": "2ct5equal",
@@ -67,6 +67,22 @@ FUNCTIONS = {
     "p256 public_of": "9public_of",
     "p256 EcPoint::from_sec1": "9from_sec1",
     "p256 Scalar::from_bytes_checked": "18from_bytes_checked",
+    # ML-KEM-768 (mlkem-1): everything that holds s, y, e, the message or
+    # the re-encryption; and the sponge every secret goes through.
+    "sha3 keccak_f": "4sha38keccak_f",
+    "sha3 Sponge::update": "Sponge6update",
+    "sha3 Sponge::squeeze": "Sponge7squeeze",
+    "mlkem ntt": "5mlkem3ntt",
+    "mlkem inverse_ntt": "5mlkem11inverse_ntt",
+    "mlkem multiply_add": "5mlkem12multiply_add",
+    "mlkem cbd": "5mlkem3cbd",
+    "mlkem compress_poly": "5mlkem13compress_poly",
+    "mlkem pke_keygen": "5mlkem10pke_keygen",
+    "mlkem keygen_internal": "5mlkem15keygen_internal",
+    "mlkem pke_encrypt": "5mlkem11pke_encrypt",
+    "mlkem pke_decrypt": "5mlkem11pke_decrypt",
+    "mlkem equal_mask": "5mlkem10equal_mask",
+    "mlkem decapsulate": "5mlkem11decapsulate",
 }
 
 CONDITIONAL = {

@@ -191,6 +191,42 @@ fn cases<S: Suite>() -> Vec<(String, Vec<&'static str>)> {
         core::hint::black_box(S::aes_gcm_seal(core::hint::black_box(&secret), &nonce, b"", &mut data)).ok();
     });
     results.push(("AES-256-GCM seal".to_string(), found));
+
+    // ML-KEM-768 (mlkem-1). Key generation: σ, and the first noise
+    // polynomial's PRF bytes, SHAKE256(σ || 0).
+    let seed: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(5));
+    let mut d = seed[..32].to_vec();
+    d.push(3);
+    let sigma = crypto::sha3::sha3_512(&[&d])[32..].to_vec();
+    let mut noise = [0u8; 128];
+    crypto::sha3::shake256(&[&sigma, &[0]], &mut noise);
+    let needles = [("ML-KEM's σ", sigma), ("ML-KEM's noise bytes", noise.to_vec())];
+    let mut keys = None;
+    let found = left_on_stack(&needles, || {
+        keys = Some(S::mlkem768_keypair(core::hint::black_box(&seed)));
+    });
+    results.push(("ML-KEM-768 keypair".to_string(), found));
+    let (dk, ek) = keys.unwrap();
+    // Encapsulation: r, from G(m || H(ek)), and y's PRF bytes.
+    let m = secret;
+    let r = crypto::sha3::sha3_512(&[&m, &crypto::sha3::sha3_256(&[&ek])])[32..].to_vec();
+    crypto::sha3::shake256(&[&r, &[0]], &mut noise);
+    let needles = [("ML-KEM's r", r.clone()), ("ML-KEM's y noise", noise.to_vec())];
+    let mut ciphertext = None;
+    let found = left_on_stack(&needles, || {
+        ciphertext = Some(S::mlkem768_encapsulate(&ek, core::hint::black_box(&m)).unwrap().1);
+    });
+    results.push(("ML-KEM-768 encapsulate".to_string(), found));
+    // Decapsulation: the message it decrypts, r again, and the implicit
+    // rejection's key J(z || c).
+    let c = ciphertext.unwrap();
+    let mut rejection = [0u8; 32];
+    crypto::sha3::shake256(&[&seed[32..], &c], &mut rejection);
+    let needles = [("ML-KEM's message", m.to_vec()), ("ML-KEM's r", r), ("ML-KEM's rejection key", rejection.to_vec())];
+    let found = left_on_stack(&needles, || {
+        core::hint::black_box(S::mlkem768_decapsulate(&dk, core::hint::black_box(&c)));
+    });
+    results.push(("ML-KEM-768 decapsulate".to_string(), found));
     results
 }
 

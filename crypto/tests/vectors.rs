@@ -776,3 +776,136 @@ fn p256_ecdh_uncompressed_cases<S: Suite>() {
 fn p256_ecdh_uncompressed_as_tls_has_it() {
     for_each_suite!(p256_ecdh_uncompressed_cases);
 }
+
+/// A field that is the bytes, or "#" and their SHA-256 (vectors.py
+/// hashes long outputs that are not inputs).
+fn same(field: &str, bytes: &[u8]) -> bool {
+    match field.strip_prefix('#') {
+        Some(digest) => hex(digest) == sha256(bytes),
+        None => hex(field) == bytes,
+    }
+}
+
+/// ML-KEM-768 (mlkem-1), NIST's ACVP cases: KeyGen from d and z;
+/// Encaps from ek and m; Decaps - a valid ciphertext's key, and a
+/// modified one's implicit rejection key; the input checks of ek and dk.
+#[test]
+fn mlkem768_nist() {
+    use crypto::mlkem::{self, DecapsulationKey};
+    for fields in lines(include_str!("vectors/nist-mlkem768-keygen.txt")) {
+        let (dk, ek) = mlkem::keygen_internal(&array(&hex(fields[0])).unwrap(), &array(&hex(fields[1])).unwrap());
+        assert_eq!(ek.to_vec(), hex(fields[2]));
+        assert_eq!(dk.as_bytes().to_vec(), hex(fields[3]));
+    }
+    for fields in lines(include_str!("vectors/nist-mlkem768-encaps.txt")) {
+        let (k, c) = mlkem::encapsulate(&array(&hex(fields[0])).unwrap(), &array(&hex(fields[1])).unwrap()).unwrap();
+        assert_eq!(c.to_vec(), hex(fields[2]));
+        assert_eq!(k.to_vec(), hex(fields[3]));
+    }
+    let mut rejected = 0;
+    for fields in lines(include_str!("vectors/nist-mlkem768-decaps.txt")) {
+        let dk = DecapsulationKey::from_bytes(&array(&hex(fields[0])).unwrap()).unwrap();
+        assert_eq!(mlkem::decapsulate(&dk, &array(&hex(fields[1])).unwrap()).to_vec(), hex(fields[2]), "{}", fields[3]);
+        rejected += usize::from(fields[3] == "rejected");
+    }
+    assert_eq!(rejected, 5);
+    for fields in lines(include_str!("vectors/nist-mlkem768-checks.txt")) {
+        let passed = match fields[0] {
+            "ek" => mlkem::check_encapsulation_key(&array(&hex(fields[1])).unwrap()),
+            _ => DecapsulationKey::from_bytes(&array(&hex(fields[1])).unwrap()).is_some(),
+        };
+        assert_eq!(passed, fields[2] == "valid", "{} check", fields[0]);
+    }
+}
+
+/// Wycheproof's ML-KEM-768 cases: decapsulation from a seed (random and
+/// bit-flipped ciphertexts among them, which must give the implicit
+/// rejection key; and lengths that are wrong, which our fixed-size
+/// arrays cannot even be given); encapsulation (keys with a coefficient
+/// of q or more refused); key generation; and decapsulation keys whose
+/// embedded hash or key is wrong, or that would pass a comparison
+/// that skipped c1's or c2's last byte.
+#[test]
+fn mlkem768_wycheproof() {
+    use crypto::mlkem::{self, DecapsulationKey};
+    let mut counts = [0usize; 4];
+    for fields in lines(include_str!("vectors/wycheproof-mlkem768.txt")) {
+        let (seed, c) = (hex(fields[0]), hex(fields[2]));
+        let (Some(seed), Some(c)) = (array::<64>(&seed), array::<{ mlkem::CT }>(&c)) else {
+            assert_eq!(fields[4], "invalid", "a length mlkem cannot take, called valid");
+            counts[0] += 1;
+            continue;
+        };
+        let (dk, ek) = mlkem::keypair(&seed);
+        assert!(same(fields[1], &ek));
+        assert_eq!(mlkem::decapsulate(&dk, &c).to_vec(), hex(fields[3]));
+        assert_eq!(fields[4], "valid");
+        counts[1] += 1;
+    }
+    assert_eq!(counts[..2], [40, 161]);
+    for fields in lines(include_str!("vectors/wycheproof-mlkem768-encaps.txt")) {
+        let got = array(&hex(fields[1])).and_then(|ek| mlkem::encapsulate(&ek, &array(&hex(fields[0])).unwrap()));
+        match fields[4] {
+            "valid" => {
+                let (k, c) = got.unwrap();
+                assert!(same(fields[2], &c));
+                assert_eq!(k.to_vec(), hex(fields[3]));
+                counts[2] += 1;
+            }
+            _ => assert!(got.is_none()),
+        }
+    }
+    assert_eq!(counts[2], 133);
+    for fields in lines(include_str!("vectors/wycheproof-mlkem768-keygen.txt")) {
+        let (dk, ek) = mlkem::keypair(&array(&hex(fields[0])).unwrap());
+        assert!(same(fields[1], &ek) && same(fields[2], dk.as_bytes()));
+    }
+    for fields in lines(include_str!("vectors/wycheproof-mlkem768-decaps.txt")) {
+        let dk = array(&hex(fields[0])).and_then(|dk| DecapsulationKey::from_bytes(&dk));
+        let c = array::<{ mlkem::CT }>(&hex(fields[1]));
+        match (dk, c, fields[3]) {
+            (Some(dk), Some(c), "valid") => assert_eq!(mlkem::decapsulate(&dk, &c).to_vec(), hex(fields[2])),
+            (dk, c, result) => {
+                assert_eq!(result, "invalid");
+                assert!(dk.is_none() || c.is_none());
+                counts[3] += 1;
+            }
+        }
+    }
+    assert_eq!(counts[3], 6);
+}
+
+/// SHA-3 and SHAKE against hashlib, at lengths around every rate.
+#[test]
+fn sha3_and_shake() {
+    use crypto::sha3;
+    for fields in lines(include_str!("vectors/host-sha3.txt")) {
+        let message = hex(fields[0]);
+        assert_eq!(sha3::sha3_256(&[&message]).to_vec(), hex(fields[1]));
+        assert_eq!(sha3::sha3_512(&[&message]).to_vec(), hex(fields[2]));
+        let mut out = [0u8; 300];
+        sha3::shake128(&[&message], &mut out);
+        assert_eq!(out.to_vec(), hex(fields[3]));
+        sha3::shake256(&[&message], &mut out);
+        assert_eq!(out.to_vec(), hex(fields[4]));
+    }
+}
+
+/// ML-KEM-768 through `Suite`, each suite (ours in both): NIST's
+/// encapsulations, and each one decapsulated by a key pair's round trip.
+fn mlkem768_through_the_suite<S: Suite>() {
+    for fields in lines(include_str!("vectors/nist-mlkem768-encaps.txt")) {
+        let ek = array(&hex(fields[0])).unwrap();
+        let (k, c) = S::mlkem768_encapsulate(&ek, &array(&hex(fields[1])).unwrap()).unwrap();
+        assert_eq!((k.to_vec(), c.to_vec()), (hex(fields[3]), hex(fields[2])));
+    }
+    let (dk, ek) = S::mlkem768_keypair(&[3; 64]);
+    let (k, c) = S::mlkem768_encapsulate(&ek, &[4; 32]).unwrap();
+    assert_eq!(S::mlkem768_decapsulate(&dk, &c), k);
+    assert_eq!(S::mlkem768_encapsulate(&[0xFF; 1184], &[4; 32]), Err(Error::BadKey));
+}
+
+#[test]
+fn mlkem768_each_suite() {
+    for_each_suite!(mlkem768_through_the_suite);
+}

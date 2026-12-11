@@ -23,6 +23,17 @@ rsa_signature_2048_sha256_test and rsa_pss_2048_sha256_mgf1_32_test).
 KAS_ECC_CDH_PrimitiveTest.txt and Wycheproof's
 ecdh_secp256r1_ecpoint_test.json in DIR.
 
+`vectors.py --mlkem DIR` makes only the ML-KEM-768 and SHA-3 files
+(mlkem-1): from NIST's ACVP-Server (gen-val/json-files/, public domain),
+ML-KEM-keyGen-FIPS203/internalProjection.json and
+ML-KEM-encapDecap-FIPS203/internalProjection.json saved in DIR as
+ML-KEM-keyGen-FIPS203.json and ML-KEM-encapDecap-FIPS203.json; and
+Wycheproof's mlkem_768_test, mlkem_768_encaps_test,
+mlkem_768_keygen_seed_test and mlkem_768_semi_expanded_decaps_test. Where
+an output is long and not an input (Wycheproof's keys and ciphertexts
+made from seeds) a line holds its SHA-256 instead, "#" before it - the
+tests hash what they make; NIST's are whole.
+
 Run it again only to change the vectors; the tests read the files.
 """
 
@@ -364,8 +375,55 @@ def ecdh(directory):
     write("wycheproof-ecdh-p256-sec1.txt", lines)
 
 
+def mlkem(directory):
+    """ML-KEM-768 (mlkem-1): NIST's ACVP cases and Wycheproof's; and SHA-3
+    and SHAKE from hashlib (host-sha3.txt)."""
+    def load(name):
+        with open(os.path.join(directory, name + ".json")) as f:
+            return json.load(f)
+
+    def digest(text):
+        return "#" + hashlib.sha256(bytes.fromhex(text)).hexdigest() if text else "-"
+
+    def groups(data, function=None):
+        for group in data["testGroups"]:
+            if group["parameterSet"] == "ML-KEM-768" and (function is None or group.get("function") == function):
+                yield from group["tests"]
+
+    keygen = load("ML-KEM-keyGen-FIPS203")
+    write("nist-mlkem768-keygen.txt", [f"{t['d']} {t['z']} {t['ek']} {t['dk']}" for t in groups(keygen)])
+    encap = load("ML-KEM-encapDecap-FIPS203")
+    write("nist-mlkem768-encaps.txt", [f"{t['ek']} {t['m']} {t['c']} {t['k']}" for t in groups(encap, "encapsulation")])
+    # The shared secret either way: the key, or the implicit rejection's
+    # J(z || c) for a modified ciphertext.
+    write("nist-mlkem768-decaps.txt", [f"{t['dk']} {t['c']} {t['k']} {'valid' if t['testPassed'] else 'rejected'}" for t in groups(encap, "decapsulation")])
+    lines = [f"ek {t['ek']} {'valid' if t['testPassed'] else 'invalid'}" for t in groups(encap, "encapsulationKeyCheck")]
+    lines += [f"dk {t['dk']} {'valid' if t['testPassed'] else 'invalid'}" for t in groups(encap, "decapsulationKeyCheck")]
+    write("nist-mlkem768-checks.txt", lines)
+
+    # seed (d || z), SHA-256 of the ek it makes, c, K, result.
+    write("wycheproof-mlkem768.txt", [f"{h(bytes.fromhex(t['seed']))} {digest(t.get('ek', ''))} {h(bytes.fromhex(t['c']))} {h(bytes.fromhex(t['K']))} {t['result']}" for t in groups(load("mlkem_768_test"))])
+    # m, ek, SHA-256 of c, K, result.
+    write("wycheproof-mlkem768-encaps.txt", [f"{t['m']} {t['ek']} {digest(t['c'])} {h(bytes.fromhex(t['K']))} {t['result']}" for t in groups(load("mlkem_768_encaps_test"))])
+    write("wycheproof-mlkem768-keygen.txt", [f"{t['seed']} {digest(t['ek'])} {digest(t['dk'])}" for t in groups(load("mlkem_768_keygen_seed_test"))])
+    write("wycheproof-mlkem768-decaps.txt", [f"{t['dk']} {h(bytes.fromhex(t['c']))} {h(bytes.fromhex(t.get('K', '')))} {t['result']}" for t in groups(load("mlkem_768_semi_expanded_decaps_test"))])
+
+    # SHA3-256, SHA3-512, SHAKE128 and SHAKE256 (300 bytes) of messages of
+    # lengths around the rates (72, 136, 168), from a seeded generator.
+    generator = random.Random(203)
+    lines = []
+    for length in [0, 1, 3, 71, 72, 73, 135, 136, 137, 167, 168, 169, 200, 271, 272, 273, 336, 337, 1000]:
+        message = bytes(generator.randrange(256) for _ in range(length))
+        lines.append(" ".join([h(message), hashlib.sha3_256(message).hexdigest(), hashlib.sha3_512(message).hexdigest(),
+                               hashlib.shake_128(message).hexdigest(300), hashlib.shake_256(message).hexdigest(300)]))
+    write("host-sha3.txt", lines)
+
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--mlkem":
+        os.makedirs(OUT, exist_ok=True)
+        mlkem(sys.argv[2])
+        return
     if len(sys.argv) == 2 and sys.argv[1] == "--signing":
         os.makedirs(OUT, exist_ok=True)
         signing()
