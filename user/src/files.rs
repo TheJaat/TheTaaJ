@@ -932,6 +932,101 @@ fn write_at(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]
     size.ok_or(FileError::Refused(Status::BadRequest))
 }
 
+/// One READ_INTO_AT: `name`'s bytes from `offset` into `memory`'s first
+/// `length` bytes (at most READ_INTO_MAX). Returns how many came, fewer
+/// at the end of the file.
+fn read_into_at(channel: Handle, patience: u64, name: &str, offset: u64, memory: Handle, length: usize) -> Result<usize, FileError> {
+    let place = [0u64.to_le_bytes(), (length as u64).to_le_bytes()].concat();
+    let request = Request { op: protocol::READ_INTO_AT, name, number: offset, data: &place };
+    let mut reply = [0u8; MESSAGE_MAX];
+    let n = crate::duplicate(memory, crate::rights::READ | crate::rights::WRITE | crate::rights::TRANSFER)
+        .map_err(FileError::Unreachable)
+        .and_then(|lent| exchange(channel, patience, request, &[lent], &mut reply))?;
+    if n < 8 {
+        return Err(FileError::Refused(Status::BadRequest));
+    }
+    Ok((u64::from_le_bytes(reply[1..9].try_into().expect("8 bytes")) as usize).min(length))
+}
+
+/// Whether a READ_INTO_AT's failure says the service does not know it:
+/// BadRequest or NotSupported; or the answer's channel closed, as a
+/// file service from before READ_INTO_AT does with a request with a
+/// memory object it does not know. (If the service is gone instead, the
+/// READ the caller falls back on says so.)
+fn not_known(error: &FileError) -> bool {
+    matches!(error, FileError::Refused(Status::BadRequest | Status::NotSupported) | FileError::Unreachable(_))
+}
+
+/// A memory object an open file's big reads come through (READ_INTO_AT,
+/// fread-big-1), kept between them: made at the first read of more than
+/// a message, made again bigger for a bigger one - the largest asked
+/// for, at most READ_INTO_MAX - and let go when this is dropped. An
+/// object's frames are made and zeroed whole, so it is made once, not
+/// for every read. It also remembers a service that does not know
+/// READ_INTO_AT, so that is found out once.
+pub struct ReadWindow {
+    memory: Handle,
+    base: *mut u8,
+    size: usize,
+    /// None until a READ_INTO_AT is answered or refused: whether the
+    /// service knows it.
+    known: Option<bool>,
+}
+
+// SAFETY: the mapping is this program's, whichever thread holds the
+// window; it is only touched through &mut self.
+unsafe impl Send for ReadWindow {}
+
+impl ReadWindow {
+    pub const fn new() -> ReadWindow {
+        ReadWindow { memory: 0, base: core::ptr::null_mut(), size: 0, known: None }
+    }
+
+    /// How big the object is now: 0 before the first big read.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// At least `length` bytes (at most READ_INTO_MAX), mapped to read.
+    fn ensure(&mut self, length: usize) -> Result<(), FileError> {
+        if self.size >= length {
+            return Ok(());
+        }
+        self.release();
+        let memory = crate::memory_create(length as u64).map_err(FileError::Unreachable)?;
+        match crate::memory_map(memory, false) {
+            Ok(base) => {
+                (self.memory, self.base, self.size) = (memory, base, length);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = crate::close(memory);
+                Err(FileError::Unreachable(error))
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        if self.memory != 0 {
+            let _ = crate::memory_unmap(self.base);
+            let _ = crate::close(self.memory);
+        }
+        (self.memory, self.base, self.size) = (0, core::ptr::null_mut(), 0);
+    }
+}
+
+impl Default for ReadWindow {
+    fn default() -> ReadWindow {
+        ReadWindow::new()
+    }
+}
+
+impl Drop for ReadWindow {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// The rest of a file from `offset`, through a memory object it is read
 /// into, READ_INTO_AT a window's worth at a time, each given to `each`
 /// (cp-big-2). Returns the file's size; None if the service does not
@@ -957,26 +1052,14 @@ fn read_through_window(channel: Handle, patience: u64, name: &str, mut offset: u
             return Err(FileError::Unreachable(error));
         }
     };
-    let place = [0u64.to_le_bytes(), (window as u64).to_le_bytes()].concat();
     let mut first = true;
     let read = loop {
-        let request = Request { op: protocol::READ_INTO_AT, name, number: offset, data: &place };
-        let answered = crate::duplicate(memory, crate::rights::READ | crate::rights::WRITE | crate::rights::TRANSFER)
-            .map_err(FileError::Unreachable)
-            .and_then(|lent| exchange(channel, patience, request, &[lent], &mut reply));
-        let got = match answered {
-            Ok(n) if n >= 8 => u64::from_le_bytes(reply[1..9].try_into().expect("8 bytes")) as usize,
-            Ok(_) => break Err(FileError::Refused(Status::BadRequest)),
-            // Not known here: READs, from where they were. A file
-            // service from before READ_INTO_AT closes the answer's
-            // channel instead of answering (a request with a memory
-            // object it does not know); if it is gone instead, the READ
-            // says so.
-            Err(FileError::Refused(Status::BadRequest | Status::NotSupported) | FileError::Unreachable(_)) if first => break Ok(None),
+        let got = match read_into_at(channel, patience, name, offset, memory, window) {
+            Ok(got) => got,
+            Err(error) if first && not_known(&error) => break Ok(None),
             Err(error) => break Err(error),
         };
         first = false;
-        let got = got.min(window);
         if got > 0 {
             // SAFETY: the object is `window` bytes, mapped here for
             // reading; the service wrote its `got` bytes and let it go
@@ -1217,6 +1300,36 @@ impl File {
         let taken = n.min(out.len());
         out[..taken].copy_from_slice(&reply[1..=taken]);
         Ok(taken)
+    }
+
+    /// `read_at`, a big read through `window` (fread-big-1): up to a
+    /// message is a READ, as `read_at`; more is one READ_INTO_AT of up to
+    /// READ_INTO_MAX bytes into the window, then copied to `out`. Returns
+    /// how many came - fewer at the end of the file, and no more than
+    /// READ_INTO_MAX: a caller wanting more asks again. A service that
+    /// does not know READ_INTO_AT is read with READs from then on.
+    pub fn read_at_with(&self, offset: u64, out: &mut [u8], window: &mut ReadWindow) -> Result<usize, FileError> {
+        if out.len() <= protocol::READ_MAX || window.known == Some(false) {
+            return self.read_at(offset, out);
+        }
+        let length = out.len().min(protocol::READ_INTO_MAX);
+        window.ensure(length)?;
+        match read_into_at(self.channel, self.patience, "", offset, window.memory, length) {
+            Ok(got) => {
+                window.known = Some(true);
+                // SAFETY: the window is at least `length` bytes, mapped
+                // to read; the service wrote its `got` bytes and let the
+                // object go before it answered.
+                out[..got].copy_from_slice(unsafe { core::slice::from_raw_parts(window.base, got) });
+                Ok(got)
+            }
+            Err(error) if window.known.is_none() && not_known(&error) => {
+                window.known = Some(false);
+                window.release();
+                self.read_at(offset, out)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// `length` bytes of the file from `offset` (a multiple of

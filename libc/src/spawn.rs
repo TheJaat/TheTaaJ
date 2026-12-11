@@ -726,7 +726,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     let flags = flags & !crate::pipes::O_CLOEXEC;
                     let file = files.open(path, crate::descriptors::open_flags(flags)).map_err(reason)?;
                     let from_root = alloc::format!("/{}", files.resolve(path));
-                    let file = crate::descriptors::shared(crate::descriptors::File { file, path: from_root, offset: 0, flags });
+                    let file = crate::descriptors::shared(crate::descriptors::File::new(file, from_root, 0, flags));
                     set(&mut table, *descriptor, Some(Source::File { file, offset: 0, flags }));
                 }
                 Action::Open { descriptor, path, flags } => {

@@ -3687,11 +3687,18 @@ smallfiles64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 # go 8 at a time and are committed together: 3 commits (the first
 # write's TRUNCATE, and one for each 8 MiB), with the audit and system
 # logs' in between at most 10 - it was 37. Then wc reads it through,
-# timed: its reads 4 MiB a request (cp-big-2).
+# timed: its reads 4 MiB a request (cp-big-2). Then cread (built for this
+# test alone) reads it as C does, by fread and by read() (fread-big-1).
 .PHONY: cpbig64-test
-cpbig64-test: iso64 user64 tfstool-rs
-	@TFSTOOL=$(TFSTOOL_RS) TAAJ_ACCEL=$(TAAJ_ACCEL) tools/cpbig/cpbig-test.sh $(ISO64_IMG) $(BUILD_DIR)/cpbig64 $(USER_BIN)/cp $(USER_BIN)/write $(USER_BIN)/wc 10
+cpbig64-test: iso64 user64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@clang $(TAAJ_CFLAGS) -c $(LIBC_DIR)/programs/cread.c -o $(C_BIN)/cread.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/cread.o $(LIBC_A) -o $(C_BIN)/cread
+	@TFSTOOL=$(TFSTOOL_RS) TAAJ_ACCEL=$(TAAJ_ACCEL) tools/cpbig/cpbig-test.sh $(ISO64_IMG) $(BUILD_DIR)/cpbig64 $(USER_BIN)/cp $(USER_BIN)/write $(USER_BIN)/wc $(C_BIN)/cread 10
 	@echo "cpbig64-test passed"
+else
+	@echo "cpbig64-test skipped: no C compiler (clang and ld.lld)"
+endif
 
 # Attributes (J111): a file given attributes on the host (tfstool
 # setattr) and at the shell (attr), on both CPUs: read back, copied by

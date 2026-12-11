@@ -1168,6 +1168,101 @@ static void words(void)
     }
 }
 
+/* Big reads (fread-big-1): a read of more than a message goes through
+ * the open file's window, one READ_INTO_AT, where it was a READ of a
+ * message at a time. The bytes are the file's wherever the read starts
+ * and ends; small reads, pipes and devices read as before. */
+#define BIG_FILE (300000 + 123)
+
+static unsigned char big_byte(long at)
+{
+    return (unsigned char)(at * 7 + at / 4093);
+}
+
+static int big_matches(const unsigned char *got, long from, long count)
+{
+    for (long i = 0; i < count; i++)
+        if (got[i] != big_byte(from + i))
+            return 0;
+    return 1;
+}
+
+static void big_reads(void)
+{
+    unsigned char *buffer = malloc(BIG_FILE + 2000);
+    check(buffer != NULL, "memory for the big reads");
+    if (buffer == NULL)
+        return;
+    for (long i = 0; i < BIG_FILE; i++)
+        buffer[i] = big_byte(i);
+    int fd = open("clibbig", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(fd >= 0 && write(fd, buffer, BIG_FILE) == BIG_FILE, "a file of 300 KB for the big reads");
+    if (fd < 0) {
+        free(buffer);
+        return;
+    }
+    memset(buffer, 0, BIG_FILE + 2000);
+    check(lseek(fd, 0, SEEK_SET) == 0 && read(fd, buffer, BIG_FILE + 1000) == BIG_FILE && big_matches(buffer, 0, BIG_FILE),
+          "read of more than the file: all of it, in one call, byte for byte");
+    check(lseek(fd, 0, SEEK_CUR) == BIG_FILE && read(fd, buffer, 100000) == 0, "and then the end: nothing");
+    memset(buffer, 0, BIG_FILE);
+    check(lseek(fd, 70001, SEEK_SET) == 70001 && read(fd, buffer, 100000) == 100000 && big_matches(buffer, 70001, 100000),
+          "a big read after lseek: from there, inside the blocks");
+    check(lseek(fd, BIG_FILE - 1000, SEEK_SET) == BIG_FILE - 1000 && read(fd, buffer, 65536) == 1000 && big_matches(buffer, BIG_FILE - 1000, 1000),
+          "a big read across the end: what is left");
+    memset(buffer, 0, BIG_FILE);
+    check(pread(fd, buffer, 50000, 12345) == 50000 && big_matches(buffer, 12345, 50000) && lseek(fd, 0, SEEK_CUR) == BIG_FILE,
+          "pread of 50 KB: the bytes from there, the offset not moved");
+    check(read(fd, buffer, 100) == 0 && pread(fd, buffer, 100, 0) == 100 && big_matches(buffer, 0, 100), "a small read and pread: as before");
+    close(fd);
+
+    /* fread: a small one fills the stream's buffer; a big one after it
+     * takes what the buffer holds, then reads straight into the
+     * caller's memory. */
+    FILE *stream = fopen("clibbig", "r");
+    check(stream != NULL, "fopen for fread");
+    if (stream != NULL) {
+        memset(buffer, 0, BIG_FILE + 2000);
+        size_t first = fread(buffer, 1, 10, stream);
+        size_t rest = fread(buffer + 10, 1, BIG_FILE + 500, stream);
+        check(first == 10 && rest == BIG_FILE - 10 && big_matches(buffer, 0, BIG_FILE), "fread of 10 bytes, then of more than the rest: every byte, in order");
+        check(feof(stream) && !ferror(stream), "and the end said");
+        fclose(stream);
+    }
+    unlink("clibbig");
+
+    /* A short file read with a big count. */
+    fd = open("clibshort", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(fd >= 0 && write(fd, "a hundred bytes? no: thirty-two.", 32) == 32 && lseek(fd, 0, SEEK_SET) == 0 && read(fd, buffer, 200000) == 32 &&
+              memcmp(buffer, "a hundred bytes? no: thirty-two.", 32) == 0,
+          "a short file read with a big count: what it holds");
+    if (fd >= 0)
+        close(fd);
+    unlink("clibshort");
+
+    /* A pipe and devices: no window - a pipe is not a file, /dev's are
+     * served as files - and a big count reads what there is. */
+    int ends[2];
+    check(pipe(ends) == 0 && write(ends[1], "through the pipe", 16) == 16 && read(ends[0], buffer, 200000) == 16 && memcmp(buffer, "through the pipe", 16) == 0,
+          "a big read of a pipe: what was written");
+    close(ends[0]);
+    close(ends[1]);
+    fd = open("/dev/zero", O_RDONLY);
+    memset(buffer, 0xaa, 100000);
+    ssize_t zeros = fd >= 0 ? read(fd, buffer, 100000) : -1;
+    int all_zero = zeros > 0;
+    for (ssize_t i = 0; i < zeros; i++)
+        all_zero &= buffer[i] == 0;
+    check(all_zero, "a big read of /dev/zero: zeros");
+    if (fd >= 0)
+        close(fd);
+    fd = open("/dev/urandom", O_RDONLY);
+    check(fd >= 0 && read(fd, buffer, 100000) > 0, "a big read of /dev/urandom: some bytes");
+    if (fd >= 0)
+        close(fd);
+    free(buffer);
+}
+
 /* Time zones (J103): TZ as POSIX writes it. */
 /* What Rust's std (J15) asks of the C library, each checked here too:
  * readv and writev, posix_memalign, a condition's monotonic clock,
@@ -1867,6 +1962,7 @@ int main(int argc, char **argv)
     zones();
     for_rust_std();
     job_control();
+    big_reads();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else
