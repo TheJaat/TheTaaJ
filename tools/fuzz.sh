@@ -181,6 +181,21 @@ first = bytes([1 | 1 << 6]) + answer[:cut] + bytes([0xC0])
 second = bytes([1]) + answer[cut:]
 open(sys.argv[1] + "/pieces", "wb").write(bytes([2, len(first)]) + first + bytes([len(second)]) + second)' "$2"
         ;;
+    bt_adv)
+        # bt-adv-1: a keyboard's advertisement (flags, appearance, the HID
+        # service), its scan response (its name, with an escape in it),
+        # and an extended inquiry result with a name.
+        python3 -I -c '
+import sys
+def adv(kind, atype, addr, data, rssi):
+    return bytes([0, 1, kind, atype]) + addr + bytes([len(data)]) + data + bytes([rssi & 0xFF])
+k = bytes([1, 2, 3, 4, 5, 6])
+ad1 = bytes([2, 1, 6, 3, 0x19, 0xC1, 0x03, 3, 3, 0x12, 0x18])
+rsp = bytes([10, 9]) + b"Kbd\x1b[2J\xe2\x80\xae"
+eir = bytes([1, 6, 5, 4, 3, 2, 1, 1, 0, 0x40, 0x25, 0, 0, 0, 0xC0]) + bytes([5, 9]) + b"Keys"
+pieces = [adv(0, 0, k, ad1, -40), adv(4, 0, k, rsp, -41), bytes([3]) + eir]
+open(sys.argv[1] + "/keyboard", "wb").write(b"".join(bytes([len(p)]) + p for p in pieces))' "$2"
+        ;;
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;

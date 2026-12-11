@@ -303,9 +303,20 @@ pub fn acl_parse(bytes: &[u8]) -> Option<(u16, u8, &[u8])> {
 /// length-type-value structures.
 pub mod ad {
     pub const FLAGS: u8 = 0x01;
+    pub const UUID16_SOME: u8 = 0x02;
+    pub const UUID16_ALL: u8 = 0x03;
     pub const NAME_SHORT: u8 = 0x08;
     pub const NAME_COMPLETE: u8 = 0x09;
+    pub const TX_POWER: u8 = 0x0A;
     pub const APPEARANCE: u8 = 0x19;
+
+    /// The flags' discoverable bits: limited (0) and general (1). An LE
+    /// device advertising with neither is not looking to be found
+    /// (Core, volume 3, part C, 9.2): not listed by a search.
+    pub const DISCOVERABLE: u8 = 0x03;
+
+    /// The HID service (HID over GATT): a keyboard, mouse or the like.
+    pub const UUID_HID: u16 = 0x1812;
 
     /// Appearances (Assigned Numbers, 2.6): the HID ones.
     pub const KEYBOARD: u16 = 0x03C1;
@@ -339,6 +350,23 @@ pub mod ad {
             }
         }
         short
+    }
+
+    /// Its flags, if it says them.
+    pub fn flags(data: &[u8]) -> Option<u8> {
+        fields(data).find(|&(kind, value)| kind == FLAGS && !value.is_empty()).map(|(_, value)| value[0])
+    }
+
+    /// Its transmit power, dBm.
+    pub fn tx_power(data: &[u8]) -> Option<i8> {
+        fields(data).find(|&(kind, value)| kind == TX_POWER && value.len() == 1).map(|(_, value)| value[0] as i8)
+    }
+
+    /// Whether one of its 16-bit service UUIDs is `uuid`.
+    pub fn has_uuid16(data: &[u8], uuid: u16) -> bool {
+        fields(data)
+            .filter(|&(kind, _)| kind == UUID16_SOME || kind == UUID16_ALL)
+            .any(|(_, value)| value.chunks_exact(2).any(|u| u16::from_le_bytes([u[0], u[1]]) == uuid))
     }
 
     /// What the device says it is.
@@ -446,11 +474,73 @@ pub struct Found {
     /// A classic device's class (24 bits: major class in 12:8 - 5 is
     /// peripheral, keyboards and mice).
     pub class: Option<u32>,
+    /// An LE address that is random (its address type 1 or 3), not the
+    /// device's public one: a different device from the public address
+    /// with the same bytes.
+    pub random: bool,
+    /// Its advertising says it offers the HID service.
+    pub hid_service: bool,
+    pub tx_power: Option<i8>,
+    /// This report may add the device to a list: an inquiry's answer, or
+    /// an LE advertisement with a discoverable flag. A scan response, or
+    /// an advertisement without the flags, only fills in a device
+    /// already listed.
+    pub discoverable: bool,
+}
+
+/// Devices kept by a search, at most (btd's list): past it, the weakest
+/// signal gives way to a stronger one - a flood of advertisements from
+/// made-up addresses costs no memory, and cannot push out the device
+/// next to the computer.
+pub const FOUND_MAX: usize = 64;
+
+/// A name, as a terminal may be shown it (bt-adv-1). A device's name is
+/// its own say, and anyone in radio range can send one: bytes that are
+/// not UTF-8, control characters (ESC among them: a terminal's escape
+/// sequences, which could move the cursor, rewrite the screen or set the
+/// title), and the characters that reorder text (bidi overrides and
+/// isolates, so that a name cannot show as something it is not) each
+/// become `?`. At most `NAME_SHOWN` characters are shown.
+pub struct Printable<'a>(pub &'a [u8]);
+
+/// Characters of a name shown, at most.
+pub const NAME_SHOWN: usize = 32;
+
+/// Whether `c` changes how text around it is shown rather than being
+/// shown itself: bidi marks, embeddings, overrides and isolates, the
+/// line and paragraph separators, the zero-width characters.
+pub fn is_unshowable(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
+impl core::fmt::Display for Printable<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        use core::fmt::Write;
+        let mut shown = 0;
+        for chunk in self.0.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                if shown == NAME_SHOWN {
+                    return Ok(());
+                }
+                f.write_char(if is_unshowable(c) { '?' } else { c })?;
+                shown += 1;
+            }
+            if !chunk.invalid().is_empty() {
+                if shown == NAME_SHOWN {
+                    return Ok(());
+                }
+                f.write_char('?')?;
+                shown += 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Found {
     fn new(address: Address, le: bool) -> Found {
-        Found { address, le, rssi: None, name: [0; 32], name_length: 0, appearance: None, class: None }
+        Found { address, le, rssi: None, name: [0; 32], name_length: 0, appearance: None, class: None, random: false, hid_service: false, tx_power: None, discoverable: true }
     }
 
     pub fn name(&self) -> &[u8] {
@@ -464,13 +554,70 @@ impl Found {
     }
 
     /// Whether it is a keyboard or a mouse: by its appearance (LE), or
-    /// its class's major (5, peripheral) and minor bits (classic).
+    /// its class's major (5, peripheral) and minor bits (classic), or
+    /// the HID service in its advertising.
     pub fn is_input(&self) -> bool {
-        match (self.appearance, self.class) {
-            (Some(appearance), _) => appearance >> 6 == ad::KEYBOARD >> 6,
-            (_, Some(class)) => (class >> 8) & 0x1F == 5,
-            _ => false,
+        self.hid_service
+            || match (self.appearance, self.class) {
+                (Some(appearance), _) => appearance >> 6 == ad::KEYBOARD >> 6,
+                (_, Some(class)) => (class >> 8) & 0x1F == 5,
+                _ => false,
+            }
+    }
+
+    /// What it says it is, in a word or two, for a list: from its
+    /// appearance (Assigned Numbers, 2.6), else its class of device
+    /// (2.8), else its HID service. None if it says nothing known.
+    pub fn kind(&self) -> Option<&'static str> {
+        if let Some(appearance) = self.appearance {
+            let named = match (appearance >> 6, appearance & 0x3F) {
+                (0x0F, 1) => Some("keyboard"),
+                (0x0F, 2) => Some("mouse"),
+                (0x0F, 3) => Some("joystick"),
+                (0x0F, 4) => Some("gamepad"),
+                (0x0F, 5) => Some("drawing tablet"),
+                (0x0F, 7) => Some("pen"),
+                (0x0F, _) => Some("input device"),
+                (0x01, _) => Some("phone"),
+                (0x02, _) => Some("computer"),
+                (0x03, _) => Some("watch"),
+                (0x25, _) => Some("headphones"),
+                (0x26, _) => Some("speaker"),
+                (0x0A, _) => Some("media player"),
+                _ => None,
+            };
+            if named.is_some() {
+                return named;
+            }
         }
+        if let Some(class) = self.class {
+            let minor = (class >> 2) & 0x3F;
+            let named = match (class >> 8) & 0x1F {
+                1 => Some("computer"),
+                2 => Some("phone"),
+                4 => Some(match minor {
+                    1 | 2 => "headset",
+                    6 => "headphones",
+                    5 => "speaker",
+                    _ => "audio device",
+                }),
+                5 => Some(match (minor >> 4, minor & 0xF) {
+                    (1, _) => "keyboard",
+                    (2, _) => "mouse",
+                    (3, _) => "keyboard and mouse",
+                    (_, 1) => "joystick",
+                    (_, 2) => "gamepad",
+                    (_, 5) => "drawing tablet",
+                    _ => "input device",
+                }),
+                6 => Some("printer or camera"),
+                _ => None,
+            };
+            if named.is_some() {
+                return named;
+            }
+        }
+        self.hid_service.then_some("input device")
     }
 }
 
@@ -734,7 +881,10 @@ pub fn found_in(event: &Event) -> [Option<Found>; 4] {
     match event.code {
         ev::LE_META if p.first() == Some(&ev::LE_ADVERTISING_REPORT) && p.len() >= 2 => {
             // Subevent, count, then each report: type, address type,
-            // address, data length, data, RSSI.
+            // address, data length, data, RSSI. (The Core lays the
+            // reports out field by field; controllers, and the other
+            // hosts, one report after another - the same for the one
+            // report a controller sends at a time.)
             let mut at = 2;
             for slot in out.iter_mut().take(p[1] as usize) {
                 let Some(header) = p.get(at..at + 9) else { break };
@@ -742,11 +892,21 @@ pub fn found_in(event: &Event) -> [Option<Found>; 4] {
                 let Some(data) = p.get(at + 9..at + 9 + length) else { break };
                 let Some(&rssi) = p.get(at + 9 + length) else { break };
                 let mut found = Found::new(Address::from(&header[2..8]), true);
-                found.rssi = Some(rssi as i8);
+                // 127: no RSSI known.
+                found.rssi = (rssi != 127).then_some(rssi as i8);
+                // Types 1 and 3: random (or its identity resolved from
+                // one).
+                found.random = header[1] & 1 != 0;
+                // A scan response (4) answers this host's scan request:
+                // it fills in, it does not list. An advertisement lists
+                // only with a discoverable flag.
+                found.discoverable = header[0] != 4 && ad::flags(data).is_some_and(|f| f & ad::DISCOVERABLE != 0);
                 if let Some(name) = ad::name(data) {
                     found.set_name(name);
                 }
                 found.appearance = ad::appearance(data);
+                found.hid_service = ad::has_uuid16(data, ad::UUID_HID);
+                found.tx_power = ad::tx_power(data);
                 *slot = Some(found);
                 at += 10 + length;
             }
@@ -783,10 +943,13 @@ pub fn found_in(event: &Event) -> [Option<Found>; 4] {
     out
 }
 
-/// Adds a report to the devices found, or fills in one already there:
-/// the index changed, if anything was.
+/// Adds a report to the devices found, or fills in one already there
+/// (the same address, public or random alike): the index changed, if
+/// anything was. A report that may not list a device (`discoverable`)
+/// only fills in. With `into` full, a new device takes the place of the
+/// one heard weakest, if it is heard stronger; else it is not kept.
 pub fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
-    if let Some(n) = into.iter().position(|kept| kept.is_some_and(|kept| kept.address == report.address)) {
+    if let Some(n) = into.iter().position(|kept| kept.is_some_and(|kept| kept.address == report.address && kept.random == report.random)) {
         let kept = into[n].as_mut().unwrap();
         let mut changed = false;
         if kept.name_length == 0 && report.name_length > 0 {
@@ -797,12 +960,26 @@ pub fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
             kept.appearance = report.appearance;
             changed = true;
         }
+        if kept.tx_power.is_none() && report.tx_power.is_some() {
+            kept.tx_power = report.tx_power;
+        }
+        if !kept.hid_service && report.hid_service {
+            kept.hid_service = true;
+            changed = true;
+        }
         if report.rssi.is_some() {
             kept.rssi = report.rssi;
         }
         return changed.then_some(n);
     }
-    let free = into.iter().position(Option::is_none)?;
+    if !report.discoverable {
+        return None;
+    }
+    let strength = |f: &Found| f.rssi.map_or(i16::MIN, i16::from);
+    let free = into.iter().position(Option::is_none).or_else(|| {
+        let (weakest, kept) = into.iter().enumerate().filter_map(|(n, f)| f.map(|f| (n, f))).min_by_key(|(_, f)| strength(f))?;
+        (strength(&report) > strength(&kept)).then_some(weakest)
+    })?;
     into[free] = Some(report);
     Some(free)
 }

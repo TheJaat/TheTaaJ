@@ -39,7 +39,7 @@ use alloc::string::String;
 use bluetooth::l2cap::{self, Engine, Out, Policy, Security};
 use bluetooth::link::{self, Channel, Host, ACL_KEPT_MAX};
 use bluetooth::policy::{self, Act};
-use bluetooth::{ev, found_in, merge, op, Controller, Event, Found, Info, EVENT_MAX};
+use bluetooth::{ev, found_in, merge, op, Controller, Event, Found, Info, Printable, EVENT_MAX};
 use core::fmt::Write;
 use protocols::bluetooth as proto;
 use taaj::{println, Error, Handle};
@@ -234,27 +234,29 @@ impl Radios {
     }
 }
 
-/// Devices kept from the last search.
-const FOUND: usize = 16;
+/// Devices kept from the last search: the library's bound (a flood of
+/// made-up addresses gives way to stronger signals, bt-adv-1).
+const FOUND: usize = bluetooth::FOUND_MAX;
 
 fn devices_text(found: &[Option<Found>]) -> String {
     let mut text = String::new();
     for device in found.iter().flatten() {
-        let _ = write!(text, "{} {}", device.address, if device.le { "LE" } else { "classic" });
+        let _ = write!(text, "{} {}", device.address, match (device.le, device.random) {
+            (false, _) => "classic",
+            (true, false) => "LE",
+            (true, true) => "LE random",
+        });
         if let Some(rssi) = device.rssi {
             let _ = write!(text, " {rssi} dBm");
         }
         if !device.name().is_empty() {
-            // A name is the device's to say: no control characters (a
-            // terminal's escapes) reach the shell from it.
-            text.push_str(" \"");
-            for c in String::from_utf8_lossy(device.name()).chars() {
-                text.push(if c.is_control() { '?' } else { c });
-            }
-            text.push('"');
+            // A name is the device's to say: shown without control
+            // characters, reordering marks or bad bytes, 32 at most
+            // (bluetooth::Printable).
+            let _ = write!(text, " \"{}\"", Printable(device.name()));
         }
-        if device.is_input() {
-            text.push_str(" (a keyboard or mouse)");
+        if let Some(kind) = device.kind() {
+            let _ = write!(text, " ({kind})");
         }
         text.push('\n');
     }

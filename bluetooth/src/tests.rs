@@ -158,9 +158,16 @@ fn failures_are_said_and_a_silent_controller_times_out() {
     assert_eq!(Controller::start(sim).err(), Some(Failure::Hardware(7)));
 }
 
-/// An LE advertising report: one device, its advertising data.
+/// An LE advertising report: one device, its advertising data (an
+/// advertisement, ADV_IND, from a public address).
 fn advertising(address: [u8; 6], data: &[u8], rssi: i8) -> Vec<u8> {
-    let mut parameters = vec![ev::LE_ADVERTISING_REPORT, 1, 0, 0];
+    advertising_of(0, 0, address, data, rssi)
+}
+
+/// The same, of event type `kind` (4: a scan response) and address
+/// type `address_type` (1: random).
+fn advertising_of(kind: u8, address_type: u8, address: [u8; 6], data: &[u8], rssi: i8) -> Vec<u8> {
+    let mut parameters = vec![ev::LE_ADVERTISING_REPORT, 1, kind, address_type];
     parameters.extend_from_slice(&address);
     parameters.push(data.len() as u8);
     parameters.extend_from_slice(data);
@@ -178,8 +185,12 @@ fn le_scanning_finds_a_keyboard_and_its_name_from_the_scan_response() {
         let sim = controller.transport();
         // Flags, appearance "keyboard"; then the scan response: the name.
         sim.events.push_back(advertising(keyboard, &[2, ad::FLAGS, 6, 3, ad::APPEARANCE, 0xC1, 0x03], -40));
-        sim.events.push_back(advertising(mouse, &[3, ad::APPEARANCE, 0xC2, 0x03, 6, ad::NAME_SHORT, b'M', b'o', b'u', b's', b'e'], -70));
-        sim.events.push_back(advertising(keyboard, &[14, ad::NAME_COMPLETE, b'T', b'a', b'a', b'J', b' ', b'K', b'e', b'y', b'b', b'o', b'a', b'r', b'd'], -41));
+        sim.events.push_back(advertising(mouse, &[2, ad::FLAGS, 5, 3, ad::APPEARANCE, 0xC2, 0x03, 6, ad::NAME_SHORT, b'M', b'o', b'u', b's', b'e'], -70));
+        sim.events.push_back(advertising_of(4, 0, keyboard, &[14, ad::NAME_COMPLETE, b'T', b'a', b'a', b'J', b' ', b'K', b'e', b'y', b'b', b'o', b'a', b'r', b'd'], -41));
+        // Not discoverable (no flags; a scan response for a device not
+        // listed): not listed.
+        sim.events.push_back(advertising([8; 6], &[3, ad::APPEARANCE, 0xC1, 0x03], -30));
+        sim.events.push_back(advertising_of(4, 0, [8; 6], &[2, ad::NAME_COMPLETE, b'x'], -30));
         // Padding after the data: a length of 0 ends it.
         sim.events.push_back(advertising([7; 6], &[2, ad::FLAGS, 6, 0, 0, 0], -90));
     }
@@ -1469,5 +1480,115 @@ mod sdp_tests {
         assert_eq!(HidRecord::find(&[]), Ok(None));
         assert_eq!(HidRecord::find(&u8e(1)), Err(Error::Malformed), "not a sequence of records");
         assert_eq!(HidRecord::find(&[answer(&[]), u8e(1)].concat()), Err(Error::Malformed), "something after the answer");
+    }
+}
+
+/// What a search lists (bt-adv-1): names a terminal may be shown,
+/// a list that a flood cannot grow, what a device says it is.
+mod found_tests {
+    use super::{advertising, advertising_of};
+    use crate::{ad, found_in, merge, Event, Found, Printable, FOUND_MAX};
+    use std::format;
+    use std::string::ToString;
+    use std::vec::Vec;
+
+    fn one(bytes: &[u8]) -> Found {
+        found_in(&Event::parse(bytes).unwrap())[0].unwrap()
+    }
+
+    fn named(name: &[u8]) -> Vec<u8> {
+        let mut data = vec![2, ad::FLAGS, 6, name.len() as u8 + 1, ad::NAME_COMPLETE];
+        data.extend_from_slice(name);
+        advertising([1; 6], &data, -50)
+    }
+
+    #[test]
+    fn a_name_is_shown_without_escapes_reordering_or_bad_bytes() {
+        // ESC [2J (clear the screen), ESC ]0; (the window's title), a
+        // bell, a C1 CSI.
+        let name = b"\x1b[2J\x1b]0;pwned\x07Kbd\xc2\x9b";
+        let shown = Printable(one(&named(name)).name()).to_string();
+        assert_eq!(shown, "?[2J?]0;pwned?Kbd?");
+        assert!(!shown.chars().any(|c| c.is_control()));
+        // A right-to-left override making "exe.txt" of "txt.exe", and
+        // the other reordering marks: each a '?'.
+        let bidi = "a\u{202E}txt.exe\u{2066}\u{200F}\u{061C}\u{FEFF}b".as_bytes();
+        assert_eq!(Printable(bidi).to_string(), "a?txt.exe????b");
+        // Bytes that are not UTF-8, and a character cut at the end.
+        assert_eq!(Printable(b"ok\xff\xfe!").to_string(), "ok??!");
+        assert_eq!(Printable("é".as_bytes()).to_string(), "é");
+        assert_eq!(Printable(&"é".as_bytes()[..1]).to_string(), "?");
+        // At most 32 characters shown; the name kept is 32 bytes.
+        let long = [b'x'; 40];
+        let found = one(&named(&long));
+        assert_eq!(found.name().len(), 32);
+        assert_eq!(Printable(&[b'y'; 100]).to_string().len(), crate::NAME_SHOWN);
+        assert_eq!(Printable("ééééééééééééééééééééééééééééééééé".as_bytes()).to_string().chars().count(), crate::NAME_SHOWN);
+    }
+
+    #[test]
+    fn a_flood_of_made_up_addresses_grows_nothing_and_cannot_hide_a_near_device() {
+        let mut found = [None; FOUND_MAX];
+        let near = one(&named(b"Near"));
+        // 10 000 advertisements, each from another random address, -90 dBm.
+        for n in 0..10_000u32 {
+            let mut address = [0xC0; 6];
+            address[..4].copy_from_slice(&n.to_le_bytes());
+            let report = one(&advertising_of(0, 1, address, &[2, ad::FLAGS, 6], -90));
+            merge(&mut found, report);
+        }
+        assert_eq!(found.iter().flatten().count(), FOUND_MAX);
+        // The device at -50 dBm takes a weak one's place.
+        assert!(merge(&mut found, near).is_some());
+        assert!(found.iter().flatten().any(|f| f.name() == b"Near"));
+        // A weaker newcomer does not push it, or anything, out.
+        let weak = one(&advertising_of(0, 1, [0xEE; 6], &[2, ad::FLAGS, 6], -100));
+        assert_eq!(merge(&mut found, weak), None);
+        assert_eq!(found.iter().flatten().count(), FOUND_MAX);
+        // Nor does one with no RSSI known (127).
+        let unknown = one(&advertising_of(0, 1, [0xEF; 6], &[2, ad::FLAGS, 6], 127));
+        assert_eq!(unknown.rssi, None);
+        assert_eq!(merge(&mut found, unknown), None);
+    }
+
+    #[test]
+    fn a_random_address_is_not_the_public_one_with_the_same_bytes() {
+        let mut found = [None; 4];
+        let public = one(&advertising_of(0, 0, [5; 6], &[2, ad::FLAGS, 6], -40));
+        let random = one(&advertising_of(0, 1, [5; 6], &[2, ad::FLAGS, 6], -40));
+        assert!(!public.random && random.random);
+        assert_eq!(merge(&mut found, public), Some(0));
+        assert_eq!(merge(&mut found, random), Some(1));
+    }
+
+    #[test]
+    fn what_a_device_is_comes_from_its_appearance_class_or_services() {
+        let le = |data: &[u8]| one(&advertising([2; 6], data, -40));
+        assert_eq!(le(&[3, ad::APPEARANCE, 0xC1, 0x03]).kind(), Some("keyboard"));
+        assert_eq!(le(&[3, ad::APPEARANCE, 0xC2, 0x03]).kind(), Some("mouse"));
+        assert_eq!(le(&[3, ad::APPEARANCE, 0xC4, 0x03]).kind(), Some("gamepad"));
+        assert_eq!(le(&[3, ad::APPEARANCE, 0x41, 0x09]).kind(), Some("headphones"));
+        assert_eq!(le(&[3, ad::APPEARANCE, 0x40, 0x00]).kind(), Some("phone"));
+        // The HID service in a list of UUIDs, with the TX power.
+        let hid = le(&[5, ad::UUID16_ALL, 0x0F, 0x18, 0x12, 0x18, 2, ad::TX_POWER, 0xF8]);
+        assert!(hid.hid_service && hid.is_input());
+        assert_eq!((hid.kind(), hid.tx_power), (Some("input device"), Some(-8)));
+        assert_eq!(le(&[2, ad::FLAGS, 6]).kind(), None);
+        // A UUID list of an odd length: its whole pairs read.
+        assert!(le(&[4, ad::UUID16_SOME, 0x12, 0x18, 0x00]).hid_service);
+        // Classes of device: peripheral keyboard, pointing, combo;
+        // audio headset; computer.
+        let classic = |class: u32| {
+            let mut f = Found { class: Some(class), ..one(&advertising([3; 6], &[], -40)) };
+            f.le = false;
+            f
+        };
+        assert_eq!(classic(0x002540).kind(), Some("keyboard"));
+        assert_eq!(classic(0x002580).kind(), Some("mouse"));
+        assert_eq!(classic(0x0025C0).kind(), Some("keyboard and mouse"));
+        assert_eq!(classic(0x002508).kind(), Some("gamepad"));
+        assert_eq!(classic(0x240404).kind(), Some("headset"));
+        assert_eq!(classic(0x00010C).kind(), Some("computer"));
+        assert_eq!(format!("{}", Printable(b"")), "");
     }
 }
