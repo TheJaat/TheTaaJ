@@ -50,6 +50,7 @@ mod data;
 mod index;
 mod lznt1;
 mod record;
+mod write;
 
 use alloc::string::String;
 use alloc::vec;
@@ -65,6 +66,16 @@ pub trait Device {
     fn size(&self) -> u64;
     /// `out.len()` bytes from byte `offset`.
     fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<(), DeviceError>;
+    /// `data` written at byte `offset` (ntfs-2). A device that cannot be
+    /// written keeps this: every write refused.
+    fn write(&mut self, _offset: u64, _data: &[u8]) -> Result<(), DeviceError> {
+        Err(DeviceError("the device is read-only"))
+    }
+    /// Everything written so far on the medium, before what is written
+    /// next.
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +99,13 @@ impl Device for MemDevice {
         let start = usize::try_from(offset).map_err(|_| DeviceError("read past the end"))?;
         let part = start.checked_add(out.len()).and_then(|end| self.0.get(start..end)).ok_or(DeviceError("read past the end"))?;
         out.copy_from_slice(part);
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), DeviceError> {
+        let start = usize::try_from(offset).map_err(|_| DeviceError("write past the end"))?;
+        let part = start.checked_add(data.len()).and_then(|end| self.0.get_mut(start..end)).ok_or(DeviceError("write past the end"))?;
+        part.copy_from_slice(data);
         Ok(())
     }
 }
@@ -119,6 +137,13 @@ pub enum Error {
     /// write cut in the middle, or damage): what, and at which byte of
     /// the volume.
     Torn(&'static str, u64),
+    /// Nothing is written to this volume: why (ntfs-2).
+    ReadOnly(&'static str),
+    /// A change this crate does not make, by what it is about: refused,
+    /// and nothing written.
+    NotWritten(&'static str),
+    /// No free clusters for it.
+    Full,
 }
 
 impl From<DeviceError> for Error {
@@ -142,6 +167,9 @@ impl fmt::Display for Error {
             Error::Unclean => f.write_str("Windows was not shut down cleanly: its log holds changes not yet made; start Windows, or run chkdsk"),
             Error::Corrupt(what) => write!(f, "damaged: {what}"),
             Error::Torn(what, at) => write!(f, "damaged: {what} at byte {at} is not whole (its update sequence fails)"),
+            Error::ReadOnly(why) => write!(f, "not written: {why}"),
+            Error::NotWritten(what) => write!(f, "{what}: not written here"),
+            Error::Full => f.write_str("no free space"),
         }
     }
 }
@@ -260,6 +288,10 @@ pub struct Ntfs<D: Device> {
     upcase: Vec<u16>,
     /// The last compression unit decompressed: (record, unit, bytes).
     unit_cache: Option<(u64, u64, Vec<u8>)>,
+    /// Marked dirty when mounted: nothing is written (ntfs-2).
+    dirty_at_mount: bool,
+    /// Where times come from, if anywhere.
+    clock: Option<fn() -> u64>,
 }
 
 impl<D: Device> Ntfs<D> {
@@ -317,6 +349,8 @@ impl<D: Device> Ntfs<D> {
             mft_runs: vec![data::Run { vcn: 0, length: (record_size as u64).div_ceil(cluster).max(1), lcn: Some(mft_lcn) }],
             upcase: Vec::new(),
             unit_cache: None,
+            dirty_at_mount: false,
+            clock: None,
         };
         // $MFT's own record, read where the boot sector says, gives the
         // runs of the rest of it.
@@ -339,6 +373,7 @@ impl<D: Device> Ntfs<D> {
             return Err(Error::Unsupported("an NTFS version other than 3.0 and 3.1"));
         }
         volume.dirty = u16_at(info, 10) & VOLUME_DIRTY != 0;
+        volume.dirty_at_mount = volume.dirty;
         if let Some(name) = attributes.iter().find(|a| a.kind == AT_VOLUME_NAME).and_then(|a| a.resident()) {
             let units: Vec<u16> = name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             volume.label = char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
