@@ -103,5 +103,11 @@ None. The four from debug-server-1 are done; the program-output one was start-st
 ## Testing note
 
 - `cd gdbremote && cargo test`; `python3 tools/coverage.py gdbremote`.
+- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`:
+  - debugserver64-test passed, debug64-test passed, aarch64-test "all passed" (MaK-WSL's `stepcheck` passing in its self-test).
+  - **Failing, in debug-kernel-2's own parts, merged here unchanged** (its journal left boot64 and aarch64 for the night, not run):
+    - boot64-test, smp64-test, la57-64-test and boot64-uefi-test all stop at smp64's 20-CPU boot. There `stepcheck` fails every time (4 runs of 4): three times "the step flag showed in the registers" (stepcheck.rs line 131: RFLAGS.TF left in a stopped thread's registers after STEP), and once "the watchpoint's stop was not HARDWARE, slot 0 of its kind" (line 217). With fewer CPUs it passed in all 34 other boots that ran it.
+    - aarch64-keys-test: `check-boot.sh`'s new "the mov ss check (CVE-2018-8897 ...)" is looked for on AArch64, where `heldback` (an x86 test) prints no such line.
+  - Neither is changed here: the kernel's debug code and check-boot.sh are MaK-WSL's.
 - `make debugserver64-test`: gdb's session is `build/debugserver64.log.gdb`.
 - By hand, under QEMU with a forwarded port: on TheTaaJ, `debugserver --from 10.0.2.2 1234 PROGRAM`; on the host, `gdb PROGRAM`, `target remote 127.0.0.1:1234`, then `info threads`, `watch VAR`, `hbreak FUNCTION`, `stepi`.
