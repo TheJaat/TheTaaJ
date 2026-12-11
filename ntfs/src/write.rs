@@ -143,7 +143,7 @@ pub(crate) fn find_attribute(record: &[u8], kind: u32, name: &[u16]) -> Option<(
 
 /// Replaces `old` bytes at `at` of a record with `new`, moving what
 /// follows; None if it would not fit in the record.
-fn splice(record: &mut [u8], at: usize, old: usize, new: &[u8]) -> Option<()> {
+pub(crate) fn splice(record: &mut [u8], at: usize, old: usize, new: &[u8]) -> Option<()> {
     let used = u32_at(record, 0x18) as usize;
     let allocated = (u32_at(record, 0x1C) as usize).min(record.len());
     let new_used = used - old + new.len();
@@ -254,7 +254,7 @@ impl<D: Device> Ntfs<D> {
 
     /// `count` free clusters, from `near` on (then from the start): as
     /// few runs as it finds them in. Not yet marked used.
-    fn find_free(&mut self, count: u64, near: u64) -> Result<Vec<(u64, u64)>, Error> {
+    pub(crate) fn find_free(&mut self, count: u64, near: u64) -> Result<Vec<(u64, u64)>, Error> {
         let bitmap = self.record(BITMAP)?;
         let total = self.clusters;
         let mut found: Vec<(u64, u64)> = Vec::new();
@@ -523,7 +523,7 @@ impl<D: Device> Ntfs<D> {
 
     /// Each directory entry of file `number` - one a name - given its
     /// sizes and times as its record now has them.
-    fn update_entries(&mut self, number: u64) -> Result<(), Error> {
+    pub(crate) fn update_entries(&mut self, number: u64) -> Result<(), Error> {
         let record = self.record(number)?;
         let attributes = self.attributes(&record)?;
         let (allocated, size) = match attributes.iter().find(|a| a.kind == AT_DATA && a.name.is_empty()).map(|a| &a.form) {

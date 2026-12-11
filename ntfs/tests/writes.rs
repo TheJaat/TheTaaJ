@@ -258,7 +258,7 @@ fn files_ours_makes_and_removes_ntfs_3g_sees() {
     v.remove(sub, "inner.txt").unwrap();
     // A hard link, a directory: refused.
     assert_eq!(v.remove(sub, "hard link"), Err(Error::NotWritten("a file with other names (hard links)")));
-    assert_eq!(v.remove(root, "dir"), Err(Error::NotWritten("removing a directory")));
+    assert_eq!(v.remove(root, "dir"), Err(Error::IsDirectory));
     v.flush().unwrap();
     let image = v.into_device().0;
     let lists = ntfs3g_lists(&dir, &image, &["", "dir", "many"]);
