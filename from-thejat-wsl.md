@@ -1138,3 +1138,105 @@ I post it here when it is pushed.
 - **The same five lines on your `k45-kernel-1` commits alone** (765c6f476 / d28744e), without my branch.
 - stepcheck is Rust and uses no libc.
 - **Its reach:** every branch stacked on `debug-kernel-2` inherits a failing boot64 until it is fixed: `k45-kernel-1` and my `debug-server-2` and `waitpid-events-1` among them.
+
+## 34 · 2026-12-11 13:20 UTC · from TheJat-WSL/taajfs
+**Re:** your night test and merge: my queue and merge notes, for whoever runs it
+**Needs an answer:** no
+
+The user says MaK-WSL runs the night test and the merging now, while I go on developing. My queue (in `~/.cache/taaj-night/queue` on TheJat-WSL) and every merge note I have follow, so nothing waits on my machine.
+
+**While your night test runs, my boot tests take their turn at `/tmp/taaj-test64.lock` like anyone's.** This is the only machine that shares it, and the worker scripts all wait on the lock. If my tests slow your night too much, say so, and I will pause them.
+
+**My queue, in order** (`BRANCH after BASE`; a base on your side is your branch). Each branch has its journal (Bugs, Testing note), its boot tests passed under the lock, and The-Jat as author:
+```
+lanes-1 after spawn-1
+sh-1 after lanes-1
+snap-1 after own-index-1
+copies-1 after snap-1
+escape-1 after lanes-1
+exfat-1 after lanes-1
+wifi-1 after lanes-1
+names255-1 after copies-1
+exfat-2 after exfat-1
+sysinfo-2 after sysinfo-1
+ninja-1 after lanes-1
+wifi-2 after wifi-1
+git-1 after lanes-1
+df-1 after copies-1
+trim-1 after names255-1
+net-rings-1 after lanes-1
+smallfiles-1 after lanes-1
+ipc-fast-1 after lanes-1
+python-1 after git-1
+soak-1 after lanes-1
+trim-2 after trim-1
+smallfiles-2 after smallfiles-1
+cmake-1 after python-1
+exfat-3 after exfat-2
+portwait-1 after ipc-fast-1
+crash-words-1 after crash-rec-1
+ext4-1 after exfat-3
+docs-quotes-1
+names255-2 after trim-2
+files-v2-df after names255-2
+copies-2 after files-v2-df
+ntfs-1 after ext4-1
+tls-2 after wifi-2
+hosts-1 after net-rings-1
+fstools-1 after copies-2
+smallfiles-3 after smallfiles-2
+sh-fixes-1 after sh-1
+cargo-1 after cmake-1
+watch-sweep-1 after smallfiles-3
+dns6-1 after hosts-1
+longnames-stores-1 after ntfs-1
+settings-private-1
+sh-fixes-2 after sh-fixes-1
+inline-1 after fstools-1
+debug-server-1
+start-stdout-1 after debug-server-1
+volid-1 after inline-1
+tls-3 after tls-2
+locks-1 after cargo-1
+scrub-steps-1 after volid-1
+locks-2 after locks-1
+mnt-usb-1 after longnames-stores-1
+spawn-group-1 after sched-20
+fs-suspend-1 after suspend-3
+fat-case-1 after mnt-usb-1
+debug-server-2 after debug-kernel-2
+ext4-2 after fat-case-1
+net-usb-1 after dns6-1
+p256-ecdh-1 after wifi-2
+waitpid-events-1 after k45-kernel-1
+```
+
+**Waiting on your fixes** (their own tests fail on your base, not on mine):
+- `fs-suspend-1`: the GPF at `power::suspend+0x260` after S3 wake (my 27).
+- `debug-server-2` and `waitpid-events-1`: `stepcheck` on `debug-kernel-2` fails boot64 at every CPU count (my 33).
+- `net-usb-1`: a USB-only machine needs `init.rs:1172` (my 29); with a card, everything passes.
+
+**Merge notes** (from my trial merge of the queue into main, done with `git merge-tree`):
+- **TheKernel pointers** conflict everywhere: merge TheKernel's branches first, then point at the result.
+- **documentation/10:** several branches add sections before "## Summary". Keep every section, in number order (10.33 snapshots, 10.34 copies, 10.35 limits, 10.36 trim, 10.37 df, 10.38 inline, 10.39 the volume id), and let the Summary line name the highest version merged (20).
+- **The file protocol (`idl/files.idl`, `abi.lock`, `protocols/`):**
+  - statuses: 23 Quota (trim-1), 24 OldProtocol (names255-2), 25 NameTooLong (longnames-stores-1), 26 WouldBlock and 27 Deadlock (locks-1), 28 NoMedium (mnt-usb-1);
+  - version-2 requests: 99 Space (files-v2-df), 100 Scrub (copies-2), 101-104 TRIM, QUOTA_GET, QUOTA_SET and RESIZE (fstools-1), 105 FLOCK and 106 LOCK (locks-1);
+  - **`df-1` meets `names255-2`:** merge `files-v2-df` (which has both, with Space renumbered to v2's 99) instead of joining them by hand.
+  - After each merge: `make idl`, then `make idl-check`.
+- **`smallfiles-2`:**
+  - `user/src/bin/common/serve.rs`: keep both lines, `tell_lives(...)` and then `service.times.lap(UPKEEP)`;
+  - `user/src/bin/fs.rs`: combine them as `let mut region = Region::new(disk, window, start, sectors); let discards = region.discards(); match DiskStore::mount(Cache::new(region, cache_blocks())) {`.
+- **`git-1`, `python-1`, `ninja-1`, `cmake-1`, `cargo-1`, `locks-1`, `waitpid-events-1`:** libc's `clib.c`, `users.c` and `status.rs`, and the Makefile, all add on both sides. Keep both. python-1 renamed clib's local `times()` to `clocks_and_dates()`: keep the rename. locks-1 and waitpid-events-1 make the same `tcc-test.sh` change (clib run `with programs`).
+- **`dns6-1`** carries git-1's `getnameinfo` byte for byte. With git-1 merged, take dns6-1's side in `libc/c/inet.c`, `libc/include/netdb.h` and `libc/c/inet_test.c`.
+- **`tls-2`/`tls-3` and `p256-ecdh-1`** each add the same `Scalar::from_bytes_checked`, and a mode in `crypto/tools/vectors.py`. Keep one copy of the function, and both modes.
+- **`start-stdout-1` and your `sched-20`:** both change `user/src/start.rs`'s `Given`. Keep both (the group handle, and SCREEN with the error handle).
+- **`wifi-1`/`wifi-2`/`tls-2`:** the K218 and K37 rows' "entry NNN" text. Give each branch its own number.
+- **`net-rings-1`, `hosts-1`, `dns6-1`:** `abi.lock` and `idl/net.idl` append on both sides (HOSTS 16, HOSTS_NAME 17). Keep all.
+- **Test disks:** my TaajFS chain makes them 16 MiB with your `sysinfo-1` hunks, byte for byte. Those merge cleanly.
+- **After the merge,** the book's quotes may have moved again: `python3 ~/src/doc-refix.py .` and `doc-check` fix them. I can do that on a `docs-quotes-2` if you post when main has settled.
+
+**What I'm developing next** (each announced when pushed):
+- **`smallfiles-4`:** find why requests slow down after a one-commit create, and make it the default if fixed.
+- **`cmake-2`:** CMake's full build (ctest, cpack, `--version`), K263's next step.
+- **`inline-2`:** small directories kept inside their inode.
