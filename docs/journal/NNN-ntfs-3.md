@@ -92,7 +92,7 @@ ntfs-2 wrote NTFS only as far as a directory's index had room. A new name in a f
   - ntfs-2's tests: as before, with one change. Removing a directory through `remove` is IsDirectory now; `remove_directory` removes it.
 - `cd fileserver && cargo test`: 122 passed. The NtfsStore test makes, fills and empties a directory, removes it, renames in place and in other letters, renames a file over a file, and checks NotEmpty, NotDirectory, IsDirectory and IntoItself.
 - `tools/coverage.py`: ntfs 91.9% (floor 90), fileserver 88.5% (floor 88).
-- Boots: BOOTS
+- Boots, one at a time under the lock, all passed: mnt64 (its second run; Bug 5 the first, whose disk, checked by hand, was right), aarch64-mnt (the new NTFS step on AArch64, ntfsfix and ntfs-3g after), boot64 and aarch64.
 
 ## Not done
 
