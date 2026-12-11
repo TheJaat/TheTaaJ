@@ -56,6 +56,9 @@ FUNCTIONS = {
     "p256 Fp::from_bytes_masked": "17from_bytes_masked",
     "p256 Scalar::add": "Scalar3add",
     "p256 map_to_curve": "12map_to_curve",
+    "p256 ecdh": "p2564ecdh",
+    "p256 shared_x": "8shared_x",
+    "p256 Scalar::from_bytes_checked": "18from_bytes_checked",
 }
 
 CONDITIONAL = {
