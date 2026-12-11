@@ -9,6 +9,10 @@
 //!   sleep             sleeps
 //!   wait              waits for a message that will never come, on a
 //!                     channel it made itself
+//!   for TICKS         not forever: computes for TICKS ticks, then exits
+//!                     with 0 - so that a test can stop it under a
+//!                     debugger, and see it end by itself once the
+//!                     debugger is gone (debug-test)
 //!
 //! In the shell: run it, then press Ctrl+C. The kernel's kill self-test
 //! runs it in every mode.
@@ -23,6 +27,15 @@ taaj::program!(main);
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let mode = arguments.first().map_or("", |mode| mode.as_str());
+    if mode == "for" {
+        let ticks: u64 = arguments.get(1).and_then(|n| n.parse().ok()).unwrap_or(100);
+        println!("forever: spin for {ticks} ticks");
+        let end = taaj::ticks() + ticks;
+        while taaj::ticks() < end {
+            core::hint::spin_loop();
+        }
+        return 0;
+    }
     println!("forever: {} until stopped (Ctrl+C)", if mode.is_empty() { "spin" } else { mode });
     match mode {
         "yield" => loop {

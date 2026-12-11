@@ -10,6 +10,10 @@
 //!   w ADDR BYTE...    write bytes there (hex)
 //!   break ADDR        a breakpoint at ADDR: it stops there, once
 //!   break pc          one where the stopped thread goes on from
+//!   threads           its threads' ids (a stop names one: the same
+//!                     thread has the same id at every stop)
+//!   detach            let go of it: it goes on, undebugged, and this
+//!                     keeps only the right to end it
 //!   kill              end it
 //!   quit              end it, and this
 //!
@@ -75,7 +79,11 @@ impl Session {
         match taaj::process_debug(self.process, op::WAIT, ticks, words.as_mut_ptr() as u64, 0) {
             Ok(thread) => {
                 let stop = Stop::from_words(words);
-                let why = if stop.reason == reason::BREAKPOINT { "at a breakpoint" } else { "as asked" };
+                let why = match stop.reason {
+                    reason::BREAKPOINT => "at a breakpoint",
+                    reason::ENTRY => "at its entry",
+                    _ => "as asked",
+                };
                 println!("debug: thread {thread} of pid {} stopped {why}, at {:#x}", stop.pid, stop.address);
                 self.stopped = Some((thread, stop));
             }
@@ -183,13 +191,40 @@ impl Session {
                 }
                 None => println!("debug: break ADDRESS"),
             },
+            ["threads"] => {
+                let mut ids = [0u64; abi::THREADS_MAX];
+                match taaj::process_debug(self.process, op::THREADS, 0, ids.as_mut_ptr() as u64, ids.len() as u64) {
+                    Ok(count) => {
+                        print!("debug: {count} threads:");
+                        for id in &ids[..(count as usize).min(ids.len())] {
+                            print!(" {id}");
+                        }
+                        println!();
+                    }
+                    Err(e) => println!("debug: {e:?}"),
+                }
+            }
+            ["detach"] => {
+                // A handle that can end it, and nothing more; then the one
+                // with DEBUG closed - the kernel detaches it (its debug.rs).
+                match taaj::duplicate(self.process, abi::rights::KILL) {
+                    Ok(kill_only) => {
+                        let _ = taaj::close(self.process);
+                        self.process = kill_only;
+                        self.stopped = None;
+                        self.breakpoints.clear();
+                        println!("debug: detached, it goes on undebugged");
+                    }
+                    Err(e) => println!("debug: {e:?}"),
+                }
+            }
             ["kill"] | ["quit"] => {
                 let _ = taaj::kill(self.process);
                 println!("debug: ended it");
                 return words[0] == "kill";
             }
             [] => {}
-            _ => println!("debug: stop, wait [TICKS], cont, regs, x ADDR [N], w ADDR BYTE..., break ADDR, kill, quit"),
+            _ => println!("debug: stop, wait [TICKS], cont, regs, x ADDR [N], w ADDR BYTE..., break ADDR, threads, detach, kill, quit"),
         }
         true
     }
@@ -208,7 +243,7 @@ fn main() -> i64 {
             return 1;
         }
     };
-    println!("debug: started {name}; commands: stop, wait, cont, regs, x, w, break, kill, quit");
+    println!("debug: started {name}; commands: stop, wait, cont, regs, x, w, break, threads, detach, kill, quit");
     let mut session = Session { process, stopped: None, breakpoints: Vec::new() };
     let mut input = taaj::input();
     let mut line = Vec::new();
