@@ -60,7 +60,7 @@ FAT compared long names without case for ASCII letters only (entry 248's choice)
   `mdir` then lists exactly six names, and mcopy reads the contents of the last write. Going the other way, a file mcopy made as `Éclair.txt` is read by fattool as `éCLAIR.TXT`. I ran the same script against the old fattool (built from mnt-usb-1): it fails ("a directory made twice, in other capitals").
 - exfat-check (in `make fatcheck`): 261 checks, unchanged.
 - `tools/coverage.py fat fileserver`: fat 95.5% (floor 93), fileserver 88.3% (floor 88).
-- Boot tests from touched-parts, plus mnt64, one at a time under the lock: BOOTS.
+- Boot tests from touched-parts, plus mnt64, one at a time under the lock, all passed: boot64 (touched-parts: always), aarch64 (always), and mnt64 (FAT, exFAT, ext4 and NTFS volumes mounted at /mnt). fatcheck, the third touched part, is above.
 
 ## Not done
 
