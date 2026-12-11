@@ -221,12 +221,17 @@ pub(crate) fn executable() -> Option<&'static str> {
 
 // Where the kernel starts the program: `_start`, a few instructions that
 // end the call stack for debuggers and then call `__taaj_c_start` (lldb-1).
-// The return address is marked undefined in the unwind table
-// (.cfi_undefined), the frame pointer is zeroed, and the stack aligned
-// as a call expects - as glibc's and musl's crt1 do. Without it, a
-// debugger unwinding past `_start` read whatever the kernel left above
-// the first frame as a return address: lldb's `bt` showed frames at
-// 0xc and beyond.
+// The stack is aligned as a call expects, and the end of the stack is
+// said the way each CPU's frame chain says it, which a debugger follows
+// without unwind tables (user/user.ld throws .eh_frame away for C
+// programs, and x86_64-unknown-none emits none for this assembly):
+//   - x86-64: rbp zero, as glibc's and musl's crt1 do;
+//   - AArch64: x29 pointing at a frame record of zeros {fp 0, lr 0},
+//     AAPCS64's last record.
+// .cfi_undefined says it too, where .eh_frame is kept (C++, cxx.ld).
+// Without this, a debugger unwinding past `_start` read whatever the
+// kernel left above the first frame as a return address: lldb's `bt`
+// showed frames at 0xc and beyond.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".globl _start",
@@ -248,7 +253,8 @@ core::arch::global_asm!(
     "_start:",
     ".cfi_startproc",
     ".cfi_undefined x30",
-    "mov x29, xzr",
+    "stp xzr, xzr, [sp, #-16]!",
+    "mov x29, sp",
     "mov x30, xzr",
     "bl __taaj_c_start",
     "brk #1",
