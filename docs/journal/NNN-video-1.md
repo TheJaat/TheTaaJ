@@ -56,6 +56,13 @@ The coordinator agreed to `video-1` with these conditions:
 - **Fix:** the frame header is refused when a component's sampling does not divide the largest, as `Unsupported("a JPEG sampled in fractions")` - libjpeg refuses these too ("fractional sampling not implemented"), and no encoder writes them. A broken picture in a film is a frame passed over (`video` counts it as one).
 - **Proof:** a host test, `fractional_sampling_is_refused`, with the first crash's JPEG (`image/testdata/fractional.jpg`, 196 bytes, cut out of the AVI): it panicked before the fix, and is refused after it. All 16 crash inputs, replayed against the rebuilt targets, no longer crash. The second fuzz run (600 s each, two processes): no crash in either target.
 
+### 2. A paused film's window was not drawn again when the display asked
+
+- **Evidence:** found by reading, after video-1 was pushed: desktop-19 (Track B, K204's rest) has a display started again after a crash send each window `Event::Redraw`, which `taaj::app` turns into `AppEvent::Theme`, as a change of colours is. `video`'s `event` had no `Theme` arm (`_ => {}`): while playing, the next frame drew the window anyway; paused or stopped, it stayed as the new display found it.
+- **Cause:** `show` drew a decoded frame and kept nothing, so there was nothing to draw again without decoding a frame.
+- **Fix** (its own commit on `chooser-1`, stacked on paint-1 and desktop-19): the last frame shown is kept as fitted to the window (`Player::last`, at most the window's size), and `AppEvent::Theme` draws it again (`draw`), black before the first frame; logged `FILE: drawn again`.
+- **Proof:** `make user64` builds; not booted (development only). The night test's crash step (gui-test.sh) does not start `video`; `video64-test` does not restart the display.
+
 ## Limits
 
 - **Motion JPEG only:** H.264, VP9 and AV1 are far bigger (and H.264 has patents). MJPEG is what webcams send, and what TheTaaJ can decode today.

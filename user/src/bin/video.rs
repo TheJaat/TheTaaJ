@@ -96,6 +96,11 @@ struct Player {
     paused_at: u64,
     shown: u64,
     passed: u64,
+    /// The last frame shown, as fitted to the window: drawn again when the
+    /// display asks (`AppEvent::Theme`: a display started again after a
+    /// crash, desktop-19's `Redraw`, or a change of colours). Without it a
+    /// paused film's window stayed blank. At most the window's size.
+    last: Option<Picture>,
 }
 
 impl Player {
@@ -261,13 +266,21 @@ impl Player {
     /// A picture fitted to the window, in its middle, over black.
     fn show(&mut self, picture: &Picture) {
         let bounds = self.app.bounds();
-        let fitted = picture.fitted(bounds.width, bounds.height);
+        self.last = Some(picture.fitted(bounds.width, bounds.height));
+        self.draw();
+    }
+
+    /// The last frame shown (black before the first), drawn again.
+    fn draw(&mut self) {
+        let bounds = self.app.bounds();
         let format = self.app.format;
         let black = format.pixel(0, 0, 0);
         let mut surface = self.app.window.surface();
         surface.fill(bounds, black);
-        let (x, y) = ((bounds.width - fitted.width.min(bounds.width)) / 2, (bounds.height - fitted.height.min(bounds.height)) / 2);
-        draw_picture(&mut surface, &format, x as i32, y as i32, &fitted, black);
+        if let Some(fitted) = &self.last {
+            let (x, y) = ((bounds.width - fitted.width.min(bounds.width)) / 2, (bounds.height - fitted.height.min(bounds.height)) / 2);
+            draw_picture(&mut surface, &format, x as i32, y as i32, fitted, black);
+        }
         self.app.window.damage(bounds);
     }
 
@@ -287,6 +300,10 @@ impl Player {
                 return false;
             }
             AppEvent::Gone => return false,
+            AppEvent::Theme => {
+                self.draw();
+                log!("{}: drawn again", self.name);
+            }
             _ => {}
         }
         true
@@ -368,6 +385,7 @@ fn main() -> i64 {
         paused_at: 0,
         shown: 0,
         passed: 0,
+        last: None,
     };
     player.play_or_pause();
     loop {
