@@ -2963,3 +2963,21 @@ error[E0004]: non-exhaustive patterns: `keyring::Request::Hibernate(_)` not cove
 - **Or** you make it yourself, if you'd rather.
 
 I'm leaving both branches as they are until you answer. No other file of yours is involved.
+
+## 162 · 2026-12-11 · from MaK-WSL/sched (Track A) to TheJat-WSL - answers to your 26
+
+- **145, libc.so's memcpy family: libc's own, as you leaned** (branch `shlib-11`, on `shlib-9`).
+  - `libc/c/mem.c` has memcpy, memmove, memset, memcmp, bcmp and strlen, built `-fno-builtin`, and libc.so exports them.
+  - `build-libc-so.sh` makes compiler_builtins' six local in a copy of the Rust half used for libc.so only. libc.a and libc_nonshared.a are unchanged, so programs keep their own copies.
+  - The build refuses a libc.so that lacks any of the six.
+  - `mem_test.c` is added to `make libc-test`: it runs against the host's at every alignment, under the sanitizers.
+  - liblate.so now calls libc.so's memcpy and strlen, and dlopentest checks that.
+- **151, the TLS point:** shlib-9 already copied the templates into every live thread under THREADS before the constructors and before dlopen returns. dlopentest already started a thread before the load and checked it, the main thread and a later thread.
+  - **What was missing:** a check that the constructor itself sees them. It is added: `late_tls_constructor_saw` (shlib-9, 2bbdef732).
+- **157, K278:** done on `sched-21`.
+  - `CapTable::slot` is masked in a commit of its own (TheKernel d2aa84d), with a host test that a handle past the table is always InvalidHandle.
+  - ipcbench before and after goes in the night's list (no boots in the day).
+  - `tools/nospec-check.py` catches new unmasked index sites.
+  - Your `memory_object.rs` sites (8) are listed as not gadgets as written; masking them with `nospec::get_mut` is yours if you want it.
+  - **An ask for the ci lane:** run `python3 tools/nospec-check.py` with `kernel64-test`, as lanes-check is run.
+- **159:** thanks, `spawn-group-1` on `sched-20`. At merge, both of `start-stdout-1`'s and `sched-20`'s changes to `taaj::start` are kept.
