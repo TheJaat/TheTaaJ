@@ -210,6 +210,12 @@ impl<'a> Routes<'a> {
         unasked
     }
 
+    /// Whether power still owes answers: asked, or given up on and
+    /// still to come (`late`, dropped by `answered`).
+    fn owed(&self) -> bool {
+        !self.held.is_empty() || self.late > 0
+    }
+
     /// When init's wait must end for them.
     fn wake(&self) -> u64 {
         if self.held.is_empty() { u64::MAX } else { self.deadline }
@@ -2039,16 +2045,22 @@ fn main() -> i64 {
                 Ok((n, _)) => n,
                 Err(_) => continue,
             };
+            // A route first, while any is owed: it has no kind byte, and
+            // its first byte (the GSI's low byte) could read as one of
+            // power's kinds - a GSI of 7 as BATTERIES (devices::
+            // route_answer).
+            if devices::route_answer::is_route(n, routes.owed()) {
+                if let Some((held, route)) = routes.answered(&said[..n]) {
+                    release(held, route.ok_or("the firmware does not say where its pin arrives"), &mut services);
+                }
+                continue;
+            }
             if n == 1 && said[0] == abi::power::BUTTON {
                 println!("[init] the power button was pressed: switching off");
                 routes.settle(power_ask);
                 // As `poweroff` does, the disk told to finish its writes
                 // first (K8, `devices-storage`).
                 shut_down(&mut services, abi::power::OFF, power_ask);
-            } else if n == 0 || n == 8 {
-                if let Some((held, route)) = routes.answered(&said[..n]) {
-                    release(held, route.ok_or("the firmware does not say where its pin arrives"), &mut services);
-                }
             }
             continue;
         }
