@@ -127,7 +127,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
 | J59 | 2 | More on `sched-5` (entry 314): cancels inside waits, cleanup handlers, robust mutexes in a program; named semaphores wait for K211 |
 | K211 | 2 | Futexes in shared memory: named semaphores, robust mutexes between programs (J59's rest) |
-| K100 | 3 | **Done for processes (entry 315)**; groups of processes not yet |
+| K100 | 3 | **Done for processes (entry 315)**; groups of processes: the scheduler's part built on `sched-17`, making the groups waits for the user |
 | K157 | 3 | CPU idle states and frequency (Era 27): after K13's AML (`_CST`) |
 
 ### `boot` - MaK-WSL/boot · Era 21, the bootloader (MaK-WSL's alone, rule 7)
