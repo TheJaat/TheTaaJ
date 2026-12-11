@@ -2551,7 +2551,7 @@ pub fn power_button_pressed(ports: &mut impl Ports, events: &Events) -> bool {
 
 **The orderly shutdown** in `init`. Entry 086 stopped services in a hand-written order; since K149 it is the reverse of the order they started in, with each service's file saying what it must finish first: the file service is pinged so it is between two requests, and the disk's driver is sent `block::SHUT_DOWN` (entry 262):
 
-`user/src/bin/init.rs:2350-2383`
+`user/src/bin/init.rs:2675-2708`
 ```rust
 /// Switches off or resets (K149): every service stopped in the reverse
 /// of the order it started in - so each is stopped before what it

@@ -148,7 +148,7 @@ crt0 is the stage manager before a play. The actor (`main`) walks on stage expec
 
 TheTaaJ's `_start` is not assembly. It is an ordinary Rust function with the C calling convention, because the kernel enters a program as if calling a function with two arguments: the number of **startup handles** the program was given, and the parent's **startup flags** (chapter 06). On x86_64 those arrive in `rdi` and `rsi`; on AArch64 in `x0` and `x1`.
 
-`libc/src/lib.rs:233-269`
+`libc/src/lib.rs:238-274`
 ```rust
 #[no_mangle]
 pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
@@ -191,7 +191,7 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
 
 and, after the environment is turned into `environ`:
 
-`libc/src/lib.rs:288-297`
+`libc/src/lib.rs:306-315`
 ```rust
     // SAFETY: a C function taking and returning nothing; what it calls
     // is the program's own code, compiled to be called exactly here.
@@ -249,7 +249,7 @@ extern "C" {
 
 At the other end, `exit` and `_exit` differ in one thing: whether buffered output is written out.
 
-`libc/src/lib.rs:306-324`
+`libc/src/lib.rs:324-342`
 ```rust
 #[no_mangle]
 pub extern "C" fn exit(code: c_int) -> ! {

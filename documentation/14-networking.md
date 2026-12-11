@@ -778,7 +778,7 @@ The service is `user/src/bin/net.rs`. It owns the card's frames of three kinds (
 
 On a connection's channel, each message starts with one byte saying what it is:
 
-`kernel/abi/src/lib.rs:3648-3660`
+`kernel/abi/src/lib.rs:4031-4043`
 ```rust
     /// `[STREAM_DATA, bytes...]`: the next bytes of the stream. From a
     /// program: to be sent. To a program: what arrived.
