@@ -485,6 +485,58 @@ A scrub of the volume `name` is on (J116): each metadata block read with its cop
 
 Handles, in order: answer.
 
+## Trim (request 101)
+
+Every free block of the volume `name` is on told to its disk (fstools-1: fstrim), but those a tree a crash could come back to reaches - in steps, between other requests. Answered when done: an Answer of how many (u64). NotSupported for a disk that takes no discards; Busy while one runs. Only on the root channel that may change files (ReadOnly on one for reading, NotPermitted on an opened file's), as QuotaGet, QuotaSet and Resize.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 101 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## QuotaGet (request 102)
+
+The quotas of the volume `name` is on (fstools-1): `number` an owner, or all (u64 max). An Answer of, for each, the owner (u32), the limits in blocks and files and the blocks and files used (u64 each). NotSupported where the volume keeps none.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 102 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## QuotaSet (request 103)
+
+An owner's limits set (fstools-1): `number` the owner, `data` the limits in blocks and in files (u64 each, 0 for none).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 103 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Resize (request 104)
+
+The volume `name` is on made bigger, online (fstools-1: growfs): to `number` blocks, or (0) as many as its disk or partition holds. An Answer of the old count and the new (u64 each). Smaller: BadRequest (tfstool's, offline); past the disk: TooBig.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 104 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says.

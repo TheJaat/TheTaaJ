@@ -787,6 +787,8 @@ DISK_PROGRAMS += debugserver
 DISK_PROGRAMS += query index
 # The scrub (J116): a volume's metadata read with its copies, mended.
 DISK_PROGRAMS += scrub
+# TRIM, quotas and growth on TheTaaJ (fstools-1): fstrim, quota, growfs.
+DISK_PROGRAMS += fstrim quota growfs
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -3161,6 +3163,21 @@ else
 	@echo "clang not found: longnames64-test is not run"
 endif
 
+# TRIM, quotas and growth on TheTaaJ (fstools-1): quota and libc's
+# quotactl (cquota, built for this test alone) with a write past the
+# limit, fstrim, and growfs on a disk the host made 4 MiB bigger.
+FSTOOLS64_LOG = $(BUILD_DIR)/fstools64.log
+fstools64-test: iso64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call make-test-disk,$(FSTOOLS64_LOG).disk)
+	@clang $(TAAJ_CFLAGS) -c $(LIBC_DIR)/programs/cquota.c -o $(C_BIN)/cquota.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/cquota.o $(LIBC_A) -o $(C_BIN)/cquota
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fstools-test.sh $(ISO64_IMG) $(FSTOOLS64_LOG).disk $(FSTOOLS64_LOG) $(C_BIN)/cquota
+	@echo "fstools64-test passed"
+else
+	@echo "clang not found: fstools64-test is not run"
+endif
+
 # TRIM through the file service (J117, trim-2): the system's disk, with
 # discard=unmap, on virtio-blk and on NVMe; a 2 MiB file copied, both
 # deleted, and the blocks they took read back as zeros on the host.
@@ -4431,6 +4448,7 @@ TEST64_PARTS = \
 	trimdisk64-test \
 	scrub64-test \
 	longnames64-test \
+	fstools64-test \
 	aarch64-screen-test \
 	gui64-test \
 	aarch64-gui-test \

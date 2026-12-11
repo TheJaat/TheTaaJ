@@ -325,6 +325,49 @@ pub mod protocol {
     /// pair written again. Its answer is `scrub_counts`. (LONG + 35 is
     /// left for SPACE, df-1's request.)
     pub const SCRUB: u8 = LONG + 36;
+    /// Every free block of the volume the path is on told to its disk
+    /// (fstools-1: `fstrim`), but those a tree a crash could come back to
+    /// reaches: in steps between other requests, like SCRUB, and answered
+    /// when done with how many (a u64). NotSupported for a disk that takes
+    /// no discards; Busy while one runs. Only on the root channel that may
+    /// change files, as QUOTA_GET, QUOTA_SET and RESIZE.
+    pub const TRIM: u8 = LONG + 37;
+    /// The quotas (fstools-1): `number` an owner, or ALL_OWNERS. Payload:
+    /// a QUOTA_RECORD for it (limits and use, a zero one if it has none),
+    /// or one for each owner with a limit or anything charged.
+    /// NotSupported where the volume keeps none.
+    pub const QUOTA_GET: u8 = LONG + 38;
+    /// An owner's limits set (fstools-1): `number` the owner, `data` the
+    /// limits in blocks and in files (u64 each, 0 for none). The first
+    /// makes the volume keep quotas.
+    pub const QUOTA_SET: u8 = LONG + 39;
+    /// The volume made bigger, online (fstools-1: `growfs`): to `number`
+    /// blocks, or (0) to as many as its disk or partition holds. Payload:
+    /// the old count and the new (u64 each). Never smaller - that is
+    /// tfstool's, on a volume nothing has mounted: BadRequest.
+    pub const RESIZE: u8 = LONG + 40;
+    /// QUOTA_GET's `number` for every owner.
+    pub const ALL_OWNERS: u64 = u64::MAX;
+    /// One owner's quota in QUOTA_GET's answer: the owner (u32), then the
+    /// limits in blocks and in files, and the blocks and files it uses
+    /// (u64 each).
+    pub const QUOTA_RECORD: usize = 4 + 4 * 8;
+
+    /// QUOTA_GET's records: owner, and limits and use.
+    pub fn quota_records(payload: &[u8]) -> impl Iterator<Item = (u32, [u64; 4])> + '_ {
+        payload.chunks_exact(QUOTA_RECORD).map(|record| {
+            let word = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().expect("8 bytes"));
+            (u32::from_le_bytes(record[..4].try_into().expect("4 bytes")), [word(4), word(12), word(20), word(28)])
+        })
+    }
+
+    /// One QUOTA_GET record, at the end of `out`.
+    pub fn quota_record(out: &mut alloc::vec::Vec<u8>, owner: u32, quota: [u64; 4]) {
+        out.extend_from_slice(&owner.to_le_bytes());
+        for value in quota {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
 
     /// How big the volume the path is on is, and how much room is left
     /// (K227: `df`, libc's statvfs). Payload: a `Space`, SPACE_BYTES
@@ -1042,6 +1085,99 @@ pub trait Store {
     fn scrub_step(&mut self, _budget: usize) -> Result<Option<[u64; 4]>, Status> {
         Err(Status::NotSupported)
     }
+    /// Starts a whole-volume trim (fstools-1, TRIM). A store with no disk
+    /// that takes discards: NotSupported.
+    fn trim_start(&mut self) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// Up to `budget` more blocks of the trim started looked at: how many
+    /// were told, once it is done, else None.
+    fn trim_step(&mut self, _budget: u32) -> Result<Option<u64>, Status> {
+        Err(Status::NotSupported)
+    }
+    /// The quotas (QUOTA_GET): `owner`'s, or every owner's. NotSupported
+    /// where none are kept.
+    fn quotas(&mut self, _owner: Option<u32>) -> Result<alloc::vec::Vec<(u32, [u64; 4])>, Status> {
+        Err(Status::NotSupported)
+    }
+    /// An owner's limits set (QUOTA_SET).
+    fn set_quota(&mut self, _owner: u32, _blocks: u64, _files: u64) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// The volume grown, online (RESIZE): to `blocks`, or to what its
+    /// device holds. The old count and the new.
+    fn grow(&mut self, _blocks: Option<u32>) -> Result<(u32, u32), Status> {
+        Err(Status::NotSupported)
+    }
+}
+
+/// Whether an administrative request (fstools-1: TRIM, QUOTA_GET,
+/// QUOTA_SET, RESIZE) may be answered: only on the root channel that may
+/// change files. A channel for reading: ReadOnly; an opened file's or
+/// directory's own channel: NotPermitted.
+pub fn admin_allowed(access: Access, root: bool) -> Result<(), Status> {
+    if !root {
+        return Err(Status::NotPermitted);
+    }
+    if access == Access::ReadOnly {
+        return Err(Status::ReadOnly);
+    }
+    Ok(())
+}
+
+/// QUOTA_GET, QUOTA_SET and RESIZE answered (fstools-1), `root` whether
+/// the message came on a root channel: the reply's length - or None if
+/// the message is none of them, for the rest of the service to answer.
+/// (TRIM, in steps, is the request loop's: `admin_allowed`, then
+/// `Store::trim_start`.)
+pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+    let op = *message.first()?;
+    if ![protocol::QUOTA_GET, protocol::QUOTA_SET, protocol::RESIZE].contains(&op) {
+        return None;
+    }
+    let answered = (|| -> Result<alloc::vec::Vec<u8>, Status> {
+        let request = Request::decode(message).ok_or(Status::BadRequest)?;
+        admin_allowed(access, root)?;
+        match op {
+            protocol::QUOTA_GET => {
+                let owner = match request.number {
+                    protocol::ALL_OWNERS => None,
+                    number => Some(u32::try_from(number).map_err(|_| Status::BadRequest)?),
+                };
+                let mut out = alloc::vec::Vec::new();
+                for (owner, quota) in store.quotas(owner)? {
+                    if out.len() + protocol::QUOTA_RECORD > MESSAGE_MAX - 1 {
+                        break;
+                    }
+                    protocol::quota_record(&mut out, owner, quota);
+                }
+                Ok(out)
+            }
+            protocol::QUOTA_SET => {
+                let owner = u32::try_from(request.number).map_err(|_| Status::BadRequest)?;
+                let limit = |at: usize| request.data.get(at..at + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+                let (Some(blocks), Some(files), 16) = (limit(0), limit(8), request.data.len()) else { return Err(Status::BadRequest) };
+                store.set_quota(owner, blocks, files).map(|()| alloc::vec::Vec::new())
+            }
+            _ => {
+                let blocks = match request.number {
+                    0 => None,
+                    number => Some(u32::try_from(number).map_err(|_| Status::TooBig)?),
+                };
+                let (old, new) = store.grow(blocks)?;
+                let mut out = u64::from(old).to_le_bytes().to_vec();
+                out.extend_from_slice(&u64::from(new).to_le_bytes());
+                Ok(out)
+            }
+        }
+    })();
+    let (status, payload) = match answered {
+        Ok(payload) => (Status::Ok, payload),
+        Err(status) => (status, alloc::vec::Vec::new()),
+    };
+    reply[0] = status as u8;
+    reply[1..1 + payload.len()].copy_from_slice(&payload);
+    Some(1 + payload.len())
 }
 
 /// One attribute of a file (J111): TaajFS's, which every store uses.
@@ -1523,6 +1659,7 @@ mod idl_tests {
             Indexes = protocol::INDEXES, Mkindex = protocol::MKINDEX, Rmindex = protocol::RMINDEX, Live = protocol::LIVE,
             Space = protocol::SPACE,
             Scrub = protocol::SCRUB,
+            Trim = protocol::TRIM, QuotaGet = protocol::QUOTA_GET, QuotaSet = protocol::QUOTA_SET, Resize = protocol::RESIZE,
         );
     }
 
@@ -2090,5 +2227,119 @@ mod tests {
         let n = serve(&mut store, Access::ReadOnly, &[protocol::VERSION_OP, 1, 0], &mut reply);
         assert_eq!((Status::from_u8(reply[0]), &reply[1..n]), (Status::Ok, &2u16.to_le_bytes()[..]));
         assert_eq!(protocol::VERSION, protocols::files::VERSION);
+    }
+
+    // ---- TRIM, quotas and growth on the protocol (fstools-1) ---------------
+
+    /// An administrative request answered through `serve_admin`: status
+    /// and payload.
+    fn admin(store: &mut impl Store, access: Access, root: bool, op: u8, number: u64, data: &[u8]) -> (Status, Vec<u8>) {
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request { op, name: "", number, data }.encode(&mut message).unwrap();
+        let mut reply = [0u8; MESSAGE_MAX];
+        let length = serve_admin(store, access, root, &message[..n], &mut reply).expect("one of them");
+        (Status::from_u8(reply[0]), reply[1..length].to_vec())
+    }
+
+    fn limits(blocks: u64, files: u64) -> Vec<u8> {
+        [blocks.to_le_bytes(), files.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn quotas_are_set_and_said_and_held_to_through_the_protocol() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let rw = Access::ReadWrite;
+        assert_eq!(admin(&mut store, rw, true, protocol::QUOTA_GET, 0, &[]).0, Status::NotSupported, "none kept yet");
+        ask(&mut store, rw, WRITE, "mine", &[7; 3000]);
+        assert_eq!(admin(&mut store, rw, true, protocol::QUOTA_SET, 0, &limits(1000, 0)).0, Status::Ok);
+        let (status, payload) = admin(&mut store, rw, true, protocol::QUOTA_GET, 0, &[]);
+        assert_eq!(status, Status::Ok);
+        let records: Vec<(u32, [u64; 4])> = protocol::quota_records(&payload).collect();
+        assert_eq!(records.len(), 1);
+        let (owner, [block_limit, file_limit, blocks, files]) = records[0];
+        assert_eq!((owner, block_limit, file_limit), (0, 1000, 0));
+        assert!(blocks >= 2 && files >= 1, "{blocks} blocks, {files} files");
+        // An owner with nothing: zeros. All: each with a limit or use.
+        assert_eq!(protocol::quota_records(&admin(&mut store, rw, true, protocol::QUOTA_GET, 77, &[]).1).next(), Some((77, [0; 4])));
+        admin(&mut store, rw, true, protocol::QUOTA_SET, 5, &limits(9, 9));
+        let all: Vec<u32> = protocol::quota_records(&admin(&mut store, rw, true, protocol::QUOTA_GET, protocol::ALL_OWNERS, &[]).1).map(|r| r.0).collect();
+        assert_eq!(all, [0, 5]);
+        // Held to: a write past the limit is Quota (EDQUOT in libc).
+        admin(&mut store, rw, true, protocol::QUOTA_SET, 0, &limits(blocks, 0));
+        assert_eq!(ask(&mut store, rw, WRITE, "more", &[1; 5000]).0, Status::Quota);
+        // Wrong forms.
+        assert_eq!(admin(&mut store, rw, true, protocol::QUOTA_SET, 0, &[1, 2, 3]).0, Status::BadRequest);
+        assert_eq!(admin(&mut store, rw, true, protocol::QUOTA_SET, 1 << 40, &limits(1, 1)).0, Status::BadRequest);
+        // Elsewhere: not kept.
+        assert_eq!(admin(&mut ram::RamStore::new(), rw, true, protocol::QUOTA_GET, 0, &[]).0, Status::NotSupported);
+    }
+
+    #[test]
+    fn a_volume_grows_online_to_its_disk_and_never_shrinks() {
+        let mut device = MemDevice::new(1024);
+        format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let rw = Access::ReadWrite;
+        ask(&mut store, rw, WRITE, "kept", b"through the growth");
+        let size = |payload: &[u8]| (protocol::number(payload).unwrap(), protocol::number(&payload[8..]).unwrap());
+        let (status, payload) = admin(&mut store, rw, true, protocol::RESIZE, 600, &[]);
+        assert_eq!((status, size(&payload)), (Status::Ok, (512, 600)));
+        assert_eq!(admin(&mut store, rw, true, protocol::RESIZE, 2000, &[]).0, Status::TooBig, "past the disk");
+        assert_eq!(admin(&mut store, rw, true, protocol::RESIZE, 300, &[]).0, Status::BadRequest, "smaller: tfstool's");
+        let (status, payload) = admin(&mut store, rw, true, protocol::RESIZE, 0, &[]);
+        assert_eq!((status, size(&payload)), (Status::Ok, (600, 1024)), "to the disk's size");
+        assert_eq!(store.total_blocks(), 1024);
+        let mut store = DiskStore::mount(store.into_device()).unwrap();
+        assert_eq!(store.total_blocks(), 1024);
+        assert_eq!(ask(&mut store, rw, protocol::READ, "kept", &[]).1, b"through the growth");
+        assert_eq!(admin(&mut ram::RamStore::new(), rw, true, protocol::RESIZE, 0, &[]).0, Status::NotSupported);
+    }
+
+    #[test]
+    fn a_trim_runs_in_steps_and_says_how_many_it_told() {
+        let mut device = MemDevice::new(1024);
+        format_volume(&mut device, 1024).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let rw = Access::ReadWrite;
+        for name in ["g1", "g2", "g3", "g4"] {
+            assert_eq!(ask(&mut store, rw, WRITE, name, &[3; 12_000]).0, Status::Ok);
+            ask(&mut store, rw, protocol::REMOVE, name, &[]);
+        }
+        ask(&mut store, rw, WRITE, "after", b"x");
+        store.trim_start().unwrap();
+        assert_eq!(store.trim_start(), Err(Status::Busy));
+        let mut steps = 0;
+        let told = loop {
+            steps += 1;
+            if let Some(told) = store.trim_step(100).unwrap() {
+                break told;
+            }
+        };
+        assert!(steps >= 10 && told > 900, "{steps} steps, {told} told");
+        assert_eq!(store.trim_step(100), Err(Status::BadRequest), "none under way");
+        // A store with no disk that takes discards.
+        assert_eq!(ram::RamStore::new().trim_start(), Err(Status::NotSupported));
+    }
+
+    #[test]
+    fn administrative_requests_only_on_the_root_channel_that_may_change_files() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 256).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        for op in [protocol::QUOTA_GET, protocol::QUOTA_SET, protocol::RESIZE] {
+            let data = if op == protocol::QUOTA_SET { limits(1, 1) } else { Vec::new() };
+            assert_eq!(admin(&mut store, Access::ReadOnly, true, op, 0, &data).0, Status::ReadOnly, "op {op}: read-only");
+            assert_eq!(admin(&mut store, Access::ReadWrite, false, op, 0, &data).0, Status::NotPermitted, "op {op}: an opened node's channel");
+        }
+        assert_eq!(store.total_blocks(), 256, "nothing grown");
+        assert_eq!(admin_allowed(Access::ReadOnly, true), Err(Status::ReadOnly));
+        assert_eq!(admin_allowed(Access::ReadWrite, false), Err(Status::NotPermitted));
+        assert_eq!(admin_allowed(Access::ReadWrite, true), Ok(()));
+        // Other requests are not serve_admin's.
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request::new(STAT, "", 0).encode(&mut message).unwrap();
+        assert!(serve_admin(&mut store, Access::ReadWrite, true, &message[..n], &mut [0u8; MESSAGE_MAX]).is_none());
     }
 }

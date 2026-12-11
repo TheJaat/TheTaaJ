@@ -148,7 +148,7 @@ crt0 is the stage manager before a play. The actor (`main`) walks on stage expec
 
 TheTaaJ's `_start` is not assembly. It is an ordinary Rust function with the C calling convention, because the kernel enters a program as if calling a function with two arguments: the number of **startup handles** the program was given, and the parent's **startup flags** (chapter 06). On x86_64 those arrive in `rdi` and `rsi`; on AArch64 in `x0` and `x1`.
 
-`libc/src/lib.rs:232-268`
+`libc/src/lib.rs:233-269`
 ```rust
 #[no_mangle]
 pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
@@ -191,7 +191,7 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
 
 and, after the environment is turned into `environ`:
 
-`libc/src/lib.rs:287-296`
+`libc/src/lib.rs:288-297`
 ```rust
     // SAFETY: a C function taking and returning nothing; what it calls
     // is the program's own code, compiled to be called exactly here.
@@ -223,7 +223,7 @@ The translation `_start` performs is between two ideas of "a program's arguments
 
 `main` itself is declared in Rust and defined in C, in an `extern "C"` block. Such a block is a *declaration*: "a function with this name and shape exists somewhere; the linker will find it". The same block declares the C half's functions that `_start` and `exit` call:
 
-`libc/src/lib.rs:139-158`
+`libc/src/lib.rs:140-159`
 ```rust
 extern "C" {
     /// The C program's own `main`. Declared here, defined there: the
@@ -249,7 +249,7 @@ extern "C" {
 
 At the other end, `exit` and `_exit` differ in one thing: whether buffered output is written out.
 
-`libc/src/lib.rs:305-323`
+`libc/src/lib.rs:306-324`
 ```rust
 #[no_mangle]
 pub extern "C" fn exit(code: c_int) -> ! {

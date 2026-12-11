@@ -260,6 +260,34 @@ request Scrub 100
     data: bytes
     handle answer
 
+# Every free block of the volume `name` is on told to its disk (fstools-1: fstrim), but those a tree a crash could come back to reaches - in steps, between other requests. Answered when done: an Answer of how many (u64). NotSupported for a disk that takes no discards; Busy while one runs. Only on the root channel that may change files (ReadOnly on one for reading, NotPermitted on an opened file's), as QuotaGet, QuotaSet and Resize.
+request Trim 101
+    name: text16
+    number: u64
+    data: bytes
+    handle answer
+
+# The quotas of the volume `name` is on (fstools-1): `number` an owner, or all (u64 max). An Answer of, for each, the owner (u32), the limits in blocks and files and the blocks and files used (u64 each). NotSupported where the volume keeps none.
+request QuotaGet 102
+    name: text16
+    number: u64
+    data: bytes
+    handle answer
+
+# An owner's limits set (fstools-1): `number` the owner, `data` the limits in blocks and in files (u64 each, 0 for none).
+request QuotaSet 103
+    name: text16
+    number: u64
+    data: bytes
+    handle answer
+
+# The volume `name` is on made bigger, online (fstools-1: growfs): to `number` blocks, or (0) as many as its disk or partition holds. An Answer of the old count and the new (u64 each). Smaller: BadRequest (tfstool's, offline); past the disk: TooBig.
+request Resize 104
+    name: text16
+    number: u64
+    data: bytes
+    handle answer
+
 # What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says.
 reply Answer
     status: u8

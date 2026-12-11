@@ -15,7 +15,7 @@ use fileserver::mapcache::MapCache;
 use fileserver::nodes::{NodeId, ROOT, ROOT_READ_ONLY};
 use fileserver::protocol::{self, Request, Status, MESSAGE_MAX};
 use fileserver::watch::{self, Change, What};
-use fileserver::{Nodes, Store, Stream};
+use fileserver::{Access, Nodes, Store, Stream};
 use taaj::{println, Error, Handle};
 
 /// A READ_INTO: the file's bytes, straight into the memory object the
@@ -354,7 +354,21 @@ struct Service<'a, S: Store> {
     reply: [u8; MESSAGE_MAX],
     /// A scrub under way (J116): answered when it is done.
     scrub: Option<Scrubbing>,
+    /// A whole-volume trim under way (fstools-1): answered when done.
+    trim: Option<Trimming>,
 }
+
+/// A trim under way: whom to answer, and how its steps went.
+struct Trimming {
+    answer: Answer,
+    steps: u64,
+    longest: u64,
+    began: u64,
+}
+
+/// Blocks a trim step looks at, at most: a step's discards are few
+/// requests to the disk beside a commit (the free runs among them).
+const TRIM_BUDGET: u32 = 4096;
 
 /// A scrub under way: whom to answer, and how its steps went.
 struct Scrubbing {
@@ -429,6 +443,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         message: [0u8; MESSAGE_MAX],
         reply: [0u8; MESSAGE_MAX],
         scrub: None,
+        trim: None,
     };
     // The record of requests that crashed this service (K148): whether
     // the last process died serving one.
@@ -537,11 +552,12 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         }
         // A scrub under way (J116) goes on while nothing else is asked:
         // the wait gives up at once, and a step is taken.
-        let wait = service.scrub.as_ref().map(|_| taaj::ticks());
+        let wait = (service.scrub.is_some() || service.trim.is_some()).then(taaj::ticks);
         let mut from = match taaj::port_wait(port, &mut keys, wait) {
             Ok(Some(_)) => keys[0],
             Ok(None) => {
                 scrub_step(&mut service);
+                trim_step(&mut service);
                 continue;
             }
             Err(error) => {
@@ -605,8 +621,9 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
             return code;
         }
         // A scrub goes on between groups too: a service kept busy still
-        // finishes it.
+        // finishes it. So does a trim.
         scrub_step(&mut service);
+        trim_step(&mut service);
         // The test of a service that stops answering: answered - so
         // the one who asked is not the one kept waiting - then silence.
         if let Some(ticks) = stall {
@@ -896,6 +913,35 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         };
         return Served::Answer(answer(handles[0], &[status as u8]));
     }
+    // QUOTA_GET, QUOTA_SET and RESIZE (fstools-1): only on the root
+    // channel that may change files (`fileserver::serve_admin` says why
+    // not to any other).
+    let root = node == ROOT || node == ROOT_READ_ONLY;
+    let access = if node == ROOT { Access::ReadWrite } else { Access::ReadOnly };
+    if let Some(length) = fileserver::serve_admin(store, access, root, &message[..n], reply) {
+        if message[0] == protocol::RESIZE && reply[0] == Status::Ok as u8 {
+            let (old, new) = (protocol::number(&reply[1..]).unwrap_or(0), protocol::number(&reply[9..]).unwrap_or(0));
+            println!("[{name}] the volume grown: {old} -> {new} blocks");
+        }
+        return Served::Answer(answer(handles[0], &reply[..length]));
+    }
+    // A whole-volume trim (fstools-1): answered when it is done, its
+    // steps taken between requests (`trim_step`), as a scrub's.
+    if message[0] == protocol::TRIM {
+        let status = match fileserver::admin_allowed(access, root) {
+            Err(status) => status,
+            Ok(()) if service.trim.is_some() => Status::Busy,
+            Ok(()) => match store.trim_start() {
+                Ok(()) => {
+                    println!("[{name}] trimming: every free block told to the disk");
+                    service.trim = Some(Trimming { answer: answer(handles[0], &[]), steps: 0, longest: 0, began: taaj::monotonic_ns() });
+                    return Served::Nothing;
+                }
+                Err(status) => status,
+            },
+        };
+        return Served::Answer(answer(handles[0], &[status as u8]));
+    }
     if message[0] == protocol::MAP {
         let (length, handle) = map(store, nodes, &mut service.maps, node, &message[..n], reply);
         return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle });
@@ -954,6 +1000,41 @@ fn scrub_step<S: Store>(service: &mut Service<S>) {
         }
         Err(status) => {
             println!("[{name}] the scrub stopped: {}", status.describe());
+            answer.refuse(status);
+        }
+    }
+}
+
+/// One step of the trim under way, if there is one; its answer sent when
+/// it is done - or fails, with why.
+fn trim_step<S: Store>(service: &mut Service<S>) {
+    let Some(trim) = service.trim.as_mut() else {
+        return;
+    };
+    let began = taaj::monotonic_ns();
+    let result = service.store.trim_step(TRIM_BUDGET);
+    let took = taaj::monotonic_ns().saturating_sub(began);
+    trim.steps += 1;
+    trim.longest = trim.longest.max(took);
+    let finished = match result {
+        Ok(None) => return,
+        Ok(Some(told)) => Ok(told),
+        Err(status) => Err(status),
+    };
+    let Some(Trimming { answer, steps, longest, began }) = service.trim.take() else {
+        return;
+    };
+    let name = service.name;
+    let ms = taaj::monotonic_ns().saturating_sub(began) / 1_000_000;
+    match finished {
+        Ok(told) => {
+            println!("[{name}] trimmed: {told} blocks told to the disk; {steps} steps in {ms} ms, the longest {} us", longest / 1000);
+            let mut bytes = alloc::vec![Status::Ok as u8];
+            bytes.extend_from_slice(&told.to_le_bytes());
+            Answer { bytes, ..answer }.send();
+        }
+        Err(status) => {
+            println!("[{name}] the trim stopped: {}", status.describe());
             answer.refuse(status);
         }
     }

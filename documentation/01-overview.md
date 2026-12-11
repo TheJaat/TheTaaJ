@@ -411,7 +411,7 @@ Entry 110 reviewed this IPC and found the design right and its speed unmeasured:
 
 **The request-reply pattern.** Every request in TheTaaJ carries a fresh channel end for its reply. This is how the user-space library sends a request to the file service:
 
-`user/src/files.rs:900-935`
+`user/src/files.rs:954-989`
 ```rust
 fn exchange_for(channel: Handle, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), FileError> {
     let mut message = [0u8; MESSAGE_MAX];

@@ -102,6 +102,18 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// Whether `discard` tells the medium anything (fstools-1): a disk
+    /// that takes no discards does nothing with one.
+    fn discards(&mut self) -> bool {
+        false
+    }
+
+    /// How many blocks the device holds now, if it can say (fstools-1:
+    /// what a volume on it may grow to).
+    fn blocks(&mut self) -> Option<u32> {
+        None
+    }
+
     /// Block `number` as the medium holds it (J116's scrub): not a copy
     /// a cache kept from an earlier read, which could hide that the disk
     /// has since gone bad - nor make good what is bad there. A block held
@@ -170,6 +182,14 @@ impl BlockDevice for MemDevice {
             block.fill(DISCARDED);
         }
         Ok(())
+    }
+
+    fn discards(&mut self) -> bool {
+        true
+    }
+
+    fn blocks(&mut self) -> Option<u32> {
+        u32::try_from(self.blocks.len()).ok()
     }
 }
 
