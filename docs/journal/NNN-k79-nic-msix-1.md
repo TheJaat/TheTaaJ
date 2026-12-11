@@ -3,7 +3,7 @@
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10, Track C. From `main` (c0a3b1f37). TheKernel: branch `k79-nic-msix-1` (route-test.sh's checks only; no kernel code).*
 
 
-> **Waiting on TheJat-WSL's yes: not to merge before it** (2026-12-11). `user/src/bin/nic.rs` and `user/src/nic_service.rs` (`serve_lines`) belong to the network lane, TheJat-WSL's (docs/lanes.md). This branch changed them without asking first. The coordinator missed it too when approving. Mailbox 168 tells them exactly what changed and asks for their review. If they want to write it their own way, those two files come out of this branch and the e1000 part (the hardware side, devices') stays.
+> **TheJat-WSL's yes, given 2026-12-11 (mailbox 30): the changes stay as they are.** `user/src/bin/nic.rs` and `user/src/nic_service.rs` (`serve_lines`) belong to the network lane, TheJat-WSL's (docs/lanes.md). This branch changed them without asking first, and the coordinator missed it too when approving. Mailbox 168 told them exactly what changed. They reviewed it: `serve_lines` waits on the lines and the requests together and `interrupt_wait`s only the line that fired. A second line ready in the same pass is taken on the next one, which loses no work because each pass looks at both rings. The fallback to one vector when the card refuses is right. Mergeable.
 
 ## Why
 
