@@ -35,10 +35,11 @@ pub struct SchedParam {
     sched_priority: c_int,
 }
 
-/// `cpu_set_t`: one bit per CPU, CPU_SETSIZE (64) of them.
+/// `cpu_set_t`: one bit per CPU, CPU_SETSIZE (1024, as glibc's) of them
+/// - the kernel has up to 256 (K258).
 #[repr(C)]
 pub struct CpuSet {
-    bits: [u64; 1],
+    bits: [u64; 16],
 }
 
 /// The kernel's target for `who`: this process (0, or its own number),
@@ -96,36 +97,35 @@ pub extern "C" fn nice(increment: c_int) -> c_int {
 }
 
 /// Reads the affinity of a thread (`target` THREAD) or process into
-/// `set`; `bytes` is its size.
+/// `set`; `bytes` is its size - any size, as Linux's: the kernel fills
+/// what it has CPUs for (call::SCHED_AFFINITY, K258), the rest is 0.
 ///
 /// # Safety
 /// `set` must be valid for `bytes` bytes.
 unsafe fn get_affinity(target: u64, id: u64, bytes: usize, set: *mut CpuSet) -> c_int {
-    if bytes < core::mem::size_of::<CpuSet>() || set.is_null() {
+    if bytes == 0 || set.is_null() {
         return EINVAL;
     }
-    match taaj::sched_get(target, id, abi::sched::AFFINITY) {
-        // SAFETY: the caller's promise.
-        Ok(mask) => unsafe {
-            core::ptr::write_bytes(set.cast::<u8>(), 0, bytes);
-            (*set).bits[0] = mask;
-            0
-        },
+    // SAFETY: the caller's promise.
+    let buffer = unsafe { core::slice::from_raw_parts_mut(set.cast::<u8>(), bytes) };
+    buffer.fill(0);
+    match taaj::sched_affinity_get(target, id, buffer) {
+        Ok(_) => 0,
         Err(_) => ESRCH,
     }
 }
 
-/// Sets it.
+/// Sets it: every CPU in `set` that is there, past the first 64 too.
 ///
 /// # Safety
 /// `set` must be valid for `bytes` bytes.
 unsafe fn set_affinity(target: u64, id: u64, bytes: usize, set: *const CpuSet) -> c_int {
-    if bytes < core::mem::size_of::<CpuSet>() || set.is_null() {
+    if bytes == 0 || set.is_null() {
         return EINVAL;
     }
     // SAFETY: the caller's promise.
-    let mask = unsafe { (*set).bits[0] };
-    match taaj::sched_set(target, id, abi::sched::AFFINITY, mask) {
+    let buffer = unsafe { core::slice::from_raw_parts(set.cast::<u8>(), bytes) };
+    match taaj::sched_affinity_set(target, id, buffer) {
         Ok(()) => 0,
         Err(Error::InvalidArgument) => EINVAL, // no CPU there
         Err(_) => ESRCH,

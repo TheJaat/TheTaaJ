@@ -1195,6 +1195,13 @@ pub extern "C" fn nice(increment: c_int) -> c_int {
 
 `SCHED_FIFO` and `SCHED_RR` (the POSIX real-time policies) return EPERM: a program may not make itself real-time. Since entry 315, priorities -20 to -1 do behave as a real-time class (section 12), but only init and those it gives such a priority use them.
 
+**CPUs past 64 (K258, `sched-22`).** SCHED_SET's affinity is one `u64`: CPUs 0 to 63, with all ones meaning every CPU. The kernel itself keeps a `CpuSet` of 256 bits (K102), so a machine of 96 CPUs had CPUs a program could not name. SCHED_AFFINITY (88) takes the set as a buffer instead: bit n of byte i is CPU 8i + n, the same order as a C `cpu_set_t` on a little-endian machine. It reads a buffer of any length, but only its first 32 bytes (`abi::sched::AFFINITY_BYTES`, the kernel's 256 CPUs) and only once, through `copy_from_user`:
+
+- **set:** bits for CPUs that are not there are ignored; a set with none that is gets InvalidArgument (EINVAL), not a thread that can never run again;
+- **get:** the bits for CPUs not there are 0, and a longer buffer's rest is zeroed.
+
+Both rules are in one host-tested function, `smp::affinity_from_program`. A process's own affinity, which its new threads take, is a `CpuSet` too now. The old 64-bit call means what it did. libc's `cpu_set_t` grew to glibc's 1024 CPUs, and `sched_setaffinity`/`sched_getaffinity` pass the whole buffer, whatever size the program gives.
+
 **Inheritance (entry 130).** A program is started by init, so "the parent" is init, which is at -20. The child must not get init's priority. Instead, the program that **asked** for the child is recorded: MEMORY_CREATE notes the maker's priority on the memory object that holds the program file (chapter 06 explains this path). When init starts the program from that object, the kernel applies it, clamped to the child's own ceiling:
 
 `kernel/kernel64/src/ipc.rs:830-838`

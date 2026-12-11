@@ -561,6 +561,25 @@ static void scheduling(void)
     CPU_SET(63, &one);
     errno = 0;
     check(sched_setaffinity(0, sizeof one, &one) == -1 && errno == EINVAL, "sched_setaffinity to no CPU there: EINVAL");
+    /* K258: CPUs past 64 can be named. On this machine (fewer than 100
+     * CPUs) CPU 100 alone is no CPU there; with CPU 0 it is ignored. */
+    CPU_ZERO(&one);
+    CPU_SET(100, &one);
+    errno = 0;
+    check(sched_setaffinity(0, sizeof one, &one) == -1 && errno == EINVAL, "sched_setaffinity to CPU 100 alone: EINVAL");
+    CPU_SET(0, &one);
+    CPU_SET(CPU_SETSIZE - 1, &one);
+    check(sched_setaffinity(0, sizeof one, &one) == 0 && sched_getaffinity(0, sizeof read, &read) == 0
+              && CPU_COUNT(&read) == 1 && CPU_ISSET(0, &read) && !CPU_ISSET(100, &read),
+          "sched_setaffinity: CPUs 0, 100 and 1023 is CPU 0, read back");
+    /* A set of one word, as programs built for 64 CPUs pass: the same
+     * meaning for CPUs 0-63. */
+    unsigned long word = 1;
+    check(sched_setaffinity(0, sizeof word, (cpu_set_t *)&word) == 0
+              && sched_getaffinity(0, sizeof word, (cpu_set_t *)&word) == 0 && word == 1,
+          "sched_setaffinity with an 8-byte set: CPU 0");
+    errno = 0;
+    check(sched_getaffinity(0, 0, &read) == -1 && errno == EINVAL, "sched_getaffinity of 0 bytes: EINVAL");
     check(pthread_setaffinity_np(pthread_self(), sizeof all, &all) == 0
               && pthread_getaffinity_np(pthread_self(), sizeof read, &read) == 0 && CPU_COUNT(&read) == CPU_COUNT(&all),
           "pthread_setaffinity_np: every CPU again");

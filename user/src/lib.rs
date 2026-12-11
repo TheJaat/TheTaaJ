@@ -487,6 +487,21 @@ pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<(), Erro
     abi::decode(syscall5(call::SCHED_SET, target, id, what, value, 0)).map(|_| ())
 }
 
+/// SCHED_AFFINITY's set (K258): a thread's or a process's CPUs from
+/// `bits` (bit n of byte i is CPU 8i + n), past the first 64 too. CPUs
+/// not there are ignored; InvalidArgument if none is there.
+pub fn sched_affinity_set(target: u64, id: u64, bits: &[u8]) -> Result<(), Error> {
+    let op = abi::sched::AFFINITY_SET;
+    abi::decode(syscall5(call::SCHED_AFFINITY, target, id, op, bits.as_ptr() as u64, bits.len() as u64)).map(|_| ())
+}
+
+/// SCHED_AFFINITY's get (K258): its CPUs into `bits`, as many as fit
+/// (abi::sched::AFFINITY_BYTES at most); the bytes written.
+pub fn sched_affinity_get(target: u64, id: u64, bits: &mut [u8]) -> Result<usize, Error> {
+    let op = abi::sched::AFFINITY_GET;
+    abi::decode(syscall5(call::SCHED_AFFINITY, target, id, op, bits.as_mut_ptr() as u64, bits.len() as u64)).map(|n| n as usize)
+}
+
 /// SCHED_GET: what SCHED_SET sets, and the calling thread's number.
 pub fn sched_get(target: u64, id: u64, what: u64) -> Result<u64, Error> {
     abi::decode(syscall(call::SCHED_GET, target, id, what))
