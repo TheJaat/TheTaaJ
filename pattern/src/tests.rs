@@ -189,3 +189,40 @@ fn a_start_that_fails_on_an_assertion_does_not_hide_the_next() {
     assert_eq!(first("^x|y", "aay"), Some("y".into()));
     assert_eq!(first("\\Bat", "a cat"), Some("at".into()));
 }
+
+#[test]
+fn replace_all_is_one_pass_over_a_long_line() {
+    // 1 MB of text, 100,000 matches: "k1=v " ... each a group swap.
+    let mut line = String::new();
+    for n in 0..100_000 {
+        line.push_str(&std::format!("k{}=v ", n % 10));
+    }
+    let text = chars(&line);
+    assert!(text.len() >= 500_000);
+    let mut long = text.clone();
+    while long.len() < 1_000_000 {
+        long.push(' ');
+    }
+    let regex = regex("(k\\d)=(v)");
+    let started = Instant::now();
+    let (out, count) = regex.replace_all(&long, |_| true, &chars("\\2:\\1"));
+    let took = started.elapsed();
+    assert_eq!(count, 100_000);
+    assert!(out.iter().collect::<String>().starts_with("v:k0 v:k1 "));
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // Linear: ten times the matches, about ten times the time.
+    let small: Vec<char> = long[..100_000].to_vec();
+    let started = Instant::now();
+    let (_, small_count) = regex.replace_all(&small, |_| true, &chars("\\2:\\1"));
+    let small_took = started.elapsed();
+    assert_eq!(small_count, 20_000);
+    assert!(took < small_took * 30, "100k: {small_took:?}, 1M: {took:?}");
+    // The same as one match at a time.
+    assert_eq!(all("x*", "axxbx"), ["", "xx", "", "x", ""]);
+    let (out, count) = regex_any("x*").replace_all(&chars("axxbx"), |_| true, &chars("-"));
+    assert_eq!((out.iter().collect::<String>(), count), ("a-b-".into(), 2));
+}
+
+fn regex_any(pattern: &str) -> Regex {
+    Regex::new(&chars(pattern), true).unwrap()
+}

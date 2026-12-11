@@ -1110,24 +1110,11 @@ impl Editor {
                 // end, its groups put in the replacement; an empty match
                 // is passed over (it would replace nothing with
                 // something, everywhere).
+                // One pass over the line (`pattern::Regex::replace_all`).
                 Matcher::Pattern(regex) => {
-                    let mut from = 0;
-                    while let Some(found) = regex.find_at(line, from, |at| whole_at(line, at)) {
-                        let (start, end) = found.whole();
-                        if start == end {
-                            from = start + 1;
-                            if from > line.len() {
-                                break;
-                            }
-                            continue;
-                        }
-                        out.extend_from_slice(&line[at..start]);
-                        out.extend(pattern::expand(&self.replacement, &found, line));
-                        at = end;
-                        from = end;
-                        count += 1;
-                    }
-                    out.extend_from_slice(&line[at..]);
+                    let (new, replaced) = regex.replace_all(line, |at| whole_at(line, at), &self.replacement);
+                    out = new;
+                    count += replaced;
                 }
             }
             lines.push(out);

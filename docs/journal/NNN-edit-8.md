@@ -43,7 +43,7 @@ edit-1's "Not done": regular expressions in the editor's find and replace. The c
 - **A refused pattern** is said at once ("pattern: back-references (\1) are not taken: ..."), before "with:" is asked.
 - **Find** (Ctrl+F, Ctrl+N) selects the next match that is not empty. An empty match would select nothing, and Ctrl+N would find it again forever.
 - **Replace one at a time:** the selection is checked to still be a match, and the groups are put into the replacement.
-- **Replace all:** every match, left to right, each after the last one's end. Empty matches are passed over (`x*` with `-` turns `axxbx` into `a-b-`). As in edit-1, it is one change, so **one Ctrl+Z undoes all of it** (host-tested).
+- **Replace all:** every match, left to right, each after the last one's end, in **one pass** over the line (`Regex::replace_all`, the coordinator's review). The new line is built while the line is scanned, and the search goes on from each match's end with the same thread lists, so nothing is allocated per match but the match. (The first version called `find_at` once per match, each call allocating two lists of (program × groups) slots.) Empty matches are passed over (`x*` with `-` turns `axxbx` into `a-b-`). As in edit-1, it is one change, so **one Ctrl+Z undoes all of it** (host-tested).
 - docs/using-taaj.md has the Ctrl+T row.
 
 ### Fuzzing
@@ -60,7 +60,8 @@ edit-1's "Not done": regular expressions in the editor's find and replace. The c
 
 ## How I checked it
 
-- **`cargo test` in `pattern/`:** 9 pass, run three times in a row:
+- **`cargo test` in `pattern/`:** 10 pass, the first 9 run three times in a row:
+  - `replace_all_is_one_pass_over_a_long_line`: a 1 MB line with 100,000 matches, each replaced with its groups swapped, well within the test's budget (seconds, unoptimised). 10 times the text takes under 30 times as long (linear, with room for a loaded machine). It also agrees with the one-at-a-time walk on empty matches;
   - literals, classes, anchors and edges;
   - leftmost and first-alternative preference, greedy and lazy, empty matches stepping on;
   - captures and `expand`, including the last iteration's capture and a group that took no part;
@@ -79,7 +80,7 @@ edit-1's "Not done": regular expressions in the editor's find and replace. The c
 
 ## Not done
 
-- **Replace-all is linear per search, not over the whole line:** each search after a match starts at that match's end. With many matches and a pattern whose greedy threads run past each match (`a|a.*b`), a long line costs more than once over. Each search is still bounded by (line × program), so nothing hangs.
+- **One way back over text remains:** a higher-priority thread that outlives the match it lost to (`a|a.*b`: the `.*b` thread runs on to the line's end, then fails) has scanned text the next search scans again. With many such matches, a long line costs more than one pass. Leftmost-first semantics need that thread run out. Each search is still bounded by (line × program), so nothing hangs. Ordinary patterns, whose threads end at the match, are one pass (host-tested on 1 MB).
 - No back-references, by design. No look-around, possessive quantifiers or Unicode classes (`\p{...}`): `\w` and `[:alpha:]` are ASCII; other letters can be given in a class.
 - No match across a line's end (as edit-1).
 
@@ -90,4 +91,4 @@ edit-1's "Not done": regular expressions in the editor's find and replace. The c
 
 ## Testing note
 
-- `cargo test` in `pattern/`: 9 pass (pathological patterns on 100k characters finish within seconds; linear scaling; 130,000 short patterns refused or run). `cargo test` in `gui/`: 195 pass. Fuzzed 120 s: no crash, no timeout. Boot tests: for the night.
+- `cargo test` in `pattern/`: 10 pass (replace-all one pass: 1 MB, 100k matches; pathological patterns on 100k characters finish within seconds; linear scaling; 130,000 short patterns refused or run). `cargo test` in `gui/`: 195 pass. Fuzzed 120 s: no crash, no timeout. Boot tests: for the night.

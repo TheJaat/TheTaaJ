@@ -630,22 +630,55 @@ impl Regex {
     /// as Perl prefers. At most (text length - from + 1) x program
     /// length steps.
     pub fn find_at(&self, text: &[char], from: usize, boundary: impl Fn(usize) -> bool) -> Option<Captures> {
+        self.search(&mut Searcher::new(self), text, from, &boundary)
+    }
+
+    /// Every match in `text`, left to right, each replaced by
+    /// `replacement` with its groups put in (`expand`); empty matches
+    /// passed over. The new text and how many were replaced.
+    ///
+    /// One pass (the coordinator's review of edit-8): the new text is
+    /// built while the text is scanned, the search going on from each
+    /// match's end with the same thread lists - nothing allocated per
+    /// match but the match itself, nothing before a match's end looked
+    /// at again. (A thread that outlives the match it lost to - `a|a.*b`
+    /// - is the one way back over text: see the journal.)
+    pub fn replace_all(&self, text: &[char], boundary: impl Fn(usize) -> bool, replacement: &[char]) -> (Vec<char>, usize) {
+        let mut searcher = Searcher::new(self);
+        let mut out = Vec::with_capacity(text.len());
+        let (mut copied, mut from, mut count) = (0, 0, 0);
+        while from <= text.len() {
+            let Some(found) = self.search(&mut searcher, text, from, &boundary) else { break };
+            let (start, end) = found.whole();
+            if start == end {
+                from = start + 1;
+                continue;
+            }
+            out.extend_from_slice(&text[copied..start]);
+            out.extend(expand(replacement, &found, text));
+            copied = end;
+            from = end;
+            count += 1;
+        }
+        out.extend_from_slice(&text[copied..]);
+        (out, count)
+    }
+
+    fn search(&self, searcher: &mut Searcher, text: &[char], from: usize, boundary: &dyn Fn(usize) -> bool) -> Option<Captures> {
         if from > text.len() {
             return None;
         }
-        let n = self.program.len();
-        let k = self.slots;
-        let mut current = List::new(n, k);
-        let mut next = List::new(n, k);
-        let mut stack: Vec<Job> = Vec::new();
-        let mut scratch = vec![None; k];
+        let Searcher { current, next, stack, scratch } = searcher;
+        current.clear();
+        next.clear();
+        stack.clear();
         let mut matched: Option<Vec<Option<usize>>> = None;
         for at in from..=text.len() {
             // A new start, after every thread already running: lower in
             // priority, so the leftmost match wins.
             if matched.is_none() && boundary(at) {
                 scratch.iter_mut().for_each(|s| *s = None);
-                self.add(&mut current, &mut stack, &mut scratch, 0, at, text);
+                self.add(current, stack, scratch, 0, at, text);
             }
             if current.dense.is_empty() {
                 if matched.is_some() {
@@ -670,12 +703,12 @@ impl Regex {
                         let Some(&c) = text.get(at) else { continue };
                         if self.step(inst, c) {
                             scratch.copy_from_slice(current.slots(pc));
-                            self.add(&mut next, &mut stack, &mut scratch, pc + 1, at + 1, text);
+                            self.add(next, stack, scratch, pc + 1, at + 1, text);
                         }
                     }
                 }
             }
-            core::mem::swap(&mut current, &mut next);
+            core::mem::swap(current, next);
             next.clear();
         }
         matched.map(|slots| Captures { slots })
@@ -747,6 +780,22 @@ impl Regex {
                 }
             }
         }
+    }
+}
+
+/// A search's working memory, kept from one search to the next
+/// (`replace_all`).
+struct Searcher {
+    current: List,
+    next: List,
+    stack: Vec<Job>,
+    scratch: Vec<Option<usize>>,
+}
+
+impl Searcher {
+    fn new(regex: &Regex) -> Searcher {
+        let (n, k) = (regex.program.len(), regex.slots);
+        Searcher { current: List::new(n, k), next: List::new(n, k), stack: Vec::new(), scratch: vec![None; k] }
     }
 }
 
