@@ -1157,7 +1157,7 @@ Each process has a **ceiling**: the most important priority it may give itself. 
 
 The policy for "who gets priority -5" is not in the kernel. It is in init, which reads each service's file:
 
-`user/src/bin/init.rs:377-392`
+`user/src/bin/init.rs:379-394`
 ```rust
 const INTERACTIVE_PRIORITY: i64 = -5;
 const WATCHED_PRIORITY: i64 = -3;

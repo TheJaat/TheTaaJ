@@ -4,7 +4,7 @@
 
 Switching the machine off and resetting it (abi::power): between init and the power service, which only init can reach. init sends Off or Reset on the request channel; power sends Button there when the power button is pressed. On a second channel init sends a Description of how this machine is switched off. (init's own "power off" and "reboot" requests, and the kernel's "power" message to init, are init's protocol, not this one.) The power service does not serve Version yet.
 
-Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
+Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
 ## Version (request 0)
 

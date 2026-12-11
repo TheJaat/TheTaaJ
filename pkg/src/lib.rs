@@ -50,8 +50,10 @@ pub const MANIFEST_MAX: usize = 16 * 1024;
 pub const FILES_MAX: usize = 4096;
 pub const NEEDS_MAX: usize = 64;
 pub const PATH_MAX: usize = 255;
-/// TaajFS's longest name (taajfs::format::LONG_NAME_MAX).
-pub const COMPONENT_MAX: usize = 64;
+/// TaajFS's longest name (taajfs::format::LONG_NAME_MAX, 255 since
+/// version 17), and the file protocol's (COMPONENT_MAX, since its version
+/// 2 - J118).
+pub const COMPONENT_MAX: usize = 255;
 pub const NAME_MAX: usize = 32;
 pub const SUMMARY_MAX: usize = 200;
 /// Where an installer keeps what each package put on a disk. No package

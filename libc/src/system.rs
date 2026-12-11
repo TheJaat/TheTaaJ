@@ -336,8 +336,8 @@ fn path_limit(name: c_int) -> c_long {
     match name {
         PC_LINK_MAX => 1,
         PC_MAX_CANON | PC_MAX_INPUT => 255,
-        PC_NAME_MAX => 64,
-        PC_PATH_MAX => 4096,
+        PC_NAME_MAX => crate::descriptors::NAME_MAX as c_long,
+        PC_PATH_MAX => crate::descriptors::PATH_MAX as c_long,
         // A write of up to one stream message's data is one message,
         // so it is never split (POSIX's least is 512).
         PC_PIPE_BUF => abi::stream::DATA_MAX as c_long,

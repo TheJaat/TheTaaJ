@@ -560,16 +560,16 @@ mod tests {
         let request = Request { op: WRITE, name: "notes", number: 77, data: b"hello" };
         let mut buffer = [0u8; MESSAGE_MAX];
         let n = request.encode(&mut buffer).unwrap();
-        assert_eq!(n, 10 + 5 + 5);
+        assert_eq!(n, 11 + 5 + 5);
         assert_eq!(Request::decode(&buffer[..n]), Some(request));
         // Every truncation of it is malformed, except where the data
         // simply gets shorter.
-        for cut in 0..2 + 5 + 8 {
+        for cut in 0..3 + 5 + 8 {
             assert_eq!(Request::decode(&buffer[..cut]), None, "cut at {cut}");
         }
         let too_much = [0u8; MESSAGE_MAX];
         assert_eq!(Request { op: WRITE, name: "a", number: 0, data: &too_much }.encode(&mut buffer), None);
-        assert_eq!(write_max("a"), MESSAGE_MAX - 11);
+        assert_eq!(write_max("a"), MESSAGE_MAX - 12);
     }
 
     #[test]
@@ -642,9 +642,9 @@ mod tests {
             // Encode refuses an over-long name; build that one by hand.
             let n = Request { op: WRITE, name, number: 0, data: b"x" }.encode(&mut message).unwrap_or_else(|| {
                 message[0] = WRITE;
-                message[1] = name.len() as u8;
-                message[2..2 + name.len()].copy_from_slice(name.as_bytes());
-                2 + name.len() + 8
+                message[1..3].copy_from_slice(&(name.len() as u16).to_le_bytes());
+                message[3..3 + name.len()].copy_from_slice(name.as_bytes());
+                3 + name.len() + 8
             });
             let mut reply = [0u8; MESSAGE_MAX];
             serve(&mut files, Access::ReadWrite, &message[..n], &mut reply);
@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(serve(&mut files, Access::ReadWrite, &[WRITE], &mut reply), 1);
         assert_eq!(Status::from_u8(reply[0]), Status::BadRequest, "truncated");
         assert_eq!(call(&mut files, Request::new(99, "a", 0)).0, Status::BadRequest, "unknown op");
-        let invalid_utf8 = [READ, 1, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0];
+        let invalid_utf8 = [READ, 1, 0, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0];
         serve(&mut files, Access::ReadWrite, &invalid_utf8, &mut reply);
         assert_eq!(Status::from_u8(reply[0]), Status::BadRequest);
     }

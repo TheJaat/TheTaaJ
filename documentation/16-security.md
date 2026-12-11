@@ -1895,7 +1895,7 @@ Rust notes: `'a` is a **lifetime**: it says the returned slice `&'a [u8]` points
 
 A package is then opened in exactly that order:
 
-`pkg/src/lib.rs:380-385`
+`pkg/src/lib.rs:426-431`
 
 ```rust
 /// A package's bytes opened: its signature checked against `trusted` -
@@ -1906,7 +1906,7 @@ pub fn open<'a, S: Suite>(bytes: &'a [u8], trusted: &[[u8; 32]]) -> Result<Packa
 }
 ```
 
-A package holds a text header (`package`, `version`, `summary`, `needs`), the program's manifest, a table of files with modes and SHA-256 hashes, the bytes, and the signature. Reading is strict: it refuses absolute paths, `.` or `..`, names over 64 bytes, control characters, duplicates, and anything at or under `var/packages` (where install records live; a second reader found a package could otherwise forge another package's record and take over its files). `tools/pkgtool` makes keys, packs, shows (only once the signature checks), and installs into a TaajFS image. Every test disk is now made of signed packages (78 of them), signed with the work tree's own key `build/signing.seed`, never committed.
+A package holds a text header (`package`, `version`, `summary`, `needs`), the program's manifest, a table of files with modes and SHA-256 hashes, the bytes, and the signature. Reading is strict: it refuses absolute paths, `.` or `..`, names over 255 bytes (64 before entry NNN, `names255-2`), control characters, duplicates, and anything at or under `var/packages` (where install records live; a second reader found a package could otherwise forge another package's record and take over its files). `tools/pkgtool` makes keys, packs, shows (only once the signature checks), and installs into a TaajFS image. Every test disk is now made of signed packages (78 of them), signed with the work tree's own key `build/signing.seed`, never committed.
 
 The boot's signature (next-but-one section) did not use this block: it uses its own `TAAJSIG1` format with a detached `.sig` file. Signed programs (K106, where a program gets its manifest's grants only if signed) are not done yet; they wait for the shell to take grants from installed packages.
 
@@ -1955,7 +1955,7 @@ A building's key register at the front desk, where only the desk clerk writes, a
 
 Init never waits for the log:
 
-`user/src/bin/init.rs:2183-2192`
+`user/src/bin/init.rs:2189-2198`
 
 ```rust
 /// Says what init did with its power to the audit log (K113). Never

@@ -3141,6 +3141,21 @@ discard64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/discard-test.sh $(ISO64_IMG) $(DISCARD64_LOG).disk $(DISCARD64_LOG)
 	@echo "discard64-test passed"
 
+# Names of 255 bytes on TheTaaJ (J118, names255-2): the file protocol's
+# version 2 through libc (clong, built for this test alone: not on every
+# disk) and the shell, the disk read back on the host.
+LONGNAMES64_LOG = $(BUILD_DIR)/longnames64.log
+longnames64-test: iso64 user64 libc64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@mkdir -p $(C_BIN)
+	@clang $(TAAJ_CFLAGS) -c $(LIBC_DIR)/programs/clong.c -o $(C_BIN)/clong.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/clong.o $(LIBC_A) -o $(C_BIN)/clong
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/longnames-test.sh $(ISO64_IMG) $(LONGNAMES64_LOG).disk $(LONGNAMES64_LOG) $(USER_BIN) $(C_BIN)/clong
+	@echo "longnames64-test passed"
+else
+	@echo "clang not found: longnames64-test is not run"
+endif
+
 # TRIM through the file service (J117, trim-2): the system's disk, with
 # discard=unmap, on virtio-blk and on NVMe; a 2 MiB file copied, both
 # deleted, and the blocks they took read back as zeros on the host.
@@ -4402,6 +4417,7 @@ TEST64_PARTS = \
 	screen64-test \
 	discard64-test \
 	trimdisk64-test \
+	longnames64-test \
 	aarch64-screen-test \
 	gui64-test \
 	aarch64-gui-test \
