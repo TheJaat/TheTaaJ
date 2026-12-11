@@ -67,8 +67,9 @@ $(keys 'rm /mnt/straight.txt') ret ~ $(keys 'ls /mnt/made') ret ~"
 DIRTY_KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'write /mnt/made.txt by taaj') ret ~ \
 $(keys 'rm /mnt/hello.txt') ret ~"
 
+# (exfatprogs is in /usr/sbin, which a user's PATH may not have.)
+PATH=$PATH:/usr/sbin:/sbin
 FSCK=$(command -v fsck.exfat || true)
-[ -n "$FSCK" ] || [ ! -x /usr/sbin/fsck.exfat ] || FSCK=/usr/sbin/fsck.exfat
 
 "$EXFATMAKE" "$LOG.volume.img" || fail "exfatmake could not make the volume"
 if [ -n "$FSCK" ]; then

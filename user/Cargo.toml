@@ -46,6 +46,7 @@ ring = { path = "../ring" }
 taajfs = { path = "../taajfs" }
 fat = { path = "../fat" }
 ext4 = { path = "../ext4" }
+ntfs = { path = "../ntfs" }
 virtio = { path = "../virtio" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }

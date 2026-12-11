@@ -1,0 +1,10 @@
+[package]
+name = "ntfs"
+version = "0.1.0"
+edition = "2021"
+description = "Windows' NTFS, read only: for TheTaaJ's file service and the host"
+publish = false
+
+[dependencies]
+# None: core and alloc only, as fat and ext4, so the same code runs on
+# the host and in ring 3 on TheTaaJ.

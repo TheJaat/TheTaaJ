@@ -2,7 +2,12 @@
 BOOTLOADER_DIR = bootloader
 KERNEL_DIR = kernel
 
-.PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck ext4check exfatmake \
+# The system's own tools - mkfs.fat, fsck.exfat, mkntfs, e2fsck, sfdisk -
+# are in /usr/sbin and /sbin, which a user's PATH may not have: after
+# whatever it has, so that nothing it finds first changes.
+export PATH := $(PATH):/usr/sbin:/sbin
+
+.PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck ext4check ntfscheck exfatmake \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
@@ -169,6 +174,15 @@ ext4check:
 	cd ext4 && cargo test
 	cd ext4 && cargo build --release --example ext4tool
 	sh tools/ext4-check.sh ext4/target/release/examples/ext4tool
+
+# The ntfs crate (J119): its tests, which make volumes with mkntfs and
+# fill them through ntfs-3g (FUSE), then tools/ntfs-check.sh - a tree
+# copied onto volumes of three cluster sizes, read back by ntfstool. Both
+# need ntfs-3g and FUSE, and say so without them.
+ntfscheck:
+	cd ntfs && cargo test
+	cd ntfs && cargo build --release --example ntfstool
+	sh tools/ntfs-check.sh ntfs/target/release/examples/ntfstool
 
 TFS_IMG = $(BUILD_DIR)/tfs.img
 
@@ -3009,6 +3023,8 @@ endif
 # Then ext4 (J119, tools/mnt-ext4-test.sh): a volume mkfs.ext4 makes, in
 # a Linux partition, read - links followed, a hashed directory searched -
 # and not written.
+# Then NTFS (J119, tools/mnt-ntfs-test.sh): a volume mkntfs makes and
+# ntfs-3g fills, in a partition of type 0x07, read and not written.
 MNT64_LOG = $(BUILD_DIR)/mnt64.log
 EXFATMAKE = fat/target/release/examples/exfatmake
 FATTOOL = fat/target/release/examples/fattool
@@ -3017,6 +3033,7 @@ mnt64-test: iso64 cprogs64 tfstool-rs exfatmake
 	@$(KERNEL64_DIR)/scripts/mnt-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG)
 	@sh tools/mnt-exfat-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts $(FATTOOL)
 	@sh tools/mnt-ext4-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).ext4 $(KERNEL64_DIR)/scripts
+	@sh tools/mnt-ntfs-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).ntfs $(KERNEL64_DIR)/scripts
 	@echo "mnt64-test passed"
 
 exfatmake:
@@ -3031,6 +3048,7 @@ ifeq ($(HAVE_A64),yes)
 	@$(KERNEL64_DIR)/scripts/mnt-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG)
 	@sh tools/mnt-exfat-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts $(FATTOOL)
 	@sh tools/mnt-ext4-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).ext4 $(KERNEL64_DIR)/scripts
+	@sh tools/mnt-ntfs-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).ntfs $(KERNEL64_DIR)/scripts
 	@echo "aarch64-mnt-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
@@ -4417,6 +4435,7 @@ TEST64_PARTS = \
 	kernel64-test \
 	fatcheck \
 	ext4check \
+	ntfscheck \
 	coverage \
 	$(BIGENDIAN_PARTS) \
 	unsafe-check \

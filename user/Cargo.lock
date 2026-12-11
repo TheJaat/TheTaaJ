@@ -57,6 +57,7 @@ dependencies = [
  "abi",
  "ext4",
  "fat",
+ "ntfs",
  "taajfs",
 ]
 
@@ -128,6 +129,10 @@ version = "0.1.0"
 dependencies = [
  "crypto",
 ]
+
+[[package]]
+name = "ntfs"
+version = "0.1.0"
 
 [[package]]
 name = "nvme"
@@ -222,6 +227,7 @@ dependencies = [
  "keyring",
  "lineedit",
  "net",
+ "ntfs",
  "nvme",
  "pkg",
  "protocols",
