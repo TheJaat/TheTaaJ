@@ -55,7 +55,7 @@ The long name keeps every character, as before.
   - a short-name-only file made by mtools, `ÖL.TXT`, is read and listed by fattool as `ÖL.TXT`, and mtools' `äpfel.txt` (flagged small) as `äpfel.txt`.
 - `cd fileserver && cargo test`: 121 passed.
 - `tools/coverage.py fat`: 95.6% (floor 93).
-- Boots: BOOTS
+- Boots, one at a time under the lock, all passed: mnt64 (FAT, exFAT, ext4 and NTFS at /mnt), and touched-parts' boot64 and aarch64. fatcheck, the third touched part, is above. They ran on the branch as of 33df73a9; Bug 4's fix (reading a short name flagged small, past ASCII) came after, host-tested and fat-checked, not booted again (the lock is shared with MaK-WSL's test night).
 
 ## Not done
 
