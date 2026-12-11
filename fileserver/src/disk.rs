@@ -109,6 +109,11 @@ impl<D: BlockDevice> DiskStore<D> {
         let _ = volume.allow_times();
         let _ = volume.allow_free_map();
         let _ = volume.allow_checksums();
+        // Small files in their inodes (version 19, inline-1): a data
+        // block less to write and read for each - from the first small
+        // file written. A volume only mounted, or only read, is not
+        // written: it keeps its version byte for byte.
+        volume.set_inline_raise(true);
         Ok(DiskStore { volume, scrub: None, trim: None })
     }
 

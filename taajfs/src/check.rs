@@ -36,7 +36,7 @@ use crate::format::{
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
     TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
-    Attribute, QUOTAS_FILE, FEATURE_QUOTAS, quotas_from_bytes, FEATURE_COMPRESSION, CLUSTER_BLOCKS, marker_of, cluster_stream, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
+    Attribute, INLINE_MAX, FEATURE_INLINE, VERSION_INLINE, QUOTAS_FILE, FEATURE_QUOTAS, quotas_from_bytes, FEATURE_COMPRESSION, CLUSTER_BLOCKS, marker_of, cluster_stream, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
 };
 use crate::volume::{Bitmap, Volume, MAX_DEPTH};
 
@@ -88,6 +88,9 @@ pub enum Kind {
     /// The quotas' file (version 18, J117) does not say what the tree
     /// has each owner use, or cannot be read: repair counts again.
     Quotas,
+    /// An inline file (version 19) says more bytes than its inode can
+    /// hold: repair cuts it to the bytes the inode has (INLINE_MAX).
+    Inline,
 }
 
 /// Where a problem with the indexes is said to be: they are no path.
@@ -709,6 +712,11 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
                 self.problem(depth, path, Some(entry.inode), format!("a symbolic link of {} bytes and {} blocks", inode.size, inode.block_count), Kind::Damaged, visit);
                 return;
             }
+        } else if inode.inline.is_some() {
+            if inode.size > INLINE_MAX as u64 {
+                self.problem(depth, path, Some(entry.inode), format!("an inline file of {} bytes, more than its inode holds ({INLINE_MAX})", inode.size), Kind::Inline, visit);
+                return;
+            }
         } else if inode.size > inode.block_count.saturating_mul(BLOCK_SIZE as u64) {
             self.problem(depth, path, Some(entry.inode), format!("its size, {}, is past its {} blocks", inode.size, inode.block_count), Kind::Damaged, visit);
             return;
@@ -739,6 +747,17 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             self.attributes = parse_attributes(&block).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
         }
         if inode.kind == TYPE_SYMLINK {
+            return Ok(0);
+        }
+        // An inline file (version 19): its bytes are the inode's, read
+        // with it - on a volume that keeps them.
+        if let Some(data) = &inode.inline {
+            if self.sb.version < VERSION_INLINE || self.sb.features() & FEATURE_INLINE == 0 {
+                return Err((None, format!("its bytes are in its inode, which a volume of version {} without inline files cannot have", self.sb.version)));
+            }
+            if let Some(kept) = &mut self.keeping {
+                kept.extend_from_slice(data);
+            }
             return Ok(0);
         }
         let count = inode.block_count;
@@ -1233,7 +1252,7 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
                     fixes.entry((depth_of(&directory), directory)).or_default().1.push((name, size));
                     done.push(format!("{}: the directory now says the inode's size, {size}", problem.path));
                 }
-                Kind::Leaked | Kind::Unmarked | Kind::Map | Kind::Root | Kind::Links { .. } | Kind::Indexes | Kind::Copy(_) | Kind::Mend(_) | Kind::Quotas => {}
+                Kind::Leaked | Kind::Unmarked | Kind::Map | Kind::Root | Kind::Links { .. } | Kind::Indexes | Kind::Copy(_) | Kind::Mend(_) | Kind::Quotas | Kind::Inline => {}
             }
         }
         // A directory that goes with its parent needs no repair of its own.
@@ -1263,6 +1282,17 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
                     Ok(()) => done.push(format!("{}: its inode says {names} names now, as it has", problem.path)),
                     Err(error) => failed = Some(format!("{}: {error}", problem.path)),
                 }
+            }
+        }
+        // An inline file that says more than its inode holds (version
+        // 19): cut to what it has.
+        for problem in report.problems.iter().filter(|p| p.kind == Kind::Inline) {
+            if failed.is_some() || removed.iter().any(|gone| problem.path == *gone) {
+                continue;
+            }
+            match volume.truncate(&problem.path, INLINE_MAX as u64) {
+                Ok(()) => done.push(format!("{}: cut to the {INLINE_MAX} bytes its inode holds", problem.path)),
+                Err(error) => failed = Some(format!("{}: {error}", problem.path)),
             }
         }
         // The indexes (J112), made again from a tree with nothing else
@@ -1388,6 +1418,18 @@ mod tests {
             // A name of 255 bytes, in a directory of its own.
             v.put(&format!("d/{}", "n".repeat(255)), b"a long name").unwrap();
         }
+        if version >= 18 {
+            // Quotas kept, and a file compressed.
+            v.set_quota(0, 0, 0).unwrap();
+            v.put("c", &[b'c'; 40_000]).unwrap();
+            v.compress_file("c").unwrap();
+        }
+        if version >= 19 {
+            // Files in their inodes: a new one, and one moved in.
+            v.allow_inline().unwrap();
+            v.put("in", b"kept in its inode").unwrap();
+            v.truncate("c", 1000).unwrap();
+        }
         v
     }
 
@@ -1463,7 +1505,7 @@ mod tests {
     #[test]
     fn volumes_of_every_version_check_clean() {
         let mut files = BTreeMap::new();
-        for version in [1, 4, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17] {
+        for version in [1, 4, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] {
             let v = populated(version);
             let used = v.superblock().total_blocks - v.free_blocks();
             let mut device = v.into_device();
@@ -1476,6 +1518,8 @@ mod tests {
         // The files counted are the live tree's: a snapshot's are not.
         assert_eq!(files[&15], (files[&14].0 - 1, files[&14].1));
         assert_eq!(files[&17], (files[&16].0 + 1, files[&16].1));
+        assert_eq!(files[&18], (files[&17].0 + 1, files[&17].1));
+        assert_eq!(files[&19], (files[&18].0 + 1, files[&18].1));
         // Made as version 8 straight away, its map past the index's bits.
         let total = (INLINE8_BITS + 500) as u32;
         let mut device = MemDevice::new(total);

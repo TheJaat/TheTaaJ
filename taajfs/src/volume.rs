@@ -57,7 +57,7 @@ use crate::format::{
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
     hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES, VERSION_LIMITS, FEATURE_COPIES,
     OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, Quota,
-    FEATURE_COMPRESSION, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
+    FEATURE_COMPRESSION, FEATURE_INLINE, VERSION_INLINE, INLINE_MAX, INLINE_DEPTH, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
     quotas_from_bytes, quotas_to_bytes,
 };
 use crate::btree::{self, Record, Tree};
@@ -900,6 +900,12 @@ pub struct Volume<D: BlockDevice> {
     quotas: Option<BTreeMap<u32, Quota>>,
     /// Whether the volume may hold compressed clusters (version 18, J117).
     compression: bool,
+    /// Whether small files are kept in their inodes (version 19).
+    inline: bool,
+    /// Whether the first write that would keep a file in its inode may
+    /// raise the volume to 19 for it (`set_inline_raise`): the file
+    /// service's, not the host's tool's.
+    inline_raise: bool,
     /// While true, changes are counted against the quotas but no limit
     /// refuses them: a roll back.
     over_quota_allowed: bool,
@@ -1013,6 +1019,8 @@ impl<D: BlockDevice> Volume<D> {
             quotas: None,
             over_quota_allowed: false,
             compression: false,
+            inline: false,
+            inline_raise: false,
             copies: false,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
@@ -1021,6 +1029,7 @@ impl<D: BlockDevice> Volume<D> {
         };
         volume.copies = volume.sb.copies();
         volume.compression = volume.sb.features() & FEATURE_COMPRESSION != 0;
+        volume.inline = volume.sb.features() & FEATURE_INLINE != 0;
         Ok(volume)
     }
 
@@ -2344,6 +2353,96 @@ impl<D: BlockDevice> Volume<D> {
         Ok(i64::from(before) - i64::from(self.used_count))
     }
 
+    /// Small files kept in their inodes (inline-1): the volume raised to
+    /// 19 and the feature bit in both slots - two commits, the tree
+    /// unchanged - before any inline inode is written. Done once; asked
+    /// for, or by the first small write where `set_inline_raise` allows.
+    pub fn allow_inline(&mut self) -> Result<()> {
+        if self.inline {
+            return Ok(());
+        }
+        self.allow_checksums()?;
+        self.raise_version(VERSION_INLINE)?;
+        self.commit_held_first()?;
+        self.inline = true;
+        let result = self.commit_as(self.committed_root(), self.sb.version).and_then(|()| self.commit_as(self.committed_root(), self.sb.version));
+        if result.is_err() && self.sb.features() & FEATURE_INLINE == 0 {
+            self.inline = false;
+        }
+        result
+    }
+
+    /// Whether a file of `size` bytes is kept in its inode: on a volume
+    /// that allows it, every file of at most INLINE_MAX.
+    fn inlined(&self, size: u64) -> bool {
+        self.inline && size <= INLINE_MAX as u64
+    }
+
+    /// Whether the first write that would keep a file in its inode may
+    /// raise a volume below 19 for it (the file service: yes; the host's
+    /// tool, which never raises a version on its own: no). Nothing is
+    /// written now: a volume only mounted, or only read, keeps its
+    /// version byte for byte.
+    pub fn set_inline_raise(&mut self, on: bool) {
+        self.inline_raise = on;
+    }
+
+    /// Before a change that leaves a file of `size` bytes: the volume
+    /// raised to 19, if that file would be kept in its inode and the
+    /// volume may be raised for it (`set_inline_raise`). Its own commits,
+    /// before the change's (`raise_version`'s way: a power cut leaves the
+    /// volume as it was or raised, and the change not made).
+    fn inline_first_use(&mut self, size: u64) -> Result<()> {
+        if !self.inline && self.inline_raise && size <= INLINE_MAX as u64 {
+            self.allow_inline()?;
+        }
+        Ok(())
+    }
+
+    /// A version-19 inode holding the file's bytes, `data` (at most
+    /// INLINE_MAX), and no blocks: as `write_inode8`, the owner, group,
+    /// mode, names and attributes of `old`; changed now.
+    fn write_inline(&mut self, data: &[u8], old: Option<&Inode>) -> Result<Ptr> {
+        let time = self.time_now();
+        let stamp = self.next_stamp();
+        let old = old.filter(|inode| inode.is_v8());
+        let mut meta = old.map_or(Meta::new(MODE_FILE), |inode| inode.meta);
+        meta.changed = time;
+        let links = old.map_or(1, |inode| inode.links);
+        let attributes = old.map_or((0, 0), |inode| inode.attributes);
+        let inode = Inode { links, attributes, inline: Some(data.to_vec()), depth: INLINE_DEPTH, ..Inode::new8(data.len() as u64, TYPE_FILE, 0, 0, Vec::new(), meta, stamp, time) };
+        self.write_meta(&inode.to_block())
+    }
+
+    /// The data blocks of the file of `inode`, for a change that leaves
+    /// it bigger than an inode holds: an inline file's bytes written out
+    /// to blocks first (a block of zeros a hole), others' as they are.
+    fn file_blocks_out(&mut self, inode: &Inode) -> Result<Vec<Ptr>> {
+        let Some(data) = &inode.inline else { return self.file_blocks(inode) };
+        let mut blocks = Vec::with_capacity(data.len().div_ceil(BLOCK_SIZE));
+        for chunk in data.chunks(BLOCK_SIZE) {
+            if chunk.iter().all(|&b| b == 0) {
+                blocks.push((0, 0));
+                continue;
+            }
+            let mut block = empty_block();
+            block[..chunk.len()].copy_from_slice(chunk);
+            blocks.push(self.write_new(&block)?);
+        }
+        Ok(blocks)
+    }
+
+    /// The first `length` bytes of the file `file`, zeros past its end
+    /// (inline-1: what a file kept in its inode starts from).
+    fn file_head(&mut self, file: &FileInfo, length: u64) -> Result<Vec<u8>> {
+        let mut data = vec![0u8; length as usize];
+        let wanted = length.min(file.size) as usize;
+        if wanted > 0 {
+            self.read_file(file, 0, &mut data[..wanted])?;
+        }
+        Ok(data)
+    }
+
     /// Whether data written to the file of `inode` is compressed: it has
     /// COMPRESS_ATTRIBUTE, on a volume that allows it.
     fn wants_compression(&mut self, inode: &Inode) -> Result<bool> {
@@ -2706,6 +2805,9 @@ impl<D: BlockDevice> Volume<D> {
             }
             if version >= VERSION_QUOTAS && self.compression {
                 reserved[1] |= FEATURE_COMPRESSION;
+            }
+            if version >= VERSION_INLINE && self.inline {
+                reserved[1] |= FEATURE_INLINE;
             }
         }
         let mut map_check = 0;
@@ -3332,7 +3434,8 @@ impl<D: BlockDevice> Volume<D> {
                 recording.pointers.push(inode.attributes);
             }
         }
-        if inode.kind == TYPE_SYMLINK {
+        // A symbolic link, and an inline file (version 19): no blocks.
+        if inode.kind == TYPE_SYMLINK || inode.inline.is_some() {
             return Ok((index, Vec::new()));
         }
         let count = inode.block_count;
@@ -5134,6 +5237,16 @@ impl<D: BlockDevice> Volume<D> {
         }
         let length = (file.size - offset).min(buffer.len() as u64) as usize;
         let inode = self.read_inode((file.inode, file.check))?;
+        // An inline file (version 19): its bytes are in the inode, read
+        // with it. (Past what the inode holds, which only damage leaves:
+        // zeros, as past a short file's blocks.)
+        if let Some(data) = &inode.inline {
+            let from = (offset as usize).min(data.len());
+            let have = data.len().saturating_sub(from).min(length);
+            buffer[..have].copy_from_slice(&data[from..from + have]);
+            buffer[have..length].fill(0);
+            return Ok(length);
+        }
         // A big file's index blocks, read once for every block they name.
         let mut cache = [None, None];
         let mut done = 0;
@@ -5282,7 +5395,10 @@ impl<D: BlockDevice> Volume<D> {
             self.allow_big_files()?;
         }
         self.change(|v| {
-            let new_inode = v.write_inode(file.size, inode.kind, blocks, Some(&inode))?;
+            let new_inode = match &inode.inline {
+                Some(data) => v.write_inline(data, Some(&inode))?,
+                None => v.write_inode(file.size, inode.kind, blocks, Some(&inode))?,
+            };
             let entry = DirEntry::new(&file.name, new_inode.0, file.size, TYPE_FILE).checked(new_inode.1);
             let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
             v.commit(root)
@@ -5412,11 +5528,23 @@ impl<D: BlockDevice> Volume<D> {
         if end.div_ceil(BLOCK_SIZE as u64) > self.direct_slots() as u64 {
             self.allow_big_files()?;
         }
+        self.inline_first_use(file.size.max(end))?;
 
         self.change(|v| {
             let inode = v.read_inode((file.inode, file.check))?;
-            let mut blocks = v.file_blocks(&inode)?;
             let new_size = file.size.max(end);
+            // Small enough for its inode (version 19): the whole file,
+            // changed, in a new one - no data block.
+            if v.inlined(new_size) {
+                let mut bytes = v.file_head(&file, new_size)?;
+                bytes[offset as usize..end as usize].copy_from_slice(data);
+                let new_inode = v.write_inline(&bytes, Some(&inode))?;
+                let entry = DirEntry::new(&file.name, new_inode.0, new_size, TYPE_FILE).checked(new_inode.1);
+                let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
+                v.commit(root)?;
+                return Ok(data.len());
+            }
+            let mut blocks = v.file_blocks_out(&inode)?;
             let mut done = 0;
             // A volume that may hold compressed clusters: written a
             // cluster at a time (J117).
@@ -5524,8 +5652,18 @@ impl<D: BlockDevice> Volume<D> {
             Some(inode) => self.wants_compression(inode)?,
             None => false,
         };
+        self.inline_first_use(end)?;
 
         self.change(|v| {
+            // Small enough for its inode (version 19).
+            if v.inlined(end) {
+                let mut bytes = vec![0u8; end as usize];
+                bytes[offset as usize..].copy_from_slice(data);
+                let inode = v.write_inline(&bytes, old.as_ref())?;
+                let entry = DirEntry::new(name, inode.0, end, TYPE_FILE).checked(inode.1);
+                let root = v.rewrite_path(&dirs, name, Some(entry))?;
+                return v.commit(root);
+            }
             let mut blocks = Vec::with_capacity(count as usize);
             if compress {
                 v.write_clusters(&mut blocks, offset, data, true)?;
@@ -5575,9 +5713,19 @@ impl<D: BlockDevice> Volume<D> {
         // Made shorter, it gives room back: it may use what a full
         // volume keeps for that.
         let spending = if length < file.size { Spending::Removal } else { Spending::Change };
+        self.inline_first_use(length)?;
         self.spending(spending, |v| v.change(|v| {
             let inode = v.read_inode((file.inode, file.check))?;
-            let mut blocks = v.file_blocks(&inode)?;
+            // Small enough for its inode (version 19): what it keeps,
+            // zeros after, in a new one. (A file cut small moves in.)
+            if v.inlined(length) {
+                let bytes = v.file_head(&file, length)?;
+                let new_inode = v.write_inline(&bytes, Some(&inode))?;
+                let entry = DirEntry::new(&file.name, new_inode.0, length, TYPE_FILE).checked(new_inode.1);
+                let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
+                return v.commit(root);
+            }
+            let mut blocks = v.file_blocks_out(&inode)?;
             // A compressed cluster (J117) the cut falls in, or the file
             // grows past the end of: read whole, cut, written again.
             let old_count = blocks.len();
@@ -6066,7 +6214,13 @@ impl<D: BlockDevice> Volume<D> {
                         }
                         pointer => pointer,
                     };
-                    self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, inode.time, links, attributes)?
+                    // An inline file (version 19): its bytes are the
+                    // inode's, written again with it.
+                    if inode.inline.is_some() {
+                        self.write_meta(&Inode { attributes, ..inode }.to_block())?
+                    } else {
+                        self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, inode.time, links, attributes)?
+                    }
                 }
                 // A name of a file in the inode table (J109): a number,
                 // no block; the table's entry is upgraded as a file.
@@ -11816,5 +11970,286 @@ mod tests {
         let mut device = MemDevice::new(256);
         format(&mut device, 256).unwrap();
         device
+    }
+
+    // ---- files in their inodes (version 19, inline-1) ----------------------
+
+    use crate::format::{FEATURE_INLINE, INLINE_MAX};
+
+    /// Whether the file at `path` is kept in its inode, and its data
+    /// blocks.
+    fn inline_of(v: &mut Volume<MemDevice>, path: &str) -> (bool, usize) {
+        let file = v.lookup(path).unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
+        (inode.inline.is_some(), v.file_blocks(&inode).unwrap().iter().filter(|p| p.0 != 0).count())
+    }
+
+    fn inlined() -> Volume<MemDevice> {
+        let mut v = checked();
+        v.allow_inline().unwrap();
+        assert_eq!(v.superblock().version, VERSION_INLINE);
+        assert_ne!(v.superblock().features() & FEATURE_INLINE, 0);
+        v
+    }
+
+    #[test]
+    fn a_small_file_lives_in_its_inode_and_moves_out_and_back() {
+        assert_eq!(INLINE_MAX, 4016, "what the inode's header leaves");
+        let mut v = inlined();
+        let free = v.free_blocks();
+        v.put("a", &bytes(100, 1)).unwrap();
+        assert_eq!(inline_of(&mut v, "a"), (true, 0));
+        // Its inode alone, beside the root's new block: no data block.
+        assert_eq!(free - v.free_blocks(), 1);
+        assert_eq!(read(&mut v, "a"), bytes(100, 1));
+        // Written into, past its end, appended: still in its inode.
+        let mut model = bytes(100, 1);
+        v.write_at("a", 50, b"middle").unwrap();
+        model[50..56].copy_from_slice(b"middle");
+        v.write_at("a", 300, b"gap").unwrap();
+        model.resize(300, 0);
+        model.extend_from_slice(b"gap");
+        assert_eq!(read(&mut v, "a"), model);
+        assert_eq!(inline_of(&mut v, "a"), (true, 0));
+        // Exactly INLINE_MAX: in. One more: out, to blocks.
+        v.truncate("a", INLINE_MAX as u64).unwrap();
+        model.resize(INLINE_MAX, 0);
+        assert_eq!(inline_of(&mut v, "a"), (true, 0));
+        v.write_at("a", INLINE_MAX as u64, b"!").unwrap();
+        model.push(b'!');
+        assert_eq!(inline_of(&mut v, "a"), (false, 1));
+        assert_eq!(read(&mut v, "a"), model);
+        // Big, then cut small: back in, its blocks free.
+        v.write_at("a", 20_000, b"far").unwrap();
+        model.resize(20_000, 0);
+        model.extend_from_slice(b"far");
+        assert_eq!(read(&mut v, "a"), model);
+        v.truncate("a", 10).unwrap();
+        model.truncate(10);
+        assert_eq!(inline_of(&mut v, "a"), (true, 0));
+        assert_eq!(read(&mut v, "a"), model);
+        // Grown by truncate past the room: zeros, in blocks (holes).
+        v.truncate("a", 9000).unwrap();
+        model.resize(9000, 0);
+        assert_eq!(read(&mut v, "a"), model);
+        assert!(!inline_of(&mut v, "a").0);
+        // touch, metadata and attributes keep the bytes.
+        v.put("b", b"keep me").unwrap();
+        v.touch("b").unwrap();
+        v.set_mode("b", 0o600).unwrap();
+        v.set_attribute("b", Attribute::new("x", crate::format::attribute_type::RAW, b"1")).unwrap();
+        assert_eq!(read(&mut v, "b"), b"keep me");
+        assert_eq!(inline_of(&mut v, "b"), (true, 0));
+        // A hard link's name reads the same bytes.
+        v.link("b", "b2").unwrap();
+        assert_eq!(read(&mut v, "b2"), b"keep me");
+        v.write_at("b2", 0, b"KEEP").unwrap();
+        assert_eq!(read(&mut v, "b"), b"KEEP me");
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "a"), model);
+        assert_eq!(read(&mut v, "b"), b"KEEP me");
+    }
+
+    #[test]
+    fn snapshots_copies_the_scrub_quotas_and_compression_with_inline_files() {
+        let mut v = inlined();
+        v.put("s", b"before").unwrap();
+        v.snapshot("one").unwrap();
+        v.write_at("s", 0, b"AFTER!").unwrap();
+        let old = v.snapshot_lookup("one", "s").unwrap();
+        let mut buffer = [0u8; 6];
+        v.snapshot_read_at(&old, 0, &mut buffer).unwrap();
+        assert_eq!(&buffer, b"before", "the snapshot's inode, its bytes");
+        assert_eq!(read(&mut v, "s"), b"AFTER!");
+        // Copies: the inode's copy holds the bytes too.
+        v.allow_copies().unwrap();
+        v.put("c", b"copied with its inode").unwrap();
+        let file = v.lookup("c").unwrap();
+        let copy = crate::format::copy_of(v.superblock().total_blocks, file.inode);
+        let mut device = v.into_device();
+        device.blocks[file.inode as usize][200] ^= 0x10;
+        assert_eq!(&device.blocks[copy as usize][80..101], b"copied with its inode");
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(read(&mut v, "c"), b"copied with its inode", "read from the copy");
+        let mut scrub = v.scrub_start().unwrap();
+        while !v.scrub_step(&mut scrub, 8).unwrap() {}
+        assert_eq!(scrub.counts().mended, 1);
+        // Quotas: an inline file is its inode alone.
+        v.set_quota(0, 0, 0).unwrap();
+        let before = use_of(&v, 0);
+        v.put("q", &bytes(3000, 2)).unwrap();
+        assert_eq!(use_of(&v, 0), (before.0 + 1, before.1 + 1));
+        v.put("q", &bytes(5000, 2)).unwrap();
+        assert_eq!(use_of(&v, 0), (before.0 + 3, before.1 + 1), "out: its inode and two blocks");
+        // Compression: a small file is inline, not compressed; big, it is.
+        v.put("z", b"").unwrap();
+        compressed(&mut v, "z");
+        v.write_at("z", 0, &compressible(2000, 1)).unwrap();
+        assert_eq!(inline_of(&mut v, "z"), (true, 0));
+        let text = compressible(8 * BLOCK_SIZE, 1);
+        v.write_at("z", 0, &text).unwrap();
+        assert!(inline_of(&mut v, "z").1 < 8, "compressed once out");
+        assert_eq!(read(&mut v, "z"), text);
+        v.truncate("z", 100).unwrap();
+        assert_eq!(inline_of(&mut v, "z"), (true, 0));
+        assert_eq!(read(&mut v, "z"), &text[..100]);
+        // TRIM and the free map: no block of an inline file is told.
+        v.set_discard(true);
+        v.put("t", b"never discarded").unwrap();
+        v.put("u", b"x").unwrap();
+        v.trim().unwrap();
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "t"), b"never discarded");
+    }
+
+    #[test]
+    fn random_changes_to_small_files_read_as_a_plain_copy_would() {
+        let mut v = inlined();
+        let mut models: Vec<Vec<u8>> = vec![Vec::new(); 4];
+        for (n, _) in models.iter().enumerate() {
+            v.put(&format!("r{n}"), b"").unwrap();
+        }
+        let mut x = 0x5eed_5eedu64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for step in 0..300 {
+            let n = next(4) as usize;
+            let name = format!("r{n}");
+            match next(5) {
+                0 => {
+                    let length = next(9000) as usize;
+                    v.truncate(&name, length as u64).unwrap();
+                    models[n].resize(length, 0);
+                }
+                1 => {
+                    let data = bytes(next(6000) as usize, step as u8);
+                    v.put(&name, &data).unwrap();
+                    models[n] = data;
+                }
+                _ => {
+                    let offset = next(models[n].len() as u64 + 500) as usize;
+                    let data = bytes(1 + next(1500) as usize, step as u8);
+                    v.write_at(&name, offset as u64, &data).unwrap();
+                    if models[n].len() < offset + data.len() {
+                        models[n].resize(offset + data.len(), 0);
+                    }
+                    models[n][offset..offset + data.len()].copy_from_slice(&data);
+                }
+            }
+            assert!(read(&mut v, &name) == models[n], "step {step}");
+            assert_eq!(inline_of(&mut v, &name).0, models[n].len() <= INLINE_MAX, "step {step}: in its inode if it fits");
+        }
+        let mut v = clean(v);
+        for (n, model) in models.iter().enumerate() {
+            assert!(read(&mut v, &format!("r{n}")) == *model);
+        }
+    }
+
+    #[test]
+    fn a_power_cut_while_files_move_in_and_out_leaves_old_or_new() {
+        let mut v = checked();
+        v.put("keep", &bytes(200, 9)).unwrap();
+        v.put("f", &bytes(6000, 1)).unwrap();
+        let base = v.into_device();
+        let small = bytes(100, 2);
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            // Raised by the first small write, as the file service's.
+            v.set_inline_raise(true);
+            let done = v.truncate("f", 100).is_ok()
+                && v.put("g", &small).is_ok()
+                && v.write_at("g", 5000, b"out").is_ok()
+                && v.truncate("g", 50).is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = crate::check::check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(read(&mut v, "keep"), bytes(200, 9), "after {writes_allowed} writes");
+            let f = read(&mut v, "f");
+            assert!(f == bytes(6000, 1) || f == bytes(6000, 1)[..100], "after {writes_allowed} writes");
+            if done {
+                assert_eq!(read(&mut v, "g"), &small[..50]);
+                assert_eq!(v.superblock().version, VERSION_INLINE);
+                break;
+            }
+            assert!(writes_allowed < 10_000, "never done");
+        }
+    }
+
+    #[test]
+    fn check_finds_an_inline_length_past_the_inode_and_repair_cuts_it() {
+        let mut v = inlined();
+        v.put("ok", b"fine").unwrap();
+        // An inline inode that says 5000 bytes: more than it can hold.
+        let file = v.lookup("ok").unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
+        let bad = Inode { size: 5000, ..inode };
+        let new = v.write_meta(&bad.to_block()).unwrap();
+        let entry = DirEntry::new("bad", new.0, 5000, TYPE_FILE).checked(new.1);
+        let root = v.rewrite_path(&[], "bad", Some(entry)).unwrap();
+        v.commit(root).unwrap();
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+        assert_eq!(report.problems[0].kind, crate::check::Kind::Inline);
+        let (device, done, report) = crate::check::repair(device).map_err(|(_, why)| why).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        assert!(done.iter().any(|d| d.contains("cut to the 4016 bytes")), "{done:?}");
+        let mut v = Volume::mount(device).unwrap();
+        let mut want = b"fine".to_vec();
+        want.resize(INLINE_MAX, 0);
+        assert_eq!(read(&mut v, "bad"), want);
+        assert_eq!(read(&mut v, "ok"), b"fine");
+        // On a volume of 18, an inline file is damage: no code of 18 could
+        // read it, and none is let to.
+        let mut sb = *v.superblock();
+        sb.version = VERSION_QUOTAS;
+        assert!(!sb.is_valid(), "18 knows no inline files");
+    }
+
+    #[test]
+    fn the_raise_to_19_waits_for_the_first_small_file_and_only_where_allowed() {
+        let mut v = checked();
+        v.put("big", &bytes(9000, 1)).unwrap();
+        v.put("small", &bytes(100, 2)).unwrap();
+        let version = v.superblock().version;
+        let device = v.into_device();
+        // Mounted and read, raise allowed: nothing written.
+        let before = device.blocks.clone();
+        let mut v = Volume::mount(device).unwrap();
+        v.set_inline_raise(true);
+        assert_eq!(read(&mut v, "small"), bytes(100, 2));
+        assert_eq!(read(&mut v, "big"), bytes(9000, 1));
+        names(&mut v, "");
+        v.metadata("small").unwrap();
+        assert!(v.device.blocks == before, "a mount and reads wrote nothing");
+        // A big write: to blocks, as before; the version as it was.
+        v.put("big2", &bytes(6000, 3)).unwrap();
+        assert_eq!(v.superblock().version, version);
+        assert_eq!(inline_of(&mut v, "big2"), (false, 2));
+        // The first small one raises it, and is kept in its inode.
+        v.put("tiny", b"first small file").unwrap();
+        assert_eq!(v.superblock().version, VERSION_INLINE);
+        assert_eq!(inline_of(&mut v, "tiny"), (true, 0));
+        // The file small before the raise is left in its block until it
+        // is written again.
+        assert_eq!(inline_of(&mut v, "small"), (false, 1));
+        v.write_at("small", 0, b"x").unwrap();
+        assert_eq!(inline_of(&mut v, "small"), (true, 0));
+        clean(v);
+        // Not allowed (the host's tool): small files go to blocks, and the
+        // volume keeps its version.
+        let mut v = checked();
+        let version = v.superblock().version;
+        v.put("tiny", b"in a block").unwrap();
+        v.truncate("tiny", 5).unwrap();
+        assert_eq!(v.superblock().version, version);
+        assert_eq!(inline_of(&mut v, "tiny"), (false, 1));
     }
 }
