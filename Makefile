@@ -709,10 +709,9 @@ EXPECT_KEYBOARD = ^1 line, 2 words, 10 bytes;^\[shell\] line: .echo clean.;^cat 
 # shell-13: a file put in /bin while the colours are on wakes the prompt
 # (its watch): the commands known are listed again. shell-15: and one
 # put in the root (where LLVM's tools go). After HIGHLIGHT is unset (the
-# watches closed), one more change in /bin and in the root: the file
-# service drops a closed watch only when it next tells of a change - a
-# workaround, kept until mailbox 83 is fixed - and the second `ps` must
-# count the same channels as the first. hlnew and hlroot are removed
+# watches closed), the second `ps` must count the same channels as the
+# first: the file service drops a closed watch at once (watch-sweep-1),
+# with no change needed to find it closed. hlnew and hlroot are removed
 # each time: /bin and the root are left as they were found.
 SH1_KEYS = c o m m a n d spc minus v spc l s ret \
            s e t spc minus o spc p i p e f a i l semicolon spc f a l s e spc shift-backslash spc t r u e semicolon spc e c h o spc p i p e f a i l equal shift-4 shift-slash ret \
@@ -726,7 +725,7 @@ SH1_KEYS = c o m m a n d spc minus v spc l s ret \
            t r a p spc apostrophe e c h o spc g o t spc h u p apostrophe spc shift-h shift-u shift-p semicolon spc k i l l spc minus s spc shift-h shift-u shift-p spc shift-4 shift-4 semicolon spc t r u e ret \
            t r a p spc apostrophe e c h o spc g o t spc c h l d apostrophe spc shift-c shift-h shift-l shift-d semicolon spc h e l l o spc shift-7 ret \
            w a i t semicolon spc t r u e semicolon spc t r a p spc minus spc shift-t shift-e shift-r shift-m spc shift-h shift-u shift-p spc shift-c shift-h shift-l shift-d ret \
-           shift-h shift-i shift-g shift-h shift-l shift-i shift-g shift-h shift-t equal 1 ret e c h o spc apostrophe q spc q apostrophe spc h l ret e c h o spc a spc shift-backslash spc shift-backslash spc x ctrl-u w r i t e spc b i n slash h l n e w spc x ret see:[shell],/bin,changed r m spc b i n slash h l n e w ret w r i t e spc h l r o o t spc x ret see:[shell],the,root,changed r m spc h l r o o t ret u n s e t spc shift-h shift-i shift-g shift-h shift-l shift-i shift-g shift-h shift-t ret w r i t e spc b i n slash h l n e w spc x semicolon spc r m spc b i n slash h l n e w semicolon spc w r i t e spc h l r o o t spc x semicolon spc r m spc h l r o o t ret
+           shift-h shift-i shift-g shift-h shift-l shift-i shift-g shift-h shift-t equal 1 ret e c h o spc apostrophe q spc q apostrophe spc h l ret e c h o spc a spc shift-backslash spc shift-backslash spc x ctrl-u w r i t e spc b i n slash h l n e w spc x ret see:[shell],/bin,changed r m spc b i n slash h l n e w ret w r i t e spc h l r o o t spc x ret see:[shell],the,root,changed r m spc h l r o o t ret u n s e t spc shift-h shift-i shift-g shift-h shift-l shift-i shift-g shift-h shift-t ret
 EXPECT_SH1 = ^/(bin/)?ls\s*$$;^pipefail=1\s*$$;^plain=0\s*$$;^trap -- 'echo bye' EXIT;^got int\s*$$;\[shell\] Tab listed 3 names: start status stop\s*$$;\[shell\] Tab listed 3 names, 3 with what they do: -c -l -w\s*$$;^-c  bytes\s*$$;\[shell\] line: .echo [$$]tabvar .;^7\s*$$;^got term\s*$$;^got hup\s*$$;^got chld\s*$$;33m'q q';41m\|;syntax error: '\|' where a command should be;\[shell\] /bin changed \([0-9]+ events\): [0-9]+ commands known;\[shell\] the root changed \([0-9]+ events\): [0-9]+ commands known
 EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 bytes;^ls: nodir: no such file or directory
 # Keys typed while the display lags (K?-lost-key): it reads nothing for
