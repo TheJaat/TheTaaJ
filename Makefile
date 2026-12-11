@@ -3047,6 +3047,34 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cmake boot is not run"
 endif
 
+# A C++ project under CMake on TheTaaJ, with TheTaaJ's own clang++
+# (cmake-3): cmake finds and identifies clang++ by itself
+# (Platform/TheTaaJ-Clang-CXX.cmake), ninja - and then make, with CMake's
+# Makefiles - build a static library and a program using std::map and
+# exceptions, which runs, and ctest tests it (scripts/cmake-cxx-test.sh).
+# It needs TheTaaJ's LLVM (make llvm64: the first build is long and big).
+.PHONY: cmake-cxx64-test aarch64-cmake-cxx-test
+CMAKE_CXX64_LOG   = $(BUILD_DIR)/cmake-cxx64.log
+CMAKE_CXX_A64_LOG = $(BUILD_DIR)/aarch64/cmake-cxx.log
+cmake-cxx64-test: iso64 user64 cprogs64 tcc64 ninja64 pdpmake64 cmake64 llvm64 cxx64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh NINJA=$(NINJA_X86_DIR)/ninja MAKE=$(C_BIN)/make $(KERNEL64_DIR)/scripts/cmake-cxx-test.sh x86_64 \
+	    $(ISO64_IMG) $(CMAKE_CXX64_LOG).disk $(CMAKE_CXX64_LOG) $(LLVM_X86_DIR)/bin $(CXX_X86_DIR) $(TCC_X86_DIR) $(LIBC_A) $(CMAKE_X86_DIR)/cmake $(CMAKE_SRC)
+	@echo "cmake-cxx64-test passed"
+else
+	@echo "FAIL: cmake and clang need clang and lld on the host (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-cmake-cxx-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tcc-aarch64 ninja-aarch64 pdpmake-aarch64 cmake-aarch64 llvm-aarch64 cxx-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_A64_BIN)/sh NINJA=$(NINJA_A64_DIR)/ninja MAKE=$(C_A64_BIN)/make $(KERNEL64_DIR)/scripts/cmake-cxx-test.sh aarch64 \
+	    $(KERNEL_A64_IMAGE) $(CMAKE_CXX_A64_LOG).disk $(CMAKE_CXX_A64_LOG) $(LLVM_A64_DIR)/bin $(CXX_A64_DIR) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a $(CMAKE_A64_DIR)/cmake $(CMAKE_SRC)
+	@echo "aarch64-cmake-cxx-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cmake and clang boot is not run"
+endif
+
 # cargo on TheTaaJ (ports/cargo, K261): Rust 1.100.0's cargo, cross-
 # compiled from the release tools/build-rustc.sh built rustc from - its
 # own sources and vendored crates, nothing downloaded - with no TLS, SSH
@@ -3918,6 +3946,8 @@ TEST64_PARTS = \
 	aarch64-ninja-test \
 	cmake64-test \
 	aarch64-cmake-test \
+	cmake-cxx64-test \
+	aarch64-cmake-cxx-test \
 	git64-test \
 	aarch64-git-test \
 	make64-test \

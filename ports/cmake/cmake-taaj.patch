@@ -1,3 +1,77 @@
+--- a/Modules/Platform/TheTaaJ-Clang-C.cmake
++++ b/Modules/Platform/TheTaaJ-Clang-C.cmake
+@@ -0,0 +1,2 @@
++include(Platform/TheTaaJ-Clang)
++__thetaaj_clang(C)
+--- a/Modules/Platform/TheTaaJ-Clang-CXX.cmake
++++ b/Modules/Platform/TheTaaJ-Clang-CXX.cmake
+@@ -0,0 +1,2 @@
++include(Platform/TheTaaJ-Clang)
++__thetaaj_clang(CXX)
+--- a/Modules/Platform/TheTaaJ-Clang.cmake
++++ b/Modules/Platform/TheTaaJ-Clang.cmake
+@@ -0,0 +1,50 @@
++# TheTaaJ with Clang (ports/cmake, cmake-3): what TheTaaJ's own clang
++# needs to build a program there, so that project(x C CXX) works with no
++# variables set by hand.
++#
++# TheTaaJ's clang (ports/llvm) has no defaults of its own: its default
++# target is ARCH-unknown-taaj, which it links by running /ld.lld with
++# the C library (-L/lib -lc), but it knows no include directory and no
++# linker script. These are where TheTaaJ's disk keeps them:
++#
++#   /include           the C library's headers (and libunwind's)
++#   /include/c++/v1    libc++'s, which come first in C++: its <stdlib.h>
++#                      and the like wrap the C library's
++#   /lib/libc.a        the C library
++#   /lib/libc++.a      libunwind, libc++abi and libc++ in one archive
++#   /lib/user.ld       the layout of a C program (TheTaaJ's user/user.ld)
++#   /lib/cxx.ld        and of a C++ one (user/cxx.ld: the exception
++#                      tables libunwind finds between its symbols)
++#
++# The code is built as TheTaaJ's own programs are: not position-
++# independent (programs are static), and on x86_64 without the red zone
++# below the stack pointer, which a signal's frame would overwrite.
++#
++# Only when CMake runs on TheTaaJ: a cross build for TheTaaJ (CMake's
++# own, tools/build-cmake.sh) has the host's clang and says everything in
++# its toolchain file.
++
++macro(__thetaaj_clang lang)
++  if(CMAKE_HOST_SYSTEM_NAME STREQUAL "TheTaaJ")
++    set(_taaj_code "-fno-pic")
++    set(_taaj_link "-static -Wl,--gc-sections")
++    if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
++      string(APPEND _taaj_code " -mno-red-zone")
++    elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
++      # Segments 64 KiB apart, on 4 KiB pages, as TheTaaJ's loader
++      # takes them (the Makefile's TAAJ_A64_LDFLAGS).
++      string(APPEND _taaj_link " -Wl,-z,max-page-size=4096 -Wl,--defsym=TAAJ_SEGMENT_SPACING=0x10000")
++    endif()
++    if("${lang}" STREQUAL "CXX")
++      string(APPEND CMAKE_CXX_FLAGS_INIT " ${_taaj_code} -nostdinc++ -isystem /include/c++/v1 -isystem /include")
++      set(CMAKE_CXX_LINK_FLAGS "${_taaj_link} -T /lib/cxx.ld -Wl,--eh-frame-hdr")
++      # clang links the C library itself (-lc, last); C++'s goes before.
++      set(CMAKE_CXX_STANDARD_LIBRARIES_INIT "-lc++")
++    else()
++      string(APPEND CMAKE_${lang}_FLAGS_INIT " ${_taaj_code} -isystem /include")
++      set(CMAKE_${lang}_LINK_FLAGS "${_taaj_link} -T /lib/user.ld")
++    endif()
++    unset(_taaj_code)
++    unset(_taaj_link)
++  endif()
++endmacro()
+--- a/Modules/Platform/TheTaaJ-Initialize.cmake
++++ b/Modules/Platform/TheTaaJ-Initialize.cmake
+@@ -0,0 +1,8 @@
++# TheTaaJ (ports/cmake, cmake-3): read before CMake looks for compilers
++# and the build tool. Programs are files in the root and in /bin, found
++# by name there - not on a PATH - so CMake looks there too, and
++# project(x CXX) finds /clang++, as -G Ninja finds /bin/ninja, without
++# being told. Only on TheTaaJ: a cross build has the host's programs.
++if(CMAKE_HOST_SYSTEM_NAME STREQUAL "TheTaaJ")
++  list(APPEND CMAKE_SYSTEM_PROGRAM_PATH / /bin)
++endif()
 --- a/Modules/Platform/TheTaaJ.cmake
 +++ b/Modules/Platform/TheTaaJ.cmake
 @@ -0,0 +1,44 @@

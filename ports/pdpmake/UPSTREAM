@@ -1,6 +1,11 @@
-pdpmake - Ron Yorston's public-domain POSIX make - as it is upstream.
-(TheTaaJ's one change, which ran recipes without "set -e;" while there
-was no shell, was taken out again once there was: journal entry 081.)
+pdpmake - Ron Yorston's public-domain POSIX make - as it is upstream,
+but for one change (cmake-3): in modtime.c, a target whose name goes
+through a file as if it were a directory ("prog/fast", with prog a
+program) is a target not made yet, as for a name that is not there at
+all - GNU make's reading, and what CMake's Makefile generator expects.
+Upstream stops: "can't open prog/fast: Not a directory".
+(TheTaaJ's earlier change, which ran recipes without "set -e;" while
+there was no shell, was taken out again once there was: entry 081.)
 
   from     https://github.com/rmyorston/pdpmake
   release  2.0.4 (tag 2.0.4, commit 0faaf258c9b3eaa9f5e4f6842e2484cbea6f23f8,
