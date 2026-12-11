@@ -184,7 +184,7 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K45 | 2 | Job control (after K44; with `libc`'s J84) |
 | K125 | 3 | A trusted path: a window limit per program, after a channel per program (`services`), and the lock's passphrase the user's after K108 (its first part, entry 229) |
 | K127 | 3 | Accessibility: the screen reader (Era 11's voice) (its first part, entry 229; keys to move and resize, entry 239; programs' content in high contrast, entry 240) |
-| K279 | 3 | A file chooser for every application (split from paint-1): the chooser service and `paint` in `chooser-1`; then `edit`, `view`, `video` and `player` moved onto it |
+| K279 | 3 | A file chooser for every application (split from paint-1): the chooser service and `paint` in `chooser-1`, `view` in `chooser-view-1` (`edit`: Track B's `chooser-edit-1`); then `video` and `player` moved onto it |
 
 ### `files` - TheJat-VM/files · Era 14's VFS, then users
 
