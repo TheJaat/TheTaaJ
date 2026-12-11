@@ -63,6 +63,9 @@ FUNCTIONS = {
     "p256 Scalar::is_zero": "Scalar7is_zero",
     "p256 ecdh": "p2564ecdh",
     "p256 shared_x": "8shared_x",
+    "p256 keypair": "7keypair",
+    "p256 public_of": "9public_of",
+    "p256 EcPoint::from_sec1": "9from_sec1",
     "p256 Scalar::from_bytes_checked": "18from_bytes_checked",
 }
 

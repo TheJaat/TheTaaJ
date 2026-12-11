@@ -99,8 +99,8 @@ ECDH is secret-key code, held to the same rules as tls-3's signing:
 ## Not done
 
 - **A stack test for the ladder's wipes** (bug 1): `tests/wiping.rs`'s method reads leftovers after a call, and the ladder's frame is deeper than the AEADs'.
-- **Generating an ECDH key pair:** `btd` makes its own private key from the random source, and `Suite::p256_mul` with the generator gives the public key. A `keypair()` here would need the kernel's random source in crypto.
-- **Compressed points and the 04 prefix:** Bluetooth sends x and y raw. TLS's ECDHE on P-256 (secp256r1 key shares) would want the 65-byte form, and it is a later step for tls.
+- **Generating an ECDH key pair:** `btd` makes its own private key from the random source, and `Suite::p256_mul` with the generator gives the public key. A `keypair()` here would need the kernel's random source in crypto. *Closed by p256-points-1: `keypair` takes the random source as a function.*
+- **Compressed points and the 04 prefix:** Bluetooth sends x and y raw. TLS's ECDHE on P-256 (secp256r1 key shares) would want the 65-byte form, and it is a later step for tls. *Closed by p256-points-1: `EcPoint::from_sec1`, `to_uncompressed`, `to_compressed`, `ecdh_uncompressed`.*
 - **ECDH on P-384:** no user yet.
 
 ## Testing note

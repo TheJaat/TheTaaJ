@@ -601,3 +601,153 @@ fn p256_ecdh<S: Suite>() {
 fn p256_ecdh_as_the_standards_have_it() {
     for_each_suite!(p256_ecdh);
 }
+
+/// SEC 1's point formats (p256-points-1): every Wycheproof ECDH case with
+/// its public key as given - uncompressed, compressed, or broken - decoded
+/// by `EcPoint::from_sec1`, then `ecdh`; the uncompressed ones through
+/// `ecdh_uncompressed` too.
+#[test]
+fn p256_sec1_points_as_wycheproof_has_them() {
+    use crypto::p256::{ecdh, ecdh_uncompressed, EcPoint};
+    let mut results = Vec::new();
+    let mut compressed = 0;
+    for fields in lines(include_str!("vectors/wycheproof-ecdh-p256-sec1.txt")) {
+        let secret = array::<32>(&hex(fields[0])).unwrap();
+        let public = if fields[1] == "-" { Vec::new() } else { hex(fields[1]) };
+        let got = EcPoint::from_sec1(&public).and_then(|point| ecdh(&secret, &point.to_bytes()?));
+        if let Ok(uncompressed) = <[u8; 65]>::try_from(public.as_slice()) {
+            assert_eq!(ecdh_uncompressed(&secret, &uncompressed), got, "{}", fields[1]);
+        }
+        compressed += usize::from(public.len() == 33 && got.is_some());
+        let ok = match fields[3] {
+            "invalid" => got.is_none(),
+            // "valid", and the "acceptable" compressed point, which we take.
+            _ => got.map(|z| z.to_vec()) == Some(hex(fields[2])),
+        };
+        results.push((format!("{} {}", fields[1], fields[3]), ok));
+    }
+    tally("p256 sec1", &results);
+    assert_eq!(compressed, 1, "the one compressed case Wycheproof calls acceptable");
+}
+
+/// Round trips: each of NIST's peer points, uncompressed and compressed
+/// and back; the generator's compressed form as OpenSSL gives it; and the
+/// refusals.
+#[test]
+fn p256_sec1_round_trips_and_refusals() {
+    use crypto::p256::{ecdh_uncompressed, EcPoint};
+    let mut count = 0;
+    for fields in lines(include_str!("vectors/nist-ecdh-p256.txt")) {
+        let xy = hex(fields[1]);
+        let point = EcPoint::from_bytes(&xy).unwrap();
+        let long = point.to_uncompressed().unwrap();
+        let short = point.to_compressed().unwrap();
+        assert_eq!(long[0], 4);
+        assert_eq!(&long[1..], &xy[..]);
+        assert_eq!(short[0], 2 | (xy[63] & 1), "the prefix is y's low bit");
+        assert_eq!(&short[1..], &xy[..32]);
+        assert_eq!(EcPoint::from_sec1(&long).unwrap().to_bytes().unwrap().to_vec(), xy);
+        assert_eq!(EcPoint::from_sec1(&short).unwrap().to_bytes().unwrap().to_vec(), xy, "y recovered from x");
+        // The other prefix is the other point with this x: -P.
+        let mut flipped = short;
+        flipped[0] ^= 1;
+        assert!(EcPoint::from_sec1(&flipped).unwrap().equal(&point.negate()));
+        count += 1;
+    }
+    assert_eq!(count, 25);
+    let g = EcPoint::generator();
+    assert_eq!(g.to_compressed().unwrap().to_vec(), hex("036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"));
+    assert!(EcPoint::generator().multiply(&crypto::p256::Scalar::reduce(&[0])).to_compressed().is_none(), "the identity has no encoding");
+
+    let long = g.to_uncompressed().unwrap();
+    let short = g.to_compressed().unwrap();
+    let p = hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
+    let mut refused: Vec<(Vec<u8>, &str)> = vec![
+        (vec![0], "the identity, 00"),
+        (Vec::new(), "nothing"),
+        (long[..64].to_vec(), "uncompressed, a byte short"),
+        ([&long[..], &[0]].concat(), "uncompressed, a byte more"),
+        (short[..32].to_vec(), "compressed, a byte short"),
+        ([&short[..], &[0]].concat(), "compressed, a byte more"),
+        (long[1..].to_vec(), "x || y with no prefix"),
+    ];
+    for prefix in [0u8, 1, 5, 6, 7, 0xff] {
+        let mut l = long.to_vec();
+        l[0] = prefix;
+        refused.push((l, "uncompressed with a bad prefix"));
+        let mut c = short.to_vec();
+        c[0] = prefix;
+        refused.push((c, "compressed with a bad prefix"));
+    }
+    let mut c = short.to_vec();
+    c[0] = 4;
+    refused.push((c, "33 bytes with 04"));
+    let mut l = long.to_vec();
+    l[0] = 2;
+    refused.push((l, "65 bytes with 02"));
+    let mut off = long.to_vec();
+    off[64] ^= 1;
+    refused.push((off, "uncompressed, off the curve"));
+    let mut one = [0u8; 33];
+    one[0] = 2;
+    one[32] = 1;
+    refused.push((one.to_vec(), "compressed x = 1, which has no point"));
+    one[0] = 3;
+    refused.push((one.to_vec(), "compressed x = 1, odd"));
+    refused.push(([&[2u8][..], &p[..]].concat(), "compressed x = p"));
+    refused.push(([&[4u8][..], &p[..], &long[33..]].concat(), "uncompressed x = p"));
+    refused.push(([&[4u8][..], &long[1..33], &p[..]].concat(), "uncompressed y = p"));
+    for (bytes, what) in &refused {
+        assert!(EcPoint::from_sec1(bytes).is_none(), "{what}");
+    }
+    let secret = [7u8; 32];
+    let mut bad = long;
+    bad[0] = 2;
+    assert_eq!(ecdh_uncompressed(&secret, &bad), None, "ecdh_uncompressed: only 04");
+    assert!(ecdh_uncompressed(&secret, &long).is_some());
+}
+
+/// `p256::keypair`: draws until 1 to n - 1, the public key the ladder's
+/// (and BearSSL's) secret * G; two pairs agree by ECDH; a source that
+/// never gives a key is given up on after 32 draws.
+#[test]
+fn p256_keypair() {
+    use crypto::p256::{ecdh, keypair, EcPoint};
+    let n = array::<32>(&hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")).unwrap();
+    let good = array::<32>(&hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")).unwrap();
+    let mut draws = vec![[0u8; 32], n, [0xff; 32], good].into_iter();
+    let mut calls = 0;
+    let (key, public) = keypair(&mut || {
+        calls += 1;
+        draws.next().unwrap()
+    })
+    .unwrap();
+    assert_eq!(calls, 4, "0, n and 2^256 - 1 refused, the fourth taken");
+    assert_eq!(key.as_bytes(), &good);
+    let g = EcPoint::generator().to_bytes().unwrap();
+    assert_eq!(Ours::p256_mul(&g, &good), Ok(public), "ours: secret * G");
+    #[cfg(feature = "audited")]
+    assert_eq!(crypto::Audited::p256_mul(&g, &good), Ok(public), "BearSSL: secret * G");
+    // RFC 6979 A.2.5's key: its public key as the RFC gives it.
+    assert_eq!(
+        public.to_vec(),
+        hex("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")
+    );
+    let mut seed = 1u8;
+    let mut random = || {
+        seed = seed.wrapping_mul(37).wrapping_add(11);
+        core::array::from_fn(|i| seed.wrapping_add((i as u8).wrapping_mul(13)))
+    };
+    let (a, a_public) = keypair(&mut random).unwrap();
+    let (b, b_public) = keypair(&mut random).unwrap();
+    assert_eq!(ecdh(a.as_bytes(), &b_public), ecdh(b.as_bytes(), &a_public));
+    assert!(ecdh(a.as_bytes(), &b_public).is_some());
+    assert!(format!("{a:?}") == "SecretKey(..)", "Debug shows no key");
+    let mut tries = 0;
+    assert!(keypair(&mut || {
+        tries += 1;
+        [0; 32]
+    })
+    .is_none());
+    assert_eq!(tries, 32);
+}

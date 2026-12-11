@@ -17,6 +17,7 @@ aarch64-unknown-none-softfloat 1 ecdsa Nonces::next
 aarch64-unknown-none-softfloat 1 ecdsa sign_with
 aarch64-unknown-none-softfloat 1 ed25519 Point::multiply
 aarch64-unknown-none-softfloat 0 p256 EcPoint::add
+aarch64-unknown-none-softfloat 7 p256 EcPoint::from_sec1
 aarch64-unknown-none-softfloat 0 p256 EcPoint::from_x
 aarch64-unknown-none-softfloat 1 p256 EcPoint::multiply
 aarch64-unknown-none-softfloat 0 p256 Fp::from_bytes_masked
@@ -27,7 +28,9 @@ aarch64-unknown-none-softfloat 1 p256 Scalar::invert
 aarch64-unknown-none-softfloat 0 p256 Scalar::is_zero
 aarch64-unknown-none-softfloat 0 p256 Scalar::mul
 aarch64-unknown-none-softfloat 2 p256 ecdh
+aarch64-unknown-none-softfloat 3 p256 keypair
 aarch64-unknown-none-softfloat 0 p256 map_to_curve
+aarch64-unknown-none-softfloat 0 p256 public_of
 aarch64-unknown-none-softfloat 1 p256 shared_x
 aarch64-unknown-none-softfloat 2 scalar25519::reduce
 aarch64-unknown-none-softfloat 1 x25519::x25519
@@ -47,6 +50,7 @@ x86_64-unknown-none 1 ecdsa Nonces::next
 x86_64-unknown-none 1 ecdsa sign_with
 x86_64-unknown-none 1 ed25519 Point::multiply
 x86_64-unknown-none 0 p256 EcPoint::add
+x86_64-unknown-none 7 p256 EcPoint::from_sec1
 x86_64-unknown-none 0 p256 EcPoint::from_x
 x86_64-unknown-none 1 p256 EcPoint::multiply
 x86_64-unknown-none 0 p256 Fp::from_bytes_masked
@@ -57,7 +61,9 @@ x86_64-unknown-none 1 p256 Scalar::invert
 x86_64-unknown-none 0 p256 Scalar::is_zero
 x86_64-unknown-none 0 p256 Scalar::mul
 x86_64-unknown-none 2 p256 ecdh
+x86_64-unknown-none 3 p256 keypair
 x86_64-unknown-none 0 p256 map_to_curve
+x86_64-unknown-none 0 p256 public_of
 x86_64-unknown-none 1 p256 shared_x
 x86_64-unknown-none 2 scalar25519::reduce
 x86_64-unknown-none 1 x25519::x25519

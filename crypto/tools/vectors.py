@@ -19,7 +19,7 @@ rsa_signature_2048_sha256_test and rsa_pss_2048_sha256_mgf1_32_test).
 
 `vectors.py --signing` makes only host-ecdsa-sign.txt (it needs no files).
 
-`vectors.py --ecdh DIR` makes only the ECDH files, from NIST's
+`vectors.py --ecdh DIR` makes only the ECDH files (and the SEC 1 one), from NIST's
 KAS_ECC_CDH_PrimitiveTest.txt and Wycheproof's
 ecdh_secp256r1_ecpoint_test.json in DIR.
 
@@ -354,6 +354,14 @@ def ecdh(directory):
             elif t["result"] == "invalid":
                 lines.append(f"{private.hex()} none - invalid")
     write("wycheproof-ecdh-p256.txt", lines)
+    # Every case with its public key as Wycheproof gives it, SEC 1's
+    # encoding (p256-points-1): uncompressed, compressed, or broken.
+    lines = []
+    for group in data["testGroups"]:
+        for t in group["tests"]:
+            private = int(t["private"], 16).to_bytes(33, "big")[-32:]
+            lines.append(f"{private.hex()} {t['public'] or '-'} {t['shared'] or '-'} {t['result']}")
+    write("wycheproof-ecdh-p256-sec1.txt", lines)
 
 
 def main():
