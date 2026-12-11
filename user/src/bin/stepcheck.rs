@@ -69,6 +69,14 @@ const STEP_FLAG: u64 = 1 << 21;
 const WATCH_SLOT: u64 = 1;
 #[cfg(not(target_arch = "x86_64"))]
 const WATCH_SLOT: u64 = hw::WATCH_SLOTS;
+/// The slot a watchpoint's stop names (bits 8-15 of HARDWARE): x86's
+/// own number, the one HW_SET took (its four slots are shared by both
+/// kinds); AArch64's watchpoint by its number among the watchpoints, 0
+/// for the first (debug::hardware).
+#[cfg(target_arch = "x86_64")]
+const WATCH_REPORTED: u64 = WATCH_SLOT;
+#[cfg(not(target_arch = "x86_64"))]
+const WATCH_REPORTED: u64 = 0;
 
 /// Where stepee's table says things are (stepee.rs).
 const CODE: usize = 0;
@@ -214,7 +222,7 @@ fn main() -> i64 {
     match d.go() {
         Some((thread, stop)) => {
             d.check(SAME_ID, thread == d.thread, "the watchpoint stopped another thread id");
-            d.check(WATCH, stop.reason & 0xff == reason::HARDWARE && stop.reason >> 8 == 0, "the watchpoint's stop was not HARDWARE, slot 0 of its kind");
+            d.check(WATCH, stop.reason & 0xff == reason::HARDWARE && stop.reason >> 8 == WATCH_REPORTED, "the watchpoint's stop was not HARDWARE, at the slot it was set in");
             d.check(WATCH, stop.address == at(WATCHED), "the watchpoint's stop did not give the word's address");
             // After the store on x86-64, before it on AArch64.
             let pc = d.registers().map_or(0, |c| c.pc);
