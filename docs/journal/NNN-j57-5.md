@@ -102,6 +102,11 @@ None found in this step. While writing it I found one risk and avoided it: calli
 - Changes the C programs' boot test (`C_PROGRAMS`, `C_KEYS`, `EXPECT_C`): one new program on the disk, typed after `clib smash`.
 - PROCESS_EXEC now takes three arguments (`prepared, blocked, kept`); nothing else calls it yet.
 - Every libc exec now goes through init's EXEC path. `posix_spawn`, `system` and `popen` are unchanged apart from a `false` argument.
+- **With Track A's `sched-23` (robust mutexes, TheKernel 1bb2fe4, on sched-7):** POSIX releases a thread's robust mutexes at an exec as at its end. Whichever of j57-5 and sched-23 merges second adds two calls to `crate::futex::release_robust()` in kernel64/src/process.rs, each while the old program's address space is still there:
+  1. In `exec`, step 3, as the first line after the `threads::join` loop and **before `old.close_all_handles();`**: the exec'ing thread's own list.
+  2. In `stop_if_killed`, the exec-stopping branch (`let leaving = current().filter(|process| process.exec_stopping ...)`): **first inside the `.map(|process| { ... })` closure, before `process.threads.lock().retain(...)`**. That covers each of the old program's other threads as it leaves; the exec joins them before step 3, so all are released before the swap.
+
+  Both run on the dying thread itself, in the old address space, which is torn down only when the record's last thread is reaped (`thread_reaped`, j57-4), so the list's memory is there. `release_robust` runs once per thread (it takes the list), so a thread that also passes `end_current` later is not released twice.
 
 ## Testing note
 
