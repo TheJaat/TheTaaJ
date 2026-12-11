@@ -1503,8 +1503,155 @@ static void attributes(void)
     check(unlink("clibattr") == 0, "the file with attributes is gone again");
 }
 
+/* ---- job control (K45): stopped and continued children ---- */
+
+/* The child's side: says 'r', then, for "wait", waits for signals until
+ * one ends it. For "blocked": SIGTSTP blocked first; after a byte on
+ * standard input, 'b' if a SIGTSTP is pending by then (else 'n'), then
+ * unblocks it - which must stop it here - and says 'u' once continued. */
+static int job_child(const char *what)
+{
+    if (strcmp(what, "blocked") == 0) {
+        sigset_t tstp;
+        sigemptyset(&tstp);
+        sigaddset(&tstp, SIGTSTP);
+        sigprocmask(SIG_BLOCK, &tstp, NULL);
+        write(1, "r", 1);
+        char go;
+        while (read(0, &go, 1) != 1) {
+        }
+        sigset_t pending;
+        int waited = 0;
+        do {
+            sigpending(&pending);
+            if (!sigismember(&pending, SIGTSTP))
+                usleep(10000);
+        } while (!sigismember(&pending, SIGTSTP) && ++waited < 500);
+        write(1, sigismember(&pending, SIGTSTP) ? "b" : "n", 1);
+        sigprocmask(SIG_UNBLOCK, &tstp, NULL);
+        write(1, "u", 1);
+    } else {
+        write(1, "r", 1);
+    }
+    for (;;)
+        pause();
+}
+
+/* Starts this program as `clib job-child WHAT`, its standard output
+ * into a pipe (*output) and, if `input`, its standard input from one
+ * (*input); waits for its 'r'. -1 if it could not be started. */
+static pid_t start_job_child(const char *what, int *output, int *input)
+{
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (named <= 0)
+        return -1;
+    self[named] = '\0';
+    int out[2], in[2] = {-1, -1};
+    if (pipe(out) != 0 || (input && pipe(in) != 0))
+        return -1;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    if (input)
+        posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+    char *argv[] = {self, "job-child", (char *)what, NULL};
+    pid_t child = -1;
+    int error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(out[1]);
+    if (input) {
+        close(in[0]);
+        *input = in[1];
+    }
+    char ready = 0;
+    if (error != 0 || read(out[0], &ready, 1) != 1 || ready != 'r') {
+        close(out[0]);
+        return -1;
+    }
+    *output = out[0];
+    return child;
+}
+
+static void job_control(void)
+{
+    alarm(60); /* a stop that is never reported must not hang the test */
+    int output, status = 0;
+    pid_t child = start_job_child("wait", &output, NULL);
+    check(child > 0, "job control: a child started");
+    if (child > 0) {
+        check(kill(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) &&
+                  WSTOPSIG(status) == SIGSTOP && !WIFEXITED(status) && !WIFSIGNALED(status) && !WIFCONTINUED(status),
+              "kill SIGSTOP, then waitpid WUNTRACED: WIFSTOPPED, WSTOPSIG SIGSTOP");
+        check(waitpid(child, &status, WNOHANG) == 0, "a stopped child is still a child: waitpid WNOHANG gives 0");
+        check(kill(child, SIGCONT) == 0 && waitpid(child, &status, WCONTINUED) == child && WIFCONTINUED(status) &&
+                  !WIFSTOPPED(status) && !WIFEXITED(status),
+              "kill SIGCONT, then waitpid WCONTINUED: WIFCONTINUED");
+        check(kill(child, SIGTSTP) == 0 && waitpid(child, &status, WUNTRACED | WCONTINUED) == child && WIFSTOPPED(status) &&
+                  WSTOPSIG(status) == SIGTSTP,
+              "a SIGTSTP not caught stops it: WSTOPSIG SIGTSTP");
+        /* MaK-WSL's rule (k45-kernel-1), not POSIX's: a signal that ends a
+         * program ends a stopped one at once, without a SIGCONT. */
+        check(kill(child, SIGTERM) == 0 && waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
+                  WTERMSIG(status) == SIGTERM,
+              "SIGTERM ends a stopped child at once: a plain waitpid gets its end");
+        check(waitpid(child, &status, 0) == -1 && errno == ECHILD, "and it is no child any more");
+        close(output);
+    }
+
+    child = start_job_child("wait", &output, NULL);
+    if (child > 0) {
+        siginfo_t info;
+        check(kill(child, SIGSTOP) == 0 && waitid(P_PID, child, &info, WSTOPPED) == 0 && info.si_pid == child &&
+                  info.si_code == CLD_STOPPED && info.si_status == SIGSTOP,
+              "waitid WSTOPPED: CLD_STOPPED, si_status SIGSTOP");
+        check(kill(child, SIGCONT) == 0 && waitid(P_PID, child, &info, WCONTINUED | WEXITED) == 0 && info.si_pid == child &&
+                  info.si_code == CLD_CONTINUED && info.si_status == SIGCONT,
+              "waitid WCONTINUED: CLD_CONTINUED, si_status SIGCONT");
+        check(kill(child, SIGKILL) == 0 && waitid(P_PID, child, &info, WEXITED) == 0 && info.si_pid == child &&
+                  info.si_code == CLD_KILLED,
+              "waitid WEXITED after: CLD_KILLED");
+        close(output);
+    } else {
+        check(0, "job control: a second child started");
+    }
+
+    int input;
+    child = start_job_child("blocked", &output, &input);
+    check(child > 0, "job control: a child with SIGTSTP blocked started");
+    if (child > 0) {
+        char said = 0;
+        check(kill(child, SIGTSTP) == 0 && write(input, "g", 1) == 1 && read(output, &said, 1) == 1 && said == 'b',
+              "a SIGTSTP to a child that blocks it waits, pending, and it runs on");
+        check(waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) && WSTOPSIG(status) == SIGTSTP,
+              "unblocked, the pending SIGTSTP stops it (libc's delivery of a blocked default stop)");
+        said = 0;
+        check(kill(child, SIGCONT) == 0 && read(output, &said, 1) == 1 && said == 'u', "and SIGCONT lets it go on");
+        kill(child, SIGKILL);
+        waitpid(child, &status, 0);
+        close(output);
+        close(input);
+    }
+
+    struct sigaction action = {0}, old;
+    action.sa_handler = SIG_IGN;
+    errno = 0;
+    check(sigaction(SIGSTOP, &action, NULL) == -1 && errno == EINVAL, "sigaction(SIGSTOP) gives EINVAL, as SIGKILL");
+    check(sigaction(SIGTSTP, &action, &old) == 0 && sigaction(SIGTSTP, &old, NULL) == 0, "sigaction(SIGTSTP) is allowed");
+    sigset_t all, now;
+    sigfillset(&all);
+    sigprocmask(SIG_BLOCK, &all, &old.sa_mask);
+    sigprocmask(SIG_BLOCK, NULL, &now);
+    check(!sigismember(&now, SIGSTOP) && !sigismember(&now, SIGKILL) && sigismember(&now, SIGTSTP),
+          "sigprocmask blocks all but SIGKILL and SIGSTOP");
+    sigprocmask(SIG_SETMASK, &old.sa_mask, NULL);
+    alarm(0);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 2 && strcmp(argv[1], "job-child") == 0)
+        return job_child(argv[2]);
     if (argc > 1 && strcmp(argv[1], "smash") == 0) {
         smash(48);
         printf("clib: wrote past an array on the stack, and nobody saw\n");
@@ -1531,6 +1678,7 @@ int main(int argc, char **argv)
     words();
     zones();
     for_rust_std();
+    job_control();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

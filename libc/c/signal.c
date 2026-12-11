@@ -49,12 +49,19 @@ static sigset_t bit(int signal)
 }
 
 /* What a signal does when nothing was said: most end the program;
- * these few are ignored (or, for SIGSTOP and its kin, would stop it,
- * which a program here cannot be). The kernel has the same list. */
+ * these few are ignored, and SIGSTOP and its kin stop it (K45, job
+ * control) until a SIGCONT. The kernel has the same lists
+ * (abi::signal::IGNORED_BY_DEFAULT and STOPPED_BY_DEFAULT). SIGCONT
+ * continues a stopped program whatever is said of it - the kernel's
+ * doing - and is otherwise ignored. */
 static int ignored_by_default(int signal)
 {
-    return signal == SIGCHLD || signal == SIGURG || signal == SIGWINCH || signal == SIGCONT
-        || signal == SIGSTOP || signal == SIGTSTP || signal == SIGTTIN || signal == SIGTTOU;
+    return signal == SIGCHLD || signal == SIGURG || signal == SIGWINCH || signal == SIGCONT;
+}
+
+static int stopped_by_default(int signal)
+{
+    return signal == SIGSTOP || signal == SIGTSTP || signal == SIGTTIN || signal == SIGTTOU;
 }
 
 /* Signals that mean a fault: the instruction that raised one will raise
@@ -171,6 +178,16 @@ static void deliver(int signal, void *context)
     if (action.sa_handler == SIG_DFL) {
         if (ignored_by_default(signal))
             return;
+        /* A stop signal that waited while blocked: the kernel stops the
+         * program for one it does not hand here, and it hands this one
+         * no more (it is not blocked now, and its action is the
+         * default: tell_kernel has said so) - so it is sent again, to
+         * be the kernel's. Back here after a SIGCONT. (Without this,
+         * a SIGTSTP blocked across a critical section would be lost.) */
+        if (stopped_by_default(signal)) {
+            __taaj_signal_self(signal);
+            return;
+        }
         die(signal);
     }
     if (action.sa_flags & SA_RESETHAND)

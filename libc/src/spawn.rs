@@ -1323,11 +1323,73 @@ fn status_of(code: i64) -> c_int {
     }
 }
 
+/// What became of a child (K45): it ended with an exit code, a signal
+/// stopped it, or SIGCONT continued it.
+#[derive(Clone, Copy)]
+enum Change {
+    Ended(i64),
+    Stopped(c_int),
+    Continued,
+}
+
+impl Change {
+    /// waitpid's status word, in Linux's layout (sys/wait.h's macros):
+    /// an end as `status_of` says; stopped `(signal << 8) | 0x7f`;
+    /// continued 0xffff.
+    fn status(self) -> c_int {
+        match self {
+            Change::Ended(code) => status_of(code),
+            Change::Stopped(signal) => (signal << 8) | 0x7f,
+            Change::Continued => 0xffff,
+        }
+    }
+}
+
+/// The kernel's options (abi::wait_events) for waitpid's WUNTRACED (or
+/// waitid's WSTOPPED, the same bit) and WCONTINUED.
+fn news_asked(options: c_int) -> u64 {
+    let mut news = 0;
+    if options & WSTOPPED != 0 {
+        news |= abi::wait_events::STOPPED;
+    }
+    if options & WCONTINUED != 0 {
+        news |= abi::wait_events::CONTINUED;
+    }
+    news
+}
+
+/// Waits for a change in one of `handles`: an end, or the news `news`
+/// asks for (abi::wait_events). With `no_hang`, None at once if none
+/// has ended - and then only ends are told, news or not: the kernel has
+/// no way yet to ask for news without waiting for it. Err if the kernel
+/// refuses (no such process).
+fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(usize, Change)>, ()> {
+    if no_hang {
+        if matches!(taaj::object_wait_until(handles, 0), Ok(None)) {
+            return Ok(None);
+        }
+        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ());
+    }
+    if news == 0 {
+        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ());
+    }
+    let (index, event) = taaj::wait_events(handles, news).map_err(|_| ())?;
+    let change = match event {
+        abi::wait_events::Event::Ended(code) => Change::Ended(code),
+        abi::wait_events::Event::Stopped(signal) => Change::Stopped(signal as c_int),
+        abi::wait_events::Event::Continued => Change::Continued,
+    };
+    Ok(Some((index, change)))
+}
+
 /// `waitpid(process, status, options)`: waits for the child `process`
 /// to end (or any, for -1, 0 or any other number below 1 - there are no
 /// process groups), says how in `*status`, and returns its number. With
-/// WNOHANG (1), 0 if none has ended yet. -1 with ECHILD if there is no
-/// such child.
+/// WUNTRACED (2), a child stopped by a signal is reported too, and with
+/// WCONTINUED (8) one continued (K45); either stays a child, to be
+/// waited for again. With WNOHANG (1), 0 if none has ended yet - and
+/// only ends are reported (`wait_change`). -1 with ECHILD if there is
+/// no such child.
 ///
 /// # Safety
 /// `status` must be null or valid for writing.
@@ -1339,18 +1401,19 @@ pub unsafe extern "C" fn waitpid(process: c_int, status: *mut c_int, options: c_
         return crate::descriptors::fail(ECHILD);
     }
     let handles: Vec<Handle> = waiting.iter().map(|&(_, handle)| handle).collect();
-    if options & 1 != 0 && matches!(taaj::object_wait_until(&handles, 0), Ok(None)) {
-        return 0;
-    }
-    let Ok((index, code)) = taaj::wait_any(&handles) else {
-        return crate::descriptors::fail(ECHILD);
+    let (index, change) = match wait_change(&handles, news_asked(options), options & WNOHANG != 0) {
+        Ok(Some(found)) => found,
+        Ok(None) => return 0,
+        Err(()) => return crate::descriptors::fail(ECHILD),
     };
     let (id, handle) = waiting[index];
-    children(|list| list.retain(|&(other, _)| other != id));
-    let _ = taaj::close(handle);
+    if let Change::Ended(_) = change {
+        children(|list| list.retain(|&(other, _)| other != id));
+        let _ = taaj::close(handle);
+    }
     if !status.is_null() {
         // SAFETY: the caller's promise.
-        unsafe { status.write(status_of(code)) };
+        unsafe { status.write(change.status()) };
     }
     id
 }
@@ -1370,52 +1433,84 @@ pub struct SigInfo {
 const P_ALL: c_int = 0;
 const P_PID: c_int = 1;
 const WNOHANG: c_int = 1;
+/// waitpid's WUNTRACED, the same bit.
+const WSTOPPED: c_int = 2;
 const WEXITED: c_int = 4;
+const WCONTINUED: c_int = 8;
 const WNOWAIT: c_int = 0x0100_0000;
 const CLD_EXITED: c_int = 1;
 const CLD_KILLED: c_int = 2;
+const CLD_STOPPED: c_int = 5;
+const CLD_CONTINUED: c_int = 6;
 
 /// `waitid(type, id, info, options)`: waitpid, saying more. `type` is
-/// P_ALL (any child) or P_PID (child `id`); `options` must ask for
-/// WEXITED - the only way a child changes here - and may add WNOHANG
-/// (if none has ended: 0, with `info->si_pid` 0) and WNOWAIT (report the
-/// child, but leave it to be waited for again). `*info` says who
-/// (si_pid), how (si_code: CLD_EXITED, or CLD_KILLED by a signal) and
-/// with what (si_status: the exit code, or the signal). 0, or -1 with
-/// ECHILD (no such child) or EINVAL.
+/// P_ALL (any child) or P_PID (child `id`); `options` asks for at least
+/// one of WEXITED, WSTOPPED and WCONTINUED (K45), and may add WNOHANG
+/// (if none has ended: 0, with `info->si_pid` 0; only ends, as
+/// waitpid's) and WNOWAIT (report an end, but leave the child to be
+/// waited for again - a stop or a continue is told once, by the
+/// kernel). `*info` says who (si_pid), how (si_code: CLD_EXITED,
+/// CLD_KILLED by a signal, CLD_STOPPED, CLD_CONTINUED) and with what
+/// (si_status: the exit code, or the signal; SIGCONT for a continue).
+/// Without WEXITED an ended child is passed over, left to be waited for;
+/// if every child asked about has ended, ECHILD. 0, or -1 with ECHILD
+/// (no such child) or EINVAL.
 ///
 /// # Safety
 /// `info` must be valid for writing.
 #[no_mangle]
 pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, options: c_int) -> c_int {
-    if (kind != P_ALL && kind != P_PID) || options & WEXITED == 0 || info.is_null() {
+    if (kind != P_ALL && kind != P_PID) || options & (WEXITED | WSTOPPED | WCONTINUED) == 0 || info.is_null() {
         return crate::descriptors::fail(EINVAL);
     }
-    let waiting: Vec<(c_int, Handle)> =
+    let mut waiting: Vec<(c_int, Handle)> =
         children(|list| list.iter().copied().filter(|&(child, _)| kind == P_ALL || child as u32 == id).collect());
     if waiting.is_empty() {
         return crate::descriptors::fail(ECHILD);
     }
-    let handles: Vec<Handle> = waiting.iter().map(|&(_, handle)| handle).collect();
     // SAFETY: the caller's promise.
     let info = unsafe { &mut *info };
     *info = SigInfo { si_signo: 0, si_errno: 0, si_code: 0, si_pid: 0, si_addr: core::ptr::null_mut(), si_uid: 0, si_status: 0 };
-    if options & WNOHANG != 0 && matches!(taaj::object_wait_until(&handles, 0), Ok(None)) {
-        return 0;
+    let ends = options & WEXITED != 0;
+    let no_hang = options & WNOHANG != 0;
+    if no_hang && !ends {
+        return 0; // only news asked for, which cannot be had without waiting
     }
-    let Ok((index, code)) = taaj::wait_any(&handles) else {
-        return crate::descriptors::fail(ECHILD);
+    let (child, handle, change) = loop {
+        let handles: Vec<Handle> = waiting.iter().map(|&(_, handle)| handle).collect();
+        let (index, change) = match wait_change(&handles, news_asked(options), no_hang) {
+            Ok(Some(found)) => found,
+            Ok(None) => return 0,
+            Err(()) => return crate::descriptors::fail(ECHILD),
+        };
+        let (child, handle) = waiting[index];
+        if let (Change::Ended(_), false) = (change, ends) {
+            // An end not asked about: the child stays, but is not waited on here.
+            waiting.remove(index);
+            if waiting.is_empty() {
+                return crate::descriptors::fail(ECHILD);
+            }
+            continue;
+        }
+        break (child, handle, change);
     };
-    let (child, handle) = waiting[index];
-    if options & WNOWAIT == 0 {
-        children(|list| list.retain(|&(other, _)| other != child));
-        let _ = taaj::close(handle);
+    if let Change::Ended(_) = change {
+        if options & WNOWAIT == 0 {
+            children(|list| list.retain(|&(other, _)| other != child));
+            let _ = taaj::close(handle);
+        }
     }
-    let status = status_of(code);
-    let signal = status & 0x7f;
     info.si_signo = abi::signal::SIGCHLD as c_int;
     info.si_pid = child;
-    (info.si_code, info.si_status) = if signal != 0 { (CLD_KILLED, signal) } else { (CLD_EXITED, (status >> 8) & 0xff) };
+    (info.si_code, info.si_status) = match change {
+        Change::Stopped(signal) => (CLD_STOPPED, signal),
+        Change::Continued => (CLD_CONTINUED, abi::signal::SIGCONT as c_int),
+        Change::Ended(code) => {
+            let status = status_of(code);
+            let signal = status & 0x7f;
+            if signal != 0 { (CLD_KILLED, signal) } else { (CLD_EXITED, (status >> 8) & 0xff) }
+        }
+    };
     0
 }
 
@@ -1446,6 +1541,16 @@ pub extern "C" fn __taaj_signal_child(id: c_int, signal: c_int) -> c_int {
 pub unsafe extern "C" fn wait(status: *mut c_int) -> c_int {
     // SAFETY: the caller's promise.
     unsafe { waitpid(-1, status, 0) }
+}
+
+/// `wait3(status, options, usage)`: wait4 for any child.
+///
+/// # Safety
+/// As wait4.
+#[no_mangle]
+pub unsafe extern "C" fn wait3(status: *mut c_int, options: c_int, usage: *mut u8) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { wait4(-1, status, options, usage) }
 }
 
 /// `wait4(process, status, options, usage)`: waitpid that also says how

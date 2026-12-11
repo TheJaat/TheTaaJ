@@ -109,7 +109,7 @@ A program that only reads standard input and writes standard output needs neithe
 | `errno.h` | `errno`, and the numbers Linux uses for the errors that can happen here |
 | `unistd.h` | `read` `write` `close` `lseek` `unlink` `isatty` `_exit`; `dup` `dup2` `fsync`; `getcwd` `chdir` `rmdir` `access` `truncate` `ftruncate` `readlink`; `getpid` `sysconf` `getpagesize` `usleep`; `getopt`; `pipe` `pipe2`; `fork` (which fails with `ENOSYS`); `execv` `execve` `execvp` `execvpe` (J57: the pid kept); `environ` (empty) |
 | `strings.h`, `libgen.h`, `fnmatch.h`, `glob.h` | `strcasecmp` `strncasecmp`; `basename` `dirname`; `fnmatch`; `glob` `globfree` |
-| `spawn.h`, `sys/wait.h` | `posix_spawn` `posix_spawnp`, with file actions (`adddup2` `addopen` `addclose`); `waitpid` `wait` `wait4` (see "Starting another program") |
+| `spawn.h`, `sys/wait.h` | `posix_spawn` `posix_spawnp`, with file actions (`adddup2` `addopen` `addclose`); `waitpid` `wait` `wait3` `wait4` `waitid`, with `WUNTRACED` and `WCONTINUED` (see "Starting another program") |
 | `fcntl.h` | `open` `fcntl`, and `O_RDONLY` `O_WRONLY` `O_RDWR` `O_CREAT` `O_EXCL` `O_TRUNC` `O_APPEND` and the rest of the `O_` flags |
 | `sys/stat.h` | `stat` `fstat` `lstat` `mkdir` `chmod` `umask`: a file's kind, size, a number for it and its change stamp (`st_mtime`, below); no owners or permissions are kept. `utimensat` `futimens`, and `utime` (`utime.h`) and `utimes` (`sys/time.h`), mark a file changed |
 | `dirent.h` | `opendir` `readdir` `rewinddir` `closedir` |
@@ -144,7 +144,7 @@ if (error == 0) {
 - `posix_spawnp` finds a bare name (`chello`) in the root, as the shell does; `posix_spawn` takes the name as a path from the current directory.
 - The new program gets its arguments (`argv[0]` included), its file, this program's current directory, standard output and standard error, and the same services as this one - no more. It gets no standard input.
 - File actions (redirections) cannot be added yet: `posix_spawn_file_actions_addopen` and its kin return `ENOSYS`.
-- `waitpid` gives the exit code (`WEXITSTATUS`), or a signal (`WTERMSIG`): `SIGSEGV` for a program the kernel killed for breaking a rule, `SIGKILL` for one stopped by Ctrl+C or `kill`.
+- `waitpid` gives the exit code (`WEXITSTATUS`), or a signal (`WTERMSIG`): `SIGSEGV` for a program the kernel killed for breaking a rule, `SIGKILL` for one stopped by Ctrl+C or `kill`. With `WUNTRACED`, a child stopped by `SIGSTOP` or an uncaught `SIGTSTP` is reported too (`WIFSTOPPED`, `WSTOPSIG`), and with `WCONTINUED` one continued by `SIGCONT` (`WIFCONTINUED`). With `WNOHANG` only ends are reported, for now.
 
 This is how `clang x.c -o x` works on TheTaaJ: clang starts `/ld.lld`.
 
