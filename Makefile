@@ -1290,6 +1290,44 @@ endif
 	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/power-test.sh x86 $(ISO64_IMG) $(POWER64_LOG).disk $(POWER64_LOG)
 	@echo "power64-test passed"
 
+# Reliability over time (K213, K214, K215): not in test64 - minutes to
+# hours each. soak64: one boot kept busy for SOAK_MINUTES, sampled for
+# stalls, restarts, wrong data and leaks (tools/soak.py). faults64:
+# FAULTS_RUNS boots, each given a random fault at a random moment - a
+# service killed, a disk driver crashed, the power cut mid-write, memory
+# starved - and checked for recovery (tools/faults.py). linux-faults:
+# the same faults done to a Linux guest on this PC (tools/linux-faults.py;
+# LINUX_KERNEL, a bzImage, and BUSYBOX, a static busybox, must be given).
+# SOAK_LOCK: a lock each boot holds (the boot tests' /tmp/taaj-test64.lock
+# when they may run beside).
+.PHONY: soak64 faults64 linux-faults
+SOAK64_LOG    = $(BUILD_DIR)/soak64.log
+FAULTS64_LOG  = $(BUILD_DIR)/faults64.log
+LINUX_FAULTS_LOG = $(BUILD_DIR)/linux-faults.log
+SOAK_MINUTES ?= 10
+SOAK_SEED    ?= 1
+FAULTS_RUNS  ?= 20
+SOAK_LOCK    ?=
+# 64 MiB (a sparse file, deleted after a run that held): the 12 MiB test
+# disk has about 1 MiB free, which logd's system log alone fills in a
+# quarter of an hour of load.
+SOAK_DISK_BLOCKS ?= 16384
+soak64: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SOAK64_LOG).disk,$(SOAK_DISK_BLOCKS))
+	@python3 tools/soak.py $(ISO64_IMG) $(SOAK64_LOG).disk $(SOAK64_LOG) --minutes $(SOAK_MINUTES) --seed $(SOAK_SEED) \
+	    --tfstool $(TFSTOOL_RS) $(if $(SOAK_LOCK),--lock $(SOAK_LOCK))
+
+faults64: iso64 cprogs64 libc64 tfstool-rs
+	$(call make-test-disk,$(FAULTS64_LOG).disk,$(SOAK_DISK_BLOCKS))
+	@clang $(TAAJ_CFLAGS) -c $(BIGMEM_C) -o $(C_BIN)/bigmem.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/bigmem.o $(LIBC_A) -o $(C_BIN)/bigmem
+	@$(TFSTOOL_RS) put $(FAULTS64_LOG).disk bigmem $(C_BIN)/bigmem > /dev/null
+	@python3 tools/faults.py $(ISO64_IMG) $(FAULTS64_LOG).disk $(FAULTS64_LOG) --runs $(FAULTS_RUNS) --seed $(SOAK_SEED) \
+	    --tfstool $(TFSTOOL_RS) $(if $(SOAK_LOCK),--lock $(SOAK_LOCK))
+
+linux-faults:
+	@python3 tools/linux-faults.py $(LINUX_KERNEL) $(BUSYBOX) $(LINUX_FAULTS_LOG) --runs $(FAULTS_RUNS) --seed $(SOAK_SEED) \
+	    $(if $(SOAK_LOCK),--lock $(SOAK_LOCK))
+
 # Paged memory, pages given back, swap (K88, K89, E5): a 192 MiB machine
 # whose disk has room for /var/swap (scripts/swap-test.sh), on both CPUs.
 SWAP64_LOG = $(BUILD_DIR)/swap64.log
