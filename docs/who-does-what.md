@@ -191,6 +191,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL/boot (Track D) for sched: K?-long-unmap's rest - `mprotect`/`MADV_DONTNEED` walk in chunks with the part walked marked (a fault there runs again; another change or the unmap waits); host-tested; boot tests listed (entry NNN) | `long-unmap-2` |
 | MaK-WSL/boot, 2026-12-10: **K259 steps 3-4** - init already starts every service without waiting (step 4 holds); the shell, its keyboard and serial now start before the network (`card`, `card2`, `net`: the heaviest, and not on the shell's way). A host test of `init.conf`'s order promises. Boot tests and `boot-timeline` before/after: for the night | `boot-6` |
 | MaK-WSL/boot, 2026-12-10: **K135's BIOS half** - the BIOS loader moves the kernel 2 MiB steps up when the memory map says its linked place is not all usable (as the UEFI loader does since entry 316); `load_elf64` checks and places before it writes; the window mapped where it went. Host tests in `stage2-test`; its boots for the night | `boot-7` |
+| MaK-WSL/boot (Track D), 2026-12-10: `boot-8` on `boot-5` - K259 step 1's chart: init's `[init] start times` line (one clock read per launch, in `launch`); `tools/boot-timeline.py` `--chart`, `--svg`, `--save`/`--log`, `--self-test` (run by ready-check). init.rs: merge-tree clean with boot-6, boot-7, stop-1, k14-prt-2, names255-2. Boot tests and measurements: for the night | `boot-8` |
 
 ### Now: TheJat-WSL
 
