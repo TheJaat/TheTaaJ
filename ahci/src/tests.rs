@@ -1700,3 +1700,98 @@ fn a_discard_on_a_4kn_disk_trims_only_its_whole_sectors() {
     disk.transfer(false, 0, 8).unwrap();
     assert_eq!(data(&mut disk, 8 * SECTOR), &before[..8 * SECTOR]);
 }
+
+/// ahci-4kn-iommu: a Disk whose DMA memory leaves the Sim's last
+/// `client` bytes out - a client's memory, as the IOMMU maps it for the
+/// HBA (K80): the HBA reaches it, the driver's memory does not hold it.
+/// The Disk, and the client memory's address in the HBA's terms.
+fn start_with_client(sim: &Sim, client: usize) -> (Disk<Sim>, u64) {
+    let (base, size) = {
+        let mut s = sim.0.borrow_mut();
+        let size = s.memory.len();
+        s.memory = Memory::new(size + client);
+        (s.memory.base(), size)
+    };
+    // SAFETY: as `start`: the Vec lives, unresized, as long as the Sim.
+    let dma = unsafe { Dma::new(base, PHYSICAL, size) };
+    (Disk::start(sim.clone(), dma, true).unwrap(), PHYSICAL + size as u64)
+}
+
+fn client_bytes(sim: &Sim, at: u64, length: usize) -> Vec<u8> {
+    sim.0.borrow_mut().at(at, length).to_vec()
+}
+
+fn finish(disk: &mut Disk<Sim>) -> Result<(), Failure> {
+    loop {
+        if let Some((_, result)) = disk.poll() {
+            return result;
+        }
+    }
+}
+
+/// ahci-4kn-iommu (K80 on ahci-4kn-1's PRD lists): `begin_at` moves a
+/// transfer straight between the disk and a client's memory, one PRD
+/// entry at the client's address - on a 512-byte disk, and on a 4Kn
+/// disk when the transfer is on its sectors' edges.
+#[test]
+fn begin_at_moves_data_at_a_clients_memory() {
+    for kn in [false, true] {
+        let sim = if kn { kn_machine(1) } else { machine(Some(0)) };
+        let (mut disk, client) = start_with_client(&sim, 16 * SECTOR);
+        let pattern: Vec<u8> = (0..16 * SECTOR).map(|i| (i * 7 + 3) as u8).collect();
+        sim.0.borrow_mut().at(client, pattern.len()).copy_from_slice(&pattern);
+        data(&mut disk, 16 * SECTOR).fill(0xEE);
+        // Sectors 16-31: on a 4Kn disk's edges (its sectors 2 and 3).
+        assert!(disk.aligned(16, 16));
+        disk.begin_at(0, true, 16, 16, client);
+        finish(&mut disk).unwrap();
+        assert_eq!(sim.0.borrow().disk[16 * SECTOR..32 * SECTOR], pattern[..], "4Kn: {kn}");
+        // Read back into the client's memory, zeroed first.
+        sim.0.borrow_mut().at(client, pattern.len()).fill(0);
+        disk.begin_at(0, false, 16, 16, client);
+        finish(&mut disk).unwrap();
+        assert_eq!(client_bytes(&sim, client, pattern.len()), pattern, "4Kn: {kn}");
+        // The slot's buffer was not used: still as it was.
+        assert!(data(&mut disk, 16 * SECTOR).iter().all(|&b| b == 0xEE), "4Kn: {kn}");
+    }
+}
+
+/// On a 4Kn disk a transfer off its sectors' edges is not for `begin_at`
+/// - it needs the scratch, or a read first: the caller sends it through
+/// the slot (the ahci driver's `start_at` says None). Through the slot
+/// it works, the write's neighbours kept.
+#[test]
+fn off_a_4kn_disks_edges_a_transfer_goes_through_the_slot() {
+    let sim = kn_machine(1);
+    let (mut disk, _) = start_with_client(&sim, 16 * SECTOR);
+    assert!(!disk.aligned(3, 2) && !disk.aligned(8, 3));
+    let before = sim.0.borrow().disk.clone();
+    data(&mut disk, 2 * SECTOR).fill(0x5A);
+    disk.transfer(true, 3, 2).unwrap();
+    let after = sim.0.borrow().disk.clone();
+    assert!(after[3 * SECTOR..5 * SECTOR].iter().all(|&b| b == 0x5A));
+    assert_eq!(after[..3 * SECTOR], before[..3 * SECTOR]);
+    assert_eq!(after[5 * SECTOR..], before[5 * SECTOR..]);
+    disk.transfer(false, 3, 2).unwrap();
+    assert!(data(&mut disk, 2 * SECTOR).iter().all(|&b| b == 0x5A));
+}
+
+#[test]
+#[should_panic(expected = "off the disk's sectors")]
+fn begin_at_refuses_a_transfer_off_a_4kn_disks_edges() {
+    let sim = kn_machine(1);
+    let (mut disk, client) = start_with_client(&sim, 16 * SECTOR);
+    disk.begin_at(0, false, 3, 2, client);
+}
+
+#[test]
+fn one_prd_entry_says_only_even_runs_up_to_4_mib() {
+    assert!(prd_can_say(0x1000, 512), "a sector, page-aligned");
+    assert!(prd_can_say(0x1002, 2), "an even address that is not a page's start");
+    assert!(prd_can_say(0x1000, PRD_MAX), "exactly 4 MiB");
+    assert_eq!(prd(0x1000, PRD_MAX)[3], PRD_MAX - 1, "its count stored less one, in 22 bits");
+    assert!(!prd_can_say(0x1000, PRD_MAX + 2), "over 4 MiB");
+    assert!(!prd_can_say(0x1001, 512), "an odd address");
+    assert!(!prd_can_say(0x1000, 511), "an odd count");
+    assert!(!prd_can_say(0x1000, 0), "nothing");
+}

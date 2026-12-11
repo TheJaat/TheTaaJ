@@ -453,6 +453,21 @@ pub fn command_header(write: bool, prds: u16, table: u64) -> [u32; 8] {
     header
 }
 
+/// The most one PRD entry moves: its byte count is 22 bits, holding the
+/// count less one.
+pub const PRD_MAX: u32 = 1 << 22;
+
+/// Whether one PRD entry can say a run of `bytes` at `address` (K80: a
+/// client's memory, lent to the HBA through the IOMMU): an even address
+/// and an even count (AHCI 1.3, 4.2.3.3 reserves bit 0 of both), from 2
+/// bytes to `PRD_MAX`. A run it cannot say is copied through the slot
+/// instead (`begin_at` is not used for it). Today's block requests are
+/// at most 128 KiB, page-aligned: neither edge comes up, so this guards
+/// against a later change rather than splitting the run.
+pub const fn prd_can_say(address: u64, bytes: u32) -> bool {
+    address % 2 == 0 && bytes % 2 == 0 && bytes >= 2 && bytes <= PRD_MAX
+}
+
 /// A PRD entry: `bytes` (even, at most 4 MiB) at `physical`. Its own
 /// interrupt bit stays off: the command's end interrupts anyway.
 pub fn prd(physical: u64, bytes: u32) -> [u32; 4] {
@@ -944,6 +959,9 @@ pub struct Disk<H: Hba> {
     /// Each slot's command, to send again after another one's NCQ error
     /// (ahci-ncq-log-1): (write, sector, count), and how often it was.
     issued: [(bool, u64, u32); layout::SLOTS_MAX],
+    /// Where each slot's data is, if not in its buffer: a client's memory
+    /// in the HBA's addresses (K80, `begin_at`) - kept for a resend.
+    issued_at: [Option<u64>; layout::SLOTS_MAX],
     resent: [u8; layout::SLOTS_MAX],
     /// The disk's sectors per one of its own (ahci-4kn-1): 1, or 8 on a
     /// 4Kn disk. With more than 1, `scratch` is two of its sectors at
@@ -1082,6 +1100,7 @@ impl<H: Hba> Disk<H> {
             failing: 0,
             failures: [Failure::TimedOut; layout::SLOTS_MAX],
             issued: [(false, 0, 0); layout::SLOTS_MAX],
+            issued_at: [None; layout::SLOTS_MAX],
             resent: [0; layout::SLOTS_MAX],
             per_block: 1,
             scratch: 0,
@@ -1208,7 +1227,7 @@ impl<H: Hba> Disk<H> {
         }
         let mut list = [(0, 0); 3];
         let k = self.around(&mut list, layout::data(n), count, before, (tail + (block - after) as usize, after));
-        self.issue_list(written, first, blocks, &list[..k], true)
+        self.issue_pieces(written, first, blocks, &list[..k], true)
     }
 
     /// The data buffer, and how long it is: what a read left there, or
@@ -1377,11 +1396,35 @@ impl<H: Hba> Disk<H> {
     /// done. The slot must be free and below `depth`; the caller checks
     /// the range against `identity.sectors`.
     pub fn begin(&mut self, n: usize, write: bool, sector: u64, count: u32) {
+        self.start_transfer(n, write, sector, count, None);
+    }
+
+    /// As `begin`, but the data at `data` in the HBA's addresses: a
+    /// client's memory mapped for it through the IOMMU (K80), one
+    /// unbroken run of `count` sectors - one PRD entry (`prd_can_say`).
+    ///
+    /// Only for a transfer on the disk's own sectors' edges (`aligned`:
+    /// always, with 512-byte sectors). On a 4Kn disk (ahci-4kn-1) a read
+    /// off the edges needs the scratch around the client's bytes, and a
+    /// write off them a read of the sectors it shares first
+    /// (`write_unaligned`): both go through the slot, which the caller
+    /// asks for instead (ahci-4kn-iommu).
+    pub fn begin_at(&mut self, n: usize, write: bool, sector: u64, count: u32, data: u64) {
+        assert!(self.aligned(sector, count), "a transfer at a client's memory off the disk's sectors: through the slot");
+        let bytes = count * SECTOR as u32;
+        assert!(prd_can_say(data, bytes), "one PRD entry cannot say {bytes} bytes at {data:#x}");
+        self.start_transfer(n, write, sector, count, Some(data));
+    }
+
+    /// `begin` and `begin_at`: the data in slot `n`'s buffer (None) or at
+    /// an address of the HBA's (K80).
+    fn start_transfer(&mut self, n: usize, write: bool, sector: u64, count: u32, at: Option<u64>) {
         assert!(n < self.depth && self.in_flight & 1 << n == 0, "slot {n} is not free");
         assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
         assert!(!write || self.aligned(sector, count), "an unaligned write: write_unaligned");
         self.settle_lpm();
         self.issued[n] = (write, sector, count);
+        self.issued_at[n] = at;
         self.resent[n] = 0;
         self.queue(n);
     }
@@ -1389,12 +1432,21 @@ impl<H: Hba> Disk<H> {
     /// Sends slot `n`'s command as `issued` says, in the disk's sectors.
     /// A read not on their edges (ahci-4kn-1) reads whole ones, the
     /// bytes outside the request into `scratch`, which nobody reads -
-    /// so reads in flight together may share it.
+    /// so reads in flight together may share it. A resend (`poll`, after
+    /// a queued command failed) goes where the first did: the slot, or
+    /// the client's memory (`issued_at`).
     fn queue(&mut self, n: usize) {
         let (write, sector, count) = self.issued[n];
         let (first, blocks, before, after) = self.span(sector, count);
         let mut list = [(0, 0); 3];
-        let k = self.around(&mut list, layout::data(n), count, before, (self.scratch, after));
+        let k = match self.issued_at[n] {
+            // `begin_at` took only transfers on the edges: no scratch.
+            Some(at) => {
+                list[0] = (at, count * SECTOR as u32);
+                1
+            }
+            None => self.around(&mut list, layout::data(n), count, before, (self.scratch, after)),
+        };
         let fis = if self.queued {
             queued_fis(write, first, blocks, n as u8)
         } else {
@@ -1406,17 +1458,18 @@ impl<H: Hba> Disk<H> {
 
     /// The PRD list of a request of `count` sectors at `data`, with
     /// `before` bytes from `scratch` ahead of it and `after.1` bytes at
-    /// `after.0` behind: how many entries.
-    fn around(&self, list: &mut [(usize, u32); 3], data: usize, count: u32, before: u32, after: (usize, u32)) -> usize {
+    /// `after.0` behind - offsets in the DMA memory - in the HBA's
+    /// addresses: how many entries.
+    fn around(&self, list: &mut [(u64, u32); 3], data: usize, count: u32, before: u32, after: (usize, u32)) -> usize {
         let mut k = 0;
         if before > 0 {
-            list[k] = (self.scratch, before);
+            list[k] = (self.dma.physical(self.scratch), before);
             k += 1;
         }
-        list[k] = (data, count * SECTOR as u32);
+        list[k] = (self.dma.physical(data), count * SECTOR as u32);
         k += 1;
         if after.1 > 0 {
-            list[k] = after;
+            list[k] = (self.dma.physical(after.0), after.1);
             k += 1;
         }
         k
@@ -1526,7 +1579,7 @@ impl<H: Hba> Disk<H> {
         let port = self.port;
         let at = |offset| port::register(port, offset);
         let fis = command_fis(ata::READ_LOG_EXT, u64::from(ata::LOG_NCQ_ERROR), 1, true);
-        self.send_list(n, &fis, &[(layout::LOG, SECTOR as u32)], false);
+        self.send_list(n, &fis, &[(self.dma.physical(layout::LOG), SECTOR as u32)], false);
         let ended = wait_for(&mut self.hba, COMMAND_WAIT, |hba| hba.read(at(port::CI)) & 1 << n == 0 || hba.read(at(port::IS)) & port::IS_ERRORS != 0);
         let refused = self.hba.read(at(port::IS)) & port::IS_ERRORS != 0;
         self.in_flight &= !(1 << n);
@@ -1547,13 +1600,16 @@ impl<H: Hba> Disk<H> {
     /// for a queued command, and PxCI's.
     fn send(&mut self, n: usize, fis: &[u8; 20], bytes: u32, write: bool) {
         // A command that moves no data (FLUSH CACHE) has no PRD entry.
-        let list = [(layout::data(n), bytes)];
+        let list = [(self.dma.physical(layout::data(n)), bytes)];
         self.send_list(n, fis, if bytes > 0 { &list } else { &[] }, write);
     }
 
-    /// `send`, the data in the pieces `list` gives: (offset in the DMA
-    /// memory, bytes), a PRD entry each - at most PRDS_MAX.
-    fn send_list(&mut self, n: usize, fis: &[u8; 20], list: &[(usize, u32)], write: bool) {
+    /// `send`, the data in the pieces `list` gives: (address in the HBA's
+    /// terms, bytes), a PRD entry each - at most PRDS_MAX. An address of
+    /// the DMA memory (`Dma::physical`), or a client's memory mapped
+    /// through the IOMMU (K80, `begin_at`): so not offsets in the DMA
+    /// memory, as ahci-4kn-1 had them (ahci-4kn-iommu).
+    fn send_list(&mut self, n: usize, fis: &[u8; 20], list: &[(u64, u32)], write: bool) {
         assert!(list.len() <= layout::PRDS_MAX, "{} PRD entries", list.len());
         let port = self.port;
         let at = |offset| port::register(port, offset);
@@ -1561,8 +1617,8 @@ impl<H: Hba> Disk<H> {
         self.dma.zero(layout::table(n), 0x80);
         self.dma.write_bytes(layout::table(n), fis);
         for (i, &(data, bytes)) in list.iter().enumerate() {
-            let entry = prd(self.dma.physical(data), bytes);
-            self.dma.write_words(layout::prdt(n) + 16 * i, &entry);
+            assert!(prd_can_say(data, bytes), "one PRD entry cannot say {bytes} bytes at {data:#x}");
+            self.dma.write_words(layout::prdt(n) + 16 * i, &prd(data, bytes));
         }
         self.dma.write_words(layout::COMMAND_LIST + 32 * n, &command_header(write, list.len() as u16, table));
         // Everything above is in memory before the HBA is told: on a CPU
@@ -1589,8 +1645,22 @@ impl<H: Hba> Disk<H> {
         self.issue_fis(&fis, bytes, write)
     }
 
-    /// `issue`, the data in the pieces `list` gives (`send_list`).
+    /// `issue`, the data in the pieces `list` gives (`send_list`): offsets
+    /// in the DMA memory - the slot's buffer and the scratch.
     fn issue_list(&mut self, command: u8, lba: u64, count: u32, list: &[(usize, u32)], write: bool) -> Result<(), Failure> {
+        assert!(self.idle(), "a command sent with others in flight");
+        self.settle_lpm();
+        let fis = command_fis(command, lba, count, self.identity.lba48);
+        let mut pieces = [(0, 0); layout::PRDS_MAX];
+        for (piece, &(offset, bytes)) in pieces.iter_mut().zip(list) {
+            *piece = (self.dma.physical(offset), bytes);
+        }
+        self.send_list(0, &fis, &pieces[..list.len().min(layout::PRDS_MAX)], write);
+        self.wait_for_end()
+    }
+
+    /// `issue_list`, the pieces already in the HBA's addresses (`around`).
+    fn issue_pieces(&mut self, command: u8, lba: u64, count: u32, list: &[(u64, u32)], write: bool) -> Result<(), Failure> {
         assert!(self.idle(), "a command sent with others in flight");
         self.settle_lpm();
         let fis = command_fis(command, lba, count, self.identity.lba48);

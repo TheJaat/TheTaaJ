@@ -98,6 +98,10 @@ struct Sata {
     /// to be idle (ahci-4kn-1), and the write itself: said by `finished`
     /// before the disk is asked.
     done: [Option<(usize, u8)>; DEPTH_MAX],
+    /// The device's handle, for clients' memory to be mapped for it
+    /// (K80); None if its DMA does not see the caches - its transfers
+    /// are then copied through the slots, which are kept in step.
+    direct: Option<Handle>,
 }
 
 /// A disk's own sector size in its startup line (ahci-4kn-1): nothing
@@ -195,6 +199,29 @@ impl Queued for Sata {
         }
         self.disk.begin(slot, write, sector, count);
         block::OK
+    }
+
+    fn direct(&self) -> Option<Handle> {
+        self.direct
+    }
+
+    /// K80: one PRD entry at the client's memory instead of the slot's.
+    fn start_at(&mut self, slot: usize, write: bool, sector: u64, count: u32, at: u64) -> Option<u8> {
+        // One PRD entry: an even address and count, at most 4 MiB - else
+        // copied through the slot.
+        if !ahci::prd_can_say(at, count.checked_mul(ahci::SECTOR as u32)?) {
+            return None;
+        }
+        // Off a 4Kn disk's own sectors (ahci-4kn-1), through the slot too:
+        // a read there needs the scratch around the client's bytes, and a
+        // write a read of the sectors it shares first - `start` does both
+        // (`write_unaligned`). Never refused: fs writes 512-byte sectors.
+        if !self.disk.aligned(sector, count) {
+            return None;
+        }
+        self.flight[slot] = (write, sector, count);
+        self.disk.begin_at(slot, write, sector, count, at);
+        Some(block::OK)
     }
 
     fn finished(&mut self) -> Option<(usize, u8)> {
@@ -382,7 +409,7 @@ fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interru
     if disk.identity.trim {
         println!("[ahci] takes discards: TRIM, up to {} sectors each", ahci::TRIM_SECTORS_MAX);
     }
-    Ok(Sata { disk, interrupt, bell: false, flight: [(false, 0, 0); DEPTH_MAX], done: [None; DEPTH_MAX] })
+    Ok(Sata { disk, interrupt, bell: false, flight: [(false, 0, 0); DEPTH_MAX], done: [None; DEPTH_MAX], direct: None })
 }
 
 /// A Sata moved to the thread that serves it (ahci-ports-2). Not Send by
@@ -480,14 +507,19 @@ fn main() -> i64 {
         Ok(first) => first,
         Err(code) => return code,
     };
+    // K80: clients' memory mapped for the HBA through the IOMMU, where
+    // its DMA sees the caches - for every disk on the controller: one
+    // device, one handle.
+    let direct = taaj::device::coherent(handle).then_some(handle);
     if extras.is_empty() {
         let mut sata = match start(&info, mapped, first, interrupt, None) {
             Ok(sata) => sata,
             Err(code) => return code,
         };
+        sata.direct = direct;
         return block_service::serve_queued(&mut sata, "ahci", writers, readers);
     }
-    several(&info, mapped, first, interrupt, (writers, readers), &extras)
+    several(&info, mapped, first, interrupt, (writers, readers), &extras, direct)
 }
 
 /// Several disks on the controller (ahci-ports-2, K9): every port with a
@@ -496,7 +528,7 @@ fn main() -> i64 {
 /// its doorbell by one thread that waits on the line. Extras with no
 /// disk left for them have their channels closed: whoever asks there is
 /// told at once that nobody answers.
-fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt: Option<Handle>, channels: (Handle, Handle), extras: &[(Handle, u64, Handle, Handle)]) -> i64 {
+fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt: Option<Handle>, channels: (Handle, Handle), extras: &[(Handle, u64, Handle, Handle)], direct: Option<Handle>) -> i64 {
     let mut look = Registers { base: mapped.0, size: mapped.1, interrupt: None };
     if let Err(why) = ahci::take_over(&mut look) {
         println!("[ahci] the controller would not start: {why}");
@@ -557,6 +589,9 @@ fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt
                 sata.bell = false;
             }
         }
+    }
+    for (sata, _) in disks.iter_mut() {
+        sata.direct = direct;
     }
     let (mut main, (writers, readers)) = disks.remove(0);
     let mut served = alloc::vec::Vec::new();

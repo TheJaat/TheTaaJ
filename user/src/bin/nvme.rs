@@ -104,6 +104,10 @@ struct Nvme {
     /// Transfers done start to finish (`start`), their answers not yet
     /// given (`finished`).
     done: [Option<(usize, u8)>; DEPTH_MAX],
+    /// The device's handle, for clients' memory to be mapped for it
+    /// (K80); None if its DMA does not see the caches - its transfers
+    /// are then copied through the slots, which are kept in step.
+    direct: Option<Handle>,
 }
 
 /// A transfer's or a flush's failure, said on the log; its block status.
@@ -168,6 +172,22 @@ impl Queued for Nvme {
             }
             None => result, // cannot be: a slot each, DEPTH_MAX of them
         }
+    }
+
+    fn direct(&self) -> Option<Handle> {
+        self.direct
+    }
+
+    /// K80: one command on the client's memory; a transfer of part of a
+    /// block (done in pieces through the slot) is not.
+    fn start_at(&mut self, slot: usize, write: bool, sector: u64, count: u32, at: u64) -> Option<u8> {
+        if !self.disk.one_command(sector, count) {
+            return None;
+        }
+        Some(match self.disk.begin_at(slot, write, sector, count, at) {
+            Ok(()) => block::OK,
+            Err(failure) => status(if write { "write" } else { "read" }, sector, count, Err(failure)),
+        })
     }
 
     fn finished(&mut self) -> Option<(usize, u8)> {
@@ -366,7 +386,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     }
     // Queues the controller did not allow: their lines stay unused.
     let more_count = more_count.min(disk.queues() - 1);
-    Ok(Nvme { disk, interrupt, more, more_count, done: [None; DEPTH_MAX] })
+    Ok(Nvme { disk, interrupt, more, more_count, done: [None; DEPTH_MAX], direct: None })
 }
 
 fn main() -> i64 {
@@ -416,5 +436,6 @@ fn main() -> i64 {
         Ok(nvme) => nvme,
         Err(code) => return code,
     };
+    nvme.direct = taaj::device::coherent(handle).then_some(handle);
     block_service::serve_queued(&mut nvme, "nvme", writers, readers)
 }
