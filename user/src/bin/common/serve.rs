@@ -443,6 +443,11 @@ struct Times {
     misses: Vec<u64>,
     /// The cache's misses when the current request began.
     missed: u64,
+    /// Per operation (in the order of `kinds`): every block read through
+    /// the cache while serving it, from memory or not (smallfiles-4).
+    reads: Vec<u64>,
+    /// The cache's reads, hits and misses, when the current request began.
+    read: u64,
     count: u64,
 }
 
@@ -466,7 +471,7 @@ const CLOSED: u8 = 0xFF;
 
 impl Times {
     fn new(on: bool) -> Times {
-        Times { on, op: 0, mark: 0, current: [0; STEPS], kinds: Vec::new(), early: Vec::new(), answered_early: false, misses: Vec::new(), missed: 0, count: 0 }
+        Times { on, op: 0, mark: 0, current: [0; STEPS], kinds: Vec::new(), early: Vec::new(), answered_early: false, misses: Vec::new(), missed: 0, reads: Vec::new(), read: 0, count: 0 }
     }
 
     /// The clock starts: a step begins now.
@@ -488,13 +493,14 @@ impl Times {
 
     /// One request done (after its TOP step): counted, and every
     /// TIMES_EVERY a line per kind, then counted again from nothing.
-    /// `missed`: the store's cache misses so far.
-    fn done(&mut self, name: &str, missed: Option<u64>) {
+    /// `counts`: the store's cache reads so far, (hits, misses).
+    fn done(&mut self, name: &str, counts: Option<(u64, u64)>) {
         if !self.on {
             return;
         }
-        let missed = missed.unwrap_or(0);
+        let (hits, missed) = counts.unwrap_or((0, 0));
         let new_misses = missed.saturating_sub(core::mem::replace(&mut self.missed, missed));
+        let new_reads = (hits + missed).saturating_sub(core::mem::replace(&mut self.read, hits + missed));
         let (op, current) = (self.op, core::mem::replace(&mut self.current, [0; STEPS]));
         if current.iter().all(|&spent| spent == 0) {
             // Not a request: the first lap, or a wake for nothing.
@@ -506,6 +512,7 @@ impl Times {
                 self.kinds.push((op, 0, [0; STEPS]));
                 self.early.push(0);
                 self.misses.push(0);
+                self.reads.push(0);
                 self.kinds.len() - 1
             }
         };
@@ -514,6 +521,7 @@ impl Times {
             self.early[index] += 1;
         }
         self.misses[index] += new_misses;
+        self.reads[index] += new_reads;
         for (total, spent) in self.kinds[index].2.iter_mut().zip(current) {
             *total += spent;
         }
@@ -524,7 +532,8 @@ impl Times {
         println!("[{name}] times: {} KiB of memory in use; the heap's free list {} blocks long", taaj::memory_used() / 1024, taaj::heap_free_blocks());
         let early = core::mem::take(&mut self.early);
         let misses = core::mem::take(&mut self.misses);
-        for (((op, count, steps), early), misses) in self.kinds.drain(..).zip(early).zip(misses) {
+        let reads = core::mem::take(&mut self.reads);
+        for ((((op, count, steps), early), misses), reads) in self.kinds.drain(..).zip(early).zip(misses).zip(reads) {
             if count == 0 {
                 continue;
             }
@@ -535,7 +544,14 @@ impl Times {
                 line.push(if step + 1 < STEPS { ',' } else { ' ' });
             }
             let tenths = misses * 10 / count;
-            println!("{line}us each; {early} answered before a commit of what was held; {}.{} disk reads each", tenths / 10, tenths % 10);
+            let all = reads * 10 / count;
+            println!(
+                "{line}us each; {early} answered before a commit of what was held; {}.{} blocks read each, {}.{} of them from the disk",
+                all / 10,
+                all % 10,
+                tenths / 10,
+                tenths % 10
+            );
         }
         self.count = 0;
     }
@@ -742,7 +758,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
                 service.maps.cache.len()
             );
         }
-        service.times.done(name, service.store.cache_counts().map(|(_, misses)| misses));
+        service.times.done(name, service.store.cache_counts());
         // The sooner of the two: a scrub's or trim's next step (at once),
         // and the commit of files made held back (smallfiles-3).
         let wait = wait.into_iter().chain(deferred).min();
