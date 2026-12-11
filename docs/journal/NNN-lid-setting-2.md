@@ -2,7 +2,7 @@
 
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-11, Track C. Stacked on `lid-setting-1` (TheTaaJ 1fa4aa5c1). Approved by the coordinator as lid-setting-1's leftover.*
 
-> **Superseded: not to merge** (2026-12-11). `power-setting-2` (eeb7cf37c, 2026-12-10, also stacked on `lid-setting-1`) already does this: power watches settingsd again after a restart, with a 2 s wait doubling to 60 s, and thermal64-test's boot 5 checks it. It also makes the power button's action a setting. I built this branch without searching the other branches first, which is why it repeats that work. It stays pushed for reference only; merge `power-setting-2` instead.
+> **Superseded: not to merge** (2026-12-11). `power-setting-2` (eeb7cf37c, 2026-12-10, also stacked on `lid-setting-1`) already does this: power watches settingsd again after a restart, with a 2 s wait doubling to 60 s, and thermal64-test's boot 5 checks it. It also makes the power button's action a setting. I built this branch without searching the other branches first, which is why it repeats that work. It stays pushed for reference only; merge `power-setting-2` instead. Compared at the coordinator's request: the one thing this branch had that `power-setting-2` lacked, a host-tested schedule, is ported there as `devices::acpi_lid::Retry` (power-setting-2, 473f2d106). Taking the value read on return and the loop's deadline were already there.
 
 ## Why
 
