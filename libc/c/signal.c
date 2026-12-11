@@ -30,6 +30,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/select.h>
+#include <time.h>
 #include <unistd.h>
 
 int __taaj_signal_setup(uint64_t entry, uint64_t caught, uint64_t ignored, uint64_t on_stack);
@@ -597,6 +598,36 @@ int sigsuspend(const sigset_t *mask)
     sigprocmask(SIG_SETMASK, &was, 0);
     errno = EINTR;
     return -1;
+}
+
+/* Takes a pending signal in `set` (the lowest), or waits for one: the
+ * kernel brings a blocked signal here too, and the dispatch above keeps
+ * it in `pending`. The wait is a sleep a signal cuts short (nanosleep's
+ * EINTR) - in steps of 10 ms, so that one that came just before the
+ * sleep began is still found. */
+int sigwait(const sigset_t *set, int *signal)
+{
+    sigset_t wanted = *set & ~(bit(SIGKILL) | bit(SIGSTOP));
+    if (wanted == 0)
+        return EINVAL;
+    for (;;) {
+        sigset_t ready = load(&pending) & wanted;
+        if (ready != 0) {
+            int which = 1;
+            while (!(ready & bit(which)))
+                which++;
+            sigset_t was = __atomic_fetch_and(&pending, ~bit(which), __ATOMIC_SEQ_CST);
+            if (was & bit(which)) {
+                *signal = which;
+                return 0;
+            }
+            continue;
+        }
+        struct timespec step = {0, 10000000};
+        int saved = errno;
+        nanosleep(&step, 0);
+        errno = saved;
+    }
 }
 
 /* ppoll and pselect's part: `mask` set (if not null), and 1 with EINTR

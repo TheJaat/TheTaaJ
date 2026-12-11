@@ -99,7 +99,7 @@ Its files: the test rules of the `Makefile`, `kernel/kernel64/scripts/*-test.sh`
 | K50 | 2 | `bigmem64-test` once did not finish under KVM |
 | K52 | 2 | `aarch64-tcp-test`'s late segment |
 | K260 | 3 | git on TheTaaJ: **first of these five** (the user, 2026-12-09). Its object format, a commit read and written, host-tested; then clone and push (after K185 for SSH) |
-| K261 | 3 | cargo on TheTaaJ: crates from a local mirror first, no network needed |
+| K261 | 3 | cargo on TheTaaJ: crates from a local mirror first, no network needed. Built on `cargo-1` (vendored crates, offline; tests run); next: rustc against the new C library, file locks, proc-macros (K216) |
 | K262 | 3 | A real debugger: lldb on TheTaaJ's own debugging calls (entry 170) |
 | K263 | 3 | CMake and Ninja. Ninja built on `ninja-1`; CMake's bootstrap cmake on `cmake-1` (configures and generates with tcc on TheTaaJ); the full CMake next (libuv's threads, curl, archives) |
 | K264 | 3 | Python: CPython ported, for builds and `tools/` |

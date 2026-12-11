@@ -1,0 +1,1039 @@
+--- a/patched/curl-sys-0.4.90+curl-8.21.0/build.rs
++++ b/patched/curl-sys-0.4.90+curl-8.21.0/build.rs
+@@ -262,9 +262,16 @@
+         .file("curl/lib/vtls/vtls_scache.c")
+         .file("curl/lib/ws.c")
+         .define("HAVE_GETADDRINFO", None)
+-        .define("HAVE_GETPEERNAME", None)
+         .define("HAVE_GETSOCKNAME", None)
+         .warnings(false);
++    // TheTaaJ (ports/cargo): no getpeername (its C library keeps no
++    // socket's peer); getaddrinfo is safe in threads, so curl needs no
++    // struct hostent there.
++    if target.contains("-taaj") {
++        cfg.define("HAVE_GETADDRINFO_THREADSAFE", None);
++    } else {
++        cfg.define("HAVE_GETPEERNAME", None);
++    }
+ 
+     if cfg!(feature = "ntlm") {
+         cfg.file("curl/lib/curl_endian.c")
+@@ -401,11 +408,8 @@
+             .define("HAVE_SEND", None)
+             .define("HAVE_SOCKET", None)
+             .define("HAVE_STERRROR_R", None)
+-            .define("HAVE_SOCKETPAIR", None)
+             .define("HAVE_STRUCT_TIMEVAL", None)
+-            .define("HAVE_SYS_UN_H", None)
+             .define("HAVE_THREADS_POSIX", None)
+-            .define("USE_UNIX_SOCKETS", None)
+             .define("RECV_TYPE_ARG2", "void*")
+             .define("RECV_TYPE_ARG3", "size_t")
+             .define("RECV_TYPE_ARG4", "int")
+@@ -420,6 +424,14 @@
+             .define("SIZEOF_INT", "4")
+             .define("SIZEOF_SHORT", "2");
+ 
++        // TheTaaJ (ports/cargo): no Unix sockets there (socketpair and
++        // AF_UNIX fail).
++        if !target.contains("-taaj") {
++            cfg.define("HAVE_SOCKETPAIR", None)
++                .define("HAVE_SYS_UN_H", None)
++                .define("USE_UNIX_SOCKETS", None);
++        }
++
+         if target.contains("-apple-") {
+             cfg.define("__APPLE__", None)
+                 .define("HAVE_MACH_ABSOLUTE_TIME", None)
+--- a/patched/filetime-0.2.29/src/unix/mod.rs
++++ b/patched/filetime-0.2.29/src/unix/mod.rs
+@@ -25,7 +25,9 @@
+                         target_os = "freebsd",
+                         target_os = "netbsd",
+                         target_os = "openbsd",
+-                        target_os = "haiku"))] {
++                        target_os = "haiku",
++                        // TheTaaJ (ports/cargo): utimensat and futimens.
++                        target_os = "taaj"))] {
+         mod utimensat;
+         pub use self::utimensat::*;
+     } else {
+--- a/patched/getrandom-0.2.17/src/lib.rs
++++ b/patched/getrandom-0.2.17/src/lib.rs
+@@ -251,6 +251,8 @@
+         target_os = "freebsd",
+         target_os = "hurd",
+         target_os = "illumos",
++        // TheTaaJ (ports/cargo, as rustc's for 0.2.16): its C library's getrandom.
++        target_os = "taaj",
+         // Check for target_arch = "arm" to only include the 3DS. Does not
+         // include the Nintendo Switch (which is target_arch = "aarch64").
+         all(target_os = "horizon", target_arch = "arm"),
+--- a/patched/getrandom-0.2.17/src/util_libc.rs
++++ b/patched/getrandom-0.2.17/src/util_libc.rs
+@@ -11,7 +11,7 @@
+ cfg_if! {
+     if #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "android", target_os = "cygwin"))] {
+         use libc::__errno as errno_location;
+-    } else if #[cfg(any(target_os = "linux", target_os = "emscripten", target_os = "hurd", target_os = "redox", target_os = "dragonfly"))] {
++    } else if #[cfg(any(target_os = "linux", target_os = "emscripten", target_os = "hurd", target_os = "taaj", target_os = "redox", target_os = "dragonfly"))] {
+         use libc::__errno_location as errno_location;
+     } else if #[cfg(any(target_os = "solaris", target_os = "illumos"))] {
+         use libc::___errno as errno_location;
+--- a/patched/getrandom-0.3.4/Cargo.toml
++++ b/patched/getrandom-0.3.4/Cargo.toml
+@@ -92,7 +92,7 @@
+ version = "5.1"
+ default-features = false
+ 
+-[target.'cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "hurd", target_os = "illumos", target_os = "cygwin", all(target_os = "horizon", target_arch = "arm")))'.dependencies.libc]
++[target.'cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "hurd", target_os = "illumos", target_os = "cygwin", target_os = "taaj", all(target_os = "horizon", target_arch = "arm")))'.dependencies.libc]
+ version = "0.2.154"
+ default-features = false
+ 
+--- a/patched/getrandom-0.3.4/src/backends.rs
++++ b/patched/getrandom-0.3.4/src/backends.rs
+@@ -127,6 +127,8 @@
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "cygwin",
++        // TheTaaJ (ports/cargo, as rustc's for 0.3.3): its C library's getrandom.
++        target_os = "taaj",
+         // Check for target_arch = "arm" to only include the 3DS. Does not
+         // include the Nintendo Switch (which is target_arch = "aarch64").
+         all(target_os = "horizon", target_arch = "arm"),
+--- a/patched/getrandom-0.3.4/src/util_libc.rs
++++ b/patched/getrandom-0.3.4/src/util_libc.rs
+@@ -4,7 +4,7 @@
+ cfg_if! {
+     if #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "android", target_os = "cygwin"))] {
+         use libc::__errno as errno_location;
+-    } else if #[cfg(any(target_os = "linux", target_os = "emscripten", target_os = "hurd", target_os = "redox", target_os = "dragonfly"))] {
++    } else if #[cfg(any(target_os = "linux", target_os = "emscripten", target_os = "hurd", target_os = "taaj", target_os = "redox", target_os = "dragonfly"))] {
+         use libc::__errno_location as errno_location;
+     } else if #[cfg(any(target_os = "solaris", target_os = "illumos"))] {
+         use libc::___errno as errno_location;
+--- a/patched/gix-index-0.53.0/Cargo.toml
++++ b/patched/gix-index-0.53.0/Cargo.toml
+@@ -134,7 +134,7 @@
+ [target."cfg(unix)".dependencies.libc]
+ version = "0.2.186"
+ 
+-[target."cfg(unix)".dependencies.rustix]
++[target."cfg(all(unix, not(target_os = \"taaj\")))".dependencies.rustix]
+ version = "1.1.2"
+ features = [
+     "std",
+--- a/patched/gix-index-0.53.0/src/fs.rs
++++ b/patched/gix-index-0.53.0/src/fs.rs
+@@ -3,211 +3,7 @@
+ #![allow(clippy::useless_conversion)] // on some MacOOS conversions are required, but on linux usually not.
+ #![allow(clippy::unnecessary_cast)]
+ 
+-// it's allowed for good measure, in case there are systems that use different types for that.
+-use std::{path::Path, time::SystemTime};
+-
+-/// A structure to partially mirror [`std::fs::Metadata`].
+-#[cfg(unix)]
+-pub struct Metadata(rustix::fs::Stat);
+-
+-#[cfg(not(unix))]
+-/// A structure to partially mirror [`std::fs::Metadata`].
+-pub struct Metadata(std::fs::Metadata);
+-
+-/// Lifecycle
+-impl Metadata {
+-    /// Obtain the metadata at `path` without following symlinks.
+-    pub fn from_path_no_follow(path: &Path) -> Result<Self, std::io::Error> {
+-        #[cfg(unix)]
+-        {
+-            rustix::fs::lstat(path).map(Metadata).map_err(Into::into)
+-        }
+-        #[cfg(not(unix))]
+-        path.symlink_metadata().map(Metadata)
+-    }
+-
+-    /// Obtain the metadata at `path` without following symlinks.
+-    pub fn from_file(file: &std::fs::File) -> Result<Self, std::io::Error> {
+-        #[cfg(unix)]
+-        {
+-            rustix::fs::fstat(file).map(Metadata).map_err(Into::into)
+-        }
+-        #[cfg(not(unix))]
+-        file.metadata().map(Metadata)
+-    }
+-}
+-
+-/// Access
+-#[allow(clippy::len_without_is_empty)]
+-impl Metadata {
+-    /// Return true if the metadata belongs to a directory
+-    pub fn is_dir(&self) -> bool {
+-        #[cfg(unix)]
+-        {
+-            (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFDIR as u32
+-        }
+-        #[cfg(not(unix))]
+-        self.0.is_dir()
+-    }
+-
+-    /// Return the time at which the underlying file was modified.
+-    pub fn modified(&self) -> Option<SystemTime> {
+-        #[cfg(unix)]
+-        {
+-            #[cfg(not(any(target_os = "aix", target_os = "hurd")))]
+-            let seconds = self.0.st_mtime;
+-            #[cfg(any(target_os = "aix", target_os = "hurd"))]
+-            let seconds = self.0.st_mtim.tv_sec;
+-
+-            #[cfg(not(any(target_os = "aix", target_os = "hurd")))]
+-            let nanoseconds = self.0.st_mtime_nsec;
+-            #[cfg(any(target_os = "aix", target_os = "hurd"))]
+-            let nanoseconds = self.0.st_mtim.tv_nsec;
+-
+-            // All operating systems treat the seconds as offset from unix epoch, hence it must
+-            // be signed in order to deal with dates before epoch.
+-            // Rustix seems to think this value is u64, but we fix it here for now.
+-            let seconds = seconds as i64;
+-            system_time_from_secs_nanos(seconds, nanoseconds.try_into().ok()?)
+-        }
+-        #[cfg(not(unix))]
+-        self.0.modified().ok()
+-    }
+-
+-    /// Return the time at which the underlying file was created.
+-    ///
+-    /// Note that this differs from [`std::fs::Metadata::created()`] which would return
+-    /// the inode birth time, which is notably different to what `git` does.
+-    pub fn created(&self) -> Option<SystemTime> {
+-        #[cfg(unix)]
+-        {
+-            #[cfg(not(any(target_os = "aix", target_os = "hurd")))]
+-            let seconds = self.0.st_ctime;
+-            #[cfg(any(target_os = "aix", target_os = "hurd"))]
+-            let seconds = self.0.st_ctim.tv_sec;
+-
+-            #[cfg(not(any(target_os = "aix", target_os = "hurd")))]
+-            let nanoseconds = self.0.st_ctime_nsec;
+-            #[cfg(any(target_os = "aix", target_os = "hurd"))]
+-            let nanoseconds = self.0.st_ctim.tv_nsec;
+-
+-            // All operating systems treat the seconds as offset from unix epoch, hence it must
+-            // be signed in order to deal with dates before epoch.
+-            // Rustix seems to think this value is u64, but we fix it here for now.
+-            let seconds = seconds as i64;
+-            system_time_from_secs_nanos(seconds, nanoseconds.try_into().ok()?)
+-        }
+-        #[cfg(not(unix))]
+-        self.0.created().ok()
+-    }
+-
+-    /// Return the size of the file in bytes.
+-    pub fn len(&self) -> u64 {
+-        #[cfg(unix)]
+-        {
+-            self.0.st_size as u64
+-        }
+-        #[cfg(not(unix))]
+-        self.0.len()
+-    }
+-
+-    /// Return the device id on which the file is located, or 0 on windows.
+-    pub fn dev(&self) -> u64 {
+-        #[cfg(unix)]
+-        {
+-            self.0.st_dev as u64
+-        }
+-        #[cfg(not(unix))]
+-        0
+-    }
+-
+-    /// Return the inode id tracking the file, or 0 on windows.
+-    pub fn ino(&self) -> u64 {
+-        #[cfg(unix)]
+-        {
+-            self.0.st_ino as u64
+-        }
+-        #[cfg(not(unix))]
+-        0
+-    }
+-
+-    /// Return the user-id of the file or 0 on windows.
+-    pub fn uid(&self) -> u32 {
+-        #[cfg(unix)]
+-        {
+-            self.0.st_uid as u32
+-        }
+-        #[cfg(not(unix))]
+-        0
+-    }
+-
+-    /// Return the group-id of the file or 0 on windows.
+-    pub fn gid(&self) -> u32 {
+-        #[cfg(unix)]
+-        {
+-            self.0.st_gid as u32
+-        }
+-        #[cfg(not(unix))]
+-        0
+-    }
+-
+-    /// Return `true` if the file's executable bit is set, or `false` on windows.
+-    pub fn is_executable(&self) -> bool {
+-        #[cfg(unix)]
+-        {
+-            (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFREG as u32
+-                && self.0.st_mode as u32 & libc::S_IXUSR as u32 == libc::S_IXUSR as u32
+-        }
+-        #[cfg(not(unix))]
+-        gix_fs::is_executable(&self.0)
+-    }
+-
+-    /// Return `true` if the file's is a symbolic link.
+-    pub fn is_symlink(&self) -> bool {
+-        #[cfg(unix)]
+-        {
+-            (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFLNK as u32
+-        }
+-        #[cfg(not(unix))]
+-        self.0.is_symlink()
+-    }
+-
+-    /// Return `true` if this is a regular file, executable or not.
+-    pub fn is_file(&self) -> bool {
+-        #[cfg(unix)]
+-        {
+-            (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFREG as u32
+-        }
+-        #[cfg(not(unix))]
+-        self.0.is_file()
+-    }
+-}
+-
+-#[cfg(unix)]
+-fn system_time_from_secs_nanos(secs: i64, nanos: i32) -> Option<SystemTime> {
+-    // Copied from https://github.com/rust-lang/rust at a8ece1190bf6b340175bc5b688e52bd29924f483, MIT licensed, and adapted.
+-    // On Apple OS, dates before epoch are represented differently than on other
+-    // Unix platforms: e.g. 1/10th of a second before epoch is represented as `seconds=-1`
+-    // and `nanoseconds=100_000_000` on other platforms, but is `seconds=0` and
+-    // `nanoseconds=-900_000_000` on Apple OS.
+-    //
+-    // To compensate, we first detect this special case by checking if both
+-    // seconds and nanoseconds are in range, and then correct the value for seconds
+-    // and nanoseconds to match the common unix representation.
+-    //
+-    // Please note that Apple OS nonetheless accepts the standard unix format when
+-    // setting file times, which makes this compensation round-trippable and generally
+-    // transparent.
+-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "watchos"))]
+-    let (secs, nanos) = if (secs <= 0 && secs > i64::MIN) && (nanos < 0 && nanos > -1_000_000_000) {
+-        (secs - 1, nanos + 1_000_000_000)
+-    } else {
+-        (secs, nanos)
+-    };
+-    let d = std::time::Duration::new(secs.abs_diff(0), nanos.try_into().ok()?);
+-    Some(if secs < 0 {
+-        std::time::UNIX_EPOCH - d
+-    } else {
+-        std::time::UNIX_EPOCH + d
+-    })
+-}
++#[cfg(not(target_os = "taaj"))]
++include!("fs_rustix.rs");
++#[cfg(target_os = "taaj")]
++include!("fs_taaj.rs");
+--- a/patched/gix-index-0.53.0/src/fs_rustix.rs
++++ b/patched/gix-index-0.53.0/src/fs_rustix.rs
+@@ -0,0 +1,208 @@
++// it's allowed for good measure, in case there are systems that use different types for that.
++use std::{path::Path, time::SystemTime};
++
++/// A structure to partially mirror [`std::fs::Metadata`].
++#[cfg(unix)]
++pub struct Metadata(rustix::fs::Stat);
++
++#[cfg(not(unix))]
++/// A structure to partially mirror [`std::fs::Metadata`].
++pub struct Metadata(std::fs::Metadata);
++
++/// Lifecycle
++impl Metadata {
++    /// Obtain the metadata at `path` without following symlinks.
++    pub fn from_path_no_follow(path: &Path) -> Result<Self, std::io::Error> {
++        #[cfg(unix)]
++        {
++            rustix::fs::lstat(path).map(Metadata).map_err(Into::into)
++        }
++        #[cfg(not(unix))]
++        path.symlink_metadata().map(Metadata)
++    }
++
++    /// Obtain the metadata at `path` without following symlinks.
++    pub fn from_file(file: &std::fs::File) -> Result<Self, std::io::Error> {
++        #[cfg(unix)]
++        {
++            rustix::fs::fstat(file).map(Metadata).map_err(Into::into)
++        }
++        #[cfg(not(unix))]
++        file.metadata().map(Metadata)
++    }
++}
++
++/// Access
++#[allow(clippy::len_without_is_empty)]
++impl Metadata {
++    /// Return true if the metadata belongs to a directory
++    pub fn is_dir(&self) -> bool {
++        #[cfg(unix)]
++        {
++            (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFDIR as u32
++        }
++        #[cfg(not(unix))]
++        self.0.is_dir()
++    }
++
++    /// Return the time at which the underlying file was modified.
++    pub fn modified(&self) -> Option<SystemTime> {
++        #[cfg(unix)]
++        {
++            #[cfg(not(any(target_os = "aix", target_os = "hurd")))]
++            let seconds = self.0.st_mtime;
++            #[cfg(any(target_os = "aix", target_os = "hurd"))]
++            let seconds = self.0.st_mtim.tv_sec;
++
++            #[cfg(not(any(target_os = "aix", target_os = "hurd")))]
++            let nanoseconds = self.0.st_mtime_nsec;
++            #[cfg(any(target_os = "aix", target_os = "hurd"))]
++            let nanoseconds = self.0.st_mtim.tv_nsec;
++
++            // All operating systems treat the seconds as offset from unix epoch, hence it must
++            // be signed in order to deal with dates before epoch.
++            // Rustix seems to think this value is u64, but we fix it here for now.
++            let seconds = seconds as i64;
++            system_time_from_secs_nanos(seconds, nanoseconds.try_into().ok()?)
++        }
++        #[cfg(not(unix))]
++        self.0.modified().ok()
++    }
++
++    /// Return the time at which the underlying file was created.
++    ///
++    /// Note that this differs from [`std::fs::Metadata::created()`] which would return
++    /// the inode birth time, which is notably different to what `git` does.
++    pub fn created(&self) -> Option<SystemTime> {
++        #[cfg(unix)]
++        {
++            #[cfg(not(any(target_os = "aix", target_os = "hurd")))]
++            let seconds = self.0.st_ctime;
++            #[cfg(any(target_os = "aix", target_os = "hurd"))]
++            let seconds = self.0.st_ctim.tv_sec;
++
++            #[cfg(not(any(target_os = "aix", target_os = "hurd")))]
++            let nanoseconds = self.0.st_ctime_nsec;
++            #[cfg(any(target_os = "aix", target_os = "hurd"))]
++            let nanoseconds = self.0.st_ctim.tv_nsec;
++
++            // All operating systems treat the seconds as offset from unix epoch, hence it must
++            // be signed in order to deal with dates before epoch.
++            // Rustix seems to think this value is u64, but we fix it here for now.
++            let seconds = seconds as i64;
++            system_time_from_secs_nanos(seconds, nanoseconds.try_into().ok()?)
++        }
++        #[cfg(not(unix))]
++        self.0.created().ok()
++    }
++
++    /// Return the size of the file in bytes.
++    pub fn len(&self) -> u64 {
++        #[cfg(unix)]
++        {
++            self.0.st_size as u64
++        }
++        #[cfg(not(unix))]
++        self.0.len()
++    }
++
++    /// Return the device id on which the file is located, or 0 on windows.
++    pub fn dev(&self) -> u64 {
++        #[cfg(unix)]
++        {
++            self.0.st_dev as u64
++        }
++        #[cfg(not(unix))]
++        0
++    }
++
++    /// Return the inode id tracking the file, or 0 on windows.
++    pub fn ino(&self) -> u64 {
++        #[cfg(unix)]
++        {
++            self.0.st_ino as u64
++        }
++        #[cfg(not(unix))]
++        0
++    }
++
++    /// Return the user-id of the file or 0 on windows.
++    pub fn uid(&self) -> u32 {
++        #[cfg(unix)]
++        {
++            self.0.st_uid as u32
++        }
++        #[cfg(not(unix))]
++        0
++    }
++
++    /// Return the group-id of the file or 0 on windows.
++    pub fn gid(&self) -> u32 {
++        #[cfg(unix)]
++        {
++            self.0.st_gid as u32
++        }
++        #[cfg(not(unix))]
++        0
++    }
++
++    /// Return `true` if the file's executable bit is set, or `false` on windows.
++    pub fn is_executable(&self) -> bool {
++        #[cfg(unix)]
++        {
++            (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFREG as u32
++                && self.0.st_mode as u32 & libc::S_IXUSR as u32 == libc::S_IXUSR as u32
++        }
++        #[cfg(not(unix))]
++        gix_fs::is_executable(&self.0)
++    }
++
++    /// Return `true` if the file's is a symbolic link.
++    pub fn is_symlink(&self) -> bool {
++        #[cfg(unix)]
++        {
++            (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFLNK as u32
++        }
++        #[cfg(not(unix))]
++        self.0.is_symlink()
++    }
++
++    /// Return `true` if this is a regular file, executable or not.
++    pub fn is_file(&self) -> bool {
++        #[cfg(unix)]
++        {
++            (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFREG as u32
++        }
++        #[cfg(not(unix))]
++        self.0.is_file()
++    }
++}
++
++#[cfg(unix)]
++fn system_time_from_secs_nanos(secs: i64, nanos: i32) -> Option<SystemTime> {
++    // Copied from https://github.com/rust-lang/rust at a8ece1190bf6b340175bc5b688e52bd29924f483, MIT licensed, and adapted.
++    // On Apple OS, dates before epoch are represented differently than on other
++    // Unix platforms: e.g. 1/10th of a second before epoch is represented as `seconds=-1`
++    // and `nanoseconds=100_000_000` on other platforms, but is `seconds=0` and
++    // `nanoseconds=-900_000_000` on Apple OS.
++    //
++    // To compensate, we first detect this special case by checking if both
++    // seconds and nanoseconds are in range, and then correct the value for seconds
++    // and nanoseconds to match the common unix representation.
++    //
++    // Please note that Apple OS nonetheless accepts the standard unix format when
++    // setting file times, which makes this compensation round-trippable and generally
++    // transparent.
++    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "watchos"))]
++    let (secs, nanos) = if (secs <= 0 && secs > i64::MIN) && (nanos < 0 && nanos > -1_000_000_000) {
++        (secs - 1, nanos + 1_000_000_000)
++    } else {
++        (secs, nanos)
++    };
++    let d = std::time::Duration::new(secs.abs_diff(0), nanos.try_into().ok()?);
++    Some(if secs < 0 {
++        std::time::UNIX_EPOCH - d
++    } else {
++        std::time::UNIX_EPOCH + d
++    })
++}
+--- a/patched/gix-index-0.53.0/src/fs_taaj.rs
++++ b/patched/gix-index-0.53.0/src/fs_taaj.rs
+@@ -0,0 +1,88 @@
++// TheTaaJ (ports/cargo): the same metadata from std's stat
++// (MetadataExt), there being no rustix for TheTaaJ - ctime as git takes
++// it (st_ctime), not std's birth time.
++use std::{os::unix::fs::MetadataExt, path::Path, time::SystemTime};
++
++/// A structure to partially mirror [`std::fs::Metadata`].
++pub struct Metadata(std::fs::Metadata);
++
++/// Lifecycle
++impl Metadata {
++    /// Obtain the metadata at `path` without following symlinks.
++    pub fn from_path_no_follow(path: &Path) -> Result<Self, std::io::Error> {
++        path.symlink_metadata().map(Metadata)
++    }
++
++    /// Obtain the metadata at `path` without following symlinks.
++    pub fn from_file(file: &std::fs::File) -> Result<Self, std::io::Error> {
++        file.metadata().map(Metadata)
++    }
++}
++
++/// Access
++#[allow(clippy::len_without_is_empty)]
++impl Metadata {
++    /// Return true if the metadata belongs to a directory
++    pub fn is_dir(&self) -> bool {
++        self.0.is_dir()
++    }
++
++    /// Return the time at which the underlying file was modified.
++    pub fn modified(&self) -> Option<SystemTime> {
++        system_time_from_secs_nanos(self.0.mtime(), self.0.mtime_nsec().try_into().ok()?)
++    }
++
++    /// Return the time at which the underlying file's status last changed (st_ctime, as git).
++    pub fn created(&self) -> Option<SystemTime> {
++        system_time_from_secs_nanos(self.0.ctime(), self.0.ctime_nsec().try_into().ok()?)
++    }
++
++    /// Return the size of the file in bytes.
++    pub fn len(&self) -> u64 {
++        self.0.size()
++    }
++
++    /// Return the device id on which the file is located.
++    pub fn dev(&self) -> u64 {
++        self.0.dev()
++    }
++
++    /// Return the inode id tracking the file.
++    pub fn ino(&self) -> u64 {
++        self.0.ino()
++    }
++
++    /// Return the user-id of the file.
++    pub fn uid(&self) -> u32 {
++        self.0.uid()
++    }
++
++    /// Return the group-id of the file.
++    pub fn gid(&self) -> u32 {
++        self.0.gid()
++    }
++
++    /// Return `true` if the file's executable bit is set.
++    pub fn is_executable(&self) -> bool {
++        self.0.is_file() && self.0.mode() & 0o100 != 0
++    }
++
++    /// Return `true` if the file's is a symbolic link.
++    pub fn is_symlink(&self) -> bool {
++        self.0.is_symlink()
++    }
++
++    /// Return `true` if this is a regular file, executable or not.
++    pub fn is_file(&self) -> bool {
++        self.0.is_file()
++    }
++}
++
++fn system_time_from_secs_nanos(secs: i64, nanos: i32) -> Option<SystemTime> {
++    let d = std::time::Duration::new(secs.abs_diff(0), nanos.try_into().ok()?);
++    Some(if secs < 0 {
++        std::time::UNIX_EPOCH - d
++    } else {
++        std::time::UNIX_EPOCH + d
++    })
++}
+--- a/patched/gix-prompt-0.15.1/Cargo.toml
++++ b/patched/gix-prompt-0.15.1/Cargo.toml
+@@ -53,10 +53,10 @@
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dev-dependencies.expectrl]
+ version = "0.7.0"
+ 
+-[target."cfg(unix)".dependencies.parking_lot]
++[target."cfg(all(unix, not(target_os = \"taaj\")))".dependencies.parking_lot]
+ version = "0.12.4"
+ 
+-[target."cfg(unix)".dependencies.rustix]
++[target."cfg(all(unix, not(target_os = \"taaj\")))".dependencies.rustix]
+ version = "1.1.2"
+ features = ["termios"]
+ 
+--- a/patched/gix-prompt-0.15.1/src/lib.rs
++++ b/patched/gix-prompt-0.15.1/src/lib.rs
+@@ -12,10 +12,12 @@
+ 
+ ///
+ pub mod unix;
+-#[cfg(unix)]
++// TheTaaJ (ports/cargo): no terminal prompts there (rustix's termios is
++// not there) - prompting is the platform's helpers', as elsewhere.
++#[cfg(all(unix, not(target_os = "taaj")))]
+ use unix::imp;
+ 
+-#[cfg(not(unix))]
++#[cfg(any(not(unix), target_os = "taaj"))]
+ mod imp {
+     use crate::{Error, Options};
+ 
+--- a/patched/gix-prompt-0.15.1/src/types.rs
++++ b/patched/gix-prompt-0.15.1/src/types.rs
+@@ -13,7 +13,7 @@
+         crate::unix::TTY_PATH
+     )]
+     TtyIo(#[from] std::io::Error),
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "taaj")))]
+     #[error("Failed to obtain or set terminal configuration")]
+     TerminalConfiguration(#[from] rustix::io::Errno),
+ }
+--- a/patched/gix-prompt-0.15.1/src/unix.rs
++++ b/patched/gix-prompt-0.15.1/src/unix.rs
+@@ -1,7 +1,7 @@
+ /// The path to the default TTY on linux
+ pub const TTY_PATH: &str = "/dev/tty";
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "taaj")))]
+ pub(crate) mod imp {
+     use std::{
+         fs::File,
+--- a/patched/jobserver-0.1.34/src/unix.rs
++++ b/patched/jobserver-0.1.34/src/unix.rs
+@@ -357,6 +357,17 @@
+         // integers through `string_arg` above.
+         let read = self.read.as_raw_fd();
+         let write = self.write.as_raw_fd();
++        // TheTaaJ (ports/cargo): no fork, so no pre_exec - std starts the
++        // program with posix_spawn only when there is none. The two ends
++        // are made inheritable here instead, in this process, for every
++        // program it starts (as make's are).
++        #[cfg(target_os = "taaj")]
++        {
++            let _ = cmd;
++            drop(set_cloexec(read, false));
++            drop(set_cloexec(write, false));
++        }
++        #[cfg(not(target_os = "taaj"))]
+         unsafe {
+             cmd.pre_exec(move || {
+                 set_cloexec(read, false)?;
+--- a/patched/socket2-0.6.4/src/sys/unix.rs
++++ b/patched/socket2-0.6.4/src/sys/unix.rs
+@@ -397,6 +397,8 @@
+         )
+     ),
+     target_os = "android",
++    // TheTaaJ (ports/cargo): msghdr's msg_iovlen is a size_t, as Linux's.
++    target_os = "taaj",
+ ))]
+ type IovLen = usize;
+ 
+--- a/patched/tempfile-3.27.0/Cargo.toml
++++ b/patched/tempfile-3.27.0/Cargo.toml
+@@ -88,7 +88,7 @@
+ [dev-dependencies.doc-comment]
+ version = "0.3"
+ 
+-[target.'cfg(any(unix, target_os = "wasi"))'.dependencies.rustix]
++[target.'cfg(all(any(unix, target_os = "wasi"), not(target_os = "taaj")))'.dependencies.rustix]
+ version = "1.1.4"
+ features = ["fs"]
+ 
+--- a/patched/tempfile-3.27.0/src/file/imp/unix.rs
++++ b/patched/tempfile-3.27.0/src/file/imp/unix.rs
+@@ -5,10 +5,16 @@
+ use crate::util;
+ use std::path::Path;
+ 
++#[cfg(not(target_os = "taaj"))]
+ use {
+     rustix::fs::{rename, unlink},
+     std::fs::hard_link,
+ };
++// TheTaaJ (ports/cargo, as rustc's for 3.23): std's own POSIX rename,
++// unlink and stat - the rest rustix gives this file is Linux's and
++// Apple's - so that the crate does not need rustix there.
++#[cfg(target_os = "taaj")]
++use std::fs::{hard_link, remove_file as unlink, rename};
+ 
+ pub fn create_named(
+     path: &Path,
+@@ -80,9 +86,18 @@
+ 
+ pub fn reopen(file: &File, path: &Path) -> io::Result<File> {
+     let new_file = OpenOptions::new().read(true).write(true).open(path)?;
+-    let old_meta = rustix::fs::fstat(file)?;
+-    let new_meta = rustix::fs::fstat(&new_file)?;
+-    if old_meta.st_dev != new_meta.st_dev || old_meta.st_ino != new_meta.st_ino {
++    #[cfg(not(target_os = "taaj"))]
++    let (old_meta, new_meta) = {
++        let (old, new) = (rustix::fs::fstat(file)?, rustix::fs::fstat(&new_file)?);
++        ((old.st_dev as u64, old.st_ino as u64), (new.st_dev as u64, new.st_ino as u64))
++    };
++    #[cfg(target_os = "taaj")]
++    let (old_meta, new_meta) = {
++        use std::os::unix::fs::MetadataExt;
++        let (old, new) = (file.metadata()?, new_file.metadata()?);
++        ((old.dev(), old.ino()), (new.dev(), new.ino()))
++    };
++    if old_meta != new_meta {
+         return Err(io::Error::new(
+             io::ErrorKind::NotFound,
+             "original tempfile has been replaced",
+--- a/src/Cargo.lock
++++ b/src/Cargo.lock
+@@ -968,8 +968,6 @@
+ [[package]]
+ name = "curl-sys"
+ version = "0.4.90+curl-8.21.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "97799a0d220bfb3361e0fe4936966ff8c4b24d65c3f06dfc70d7b680b44e7897"
+ dependencies = [
+  "cc",
+  "libc",
+@@ -1241,8 +1239,6 @@
+ [[package]]
+ name = "filetime"
+ version = "0.2.29"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
+ dependencies = [
+  "cfg-if",
+  "libc",
+@@ -1407,8 +1403,6 @@
+ [[package]]
+ name = "getrandom"
+ version = "0.2.17"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
+ dependencies = [
+  "cfg-if",
+  "libc",
+@@ -1418,8 +1412,6 @@
+ [[package]]
+ name = "getrandom"
+ version = "0.3.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
+ dependencies = [
+  "cfg-if",
+  "libc",
+@@ -1842,8 +1834,6 @@
+ [[package]]
+ name = "gix-index"
+ version = "0.53.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "36d45f82ec5a4d7542ea595e9ad16e03e26c8cb4f221e5bc9fcdcf469f63a681"
+ dependencies = [
+  "bitflags 2.13.0",
+  "bstr",
+@@ -1995,8 +1985,6 @@
+ [[package]]
+ name = "gix-prompt"
+ version = "0.15.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3ee604d7746080ae7e1023bf47204bcc2c5f307bfbe2306a3c90b1bfd1a2c6d8"
+ dependencies = [
+  "gix-command",
+  "gix-config-value",
+@@ -2826,8 +2814,6 @@
+ [[package]]
+ name = "jobserver"
+ version = "0.1.34"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "9afb3de4395d6b3e67a780b6de64b51c978ecf11cb9a462c66be7d4ca9039d33"
+ dependencies = [
+  "getrandom 0.3.4",
+  "libc",
+@@ -2867,9 +2853,7 @@
+ 
+ [[package]]
+ name = "libc"
+-version = "0.2.186"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
++version = "0.2.189"
+ 
+ [[package]]
+ name = "libgit2-sys"
+@@ -4382,8 +4366,6 @@
+ [[package]]
+ name = "socket2"
+ version = "0.6.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
+ dependencies = [
+  "libc",
+  "windows-sys 0.61.2",
+@@ -4504,14 +4486,12 @@
+ [[package]]
+ name = "tempfile"
+ version = "3.27.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+ dependencies = [
+  "fastrand",
+  "getrandom 0.4.3",
+  "once_cell",
+  "rustix",
+- "windows-sys 0.61.2",
++ "windows-sys 0.52.0",
+ ]
+ 
+ [[package]]
+--- a/src/Cargo.toml
++++ b/src/Cargo.toml
+@@ -45,13 +45,13 @@
+ core-foundation = { version = "0.10.1", features = ["mac_os_10_7_support"] }
+ crates-io = { version = "0.41.3", path = "crates/crates-io" }
+ criterion = { version = "0.8.2", features = ["html_reports"] }
+-curl = "0.4.49"
+-curl-sys = "0.4.88"
++curl = { version = "0.4.49", default-features = false }
++curl-sys = { version = "0.4.88", default-features = false }
+ filetime = "0.2.27"
+ flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
+ futures = { version = "0.3.32", default-features = false, features = ["std", "executor", "async-await"]}
+ futures-timer = "3.0.3"
+-git2 = { version = "0.21.0", features = ["https", "ssh"] }
++git2 = { version = "0.21.0", default-features = false }
+ git2-curl = "0.22.0"
+ # When updating this, also see if `gix-transport` further down needs updating or some auth-related tests will fail.
+ gix = { version = "0.85.0", default-features = false, features = ["sha1", "progress-tree", "parallel", "dirwalk", "status"] }
+@@ -169,18 +169,17 @@
+ cargo-util-schemas.workspace = true
+ cargo-util-terminal.workspace = true
+ cargo-util.workspace = true
+-clap = { workspace = true, features = ["wrap_help"] }
++clap.workspace = true
+ clap_complete.workspace = true
+ color-print.workspace = true
+ crates-io.workspace = true
+-curl = { workspace = true, features = ["http2"] }
++curl.workspace = true
+ curl-sys.workspace = true
+ filetime.workspace = true
+ flate2.workspace = true
+ futures.workspace = true
+ futures-timer.workspace = true
+-git2.workspace = true
+-git2-curl.workspace = true
++git2 = { workspace = true, features = ["cred"] }
+ gix.workspace = true
+ glob.workspace = true
+ heck.workspace = true
+@@ -242,6 +241,17 @@
+ [target.'cfg(target_os = "macos")'.dependencies]
+ cargo-credential-macos-keychain.workspace = true
+ 
++# TheTaaJ (ports/cargo): no TLS, no SSH and no HTTP/2 there - cargo builds
++# from local sources (--offline, a directory of crates); everywhere else,
++# what cargo has always had.
++[target.'cfg(not(target_os = "taaj"))'.dependencies]
++curl = { workspace = true, features = ["http2", "ssl"] }
++curl-sys = { workspace = true, features = ["ssl"] }
++# (Wrapping help to the terminal's width asks rustix for it.)
++clap = { workspace = true, features = ["wrap_help"] }
++git2 = { workspace = true, features = ["https", "ssh"] }
++git2-curl.workspace = true
++
+ [target.'cfg(not(windows))'.dependencies]
+ openssl = { workspace = true, optional = true }
+ openssl-src = { workspace = true, optional = true }
+@@ -293,6 +303,30 @@
+ # when using Cargo as a library. By default, it is 'http-transport-curl'.
+ http-transport-curl = ["gix/blocking-http-transport-curl"]
+ http-transport-reqwest = ["gix/blocking-http-transport-reqwest"]
++# TheTaaJ (ports/cargo): gix's client without an HTTP transport - git over
++# HTTP would need curl's TLS, which cargo for TheTaaJ is built without.
++http-transport-none = ["gix/blocking-network-client"]
+ 
+ [lints]
+ workspace = true
++
++# TheTaaJ (ports/cargo): the libc crate with TheTaaJ's module, as std's
++# and rustc's (ports/rust, ports/rustc).
++[patch.crates-io]
++libc = { path = "../taaj-libc" }
++# Two crates that use rustix, which has no TheTaaJ: std in its place there.
++tempfile = { path = "../patched/tempfile-3.27.0" }
++gix-index = { path = "../patched/gix-index-0.53.0" }
++# getrandom with its C library's getrandom, as rustc's for 0.2.16 and 0.3.3.
++getrandom = { path = "../patched/getrandom-0.3.4" }
++getrandom02 = { package = "getrandom", path = "../patched/getrandom-0.2.17" }
++# filetime with utimensat, as on the BSDs.
++filetime = { path = "../patched/filetime-0.2.29" }
++# libcurl configured for TheTaaJ: no peer names, no Unix sockets.
++curl-sys = { path = "../patched/curl-sys-0.4.90+curl-8.21.0" }
++# socket2: msghdr's iovec count a size_t on TheTaaJ.
++socket2 = { path = "../patched/socket2-0.6.4" }
++# gix-prompt: no terminal prompts on TheTaaJ (rustix's termios).
++gix-prompt = { path = "../patched/gix-prompt-0.15.1" }
++# jobserver: its pipe made inheritable without pre_exec (no fork on TheTaaJ).
++jobserver = { path = "../patched/jobserver-0.1.34" }
+--- a/src/src/compiler/build_context/target_info.rs
++++ b/src/src/compiler/build_context/target_info.rs
+@@ -703,6 +703,14 @@
+         (line.contains("unsupported crate type") || line.contains("unknown crate type"))
+             && line.contains(&format!("crate type `{}`", crate_type))
+     });
++    // TheTaaJ (ports/cargo): no dynamic libraries there, so rustc drops
++    // these three - and says so on its standard error, which a rustc
++    // linked with a C library from before K261's (fd 2 a pipe, libc's
++    // spawn.rs) cannot hand back. Only when nothing came back.
++    #[cfg(target_os = "taaj")]
++    let not_supported = not_supported
++        || (error.trim().is_empty()
++            && matches!(crate_type, CrateType::Dylib | CrateType::Cdylib | CrateType::ProcMacro));
+     if not_supported {
+         return Ok(None);
+     }
+--- a/src/src/context/mod.rs
++++ b/src/src/context/mod.rs
+@@ -2159,8 +2159,12 @@
+ }
+ 
+ pub fn homedir(cwd: &Path) -> Option<PathBuf> {
+-    ::home::cargo_home_with_cwd(cwd)
+-        .ok()
++    let home = ::home::cargo_home_with_cwd(cwd).ok();
++    // TheTaaJ (ports/cargo): it has no users, so no home but $HOME - and
++    // with no $HOME, the root, as its shell's `cd` takes it: /.cargo.
++    #[cfg(target_os = "taaj")]
++    let home = home.or_else(|| Some(PathBuf::from("/.cargo")));
++    home
+         // https://github.com/rust-lang/cargo/issues/15981
+         // This is so everything shares one spelling and
+         // isn't incorrectly seen as distinct.
+--- a/src/src/sources/git/utils.rs
++++ b/src/src/sources/git/utils.rs
+@@ -1587,9 +1587,13 @@
+         Err(..) => return,
+     };
+ 
++    // TheTaaJ (ports/cargo): no git over HTTP there (no git2-curl).
++    #[cfg(not(target_os = "taaj"))]
+     unsafe {
+         git2_curl::register(handle);
+     }
++    #[cfg(target_os = "taaj")]
++    drop(handle);
+ }
+ 
+ /// Attempts to `git gc` a repository.
+--- a/src/src/workspace/profiles.rs
++++ b/src/src/workspace/profiles.rs
+@@ -78,6 +78,12 @@
+                 .incremental
+                 .or_else(|| is_ci().then_some(false)),
+         };
++        // TheTaaJ (ports/cargo): rustc's incremental compilation locks its
++        // session directory, and TheTaaJ's files keep no locks (ENOLCK) -
++        // off unless asked for (CARGO_INCREMENTAL, build.incremental), as
++        // on CI.
++        #[cfg(target_os = "taaj")]
++        let incremental = incremental.or(Some(false));
+         let mut profiles = merge_config_profiles(ws, requested_profile)?;
+         let rustc_host = ws.gctx().load_global_rustc(Some(ws))?.host;
+ 

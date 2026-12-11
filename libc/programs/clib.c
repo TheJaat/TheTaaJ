@@ -2047,6 +2047,54 @@ static void queries(void)
 /* What CMake's libuv asked of the library (K263, cmake-1): getrusage;
  * the socket message types and their CMSG macros, as Linux lays them
  * out; sendmsg's refusal of control data, and socketpair's two. */
+/* What cargo's crates asked of the library (K261, cargo-1): POSIX's
+ * threads said in unistd.h (libgit2), and sigwait (libgit2: a pending
+ * SIGPIPE taken). */
+static int waited_handler_ran;
+static void waited_handler(int signal)
+{
+    (void)signal;
+    waited_handler_ran = 1;
+}
+
+static void for_cargo(void)
+{
+#if !defined(_POSIX_THREADS) || _POSIX_THREADS <= 0
+    check(0, "_POSIX_THREADS: threads are here");
+#else
+    check(_POSIX_THREADS == 200809L, "_POSIX_THREADS: threads are here");
+#endif
+    sigset_t usr1, old;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    signal(SIGUSR1, waited_handler);
+    sigprocmask(SIG_BLOCK, &usr1, &old);
+    waited_handler_ran = 0;
+    raise(SIGUSR1);
+    int got = 0;
+    check(sigwait(&usr1, &got) == 0 && got == SIGUSR1, "sigwait takes a pending signal");
+    sigset_t now;
+    sigpending(&now);
+    check(!sigismember(&now, SIGUSR1) && !waited_handler_ran, "and it is no longer pending, its handler not run");
+    sigset_t alrm;
+    sigemptyset(&alrm);
+    sigaddset(&alrm, SIGALRM);
+    sigprocmask(SIG_BLOCK, &alrm, NULL);
+    struct timespec before, after;
+    clock_gettime(CLOCK_MONOTONIC, &before);
+    alarm(1);
+    got = 0;
+    check(sigwait(&alrm, &got) == 0 && got == SIGALRM, "sigwait waits for a signal to come");
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    long waited = (after.tv_sec - before.tv_sec) * 1000 + (after.tv_nsec - before.tv_nsec) / 1000000;
+    check(waited >= 900 && waited < 3000, "the alarm's second");
+    sigset_t none;
+    sigemptyset(&none);
+    check(sigwait(&none, &got) == EINVAL, "sigwait of no signal: EINVAL");
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    signal(SIGUSR1, SIG_DFL);
+}
+
 static void for_cmake(void)
 {
     struct rusage before, after;
@@ -2132,6 +2180,7 @@ int main(int argc, char **argv)
     big_reads();
     for_python();
     for_cmake();
+    for_cargo();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

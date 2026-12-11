@@ -1,0 +1,32 @@
+cargo 1.100.0 (its own version 0.101.0), Rust's package manager and
+build tool (https://doc.rust-lang.org/cargo), by the Rust project's
+contributors, under the MIT and Apache 2.0 licences (LICENSE-MIT and
+LICENSE-APACHE in src/tools/cargo).
+
+  from     the rustc 1.100.0 source release ports/rustc/UPSTREAM names
+           (rustc-1.100.0-src.tar.xz, sha256 90dab90b...f586f63b2):
+           src/tools/cargo, and the crates it uses, in vendor/ - pinned
+           by cargo's Cargo.lock and checked by their
+           .cargo-checksum.json. Nothing else is downloaded.
+
+tools/build-cargo.sh copies them out of host-tools/rustc-1.100.0 (which
+tools/build-rustc.sh made) and applies what is here:
+
+  cargo-taaj.patch   TheTaaJ's changes, a diff of the copied tree:
+    src/Cargo.toml   on TheTaaJ, curl and curl-sys without TLS or
+                     HTTP/2, git2 without HTTPS or SSH (but its
+                     credential helpers), no git2-curl, clap without
+                     wrap_help; the feature http-transport-none (gix's
+                     client with no HTTP transport); [patch.crates-io]
+                     for the libc crate for TheTaaJ and the crates below
+    src/Cargo.lock   the same, locked
+    src/src/sources/git/utils.rs
+                     no git2-curl on TheTaaJ
+    patched/         eight vendored crates given a TheTaaJ case:
+                     tempfile, gix-index and gix-prompt without rustix
+                     (std's own calls); getrandom 0.2 and 0.3 (the C
+                     library's getrandom, as rustc's patch for 0.2.16 and
+                     0.3.3); filetime (utimensat); curl-sys (no peer
+                     names or Unix sockets); socket2 (msghdr's size_t)
+
+Everywhere but TheTaaJ, cargo is built as before.

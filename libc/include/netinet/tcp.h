@@ -7,5 +7,11 @@
  * what every connection does already, and getsockopt says 1; asking for
  * 0, to be held back, is refused (ENOPROTOOPT). */
 #define TCP_NODELAY 1
+/* Keepalives' timing, named for Rust's socket2 (K261) and refused
+ * (ENOPROTOOPT): the stack's own keepalives (K35) are not asked for per
+ * socket. */
+#define TCP_KEEPIDLE 4
+#define TCP_KEEPINTVL 5
+#define TCP_KEEPCNT 6
 
 #endif
