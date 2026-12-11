@@ -428,7 +428,7 @@ fn paced_calls() -> i64 {
         eprintln!("ipcbench: no channels");
         return 1;
     };
-    let given = taaj::start::Given { input: Some(its_requests), output: Some(its_replies), no_log: false };
+    let given = taaj::start::Given { input: Some(its_requests), output: Some(its_replies), ..Default::default() };
     let process = match taaj::start::start("ipcbench", &["serve"], given) {
         Ok(process) => process,
         Err(why) => {

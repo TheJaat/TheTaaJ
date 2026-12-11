@@ -37,6 +37,12 @@ taaj::program!(main);
 const ARCH: Arch = Arch::X86_64;
 #[cfg(target_arch = "aarch64")]
 const ARCH: Arch = Arch::Aarch64;
+// RISC-V and LoongArch: gdbremote has no register layout for them yet,
+// and the program is built for every CPU's disk (USER_RV64_BINS is
+// AArch64's list), so it must compile there - `main` refuses before
+// anything uses this placeholder.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const ARCH: Arch = Arch::X86_64;
 
 /// How many ticks the program has to stop after it is started.
 const START_PATIENCE: u64 = 300;
@@ -265,6 +271,10 @@ fn start(name: &str, arguments: &[String]) -> Result<Handle, String> {
 }
 
 fn main() -> i64 {
+    if cfg!(not(any(target_arch = "x86_64", target_arch = "aarch64"))) {
+        eprintln!("debugserver: no debugging of programs on this CPU yet");
+        return 1;
+    }
     let arguments = taaj::arguments();
     let usage = "usage: debugserver [--from ADDRESS] PORT PROGRAM [ARGUMENTS]";
     let (from, rest) = match arguments.split_first() {
