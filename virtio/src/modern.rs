@@ -80,6 +80,34 @@ impl Structures {
         let all = [Some(self.notify), Some(self.isr), self.device];
         all.iter().flatten().all(|region| region.bar == bar).then_some(bar)
     }
+
+    /// The BAR the common configuration, the notify area and the
+    /// device's configuration share, if they do - the ISR left out: a
+    /// driver on MSI-X never reads it, and one that would (a pin, K14)
+    /// asks `isr_at` whether it can.
+    pub fn main_bar(&self) -> Option<u8> {
+        let bar = self.common.bar;
+        let all = [Some(self.notify), self.device];
+        all.iter().flatten().all(|region| region.bar == bar).then_some(bar)
+    }
+
+    /// Where the interrupt status byte (ISR) is in BAR `bar`, mapped
+    /// `bar_size` bytes long - as the device's own capability says, its
+    /// BAR and offset - or why it cannot be read there: in another BAR,
+    /// an empty structure, or past the BAR's end. A device on its pin
+    /// (no MSI-X) must have its ISR read to let the pin down.
+    pub fn isr_at(&self, bar: u8, bar_size: u64) -> Result<u32, &'static str> {
+        if self.isr.bar != bar {
+            return Err("its ISR is in another BAR than the one mapped");
+        }
+        if self.isr.length == 0 {
+            return Err("its ISR structure is empty");
+        }
+        if u64::from(self.isr.offset) + 1 > bar_size {
+            return Err("its ISR is past the end of its BAR");
+        }
+        Ok(self.isr.offset)
+    }
 }
 
 /// Why a device's structures could not be found.
@@ -485,6 +513,31 @@ mod tests {
         assert_eq!(found.notify, Region { bar: 4, offset: 0x3000, length: 0x1000 });
         assert_eq!(found.notify_multiplier, 4);
         assert_eq!(found.one_bar(), Some(4));
+    }
+
+    #[test]
+    fn the_isr_is_where_its_capability_says_or_it_is_not_read() {
+        // QEMU's layout: everything in BAR 4, the ISR at 0x1000.
+        let found = structures(|at| qemu().read(at)).unwrap();
+        assert_eq!(found.main_bar(), Some(4));
+        assert_eq!(found.isr_at(4, 0x4000), Ok(0x1000));
+        // Not assumed: a BAR too short for it.
+        assert_eq!(found.isr_at(4, 0x1000), Err("its ISR is past the end of its BAR"));
+        assert_eq!(found.isr_at(4, 0x1001), Ok(0x1000));
+        // Another device puts its ISR in BAR 2: the rest still share BAR
+        // 4 (driven, on MSI-X or polled), but no pin - its ISR is not in
+        // what is mapped. `one_bar`, which wants all, says none.
+        let mut space = qemu();
+        space.virtio(0x60, 0x70, ISR, 2, 0x80, 0x4, None);
+        let other = structures(|at| space.read(at)).unwrap();
+        assert_eq!(other.isr, Region { bar: 2, offset: 0x80, length: 4 });
+        assert_eq!(other.main_bar(), Some(4));
+        assert_eq!(other.one_bar(), None);
+        assert_eq!(other.isr_at(4, 0x4000), Err("its ISR is in another BAR than the one mapped"));
+        // An empty ISR structure.
+        let mut space = qemu();
+        space.virtio(0x60, 0x70, ISR, 4, 0x1000, 0, None);
+        assert_eq!(structures(|at| space.read(at)).unwrap().isr_at(4, 0x4000), Err("its ISR structure is empty"));
     }
 
     #[test]

@@ -83,8 +83,10 @@ enum Transport {
     /// modern one's: they notify and take interrupts the same way.
     Memory(*mut u32),
     /// A modern device on a PCI bus (K81): its queue's notify register,
-    /// in the mapped BAR. Its interrupts are MSI-X messages, or none.
-    Notify(*mut u16),
+    /// in the mapped BAR. Its interrupts are MSI-X messages, its pin
+    /// (K14, blk-pin-1) - then `isr` is its interrupt status byte, where
+    /// its capability says, read to let the pin down - or none.
+    Notify { notify: *mut u16, isr: Option<*mut u8> },
 }
 
 impl Transport {
@@ -117,7 +119,7 @@ impl Transport {
             // SAFETY: the queue's notify register, inside the notify
             // area (checked in `start_modern`). A modern device is told
             // which queue by the value: 0.
-            Transport::Notify(at) => unsafe { at.write_volatile(0u16.to_le()) },
+            Transport::Notify { notify, .. } => unsafe { notify.write_volatile(0u16.to_le()) },
         }
     }
 
@@ -140,7 +142,16 @@ impl Transport {
                 // SAFETY: the device's ISR port, inside the ports given.
                 let _ = unsafe { taaj::port::in8(ports + legacy::ISR) };
             }
-            Transport::Notify(_) => {}
+            // A modern one's pin the same way, through its ISR structure
+            // (mapped only when on its pin); on MSI-X, nothing.
+            Transport::Notify { isr, .. } => {
+                if let Some(isr) = isr {
+                    // SAFETY: the ISR byte inside the BAR (`start_modern`
+                    // checked it with `isr_at`). Volatile: the read is
+                    // what clears it and lets the pin down.
+                    let _ = unsafe { isr.read_volatile() };
+                }
+            }
             // SAFETY: the two interrupt registers.
             Transport::Memory(registers) => unsafe {
                 let why = Transport::read(registers, mmio::INTERRUPT_STATUS);
@@ -345,8 +356,25 @@ impl Disk {
         bar: *mut u8,
         bar_size: u64,
         memory: *mut u8,
-        interrupt: Option<Handle>,
+        mut interrupt: Option<Handle>,
     ) -> Result<Disk, &'static str> {
+        // On its pin (no MSI-X), the ISR must be read to let it down: as
+        // its own capability says (`isr_at`: the BAR mapped, the offset
+        // inside it) - never a layout assumed. If it cannot be read the
+        // pin would stay up: let it go, and poll.
+        let mut isr = None;
+        if interrupt.is_some() && !info.msix {
+            match structures.isr_at(structures.common.bar, bar_size) {
+                // SAFETY: inside the mapping (`isr_at` checked).
+                Ok(offset) => isr = Some(unsafe { bar.add(offset as usize) }),
+                Err(why) => {
+                    println!("[blk] not on its pin: {why} - polled");
+                    if let Some(line) = interrupt.take() {
+                        let _ = taaj::close(line);
+                    }
+                }
+            }
+        }
         // Each structure, if it is inside the BAR.
         let region = |r: modern::Region| {
             (u64::from(r.offset) + u64::from(r.length) <= bar_size && r.offset.is_multiple_of(8)).then(|| {
@@ -363,7 +391,7 @@ impl Disk {
         // SAFETY: the DMA memory, mapped here, QUEUE_AREA bytes and more.
         unsafe { memory.write_bytes(0, QUEUE_AREA) };
         let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY);
-        let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: interrupt.map(|_| 0) };
+        let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: interrupt.filter(|_| info.msix).map(|_| 0) };
         let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
         let accepted = modern::start(&mut modern::Pci(common), wanted, &[queue], &mut given)?;
         // Where queue 0 is notified: inside the notify area, or not at all.
@@ -379,7 +407,7 @@ impl Disk {
         let queue = unsafe { Queue::modern(memory, given[0].layout) };
         let sectors = u64::from(config.read32(0)) | u64::from(config.read32(4)) << 32;
         Ok(Disk {
-            transport: Transport::Notify(notify),
+            transport: Transport::Notify { notify, isr },
             queue,
             memory,
             physical: info.dma_physical,
@@ -609,7 +637,7 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
         if disk.cache { ", a write cache (flushed on commit)" } else { "" },
         disk.queue.size(),
         disk.depth,
-        if interrupt.is_some() { "MSI-X interrupts" } else { "polled" }
+        match (info.msix, disk.interrupt.is_some()) { (true, _) => "MSI-X interrupts", (_, true) => "its pin's interrupts (wired)", _ => "polled" }
     );
     Ok(disk)
 }
@@ -699,9 +727,11 @@ fn main() -> i64 {
         info.device_id == modern::PCI_DEVICE_BLOCK || (NO_PORTS && info.device_id == virtio::PCI_DEVICE_BLOCK && modern::structures(read).is_ok())
     }) {
         // A modern one (K81): its structures, from its capability list,
-        // all in one BAR - its interrupt MSI-X, or none.
-        match modern::structures(read).map(|found| (found, found.one_bar())) {
-            Ok((structures, Some(bar))) => match taaj::device::claim_pci(handle, &mut info, u64::from(bar), &[abi::device::MSIX], "blk") {
+        // in one BAR - its interrupt MSI-X, else its pin (K14, blk-pin-1:
+        // only if its ISR structure is in that BAR too - `start_modern`),
+        // else none.
+        match modern::structures(read).map(|found| (found, found.main_bar())) {
+            Ok((structures, Some(bar))) => match taaj::device::claim_pci(handle, &mut info, u64::from(bar), &[abi::device::MSIX, abi::device::WIRED], "blk") {
                 Ok((registers, interrupt)) => start_modern_on_pci(&info, &structures, registers, dma, interrupt),
                 Err(error) => {
                     println!("[blk] the device's registers or interrupt: {error:?}");
@@ -719,8 +749,8 @@ fn main() -> i64 {
         }
     } else if let Some(mut info) = PciDeviceInfo::from_bytes(described) {
         // MSI-X, else its pin (K14: a legacy device's INTx, let down by
-        // reading ISR - `interrupt_seen`), else polled. Not for a modern
-        // one yet: its ISR is a structure of its own, not mapped here.
+        // reading ISR - `interrupt_seen`), else polled. (A modern one's
+        // ISR is a structure of its own: the branch above.)
         match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSIX, abi::device::WIRED], "blk") {
             Ok((ports, interrupt)) => start_on_pci(&info, ports, dma, interrupt),
             Err(error) => {
