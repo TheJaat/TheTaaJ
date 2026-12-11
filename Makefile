@@ -2272,6 +2272,17 @@ usb64-test: iso64 cprogs64 tfstool-rs
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/usb-test.sh $(ISO64_IMG) $(USB64_LOG).disk $(USB64_LOG)
 	@echo "usb64-test passed"
 
+# The network through a USB adapter that comes and goes (net-usb-1):
+# QEMU's usb-net as the only card - net started for the USB bus alone -
+# DHCP and a TCP connection through it, then pulled out and another
+# adapter put in (QEMU's monitor), and used (kernel64/scripts/
+# net-usb-test.sh).
+NET_USB64_LOG = $(BUILD_DIR)/net-usb64.log
+net-usb64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(NET_USB64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/net-usb-test.sh $(ISO64_IMG) $(NET_USB64_LOG).disk $(NET_USB64_LOG)
+	@echo "net-usb64-test passed"
+
 # More PCI functions than a channel holds (32): VMware's 32 root ports
 # filled the kernel's hand-off to init, and its disk was dropped. A q35
 # with 40 root ports: every function reaches init, at boot and when
@@ -3727,6 +3738,7 @@ TEST64_PARTS = \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
 	usb64-test \
+	net-usb64-test \
 	manydev64-test \
 	stick64-test \
 	gpt64-test \

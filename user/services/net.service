@@ -1,5 +1,6 @@
-# The network service. Not in a recovery start (K133).
-when card
+# The network service. Not in a recovery start (K133). On a machine with
+# a network card, or a USB bus that may have an adapter (net-usb-1).
+when card usb
 unless recovery
 # Its requests, its names, net.admin's requests (K56), and the clock
 # (K156: network time).
@@ -12,9 +13,10 @@ grant system write
 # it is started again (K59).
 grant crashes read write
 grant hold send receive
-# The files, read-only, for /etc/hosts (hosts-1): HOSTS answers
-# programs given the network and not the files.
-uses nic nic.2 files.look
+# The cards: the first, a second (K57), a USB adapter (net-usb-1); and
+# the files, read-only, for /etc/hosts (hosts-1): HOSTS answers programs
+# given the network and not the files.
+uses nic nic.2 nic.usb files.look
 serves net net.out send
 serves net.admin net.admin.out send
 # The longer patience, as for fs: it waits on the card's driver.

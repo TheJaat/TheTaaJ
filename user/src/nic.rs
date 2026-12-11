@@ -111,6 +111,42 @@ impl Nic {
         }
     }
 
+    /// INFO asked without waiting (net-usb-1): `ask_info` sends it and gives
+    /// the channel its answer comes on, to be waited on with others;
+    /// `info_answer` reads it when it has come. A driver that answers only
+    /// once its card is there (usbnet) is then asked without holding up
+    /// whoever asks.
+    pub fn ask_info(&self) -> Result<Handle, Error> {
+        let (answer, theirs) = crate::channel_create()?;
+        if let Err(error) = crate::send(self.requests, &[nic::INFO], &[theirs]) {
+            let _ = (crate::close(answer), crate::close(theirs));
+            return Err(error);
+        }
+        Ok(answer)
+    }
+
+    /// The answer to `ask_info` on `answer`, if it has come: Ok(None) if
+    /// not yet; the card's Info; or an error - the request refused, or
+    /// dropped unanswered (PeerClosed). The channel is closed once there
+    /// is an answer or an error.
+    pub fn info_answer(answer: Handle) -> Result<Option<Info>, NicError> {
+        let mut reply = [0u8; REPLY_MAX];
+        let received = match crate::receive_until(answer, &mut reply, &mut [], 0) {
+            Err(Error::TimedOut) => return Ok(None),
+            other => other,
+        };
+        let _ = crate::close(answer);
+        match received.map_err(NicError::Unreachable)? {
+            (length, _) if length == 1 + nic::INFO_SIZE && reply[0] == nic::OK => {
+                let mut address = [0u8; nic::ADDRESS];
+                address.copy_from_slice(&reply[1..=nic::ADDRESS]);
+                Ok(Some(Info { address, link_up: reply[1 + nic::ADDRESS] != 0, offloads: reply[2 + nic::ADDRESS] }))
+            }
+            (length, _) if length > 0 && reply[0] != nic::OK => Err(NicError::Refused(reply[0])),
+            _ => Err(NicError::Refused(nic::BAD_REQUEST)),
+        }
+    }
+
     pub fn stats(&self) -> Result<Stats, NicError> {
         let mut reply = [0u8; REPLY_MAX];
         let length = self.call(&[nic::STATS], &mut reply)?;
