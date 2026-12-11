@@ -26,7 +26,7 @@ The other disk (`install.disk*`) is still looked up once, at start: it is there 
   - `present(slot)`: whether a mounted stick still is;
   - `left(slot)`: its mount dropped.
 - **A stick pulled out.**
-  - A request on it fails. If `present` says it is gone, the answer is the protocol's new **NoMedium** (status 26, "nothing in the drive", libc's ENOMEDIUM, 123), and the mount goes.
+  - A request on it fails. If `present` says it is gone, the answer is the protocol's new **NoMedium** (status 28 - 26 and 27 are locks-1's - "nothing in the drive", libc's ENOMEDIUM, 123), and the mount goes.
   - Every request into that mount point is then answered NoMedium too, like an empty drive's, until a listing of /mnt has shown it gone or a stick arrives (Bug 1).
   - A listing checks every mounted stick first, so a gone one is not listed.
   - A group commit that a gone stick cannot make drops that stick, not the group. Otherwise a stick pulled out mid-write would end mnt, since the request loop ends on a failed commit.
@@ -81,7 +81,7 @@ The other disk (`install.disk*`) is still looked up once, at start: it is there 
 
 ## How I checked it
 
-- `cd fileserver && cargo test`: 120 passed, 6 of them new (`mounts`). `make idl-check` passes (status 26).
+- `cd fileserver && cargo test`: 120 passed, 6 of them new (`mounts`). `make idl-check` passes (status 28).
 - `make mntusb64-test`: passed (its fourth run; Bugs 1-3 the first three). `[mnt] ready: usb.disk's Fat32 ... at /mnt/usb`, the stick's file read and one written; pulled out, `cat: /mnt/usb/hello.txt: nothing in the drive` and `[mnt] usb.disk: nothing in the drive - /mnt/usb gone`; after `ls /mnt`, "no such file"; another stick, mounted at /mnt/usb again and read. On the host, fsck.fat clean and made.txt there.
 - `make fatcheck`, `ext4check`, `ntfscheck`: as on longnames-stores-1 (261, 21279 and 6120 checks). `coverage`: fileserver 88.3% (floor 88), fat 95.5%, ext4 87.9%, ntfs 90.9%.
 - touched-parts' boots, one at a time under the lock, all passed: usb64 (usb-disk-1's own, with the merged usb-test.sh), mnt64, aarch64-mnt, boot64, aarch64, ahci64, nvme64, ab64, aarch64-pci, aarch64-noncoherent, aarch64-its, discard64, trimdisk64, longnames64, pipe64, aarch64-pipe, schedbench64, query64 and live64 (most of them for the two merges).

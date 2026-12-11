@@ -625,7 +625,7 @@ pub mod protocol {
         NameTooLong = 25,
         /// Nothing in the drive: the medium the name was on - a USB stick
         /// at /mnt/usb - was taken out (C's ENOMEDIUM).
-        NoMedium = 26,
+        NoMedium = 28,
     }
 
     impl Status {
@@ -656,7 +656,7 @@ pub mod protocol {
                 23 => Status::Quota,
                 24 => Status::OldProtocol,
                 25 => Status::NameTooLong,
-                26 => Status::NoMedium,
+                28 => Status::NoMedium,
                 _ => Status::BadRequest,
             }
         }

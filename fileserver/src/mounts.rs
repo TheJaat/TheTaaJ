@@ -646,6 +646,7 @@ mod tests {
         world.borrow_mut().in_slot[0] = None;
         assert_eq!(ask(&mut m, protocol::READ, "usb/a").0, Status::NoMedium);
         assert_eq!(Status::NoMedium.describe(), "nothing in the drive");
-        assert_eq!(Status::from_u8(26), Status::NoMedium);
+        assert_eq!(Status::from_u8(28), Status::NoMedium);
+        assert_eq!(Status::NoMedium as u8, 28, "26 and 27 are locks-1's WouldBlock and Deadlock");
     }
 }
