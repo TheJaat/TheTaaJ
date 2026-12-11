@@ -97,7 +97,8 @@ The disks and sticks people carry from Windows are NTFS. ntfs-1 let TheTaaJ read
   - `what_is_not_written_is_refused_and_nothing_changes`: sparse and compressed files, a directory, a system file. Nothing is written. A volume marked dirty, in both $Volume copies, is read-only.
 - `cd fileserver && cargo test`: 122 passed; `files_are_written_made_cut_and_removed` covers NtfsStore's writes, appends, make, touch, cut, remove, the NotSupported cases, a held group, and a remount.
 - `tools/coverage.py`: ntfs 91.7% (floor 90), fileserver 88.4% (floor 88).
-- `make mnt64-test` and `aarch64-mnt-test`: the NTFS boot now writes. `write /mnt/made.txt ...`, `cat` it, a file made and removed, and `mkdir` refused. Then on the host, the partition taken out of the disk: `ntfsfix -n` finds it whole, and ntfs-3g reads made.txt, not gone.txt, hello.txt as it was, and many/'s 2000 names. BOOTS
+- `make mnt64-test` and `aarch64-mnt-test`: the NTFS boot now writes. `write /mnt/made.txt ...`, `cat` it, a file made and removed, and `mkdir` refused. Then on the host, the partition taken out of the disk: `ntfsfix -n` finds it whole, and ntfs-3g reads made.txt, not gone.txt, hello.txt as it was, and many/'s 2000 names.
+- Boots, one at a time under the lock, all passed: mnt64 (its third run; Bugs 6 and 8 the first two), aarch64-mnt (the same NTFS step on AArch64, ntfsfix and ntfs-3g after), boot64 and aarch64. The second run's disk, taken out right by hand, also passed ntfsfix -n and read right in ntfs-3g.
 
 ## Not done
 
