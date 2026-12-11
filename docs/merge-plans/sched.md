@@ -15,6 +15,7 @@ Tried against `main` at c0a3b1f37 (TheKernel f077e10) and the branches as they w
 | `sched-24`, `-25`, `-26` | `k79-a64-its-1` (97247f859), on `k79-a64-spread-1` (9618305e9) | Track C | they call its GIC hooks (`gic::cpu_leaving` and `cpu_back`) |
 | `sched-26` | (optional) `idle-states-1` | Track C | until it is merged, no handle holds `rights::POWER`, so no program can take a CPU offline. The gate is written as `idle-states-1` has it: no conflict (tried) |
 | `sched-23` | (after it) `j57-5` (d03902af2) | Track B | the exec half of robust lists is two lines in `j57-5`'s exec paths, asked of Track B |
+| `sched-20` (and `sched-18` under it) | none, but meets `j57-5`/`-6` (Track B) and `debug-init-stopped` (Track D) in `abi::init::Run` | Tracks B, D | see "The init request's bits" below: `GROUP` is no longer a `kind` bit, so nothing clashes with `STOPPED` (0x08) |
 | `sched-8`, `sched-22` | none; reviews only | TheJat-WSL (libc) | `libc/src/sched.rs` is the libc lane's file; their yes is in their journals |
 
 ## The order
@@ -27,7 +28,7 @@ Each line is one merge in the night runner's order. A branch whose base is in th
 | 2 | `sched-16` | `sched-15` | K254: kernel threads' vector registers not saved | none |
 | 3 | `sched-17` | main | K100: groups of processes in the scheduler | TheTaaJ: `who-does-what.md` rows (as every branch below: keep both) |
 | 4 | `sched-18` | `sched-17` | K100: SCHED_GROUP_CREATE (87), startup's GROUP | rows only |
-| 5 | `sched-20` | `sched-18` | K100: init's and the shell's groups | rows only (its kernel is `sched-18`'s) |
+| 5 | `sched-20` | `sched-18` | K100: init's and the shell's groups; the run request's group in a two-byte `flags` (2026-12-11) | rows only |
 | 6 | `sched-19` | main | K277: overflow checks in the release kernel | rows only |
 | 7 | `sched-21` | main | K278: Spectre v1 gadgets masked | rows only |
 | 8 | `sched-22` | main | K258: SCHED_AFFINITY (88) with a buffer | kernel: `abi/src/lib.rs`, `syscall.rs` (the call lists: keep both) |
@@ -70,6 +71,31 @@ Everything not named here merged by itself.
   Then keep `IdleHere`, its statics and `idle_states_on`, and after them `HOTPLUG`, `to_ask` and `power_off_here`.
 - **Optional, after `sched-26` and `idle-states-1`:** both are merged in the trial, and `ipc.rs` then has `require_system_power` (Track C) and `require_system_with_power` (`sched-26`), the same check. Fold one into the other.
 
+## The init request's bits (`sched-20`, 2026-12-11)
+
+`sched-18` made the run request's group `abi::init::GROUP`, the `kind` bit 0x08. Track D's `debug-init-stopped` took the same bit for `STOPPED`, and took it first. Found by Track B's plan (`terminal-shell.md`, "The init request's flag bits").
+
+**Fixed on `sched-20`** (TheTaaJ 384215b61, TheKernel d26d1a6), as Track B proposed:
+- `Run.flags` is a `u16`, sent little-endian, so the header is `kind` and then two bytes of flags.
+- A group is `startup::GROUP` (1 << 10) in `flags`. `init::GROUP` is gone, and `kind` keeps `EXEC` 0x04 and `STOPPED` 0x08 for their owners.
+- `init` lets the bit through. `taaj::start`, the shell and libc write a `u16`.
+- The `init` protocol is version 2 (`idl/init.idl`).
+
+When merging with `j57-5`/`-6` and `debug-init-stopped`:
+- `abi`, `init`: keep `EXEC` and `STOPPED` both. The new comment above them, which says where the group went, comes first.
+- `Run::what()`: `self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | EXEC | STOPPED)`. `decode`'s `matches!` takes the same bits off. `GROUP` is in neither, now.
+- Keep `is_exec()`, `stopped()` and `has_group()` as three functions. `has_group()` reads `flags`.
+- **The host test `a_group_and_every_request_bit_decode_together`:**
+  - put `EXEC` and `STOPPED` in its list: `const BITS: [u8; 6] = [REPLY, ENVIRONMENT, DESCRIPTORS, LOG, EXEC, STOPPED];`;
+  - add `assert_eq!(back.is_exec(), bits & EXEC != 0);` and `assert_eq!(back.stopped(), bits & STOPPED != 0);`;
+  - make its `kind` check `assert_eq!(message[0] & (EXEC | STOPPED), bits & (EXEC | STOPPED), ...)`.
+  
+  Tried: TheKernel at d26d1a6, with `j57-5`'s kernel (548aeb4) and `debug-init-stopped`'s (f558c18) merged and `decode` as above. `abi`'s tests: 67 passed. That is every set of the six bits, with and without a group, for both kinds, 768 requests.
+- `init.rs`, the handle count: `+ usize::from(run.is_exec())`, `+ usize::from(run.has_group())` (and `stopped` adds no handle). The check of `flags` keeps `abi::startup::GROUP`.
+- Any branch that writes a `Run` with `flags: ... as u8`: make it `u16`. The compiler finds each.
+
+`sched-23` to `-26` do not carry `sched-18` or `sched-20`: nothing to merge up there.
+
 ## What the merged whole was checked with
 
 The trial ended with all 16 lines merged and the resolutions above (TheTaaJ, and TheKernel at the merge of every branch's kernel). It was then checked with:
@@ -91,7 +117,7 @@ From the journals, shortened: the journal has the exact lines to look for.
 | `sched-16` | `boot64-test` and `aarch64-boot-test` (`cfloat`'s four copies, 0 wrong); `vector64-test`, `thread64-test`, `smp64-test`, `aarch64-smp-test`; `schedbench64-test` |
 | `sched-17` | `thread64-test` (`share (K100)` unchanged); `smp64-test`, `aarch64-smp-test`, `schedbench64-test` |
 | `sched-18` | `thread64-test`; `boot64-test`, `aarch64-boot-test`; a 3-against-1 group test, about 1 : 1 |
-| `sched-20` | `boot64-test`, `boot64-uefi-test`, `aarch64-boot-test`, `thread64-test`, `kill64-test`, `screen64-test`, `gui64-test`, `pipe64-test`, `make64-test`; the whole test64 (init changed) |
+| `sched-20` | `boot64-test`, `boot64-uefi-test`, `aarch64-boot-test`, `thread64-test`, `kill64-test`, `screen64-test`, `gui64-test`, `pipe64-test`, `make64-test`; the whole test64 (init changed). Since the three-byte header, any writer missed fails `boot64-test` and `pipe64-test` at once |
 | `sched-19` | the whole test64 (any `attempt to ... with overflow` is this item's); `schedbench64-test` for the cost |
 | `sched-21` | `ipcbench64-test` (before and after); `basics64-test`, `handles64-test`, `boot64-test`; `aarch64-test` |
 | `sched-22` | `libc64-test` (`clib`'s affinity checks: CPU 100 alone EINVAL, 0/100/1023 give 0, a 0-byte get EINVAL) |
