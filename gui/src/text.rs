@@ -315,6 +315,13 @@ pub struct Editor {
     /// their question turns it on and off. `\1`..`\9` in a replacement
     /// are the groups, `\0` the whole match.
     regex: bool,
+    /// Set by `replace_all` when the pattern ran out of its work budget
+    /// (`pattern::STEPS_DEFAULT`): why nothing was replaced.
+    too_slow: Option<&'static str>,
+    /// The work budget of one Find or Replace All, in the pattern
+    /// matcher's thread steps: `pattern::STEPS_DEFAULT`, smaller in the
+    /// (unoptimised) tests.
+    steps: u64,
     /// What the last key did, said once (`take_action`): for the program
     /// to put in its log, where a test reads it.
     action: Option<&'static str>,
@@ -361,6 +368,8 @@ impl Editor {
             replacing: Vec::new(),
             replacement: Vec::new(),
             regex: false,
+            too_slow: None,
+            steps: pattern::STEPS_DEFAULT,
             action: None,
         }
     }
@@ -1032,6 +1041,11 @@ impl Editor {
             }
             Replace::All => {
                 let count = self.replace_all();
+                if let Some(why) = self.too_slow.take() {
+                    self.action = Some("too slow");
+                    self.set_message(why);
+                    return;
+                }
                 self.action = Some("replaced all");
                 self.set_message(&alloc::format!("replaced {count}"));
             }
@@ -1056,7 +1070,7 @@ impl Editor {
             }
             Matcher::Pattern(regex) => {
                 let line = &self.lines[from.0];
-                let found = regex.find_at(line, from.1, |at| whole_at(line, at))?;
+                let found = regex.find_within(line, from.1, |at| whole_at(line, at), &mut self.steps.clone()).ok()??;
                 (found.whole() == (from.1, to.1)).then(|| pattern::expand(&self.replacement, &found, line))
             }
         }
@@ -1089,6 +1103,11 @@ impl Editor {
         }
         let Some(matcher) = self.matcher(&what) else { return 0 };
         let mut count = 0;
+        // One work budget for the whole replace (edit-9, the
+        // coordinator's review): a pattern that would take minutes on
+        // this text stops it with nothing changed - the text is only
+        // replaced below, once every line is done.
+        let mut budget = self.steps;
         let mut lines: Vec<Vec<char>> = Vec::with_capacity(self.lines.len());
         for line in &self.lines {
             let mut out = Vec::with_capacity(line.len());
@@ -1111,11 +1130,16 @@ impl Editor {
                 // is passed over (it would replace nothing with
                 // something, everywhere).
                 // One pass over the line (`pattern::Regex::replace_all`).
-                Matcher::Pattern(regex) => {
-                    let (new, replaced) = regex.replace_all(line, |at| whole_at(line, at), &self.replacement);
-                    out = new;
-                    count += replaced;
-                }
+                Matcher::Pattern(regex) => match regex.replace_all(line, |at| whole_at(line, at), &self.replacement, &mut budget) {
+                    Ok((new, replaced)) => {
+                        out = new;
+                        count += replaced;
+                    }
+                    Err(error) => {
+                        self.too_slow = Some(error.describe());
+                        return 0;
+                    }
+                },
             }
             lines.push(out);
         }
@@ -1160,6 +1184,8 @@ impl Editor {
             None => (self.row, self.column),
         };
         let Some(matcher) = self.matcher(what) else { return };
+        // One work budget for the whole Find, every line (edit-9).
+        let mut budget = self.steps;
         // Every line from the cursor's on, round to the start, and the
         // cursor's line again up to where it began.
         let count = self.lines.len();
@@ -1189,7 +1215,15 @@ impl Editor {
                 Matcher::Pattern(regex) => {
                     let mut from = lowest;
                     loop {
-                        match regex.find_at(text, from, |at| whole_at(text, at)).map(|found| found.whole()) {
+                        let found = match regex.find_within(text, from, |at| whole_at(text, at), &mut budget) {
+                            Ok(found) => found.map(|found| found.whole()),
+                            Err(error) => {
+                                self.action = Some("too slow");
+                                self.set_message(error.describe());
+                                return;
+                            }
+                        };
+                        match found {
                             Some((s, e)) if s == e && s < text.len() => from = s + 1,
                             Some((s, e)) if s < e && s <= highest => break Some((s, e)),
                             _ => break None,
@@ -2568,6 +2602,30 @@ mod tests {
         ask_replace_pattern(&mut e, "(a*)*b", "x");
         assert_eq!(e.take_action(), Some("nothing more to replace"));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_replace_all_too_slow_changes_nothing() {
+        // edit-9: `a.*b|a` on a long line of a's - each match's first
+        // choice runs on to the line's end - is quadratic over the line;
+        // the budget stops it, the text and the undo list untouched.
+        let line = "a".repeat(100_000);
+        let mut e = editor(&line);
+        e.steps = 2_000_000;
+        let started = std::time::Instant::now();
+        ask_replace_pattern(&mut e, "a.*b|a", "x");
+        assert_eq!(e.selection(), Some(((0, 0), (0, 1))));
+        type_bytes(&mut e, b"a");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        assert_eq!(e.take_action(), Some("too slow"));
+        assert_eq!(e.message(), "pattern too slow on this text: nothing changed");
+        assert_eq!(e.text(), line);
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), line, "nothing to undo");
+        // The same with the lighter choice first: done, one undo.
+        ask_replace_pattern(&mut e, "a|a.*b", "x");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.message(), "replaced 100000");
     }
 
     #[test]

@@ -204,7 +204,7 @@ fn replace_all_is_one_pass_over_a_long_line() {
         long.push(' ');
     }
     let regex = regex("(k\\d)=(v)");
-    let (out, count) = regex.replace_all(&long, |_| true, &chars("\\2:\\1"));
+    let (out, count) = regex.replace_all(&long, |_| true, &chars("\\2:\\1"), &mut u64::MAX).unwrap();
     assert_eq!(count, 100_000);
     assert!(out.iter().collect::<String>().starts_with("v:k0 v:k1 "));
     // Linear: ten times the text, at most about twelve times the time
@@ -213,7 +213,7 @@ fn replace_all_is_one_pass_over_a_long_line() {
         (0..3)
             .map(|_| {
                 let started = Instant::now();
-                let (_, count) = regex.replace_all(text, |_| true, &chars("\\2:\\1"));
+                let (_, count) = regex.replace_all(text, |_| true, &chars("\\2:\\1"), &mut u64::MAX).unwrap();
                 assert_eq!(count, expected);
                 started.elapsed()
             })
@@ -226,7 +226,7 @@ fn replace_all_is_one_pass_over_a_long_line() {
     assert!(took.as_secs_f64() <= small_took.as_secs_f64() * 12.0, "100k: {small_took:?}, 1M: {took:?}");
     // The same as one match at a time.
     assert_eq!(all("x*", "axxbx"), ["", "xx", "", "x", ""]);
-    let (out, count) = regex_any("x*").replace_all(&chars("axxbx"), |_| true, &chars("-"));
+    let (out, count) = regex_any("x*").replace_all(&chars("axxbx"), |_| true, &chars("-"), &mut u64::MAX).unwrap();
     assert_eq!((out.iter().collect::<String>(), count), ("a-b-".into(), 2));
 }
 
@@ -249,7 +249,7 @@ fn a_losing_lower_priority_thread_is_dropped_at_the_match() {
         (0..3)
             .map(|_| {
                 let started = Instant::now();
-                let (_, count) = regex.replace_all(&text, |_| true, &chars("x"));
+                let (_, count) = regex.replace_all(&text, |_| true, &chars("x"), &mut u64::MAX).unwrap();
                 assert_eq!(count, length);
                 started.elapsed()
             })
@@ -259,4 +259,31 @@ fn a_losing_lower_priority_thread_is_dropped_at_the_match() {
     let (small, large) = (best(100_000), best(1_000_000));
     assert!(large < Duration::from_secs(10), "{large:?}");
     assert!(large.as_secs_f64() <= small.as_secs_f64() * 12.0, "100k: {small:?}, 1M: {large:?}");
+}
+
+/// The work budget (the coordinator's review, edit-9): a pattern whose
+/// higher-priority thread runs on past every match (`a.*b|a` on a long
+/// line of a's: each search to the line's end, so quadratic over the
+/// line) stops with TooSlow, its budget spent, rather than freezing the
+/// editor; an ordinary one on the same line finishes within it.
+#[test]
+fn a_replace_all_over_its_budget_stops_with_too_slow() {
+    // A budget of 2 million (STEPS_DEFAULT is for an optimised build:
+    // these tests are not).
+    let text = chars(&"a".repeat(100_000));
+    let mut budget = 2_000_000;
+    let started = Instant::now();
+    assert_eq!(regex("a.*b|a").replace_all(&text, |_| true, &chars("x"), &mut budget), Err(Error::TooSlow));
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(budget < 100_000);
+    let mut budget = 2_000_000;
+    let (_, count) = regex("a|a.*b").replace_all(&text, |_| true, &chars("x"), &mut budget).unwrap();
+    assert_eq!(count, 100_000);
+    assert!(budget > 500_000, "{budget}"); // about 10 steps a character
+    // One budget across searches; a search within it.
+    let mut budget = 10;
+    assert_eq!(regex("b").find_within(&text, 0, |_| true, &mut budget).map(|f| f.is_some()), Err(Error::TooSlow));
+    let mut budget = 2_000_000;
+    assert!(regex("aa$").find_within(&text, 0, |_| true, &mut budget).unwrap().is_some());
+    assert_eq!(Error::TooSlow.describe(), "pattern too slow on this text: nothing changed");
 }

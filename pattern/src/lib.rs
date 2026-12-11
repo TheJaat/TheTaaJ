@@ -57,6 +57,17 @@ pub const DEPTH_MAX: usize = 64;
 pub const PATTERN_MAX: usize = 1024;
 /// The largest count in `{m,n}`.
 pub const REPEAT_MAX: u32 = 1000;
+/// A replace-all's (or a search's) work, in thread steps, before it gives
+/// up with `Error::TooSlow` - what the editor gives one Replace All or
+/// one Find (edit-9's first commit, the coordinator's review). Each
+/// search is bounded by (text x program), but leftmost-first iteration
+/// may cover text again (`a.*b|a` on a long line of a's: each match's
+/// higher-priority thread runs to the line's end), so a whole
+/// replace-all is not: this keeps the editor from freezing. Measured:
+/// 100 million steps took 1.5 s optimised on the host (MaK-WSL, KVM)
+/// and 52 s unoptimised, so 30 million is about half a second for a
+/// built editor; ordinary patterns on a 1 MB line use a few million.
+pub const STEPS_DEFAULT: u64 = 30_000_000;
 
 /// Why a pattern was refused; `at` is the character it was found at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +79,9 @@ pub enum Error {
     BackReference(usize),
     /// Over one of the caps: what would be too big.
     TooBig(&'static str),
+    /// The work budget (`STEPS_DEFAULT`) used up before the search or
+    /// replace-all ended: nothing was changed.
+    TooSlow,
 }
 
 impl Error {
@@ -77,6 +91,7 @@ impl Error {
             Error::Syntax(what, _) => what,
             Error::BackReference(_) => "back-references (\\1) are not taken: they cannot be matched in linear time",
             Error::TooBig(what) => what,
+            Error::TooSlow => "pattern too slow on this text: nothing changed",
         }
     }
 }
@@ -630,7 +645,18 @@ impl Regex {
     /// as Perl prefers. At most (text length - from + 1) x program
     /// length steps.
     pub fn find_at(&self, text: &[char], from: usize, boundary: impl Fn(usize) -> bool) -> Option<Captures> {
-        self.search(&mut Searcher::new(self), text, from, &boundary)
+        self.search(&mut Searcher::new(self, u64::MAX), text, from, &boundary).ok().flatten()
+    }
+
+    /// `find_at` within a work budget, in thread steps (`STEPS_DEFAULT`
+    /// for the editor): `Err(TooSlow)` when it is used up first. What is
+    /// left of `budget` is written back, so one budget can cover many
+    /// searches (a Find over every line).
+    pub fn find_within(&self, text: &[char], from: usize, boundary: impl Fn(usize) -> bool, budget: &mut u64) -> Result<Option<Captures>, Error> {
+        let mut searcher = Searcher::new(self, *budget);
+        let found = self.search(&mut searcher, text, from, &boundary);
+        *budget = searcher.budget;
+        found
     }
 
     /// Every match in `text`, left to right, each replaced by
@@ -653,12 +679,22 @@ impl Regex {
     /// is in leftmost-first iteration itself (Rust's regex crate states
     /// the same worst case for its iterators); each search is still
     /// bounded by (text x program).
-    pub fn replace_all(&self, text: &[char], boundary: impl Fn(usize) -> bool, replacement: &[char]) -> (Vec<char>, usize) {
-        let mut searcher = Searcher::new(self);
+    ///
+    /// Within `budget` thread steps (what is left is written back, so a
+    /// whole file's lines can share one): `Err(TooSlow)` if it runs out,
+    /// and then nothing is to be changed.
+    pub fn replace_all(&self, text: &[char], boundary: impl Fn(usize) -> bool, replacement: &[char], budget: &mut u64) -> Result<(Vec<char>, usize), Error> {
+        let mut searcher = Searcher::new(self, *budget);
+        let result = self.replace_with(&mut searcher, text, &boundary, replacement);
+        *budget = searcher.budget;
+        result
+    }
+
+    fn replace_with(&self, searcher: &mut Searcher, text: &[char], boundary: &dyn Fn(usize) -> bool, replacement: &[char]) -> Result<(Vec<char>, usize), Error> {
         let mut out = Vec::with_capacity(text.len());
         let (mut copied, mut from, mut count) = (0, 0, 0);
         while from <= text.len() {
-            let Some(found) = self.search(&mut searcher, text, from, &boundary) else { break };
+            let Some(found) = self.search(searcher, text, from, boundary)? else { break };
             let (start, end) = found.whole();
             if start == end {
                 from = start + 1;
@@ -671,14 +707,14 @@ impl Regex {
             count += 1;
         }
         out.extend_from_slice(&text[copied..]);
-        (out, count)
+        Ok((out, count))
     }
 
-    fn search(&self, searcher: &mut Searcher, text: &[char], from: usize, boundary: &dyn Fn(usize) -> bool) -> Option<Captures> {
+    fn search(&self, searcher: &mut Searcher, text: &[char], from: usize, boundary: &dyn Fn(usize) -> bool) -> Result<Option<Captures>, Error> {
         if from > text.len() {
-            return None;
+            return Ok(None);
         }
-        let Searcher { current, next, stack, scratch } = searcher;
+        let Searcher { current, next, stack, scratch, budget } = searcher;
         current.clear();
         next.clear();
         stack.clear();
@@ -690,6 +726,12 @@ impl Regex {
                 scratch.iter_mut().for_each(|s| *s = None);
                 self.add(current, stack, scratch, 0, at, text);
             }
+            // The work here: each thread, and the position itself.
+            let cost = current.dense.len() as u64 + 1;
+            if *budget < cost {
+                return Err(Error::TooSlow);
+            }
+            *budget -= cost;
             if current.dense.is_empty() {
                 if matched.is_some() {
                     break;
@@ -721,7 +763,7 @@ impl Regex {
             core::mem::swap(current, next);
             next.clear();
         }
-        matched.map(|slots| Captures { slots })
+        Ok(matched.map(|slots| Captures { slots }))
     }
 
     fn step(&self, inst: &Inst, c: char) -> bool {
@@ -800,12 +842,14 @@ struct Searcher {
     next: List,
     stack: Vec<Job>,
     scratch: Vec<Option<usize>>,
+    /// Thread steps left (`STEPS_DEFAULT`).
+    budget: u64,
 }
 
 impl Searcher {
-    fn new(regex: &Regex) -> Searcher {
+    fn new(regex: &Regex, budget: u64) -> Searcher {
         let (n, k) = (regex.program.len(), regex.slots);
-        Searcher { current: List::new(n, k), next: List::new(n, k), stack: Vec::new(), scratch: vec![None; k] }
+        Searcher { current: List::new(n, k), next: List::new(n, k), stack: Vec::new(), scratch: vec![None; k], budget }
     }
 }
 
