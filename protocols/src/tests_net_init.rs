@@ -228,6 +228,8 @@ fn a_run_is_abi_inits_own() {
         (hand::BUILT_IN, 0, "hello", "", "", &b""[..]),
         (hand::IMAGE, 5, "cat", "docs/notes", "/cat", &b"today\0"[..]),
         (hand::IMAGE | hand::REPLY | hand::DESCRIPTORS | hand::LOG, 0x3f, "ld.lld", "", "/ld.lld", &b"-o\0a.out\0"[..]),
+        // K100's group: startup::GROUP, past the first byte of flags.
+        (hand::IMAGE | hand::REPLY, abi::startup::GROUP as u16 | 0x11, "cc", "", "/cc", &b"x.c\0"[..]),
     ] {
         let run = hand::Run { kind, flags, name, directory, file, arguments };
         let mut out = [0u8; 256];

@@ -120,6 +120,43 @@ taaj::program!(main);
 /// narrowed - so a shell can start no more than it already has.
 const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell"];
 
+/// The two groups of processes init makes at its start (K100, sched-18
+/// and sched-20): the services in one, the sessions - the shell, the
+/// terminals and every program they run - in the other. Each gets one
+/// share of the CPU against the other, however many processes it has:
+/// a busy build in a terminal does not starve the system's services,
+/// nor a busy service the person typing. Inside, each service and each
+/// session is a group of its own (`group_for`), and the shell makes one
+/// for each job in its session's. 0 until made (or if making failed:
+/// then everything is at the top, as before groups).
+static SERVICES_GROUP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SESSIONS_GROUP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The programs init starts as sessions, not services: where a person
+/// types.
+const SESSIONS: &[&str] = &["shell", "term"];
+
+/// Makes the two top groups, once, at init's start.
+fn make_groups() {
+    use core::sync::atomic::Ordering::Relaxed;
+    if let (Ok(services), Ok(sessions)) = (taaj::sched_group_create(None), taaj::sched_group_create(None)) {
+        SERVICES_GROUP.store(services, Relaxed);
+        SESSIONS_GROUP.store(sessions, Relaxed);
+    }
+}
+
+/// A new group for one program `name` init starts - in the sessions'
+/// group for a session, in the services' otherwise - to hand over with
+/// it (abi::startup::GROUP), or None if there are no top groups or it
+/// cannot be made: the program then starts beside init, at the top.
+fn group_for(name: &str, session: bool) -> Option<Handle> {
+    let parent = if session || SESSIONS.contains(&name) { &SESSIONS_GROUP } else { &SERVICES_GROUP };
+    match parent.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        parent => taaj::sched_group_create(Some(parent)).ok(),
+    }
+}
+
 /// Whether this machine's keyboard, if it has a screen, is the PS/2
 /// one the kernel hands init the ports of (the PC's), or a virtio one
 /// that arrives as a device (QEMU's AArch64 machine).
@@ -524,7 +561,18 @@ fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) 
             }
         }
     }
-    let copies = &copies[..grants.len()];
+    // Its group (K100), the last handle (abi::startup::GROUP) - if there
+    // is room for one more.
+    let mut length = grants.len();
+    let mut argument = argument;
+    if length < copies.len() {
+        if let Some(group) = group_for(name, false) {
+            copies[length] = (group, DUPLICATE | TRANSFER);
+            length += 1;
+            argument |= abi::startup::GROUP;
+        }
+    }
+    let copies = &copies[..length];
     // Every service init starts may write the kernel's log (K111).
     taaj::spawn(launcher, name, copies, argument | abi::startup::LOG).inspect_err(|_| {
         // Not started: the copies are still ours.
@@ -681,6 +729,9 @@ fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle
 }
 
 fn main() -> i64 {
+    // The services' and the sessions' groups (K100), before anything is
+    // started: every program init starts goes in one of them.
+    make_groups();
     // The input device's two resources after its interrupt: a PS/2
     // keyboard's two ports, or a serial port's registers (and nothing).
     #[cfg(target_arch = "x86_64")]
@@ -1936,11 +1987,14 @@ fn serve_request(launcher: Handle, requests: Handle) {
     // fewer.
     let run = Run::decode(&message[..n]).filter(|run| {
         let flags = u64::from(run.flags);
-        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN) == 0
+        // GROUP: a group of processes to start it in (K100), its handle
+        // after the descriptors'.
+        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP) == 0
             && count
                 == usize::from(run.what() == IMAGE)
                     + (flags & HANDLES).count_ones() as usize
                     + usize::from(run.has_descriptors())
+                    + usize::from(run.has_group())
                     + usize::from(run.replies_apart())
     });
     let Some(run) = run else {
@@ -1967,6 +2021,14 @@ fn serve_request(launcher: Handle, requests: Handle) {
     let (image, passed) = match run.what() {
         IMAGE => (Some(handles[0]), &handles[1..count]),
         _ => (None, &handles[..count]),
+    };
+    // The group to start it in (K100, startup::GROUP in the request's
+    // flags): the last of the
+    // passed handles. Checked by the kernel at the spawn (WrongType if it
+    // is not a group).
+    let (passed, asked_group) = match passed.split_last() {
+        Some((&group, rest)) if run.has_group() => (rest, Some(group)),
+        _ => (passed, None),
     };
     if run.what() == BUILT_IN && !RUNNABLE.contains(&run.name) {
         close(passed);
@@ -2027,9 +2089,12 @@ fn serve_request(launcher: Handle, requests: Handle) {
     // arguments, services, directory, stdin, stderr, descriptors. What
     // the shell passed is cut down to the one thing it is for: an output
     // to send on, an input to receive from.
-    let mut given = [(0u64, 0u32); 7];
+    let mut given = [(0u64, 0u32); 8];
     let mut length = 0;
-    let mut flags = u64::from(run.flags);
+    // Without GROUP: it is set again below with the group handed over,
+    // the asker's or one of init's choosing - never a bit without its
+    // handle.
+    let mut flags = u64::from(run.flags) & !abi::startup::GROUP;
     if run.has_descriptors() {
         flags |= DESCRIPTORS;
     }
@@ -2065,6 +2130,13 @@ fn serve_request(launcher: Handle, requests: Handle) {
             length += 1;
             flags |= flag;
         }
+    }
+    // Its group (K100): the asker's, or one of its own among the
+    // sessions' - a program asked for is a session's, not a service.
+    if let Some(group) = asked_group.or_else(|| group_for(run.name, true)) {
+        given[length] = (group, DUPLICATE | TRANSFER);
+        length += 1;
+        flags |= abi::startup::GROUP;
     }
     let given = &given[..length];
 

@@ -1,6 +1,6 @@
 # The `init` protocol
 
-*Version 1. Written by `tools/idl` from `idl/init.idl`.*
+*Version 2. Written by `tools/idl` from `idl/init.idl`.*
 
 init's requests (abi::init, serve_request in user/src/bin/init.rs): a program started, on the channel the shell holds as "init". A Run has no fixed first byte: its first byte is `kind`, so it is written here as a message without one. init.services and init.power are protocols of their own (init_services, init_power). init does not serve Version yet.
 
@@ -19,13 +19,13 @@ Handles, in order: answer.
 
 ## Run (a reply)
 
-A program started. `kind` is BUILT_IN (1) or IMAGE (2), plus REPLY 0x80, ENVIRONMENT 0x40, DESCRIPTORS 0x20 and LOG 0x10; `flags` are abi::startup's handle flags (STDOUT, SERVICES, STDIN, STDERR, KEYBOARD, SCREEN). `name` is not empty. Without ENVIRONMENT, `arguments` is the command line, words each ending in a zero byte; with it, see RunWithEnvironment. The handles vary, so none are listed: the image if IMAGE, one per flag set, the descriptors' channel if DESCRIPTORS, and last a channel for the answer if REPLY.
+A program started. `kind` is BUILT_IN (1) or IMAGE (2), plus REPLY 0x80, ENVIRONMENT 0x40, DESCRIPTORS 0x20 and LOG 0x10; `flags` (two bytes, little-endian, since version 2) are abi::startup's handle flags (STDOUT, SERVICES, STDIN, STDERR, KEYBOARD, SCREEN), and GROUP (1 << 10, K100): a group of processes to start the program in. `name` is not empty. Without ENVIRONMENT, `arguments` is the command line, words each ending in a zero byte; with it, see RunWithEnvironment. The handles vary, so none are listed: the image if IMAGE, one per flag set, the descriptors' channel if DESCRIPTORS, the group if GROUP, and last a channel for the answer if REPLY.
 
 | Byte | Field | Type |
 |---|---|---|
 | 0 | kind | u8 |
-| 1 | flags | u8 |
-| 2 | name | text8 |
+| 1 | flags | u16 |
+| 3 | name | text8 |
 | after | directory | text8 |
 | after | file | text8 |
 | after | arguments | bytes |
@@ -37,8 +37,8 @@ A Run whose `kind` has ENVIRONMENT (abi::init::pack): `length` is how many bytes
 | Byte | Field | Type |
 |---|---|---|
 | 0 | kind | u8 |
-| 1 | flags | u8 |
-| 2 | name | text8 |
+| 1 | flags | u16 |
+| 3 | name | text8 |
 | after | directory | text8 |
 | after | file | text8 |
 | after | length | u16 |

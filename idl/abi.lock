@@ -219,3 +219,7 @@ files 1 Attrs 26 name:text8 number:u64 data:bytes &answer
 files 1 AttrRead 27 name:text8 number:u64 data:bytes &answer
 files 1 AttrWrite 28 name:text8 number:u64 data:bytes &answer
 files 1 AttrRemove 29 name:text8 number:u64 data:bytes &answer
+init 2 Version 0 version:u16 &answer
+init 2 Run reply kind:u8 flags:u16 name:text8 directory:text8 file:text8 arguments:bytes
+init 2 RunWithEnvironment reply kind:u8 flags:u16 name:text8 directory:text8 file:text8 length:u16 rest:bytes
+init 2 Answer reply text:text
