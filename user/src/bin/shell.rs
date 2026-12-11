@@ -69,7 +69,13 @@
 //! A line that ends in `&` is run in the background: the shell starts
 //! it, says its number, and takes the next line at once. `jobs` lists
 //! what is running so; `kill N` ends job N; `wait` waits until all of
-//! them are over. The shell can end exactly
+//! them are over; `fg` brings one back to the foreground (K45's first
+//! part: job specs as POSIX writes them, `%1`, `%%`, `%-`, `%NAME`,
+//! `%?TEXT`, read by `lineedit::jobs`). Ctrl+Z sends the foreground job
+//! SIGTSTP, but **nothing is stopped yet**: the kernel cannot hold a
+//! process stopped until K45's kernel half, so the job goes on running
+//! and the shell says so, and `bg` has nothing to continue. The shell
+//! can end exactly
 //! the programs it started, because those are the ones it holds a
 //! handle to - there is no "kill any process by its number".
 //!
@@ -126,6 +132,12 @@ const LINE_MAX: usize = input::discipline::LINE_MAX;
 /// The most the terminal sends at once: a whole line and its "\n".
 const PIECE_MAX: usize = input::discipline::PIECE_MAX;
 const CTRL_C: &[u8] = b"\x03";
+/// Ctrl+Z, sent alone by the terminal under ISIG as Ctrl+C is (K45).
+const CTRL_Z: &[u8] = b"\x1a";
+/// SIGTSTP's number (20): abi::signal names it in its table but has no
+/// constant for it - it is ignored by default there, as nothing can be
+/// stopped yet (K45's kernel half).
+const SIGTSTP: u64 = 20;
 /// "No more input": the end of what is being typed to a program.
 const CTRL_D: &[u8] = b"\x04";
 /// What the terminal sent while a program ran (lines; keys, in a raw
@@ -154,7 +166,7 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
 /// stand first. (echo, cd, pwd, exit and source are the language's
 /// builtins, sh.rs's, since J82.)
 const OWN_COMMANDS: &[&str] =
-    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal"];
+    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "fg", "bg", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal"];
 /// The largest script `source` and `.` read - and the most a `read`
 /// takes in from a file at once.
 const SCRIPT_MAX: u64 = 64 * 1024;
@@ -248,7 +260,7 @@ const HELP: &[(&str, &str)] = &[
     ("; && ||", "A; B, A && B, A || B   one, then the other; B if A worked; B if it did not\n"),
     ("if while for case function", "if, while, for, case, NAME() { ...; }   the shell's language (sh)\n"),
     ("variables $ $? $( *", "NAME=value, $NAME, $?, $(COMMAND), *.c   variables; the last status;\n  a command's output; the files that match\n"),
-    ("& jobs kill wait", "COMMAND &   run in the background\njobs   list the jobs in the background\nkill N   end job N\nwait   wait for them all (Ctrl+C: stop waiting)\n"),
+    ("& jobs fg bg kill wait", "COMMAND &   run in the background\njobs   list the jobs in the background (+ the current, - the previous)\nfg [JOB]   bring JOB (the current one) back to the foreground\nkill JOB   end JOB\nwait   wait for them all (Ctrl+C: stop waiting)\n  JOB: N, %N, %%, %-, %NAME (its line starts so), %?TEXT (has TEXT)\nCtrl+Z sends the foreground job SIGTSTP, but stops nothing yet: stopping\n  a program comes later (K45), so it goes on running, and bg has nothing to do\n"),
     ("cd pwd", "cd [DIR], pwd   go to DIR (to the root); say where this is\n"),
     ("time", "time COMMAND   run COMMAND, and say how long it took\n"),
     ("stty", "stty size   the terminal's rows and columns\nstty raw N   the next N keys, as a program in raw mode gets them\n"),
@@ -1059,18 +1071,22 @@ impl Shell {
             "mem" => self.mem(),
             "ps" => self.ps(),
             "jobs" => self.list_jobs(),
+            "fg" => self.to_foreground(arguments),
+            // Nothing can be stopped yet (K45's kernel half), so every
+            // job in the background is running already.
+            "bg" => self.write(b"bg: nothing to continue - every job runs until it ends (stopping one comes with K45)\n"),
             // Until every background job is over, or Ctrl+C. The next
             // prompt says how each ended.
             "wait" => {
                 let _ = self.attend(Until::Jobs, &mut [0u8; PIECE_MAX]);
             }
             "kill" => match arguments {
-                // `%1` is how a Unix shell writes job 1; allowed.
-                [job] => match job.strip_prefix('%').unwrap_or(job).parse::<usize>() {
-                    Ok(number @ 1..) => self.kill_job(number),
-                    _ => self.write(b"usage: kill N (a job's number: see jobs)\n"),
+                // A job spec (K45): N, %N, %%, %-, %NAME, %?TEXT.
+                [job] => match self.job_named(job) {
+                    Ok(number) => self.kill_job(number),
+                    Err(problem) => say!(self, "kill: {}\n", lineedit::jobs::describe_for(job, problem)),
                 },
-                _ => self.write(b"usage: kill N (a job's number: see jobs)\n"),
+                _ => self.write(b"usage: kill JOB (N, %N, %%, %-, %NAME, %?TEXT: see jobs)\n"),
             },
             // First in a pipeline (`time cat long | wc`); alone, `time`
             // is Keyboard::own's, which times any command - `source`, a
@@ -2290,19 +2306,40 @@ impl Shell {
                         self.typed_ahead.borrow_mut().clear();
                         // The foreground job only: a background job is
                         // ended by name, with `kill`.
-                        for job in jobs.iter().filter(|job| job.number == 0) {
-                            for (n, &process) in job.processes.iter().enumerate() {
-                                // One that ended a moment ago, and has
-                                // not been noticed here yet, cannot be
-                                // stopped: nothing to say about that.
-                                // SIGINT, which a program may catch - to
-                                // tidy up before it ends, or not to end.
-                                // One that does not catch it ends as if
-                                // killed (`kill` below always kills).
-                                if job.codes[n].is_none() {
-                                    let _ = taaj::signal_send(process, abi::signal::SIGINT);
-                                }
+                        // One that ended a moment ago, and has not
+                        // been noticed here yet, cannot be stopped:
+                        // nothing to say about that. SIGINT, which a
+                        // program may catch - to tidy up before it
+                        // ends, or not to end. One that does not catch
+                        // it ends as if killed (`kill` always kills).
+                        let foreground = jobs.iter().find(|job| job.number == 0);
+                        for n in lineedit::jobs::signal_targets(foreground.map(|job| job.codes.as_slice())) {
+                            if let Some(job) = foreground {
+                                let _ = taaj::signal_send(job.processes[n], abi::signal::SIGINT);
                             }
+                        }
+                    }
+                    // Ctrl+Z (K45's first part): SIGTSTP to the
+                    // foreground job's running programs only - never the
+                    // shell, init or a background job; at the prompt it
+                    // is a key the line editor ignores, and while `wait`
+                    // waits there is no foreground job. Nothing is
+                    // stopped yet: the kernel cannot hold a process
+                    // stopped (K45's kernel half), and SIGTSTP is
+                    // ignored unless caught - so the job goes on, and
+                    // the shell says so plainly.
+                    Ok((n, _)) if &input[..n] == CTRL_Z => {
+                        self.typed_ahead.borrow_mut().clear();
+                        let foreground = jobs.iter().find(|job| job.number == 0);
+                        let targets = lineedit::jobs::signal_targets(foreground.map(|job| job.codes.as_slice()));
+                        if let Some(job) = foreground {
+                            for &n in &targets {
+                                let _ = taaj::signal_send(job.processes[n], SIGTSTP);
+                            }
+                        }
+                        if !targets.is_empty() {
+                            println!("[shell] ctrl+z: SIGTSTP to {} program(s); nothing stops yet (K45)", targets.len());
+                            self.tell(b"Ctrl+Z: nothing is stopped yet (that comes with K45) - it goes on; Ctrl+C ends it\n");
                         }
                     }
                     Ok((n, _)) => {
@@ -2397,6 +2434,7 @@ impl Shell {
 
     /// `jobs`: the background jobs, by number.
     fn list_jobs(&self) {
+        let (current, previous) = lineedit::jobs::current_and_previous(&self.listed());
         // The lines are made first and written after: `write` must not
         // run while the list is borrowed, if only by habit.
         let lines: Vec<String> = self
@@ -2404,13 +2442,92 @@ impl Shell {
             .borrow()
             .iter()
             .filter(|job| job.number != 0)
-            .map(|job| alloc::format!("[{}] {}  {}\n", job.number, if job.ended() { "ended" } else { "running" }, job.text))
+            .map(|job| {
+                // `+` the current job, `-` the previous, as `fg` and
+                // `%%`, `%-` take them.
+                let mark = if Some(job.number) == current { '+' } else if Some(job.number) == previous { '-' } else { ' ' };
+                alloc::format!("[{}]{mark} {}  {}\n", job.number, if job.ended() { "ended" } else { "running" }, job.text)
+            })
             .collect();
         if lines.is_empty() {
             return self.write(b"no jobs\n");
         }
         for line in lines {
             self.write(line.as_bytes());
+        }
+    }
+
+    /// The jobs, as `lineedit::jobs` sees them. Owned strings: the list
+    /// is not kept borrowed while the caller goes on.
+    fn listed_owned(&self) -> Vec<(usize, String, bool)> {
+        self.jobs.borrow().iter().map(|job| (job.number, job.text.clone(), job.over())).collect()
+    }
+
+    fn listed(&self) -> Vec<lineedit::jobs::Listed<'static>> {
+        // `current_and_previous` looks only at the numbers.
+        self.jobs.borrow().iter().map(|job| lineedit::jobs::Listed { number: job.number, text: "", over: job.over() }).collect()
+    }
+
+    /// The job a job spec names (`kill`).
+    fn job_named(&self, word: &str) -> Result<usize, lineedit::jobs::Problem> {
+        let owned = self.listed_owned();
+        let listed: Vec<lineedit::jobs::Listed> = owned.iter().map(|(number, text, over)| lineedit::jobs::Listed { number: *number, text, over: *over }).collect();
+        lineedit::jobs::find(&lineedit::jobs::parse(word)?, &listed)
+    }
+
+    /// `fg [JOB]` (K45's first part): a background job becomes the
+    /// foreground job again - the shell waits for it, Ctrl+C reaches it
+    /// (and Ctrl+Z, which stops nothing yet), and how it ended is said
+    /// as for any command. A job that is over is not taken
+    /// (`lineedit::jobs::for_foreground`): its end is told at the next
+    /// prompt. When the wait is over, by its end or a failure, no job
+    /// is left in the foreground: `attend` takes it out at its end, and
+    /// a failed wait gives it up here, as `wait_for` does.
+    ///
+    /// Its keyboard is not handed back: a program started with `&` was
+    /// given no input, and a running program cannot be given a new one.
+    fn to_foreground(&self, words: &[String]) {
+        let owned = self.listed_owned();
+        let listed: Vec<lineedit::jobs::Listed> = owned.iter().map(|(number, text, over)| lineedit::jobs::Listed { number: *number, text, over: *over }).collect();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let number = match lineedit::jobs::for_foreground(&words, &listed) {
+            Ok(number) => number,
+            Err(problem) => return say!(self, "fg: {}\n", lineedit::jobs::describe_for(words.first().copied().unwrap_or(""), problem)),
+        };
+        let (text, names) = {
+            let mut jobs = self.jobs.borrow_mut();
+            // Typed at the prompt, so there is none; but never two.
+            if jobs.iter().any(|job| job.number == 0) {
+                drop(jobs);
+                return self.write(b"fg: a job is in the foreground already\n");
+            }
+            let Some(job) = jobs.iter_mut().find(|job| job.number == number) else {
+                drop(jobs);
+                return say!(self, "fg: {}\n", lineedit::jobs::describe(lineedit::jobs::Problem::NoSuch));
+            };
+            job.number = 0;
+            (job.text.clone(), job.names.clone())
+        };
+        tell!(self, "{text}\n");
+        println!("[shell] fg: job {number} in the foreground");
+        let attended = self.attend(Until::Foreground, &mut [0u8; PIECE_MAX]);
+        self.set_mode(abi::display::MODE_DEFAULT);
+        match attended {
+            Ok(Attended::Ended(codes)) => {
+                println!("[shell] fg: job {number} over, no job in the foreground");
+                for (name, code) in names.iter().zip(codes) {
+                    self.report(name, Ok(code), false);
+                }
+            }
+            result => {
+                let mut jobs = self.jobs.borrow_mut();
+                if let Some(at) = jobs.iter().position(|job| job.number == 0) {
+                    let job = jobs.remove(at);
+                    close_all(job.output.into_iter().chain(job.feed.map(|feed| feed.to)));
+                }
+                drop(jobs);
+                say!(self, "fg: the wait failed: {:?}\n", result.err().unwrap_or(Error::InvalidArgument));
+            }
         }
     }
 
