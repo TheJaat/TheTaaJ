@@ -66,7 +66,9 @@ int openat(int dirfd, const char *path, int flags, ...);
  *                     service cannot tell processes apart); let go when
  *                     its last descriptor closes. F_SETLK: EAGAIN if
  *                     another's is in the way; F_SETLKW waits, or
- *                     EDEADLK if that would never end. F_GETLK's l_pid
+ *                     EDEADLK if that would never end, or EINTR if a
+ *                     signal's handler runs meanwhile (the wait is then
+ *                     dropped, never granted). F_GETLK's l_pid
  *                     is -1 (no process owns it) */
 #define F_DUPFD 0
 #define F_GETFD 1

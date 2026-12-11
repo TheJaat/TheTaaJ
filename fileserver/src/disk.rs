@@ -309,6 +309,13 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         }
     }
 
+    /// A file with more than one name: its number in TaajFS's inode
+    /// table (J109), the same for each name.
+    fn identity(&mut self, path: &str) -> Option<u64> {
+        let path = check_directory(path).ok()?;
+        self.volume.link_number(path).ok().flatten().map(u64::from)
+    }
+
     fn link(&mut self, from: &str, to: &str) -> Result<(), Status> {
         self.volume.link(check(from)?, check(to)?).map_err(status)
     }

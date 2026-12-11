@@ -1,7 +1,8 @@
 /* sys/file.h - BSD's whole-file locks, kept by the file service
  * (locks-1): held by the open file - every descriptor sharing it - until
  * LOCK_UN or its last descriptor closes. LOCK_NB: EWOULDBLOCK rather
- * than wait; EDEADLK if waiting would never end. Apart from fcntl's
+ * than wait; EDEADLK if waiting would never end; EINTR if a signal's
+ * handler runs while it waits (and the wait is dropped). Apart from fcntl's
  * record locks, as on Linux. */
 
 #ifndef _SYS_FILE_H

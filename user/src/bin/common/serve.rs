@@ -414,6 +414,10 @@ const ROOM: u64 = 2 << 32;
 const NODE: u64 = 3 << 32;
 /// A watch's channel: its client closed it, or sent on it (watch-sweep-1).
 const WATCH: u64 = 4 << 32;
+/// A lock request's answer channel, while it waits (locks-2): its client
+/// closing it - a signal cut the wait short - ends the wait. (5: 4 is
+/// watch-sweep-1's WATCH; both took 4 on their own bases - night-b7.)
+const WAITER: u64 = 5 << 32;
 const KIND: u64 = !0xFFFF_FFFF;
 
 /// The service's port: what closing a stream unbinds it from.
@@ -927,6 +931,23 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
     // kept that they could make stale (J79).
     service.nodes.watching = !service.watchers.is_empty() || !service.lives.is_empty() || !service.maps.cache.is_empty();
     match key & KIND {
+        // A waiting lock's answer channel: closed by its client (EINTR,
+        // or it ended) - the wait is dropped, never granted.
+        WAITER => {
+            let token = key & !KIND;
+            if let Some(&(_, channel)) = service.lock_waiters.iter().find(|(waiting, _)| *waiting == token) {
+                if closed(channel) {
+                    if let Some(channel) = take_waiter(&mut service.lock_waiters, token) {
+                        let _ = taaj::close(channel);
+                    }
+                    let woken = service.locks.cancel(&service.nodes, service.store, token);
+                    answer_waiters(&mut service.locks, &service.nodes, service.store, &mut service.lock_waiters, woken, &[]);
+                } else {
+                    bind(channel, key);
+                }
+            }
+            return Served::Nothing;
+        }
         STREAM => {
             service.must_commit = true;
             if let Some(index) = service.streams.iter().position(|open| open.id == key & !KIND) {
@@ -1040,8 +1061,8 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             let _ = taaj::close(channel);
             // Its locks let go (and its waits ended) while the node is
             // still in the table: the others' are found by its path.
-            let (woken, ended) = service.locks.release(nodes, node);
-            answer_waiters(&mut service.lock_waiters, &woken, &ended);
+            let (woken, ended) = service.locks.release(nodes, store, node);
+            answer_waiters(&mut service.locks, nodes, store, &mut service.lock_waiters, woken, &ended);
             nodes.close(store, node);
             return Served::Nothing;
         }
@@ -1270,12 +1291,14 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // or kept waiting - its answer goes when the lock can be had; and
     // any it let go of, others waiting have now.
     if Locks::asks(&message[..n]) {
-        let (outcome, woken) = service.locks.serve(nodes, node, &message[..n], reply);
-        answer_waiters(&mut service.lock_waiters, &woken, &[]);
+        let (outcome, woken) = service.locks.serve(nodes, store, node, &message[..n], reply);
+        answer_waiters(&mut service.locks, nodes, store, &mut service.lock_waiters, woken, &[]);
         return match outcome {
             Outcome::Answer(length) => Served::Answer(answer(handles[0], &reply[..length])),
             Outcome::Wait(token) => {
+                // Watched: if its client closes it - gives up - the wait ends.
                 service.lock_waiters.push((token, handles[0]));
+                bind(handles[0], WAITER | token);
                 Served::Nothing
             }
         };
@@ -1378,18 +1401,37 @@ fn trim_step<S: Store>(service: &mut Service<S>) {
     }
 }
 
-/// The lock waiters `woken` have their locks: each is answered Ok. Those
-/// `ended` - their channel closed - are let go unanswered.
-fn answer_waiters(waiters: &mut Vec<(u64, Handle)>, woken: &[u64], ended: &[u64]) {
-    for (token, ok) in woken.iter().map(|t| (t, true)).chain(ended.iter().map(|t| (t, false))) {
-        if let Some(at) = waiters.iter().position(|(waiting, _)| waiting == token) {
-            let (_, channel) = waiters.remove(at);
-            if ok {
-                let _ = taaj::send(channel, &[Status::Ok as u8], &[]);
-            }
+/// The lock waiters `woken` have their locks: each is answered Ok - and
+/// one whose answer cannot be sent (its client gave up just then) has
+/// its lock let go again (`Locks::settle`), which may wake others. Those
+/// `ended` - their node closed - are let go unanswered.
+fn answer_waiters<S: Store>(locks: &mut Locks, nodes: &Nodes, store: &mut S, waiters: &mut Vec<(u64, Handle)>, woken: Vec<u64>, ended: &[u64]) {
+    for token in ended {
+        if let Some(channel) = take_waiter(waiters, *token) {
             let _ = taaj::close(channel);
         }
     }
+    let mut queue = woken;
+    while let Some(token) = queue.pop() {
+        let delivered = match take_waiter(waiters, token) {
+            Some(channel) => {
+                let sent = taaj::send(channel, &[Status::Ok as u8], &[]).is_ok();
+                let _ = taaj::close(channel);
+                sent
+            }
+            None => false,
+        };
+        queue.extend(locks.settle(nodes, store, token, delivered));
+    }
+}
+
+/// The waiter `token`'s answer channel, taken from the list and no longer
+/// watched.
+fn take_waiter(waiters: &mut Vec<(u64, Handle)>, token: u64) -> Option<Handle> {
+    let at = waiters.iter().position(|(waiting, _)| *waiting == token)?;
+    let (_, channel) = waiters.remove(at);
+    let _ = taaj::port_unbind(port(), WAITER | token);
+    Some(channel)
 }
 
 /// A number for a new stream's or open node's keys.

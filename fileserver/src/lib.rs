@@ -1062,6 +1062,14 @@ pub trait Store {
     /// Who owns what `path` names, its mode and times beyond `time`, and
     /// how many names it has (J76). A store that keeps none says what
     /// `FileMeta::default_for` its kind does.
+    /// Which file `path` is, where a file can have more than one name: the
+    /// same number for every name of one file (`locks`: two names of one
+    /// file share their locks). None where the path says it - a store
+    /// without hard links, or a file with one name.
+    fn identity(&mut self, _path: &str) -> Option<u64> {
+        None
+    }
+
     fn metadata(&mut self, path: &str) -> Result<protocol::FileMeta, Status> {
         Ok(protocol::FileMeta::default_for(self.stat(path)?.0))
     }

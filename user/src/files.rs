@@ -1215,17 +1215,67 @@ fn receive_answer(answer: Handle, deadline: u64, reply: &mut [u8; MESSAGE_MAX], 
 /// File::flock on an open file's channel, for a caller that holds the
 /// channel but not the `File` (libc's descriptors: a wait must not hold
 /// their table). (locks-1)
-pub fn flock_on(channel: Handle, flags: u64) -> Result<(), FileError> {
+///
+/// One that waits ends early only if a signal comes and `give_up` says
+/// so (libc: a handler ran - EINTR): Err(Unreachable(Interrupted)), the
+/// wait dropped by the service, never granted (locks-2).
+pub fn flock_on(channel: Handle, flags: u64, give_up: &mut dyn FnMut() -> bool) -> Result<(), FileError> {
     let mut reply = [0u8; MESSAGE_MAX];
-    let waits = flags & (protocol::flock::NOWAIT | protocol::flock::UNLOCK) == 0;
-    let patience = if waits { u64::MAX } else { crate::ANSWER_WAIT };
-    exchange(channel, patience, Request::new(protocol::FLOCK, "", flags), &[], &mut reply).map(|_| ())
+    let request = Request::new(protocol::FLOCK, "", flags);
+    if flags & (protocol::flock::NOWAIT | protocol::flock::UNLOCK) == 0 {
+        exchange_waiting(channel, request, give_up, &mut reply).map(|_| ())
+    } else {
+        exchange(channel, crate::ANSWER_WAIT, request, &[], &mut reply).map(|_| ())
+    }
+}
+
+/// A request whose answer may be a long time coming - a lock that waits
+/// (locks-2) - as `exchange`, but a signal may end the wait. When one
+/// comes, an answer already there is taken; else `give_up` says whether
+/// to stop: then the answer channel is closed, which the service watches
+/// - it drops the wait, never granting it - and Err(Unreachable(
+/// Interrupted)) is returned. Otherwise it waits on, for as long as it
+/// takes.
+fn exchange_waiting(channel: Handle, request: Request, give_up: &mut dyn FnMut() -> bool, reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
+    let mut message = [0u8; MESSAGE_MAX];
+    let length = request.encode(&mut message).ok_or(FileError::Refused(Status::BadName))?;
+    let (answer, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
+    if let Err(error) = crate::send(channel, &message[..length], &[theirs]) {
+        close_all(&[answer, theirs]);
+        return Err(FileError::Unreachable(error));
+    }
+    loop {
+        match crate::object_wait_for_or_signal_ns(&[[answer, abi::wait::READY]], None) {
+            Ok(_) => break,
+            Err(Error::Interrupted) => {
+                if matches!(crate::poll(&[answer]), Ok(Some(_))) {
+                    break;
+                }
+                if give_up() {
+                    let _ = crate::close(answer);
+                    return Err(FileError::Unreachable(Error::Interrupted));
+                }
+            }
+            Err(error) => {
+                let _ = crate::close(answer);
+                return Err(FileError::Unreachable(error));
+            }
+        }
+    }
+    let received = crate::receive(answer, reply, &mut []);
+    let _ = crate::close(answer);
+    let (n, _) = received.map_err(FileError::Unreachable)?;
+    match (n, Status::from_u8(reply[0])) {
+        (1.., Status::Ok) => Ok(n - 1),
+        (0, _) => Err(FileError::Refused(Status::BadRequest)),
+        (_, status) => Err(FileError::Refused(status)),
+    }
 }
 
 /// File::lock on an open file's channel, as `flock_on` - with `key`,
 /// the process's own (protocol::LOCK): then the process owns the lock,
 /// whichever of its channels took it, as POSIX's fcntl locks are owned.
-pub fn lock_on(channel: Handle, command: u64, kind: u8, start: u64, length: u64, key: Option<u64>) -> Result<Option<(u8, u64, u64)>, FileError> {
+pub fn lock_on(channel: Handle, command: u64, kind: u8, start: u64, length: u64, key: Option<u64>, give_up: &mut dyn FnMut() -> bool) -> Result<Option<(u8, u64, u64)>, FileError> {
     let mut whole = [0u8; protocol::lock::DATA_OWNED];
     whole[0] = kind;
     whole[1..9].copy_from_slice(&start.to_le_bytes());
@@ -1238,9 +1288,12 @@ pub fn lock_on(channel: Handle, command: u64, kind: u8, start: u64, length: u64,
         None => &whole[..protocol::lock::DATA],
     };
     let mut reply = [0u8; MESSAGE_MAX];
-    let waits = command == protocol::lock::SET_WAIT && kind != protocol::lock::UNLOCK;
-    let patience = if waits { u64::MAX } else { crate::ANSWER_WAIT };
-    let n = exchange(channel, patience, Request { op: protocol::LOCK, name: "", number: command, data }, &[], &mut reply)?;
+    let request = Request { op: protocol::LOCK, name: "", number: command, data };
+    let n = if command == protocol::lock::SET_WAIT && kind != protocol::lock::UNLOCK {
+        exchange_waiting(channel, request, give_up, &mut reply)?
+    } else {
+        exchange(channel, crate::ANSWER_WAIT, request, &[], &mut reply)?
+    };
     if command != protocol::lock::GET {
         return Ok(None);
     }
@@ -1339,7 +1392,7 @@ impl File {
     /// UNLOCK. Without NOWAIT it waits as long as it takes (the service
     /// answers when the lock can be had). WouldBlock, Deadlock: refused.
     pub fn flock(&self, flags: u64) -> Result<(), FileError> {
-        flock_on(self.channel, flags)
+        flock_on(self.channel, flags, &mut || false)
     }
 
     /// fcntl's record lock (protocol::LOCK): `command` protocol::lock's
@@ -1348,7 +1401,7 @@ impl File {
     /// lock in the way - its kind, start and length - or None. SET_WAIT
     /// waits as long as it takes.
     pub fn lock(&self, command: u64, kind: u8, start: u64, length: u64) -> Result<Option<(u8, u64, u64)>, FileError> {
-        lock_on(self.channel, command, kind, start, length, None)
+        lock_on(self.channel, command, kind, start, length, None, &mut || false)
     }
 
     /// Up to `out.len()` bytes from `offset` (at most protocol::READ_MAX
