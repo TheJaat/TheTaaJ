@@ -1283,9 +1283,10 @@ kill64-test: iso64 cprogs64 tfstool-rs
 
 # poweroff and reboot: a PC and a q35 (ACPI), and a PC without ACPI
 # (scripts/power-test.sh).
-# K14's swizzle (k14-prt-3): a q35 with an e1000 and the system disk
-# behind a PCI bridge, neither with MSI - their pins followed up through
-# the bridge to the q35's _PRT (scripts/prt-test.sh).
+# K14's swizzle (k14-prt-3): a q35 with an e1000, the system disk and
+# (usb-pin-1) an xHCI with a keyboard behind a PCI bridge, none with
+# MSI - their pins followed up through the bridge to the q35's _PRT
+# (scripts/prt-test.sh).
 PRT64_LOG = $(BUILD_DIR)/prt64.log
 prt64-test: iso64 cprogs64 tfstool-rs
 ifneq ($(HAVE_CLANG),yes)

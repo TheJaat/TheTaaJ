@@ -190,6 +190,12 @@ pub struct State {
     event_index: usize,
     event_cycle: bool,
     pub event_interrupts: u32,
+    /// USBSTS's Event Interrupt (EINT): set with IMAN's pending bit,
+    /// cleared only when written as 1.
+    event_interrupt: bool,
+    /// Every register write the driver made, counted: a pin shared with
+    /// another device must cost no write when the wake was not ours.
+    pub writes: u32,
     pub ports: Vec<Port>,
     pub devices: Vec<Device>,
     slots: HashMap<u8, SlotState>,
@@ -314,6 +320,9 @@ impl State {
             self.event_cycle = !self.event_cycle;
         }
         if self.iman & 2 != 0 {
+            if self.iman & 1 == 0 {
+                self.event_interrupt = true;
+            }
             self.iman |= 1;
             self.event_interrupts += 1;
         }
@@ -339,6 +348,7 @@ impl State {
         self.dcbaap = 0;
         self.config = 0;
         self.iman = 0;
+        self.event_interrupt = false;
         self.erstsz = 0;
         self.erstba = 0;
         self.erdp = 0;
@@ -826,6 +836,7 @@ impl State {
         if self.reset_until.is_some() {
             assert!(register == OP || register == OP + 4, "register {register:#x} written during the controller's reset");
         }
+        self.writes += 1;
         match register {
             OP => {
                 if value & 2 != 0 {
@@ -840,7 +851,12 @@ impl State {
                     self.halted = true;
                 }
             }
-            r if r == OP + 4 => {} // status: write-1-to-clear bits only
+            // Status: write-1-to-clear bits only; EINT among them.
+            r if r == OP + 4 => {
+                if value & 1 << 3 != 0 {
+                    self.event_interrupt = false;
+                }
+            }
             r if r == OP + 0x38 => self.config = value,
             r if (OP + 0x400..OP + 0x400 + 0x10 * self.ports.len()).contains(&r) && (r - OP - 0x400).is_multiple_of(0x10) => {
                 self.write_portsc((r - OP - 0x400) / 0x10, value);
@@ -905,7 +921,7 @@ impl State {
             0x14 => DB as u32,
             0x18 => RT as u32,
             OP => self.usbcmd | if self.reset_until.is_some() { 2 } else { 0 },
-            r if r == OP + 4 => u32::from(self.halted) | if self.reset_until.is_some() { 1 << 11 } else { 0 },
+            r if r == OP + 4 => u32::from(self.halted) | u32::from(self.event_interrupt) << 3 | if self.reset_until.is_some() { 1 << 11 } else { 0 },
             r if r == OP + 8 => 1,
             r if (OP + 0x400..OP + 0x400 + 0x10 * self.ports.len()).contains(&r) => self.portsc((r - OP - 0x400) / 0x10),
             r if r == RT + 0x20 => self.iman,
@@ -913,6 +929,14 @@ impl State {
             r if r == XECP + 4 => self.legacy_control,
             other => panic!("a read of register {other:#x}"),
         }
+    }
+}
+
+impl State {
+    /// The controller's pin, as a wired interrupt sees it: raised while
+    /// an interrupt is pending and enabled (xHCI 4.17.2: level, INTx).
+    pub fn pin(&self) -> bool {
+        self.iman & 3 == 3
     }
 }
 
