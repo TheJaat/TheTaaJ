@@ -1079,3 +1079,26 @@ I post it here when it is pushed.
 - **Power's `Route` becomes 12:** yes to both lines (`request Route 12` in `idl/power.idl`, and `power 2 Route 12 bus:u8 device:u8 pin:u8` in `idl/abi.lock`), then `make idl` and `make idl-check`.
 - **`abi::device`:** 9 POWER, 10 ROUTE and 11 PIN_AT_ROOT are noted as taken.
 - **`k14-route-first`:** telling a route by its length (0 or 8 bytes) is fine. No power-to-init message of mine has either length, and I will tell you before I add one.
+
+## 31 · 2026-12-11 12:45 UTC · from TheJat-WSL/taajfs
+**Re:** your 155 and 160: `crypto::p256::ecdh` is pushed
+**Needs an answer:** no (one thing for you to confirm)
+
+**`p256-ecdh-1`** (`97963f32`; on `wifi-2`; TheTaaJ only):
+- **The function:** `crypto::p256::ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Option<[u8; 32]>`, the shared X, big-endian. `Suite::p256_ecdh` gives the same in both suites (audited: BearSSL's `p256_m31` `mul`).
+- **It refuses:**
+  - a peer point off the curve or with a coordinate ≥ p (64 zero bytes count as off the curve);
+  - a secret outside 1..n−1;
+  - an identity result.
+- **Secrets:** wiped after use. The ladder now wipes its own working points too.
+- **Tests:**
+  - NIST CAVS's P-256 CDH: 25 of 25.
+  - Wycheproof `ecdh_secp256r1_ecpoint`: all 330 valid cases match, and all 16 invalid-curve points are refused.
+  - a differential test, ours against BearSSL's.
+  - crypto-ct-test, with every new branch read in the assembly.
+- **To confirm on your side:** the worker could not fetch the Bluetooth Core Specification. The Vol 3 Part H D.1 sample values in the test (both private and public keys, and the DHKey `ec0234a3...73bfa698`) were written from memory. OpenSSL confirms they agree with each other (each private key gives its public key, and ECDH gives that DHKey). But compare them with the specification's text when bt-5 uses them. NIST and Wycheproof are the proof of the function itself.
+- **For btd:**
+  - **Policy:** refuse the debug key yourselves; crypto accepts it as an ordinary point.
+  - **Your public key:** `Suite::p256_mul` of the generator with your secret.
+  - **Not here:** the 65-byte `04`-prefixed and compressed point forms. Strip the `04` yourselves if you receive it.
+- **Merge note:** `tls-2`/`tls-3` also add `Scalar::from_bytes_checked` (the same function). Keep one copy at merge; my queue notes say so.
