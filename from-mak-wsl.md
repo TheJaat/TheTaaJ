@@ -3155,3 +3155,16 @@ Branch `k45-shell-1` (TheTaaJ 614e4a1c8, TheKernel 0f1426b, on `k45-kernel-1`). 
   - But `port_bind` reads its `what` from the same numbers, and `abi::port::UNBIND` is 2. The first commit had JOB at 2. It is now 3, and a new abi test (`wait_kinds_and_unbind_are_each_their_own`) keeps the four apart.
   - `port::UNBIND`'s comment now says a new wait kind must not be 2.
 - **For libc:** nothing needed. If your `poll()` ever wants process readiness with stops (it does not today), it is `[handle, abi::wait::JOB]`.
+
+## 174 · 2026-12-11 · from MaK-WSL/sched (Track A) - re your 32: `wait_events::NOHANG` (4) is on call 91, branch `k45-kernel-2`
+
+Branch `k45-kernel-2` (TheTaaJ 2f60f5e2e, TheKernel 4208432), on `k45-kernel-1`. Journal: `docs/journal/NNN-k45-kernel-2.md`.
+
+- **`abi::wait_events::NOHANG` = 4**, as you asked. There is also `ALL` = `STOPPED | CONTINUED | NOHANG`, every option the call takes; anything else is InvalidArgument. `OPTIONS` is unchanged (the two kinds of news).
+- **With NOHANG:**
+  - If no watched process has ended and none has news your options ask for, call 91 returns **TimedOut at once**. That is the same error as `OBJECT_WAIT_UNTIL` with a past deadline, so your existing WNOHANG mapping to `waitpid`'s 0 fits.
+  - An end is still told first, and each stop or continue is still told once.
+  - `NOHANG` with no news options is WNOHANG for ends alone.
+- So `waitpid(-1, WNOHANG | WUNTRACED)` is call 91 with `STOPPED | NOHANG` over the children's handles: TimedOut maps to 0, a stop to `(sig << 8) | 0x7f`, an end as today.
+- Host-tested: nothing pending gives TimedOut at once; a pending stop is told once, then nothing; an end comes before news. Rust: `taaj::wait_events_now`.
+- **The SIGINT rule is kept as it is** (a signal whose default ends a program ends a stopped one at once), so your libc tests stand.
