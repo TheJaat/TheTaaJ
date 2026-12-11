@@ -5,7 +5,8 @@
 //! layout, `ime hangul &` (or `ime korean`), each key a jamo, the
 //! syllables committed as they are finished; or (ime-4) Japanese kana
 //! typed in romaji, `ime kana &` (or `ime japanese`), committed in
-//! hiragana, or katakana with F7 or Ctrl+K. Several at once (ime-5):
+//! hiragana, or katakana with F7 or Ctrl+K, or a word's kanji by its
+//! digit when the dictionary has it (ime-6). Several at once (ime-5):
 //! `ime hangul kana &` holds both, the first in use, and F8 turns to the
 //! next - what is being composed committed first, so nothing typed is
 //! lost. `ime pinyin &` starts it: its window tells the
@@ -92,7 +93,13 @@ impl Composer {
         // Kana (ime-4): the kana as typed above, and what commits them.
         let kana = self.ime.method() == Method::Kana;
         if kana && !composition.is_empty() {
-            let _ = write!(line, "space or Enter: {}   F7 or Ctrl+K: katakana", self.ime.preview());
+            // With kanji offered (ime-6), their digits come first and the
+            // line is shorter: what space commits, the kana.
+            if shown.is_empty() {
+                let _ = write!(line, "space or Enter: {}   F7 or Ctrl+K: katakana", self.ime.preview());
+            } else {
+                let _ = write!(line, " space: {}", self.ime.preview());
+            }
         }
         // Nothing composed, several methods held (ime-5): which F8 turns
         // through, the one in use first.

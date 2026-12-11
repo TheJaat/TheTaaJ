@@ -27,6 +27,7 @@ pub mod hangul;
 pub mod held;
 pub mod ime;
 pub mod kana;
+pub mod kanji;
 pub mod keyboard;
 pub mod pointer;
 pub mod serial;

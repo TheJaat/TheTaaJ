@@ -104,3 +104,27 @@ fn the_kana_methods_words_are_in_the_disks_font() {
         assert!(font.glyph(c).is_some_and(|g| g != 0), "{c} is not in the font");
     }
 }
+
+/// Kanji for the kana method (ime-6): every word of its dictionary is in
+/// the disk's CJK font (JIS X 0208's kanji are in it), and so is a
+/// sentence typed with it.
+#[test]
+fn the_kanji_dictionarys_words_are_in_the_disks_font() {
+    let data = std::fs::read(format!("{}/../fonts/disk/NotoSansCJK-Regular.ttf", env!("CARGO_MANIFEST_DIR"))).expect("the disk's fonts");
+    let font = Font::parse(&data).unwrap();
+    for &(reading, word) in input::kanji::WORDS {
+        for c in reading.chars().chain(word.chars()) {
+            assert!(font.glyph(c).is_some_and(|g| g != 0), "{c} of {word} ({reading}) is not in the font");
+        }
+    }
+    let mut ime = Ime::new(Method::Kana);
+    let mut text = String::new();
+    // Each word chosen by its digit; space commits the kana between them
+    // (without a space: Japanese has none).
+    for key in "watashi1ha nihongo1wo benkyou1shiteimasu.".chars().map(Key::Char) {
+        if let Outcome::Commit { .. } = ime.key(key) {
+            text.push_str(std::str::from_utf8(ime.committed()).unwrap());
+        }
+    }
+    assert_eq!(text, "私は日本語を勉強しています。");
+}

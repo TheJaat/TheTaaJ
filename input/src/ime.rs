@@ -246,6 +246,25 @@ impl Ime {
     /// letters first, then the characters of the longest syllable it
     /// starts with. How many were written to `out`.
     pub fn candidates(&self, out: &mut [Candidate; CANDIDATES_MAX]) -> usize {
+        match self.method {
+            Method::Pinyin => {}
+            // Kana (ime-6): the kanji of a word read as the whole
+            // composition, standing for all its letters.
+            Method::Kana => {
+                let mut reading = [0u8; COMMIT_MAX];
+                let n = crate::kana::kana(self.composition(), true, false, &mut reading);
+                let mut words = [""; PAGE];
+                let found = crate::kanji::words(core::str::from_utf8(&reading[..n]).unwrap_or(""), &mut words);
+                for (at, word) in words[..found].iter().enumerate() {
+                    out[at] = Candidate { text: word, letters: self.count };
+                }
+                return found;
+            }
+            // Devanagari and Hangul have none: what the letters stand
+            // for is their preview. (Before ime-6 they were looked up as
+            // pinyin, and "nam" in Devanagari showed 1.那 2.拿 3.哪 - bug 1.)
+            Method::Devanagari | Method::Hangul => return 0,
+        }
         let letters = self.composition();
         let mut n = 0;
         let mut push = |c: Candidate| {
@@ -496,6 +515,8 @@ impl Ime {
                 self.commit_kana(false, "");
                 Outcome::CommitAndPass
             }
+            // A digit of a kanji candidate shown (ime-6): that word.
+            Key::Char(d @ '1'..='9') if (d as usize - '1' as usize) < self.candidate_count() => self.choose(d as usize - '1' as usize),
             // A digit or a sign: the kana, then it (Japanese punctuation
             // for . , [ ]).
             Key::Char(c) if !c.is_control() => {
@@ -540,6 +561,11 @@ impl Ime {
 
     /// Candidate `n` (of all) committed: none there, nothing happens -
     /// but space with no candidates commits the letters.
+    fn candidate_count(&self) -> usize {
+        let mut all = [EMPTY; CANDIDATES_MAX];
+        self.candidates(&mut all)
+    }
+
     fn choose(&mut self, n: usize) -> Outcome {
         let mut all = [EMPTY; CANDIDATES_MAX];
         let count = self.candidates(&mut all);
@@ -1417,5 +1443,52 @@ mod tests {
         let mut out = [EMPTY; CANDIDATES_MAX];
         assert!(!ime.shown(&mut out).is_empty());
         assert_eq!(ime.page(), 0);
+    }
+
+    #[test]
+    fn kana_offers_the_kanji_of_the_whole_reading_and_a_digit_commits_one() {
+        let mut ime = Ime::new(Method::Kana);
+        let _ = typed(&mut ime, "nihon");
+        let mut out = [EMPTY; CANDIDATES_MAX];
+        let shown: Vec<&str> = ime.shown(&mut out).iter().map(|c| c.text).collect();
+        assert_eq!(shown, ["日本"], "only the dictionary's word - not pinyin's 你 for its \"ni\"");
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "日本".as_bytes());
+        assert!(!ime.composing());
+        // Three words for one reading; the third chosen.
+        let _ = typed(&mut ime, "kami");
+        assert_eq!(ime.key(Key::Char('3')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "神".as_bytes());
+        // A digit past the words shown: the kana, then the digit, as ime-4.
+        let _ = typed(&mut ime, "kami");
+        assert_eq!(ime.key(Key::Char('5')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "かみ5".as_bytes());
+        // No word: digits as before; space and Enter still the kana.
+        let _ = typed(&mut ime, "nuno");
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "ぬの1".as_bytes());
+        let _ = typed(&mut ime, "nihongo");
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "にほんご".as_bytes());
+        // A final n is ん for the reading: "kanji" and "hon".
+        let _ = typed(&mut ime, "hon");
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "本".as_bytes());
+    }
+
+    #[test]
+    fn devanagari_and_hangul_show_no_pinyin_candidates() {
+        // Bug 1 (ime-6): their letters were looked up as pinyin.
+        for (method, letters) in [(Method::Devanagari, "nam"), (Method::Devanagari, "ri"), (Method::Hangul, "rk")] {
+            let mut ime = Ime::new(method);
+            let _ = typed(&mut ime, letters);
+            let mut out = [EMPTY; CANDIDATES_MAX];
+            assert!(ime.shown(&mut out).is_empty(), "{method:?} {letters}");
+        }
+        // Pinyin's own still there.
+        let mut ime = Ime::new(Method::Pinyin);
+        let _ = typed(&mut ime, "nan");
+        let mut out = [EMPTY; CANDIDATES_MAX];
+        assert_eq!(ime.shown(&mut out)[0].text, "南");
     }
 }
