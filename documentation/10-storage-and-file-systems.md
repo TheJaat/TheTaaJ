@@ -582,7 +582,7 @@ The test disk is a vector of blocks in memory with a write counter. When it reac
 
 The test tries every cut point:
 
-`taajfs/src/volume.rs:4308-4340`
+`taajfs/src/volume.rs:4311-4343`
 
 ```rust
         for writes_allowed in 0.. {
@@ -1520,7 +1520,7 @@ The analogy misses what makes a two-directory move hard: both catalogue cards mu
 
 **Rename in one commit.** A move between two directories changes two paths of the tree. Entry 029 rejected a clever "find the fork and patch both branches" in favour of two plain steps on an **uncommitted** tree: remove the entry from the old directory (producing a new root, written but not committed), then add it to the new directory *starting from that root*, then commit once. This is the end of `Volume::rename`:
 
-`taajfs/src/volume.rs:3384-3392`
+`taajfs/src/volume.rs:3387-3395`
 
 ```rust
                 // (What it replaces is taken out first here too: put
@@ -1538,7 +1538,7 @@ Why it is safe: the intermediate tree, where the file is in neither place, reall
 
 **What a move refuses**, checked before anything is written:
 
-`taajfs/src/volume.rs:3341-3351`
+`taajfs/src/volume.rs:3344-3354`
 
 ```rust
         if entry.kind == TYPE_DIR {
@@ -1628,7 +1628,7 @@ Entry 093 measured five ways of writing a megabyte; all took about 2.4 s, which 
 
 The client side copies the data into a new memory object, then lends it, read-only, once per megabyte:
 
-`user/src/files.rs:784-805`
+`user/src/files.rs:789-810`
 
 ```rust
 fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {

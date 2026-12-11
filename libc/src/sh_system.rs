@@ -417,7 +417,12 @@ impl System for TheTaaJ {
     }
 
     fn write(&mut self, fd: u32, text: &str) {
-        let mut rest = text.as_bytes();
+        self.write_bytes(fd, text.as_bytes());
+    }
+
+    /// As they are: `printf '\303'` writes the one byte (sh-fixes-1).
+    fn write_bytes(&mut self, fd: u32, bytes: &[u8]) {
+        let mut rest = bytes;
         while !rest.is_empty() {
             // SAFETY: the bytes of a live string.
             let wrote = unsafe { crate::descriptors::write(fd as c_int, rest.as_ptr().cast(), rest.len()) };

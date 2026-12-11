@@ -3323,11 +3323,14 @@ impl<D: BlockDevice> Volume<D> {
     /// committed. A power cut leaves it wholly in the old place or
     /// wholly in the new.
     ///
-    /// Refused: a `to` that already names something (nothing is ever
-    /// replaced by a move - remove it first); a directory moved to
-    /// inside itself, which would cut it loose from the tree; and a
-    /// move that would put directories deeper than MAX_DEPTH, where no
-    /// path could reach them and the next mount would refuse the volume.
+    /// What `to` already names is replaced, in the same commit, as
+    /// POSIX's rename does (version 6, entry 101): a file by a file, an
+    /// empty directory by a directory. Refused: a file onto a directory
+    /// (IsDirectory), a directory onto a file (NotDirectory) or onto one
+    /// that is not empty (NotEmpty); a directory moved to inside itself,
+    /// which would cut it loose from the tree; and a move that would put
+    /// directories deeper than MAX_DEPTH, where no path could reach them
+    /// and the next mount would refuse the volume.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         let (from_dirs, from_name) = split_leaf(from)?;
         let (to_dirs, to_name) = split_leaf(to)?;

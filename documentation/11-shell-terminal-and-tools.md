@@ -371,7 +371,7 @@ A program receives the list with `taaj::arguments()`, a `Vec<String>`. Programs 
 
 **The splitter today is the `sh` language's lexer.** Entry 30 wrote a small three-state machine in `input::line`. Since entry 339 the keyboard's shell reads the full POSIX language (section 9), and `input::line` is gone: there is one parser, in `libc/src/sh.rs`. Its word reader keeps quoted and unquoted parts apart, because later steps (wildcards, field splitting) treat them differently:
 
-`libc/src/sh.rs:849-894`
+`libc/src/sh.rs:856-901`
 ```rust
     /// A word, up to a blank or an operator outside quotes.
     fn word(&mut self) -> Result<Word, Refused> {
@@ -425,7 +425,7 @@ Rust notes: `Result<Word, Refused>` is the return type of something that can fai
 
 A quote that is never closed is refused and nothing runs. A real shell would print a second prompt and wait for the rest; TheTaaJ does not have continuation lines yet. Guessing where the quote ends could run a command nobody wrote: `rm "old notes` would remove something.
 
-`libc/src/sh.rs:953-962`
+`libc/src/sh.rs:960-969`
 ```rust
     fn single_quoted(&mut self) -> Result<String, Refused> {
         let mut text = String::new();
@@ -1085,7 +1085,7 @@ The journal's lesson: "the language needs about eight things from the system. Be
 
 **The script is parsed whole before anything runs.** The parser makes lists of and-or lists of pipelines of commands, and a command is one of:
 
-`libc/src/sh.rs:1305-1330`
+`libc/src/sh.rs:1312-1337`
 ```rust
 enum Cmd {
     Simple(Simple),
@@ -1147,7 +1147,7 @@ A builtin in a pipeline (`echo x | wc`) runs as `sh -c '"$@"' sh echo x`. A comp
 - Quotes inside `${NAME-word}` within double quotes, and `~` starting a default word, now follow POSIX.
 - **A `case` inside `$( )`.** `$(case $A in a) echo x;; esac)` ended at the pattern's `)`. Counting parentheses cannot tell a `case` pattern's `)` from the end of the substitution. The fix asks the grammar instead: the end is the first `)` after which the text so far parses as a script.
 
-`libc/src/sh.rs:372-389`
+`libc/src/sh.rs:379-396`
 ```rust
 fn command_end(chars: &[char], start: usize) -> Option<usize> {
     let mut depth = 1;
@@ -1213,7 +1213,7 @@ Entry NNN (`sh-1`) added what portable scripts use and the shell still refused, 
 - **`getopts`, `command`, `type`, `hash`, `readonly`, `umask`, `ulimit`, `times`**.
 - **`local`** in a function, and **`set -o pipefail`**: a pipeline's status is its last failing command's.
 
-`libc/src/sh.rs:1427-1462`
+`libc/src/sh.rs:1433-1468`
 
 ```rust
     fn expand_alias(&mut self) -> Result<(), Refused> {
