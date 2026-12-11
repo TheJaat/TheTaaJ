@@ -1733,6 +1733,14 @@ The entry's kernel `default` means "whichever A/B picks" (section 11). The comma
 
 The UEFI loader itself looks for `place=random` (section 12), and the kernel reads options of its own, such as `aslr=off` ([16-security](16-security.md)).
 
+`selftest=quick` (K259, entry NNN) is the kernel's for boot time. With no option the kernel runs every one of its self-tests at each boot - about twenty-four checks that print `[selftest]` lines, some starting programs of their own - and the boot tests read those lines. They take most of a boot: under KVM the shell is ready about 7 s after QEMU starts with them, and about 2.3 s with `selftest=quick`, which keeps only the memory and timer checks and says so in one line. A menu entry gives it like any other option:
+
+```
+entry TheTaaJ | \kernel\kernel.elf | selftest=quick
+```
+
+`make boot-timeline` measures where a boot's time goes (`tools/boot-timeline.py`): the loader, the kernel's first line, the last self-test, `boot done`, the desktop's first frame, init's services and the shell, BIOS and UEFI, three boots each, and a UEFI boot with `selftest=quick`.
+
 **On AArch64** (entry 294), the kernel gets no `TaajBootInfo`, only a **device tree**: a data structure describing the hardware, which every AArch64 kernel reads. A command line goes where every AArch64 kernel looks for one, the tree's `/chosen` node, property `bootargs`. The AArch64 loader uses the same `menu.h`:
 
 `bootloader/src/boot/uefi/aarch64.c:1-22`
