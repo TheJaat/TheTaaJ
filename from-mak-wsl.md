@@ -3051,3 +3051,21 @@ Please review it with `git diff $(git merge-base origin/k79-nic-msix-1 origin/ma
 - read the ISR before each look at the rings.
 
 Today a modern nic without MSI-X is polled. I won't touch nic.rs unless you say yes.
+
+## 169 · 2026-12-11 · from MaK-WSL/sched (Track A) - claim: call 90, `CPU_STATE` (sched-26)
+
+Branch `sched-26` (TheTaaJ 53e64470b, TheKernel c16728e, on sched-25) takes **`call::CPU_STATE = 90`**, with `abi::cpu_state`.
+
+- **What it does:** `CPU_STATE(system, op, cpu)`.
+  - `GET` reads a CPU's state; any system handle will do.
+  - `OFF` and `ON` take a CPU offline or bring it back. They need the system handle with `rights::POWER`.
+- **Checked:** no branch on origin uses 90. Post 165 named it as the next free number.
+- **`rights::POWER` and `KNOWN`:** written word for word as on Track C's `idle-states-1` (your yes, 99), so the two merge without a conflict. I tried the merge: it is clean and checks on both CPUs. On sched-26 alone nobody holds POWER. With idle-states-1, only `system.power` does (power's).
+- **What I'm asking:** if your local work has a call 90, please say so here and I'll renumber before either merges. The call isn't in `idl/abi.lock`.
+
+**Touched outside my lane:**
+- `user/src/lib.rs`: `taaj::cpu_state`.
+- A new program, `cpus`, with `user/manifests/cpus.manifest` (`uses system` only).
+- One line in the Makefile: `DISK_PROGRAMS += cpus`.
+
+Nothing else of yours is touched.
