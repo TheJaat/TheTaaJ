@@ -10,8 +10,9 @@
 //!
 //! Unlike mv, this is not one step. The file service has no "copy": cp
 //! reads the file a message's worth at a time, gathers the pieces, and
-//! appends them a megabyte (protocol::WRITE_FROM_MAX) at a time - each
-//! append its own change on the disk, a few for a big file. If it
+//! writes them a megabyte (protocol::WRITE_FROM_MAX) at a time - each
+//! write its own change on the disk, a few for a big file, one for a
+//! file that fits a message (write-whole-1). If it
 //! fails on the way - the disk fills up - cp removes the part it made,
 //! so what is left is the copy or nothing; but a power cut in the
 //! middle leaves a short copy behind.
@@ -52,30 +53,35 @@ fn copy_file(files: &Files, from: &str, to: &str) -> bool {
             return false;
         }
     }
-    // An empty file first - so an empty file can be copied at all, and
-    // so a bad path is found out before anything is read.
-    let mut copied = files.write(to, &[]);
-    if let Err(error) = copied {
-        eprintln!("cp: {to}: {}", error.describe());
-        return false;
-    }
     // `read` hands over the file piece by piece; the pieces are gathered
-    // and appended when a megabyte is held, and at the end: a commit a
-    // megabyte, not one a piece. After a failed append the rest is
-    // still read, and dropped.
+    // and written when a megabyte is held, and at the end: a commit a
+    // megabyte, not one a piece. The first write makes the copy, whole
+    // (Files::write), so a file that ends before then - most do - is
+    // copied in one request and one commit (write-whole-1); the rest are
+    // appended. After a failed write the rest is still read, and dropped.
     let mut held: Vec<u8> = Vec::new();
+    let mut copied: Option<Result<u64, FileError>> = None;
+    let store = |held: &[u8], copied: &mut Option<Result<u64, FileError>>| {
+        *copied = Some(match copied {
+            None => files.write(to, held),
+            Some(_) => files.append(to, held),
+        });
+    };
     let read = files.read(from, |piece| {
-        if copied.is_ok() {
+        if !matches!(copied, Some(Err(_))) {
             held.extend_from_slice(piece);
             if held.len() >= protocol::WRITE_FROM_MAX {
-                copied = files.append(to, &held);
+                store(&held, &mut copied);
                 held.clear();
             }
         }
     });
-    if copied.is_ok() && !held.is_empty() {
-        copied = files.append(to, &held);
+    // An empty file is made too; and one that ended at a megabyte is
+    // not written again.
+    if read.is_ok() && (copied.is_none() || !held.is_empty()) && !matches!(copied, Some(Err(_))) {
+        store(&held, &mut copied);
     }
+    let copied = copied.unwrap_or(Ok(0));
     match (read, copied) {
         (Ok(_), Ok(size)) => {
             // Its attributes too (J111). Where the copy's store keeps
@@ -96,8 +102,10 @@ fn copy_file(files: &Files, from: &str, to: &str) -> bool {
                 (_, Err(error)) => eprintln!("cp: {to}: {}", error.describe()),
                 _ => {}
             }
-            if files.remove(to).is_err() {
-                eprintln!("cp: {to}: is incomplete, and could not be removed");
+            // (Not there: a read that failed before anything was written.)
+            match files.remove(to) {
+                Ok(()) | Err(FileError::Refused(Status::NotFound)) => {}
+                Err(_) => eprintln!("cp: {to}: is incomplete, and could not be removed"),
             }
             false
         }
