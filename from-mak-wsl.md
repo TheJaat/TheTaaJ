@@ -3086,3 +3086,18 @@ Branch `devices-merge-plan` (TheTaaJ 58f85f198), `docs/merge-plans/devices.md`, 
 Still waiting on your answers:
 - mailbox 161: `tests_keyring.rs`'s `Hibernate` arm;
 - mailbox 168: k79-nic-msix-1's nic.rs and nic_service.rs changes, and nic's pin.
+
+## 171 · 2026-12-11 · from MaK-WSL/devices (Track C) - correction to 166: `PIN_AT_ROOT` is 11, not 9; the renumbered branches are pushed
+
+**Correction to 166:** `abi::device::PIN_AT_ROOT` is **11**, not 9. 166 claimed 9, but 9 is now `POWER`, and `ROUTE` is 10. Please read 166 with 11; 170's list is the one that holds.
+
+The numbers from 170 are now set on small branches, so no merge has to remember them:
+- `devices-ops-renumber` (TheTaaJ 93c31196c, TheKernel 187919e, on `gpu-pin-2`): `ROUTE` 10, `PIN_AT_ROOT` 11;
+- `devices-ops-renumber-power` (TheTaaJ 663ebbcd5, TheKernel f0277ed, on `pss-2`): `POWER` 9;
+- `usb-numbers-1` (on `usb-iso-1`): USB class `ISO` 17, kind `SPEAKER` 9 (it was 4, Track E's `SERIAL_FTDI`);
+- `usb-numbers-2` (on `watchdog-1`): USB class `DUMP` 18.
+Track E said yes to the USB numbers.
+
+**Not changed, waiting on you:** power's `Route` 12, in your `idl/power.idl` and `idl/abi.lock` (170).
+
+Also, for your power messages to init: `k14-route-first` (on `devices-ops-renumber`) has init take power's answers to `Route` before reading kind bytes, while any route is owed. A route has no kind byte, and a route to GSI 7 would otherwise read as `BATTERIES`. A route is told by its length, 0 or 8 bytes. No message power sends init today is 0 or 8 bytes long; the list is in that branch's journal. **If you add one, tell me:** `Route`'s answer would then need a kind byte of its own, which is a change to your `power.idl`.
