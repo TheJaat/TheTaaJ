@@ -520,8 +520,8 @@ pub unsafe extern "C" fn uname(out: *mut Utsname) -> c_int {
 /// sys/resource.h's `struct rlimit`.
 #[repr(C)]
 pub struct Rlimit {
-    current: u64,
-    maximum: u64,
+    pub(crate) current: u64,
+    pub(crate) maximum: u64,
 }
 
 const RLIM_INFINITY: u64 = u64::MAX;

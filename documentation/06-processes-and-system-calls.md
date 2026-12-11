@@ -1040,7 +1040,7 @@ So:
 1. The parent reads the program's file into a **memory object** (MEMORY_CREATE). The kernel records on that object who made it; chapter 05, section 9, uses that to pass the parent's `nice` to the child (entry 130).
 2. It looks up the service named "init" in its registry. If it was not given one, `posix_spawn` fails with EPERM:
 
-`libc/src/spawn.rs:1033-1037`
+`libc/src/spawn.rs:1055-1059`
 ```rust
     let Ok(init) = services.lookup("init") else {
         close_given(&given);
@@ -1058,7 +1058,7 @@ The shell gives a program the "init" service only on request: `with programs COM
 
 `waitpid` waits on the child's process handle and turns the exit code into a Unix status:
 
-`libc/src/spawn.rs:1267-1278`
+`libc/src/spawn.rs:1288-1299`
 ```rust
 fn status_of(code: i64) -> c_int {
     match code {

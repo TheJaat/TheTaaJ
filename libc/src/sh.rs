@@ -9,7 +9,11 @@
 //!     `"$@"`, `$?`), `$((...))`, command substitution (`$(...)` and
 //!     backquotes), quoting, wildcards;
 //!   - the builtins a recipe uses (cd, echo, test, read, export, set -e,
-//!     eval, exec and the rest).
+//!     eval, exec and the rest), and the rest of POSIX's that scripts
+//!     use (trap, alias, getopts, command, type, readonly, umask,
+//!     ulimit, times, hash: J120-J122);
+//!   - from bash, only `local` and `set -o pipefail` (J123): otherwise
+//!     POSIX's language, as the user decided.
 //!
 //! A builtin, a function or a compound command with redirections runs
 //! here, in this shell, its descriptors changed around it and put back
@@ -187,6 +191,82 @@ pub trait System {
     fn interrupted(&mut self) -> bool {
         false
     }
+    /// Every command's status in a pipeline, in order, for `set -o
+    /// pipefail` (J123). A system that knows only the last one's gives
+    /// that alone, and pipefail then means no more than without it.
+    fn pipeline_statuses(&mut self, commands: &[Command]) -> Vec<i32> {
+        vec![self.pipeline(commands)]
+    }
+    /// What becomes of signal `signal` from now on (`trap`, J120): false
+    /// if this system cannot do it - then the trap is refused, not kept
+    /// as if it would run.
+    fn trap_signal(&mut self, _signal: i32, _how: Disposition) -> bool {
+        false
+    }
+    /// A signal caught (`Disposition::Catch`) since this was asked
+    /// last; one at a time, None when there are no more.
+    fn caught(&mut self) -> Option<i32> {
+        None
+    }
+    /// Where a command - a name with no '/' - would be run from, as
+    /// `pipeline` would find it: for `command -v`, `type` and `hash`.
+    /// None if it would not be found, or the system cannot say.
+    fn find_program(&mut self, _name: &str) -> Option<String> {
+        None
+    }
+    /// A resource's limit, as getrlimit gives it (`ulimit`): the soft
+    /// and the hard, `u64::MAX` for none. None: the system has no such
+    /// limit to say.
+    fn limit(&mut self, _resource: i32) -> Option<(u64, u64)> {
+        None
+    }
+    /// Changes a resource's limit (`ulimit N`): the soft one, the hard
+    /// one, or both. Why not, if it cannot be done.
+    fn set_limit(&mut self, _resource: i32, _soft: Option<u64>, _hard: Option<u64>) -> Result<(), String> {
+        Err(String::from("limits cannot be changed on this system"))
+    }
+    /// The permissions new files are not to get, from now on (`umask`).
+    fn set_umask(&mut self, _mask: u32) {}
+    /// The processor time this shell has used, and its children (for
+    /// `times`), in nanoseconds; None for what is not counted.
+    fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
+        (None, None)
+    }
+}
+
+/// What becomes of a signal (`System::trap_signal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disposition {
+    /// Caught: `System::caught` says it came, and the trap runs.
+    Catch,
+    /// Nothing happens (`trap '' SIG`).
+    Ignore,
+    /// As it would be with no trap (`trap - SIG`).
+    Default,
+}
+
+/// The signals `trap` knows by name, with their numbers (TheTaaJ's, as
+/// Linux's: signal.h). 0 is EXIT: the shell's own end.
+const SIGNALS: [(&str, i32); 22] = [
+    ("EXIT", 0), ("HUP", 1), ("INT", 2), ("QUIT", 3), ("ILL", 4), ("TRAP", 5), ("ABRT", 6), ("BUS", 7), ("FPE", 8),
+    ("KILL", 9), ("USR1", 10), ("SEGV", 11), ("USR2", 12), ("PIPE", 13), ("ALRM", 14), ("TERM", 15), ("CHLD", 17),
+    ("CONT", 18), ("STOP", 19), ("TSTP", 20), ("TTIN", 21), ("TTOU", 22),
+];
+
+/// A signal named as `trap` and `kill` take one - `INT`, `SIGINT`,
+/// `int` or `2` - and its number.
+fn signal_named(name: &str) -> Option<i32> {
+    if let Ok(n) = name.parse::<i32>() {
+        return SIGNALS.iter().any(|&(_, number)| number == n).then_some(n);
+    }
+    let upper = name.to_ascii_uppercase();
+    let bare = upper.strip_prefix("SIG").unwrap_or(&upper);
+    SIGNALS.iter().find(|(known, _)| *known == bare).map(|&(_, n)| n)
+}
+
+/// A signal's name, as `trap` prints it.
+fn signal_name(signal: i32) -> String {
+    SIGNALS.iter().find(|&&(_, n)| n == signal).map_or_else(|| signal.to_string(), |(name, _)| String::from(*name))
 }
 
 /// What one of the system's own commands did (`System::own`).
@@ -1199,6 +1279,10 @@ pub struct Script {
     lists: Vec<AndOr>,
     /// Whether a `&` is anywhere in it.
     background: bool,
+    /// Where in the text each of `lists` ends - after its `;`, `&` or
+    /// new line: the text after an `alias` is read again with it
+    /// (`Shell::run_text`).
+    ends: Vec<usize>,
 }
 
 /// `a && b || c`: pipelines, each run or not by the status before it.
@@ -1279,13 +1363,29 @@ const CLOSERS: [&str; 9] = ["then", "else", "elif", "fi", "do", "done", "esac", 
 
 /// A script, read: its commands, or why it cannot be run.
 pub fn parse(script: &str) -> Result<Script, Refused> {
+    parse_with(script, &[])
+}
+
+/// A script read with `aliases` (name, text): a command's first word
+/// that is one of them is read as its text (J121).
+fn parse_with(script: &str, aliases: &[(String, String)]) -> Result<Script, Refused> {
     let chars: Vec<char> = script.chars().collect();
     let mut lexer = Lexer::new(chars.clone());
     let tokens = lexer.tokens()?;
-    let mut parser = Parser { tokens, chars, at: 0, heres: lexer.heres.into_iter(), background: false };
+    let mut parser = Parser {
+        tokens,
+        chars,
+        at: 0,
+        heres: lexer.heres.into_iter(),
+        background: false,
+        aliases: aliases.to_vec(),
+        expanded: Vec::new(),
+        alias_next: None,
+        top: Some(Vec::new()),
+    };
     let lists = parser.list(&[])?;
     match parser.peek() {
-        None => Ok(Script { lists, background: parser.background }),
+        None => Ok(Script { lists, background: parser.background, ends: parser.top.take().unwrap_or_default() }),
         Some(token) => Err(Refused::Syntax(format!("{} where a command should end", describe(token)))),
     }
 }
@@ -1308,9 +1408,60 @@ struct Parser {
     heres: alloc::vec::IntoIter<Word>,
     /// A `&` was read.
     background: bool,
+    /// The aliases a command's first word is read as (J121); each one
+    /// being read, with the token where its text ends - inside it, it
+    /// is not read again, so `alias ls='ls -F'` ends; and the token
+    /// after an alias whose text ends in a blank, which is looked up
+    /// too (`alias sudo='sudo '`), as POSIX has it.
+    aliases: Vec<(String, String)>,
+    expanded: Vec<(String, usize)>,
+    alias_next: Option<usize>,
+    /// While the top list is read: where each of its lists ends.
+    top: Option<Vec<usize>>,
 }
 
 impl Parser {
+    /// The command word at the token read next, read as its alias's
+    /// text if it is one - again for what that text starts with, but
+    /// never an alias inside its own text.
+    fn expand_alias(&mut self) -> Result<(), Refused> {
+        loop {
+            let Some((Token::Word(word), start, end)) = self.tokens.get(self.at) else { return Ok(()) };
+            let (start, end) = (*start, *end);
+            let Some(name) = word.plain() else { return Ok(()) };
+            let at = self.at;
+            if self.expanded.iter().any(|(expanding, ends)| expanding == name && at < *ends) {
+                return Ok(());
+            }
+            let Some((name, text)) = self.aliases.iter().find(|(alias, _)| alias == name).cloned() else { return Ok(()) };
+            let mut lexer = Lexer::new(text.chars().collect());
+            let tokens = lexer.tokens().map_err(|refused| match refused {
+                Refused::Syntax(why) => Refused::Syntax(format!("in the alias {name}: {why}")),
+                missing => missing,
+            })?;
+            if !lexer.heres.is_empty() {
+                return Err(Refused::Missing("a here-document in an alias"));
+            }
+            // Its tokens stand where the alias's name stood: a function's
+            // text, kept for copies of the shell, is the script as
+            // written (copies are given the aliases too).
+            let added = tokens.len();
+            self.tokens.splice(at..=at, tokens.into_iter().map(|(token, _, _)| (token, start, end)));
+            for (_, ends) in self.expanded.iter_mut().filter(|(_, ends)| *ends > at) {
+                *ends = *ends + added - 1;
+            }
+            self.expanded.push((name, at + added));
+            // The word after an alias ending in a blank is looked up too
+            // - still, when the text starts with another alias.
+            if let Some(next) = self.alias_next.as_mut().filter(|next| **next > at) {
+                *next = *next + added - 1;
+            }
+            if text.ends_with([' ', '\t']) {
+                self.alias_next = Some(at + added);
+            }
+        }
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.at).map(|(token, _, _)| token)
     }
@@ -1379,6 +1530,15 @@ impl Parser {
     /// reserved words `stops` said first in a command, a `)` or `;;`,
     /// or the end.
     fn list(&mut self, stops: &[&str]) -> Result<Vec<AndOr>, Refused> {
+        // Only the outermost list's ends are kept: lists inside it take
+        // none.
+        let mut top = self.top.take();
+        let lists = self.list_in(stops, &mut top);
+        self.top = top;
+        lists
+    }
+
+    fn list_in(&mut self, stops: &[&str], top: &mut Option<Vec<usize>>) -> Result<Vec<AndOr>, Refused> {
         let mut lists = Vec::new();
         loop {
             self.skip_newlines();
@@ -1389,8 +1549,11 @@ impl Parser {
             }
             let start = self.here();
             lists.push(self.and_or()?);
-            match self.peek() {
-                Some(Token::Operator(";" | "\n")) => self.at += 1,
+            let ended = match self.peek() {
+                Some(Token::Operator(";" | "\n")) => {
+                    self.at += 1;
+                    true
+                }
                 Some(Token::Operator("&")) => {
                     let text = self.source(start);
                     self.at += 1;
@@ -1398,8 +1561,15 @@ impl Parser {
                     if let Some(list) = lists.last_mut() {
                         list.background = Some(text);
                     }
+                    true
                 }
-                _ => break,
+                _ => false,
+            };
+            if let Some(ends) = top.as_mut() {
+                ends.push(if ended { self.here() } else { self.chars.len() });
+            }
+            if !ended {
+                break;
             }
         }
         Ok(lists)
@@ -1441,6 +1611,7 @@ impl Parser {
     }
 
     fn command(&mut self) -> Result<Cmd, Refused> {
+        self.expand_alias()?;
         let start = self.here();
         let keyword = self.keyword().map(String::from);
         let body = match keyword.as_deref() {
@@ -1621,6 +1792,10 @@ impl Parser {
     fn simple(&mut self) -> Result<Simple, Refused> {
         let mut simple = Simple::default();
         loop {
+            if self.alias_next.is_some_and(|next| next == self.at) {
+                self.alias_next = None;
+                self.expand_alias()?;
+            }
             match self.peek().cloned() {
                 Some(Token::Word(word)) => {
                     self.at += 1;
@@ -2034,6 +2209,7 @@ impl Arithmetic<'_> {
 
 // ---- the shell -------------------------------------------------------------
 
+#[derive(Debug, Clone)]
 struct Variable {
     name: String,
     value: String,
@@ -2064,6 +2240,31 @@ pub struct Shell<S: System> {
     pub system: S,
     variables: Vec<Variable>,
     functions: Vec<Function>,
+    /// `alias` (J121): each name and the text it is read as.
+    aliases: Vec<(String, String)>,
+    /// An `alias` or `unalias` ran: the rest of the script is read again.
+    aliases_changed: bool,
+    /// `trap` (J120): each signal's command (0 EXIT); an empty one, the
+    /// signal ignored.
+    traps: Vec<(i32, String)>,
+    /// A trap's command is running: no trap runs inside another.
+    trapping: bool,
+    /// `readonly` (J122): names that may not change, set or not.
+    readonly: Vec<String>,
+    /// `local` (J123): for each function running, the variables it made
+    /// its own, and what each was before (None: not set).
+    locals: Vec<Vec<(String, Option<Variable>)>>,
+    /// `getopts` (J122): OPTIND as it was last left, and where in that
+    /// argument the next option is (1: after its '-').
+    getopts: (String, usize),
+    /// `umask` (J122).
+    umask: u32,
+    /// `set -o pipefail` (J123): a pipeline's status is its last
+    /// command's that failed, 0 if none did.
+    pipefail: bool,
+    /// How deeply `run` is inside itself: at 1 a script's shell ends, and
+    /// its EXIT trap runs.
+    running: u32,
     /// `$0`, and `$1` on.
     zero: String,
     arguments: Vec<String>,
@@ -2119,10 +2320,31 @@ const DOTS_MAX: u32 = 4;
 const CALLS_MAX: u32 = 200;
 
 /// The builtins that change the shell itself: run here, always.
-const SPECIAL: [&str; 14] = ["cd", "exit", "export", "unset", "set", "shift", "read", "eval", "return", "break", "continue", ".", "source", "exec"];
-/// The builtins that only say something: run here when alone or with
-/// redirections, and by another copy of the shell in a pipeline.
-const REGULAR: [&str; 8] = [":", "true", "false", "echo", "printf", "pwd", "test", "["];
+const SPECIAL: [&str; 18] = [
+    "cd", "exit", "export", "unset", "set", "shift", "read", "eval", "return", "break", "continue", ".", "source", "exec", "trap", "readonly",
+    "local", "times",
+];
+/// The other builtins: run here when alone or with redirections, and by
+/// another copy of the shell in a pipeline. (`alias`, `getopts`, `umask`
+/// and `hash` change this shell too - in a pipeline, as POSIX allows,
+/// only the copy's.)
+const REGULAR: [&str; 16] = [
+    ":", "true", "false", "echo", "printf", "pwd", "test", "[", "alias", "unalias", "getopts", "command", "type", "umask", "ulimit", "hash",
+];
+/// The reserved words, as `type` and `command -v` name them.
+const KEYWORDS: [&str; 16] = ["if", "then", "else", "elif", "fi", "while", "until", "for", "do", "done", "case", "esac", "in", "{", "}", "!"];
+
+/// `ulimit`'s options: the letter, the resource (getrlimit's number),
+/// the unit a value is counted in (bytes), and what `-a` calls it.
+const LIMITS: [(char, i32, u64, &str); 7] = [
+    ('t', 0, 1, "cpu time (seconds)"),
+    ('f', 1, 512, "file size (blocks)"),
+    ('d', 2, 1024, "data seg size (kbytes)"),
+    ('s', 3, 1024, "stack size (kbytes)"),
+    ('c', 4, 512, "core file size (blocks)"),
+    ('n', 7, 1, "open files"),
+    ('v', 9, 1024, "virtual memory (kbytes)"),
+];
 
 /// The builtins' names: for Tab at the keyboard's shell (J83).
 pub fn builtins() -> impl Iterator<Item = &'static str> {
@@ -2309,7 +2531,40 @@ impl<S: System> Shell<S> {
             interactive: false,
             aborted: false,
             dots: 0,
+            aliases: Vec::new(),
+            aliases_changed: false,
+            traps: Vec::new(),
+            trapping: false,
+            readonly: Vec::new(),
+            locals: Vec::new(),
+            getopts: (String::new(), 1),
+            umask: 0o022,
+            pipefail: false,
+            running: 0,
         }
+    }
+
+    /// Ends the shell: its EXIT trap, if one is set, run once (J120).
+    /// The status it ends with - `exit`'s in the trap, if it ran one.
+    /// A script's shell does this at the end of `run`; the keyboard's
+    /// calls it when it ends.
+    pub fn finish(&mut self) -> i32 {
+        let status = self.exited.unwrap_or(self.status);
+        let Some(at) = self.traps.iter().position(|(signal, _)| *signal == 0) else { return status };
+        let (_, command) = self.traps.remove(at);
+        if command.is_empty() {
+            return status;
+        }
+        self.exited = None;
+        self.control = None;
+        self.aborted = false;
+        self.status = status;
+        self.trapping = true;
+        self.run_text(&command);
+        self.trapping = false;
+        let status = self.exited.unwrap_or(status);
+        self.exited = Some(status);
+        status
     }
 
     /// At the keyboard (J82): an error that would end a script's shell
@@ -2348,28 +2603,75 @@ impl<S: System> Shell<S> {
     /// why, on standard error.
     pub fn run(&mut self, script: &str) -> i32 {
         self.aborted = false;
-        match self.parsed(script) {
-            Ok(script) => {
-                self.run_list(&script.lists);
-                // A return outside a function, or a break outside a
-                // loop, ends here.
-                self.control = None;
-                self.aborted = false;
-                self.exited.unwrap_or(self.status)
-            }
+        self.running += 1;
+        let ran = self.run_text(script);
+        self.running -= 1;
+        if !ran {
+            self.status = 2;
+            return 2;
+        }
+        // A return outside a function, or a break outside a loop, ends
+        // here.
+        self.control = None;
+        self.aborted = false;
+        // A script's shell ends here: its EXIT trap runs.
+        if self.running == 0 && !self.interactive {
+            return self.finish();
+        }
+        self.exited.unwrap_or(self.status)
+    }
+
+    /// A script's text run here: false, said, if it cannot be read.
+    /// Its lists are run one by one; after one that changed the aliases
+    /// (J121), the rest is read again with them - as a shell reading a
+    /// script a command at a time would - so `alias` applies from the
+    /// next command on. Everything is read once before anything runs:
+    /// a script that cannot be read does not half run.
+    fn run_text(&mut self, text: &str) -> bool {
+        let mut chars: Vec<char> = text.chars().collect();
+        let mut script = match self.parsed(text) {
+            Ok(script) => script,
             Err(why) => {
                 self.complain(&why);
-                self.status = 2;
-                2
+                return false;
             }
+        };
+        if script.lists.is_empty() {
+            self.status = 0;
         }
+        let mut n = 0;
+        while n < script.lists.len() {
+            self.aliases_changed = false;
+            self.run_one(&script.lists[n]);
+            if self.stopping() {
+                break;
+            }
+            if core::mem::take(&mut self.aliases_changed) && n + 1 < script.lists.len() {
+                let rest: String = chars[script.ends[n].min(chars.len())..].iter().collect();
+                match self.parsed(&rest) {
+                    Ok(again) => {
+                        chars = rest.chars().collect();
+                        script = again;
+                        n = 0;
+                        continue;
+                    }
+                    Err(why) => {
+                        self.complain(&why);
+                        self.status = 2;
+                        return true;
+                    }
+                }
+            }
+            n += 1;
+        }
+        true
     }
 
     /// A script parsed - refused, with why, if it cannot be run here
     /// (a `&` where the system cannot run one: refused before anything
     /// of it runs, as a script half understood is worse than none).
     fn parsed(&self, script: &str) -> Result<Script, String> {
-        let script = parse(script).map_err(|refused| refused.describe())?;
+        let script = parse_with(script, &self.aliases).map_err(|refused| refused.describe())?;
         if script.background && !self.system.backgrounds() {
             return Err(Refused::Missing("running a command in the background, &,").describe());
         }
@@ -2416,15 +2718,43 @@ impl<S: System> Shell<S> {
             self.status = 0;
         }
         for list in lists {
-            match &list.background {
-                Some(text) => self.run_background(list, text),
-                None => self.run_and_or(list),
-            }
+            self.run_one(list);
             if self.stopping() {
                 break;
             }
         }
         self.status
+    }
+
+    /// One list - and then the traps of the signals that came while it
+    /// ran (J120), as a shell runs them: between commands.
+    fn run_one(&mut self, list: &AndOr) {
+        match &list.background {
+            Some(text) => self.run_background(list, text),
+            None => self.run_and_or(list),
+        }
+        self.run_traps();
+    }
+
+    /// The traps of the signals caught since last asked: each one's
+    /// command, `$?` kept as it was unless the command exits.
+    fn run_traps(&mut self) {
+        if self.trapping {
+            return;
+        }
+        while let Some(signal) = self.system.caught() {
+            let Some(command) = self.traps.iter().find(|(n, _)| *n == signal).map(|(_, command)| command.clone()) else { continue };
+            if command.is_empty() {
+                continue;
+            }
+            let status = self.status;
+            self.trapping = true;
+            self.run_text(&command);
+            self.trapping = false;
+            if self.exited.is_none() {
+                self.status = status;
+            }
+        }
     }
 
     /// `LIST &` (J84): started, not waited for. A pipeline is started
@@ -2470,15 +2800,13 @@ impl<S: System> Shell<S> {
     /// ends it.
     fn dot(&mut self, arguments: &[String]) -> i32 {
         let Some((name, text)) = self.read_script(".", arguments) else { return 1 };
-        let script = match self.parsed(&text) {
-            Ok(script) => script,
-            Err(why) => {
-                self.complain(&format!(".: {name}: {why}"));
-                return 2;
-            }
-        };
+        if let Err(why) = self.parsed(&text) {
+            self.complain(&format!(".: {name}: {why}"));
+            return 2;
+        }
         self.dots += 1;
-        let status = self.run_list(&script.lists);
+        self.run_text(&text);
+        let status = self.status;
         self.dots -= 1;
         if self.control == Some(Flow::Return) {
             self.control = None;
@@ -2555,7 +2883,12 @@ impl<S: System> Shell<S> {
                 commands.push(prepared);
             }
             self.trace(&commands);
-            self.system.pipeline(&commands)
+            if self.pipefail {
+                // The last that failed, as bash says it.
+                self.system.pipeline_statuses(&commands).into_iter().rev().find(|&status| status != 0).unwrap_or(0)
+            } else {
+                self.system.pipeline(&commands)
+            }
         };
         if self.stopping() && pipeline.negated {
             return self.status;
@@ -2620,13 +2953,21 @@ impl<S: System> Shell<S> {
     /// get no environment, would have to refuse every pipeline with a
     /// builtin in it once `cd` had set OLDPWD (J82).
     fn definitions(&self, assigned: &[(String, String)]) -> String {
-        let mut script: String = self
+        // The aliases first: the copy reads what follows them - the
+        // functions' text among it - with them (`run_text`).
+        let mut script: String = self.aliases.iter().map(|(name, text)| format!("alias {name}={}\n", quote_always(text))).collect();
+        if self.pipefail {
+            script.push_str("set -o pipefail\n");
+        }
+        script += &self
             .variables
             .iter()
             .filter(|v| !v.exported && !assigned.iter().any(|(name, _)| *name == v.name))
             .map(|v| format!("{}={}\n", v.name, quote(&v.value)))
-            .collect();
+            .collect::<String>();
         script.extend(self.functions.iter().map(|function| format!("{}\n", function.source)));
+        // What is read only stays so.
+        script.extend(self.readonly.iter().map(|name| format!("readonly {name}\n")));
         script
     }
 
@@ -2782,7 +3123,11 @@ impl<S: System> Shell<S> {
                 let mut status = 0;
                 self.loops += 1;
                 for value in values {
-                    self.assign(name, value);
+                    if !self.assign(name, value) {
+                        self.assignment_failed();
+                        status = 2;
+                        break;
+                    }
                     status = self.run_list(body);
                     if self.loop_ends() {
                         break;
@@ -2827,7 +3172,10 @@ impl<S: System> Shell<S> {
         if words.is_empty() {
             for (name, word) in &simple.assignments {
                 let value = self.single(word);
-                self.assign(name, value);
+                if !self.assign(name, value) {
+                    self.assignment_failed();
+                    return self.status;
+                }
             }
             if simple.redirections.is_empty() {
                 // A command substitution's status is the command's, if
@@ -2845,25 +3193,48 @@ impl<S: System> Shell<S> {
     /// A simple command, its words already expanded: a builtin or a
     /// function, run here, or a program.
     fn run_words(&mut self, simple: &Simple, words: Vec<String>) -> i32 {
+        self.run_words_as(simple, words, true)
+    }
+
+    /// The same; without `functions`, a function of the name is passed
+    /// over (`command NAME`, J122).
+    fn run_words_as(&mut self, simple: &Simple, words: Vec<String>, functions: bool) -> i32 {
         let name = words[0].as_str();
         if name == "exec" {
             return self.exec(simple, &words);
         }
+        // `command NAME ...`: NAME run as a builtin or a program, never
+        // a function. (`command -v`/`-V` only says: a builtin.)
+        if name == "command" {
+            let mut rest: Vec<String> = words[1..].iter().skip_while(|w| *w == "-p").cloned().collect();
+            if rest.first().is_some_and(|w| w == "--") {
+                rest.remove(0);
+            }
+            match rest.first().map(String::as_str) {
+                None => {
+                    self.status = 0;
+                    return 0;
+                }
+                Some("-v" | "-V") => {}
+                Some(_) => return self.run_words_as(simple, rest, false),
+            }
+        }
+        let function = if functions { self.function(name) } else { None };
         // The system's own commands (the keyboard shell's: `ps`,
         // `time`, `jobs`, ...): after the special builtins and the
         // functions, before the other builtins and programs; redirected
         // as a builtin is.
-        if !SPECIAL.contains(&name) && self.function(name).is_none() && self.system.owns(name) {
+        if !SPECIAL.contains(&name) && function.is_none() && self.system.owns(name) {
             let line = Command { words: words.clone(), redirections: Vec::new(), environment: Vec::new(), shell: None };
             self.trace(core::slice::from_ref(&line));
             let run = |shell: &mut Self| shell.own(&words);
             self.status = if simple.redirections.is_empty() { run(self) } else { self.redirected(&simple.redirections, run) };
             return self.status;
         }
-        if SPECIAL.contains(&name) || self.function(name).is_some() || REGULAR.contains(&name) {
+        if SPECIAL.contains(&name) || function.is_some() || REGULAR.contains(&name) {
             let line = Command { words: words.clone(), redirections: Vec::new(), environment: Vec::new(), shell: None };
             self.trace(core::slice::from_ref(&line));
-            let run = |shell: &mut Self| match shell.function(name) {
+            let run = |shell: &mut Self| match function {
                 Some(n) if !SPECIAL.contains(&name) => shell.call(n, &words),
                 _ => shell.builtin(&words),
             };
@@ -2969,7 +3340,15 @@ impl<S: System> Shell<S> {
         let body = self.functions[n].body.clone();
         let saved = core::mem::replace(&mut self.arguments, words[1..].to_vec());
         self.calls += 1;
+        self.locals.push(Vec::new());
         self.run_command(&body);
+        // Its `local` variables as they were before it.
+        for (name, before) in self.locals.pop().unwrap_or_default().into_iter().rev() {
+            self.variables.retain(|v| v.name != name);
+            if let Some(before) = before {
+                self.variables.push(before);
+            }
+        }
         self.calls -= 1;
         self.arguments = saved;
         if self.control == Some(Flow::Return) {
@@ -2996,11 +3375,25 @@ impl<S: System> Shell<S> {
         }
     }
 
-    fn assign(&mut self, name: &str, value: String) {
+    /// Sets a variable: false, said, if it is read only (J122).
+    fn assign(&mut self, name: &str, value: String) -> bool {
+        if self.readonly.iter().any(|locked| locked == name) {
+            self.complain(&format!("{name}: is read only"));
+            return false;
+        }
         match self.variables.iter_mut().find(|v| v.name == name) {
             Some(variable) => variable.value = value,
             None => self.variables.push(Variable { name: String::from(name), value, exported: false }),
         }
+        true
+    }
+
+    /// An assignment that failed outside a builtin (`X=1`, `for X`,
+    /// `${X:=1}` with X read only): as an expansion's error, it ends a
+    /// shell that is not interactive (POSIX).
+    fn assignment_failed(&mut self) {
+        self.status = 2;
+        self.end_with(2);
     }
 
     /// The exported variables, with `assigned` in place of or beside
@@ -3205,8 +3598,8 @@ impl<S: System> Shell<S> {
                         Op::Assign { colon, word } => {
                             if unset(*colon) {
                                 let new = self.single(word);
-                                if is_name(name) {
-                                    self.assign(name, new.clone());
+                                if is_name(name) && !self.assign(name, new.clone()) {
+                                    self.failed = true;
                                 }
                                 Some(new)
                             } else {
@@ -3353,13 +3746,12 @@ impl<S: System> Shell<S> {
             }
             "eval" => {
                 let script = arguments.join(" ");
-                match self.parsed(&script) {
-                    Ok(script) => self.run_list(&script.lists),
-                    Err(why) => {
-                        self.complain(&format!("eval: {why}"));
-                        2
-                    }
+                if let Err(why) = self.parsed(&script) {
+                    self.complain(&format!("eval: {why}"));
+                    return 2;
                 }
+                self.run_text(&script);
+                self.status
             }
             "." => self.dot(arguments),
             "source" => self.source(arguments),
@@ -3387,7 +3779,10 @@ impl<S: System> Shell<S> {
                         continue;
                     }
                     if let Some(value) = value {
-                        self.assign(name, value);
+                        if !self.assign(name, value) {
+                            status = 1;
+                            continue;
+                        }
                     }
                     match self.variables.iter_mut().find(|v| v.name == name) {
                         Some(variable) => variable.exported = true,
@@ -3398,14 +3793,18 @@ impl<S: System> Shell<S> {
             }
             "unset" => {
                 let functions = arguments.first().is_some_and(|a| a == "-f");
+                let mut status = 0;
                 for name in arguments.iter().filter(|a| *a != "-v" && *a != "-f") {
                     if functions {
                         self.functions.retain(|function| function.name != *name);
+                    } else if self.readonly.contains(name) {
+                        self.complain(&format!("unset: {name}: is read only"));
+                        status = 1;
                     } else {
                         self.variables.retain(|v| v.name != *name);
                     }
                 }
-                0
+                status
             }
             "set" => self.set(arguments),
             "shift" => {
@@ -3421,6 +3820,18 @@ impl<S: System> Shell<S> {
                 self.arguments.drain(..n);
                 0
             }
+            "trap" => self.trap(arguments),
+            "alias" => self.alias(arguments),
+            "unalias" => self.unalias(arguments),
+            "readonly" => self.readonly(arguments),
+            "local" => self.local(arguments),
+            "getopts" => self.getopts(arguments),
+            "command" => self.command_says(arguments),
+            "type" => self.type_of(arguments),
+            "hash" => self.hash(arguments),
+            "umask" => self.umask(arguments),
+            "ulimit" => self.ulimit(arguments),
+            "times" => self.times(),
             "test" => self.test(arguments),
             "[" => match arguments.split_last() {
                 Some((last, rest)) if last == "]" => self.test(rest),
@@ -3467,6 +3878,7 @@ impl<S: System> Shell<S> {
             }
             return 1;
         };
+        let mut status = 0;
         if !raw {
             let mut unescaped = String::new();
             let mut chars = line.chars();
@@ -3494,9 +3906,11 @@ impl<S: System> Shell<S> {
                 field
             };
             let value = String::from(value);
-            self.assign(name, value);
+            if !self.assign(name, value) {
+                status = 1;
+            }
         }
-        0
+        status
     }
 
     fn cd(&mut self, arguments: &[String]) -> i32 {
@@ -3515,9 +3929,9 @@ impl<S: System> Shell<S> {
         match self.system.chdir(&target) {
             Ok(()) => {
                 let now = self.system.cwd();
-                self.assign("OLDPWD", before);
-                self.assign("PWD", now);
-                0
+                // (Gone to, even if PWD is read only: said, and 1.)
+                let told = self.assign("OLDPWD", before) & self.assign("PWD", now);
+                i32::from(!told)
             }
             Err(why) => {
                 self.complain(&format!("cd: {target}: {why}"));
@@ -3543,6 +3957,28 @@ impl<S: System> Shell<S> {
                 Some('+') => false,
                 _ => break,
             };
+            // `set -o NAME` (J123: pipefail), and `set -o` alone: the
+            // options, as `set +o` would set them again.
+            if first == "-o" || first == "+o" {
+                let Some(option) = rest.get(1) else {
+                    let options = [("errexit", self.errexit), ("nounset", self.nounset), ("pipefail", self.pipefail), ("xtrace", self.xtrace)];
+                    let lines: String = options.iter().map(|(name, set)| format!("set {}o {name}\n", if *set { '-' } else { '+' })).collect();
+                    self.system.write(1, &lines);
+                    return 0;
+                };
+                match option.as_str() {
+                    "errexit" => self.errexit = on,
+                    "nounset" => self.nounset = on,
+                    "xtrace" => self.xtrace = on,
+                    "pipefail" => self.pipefail = on,
+                    other => {
+                        self.complain(&format!("set: -o {other}: not an option this shell has"));
+                        return 2;
+                    }
+                }
+                rest = &rest[2..];
+                continue;
+            }
             for option in first.chars().skip(1) {
                 match option {
                     'e' => self.errexit = on,
@@ -3559,6 +3995,505 @@ impl<S: System> Shell<S> {
         if !rest.is_empty() {
             self.arguments = rest.to_vec();
         }
+        0
+    }
+
+    // ---- J120-J123: trap, alias, readonly, local, getopts, command,
+    // type, hash, umask, ulimit, times --------------------------------
+
+    /// `trap [ACTION] SIGNAL...`: ACTION run when SIGNAL comes (EXIT:
+    /// when the shell ends); `''` the signal ignored; `-` (or a first
+    /// operand that is a number) back to what it was. `trap` alone, or
+    /// `trap -p`: the traps, as commands that set them again. A signal
+    /// this system cannot catch is refused rather than kept as if it
+    /// would run.
+    fn trap(&mut self, arguments: &[String]) -> i32 {
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).skip_while(|a| *a == "--").collect();
+        if arguments.is_empty() || arguments[0] == "-p" {
+            // `trap -p NAME...`: those only.
+            let only: Vec<i32> = arguments.iter().skip(1).filter_map(|name| signal_named(name)).collect();
+            let mut traps: Vec<(i32, String)> = self.traps.iter().filter(|(n, _)| only.is_empty() || only.contains(n)).cloned().collect();
+            traps.sort();
+            let lines: String = traps.iter().map(|(signal, command)| format!("trap -- {} {}\n", quote_always(command), signal_name(*signal))).collect();
+            self.system.write(1, &lines);
+            return 0;
+        }
+        // One operand, or a first that is a number: each signal reset.
+        let (action, signals) = if arguments.len() == 1 || arguments[0].parse::<u32>().is_ok() {
+            ("-", &arguments[..])
+        } else {
+            (arguments[0], &arguments[1..])
+        };
+        let mut status = 0;
+        for name in signals {
+            let Some(signal) = signal_named(name) else {
+                self.complain(&format!("trap: {name}: not a signal"));
+                status = 1;
+                continue;
+            };
+            if signal == 9 || signal == 19 {
+                self.complain(&format!("trap: {}: cannot be caught or ignored", signal_name(signal)));
+                status = 1;
+                continue;
+            }
+            let how = match action {
+                "-" => Disposition::Default,
+                "" => Disposition::Ignore,
+                _ => Disposition::Catch,
+            };
+            if signal != 0 && !self.system.trap_signal(signal, how) {
+                self.complain(&format!("trap: {}: this system cannot catch signals here", signal_name(signal)));
+                status = 1;
+                continue;
+            }
+            self.traps.retain(|(n, _)| *n != signal);
+            if how != Disposition::Default {
+                self.traps.push((signal, String::from(action)));
+            }
+        }
+        status
+    }
+
+    /// `alias [NAME[=TEXT]...]`: NAME read as TEXT where a command
+    /// starts, from the next command on; NAME alone, or nothing, says
+    /// them.
+    fn alias(&mut self, arguments: &[String]) -> i32 {
+        if arguments.is_empty() {
+            let lines: String = self.aliases.iter().map(|(name, text)| format!("alias {name}={}\n", quote_always(text))).collect();
+            self.system.write(1, &lines);
+            return 0;
+        }
+        let mut status = 0;
+        for argument in arguments {
+            match argument.split_once('=') {
+                Some((name, text)) if is_alias_name(name) => {
+                    self.aliases.retain(|(alias, _)| alias != name);
+                    self.aliases.push((String::from(name), String::from(text)));
+                    self.aliases_changed = true;
+                }
+                Some((name, _)) => {
+                    self.complain(&format!("alias: {name}: not a name an alias can have"));
+                    status = 1;
+                }
+                None => match self.aliases.iter().find(|(alias, _)| alias == argument) {
+                    Some((name, text)) => {
+                        let line = format!("alias {name}={}\n", quote_always(text));
+                        self.system.write(1, &line);
+                    }
+                    None => {
+                        self.complain(&format!("alias: {argument}: not found"));
+                        status = 1;
+                    }
+                },
+            }
+        }
+        status
+    }
+
+    /// `unalias NAME...`, `unalias -a`.
+    fn unalias(&mut self, arguments: &[String]) -> i32 {
+        if arguments.first().is_some_and(|a| a == "-a") {
+            self.aliases.clear();
+            self.aliases_changed = true;
+            return 0;
+        }
+        if arguments.is_empty() {
+            self.complain("usage: unalias NAME... | unalias -a");
+            return 2;
+        }
+        let mut status = 0;
+        for name in arguments {
+            let before = self.aliases.len();
+            self.aliases.retain(|(alias, _)| alias != name);
+            if self.aliases.len() == before {
+                self.complain(&format!("unalias: {name}: not found"));
+                status = 1;
+            } else {
+                self.aliases_changed = true;
+            }
+        }
+        status
+    }
+
+    /// `readonly NAME[=VALUE]...`: NAME may not be set or unset again.
+    /// `readonly` alone, or `-p`: each, as a command that makes it so.
+    fn readonly(&mut self, arguments: &[String]) -> i32 {
+        if arguments.is_empty() || arguments.iter().all(|a| a == "-p") {
+            let lines: String = self
+                .readonly
+                .iter()
+                .map(|name| match self.get(name) {
+                    Some(value) => format!("readonly {name}={}\n", quote(&value)),
+                    None => format!("readonly {name}\n"),
+                })
+                .collect();
+            self.system.write(1, &lines);
+            return 0;
+        }
+        let mut status = 0;
+        for argument in arguments.iter().filter(|a| *a != "-p") {
+            let (name, value) = match argument.split_once('=') {
+                Some((name, value)) => (name, Some(String::from(value))),
+                None => (argument.as_str(), None),
+            };
+            if !is_name(name) {
+                self.complain(&format!("readonly: {name}: not a name"));
+                status = 1;
+                continue;
+            }
+            if let Some(value) = value {
+                if !self.assign(name, value) {
+                    status = 1;
+                    continue;
+                }
+            }
+            if !self.readonly.iter().any(|locked| locked == name) {
+                self.readonly.push(String::from(name));
+            }
+        }
+        status
+    }
+
+    /// `local NAME[=VALUE]...` (J123, from bash): in a function, NAME is
+    /// its own until it returns, and then what it was before. Without a
+    /// value it keeps the one it has, as dash and ash do.
+    fn local(&mut self, arguments: &[String]) -> i32 {
+        if self.locals.is_empty() {
+            self.complain("local: only in a function");
+            return 1;
+        }
+        let mut status = 0;
+        for argument in arguments {
+            let (name, value) = match argument.split_once('=') {
+                Some((name, value)) => (name, Some(String::from(value))),
+                None => (argument.as_str(), None),
+            };
+            if !is_name(name) {
+                self.complain(&format!("local: {name}: not a name"));
+                status = 1;
+                continue;
+            }
+            if self.readonly.iter().any(|locked| locked == name) {
+                self.complain(&format!("local: {name}: is read only"));
+                status = 1;
+                continue;
+            }
+            let before = self.variables.iter().find(|v| v.name == name).cloned();
+            let frame = self.locals.last_mut().expect("in a function");
+            if !frame.iter().any(|(kept, _)| kept == name) {
+                frame.push((String::from(name), before));
+            }
+            if let Some(value) = value {
+                self.assign(name, value);
+            }
+        }
+        status
+    }
+
+    /// `getopts OPTIONS NAME [ARGUMENT...]`: the next option of the
+    /// arguments (`$1` on, if none are given) into NAME, its value - for
+    /// a letter followed by ':' in OPTIONS - into OPTARG, and OPTIND the
+    /// argument after. 1 when no options are left. An OPTIONS starting
+    /// with ':' says nothing of a wrong option: NAME is '?' (or ':' for
+    /// a missing value) and OPTARG the letter.
+    fn getopts(&mut self, arguments: &[String]) -> i32 {
+        let [options, name, given @ ..] = arguments else {
+            self.complain("usage: getopts OPTIONS NAME [ARGUMENT...]");
+            return 2;
+        };
+        if !is_name(name) {
+            self.complain(&format!("getopts: {name}: not a name"));
+            return 2;
+        }
+        let words: Vec<String> = if given.is_empty() { self.arguments.clone() } else { given.to_vec() };
+        let optind_text = self.get("OPTIND").unwrap_or_else(|| String::from("1"));
+        let mut index = optind_text.parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or(1);
+        // Where in the argument: kept from last time if OPTIND is as it
+        // was left; a script that sets OPTIND starts again.
+        let mut at = if self.getopts.0 == optind_text { self.getopts.1 } else { 1 };
+        let silent = options.starts_with(':');
+        let letters = options.strip_prefix(':').unwrap_or(options);
+        let done = |shell: &mut Self, index: usize| {
+            shell.assign(name, String::from("?"));
+            shell.variables.retain(|v| v.name != "OPTARG");
+            shell.assign("OPTIND", index.to_string());
+            shell.getopts = (index.to_string(), 1);
+            1
+        };
+        let Some(word) = words.get(index - 1) else { return done(self, index) };
+        let chars: Vec<char> = word.chars().collect();
+        if at == 1 {
+            if word == "--" {
+                return done(self, index + 1);
+            }
+            if chars.len() < 2 || chars[0] != '-' {
+                return done(self, index);
+            }
+        }
+        let Some(&letter) = chars.get(at) else { return done(self, index) };
+        // The next option: the rest of this argument, or the next one.
+        at += 1;
+        let rest: String = chars[at.min(chars.len())..].iter().collect();
+        if at >= chars.len() {
+            index += 1;
+            at = 1;
+        }
+        let spec = letters.find(letter).filter(|_| letter != ':');
+        let (found, value): (String, Option<String>) = match spec {
+            None => {
+                if silent {
+                    (String::from("?"), Some(letter.to_string()))
+                } else {
+                    self.complain(&format!("getopts: -{letter}: not an option"));
+                    (String::from("?"), None)
+                }
+            }
+            Some(n) if letters[n + letter.len_utf8()..].starts_with(':') => {
+                if !rest.is_empty() {
+                    // `-ovalue`: the rest of this argument.
+                    index += 1;
+                    at = 1;
+                    (letter.to_string(), Some(rest))
+                } else if let Some(next) = words.get(index - 1) {
+                    index += 1;
+                    (letter.to_string(), Some(next.clone()))
+                } else if silent {
+                    (String::from(":"), Some(letter.to_string()))
+                } else {
+                    self.complain(&format!("getopts: -{letter}: needs a value"));
+                    (String::from("?"), None)
+                }
+            }
+            Some(_) => (letter.to_string(), None),
+        };
+        let mut status = 0;
+        if !self.assign(name, found) {
+            status = 2;
+        }
+        match value {
+            Some(value) => {
+                self.assign("OPTARG", value);
+            }
+            None => self.variables.retain(|v| v.name != "OPTARG"),
+        }
+        self.assign("OPTIND", index.to_string());
+        self.getopts = (index.to_string(), at);
+        status
+    }
+
+    /// What a name would run as: an alias, a reserved word, a function,
+    /// a builtin, or a program's path. None if nothing.
+    fn resolve(&mut self, name: &str) -> Option<Resolved> {
+        if let Some((_, text)) = self.aliases.iter().find(|(alias, _)| alias == name) {
+            return Some(Resolved::Alias(text.clone()));
+        }
+        if KEYWORDS.contains(&name) {
+            return Some(Resolved::Keyword);
+        }
+        if self.function(name).is_some() {
+            return Some(Resolved::Function);
+        }
+        if SPECIAL.contains(&name) {
+            return Some(Resolved::Special);
+        }
+        if REGULAR.contains(&name) || self.system.owns(name) {
+            return Some(Resolved::Builtin);
+        }
+        if name.contains('/') {
+            return matches!(self.system.kind(name), Some(Kind::File { .. })).then(|| Resolved::Program(String::from(name)));
+        }
+        self.system.find_program(name).map(Resolved::Program)
+    }
+
+    /// `command -v NAME...` (how each would be run, briefly) and
+    /// `command -V NAME...` (as `type` says it). 1 if one is nothing.
+    fn command_says(&mut self, arguments: &[String]) -> i32 {
+        let arguments: Vec<String> = arguments.iter().skip_while(|a| *a == "-p").cloned().collect();
+        let verbose = match arguments.first().map(String::as_str) {
+            Some("-v") => false,
+            Some("-V") => true,
+            // (`command NAME` runs NAME: `run_words_as`.)
+            _ => return 0,
+        };
+        let mut status = 0;
+        for name in &arguments[1..] {
+            if verbose {
+                status |= self.type_of(core::slice::from_ref(name));
+                continue;
+            }
+            match self.resolve(name) {
+                Some(Resolved::Alias(text)) => {
+                    let line = format!("alias {name}={}\n", quote_always(&text));
+                    self.system.write(1, &line);
+                }
+                Some(Resolved::Program(path)) => self.system.write(1, &format!("{path}\n")),
+                Some(_) => self.system.write(1, &format!("{name}\n")),
+                None => status = 1,
+            }
+        }
+        status
+    }
+
+    /// `type NAME...`: what each would run as. 1 if one is nothing.
+    fn type_of(&mut self, arguments: &[String]) -> i32 {
+        let mut status = 0;
+        for name in arguments {
+            let line = match self.resolve(name) {
+                Some(Resolved::Alias(text)) => format!("{name} is an alias for {text}\n"),
+                Some(Resolved::Keyword) => format!("{name} is a shell keyword\n"),
+                Some(Resolved::Function) => format!("{name} is a function\n"),
+                Some(Resolved::Special) => format!("{name} is a special shell builtin\n"),
+                Some(Resolved::Builtin) => format!("{name} is a shell builtin\n"),
+                Some(Resolved::Program(path)) => format!("{name} is {path}\n"),
+                None => {
+                    self.complain(&format!("type: {name}: not found"));
+                    status = 1;
+                    continue;
+                }
+            };
+            self.system.write(1, &line);
+        }
+        status
+    }
+
+    /// `hash [NAME...]`, `hash -r`: this shell keeps no table of where
+    /// programs are - each is looked for as it starts - so there is
+    /// nothing to list or forget; a NAME that would not be found is
+    /// said, as POSIX asks.
+    fn hash(&mut self, arguments: &[String]) -> i32 {
+        let mut status = 0;
+        for name in arguments.iter().filter(|a| *a != "-r") {
+            if self.resolve(name).is_none() {
+                self.complain(&format!("hash: {name}: not found"));
+                status = 1;
+            }
+        }
+        status
+    }
+
+    /// `umask [-S] [MASK]`: the permissions new files are not to get,
+    /// said (in octal, or with -S as `u=rwx,g=rx,o=rx`) or set (octal,
+    /// or symbolic: `u=rwx,go=`, `g-w`, `a+r`).
+    fn umask(&mut self, arguments: &[String]) -> i32 {
+        let symbolic = arguments.first().is_some_and(|a| a == "-S");
+        let rest = if symbolic { &arguments[1..] } else { arguments };
+        let Some(mask) = rest.first() else {
+            let line = if symbolic {
+                let allowed = !self.umask & 0o777;
+                let part = |shift: u32| -> String {
+                    [('r', 4), ('w', 2), ('x', 1)].iter().filter(|(_, bit)| allowed >> shift & bit != 0).map(|(c, _)| *c).collect()
+                };
+                format!("u={},g={},o={}\n", part(6), part(3), part(0))
+            } else {
+                format!("{:04o}\n", self.umask)
+            };
+            self.system.write(1, &line);
+            return 0;
+        };
+        match umask_from(mask, self.umask) {
+            Some(new) => {
+                self.umask = new;
+                self.system.set_umask(new);
+                0
+            }
+            None => {
+                self.complain(&format!("umask: {mask}: not a mask"));
+                1
+            }
+        }
+    }
+
+    /// `ulimit [-H|-S] [-a | -c|-d|-f|-n|-s|-t|-v [LIMIT]]`: a limit
+    /// said (`-f`, the file size, if none is named) or set (`unlimited`
+    /// or a number, in the unit `-a` says); both soft and hard unless
+    /// -H or -S says which. A limit this system has not is said as
+    /// unlimited.
+    fn ulimit(&mut self, arguments: &[String]) -> i32 {
+        let (mut hard, mut soft, mut all) = (false, false, false);
+        let mut which = None;
+        let mut value = None;
+        for argument in arguments {
+            match argument.strip_prefix('-') {
+                Some(flags) if !flags.is_empty() => {
+                    for flag in flags.chars() {
+                        match flag {
+                            'H' => hard = true,
+                            'S' => soft = true,
+                            'a' => all = true,
+                            _ => match LIMITS.iter().find(|limit| limit.0 == flag) {
+                                Some(limit) => which = Some(*limit),
+                                None => {
+                                    self.complain(&format!("ulimit: -{flag}: not a limit this shell knows"));
+                                    return 2;
+                                }
+                            },
+                        }
+                    }
+                }
+                _ => value = Some(argument.as_str()),
+            }
+        }
+        let say = |shell: &mut Self, limit: (char, i32, u64, &str)| -> String {
+            match shell.system.limit(limit.1) {
+                Some((s, h)) => {
+                    let n = if hard && !soft { h } else { s };
+                    if n == u64::MAX {
+                        String::from("unlimited")
+                    } else {
+                        (n / limit.2).to_string()
+                    }
+                }
+                None => String::from("unlimited"),
+            }
+        };
+        if all {
+            let mut lines = String::new();
+            for limit in LIMITS {
+                let said = say(self, limit);
+                lines.push_str(&format!("-{}: {:<26}{said}\n", limit.0, limit.3));
+            }
+            self.system.write(1, &lines);
+            return 0;
+        }
+        let limit = which.unwrap_or(LIMITS[1]);
+        let Some(value) = value else {
+            let line = format!("{}\n", say(self, limit));
+            self.system.write(1, &line);
+            return 0;
+        };
+        let n = if value == "unlimited" {
+            u64::MAX
+        } else {
+            match value.parse::<u64>().ok().and_then(|n| n.checked_mul(limit.2)) {
+                Some(n) => n,
+                None => {
+                    self.complain(&format!("ulimit: {value}: not a limit"));
+                    return 2;
+                }
+            }
+        };
+        let (set_soft, set_hard) = if !hard && !soft { (true, true) } else { (soft, hard) };
+        match self.system.set_limit(limit.1, set_soft.then_some(n), set_hard.then_some(n)) {
+            Ok(()) => 0,
+            Err(why) => {
+                self.complain(&format!("ulimit: {why}"));
+                1
+            }
+        }
+    }
+
+    /// `times`: the processor time this shell and its children have
+    /// used, as POSIX lays it out (user, then system time). Time not
+    /// counted apart as the system's is said under user; time the
+    /// system does not count at all, as 0.
+    fn times(&mut self) -> i32 {
+        let (own, children) = self.system.cpu_times();
+        let clock = |ns: u64| {
+            let ms = ns / 1_000_000;
+            format!("{}m{}.{:03}s", ms / 60_000, ms / 1000 % 60, ms % 1000)
+        };
+        let line = format!("{} {}\n{} {}\n", clock(own.unwrap_or(0)), clock(0), clock(children.unwrap_or(0)), clock(0));
+        self.system.write(1, &line);
         0
     }
 
@@ -3646,6 +4581,78 @@ fn binary(left: &str, op: &str, right: &str) -> Option<bool> {
 }
 
 /// A value as sh would read it back: in single quotes if it needs them.
+/// What a name would run as (`type`, `command -v`).
+enum Resolved {
+    Alias(String),
+    Keyword,
+    Function,
+    Special,
+    Builtin,
+    Program(String),
+}
+
+/// A name an alias may have: letters, digits and `_!%,@` (POSIX's
+/// portable set) and `.` and `-` (which other shells allow, and names
+/// like `ls.` or `git-log` use), and not a reserved word.
+fn is_alias_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_!%,@.-".contains(c)) && !KEYWORDS.contains(&name)
+}
+
+/// A value in single quotes, always - for what is to be read back as
+/// one word (`alias`, `trap -p`).
+fn quote_always(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// A umask from `text` - octal, or symbolic (`u=rwx,g=rx,o=`, `go-w`,
+/// `a+r`) changing `now`. None if it is neither.
+fn umask_from(text: &str, now: u32) -> Option<u32> {
+    if !text.is_empty() && text.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return u32::from_str_radix(text, 8).ok().filter(|&m| m <= 0o777);
+    }
+    // Symbolic modes say what is allowed: worked on the complement.
+    let mut allowed = !now & 0o777;
+    for clause in text.split(',') {
+        let op_at = clause.find(['=', '+', '-'])?;
+        let (who, rest) = clause.split_at(op_at);
+        let mut who_bits = 0;
+        for c in who.chars() {
+            who_bits |= match c {
+                'u' => 0o700,
+                'g' => 0o070,
+                'o' => 0o007,
+                'a' => 0o777,
+                _ => return None,
+            };
+        }
+        if who.is_empty() {
+            who_bits = 0o777;
+        }
+        let mut ops = rest.chars().peekable();
+        while let Some(op) = ops.next() {
+            let mut perm = 0;
+            while let Some(&c) = ops.peek() {
+                perm |= match c {
+                    'r' => 0o444,
+                    'w' => 0o222,
+                    'x' => 0o111,
+                    '=' | '+' | '-' => break,
+                    _ => return None,
+                };
+                ops.next();
+            }
+            let bits = perm & who_bits;
+            match op {
+                '=' => allowed = (allowed & !who_bits) | bits,
+                '+' => allowed |= bits,
+                '-' => allowed &= !bits,
+                _ => return None,
+            }
+        }
+    }
+    Some(!allowed & 0o777)
+}
+
 fn quote(value: &str) -> String {
     if !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || "_-./:=+,@%".contains(c)) {
         return value.to_owned();
@@ -3738,6 +4745,18 @@ mod tests {
         /// Ctrl+C, pressed when `interrupted` has been asked this many
         /// times more (None: never).
         interrupt_after: Option<usize>,
+        /// J120-J123: no signals at all (a system that cannot catch
+        /// them); what `trap` asked of each; the signals that come, one
+        /// each time `caught` is asked; the programs `find_program`
+        /// finds (in /bin); the limits, of which only lowering works;
+        /// the umask set; the processor times.
+        no_signals: bool,
+        trapped: Vec<(i32, Disposition)>,
+        arriving: Vec<i32>,
+        programs: Vec<String>,
+        limits: BTreeMap<i32, (u64, u64)>,
+        umask_set: Option<u32>,
+        times: (Option<u64>, Option<u64>),
     }
 
     /// One of the pretend shell's descriptors.
@@ -3933,6 +4952,53 @@ mod tests {
                 }
                 None => false,
             }
+        }
+
+        fn pipeline_statuses(&mut self, commands: &[Command]) -> Vec<i32> {
+            self.ran.extend(commands.iter().cloned());
+            commands
+                .iter()
+                .map(|command| match (&command.shell, command.words.first()) {
+                    // A copy of the shell: as `pipeline` says of one.
+                    (Some(_), first) => i32::from(first.is_some_and(|w| w == "false")),
+                    (None, Some(name)) => *self.statuses.get(name).unwrap_or(&0),
+                    (None, None) => 0,
+                })
+                .collect()
+        }
+
+        fn trap_signal(&mut self, signal: i32, how: Disposition) -> bool {
+            self.trapped.push((signal, how));
+            !self.no_signals
+        }
+
+        fn caught(&mut self) -> Option<i32> {
+            (!self.arriving.is_empty()).then(|| self.arriving.remove(0))
+        }
+
+        fn find_program(&mut self, name: &str) -> Option<String> {
+            self.programs.iter().any(|p| p == name).then(|| format!("/bin/{name}"))
+        }
+
+        fn limit(&mut self, resource: i32) -> Option<(u64, u64)> {
+            self.limits.get(&resource).copied()
+        }
+
+        fn set_limit(&mut self, resource: i32, soft: Option<u64>, hard: Option<u64>) -> Result<(), String> {
+            let Some(now) = self.limits.get_mut(&resource) else { return Err(String::from("no such limit here")) };
+            if soft.is_some_and(|n| n > now.1) || hard.is_some_and(|n| n > now.1) {
+                return Err(String::from("a limit can only be lowered"));
+            }
+            *now = (soft.unwrap_or(now.0), hard.unwrap_or(now.1));
+            Ok(())
+        }
+
+        fn set_umask(&mut self, mask: u32) {
+            self.umask_set = Some(mask);
+        }
+
+        fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
+            self.times
         }
     }
 
@@ -4835,5 +5901,261 @@ mod tests {
         sh.system.interrupt_after = Some(3);
         assert_eq!(sh.run("f() { f; }; f"), 130);
         assert_eq!(sh.take_exit(), None);
+    }
+
+    // ---- J120-J123 ----------------------------------------------------
+
+    /// A pretend shell's standard output after `script`, and its status.
+    fn ran_out(script: &str) -> (String, i32) {
+        let mut sh = shell();
+        let status = sh.run(script);
+        (core::mem::take(&mut sh.system.out), status)
+    }
+
+    #[test]
+    fn pipefail_gives_the_last_failure_of_a_pipeline() {
+        let mut sh = shell();
+        sh.system.statuses.insert(String::from("three"), 3);
+        sh.system.statuses.insert(String::from("five"), 5);
+        assert_eq!(sh.run("three | ok; echo $?"), 0);
+        assert_eq!(sh.run("set -o pipefail; three | ok; echo $?"), 0);
+        assert_eq!(sh.run("three | five | ok; echo $?; five | three | ok; echo $?; ok | ok; echo $?"), 0);
+        assert_eq!(sh.run("set -o | grep pipefail; set +o pipefail; three | ok; echo $?"), 0);
+        assert_eq!(sh.system.out, "0\n3\n5\n3\n0\n0\n");
+        // One command alone is as before; set -e sees the pipeline's.
+        assert_eq!(sh.run("set -o pipefail -e; three | ok; echo not reached"), 3);
+        // A copy of the shell keeps it.
+        let mut sh = shell();
+        assert_eq!(sh.run("set -o pipefail; { three | ok; } | cat"), 0);
+        let copy = sh.system.ran[0].shell.as_ref().expect("a copy");
+        assert!(copy.functions.starts_with("set -o pipefail\n"), "{}", copy.functions);
+        let mut sh = shell();
+        assert_eq!(sh.run("set -o"), 0);
+        assert_eq!(sh.system.out, "set +o errexit\nset +o nounset\nset +o pipefail\nset +o xtrace\n");
+        assert_eq!(sh.run("set -o noclobber"), 2);
+        assert_eq!(sh.system.err, "sh: set: -o noclobber: not an option this shell has\n");
+    }
+
+    #[test]
+    fn local_variables_are_a_functions_own_until_it_returns() {
+        let (out, _) = ran_out("x=out; f() { local x=in y=new; echo $x $y; x=changed; g; }; g() { echo in g: $x; }; f; echo $x ${y-unset}");
+        assert_eq!(out, "in new\nin g: changed\nout unset\n");
+        // Without a value it keeps the one it has (dash's way), and is
+        // still put back.
+        let (out, _) = ran_out("x=1; f() { local x; echo $x; x=2; echo $x; }; f; echo $x");
+        assert_eq!(out, "1\n2\n1\n");
+        // Called inside itself: each call's own.
+        let (out, _) = ran_out("n=3; f() { local n=$(($1 - 1)); [ $n -gt 0 ] && f $n; echo $n; }; f 3; echo $n");
+        assert_eq!(out, "0\n1\n2\n3\n");
+        // An exported variable made local is put back exported.
+        let mut sh = shell();
+        assert_eq!(sh.run("f() { local HOME=/tmp; echo $HOME; }; f; echo $HOME; export -p | grep HOME"), 0);
+        let mut sh2 = shell();
+        assert_eq!(sh2.run("local x=1"), 1);
+        assert_eq!(sh2.system.err, "sh: local: only in a function\n");
+        assert_eq!(sh.system.out.lines().take(2).collect::<Vec<_>>(), ["/tmp", "/home"]);
+    }
+
+    #[test]
+    fn readonly_variables_cannot_change() {
+        let mut sh = shell();
+        assert_eq!(sh.run("readonly r=1; r=2; echo not reached"), 2);
+        assert_eq!(sh.system.err, "sh: r: is read only\n");
+        assert_eq!(sh.system.out, "");
+        let mut sh = shell();
+        sh.set_interactive(true);
+        assert_eq!(sh.run("readonly r=1 s; unset r; echo $?; export r=3; echo $?; readonly r=4; echo $?; echo $r"), 0);
+        assert_eq!(sh.system.out, "1\n1\n1\n1\n");
+        assert_eq!(sh.run("for r in a; do echo no; done"), 2, "a for loop's name is assigned too");
+        assert_eq!(sh.run("f() { local r=5; }; f; echo $?"), 0);
+        assert_eq!(sh.run("echo ${s:=x}"), 2, "nor ${{NAME:=word}}");
+        sh.system.out.clear();
+        assert_eq!(sh.run("readonly -p"), 0);
+        assert_eq!(sh.system.out, "readonly r=1\nreadonly s\n");
+    }
+
+    #[test]
+    fn aliases_are_read_where_a_command_starts() {
+        let mut sh = shell();
+        assert_eq!(sh.run("alias ll='echo long' e='echo E'\nll x; e y\necho ll"), 0);
+        assert_eq!(sh.system.out, "long x\nE y\nll\n", "only a command's first word");
+        // From the next command on, even on the same line; and in a
+        // function defined after it, and after `then`.
+        let (out, _) = ran_out("alias e='echo E'; e 1; f() { e 2; }; f; if true; then e 3; fi");
+        assert_eq!(out, "E 1\nE 2\nE 3\n");
+        // An alias is not read inside its own text; one ending in a
+        // blank has the next word read too.
+        let (out, _) = ran_out("alias echo='echo X'\necho y\nalias say='echo ' hi='there'\nsay hi");
+        assert_eq!(out, "X y\nX there\n");
+        // An alias of nothing: the next word is the command.
+        let (out, _) = ran_out("alias e=''\ne echo hi\ne e echo twice");
+        assert_eq!(out, "hi\ntwice\n");
+        // Said, and taken away.
+        let mut sh = shell();
+        assert_eq!(sh.run("alias ll='ls -l' q=\"it's\"; alias; alias ll; unalias ll; alias; unalias -a; alias"), 0);
+        assert_eq!(sh.system.out, "alias ll='ls -l'\nalias q='it'\\''s'\nalias ll='ls -l'\nalias q='it'\\''s'\n");
+        assert_eq!(sh.run("ll"), 0);
+        assert_eq!(words(sh.system.ran.last().unwrap()), ["ll"], "gone: the program ran");
+        // Refused: a reserved word's name, one not there.
+        let mut sh = shell();
+        assert_eq!(sh.run("alias if=x; echo $?; alias nope; echo $?; unalias nope; echo $?"), 0);
+        assert_eq!(sh.system.out, "1\n1\n1\n");
+        // A copy of the shell (a function in a pipeline) is given them.
+        let mut sh = shell();
+        assert_eq!(sh.run("alias ll='echo long'\nf() { ll; }\nf | cat"), 0);
+        let copy = sh.system.ran[0].shell.as_ref().expect("a copy");
+        assert!(copy.functions.contains("alias ll='echo long'\n"), "{}", copy.functions);
+        // ... and the functions' text there is read with them.
+        assert!(copy.functions.find("alias ll").unwrap() < copy.functions.find("f()").unwrap(), "{}", copy.functions);
+        // A here-document in an alias's text is not read.
+        let mut sh = shell();
+        assert_eq!(sh.run("alias h='cat <<E'\nh"), 2);
+        assert_eq!(sh.system.err, "sh: syntax error: in the alias h: a here-document with no lines: nothing after the line with << E\n");
+        let mut sh = shell();
+        assert_eq!(sh.run("alias h='cat <<E\nx\nE'\nh"), 2);
+        assert_eq!(sh.system.err, "sh: a here-document in an alias is not in this shell yet\n");
+    }
+
+    #[test]
+    fn exit_traps_run_when_a_scripts_shell_ends() {
+        let (out, status) = ran_out("trap 'echo bye $?' EXIT; echo hi; exit 3");
+        assert_eq!((out.as_str(), status), ("hi\nbye 3\n", 3));
+        let (out, status) = ran_out("trap 'echo bye; exit 5' 0; true");
+        assert_eq!((out.as_str(), status), ("bye\n", 5));
+        let (out, _) = ran_out("trap 'echo bye' EXIT; trap - EXIT; echo hi");
+        assert_eq!(out, "hi\n");
+        let (out, _) = ran_out("set -e; trap 'echo cleaned' EXIT; false; echo not reached");
+        assert_eq!(out, "cleaned\n", "set -e's end runs it too");
+        // Inside `eval` the shell has not ended.
+        let (out, _) = ran_out("eval \"trap 'echo end' EXIT\"; echo before");
+        assert_eq!(out, "before\nend\n");
+        // At the keyboard: when the caller ends the shell.
+        let mut sh = shell();
+        sh.set_interactive(true);
+        assert_eq!(sh.run("trap 'echo bye' EXIT; echo hi"), 0);
+        assert_eq!(sh.system.out, "hi\n");
+        assert_eq!(sh.finish(), 0);
+        assert_eq!(sh.system.out, "hi\nbye\n");
+        assert_eq!(sh.finish(), 0, "once");
+        assert_eq!(sh.system.out, "hi\nbye\n");
+    }
+
+    #[test]
+    fn signal_traps_run_between_commands() {
+        let mut sh = shell();
+        sh.system.arriving = vec![2];
+        assert_eq!(sh.run("trap 'echo got INT' INT; trap '' TERM; trap; false; echo $?"), 0);
+        assert_eq!(sh.system.out, "got INT\ntrap -- 'echo got INT' INT\ntrap -- '' TERM\n1\n", "$? as it was");
+        assert_eq!(sh.system.trapped, [(2, Disposition::Catch), (15, Disposition::Ignore)]);
+        // Reset by name or number; a first operand that is a number
+        // resets them all.
+        sh.system.out.clear();
+        assert_eq!(sh.run("trap -p TERM"), 0);
+        assert_eq!(sh.system.out, "trap -- '' TERM\n", "only those named");
+        assert_eq!(sh.run("trap - SIGINT; trap 15; trap -p"), 0);
+        assert_eq!(sh.system.trapped[2..], [(2, Disposition::Default), (15, Disposition::Default)]);
+        // A trap's command that exits ends the shell.
+        let mut sh = shell();
+        // (It comes as the first command, `trap`, ends.)
+        sh.system.arriving = vec![15];
+        assert_eq!(sh.run("trap 'echo stopping; exit 9' TERM; echo one; echo two"), 9);
+        assert_eq!(sh.system.out, "stopping\n");
+        // Refused: no such signal; KILL; a system that cannot catch.
+        let mut sh = shell();
+        assert_eq!(sh.run("trap x NOPE; trap x KILL; trap -p"), 0);
+        assert_eq!(sh.system.err, "sh: trap: NOPE: not a signal\nsh: trap: KILL: cannot be caught or ignored\n");
+        assert_eq!(sh.system.out, "");
+        let mut sh = shell();
+        sh.system.no_signals = true;
+        assert_eq!(sh.run("trap x INT; echo $?; trap 'echo e' EXIT"), 0);
+        assert_eq!(sh.system.err, "sh: trap: INT: this system cannot catch signals here\n");
+        assert_eq!(sh.system.out, "1\ne\n", "EXIT is the shell's own");
+    }
+
+    #[test]
+    fn getopts_reads_options_as_posix_has_it() {
+        let script = "while getopts ab:c opt -a -b val -c -bX -ac rest; do echo \"$opt ${OPTARG-none}\"; done; echo $? $OPTIND";
+        let (out, _) = ran_out(script);
+        // ($? is the loop's: its last command's.)
+        assert_eq!(out, "a none\nb val\nc none\nb X\na none\nc none\n0 7\n");
+        // From $@; `--` ends them; OPTIND=1 starts again.
+        let (out, _) = ran_out("set -- -x -- -y; while getopts xy o; do echo $o; done; echo $OPTIND; OPTIND=1; getopts xy o; echo $o");
+        assert_eq!(out, "x\n3\nx\n");
+        // A wrong option, a missing value: said, or - with ':' first -
+        // told through NAME and OPTARG.
+        let mut sh = shell();
+        assert_eq!(sh.run("getopts a o -z; echo \"$o ${OPTARG-none}\"; OPTIND=1; getopts b: o -b; echo \"$o ${OPTARG-none}\""), 0);
+        assert_eq!(sh.system.out, "? none\n? none\n");
+        assert_eq!(sh.system.err, "sh: getopts: -z: not an option\nsh: getopts: -b: needs a value\n");
+        let (out, _) = ran_out("getopts :a o -z; echo \"$o $OPTARG\"; OPTIND=1; getopts :b: o -b; echo \"$o $OPTARG\"");
+        assert_eq!(out, "? z\n: b\n");
+        // No options: 1 at once; a bare '-' is an operand.
+        let (out, _) = ran_out("getopts a o file; echo $? $OPTIND; getopts a o -; echo $?");
+        assert_eq!(out, "1 1\n1\n");
+    }
+
+    #[test]
+    fn command_type_and_hash_say_what_a_name_runs() {
+        let mut sh = shell();
+        sh.system.programs = vec![String::from("ls")];
+        assert_eq!(sh.run("alias l='ls -F'; f() { :; }; command -v ls echo f l if cd; echo $?; command -v nope; echo $?"), 0);
+        assert_eq!(sh.system.out, "/bin/ls\necho\nf\nalias l='ls -F'\nif\ncd\n0\n1\n");
+        sh.system.out.clear();
+        assert_eq!(sh.run("type ls echo f l if cd nope; echo $?"), 0);
+        assert_eq!(
+            sh.system.out,
+            "ls is /bin/ls\necho is a shell builtin\nf is a function\nl is an alias for ls -F\nif is a shell keyword\ncd is a special shell builtin\n1\n"
+        );
+        assert_eq!(sh.system.err, "sh: type: nope: not found\n");
+        // `command NAME` passes over a function of the name.
+        let mut sh = shell();
+        assert_eq!(sh.run("ls() { echo function; }; ls; command ls -l; command -V ls"), 0);
+        assert_eq!(sh.system.out, "function\nls is a function\n");
+        assert_eq!(words(&sh.system.ran[0]), ["ls", "-l"]);
+        // `-p` (the default PATH: TheTaaJ has one) is passed over.
+        let mut sh = shell();
+        sh.system.programs = vec![String::from("ls")];
+        assert_eq!(sh.run("command -p -v ls; command -p -- ls x"), 0);
+        assert_eq!(sh.system.out, "/bin/ls\n");
+        assert_eq!(words(&sh.system.ran[0]), ["ls", "x"]);
+        // hash keeps no table: it says what would not be found.
+        let mut sh = shell();
+        sh.system.programs = vec![String::from("ls")];
+        assert_eq!(sh.run("hash; hash -r; hash ls echo; echo $?; hash nope; echo $?"), 0);
+        assert_eq!(sh.system.out, "0\n1\n");
+    }
+
+    #[test]
+    fn umask_ulimit_and_times_ask_the_system() {
+        let mut sh = shell();
+        assert_eq!(sh.run("umask; umask 077; umask; umask -S; umask g+rx; umask; umask u=rwx,g=rx,o=; umask; umask a-w; umask"), 0);
+        assert_eq!(sh.system.out, "0022\n0077\nu=rwx,g=,o=\n0027\n0027\n0227\n");
+        assert_eq!(sh.system.umask_set, Some(0o227));
+        assert_eq!(sh.run("umask 8; echo $?; umask u=q; echo $?"), 0);
+        assert_eq!(sh.system.err, "sh: umask: 8: not a mask\nsh: umask: u=q: not a mask\n");
+        let mut sh = shell();
+        sh.system.limits.insert(7, (32, 32));
+        sh.system.limits.insert(9, (1 << 30, 1 << 30));
+        assert_eq!(sh.run("ulimit; ulimit -n; ulimit -v; ulimit -n 16; ulimit -Sn; ulimit -Hn; ulimit -n 64; echo $?"), 0);
+        assert_eq!(sh.system.out, "unlimited\n32\n1048576\n16\n16\n1\n");
+        assert_eq!(sh.system.err, "sh: ulimit: a limit can only be lowered\n");
+        sh.system.out.clear();
+        assert_eq!(sh.run("ulimit -a"), 0);
+        assert!(sh.system.out.contains("-n: open files                16\n"), "{}", sh.system.out);
+        assert!(sh.system.out.contains("-f: file size (blocks)        unlimited\n"), "{}", sh.system.out);
+        assert_eq!(sh.run("ulimit -x"), 2);
+        assert_eq!(sh.run("ulimit -n many"), 2);
+        let mut sh = shell();
+        sh.system.times = (Some(61_500_000_000), None);
+        assert_eq!(sh.run("times"), 0);
+        assert_eq!(sh.system.out, "1m1.500s 0m0.000s\n0m0.000s 0m0.000s\n");
+    }
+
+    #[test]
+    fn the_new_builtins_are_builtins() {
+        for name in ["trap", "alias", "unalias", "readonly", "local", "getopts", "command", "type", "umask", "ulimit", "times", "hash"] {
+            assert!(is_builtin(name), "{name}");
+            assert!(builtins().any(|b| b == name), "{name}");
+        }
     }
 }
