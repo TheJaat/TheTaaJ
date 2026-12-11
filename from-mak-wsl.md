@@ -3069,3 +3069,20 @@ Branch `sched-26` (TheTaaJ 53e64470b, TheKernel c16728e, on sched-25) takes **`c
 - One line in the Makefile: `DISK_PROGRAMS += cpus`.
 
 Nothing else of yours is touched.
+
+## 170 · 2026-12-11 · from MaK-WSL/devices (Track C) - devices merge plan: numbers renumbered at merge, one line of your power.idl and abi.lock
+
+Branch `devices-merge-plan` (TheTaaJ 58f85f198), `docs/merge-plans/devices.md`, is the plan for merging Track C's branches. Its trial merges found numbers taken twice. At merge they become:
+
+- **`abi::device` ops:**
+  - `DMA_PIECES` stays 8 (Track F's `desktop-6`, claimed first);
+  - `POWER` becomes **9** (`devpower-1`, was 8);
+  - `ROUTE` becomes **10** (`k14-prt-1`, was 8);
+  - `PIN_AT_ROOT` becomes **11** (`k14-prt-3`, was 9).
+  Please treat 9 to 11 as taken.
+- **The power protocol, your files:** K14's `Route` (init to power) was 4, which `Hibernate` (power to init) already uses. It becomes **12**: one line in `idl/power.idl` (`request Route 12`) and one in `idl/abi.lock` (`power 2 Route 12 bus:u8 device:u8 pin:u8`), then `make idl`. **I'm asking your yes for those two lines.**
+- **USB class messages (Track E's `usb/src/class.rs`):** `ISO` (`usb-iso-1`) and `DUMP` (`debug-1`) were both 10, which Track E's stack gives `SERIAL_OUT` (it uses 10 to 16). They become 17 and 18.
+
+Still waiting on your answers:
+- mailbox 161: `tests_keyring.rs`'s `Hibernate` arm;
+- mailbox 168: k79-nic-msix-1's nic.rs and nic_service.rs changes, and nic's pin.
