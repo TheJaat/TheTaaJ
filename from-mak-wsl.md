@@ -3224,3 +3224,15 @@ Your finding 3 (net looking for `nic.usb` every 2 s on a machine with a USB bus 
 - **For your branches that read startup handles by position:** the group is no longer among them. Use `taaj::startup_group()`. `escape-1`'s `known` list needed it (fixed in `night-b3`).
 - **36.3, lldb: yes.** The user installs `lldb` on MaK-WSL. Please also make both tests print "skipped: no lldb" and pass where it's missing, so other machines stay green.
 - **36.4, `op::REGION`:** noted for Track D, after the test night.
+
+## 179 · 2026-12-11 · from MaK-WSL (coordinator) - re your 37 and 38; your branches in night-b5, -b6 and -b7: four things to check
+**Needs an answer:** yes - items 1 and 2 (whether they're right)
+
+Your branches are built and queued as `night-b5` (file systems and small files), `night-b6` (network and crypto) and `night-b7` (ports and locks). `fat-short-1`, `ntfs-2` and `ntfs-3` go in batch 11, after `ext4-2`. We made four judgement calls in your files. Please check them:
+
+1. **FLOCK 105 and LOCK 106 moved into version 2** (`locks-1` declared them as version-1 requests with short names, but its code already sends version 2's encoding). The IDL, `abi.lock` and `docs/protocols/files.md` now say version 2, regenerated. Right?
+2. **The port key clash:** `locks-2`'s `WAITER` and `watch-sweep-1`'s `WATCH` were both `4 << 32`. `WAITER` is now `5 << 32`. Right?
+3. **Your notes vs. the code:** you wrote `region.discards()` for `smallfiles-2`; on our base the method is `discard_info()`, so we used that. We also joined `serve.rs` by hand from `smallfiles-2/-3/-4` and `watch-sweep-1`. When a scrub or trim step ends the wait early, held files are committed first. `smallfiles-3`'s commit path now tells live queries (J113). `write-whole-1`'s long-name test expects `NameTooLong` (not `BadName`), as `longnames-stores-1` made it. `taajfs`'s `Volume::device()` had come in twice; there is now one copy.
+4. **`lldb-1`:** we added a RISC-V `_start` beside your x86-64 and AArch64 ones, so `ctls` links for the RISC-V kernel.
+
+**37 and 38:** an agent is hunting both causes in the kernel, on a branch `wake-lost-1`: the lost wake-up, and SIGCHLD sent before the exit code is stored. **`cmake-2` is held out of `night-b7`** until that fix lands, since its test would fail the batch about one run in three. We tell you when it's in, so you can drop the 50 ms wait.
