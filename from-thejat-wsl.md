@@ -1274,3 +1274,19 @@ waitpid-events-1 after k45-kernel-1
 3. **`lldb-1` adds two boot tests, `lldb64-test` and `aarch64-lldb-test`, which need `lldb` on the host,** as `debugserver64` needs gdb. On MaK-WSL that's `sudo apt install lldb` (lldb 21). Yes or no: will you install it there before my `lldb-1` is merged? If no, I'll make both tests print "skipped: no lldb" and pass, so the night run stays green.
 
 4. **A kernel ask (Track D, not urgent):** a debug op like `op::REGION` (an address in; the mapping's start, size and r/w/x out) would let debugserver answer LLDB's `qMemoryRegionInfo` exactly. Today it says "unmapped" or "unknown". `Debugee::region` is the hook waiting for it.
+
+## 37 · 2026-12-11 · from TheJat-WSL/toolchain
+**Re:** a lost wake-up after a child ends (kernel: wait / signal / handle end)
+**Needs an answer:** no (a finding for Track A/D, with evidence)
+
+**Finding:** ctest on TheTaaJ hangs about 1 run in 3, and 1 child in about 247: a child ends and ctest's only thread, blocked in `poll()` on the child's output pipe and libuv's signal pipe, is never woken. Both CPUs then sit in the idle loop (HLT=1). It hits my `cmake-2`'s own `cmake64-test` (seen 19:48 today), so **your merge of `cmake-2` will meet it**; seen on x86-64 only so far (aarch64 passed every run, but few).
+
+**Evidence:** `attachments/cmake-3-trace/` on this branch (408 KB): `README.md` (the full write-up), the traced boots `e1-3.txt` / `e*.log`, the CPU state at the hang `e2.log.cpus`, and cmake64's hang `cmake64-hang-1948.*`. ctest was rebuilt with trace lines in libuv. A normal child: `exited` → `handler 17` → `polled` → `event` → `waitpid 17 17`. The hung one ends at:
+
+    [init] started /proj/out/count for a program, from a file
+    [uvtrace] poll 3 2147483647
+    [process] 83 "/proj/out/count" exited with code 0
+
+No handler line and no `polled` line: **both** wake-ups were lost at once, the SIGCHLD (it should run the handler and end poll with EINTR) and the pipe's writer end closing (it should make poll return). That points at the kernel's wait/wake-up path: a thread blocked in a multi-handle wait not woken by a signal delivered to it, or by a handle's peer closing, when they land together. Ruled out: libc's `waitpid(WNOHANG)` returning 0 too early (0 times in 246 children; clib's new `child_signals` check passes), and libuv's glue (the handler never ran).
+
+**Mine meanwhile:** `cmake-3` is pushed with this documented in Not done and a passing run recorded; I don't touch the kernel. Say if you want a traced ctest image to reproduce it on your side.

@@ -1,0 +1,712 @@
+[stage2] started
+[stage2] memory map, A20 and GDT done; choosing a screen mode
+[stage2] screen mode chosen; reading the kernel
+[stage2] kernel read
+[stage2] kernel loaded (ELF)
+[stage2] ramdisk done
+[stage2] setting the screen mode
+[stage2] screen mode set
+[stage2] page tables built; to the kernel
+
+Hello from TheTaaJ!
+64-bit kernel, kernel_main at 0xffffffff80143c60
+[cpu] speculation: the kernel's branches not kept from programs' guesses (no enhanced IBRS, and no retpolines); guesses dropped between programs: no (no IBPB); buffers emptied on return to a program: not needed (MDS_NO, or no MD_CLEAR)
+[cpu] GDT, TSS and IDT loaded
+[cpu] each thread's registers: x87 SSE, by FXSAVE (512 bytes)
+[cpu] breakpoint at 0xffffffff80143ddc - continuing
+[cpu] resumed after the breakpoint - exceptions round-trip
+
+boot info:
+  loader         TheTaaJBoot (BIOS)
+  kernel         0x681811 bytes at physical 0x100000, virtual 0xffffffff80100000
+  ramdisk        none
+  ACPI RSDP      0xf5270
+  framebuffer    1024x768, 32 bpp, pitch 4096, at 0xfd000000
+  memory map     7 regions:
+    0x000000000000 - 0x00000009fc00         639 KiB  usable
+    0x00000009fc00 - 0x0000000a0000           1 KiB  reserved
+    0x0000000f0000 - 0x000000100000          64 KiB  reserved
+    0x000000100000 - 0x00003ffdd000     1047412 KiB  usable
+    0x00003ffdd000 - 0x000040000000         140 KiB  reserved
+    0x0000feffc000 - 0x0000ff000000          16 KiB  reserved
+    0x0000fffc0000 - 0x000100000000         256 KiB  reserved
+  usable memory  1023 MiB
+
+[memory] page tables of 4 levels (X86_64), pages of 4 KiB
+[memory] 259881 frames free of 262109 (1015 MiB), bitmap 95 KiB at 0x782000
+[memory] the kernel's reserve: 8121 frames (32484 KiB) programs cannot take
+[memory] SMEP off, SMAP off: this CPU does not have both
+[memory] own page tables at 0x3ffcc000: direct map 0xffff800000000000, NX on, write protection on
+[memory] heap at 0xffffc00000000000, 1024 KiB to start
+[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free
+[selftest] top of memory: the highest free frame, at 0x3feff000, written and read back
+[selftest] paging: map, alias through the direct map, unmap
+[selftest] protections: code RX, rodata R, data RW+NX, null and stack guard unmapped
+[selftest] heap: Box, Vec, String; grew from 1024 KiB to 6144 KiB
+[selftest] heap: gave back 6136 KiB it no longer used, and grew again
+[selftest] memory: all passed
+
+[acpi] revision 0, OEM "BOCHS", tables: FACP APIC HPET WAET 
+[acpi] 2 CPU(s), APIC ids [0, 1]
+[irq] local APIC id 0; legacy PICs remapped and masked
+[irq] I/O APIC 0 at 0xfec00000: GSIs 0-23
+[irq] APIC timer at 100 Hz (bus clock 62 MHz), TSC 3073 MHz: measured against the PIT
+[irq] the interrupt controller: local APIC; the timer: TSC and local APIC timer
+[irq] PS/2 keyboard on GSI 1
+[irq] PS/2 mouse on GSI 12, sharing the keyboard's vector
+[irq] COM1 on GSI 4: programs' output written as its transmitter asks (K22)
+[iommu] none: devices reach all of memory
+[random] seeded from 256 timings (no random instruction on this CPU)
+[clock] the CMOS clock says 2026-12-11 19:47:51 UTC; time is counted from here at 3073906800 Hz
+[selftest] timer: 10 interrupts in 100 ms (expected 100); the clock says 103 ms since it started, 10 ticks
+[selftest] late interrupts: 35 ms without any, then 1 came; the tick count moved on by 4 (at least 3)
+[memory] separate tables for programs (K94): this CPU leaks kernel memory (Meltdown)
+[smp] CPU 1 awake: APIC id 1, stack below 0xffffd80000010000
+[smp] 2 CPUs awake: CPU 1 started through the page at 0x1000
+[smp] counting together: 2 CPUs reached 200000 of 200000 with a lock; without one 127506, 72494 lost
+[selftest] threads: two yielding threads ran as "bababa"
+[selftest] threads: a thread that never yields was preempted
+[selftest] threads: sleep(5) took 5 ticks; 200 threads spawned and reaped, nothing leaked
+[smp] 2 CPUs run threads: each has its own timer and idle thread, and all take from one queue
+[selftest] smp: threads ran on all 2 CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked
+[selftest] idle CPUs: at most 1 timer interrupts each in 50 ticks (K72)
+[selftest] wake-ups: a thread woken by a busy CPU ran on an idle one 158 us later (median of 40; slowest 337 us; 41 interrupts between CPUs, 40 rounds with a CPU idling)
+[selftest] memory pressure: a waiter woken when memory ran low, and the signal gone when it came back
+[selftest] serial: this line went out through COM1's transmit interrupt (K22)
+[selftest] serial: 78 bytes by 7 transmit interrupts in 0 ticks; 0 lost ones asked again
+[peek] reading the kernel's code at 0xffffffff80100000...
+[process] page fault at 0xc2da257015 in user mode
+    user read at 0xffffffff80100000: page not present
+[process] 2 "peek" killed: page fault
+[cli] trying to disable interrupts...
+[hello] hello from user mode! I am process 1, running in ring 3
+[port] reading port 0x60 without a capability...
+[process] general protection fault at 0x904973019 in user mode
+[process] 4 "port" killed: general protection fault
+[process] general protection fault at 0x5a6cffb012 in user mode
+[process] 3 "cli" killed: general protection fault
+[memro] mapped read-only at 0x1eae31317000 (reads 0); now writing to it...
+[process] page fault at 0x1a1cc070f0 in user mode
+    user write at 0x1eae31317000: protection violation
+[process] 5 "memro" killed: page fault
+[heapcheck] heap of 4104 KiB: grew, aligned, freed and reused
+[process] 7 "heapcheck" exited with code 0
+[gs] system calls, timer interrupts, then a read through GS...
+[hello] slept 3 ticks
+[hello] the kernel refused all 5 bad pointers
+[process] 1 "hello" exited with code 42
+[process] page fault at 0x74e4b0e07c in user mode
+    user read at 0x5a5: page not present
+[process] 8 "gs" killed: page fault
+[spin] spun 2002 rounds over 20 ticks without yielding
+[process] 6 "spin" exited with code 0
+[hello] hello from user mode! I am process 9, running in ring 3
+[peek] reading the kernel's code at 0xffffffff80100000...
+[process] page fault at 0x9f92c25015 in user mode
+    user read at 0xffffffff80100000: page not present
+[process] 10 "peek" killed: page fault
+[port] reading port 0x60 without a capability...
+[cli] trying to disable interrupts...
+[process] general protection fault at 0x6903171012 in user mode
+[process] 11 "cli" killed: general protection fault
+[process] general protection fault at 0xde89957019 in user mode
+[process] 12 "port" killed: general protection fault
+[memro] mapped read-only at 0x14b53d85c000 (reads 0); now writing to it...
+[process] page fault at 0x91946270f0 in user mode
+    user write at 0x14b53d85c000: protection violation
+[process] 13 "memro" killed: page fault
+[heapcheck] heap of 4104 KiB: grew, aligned, freed and reused
+[process] 15 "heapcheck" exited with code 0
+[gs] system calls, timer interrupts, then a read through GS...
+[hello] slept 3 ticks
+[hello] the kernel refused all 5 bad pointers
+[process] 9 "hello" exited with code 42
+[process] page fault at 0xf216e8d07c in user mode
+    user read at 0x5a5: page not present
+[process] 16 "gs" killed: page fault
+[spin] spun 2101 rounds over 20 ticks without yielding
+[process] 14 "spin" exited with code 0
+[selftest] user: hello exited 42, spin and heapcheck exited 0, peek, cli, port, memro and gs were killed; 16 processes, nothing leaked
+[selftest] spaces: every TLB tag given back; 0 switches kept what the TLB held, 28 forgot it (no PCIDs on this CPU: every switch forgets)
+[selftest] aslr: one program loaded 8 times: 8 stack tops, 8 memory bases, 8 places for its code
+[echoc] echod replied "HELLO, ECHOD"
+[echoc] forged handles, missing rights, a full queue and bad buffers were all refused
+[echod] a client opened a private channel
+[echoc] handed echod a private channel and talked over it
+[echod] upper-cased text in shared memory, in place
+[echoc] shared three pages with echod; it wrote, we read - no copies
+[echoc] built and destroyed a chain of 2000 nested channels
+[echoc] cycles of two and three channels refused; a chain let through
+[echoc] a request and its reply in one call
+[echoc] sealed memory: refused while writable, then never writable again
+[echoc] a port: 300 channels in one wait; a key handed out once, again when bound again
+[echod] asked to crash: reading address 0
+[process] page fault at 0xa585159387 in user mode
+    user read at 0x0: page not present
+[process] 25 "echod" killed: page fault
+[echoc] echod died; the channel reported PeerClosed and echoc carried on
+[process] 26 "echoc" exited with code 0
+[echoc] echod replied "HELLO, ECHOD"
+[echoc] forged handles, missing rights, a full queue and bad buffers were all refused
+[echod] a client opened a private channel
+[echoc] handed echod a private channel and talked over it
+[echod] upper-cased text in shared memory, in place
+[echoc] shared three pages with echod; it wrote, we read - no copies
+[echoc] built and destroyed a chain of 2000 nested channels
+[echoc] cycles of two and three channels refused; a chain let through
+[echoc] a request and its reply in one call
+[echoc] sealed memory: refused while writable, then never writable again
+[echoc] a port: 300 channels in one wait; a key handed out once, again when bound again
+[echod] asked to crash: reading address 0
+[process] page fault at 0xd573ca4387 in user mode
+    user read at 0x0: page not present
+[process] 27 "echod" killed: page fault
+[echoc] echod died; the channel reported PeerClosed and echoc carried on
+[process] 28 "echoc" exited with code 0
+[selftest] ipc: echo service and client - rights, transfer, backpressure, crash isolation; 0 channels left
+[fs] ready: files in memory, up to 256 of 1024 KiB each, 8 MiB in all
+[fs] asked to stall: answering nothing for 100 ticks
+[fs] answering again
+[fscheck] long files, boundaries, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once: all passed
+[process] 30 "fscheck" exited with code 0
+[process] 29 "fs" exited with code 0
+[fs] ready: files in memory, up to 256 of 1024 KiB each, 8 MiB in all
+[fs] asked to stall: answering nothing for 100 ticks
+[fs] answering again
+[fscheck] long files, boundaries, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once: all passed
+[process] 32 "fscheck" exited with code 0
+[process] 31 "fs" exited with code 0
+[selftest] files: fs and fscheck, twice - every check passed, 0 channels and no frames left
+forever: spin until stopped (Ctrl+C)
+[process] 33 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 34 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 35 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 36 "forever" stopped: killed by request
+[process] 37 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 38 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 39 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 40 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 41 "forever" stopped: killed by request
+[process] 42 "forever" stopped: killed by request
+[selftest] kill: spinning, yielding, sleeping, waiting and not yet started - each stopped within 3 ticks; nothing leaked
+framebuffer: 1024x768, handed to init
+[pci] 00:00.0 8086:1237 class 06.00.00
+[pci] 00:01.0 8086:7000 class 06.01.00
+[pci] 00:01.1 8086:7010 class 01.01.80
+[pci] 00:01.3 8086:7113 class 06.80.00
+[pci] 00:02.0 1234:1111 class 03.00.00
+[pci] 00:03.0 8086:100e class 02.00.00
+[pci] 00:04.0 1af4:1001 class 01.00.00
+[pci] 7 of 7 functions handed to init, each with a handle to ask for its BARs, interrupt and DMA memory
+[acpi] power: PM1a control 0x604, reset 0xcf9 <- 0x6 (the PC's; the FADT names none), DSDT 8706 bytes at 0x3ffe0040, SCI on IRQ 9, PM1a events 0x600 - handed to init
+[kernel] system log: 256 KiB ring, handed to init
+[kernel] tracing: 2 rings of 4096 events, handed to init
+
+[kernel] boot done; running: boot, alarms, user
+[kernel] idle - the services take it from here
+[registry] ready
+[registry] term may ask for: audio
+[registry] fs may ask for: disk
+[registry] mnt may ask for: install.disk install.disk.2 install.disk.3
+[registry] net may ask for: nic nic.2
+[registry] shell may ask for: keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin packages
+[registry] kernels may ask for: boot.disk
+[registry] init may ask for:
+[wm] window manager ready (process 47): asking the window server for its windows
+[pci] 00:04.0: bus mastering on, for its driver
+[blk] 00:04.0 1af4:1001: ports 0xc000+0x80 (BAR 0), 1060 KiB DMA at 0x1200000, MSI-X
+[blk] virtio disk at 00:04.0: 262144 sectors (131072 KiB), a write cache (flushed on commit), queue of 256, 8 at once, MSI-X interrupts
+[fs] ready: files in memory, up to 256 of 1024 KiB each, 8 MiB in all
+[mnt] no FAT volume on another disk: /mnt is empty
+[proc] ready: uptime meminfo cpuinfo stat, and PID/status for each process
+[packages] ready: /system, read-only
+[audit] ready: keeping what is done with power in /var/log/audit
+[pci] 00:03.0: bus mastering on, for its driver
+[e1000] 00:03.0 8086:100e: registers 0xfeb80000+0x20000 (BAR 0), 104 KiB DMA at 0x1060000, no interrupt (polled)
+[e1000] Intel 82540EM at 00:03.0: address 52:54:00:12:34:56, link up, rings of 32 and 16, polled
+[kbd] PS/2 keyboard ready (driver in ring 3, process 64); the mouse too, with a wheel and five buttons
+[init] started: registry display wm term blk fs tmp mnt dev logd proc packages auditd settingsd swapd keyd e1000 net shell kbd power; supervising
+[power] ACPI: off is sleep type 0/0 (\_S5); reset is 0x6 into port 0xcf9; ready
+[power] the power button: armed (PM1 events at 0x600, the SCI)
+[dev] ready: full null random urandom zero
+[net] the card finishes checksums, checks them, cuts segments
+[display] painted the 1024x768 screen from ring 3 (framebuffer at 0x1ecbe4600000)
+[wm] the screen is 1024x768
+[display] window 1 "terminal" opened, 984x632 at (19, 80)
+[term] console 81x31, in window 1, cells 12x20, scale 2
+[wm] the screen is 1024x768
+[display] a window manager said hello: told it 1 windows
+[fs] ready: TaajFS on the disk, 16162 of 32768 blocks free; a cache of 256 blocks; mounted in 206.627 ms
+[packages] in use at /system: none
+[shell] ready - type a command (try help)
+[settings] ready: 0 settings from /etc/settings
+[keyd] ready: locked; no ring yet (the first unlock makes one)
+[swapd] ready: memory swapped to /var/swap, up to 1024 MiB, each page encrypted with a key made at boot
+[term] window 1: told its size, 81x31
+[logd] crash report: /var/log/crashes/2026-12-11-194752-peek-2
+[logd] crash report: /var/log/crashes/2026-12-11-194752-port-4
+[logd] crash report: /var/log/crashes/2026-12-11-194752-cli-3
+[logd] crash report: /var/log/crashes/2026-12-11-194752-memro-5
+[logd] crash report: /var/log/crashes/2026-12-11-194752-gs-8
+[logd] crash report: /var/log/crashes/2026-12-11-194753-peek-10
+[logd] crash report: /var/log/crashes/2026-12-11-194753-cli-11
+[logd] crash report: /var/log/crashes/2026-12-11-194753-port-12
+[logd] crash report: /var/log/crashes/2026-12-11-194753-memro-13
+[logd] crash report: /var/log/crashes/2026-12-11-194753-gs-16
+[logd] crash report: /var/log/crashes/2026-12-11-194753-echod-25
+[logd] crash report: /var/log/crashes/2026-12-11-194753-echod-27
+[logd] the system log is on the disk: /var/log/system.log
+[shell] line: "cd proj" (process 63)
+[shell] ran "cd proj"
+[term] window 1: told its size, 81x31
+[net] this machine is 10.0.2.15/24 on card 52:54:00:12:34:56, with its router at 10.0.2.2
+[net] the address is DHCP's, from 10.0.2.2, for 86400 s; the name server is 10.0.2.3
+[shell] line: "echo == version ==" (process 63)
+== version ==
+[shell] ran "echo == version =="
+[term] window 1: told its size, 81x31
+[net] IPv6: fe80::5054:ff:fe12:3456 on the wire
+[net] IPv6: the router is fe80::2
+[net] IPv6: this machine is fec0::5054:ff:fe12:3456/64, from a router's prefix
+[shell] line: "with files cmake --version" (process 63)
+[registry] shell gave cmake: files tmp dev proc
+[init] started cmake for the shell, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+cmake version 4.2.3
+
+CMake suite maintained and supported by Kitware (kitware.com/cmake).
+[process] 66 "cmake" exited with code 0
+[shell] ran "with files cmake --version"
+[term] window 1: told its size, 81x31
+[shell] line: "with files cmake --help" (process 63)
+[registry] shell gave cmake: files tmp dev proc
+[init] started cmake for the shell, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+Usage
+
+  cmake [options] <path-to-source>
+  cmake [options] <path-to-existing-build>
+  cmake [options] -S <path-to-source> -B <path-to-build>
+
+Specify a source directory to (re-)generate a build system for it in the
+current working directory.  Specify an existing build directory to
+re-generate its build system.
+
+Options
+  -S <path-to-source>          = Explicitly specify a source directory.
+  -B <path-to-build>           = Explicitly specify a build directory.
+  -C <initial-cache>           = Pre-load a script to populate the cache.
+  -D <var>[:<type>]=<value>    = Create or update a cmake cache entry.
+  -U <globbing_expr>           = Remove matching entries from CMake cache.
+  -G <generator-name>          = Specify a build system generator.
+  -T <toolset-name>            = Specify toolset name if supported by
+                                 generator.
+  -A <platform-name>           = Specify platform name if supported by
+                                 generator.
+  --toolchain <file>           = Specify toolchain file
+                                 [CMAKE_TOOLCHAIN_FILE].
+  --install-prefix <directory> = Specify install directory
+                                 [CMAKE_INSTALL_PREFIX].
+  --project-file <project-file-name>
+                               = Specify an alternate project file name.
+  -Wdev                        = Enable developer warnings.
+  -Wno-dev                     = Suppress developer warnings.
+  -Werror=dev                  = Make developer warnings errors.
+  -Wno-error=dev               = Make developer warnings not errors.
+  -Wdeprecated                 = Enable deprecation warnings.
+  -Wno-deprecated              = Suppress deprecation warnings.
+  -Werror=deprecated           = Make deprecated macro and function warnings
+                                 errors.
+  -Wno-error=deprecated        = Make deprecated macro and function warnings
+                                 not errors.
+  --preset <preset>,--preset=<preset>
+                               = Specify a configure preset.
+  --list-presets[=<type>]      = List available presets.
+  --workflow [<options>]       = Run a workflow preset.
+  -E                           = CMake command mode.  Run "cmake -E" for a
+                                 summary of commands.
+  -L[A][H]                     = List non-advanced cached variables.
+  -LR[A][H] <regex>            = Show cached variables that match the regex.
+  --fresh                      = Configure a fresh build tree, removing any
+                                 existing cache file.
+  --build <dir>                = Build a CMake-generated project binary tree.
+                                 Run "cmake --build" to see compatible
+                                 options and a quick help.
+  --install <dir>              = Install a CMake-generated project binary
+                                 tree.  Run "cmake --install" to see
+                                 compatible options and a quick help.
+  --open <dir>                 = Open generated project in the associated
+                                 application.
+  -N                           = View mode only.
+  -P <file>                    = Process script mode.
+  --find-package               = Legacy pkg-config like mode.  Do not use.
+  --graphviz=<file>            = Generate graphviz of dependencies, see
+                                 CMakeGraphVizOptions.cmake for more.
+  --system-information [file]  = Dump information about this system.
+  --print-config-dir           = Print CMake config directory for user-wide
+                                 FileAPI queries.
+  --log-level=<ERROR|WARNING|NOTICE|STATUS|VERBOSE|DEBUG|TRACE>
+                               = Set the verbosity of messages from CMake
+                                 files.  --loglevel is also accepted for
+                                 backward compatibility reasons.
+  --log-context                = Prepend log messages with context, if given
+  --debug-trycompile           = Do not delete the try_compile build tree.
+                                 Only useful on one try_compile at a time.
+  --debug-output               = Put cmake in a debug mode.
+  --debug-find                 = Put cmake find in a debug mode.
+  --debug-find-pkg=<pkg-name>[,...]
+                               = Limit cmake debug-find to the
+                                 comma-separated list of packages
+  --debug-find-var=<var-name>[,...]
+                               = Limit cmake debug-find to the
+                                 comma-separated list of result variables
+  --trace                      = Put cmake in trace mode.
+  --trace-expand               = Put cmake in trace mode with variable
+                                 expansion.
+  --trace-format=<human|json-v1>
+                               = Set the output format of the trace.
+  --trace-source=<file>        = Trace only this CMake file/module.  Multiple
+                                 options allowed.
+  --trace-redirect=<file>      = Redirect trace output to a file instead of
+                                 stderr.
+  --warn-uninitialized         = Warn about uninitialized values.
+  --no-warn-unused-cli         = Don't warn about command line options.
+  --check-system-vars          = Find problems with variable usage in system
+                                 files.
+  --compile-no-warning-as-error= Ignore COMPILE_WARNING_AS_ERROR property and
+                                 CMAKE_COMPILE_WARNING_AS_ERROR variable.
+  --link-no-warning-as-error   = Ignore LINK_WARNING_AS_ERROR property and
+                                 CMAKE_LINK_WARNING_AS_ERROR variable.
+  --profiling-format=<fmt>     = Output data for profiling CMake scripts.
+                                 Supported formats: google-trace
+  --profiling-output=<file>    = Select an output path for the profiling data
+                                 enabled through --profiling-format.
+  -h,-H,--help,-help,-usage,/? = Print usage information and exit.
+  --version,-version,/V [<file>]
+                               = Print version number and exit.
+  --help <keyword> [<file>]    = Print help for one keyword and exit.
+  --help-full [<file>]         = Print all help manuals and exit.
+  --help-manual <man> [<file>] = Print one help manual and exit.
+  --help-manual-list [<file>]  = List help manuals available and exit.
+  --help-command <cmd> [<file>]= Print help for one command and exit.
+  --help-command-list [<file>] = List commands with help available and exit.
+  --help-commands [<file>]     = Print cmake-commands manual and exit.
+  --help-module <mod> [<file>] = Print help for one module and exit.
+  --help-module-list [<file>]  = List modules with help available and exit.
+  --help-modules [<file>]      = Print cmake-modules manual and exit.
+  --help-policy <cmp> [<file>] = Print help for one policy and exit.
+  --help-policy-list [<file>]  = List policies with help available and exit.
+  --help-policies [<file>]     = Print cmake-policies manual and exit.
+  --help-property <prop> [<file>]
+                               = Print help for one property and exit.
+  --help-property-list [<file>]= List properties with help available and
+                                 exit.
+  --help-properties [<file>]   = Print cmake-properties manual and exit.
+  --help-variable var [<file>] = Print help for one variable and exit.
+  --help-variable-list [<file>]= List variables with help available and exit.
+  --help-variables [<file>]    = Print cmake-variables manual and exit.
+
+Generators
+
+The following generators are available on this platform (* marks default):
+* Unix Makefiles               = Generates standard UNIX makefiles.
+  Ninja                        = Generates build.ninja files.
+  Ninja Multi-Config           = Generates build-<Config>.ninja files.
+  FASTBuild                    = Generates fbuild.bff files.
+  CodeBlocks - Ninja           = Generates CodeBlocks project files
+                                 (deprecated).
+  CodeBlocks - Unix Makefiles  = Generates CodeBlocks project files
+                                 (deprecated).
+  CodeLite - Ninja             = Generates CodeLite project files
+                                 (deprecated).
+  CodeLite - Unix Makefiles    = Generates CodeLite project files
+                                 (deprecated).
+  Eclipse CDT4 - Ninja         = Generates Eclipse CDT 4.0 project files
+                                 (deprecated).
+  Eclipse CDT4 - Unix Makefiles= Generates Eclipse CDT 4.0 project files
+                                 (deprecated).
+  Kate - Ninja                 = Generates Kate project files (deprecated).
+  Kate - Ninja Multi-Config    = Generates Kate project files (deprecated).
+  Kate - Unix Makefiles        = Generates Kate project files (deprecated).
+  Sublime Text 2 - Ninja       = Generates Sublime Text 2 project files
+                                 (deprecated).
+  Sublime Text 2 - Unix Makefiles
+                               = Generates Sublime Text 2 project files
+                                 (deprecated).
+
+[process] 67 "cmake" exited with code 0
+[shell] ran "with files cmake --help"
+[term] window 1: told its size, 81x31
+[shell] line: "echo == script ==" (process 63)
+== script ==
+[shell] ran "echo == script =="
+[term] window 1: told its size, 81x31
+[shell] line: "with files cmake -P /proj/check.cmake" (process 63)
+[registry] shell gave cmake: files tmp dev proc
+[init] started cmake for the shell, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+script: 42 TAAJ 4:cmake a,b,c 2
+script: on TheTaaJ, CMAKE_ROOT /share/cmake-4.2
+script: CMake 4.2.3
+script: download from https: 1, "Unsupported protocol"
+[process] 68 "cmake" exited with code 0
+[shell] ran "with files cmake -P /proj/check.cmake"
+[term] window 1: told its size, 81x31
+[shell] line: "echo == e ==" (process 63)
+== e ==
+[shell] ran "echo == e =="
+[term] window 1: told its size, 81x31
+[shell] line: "with files cmake -E make_directory made" (process 63)
+[registry] shell gave cmake: files tmp dev proc
+[init] started cmake for the shell, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[process] 69 "cmake" exited with code 0
+[shell] ran "with files cmake -E make_directory made"
+[term] window 1: told its size, 81x31
+[shell] line: "with files cmake -E copy util.h made/copy.h" (process 63)
+[registry] shell gave cmake: files tmp dev proc
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[init] started cmake for the shell, from a file
+[process] 70 "cmake" exited with code 0
+[shell] ran "with files cmake -E copy util.h made/copy.h"
+[term] window 1: told its size, 81x31
+[shell] line: "with files cmake -E sha256sum made/copy.h" (process 63)
+[registry] shell gave cmake: files tmp dev proc
+[init] started cmake for the shell, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+f7113f70bddf021fd03cf771aae22079a35655b1c140344e12be5f683c86ac9e  made/copy.h
+[process] 71 "cmake" exited with code 0
+[shell] ran "with files cmake -E sha256sum made/copy.h"
+[term] window 1: told its size, 81x31
+[shell] line: "with files cmake -E echo e: echoed" (process 63)
+[registry] shell gave cmake: files tmp dev proc
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[init] started cmake for the shell, from a file
+e: echoed
+[process] 72 "cmake" exited with code 0
+[shell] ran "with files cmake -E echo e: echoed"
+[term] window 1: told its size, 81x31
+[shell] line: "echo == configure ==" (process 63)
+== configure ==
+[shell] ran "echo == configure =="
+[term] window 1: told its size, 81x31
+[shell] line: "with programs cmake -G Ninja -S . -B out -DCMAKE_C_COMPILER=/bin/tcc -DCMAKE_MAKE_PROGRAM=/bin/ninja" (process 63)
+[registry] shell gave cmake: files tmp dev proc init
+[init] started cmake for the shell, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[init] started /bin/ninja for a program, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[process] 74 "/bin/ninja" exited with code 0
+[init] started /bin/tcc for a program, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[process] 75 "/bin/tcc" exited with code 0
+-- The C compiler identification is TinyCC
+-- Detecting C compiler ABI info
+[init] started /bin/ninja for a program, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[process] 76 "/bin/ninja" exited with code 0
+[init] started /bin/ninja for a program, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[process] 77 "/bin/ninja" exited with code 0
+[init] started /bin/ninja for a program, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[process] 78 "/bin/ninja" exited with code 0
+[init] started /bin/ninja for a program, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[init] started /bin/sh for a program, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[init] started /bin/tcc for a program, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[process] 81 "/bin/tcc" exited with code 0
+[process] 80 "/bin/sh" exited with code 0
+[init] started /bin/sh for a program, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[init] started /bin/tcc for a program, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[process] 83 "/bin/tcc" exited with code 0
+[process] 82 "/bin/sh" exited with code 0
+[process] 79 "/bin/ninja" exited with code 0
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /bin/tcc - skipped
+-- Configuring done (2.9s)
+[init] started /bin/ninja for a program, from a file
+[registry] cmake asked for "mnt": it is not in its namespace
+[registry] cmake asked for "packages": it is not in its namespace
+[process] 84 "/bin/ninja" exited with code 0
+-- Generating done (0.1s)
+-- Build files have been written to: /proj/out
+[process] 73 "cmake" exited with code 0
+[shell] ran "with programs cmake -G Ninja -S . -B out -DCMAKE_C_COMPILER=/bin/tcc -DCMAKE_MAKE_PROGRAM=/bin/ninja"
+[term] window 1: told its size, 81x31
+[shell] line: "echo == build ==" (process 63)
+== build ==
+[shell] ran "echo == build =="
+[term] window 1: told its size, 81x31
+[shell] line: "with programs ninja -C out" (process 63)
+[registry] shell gave ninja: files tmp dev proc init
+ninja: Entering directory `out'
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[init] started ninja for the shell, from a file
+[init] started /bin/sh for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[init] started /bin/tcc for a program, from a file
+[init] started /bin/sh for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[init] started /bin/tcc for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[process] 87 "/bin/tcc" exited with code 0
+[process] 86 "/bin/sh" exited with code 0
+[1/4] Building C object CMakeFiles/util.dir/util.c.o
+[init] started /bin/sh for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[process] 89 "/bin/tcc" exited with code 0
+[process] 88 "/bin/sh" exited with code 0
+[2/4] Building C object CMakeFiles/prog.dir/main.c.o
+[init] started /bin/cmake for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[process] 91 "/bin/cmake" exited with code 0
+[init] started /bin/tcc for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[process] 92 "/bin/tcc" exited with code 0
+[process] 90 "/bin/sh" exited with code 0
+[3/4] Linking C static library libutil.a
+[init] started /bin/sh for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[init] started /bin/tcc for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[process] 94 "/bin/tcc" exited with code 0
+[process] 93 "/bin/sh" exited with code 0
+[4/4] Linking C executable prog
+[process] 85 "ninja" exited with code 0
+[shell] ran "with programs ninja -C out"
+[term] window 1: told its size, 81x31
+[shell] line: "out/prog" (process 63)
+[init] started out/prog for the shell, from a file
+prog: 42
+[process] 95 "out/prog" exited with code 0
+[shell] ran "out/prog"
+[term] window 1: told its size, 81x31
+[shell] line: "echo == again ==" (process 63)
+== again ==
+[shell] ran "echo == again =="
+[term] window 1: told its size, 81x31
+[shell] line: "with programs ninja -C out" (process 63)
+[registry] shell gave ninja: files tmp dev proc init
+ninja: Entering directory `out'
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[init] started ninja for the shell, from a file
+ninja: no work to do.
+[process] 96 "ninja" exited with code 0
+[shell] ran "with programs ninja -C out"
+[term] window 1: told its size, 81x31
+[shell] line: "echo == source ==" (process 63)
+== source ==
+[shell] ran "echo == source =="
+[term] window 1: told its size, 81x31
+[shell] line: "with files append util.c \"int unused;\"" (process 63)
+[registry] shell gave append: files tmp dev proc
+[init] started append for the shell, from a file
+[registry] append asked for "mnt": it is not in its namespace
+[registry] append asked for "packages": it is not in its namespace
+util.c: 70 bytes
+[process] 97 "append" exited with code 0
+[shell] ran "with files append util.c \"int unused;\""
+[term] window 1: told its size, 81x31
+[shell] line: "with programs ninja -C out" (process 63)
+[registry] shell gave ninja: files tmp dev proc init
+[init] started ninja for the shell, from a file
+ninja: Entering directory `out'
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[init] started /bin/sh for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[init] started /bin/tcc for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[process] 100 "/bin/tcc" exited with code 0
+[process] 99 "/bin/sh" exited with code 0
+[1/3] Building C object CMakeFiles/util.dir/util.c.o
+[init] started /bin/sh for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[init] started /bin/cmake for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[process] 102 "/bin/cmake" exited with code 0
+[init] started /bin/tcc for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[process] 103 "/bin/tcc" exited with code 0
+[process] 101 "/bin/sh" exited with code 0
+[2/3] Linking C static library libutil.a
+[init] started /bin/sh for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[init] started /bin/tcc for a program, from a file
+[registry] ninja asked for "mnt": it is not in its namespace
+[registry] ninja asked for "packages": it is not in its namespace
+[process] 105 "/bin/tcc" exited with code 0
+[process] 104 "/bin/sh" exited with code 0
+[3/3] Linking C executable prog
+[process] 98 "ninja" exited with code 0
+[shell] ran "with programs ninja -C out"
+[term] window 1: told its size, 81x31
+[shell] line: "echo == ctest ==" (process 63)
+== ctest ==
+[shell] ran "echo == ctest =="
+[term] window 1: told its size, 81x31
+[shell] line: "with programs ctest --test-dir out" (process 63)
+[registry] shell gave ctest: files tmp dev proc init
+[init] started ctest for the shell, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+Test project /proj/out
+    Start 1: runs
+[init] started /proj/out/prog for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 107 "/proj/out/prog" exited with code 0
+1/2 Test #1: runs .............................   Passed    0.01 sec
+    Start 2: fails
+[init] started /proj/out/prog for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 108 "/proj/out/prog" exited with code 1

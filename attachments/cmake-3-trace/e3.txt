@@ -1,0 +1,2898 @@
+[stage2] started
+[stage2] memory map, A20 and GDT done; choosing a screen mode
+[stage2] screen mode chosen; reading the kernel
+[stage2] kernel read
+[stage2] kernel loaded (ELF)
+[stage2] ramdisk done
+[stage2] setting the screen mode
+[stage2] screen mode set
+[stage2] page tables built; to the kernel
+
+Hello from TheTaaJ!
+64-bit kernel, kernel_main at 0xffffffff80143c60
+[cpu] speculation: the kernel's branches not kept from programs' guesses (no enhanced IBRS, and no retpolines); guesses dropped between programs: no (no IBPB); buffers emptied on return to a program: not needed
+[cpu] GDT, TSS and IDT loaded
+[cpu] each thread's registers: x87 SSE, by FXSAVE (512 bytes)
+[cpu] breakpoint at 0xffffffff80143ddc - continuing
+[cpu] resumed after the breakpoint - exceptions round-trip
+
+boot info:
+  loader         TheTaaJBoot (BIOS)
+  kernel         0x681811 bytes at physical 0x100000, virtual 0xffffffff80100000
+  ramdisk        none
+  ACPI RSDP      0xf5270
+  framebuffer    1024x768, 32 bpp, pitch 4096, at 0xfd000000
+  memory map     7 regions:
+    0x000000000000 - 0x00000009fc00         639 KiB  usable
+    0x00000009fc00 - 0x0000000a0000           1 KiB  reserved
+    0x0000000f0000 - 0x000000100000          64 KiB  reserved
+    0x000000100000 - 0x00007ffdd000     2095988 KiB  usable
+    0x00007ffdd000 - 0x000080000000         140 KiB  reserved
+    0x0000fffc0000 - 0x000100000000         256 KiB  reserved
+    0x00fd00000000 - 0x010000000000    12582912 KiB  reserved
+  usable memory  2047 MiB
+
+[memory] page tables of 4 levels (X86_64), pages of 4 KiB
+[memory] 522001 frames free of 524253 (2039 MiB), bitmap 191 KiB at 0x782000
+[memory] the kernel's reserve: 16312 frames (65248 KiB) programs cannot take
+[memory] SMEP off, SMAP off: this CPU does not have both
+[memory] own page tables at 0x7ffcc000: direct map 0xffff800000000000, NX on, write protection on
+[memory] heap at 0xffffc00000000000, 1024 KiB to start
+[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free
+[selftest] top of memory: the highest free frame, at 0x7feff000, written and read back
+[selftest] paging: map, alias through the direct map, unmap
+[selftest] protections: code RX, rodata R, data RW+NX, null and stack guard unmapped
+[selftest] heap: Box, Vec, String; grew from 1024 KiB to 6144 KiB
+[selftest] heap: gave back 6136 KiB it no longer used, and grew again
+[selftest] memory: all passed
+
+[acpi] revision 0, OEM "BOCHS", tables: FACP APIC HPET WAET 
+[acpi] 2 CPU(s), APIC ids [0, 1]
+[irq] local APIC id 0; legacy PICs remapped and masked
+[irq] I/O APIC 0 at 0xfec00000: GSIs 0-23
+[irq] APIC timer at 100 Hz (bus clock 62 MHz), TSC 3075 MHz: measured against the PIT
+[irq] the interrupt controller: local APIC; the timer: TSC and local APIC timer
+[irq] PS/2 keyboard on GSI 1
+[irq] PS/2 mouse on GSI 12, sharing the keyboard's vector
+[irq] COM1 on GSI 4: programs' output written as its transmitter asks (K22)
+[iommu] none: devices reach all of memory
+[random] seeded from 256 timings (no random instruction on this CPU)
+[clock] the CMOS clock says 2026-12-11 19:24:24 UTC; time is counted from here at 3075096000 Hz
+[selftest] timer: 10 interrupts in 99 ms (expected 100); the clock says 109 ms since it started, 10 ticks
+[selftest] late interrupts: 35 ms without any, then 1 came; the tick count moved on by 4 (at least 3)
+[memory] separate tables for programs: not needed (the CPU does not leak kernel memory)
+[smp] CPU 1 awake: APIC id 1, stack below 0xffffd80000010000
+[smp] 2 CPUs awake: CPU 1 started through the page at 0x1000
+[smp] counting together: 2 CPUs reached 200000 of 200000 with a lock; without one 193654, 6346 lost
+[selftest] threads: two yielding threads ran as "bababa"
+[selftest] threads: a thread that never yields was preempted
+[selftest] threads: sleep(5) took 5 ticks; 200 threads spawned and reaped, nothing leaked
+[smp] 2 CPUs run threads: each has its own timer and idle thread, and all take from one queue
+[selftest] smp: threads ran on all 2 CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked
+[selftest] idle CPUs: at most 2 timer interrupts each in 50 ticks (K72)
+[selftest] wake-ups: a thread woken by a busy CPU ran on an idle one 169 us later (median of 40; slowest 504 us; 40 interrupts between CPUs, 40 rounds with a CPU idling)
+[selftest] memory pressure: a waiter woken when memory ran low, and the signal gone when it came back
+[selftest] serial: this line went out through COM1's transmit interrupt (K22)
+[selftest] serial: 78 bytes by 7 transmit interrupts in 0 ticks; 0 lost ones asked again
+[peek] reading the kernel's code at 0xffffffff80100000...
+[process] page fault at 0xa3a9419015 in user mode
+    user read at 0xffffffff80100000: protection violation
+[hello] hello from user mode! I am process 1, running in ring 3
+[process] 2 "peek" killed: page fault
+[port] reading port 0x60 without a capability...
+[process] general protection fault at 0xfbc5bac019 in user mode
+[process] 4 "port" killed: general protection fault
+[cli] trying to disable interrupts...
+[process] general protection fault at 0xe662fbc012 in user mode
+[process] 3 "cli" killed: general protection fault
+[memro] mapped read-only at 0x20bb30859000 (reads 0); now writing to it...
+[process] page fault at 0x7d3a8b80f0 in user mode
+    user write at 0x20bb30859000: protection violation
+[process] 5 "memro" killed: page fault
+[gs] system calls, timer interrupts, then a read through GS...
+[hello] slept 3 ticks
+[hello] the kernel refused all 5 bad pointers
+[process] 1 "hello" exited with code 42
+[heapcheck] heap of 4104 KiB: grew, aligned, freed and reused
+[process] 7 "heapcheck" exited with code 0
+[process] page fault at 0x18bc5ef07c in user mode
+    user read at 0x5a5: page not present
+[process] 8 "gs" killed: page fault
+[spin] spun 199 rounds over 20 ticks without yielding
+[process] 6 "spin" exited with code 0
+[hello] hello from user mode! I am process 9, running in ring 3
+[peek] reading the kernel's code at 0xffffffff80100000...
+[process] page fault at 0x3392fec015 in user mode
+    user read at 0xffffffff80100000: protection violation
+[process] 10 "peek" killed: page fault
+[cli] trying to disable interrupts...
+[process] general protection fault at 0x8ac44e4012 in user mode
+[process] 11 "cli" killed: general protection fault
+[port] reading port 0x60 without a capability...
+[process] general protection fault at 0x76ba578019 in user mode
+[process] 12 "port" killed: general protection fault
+[memro] mapped read-only at 0x1605b9bf7000 (reads 0); now writing to it...
+[process] page fault at 0x835b9100f0 in user mode
+    user write at 0x1605b9bf7000: protection violation
+[process] 13 "memro" killed: page fault
+[gs] system calls, timer interrupts, then a read through GS...
+[heapcheck] heap of 4104 KiB: grew, aligned, freed and reused
+[process] 15 "heapcheck" exited with code 0
+[hello] slept 3 ticks
+[hello] the kernel refused all 5 bad pointers
+[process] 9 "hello" exited with code 42
+[process] page fault at 0xd6ed7907c in user mode
+    user read at 0x5a5: page not present
+[process] 16 "gs" killed: page fault
+[spin] spun 190 rounds over 20 ticks without yielding
+[process] 14 "spin" exited with code 0
+[selftest] user: hello exited 42, spin and heapcheck exited 0, peek, cli, port, memro and gs were killed; 16 processes, nothing leaked
+[selftest] spaces: every TLB tag given back; 0 switches kept what the TLB held, 35 forgot it (no PCIDs on this CPU: every switch forgets)
+[selftest] aslr: one program loaded 8 times: 8 stack tops, 8 memory bases, 8 places for its code
+[echoc] echod replied "HELLO, ECHOD"
+[echoc] forged handles, missing rights, a full queue and bad buffers were all refused
+[echod] a client opened a private channel
+[echoc] handed echod a private channel and talked over it
+[echod] upper-cased text in shared memory, in place
+[echoc] shared three pages with echod; it wrote, we read - no copies
+[echoc] built and destroyed a chain of 2000 nested channels
+[echoc] cycles of two and three channels refused; a chain let through
+[echoc] a request and its reply in one call
+[echoc] sealed memory: refused while writable, then never writable again
+[echoc] a port: 300 channels in one wait; a key handed out once, again when bound again
+[echod] asked to crash: reading address 0
+[process] page fault at 0x626b716387 in user mode
+    user read at 0x0: page not present
+[process] 25 "echod" killed: page fault
+[echoc] echod died; the channel reported PeerClosed and echoc carried on
+[process] 26 "echoc" exited with code 0
+[echoc] echod replied "HELLO, ECHOD"
+[echoc] forged handles, missing rights, a full queue and bad buffers were all refused
+[echod] a client opened a private channel
+[echoc] handed echod a private channel and talked over it
+[echod] upper-cased text in shared memory, in place
+[echoc] shared three pages with echod; it wrote, we read - no copies
+[echoc] built and destroyed a chain of 2000 nested channels
+[echoc] cycles of two and three channels refused; a chain let through
+[echoc] a request and its reply in one call
+[echoc] sealed memory: refused while writable, then never writable again
+[echoc] a port: 300 channels in one wait; a key handed out once, again when bound again
+[echod] asked to crash: reading address 0
+[process] page fault at 0xb945270387 in user mode
+    user read at 0x0: page not present
+[process] 27 "echod" killed: page fault
+[echoc] echod died; the channel reported PeerClosed and echoc carried on
+[process] 28 "echoc" exited with code 0
+[selftest] ipc: echo service and client - rights, transfer, backpressure, crash isolation; 0 channels left
+[fs] ready: files in memory, up to 256 of 1024 KiB each, 8 MiB in all
+[fs] asked to stall: answering nothing for 100 ticks
+[fs] answering again
+[fscheck] long files, boundaries, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once: all passed
+[process] 30 "fscheck" exited with code 0
+[process] 29 "fs" exited with code 0
+[fs] ready: files in memory, up to 256 of 1024 KiB each, 8 MiB in all
+[fs] asked to stall: answering nothing for 100 ticks
+[fs] answering again
+[fscheck] long files, boundaries, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once: all passed
+[process] 32 "fscheck" exited with code 0
+[process] 31 "fs" exited with code 0
+[selftest] files: fs and fscheck, twice - every check passed, 0 channels and no frames left
+forever: spin until stopped (Ctrl+C)
+[process] 33 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 34 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 35 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 36 "forever" stopped: killed by request
+[process] 37 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 38 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 39 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 40 "forever" stopped: killed by request
+forever: spin until stopped (Ctrl+C)
+[process] 41 "forever" stopped: killed by request
+[process] 42 "forever" stopped: killed by request
+[selftest] kill: spinning, yielding, sleeping, waiting and not yet started - each stopped within 3 ticks; nothing leaked
+framebuffer: 1024x768, handed to init
+[pci] 00:00.0 8086:1237 class 06.00.00
+[pci] 00:01.0 8086:7000 class 06.01.00
+[pci] 00:01.1 8086:7010 class 01.01.80
+[pci] 00:01.3 8086:7113 class 06.80.00
+[pci] 00:02.0 1234:1111 class 03.00.00
+[pci] 00:03.0 8086:100e class 02.00.00
+[pci] 00:04.0 1af4:1001 class 01.00.00
+[pci] 7 of 7 functions handed to init, each with a handle to ask for its BARs, interrupt and DMA memory
+[acpi] power: PM1a control 0x604, reset 0xcf9 <- 0x6 (the PC's; the FADT names none), DSDT 8706 bytes at 0x7ffe0040, SCI on IRQ 9, PM1a events 0x600 - handed to init
+[kernel] system log: 256 KiB ring, handed to init
+[kernel] tracing: 2 rings of 4096 events, handed to init
+
+[kernel] boot done; running: boot, alarms, user
+[kernel] idle - the services take it from here
+[registry] ready
+[registry] term may ask for: audio
+[registry] fs may ask for: disk
+[registry] mnt may ask for: install.disk install.disk.2 install.disk.3
+[registry] net may ask for: nic nic.2
+[registry] shell may ask for: keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin packages
+[registry] kernels may ask for: boot.disk
+[registry] init may ask for:
+[wm] window manager ready (process 47): asking the window server for its windows
+[pci] 00:04.0: bus mastering on, for its driver
+[blk] 00:04.0 1af4:1001: ports 0xc000+0x80 (BAR 0), 1060 KiB DMA at 0x1200000, MSI-X
+[blk] virtio disk at 00:04.0: 786432 sectors (393216 KiB), a write cache (flushed on commit), queue of 256, 8 at once, MSI-X interrupts
+[wm] the screen is 1024x768
+[display] painted the 1024x768 screen from ring 3 (framebuffer at 0x24c751000000)
+[display] window 1 "terminal" opened, 984x632 at (19, 80)
+[term] console 81x31, in window 1, cells 12x20, scale 2
+[fs] ready: files in memory, up to 256 of 1024 KiB each, 8 MiB in all
+[fs] ready: TaajFS on the disk, 35606 of 98304 blocks free; a cache of 256 blocks; mounted in 19.707 ms
+[wm] the screen is 1024x768
+[display] a window manager said hello: told it 1 windows
+[dev] ready: full null random urandom zero
+[mnt] no FAT volume on another disk: /mnt is empty
+[proc] ready: uptime meminfo cpuinfo stat, and PID/status for each process
+[packages] ready: /system, read-only
+[audit] ready: keeping what is done with power in /var/log/audit
+[pci] 00:03.0: bus mastering on, for its driver
+[e1000] 00:03.0 8086:100e: registers 0xfeb80000+0x20000 (BAR 0), 104 KiB DMA at 0x10e0000, no interrupt (polled)
+[e1000] Intel 82540EM at 00:03.0: address 52:54:00:12:34:56, link up, rings of 32 and 16, polled
+[kbd] PS/2 keyboard ready (driver in ring 3, process 64); the mouse too, with a wheel and five buttons
+[init] started: registry display wm term blk fs tmp mnt dev logd proc packages auditd settingsd swapd keyd e1000 net shell kbd power; supervising
+[power] ACPI: off is sleep type 0/0 (\_S5); reset is 0x6 into port 0xcf9; ready
+[power] the power button: armed (PM1 events at 0x600, the SCI)
+[settings] ready: 0 settings from /etc/settings
+[packages] in use at /system: none
+[term] window 1: told its size, 81x31
+[shell] ready - type a command (try help)
+[keyd] ready: locked; no ring yet (the first unlock makes one)
+[net] the card finishes checksums, checks them, cuts segments
+[swapd] ready: memory swapped to /var/swap, up to 1024 MiB, each page encrypted with a key made at boot
+[logd] crash report: /var/log/crashes/2026-12-11-192425-peek-2
+[logd] crash report: /var/log/crashes/2026-12-11-192425-port-4
+[logd] crash report: /var/log/crashes/2026-12-11-192425-cli-3
+[logd] crash report: /var/log/crashes/2026-12-11-192425-memro-5
+[logd] crash report: /var/log/crashes/2026-12-11-192425-gs-8
+[logd] crash report: /var/log/crashes/2026-12-11-192425-peek-10
+[logd] crash report: /var/log/crashes/2026-12-11-192425-cli-11
+[logd] crash report: /var/log/crashes/2026-12-11-192425-port-12
+[logd] crash report: /var/log/crashes/2026-12-11-192425-memro-13
+[logd] crash report: /var/log/crashes/2026-12-11-192426-gs-16
+[logd] crash report: /var/log/crashes/2026-12-11-192426-echod-25
+[logd] crash report: /var/log/crashes/2026-12-11-192427-echod-27
+[logd] the system log is on the disk: /var/log/system.log
+[shell] line: "cd proj" (process 63)
+[shell] ran "cd proj"
+[term] window 1: told its size, 81x31
+[net] this machine is 10.0.2.15/24 on card 52:54:00:12:34:56, with its router at 10.0.2.2
+[net] the address is DHCP's, from 10.0.2.2, for 86400 s; the name server is 10.0.2.3
+[net] IPv6: fe80::5054:ff:fe12:3456 on the wire
+[net] IPv6: the router is fe80::2
+[net] IPv6: this machine is fec0::5054:ff:fe12:3456/64, from a router's prefix
+[shell] line: "with programs ctest --test-dir out --repeat until-fail:100" (process 63)
+[registry] shell gave ctest: files tmp dev proc init
+[init] started ctest for the shell, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+Test project /proj/out
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 0
+[uvtrace] polled 0 0
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 67 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 2 2
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 68 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 3 3
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 69 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 4 4
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 70 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 5 5
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 71 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 6 6
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 72 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 7 7
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 73 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 8 8
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 74 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 9 9
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 75 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 10 10
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 76 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 11 11
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 77 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 12 12
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 78 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 13 13
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 79 "/proj/out/count" exited with code 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 14 14
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 80 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 15 15
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 81 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 16 16
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 82 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 17 17
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 83 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 18 18
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 84 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 19 19
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 85 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 20 20
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 86 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 21 21
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 87 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 22 22
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 88 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 23 23
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 89 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 24 24
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 90 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 25 25
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 91 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 26 26
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 92 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 27 27
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 93 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 28 28
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 94 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 29 29
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 95 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 30 30
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 96 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 31 31
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 97 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 32 32
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 98 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 33 33
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 99 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 34 34
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 100 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 35 35
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 101 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 36 36
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 102 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 37 37
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 103 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 38 38
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 104 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 39 39
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 105 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 40 40
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 106 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 41 41
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 107 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 42 42
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 108 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 43 43
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 109 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 44 44
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 110 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 45 45
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 111 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 46 46
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 112 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 47 47
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 113 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 48 48
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 114 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 49 49
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 115 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 50 50
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 116 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 51 51
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 117 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 52 52
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 118 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 53 53
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 119 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 54 54
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 120 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 55 55
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 121 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 56 56
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[process] 122 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 57 57
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 123 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 58 58
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 124 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 59 59
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 125 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 60 60
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 126 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 61 61
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 127 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 62 62
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 128 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 63 63
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 129 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 64 64
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 130 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 65 65
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 131 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 66 66
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 132 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 67 67
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 133 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 68 68
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 134 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 69 69
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 135 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 70 70
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 136 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 71 71
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 137 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 72 72
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 138 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 73 73
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 139 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 74 74
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 140 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 75 75
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 141 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 76 76
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 142 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 77 77
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 143 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 78 78
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 144 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 79 79
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 145 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 80 80
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 146 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 81 81
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 147 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 82 82
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 148 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 83 83
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 149 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 84 84
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 150 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 85 85
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 151 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 86 86
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 152 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 87 87
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 153 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 88 88
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 154 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 89 89
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 155 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 90 90
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 156 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 91 91
+    Test #1: counts ...........................   Passed    0.04 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 157 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 92 92
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 158 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 93 93
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 159 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 94 94
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 160 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 95 95
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 161 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 96 96
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 162 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 97 97
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 163 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 98 98
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 164 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 99 99
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 165 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 100 100
+    Test #1: counts ...........................   Passed    0.03 sec
+    Start 1: counts
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 166 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 101 101
+1/2 Test #1: counts ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 0
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 167 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 0 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 102 102
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #2: throws ...........................   Passed    0.04 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 168 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 103 103
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 169 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 104 104
+    Test #2: throws ...........................   Passed    0.04 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 170 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 105 105
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 171 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 106 106
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 172 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 107 107
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 173 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 108 108
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 174 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 109 109
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 175 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 110 110
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 176 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 111 111
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 177 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 112 112
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 178 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 113 113
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 179 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 114 114
+    Test #2: throws ...........................   Passed    0.04 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 180 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 115 115
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 181 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 116 116
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 182 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 117 117
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 183 "/proj/out/count" exited with code 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 118 118
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 184 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 119 119
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 185 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 120 120
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 186 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 121 121
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 187 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 122 122
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 188 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 123 123
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 189 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 124 124
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 190 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 125 125
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 191 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 126 126
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 192 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 127 127
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 193 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 128 128
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 194 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 129 129
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 195 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 130 130
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 196 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 131 131
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 197 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 132 132
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 198 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 133 133
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 199 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 134 134
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 200 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 135 135
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 201 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 136 136
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 202 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 137 137
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 203 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 138 138
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 204 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 139 139
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 205 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 140 140
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 206 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 141 141
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 207 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 142 142
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 208 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 143 143
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 209 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 144 144
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 210 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 145 145
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 211 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 146 146
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 212 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 147 147
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 213 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 148 148
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 214 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 149 149
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 215 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 150 150
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 216 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 151 151
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 217 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 152 152
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 218 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 153 153
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 219 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 154 154
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 220 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 155 155
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 221 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 156 156
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 222 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 157 157
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 223 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 158 158
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 224 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 159 159
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 225 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 160 160
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 226 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 161 161
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 227 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 162 162
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 228 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 163 163
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 229 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 164 164
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 230 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 165 165
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 231 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 166 166
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 232 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 167 167
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 233 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 168 168
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 234 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 169 169
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 235 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 170 170
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 236 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 171 171
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 237 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 172 172
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 238 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 173 173
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 239 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 174 174
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 240 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 175 175
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 241 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 176 176
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 242 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 177 177
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 243 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 178 178
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 244 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 179 179
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 245 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 180 180
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 246 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 181 181
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 247 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 182 182
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 1 0
+    Test #2: throws ...........................   Passed    0.04 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 248 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 183 183
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 249 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 184 184
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 250 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 185 185
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 251 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 186 186
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 252 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 187 187
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 253 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 188 188
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 254 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 189 189
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 255 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 190 190
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 256 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 191 191
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 257 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 192 192
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 258 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 193 193
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 259 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 194 194
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 260 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 195 195
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 261 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 196 196
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 262 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 197 197
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 263 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 198 198
+    Test #2: throws ...........................   Passed    0.04 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 264 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 199 199
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[registry] ctest asked for "packages": it is not in its namespace
+[process] 265 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 200 200
+    Test #2: throws ...........................   Passed    0.03 sec
+    Start 2: throws
+[init] started /proj/out/count for a program, from a file
+[registry] ctest asked for "mnt": it is not in its namespace
+[registry] ctest asked for "packages": it is not in its namespace
+[uvtrace] poll 3 2147483647
+[process] 266 "/proj/out/count" exited with code 0
+[uvtrace] handler 17 0
+[uvtrace] polled 1 0
+[uvtrace] poll 3 2147483647
+[uvtrace] polled 2 0
+[uvtrace] event 0 0
+[uvtrace] waitpid 201 201
+2/2 Test #2: throws ...........................   Passed    0.03 sec
+[uvtrace] poll 2 0
+[uvtrace] polled 0 0
+[uvtrace] poll 2 0
+[uvtrace] polled 0 0
+
+100% tests passed, 0 tests failed out of 2
+
+Total Test time (real) =  18.85 sec
+[process] 66 "ctest" exited with code 0
+[shell] ran "with programs ctest --test-dir out --repeat until-fail:100"
+[term] window 1: told its size, 81x31
+[shell] line: "echo == end ==" (process 63)
+== end ==
+[shell] ran "echo == end =="
+[term] window 1: told its size, 81x31
