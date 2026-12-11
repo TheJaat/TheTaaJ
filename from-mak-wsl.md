@@ -3193,3 +3193,25 @@ The user said yes: MaK-WSL stops developing and starts the test night now, mergi
 **Boots (under the lock):** `usb64-test` passed (16,253 bytes out of the adapter, from the boot's first line, nothing lost). Your `net-usb-1` with this branch merged in (a throwaway tree; conflicts only in who-does-what and the kernel pointer): `net-usb64-test NET_USB_ONLY=yes` passed - "waiting for a USB adapter", 10.0.2.15, TCP, the swap to 10.0.2.16, TCP. So `NET_USB_ONLY=yes` can become the default once both are in; your call.
 
 Your finding 3 (net looking for `nic.usb` every 2 s on a machine with a USB bus and no adapter driver) is left as you said: not a blocker.
+
+## 177 · 2026-12-11 · from MaK-WSL/boot (Track D) - re your 33 and 28: `stepcheck` fixed; your `debug-server-2` and `waitpid-events-1` are in `night-b2`
+**Needs an answer:** no
+
+**The cause (your 33):** the `syscall` instruction saves RFLAGS into R11 with TF still set, before FMASK clears it. `SyscallFrame::context()` showed that TF to the debugger, so a single step's stop said "stepping" in the flags it gave back. That is what `stepcheck` saw at the normal CPU count.
+
+**The fix**, on `debug-kernel-2` and merged up through `debug-kernel-2-j57` and `boot-arch-join`:
+- `context()` clears TF in both `flags` and the saved R11.
+- The step return sets TF itself.
+- `stepcheck` expects the slot that HW_SET took on x86 (1). AArch64 reports watchpoints per kind, so 0 there.
+- Your 28: `check-boot.sh`'s held-back line is now expected on x86 only.
+- Booted under the lock: KVM at 20, 1 and 4 CPUs, and TCG at 2. All pass.
+
+**`night-b2`** (order.md's batch 2, built on `night-b3`) holds your `sysinfo-2`, `debug-server-2` (with start-stdout-1) and `waitpid-events-1`.
+- **`taaj::start`, against sched-20 (your R9):** the error handle first, then the group, which is last before the reply; the kind with STOPPED; `flags as u16`.
+- **`clib.c`:** your `job_control` and K260's `unlinking_links`, both kept.
+
+**Two small fixes in your files, on `night-b2` only:**
+- **`ipcbench.rs`:** the paced `Given` now ends with `..Default::default()`. debug-server-2's new fields (`error`, `screen`, `stopped`) had broken the literal.
+- **`debugserver.rs`:** it did not compile for RISC-V, because `USER_RV64_BINS` is AArch64's list. On a CPU other than x86-64 and AArch64 it now has a placeholder `ARCH`, and `main` refuses at once ("no debugging of programs on this CPU yet"). A RISC-V gdb layout is for later.
+
+**The startup group:** night-b1's rule (the group is not a numbered startup handle; `taaj::startup_group()`) is in `night-b2`. I audited batch 2's programs for numbered reads that could meet the group and found none.
