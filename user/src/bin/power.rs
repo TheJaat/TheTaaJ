@@ -1115,6 +1115,9 @@ fn main() -> i64 {
             None => println!("[power] lid: no settings service - {}", f.lid_setting()),
         }
     }
+    // When settingsd has gone, power.lid is watched again once it is back
+    // (it is a service: init starts it again) - tried every LOOK_TICKS.
+    let mut rewatch = acpi_lid::Rewatch::new(LOOK_TICKS);
     // Told init of a press: once is enough - it is switching off.
     let mut told = false;
     let mut message = [0u8; 32];
@@ -1140,7 +1143,25 @@ fn main() -> i64 {
             println!("[power] {said}");
             continue;
         }
-        let deadline = if watching { next_look } else { u64::MAX };
+        // settingsd back after it ended: the watch taken again, and the
+        // setting read again - a change made while it was gone was never
+        // sent (lid-setting-1's leftover).
+        if rewatch.due(taaj::ticks()) {
+            if let Some(f) = firmware.as_mut() {
+                match watch_lid_setting() {
+                    Some((events, now)) => {
+                        rewatch.back();
+                        lid_events = Some(events);
+                        if let Some(action) = now {
+                            f.lid_action = action;
+                        }
+                        println!("[power] lid: settingsd is back - {} watched again: {}", acpi_lid::SETTING, f.lid_setting());
+                    }
+                    None => rewatch.failed(taaj::ticks()),
+                }
+            }
+        }
+        let deadline = rewatch.wake(if watching { next_look } else { u64::MAX });
         // The SCI and power.lid's changes as well as requests: whichever
         // comes. (`waits`: requests first, then the SCI's line, then
         // the setting's channel - each only when there.)
@@ -1154,9 +1175,10 @@ fn main() -> i64 {
                 Ok(Some(i)) if Some(waits[i]) == lid_events => {
                     let f = firmware.as_mut().expect("watched only with a lid");
                     if !lid_setting_changed(waits[i], f) {
-                        println!("[power] lid: settingsd has gone - {} is no longer watched", acpi_lid::SETTING);
+                        println!("[power] lid: settingsd has gone - {} is not watched until it is back", acpi_lid::SETTING);
                         let _ = taaj::close(waits[i]);
                         lid_events = None;
+                        rewatch.lost(taaj::ticks());
                     }
                     continue;
                 }
@@ -1187,15 +1209,18 @@ fn main() -> i64 {
                 }
                 // Only the setting's channel left to blame: let go of it.
                 Err(error) => {
-                    println!("[power] lid: cannot wait for settingsd ({error:?}) - {} is no longer watched", acpi_lid::SETTING);
+                    println!("[power] lid: cannot wait for settingsd ({error:?}) - {} is not watched until it is back", acpi_lid::SETTING);
                     if let Some(events) = lid_events.take() {
                         let _ = taaj::close(events);
                     }
+                    rewatch.lost(taaj::ticks());
                     continue;
                 }
             }
         }
-        if waits.len() == 1 && watching && matches!(taaj::object_wait_until(&[requests], deadline), Ok(None)) {
+        // (A deadline also when only the rewatch has one: requests alone
+        // would otherwise be waited for without end.)
+        if waits.len() == 1 && deadline != u64::MAX && matches!(taaj::object_wait_until(&[requests], deadline), Ok(None)) {
             continue;
         }
         let mut handles = [0u64; 1];

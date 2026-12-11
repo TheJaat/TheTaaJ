@@ -107,8 +107,76 @@ impl Watch {
     }
 }
 
+/// When power asks settingsd again for `power.lid`'s changes, after
+/// settingsd has gone (it ends, and init starts it again): every
+/// `every` ticks from the loss, until a watch is taken - the setting is
+/// then read again too, since changes made meanwhile were not seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rewatch {
+    every: u64,
+    /// The next try, or None: watching (or never lost).
+    at: Option<u64>,
+}
+
+impl Rewatch {
+    pub const fn new(every: u64) -> Rewatch {
+        Rewatch { every, at: None }
+    }
+
+    /// The watch's channel went at `now`: the first try a period on,
+    /// when settingsd has had time to start again.
+    pub fn lost(&mut self, now: u64) {
+        self.at = Some(now.saturating_add(self.every));
+    }
+
+    /// Whether a try is due at `now`.
+    pub fn due(&self, now: u64) -> bool {
+        self.at.is_some_and(|at| now >= at)
+    }
+
+    /// A try failed at `now`: the next a period on.
+    pub fn failed(&mut self, now: u64) {
+        self.lost(now);
+    }
+
+    /// Watching again.
+    pub fn back(&mut self) {
+        self.at = None;
+    }
+
+    /// The loop's wait ends by `deadline`, or by the next try if sooner.
+    pub fn wake(&self, deadline: u64) -> u64 {
+        self.at.map_or(deadline, |at| at.min(deadline))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lost_watch_is_tried_again_each_period_until_it_is_back() {
+        use super::Rewatch;
+        let mut again = Rewatch::new(200);
+        // Never lost: nothing due, the loop's own deadline kept.
+        assert!(!again.due(0) && !again.due(u64::MAX));
+        assert_eq!(again.wake(u64::MAX), u64::MAX);
+        // settingsd ends at 1000: first try at 1200, not before.
+        again.lost(1000);
+        assert!(!again.due(1199));
+        assert!(again.due(1200));
+        assert_eq!(again.wake(u64::MAX), 1200, "the loop wakes for it");
+        assert_eq!(again.wake(1100), 1100, "or sooner, for its own");
+        // Not back yet at 1200: the next at 1400.
+        again.failed(1200);
+        assert!(!again.due(1399) && again.due(1400));
+        // Back: nothing more due.
+        again.back();
+        assert!(!again.due(u64::MAX));
+        assert_eq!(again.wake(5), 5);
+        // A loss at the end of time does not wrap.
+        again.lost(u64::MAX - 1);
+        assert!(again.due(u64::MAX));
+    }
+
     extern crate std;
     use super::*;
 
