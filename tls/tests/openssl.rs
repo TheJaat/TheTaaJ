@@ -184,6 +184,36 @@ fn our_client_to_rsa_and_ecdsa_servers() {
     each::<crypto::Audited>();
 }
 
+/// Our client to s_server with `-groups` (tls-4): with only P-256, which
+/// our first share is not, s_server sends a HelloRetryRequest and our
+/// client answers with a P-256 share; the handshake's Finished messages
+/// check the transcript, message_hash and all. With X25519 too, no retry.
+#[test]
+fn our_client_by_group() {
+    if !have_openssl() {
+        return;
+    }
+    fn each<S: Suite>() {
+        for groups in ["P-256", "X25519", "P-256:X25519", "X25519:P-256"] {
+            let (_server, port) = s_server("TLS_AES_128_GCM_SHA256", &["-groups", groups]);
+            let anchors = Anchors::new(vec![std::fs::read(certs("root.der")).unwrap()]).unwrap();
+            let config = ClientConfig { name: "taaj.test".into(), trust: Trust::Anchors(anchors), now: now(), random: random::<CLIENT_RANDOM>(9) };
+            let mut client = Connection::<S>::client(config).unwrap();
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            pump(&mut client, &mut stream, Connection::is_connected).unwrap_or_else(|error| panic!("-groups {groups}: {error:?}"));
+            client.write(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+            pump(&mut client, &mut stream, |c| c.peer_closed()).unwrap();
+            let mut page = vec![0u8; client.readable()];
+            client.read(&mut page);
+            let page = String::from_utf8_lossy(&page);
+            assert!(page.starts_with("HTTP/1.0 200 ok") && page.contains("TLSv1.3"), "-groups {groups}: {page}");
+        }
+    }
+    each::<Ours>();
+    #[cfg(feature = "audited")]
+    each::<crypto::Audited>();
+}
+
 #[test]
 fn our_client_to_openssls_server() {
     if !have_openssl() {
@@ -199,12 +229,14 @@ fn our_client_to_openssls_server() {
 /// Our server, echoing a line back, and `openssl s_client` checking it:
 /// the chain to root.pem, the name, and the echo.
 fn s_client_to_our_server(suite: &str) {
-    s_client_to_a_server(suite, false);
+    s_client_to_a_server(suite, false, None);
 }
 
 /// As above; with `ecdsa`, our server's key is ECDSA P-256 (tls-3), read
 /// from its PKCS #8 file, and s_client trusts only the ECDSA root.
-fn s_client_to_a_server(suite: &str, ecdsa: bool) {
+/// `groups`, if any, is s_client's -groups: its key share is the first's
+/// (tls-4: our server takes X25519's or P-256's).
+fn s_client_to_a_server(suite: &str, ecdsa: bool, groups: Option<&str>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let serving = std::thread::spawn(move || {
@@ -229,6 +261,7 @@ fn s_client_to_a_server(suite: &str, ecdsa: bool) {
     let mut client = Command::new("openssl")
         .args(["s_client", "-tls1_3", "-connect", &format!("127.0.0.1:{port}"), "-ciphersuites", suite])
         .args(["-CAfile", &certs(if ecdsa { "ec-root.pem" } else { "root.pem" }), "-servername", "taaj.test", "-verify_hostname", "taaj.test", "-verify_return_error", "-ign_eof"])
+        .args(groups.map(|groups| vec!["-groups", groups]).unwrap_or_default())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -241,6 +274,10 @@ fn s_client_to_a_server(suite: &str, ecdsa: bool) {
     assert!(said.contains("Verify return code: 0 (ok)"), "{said}");
     assert!(said.contains(&format!("Cipher is {suite}")) || said.contains(&format!("Ciphersuite: {suite}")), "{said}");
     assert!(said.contains("echo: hello"), "{said}");
+    if let Some(groups) = groups {
+        let p256 = said.contains("prime256v1") || said.contains("secp256r1") || said.contains("P-256");
+        assert_eq!(p256, groups.starts_with("P-256"), "the group, for -groups {groups}: {said}");
+    }
     if ecdsa {
         // OpenSSL names what our CertificateVerify was signed with.
         assert!(said.contains("Peer signature type: ecdsa_secp256r1_sha256") || said.contains("Peer signature type: ECDSA"), "{said}");
@@ -252,8 +289,21 @@ fn openssls_client_to_our_ecdsa_server() {
     if !have_openssl() {
         return;
     }
-    s_client_to_a_server("TLS_AES_128_GCM_SHA256", true);
-    s_client_to_a_server("TLS_CHACHA20_POLY1305_SHA256", true);
+    s_client_to_a_server("TLS_AES_128_GCM_SHA256", true, None);
+    s_client_to_a_server("TLS_CHACHA20_POLY1305_SHA256", true, None);
+}
+
+/// s_client with only P-256, with P-256 first, and with only X25519
+/// (tls-4): our server takes the share it is sent. OpenSSL names the
+/// group it used.
+#[test]
+fn openssls_client_to_our_server_by_group() {
+    if !have_openssl() {
+        return;
+    }
+    for groups in ["P-256", "P-256:X25519", "X25519"] {
+        s_client_to_a_server("TLS_AES_128_GCM_SHA256", false, Some(groups));
+    }
 }
 
 #[test]
