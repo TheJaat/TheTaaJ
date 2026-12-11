@@ -170,6 +170,26 @@ pub trait System {
         let _ = (commands, text);
         2
     }
+    /// `$!`: the process number of the last command started with `&`
+    /// (J84), None before one is. The keyboard's shell has its own jobs
+    /// and leaves it empty.
+    fn last_background(&self) -> Option<i32> {
+        None
+    }
+    /// The `wait` builtin (J84): with no operands, every job started
+    /// with `&` waited for, 0; with operands (a process number or `%N`,
+    /// a job's), each waited for, the last's status - 127 for one that
+    /// is not a job of this shell. Err if this system has no jobs.
+    fn wait_jobs(&mut self, which: &[String]) -> Result<i32, String> {
+        let _ = which;
+        Err(String::from("wait: no jobs in this shell"))
+    }
+    /// The `jobs` builtin (J84): one line for each job started with `&`
+    /// and not yet waited for - `[N] Running TEXT`, or `[N] Done TEXT`
+    /// (`Done(STATUS)` when it failed), after which it is forgotten.
+    fn list_jobs(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// A script's text, for `.` and `source`.
     fn read_file(&mut self, path: &str) -> Result<String, String> {
         let _ = path;
@@ -2342,8 +2362,11 @@ const SPECIAL: [&str; 18] = [
 /// another copy of the shell in a pipeline. (`alias`, `getopts`, `umask`
 /// and `hash` change this shell too - in a pipeline, as POSIX allows,
 /// only the copy's.)
-const REGULAR: [&str; 16] = [
+// `wait` and `jobs` (J84): regular builtins, so that the keyboard's
+// shell's own commands of those names come first (`System::owns`).
+const REGULAR: [&str; 18] = [
     ":", "true", "false", "echo", "printf", "pwd", "test", "[", "alias", "unalias", "getopts", "command", "type", "umask", "ulimit", "hash",
+    "wait", "jobs",
 ];
 /// The reserved words, as `type` and `command -v` name them.
 const KEYWORDS: [&str; 16] = ["if", "then", "else", "elif", "fi", "while", "until", "for", "do", "done", "case", "esac", "in", "{", "}", "!"];
@@ -3475,7 +3498,7 @@ impl<S: System> Shell<S> {
             "?" => Some(self.status.to_string()),
             "#" => Some(self.arguments.len().to_string()),
             "$" => Some(self.system.pid().to_string()),
-            "!" => Some(String::new()),
+            "!" => Some(self.system.last_background().map(|pid| pid.to_string()).unwrap_or_default()),
             "-" => Some([(self.errexit, 'e'), (self.nounset, 'u'), (self.xtrace, 'x')].iter().filter(|(on, _)| *on).map(|(_, c)| *c).collect()),
             "0" => Some(self.zero.clone()),
             "@" | "*" => Some(self.arguments.join(" ")),
@@ -3810,6 +3833,20 @@ impl<S: System> Shell<S> {
                     2
                 }
             },
+            // Jobs started with `&` (J84): the system keeps them.
+            "wait" => match self.system.wait_jobs(arguments) {
+                Ok(status) => status,
+                Err(why) => {
+                    self.complain(&why);
+                    2
+                }
+            },
+            "jobs" => {
+                for line in self.system.list_jobs() {
+                    self.system.write(1, &format!("{line}\n"));
+                }
+                0
+            }
             "pwd" => {
                 let cwd = self.system.cwd();
                 self.system.write(1, &format!("{cwd}\n"));
@@ -5058,6 +5095,23 @@ mod tests {
             0
         }
 
+        /// Process 77, once anything was started.
+        fn last_background(&self) -> Option<i32> {
+            (!self.started.is_empty()).then_some(77)
+        }
+
+        fn wait_jobs(&mut self, which: &[String]) -> Result<i32, String> {
+            if !self.backgrounds {
+                return Err(String::from("wait: no jobs in this shell"));
+            }
+            self.asked.push(format!("wait {}", which.join(" ")).trim_end().to_string());
+            Ok(if which.is_empty() { 0 } else { 5 })
+        }
+
+        fn list_jobs(&mut self) -> Vec<String> {
+            self.started.iter().enumerate().map(|(n, (_, text))| format!("[{}] Done {text}", n + 1)).collect()
+        }
+
         fn read_file(&mut self, path: &str) -> Result<String, String> {
             self.contents.get(path).cloned().ok_or_else(|| String::from("no such file"))
         }
@@ -5950,6 +6004,28 @@ mod tests {
         let mut sh = shell();
         assert_eq!(sh.run("a; b &"), 2);
         assert!(sh.system.ran.is_empty());
+    }
+
+    #[test]
+    fn wait_jobs_and_the_last_jobs_number_are_the_systems() {
+        // J84: `$!`, `wait` and `jobs` in a script, as at the keyboard.
+        let mut sh = shell();
+        sh.system.backgrounds = true;
+        sh.run("echo x$!x; a & echo $!; wait $!; echo $?; wait; echo $?; jobs");
+        assert_eq!(sh.system.out, "xx\n77\n5\n0\n[1] Done a\n");
+        assert_eq!(sh.system.asked, ["wait 77", "wait"]);
+        assert!(is_builtin("wait") && is_builtin("jobs"));
+        // The keyboard's own `wait` and `jobs` come first.
+        let mut sh = shell();
+        sh.system.backgrounds = true;
+        sh.system.own.push(String::from("wait"));
+        sh.run("wait");
+        assert!(sh.system.asked.iter().any(|asked| asked == "wait"), "{:?}", sh.system.asked);
+        assert_eq!(sh.status(), 3, "the own command's status, not the builtin's");
+        // A system with no jobs says so.
+        let mut sh = shell();
+        assert_eq!(sh.run("wait"), 2);
+        assert!(sh.system.err.contains("wait: no jobs in this shell"), "{}", sh.system.err);
     }
 
     #[test]
