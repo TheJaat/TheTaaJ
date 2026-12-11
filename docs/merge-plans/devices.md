@@ -93,7 +93,8 @@ Each line is one merge in the night runner's order. A branch whose base is in th
 | 43 | `security-1` (8c04bd404) | main | a journal only | none |
 | 44 | `k79-a64-spread-1` (9618305e9) | main | K79: AArch64's interrupts spread | rows |
 | 45 | `k79-a64-its-1` (97247f859) | `k79-a64-spread-1` | K79: the GIC's ITS, a collection per CPU | rows |
-| 46 | `k79-nic-msix-1` (a75a69ae8) | main | K79: the cards' rings on MSI-X entries | TheTaaJ: `user/src/bin/e1000.rs` (L). Its `nic.rs` and `nic_service.rs` changes accepted by TheJat-WSL (mailbox 30) |
+| 46 | `k79-nic-msix-1` (d958bcbbe) | main | K79: the cards' rings on MSI-X entries | TheTaaJ: `user/src/bin/e1000.rs` (L). Its `nic.rs` and `nic_service.rs` changes accepted by TheJat-WSL (mailbox 30) |
+| 46a | `nic-pin-1` (689ab33bc) | `k14-power-route-12` and `k79-nic-msix-1` (merged in it, as L) | K14 step 7: the modern virtio nic on its pin (TheJat-WSL's request, mailbox 30) | rows |
 | 47 | `k82-hunt-1` (800980b04) | `k82-kill-2`, `k22-a64-tx-1` | K22: AArch64's PL011 by interrupt; K82: kill tests | kernel: `arch/mod.rs` (M) |
 
 **Why `vsound-2` and `k82-hunt-1`, and not their stacks one by one.** In the first trial each lower branch stopped on the same conflict. The sound chain stopped in `audio-test.sh` against `devpower-1`, and `k22-a64-tx-1` stopped in `arch/mod.rs` against the K14 stack. The top brings the lower branches in. Resolving the conflict once there is the same work, and the lower branches add nothing more.
@@ -222,6 +223,7 @@ From the journals, shortened; each journal has the exact lines to look for. Seve
 | `ahci-ncq-log-1`, `ahci-4kn-1` | none in QEMU (it gives neither a queued-command refusal nor a 4Kn disk): host tests; `ahci64-test` unchanged |
 | `k14-prt-1`, `k14-prt-2` | `thermal64-test`, `power64-test` (`_PRT` read); `boot64-test`, `ahci64-test`, `nvme64-test`, `usb64-test`, `kernel64-test`, `aarch64-test` unchanged |
 | `k14-prt-3`, `blk-pin-1`, `gpu-pin-2` | `prt64-test`: two boots, q35 and OVMF with a pcie-pci-bridge. The first has an e1000 and a legacy disk (INTB#, INTC#). The second has a modern-only disk (INTD#) and a virtio GPU started polled, routed later, then on its pin (INTA#) |
+| `nic-pin-1` | `prt64-test`'s second boot also has a modern-only virtio-net in slot 5 (INTB#): routed, nic on its pin, DHCP over it |
 | `gpu-pin-1` | `screen64-test` (the GPU boot, on MSI-X, unchanged) |
 | `idle-stats-1` | `top64-test` (the idle states' counters) |
 | `sysinfo-power` | `sysinfo64-test`, `aarch64-sysinfo-test` |
@@ -237,7 +239,7 @@ From the journals, shortened; each journal has the exact lines to look for. Seve
 ## Not in this plan
 
 - **`usb-suspend-1`, `hub-suspend-1`:** they come in with Track E's line 13 (`drivers.md`).
-- **The modern virtio nic on its pin** (TheJat-WSL asked for it, mailbox 30): `nic-pin-1`, in progress. It comes after `gpu-pin-1`; this plan gains its line when it is pushed.
+- **The modern virtio nic on its pin** (TheJat-WSL asked for it, mailbox 30): `nic-pin-1`, line 46a. It already holds both lines it needs, 35c and 46, merged as L says, so it merges after 46 with rows only.
 - **`lid-setting-2`:** superseded.
 
 ## How it was tried
