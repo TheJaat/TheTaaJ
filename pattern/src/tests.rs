@@ -204,19 +204,26 @@ fn replace_all_is_one_pass_over_a_long_line() {
         long.push(' ');
     }
     let regex = regex("(k\\d)=(v)");
-    let started = Instant::now();
     let (out, count) = regex.replace_all(&long, |_| true, &chars("\\2:\\1"));
-    let took = started.elapsed();
     assert_eq!(count, 100_000);
     assert!(out.iter().collect::<String>().starts_with("v:k0 v:k1 "));
+    // Linear: ten times the text, at most about twelve times the time
+    // (each size's best of three runs).
+    let best = |text: &[char], expected: usize| {
+        (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                let (_, count) = regex.replace_all(text, |_| true, &chars("\\2:\\1"));
+                assert_eq!(count, expected);
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let took = best(&long, 100_000);
+    let small_took = best(&long[..100_000], 20_000);
     assert!(took < Duration::from_secs(5), "{took:?}");
-    // Linear: ten times the matches, about ten times the time.
-    let small: Vec<char> = long[..100_000].to_vec();
-    let started = Instant::now();
-    let (_, small_count) = regex.replace_all(&small, |_| true, &chars("\\2:\\1"));
-    let small_took = started.elapsed();
-    assert_eq!(small_count, 20_000);
-    assert!(took < small_took * 30, "100k: {small_took:?}, 1M: {took:?}");
+    assert!(took.as_secs_f64() <= small_took.as_secs_f64() * 12.0, "100k: {small_took:?}, 1M: {took:?}");
     // The same as one match at a time.
     assert_eq!(all("x*", "axxbx"), ["", "xx", "", "x", ""]);
     let (out, count) = regex_any("x*").replace_all(&chars("axxbx"), |_| true, &chars("-"));
@@ -225,4 +232,31 @@ fn replace_all_is_one_pass_over_a_long_line() {
 
 fn regex_any(pattern: &str) -> Regex {
     Regex::new(&chars(pattern), true).unwrap()
+}
+
+/// Leftmost-first, as Perl: the moment a thread matches, every thread
+/// of lower priority is dropped - they can never win. So `a|a.*b`
+/// never scans past its match: its `.*b` thread is the lower one.
+/// (The coordinator's review of edit-8.) One pass over a 1 MB line of
+/// a's, a million matches, the time growing with the text: 10 times
+/// the text in at most about 12 times the time (each size's best of
+/// three runs, against a loaded machine's noise).
+#[test]
+fn a_losing_lower_priority_thread_is_dropped_at_the_match() {
+    let regex = regex("a|a.*b");
+    let best = |length: usize| {
+        let text = chars(&"a".repeat(length));
+        (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                let (_, count) = regex.replace_all(&text, |_| true, &chars("x"));
+                assert_eq!(count, length);
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (small, large) = (best(100_000), best(1_000_000));
+    assert!(large < Duration::from_secs(10), "{large:?}");
+    assert!(large.as_secs_f64() <= small.as_secs_f64() * 12.0, "100k: {small:?}, 1M: {large:?}");
 }
