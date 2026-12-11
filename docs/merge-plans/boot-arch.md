@@ -159,7 +159,51 @@ Lines 6 and 7 have never been booted, and nor have `rv-iommu-1` onward or `arch-
 
 - **Track F's desktop branches carried by `hardfloat-1`:** Track F's plan orders them. Line 5 needs only that they are on `main`, or come with it.
 - **`k79-a64-its-1`, `sched-24`, `sched-25`:** Track A's plan (`sched.md`) and Track C's. W is what this lane needs once they are in.
-- **The resolutions marked "not textual"** (S's three, T's, W's): written at the merge, as listed. A small branch beforehand would make the night's merge mechanical, as `debug-kernel-2-j57` did for N. Proposal, if wanted: `boot-arch-join`, lines 1 to 7 merged with P to T, built and host-tested by Track D.
+- **The resolutions marked "not textual"** (S's three, T's): on `boot-arch-join` (2026-12-11, approved by the coordinator). That branch is lines 1 to 7 merged with P to T and the fixes written in, built for all four CPUs and host-tested. The night can merge it in place of lines 1 to 7, as one line: the merge then is mechanical. W's hooks are below, as a ready patch: they cannot be on that branch (next paragraph).
+
+### W's hooks for RISC-V and LoongArch, ready to apply with `sched-25`
+
+They do not compile without `sched-25`: `wait_until_off` returns `kernel64::psci::Power`, which `sched-25` adds (`main`'s `psci` has only `Refusal`). Unused, the others would be dead code. So they are written here, not on `boot-arch-join`. At the merge of `sched-25` on top of `boot-arch-join`:
+
+1. Append to both `kernel64/src/arch/riscv64/mod.rs` and `kernel64/src/arch/loongarch64/mod.rs`:
+
+```rust
+/// Hotplug (K256, sched-24/25): none on this CPU yet - an offline CPU
+/// is not switched off by firmware here (the SBI's HSM stop, or
+/// LoongArch's, is the port's later step). As on the PC: nothing to
+/// move, and none of the power calls is made.
+pub fn cpu_leaving(_cpu: usize) {}
+
+pub fn cpu_back(_cpu: usize) {}
+
+pub fn can_power_off() -> bool {
+    false
+}
+
+pub fn cpu_quiet() {}
+
+pub fn cpu_unquiet() {}
+
+pub fn power_off() -> kernel64::psci::Refusal {
+    kernel64::psci::Refusal::NotSupported
+}
+
+pub fn wait_until_off(_cpu: usize) -> Result<kernel64::psci::Power, kernel64::psci::Refusal> {
+    Err(kernel64::psci::Refusal::NotSupported)
+}
+
+pub fn power_on(_cpu: usize) -> Result<(), kernel64::psci::Refusal> {
+    Err(kernel64::psci::Refusal::NotSupported)
+}
+```
+
+2. In `kernel64/src/arch/mod.rs`, add this line first in the RISC-V `pub use self::riscv64::{` and the LoongArch `pub use self::loongarch64::{` lists:
+
+```rust
+    can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off,
+```
+
+With these and W's textual resolutions, all four kernels checked clean in the trial (467 host tests).
 
 ## How it was tried
 
