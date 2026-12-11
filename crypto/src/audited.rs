@@ -7,6 +7,7 @@
 //! |---|---|
 //! | SHA-256, HMAC-SHA-256, HKDF-SHA-256, AES-GCM | BearSSL (`aes_ct64`, `ghash_ctmul64`) |
 //! | SHA-512, HMAC-SHA-512, HKDF-SHA-512, BLAKE2b, ChaCha20-Poly1305, X25519, Ed25519, Argon2id | Monocypher |
+//! | P-256 (multiplying a point by a scalar) | BearSSL (`ec_p256_m31`) |
 //! | BLAKE2s | neither: `Error::Unsupported` |
 //!
 //! The lengths each refuses are checked here, before C is called, so
@@ -33,6 +34,7 @@ extern "C" {
     fn __taaj_audited_aes_gcm_open(key: *const u8, key_length: usize, nonce: *const u8, nonce_length: usize, aad: *const u8, aad_length: usize, data: *mut u8, length: usize, tag: *const u8) -> i32;
     fn __taaj_audited_x25519_raw(out: *mut u8, scalar: *const u8, point: *const u8);
     fn __taaj_audited_x25519_public(out: *mut u8, secret: *const u8);
+    fn __taaj_audited_p256_mul(point: *mut u8, scalar: *const u8) -> i32;
     fn __taaj_audited_ed25519_public(out: *mut u8, seed: *const u8);
     fn __taaj_audited_ed25519_sign(signature: *mut u8, seed: *const u8, message: *const u8, length: usize);
     fn __taaj_audited_ed25519_verify(signature: *const u8, public: *const u8, message: *const u8, length: usize) -> i32;
@@ -167,6 +169,24 @@ impl Suite for Audited {
         // SAFETY: see above.
         unsafe { __taaj_audited_x25519_public(out.as_mut_ptr(), secret.as_ptr()) };
         out
+    }
+    fn p256_mul(point: &[u8; 64], scalar: &[u8; 32]) -> Result<[u8; 64], Error> {
+        // BearSSL takes any 32 bytes as the scalar; ours refuses the
+        // order and above, so this does too, before C is called.
+        crate::p256::Scalar::from_bytes(scalar).ok_or(Error::BadKey)?;
+        let mut encoded = [0u8; 65];
+        encoded[0] = 4;
+        encoded[1..].copy_from_slice(point);
+        // SAFETY: see above.
+        let good = unsafe { __taaj_audited_p256_mul(encoded.as_mut_ptr(), scalar.as_ptr()) };
+        // BearSSL gives the identity (a zero scalar) as all zeros, with
+        // success; (0, 0) is not on the curve, so it can be nothing else.
+        if good != 1 || encoded[1..].iter().all(|&b| b == 0) {
+            return Err(Error::BadKey);
+        }
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&encoded[1..]);
+        Ok(out)
     }
     fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
         let mut out = [0u8; 32];

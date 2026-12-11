@@ -28,6 +28,8 @@ const BEARSSL: &[&str] = &[
     "src/codec/enc64be.c",
     "src/codec/dec32le.c",
     "src/codec/enc32le.c",
+    "src/codec/ccopy.c",
+    "src/ec/ec_p256_m31.c",
 ];
 
 fn run(command: &mut Command) {

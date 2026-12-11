@@ -49,6 +49,13 @@ FUNCTIONS = {
     "Poly1305::finish": "Poly13056finish",
     "chacha20::block_into": "10block_into",
     "argon2::compress": "6argon28compress",
+    "p256 EcPoint::multiply": "EcPoint8multiply",
+    "p256 EcPoint::add": "EcPoint3add",
+    "p256 EcPoint::from_x": "EcPoint6from_x",
+    "p256 Fp::pow": "Fp3pow",
+    "p256 Fp::from_bytes_masked": "17from_bytes_masked",
+    "p256 Scalar::add": "Scalar3add",
+    "p256 map_to_curve": "12map_to_curve",
 }
 
 CONDITIONAL = {

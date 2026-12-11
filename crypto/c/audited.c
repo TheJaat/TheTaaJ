@@ -155,6 +155,14 @@ void __taaj_audited_x25519_raw(uint8_t out[32], const uint8_t scalar[32], const 
     crypto_x25519(out, scalar, point);
 }
 
+/* P-256 (BearSSL's ec_p256_m31): the point 04 || x || y times the
+   big-endian scalar, in place. 1 on success, 0 if the point is not on the
+   curve; the identity comes back as all zeros (audited.rs refuses it). */
+int __taaj_audited_p256_mul(uint8_t point[65], const uint8_t scalar[32])
+{
+    return (int)br_ec_p256_m31.mul(point, 65, scalar, 32, BR_EC_secp256r1);
+}
+
 void __taaj_audited_x25519_public(uint8_t public_key[32], const uint8_t secret[32])
 {
     crypto_x25519_public_key(public_key, secret);
