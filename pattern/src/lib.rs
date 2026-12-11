@@ -19,9 +19,17 @@
 //!
 //! - `.` any character; `[abc]`, `[a-z]`, `[^...]`, `[[:alpha:]]` (and
 //!   alnum, digit, lower, upper, space, punct, xdigit, blank, cntrl,
-//!   print, graph, word); `\d \w \s` and `\D \W \S`, also inside `[...]`;
+//!   print, graph, word: ASCII, as POSIX's C locale, Rust's regex crate
+//!   and RE2 have them); `\d \w \s` and `\D \W \S`, also inside `[...]`,
+//!   Unicode's (edit-9, UTS #18: digits, word characters and White_Space
+//!   of every script);
+//! - `\p{..}` and `\P{..}` (or `\pL`), also inside `[...]` (edit-9): a
+//!   general category (`Lu`), a group of them (`L`, `Letter`, `LC`), a
+//!   script (`Greek`, `Devanagari`, `Han`; any case, `_` optional), or
+//!   `Alphabetic`, `White_Space`, `Any` - from the script crate's tables
+//!   (`script::properties`, Unicode 16.0), looked up, never expanded;
 //! - `^` and `$` (the line's start and end), `\b` and `\B` (a word's
-//!   edge, or not);
+//!   edge, or not: a word of `\w`'s characters);
 //! - `(...)` a group, captured (`\1`..`\9` in the replacement); `(?:...)`
 //!   not captured; `a|b`;
 //! - `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, each greedy, or lazy with a
@@ -101,7 +109,71 @@ impl Error {
 #[derive(Debug, Clone)]
 struct Class {
     ranges: Vec<(char, char)>,
+    /// Unicode properties (`\p{..}`, `\w`, ...), each with whether it is
+    /// negated (`\P{..}`, `\W`): looked up in the script crate's tables,
+    /// never expanded into ranges - a class stays small whatever it names.
+    properties: Vec<(Property, bool)>,
     negated: bool,
+}
+
+impl Class {
+    fn has(&self, c: char) -> bool {
+        self.ranges.iter().any(|&(low, high)| low <= c && c <= high) || self.properties.iter().any(|&(property, negated)| property.has(c) != negated)
+    }
+}
+
+/// A Unicode property a class may name (edit-9): from the script crate
+/// (`script::properties`, generated from Unicode 16.0's own files - the
+/// same tables the text's drawing uses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Property {
+    /// General categories, a bit per index (`\p{L}`, `\p{Lu}`).
+    Categories(u32),
+    /// A script (`\p{Greek}`, `\p{Devanagari}`).
+    Script(u8),
+    /// `\s`: White_Space.
+    WhiteSpace,
+    /// `\p{Alphabetic}`.
+    Alphabetic,
+    /// `\w`: UTS #18's word characters.
+    Word,
+    /// `\d`: decimal digits of any script (Nd).
+    Digit,
+    /// `\p{Any}`.
+    Any,
+}
+
+impl Property {
+    fn has(self, c: char) -> bool {
+        use script::properties as p;
+        match self {
+            Property::Categories(mask) => mask & (1 << p::category(c)) != 0,
+            Property::Script(script) => p::script(c) == script,
+            Property::WhiteSpace => p::is_white_space(c),
+            Property::Alphabetic => p::is_alphabetic(c),
+            Property::Word => p::is_word(c),
+            Property::Digit => c.is_ascii_digit() || (!c.is_ascii() && p::is_digit(c)),
+            Property::Any => true,
+        }
+    }
+
+    /// What `\p{name}` names: a general category or a group of them
+    /// (`L`, `Lu`, `Letter`), a script (`Greek`), or `Alphabetic`,
+    /// `White_Space`, `Any`.
+    fn named(name: &str) -> Option<Property> {
+        use script::properties as p;
+        if let Some(mask) = p::categories_named(name) {
+            return Some(Property::Categories(mask));
+        }
+        let loose: alloc::string::String = name.chars().filter(|c| !matches!(c, '_' | '-' | ' ')).map(|c| c.to_ascii_lowercase()).collect();
+        match loose.as_str() {
+            "alphabetic" | "alpha" => return Some(Property::Alphabetic),
+            "whitespace" | "space" => return Some(Property::WhiteSpace),
+            "any" => return Some(Property::Any),
+            _ => {}
+        }
+        p::script_named(name).map(Property::Script)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -128,9 +200,13 @@ struct Parser<'a> {
     depth: usize,
 }
 
+// POSIX's bracket classes (`[[:alpha:]]`) stay ASCII, as in Rust's
+// regex crate and RE2; `\w \d \s` and `\p{..}` are Unicode (edit-9).
 const WORD: &[(char, char)] = &[('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')];
 const DIGIT: &[(char, char)] = &[('0', '9')];
 const SPACE: &[(char, char)] = &[('\t', '\r'), (' ', ' ')];
+/// The longest name in `\p{..}` (the longest script's is 22).
+const PROPERTY_NAME_MAX: usize = 40;
 
 impl Parser<'_> {
     fn peek(&self) -> Option<char> {
@@ -280,20 +356,43 @@ impl Parser<'_> {
             '1'..='9' => return Err(Error::BackReference(self.at - 2)),
             _ => match self.escaped(c)? {
                 Escaped::Char(c) => Node::Char(c),
-                Escaped::Set(ranges, negated) => Node::Class(Box::new(Class { ranges: ranges.to_vec(), negated })),
+                Escaped::Property(property, negated) => Node::Class(Box::new(Class { ranges: Vec::new(), properties: vec![(property, negated)], negated: false })),
             },
         })
     }
 
     /// What `\c` means, inside a class or out.
-    fn escaped(&self, c: char) -> Result<Escaped, Error> {
+    /// `\p` and `\P` read their name after it: `\pL` or `\p{Greek}`.
+    fn escaped(&mut self, c: char) -> Result<Escaped, Error> {
         Ok(match c {
-            'd' => Escaped::Set(DIGIT, false),
-            'D' => Escaped::Set(DIGIT, true),
-            'w' => Escaped::Set(WORD, false),
-            'W' => Escaped::Set(WORD, true),
-            's' => Escaped::Set(SPACE, false),
-            'S' => Escaped::Set(SPACE, true),
+            'd' => Escaped::Property(Property::Digit, false),
+            'D' => Escaped::Property(Property::Digit, true),
+            'w' => Escaped::Property(Property::Word, false),
+            'W' => Escaped::Property(Property::Word, true),
+            's' => Escaped::Property(Property::WhiteSpace, false),
+            'S' => Escaped::Property(Property::WhiteSpace, true),
+            'p' | 'P' => {
+                let start = self.at - 2;
+                let name: alloc::string::String = match self.peek() {
+                    Some('{') => {
+                        let Some(length) = self.pattern[self.at + 1..].iter().take(PROPERTY_NAME_MAX + 1).position(|&c| c == '}') else {
+                            return Err(Error::Syntax("a '\\p{' with no '}' (or a name too long)", start));
+                        };
+                        let name = self.pattern[self.at + 1..self.at + 1 + length].iter().collect();
+                        self.at += length + 2;
+                        name
+                    }
+                    Some(letter) if letter.is_ascii_alphabetic() => {
+                        self.at += 1;
+                        letter.into()
+                    }
+                    _ => return Err(Error::Syntax("'\\p' needs a name: \\pL or \\p{Greek}", start)),
+                };
+                let Some(property) = Property::named(&name) else {
+                    return Err(Error::Syntax("an unknown Unicode property (a category like L or Lu, a script like Greek)", start));
+                };
+                Escaped::Property(property, c == 'P')
+            }
             't' => Escaped::Char('\t'),
             'n' => Escaped::Char('\n'),
             c if !c.is_alphanumeric() => Escaped::Char(c),
@@ -304,7 +403,7 @@ impl Parser<'_> {
     /// After a '['.
     fn class(&mut self) -> Result<Class, Error> {
         let start = self.at - 1;
-        let mut class = Class { ranges: Vec::new(), negated: false };
+        let mut class = Class { ranges: Vec::new(), properties: Vec::new(), negated: false };
         if self.peek() == Some('^') {
             class.negated = true;
             self.at += 1;
@@ -336,12 +435,8 @@ impl Parser<'_> {
                     self.at += 1;
                     match self.escaped(e)? {
                         Escaped::Char(c) => c,
-                        Escaped::Set(ranges, false) => {
-                            class.ranges.extend_from_slice(ranges);
-                            continue;
-                        }
-                        Escaped::Set(ranges, true) => {
-                            class.ranges.extend(complement(ranges));
+                        Escaped::Property(property, negated) => {
+                            class.properties.push((property, negated));
                             continue;
                         }
                     }
@@ -354,11 +449,10 @@ impl Parser<'_> {
                 let high = match self.peek() {
                     Some('\\') => {
                         self.at += 1;
-                        match self.peek().map(|e| self.escaped(e)) {
-                            Some(Ok(Escaped::Char(c))) => {
-                                self.at += 1;
-                                c
-                            }
+                        let Some(e) = self.peek() else { return self.syntax("a range must end in one character") };
+                        self.at += 1;
+                        match self.escaped(e) {
+                            Ok(Escaped::Char(c)) => c,
                             _ => return self.syntax("a range must end in one character"),
                         }
                     }
@@ -382,7 +476,7 @@ impl Parser<'_> {
 
 enum Escaped {
     Char(char),
-    Set(&'static [(char, char)], bool),
+    Property(Property, bool),
 }
 
 fn named_class(name: &[char]) -> Option<&'static [(char, char)]> {
@@ -413,34 +507,6 @@ fn named_class(name: &[char]) -> Option<&'static [(char, char)]> {
         "word" => WORD,
         _ => return None,
     })
-}
-
-/// Every character not in `ranges` (sorted, not overlapping).
-fn complement(ranges: &[(char, char)]) -> Vec<(char, char)> {
-    let mut out = Vec::new();
-    let mut next = 0u32;
-    for &(low, high) in ranges {
-        if (low as u32) > next {
-            if let (Some(a), Some(b)) = (char_at_or_after(next), char_before(low as u32)) {
-                if a <= b {
-                    out.push((a, b));
-                }
-            }
-        }
-        next = high as u32 + 1;
-    }
-    if let Some(a) = char_at_or_after(next) {
-        out.push((a, char::MAX));
-    }
-    out
-}
-
-fn char_at_or_after(n: u32) -> Option<char> {
-    (n..=char::MAX as u32).find_map(char::from_u32)
-}
-
-fn char_before(n: u32) -> Option<char> {
-    (0..n).rev().find_map(char::from_u32)
 }
 
 // ---- the program ------------------------------------------------------
@@ -597,7 +663,17 @@ pub fn has_capitals(pattern: &[char]) -> bool {
     let mut at = 0;
     while let Some(&c) = pattern.get(at) {
         if c == '\\' {
+            // `\p{Greek}`: a name, not a capital (edit-9).
+            if matches!(pattern.get(at + 1), Some('p' | 'P')) && pattern.get(at + 2) == Some(&'{') {
+                if let Some(length) = pattern[at..].iter().position(|&c| c == '}') {
+                    at += length + 1;
+                    continue;
+                }
+            }
             at += 2;
+            if matches!(pattern.get(at - 1), Some('p' | 'P')) {
+                at += 1; // \pL
+            }
             continue;
         }
         if c == '[' && pattern.get(at + 1) == Some(&':') {
@@ -771,7 +847,7 @@ impl Regex {
             Inst::Char(want) => *want == c || (self.any_case && same_letter(*want, c)),
             Inst::Any => true,
             Inst::Class(class) => {
-                let inside = |c: char| class.ranges.iter().any(|&(low, high)| low <= c && c <= high);
+                let inside = |c: char| class.has(c);
                 let found = inside(c) || (self.any_case && one_letter_cases(c).into_iter().flatten().any(inside));
                 found != class.negated
             }
@@ -900,8 +976,11 @@ impl List {
     }
 }
 
+/// `\b`'s word: the same as `\w` (edit-9; edit-8's was core's
+/// alphanumeric, which left out marks, so a Devanagari word ended at
+/// its vowel signs).
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    script::properties::is_word(c)
 }
 
 /// The editor's smart case (edit-2): letter for letter, as core's

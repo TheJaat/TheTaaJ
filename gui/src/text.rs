@@ -2605,6 +2605,25 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_finds_other_scripts_by_property() {
+        // edit-9: \p{..} and Unicode \w; a Devanagari word whole, with
+        // its vowel signs and virama, not cut at them.
+        let mut e = editor("TheTaaJ ताज OS, नमस्ते");
+        ask_replace_pattern(&mut e, "\\p{Devanagari}+", "[\\0]");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "TheTaaJ [ताज] OS, [नमस्ते]");
+        let mut e = editor("naïve café 12");
+        ask_replace_pattern(&mut e, "\\b(\\w)(\\w*)", "\\2\\1");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "aïven aféc 21");
+        // Find, with Ctrl+T: the Greek word.
+        let mut e = editor("alpha αβγ beta");
+        type_bytes(&mut e, b"\x06\x14");
+        type_bytes(&mut e, "\\p{Greek}+\n".as_bytes());
+        assert_eq!(e.selection(), Some(((0, 6), (0, 9))));
+    }
+
+    #[test]
     fn a_replace_all_too_slow_changes_nothing() {
         // edit-9: `a.*b|a` on a long line of a's - each match's first
         // choice runs on to the line's end - is quadratic over the line;

@@ -6,3 +6,4 @@ description = "Regular expressions matched in linear time - a Pike VM, no backtr
 publish = false
 
 [dependencies]
+script = { path = "../script" }

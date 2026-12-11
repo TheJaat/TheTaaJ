@@ -11,6 +11,8 @@
 //! - `arabic`: Arabic's letters joined - each takes its initial, medial,
 //!   final or isolated form from its neighbours, lam and alef one sign.
 //! - The Indic categories (`indic`), for the shaper in `ttf::shape`.
+//! - `properties`: general category, script, White_Space, Alphabetic -
+//!   for the editor's patterns (`pattern`, edit-9).
 //!
 //! The tables (`tables.rs`) are written by tools/make-script-tables.py
 //! from Unicode 16.0's own files.
@@ -22,6 +24,7 @@ extern crate alloc;
 pub mod arabic;
 pub mod bidi;
 pub mod cluster;
+pub mod properties;
 pub mod words;
 mod tables;
 

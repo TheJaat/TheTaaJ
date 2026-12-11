@@ -204,7 +204,7 @@ fn replace_all_is_one_pass_over_a_long_line() {
         long.push(' ');
     }
     let regex = regex("(k\\d)=(v)");
-    let (out, count) = regex.replace_all(&long, |_| true, &chars("\\2:\\1"), &mut u64::MAX).unwrap();
+    let (out, count) = regex.replace_all(&long, |_| true, &chars("\\2:\\1"), &mut { u64::MAX }).unwrap();
     assert_eq!(count, 100_000);
     assert!(out.iter().collect::<String>().starts_with("v:k0 v:k1 "));
     // Linear: ten times the text, at most about twelve times the time
@@ -213,7 +213,7 @@ fn replace_all_is_one_pass_over_a_long_line() {
         (0..3)
             .map(|_| {
                 let started = Instant::now();
-                let (_, count) = regex.replace_all(text, |_| true, &chars("\\2:\\1"), &mut u64::MAX).unwrap();
+                let (_, count) = regex.replace_all(text, |_| true, &chars("\\2:\\1"), &mut { u64::MAX }).unwrap();
                 assert_eq!(count, expected);
                 started.elapsed()
             })
@@ -226,7 +226,7 @@ fn replace_all_is_one_pass_over_a_long_line() {
     assert!(took.as_secs_f64() <= small_took.as_secs_f64() * 12.0, "100k: {small_took:?}, 1M: {took:?}");
     // The same as one match at a time.
     assert_eq!(all("x*", "axxbx"), ["", "xx", "", "x", ""]);
-    let (out, count) = regex_any("x*").replace_all(&chars("axxbx"), |_| true, &chars("-"), &mut u64::MAX).unwrap();
+    let (out, count) = regex_any("x*").replace_all(&chars("axxbx"), |_| true, &chars("-"), &mut { u64::MAX }).unwrap();
     assert_eq!((out.iter().collect::<String>(), count), ("a-b-".into(), 2));
 }
 
@@ -249,7 +249,7 @@ fn a_losing_lower_priority_thread_is_dropped_at_the_match() {
         (0..3)
             .map(|_| {
                 let started = Instant::now();
-                let (_, count) = regex.replace_all(&text, |_| true, &chars("x"), &mut u64::MAX).unwrap();
+                let (_, count) = regex.replace_all(&text, |_| true, &chars("x"), &mut { u64::MAX }).unwrap();
                 assert_eq!(count, length);
                 started.elapsed()
             })
@@ -286,4 +286,60 @@ fn a_replace_all_over_its_budget_stops_with_too_slow() {
     let mut budget = 2_000_000;
     assert!(regex("aa$").find_within(&text, 0, |_| true, &mut budget).unwrap().is_some());
     assert_eq!(Error::TooSlow.describe(), "pattern too slow on this text: nothing changed");
+}
+
+/// edit-9: `\w \d \s` and `\b` are Unicode's (UTS #18), `\p{..}` names a
+/// category, a script or a property; POSIX's `[[:alpha:]]` stays ASCII.
+#[test]
+fn unicode_classes_and_properties() {
+    // \w: letters of any script, their marks, digits, '_'.
+    assert_eq!(all("\\w+", "naïve café, नमस्ते_1 日本"), ["naïve", "café", "नमस्ते_1", "日本"]);
+    // \b: a Devanagari word does not end at its vowel signs.
+    assert_eq!(all("\\b\\w", "नमस्ते दुनिया"), ["न", "द"]);
+    // \d: digits of any script; \s: White_Space (no-break, ideographic).
+    assert_eq!(all("\\d+", "१२३ and ٤٥ and 67 and Ⅻ"), ["१२३", "٤٥", "67"]);
+    assert_eq!(all("\\S+", "a\u{A0}b\u{3000}c d"), ["a", "b", "c", "d"]);
+    assert_eq!(all("[\\W\\d]+", "ab, ११ cd"), [", ११ "]);
+    // \p and \P: categories, groups, long names, scripts.
+    assert_eq!(all("\\p{Lu}\\p{Ll}+", "Hello Ωmega Éclair x"), ["Hello", "Ωmega", "Éclair"]);
+    assert_eq!(all("\\pN+", "a1½Ⅻ b"), ["1½Ⅻ"]);
+    assert_eq!(all("\\p{Greek}+", "alpha αβγ beta Δ"), ["αβγ", "Δ"]);
+    assert_eq!(all("\\p{devanagari}+", "TheTaaJ ताज OS"), ["ताज"]);
+    assert_eq!(all("\\p{Han}", "日本 and か"), ["日", "本"]);
+    assert_eq!(all("[\\p{Hiragana}\\p{Katakana}]+", "ひらがな カタカナ 漢字"), ["ひらがな", "カタカナ"]);
+    assert_eq!(all("\\P{L}+", "ab12cd!?"), ["12", "!?"]);
+    assert_eq!(all("[^\\p{Latin}\\s]+", "abc δέλτα def"), ["δέλτα"]);
+    assert_eq!(all("\\p{Letter}+", "x1y"), ["x", "y"]);
+    assert_eq!(all("\\p{White_Space}", "a\u{2003}b"), ["\u{2003}"]);
+    assert_eq!(all("\\p{Alphabetic}+", "कि1"), ["कि"]);
+    // POSIX's classes stay ASCII (as Rust's regex crate and RE2 have them).
+    assert_eq!(all("[[:alpha:]]+", "café"), ["caf"]);
+    // Smart case: a property's name is not a capital...
+    assert!(!has_capitals(&chars("\\p{Greek}\\pL\\P{Lu}x")));
+    assert!(has_capitals(&chars("\\p{Greek}X")));
+    // ... and with no capital, letters in any case, as `[[:upper:]]`.
+    assert_eq!(first("\\p{Lu}", "aB"), Some("a".into()));
+    // Refused, with a reason.
+    for (bad, why) in [("\\p{Klingon}", "an unknown Unicode property"), ("\\p{L", "a '\\p{' with no '}'"), ("\\p", "'\\p' needs a name"), ("\\p1", "'\\p' needs a name"), ("[a-\\pL]", "a range must end in one character")] {
+        match Regex::new(&chars(bad), false) {
+            Err(Error::Syntax(what, _)) => assert!(what.starts_with(why), "{bad}: {what}"),
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+    let long = std::format!("\\p{{{}}}", "x".repeat(100));
+    assert!(Regex::new(&chars(&long), false).is_err());
+}
+
+/// A class of properties stays small (looked up, never expanded): many
+/// in one pattern compile within the caps and match fast.
+#[test]
+fn property_classes_stay_small() {
+    let pattern = "[\\p{L}\\p{N}\\p{Greek}\\P{Han}\\w\\d\\s]".repeat(25);
+    let regex = Regex::new(&chars(&pattern), false).unwrap();
+    assert!(regex.size() <= 200, "{}", regex.size());
+    let text: Vec<char> = "aβ1 ".chars().cycle().take(20_000).collect();
+    let started = Instant::now();
+    let (_, count) = regex.replace_all(&text, |_| true, &chars("x"), &mut { u64::MAX }).unwrap();
+    assert_eq!(count, 800);
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
 }
