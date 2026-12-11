@@ -1,6 +1,7 @@
 # branches.py's reviewed counts: TARGET COUNT FUNCTION. Each function's
 # conditional branches were read and are on lengths, loop counters or
 # public values. Change only after reading the new ones.
+aarch64-unknown-none-softfloat 6 Aes::decrypt
 aarch64-unknown-none-softfloat 4 Aes::encrypt
 aarch64-unknown-none-softfloat 10 Aes::new
 aarch64-unknown-none-softfloat 17 AesGcm::ctr
@@ -15,6 +16,7 @@ aarch64-unknown-none-softfloat 6 ct::equal
 aarch64-unknown-none-softfloat 1 ed25519 Point::multiply
 aarch64-unknown-none-softfloat 2 scalar25519::reduce
 aarch64-unknown-none-softfloat 1 x25519::x25519
+x86_64-unknown-none 6 Aes::decrypt
 x86_64-unknown-none 4 Aes::encrypt
 x86_64-unknown-none 12 Aes::new
 x86_64-unknown-none 17 AesGcm::ctr

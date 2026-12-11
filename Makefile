@@ -1911,6 +1911,7 @@ kernel64-test:
 	cd ring && cargo test --release
 	cd net && cargo test
 	cd gdbremote && cargo test
+	cd wifi && cargo test
 	cd tls && cargo test --features audited
 	cd pkg && cargo test --features audited
 	cd keyring && cargo test --features audited

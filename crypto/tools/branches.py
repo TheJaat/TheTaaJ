@@ -42,6 +42,7 @@ FUNCTIONS = {
     "ct::equal": "2ct5equal",
     "Aes::new": "Aes3new",
     "Aes::encrypt": "Aes7encrypt",
+    "Aes::decrypt": "Aes7decrypt",
     "AesGcm::tag": "AesGcm3tag",
     "AesGcm::ctr": "AesGcm3ctr",
     "Poly1305::update": "Poly13056update",
