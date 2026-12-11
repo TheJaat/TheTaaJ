@@ -69,6 +69,21 @@ seed() { # seed TARGET DIR
         ext=$1; [ "$ext" = jpeg ] && ext=jpg
         cp "$ROOT"/image/testdata/*."$ext" "$2"/ 2>/dev/null
         ;;
+    pattern)
+        # Patterns of every kind the editor takes (edit-8), each with a
+        # line after a zero byte - and the pathological ones.
+        n=0
+        for p in 'a|ab' '(\w+) (\d+)$' '[[:alpha:]]+?' '^(a*)*b' '(a|aa){2,5}' '\bcat\B' '[^a-z0-9-]' 'x{3,}y?' '(?:(a)|b)*c'; do
+            printf '%s\0aaa cat ab 12 xxxy b' "$p" > "$2/seed-$n"; n=$((n + 1))
+        done
+        # Unicode (edit-9): properties, scripts, non-ASCII words, digits
+        # and spaces; and raw bytes (not UTF-8: each from 0x80 up one of
+        # the target's ODD characters).
+        for p in '\p{Greek}+' '\P{L}+' '\pN' '[\p{Devanagari}\s]+' '\w+\b' '\d{2,}' '\S+' '[^\p{Latin}]' '\p{Lu}\p{Ll}*'; do
+            printf '%s\0naïve αβγ नमस्ते १२ ٤٥ 日本\302\240x\343\200\200y ẞ' "$p" > "$2/seed-$n"; n=$((n + 1))
+        done
+        printf '\\w+\0\200\205\206\207 \211\214\215 \377' > "$2/seed-$n"
+        ;;
     devicetree)
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt.dtb" -cpu cortex-a57 -nographic > /dev/null 2>&1
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt-smp4.dtb" -cpu cortex-a57 -smp 4 -m 1G -nographic > /dev/null 2>&1

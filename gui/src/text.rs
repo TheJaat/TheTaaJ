@@ -311,6 +311,17 @@ pub struct Editor {
     /// What Ctrl+R replaces, and with what (edit-1).
     replacing: Vec<char>,
     replacement: Vec<char>,
+    /// Find and replace take a pattern, not text (edit-8): Ctrl+T in
+    /// their question turns it on and off. `\1`..`\9` in a replacement
+    /// are the groups, `\0` the whole match.
+    regex: bool,
+    /// Set by `replace_all` when the pattern ran out of its work budget
+    /// (`pattern::STEPS_DEFAULT`): why nothing was replaced.
+    too_slow: Option<&'static str>,
+    /// The work budget of one Find or Replace All, in the pattern
+    /// matcher's thread steps: `pattern::STEPS_DEFAULT`, smaller in the
+    /// (unoptimised) tests.
+    steps: u64,
     /// What the last key did, said once (`take_action`): for the program
     /// to put in its log, where a test reads it.
     action: Option<&'static str>,
@@ -356,6 +367,9 @@ impl Editor {
             found: Vec::new(),
             replacing: Vec::new(),
             replacement: Vec::new(),
+            regex: false,
+            too_slow: None,
+            steps: pattern::STEPS_DEFAULT,
             action: None,
         }
     }
@@ -812,9 +826,9 @@ impl Editor {
                 self.column = self.lines[self.row].len();
                 self.damage = Damage::All;
             }
-            Key::Control(b'f') => self.ask(Prompt::Find, "find: "),
+            Key::Control(b'f') => self.ask(Prompt::Find, self.question(Prompt::Find)),
             Key::Control(b'l') => self.ask(Prompt::GoTo, "go to line: "),
-            Key::Control(b'r') => self.ask(Prompt::Replace, "replace: "),
+            Key::Control(b'r') => self.ask(Prompt::Replace, self.question(Prompt::Replace)),
             Key::Control(b'n') => {
                 let what = self.found.clone();
                 self.find(&what);
@@ -868,7 +882,12 @@ impl Editor {
                     self.action = Some("nothing to replace");
                     return;
                 }
-                self.replacing = answer.chars().collect();
+                let replacing: Vec<char> = answer.chars().collect();
+                // A pattern refused is said now, not after "with:".
+                if self.matcher(&replacing).is_none() {
+                    return;
+                }
+                self.replacing = replacing;
                 self.ask(Prompt::ReplaceWith, "with: ");
             }
             Prompt::ReplaceWith => {
@@ -911,6 +930,35 @@ impl Editor {
         (self.row + 1, self.column + 1)
     }
 
+    /// Find's and Replace's question: saying whether a pattern is asked
+    /// for (edit-8).
+    fn question(&self, prompt: Prompt) -> &'static str {
+        match (prompt, self.regex) {
+            (Prompt::Find, false) => "find: ",
+            (Prompt::Find, true) => "find pattern: ",
+            (_, false) => "replace: ",
+            (_, true) => "replace pattern: ",
+        }
+    }
+
+    /// What `what` matches with, as find and replace are set: text, or a
+    /// pattern - None, said, if the pattern is refused.
+    fn matcher<'a>(&mut self, what: &'a [char]) -> Option<Matcher<'a>> {
+        if !self.regex {
+            return Some(Matcher::Plain(what));
+        }
+        match pattern::Regex::new(what, !pattern::has_capitals(what)) {
+            Ok(regex) => Some(Matcher::Pattern(regex)),
+            Err(error) => {
+                let mut message = String::from("pattern: ");
+                message.push_str(error.describe());
+                self.set_message(&message);
+                self.action = Some("pattern refused");
+                None
+            }
+        }
+    }
+
     fn ask(&mut self, prompt: Prompt, question: &str) {
         self.prompt = Some(prompt);
         self.answer.clear();
@@ -918,10 +966,16 @@ impl Editor {
     }
 
     fn answer_key(&mut self, prompt: Prompt, key: Key) {
+        // Ctrl+T, asked what to find or replace: a pattern, or text
+        // (edit-8) - said in the question.
+        if key == Key::Control(b't') && matches!(prompt, Prompt::Find | Prompt::Replace) {
+            self.regex = !self.regex;
+            self.action = Some(if self.regex { "patterns" } else { "plain text" });
+        }
         let question = match prompt {
-            Prompt::Find => "find: ",
+            Prompt::Find => self.question(prompt),
             Prompt::GoTo => "go to line: ",
-            Prompt::Replace => "replace: ",
+            Prompt::Replace => self.question(prompt),
             Prompt::ReplaceWith => "with: ",
             Prompt::Confirm => {
                 // Not typed: a key each.
@@ -971,12 +1025,10 @@ impl Editor {
                 self.action = Some("replacing stopped");
             }
             Replace::This => {
-                let chosen: Option<Vec<char>> = self.selected_text().map(|t| t.chars().collect());
-                if chosen.is_some_and(|t| same(&t, &self.replacing)) {
+                if let Some(replacement) = self.replacement_here() {
                     let before = (self.row, self.top, self.left);
                     let joined = self.delete_selection();
-                    if !self.replacement.is_empty() {
-                        let replacement = self.replacement.clone();
+                    if !replacement.is_empty() {
                         self.put(&replacement, joined);
                     }
                     self.typing = false;
@@ -989,8 +1041,37 @@ impl Editor {
             }
             Replace::All => {
                 let count = self.replace_all();
+                if let Some(why) = self.too_slow.take() {
+                    self.action = Some("too slow");
+                    self.set_message(why);
+                    return;
+                }
                 self.action = Some("replaced all");
                 self.set_message(&alloc::format!("replaced {count}"));
+            }
+        }
+    }
+
+    /// What the selection is replaced with, if it is (still) a match of
+    /// what is replaced: the replacement - with a pattern, its groups put
+    /// in (edit-8). None if it is not one.
+    fn replacement_here(&mut self) -> Option<Vec<char>> {
+        let (from, to) = self.selection()?;
+        if from.0 != to.0 {
+            return None;
+        }
+        let what = self.replacing.clone();
+        let matcher = self.matcher(&what)?;
+        let line = &self.lines[from.0];
+        match matcher {
+            Matcher::Plain(what) => {
+                let chosen = &line[from.1..to.1];
+                same(chosen, what).then(|| self.replacement.clone())
+            }
+            Matcher::Pattern(regex) => {
+                let line = &self.lines[from.0];
+                let found = regex.find_within(line, from.1, |at| whole_at(line, at), &mut self.steps.clone()).ok()??;
+                (found.whole() == (from.1, to.1)).then(|| pattern::expand(&self.replacement, &found, line))
             }
         }
     }
@@ -1020,20 +1101,45 @@ impl Editor {
         if what.is_empty() {
             return 0;
         }
+        let Some(matcher) = self.matcher(&what) else { return 0 };
         let mut count = 0;
+        // One work budget for the whole replace (edit-9, the
+        // coordinator's review): a pattern that would take minutes on
+        // this text stops it with nothing changed - the text is only
+        // replaced below, once every line is done.
+        let mut budget = self.steps;
         let mut lines: Vec<Vec<char>> = Vec::with_capacity(self.lines.len());
         for line in &self.lines {
             let mut out = Vec::with_capacity(line.len());
             let mut at = 0;
-            while at < line.len() {
-                if matches_at(line, at, &what) {
-                    out.extend_from_slice(&self.replacement);
-                    at += what.len();
-                    count += 1;
-                } else {
-                    out.push(line[at]);
-                    at += 1;
+            match &matcher {
+                Matcher::Plain(what) => {
+                    while at < line.len() {
+                        if matches_at(line, at, what) {
+                            out.extend_from_slice(&self.replacement);
+                            at += what.len();
+                            count += 1;
+                        } else {
+                            out.push(line[at]);
+                            at += 1;
+                        }
+                    }
                 }
+                // A pattern (edit-8): each match after the last one's
+                // end, its groups put in the replacement; an empty match
+                // is passed over (it would replace nothing with
+                // something, everywhere).
+                // One pass over the line (`pattern::Regex::replace_all`).
+                Matcher::Pattern(regex) => match regex.replace_all(line, |at| whole_at(line, at), &self.replacement, &mut budget) {
+                    Ok((new, replaced)) => {
+                        out = new;
+                        count += replaced;
+                    }
+                    Err(error) => {
+                        self.too_slow = Some(error.describe());
+                        return 0;
+                    }
+                },
             }
             lines.push(out);
         }
@@ -1077,28 +1183,59 @@ impl Editor {
             Some((from, _)) => (from.0, from.1 + 1),
             None => (self.row, self.column),
         };
+        let Some(matcher) = self.matcher(what) else { return };
+        // One work budget for the whole Find, every line (edit-9).
+        let mut budget = self.steps;
         // Every line from the cursor's on, round to the start, and the
         // cursor's line again up to where it began.
         let count = self.lines.len();
         for step in 0..=count {
             let line = (start.0 + step) % count;
             let text = &self.lines[line];
-            if text.len() < what.len() {
-                continue;
-            }
             let lowest = if step == 0 { start.1 } else { 0 };
-            let mut highest = text.len() - what.len();
+            // The last a match may start at.
+            let mut highest = text.len();
             if step == count {
                 match start.1.checked_sub(1) {
                     Some(before) => highest = highest.min(before),
                     None => continue,
                 }
             }
-            if let Some(at) = (lowest..=highest).find(|&at| matches_at(text, at, what)) {
+            let found = match &matcher {
+                Matcher::Plain(what) => {
+                    if text.len() < what.len() || lowest > highest.min(text.len() - what.len()) {
+                        None
+                    } else {
+                        (lowest..=highest.min(text.len() - what.len())).find(|&at| matches_at(text, at, what)).map(|at| (at, at + what.len()))
+                    }
+                }
+                // The first match not empty (an empty one selects nothing,
+                // and Ctrl+N would find it again and again), linear-time
+                // (pattern/), whole clusters only.
+                Matcher::Pattern(regex) => {
+                    let mut from = lowest;
+                    loop {
+                        let found = match regex.find_within(text, from, |at| whole_at(text, at), &mut budget) {
+                            Ok(found) => found.map(|found| found.whole()),
+                            Err(error) => {
+                                self.action = Some("too slow");
+                                self.set_message(error.describe());
+                                return;
+                            }
+                        };
+                        match found {
+                            Some((s, e)) if s == e && s < text.len() => from = s + 1,
+                            Some((s, e)) if s < e && s <= highest => break Some((s, e)),
+                            _ => break None,
+                        }
+                    }
+                }
+            };
+            if let Some((at, end)) = found {
                 let before = (self.row, self.top, self.left);
                 self.anchor = Some((line, at));
                 self.row = line;
-                self.column = at + what.len();
+                self.column = end;
                 self.wanted = self.column;
                 self.follow(before);
                 self.damage = Damage::All;
@@ -1827,6 +1964,19 @@ pub fn place_argument(argument: &str) -> Option<(usize, Option<usize>)> {
     }
 }
 
+/// How find and replace match (edit-8): the text asked for, or a
+/// pattern.
+enum Matcher<'a> {
+    Plain(&'a [char]),
+    Pattern(pattern::Regex),
+}
+
+/// Whether a match may start or end at `at` in `line`: a cluster's edge
+/// (as `matches_at`'s rule), never between a letter and its marks.
+fn whole_at(line: &[char], at: usize) -> bool {
+    at == 0 || line.get(at).is_none_or(|&c| !script::extends(c))
+}
+
 /// Whether `text` is `what` (edit-2's smart case, as `matches_at`).
 fn same(text: &[char], what: &[char]) -> bool {
     if text.len() != what.len() {
@@ -2365,6 +2515,135 @@ mod tests {
         type_bytes(&mut e, b"\n");
         assert_eq!(e.text(), "cat\nbird cat\ncat");
         assert_eq!(e.take_action(), Some("nothing more to replace"));
+    }
+
+    /// Ctrl+R with Ctrl+T first: a pattern (edit-8).
+    fn ask_replace_pattern(e: &mut Editor, what: &str, with: &str) {
+        type_bytes(e, b"\x12");
+        if e.message() == "replace: " {
+            type_bytes(e, b"\x14");
+        }
+        assert_eq!(e.message(), "replace pattern: ");
+        type_bytes(e, what.as_bytes());
+        type_bytes(e, b"\n");
+        if e.asking() == Some(Prompt::ReplaceWith) {
+            type_bytes(e, with.as_bytes());
+            type_bytes(e, b"\n");
+        }
+    }
+
+    #[test]
+    fn a_pattern_finds_and_replaces_with_its_groups_one_undo_for_all() {
+        // edit-8: Ctrl+T in the question asks for a pattern.
+        let mut e = editor("width: 10\nheight: 200\nname: x");
+        type_bytes(&mut e, b"\x06\x14");
+        assert_eq!(e.message(), "find pattern: ");
+        type_bytes(&mut e, b"[0-9]{3}\n");
+        assert_eq!(e.selection(), Some(((1, 8), (1, 11))));
+        // The mode stays: Ctrl+R asks for a pattern too.
+        type_bytes(&mut e, b"\x12");
+        assert_eq!(e.message(), "replace pattern: ");
+        e.cancel();
+        // Replace all, the groups swapped: one undo takes all of it back.
+        let mut e = editor("width: 10\nheight: 200\nname: x");
+        ask_replace_pattern(&mut e, "^(\\w+): (\\d+)$", "\\2 = \\1");
+        assert_eq!(e.selection(), Some(((0, 0), (0, 9))));
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "10 = width\n200 = height\nname: x");
+        assert_eq!(e.message(), "replaced 2");
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "width: 10\nheight: 200\nname: x", "the whole replace-all, one undo");
+        // One at a time, the groups put in each, from the start.
+        e.go_to_place(1, None);
+        ask_replace_pattern(&mut e, "(\\d+)", "<\\1>");
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.text(), "width: <10>\nheight: 200\nname: x");
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.text(), "width: <10>\nheight: <200>\nname: x");
+    }
+
+    #[test]
+    fn a_pattern_refused_says_why_and_empty_matches_are_passed_over() {
+        let mut e = editor("abc");
+        ask_replace_pattern(&mut e, "(a)\\1", "x");
+        assert!(e.message().starts_with("pattern: back-references"), "{}", e.message());
+        assert_eq!(e.asking(), None, "not asked with what");
+        assert_eq!(e.text(), "abc");
+        // x* matches the empty string everywhere: passed over, and the
+        // x's still replaced.
+        let mut e = editor("axxbx");
+        ask_replace_pattern(&mut e, "x*", "-");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "a-b-");
+        // Find of a pattern that only matches empty: not found, no loop.
+        let mut e = editor("abc");
+        type_bytes(&mut e, b"\x06\x14q*\n");
+        assert_eq!(e.take_action(), Some("not found"));
+    }
+
+    #[test]
+    fn a_pattern_matches_whole_clusters_and_smart_case() {
+        // "e" is not found inside "e" + combining acute; "E" exact.
+        let mut e = editor("e\u{301} e E");
+        ask_replace_pattern(&mut e, "e", "x");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "e\u{301} x x", "smart case: any case; not inside the cluster");
+        let mut e = editor("e E");
+        ask_replace_pattern(&mut e, "E", "x");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "e x");
+    }
+
+    #[test]
+    fn a_pathological_pattern_on_a_long_line_ends() {
+        let line = "a".repeat(20_000);
+        let mut e = editor(&line);
+        // Ends: linear, and within the editor's budget (pattern/'s
+        // tests count the steps; no wall-clock limit here to flake on a
+        // loaded machine).
+        ask_replace_pattern(&mut e, "(a*)*b", "x");
+        assert_eq!(e.take_action(), Some("nothing more to replace"));
+    }
+
+    #[test]
+    fn a_pattern_finds_other_scripts_by_property() {
+        // edit-9: \p{..} and Unicode \w; a Devanagari word whole, with
+        // its vowel signs and virama, not cut at them.
+        let mut e = editor("TheTaaJ ताज OS, नमस्ते");
+        ask_replace_pattern(&mut e, "\\p{Devanagari}+", "[\\0]");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "TheTaaJ [ताज] OS, [नमस्ते]");
+        let mut e = editor("naïve café 12");
+        ask_replace_pattern(&mut e, "\\b(\\w)(\\w*)", "\\2\\1");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "aïven aféc 21");
+        // Find, with Ctrl+T: the Greek word.
+        let mut e = editor("alpha αβγ beta");
+        type_bytes(&mut e, b"\x06\x14");
+        type_bytes(&mut e, "\\p{Greek}+\n".as_bytes());
+        assert_eq!(e.selection(), Some(((0, 6), (0, 9))));
+    }
+
+    #[test]
+    fn a_replace_all_too_slow_changes_nothing() {
+        // edit-9: `a.*b|a` on a long line of a's - each match's first
+        // choice runs on to the line's end - is quadratic over the line;
+        // the budget stops it, the text and the undo list untouched.
+        let line = "a".repeat(100_000);
+        let mut e = editor(&line);
+        e.steps = 2_000_000;
+        ask_replace_pattern(&mut e, "a.*b|a", "x");
+        assert_eq!(e.selection(), Some(((0, 0), (0, 1))));
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.take_action(), Some("too slow"));
+        assert_eq!(e.message(), "pattern too slow on this text: nothing changed");
+        assert_eq!(e.text(), line);
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), line, "nothing to undo");
+        // The same with the lighter choice first: done, one undo.
+        ask_replace_pattern(&mut e, "a|a.*b", "x");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.message(), "replaced 100000");
     }
 
     #[test]

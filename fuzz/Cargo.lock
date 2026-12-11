@@ -49,6 +49,7 @@ dependencies = [
  "image",
  "kernel64",
  "net",
+ "pattern",
  "taajfs",
  "usb",
 ]
@@ -81,6 +82,13 @@ dependencies = [
 [[package]]
 name = "ntfs"
 version = "0.1.0"
+
+[[package]]
+name = "pattern"
+version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "script"

@@ -1,0 +1,9 @@
+[package]
+name = "pattern"
+version = "0.1.0"
+edition = "2021"
+description = "Regular expressions matched in linear time - a Pike VM, no backtracking - with a cap on what a pattern compiles to (edit-8)"
+publish = false
+
+[dependencies]
+script = { path = "../script" }

@@ -6,7 +6,8 @@
 UCD_DIRECTORY holds Unicode 16.0's own files, from
 https://www.unicode.org/Public/16.0.0/ucd/ : UnicodeData.txt,
 EastAsianWidth.txt, ArabicShaping.txt, BidiBrackets.txt,
-BidiMirroring.txt, IndicSyllabicCategory.txt, IndicPositionalCategory.txt.
+BidiMirroring.txt, IndicSyllabicCategory.txt, IndicPositionalCategory.txt,
+Scripts.txt, PropList.txt.
 Nothing else is read, so the tables are the same on any machine: a
 Python's own unicodedata is of whatever version that Python is.
 
@@ -27,6 +28,12 @@ What is written (each a sorted list, looked up by binary search):
 - INDIC: from U+0900 to U+0DFF, each character's Indic syllabic and
   positional category; INDIC_SPLIT: the vowel signs that are two (their
   canonical decompositions, e.g. Bengali U+09CB = U+09C7 U+09BE).
+- CATEGORY: every character's general category (UnicodeData; none is
+  Cn), an index of CATEGORIES; SCRIPT: its script (Scripts.txt; none is
+  Unknown), an index of SCRIPT_NAMES; WHITE_SPACE (PropList.txt) and
+  ALPHABETIC (DerivedCoreProperties' rule: Lu, Ll, Lt, Lm, Lo, Nl and
+  PropList's Other_Alphabetic). For patterns' \\p{...}, \\w, \\d, \\s
+  (pattern/, edit-9).
 """
 
 import sys
@@ -46,6 +53,10 @@ POSITIONAL = ["NA", "Right", "Left", "Visual_Order_Left", "Left_And_Right", "Top
               "Top_And_Right", "Top_And_Left", "Top_And_Left_And_Right", "Bottom_And_Right", "Bottom_And_Left",
               "Top_And_Bottom_And_Right", "Top_And_Bottom_And_Left", "Overstruck"]
 INDIC_FIRST, INDIC_LAST = 0x0900, 0x0DFF
+# The general categories, in this order (an index in CATEGORY); Cn first,
+# the default.
+CATEGORIES = ["Cn", "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe",
+              "Pi", "Pf", "Po", "Sm", "Sc", "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co"]
 
 
 def lines(path):
@@ -226,6 +237,42 @@ def main():
     out.write("];\n\n")
     out.write("/// (vowel sign, its first part, its second): the split vowel signs.\n")
     table("INDIC_SPLIT", "(u32, u32, u32)", split, lambda r: f"(0x{r[0]:X}, 0x{r[1]:X}, 0x{r[2]:X})")
+
+    # Patterns (edit-9): category, script, two properties.
+    category_ranges = ranges({c: CATEGORIES.index(v) for c, v in category.items()}, 0)
+    script = {}
+    names = set()
+    for fields in lines(path("Scripts.txt")):
+        a, b = span(fields[0])
+        names.add(fields[1])
+        for c in range(a, b + 1):
+            script[c] = fields[1]
+    script_names = ["Unknown"] + sorted(names)
+    script_ranges = ranges({c: script_names.index(v) for c, v in script.items()}, 0)
+    white, other_alphabetic = {}, {}
+    for fields in lines(path("PropList.txt")):
+        a, b = span(fields[0])
+        into = {"White_Space": white, "Other_Alphabetic": other_alphabetic}.get(fields[1])
+        if into is not None:
+            for c in range(a, b + 1):
+                into[c] = 1
+    alphabetic = {c: 1 for c, v in category.items() if v in ("Lu", "Ll", "Lt", "Lm", "Lo", "Nl")}
+    alphabetic.update(other_alphabetic)
+    out.write("/// The general categories: CATEGORY's values. A character in no range is Cn.\n")
+    out.write("pub static CATEGORIES: [&str; %d] = [%s];\n\n" % (len(CATEGORIES), ", ".join(f'"{n}"' for n in CATEGORIES)))
+    out.write("/// (first, last, category): an index of CATEGORIES.\n")
+    table("CATEGORY", "(u32, u32, u8)", category_ranges, lambda r: f"(0x{r[0]:X}, 0x{r[1]:X}, {r[2]})")
+    out.write("/// The scripts (Scripts.txt's names): SCRIPT's values. In no range is Unknown.\n")
+    out.write("pub static SCRIPT_NAMES: [&str; %d] = [\n" % len(script_names))
+    for name in script_names:
+        out.write(f'    "{name}",\n')
+    out.write("];\n\n")
+    out.write("/// (first, last, script): an index of SCRIPT_NAMES.\n")
+    table("SCRIPT", "(u32, u32, u8)", script_ranges, lambda r: f"(0x{r[0]:X}, 0x{r[1]:X}, {r[2]})")
+    out.write("/// (first, last): White_Space.\n")
+    table("WHITE_SPACE", "(u32, u32)", ranges(white, 0), lambda r: f"(0x{r[0]:X}, 0x{r[1]:X})")
+    out.write("/// (first, last): Alphabetic.\n")
+    table("ALPHABETIC", "(u32, u32)", ranges(alphabetic, 0), lambda r: f"(0x{r[0]:X}, 0x{r[1]:X})")
 
 
 if __name__ == "__main__":
