@@ -162,6 +162,8 @@ const READER: u8 = 15;
 const SPEAK: u8 = 16;
 const LIGHT: u8 = 17;
 const INPUT_METHOD_ON: u8 = 18;
+// 19 is SPEAK_AFTER (reader-queue-1, not merged yet): not reused.
+const REDRAW: u8 = 20;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -247,6 +249,16 @@ pub enum Event<'a> {
     /// it was turned on (Ctrl+Space) - the keys meant for the window
     /// with the focus come to it now - or off.
     InputMethod(bool),
+    /// Draw the whole window again and send its damage (K204's rest,
+    /// desktop-19): a display started again after a crash showed the
+    /// window from what it kept, which is only right until the program
+    /// draws next - its pixels may have been half drawn when the old
+    /// display ended. Sent to every window it took back from its hold,
+    /// after any `Contrast`, `Light` or `Reader` it is to be told. A
+    /// program that does not know it shows what it kept until it draws
+    /// next, as before. Window event 20 (19 is `SpeakAfter`'s, on
+    /// reader-queue-1).
+    Redraw,
     /// To the terminal only (K127): text for the screen reader's voice,
     /// at most SAY_MAX bytes - empty to stop what is being said. The
     /// terminal has the voice (`taaj::speaker`), as it has the shell:
@@ -333,6 +345,7 @@ impl<'a> Event<'a> {
                 writer.byte(INPUT_METHOD_ON)?;
                 writer.byte(u8::from(on))?;
             }
+            Event::Redraw => writer.byte(REDRAW)?,
             Event::Speak(text) => {
                 if text.len() > SAY_MAX {
                     return None;
@@ -379,6 +392,7 @@ impl<'a> Event<'a> {
             (READER, 1) if rest[0] <= 1 => Some(Event::Reader(rest[0] == 1)),
             (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
             (INPUT_METHOD_ON, 1) if rest[0] <= 1 => Some(Event::InputMethod(rest[0] == 1)),
+            (REDRAW, 0) => Some(Event::Redraw),
             (SPEAK, 0..=SAY_MAX) => Some(Event::Speak(rest)),
             (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             (RESIZE, 8) => Some(Event::Resize {
@@ -750,17 +764,18 @@ mod tests {
             Event::Light(false),
             Event::InputMethod(true),
             Event::InputMethod(false),
+            Event::Redraw,
         ];
         let mut out = [0u8; 64];
         for event in events {
             let n = event.encode(&mut out).unwrap();
             assert_eq!(Event::decode(&out[..n]), Some(event), "{event:?}");
         }
-        // Too small a buffer: None, not a panic. Only CLOSE, COPY and CUT
-        // fit in one byte.
+        // Too small a buffer: None, not a panic. Only CLOSE, COPY, CUT
+        // and REDRAW fit in one byte.
         for event in events {
             let fits = event.encode(&mut out[..1]).is_some();
-            assert_eq!(fits, matches!(event, Event::Close | Event::Copy | Event::Cut), "{event:?}");
+            assert_eq!(fits, matches!(event, Event::Close | Event::Copy | Event::Cut | Event::Redraw), "{event:?}");
         }
     }
 
@@ -781,6 +796,7 @@ mod tests {
             b"\x0e\x02",                         // contrast neither on nor off
             b"\x0e",                             // CONTRAST cut short
             b"\x0b",                             // no such event
+            b"\x14\x00",                         // REDRAW with something after it
         ] {
             assert_eq!(Event::decode(bytes), None, "{bytes:?}");
         }

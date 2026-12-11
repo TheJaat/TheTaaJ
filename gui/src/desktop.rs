@@ -273,6 +273,62 @@ impl<'a> Kept<'a> {
     }
 }
 
+/// What a window server keeps of its own state in its hold (K204's
+/// rest, desktop-19), so that one started again after a crash is as the
+/// user left it: high contrast, the light theme, the screen reader, the
+/// magnifier's zoom, the pointer's acceleration, and the desk shown.
+/// Without it a crash turned high contrast and the screen reader off -
+/// a user who needs them lost them without a word. (Reduce motion is
+/// kept in settingsd already: K231.)
+///
+/// Five bytes: SESSION_VERSION, the switches (bit 0 contrast, 1 light,
+/// 2 reader), zoom (1 to ZOOM_MAX), acceleration (0 to ACCEL_MAX), the
+/// desk shown (below DESKS). Anything else - another version, a bit or
+/// a value out of range, another length - reads as None, and a display
+/// starts as it always has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Session {
+    pub contrast: bool,
+    pub light: bool,
+    pub reader: bool,
+    pub zoom: u8,
+    pub acceleration: u8,
+    pub desk: u8,
+}
+
+/// The layout `Session::write` writes; a display that reads another
+/// starts afresh.
+pub const SESSION_VERSION: u8 = 1;
+/// The magnifier's largest zoom (`display zoom`).
+pub const ZOOM_MAX: u8 = 3;
+/// The pointer's highest acceleration (abi::display::ACCEL_MAX: the
+/// display checks they agree).
+pub const ACCEL_MAX: u8 = 3;
+
+impl Default for Session {
+    /// A display's start: everything off, zoom 1, acceleration 1 (the
+    /// pointer's default level), the first desk.
+    fn default() -> Session {
+        Session { contrast: false, light: false, reader: false, zoom: 1, acceleration: 1, desk: 0 }
+    }
+}
+
+impl Session {
+    pub fn write(&self) -> [u8; 5] {
+        let switches = u8::from(self.contrast) | u8::from(self.light) << 1 | u8::from(self.reader) << 2;
+        [SESSION_VERSION, switches, self.zoom, self.acceleration, self.desk]
+    }
+
+    /// None if `data` is not what `write` writes.
+    pub fn read(data: &[u8]) -> Option<Session> {
+        let &[SESSION_VERSION, switches, zoom, acceleration, desk] = data else { return None };
+        if switches > 7 || !(1..=ZOOM_MAX).contains(&zoom) || acceleration > ACCEL_MAX || desk >= DESKS {
+            return None;
+        }
+        Some(Session { contrast: switches & 1 != 0, light: switches & 2 != 0, reader: switches & 4 != 0, zoom, acceleration, desk })
+    }
+}
+
 impl Window {
     /// What a window server keeps of this window (`Kept`).
     pub fn kept(&self) -> alloc::vec::Vec<u8> {
@@ -1442,6 +1498,36 @@ mod tests {
             assert!(got >= 135 && (255 - got) % OPACITY_STEP == 0);
             assert_eq!(opacity(got), got);
         }
+    }
+
+    #[test]
+    fn a_kept_session_reads_back_and_nothing_else_does() {
+        // desktop-19: every value there and back.
+        for contrast in [false, true] {
+            for light in [false, true] {
+                for reader in [false, true] {
+                    for zoom in 1..=ZOOM_MAX {
+                        for acceleration in 0..=ACCEL_MAX {
+                            for desk in 0..DESKS {
+                                let session = Session { contrast, light, reader, zoom, acceleration, desk };
+                                assert_eq!(Session::read(&session.write()), Some(session));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Anything else is None: a display then starts as it always did.
+        let good = Session { contrast: true, light: false, reader: true, zoom: 2, acceleration: 3, desk: 1 }.write();
+        for (at, bad) in [(0, 2), (0, 0), (1, 8), (2, 0), (2, ZOOM_MAX + 1), (3, ACCEL_MAX + 1), (4, DESKS)] {
+            let mut data = good;
+            data[at] = bad;
+            assert_eq!(Session::read(&data), None, "byte {at} = {bad}");
+        }
+        assert_eq!(Session::read(&good[..4]), None);
+        assert_eq!(Session::read(&[&good[..], &[0]].concat()), None);
+        assert_eq!(Session::read(&[]), None);
+        assert_eq!(Session::default().zoom, 1);
     }
 
     #[test]

@@ -621,6 +621,13 @@ fn main() -> i64 {
                 log!("{} {}", if matches!(event, Event::Contrast(_)) { "high contrast" } else { "light theme" }, if on { "on" } else { "off" });
             }
             Event::Reader(on) => edit.reader = on,
+            // A display started again (desktop-19): everything drawn
+            // again, as for a change of colours, the colours kept.
+            Event::Redraw => {
+                edit.window.surface().fill(Rect::new(0, 0, WIDTH, HEIGHT), edit.theme.panel);
+                edit.whole = true;
+                log!("asked to draw again");
+            }
             Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) | Event::Speak(_) | Event::InputMethod(_) => {}
         }
         // The screen reader (K127): the line moved to, the character
