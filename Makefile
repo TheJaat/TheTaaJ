@@ -690,6 +690,13 @@ export MKISO = $(CURDIR)/tools/mkiso/target/release/mkiso
 PKGTOOL         = tools/pkgtool/target/release/pkgtool
 SIGNING_KEY     = $(BUILD_DIR)/signing
 PACKAGE_VERSION = 0.1.0
+# What `sysinfo` and the settings window's About page say they were
+# built from (K227): the commits of TheTaaJ and TheKernel, and the day.
+# Read with option_env! in those two programs only (taaj::build!), so a
+# new commit relinks them and nothing else; "unknown" outside git.
+export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
+export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
+export TAAJ_BUILD_DATE := $(shell date -u +%Y-%m-%d)
 DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo netbench netfilter timesync service poisoned askoff survive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
@@ -719,6 +726,11 @@ DISK_PROGRAMS += pagecheck swapcheck
 DISK_PROGRAMS += keyring keycheck
 # Attributes (J111): a file's named, typed values.
 DISK_PROGRAMS += attr
+# What the system is and runs on (K227): its release, build, CPU,
+# machine, firmware, memory and uptime.
+DISK_PROGRAMS += sysinfo
+# The PCI devices and the programs driving them (K227).
+DISK_PROGRAMS += lsdev
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -728,7 +740,7 @@ $(TFSTOOL_RS) mkdir $(1) bin > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) $(2) > /dev
 endef
 # make-test-disk-from DISK USER_BIN C_BIN [BLOCKS]: the programs are those
 # compiled for one CPU or the other; everything else is the same. The
-# programs go in /bin (J55). 12 MiB, TEST_DISK_BLOCKS: at 4 MiB the boot test's
+# programs go in /bin (J55). 12 MiB (16 MiB since sysinfo-1), TEST_DISK_BLOCKS: at 4 MiB the boot test's
 # session left 9 blocks of 1024 once libc had regex (the test-disk-8m
 # journal entry), and every C program carries libc; at 8 MiB what is put
 # on it took 1931 of 2048 blocks, and after K117 (every program that
@@ -739,7 +751,13 @@ endef
 # (make-http-disk) are HTTP_DISK_BLOCKS - at 2048 they started with 37
 # blocks free, the crash reports and logs a test writes filled them, and
 # fs ended in the middle of a download (the fix-kill64 journal entry).
-TEST_DISK_BLOCKS = 3072
+# 16 MiB since 2026-12-09 (sysinfo-1, agreed with TheJat-WSL in the
+# mailbox): that night's branches add programs to every test disk -
+# sysinfo and lsdev here, volume and temp on others - and 12 MiB had
+# about 260 blocks free once its files were on, near TEST_DISK_MIN_FREE.
+# The ahci, nvme, usb and aarch64-pci tests check the size the drivers
+# read (32768 sectors, 16 MiB) and moved with it.
+TEST_DISK_BLOCKS = 4096
 # The three boot tests' disks (boot64, boot64-uefi, aarch64's: the long
 # session of TEST_KEYS, which writes the most): 16 MiB. At 12 MiB, in the
 # night test of 2026-12-05, main's boot test started with 325 blocks free
@@ -749,7 +767,8 @@ TEST_DISK_BLOCKS = 3072
 # aarch64-std) use it too: they put rusthello (1.1 MiB) on a disk that
 # already holds every program, and with shell-3's the x86 one had too
 # little room left ("put: no free blocks"). The other tests' disks stay
-# 12 MiB: the ahci, nvme, usb and aarch64-pci tests check that size.
+# 16 MiB now, as TEST_DISK_BLOCKS: the ahci, nvme, usb and aarch64-pci
+# tests check that size.
 # EXPECT_DISK's size line is worked out from this.
 BOOT_TEST_DISK_BLOCKS = 4096
 # The disks the loader and kernel are put on as /boot (`put-boot`:
@@ -1358,6 +1377,16 @@ top64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/top-test.sh x86_64 $(ISO64_IMG) $(TOP64_LOG).disk $(TOP64_LOG)
 	@echo "top64-test passed"
 
+
+# `sysinfo` and `lsdev` (K227): what the system is and runs on, and the
+# PCI devices with their drivers - by BIOS (SMBIOS found by the kernel)
+# and by UEFI (SMBIOS passed by the loader); scripts/sysinfo-test.sh.
+SYSINFO64_LOG = $(BUILD_DIR)/sysinfo64.log
+sysinfo64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SYSINFO64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/sysinfo-test.sh x86_64 $(ISO64_IMG) $(SYSINFO64_LOG).disk $(SYSINFO64_LOG)
+	@$(KERNEL64_DIR)/scripts/sysinfo-test.sh x86_64 $(ISO64_IMG) $(SYSINFO64_LOG).disk $(SYSINFO64_LOG).uefi $(OVMF)
+	@echo "sysinfo64-test passed"
 
 # Tracing (K139): `trace` records the kernel's events on every CPU for a
 # span, and shows them (scripts/trace-test.sh).
@@ -3354,6 +3383,17 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+SYSINFO_A64_LOG = $(BUILD_DIR)/aarch64/sysinfo.log
+aarch64-sysinfo-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SYSINFO_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/sysinfo-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SYSINFO_A64_LOG).disk $(SYSINFO_A64_LOG)
+	@echo "aarch64-sysinfo-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 TRACE_A64_LOG = $(BUILD_DIR)/aarch64/trace.log
 aarch64-trace-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -3705,6 +3745,8 @@ TEST64_PARTS = \
 	aarch64-log-test \
 	top64-test \
 	aarch64-top-test \
+	sysinfo64-test \
+	aarch64-sysinfo-test \
 	trace64-test \
 	aarch64-trace-test \
 	profile64-test \
