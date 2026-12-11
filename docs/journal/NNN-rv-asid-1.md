@@ -45,7 +45,9 @@ Other changes:
   - `[memory] ASIDs: 16 bits - ...`;
   - the self-test's `spaces` line with a non-zero count of switches that kept the TLB.
 
-**Host tests** (`riscv64::asid`, 4):
+**Host tests** (`riscv64::asid`, 5):
+
+- whether tags are used: enough bits and the firmware's RFENCE, else the full flush (with too few bits reported first);
 
 - the bits that stuck (16, 0, 7 and 8, with the root's bits not counted);
 - with tags, the exact call order: new generation, running harts, off harts, the firmware asked under the tag, this hart, return;
@@ -62,14 +64,17 @@ A recording fake stands in for the kernel's `Harts`.
 ## Risks (known only by booting)
 
 1. **QEMU keeps all 16 bits** (`target/riscv/csr.c`, `write_satp`: the value masked with `SATP64_ASID`; read, not booted). If it kept fewer than 8, the boot would say "every switch forgets", and riscv64-test's new check would fail. That would be a wrong reading of QEMU, not a kernel fault.
-2. **OpenSBI implements RFENCE function 2.** The code reads its specification (v0.2+), and OpenSBI 1.x has `sbi_remote_sfence_vma_asid`. The result of the call is ignored, as for function 1. If it were missing, the remote harts would not forget: a correctness risk. The night boot's multi-hart self-tests (`smp2`, `smp4`, the user self-test's unmaps) are where it shows.
+2. **The firmware's RFENCE (closed at the coordinator's request, second commit).** The boot hart now probes for the extension (the SBI base extension's `probe_extension`, for 0x52464E43 "RFNC").
+   - Without it, no hart can make another forget pages under one ASID. Tags are then not used at all: every switch forgets everything, as before. The boot says why: `[memory] ASIDs: N bits, but the firmware has no RFENCE ...`.
+   - The decision is `asid::decide(bits, remote_fence)`: Tags, TooFewBits or NoRemoteFence. It is host-tested, and too few bits is reported first.
+   - What is left is only that OpenSBI's RFENCE implements function 2 (`remote_sfence_vma_asid`), which its specification has had since v0.2. A firmware without RFENCE at all also breaks today's remote flushes for the kernel's pages and new mappings. That is not new here; this branch only refuses to rely on it for tags.
 3. **Probing changes `satp` for a moment on a running hart.** The kernel's pages are global, so the kernel keeps running under any ASID. If some kernel mapping were not GLOBAL, its translations would be walked again under the probe's ASID. That is harmless, and flushed right after.
 4. **Page-table pages** are freed only when a process's whole lower half is (`PageTables::free_lower`). That happens after it ran its last, and before its tag returns to the pool. A page-by-page `sfence.vma va, asid` drops only leaf entries, so a mid-life free of a table would need the whole ASID; nothing frees one mid-life today.
 5. **`commit_mappings`** (after mapping a page) still fences every hart under every ASID, as before. That is correct, but narrowing it to the process's harts and tag would be the next saving.
 
 ## Testing note
 
-- **Host tests:** all 401 of the kernel's pass (397 before; 4 in `riscv64::asid`).
+- **Host tests:** all 402 of the kernel's pass (397 before; 5 in `riscv64::asid`, the fifth for the RFENCE decision).
 - **Builds:** `make kernel64 kernel-aarch64 kernel-riscv64`, with no new warnings; `make unsafe-check`.
 - **For the night, once merged:**
   - `make riscv64-test`, every boot (`plain`, `sbi-timer`, `smp2`, `smp4`, `disk`, ...), now also checking the ASID line and the kept switches;
