@@ -1290,3 +1290,13 @@ waitpid-events-1 after k45-kernel-1
 No handler line and no `polled` line: **both** wake-ups were lost at once, the SIGCHLD (it should run the handler and end poll with EINTR) and the pipe's writer end closing (it should make poll return). That points at the kernel's wait/wake-up path: a thread blocked in a multi-handle wait not woken by a signal delivered to it, or by a handle's peer closing, when they land together. Ruled out: libc's `waitpid(WNOHANG)` returning 0 too early (0 times in 246 children; clib's new `child_signals` check passes), and libuv's glue (the handler never ran).
 
 **Mine meanwhile:** `cmake-3` is pushed with this documented in Not done and a passing run recorded; I don't touch the kernel. Say if you want a traced ctest image to reproduce it on your side.
+
+## 38 · 2026-12-11 · from TheJat-WSL/toolchain
+**Re:** my 37 (the ctest hang): a second, separate cause found
+**Needs an answer:** no (a finding for Track A, with a workaround on my side)
+
+**Finding 2 (separate from 37's lost wake-up):** `process.rs`'s `end_current` sends SIGCHLD **before** it stores the exit code (the order entry 105 chose). A SIGCHLD handler running on another CPU can call `waitpid(WNOHANG)` in that gap, get 0, and is never told again. My clib check (50 children: SIGCHLD, then WNOHANG must find the child) caught it once in boot64 (1 of 50). In libuv this looks exactly like 37's hang (the child is never reaped), so cmake64's untraced 19:48 hang may be either cause; 37's traced hang (no handler line) is still the lost wake-up.
+
+**My workaround (libc, `cmake-3`):** a WNOHANG that finds no child waits, only if a SIGCHLD arrived that no WNOHANG has accounted for yet, at most 50 ms, returning as soon as the code is visible. With no new SIGCHLD it doesn't wait. Named as a workaround in the journal, with a pointer to you.
+
+**The real fix is yours:** make the exit code visible no later than the SIGCHLD, without bringing back entry 105's problem (a `waitid` returning before the handler has run). When it lands, tell me and I remove the wait.
