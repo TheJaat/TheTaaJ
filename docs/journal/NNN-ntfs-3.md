@@ -63,7 +63,8 @@ ntfs-2 wrote NTFS only as far as a directory's index had room. A new name in a f
 2. **The tests ran out of records ("no free space") at about 200 files:** mkntfs makes $MFT small, and nothing here grows it (item 5). Fix: the test volumes have ntfs-3g make 1200 files and remove them first, so $MFT is grown and its records are free.
 3. **The cut test's "names out" case asked for names that were never made:** its tree stopped growing at the third kind of split, about 35 names, and it removed 40. Fix: that tree is filled to 150 names first. Found by reproducing it on its own, with the tree checked after every removal: the crate was right.
 4. **The "leaf split" cut case did not split:** its name was shorter than the one that set off the split, so it fitted. The test now asserts that each case makes the change it is named for (blocks or depth before and after), and the name is as long as the trigger's and sorts as late.
-5. **ntfs-2 gave a file made in an ntfs-3g directory no security.** ntfs-3g keeps a `$SECURITY_DESCRIPTOR` in each record and no security id in `$STANDARD_INFORMATION`. Fix: new records copy the parent's descriptor.
+5. **The boot test's check for a failed `mkdir`, `mv` or `rm` matched the registry's own log line** ("shell gave mv: files tmp mnt ..."), so mnt64-test's first run failed with every command done. Fix: the check is anchored to the start of a line, where the programs' errors are.
+6. **ntfs-2 gave a file made in an ntfs-3g directory no security.** ntfs-3g keeps a `$SECURITY_DESCRIPTOR` in each record and no security id in `$STANDARD_INFORMATION`. Fix: new records copy the parent's descriptor.
 
 ## How I checked it
 

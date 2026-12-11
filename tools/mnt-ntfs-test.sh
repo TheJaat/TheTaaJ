@@ -141,7 +141,7 @@ said '^written by taaj' "cat did not read made.txt back"
 said '/mnt/gone\.txt: 6 bytes' "write did not write gone.txt"
 grep -aEq 'rm: /mnt/gone' "$log" && fail "ntfs: rm did not remove gone.txt"
 grep -aEq ' gone\.txt.?$' "$log" && fail "ntfs: ls still lists gone.txt"
-grep -aEq 'mkdir: /mnt/newdir: |mv: |rm: /mnt/empty' "$log" && fail "ntfs: mkdir, mv or rm of a directory failed"
+grep -aEq '^(mkdir: /mnt/newdir: |mv: |rm: /mnt/empty)' "$log" && fail "ntfs: mkdir, mv or rm of a directory failed"
 said ' moved\.txt.?$' "ls /mnt/newdir did not list the moved file"
 # Here: the volume taken out of the disk, whole by ntfsfix, and read by
 # ntfs-3g as TheTaaJ left it.
