@@ -219,3 +219,9 @@ files 1 Attrs 26 name:text8 number:u64 data:bytes &answer
 files 1 AttrRead 27 name:text8 number:u64 data:bytes &answer
 files 1 AttrWrite 28 name:text8 number:u64 data:bytes &answer
 files 1 AttrRemove 29 name:text8 number:u64 data:bytes &answer
+bluetooth 1 Version 0 version:u16 &answer
+bluetooth 1 Ping 1 &answer
+bluetooth 1 Radios 2 &answer
+bluetooth 1 Scan 3 seconds:u8 &answer
+bluetooth 1 Devices 4 &answer
+bluetooth 1 Answer reply status:u8 text:text

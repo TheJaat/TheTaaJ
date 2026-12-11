@@ -71,6 +71,14 @@ pub mod op {
     pub const INQUIRY: u16 = opcode(0x01, 0x0001);
     pub const INQUIRY_CANCEL: u16 = opcode(0x01, 0x0002);
     pub const REMOTE_NAME_REQUEST: u16 = opcode(0x01, 0x0019);
+    pub const DISCONNECT: u16 = opcode(0x01, 0x0006);
+    pub const REJECT_CONNECTION_REQUEST: u16 = opcode(0x01, 0x000A);
+    pub const LINK_KEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x000C);
+    pub const PIN_CODE_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x000E);
+    pub const USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x002D);
+    pub const USER_PASSKEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x002F);
+    pub const IO_CAPABILITY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x0034);
+    pub const DELETE_STORED_LINK_KEY: u16 = opcode(0x03, 0x0012);
     // Controller and baseband (3).
     pub const SET_EVENT_MASK: u16 = opcode(0x03, 0x0001);
     pub const RESET: u16 = opcode(0x03, 0x0003);
@@ -88,6 +96,7 @@ pub mod op {
     pub const LE_READ_BUFFER_SIZE: u16 = opcode(0x08, 0x0002);
     pub const LE_SET_SCAN_PARAMETERS: u16 = opcode(0x08, 0x000B);
     pub const LE_SET_SCAN_ENABLE: u16 = opcode(0x08, 0x000C);
+    pub const LE_LONG_TERM_KEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x08, 0x001B);
 }
 
 /// Event codes.
@@ -95,7 +104,14 @@ pub mod ev {
     pub const INQUIRY_COMPLETE: u8 = 0x01;
     pub const INQUIRY_RESULT: u8 = 0x02;
     pub const CONNECTION_COMPLETE: u8 = 0x03;
+    pub const CONNECTION_REQUEST: u8 = 0x04;
     pub const DISCONNECTION_COMPLETE: u8 = 0x05;
+    pub const ENCRYPTION_CHANGE: u8 = 0x08;
+    pub const PIN_CODE_REQUEST: u8 = 0x16;
+    pub const LINK_KEY_REQUEST: u8 = 0x17;
+    pub const IO_CAPABILITY_REQUEST: u8 = 0x31;
+    pub const USER_CONFIRMATION_REQUEST: u8 = 0x33;
+    pub const USER_PASSKEY_REQUEST: u8 = 0x34;
     pub const REMOTE_NAME_COMPLETE: u8 = 0x07;
     pub const COMMAND_COMPLETE: u8 = 0x0E;
     pub const COMMAND_STATUS: u8 = 0x0F;
@@ -107,6 +123,7 @@ pub mod ev {
     /// LE meta subevents.
     pub const LE_CONNECTION_COMPLETE: u8 = 0x01;
     pub const LE_ADVERTISING_REPORT: u8 = 0x02;
+    pub const LE_LONG_TERM_KEY_REQUEST: u8 = 0x05;
 }
 
 /// The most a command's or an event's parameters are: their length is
@@ -406,6 +423,10 @@ pub struct Info {
     /// ACL packets: the most data in one, and how many it holds at once.
     pub acl_length: u16,
     pub acl_packets: u16,
+    /// LE's own ACL buffers, if it has them (LE Read Buffer Size; 0: LE
+    /// links share the ones above).
+    pub le_acl_length: u16,
+    pub le_acl_packets: u8,
     /// LE (bit 6 of the features' byte 4): whether it can scan for
     /// Bluetooth Low Energy devices - keyboards and mice, mostly.
     pub le: bool,
@@ -461,14 +482,34 @@ pub struct Controller<T: Transport> {
     event: [u8; EVENT_MAX],
     /// Inquiry Complete has come since the last `scan`.
     pub inquiry_complete: bool,
+    /// Events that came while a command's answer was waited for, kept
+    /// for `next_event` (bt-4: before, they were dropped - a device found,
+    /// a PIN asked for, packets completed). The oldest is dropped when
+    /// it is full, and counted.
+    deferred: [([u8; EVENT_MAX], usize); DEFERRED],
+    first: usize,
+    count: usize,
+    pub events_dropped: u32,
 }
+
+/// Events kept while a command is waited for.
+pub const DEFERRED: usize = 8;
 
 impl<T: Transport> Controller<T> {
     /// Starts the controller: Reset; its version, features, address and
     /// buffers; the events wanted; LE switched on for the host, if it
     /// has LE. Waits up to a second for each.
     pub fn start(transport: T) -> Result<Controller<T>, Failure> {
-        let mut controller = Controller { transport, info: Info::default(), event: [0; EVENT_MAX], inquiry_complete: false };
+        let mut controller = Controller {
+            transport,
+            info: Info::default(),
+            event: [0; EVENT_MAX],
+            inquiry_complete: false,
+            deferred: [([0; EVENT_MAX], 0); DEFERRED],
+            first: 0,
+            count: 0,
+            events_dropped: 0,
+        };
         controller.run(op::RESET, &[])?;
         let version = controller.run_answer(op::READ_LOCAL_VERSION, &[], 8)?;
         controller.info.hci_version = version[0];
@@ -491,21 +532,73 @@ impl<T: Transport> Controller<T> {
             | 1 << (ev::HARDWARE_ERROR - 1)
             | 1 << (ev::INQUIRY_RESULT_WITH_RSSI - 1)
             | 1 << (ev::EXTENDED_INQUIRY_RESULT - 1)
+            // What a host that pairs with nobody yet must refuse (bt-4,
+            // `policy`): connections asked of it, PINs, link keys, I/O
+            // capabilities, confirmations, passkeys; and encryption's
+            // changes, which set a link's security.
+            | 1 << (ev::CONNECTION_REQUEST - 1)
+            | 1 << (ev::ENCRYPTION_CHANGE - 1)
+            | 1 << (ev::PIN_CODE_REQUEST - 1)
+            | 1 << (ev::LINK_KEY_REQUEST - 1)
+            | 1 << (ev::IO_CAPABILITY_REQUEST - 1)
+            | 1 << (ev::USER_CONFIRMATION_REQUEST - 1)
+            | 1 << (ev::USER_PASSKEY_REQUEST - 1)
             | 1 << 61; // LE meta (bit 61)
         controller.run(op::SET_EVENT_MASK, &mask.to_le_bytes())?;
         if controller.info.le {
             controller.run(op::WRITE_LE_HOST_SUPPORTED, &[1, 0])?;
-            // Connections and advertising reports.
+            // Connections, advertising reports, updates, remote features,
+            // and the long-term key asked for (refused until bt-5).
             controller.run(op::LE_SET_EVENT_MASK, &0x1Fu64.to_le_bytes())?;
+            let buffers = controller.run_answer(op::LE_READ_BUFFER_SIZE, &[], 3)?;
+            controller.info.le_acl_length = u16::from_le_bytes([buffers[0], buffers[1]]);
+            controller.info.le_acl_packets = buffers[2];
         }
         Ok(controller)
     }
 
     /// Sends a command and waits for its Command Complete: its status
-    /// must be 0. Other events are left in the stream for later - except
-    /// a hardware error, which is a failure.
-    fn run(&mut self, opcode: u16, parameters: &[u8]) -> Result<(), Failure> {
+    /// must be 0. Other events are kept for `next_event` - except a
+    /// hardware error, which is a failure.
+    pub fn run(&mut self, opcode: u16, parameters: &[u8]) -> Result<(), Failure> {
         self.run_answer(opcode, parameters, 0).map(|_| ())
+    }
+
+    /// Sends a command without waiting for its answer (a negative reply,
+    /// whose Command Complete says nothing the host needs).
+    pub fn send(&mut self, opcode: u16, parameters: &[u8]) -> Result<(), Failure> {
+        let command = Command::new(opcode, parameters);
+        if self.transport.command(command.bytes()) {
+            Ok(())
+        } else {
+            Err(Failure::NotSent(opcode))
+        }
+    }
+
+    fn defer(&mut self, n: usize) {
+        let at = (self.first + self.count) % DEFERRED;
+        self.deferred[at].0[..n].copy_from_slice(&self.event[..n]);
+        self.deferred[at].1 = n;
+        if self.count == DEFERRED {
+            self.first = (self.first + 1) % DEFERRED;
+            self.events_dropped += 1;
+        } else {
+            self.count += 1;
+        }
+    }
+
+    /// The next event: one kept while a command was waited for, else the
+    /// transport's next. Its bytes in `into`.
+    pub fn next_event(&mut self, into: &mut [u8; EVENT_MAX]) -> Option<usize> {
+        if self.count > 0 {
+            let (bytes, n) = &self.deferred[self.first];
+            into[..*n].copy_from_slice(&bytes[..*n]);
+            let n = *n;
+            self.first = (self.first + 1) % DEFERRED;
+            self.count -= 1;
+            return Some(n);
+        }
+        self.transport.event(into)
     }
 
     /// As `run`, giving the answer after the status (at least `length`
@@ -538,7 +631,9 @@ impl<T: Transport> Controller<T> {
                     // A status of 0 for a command answered later (Inquiry):
                     // it has been taken.
                     (_, Some((done, 0))) if done == opcode => return Ok([0; PARAMETERS_MAX]),
-                    _ => {} // another's, or a device found: not waited for
+                    // Another command's answer, or a device found, a PIN
+                    // asked for: kept for the host's own loop.
+                    _ => self.defer(n),
                 }
             }
             if self.transport.ticks() - start > COMMAND_WAIT {
@@ -583,7 +678,9 @@ impl<T: Transport> Controller<T> {
     /// advertisement). Returns the index of the device changed or added.
     pub fn next_found(&mut self, into: &mut [Option<Found>]) -> Option<usize> {
         loop {
-            let n = self.transport.event(&mut self.event)?;
+            let mut bytes = [0u8; EVENT_MAX];
+            let n = self.next_event(&mut bytes)?;
+            self.event = bytes;
             let Some(event) = Event::parse(&self.event[..n]) else { continue };
             if event.code == ev::INQUIRY_COMPLETE {
                 self.inquiry_complete = true;
@@ -703,6 +800,7 @@ fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
 
 pub mod l2cap;
 pub mod link;
+pub mod policy;
 pub mod usb;
 
 #[cfg(test)]

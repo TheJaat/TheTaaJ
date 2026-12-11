@@ -67,6 +67,8 @@ impl Transport for Sim {
             op::READ_BD_ADDR => ADDRESS.to_vec(),
             // ACL 1021 bytes, SCO 96, 8 ACL packets, 0 SCO.
             op::READ_BUFFER_SIZE => vec![0xFD, 0x03, 96, 8, 0, 0, 0],
+            // LE: 251 bytes, 4 packets, buffers of its own.
+            op::LE_READ_BUFFER_SIZE => vec![251, 0, 4],
             op::INQUIRY => {
                 // Answered with Command Status: the results come later.
                 self.events.push_back(event(ev::COMMAND_STATUS, &[0, 1, 0x01, 0x04]));
@@ -121,7 +123,7 @@ fn a_controller_starts_and_says_what_it_is() {
     assert!(info.le);
     assert_eq!(
         controller.transport().opcodes(),
-        [op::RESET, op::READ_LOCAL_VERSION, op::READ_LOCAL_FEATURES, op::READ_BD_ADDR, op::READ_BUFFER_SIZE, op::SET_EVENT_MASK, op::WRITE_LE_HOST_SUPPORTED, op::LE_SET_EVENT_MASK]
+        [op::RESET, op::READ_LOCAL_VERSION, op::READ_LOCAL_FEATURES, op::READ_BD_ADDR, op::READ_BUFFER_SIZE, op::SET_EVENT_MASK, op::WRITE_LE_HOST_SUPPORTED, op::LE_SET_EVENT_MASK, op::LE_READ_BUFFER_SIZE]
     );
     // The event mask: LE meta (bit 61), inquiry results, connections.
     let mask = u64::from_le_bytes(controller.transport().sent[5].1.clone().try_into().unwrap());
@@ -412,8 +414,8 @@ fn discovery_ends_at_its_time_without_inquiry_complete() {
 fn what_comes_for_others_while_a_radio_starts_is_kept_for_later() {
     // bt-3: another radio plugged in, another radio's event, and this
     // radio's own ACL packet arrive between the start's events: the start
-    // goes on; the first two are kept in order, the ACL packet (no
-    // connection is open) is not.
+    // goes on; the first two are kept in order, the ACL packet in its own
+    // ring for L2CAP (bt-4; bt-3 dropped it).
     let mut channel = SimLink::new(Sim::new());
     let other_event = link::Message::packet(9, link::Kind::Event, &[0x0E, 4, 1, 0x03, 0x0C, 0]).unwrap();
     let own_acl = link::Message::packet(7, link::Kind::Acl, &[0x40, 0x20, 1, 0, 0xAA]).unwrap();
@@ -425,6 +427,29 @@ fn what_comes_for_others_while_a_radio_starts_is_kept_for_later() {
     assert_eq!(host.next_kept(), Some(other_event));
     assert_eq!(host.next_kept(), None);
     assert!(!host.gone);
+    let mut acl = [0u8; link::ACL_KEPT_MAX];
+    assert_eq!(host.next_acl(&mut acl).map(|n| acl[..n].to_vec()), Some(vec![0x40, 0x20, 1, 0, 0xAA]));
+    assert_eq!(host.next_acl(&mut acl), None);
+}
+
+#[test]
+fn a_flood_of_acl_cannot_push_out_a_radio_gone() {
+    // bt-4: a peer sending ACL as fast as the radio takes it fills the
+    // ACL ring, not the one `Gone` is kept in.
+    let mut channel = SimLink::new(Sim::new());
+    for n in 0..100u8 {
+        channel.incoming.push_back(link::Message::packet(7, link::Kind::Acl, &[0x40, 0x20, 1, 0, n]).unwrap());
+    }
+    channel.incoming.push_back(link::Message::Gone { radio: 7 });
+    let mut host = link::Host::new(channel, 7);
+    let mut event = [0u8; EVENT_MAX];
+    while Transport::event(&mut host, &mut event).is_some() {}
+    assert!(host.gone);
+    assert_eq!(host.next_kept(), Some(link::Message::Gone { radio: 7 }));
+    assert_eq!(host.acl_dropped, 100 - link::ACL_KEPT as u32);
+    let mut acl = [0u8; link::ACL_KEPT_MAX];
+    assert_eq!(host.next_acl(&mut acl), Some(5));
+    assert_eq!(acl[4], 0, "the oldest kept, the newest dropped");
 }
 
 #[test]
@@ -618,7 +643,7 @@ mod acl_stream_tests {
 }
 
 mod l2cap_tests {
-    use crate::l2cap::{self, code, Reassembler, Signal, Signaller};
+    use crate::l2cap::{self, code, Reassembler, Signal};
     use std::vec::Vec;
 
     #[test]
@@ -653,33 +678,6 @@ mod l2cap_tests {
     }
 
     #[test]
-    fn the_signaller_answers_echo_information_and_refuses_connections() {
-        let mut payload = [0u8; 128];
-        let mut at = Signal::write(code::ECHO_REQUEST, 1, b"ping", &mut payload);
-        at += Signal::write(code::INFORMATION_REQUEST, 2, &[2, 0], &mut payload[at..]);
-        at += Signal::write(code::CONNECTION_REQUEST, 3, &l2cap::connection_request(l2cap::PSM_HID_CONTROL, 0x0047), &mut payload[at..]);
-        at += Signal::write(code::DISCONNECTION_REQUEST, 4, &[0x40, 0, 0x47, 0], &mut payload[at..]);
-        at += Signal::write(0x7F, 5, &[], &mut payload[at..]);
-        at += Signal::write(code::ECHO_RESPONSE, 6, &[], &mut payload[at..]);
-        let mut signaller = Signaller::default();
-        let mut out = [0u8; 256];
-        let n = signaller.answer(&payload[..at], &mut out);
-        let mut answers = Vec::new();
-        Signal::each(&out[..n], |s| answers.push((s.code, s.identifier, s.data.to_vec())));
-        assert_eq!(
-            answers,
-            [
-                (code::ECHO_RESPONSE, 1, b"ping".to_vec()),
-                (code::INFORMATION_RESPONSE, 2, vec![2, 0, 0, 0, 0, 0, 0, 0]),
-                (code::CONNECTION_RESPONSE, 3, vec![0, 0, 0x47, 0, 2, 0, 0, 0]),
-                (code::COMMAND_REJECT, 4, vec![2, 0, 0x40, 0, 0x47, 0]),
-                (code::COMMAND_REJECT, 5, vec![0, 0]),
-            ]
-        );
-        assert_eq!(signaller.refused, 1);
-    }
-
-    #[test]
     fn configuration_carries_the_mtu() {
         let request = l2cap::configure_mtu(0x0047, 1024);
         assert_eq!(request, [0x47, 0, 0, 0, 1, 2, 0x00, 0x04]);
@@ -691,5 +689,492 @@ mod l2cap_tests {
         let mut count = 0;
         Signal::each(&[code::ECHO_REQUEST, 1, 10, 0, 1, 2], |_| count += 1);
         assert_eq!(count, 0);
+    }
+}
+
+/// The L2CAP engine (bt-4) against a simulated peer: what it sends is
+/// read back as signalling commands, what it says is kept.
+mod engine_tests {
+    use crate::l2cap::{self, code, le_code, Engine, Out, Policy, Refusal, Security, Signal};
+    use std::vec;
+    use std::vec::Vec;
+
+    const LINK: u16 = 0x0B;
+    const LE_LINK: u16 = 0x0C;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Said {
+        Frame(u16, u16, Vec<u8>),
+        Opened(u16, u16, u16),
+        Closed(u16, u16),
+        Data(u16, Vec<u8>),
+        Refused(u16, u16),
+    }
+
+    struct Peer {
+        engine: Engine,
+        said: Vec<Said>,
+        now: u64,
+    }
+
+    impl Peer {
+        fn new(policy: Policy) -> Peer {
+            let mut engine = Engine::new(policy);
+            assert!(engine.link_up(LINK, false));
+            assert!(engine.link_up(LE_LINK, true));
+            Peer { engine, said: Vec::new(), now: 0 }
+        }
+
+        fn take(&mut self) -> Vec<Said> {
+            std::mem::take(&mut self.said)
+        }
+
+        fn sink(said: &mut Vec<Said>) -> impl FnMut(Out) + '_ {
+            move |o| {
+                said.push(match o {
+                    Out::Frame { handle, frame } => {
+                        let (cid, payload) = l2cap::parse(frame).expect("a whole frame");
+                        assert_eq!(frame.len(), 4 + payload.len());
+                        Said::Frame(handle, cid, payload.to_vec())
+                    }
+                    Out::Opened { cid, psm, mtu, .. } => Said::Opened(cid, psm, mtu),
+                    Out::Closed { cid, psm, .. } => Said::Closed(cid, psm),
+                    Out::Data { cid, payload, .. } => Said::Data(cid, payload.to_vec()),
+                    Out::Refused { psm, result, .. } => Said::Refused(psm, result),
+                })
+            }
+        }
+
+        /// A frame from the peer on `cid`, as one ACL packet.
+        fn send(&mut self, handle: u16, cid: u16, payload: &[u8]) {
+            let mut frame = l2cap::header(payload.len() as u16, cid).to_vec();
+            frame.extend_from_slice(payload);
+            let mut packets = Vec::new();
+            l2cap::fragment(handle, &frame, 1021, |p| packets.push(p.to_vec()));
+            let now = self.now;
+            for p in packets {
+                self.engine.receive(&p, now, &mut Self::sink(&mut self.said));
+            }
+        }
+
+        fn signal(&mut self, code: u8, identifier: u8, data: &[u8]) {
+            let mut payload = [0u8; 1100];
+            let n = Signal::write(code, identifier, data, &mut payload);
+            self.send(LINK, l2cap::CID_SIGNALLING, &payload[..n]);
+        }
+
+        fn tick(&mut self, now: u64) {
+            self.now = now;
+            self.engine.tick(now, &mut Self::sink(&mut self.said));
+        }
+
+        fn connect(&mut self, psm: u16) -> Result<u16, Refusal> {
+            let now = self.now;
+            self.engine.connect(LINK, psm, now, &mut Self::sink(&mut self.said))
+        }
+    }
+
+    /// The signalling commands in what was said, on `cid`.
+    fn signals(said: &[Said], on: u16) -> Vec<(u8, u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        for s in said {
+            if let Said::Frame(_, cid, payload) = s {
+                if *cid == on {
+                    Signal::each(payload, |s| out.push((s.code, s.identifier, s.data.to_vec())));
+                }
+            }
+        }
+        out
+    }
+
+    fn le16(values: &[u16]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn sdp_policy() -> Policy {
+        let mut policy = Policy::none();
+        assert!(policy.serve(l2cap::PSM_SDP, Security::None));
+        policy
+    }
+
+    #[test]
+    fn echo_information_and_what_is_not_served_are_answered() {
+        let mut peer = Peer::new(Policy::none());
+        let mut payload = [0u8; 128];
+        let mut at = Signal::write(code::ECHO_REQUEST, 1, b"ping", &mut payload);
+        at += Signal::write(code::INFORMATION_REQUEST, 2, &[2, 0], &mut payload[at..]);
+        at += Signal::write(code::CONNECTION_REQUEST, 3, &l2cap::connection_request(l2cap::PSM_HID_CONTROL, 0x0047), &mut payload[at..]);
+        at += Signal::write(code::DISCONNECTION_REQUEST, 4, &[0x40, 0, 0x47, 0], &mut payload[at..]);
+        at += Signal::write(0x7F, 5, &[], &mut payload[at..]);
+        at += Signal::write(code::ECHO_RESPONSE, 6, &[], &mut payload[at..]);
+        // Identifier 0 is no command's: skipped.
+        at += Signal::write(code::ECHO_REQUEST, 0, b"x", &mut payload[at..]);
+        peer.send(LINK, l2cap::CID_SIGNALLING, &payload[..at]);
+        let said = peer.take();
+        assert_eq!(
+            signals(&said, l2cap::CID_SIGNALLING),
+            [
+                (code::ECHO_RESPONSE, 1, b"ping".to_vec()),
+                (code::INFORMATION_RESPONSE, 2, vec![2, 0, 0, 0, 0, 0, 0, 0]),
+                (code::CONNECTION_RESPONSE, 3, vec![0, 0, 0x47, 0, 2, 0, 0, 0]),
+                (code::COMMAND_REJECT, 4, vec![2, 0, 0x40, 0, 0x47, 0]),
+                (code::COMMAND_REJECT, 5, vec![0, 0]),
+            ]
+        );
+        assert!(said.contains(&Said::Refused(l2cap::PSM_HID_CONTROL, l2cap::RESULT_PSM_NOT_SUPPORTED)));
+        assert_eq!(peer.engine.counts.skipped, 1);
+    }
+
+    /// The peer opens a channel to SDP: our answer, our configuration;
+    /// theirs taken; open. Returns our CID.
+    fn open_from_peer(peer: &mut Peer, their_mtu: u16) -> u16 {
+        peer.signal(code::CONNECTION_REQUEST, 7, &l2cap::connection_request(l2cap::PSM_SDP, 0x0050));
+        let said = signals(&peer.take(), l2cap::CID_SIGNALLING);
+        assert_eq!(said[0], (code::CONNECTION_RESPONSE, 7, le16(&[0x40, 0x50, 0, 0])));
+        let (c, our_id, data) = said[1].clone();
+        assert_eq!((c, data), (code::CONFIGURATION_REQUEST, l2cap::configure_mtu(0x50, l2cap::MTU_IN).to_vec()));
+        peer.signal(code::CONFIGURATION_REQUEST, 8, &l2cap::configure_mtu(0x40, their_mtu));
+        assert_eq!(signals(&peer.take(), l2cap::CID_SIGNALLING), [(code::CONFIGURATION_RESPONSE, 8, le16(&[0x50, 0, 0]))]);
+        peer.signal(code::CONFIGURATION_RESPONSE, our_id, &le16(&[0x40, 0, 0]));
+        assert_eq!(peer.take(), [Said::Opened(0x40, l2cap::PSM_SDP, their_mtu)]);
+        0x40
+    }
+
+    #[test]
+    fn a_channel_the_peer_asks_for_is_configured_both_ways_then_open() {
+        let mut peer = Peer::new(sdp_policy());
+        let cid = open_from_peer(&mut peer, 100);
+        // Data both ways, within each side's MTU.
+        peer.send(LINK, cid, b"hello");
+        assert_eq!(peer.take(), [Said::Data(cid, b"hello".to_vec())]);
+        peer.send(LINK, cid, &[0; l2cap::MTU_IN as usize + 1]);
+        assert_eq!(peer.take(), []);
+        assert_eq!(peer.engine.counts.over_mtu, 1);
+        let mut said = Vec::new();
+        assert_eq!(peer.engine.send(LINK, cid, &[1; 101], &mut Peer::sink(&mut said)), Err(Refusal::TooLong));
+        assert_eq!(peer.engine.send(LINK, cid, &[1; 100], &mut Peer::sink(&mut said)), Ok(()));
+        assert_eq!(said, [Said::Frame(LINK, 0x50, vec![1; 100])]);
+        // Data on a CID nobody opened: dropped.
+        peer.send(LINK, 0x41, b"x");
+        assert_eq!(peer.take(), []);
+        // The peer closes it.
+        peer.signal(code::DISCONNECTION_REQUEST, 9, &le16(&[0x40, 0x50]));
+        let said = peer.take();
+        assert_eq!(signals(&said, l2cap::CID_SIGNALLING), [(code::DISCONNECTION_RESPONSE, 9, le16(&[0x40, 0x50]))]);
+        assert!(said.contains(&Said::Closed(0x40, l2cap::PSM_SDP)));
+        assert_eq!(peer.engine.channels_in_use(), 0);
+    }
+
+    #[test]
+    fn no_channel_to_hid_without_an_authenticated_link_either_way() {
+        let mut policy = Policy::none();
+        // Asked to serve HID on any link: its floor is kept.
+        assert!(policy.serve(l2cap::PSM_HID_INTERRUPT, Security::None));
+        assert_eq!(policy.needs(l2cap::PSM_HID_INTERRUPT), Security::Authenticated);
+        let mut peer = Peer::new(policy);
+        peer.signal(code::CONNECTION_REQUEST, 3, &l2cap::connection_request(l2cap::PSM_HID_INTERRUPT, 0x0047));
+        let said = peer.take();
+        assert_eq!(signals(&said, l2cap::CID_SIGNALLING), [(code::CONNECTION_RESPONSE, 3, le16(&[0, 0x47, l2cap::RESULT_SECURITY_BLOCK, 0]))]);
+        // Encrypted is not enough either.
+        peer.engine.set_security(LINK, Security::Encrypted, 0, &mut Peer::sink(&mut peer.said));
+        assert_eq!(peer.connect(l2cap::PSM_HID_CONTROL), Err(Refusal::Insecure));
+        peer.signal(code::CONNECTION_REQUEST, 4, &l2cap::connection_request(l2cap::PSM_HID_INTERRUPT, 0x0047));
+        assert_eq!(signals(&peer.take(), l2cap::CID_SIGNALLING)[0].2, le16(&[0, 0x47, l2cap::RESULT_SECURITY_BLOCK, 0]));
+        // Authenticated: taken. Then the link loses it: the channel closes.
+        peer.engine.set_security(LINK, Security::Authenticated, 0, &mut Peer::sink(&mut peer.said));
+        peer.signal(code::CONNECTION_REQUEST, 5, &l2cap::connection_request(l2cap::PSM_HID_INTERRUPT, 0x0047));
+        assert_eq!(signals(&peer.take(), l2cap::CID_SIGNALLING)[0].2, le16(&[0x40, 0x47, 0, 0]));
+        peer.engine.set_security(LINK, Security::Encrypted, 0, &mut Peer::sink(&mut peer.said));
+        let said = peer.take();
+        assert!(said.contains(&Said::Closed(0x40, l2cap::PSM_HID_INTERRUPT)));
+        assert_eq!(signals(&said, l2cap::CID_SIGNALLING)[0].0, code::DISCONNECTION_REQUEST);
+    }
+
+    #[test]
+    fn requests_of_ours_are_bounded_and_given_up_on() {
+        let mut policy = Policy::none();
+        policy.serve(l2cap::PSM_SDP, Security::None);
+        let mut peer = Peer::new(policy);
+        for n in 0..l2cap::PENDING {
+            assert_eq!(peer.connect(l2cap::PSM_SDP), Ok(0x40 + n as u16));
+        }
+        assert_eq!(peer.connect(l2cap::PSM_SDP), Err(Refusal::Busy), "a ninth request waits for none");
+        assert_eq!(peer.engine.channels_in_use(), l2cap::PENDING);
+        peer.take();
+        peer.tick(l2cap::RTX);
+        assert_eq!(peer.take(), [], "not yet");
+        peer.tick(l2cap::RTX + 1);
+        let said = peer.take();
+        assert_eq!(said.iter().filter(|s| matches!(s, Said::Closed(_, _))).count(), l2cap::PENDING);
+        assert_eq!((peer.engine.counts.timed_out, peer.engine.channels_in_use(), peer.engine.pending_requests()), (8, 0, 0));
+    }
+
+    #[test]
+    fn a_channel_we_ask_for_opens_after_a_pending_answer() {
+        let mut peer = Peer::new(sdp_policy());
+        assert_eq!(peer.connect(l2cap::PSM_SDP), Ok(0x40));
+        let said = signals(&peer.take(), l2cap::CID_SIGNALLING);
+        let (_, id, data) = said[0].clone();
+        assert_eq!(data, le16(&[l2cap::PSM_SDP, 0x40]));
+        peer.signal(code::CONNECTION_RESPONSE, id, &le16(&[0, 0x40, l2cap::RESULT_PENDING, 0]));
+        assert_eq!(peer.take(), []);
+        // An answer with another identifier, or for another CID: not ours.
+        peer.signal(code::CONNECTION_RESPONSE, id.wrapping_add(1), &le16(&[0x60, 0x40, 0, 0]));
+        peer.signal(code::CONNECTION_RESPONSE, id, &le16(&[0x60, 0x41, 0, 0]));
+        assert_eq!(peer.take(), []);
+        peer.signal(code::CONNECTION_RESPONSE, id, &le16(&[0x60, 0x40, 0, 0]));
+        let said = signals(&peer.take(), l2cap::CID_SIGNALLING);
+        let (c, config_id, data) = said[0].clone();
+        assert_eq!((c, data), (code::CONFIGURATION_REQUEST, l2cap::configure_mtu(0x60, l2cap::MTU_IN).to_vec()));
+        // Our MTU refused, 300 proposed: asked again once with it.
+        let mut refusal = le16(&[0x40, 0, 1]);
+        refusal.extend_from_slice(&[1, 2, 0x2C, 0x01]);
+        peer.signal(code::CONFIGURATION_RESPONSE, config_id, &refusal);
+        let said = signals(&peer.take(), l2cap::CID_SIGNALLING);
+        let (_, config_id, data) = said[0].clone();
+        assert_eq!(data, l2cap::configure_mtu(0x60, 300).to_vec());
+        peer.signal(code::CONFIGURATION_RESPONSE, config_id, &le16(&[0x40, 0, 0]));
+        peer.signal(code::CONFIGURATION_REQUEST, 20, &le16(&[0x40, 0]));
+        let said = peer.take();
+        assert!(said.contains(&Said::Opened(0x40, l2cap::PSM_SDP, l2cap::MTU_DEFAULT)), "{said:?}");
+    }
+
+    #[test]
+    fn configuration_options_are_read_strictly() {
+        let mut peer = Peer::new(sdp_policy());
+        peer.signal(code::CONNECTION_REQUEST, 7, &l2cap::connection_request(l2cap::PSM_SDP, 0x0050));
+        peer.take();
+        let config = |options: &[u8], flags: u16| {
+            let mut d = le16(&[0x40, flags]);
+            d.extend_from_slice(options);
+            d
+        };
+        let answer = |peer: &mut Peer| signals(&peer.take(), l2cap::CID_SIGNALLING)[0].2.clone();
+        // An MTU below 48: unacceptable, 48 proposed.
+        peer.signal(code::CONFIGURATION_REQUEST, 1, &config(&[1, 2, 47, 0], 0));
+        assert_eq!(answer(&mut peer), [0x50, 0, 0, 0, 1, 0, 1, 2, 48, 0]);
+        // An enhanced mode: unacceptable, the basic mode proposed.
+        peer.signal(code::CONFIGURATION_REQUEST, 2, &config(&[4, 9, 3, 0, 0, 0, 0, 0, 0, 0, 0], 0));
+        assert_eq!(answer(&mut peer)[4..9], [1, 0, 4, 9, 0]);
+        // An option not known (9), and one that is a hint (0x89): the first
+        // named, the second passed over.
+        peer.signal(code::CONFIGURATION_REQUEST, 3, &config(&[0x89, 1, 0, 9, 1, 0], 0));
+        assert_eq!(answer(&mut peer), [0x50, 0, 0, 0, 3, 0, 9]);
+        // An option running past the end; an MTU of 3 bytes; the
+        // continuation flag: rejected.
+        for (options, flags) in [(vec![1, 4, 0, 1], 0), (vec![1, 3, 0, 1, 0], 0), (vec![1, 2, 0, 1], 1)] {
+            peer.signal(code::CONFIGURATION_REQUEST, 4, &config(&options, flags));
+            assert_eq!(answer(&mut peer), [0x50, 0, 0, 0, 2, 0]);
+        }
+        // For a channel that is not: rejected as an invalid CID.
+        peer.signal(code::CONFIGURATION_REQUEST, 5, &le16(&[0x44, 0]));
+        assert_eq!(signals(&peer.take(), l2cap::CID_SIGNALLING), [(code::COMMAND_REJECT, 5, le16(&[2, 0x44, 0]))]);
+        assert_eq!(peer.engine.channels_in_use(), 1, "still configuring");
+    }
+
+    #[test]
+    fn signalling_frames_and_their_commands_are_bounded() {
+        let mut peer = Peer::new(Policy::none());
+        // A signalling frame past the MTU: rejected, the MTU said.
+        let mut big = vec![code::ECHO_REQUEST, 9];
+        big.extend_from_slice(&(l2cap::SIGNALLING_MTU as u16 - 3).to_le_bytes());
+        big.resize(l2cap::SIGNALLING_MTU + 1, 0);
+        peer.send(LINK, l2cap::CID_SIGNALLING, &big);
+        assert_eq!(signals(&peer.take(), l2cap::CID_SIGNALLING), [(code::COMMAND_REJECT, 9, le16(&[1, l2cap::SIGNALLING_MTU as u16]))]);
+        // Twenty echoes in one frame: sixteen answered, four skipped.
+        let mut payload = Vec::new();
+        for n in 1..=20u8 {
+            let mut c = [0u8; 8];
+            let k = Signal::write(code::ECHO_REQUEST, n, &[], &mut c);
+            payload.extend_from_slice(&c[..k]);
+        }
+        peer.send(LINK, l2cap::CID_SIGNALLING, &payload);
+        assert_eq!(signals(&peer.take(), l2cap::CID_SIGNALLING).len(), l2cap::COMMANDS_PER_FRAME);
+        assert_eq!(peer.engine.counts.skipped, 4);
+        // An echo's answer fits the least MTU a peer may have.
+        peer.signal(code::ECHO_REQUEST, 1, &[7; 200]);
+        assert_eq!(signals(&peer.take(), l2cap::CID_SIGNALLING)[0].2.len(), 44);
+        // Commands too short for what they say they are: not understood.
+        peer.signal(code::CONNECTION_REQUEST, 2, &[1]);
+        assert_eq!(signals(&peer.take(), l2cap::CID_SIGNALLING), [(code::COMMAND_REJECT, 2, vec![0, 0])]);
+    }
+
+    #[test]
+    fn le_links_refuse_pairing_channels_and_attributes() {
+        let mut peer = Peer::new(Policy::none());
+        // Pairing asked for, or security: "pairing not supported".
+        peer.send(LE_LINK, l2cap::CID_SMP, &[0x01, 3, 0, 0x2D, 16, 7, 7]);
+        peer.send(LE_LINK, l2cap::CID_SMP, &[0x0B, 0x2D]);
+        let said = peer.take();
+        assert_eq!(said, [Said::Frame(LE_LINK, l2cap::CID_SMP, vec![5, 5]), Said::Frame(LE_LINK, l2cap::CID_SMP, vec![5, 5])]);
+        assert_eq!(peer.engine.counts.pairing_refused, 2);
+        // On a classic link, its own SMP channel.
+        peer.send(LINK, l2cap::CID_SMP_BREDR, &[0x01, 3, 0, 0x2D, 16, 7, 7]);
+        assert_eq!(peer.take(), [Said::Frame(LINK, l2cap::CID_SMP_BREDR, vec![5, 5])]);
+        // Attributes: the MTU exchange, a read, an indication.
+        peer.send(LE_LINK, l2cap::CID_ATT, &[0x02, 0x00, 0x02]);
+        peer.send(LE_LINK, l2cap::CID_ATT, &[0x0A, 0x03, 0x00]);
+        peer.send(LE_LINK, l2cap::CID_ATT, &[0x1D, 0x03, 0x00, 1]);
+        peer.send(LE_LINK, l2cap::CID_ATT, &[0x1B, 0x03, 0x00, 1]);
+        assert_eq!(
+            peer.take(),
+            [
+                Said::Frame(LE_LINK, l2cap::CID_ATT, vec![0x03, 23, 0]),
+                Said::Frame(LE_LINK, l2cap::CID_ATT, vec![0x01, 0x0A, 0, 0, 0x06]),
+                Said::Frame(LE_LINK, l2cap::CID_ATT, vec![0x1E]),
+            ]
+        );
+        // LE signalling: parameters refused, a credit-based channel
+        // refused, a frame past 23 bytes rejected.
+        let mut payload = [0u8; 64];
+        let n = Signal::write(le_code::CONNECTION_PARAMETER_UPDATE_REQUEST, 1, &[6, 0, 6, 0, 0, 0, 0xC8, 0], &mut payload);
+        peer.send(LE_LINK, l2cap::CID_LE_SIGNALLING, &payload[..n]);
+        let n = Signal::write(le_code::CREDIT_BASED_CONNECTION_REQUEST, 2, &[0x25, 0, 0x40, 0, 23, 0, 23, 0, 1, 0], &mut payload);
+        peer.send(LE_LINK, l2cap::CID_LE_SIGNALLING, &payload[..n]);
+        let n = Signal::write(code::ECHO_REQUEST, 3, &[0; 20], &mut payload);
+        peer.send(LE_LINK, l2cap::CID_LE_SIGNALLING, &payload[..n]);
+        assert_eq!(
+            signals(&peer.take(), l2cap::CID_LE_SIGNALLING),
+            [
+                (le_code::CONNECTION_PARAMETER_UPDATE_RESPONSE, 1, vec![1, 0]),
+                (le_code::CREDIT_BASED_CONNECTION_RESPONSE, 2, vec![0, 0, 0, 0, 0, 0, 0, 0, 2, 0]),
+                (code::COMMAND_REJECT, 3, le16(&[1, 23])),
+            ]
+        );
+        // Classic signalling on an LE link, and LE's on a classic one: dropped.
+        let n = Signal::write(code::ECHO_REQUEST, 4, &[], &mut payload);
+        peer.send(LE_LINK, l2cap::CID_SIGNALLING, &payload[..n]);
+        peer.send(LINK, l2cap::CID_LE_SIGNALLING, &payload[..n]);
+        assert_eq!(peer.take(), []);
+        assert_eq!(peer.engine.connect(LE_LINK, l2cap::PSM_SDP, 0, &mut |_| {}), Err(Refusal::NoLink));
+    }
+
+    #[test]
+    fn a_link_gone_takes_its_channels_and_requests_with_it() {
+        let mut peer = Peer::new(sdp_policy());
+        let cid = open_from_peer(&mut peer, 200);
+        assert_eq!(peer.connect(l2cap::PSM_SDP), Ok(0x41));
+        peer.take();
+        peer.engine.link_down(LINK, &mut Peer::sink(&mut peer.said));
+        let said = peer.take();
+        assert!(said.contains(&Said::Closed(cid, l2cap::PSM_SDP)) && said.contains(&Said::Closed(0x41, l2cap::PSM_SDP)));
+        assert_eq!((peer.engine.channels_in_use(), peer.engine.pending_requests()), (0, 0));
+        // Its packets now: dropped.
+        peer.signal(code::ECHO_REQUEST, 1, &[]);
+        assert_eq!(peer.take(), []);
+        // Links are bounded too.
+        let mut engine = Engine::default();
+        for h in 0..l2cap::LINKS as u16 {
+            assert!(engine.link_up(h, false));
+        }
+        assert!(!engine.link_up(99, false));
+    }
+}
+
+/// The defaults before any pairing (bt-4): a radio's start, and every
+/// event that asks something of the host refused.
+mod policy_tests {
+    use super::{event, Sim};
+    use crate::policy::{self, Act};
+    use crate::{ev, op, Address, Controller, Event};
+    use std::vec;
+
+    const PEER: [u8; 6] = [6, 5, 4, 3, 2, 1];
+
+    fn started() -> Controller<Sim> {
+        let mut controller = Controller::start(Sim::new()).unwrap();
+        policy::start(&mut controller).unwrap();
+        controller.transport().sent.clear();
+        controller
+    }
+
+    fn act(controller: &mut Controller<Sim>, code: u8, parameters: &[u8]) -> Act {
+        let bytes = event(code, parameters);
+        policy::on_event(controller, &Event::parse(&bytes).unwrap())
+    }
+
+    #[test]
+    fn a_radio_starts_hidden_with_no_keys_kept_in_it() {
+        let mut controller = Controller::start(Sim::new()).unwrap();
+        controller.transport().sent.clear();
+        policy::start(&mut controller).unwrap();
+        assert_eq!(controller.transport().sent, [(op::WRITE_SCAN_ENABLE, vec![0]), (op::DELETE_STORED_LINK_KEY, vec![0, 0, 0, 0, 0, 0, 1])]);
+        // A radio without Delete Stored Link Key is not refused for it.
+        let mut sim = Sim::new();
+        sim.failing = Some((op::DELETE_STORED_LINK_KEY, 0x01));
+        let mut controller = Controller::start(sim).unwrap();
+        assert_eq!(policy::start(&mut controller), Ok(()));
+    }
+
+    #[test]
+    fn every_pairing_and_connection_asked_of_the_host_is_refused() {
+        let mut controller = started();
+        let peer = Address(PEER);
+        let mut with_class = PEER.to_vec();
+        with_class.extend_from_slice(&[0x40, 0x05, 0x00, 1]);
+        for (code, parameters, opcode, reply) in [
+            (ev::CONNECTION_REQUEST, with_class.clone(), op::REJECT_CONNECTION_REQUEST, vec![6, 5, 4, 3, 2, 1, 0x0F]),
+            (ev::PIN_CODE_REQUEST, PEER.to_vec(), op::PIN_CODE_REQUEST_NEGATIVE_REPLY, PEER.to_vec()),
+            (ev::LINK_KEY_REQUEST, PEER.to_vec(), op::LINK_KEY_REQUEST_NEGATIVE_REPLY, PEER.to_vec()),
+            (ev::IO_CAPABILITY_REQUEST, PEER.to_vec(), op::IO_CAPABILITY_REQUEST_NEGATIVE_REPLY, vec![6, 5, 4, 3, 2, 1, 0x18]),
+            (ev::USER_CONFIRMATION_REQUEST, [&PEER[..], &[1, 2, 3, 0][..]].concat(), op::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY, PEER.to_vec()),
+            (ev::USER_PASSKEY_REQUEST, PEER.to_vec(), op::USER_PASSKEY_REQUEST_NEGATIVE_REPLY, PEER.to_vec()),
+        ] {
+            let got = act(&mut controller, code, &parameters);
+            assert!(matches!(got, Act::Refused { address: Some(a), .. } if a == peer), "{code:#x}: {got:?}");
+            assert_eq!(controller.transport().sent.pop(), Some((opcode, reply)), "{code:#x}");
+        }
+        // LE: the long-term key asked for (handle 0x41).
+        let got = act(&mut controller, ev::LE_META, &[ev::LE_LONG_TERM_KEY_REQUEST, 0x41, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9]);
+        assert!(matches!(got, Act::Refused { address: None, .. }));
+        assert_eq!(controller.transport().sent.pop(), Some((op::LE_LONG_TERM_KEY_REQUEST_NEGATIVE_REPLY, vec![0x41, 0])));
+        // Too short to name an address: nothing sent.
+        assert_eq!(act(&mut controller, ev::PIN_CODE_REQUEST, &[1, 2, 3]), Act::Nothing);
+        assert!(controller.transport().sent.is_empty());
+    }
+
+    #[test]
+    fn links_encryption_and_completed_packets_are_read() {
+        let mut controller = started();
+        let mut complete = vec![0, 0x0B, 0x00];
+        complete.extend_from_slice(&PEER);
+        complete.extend_from_slice(&[1, 0]);
+        assert_eq!(act(&mut controller, ev::CONNECTION_COMPLETE, &complete), Act::LinkUp { handle: 0x0B, address: Address(PEER), le: false });
+        // A failed one, or an SCO link: nothing.
+        complete[0] = 4;
+        assert_eq!(act(&mut controller, ev::CONNECTION_COMPLETE, &complete), Act::Nothing);
+        complete[0] = 0;
+        complete[9] = 0;
+        assert_eq!(act(&mut controller, ev::CONNECTION_COMPLETE, &complete), Act::Nothing);
+        let mut le = vec![ev::LE_CONNECTION_COMPLETE, 0, 0x0C, 0x00, 0, 0];
+        le.extend_from_slice(&PEER);
+        le.extend_from_slice(&[0x18, 0, 0, 0, 0xC8, 0, 0]);
+        assert_eq!(act(&mut controller, ev::LE_META, &le), Act::LinkUp { handle: 0x0C, address: Address(PEER), le: true });
+        assert_eq!(act(&mut controller, ev::DISCONNECTION_COMPLETE, &[0, 0x0B, 0, 0x13]), Act::LinkDown { handle: 0x0B, reason: 0x13 });
+        assert_eq!(act(&mut controller, ev::ENCRYPTION_CHANGE, &[0, 0x0B, 0, 1]), Act::Encryption { handle: 0x0B, on: true });
+        assert_eq!(act(&mut controller, ev::ENCRYPTION_CHANGE, &[0x05, 0x0B, 0, 1]), Act::Encryption { handle: 0x0B, on: false });
+        // Two handles' counts; one claiming more entries than it has.
+        let mut done = [(0, 0); policy::COMPLETED];
+        done[0] = (0x0B, 3);
+        done[1] = (0x0C, 2);
+        assert_eq!(act(&mut controller, ev::NUMBER_OF_COMPLETED_PACKETS, &[2, 0x0B, 0, 3, 0, 0x0C, 0, 2, 0]), Act::Completed { done, count: 2 });
+        done[1] = (0, 0);
+        assert_eq!(act(&mut controller, ev::NUMBER_OF_COMPLETED_PACKETS, &[9, 0x0B, 0, 3, 0]), Act::Completed { done, count: 1 });
+    }
+
+    #[test]
+    fn events_that_come_while_a_command_is_waited_for_are_kept() {
+        // bt-2's controller dropped them: a PIN asked for in the middle of
+        // a command went unanswered.
+        let mut controller = Controller::start(Sim::new()).unwrap();
+        controller.transport().events.push_back(event(ev::PIN_CODE_REQUEST, &PEER));
+        controller.run(op::WRITE_SCAN_ENABLE, &[0]).unwrap();
+        let mut bytes = [0u8; crate::EVENT_MAX];
+        let mut codes = vec::Vec::new();
+        while let Some(n) = controller.next_event(&mut bytes) {
+            codes.push(bytes[0]);
+            assert!(n >= 2);
+        }
+        assert!(codes.contains(&ev::PIN_CODE_REQUEST), "{codes:?}");
     }
 }

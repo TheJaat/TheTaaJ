@@ -222,11 +222,38 @@ pub struct Host<C: Channel> {
     pub dropped: u32,
     /// This radio's commands or ACL packets `usb` could not deliver.
     pub undelivered: u32,
+    /// This radio's ACL packets, kept for the host's L2CAP (bt-4: before,
+    /// they were dropped). A ring of their own, so that a peer flooding
+    /// ACL cannot push a radio's `Gone` out of `kept`.
+    acl: [([u8; ACL_KEPT_MAX], u16); ACL_KEPT],
+    acl_first: usize,
+    acl_count: usize,
+    /// ACL packets dropped because `acl` was full.
+    pub acl_dropped: u32,
 }
+
+/// ACL packets kept for the host between two looks: as many as a radio
+/// may have in flight to it, about.
+pub const ACL_KEPT: usize = 16;
+/// The largest ACL packet kept: its header and a piece.
+pub const ACL_KEPT_MAX: usize = 4 + 1024;
 
 impl<C: Channel> Host<C> {
     pub fn new(channel: C, radio: u8) -> Host<C> {
-        Host { channel, radio, gone: false, kept: [None; KEPT], first: 0, count: 0, dropped: 0, undelivered: 0 }
+        Host {
+            channel,
+            radio,
+            gone: false,
+            kept: [None; KEPT],
+            first: 0,
+            count: 0,
+            dropped: 0,
+            undelivered: 0,
+            acl: [([0; ACL_KEPT_MAX], 0); ACL_KEPT],
+            acl_first: 0,
+            acl_count: 0,
+            acl_dropped: 0,
+        }
     }
 
     /// Keeps a message for later; the oldest is dropped when full.
@@ -250,6 +277,34 @@ impl<C: Channel> Host<C> {
         self.first = (self.first + 1) % KEPT;
         self.count -= 1;
         message
+    }
+
+    /// Keeps one of this radio's ACL packets; the newest is dropped when
+    /// full (a frame missing a piece is dropped whole by L2CAP's
+    /// reassembly anyway).
+    fn keep_acl(&mut self, bytes: &[u8]) {
+        if self.acl_count == ACL_KEPT || bytes.len() > ACL_KEPT_MAX {
+            self.acl_dropped += 1;
+            return;
+        }
+        let at = (self.acl_first + self.acl_count) % ACL_KEPT;
+        self.acl[at].0[..bytes.len()].copy_from_slice(bytes);
+        self.acl[at].1 = bytes.len() as u16;
+        self.acl_count += 1;
+    }
+
+    /// The next ACL packet from this radio, kept while its events were
+    /// read: its length in `into`.
+    pub fn next_acl(&mut self, into: &mut [u8; ACL_KEPT_MAX]) -> Option<usize> {
+        if self.acl_count == 0 {
+            return None;
+        }
+        let (bytes, n) = &self.acl[self.acl_first];
+        let n = usize::from(*n);
+        into[..n].copy_from_slice(&bytes[..n]);
+        self.acl_first = (self.acl_first + 1) % ACL_KEPT;
+        self.acl_count -= 1;
+        Some(n)
     }
 
     /// Sends an ACL packet to this radio (bt-4 uses it): false if it is
@@ -289,10 +344,11 @@ impl<C: Channel> crate::Transport for Host<C> {
                     self.gone = true;
                     self.keep(message);
                 }
-                // This radio's ACL packets: not read until there are
-                // connections (bt-4) - dropped, as the controller has
-                // none open.
-                Message::Packet { radio, kind: Kind::Acl, .. } if radio == self.radio => {}
+                // This radio's ACL packets: for L2CAP (bt-4).
+                Message::Packet { radio, kind: Kind::Acl, length, data } if radio == self.radio => {
+                    let n = usize::from(length);
+                    self.keep_acl(&data[..n]);
+                }
                 other => self.keep(other),
             }
         }

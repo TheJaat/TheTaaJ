@@ -1,6 +1,7 @@
 // Written by tools/idl: every protocol in idl/.
 pub mod audit;
 pub mod block;
+pub mod bluetooth;
 pub mod display;
 pub mod files;
 pub mod init;
