@@ -2,6 +2,10 @@
 //! (`semaphore.h`), barriers and spin locks - all in user mode on the
 //! futex calls, as the mutexes and conditions in threads.rs are.
 //!
+//! A semaphore always waits with the shared futex calls (K211): one in
+//! a memory object two programs map (`sem_init`'s `pshared`) is woken
+//! by either, and one in a program's own memory is its own, as before.
+//!
 //! Named semaphores (`sem_open`) would need a name every process can
 //! find: ENOSYS until something keeps such names.
 
@@ -63,7 +67,7 @@ fn take(sem: &Semaphore, deadline: u64) -> c_int {
         // a sleeper and wakes it; the sleep itself does not begin if the
         // count is no longer 0.
         sem.sleepers.fetch_add(1, Ordering::SeqCst);
-        let slept = taaj::futex_wait_ns_once(&sem.value, 0, deadline); // a cancel cuts it short (J59)
+        let slept = taaj::futex_wait_shared_once(&sem.value, 0, deadline); // a cancel cuts it short (J59)
         sem.sleepers.fetch_sub(1, Ordering::SeqCst);
         pthread_testcancel(); // cancelled while waiting (J59)
         if let Err(taaj::Error::TimedOut) = slept {
@@ -122,7 +126,7 @@ pub unsafe extern "C" fn sem_post(sem: *mut Semaphore) -> c_int {
         }
     }
     if sem.sleepers.load(Ordering::SeqCst) > 0 {
-        taaj::futex_wake(&sem.value, 1);
+        taaj::futex_wake_shared(&sem.value, 1);
     }
     0
 }
