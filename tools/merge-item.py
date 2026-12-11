@@ -156,6 +156,13 @@ def main():
             stop(f"TheKernel has changes, but is not on a branch named {branch}")
         if not is_ancestor("origin/main", "HEAD", KERNEL):
             stop("TheKernel's main has moved: merge it into the branch, test again, and run this again")
+    # No conflict marker left by a hand merge, in TheTaaJ or TheKernel
+    # (tools/marker-check.py): a stray `=======` in a table builds and
+    # tests as well as any line, so only this finds it before main has it.
+    markers = subprocess.run(["python3", "tools/marker-check.py"], cwd=ROOT, capture_output=True, text=True)
+    if markers.returncode != 0:
+        say(markers.stdout + markers.stderr)
+        stop("conflict markers left (above) - resolve them in the branch, and run this again")
 
     # ---- 2. numbers -------------------------------------------------------
     readme_main = git("show", "origin/main:docs/journal/README.md")

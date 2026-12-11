@@ -92,6 +92,18 @@ What 2026-12-01 taught it (entry 283), each found costing hours:
   - the queue is read again before each branch: one added meanwhile is
     tested in this night.
 
+After every merge step (the base merged in, main merged in again before
+--merge) and in merge-item.py, tools/marker-check.py: no conflict marker
+line left in a tracked file (boot-arch-join, 2026-12-11: a keep-both of
+merge-rows.py's conflict, nested in git's diff3 form, left a stray
+`=======` and `>>>>>>> theirs` in the "Now" rows). For whoever resolves a
+merge by hand, here or by day:
+  - run `git checkout --conflict=diff3 FILE` once, before resolving FILE,
+    never on a FILE already resolved: it writes the conflict again and
+    throws the resolution away (boot-arch-join's Makefile);
+  - a keep-both is both sides' lines without any marker line, then
+    tools/marker-check.py (tools/ready-check.py runs it too).
+
 NIGHT_TEST="make unsafe-check" (say) runs that instead of make test64, to
 try this script itself in minutes - and then nothing is pushed or
 posted: only a real make test64 makes a branch's merge fit to push.
@@ -340,6 +352,20 @@ def keep_times(before, cwd):
     return kept
 
 
+def markers_left():
+    """What tools/marker-check.py finds in the tree, TheKernel's included:
+    conflict marker lines a merge step left (boot-arch-join's stray
+    `=======` in the "Now" rows, 2026-12-11). Empty if none, or if the
+    tree is older than the check."""
+    if not os.path.exists(os.path.join(TREE, "tools/marker-check.py")):
+        return ""
+    done = run("python3", "tools/marker-check.py", cwd=TREE, check=False)
+    if done.returncode == 0:
+        return ""
+    said = [l for l in (done.stdout + done.stderr).splitlines() if l.strip()]
+    return " / ".join(said[-3:])[:300] or "marker-check failed"
+
+
 def prepare(branch, base_taaj, base_kernel):
     """Checks the branch out with its base merged in. Returns the TheKernel
     commit it uses, or raises with why it could not."""
@@ -413,6 +439,11 @@ def prepare_files(branch, base_taaj, base_kernel):
     merging = run("git", "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0
     if git("diff", "--cached", "--name-only") or merging:
         git("commit", "-q", "--no-edit", "-m", f"Merge {base_taaj[:10]} into {branch} (night test)")
+    # After every merge step: a marker line left in a table or a document
+    # builds and tests like any other, and would be merged in the morning.
+    left = markers_left()
+    if left:
+        raise RuntimeError(f"conflict markers in the merged tree: {left}")
     # The merge may have moved `kernel` (the base's newer one): check out
     # what the result says, not what the branch had - or the programs are
     # built against an older ABI than the kernel's.
@@ -885,6 +916,9 @@ def merge_now(branch, main_tested):
                 return False, "main moved and does not merge in by itself: " + done.stdout.strip()[-200:]
             if run("git", "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0:
                 git("commit", "-q", "--no-edit")
+            left = markers_left()
+            if left:
+                return False, f"main merged in again, but conflict markers are left: {left}"
             if not kernel_branch:
                 # main's pointer, which that merge may have moved: checked
                 # out, or merge-item.py finds `kernel` changed and merges

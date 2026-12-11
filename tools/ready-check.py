@@ -8,6 +8,8 @@ were lost to them, each found after its 25-minute test (entry 283):
     "## Bugs" and "## Testing note" (tools/testing-notes.py stops on an
     entry without the note, and merge-item.py with it - desktop-rest);
   - tools/lanes-check.py, which merge-item.py runs before merging;
+  - no conflict marker line left in any tracked file
+    (tools/marker-check.py; boot-arch-join's stray rows markers);
   - every Cargo.lock in step with its Cargo.toml: a build that has to
     write one leaves the tree changed, and merge-item.py merges nothing
     (devices-audio: a new dependency of `devices`, libc/Cargo.lock);
@@ -93,6 +95,15 @@ def locks():
                             + (f" ({said[0][:120]})" if said else ""))
 
 
+def markers():
+    """A marker line a hand merge left behind (tools/marker-check.py):
+    in a table or a document nothing else would notice it."""
+    done = subprocess.run(["python3", "tools/marker-check.py"], cwd=ROOT, capture_output=True, text=True)
+    if done.returncode != 0:
+        said = [l for l in (done.stdout + done.stderr).splitlines() if l.strip()]
+        problems.append(" / ".join(said[-4:]))  # each line says marker-check: already
+
+
 def unsafe():
     done = subprocess.run(["make", "--no-print-directory", "unsafe-check"], cwd=ROOT, capture_output=True, text=True)
     if done.returncode != 0:
@@ -102,6 +113,7 @@ def unsafe():
 
 entry()
 lanes()
+markers()
 makefile_order()
 locks()
 if FULL:

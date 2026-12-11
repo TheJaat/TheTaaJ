@@ -1,0 +1,3 @@
+# tools/marker-check.allow - files that may hold conflict marker lines
+# (tools/marker-check.py): one path or glob a line, from the top of the
+# tree. Keep it short: quoting markers indented needs no entry here.
