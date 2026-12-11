@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <stdarg.h>
 #include <unistd.h>
@@ -239,6 +240,153 @@ int getloadavg(double loads[], int n)
     for (int i = 0; i < n; i++)
         loads[i] = read[i];
     return n;
+}
+
+/* ---- scandir, alphasort (dirent.h) ---------------------------------- */
+
+int alphasort(const struct dirent **a, const struct dirent **b)
+{
+    return strcmp((*a)->d_name, (*b)->d_name);
+}
+
+int scandir(const char *path, struct dirent ***list, int (*keep)(const struct dirent *),
+            int (*order)(const struct dirent **, const struct dirent **))
+{
+    DIR *dir = opendir(path);
+    if (dir == NULL)
+        return -1;
+    struct dirent **entries = NULL;
+    size_t count = 0, room = 0;
+    struct dirent *entry;
+    int failed = 0;
+    errno = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        if (keep != NULL && !keep(entry))
+            continue;
+        if (count == room) {
+            size_t more = room ? room * 2 : 16;
+            struct dirent **grown = realloc(entries, more * sizeof *entries);
+            if (grown == NULL) {
+                failed = ENOMEM;
+                break;
+            }
+            entries = grown;
+            room = more;
+        }
+        struct dirent *copy = malloc(sizeof *copy);
+        if (copy == NULL) {
+            failed = ENOMEM;
+            break;
+        }
+        memcpy(copy, entry, sizeof *copy);
+        entries[count++] = copy;
+        errno = 0;
+    }
+    if (!failed && errno != 0)
+        failed = errno;
+    closedir(dir);
+    if (failed) {
+        while (count > 0)
+            free(entries[--count]);
+        free(entries);
+        errno = failed;
+        return -1;
+    }
+    if (order != NULL && count > 1)
+        qsort(entries, count, sizeof *entries, (int (*)(const void *, const void *))order);
+    *list = entries;
+    return (int)count;
+}
+
+/* ---- sendmsg, recvmsg, socketpair (sys/socket.h) -------------------- */
+
+/* The bytes of a message's iovecs, how many in all; -1 if they add up
+ * past what a ssize_t says. */
+static long message_length(const struct msghdr *message)
+{
+    size_t total = 0;
+    for (size_t i = 0; i < message->msg_iovlen; i++) {
+        if (message->msg_iov[i].iov_len > (size_t)0x7fffffffffffffffL - total)
+            return -1;
+        total += message->msg_iov[i].iov_len;
+    }
+    return (long)total;
+}
+
+/* sendto with the bytes gathered from the iovecs: one datagram, or one
+ * write to a stream. Control data cannot be carried (EOPNOTSUPP). */
+ssize_t sendmsg(int socket, const struct msghdr *message, int flags)
+{
+    if (message->msg_controllen != 0) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    long total = message_length(message);
+    if (total < 0 || message->msg_iovlen > IOV_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (message->msg_iovlen == 1)
+        return sendto(socket, message->msg_iov[0].iov_base, message->msg_iov[0].iov_len, flags,
+                      message->msg_name, message->msg_namelen);
+    char *all = malloc(total ? (size_t)total : 1);
+    if (all == NULL) {
+        errno = ENOMEM;
+        return -1;
+    }
+    size_t at = 0;
+    for (size_t i = 0; i < message->msg_iovlen; i++) {
+        if (message->msg_iov[i].iov_len)
+            memcpy(all + at, message->msg_iov[i].iov_base, message->msg_iov[i].iov_len);
+        at += message->msg_iov[i].iov_len;
+    }
+    ssize_t sent = sendto(socket, all, (size_t)total, flags, message->msg_name, message->msg_namelen);
+    free(all);
+    return sent;
+}
+
+/* recvfrom into one buffer, then spread over the iovecs in turn; never
+ * any control data (msg_controllen 0). A datagram longer than the
+ * iovecs is cut, and MSG_TRUNC said in msg_flags. */
+ssize_t recvmsg(int socket, struct msghdr *message, int flags)
+{
+    long total = message_length(message);
+    if (total < 0 || message->msg_iovlen > IOV_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    socklen_t *name_length = message->msg_name ? &message->msg_namelen : NULL;
+    message->msg_controllen = 0;
+    message->msg_flags = 0;
+    if (message->msg_iovlen == 1)
+        return recvfrom(socket, message->msg_iov[0].iov_base, message->msg_iov[0].iov_len, flags,
+                        message->msg_name, name_length);
+    char *all = malloc(total ? (size_t)total : 1);
+    if (all == NULL) {
+        errno = ENOMEM;
+        return -1;
+    }
+    ssize_t got = recvfrom(socket, all, (size_t)total, flags, message->msg_name, name_length);
+    size_t at = 0;
+    for (size_t i = 0; got > 0 && i < message->msg_iovlen && at < (size_t)got; i++) {
+        size_t part = message->msg_iov[i].iov_len;
+        if (part > (size_t)got - at)
+            part = (size_t)got - at;
+        if (part)
+            memcpy(message->msg_iov[i].iov_base, all + at, part);
+        at += part;
+    }
+    free(all);
+    return got;
+}
+
+int socketpair(int domain, int type, int protocol, int sockets[2])
+{
+    (void)type;
+    (void)protocol;
+    (void)sockets;
+    errno = domain == AF_UNIX ? EAFNOSUPPORT : EOPNOTSUPP;
+    return -1;
 }
 
 /* ---- the environment ----------------------------------------------- */

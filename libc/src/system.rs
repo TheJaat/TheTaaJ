@@ -254,6 +254,47 @@ pub unsafe extern "C" fn times(buffer: *mut Tms) -> c_long {
     ticks(taaj::monotonic_ns())
 }
 
+/// sys/resource.h's struct rusage, as Linux lays it out: two timevals,
+/// then fourteen counts.
+#[repr(C)]
+pub struct Rusage {
+    ru_utime: [c_long; 2],
+    ru_stime: [c_long; 2],
+    counts: [c_long; 14],
+}
+
+const RUSAGE_SELF: c_int = 0;
+const RUSAGE_CHILDREN: c_int = -1;
+const RUSAGE_THREAD: c_int = 1;
+
+/// `getrusage(who, usage)`: what a program has used. For RUSAGE_SELF,
+/// the processor time of all its threads as ru_utime (the kernel's
+/// CPU-time clock, as `times` and `clock`), the kernel keeping no
+/// separate system time (ru_stime 0); RUSAGE_THREAD says the same - the
+/// kernel counts a process's time, not a thread's. Its children's time
+/// is not kept: RUSAGE_CHILDREN is all 0. The counts after the times
+/// (memory, faults, switches) are not kept either: 0. 0, or -1 with
+/// EINVAL for any other `who`.
+///
+/// # Safety
+/// `usage` must be valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn getrusage(who: c_int, usage: *mut Rusage) -> c_int {
+    let used = match who {
+        RUSAGE_SELF | RUSAGE_THREAD => taaj::process_cpu_ns(),
+        RUSAGE_CHILDREN => 0,
+        _ => {
+            errno.store(crate::errno::EINVAL, Ordering::Relaxed);
+            return -1;
+        }
+    };
+    let micros = used / 1000;
+    let utime = [(micros / 1_000_000) as c_long, (micros % 1_000_000) as c_long];
+    // SAFETY: the caller's promise.
+    unsafe { usage.write(Rusage { ru_utime: utime, ru_stime: [0, 0], counts: [0; 14] }) };
+    0
+}
+
 /// `timespec_get(t, base)`: C11's clock_gettime(CLOCK_REALTIME, t).
 /// Returns `base` if it is TIME_UTC, the only one; else 0.
 ///

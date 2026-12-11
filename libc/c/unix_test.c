@@ -21,6 +21,11 @@
  *                       host's (glibc's, POSIXLY_CORRECT: no reordering)
  *   getloadavg          the host's /proc/loadavg read: what the host's
  *                       says, give or take what changed in between
+ *   scandir             a directory made on the host: the same names, in
+ *                       the same order, as the host's, kept and not
+ *   sendmsg, recvmsg    a datagram to this machine over the host's own
+ *                       UDP: gathered from two buffers, spread over two;
+ *                       control data refused; socketpair's two refusals
  *   setenv and the rest set, replaced, kept, removed, and listed
  *
  * Built and run by `make libc-test`. */
@@ -28,6 +33,10 @@
 #define _GNU_SOURCE
 #include <fnmatch.h>
 #include <getopt.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <errno.h>
 #include <libgen.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +57,18 @@ int taaj_fnmatch(const char *pattern, const char *string, int flags);
 int taaj_getopt(int argc, char *const argv[], const char *optstring);
 int taaj_getopt_long(int argc, char *const argv[], const char *optstring, const struct option *longopts, int *longindex);
 int taaj_getloadavg(double loads[], int n);
+ssize_t taaj_sendmsg(int socket, const struct msghdr *message, int flags);
+ssize_t taaj_recvmsg(int socket, struct msghdr *message, int flags);
+int taaj_socketpair(int domain, int type, int protocol, int sockets[2]);
+#include <dirent.h>
+int taaj_scandir(const char *path, struct dirent ***list, int (*keep)(const struct dirent *),
+                 int (*order)(const struct dirent **, const struct dirent **));
+int taaj_alphasort(const struct dirent **a, const struct dirent **b);
+
+static int not_hidden(const struct dirent *entry)
+{
+    return entry->d_name[0] != '.';
+}
 int taaj_getopt_long_only(int argc, char *const argv[], const char *optstring, const struct option *longopts, int *longindex);
 extern char *taaj_optarg;
 extern int taaj_optind, taaj_opterr, taaj_optopt;
@@ -336,6 +357,91 @@ int main(void)
     patterns();
     getopts();
     long_getopts();
+    {
+        char directory[] = "/tmp/taaj-scandir-XXXXXX";
+        check(mkdtemp(directory) != NULL, "a directory for scandir");
+        const char *names[] = {"zeta", "alpha", "Beta", ".hidden", "mid"};
+        for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+            char path[128];
+            snprintf(path, sizeof path, "%s/%s", directory, names[i]);
+            FILE *file = fopen(path, "w");
+            if (file)
+                fclose(file);
+        }
+        for (int kept = 0; kept < 2; kept++) {
+            struct dirent **mine = NULL, **theirs = NULL;
+            int n = taaj_scandir(directory, &mine, kept ? not_hidden : NULL, taaj_alphasort);
+            int m = scandir(directory, &theirs, kept ? not_hidden : NULL, alphasort);
+            int same = n == m && n == (kept ? 4 : 7);
+            for (int i = 0; same && i < n; i++)
+                same = strcmp(mine[i]->d_name, theirs[i]->d_name) == 0;
+            check(same, kept ? "scandir with a filter: the host's names, in its order" : "scandir: the host's names, in its order");
+            for (int i = 0; i < n; i++)
+                free(mine[i]);
+            for (int i = 0; i < m; i++)
+                free(theirs[i]);
+            free(mine);
+            free(theirs);
+        }
+        struct dirent **none;
+        taaj_errno = 0;
+        check(taaj_scandir("/no/such/directory", &none, NULL, NULL) == -1, "scandir of no directory: -1");
+        for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+            char path[128];
+            snprintf(path, sizeof path, "%s/%s", directory, names[i]);
+            remove(path);
+        }
+        rmdir(directory);
+    }
+    {
+        int udp = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in here = {0};
+        here.sin_family = AF_INET;
+        here.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof here;
+        check(udp >= 0 && bind(udp, (struct sockaddr *)&here, sizeof here) == 0
+                  && getsockname(udp, (struct sockaddr *)&here, &length) == 0, "a UDP socket on the host's loopback");
+        char ab[] = "ab", cde[] = "cde";
+        struct iovec out[2] = {{ab, 2}, {cde, 3}};
+        struct msghdr sent = {0};
+        sent.msg_name = &here;
+        sent.msg_namelen = sizeof here;
+        sent.msg_iov = out;
+        sent.msg_iovlen = 2;
+        check(taaj_sendmsg(udp, &sent, 0) == 5, "sendmsg gathers two buffers into one datagram");
+        char first[3] = {0}, second[10] = {0};
+        struct iovec in[2] = {{first, 3}, {second, 10}};
+        struct sockaddr_in from = {0};
+        char control[64];
+        struct msghdr got = {0};
+        got.msg_name = &from;
+        got.msg_namelen = sizeof from;
+        got.msg_iov = in;
+        got.msg_iovlen = 2;
+        got.msg_control = control;
+        got.msg_controllen = sizeof control;
+        check(taaj_recvmsg(udp, &got, 0) == 5 && memcmp(first, "abc", 3) == 0 && strcmp(second, "de") == 0,
+              "recvmsg spreads it over two in turn");
+        check(got.msg_controllen == 0 && got.msg_flags == 0, "recvmsg: no control data");
+        check(got.msg_namelen == sizeof from && from.sin_port == here.sin_port, "recvmsg says who sent it");
+        sent.msg_control = control;
+        sent.msg_controllen = CMSG_SPACE(sizeof(int));
+        taaj_errno = 0;
+        check(taaj_sendmsg(udp, &sent, 0) == -1 && taaj_errno == EOPNOTSUPP, "sendmsg with control data: EOPNOTSUPP");
+        sent.msg_controllen = 0;
+        sent.msg_iovlen = 1;
+        check(taaj_sendmsg(udp, &sent, 0) == 2, "sendmsg of one buffer");
+        got.msg_iovlen = 1;
+        got.msg_iov[0].iov_len = 3;
+        memset(first, 0, sizeof first);
+        check(taaj_recvmsg(udp, &got, 0) == 2 && memcmp(first, "ab", 2) == 0, "recvmsg into one buffer");
+        close(udp);
+        int pair[2];
+        taaj_errno = 0;
+        check(taaj_socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1 && taaj_errno == EAFNOSUPPORT, "socketpair AF_UNIX: EAFNOSUPPORT");
+        taaj_errno = 0;
+        check(taaj_socketpair(AF_INET, SOCK_STREAM, 0, pair) == -1 && taaj_errno == EOPNOTSUPP, "socketpair AF_INET: EOPNOTSUPP, as Linux");
+    }
     {
         double mine[3] = {-1, -1, -1}, theirs[3];
         check(taaj_getloadavg(mine, 3) == 3 && getloadavg(theirs, 3) == 3, "getloadavg reads three");

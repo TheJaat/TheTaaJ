@@ -9,9 +9,9 @@
  * (EPERM). Every other limit is "infinite" (RLIM_INFINITY), as Linux
  * says of a limit nobody set: the stack is the size the program was
  * linked to ask for. setrlimit changes nothing else - asking for what
- * is already so succeeds, anything else is EPERM. TheTaaJ does
- * not tell a program its own use of the processor yet: there is no
- * getrusage. The numbers are Linux's. */
+ * is already so succeeds, anything else is EPERM. getrusage says a
+ * program's processor time, and nothing else yet. The numbers are
+ * Linux's. */
 
 #ifndef _SYS_RESOURCE_H
 #define _SYS_RESOURCE_H
@@ -59,7 +59,14 @@ int setrlimit(int resource, const struct rlimit *limit);
 int getpriority(int which, int who);
 int setpriority(int which, int who, int priority);
 
-/* What wait4 would say a child used; there are no children. */
+/* What a program has used, as Linux lays it out - and what wait4 would
+ * say a child used (there are no children it could say it of).
+ * getrusage(RUSAGE_SELF) fills ru_utime with the processor time of all
+ * its threads (the kernel's CPU-time clock: clock() and times() read the
+ * same), and RUSAGE_THREAD the same - the kernel counts a process's
+ * time; ru_stime is 0 (no separate system time is kept), and so is
+ * every count after. RUSAGE_CHILDREN: all 0 (not kept). -1 with EINVAL
+ * for any other. */
 struct rusage {
     struct timeval ru_utime;
     struct timeval ru_stime;
@@ -78,9 +85,10 @@ struct rusage {
     long ru_nvcsw;
     long ru_nivcsw;
 };
-
 #define RUSAGE_SELF 0
 #define RUSAGE_CHILDREN (-1)
+#define RUSAGE_THREAD 1
+int getrusage(int who, struct rusage *usage);
 
 #ifdef __cplusplus
 }

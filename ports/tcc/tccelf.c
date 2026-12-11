@@ -1766,8 +1766,14 @@ static void tcc_tcov_add_file(TCCState *s1, const char *filename)
 ST_FUNC void tccelf_add_crtbegin(TCCState *s1)
 {
 #if TARGETOS_TheTaaJ
-    /* nothing: _start is in libc.a */
-    (void)s1;
+    /* No crt1.o: _start is in libc.a. Asked for here, undefined, so that
+       libc.a's member with it is taken even by a program that calls
+       nothing else of the library (int main(void) { return 0; } - as
+       CMake's checks of a compiler are): an archive's member is taken
+       only for a symbol something still needs. ld.lld needs it of its
+       own accord, as the entry. */
+    if (s1->output_type == TCC_OUTPUT_EXE)
+        set_global_sym(s1, "_start", NULL, 0); /* SHN_UNDEF */
 #elif TARGETOS_OpenBSD
     if (s1->output_type != TCC_OUTPUT_DLL)
         tcc_add_crt(s1, "crt0.o");

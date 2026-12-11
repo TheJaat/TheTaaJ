@@ -80,9 +80,12 @@ struct sockaddr_storage {
 #define SO_TYPE 3
 /* Named for Rust's std and POSIX programs; refused by setsockopt and
  * getsockopt (ENOPROTOOPT): broadcasts, keepalives (the stack's own,
- * K35, are not asked for per socket), and timeouts on a socket's
- * reads and writes are not here yet. */
+ * K35, are not asked for per socket), timeouts on a socket's reads and
+ * writes, and the sizes of its buffers (the network service's own)
+ * are not here yet. */
 #define SO_BROADCAST 6
+#define SO_SNDBUF 7
+#define SO_RCVBUF 8
 #define SO_KEEPALIVE 9
 #define SO_RCVTIMEO 20
 #define SO_SNDTIMEO 21
@@ -136,6 +139,61 @@ int getsockopt(int socket, int level, int option, void *value, socklen_t *length
 /* The port of this machine a socket uses: after bind with port 0, or
  * after connect, which picks one. */
 int getsockname(int socket, struct sockaddr *address, socklen_t *length);
+
+/* SO_LINGER's value (as Linux lays it out). */
+struct linger {
+    int l_onoff;
+    int l_linger;
+};
+
+/* sendmsg and recvmsg: send and recv with the bytes in several places
+ * (msg_iov, sys/uio.h's struct iovec) and the address beside them -
+ * as Linux lays the message out. Control data (msg_control) carries
+ * descriptors or credentials on Unix (SCM_RIGHTS): TheTaaJ's sockets are
+ * TCP and UDP, which carry none - sendmsg with any is -1 and
+ * EOPNOTSUPP, and recvmsg never gives any (msg_controllen 0). */
+#include <sys/uio.h>
+
+struct msghdr {
+    void *msg_name;        /* the address, or NULL */
+    socklen_t msg_namelen;
+    struct iovec *msg_iov; /* the bytes, in order */
+    size_t msg_iovlen;
+    void *msg_control;     /* control data: none here */
+    size_t msg_controllen;
+    int msg_flags;         /* what recvmsg says: MSG_TRUNC */
+};
+
+struct cmsghdr {
+    size_t cmsg_len; /* the header and its data */
+    int cmsg_level;
+    int cmsg_type;
+};
+
+#define SCM_RIGHTS 1
+#define MSG_CTRUNC 0x8
+#define MSG_TRUNC 0x20
+
+#define CMSG_ALIGN(length) (((length) + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1))
+#define CMSG_DATA(header) ((unsigned char *)((struct cmsghdr *)(header) + 1))
+#define CMSG_SPACE(length) (CMSG_ALIGN(length) + CMSG_ALIGN(sizeof(struct cmsghdr)))
+#define CMSG_LEN(length) (CMSG_ALIGN(sizeof(struct cmsghdr)) + (length))
+#define CMSG_FIRSTHDR(message) \
+    ((message)->msg_controllen >= sizeof(struct cmsghdr) ? (struct cmsghdr *)(message)->msg_control : (struct cmsghdr *)0)
+#define CMSG_NXTHDR(message, header) \
+    ((header)->cmsg_len < sizeof(struct cmsghdr) || \
+             CMSG_ALIGN((header)->cmsg_len) + sizeof(struct cmsghdr) >= \
+                 (size_t)((unsigned char *)(message)->msg_control + (message)->msg_controllen - (unsigned char *)(header)) \
+         ? (struct cmsghdr *)0 \
+         : (struct cmsghdr *)((unsigned char *)(header) + CMSG_ALIGN((header)->cmsg_len)))
+
+ssize_t sendmsg(int socket, const struct msghdr *message, int flags);
+ssize_t recvmsg(int socket, struct msghdr *message, int flags);
+
+/* A pair of connected sockets: a Unix one (AF_UNIX) is not here
+ * (EAFNOSUPPORT, as socket says); TCP and UDP have no such pair, as on
+ * Linux (EOPNOTSUPP). */
+int socketpair(int domain, int type, int protocol, int sockets[2]);
 
 #ifdef __cplusplus
 }

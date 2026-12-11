@@ -101,7 +101,7 @@ Its files: the test rules of the `Makefile`, `kernel/kernel64/scripts/*-test.sh`
 | K260 | 3 | git on TheTaaJ: **first of these five** (the user, 2026-12-09). Its object format, a commit read and written, host-tested; then clone and push (after K185 for SSH) |
 | K261 | 3 | cargo on TheTaaJ: crates from a local mirror first, no network needed |
 | K262 | 3 | A real debugger: lldb on TheTaaJ's own debugging calls (entry 170) |
-| K263 | 3 | CMake and Ninja. Ninja built on `ninja-1`; CMake next (fork in libuv and kwsys: posix_spawn instead) |
+| K263 | 3 | CMake and Ninja. Ninja built on `ninja-1`; CMake's bootstrap cmake on `cmake-1` (configures and generates with tcc on TheTaaJ); the full CMake next (libuv's threads, curl, archives) |
 | K264 | 3 | Python: CPython ported, for builds and `tools/` |
 
 ### `network` - TheJat-WSL/network · Era 12's network items
