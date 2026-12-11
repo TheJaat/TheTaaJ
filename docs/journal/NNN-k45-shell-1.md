@@ -30,10 +30,10 @@ Only `k45-prep-1` and `k45-kernel-1` touch K45. No shell half existed.
 The shell has one place of waiting, `attend`. It waits on the keyboard, every job's programs and every job's channels in one `object_wait`, because a background job must be served while the shell sits at its prompt. `PROCESS_WAIT_EVENTS` waits on processes only. `object_wait` sees a process only when it ends, so a stop would never wake `attend`.
 
 So the kernel gets one more kind for `OBJECT_WAIT_FOR` (K64's (handle, what) pairs):
-- `abi::wait::JOB` (2): a process is ready when it has ended (as `READY`), **or** when it has a stop or continue not yet told.
+- `abi::wait::JOB` (**3**): a process is ready when it has ended (as `READY`), **or** when it has a stop or continue not yet told.
 - Readiness only looks; it takes nothing. `PROCESS_WAIT_EVENTS` then takes the news, so a stop is still told exactly once.
 - A stop and a continue already wake `process::EXITS` (`stop_job`, `continue_job`), the queue a process's wait sleeps on. No new wake-up is needed.
-- `port_bind` refuses `JOB` (InvalidArgument, as any kind it does not know): ports watch channels.
+- `port_bind` refuses `JOB` (InvalidArgument, as any kind it does not know): ports watch channels. Its `what` shares numbers with the wait kinds: READY 0, WRITABLE 1, `port::UNBIND` 2. So JOB is 3 (see Bugs).
 
 This is in `kernel/kernel64/src/ipc.rs` (`Waitable::Job`) and `kernel/abi/src/lib.rs` (the constant). Both are Track A's files (see For the coordinator).
 
@@ -103,6 +103,14 @@ This is in `kernel/kernel64/src/ipc.rs` (`Waitable::Job`) and `kernel/abi/src/li
 - **Proof:** by reading, and the build. The night's `boot64-test` checks the new lines.
 - **Not changed:** the foreground report `NAME was stopped` after Ctrl+C. `EXPECT_KILL` and `EXPECT_KEYBOARD` check it, and it is said once, at once, about a program that is gone. A later step may make it `was interrupted` (see Not done).
 
+### `abi::wait::JOB` first had `port::UNBIND`'s number (found before the mailbox note, fixed in a second commit)
+
+- **Evidence:** checking the value against TheJat-WSL's ipc branches for the mailbox note (the coordinator's request). No branch had another wait kind. But `abi::port::UNBIND` is 2, and `port_bind`'s `what` is read from the same numbers: `what == UNBIND` comes first, then `READY`/`WRITABLE`.
+- **Cause:** the first commit (TheKernel e5daa39) gave JOB the next free number of `abi::wait` alone, 2.
+- **Effect it would have had:** none today, because nothing binds a process to a port. But a later "port_bind for JOB" would have unbound instead, and a reader of `abi::wait` could not see that 2 was taken.
+- **Fix:** JOB is 3 (TheKernel's second commit on `k45-shell-1`). `abi::port::UNBIND`'s comment says the numbers are shared.
+- **Proof:** the new abi test `wait_kinds_and_unbind_are_each_their_own` fails with JOB at 2 and passes at 3. abi now has 69 tests, all passing.
+
 Two risks were avoided by the design, not found as failures:
 - **`wait` hanging on a stopped job.** `Until::Jobs` now ends when every job is over or stopped.
 - **A stopped job taking the prompt's keys.** A job with the keyboard as its input stays in the list when stopped, so its feed would have been given typed keys. Only job 0 is typed to now.
@@ -113,7 +121,7 @@ Two risks were avoided by the design, not found as failures:
   - `a_pipeline_is_stopped_only_when_all_its_programs_still_there_are`: one stopped and one ended is stopped; one stopped and one running is running; all stopped; all ended; nothing said of a program.
   - `bg_takes_only_a_stopped_job_and_fg_a_stopped_or_running_one`.
   - `every_problem_is_said` now includes `Running`.
-- `cargo test` in `kernel/abi`: 68 pass.
+- `cargo test` in `kernel/abi`: 69 pass (the new `wait_kinds_and_unbind_are_each_their_own`).
 - `cargo check --release` of the kernel for x86-64 and AArch64: no errors, no warnings. The embedded programs were stubbed with empty files in the (ignored) `user/target`, as only the check was wanted.
 - The user programs `shell`, `term` and `serial` for x86-64, and `shell` for AArch64: no warnings.
 - `tools/lanes-check.py` passes.
@@ -130,7 +138,7 @@ Two risks were avoided by the design, not found as failures:
 
 ## For the coordinator
 
-- **Files of another track:** `kernel/abi/src/lib.rs` (`abi::wait::JOB`) and `kernel/kernel64/src/ipc.rs` (`Waitable::Job`, two match arms) are Track A's. The change is additive: no existing kind changes, and `PROCESS_WAIT`, `PROCESS_WAIT_EVENTS` and `object_wait` behave as before. Track A may want to read it before the merge. TheKernel's branch is `k45-shell-1`, on `k45-kernel-1`.
+- **Files of another track:** `kernel/abi/src/lib.rs` (`abi::wait::JOB`) and `kernel/kernel64/src/ipc.rs` (`Waitable::Job`, two match arms) are Track A's, and the wait kinds are TheJat-WSL's ipc lane: announced in the mailbox (post 173, needs no answer). The change is additive: no existing kind changes, and `PROCESS_WAIT`, `PROCESS_WAIT_EVENTS` and `object_wait` behave as before. Track A may want to read it before the merge. TheKernel's branch is `k45-shell-1`, on `k45-kernel-1`.
 - **POSIX's rule for SIGINT on a stopped job** (k45-kernel-1's "differs from POSIX", to revisit once fg/bg are wired): it is now safe for the shell. A stopped job leaves the foreground at once, and the shell never waits for one. Ctrl+C at the prompt reaches no background job. `kill %N` kills, which always ends a stopped job. Changing the kernel's choice is Track A's call; nothing in the shell depends on it either way.
 - The merge plan's line (`terminal-shell.md`): `k45-shell-1` comes after `k45-kernel-1`, which holds `k45-prep-1`, `j57-6` and `debug-kernel-2`.
 
@@ -138,7 +146,7 @@ Two risks were avoided by the design, not found as failures:
 
 - **Host tests:**
   - `cargo test` in `lineedit`: 27 pass, among them a pipeline's state by the coordinator's rule and `bg`'s choice of job.
-  - `cargo test` in `kernel/abi`: 68 pass.
+  - `cargo test` in `kernel/abi`: 69 pass (the wait kinds and `port::UNBIND` distinct).
   - The kernel checks for both CPUs.
 
 ### Boot tests for the night
