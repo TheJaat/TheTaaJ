@@ -1172,6 +1172,8 @@ fn main() -> i64 {
     // (bt-3): whole HCI packets both ways.
     let Ok((usbbt_hci, btd_hci)) = keeper.pair("bt.hci.link") else { return 2 };
     let Ok((btd_ping_tx, btd_ping_rx)) = keeper.pair("btd.ping.tx") else { return 2 };
+    // btd's requests (bt-4), served as "bluetooth".
+    let Ok((bluetooth_in, bluetooth_out)) = keeper.pair("bluetooth.in") else { return 2 };
     let Ok((usbnet_ping_tx, usbnet_ping_rx)) = keeper.pair("usbnet.ping.tx") else { return 2 };
     let Ok((usbnet_in, usbnet_out)) = keeper.pair("usbnet.in") else { return 2 };
     // power's selective suspend policy to usb, the bus (usb-suspend-1):
@@ -1196,7 +1198,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 127] = [
+    let named: [(&str, Handle); 129] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1298,6 +1300,8 @@ fn main() -> i64 {
         ("btd.hci", btd_hci),
         ("btd.ping.rx", btd_ping_rx),
         ("btd.ping.tx", btd_ping_tx),
+        ("bluetooth.in", bluetooth_in),
+        ("bluetooth.out", bluetooth_out),
         ("usbnet.out", usbnet_out),
         ("usbserial.link", usbserial_link),
         ("usbserial.ping.rx", usbserial_ping_rx),

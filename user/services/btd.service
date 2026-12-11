@@ -6,5 +6,8 @@ when usb
 unless recovery
 grant btd.hci send receive
 grant btd.ping.rx receive
+# Its requests (bt-4): radios, scans, what was found.
+grant bluetooth.in receive
+serves bluetooth bluetooth.out send
 watch btd.ping.tx ping 200
 priority watched
