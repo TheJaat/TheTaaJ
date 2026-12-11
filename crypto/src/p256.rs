@@ -310,6 +310,19 @@ impl Scalar {
         Scalar(reduce_bytes(bytes, &N))
     }
 
+    /// From 32 big-endian bytes, in constant time: the value, and a mask -
+    /// all ones if it is in 1 to n - 1. For secret candidates (RFC 6979's
+    /// nonces): `from_bytes` answers with a bool, and the compiler turned
+    /// its comparison into branches on the value's top words (tls-3).
+    pub fn from_bytes_checked(bytes: &[u8; 32]) -> (Scalar, u64) {
+        let limbs = from_be(bytes);
+        let (_, borrow) = sub_borrow(&limbs, &N.m);
+        let below = mask(core::hint::black_box(borrow));
+        let any = limbs.iter().fold(0u64, |any, limb| any | limb);
+        let nonzero = mask((any | any.wrapping_neg()) >> 63);
+        (Scalar(limbs), below & nonzero)
+    }
+
     pub fn to_bytes(self) -> [u8; 32] {
         to_be(&self.0)
     }
@@ -483,7 +496,19 @@ impl EcPoint {
             r0 = r0.add(&r0);
             EcPoint::swap(bit, &mut r0, &mut r1);
         }
-        r0
+        // The ladder's working points go (p256-ecdh-1): with a secret
+        // scalar, r1 is the product plus the point.
+        let product = r0;
+        r0.wipe();
+        r1.wipe();
+        product
+    }
+
+    /// Overwrites the point's coordinates with zeros.
+    pub fn wipe(&mut self) {
+        ct::wipe_value(&mut self.x.0, [0; 4]);
+        ct::wipe_value(&mut self.y.0, [0; 4]);
+        ct::wipe_value(&mut self.z.0, [0; 4]);
     }
 
     /// Whether two points are the same, in constant time:
@@ -493,6 +518,44 @@ impl EcPoint {
         let y = self.y.mul(other.z).equal_mask(other.y.mul(self.z));
         core::hint::black_box(x & y) != 0
     }
+}
+
+/// ECDH on P-256 (SEC 1, 3.3.1; NIST SP 800-56A's primitive): the X
+/// coordinate of `secret` times the peer's point, big-endian - the shared
+/// secret. `peer` is x || y. None if the peer's point is not one (a
+/// coordinate not below p, or not on the curve - the identity has no x
+/// and y), if the secret is not in 1 to n - 1, or if the product is the
+/// identity.
+///
+/// Secret-key code: the secret's range checked by mask
+/// (`Scalar::from_bytes_checked`), the product by the constant-time
+/// ladder, its x by the fixed power's inverse; the secret scalar, the
+/// product and its coordinates wiped. The one branch on the secret is
+/// whether it is in range at all.
+pub fn ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Option<[u8; 32]> {
+    let point = EcPoint::from_bytes(peer)?;
+    let (mut scalar, valid) = Scalar::from_bytes_checked(secret);
+    if core::hint::black_box(valid) == 0 {
+        scalar.wipe();
+        return None;
+    }
+    let shared = shared_x(&point, &scalar);
+    scalar.wipe();
+    shared
+}
+
+/// x of scalar * point, everything else wiped. (Its own function, for
+/// `make crypto-ct-test` to count.)
+#[inline(never)]
+fn shared_x(point: &EcPoint, scalar: &Scalar) -> Option<[u8; 32]> {
+    let mut product = point.multiply(scalar);
+    let affine = product.to_bytes();
+    product.wipe();
+    let mut affine = affine?;
+    let mut x = [0u8; 32];
+    x.copy_from_slice(&affine[..32]);
+    ct::wipe(&mut affine);
+    Some(x)
 }
 
 /// RFC 9380's simplified SWU map to P-256 (6.6.2, Z = -10), in constant

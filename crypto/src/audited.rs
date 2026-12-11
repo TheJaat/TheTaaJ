@@ -7,7 +7,7 @@
 //! |---|---|
 //! | SHA-256, HMAC-SHA-256, HKDF-SHA-256, AES-GCM | BearSSL (`aes_ct64`, `ghash_ctmul64`) |
 //! | SHA-512, HMAC-SHA-512, HKDF-SHA-512, BLAKE2b, ChaCha20-Poly1305, X25519, Ed25519, Argon2id | Monocypher |
-//! | P-256 (multiplying a point by a scalar) | BearSSL (`ec_p256_m31`) |
+//! | P-256 (multiplying a point by a scalar; ECDH) | BearSSL (`ec_p256_m31`) |
 //! | BLAKE2s | neither: `Error::Unsupported` |
 //!
 //! The lengths each refuses are checked here, before C is called, so
@@ -187,6 +187,29 @@ impl Suite for Audited {
         let mut out = [0u8; 64];
         out.copy_from_slice(&encoded[1..]);
         Ok(out)
+    }
+    fn p256_ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Result<[u8; 32], Error> {
+        // BearSSL takes any 32 bytes as the scalar: ours decides which
+        // secrets are keys (1 to n - 1), so both suites refuse the same;
+        // BearSSL decides whether the point is one, and multiplies.
+        let (_, valid) = crate::p256::Scalar::from_bytes_checked(secret);
+        if valid == 0 {
+            return Err(Error::BadKey);
+        }
+        let mut point = [0u8; 65];
+        point[0] = 4;
+        point[1..].copy_from_slice(peer);
+        // SAFETY: see above.
+        let good = unsafe { __taaj_audited_p256_mul(point.as_mut_ptr(), secret.as_ptr()) };
+        let mut shared = [0u8; 32];
+        shared.copy_from_slice(&point[1..33]);
+        let identity = point[1..].iter().all(|&b| b == 0);
+        crate::ct::wipe(&mut point);
+        if good != 1 || identity {
+            crate::ct::wipe(&mut shared);
+            return Err(Error::BadKey);
+        }
+        Ok(shared)
     }
     fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
         let mut out = [0u8; 32];

@@ -301,3 +301,26 @@ fn the_seed_replays() {
     assert_ne!(Random(1).next(), Random(2).next());
     let _ = Error::Length;
 }
+
+/// ECDH on P-256: a random secret and a peer's point (a random multiple
+/// of the generator), now and then changed - a bit of the point, a secret
+/// of 0, n or more - by both suites: the same shared secret, or both
+/// refuse.
+#[test]
+fn p256_ecdh() {
+    let n: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+    ];
+    differential("P-256 ECDH", rounds(), |r| {
+        let Ok(mut peer) = Ours::p256_mul(&P256_G, &r.array::<32>()) else { return Ok(()) };
+        let mut secret = r.array::<32>();
+        match r.between(0, 5) {
+            0 => peer[r.between(0, 63)] ^= 1 << r.between(0, 7),
+            1 => secret = [0; 32],
+            2 => secret = n,
+            3 => secret = [0xff; 32],
+            _ => {}
+        }
+        same("shared secret", Ours::p256_ecdh(&secret, &peer), Audited::p256_ecdh(&secret, &peer))
+    });
+}

@@ -46,6 +46,10 @@ pub trait Suite {
     /// point x || y. BadKey if the point is not on the curve, the scalar
     /// not below the order, or the result the identity.
     fn p256_mul(point: &[u8; 64], scalar: &[u8; 32]) -> Result<[u8; 64], Error>;
+    /// ECDH on P-256: the shared secret, x of `secret` times the peer's
+    /// point x || y. BadKey for a point not on the curve, a secret not in 1
+    /// to n - 1, or an identity product.
+    fn p256_ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Result<[u8; 32], Error>;
     /// BadKey for an all-zero result.
     fn x25519_shared(secret: &[u8; 32], their_public: &[u8; 32]) -> Result<[u8; 32], Error> {
         let shared = Self::x25519(secret, their_public);
@@ -114,6 +118,9 @@ impl Suite for Ours {
         let point = crate::p256::EcPoint::from_bytes(point).ok_or(Error::BadKey)?;
         let scalar = crate::p256::Scalar::from_bytes(scalar).ok_or(Error::BadKey)?;
         point.multiply(&scalar).to_bytes().ok_or(Error::BadKey)
+    }
+    fn p256_ecdh(secret: &[u8; 32], peer: &[u8; 64]) -> Result<[u8; 32], Error> {
+        crate::p256::ecdh(secret, peer).ok_or(Error::BadKey)
     }
     fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
         crate::ed25519::public(seed)
