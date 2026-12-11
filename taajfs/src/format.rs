@@ -130,8 +130,15 @@ pub const VERSION_OWN_INDEXES: u32 = 14;
 /// free a block a snapshot still reaches the first time the live tree
 /// stopped reaching it.
 pub const VERSION_SNAPSHOTS: u32 = 15;
+/// Version 16 (copies, J116): every metadata block - a directory's, an
+/// inode, a file's index and attribute blocks, the free map's - has a
+/// copy at `copy_of` its number, written with it. A block that is not
+/// what its pointer's check says is read from its copy instead, and a
+/// check of the volume mends either from the other. Data blocks have
+/// none. Older code would give the copies out as free blocks.
+pub const VERSION_COPIES: u32 = 16;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_SNAPSHOTS;
+pub const VERSION_NEWEST: u32 = VERSION_COPIES;
 pub const BLOCK_SIZE: usize = 4096;
 /// The name field of a slot. A name shorter than this has a NUL after
 /// it there and takes one slot; one this long or longer takes two.
@@ -1520,6 +1527,15 @@ pub fn parse_attributes(block: &Block) -> Result<Vec<Attribute>, String> {
 pub const INDEX_DIR: &str = "\x7findexes";
 /// The names map's name in INDEX_DIR.
 pub const NAMES_FILE: &str = "names";
+/// Where the copy of metadata block `number` is, on a volume of version
+/// 16 of `total` blocks: half the data area further on, wrapping - far
+/// from it, so one damaged stretch of the disk does not take both. Never
+/// `number` itself (a volume has at least two data blocks).
+pub fn copy_of(total: u32, number: u32) -> u32 {
+    let span = total.saturating_sub(FIRST_DATA).max(2);
+    FIRST_DATA + (number.saturating_sub(FIRST_DATA) % span + span / 2) % span
+}
+
 /// The hidden directory in the root that holds the snapshots (version
 /// 15), each under its own name: the root directory of the tree it
 /// keeps, as the live root was when it was taken, less this directory

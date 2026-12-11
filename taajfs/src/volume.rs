@@ -55,7 +55,7 @@ use crate::format::{
     POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MODE_SYMLINK, SYMLINK_MAX, table_name, TABLE_NAME, TYPE_LINKED,
     VERSION_LINKS, attributes_block, parse_attributes, valid_attribute_name, valid_attribute_value, Attribute, VERSION_ATTRIBUTES,
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
-    hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS,
+    hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES,
 };
 use crate::btree::{self, Record, Tree};
 use crate::names::NameTree;
@@ -505,6 +505,8 @@ struct FreeMap {
     index: u32,
     eight: bool,
     chunks: Vec<(u32, u32, Block)>,
+    /// Whether its blocks have copies (version 16).
+    copies: bool,
 }
 
 /// The blocks chunk `chunk` of a map covers: the first, and how many -
@@ -748,6 +750,11 @@ pub struct Volume<D: BlockDevice> {
     /// again only when that directory changes - a snapshot taken or
     /// deleted - since a snapshot itself never does.
     pinned: Option<(Ptr, Bitmap)>,
+    /// Whether every metadata block of the tree has a copy (version 16,
+    /// J116): written with each, read when it is bad, and reached - so
+    /// used - with it. Set by the mount, and by `allow_copies` for the
+    /// tree it writes before the version is raised.
+    copies: bool,
     /// The most data blocks a version-8 inode names itself, and through
     /// one level of index blocks; more take two (`depth8`). The format's
     /// numbers, but tests lower them, to reach two levels without
@@ -821,7 +828,7 @@ impl<D: BlockDevice> Volume<D> {
         let Some((slot, sb)) = picked else {
             return Err((device, Error::NoSuper));
         };
-        let volume = Volume {
+        let mut volume = Volume {
             device,
             sb,
             slot,
@@ -842,9 +849,11 @@ impl<D: BlockDevice> Volume<D> {
             repairing: false,
             own_indexes: None,
             pinned: None,
+            copies: false,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
         };
+        volume.copies = volume.sb.version >= VERSION_COPIES;
         Ok(volume)
     }
 
@@ -877,10 +886,24 @@ impl<D: BlockDevice> Volume<D> {
 
     /// A block read through a pointer: checked against the CRC32 the
     /// pointer carries, if it carries one (J74).
+    ///
+    /// On a volume of version 16 a block that cannot be read, or is not
+    /// what was written, is read from its copy (`copy_of`) - which is
+    /// believed only if it is what the pointer's check says. (A data
+    /// block has no copy: the block there is another, and its check is
+    /// not this one's.)
     fn read_checked(&mut self, (number, check): Ptr) -> Result<Block> {
-        let block = self.read(number)?;
-        verify(number, check, &block)?;
-        Ok(block)
+        let primary = self.read(number).and_then(|block| verify(number, check, &block).map(|()| block));
+        match primary {
+            Err(error) if self.sb.version >= VERSION_COPIES && check != 0 && number < self.sb.total_blocks => {
+                let copy = copy_of(self.sb.total_blocks, number);
+                match self.read(copy) {
+                    Ok(block) if block_check(&block) == check => Ok(block),
+                    _ => Err(error),
+                }
+            }
+            result => result,
+        }
     }
 
     /// Writes a block. On a volume of version 8 it is summed, for the
@@ -900,6 +923,25 @@ impl<D: BlockDevice> Volume<D> {
     fn write_new(&mut self, block: &Block) -> Result<Ptr> {
         let number = self.allocate()?;
         let check = self.write(number, block)?;
+        Ok((number, check))
+    }
+
+    /// The same for a block of metadata (`copies`): with its copy.
+    fn write_meta(&mut self, block: &Block) -> Result<Ptr> {
+        if !self.copies {
+            return self.write_new(block);
+        }
+        let number = self.allocate_meta()?;
+        self.write_meta_at(number, block)
+    }
+
+    /// Writes metadata block `number` (allocated by `allocate_meta`),
+    /// and its copy if it has one.
+    fn write_meta_at(&mut self, number: u32, block: &Block) -> Result<Ptr> {
+        let check = self.write(number, block)?;
+        if self.copies {
+            self.device.write_block(copy_of(self.sb.total_blocks, number), block)?;
+        }
         Ok((number, check))
     }
 
@@ -1133,11 +1175,18 @@ impl<D: BlockDevice> Volume<D> {
     /// and of a map that was not believed: in use until a commit writes
     /// the next map.
     fn map_blocks(&self) -> Vec<u32> {
-        self.map
-            .iter()
-            .flat_map(|m| core::iter::once(m.index).chain(m.chunks.iter().map(|c| c.0)))
-            .chain(self.stale_map.iter().copied())
-            .collect()
+        let total = self.sb.total_blocks;
+        let mut blocks = Vec::new();
+        if let Some(map) = &self.map {
+            for number in core::iter::once(map.index).chain(map.chunks.iter().map(|c| c.0)) {
+                blocks.push(number);
+                if map.copies {
+                    blocks.push(copy_of(total, number));
+                }
+            }
+        }
+        blocks.extend(self.stale_map.iter().copied());
+        blocks
     }
 
     /// Reads the free map the committed superblock points to (version 7)
@@ -1191,7 +1240,7 @@ impl<D: BlockDevice> Volume<D> {
         self.used = used;
         self.fresh.clear();
         self.newest = newest;
-        self.map = Some(FreeMap { index: index_number, eight, chunks: read_chunks });
+        self.map = Some(FreeMap { index: index_number, eight, chunks: read_chunks, copies: self.sb.version >= VERSION_COPIES });
         Ok(())
     }
 
@@ -1277,7 +1326,9 @@ impl<D: BlockDevice> Volume<D> {
     /// blocks the comparison would count as new, and one deleted, blocks
     /// it would count as gone.
     fn tree_changes(&mut self, old_root: Ptr, new_root: Ptr) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
-        if self.repairing {
+        // The tree written with copies, the one before without (the
+        // commit that raises the volume to version 16): walked.
+        if self.repairing || self.copies != (self.sb.version >= VERSION_COPIES) {
             return Ok(None);
         }
         let snapshots = self.snapshots_dir(new_root)?;
@@ -1319,14 +1370,14 @@ impl<D: BlockDevice> Volume<D> {
                 if !seen.insert(number) {
                     return Err(Error::Corrupt(format!("directory block {number} is reached twice")));
                 }
-                self.mark_used(number)?;
+                self.mark_meta(number)?;
                 for entry in dir.entries.iter().filter(|e| e.inode != 0) {
                     if entry.kind == TYPE_DIR {
                         // The snapshots' directory: its blocks, not the
                         // trees in it (`mark_snapshots`).
                         if depth == 0 && entry.is_named(SNAPSHOTS_DIR) {
                             for (number, _) in self.directory_chain((entry.inode, entry.check))? {
-                                self.mark_used(number)?;
+                                self.mark_meta(number)?;
                             }
                             continue;
                         }
@@ -1338,11 +1389,14 @@ impl<D: BlockDevice> Volume<D> {
                     if entry.kind == TYPE_LINKED {
                         continue;
                     }
-                    self.mark_used(entry.inode)?;
+                    self.mark_meta(entry.inode)?;
                     let inode = self.read_inode((entry.inode, entry.check))?;
                     self.newest = self.newest.max(inode.time);
                     let (index, data) = self.file_layout(&inode)?;
-                    for block in index.into_iter().chain(data.into_iter().map(|p| p.0)).filter(|&b| b != 0) {
+                    for block in index.into_iter().filter(|&b| b != 0) {
+                        self.mark_meta(block)?;
+                    }
+                    for block in data.into_iter().map(|p| p.0).filter(|&b| b != 0) {
                         self.mark_used(block)?;
                     }
                 }
@@ -1366,7 +1420,10 @@ impl<D: BlockDevice> Volume<D> {
     /// that a full volume can still be made emptier.
     fn reserve(&self, spending: Spending) -> u32 {
         let total = self.sb.total_blocks;
-        let map = 1 + map_chunks(total).max(map8_chunks(total)) as u32;
+        let mut map = 1 + map_chunks(total).max(map8_chunks(total)) as u32;
+        if self.copies {
+            map *= 2;
+        }
         match spending {
             Spending::Commit => 0,
             Spending::Removal => map,
@@ -1396,6 +1453,49 @@ impl<D: BlockDevice> Volume<D> {
         self.used_count += 1;
         self.fresh.push(index as u32);
         Ok(index as u32)
+    }
+
+    /// A block for metadata: with its copy's free too, both taken
+    /// (`copies`); else any block.
+    fn allocate_meta(&mut self) -> Result<u32> {
+        if !self.copies {
+            return self.allocate();
+        }
+        if self.free_blocks() <= self.reserve(self.spending) + 1 {
+            return Err(Error::Full);
+        }
+        let total = self.sb.total_blocks;
+        let mut from = FIRST_DATA as usize;
+        loop {
+            let index = self.used.first_free(from).ok_or(Error::Full)?;
+            let copy = copy_of(total, index as u32);
+            if copy as usize != index && self.used.get(copy as usize) == Some(false) {
+                for number in [index as u32, copy] {
+                    self.used.set(number as usize, true);
+                    self.used_count += 1;
+                    self.fresh.push(number);
+                }
+                return Ok(index as u32);
+            }
+            from = index + 1;
+        }
+    }
+
+    /// Marks metadata block `number` used, and its copy (`copies`).
+    fn mark_meta(&mut self, number: u32) -> Result<()> {
+        self.mark_used(number)?;
+        if self.copies {
+            self.mark_used(copy_of(self.sb.total_blocks, number))?;
+        }
+        Ok(())
+    }
+
+    /// Metadata block `number` onto `out`, with its copy (`copies`).
+    fn push_meta(&self, out: &mut Vec<u32>, number: u32) {
+        out.push(number);
+        if self.copies {
+            out.push(copy_of(self.sb.total_blocks, number));
+        }
     }
 
     fn mark_free(&mut self, number: u32) {
@@ -1451,8 +1551,8 @@ impl<D: BlockDevice> Volume<D> {
             // same blocks, with the same names, in both trees.
             let (old_chains, new_chains) = match (self.hashed_index(old)?, self.hashed_index(new)?) {
                 (Some(old_buckets), Some(new_buckets)) if old_buckets.len() == new_buckets.len() => {
-                    gone.push(old.0);
-                    came.push(new.0);
+                    self.push_meta(&mut gone, old.0);
+                    self.push_meta(&mut came, new.0);
                     let differ = |(&a, &b): (&Ptr, &Ptr)| (a.0 != b.0).then_some((a, b));
                     let pairs: Vec<(Ptr, Ptr)> = old_buckets.iter().zip(new_buckets.iter()).filter_map(differ).collect();
                     (
@@ -1461,14 +1561,14 @@ impl<D: BlockDevice> Volume<D> {
                     )
                 }
                 (old_hash, new_hash) => {
-                    let chains = |first: Ptr, buckets: Option<Vec<Ptr>>, list: &mut Vec<u32>| match buckets {
+                    let chains = |v: &Self, first: Ptr, buckets: Option<Vec<Ptr>>, list: &mut Vec<u32>| match buckets {
                         Some(buckets) => {
-                            list.push(first.0);
+                            v.push_meta(list, first.0);
                             buckets.into_iter().filter(|b| b.0 != 0).collect::<Vec<Ptr>>()
                         }
                         None => vec![first],
                     };
-                    (chains(old, old_hash, &mut gone), chains(new, new_hash, &mut came))
+                    (chains(self, old, old_hash, &mut gone), chains(self, new, new_hash, &mut came))
                 }
             };
             let mut before = alloc::collections::BTreeMap::new();
@@ -1476,7 +1576,7 @@ impl<D: BlockDevice> Volume<D> {
                 let mut blocks = Vec::new();
                 self.follow_chain(chain, &mut BTreeSet::new(), &mut blocks)?;
                 for (number, dir) in blocks {
-                    gone.push(number);
+                    self.push_meta(&mut gone, number);
                     for entry in dir.entries.into_iter().filter(|e| e.inode != 0) {
                         before.insert(entry.name, entry);
                     }
@@ -1487,7 +1587,7 @@ impl<D: BlockDevice> Volume<D> {
                 let mut blocks = Vec::new();
                 self.follow_chain(chain, &mut BTreeSet::new(), &mut blocks)?;
                 for (number, dir) in blocks {
-                    came.push(number);
+                    self.push_meta(&mut came, number);
                     after.extend(dir.entries.into_iter().filter(|e| e.inode != 0));
                 }
             }
@@ -1538,7 +1638,7 @@ impl<D: BlockDevice> Volume<D> {
                     chain => chain?,
                 };
                 for (number, dir) in chain {
-                    out.push(number);
+                    self.push_meta(out, number);
                     to_visit.extend(dir.entries.into_iter().filter(|e| e.inode != 0).map(|e| (e, depth + 1)));
                 }
                 continue;
@@ -1548,7 +1648,7 @@ impl<D: BlockDevice> Volume<D> {
             if entry.kind == TYPE_LINKED {
                 continue;
             }
-            out.push(entry.inode);
+            self.push_meta(out, entry.inode);
             let layout = self.read_inode((entry.inode, entry.check)).and_then(|inode| self.file_layout(&inode));
             let (index, data) = match layout {
                 Err(error) if damage(&error) => {
@@ -1557,7 +1657,9 @@ impl<D: BlockDevice> Volume<D> {
                 }
                 layout => layout?,
             };
-            out.extend(index);
+            for number in index {
+                self.push_meta(out, number);
+            }
             out.extend(data.into_iter().map(|p| p.0).filter(|&b| b != 0));
         }
         Ok(())
@@ -1746,7 +1848,7 @@ impl<D: BlockDevice> Volume<D> {
             self.used = map.used;
             self.used_count = map.count;
             self.fresh.clear();
-            self.map = Some(FreeMap { index: map.index, eight: map.eight, chunks: map.chunks });
+            self.map = Some(FreeMap { index: map.index, eight: map.eight, chunks: map.chunks, copies: self.copies });
             self.stale_map.clear();
             #[cfg(test)]
             self.check_against_walk("the free map written is not the rebuilt one")?;
@@ -1824,24 +1926,36 @@ impl<D: BlockDevice> Volume<D> {
         }
         let eight = self.checksumming();
         let chunks = chunk_count(eight, self.sb.total_blocks);
-        let on_disk: Option<(u32, bool, Vec<(u32, u32, Block)>)> = self.map.as_ref().map(|m| (m.index, m.eight, m.chunks.clone()));
+        let total = self.sb.total_blocks;
+        let copies = self.copies;
+        let on_disk: Option<(u32, bool, Vec<(u32, u32, Block)>, bool)> = self.map.as_ref().map(|m| (m.index, m.eight, m.chunks.clone(), m.copies));
+        // Each block of the map with its copy, on a volume that keeps
+        // them (`copies` for the new map; the old one's own flag).
+        let mut set_map = |used: &mut Bitmap, number: u32, value: bool, with_copy: bool| {
+            set(used, number, value);
+            if with_copy {
+                set(used, copy_of(total, number), value);
+            }
+        };
         // A new index, always: the change is nearly always in its bits,
         // and it holds the chunk numbers.
-        let index = self.allocate()?;
-        set(&mut used, index, true);
-        if let Some((old_index, old_eight, old_chunks)) = &on_disk {
-            set(&mut used, *old_index, false);
-            // A map of the other layout: none of its chunks is kept.
-            if *old_eight != eight {
+        let index = self.allocate_meta()?;
+        set_map(&mut used, index, true, copies);
+        if let Some((old_index, old_eight, old_chunks, old_copies)) = &on_disk {
+            set_map(&mut used, *old_index, false, *old_copies);
+            // A map of the other layout, or without the copies this one
+            // keeps: none of its chunks is kept.
+            if *old_eight != eight || *old_copies != copies {
                 for chunk in old_chunks {
-                    set(&mut used, chunk.0, false);
+                    set_map(&mut used, chunk.0, false, *old_copies);
                 }
             }
         }
-        let old: Option<Vec<(u32, u32, Block)>> = on_disk.filter(|m| m.1 == eight).map(|m| m.2);
+        let old_copies = on_disk.as_ref().is_some_and(|m| m.3);
+        let old: Option<Vec<(u32, u32, Block)>> = on_disk.filter(|m| m.1 == eight && m.3 == copies).map(|m| m.2);
         // A map that was not believed: replaced by this one.
         for &number in &self.stale_map.clone() {
-            set(&mut used, number, false);
+            set_map(&mut used, number, false, false);
         }
         // The chunks after it that differ from the disk's, each to a new
         // block (moved[c - 1] for chunk c).
@@ -1857,10 +1971,10 @@ impl<D: BlockDevice> Volume<D> {
                 if old.as_ref().is_some_and(|on_disk| on_disk[chunk - 1].2 == bits) {
                     continue;
                 }
-                let block = self.allocate()?;
-                set(&mut used, block, true);
+                let block = self.allocate_meta()?;
+                set_map(&mut used, block, true, copies);
                 if let Some(on_disk) = &old {
-                    set(&mut used, on_disk[chunk - 1].0, false);
+                    set_map(&mut used, on_disk[chunk - 1].0, false, old_copies);
                 }
                 moved[chunk - 1] = Some(block);
                 again = true;
@@ -1878,7 +1992,7 @@ impl<D: BlockDevice> Volume<D> {
             used.bits_of(chunk_range(eight, chunk), &mut bits);
             let (number, check) = match moved[chunk - 1] {
                 Some(number) => {
-                    self.write(number, &bits)?;
+                    self.write_meta_at(number, &bits)?;
                     (number, if eight { block_check(&bits) } else { 0 })
                 }
                 None => old.as_ref().map(|on_disk| (on_disk[chunk - 1].0, on_disk[chunk - 1].1)).expect("an unmoved chunk is on the disk"),
@@ -1892,7 +2006,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let header = if eight { MAP8_HEADER } else { MAP_HEADER };
         used.bits_of(chunk_range(eight, 0), &mut index_block[header..]);
-        self.write(index, &index_block)?;
+        self.write_meta_at(index, &index_block)?;
         // The superblock's check of it: wanted from the first commit of
         // version 8, which may still write the older layout.
         let check = block_check(&index_block);
@@ -2046,11 +2160,20 @@ impl<D: BlockDevice> Volume<D> {
         if self.lowest >= version {
             return Ok(());
         }
-        // Raising commits the tree as it is, twice. Changes held so far
-        // are committed first, with one commit of their own: raising the
-        // committed tree under them would give their blocks out again
-        // (the commit frees `fresh`), and they were made under the old
-        // version, which the new one still reads. Holding goes on after.
+        self.commit_held_first()?;
+        let version = version.max(self.sb.version);
+        self.commit_as(self.committed_root(), version)?;
+        self.commit_as(self.committed_root(), version)?;
+        self.lowest = version;
+        Ok(())
+    }
+
+    /// Raising commits the tree as it is, twice. Changes held so far are
+    /// committed first, with one commit of their own: raising the
+    /// committed tree under them would give their blocks out again (the
+    /// commit frees `fresh`), and they were made under the old version,
+    /// which the new one still reads. Holding goes on after.
+    fn commit_held_first(&mut self) -> Result<()> {
         if self.holding && self.pending.is_some() {
             let held = self.commit_held();
             self.holding = true;
@@ -2060,10 +2183,43 @@ impl<D: BlockDevice> Volume<D> {
                 return Err(Error::Corrupt(said));
             }
         }
-        let version = version.max(self.sb.version);
-        self.commit_as(self.committed_root(), version)?;
-        self.commit_as(self.committed_root(), version)?;
-        self.lowest = version;
+        Ok(())
+    }
+
+    /// Makes the volume one that keeps a copy of every metadata block
+    /// (version 16, J116): every directory, inode, index and attribute
+    /// block of the live tree and of each snapshot is written again with
+    /// its copy, and the free map too, in the commit that raises the
+    /// version - so on a volume of 16 every one has its copy. The data
+    /// blocks stay where they are, with none. Asked for, as the other
+    /// raises are: it costs a block for every block of metadata.
+    pub fn allow_copies(&mut self) -> Result<()> {
+        if self.sb.version >= VERSION_COPIES {
+            return Ok(());
+        }
+        // (Raised straight to 16 by the one commit: a volume too full
+        // for the copies is left as it was, version and all - but for one
+        // below 8, raised to 8 first, whose layouts the copies are in.)
+        self.allow_checksums()?;
+        self.commit_held_first()?;
+        self.copies = true;
+        let result = self.change(|v| {
+            let root = v.committed_root();
+            let new = v.upgrade_directory(root, 0)?;
+            v.commit_as(new, VERSION_COPIES)
+        });
+        if let Err(error) = result {
+            if self.sb.version < VERSION_COPIES {
+                self.copies = false;
+                // What the failed rewrite took is free again; walked, as
+                // the rule for copies changed back.
+                let _ = self.rebuild_free_map();
+            }
+            return Err(error);
+        }
+        // The other slot too, as `raise_version` does.
+        self.commit_as(self.committed_root(), VERSION_COPIES)?;
+        self.lowest = VERSION_COPIES;
         Ok(())
     }
 
@@ -2236,7 +2392,7 @@ impl<D: BlockDevice> Volume<D> {
                 for (i, &number) in chunk.iter().enumerate() {
                     put_u32(&mut block, i * 4, number);
                 }
-                index.push(self.write_new(&block)?.0);
+                index.push(self.write_meta(&block)?.0);
             }
             Inode::big(size, kind, blocks.len() as u64, index)
         };
@@ -2248,7 +2404,7 @@ impl<D: BlockDevice> Volume<D> {
         } else {
             inode
         };
-        self.write_new(&inode.to_block())
+        self.write_meta(&inode.to_block())
     }
 
     /// A version-8 inode: each data block named with its check, through
@@ -2285,13 +2441,13 @@ impl<D: BlockDevice> Volume<D> {
                 if chunk.iter().all(|p| p.0 == 0) {
                     up.push((0, 0));
                 } else {
-                    up.push(self.write_new(&index8_block(chunk))?);
+                    up.push(self.write_meta(&index8_block(chunk))?);
                 }
             }
             level = up;
         }
         let inode = Inode { links, attributes, ..Inode::new8(size, kind, count as u64, depth, level, meta, stamp, time) };
-        self.write_new(&inode.to_block())
+        self.write_meta(&inode.to_block())
     }
 
     /// Runs a change. If it fails partway, the blocks it allocated were
@@ -2415,7 +2571,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let time = self.time_seen();
         let meta = Meta { changed: time, ..Meta::new(MODE_DIR) };
-        let first = self.write_new(&DirBlock::new8(Vec::new(), 0, 0, Some((meta, time))).to_block())?;
+        let first = self.write_meta(&DirBlock::new8(Vec::new(), 0, 0, Some((meta, time))).to_block())?;
         self.rewrite_path_from(root, &[], TABLE_NAME, Some(DirEntry::new(TABLE_NAME, first.0, 0, TYPE_DIR).checked(first.1)))
     }
 
@@ -2427,7 +2583,7 @@ impl<D: BlockDevice> Volume<D> {
             let upgraded = self.inode_with_meta(pointer, |_, _| {})?;
             inode = self.read_inode(upgraded)?;
         }
-        self.write_new(&Inode { links, ..inode }.to_block())
+        self.write_meta(&Inode { links, ..inode }.to_block())
     }
 
     /// In the tree at `root`, one name fewer for the file numbered
@@ -2805,7 +2961,7 @@ impl<D: BlockDevice> Volume<D> {
         // blocks come out identical either way.
         let mut numbers = Vec::with_capacity(chunks.len());
         for _ in 0..chunks.len() {
-            numbers.push(self.allocate()?);
+            numbers.push(self.allocate_meta()?);
         }
 
         if !eight {
@@ -2813,7 +2969,7 @@ impl<D: BlockDevice> Volume<D> {
             for (i, chunk) in chunks.iter().enumerate() {
                 let next = numbers.get(i + 1).copied().unwrap_or(0);
                 let block = DirBlock::new(chunk.to_vec(), next).to_block();
-                let written = self.write(numbers[i], &block)?;
+                let written = self.write_meta_at(numbers[i], &block)?.1;
                 if i == 0 {
                     check = written;
                 }
@@ -2825,7 +2981,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut next = (0, 0);
         for (i, chunk) in chunks.iter().enumerate().rev() {
             let block = DirBlock::new8(chunk.to_vec(), next.0, next.1, if i == 0 { meta } else { None }).to_block();
-            next = (numbers[i], self.write(numbers[i], &block)?);
+            next = self.write_meta_at(numbers[i], &block)?;
         }
         Ok(next)
     }
@@ -2853,7 +3009,7 @@ impl<D: BlockDevice> Volume<D> {
                 put_u32(&mut block, HASH_HEADER + 4 * bucket, first);
             }
         }
-        self.write_new(&block)
+        self.write_meta(&block)
     }
 
     // ---- reading ----------------------------------------------------
@@ -3013,7 +3169,7 @@ impl<D: BlockDevice> Volume<D> {
         let magic = get_u32(&block, 0);
         if magic == MAGIC_DIR8 || magic == HASH_MAGIC8 {
             put_dir_meta(&mut block, &meta, modified);
-            return self.write_new(&block);
+            return self.write_meta(&block);
         }
         match self.index_of(first.0, &block)? {
             Some(buckets) => self.write_hash_index(&buckets, Some((meta, modified))),
@@ -3036,7 +3192,7 @@ impl<D: BlockDevice> Volume<D> {
         // than any is the newest one now.
         self.newest = self.newest.max(modified);
         if inode.is_v8() {
-            return self.write_new(&Inode { meta, time: modified, ..inode }.to_block());
+            return self.write_meta(&Inode { meta, time: modified, ..inode }.to_block());
         }
         let blocks = self.file_blocks(&inode)?;
         // (An inode of an older layout has one name.)
@@ -3155,9 +3311,9 @@ impl<D: BlockDevice> Volume<D> {
                 pointer = v.inode_with_meta(pointer, |_, _| {})?;
             }
             let mut inode = v.read_inode(pointer)?;
-            inode.attributes = if list.is_empty() { (0, 0) } else { v.write_new(&block)? };
+            inode.attributes = if list.is_empty() { (0, 0) } else { v.write_meta(&block)? };
             inode.meta.changed = v.time_now();
-            let new = v.write_new(&inode.to_block())?;
+            let new = v.write_meta(&inode.to_block())?;
             let replaced = DirEntry { inode: new.0, check: new.1, ..entry };
             let root = v.rewrite_path(&dirs, leaf, Some(replaced))?;
             // The indexes (J112), in the same commit.
@@ -3666,7 +3822,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let time = self.time_seen();
         let meta = Meta { changed: time, ..Meta::new(MODE_DIR) };
-        let first = self.write_new(&DirBlock::new8(Vec::new(), 0, 0, Some((meta, time))).to_block())?;
+        let first = self.write_meta(&DirBlock::new8(Vec::new(), 0, 0, Some((meta, time))).to_block())?;
         self.rewrite_path_from(root, &[], INDEX_DIR, Some(DirEntry::new(INDEX_DIR, first.0, 0, TYPE_DIR).checked(first.1)))
     }
 
@@ -4043,7 +4199,7 @@ impl<D: BlockDevice> Volume<D> {
             } else {
                 DirBlock::new(Vec::new(), 0)
             };
-            let first = v.write_new(&block.to_block())?;
+            let first = v.write_meta(&block.to_block())?;
             let root = v.rewrite_path(&dirs, name, Some(DirEntry::new(name, first.0, 0, TYPE_DIR).checked(first.1)))?;
             v.commit(root)
         })
@@ -4104,7 +4260,7 @@ impl<D: BlockDevice> Volume<D> {
             let time = v.time_now();
             let meta = Meta { changed: time, ..Meta::new(MODE_SYMLINK) };
             let inode = Inode::symlink(target, meta, v.next_stamp(), time);
-            let inode = v.write_new(&inode.to_block())?;
+            let inode = v.write_meta(&inode.to_block())?;
             let entry = DirEntry::new(name, inode.0, target.len() as u64, TYPE_SYMLINK).checked(inode.1);
             let root = v.rewrite_path(&dirs, name, Some(entry))?;
             v.commit(root)
@@ -4377,7 +4533,7 @@ impl<D: BlockDevice> Volume<D> {
                 None => {
                     let time = v.time_seen();
                     let meta = Meta { changed: time, ..Meta::new(MODE_DIR) };
-                    let first = v.write_new(&DirBlock::new8(Vec::new(), 0, 0, Some((meta, time))).to_block())?;
+                    let first = v.write_meta(&DirBlock::new8(Vec::new(), 0, 0, Some((meta, time))).to_block())?;
                     let entry = DirEntry::new(SNAPSHOTS_DIR, first.0, 0, TYPE_DIR).checked(first.1);
                     (root, v.rewrite_path_from(root, &[], SNAPSHOTS_DIR, Some(entry))?)
                 }
@@ -4739,13 +4895,35 @@ impl<D: BlockDevice> Volume<D> {
                     }
                     let meta = if inode.is_v8() { inode.meta } else { Meta { changed: inode.time, ..Meta::new(MODE_FILE) } };
                     let links = if inode.is_v8() { inode.links } else { 1 };
-                    self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, inode.time, links, inode.attributes)?
+                    // Its attribute block too, where blocks get copies
+                    // (`allow_copies`): it is metadata.
+                    let attributes = match inode.attributes {
+                        pointer if pointer.0 != 0 && self.copies => {
+                            let block = self.read_checked(pointer)?;
+                            self.write_meta(&block)?
+                        }
+                        pointer => pointer,
+                    };
+                    self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, inode.time, links, attributes)?
                 }
                 // A name of a file in the inode table (J109): a number,
                 // no block; the table's entry is upgraded as a file.
                 TYPE_LINKED => continue,
                 // A symbolic link is of version 8 already; its check is
-                // known, or summed when its entry is written.
+                // known, or summed when its entry is written. Where blocks
+                // get copies, written again for its own (its attribute
+                // block with it).
+                TYPE_SYMLINK if self.copies => {
+                    let inode = self.read_inode((entry.inode, entry.check))?;
+                    let attributes = match inode.attributes {
+                        pointer if pointer.0 != 0 => {
+                            let block = self.read_checked(pointer)?;
+                            self.write_meta(&block)?
+                        }
+                        pointer => pointer,
+                    };
+                    self.write_meta(&Inode { attributes, ..inode }.to_block())?
+                }
                 _ => (entry.inode, entry.check),
             };
             (entry.inode, entry.check) = new;
@@ -9079,4 +9257,160 @@ mod tests {
         assert_eq!(read(&mut v, "a"), b"new");
         assert_eq!(read(&mut v, "keep"), b"kept");
     }
+
+    // ---- copies of metadata (J116) ---------------------------------------
+
+    /// A volume with a bit of everything, raised to keep copies.
+    fn with_copies() -> Volume<MemDevice> {
+        let mut v = checked();
+        // (Few pointers in an inode: big's blocks need an index block.)
+        v.depths = (8, 8 * INDEX8_POINTERS);
+        v.make_directory("d").unwrap();
+        for i in 0..40 {
+            v.put(&format!("d/f{i}"), &bytes(100 + i, i as u8)).unwrap();
+        }
+        v.put("big", &bytes(30 * BLOCK_SIZE + 5, 7)).unwrap();
+        v.link("d/f1", "second").unwrap();
+        v.set_attribute("big", int("rating", 4)).unwrap();
+        v.make_index("rating", attribute_type::INT32).unwrap();
+        v.snapshot("s").unwrap();
+        v.put("d/f2", b"after the snapshot").unwrap();
+        v.allow_copies().unwrap();
+        assert_eq!(v.superblock().version, VERSION_COPIES);
+        v
+    }
+
+    #[test]
+    fn a_volume_with_copies_checks_clean_and_keeps_them_through_changes() {
+        let mut v = with_copies();
+        // Every kind of change, each commit checked against a walk.
+        v.put("d/f3", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.write_at("big", 7, b"x").unwrap();
+        v.rename("d/f4", "moved").unwrap();
+        v.delete("d/f5").unwrap();
+        v.set_attribute("d/f6", int("rating", 1)).unwrap();
+        v.truncate("big", 10).unwrap();
+        v.make_directory("e").unwrap();
+        v.snapshot("t").unwrap();
+        v.delete("second").unwrap();
+        v.delete_snapshot("s").unwrap();
+        v.hold();
+        v.put("held", b"h").unwrap();
+        v.delete("d/f7").unwrap();
+        v.commit_held().unwrap();
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "d/f3"), bytes(3 * BLOCK_SIZE, 1));
+        assert_eq!(v.query("", "rating == 1").unwrap(), ["d/f6"]);
+        // Everything gone again but the root: nothing leaked, copies and all.
+        for name in v.list_in("").unwrap().iter().map(|f| f.name.clone()).collect::<Vec<_>>() {
+            if name == "d" || name == "e" {
+                for file in v.list_in(&name).unwrap() {
+                    v.delete(&format!("{name}/{}", file.name)).unwrap();
+                }
+            }
+            v.delete(&name).unwrap();
+        }
+        v.delete_snapshot("t").unwrap();
+        v.remove_index("rating").unwrap();
+        clean(v);
+    }
+
+    #[test]
+    fn a_damaged_metadata_block_is_read_from_its_copy_and_mended() {
+        let mut v = with_copies();
+        let total = v.superblock().total_blocks;
+        // A directory block, an inode, an index block, an attribute
+        // block: each damaged in place.
+        let dir = v.lookup("d").unwrap().inode;
+        let inode_block = v.lookup("big").unwrap().inode;
+        let inode = v.read_inode((inode_block, 0)).unwrap();
+        let (index, _) = v.file_layout(&inode).unwrap();
+        let attributes = inode.attributes.0;
+        assert!(attributes != 0 && index.len() >= 2, "{index:?}");
+        let index_block = *index.iter().find(|&&b| b != attributes).unwrap();
+        let damaged = [dir, inode_block, index_block, attributes];
+        for &number in &damaged {
+            flip(&mut v, number);
+        }
+        // Read as if nothing happened.
+        assert_eq!(read(&mut v, "big"), bytes(30 * BLOCK_SIZE + 5, 7));
+        assert_eq!(read(&mut v, "d/f9"), bytes(109, 9));
+        assert_eq!(v.attribute("big", "rating").unwrap(), Some(int("rating", 4)));
+        // The check says each, to mend; repair writes each again.
+        let mut device = v.into_device();
+        let report = check(&mut device).unwrap();
+        let mut mends: Vec<u32> = report.problems.iter().map(|p| match p.kind {
+            Kind::Mend(number) => number,
+            kind => panic!("{kind:?}: {:?}", report.problems),
+        }).collect();
+        mends.sort();
+        let mut expected = damaged.to_vec();
+        expected.sort();
+        assert_eq!(mends, expected);
+        let Ok((mut device, done, after)) = repair(device) else { panic!("not repaired") };
+        assert!(after.is_clean(), "{:?}", after.problems);
+        assert_eq!(done.len(), 4, "{done:?}");
+        for &number in &damaged {
+            assert_eq!(device.blocks[number as usize], device.blocks[copy_of(total, number) as usize]);
+        }
+        // A copy damaged: said, and written again from its block.
+        let copy = copy_of(total, dir);
+        device.blocks[copy as usize][100] ^= 0x40;
+        let report = check(&mut device).unwrap();
+        assert_eq!(report.problems.iter().map(|p| p.kind).collect::<Vec<_>>(), [Kind::Copy(dir)]);
+        let Ok((mut device, _, after)) = repair(device) else { panic!("not repaired") };
+        assert!(after.is_clean(), "{:?}", after.problems);
+        // Both damaged: lost, as without copies.
+        device.blocks[inode_block as usize][100] ^= 0x40;
+        device.blocks[copy_of(total, inode_block) as usize][100] ^= 0x40;
+        // (Not mounted: the test build's mount walks the tree, and stops
+        // at the damage.)
+        let report = check(&mut device).unwrap();
+        assert!(report.problems.iter().any(|p| p.kind == Kind::Damaged && p.block == Some(inode_block) && p.what.contains("and so is its copy")), "{:?}", report.problems);
+    }
+
+    #[test]
+    fn a_power_cut_while_copies_are_made_leaves_old_or_new() {
+        let mut v = checked();
+        v.make_directory("d").unwrap();
+        v.put("d/a", &bytes(2 * BLOCK_SIZE, 3)).unwrap();
+        v.snapshot("s").unwrap();
+        v.put("b", b"b").unwrap();
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.allow_copies().is_ok() && v.put("c", b"c").is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(read(&mut v, "d/a"), bytes(2 * BLOCK_SIZE, 3), "after {writes_allowed} writes");
+            assert_eq!(snapshot_bytes(&mut v, "s", "d/a"), bytes(2 * BLOCK_SIZE, 3));
+            if done {
+                assert_eq!(v.superblock().version, VERSION_COPIES);
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn copies_that_do_not_fit_leave_the_volume_as_it_was() {
+        let mut v = checked();
+        // One big file, then small ones: their inodes and directory
+        // blocks need more than the room left for their copies.
+        let room = v.free_blocks() as usize - 200;
+        v.put("big", &bytes(room * BLOCK_SIZE, 1)).unwrap();
+        for i in 0..60 {
+            v.put(&format!("f{i}"), b"x").unwrap();
+        }
+        let free = v.free_blocks();
+        let version = v.superblock().version;
+        assert!(matches!(v.allow_copies(), Err(Error::Full)));
+        assert_eq!((v.free_blocks(), v.superblock().version), (free, version));
+        v.put("after", b"still writable").unwrap();
+        clean(v);
+    }
+
 }

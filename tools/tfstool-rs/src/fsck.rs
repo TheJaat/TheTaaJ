@@ -33,6 +33,8 @@ fn label(problem: &Problem) -> &'static str {
         Kind::Root => "the root",
         Kind::Links { .. } => "link count",
         Kind::Indexes => "indexes",
+        Kind::Copy(_) => "copy",
+        Kind::Mend(_) => "mended from its copy",
     }
 }
 
