@@ -362,3 +362,24 @@ fn signatures() {
         same(&kind, ours, audited)
     });
 }
+
+/// ECDSA signing on P-256: a random key and message, signed by both suites
+/// - the same bytes, both nonces being RFC 6979's - and keys out of range
+/// refused by both.
+#[test]
+fn ecdsa_p256_signing() {
+    differential("ECDSA P-256 signing", rounds(), |r| {
+        let key = r.array::<32>();
+        let digest = match r.between(0, 2) {
+            0 => crypto::rsa::Digest::Sha256,
+            1 => crypto::rsa::Digest::Sha384,
+            _ => crypto::rsa::Digest::Sha512,
+        };
+        let message = r.some();
+        let hashed = digest.hash(&message)[..digest.length()].to_vec();
+        same("signature", Ours::ecdsa_p256_sign(&key, &hashed, digest), Audited::ecdsa_p256_sign(&key, &hashed, digest))
+    });
+    for key in [[0u8; 32], [0xff; 32]] {
+        assert_eq!(Ours::ecdsa_p256_sign(&key, &[1; 32], crypto::rsa::Digest::Sha256), Audited::ecdsa_p256_sign(&key, &[1; 32], crypto::rsa::Digest::Sha256));
+    }
+}

@@ -25,7 +25,7 @@ use crypto::Suite;
 use crate::Alert;
 
 /// Ed25519's object identifier, 1.3.101.112.
-const ED25519: &[u8] = &[0x2B, 0x65, 0x70];
+pub(crate) const ED25519: &[u8] = &[0x2B, 0x65, 0x70];
 /// rsaEncryption, 1.2.840.113549.1.1.1, and sha256-, sha384- and
 /// sha512WithRSAEncryption (1.1.11, 12, 13).
 const RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
@@ -35,8 +35,8 @@ const RSA_SHA512: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D
 /// id-ecPublicKey, 1.2.840.10045.2.1; the curves prime256v1
 /// (1.2.840.10045.3.1.7) and secp384r1 (1.3.132.0.34); ecdsa-with-SHA256,
 /// -384, -512 (1.2.840.10045.4.3.2, 3, 4).
-const EC: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
-const P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+pub(crate) const EC: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+pub(crate) const P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
 const P384: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
 const ECDSA_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
 const ECDSA_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
@@ -53,11 +53,11 @@ const AUTHORITY_KEY_ID: &[u8] = &[0x55, 0x1D, 0x23];
 const SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 const ANY_EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x25, 0x00];
 
-const SEQUENCE: u8 = 0x30;
-const OID: u8 = 0x06;
-const INTEGER: u8 = 0x02;
-const BIT_STRING: u8 = 0x03;
-const OCTET_STRING: u8 = 0x04;
+pub(crate) const SEQUENCE: u8 = 0x30;
+pub(crate) const OID: u8 = 0x06;
+pub(crate) const INTEGER: u8 = 0x02;
+pub(crate) const BIT_STRING: u8 = 0x03;
+pub(crate) const OCTET_STRING: u8 = 0x04;
 const BOOLEAN: u8 = 0x01;
 const UTC_TIME: u8 = 0x17;
 const GENERALIZED_TIME: u8 = 0x18;
@@ -67,21 +67,21 @@ const GENERALIZED_TIME: u8 = 0x18;
 pub const INTERMEDIATES_MAX: usize = 8;
 
 /// DER, an element at a time.
-struct Der<'a> {
-    bytes: &'a [u8],
+pub(crate) struct Der<'a> {
+    pub(crate) bytes: &'a [u8],
 }
 
 impl<'a> Der<'a> {
-    fn new(bytes: &'a [u8]) -> Der<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Der<'a> {
         Der { bytes }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 
     /// The next element's tag, contents and whole encoding.
-    fn element(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), Alert> {
+    pub(crate) fn element(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), Alert> {
         let bad = Alert::BadCertificate;
         let (&tag, rest) = self.bytes.split_first().ok_or(bad)?;
         if tag & 0x1F == 0x1F {
@@ -116,7 +116,7 @@ impl<'a> Der<'a> {
     }
 
     /// The next element, which must have `tag`: its contents and whole.
-    fn expect(&mut self, tag: u8) -> Result<(&'a [u8], &'a [u8]), Alert> {
+    pub(crate) fn expect(&mut self, tag: u8) -> Result<(&'a [u8], &'a [u8]), Alert> {
         match self.element()? {
             (found, contents, whole) if found == tag => Ok((contents, whole)),
             _ => Err(Alert::BadCertificate),
@@ -124,7 +124,7 @@ impl<'a> Der<'a> {
     }
 
     /// The next element if it has `tag`; else nothing is taken.
-    fn optional(&mut self, tag: u8) -> Result<Option<&'a [u8]>, Alert> {
+    pub(crate) fn optional(&mut self, tag: u8) -> Result<Option<&'a [u8]>, Alert> {
         if self.bytes.first() == Some(&tag) {
             Ok(Some(self.expect(tag)?.0))
         } else {
@@ -132,7 +132,7 @@ impl<'a> Der<'a> {
         }
     }
 
-    fn end(&self) -> Result<(), Alert> {
+    pub(crate) fn end(&self) -> Result<(), Alert> {
         if self.is_empty() {
             Ok(())
         } else {

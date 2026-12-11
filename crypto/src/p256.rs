@@ -201,6 +201,19 @@ impl Scalar {
         Scalar(reduce_bytes(bytes, &N))
     }
 
+    /// From 32 big-endian bytes, in constant time: the value, and a mask -
+    /// all ones if it is in 1 to n - 1. For secret candidates (RFC 6979's
+    /// nonces): `from_bytes` answers with a bool, and the compiler turned
+    /// its comparison into branches on the value's top words (tls-3).
+    pub fn from_bytes_checked(bytes: &[u8; 32]) -> (Scalar, u64) {
+        let limbs = from_be(bytes);
+        let (_, borrow) = sub_borrow(&limbs, &N.m);
+        let below = mask(core::hint::black_box(borrow));
+        let any = limbs.iter().fold(0u64, |any, limb| any | limb);
+        let nonzero = mask((any | any.wrapping_neg()) >> 63);
+        (Scalar(limbs), below & nonzero)
+    }
+
     pub fn to_bytes(self) -> [u8; 32] {
         to_be(&self.0)
     }
@@ -233,7 +246,10 @@ impl Scalar {
 
     /// Whether this is zero.
     pub fn is_zero(self) -> bool {
-        self.0 == [0; 4]
+        // Every limb looked at, whatever the first: the private key and
+        // the nonce are asked this (tls-3).
+        let any = self.0.iter().fold(0u64, |any, limb| any | limb);
+        core::hint::black_box(any) == 0
     }
 
     /// Whether 1 < self (public scalars: a bool).

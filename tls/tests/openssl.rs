@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crypto::{Ours, Suite};
-use tls::{Anchors, ClientConfig, Connection, ServerConfig, Trust, CLIENT_RANDOM, SERVER_RANDOM};
+use tls::{Anchors, ClientConfig, Connection, ServerConfig, ServerKey, Trust, CLIENT_RANDOM, SERVER_RANDOM};
 
 fn certs(name: &str) -> String {
     format!("{}/tests/certs/{name}", env!("CARGO_MANIFEST_DIR"))
@@ -199,13 +199,24 @@ fn our_client_to_openssls_server() {
 /// Our server, echoing a line back, and `openssl s_client` checking it:
 /// the chain to root.pem, the name, and the echo.
 fn s_client_to_our_server(suite: &str) {
+    s_client_to_a_server(suite, false);
+}
+
+/// As above; with `ecdsa`, our server's key is ECDSA P-256 (tls-3), read
+/// from its PKCS #8 file, and s_client trusts only the ECDSA root.
+fn s_client_to_a_server(suite: &str, ecdsa: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let serving = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let chain = vec![std::fs::read(certs("leaf.der")).unwrap(), std::fs::read(certs("intermediate.der")).unwrap()];
-        let seed = std::fs::read(certs("leaf.seed")).unwrap().try_into().unwrap();
-        let mut server = Connection::<Ours>::server(ServerConfig { chain, seed, random: random::<SERVER_RANDOM>(2) }).unwrap();
+        let (chain, key) = if ecdsa {
+            let chain = vec![std::fs::read(certs("ec-leaf.der")).unwrap(), std::fs::read(certs("ec-intermediate.der")).unwrap()];
+            (chain, tls::keyfile::read(&std::fs::read(certs("ec-leaf.pk8.der")).unwrap()).unwrap())
+        } else {
+            let chain = vec![std::fs::read(certs("leaf.der")).unwrap(), std::fs::read(certs("intermediate.der")).unwrap()];
+            (chain, ServerKey::Ed25519(std::fs::read(certs("leaf.seed")).unwrap().try_into().unwrap()))
+        };
+        let mut server = Connection::<Ours>::server(ServerConfig { chain, key, random: random::<SERVER_RANDOM>(2) }).unwrap();
         pump(&mut server, &mut stream, |s| s.readable() >= 6 || s.peer_closed()).unwrap();
         let mut line = vec![0u8; server.readable()];
         server.read(&mut line);
@@ -217,7 +228,7 @@ fn s_client_to_our_server(suite: &str) {
     });
     let mut client = Command::new("openssl")
         .args(["s_client", "-tls1_3", "-connect", &format!("127.0.0.1:{port}"), "-ciphersuites", suite])
-        .args(["-CAfile", &certs("root.pem"), "-servername", "taaj.test", "-verify_hostname", "taaj.test", "-verify_return_error", "-ign_eof"])
+        .args(["-CAfile", &certs(if ecdsa { "ec-root.pem" } else { "root.pem" }), "-servername", "taaj.test", "-verify_hostname", "taaj.test", "-verify_return_error", "-ign_eof"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -230,6 +241,19 @@ fn s_client_to_our_server(suite: &str) {
     assert!(said.contains("Verify return code: 0 (ok)"), "{said}");
     assert!(said.contains(&format!("Cipher is {suite}")) || said.contains(&format!("Ciphersuite: {suite}")), "{said}");
     assert!(said.contains("echo: hello"), "{said}");
+    if ecdsa {
+        // OpenSSL names what our CertificateVerify was signed with.
+        assert!(said.contains("Peer signature type: ecdsa_secp256r1_sha256") || said.contains("Peer signature type: ECDSA"), "{said}");
+    }
+}
+
+#[test]
+fn openssls_client_to_our_ecdsa_server() {
+    if !have_openssl() {
+        return;
+    }
+    s_client_to_a_server("TLS_AES_128_GCM_SHA256", true);
+    s_client_to_a_server("TLS_CHACHA20_POLY1305_SHA256", true);
 }
 
 #[test]

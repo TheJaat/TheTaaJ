@@ -129,7 +129,7 @@ fn new_client<S: Suite>(name: &str, trust: Trust, now: i64, salt: u8) -> Connect
 
 fn new_server<S: Suite>(chain: &[&str], key: &str) -> Connection<S> {
     let chain = chain.iter().map(|name| certificate(name)).collect();
-    Connection::server(ServerConfig { chain, seed: seed(key), random: [7; SERVER_RANDOM] }).unwrap()
+    Connection::server(ServerConfig { chain, key: ServerKey::Ed25519(seed(key)), random: [7; SERVER_RANDOM] }).unwrap()
 }
 
 /// Bytes between the two until neither has more to say.
@@ -256,11 +256,11 @@ fn a_pinned_certificate() {
 #[test]
 fn the_wrong_key() {
     let chain = alloc::vec![certificate("leaf"), certificate("intermediate")];
-    assert!(Connection::<Ours>::server(ServerConfig { chain, seed: seed("root"), random: [0; SERVER_RANDOM] }).is_none());
+    assert!(Connection::<Ours>::server(ServerConfig { chain, key: ServerKey::Ed25519(seed("root")), random: [0; SERVER_RANDOM] }).is_none());
     let mut client = new_client::<Ours>("taaj.test", Trust::Anchors(anchors()), NOW, 5);
     let mut server = new_server::<Ours>(&["leaf", "intermediate"], "leaf");
     if let Side::Server(side) = &mut server.side {
-        side.seed = seed("other-leaf");
+        side.key = ServerKey::Ed25519(seed("other-leaf"));
     }
     let (to_client, _) = talk(&mut client, &mut server);
     assert_eq!(to_client, Err(Error::Sent(Alert::DecryptError)));
@@ -614,4 +614,98 @@ fn keys_and_algorithms_must_match() {
         assert!(!verify::<Ours>(&issuer, algorithm, signed.signed, signed.signature), "{algorithm:?}");
     }
     assert!(!verify::<Ours>(&ed25519, Algorithm::Ed25519, b"x", &[0; 63]));
+}
+
+fn key_file(name: &str) -> Vec<u8> {
+    std::fs::read(alloc::format!("{}/tests/certs/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+/// A server with an ECDSA P-256 key (tls-3): its CertificateVerify signed
+/// with ecdsa_secp256r1_sha256, checked by our client up to the ECDSA
+/// root; then a line each way. With both suites.
+fn an_ecdsa_conversation<S: Suite>() {
+    let anchors = Anchors::new(alloc::vec![certificate("ec-root")]).unwrap();
+    let mut client = new_client::<S>("taaj.test", Trust::Anchors(anchors), NOW, 9);
+    let key = keyfile::read(&key_file("ec-leaf.pk8.der")).unwrap();
+    let chain = alloc::vec![certificate("ec-leaf"), certificate("ec-intermediate")];
+    let mut server = Connection::<S>::server(ServerConfig { chain, key, random: [5; SERVER_RANDOM] }).unwrap();
+    assert_eq!(talk(&mut client, &mut server), (Ok(()), Ok(())));
+    assert!(client.is_connected() && server.is_connected());
+    client.write(b"hello over ECDSA").unwrap();
+    assert_eq!(talk(&mut client, &mut server), (Ok(()), Ok(())));
+    let mut got = alloc::vec![0u8; server.readable()];
+    server.read(&mut got);
+    assert_eq!(got, b"hello over ECDSA");
+}
+
+#[test]
+fn a_server_with_an_ecdsa_key() {
+    an_ecdsa_conversation::<Ours>();
+    #[cfg(feature = "audited")]
+    an_ecdsa_conversation::<crypto::Audited>();
+    // A key that is not the leaf's: no server.
+    let chain = alloc::vec![certificate("ec-leaf"), certificate("ec-intermediate")];
+    assert!(Connection::<Ours>::server(ServerConfig { chain: chain.clone(), key: ServerKey::Ed25519(seed("leaf")), random: [0; SERVER_RANDOM] }).is_none());
+    assert!(Connection::<Ours>::server(ServerConfig { chain, key: ServerKey::EcdsaP256([0; 32]), random: [0; SERVER_RANDOM] }).is_none(), "a key of 0");
+    // A client that does not offer ecdsa_secp256r1_sha256 is refused by a
+    // server that has only that; an Ed25519 server does not mind.
+    let hello = |key: ServerKey, chain: &[&str]| {
+        let mut client = new_client::<Ours>("taaj.test", Trust::Anchors(anchors()), NOW, 8);
+        let mut record = client.take_output();
+        let at = record.windows(4).position(|w| w == [0x08, 0x07, 0x04, 0x03]).unwrap();
+        record[at + 3] = 0x04; // 0x0403 becomes 0x0404, nothing anyone signs with
+        let chain = chain.iter().map(|name| certificate(name)).collect();
+        let mut server = Connection::<Ours>::server(ServerConfig { chain, key, random: [7; SERVER_RANDOM] }).unwrap();
+        server.receive(&record)
+    };
+    let ec = keyfile::read(&key_file("ec-leaf.pk8.der")).unwrap();
+    assert_eq!(hello(ec, &["ec-leaf", "ec-intermediate"]), Err(Error::Sent(Alert::HandshakeFailure)));
+    assert_eq!(hello(ServerKey::Ed25519(seed("leaf")), &["leaf", "intermediate"]), Ok(()));
+}
+
+#[test]
+fn key_files_are_read_strictly() {
+    let scalar = |key: ServerKey| match key {
+        ServerKey::EcdsaP256(scalar) => scalar,
+        ServerKey::Ed25519(_) => panic!("not an EC key"),
+    };
+    // PKCS #8, SEC 1 with and without the public key: the same scalar,
+    // whose public key is the leaf certificate's.
+    let pk8 = scalar(keyfile::read(&key_file("ec-leaf.pk8.der")).unwrap());
+    assert_eq!(scalar(keyfile::read(&key_file("ec-leaf.sec1.der")).unwrap()), pk8);
+    assert_eq!(scalar(keyfile::read(&key_file("ec-leaf.sec1-nopub.der")).unwrap()), pk8);
+    let ec_leaf = certificate("ec-leaf");
+    let leaf = Certificate::parse(&ec_leaf).unwrap();
+    assert_eq!(leaf.key, PublicKey::P256(crypto::ecdsa::public_p256(&pk8).unwrap()));
+    // Ed25519's PKCS #8: the seed the tests already have.
+    match keyfile::read(&key_file("leaf.pk8.der")).unwrap() {
+        ServerKey::Ed25519(found) => assert_eq!(found, seed("leaf")),
+        ServerKey::EcdsaP256(_) => panic!("not Ed25519"),
+    }
+    // Another curve, RSA: not here.
+    assert_eq!(keyfile::read(&key_file("ec384-leaf.pk8.der")).err(), Some(keyfile::KeyError::Unsupported));
+    assert_eq!(keyfile::read(&key_file("rsa-leaf.pk8.der")).err(), Some(keyfile::KeyError::Unsupported));
+    // SEC 1's public key not the private key's.
+    let mut other = key_file("ec-leaf.sec1.der");
+    let last = other.len() - 1;
+    other[last] ^= 1;
+    assert_eq!(keyfile::read(&other).err(), Some(keyfile::KeyError::BadKey));
+    // A scalar of 0, or n: refused.
+    let mut zero = key_file("ec-leaf.sec1-nopub.der");
+    zero[7..39].copy_from_slice(&[0; 32]);
+    assert_eq!(keyfile::read(&zero).err(), Some(keyfile::KeyError::BadKey));
+    // Every file cut short, and every byte of each changed: an error or a
+    // key - never a panic; and cut short, never a key.
+    for name in ["ec-leaf.pk8.der", "ec-leaf.sec1.der", "ec-leaf.sec1-nopub.der", "leaf.pk8.der"] {
+        let file = key_file(name);
+        for length in 0..file.len() {
+            assert!(keyfile::read(&file[..length]).is_err(), "{name} cut to {length}");
+        }
+        for at in 0..file.len() {
+            let mut changed = file.clone();
+            changed[at] ^= 0x41;
+            let _ = keyfile::read(&changed);
+        }
+        assert!(keyfile::read(&[&file[..], &[0]].concat()).is_err(), "{name} with a byte after");
+    }
 }

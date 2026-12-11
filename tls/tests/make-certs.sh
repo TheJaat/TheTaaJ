@@ -35,6 +35,13 @@
 #   rsa-chain.pem, ec-chain.pem, ec384-chain.pem, and their *.key.pem,
 #                         for s_server
 #
+# `make-certs.sh keys` (tls-3) makes, from the *.key.pem already there, the
+# private keys as a server reads them (tls::keyfile), DER:
+#   ec-leaf.pk8.der, ec384-leaf.pk8.der, leaf.pk8.der, rsa-leaf.pk8.der
+#                         PKCS #8 (openssl pkcs8 -topk8)
+#   ec-leaf.sec1.der      SEC 1 (openssl ec), with the curve and public key
+#   ec-leaf.sec1-nopub.der  the same without the public key
+#
 # Test keys, for these tests only. Run from this directory.
 set -eu
 key() {
@@ -82,6 +89,15 @@ subjectAltName = DNS:taaj.test
 CNF
 FROM=20260101000000Z
 TO=20460101000000Z
+if [ "${1:-all}" = keys ]; then
+    for key in ec-leaf ec384-leaf leaf rsa-leaf; do
+        openssl pkcs8 -topk8 -nocrypt -in "$key.key.pem" -outform DER -out "$key.pk8.der"
+    done
+    openssl ec -in ec-leaf.key.pem -outform DER -out ec-leaf.sec1.der
+    openssl ec -in ec-leaf.key.pem -no_public -outform DER -out ec-leaf.sec1-nopub.der
+    rm -f ext.cnf
+    exit 0
+fi
 if [ "${1:-all}" = public-web ]; then
     rsa() { openssl genpkey -algorithm rsa -pkeyopt rsa_keygen_bits:"$2" -out "$1.key.pem"; }
     ec() { openssl genpkey -algorithm ec -pkeyopt ec_paramgen_curve:"$2" -out "$1.key.pem"; }

@@ -1,0 +1,5 @@
+# tlsserve: a page over HTTPS (tls-3): it listens on a port of 1024 or
+# more (the ordinary "net") and reads its key and certificates from the
+# files, only reading.
+uses net
+uses files from files.look

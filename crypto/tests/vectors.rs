@@ -490,3 +490,56 @@ fn openssl_signatures<S: Suite>() {
 fn openssl_signatures_check() {
     for_each_suite!(openssl_signatures);
 }
+
+/// Signing (tls-3), for each suite: RFC 6979's A.2.5 signatures exactly;
+/// OpenSSL's deterministic ones exactly (host-ecdsa-sign.txt); and every
+/// message of Wycheproof's P-256 file signed and checked.
+fn ecdsa_p256_signing<S: Suite>() {
+    let key: [u8; 32] = hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721").try_into().unwrap();
+    let public: [u8; 64] = hex("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299").try_into().unwrap();
+    for (name, message, rs) in [
+        ("sha256", "sample", "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"),
+        ("sha384", "test", "83910e8b48bb0c74244ebdf7f07a1c5413d61472bd941ef3920e623fbccebeb68ddbec54cf8cd5874883841d712142a56a8d0f218f5003cb0296b6b509619f2c"),
+        ("sha512", "sample", "8496a60b5e9b47c825488827e0495b0e3fa109ec4568fd3f8d1097678eb97f002362ab1adbe2b8adf9cb9edab740ea6049c028114f2460f96554f61fae3302fe"),
+    ] {
+        let digest = digest(name);
+        let hashed = &digest.hash(message.as_bytes())[..digest.length()];
+        assert_eq!(S::ecdsa_p256_sign(&key, hashed, digest).map(|s| s.to_vec()), Ok(hex(rs)), "{}: RFC 6979 {name} {message}", S::NAME);
+    }
+    let mut count = 0;
+    let mut private = [0u8; 32];
+    for fields in lines(include_str!("vectors/host-ecdsa-sign.txt")) {
+        if fields[0] == "key" {
+            private = hex(fields[1]).try_into().unwrap();
+            continue;
+        }
+        let digest = digest(fields[1]);
+        let hashed = &digest.hash(&hex(fields[2]))[..digest.length()];
+        let signature = S::ecdsa_p256_sign(&private, hashed, digest).unwrap();
+        assert_eq!(signature.to_vec(), hex(fields[3]), "{}: OpenSSL's signature", S::NAME);
+        let public = crypto::ecdsa::public_p256(&private).unwrap();
+        assert_eq!(S::ecdsa_p256_verify(&public, hashed, &crypto::ecdsa::encode_der(&signature)), Ok(()));
+        count += 1;
+    }
+    assert_eq!(count, 4 * 3 * 3);
+    // Every message of Wycheproof's P-256 cases, signed with A.2.5's key:
+    // each checks, by both suites' verifiers.
+    let mut signed = 0;
+    for fields in lines(include_str!("vectors/wycheproof-ecdsa-p256-sha256.txt")) {
+        if fields[0] != "test" {
+            continue;
+        }
+        let hashed = sha256(&hex(fields[1]));
+        let der = crypto::ecdsa::encode_der(&S::ecdsa_p256_sign(&key, &hashed, crypto::rsa::Digest::Sha256).unwrap());
+        assert_eq!(Ours::ecdsa_p256_verify(&public, &hashed, &der), Ok(()));
+        #[cfg(feature = "audited")]
+        assert_eq!(crypto::Audited::ecdsa_p256_verify(&public, &hashed, &der), Ok(()));
+        signed += 1;
+    }
+    assert!(signed > 400);
+}
+
+#[test]
+fn ecdsa_p256_signs_exactly() {
+    for_each_suite!(ecdsa_p256_signing);
+}
