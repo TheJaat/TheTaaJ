@@ -48,6 +48,7 @@ pub const OP_TRIM: u8 = 101;
 pub const OP_QUOTA_GET: u8 = 102;
 pub const OP_QUOTA_SET: u8 = 103;
 pub const OP_RESIZE: u8 = 104;
+pub const OP_WRITE_WHOLE: u8 = 107;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -1560,6 +1561,43 @@ impl<'a> Resize<'a> {
     }
 }
 
+/// `name`'s whole contents made `data`, the file made if it is not there (write-whole-1): a TRUNCATE to 0 and a WRITE at 0 in one request, so one commit. A Written: the size. Refused as Write is. (105 and 106 are locks-1's.)
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteWhole<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> WriteWhole<'a> {
+    pub const OP: u8 = 107;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(WriteWhole { name, number, data })
+    }
+}
+
 /// What most requests are answered: a Status (0 Ok ... 25 NameTooLong), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
@@ -1587,7 +1625,7 @@ impl<'a> Answer<'a> {
     }
 }
 
-/// What Write, WriteFrom and ReadInto are answered: the new size, or how many bytes.
+/// What Write, WriteWhole, WriteFrom and ReadInto are answered: the new size, or how many bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Written {
     pub status: u8,
@@ -1745,6 +1783,7 @@ pub enum Request<'a> {
     QuotaGet(QuotaGet<'a>),
     QuotaSet(QuotaSet<'a>),
     Resize(Resize<'a>),
+    WriteWhole(WriteWhole<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -1792,6 +1831,7 @@ impl<'a> Request<'a> {
             QuotaGet::OP => QuotaGet::decode(message).map(Request::QuotaGet),
             QuotaSet::OP => QuotaSet::decode(message).map(Request::QuotaSet),
             Resize::OP => Resize::decode(message).map(Request::Resize),
+            WriteWhole::OP => WriteWhole::decode(message).map(Request::WriteWhole),
             _ => None,
         }
     }
@@ -1969,6 +2009,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Resize::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Resize(sent)));
+        let sent = WriteWhole { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(WriteWhole::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::WriteWhole(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

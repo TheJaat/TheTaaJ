@@ -372,6 +372,18 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         }
     }
 
+    /// One commit (`Volume::put`): the old contents replaced, the file's
+    /// owner, group, mode and attributes kept, or the file made.
+    fn write_whole(&mut self, name: &str, data: &[u8]) -> Result<u64, Status> {
+        let name = check(name)?;
+        self.existing(name)?;
+        if data.len() as u64 > self.volume.max_file_size() {
+            return Err(Status::TooBig);
+        }
+        self.volume.put(name, data).map_err(status)?;
+        Ok(data.len() as u64)
+    }
+
     fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status> {
         let name = check(name)?;
         // Cut or grown in place - what it keeps is not read - or, not
@@ -948,4 +960,70 @@ mod tests {
         }
         assert!(commit_failed > 0, "no cut came at the commit");
     }
+
+    // ---- WRITE_WHOLE (write-whole-1) ------------------------------------------
+
+    #[test]
+    fn a_whole_write_is_one_commit_and_refused_as_a_write() {
+        let mut device = taajfs::CachingDisk::new(vec![[0u8; BLOCK_SIZE]; 512], None);
+        format_volume(&mut device, 512).unwrap();
+        let mut s = DiskStore::mount(device).unwrap();
+        s.make_directory("docs").unwrap();
+        s.write("old", 0, b"what was here before, longer").unwrap();
+        let whole = |s: &mut DiskStore<taajfs::CachingDisk>, access: crate::Access, name: &str, data: &[u8]| {
+            let mut message = [0u8; protocol::MESSAGE_MAX];
+            let n = Request { op: protocol::WRITE_WHOLE, name, number: 0, data }.encode(&mut message).unwrap();
+            let mut reply = [0u8; protocol::MESSAGE_MAX];
+            let length = serve(s, access, &message[..n], &mut reply);
+            (Status::from_u8(reply[0]), protocol::number(&reply[1..length]))
+        };
+        let rw = crate::Access::ReadWrite;
+        let contents = |s: &mut DiskStore<taajfs::CachingDisk>, name: &str| {
+            let mut data = vec![0u8; s.size(name).unwrap() as usize];
+            let n = s.read(name, 0, &mut data).unwrap();
+            data.truncate(n);
+            data
+        };
+        // One commit, two flushes - TRUNCATE and WRITE were two and four.
+        let flushes = s.volume.device().flushes;
+        assert_eq!(whole(&mut s, rw, "old", b"new"), (Status::Ok, Some(3)));
+        assert_eq!(s.volume.device().flushes - flushes, 2);
+        assert_eq!(contents(&mut s, "old"), b"new", "the old contents gone, not kept past the new end");
+        let flushes = s.volume.device().flushes;
+        assert_eq!(whole(&mut s, rw, "made", b"made whole"), (Status::Ok, Some(10)));
+        assert_eq!(s.volume.device().flushes - flushes, 2);
+        assert_eq!(contents(&mut s, "made"), b"made whole");
+        assert_eq!(whole(&mut s, rw, "empty", b""), (Status::Ok, Some(0)));
+        assert_eq!(s.size("empty"), Ok(0));
+        // Its owner and mode kept, as a write's.
+        s.set_mode("made", 0o600).unwrap();
+        whole(&mut s, rw, "made", b"again");
+        assert_eq!(s.metadata("made").unwrap().mode, 0o600);
+        // Refused as WRITE is.
+        assert_eq!(whole(&mut s, crate::Access::ReadOnly, "ro", b"x").0, Status::ReadOnly);
+        assert_eq!(whole(&mut s, rw, "docs", b"x").0, Status::IsDirectory);
+        assert_eq!(whole(&mut s, rw, &"n".repeat(256), b"x").0, Status::BadName);
+        assert_eq!(whole(&mut s, rw, "nowhere/x", b"x").0, Status::NotFound);
+        s.volume.set_quota(0, 1, 0).unwrap();
+        assert_eq!(whole(&mut s, rw, "quota", &[1; 5000]).0, Status::Quota);
+        s.volume.set_quota(0, 0, 0).unwrap();
+        assert_eq!(s.size("ro"), Err(Status::NotFound));
+        // A service from before: the request unknown, BadRequest - what
+        // makes the client fall back to TRUNCATE and WRITE.
+        let mut message = [0u8; protocol::MESSAGE_MAX];
+        let n = Request { op: protocol::LONG + 120, name: "made", number: 0, data: b"x" }.encode(&mut message).unwrap();
+        let mut reply = [0u8; protocol::MESSAGE_MAX];
+        serve(&mut s, rw, &message[..n], &mut reply);
+        assert_eq!(Status::from_u8(reply[0]), Status::BadRequest);
+        // Other stores: a TRUNCATE and a WRITE, the same answer.
+        let mut ram = crate::ram::RamStore::new();
+        assert_eq!(whole(&mut DiskStore::mount(s.into_device()).unwrap(), rw, "x", b"1").0, Status::Ok);
+        let mut message = [0u8; protocol::MESSAGE_MAX];
+        let n = Request { op: protocol::WRITE_WHOLE, name: "r", number: 0, data: b"in memory" }.encode(&mut message).unwrap();
+        let mut reply = [0u8; protocol::MESSAGE_MAX];
+        serve(&mut ram, rw, &message[..n], &mut reply);
+        assert_eq!(Status::from_u8(reply[0]), Status::Ok);
+        assert_eq!(ram.size("r"), Ok(9));
+    }
 }
+

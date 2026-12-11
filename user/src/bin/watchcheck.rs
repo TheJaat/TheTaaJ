@@ -69,7 +69,9 @@ fn run(files: &Files) -> Result<usize, String> {
     c.ok("making wcheck", c.files.make_directory("wcheck"))?;
     let dir = c.ok("watching wcheck", c.files.watch("wcheck"))?;
 
-    // A file made and written: TRUNCATE makes it, WRITE fills it.
+    // A file made and written: one request (WRITE_WHOLE, write-whole-1),
+    // and the two events the TRUNCATE and WRITE it replaced gave - Made,
+    // then Changed, so a watcher that reads again on Changed sees it.
     c.ok("writing wcheck/a", c.files.write("wcheck/a", b"one"))?;
     c.hears(&dir, Event::Made(name("a")))?;
     c.hears(&dir, Event::Changed(name("a")))?;
@@ -77,12 +79,11 @@ fn run(files: &Files) -> Result<usize, String> {
     c.ok("renaming wcheck/a", c.files.rename("wcheck/a", "wcheck/b"))?;
     c.hears(&dir, Event::Renamed(name("a"), name("b")))?;
 
-    // A file's own watch: written, then removed.
+    // A file's own watch: written - rewritten whole, one Changed (it was
+    // two, TRUNCATE's and WRITE's) - then removed.
     let file = c.ok("watching wcheck/b", c.files.watch("wcheck/b"))?;
     c.ok("writing wcheck/b", c.files.write("wcheck/b", b"two"))?;
     c.hears(&file, Event::Changed(String::new()))?;
-    c.hears(&file, Event::Changed(String::new()))?;
-    c.hears(&dir, Event::Changed(name("b")))?;
     c.hears(&dir, Event::Changed(name("b")))?;
     c.ok("removing wcheck/b", c.files.remove("wcheck/b"))?;
     c.hears(&file, Event::Removed(String::new()))?;
@@ -115,14 +116,15 @@ fn run(files: &Files) -> Result<usize, String> {
     while dir.next(20).is_some() {
         read += 1;
     }
-    if read == 0 || read >= 400 {
-        return Err(format!("400 changes not read: {read} events waiting, not a full channel"));
+    if read == 0 || read >= 200 {
+        return Err(format!("200 changes not read: {read} events waiting, not a full channel"));
     }
     c.passed += 1;
     c.ok("writing wcheck/z", c.files.write("wcheck/z", b"after"))?;
     c.hears(&dir, Event::Overflowed)?;
     c.hears(&dir, Event::Made(name("z")))?;
     c.hears(&dir, Event::Changed(name("z")))?;
+    c.quiet(&dir, "a file made whole, Made and Changed")?;
 
     // Closing a watch ends it: changes go on, and the service with them.
     drop(dir);

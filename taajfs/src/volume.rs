@@ -1115,6 +1115,11 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Unmounts and hands the device back.
+    /// The device, to look at (a test's counts of what it was asked).
+    pub fn device(&self) -> &D {
+        &self.device
+    }
+
     pub fn into_device(self) -> D {
         self.device
     }
@@ -12875,5 +12880,48 @@ mod tests {
             }
         }
         clean(v);
+    }
+
+    // ---- flushes per commit (write-whole-1) -----------------------------------
+
+    #[test]
+    fn a_commit_flushes_twice_and_every_change_is_one_commit() {
+        let mut device = CachingDisk::new(vec![empty_block(); 4096], None);
+        format8(&mut device, 4096).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.allow_inline().unwrap();
+        v.make_directory("d").unwrap();
+        // (flushes, commits) for each change: two flushes a commit - the
+        // tree durable before the superblock, the superblock after - and
+        // one commit a change.
+        let mut each = |v: &mut Volume<CachingDisk>, op: &mut dyn FnMut(&mut Volume<CachingDisk>)| {
+            let (flushes, generation) = (v.device.flushes, v.sb.generation);
+            op(v);
+            (v.device.flushes - flushes, v.sb.generation - generation)
+        };
+        assert_eq!(each(&mut v, &mut |v| v.put("d/a", b"tiny").unwrap()), (2, 1), "put, small");
+        assert_eq!(each(&mut v, &mut |v| v.put("d/b", &[7; 3 * BLOCK_SIZE]).unwrap()), (2, 1), "put, 3 blocks");
+        assert_eq!(each(&mut v, &mut |v| { v.write_at("d/a", 0, b"x").unwrap(); }), (2, 1), "write_at");
+        assert_eq!(each(&mut v, &mut |v| v.truncate("d/b", 10).unwrap()), (2, 1), "truncate");
+        assert_eq!(each(&mut v, &mut |v| v.delete("d/a").unwrap()), (2, 1), "delete");
+        assert_eq!(each(&mut v, &mut |v| v.make_directory("e").unwrap()), (2, 1), "make_directory");
+        assert_eq!(each(&mut v, &mut |v| v.rename("d/b", "e/b").unwrap()), (2, 1), "rename");
+        assert_eq!(
+            each(&mut v, &mut |v| {
+                v.hold();
+                for i in 0..10 {
+                    v.put(&format!("e/h{i}"), b"x").unwrap();
+                }
+                v.commit_held().unwrap();
+            }),
+            (2, 1),
+            "ten held, one group"
+        );
+        // A whole file's contents replaced: two requests before (TRUNCATE,
+        // WRITE), one now (WRITE_WHOLE, `put`).
+        assert_eq!(each(&mut v, &mut |v| { v.truncate("e/b", 0).unwrap(); v.write_at("e/b", 0, b"hello").unwrap(); }), (4, 2));
+        assert_eq!(each(&mut v, &mut |v| v.put("e/b", b"hello").unwrap()), (2, 1));
+        // A raise: two commits, once in a volume's life.
+        assert_eq!(each(&mut v, &mut |v| v.allow_copies().unwrap()), (4, 2), "allow_copies");
     }
 }

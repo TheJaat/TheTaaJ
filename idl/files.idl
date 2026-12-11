@@ -288,12 +288,19 @@ request Resize 104
     data: bytes
     handle answer
 
+# `name`'s whole contents made `data`, the file made if it is not there (write-whole-1): a TRUNCATE to 0 and a WRITE at 0 in one request, so one commit. A Written: the size. Refused as Write is. (105 and 106 are locks-1's.)
+request WriteWhole 107
+    name: text16
+    number: u64
+    data: bytes
+    handle answer
+
 # What most requests are answered: a Status (0 Ok ... 25 NameTooLong), then what the request says.
 reply Answer
     status: u8
     payload: bytes
 
-# What Write, WriteFrom and ReadInto are answered: the new size, or how many bytes.
+# What Write, WriteWhole, WriteFrom and ReadInto are answered: the new size, or how many bytes.
 reply Written
     status: u8
     count: u64
