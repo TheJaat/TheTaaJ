@@ -1367,6 +1367,9 @@ thermal64-test: iso64 cprogs64 tfstool-rs
 SUSPEND64_LOG = $(BUILD_DIR)/suspend64.log
 suspend64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SUSPEND64_LOG).disk)
+	@# Boot 3 (4 CPUs, suspend-2) runs threadcheck after the wake: not one
+	@# of DISK_PROGRAMS, so put in /bin here, as the run disk has it.
+	@$(call put-program,$(SUSPEND64_LOG).disk,threadcheck,$(USER_BIN)/threadcheck)
 	@$(KERNEL64_DIR)/scripts/suspend-test.sh $(ISO64_IMG) $(SUSPEND64_LOG).disk $(SUSPEND64_LOG) $(CURDIR)/tools/fake-ssdt.py
 	@echo "suspend64-test passed"
 

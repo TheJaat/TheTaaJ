@@ -1091,6 +1091,18 @@ fn main() -> i64 {
         // init with the program's channel: told the state now, then each
         // change. No answer: the events are the answer.
         if n == 1 && message[0] == power::WATCH && count == 1 {
+            // Those whose program has gone dropped first: their channel's
+            // peer closed, which `read_holds` finds (a wait is ready on
+            // it, and the receive fails). Before, a watcher stayed until
+            // a send to it failed - so a program init started again (it
+            // watches again at once) was counted twice, and as a holder
+            // twice (TheJat-WSL's mailbox 27). A HOLD read here is taken
+            // as at a suspend; nothing else is sent on these channels.
+            let before = watchers.0.len();
+            watchers.read_holds();
+            if watchers.0.len() < before {
+                println!("[power] {} watcher(s) gone: dropped", before - watchers.0.len());
+            }
             if watchers.0.len() >= WATCHERS_MAX {
                 println!("[power] a watcher refused: {WATCHERS_MAX} already");
                 let _ = taaj::close(handles[0]);
