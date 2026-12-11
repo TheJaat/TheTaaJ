@@ -101,6 +101,15 @@ pub trait BlockDevice {
         let _ = (first, count);
         Ok(())
     }
+
+    /// Block `number` as the medium holds it (J116's scrub): not a copy
+    /// a cache kept from an earlier read, which could hide that the disk
+    /// has since gone bad - nor make good what is bad there. A block held
+    /// to be written is still the medium's to be: that is returned. A
+    /// device with no cache of its own: `read_block`, the default.
+    fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        self.read_block(number, buffer)
+    }
 }
 
 /// What MemDevice leaves in a block it is told to discard: bytes no

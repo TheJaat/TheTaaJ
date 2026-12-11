@@ -1,0 +1,4 @@
+# scrub: asks the file service to read the volume's metadata with its
+# copies and mend them (J116). The volume is the files service's: that is
+# all it needs.
+uses files

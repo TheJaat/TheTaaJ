@@ -320,6 +320,11 @@ pub mod protocol {
     /// the service keeps WATCHES_MAX of them. Closing the channel ends
     /// it. A channel for reading may ask one.
     pub const LIVE: u8 = LONG + 34;
+    /// A scrub (J116, copies-2): answered when every metadata block of
+    /// the volume has been read with its copy, and the bad one of each
+    /// pair written again. Its answer is `scrub_counts`. (LONG + 35 is
+    /// left for SPACE, df-1's request.)
+    pub const SCRUB: u8 = LONG + 36;
 
     /// How big the volume the path is on is, and how much room is left
     /// (K227: `df`, libc's statvfs). Payload: a `Space`, SPACE_BYTES
@@ -385,6 +390,25 @@ pub mod protocol {
             rest = tail;
             core::str::from_utf8(path).ok()
         })
+    }
+
+    /// SCRUB's answer (J116): pairs read, mended, lost, unknown - four
+    /// u64s, little-endian.
+    pub fn scrub_counts(payload: &[u8]) -> Option<[u64; 4]> {
+        let mut counts = [0u64; 4];
+        for (n, count) in counts.iter_mut().enumerate() {
+            *count = u64::from_le_bytes(payload.get(n * 8..n * 8 + 8)?.try_into().ok()?);
+        }
+        Some(counts)
+    }
+
+    /// The payload `scrub_counts` reads.
+    pub fn scrub_payload(counts: [u64; 4]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (n, count) in counts.iter().enumerate() {
+            out[n * 8..n * 8 + 8].copy_from_slice(&count.to_le_bytes());
+        }
+        out
     }
 
     /// The indexes of an INDEXES payload: each one's attribute and type.
@@ -1007,6 +1031,17 @@ pub trait Store {
     fn space(&mut self) -> Result<protocol::Space, Status> {
         Err(Status::NotSupported)
     }
+    /// Starts a scrub (J116): each metadata block read with its copy,
+    /// the bad one of a pair written again (`scrub_step`). A store with
+    /// no copies to read - memory, /dev, /proc, FAT - NotSupported.
+    fn scrub_start(&mut self) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// Up to `budget` more pairs of the scrub started: the counts - pairs,
+    /// mended, lost, unknown - once it is done, else None.
+    fn scrub_step(&mut self, _budget: usize) -> Result<Option<[u64; 4]>, Status> {
+        Err(Status::NotSupported)
+    }
 }
 
 /// One attribute of a file (J111): TaajFS's, which every store uses.
@@ -1487,6 +1522,7 @@ mod idl_tests {
             AttrWrite = protocol::ATTR_WRITE, AttrRemove = protocol::ATTR_REMOVE, Query = protocol::QUERY,
             Indexes = protocol::INDEXES, Mkindex = protocol::MKINDEX, Rmindex = protocol::RMINDEX, Live = protocol::LIVE,
             Space = protocol::SPACE,
+            Scrub = protocol::SCRUB,
         );
     }
 

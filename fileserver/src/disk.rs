@@ -27,6 +27,8 @@ use crate::{names, valid_directory, valid_path, Store};
 
 pub struct DiskStore<D: BlockDevice> {
     volume: Volume<D>,
+    /// A scrub under way (J116).
+    scrub: Option<taajfs::Scrub>,
 }
 
 /// What a TaajFS error means to a client.
@@ -52,6 +54,7 @@ fn status(error: Error) -> Status {
         Error::NotIndexed => Status::NotIndexed,
         Error::InUse(_) => Status::Full,
         Error::Quota(_) => Status::Quota,
+        Error::NoCopies => Status::NotSupported,
         // A block that is not what was written (J74) is the disk's fault
         // too: an error, never wrong data.
         Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) | Error::Checksum(_) => Status::DiskError,
@@ -104,7 +107,7 @@ impl<D: BlockDevice> DiskStore<D> {
         let _ = volume.allow_times();
         let _ = volume.allow_free_map();
         let _ = volume.allow_checksums();
-        Ok(DiskStore { volume })
+        Ok(DiskStore { volume, scrub: None })
     }
 
     /// Where the times of files written from now on come from:
@@ -353,6 +356,30 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         // POSIX allows it: see Volume::rename.
         self.volume.rename(check(from)?, check(to)?).map_err(status)
     }
+
+    /// One scrub at a time: a second one asked for while it runs is
+    /// Busy.
+    fn scrub_start(&mut self) -> Result<(), Status> {
+        if self.scrub.is_some() {
+            return Err(Status::Busy);
+        }
+        self.scrub = Some(self.volume.scrub_start().map_err(status)?);
+        Ok(())
+    }
+
+    /// The scrub's next step; it is over, done or not, if the step fails.
+    fn scrub_step(&mut self, budget: usize) -> Result<Option<[u64; 4]>, Status> {
+        let Some(mut scrub) = self.scrub.take() else {
+            return Err(Status::BadRequest);
+        };
+        let done = self.volume.scrub_step(&mut scrub, budget).map_err(status)?;
+        if !done {
+            self.scrub = Some(scrub);
+            return Ok(None);
+        }
+        let counts = scrub.counts();
+        Ok(Some([counts.pairs, counts.mended, counts.lost, counts.unknown]))
+    }
 }
 
 #[cfg(test)]
@@ -381,6 +408,39 @@ mod tests {
         let n = store.read(name, 0, &mut data).unwrap();
         data.truncate(n);
         data
+    }
+
+    #[test]
+    fn a_scrub_runs_in_steps_one_at_a_time_and_says_what_it_mended() {
+        // No copies: not this store's to scrub.
+        let mut store = fresh();
+        assert_eq!(store.scrub_start(), Err(Status::NotSupported));
+        // With copies, and a directory block damaged on the medium.
+        store.write("a", 0, b"one").unwrap();
+        store.make_directory("d").unwrap();
+        store.write("d/b", 0, b"two").unwrap();
+        store.volume.allow_copies().unwrap();
+        let mut device = store.into_device();
+        let mut volume = taajfs::Volume::mount(device).unwrap();
+        let dir = volume.lookup("d").unwrap().inode;
+        device = volume.into_device();
+        device.blocks[dir as usize][100] ^= 0x40;
+        let mut store = DiskStore::mount(device).unwrap();
+        store.scrub_start().unwrap();
+        assert_eq!(store.scrub_start(), Err(Status::Busy));
+        let mut steps = 0;
+        let counts = loop {
+            steps += 1;
+            if let Some(counts) = store.scrub_step(2).unwrap() {
+                break counts;
+            }
+        };
+        assert!(steps > 2, "{steps} steps");
+        assert_eq!(counts[1..], [1, 0, 0], "{counts:?}");
+        // Done: no scrub left to step, and a new one may start.
+        assert_eq!(store.scrub_step(2), Err(Status::BadRequest));
+        store.scrub_start().unwrap();
+        assert_eq!(contents(&mut store, "d/b"), b"two");
     }
 
     #[test]

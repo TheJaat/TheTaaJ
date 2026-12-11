@@ -352,7 +352,23 @@ struct Service<'a, S: Store> {
     maps: Maps,
     message: [u8; MESSAGE_MAX],
     reply: [u8; MESSAGE_MAX],
+    /// A scrub under way (J116): answered when it is done.
+    scrub: Option<Scrubbing>,
 }
+
+/// A scrub under way: whom to answer, and how its steps went.
+struct Scrubbing {
+    answer: Answer,
+    steps: u64,
+    /// The longest step, in nanoseconds: how long other requests can
+    /// wait behind the scrub.
+    longest: u64,
+    began: u64,
+}
+
+/// Metadata pairs a scrub step reads at most: two block reads each, so a
+/// step is short beside a commit (entry NNN measures it).
+const SCRUB_BUDGET: usize = 32;
 
 // Every channel the service waits on is bound to one port (K?-port), each
 // under a key that says what it is: the root's two, then a kind in the
@@ -412,6 +428,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         maps: Maps::new(),
         message: [0u8; MESSAGE_MAX],
         reply: [0u8; MESSAGE_MAX],
+        scrub: None,
     };
     // The record of requests that crashed this service (K148): whether
     // the last process died serving one.
@@ -518,9 +535,15 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         for open in service.streams.iter().filter(|open| open.full) {
             let _ = taaj::port_bind(port, open.channel, ROOM | open.id, abi::wait::WRITABLE);
         }
-        let mut from = match taaj::port_wait(port, &mut keys, None) {
+        // A scrub under way (J116) goes on while nothing else is asked:
+        // the wait gives up at once, and a step is taken.
+        let wait = service.scrub.as_ref().map(|_| taaj::ticks());
+        let mut from = match taaj::port_wait(port, &mut keys, wait) {
             Ok(Some(_)) => keys[0],
-            Ok(None) => continue,
+            Ok(None) => {
+                scrub_step(&mut service);
+                continue;
+            }
             Err(error) => {
                 println!("[{name}] cannot wait: {error:?}");
                 return 2;
@@ -581,6 +604,9 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         if let Some(code) = end {
             return code;
         }
+        // A scrub goes on between groups too: a service kept busy still
+        // finishes it.
+        scrub_step(&mut service);
         // The test of a service that stops answering: answered - so
         // the one who asked is not the one kept waiting - then silence.
         if let Some(ticks) = stall {
@@ -850,6 +876,26 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         }
         return Served::Nothing;
     }
+    // A scrub (J116): answered when it is done, its steps taken between
+    // requests (`scrub_step`). It writes the volume, so only on the
+    // channel that may change files.
+    if message[0] == protocol::SCRUB {
+        let status = if node != ROOT {
+            Status::ReadOnly
+        } else if service.scrub.is_some() {
+            Status::Busy
+        } else {
+            match store.scrub_start() {
+                Ok(()) => {
+                    println!("[{name}] scrubbing: each metadata block read with its copy");
+                    service.scrub = Some(Scrubbing { answer: answer(handles[0], &[]), steps: 0, longest: 0, began: taaj::monotonic_ns() });
+                    return Served::Nothing;
+                }
+                Err(status) => status,
+            }
+        };
+        return Served::Answer(answer(handles[0], &[status as u8]));
+    }
     if message[0] == protocol::MAP {
         let (length, handle) = map(store, nodes, &mut service.maps, node, &message[..n], reply);
         return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle });
@@ -876,6 +922,41 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         }
     }
     Served::Answer(kept)
+}
+
+/// One step of the scrub under way, if there is one; its answer sent when
+/// it is done - or fails, with why.
+fn scrub_step<S: Store>(service: &mut Service<S>) {
+    let Some(scrub) = service.scrub.as_mut() else {
+        return;
+    };
+    let began = taaj::monotonic_ns();
+    let result = service.store.scrub_step(SCRUB_BUDGET);
+    let took = taaj::monotonic_ns().saturating_sub(began);
+    scrub.steps += 1;
+    scrub.longest = scrub.longest.max(took);
+    let finished = match result {
+        Ok(None) => return,
+        Ok(Some(counts)) => Ok(counts),
+        Err(status) => Err(status),
+    };
+    let Some(Scrubbing { answer, steps, longest, began }) = service.scrub.take() else {
+        return;
+    };
+    let name = service.name;
+    let ms = taaj::monotonic_ns().saturating_sub(began) / 1_000_000;
+    match finished {
+        Ok([pairs, mended, lost, unknown]) => {
+            println!("[{name}] scrubbed: {pairs} pairs, {mended} mended, {lost} lost, {unknown} unknown; {steps} steps in {ms} ms, the longest {} us", longest / 1000);
+            let mut bytes = alloc::vec![Status::Ok as u8];
+            bytes.extend_from_slice(&protocol::scrub_payload([pairs, mended, lost, unknown]));
+            Answer { bytes, ..answer }.send();
+        }
+        Err(status) => {
+            println!("[{name}] the scrub stopped: {}", status.describe());
+            answer.refuse(status);
+        }
+    }
 }
 
 /// A number for a new stream's or open node's keys.
