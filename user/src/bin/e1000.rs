@@ -125,7 +125,19 @@ fn map(memory: Handle, what: &str) -> Result<*mut u8, i64> {
     })
 }
 
-fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Intel, i64> {
+/// The 82574L's MSI-X vectors for receive, transmit and the rest, by
+/// how many lines the kernel gave (K79): each its own; receive and the
+/// rest sharing the first; or all on one.
+fn vectors(lines: usize) -> (u8, u8, u8) {
+    match lines {
+        3.. => (0, 1, 2),
+        2 => (0, 1, 0),
+        _ => (0, 0, 0),
+    }
+}
+
+fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, lines: &[Handle]) -> Result<Intel, i64> {
+    let interrupt = lines.first().copied();
     let model = e1000::model(info.vendor_id, info.device_id);
     // Where the registers begin in the mapping, and whether they all
     // fit in it: asked of the kernel, not taken from the description.
@@ -147,8 +159,11 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         println!("[e1000] the card would not start: {why}");
         5
     })?;
-    if interrupt.is_some() {
-        card.enable_interrupts();
+    let (receive, transmit, other) = vectors(lines.len());
+    match (interrupt.is_some(), info.msix) {
+        (true, true) => card.enable_msix(receive, transmit, other),
+        (true, false) => card.enable_interrupts(),
+        (false, _) => {}
     }
     let segments = model.is_some_and(|name| name != "82543GC");
     if segments {
@@ -164,12 +179,18 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         if card.link_up() { "up" } else { "down" },
         e1000::RX_DESCRIPTORS,
         e1000::TX_DESCRIPTORS,
-        match (interrupt.is_some(), info.msix) {
-            (false, _) => "polled",
-            (true, false) => "MSI interrupts",
-            (true, true) => "MSI-X interrupts", // not given to this card (devices.rs), but said if it were
+        match (interrupt.is_some(), info.msix, lines.len()) {
+            (false, _, _) => "polled",
+            (true, false, _) => "MSI interrupts",
+            (true, true, 1) => "MSI-X interrupts, one entry for everything",
+            (true, true, _) => "MSI-X interrupts",
         }
     );
+    if info.msix && lines.len() > 1 {
+        // The kernel raises entry n on CPU n, round the CPUs there are;
+        // its `[pci] ...: MSI-X entry n` lines say where each goes.
+        println!("[e1000] MSI-X: receive on entry {receive}, transmit on entry {transmit}, the link and the rest on entry {other}, each entry's line on CPU (entry, round the CPUs)");
+    }
     Ok(Intel(card, segments))
 }
 
@@ -192,24 +213,45 @@ fn main() -> i64 {
         println!("[e1000] no usable device description");
         return 2;
     };
-    // Its registers in BAR 0; MSI, else its pin (K14: wired where the
-    // firmware's `_PRT` says, if init could ask power), else no
-    // interrupt. Not MSI-X, which an 82574L has: in MSI-X mode it routes
-    // each cause to a vector of its own (IVAR), which this driver does
-    // not set up; with MSI it behaves as the 82540EM does. (Until K75
-    // the kernel knew this.) A pin's line may be shared (level, active
-    // low): nic_service reads ICR on every wake, so a wake that was
-    // another device's costs one look and nothing more.
-    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSI, abi::device::WIRED], "e1000") {
+    // Its registers in BAR 0. The 82574L (K79): MSI-X, its causes on
+    // vectors of their own (IVAR) - receive, transmit, the rest - as
+    // many as the kernel gives lines for (fewer: shared; one: all on
+    // it); without MSI-X, MSI. Every other model: MSI (the 82540EM QEMU
+    // gives by default has none). Then, for each, its pin (K14: wired
+    // where the firmware's `_PRT` says, if init could ask power), else
+    // no interrupt. A pin's line may be shared (level, active low):
+    // nic_service reads ICR on every wake, so a wake that was another
+    // device's costs one look and nothing more.
+    let msix_card = e1000::model(info.vendor_id, info.device_id) == Some("82574L");
+    let kinds: &[u64] = if msix_card { &[abi::device::MSIX, abi::device::MSI, abi::device::WIRED] } else { &[abi::device::MSI, abi::device::WIRED] };
+    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, kinds, "e1000") {
         Ok(claimed) => claimed,
         Err(error) => {
             println!("[e1000] the card's registers or interrupt: {error:?}");
             return 2;
         }
     };
-    let mut card = match start(&info, registers, dma, interrupt) {
+    let mut lines = [0 as Handle; nic_service::LINES_MAX];
+    let mut count = 0;
+    if let Some(first) = interrupt {
+        lines[0] = first;
+        count = 1;
+        if info.msix {
+            // Entries 1 and 2, while the kernel has them; fewer, shared.
+            while count < nic_service::LINES_MAX {
+                match taaj::device::interrupt_entry(handle, count as u16) {
+                    Ok(line) => {
+                        lines[count] = line;
+                        count += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    let mut card = match start(&info, registers, dma, &lines[..count]) {
         Ok(card) => card,
         Err(code) => return code,
     };
-    nic_service::serve(&mut card, "e1000", requests, interrupt)
+    nic_service::serve_lines(&mut card, "e1000", requests, &lines[..count])
 }

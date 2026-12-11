@@ -2311,7 +2311,8 @@ manydev64-test: iso64 cprogs64 tfstool-rs
 	@echo "manydev64-test passed"
 
 # The card's test with Intel's cards, driven by `e1000`: the 82540EM
-# (QEMU's `e1000`, no MSI - polled) and the 82574L (`e1000e`, MSI); then
+# (QEMU's `e1000`, no MSI - polled) and the 82574L (`e1000e`, MSI-X:
+# receive, transmit and the link on entries of their own, K79); then
 # the network's tests over them - IP over the first, TCP the second.
 # Booting from a USB stick (BIOS and UEFI) made of the test disk, and
 # the loader reading a SATA CD.

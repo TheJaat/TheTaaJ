@@ -424,6 +424,24 @@ impl core::fmt::Display for Address {
 /// it is polled, a tick at a time. `name` is the driver's, for its log
 /// lines.
 pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Option<Handle>) -> i64 {
+    serve_lines(card, name, requests, interrupt.as_slice())
+}
+
+/// The most interrupt lines a card has here (K79): receive, transmit,
+/// and the rest.
+pub const LINES_MAX: usize = 3;
+
+/// As `serve`, for a card with several interrupt lines (K79: MSI-X
+/// entries, each raised on a CPU of its own - receive on one, transmit
+/// on another). Any of them is handled the same way: taken, the card
+/// told, and both rings looked at.
+pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[Handle]) -> i64 {
+    assert!(lines.len() <= LINES_MAX);
+    // What is waited on: the lines, then the requests.
+    let mut watched = [0 as Handle; LINES_MAX + 1];
+    watched[..lines.len()].copy_from_slice(lines);
+    watched[lines.len()] = requests;
+    let both = &watched[..=lines.len()];
     let mut service = Service {
         stats: Stats::default(),
         listeners: Listeners::new(),
@@ -455,32 +473,32 @@ pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Opti
         // now, and round again.
         let full = card.transmit_full();
         let pending = !full && !service.rings_sleep();
-        let ready = match interrupt {
-            Some(line) if pending => crate::poll(&[line, requests]),
-            None if pending => crate::poll(&[requests, requests]),
-            Some(line) if full => crate::object_wait(&[line, line]).map(|_| Some(0)),
-            Some(line) => crate::object_wait(&[line, requests]).map(Some),
-            None if full => {
+        let ready = match lines {
+            [_, ..] if pending => crate::poll(both),
+            [] if pending => crate::poll(&[requests, requests]),
+            [_, ..] if full => crate::object_wait(lines).map(Some),
+            [_, ..] => crate::object_wait(both).map(Some),
+            [] if full => {
                 crate::sleep(1);
                 Ok(None)
             }
-            None => crate::object_wait_until(&[requests, requests], crate::ticks() + 1),
+            [] => crate::object_wait_until(&[requests, requests], crate::ticks() + 1),
         };
         service.rings_awake();
-        match (ready, interrupt) {
-            (Ok(Some(0)), Some(line)) => {
+        match ready {
+            Ok(Some(n)) if n < lines.len() => {
                 // Taken, so that the next one can come; answered, so
                 // that the card lets go of its line. The card is looked
                 // at above.
-                if crate::interrupt_wait(line).is_err() {
+                if crate::interrupt_wait(lines[n]).is_err() {
                     return 6;
                 }
                 card.interrupt_seen();
                 continue;
             }
-            (Ok(Some(_)), _) => {}
-            (Ok(None), _) => continue,
-            (Err(_), _) => return 6,
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
+            Err(_) => return 6,
         }
 
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];

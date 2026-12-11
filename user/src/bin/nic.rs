@@ -252,7 +252,10 @@ impl Card {
     /// Sets the card up, following the legacy sequence: reset, say
     /// hello, agree on features, give it the queues, say ready.
     #[cfg(target_arch = "x86_64")]
-    fn start(info: &PciDeviceInfo, memory: *mut u8) -> Result<Card, &'static str> {
+    /// `transmit_vector`: the MSI-X entry for the transmit queue (K79:
+    /// 1, a line of its own; 0, shared with receive), set to 0 if the
+    /// device refuses 1.
+    fn start(info: &PciDeviceInfo, memory: *mut u8, transmit_vector: &mut u16) -> Result<Card, &'static str> {
         let ports = info.io_base;
         let register = |offset: u16| ports + offset;
         // SAFETY: (each port access below) the device's own registers,
@@ -269,12 +272,20 @@ impl Card {
                 out16(register(legacy::MSIX_CONFIG_VECTOR), legacy::NO_VECTOR);
             }
             // A queue: its size is the card's to say; its memory ours.
-            let queue = |index: u16, at: usize| -> Result<Queue, &'static str> {
+            let mut queue = |index: u16, at: usize| -> Result<Queue, &'static str> {
                 out16(register(legacy::QUEUE_SELECT), index);
                 if info.msix {
-                    // Both queues interrupt with MSI-X message 0.
-                    out16(register(legacy::MSIX_QUEUE_VECTOR), 0);
-                    if in16(register(legacy::MSIX_QUEUE_VECTOR)) != 0 {
+                    // Receive on MSI-X entry 0; transmit on entry 1 when
+                    // there is a line for it (K79), else 0 - and 0 again
+                    // if the device refuses 1.
+                    let mut vector = if index == QUEUE_TRANSMIT { *transmit_vector } else { 0 };
+                    out16(register(legacy::MSIX_QUEUE_VECTOR), vector);
+                    if vector != 0 && in16(register(legacy::MSIX_QUEUE_VECTOR)) != vector {
+                        *transmit_vector = 0;
+                        vector = 0;
+                        out16(register(legacy::MSIX_QUEUE_VECTOR), 0);
+                    }
+                    if in16(register(legacy::MSIX_QUEUE_VECTOR)) != vector {
                         return Err("the device refused the MSI-X vector");
                     }
                 }
@@ -378,8 +389,9 @@ impl Card {
 
     /// The modern sequence (K81, `virtio::modern::start`), on either
     /// transport: the features this driver takes, both queues, each in
-    /// its QUEUE_AREA of the DMA memory; both interrupt with MSI-X
-    /// message `vector`, if there is one. The queues, and the features
+    /// its QUEUE_AREA of the DMA memory; each interrupts with its MSI-X
+    /// message in `vectors` (receive, transmit), if there are any (K79:
+    /// two entries, or both on 0). The queues, and the features
     /// accepted.
     ///
     /// # Safety
@@ -388,13 +400,13 @@ impl Card {
         transport: &mut impl modern::Transport,
         memory: *mut u8,
         physical: u64,
-        vector: Option<u16>,
+        vectors: Option<(u16, u16)>,
     ) -> Result<(Queue, Queue, u32), &'static str> {
         // Every feature `accepted` would take (K58: checksums and TSO).
         let wanted = u64::from(net::accepted(u32::MAX));
         let queues = [
-            Wanted { index: QUEUE_RECEIVE, physical: physical + RECEIVE_QUEUE as u64, room: QUEUE_AREA, vector },
-            Wanted { index: QUEUE_TRANSMIT, physical: physical + TRANSMIT_QUEUE as u64, room: QUEUE_AREA, vector },
+            Wanted { index: QUEUE_RECEIVE, physical: physical + RECEIVE_QUEUE as u64, room: QUEUE_AREA, vector: vectors.map(|v| v.0) },
+            Wanted { index: QUEUE_TRANSMIT, physical: physical + TRANSMIT_QUEUE as u64, room: QUEUE_AREA, vector: vectors.map(|v| v.1) },
         ];
         let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }; 2];
         let accepted = modern::start(transport, wanted, &queues, &mut given)?;
@@ -420,6 +432,7 @@ impl Card {
         bar_size: u64,
         memory: *mut u8,
         interrupt: bool,
+        transmit_vector: &mut u16,
     ) -> Result<Card, &'static str> {
         let inside = |r: modern::Region, needed: u64| u64::from(r.offset) + u64::from(r.length) <= bar_size && u64::from(r.length) >= needed && r.offset.is_multiple_of(8);
         // The configuration's fields read: the address and the status.
@@ -432,9 +445,20 @@ impl Card {
         // SAFETY: the DMA memory, both queues' areas: not yet the card's.
         unsafe { memory.write_bytes(0, 2 * QUEUE_AREA) };
         let mut pci = modern::Pci(common);
-        let vector = interrupt.then_some(0);
         // SAFETY: the caller's promise, passed on.
-        let (receive, transmit, accepted) = unsafe { Card::modern_queues(&mut pci, memory, info.dma_physical, vector) }?;
+        let mut queues = |transmit: u16| unsafe { Card::modern_queues(&mut pci, memory, info.dma_physical, interrupt.then_some((0, transmit))) };
+        // Transmit on an MSI-X entry of its own (K79); refused, both on
+        // entry 0 (the start resets the device first).
+        let started = match queues(*transmit_vector) {
+            Err(_) if interrupt && *transmit_vector != 0 => {
+                *transmit_vector = 0;
+                // SAFETY: the DMA memory's queue areas again, the device reset.
+                unsafe { memory.write_bytes(0, 2 * QUEUE_AREA) };
+                queues(0)
+            }
+            started => started,
+        };
+        let (receive, transmit, accepted) = started?;
         // Each queue's notify register: inside the notify area, or not at all.
         let mut notify = [core::ptr::null_mut(); 2];
         for (queue, slot) in [QUEUE_RECEIVE, QUEUE_TRANSMIT].into_iter().zip(notify.iter_mut()) {
@@ -671,9 +695,18 @@ fn map(memory: Handle, what: &str) -> Result<*mut u8, i64> {
     })
 }
 
+/// How a PCI card interrupts, for its line in the log (K79).
+fn interrupts(interrupt: Option<Handle>, transmit_vector: u16) -> &'static str {
+    match (interrupt, transmit_vector) {
+        (None, _) => "polled",
+        (Some(_), 0) => "MSI-X interrupts, one entry for both queues",
+        (Some(_), _) => "MSI-X interrupts, receive on entry 0 and transmit on entry 1 (each entry's line on CPU (entry, round the CPUs))",
+    }
+}
+
 /// The description is a PCI device's: its registers are I/O ports.
 #[cfg(target_arch = "x86_64")]
-fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Card, i64> {
+fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Option<Handle>, transmit_vector: &mut u16) -> Result<Card, i64> {
     if info.dma_size < DMA_NEEDED {
         println!("[nic] no usable device description");
         return Err(2);
@@ -682,7 +715,7 @@ fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Opt
         return Err(3);
     }
     let memory = map(dma, "the DMA memory")?;
-    let card = Card::start(info, memory).map_err(|why| {
+    let card = Card::start(info, memory, transmit_vector).map_err(|why| {
         println!("[nic] the card would not start: {why}");
         5
     })?;
@@ -695,21 +728,21 @@ fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Opt
         if card.link_up { "up" } else { "down" },
         card.receive.size(),
         card.transmit.size(),
-        if interrupt.is_some() { "MSI-X interrupts" } else { "polled" }
+        interrupts(interrupt, *transmit_vector)
     );
     Ok(card)
 }
 
 /// No PCI bus on this CPU's machines so far.
 #[cfg(not(target_arch = "x86_64"))]
-fn start_on_pci(_: &PciDeviceInfo, _: Handle, _: Handle, _: Option<Handle>) -> Result<Card, i64> {
+fn start_on_pci(_: &PciDeviceInfo, _: Handle, _: Handle, _: Option<Handle>, _: &mut u16) -> Result<Card, i64> {
     println!("[nic] a PCI device, which this build cannot drive");
     Err(2)
 }
 
 /// A modern virtio card on a PCI bus (K81): its structures in the BAR
 /// `registers` maps (`structures` says where).
-fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Card, i64> {
+fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: Handle, interrupt: Option<Handle>, transmit_vector: &mut u16) -> Result<Card, i64> {
     // Where the BAR begins in the mapping, and how much of it there is:
     // asked of the kernel, not taken from the description.
     let offset = (info.registers % taaj::page_size()) as usize; // the mapping starts on a page of the kernel's size (K205)
@@ -723,7 +756,7 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
     let memory = map(dma, "the DMA memory")?;
     // SAFETY: the BAR, `size` bytes from `offset` in the mapping; the
     // DMA memory `info` describes.
-    let card = unsafe { Card::start_modern(info, structures, page.add(offset), size, memory, interrupt.is_some()) }.map_err(|why| {
+    let card = unsafe { Card::start_modern(info, structures, page.add(offset), size, memory, interrupt.is_some(), transmit_vector) }.map_err(|why| {
         println!("[nic] the card would not start: {why}");
         5
     })?;
@@ -736,7 +769,7 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
         if card.link_up { "up" } else { "down" },
         card.receive.size(),
         card.transmit.size(),
-        if interrupt.is_some() { "MSI-X interrupts" } else { "polled" }
+        interrupts(interrupt, *transmit_vector)
     );
     Ok(card)
 }
@@ -805,6 +838,19 @@ fn main() -> i64 {
     // Which kind of device: the two descriptions differ in length. A
     // legacy virtio card: its ports in BAR 0, MSI-X or no interrupt.
     let mut interrupt = None;
+    // The transmit queue's MSI-X entry (K79): 1, a line of its own on
+    // the next CPU, when the kernel gives one; else 0, shared with
+    // receive. Without MSI-X the card is polled, as before.
+    let mut transmit_line = None;
+    let mut transmit_vector = 0u16;
+    let mut second = |line: Option<Handle>| {
+        if line.is_some() {
+            if let Ok(more) = taaj::device::interrupt_entry(handle, 1) {
+                transmit_line = Some(more);
+                transmit_vector = 1;
+            }
+        }
+    };
     let started = if let Some(mut info) = PciDeviceInfo::from_bytes(described).filter(|info| info.device_id == modern::PCI_DEVICE_NETWORK || (NO_PORTS && info.device_id == virtio::PCI_DEVICE_NETWORK)) {
         // A modern one (K81): its structures, from its capability list,
         // all in one BAR - its interrupt MSI-X, or none.
@@ -813,7 +859,8 @@ fn main() -> i64 {
             Ok((structures, Some(bar))) => match taaj::device::claim_pci(handle, &mut info, u64::from(bar), &[abi::device::MSIX], "nic") {
                 Ok((registers, line)) => {
                     interrupt = line;
-                    start_modern_on_pci(&info, &structures, registers, dma, interrupt)
+                    second(line);
+                    start_modern_on_pci(&info, &structures, registers, dma, interrupt, &mut transmit_vector)
                 }
                 Err(error) => {
                     println!("[nic] the card's registers or interrupt: {error:?}");
@@ -833,7 +880,8 @@ fn main() -> i64 {
         match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSIX], "nic") {
             Ok((ports, line)) => {
                 interrupt = line;
-                start_on_pci(&info, ports, dma, interrupt)
+                second(line);
+                start_on_pci(&info, ports, dma, interrupt, &mut transmit_vector)
             }
             Err(error) => {
                 println!("[nic] the card's ports or interrupt: {error:?}");
@@ -864,5 +912,24 @@ fn main() -> i64 {
     if taaj::device::sync_queues(handle, dma, card.memory, card.physical, &mut [&mut card.receive, &mut card.transmit]) {
         println!("[nic] its DMA does not see the caches: memory synced around every frame (K164)");
     }
-    nic_service::serve(&mut card, "nic", requests, interrupt)
+    // The lines the card raises: the transmit entry's only if the card
+    // took it (a refused one is closed - never raised).
+    let mut lines = [0 as Handle; 2];
+    let mut count = 0;
+    if let Some(line) = interrupt {
+        lines[0] = line;
+        count = 1;
+    }
+    match transmit_line {
+        Some(line) if transmit_vector == 1 => {
+            lines[count] = line;
+            count += 1;
+        }
+        Some(line) => {
+            println!("[nic] the card refused a second MSI-X entry: both queues on one");
+            let _ = taaj::close(line);
+        }
+        None => {}
+    }
+    nic_service::serve_lines(&mut card, "nic", requests, &lines[..count])
 }
