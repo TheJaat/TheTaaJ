@@ -434,11 +434,17 @@ impl Files {
     }
 
     /// The whole file, a piece at a time. Returns its size.
+    ///
+    /// A file that fits a message - most - is one READ. One that does
+    /// not goes on through a window of memory (cp-big-2): READ_INTO_AT,
+    /// up to READ_INTO_MAX bytes an exchange, where READs were a message
+    /// each. A service from before refuses that, and the READs go on.
     pub fn read(&self, name: &str, mut each: impl FnMut(&[u8])) -> Result<u64, FileError> {
         let name = self.follow_if(name, protocol::READ)?;
         let (channel, name, _) = self.route(&name);
         let mut reply = [0u8; MESSAGE_MAX];
         let mut offset = 0u64;
+        let mut window = true;
         loop {
             let n = exchange(channel, self.patience, Request::new(protocol::READ, &name, offset), &[], &mut reply)?;
             if n > 0 {
@@ -447,6 +453,12 @@ impl Files {
             offset += n as u64;
             if n < protocol::READ_MAX {
                 return Ok(offset);
+            }
+            if window {
+                match read_through_window(channel, self.patience, &name, offset, &mut each)? {
+                    Some(size) => return Ok(size),
+                    None => window = false,
+                }
             }
         }
     }
@@ -918,6 +930,67 @@ fn write_at(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]
         }
     }
     size.ok_or(FileError::Refused(Status::BadRequest))
+}
+
+/// The rest of a file from `offset`, through a memory object it is read
+/// into, READ_INTO_AT a window's worth at a time, each given to `each`
+/// (cp-big-2). Returns the file's size; None if the service does not
+/// know READ_INTO_AT (from before it, or a store of another kind), and
+/// nothing was given to `each`: the caller reads on with READs.
+///
+/// The window is what is left of the file, at least a message and at
+/// most READ_INTO_MAX: an object's frames are its own, and zeroed, from
+/// the start. If the file grows meanwhile, the window is read again
+/// until a read comes up short. One request at a time: no commit to
+/// share, and a request of READ_INTO_MAX bytes is long next to a round
+/// trip.
+fn read_through_window(channel: Handle, patience: u64, name: &str, mut offset: u64, each: &mut impl FnMut(&[u8])) -> Result<Option<u64>, FileError> {
+    let mut reply = [0u8; MESSAGE_MAX];
+    let n = exchange(channel, patience, Request::new(protocol::STAT, name, 0), &[], &mut reply)?;
+    let (_, size) = protocol::stat(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))?;
+    let window = usize::try_from(size.saturating_sub(offset)).unwrap_or(usize::MAX).clamp(protocol::READ_MAX, protocol::READ_INTO_MAX);
+    let memory = crate::memory_create(window as u64).map_err(FileError::Unreachable)?;
+    let base = match crate::memory_map(memory, false) {
+        Ok(base) => base,
+        Err(error) => {
+            let _ = crate::close(memory);
+            return Err(FileError::Unreachable(error));
+        }
+    };
+    let place = [0u64.to_le_bytes(), (window as u64).to_le_bytes()].concat();
+    let mut first = true;
+    let read = loop {
+        let request = Request { op: protocol::READ_INTO_AT, name, number: offset, data: &place };
+        let answered = crate::duplicate(memory, crate::rights::READ | crate::rights::WRITE | crate::rights::TRANSFER)
+            .map_err(FileError::Unreachable)
+            .and_then(|lent| exchange(channel, patience, request, &[lent], &mut reply));
+        let got = match answered {
+            Ok(n) if n >= 8 => u64::from_le_bytes(reply[1..9].try_into().expect("8 bytes")) as usize,
+            Ok(_) => break Err(FileError::Refused(Status::BadRequest)),
+            // Not known here: READs, from where they were. A file
+            // service from before READ_INTO_AT closes the answer's
+            // channel instead of answering (a request with a memory
+            // object it does not know); if it is gone instead, the READ
+            // says so.
+            Err(FileError::Refused(Status::BadRequest | Status::NotSupported) | FileError::Unreachable(_)) if first => break Ok(None),
+            Err(error) => break Err(error),
+        };
+        first = false;
+        let got = got.min(window);
+        if got > 0 {
+            // SAFETY: the object is `window` bytes, mapped here for
+            // reading; the service wrote its `got` bytes and let it go
+            // before it answered.
+            each(unsafe { core::slice::from_raw_parts(base, got) });
+        }
+        offset += got as u64;
+        if got < window {
+            break Ok(Some(offset));
+        }
+    };
+    let _ = crate::memory_unmap(base);
+    let _ = crate::close(memory);
+    read
 }
 
 /// More than one message holds: the bytes copied into a memory

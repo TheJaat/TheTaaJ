@@ -295,12 +295,20 @@ request WriteWhole 107
     data: bytes
     handle answer
 
+# ReadInto with the object's place named (cp-big-2): `name`'s bytes from offset `number` into the memory object at `data`'s place - where, u64, and how many, u64, up to READ_INTO_MAX - so a big file is read through a window. A Written of how many; a place past the object a BadRequest.
+request ReadIntoAt 108
+    name: text16
+    number: u64
+    data: bytes
+    handle answer
+    handle memory
+
 # What most requests are answered: a Status (0 Ok ... 25 NameTooLong), then what the request says.
 reply Answer
     status: u8
     payload: bytes
 
-# What Write, WriteWhole, WriteFrom and ReadInto are answered: the new size, or how many bytes.
+# What Write, WriteWhole, WriteFrom, ReadInto and ReadIntoAt are answered: the new size, or how many bytes.
 reply Written
     status: u8
     count: u64

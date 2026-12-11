@@ -296,3 +296,4 @@ files 2 QuotaGet 102 name:text16 number:u64 data:bytes &answer
 files 2 QuotaSet 103 name:text16 number:u64 data:bytes &answer
 files 2 Resize 104 name:text16 number:u64 data:bytes &answer
 files 2 WriteWhole 107 name:text16 number:u64 data:bytes &answer
+files 2 ReadIntoAt 108 name:text16 number:u64 data:bytes &answer &memory
