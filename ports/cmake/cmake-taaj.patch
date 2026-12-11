@@ -61,17 +61,6 @@
 +    unset(_taaj_link)
 +  endif()
 +endmacro()
---- a/Modules/Platform/TheTaaJ-Initialize.cmake
-+++ b/Modules/Platform/TheTaaJ-Initialize.cmake
-@@ -0,0 +1,8 @@
-+# TheTaaJ (ports/cmake, cmake-3): read before CMake looks for compilers
-+# and the build tool. Programs are files in the root and in /bin, found
-+# by name there - not on a PATH - so CMake looks there too, and
-+# project(x CXX) finds /clang++, as -G Ninja finds /bin/ninja, without
-+# being told. Only on TheTaaJ: a cross build has the host's programs.
-+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "TheTaaJ")
-+  list(APPEND CMAKE_SYSTEM_PROGRAM_PATH / /bin)
-+endif()
 --- a/Modules/Platform/TheTaaJ.cmake
 +++ b/Modules/Platform/TheTaaJ.cmake
 @@ -0,0 +1,44 @@
@@ -131,7 +120,23 @@
  
  #if defined(_WIN32) &&                                                        \
    (defined(_MSC_VER) || defined(__WATCOMC__) || defined(__MINGW32__))
-@@ -3165,7 +3168,22 @@
+@@ -2063,6 +2066,15 @@
+     std::vector<std::string> p = cmSystemTools::SplitEnvPathNormalized(*env);
+     std::move(p.begin(), p.end(), std::back_inserter(result));
+   }
++#if defined(__TAAJ__)
++  // TheTaaJ (ports/cmake, cmake-3): with no PATH, programs are found in
++  // the root and then /bin, as the C library's execvp and the shell
++  // find them - so find_program finds compilers and the build tool
++  // there too (kwsys's SystemTools::GetPath says the same).
++  else if (var == "PATH") {
++    result = { "/", "/bin" };
++  }
++#endif
+   return result;
+ }
+ 
+@@ -3165,7 +3177,22 @@
  void cmSystemTools::FindCMakeResources(char const* argv0)
  {
    std::string exe = FindOwnExecutable(argv0);
@@ -241,6 +246,27 @@
  
  static void kwsysProcessDestroy(kwsysProcess* cp)
  {
+--- a/Source/kwsys/SystemTools.cxx
++++ b/Source/kwsys/SystemTools.cxx
+@@ -616,7 +616,18 @@
+   }
+   std::string pathEnv;
+   if (!SystemTools::GetEnv(env, pathEnv)) {
++#if defined(__TAAJ__)
++    // TheTaaJ (ports/cmake, cmake-3): with no PATH, programs are found
++    // in the root and then /bin - the C library's execvp looks there,
++    // and so does the shell - so CMake looks there too, for compilers
++    // and the build tool alike.
++    if (strcmp(env, "PATH") != 0) {
++      return;
++    }
++    pathEnv = "/:/bin";
++#else
+     return;
++#endif
+   }
+ 
+   // A hack to make the below algorithm work.
 --- a/Utilities/cmlibuv/CMakeLists.txt
 +++ b/Utilities/cmlibuv/CMakeLists.txt
 @@ -311,6 +311,24 @@

@@ -1486,8 +1486,9 @@ fn complain(text: &str) {
 /// is its last command's, as in sh.
 ///
 /// A command that needs more of a shell - `;`, `&&`, `$`, a wildcard,
-/// `VAR=x cmd` - is run by `/sh -c command`, as POSIX says system runs
-/// every command. If there is no /sh, it is not run: -1, with ENOSYS,
+/// `VAR=x cmd` - is run by `sh -c command` (sh found as a program is,
+/// in / or /bin), as POSIX says system runs every command. If there is
+/// no sh, it is not run: -1, with ENOSYS,
 /// and a line on standard error saying why. A program that cannot be
 /// started gives status 127, as sh's "not found" does, with a line
 /// saying why, and so does a redirection's file that cannot be opened;
@@ -1595,7 +1596,12 @@ fn pipeline(command: &str, input: Option<c_int>, output: Option<c_int>) -> Resul
             })
             .collect(),
         Err(why) => {
-            let there = with(|state| state.files().is_some_and(|files| files.size("/sh").is_ok_and(|size| size > 0)));
+            // sh is started by name, found as any program is - in the
+            // root, then /bin (`search_path`) - so it is looked for in
+            // both (cmake-3: a disk with /bin/sh alone was refused).
+            let there = with(|state| {
+                state.files().is_some_and(|files| ["/sh", "/bin/sh"].iter().any(|name| files.size(name).is_ok_and(|size| size > 0)))
+            });
             if !there {
                 close_fd(input);
                 close_fd(output);
@@ -1606,7 +1612,7 @@ fn pipeline(command: &str, input: Option<c_int>, output: Option<c_int>) -> Resul
                     Unshelled::Malformed => String::from("a pipe or a redirection has nothing on one side"),
                     Unshelled::Builtin(name) => alloc::format!("{name} is a shell's"),
                 };
-                complain(&alloc::format!("system: cannot run \"{command}\": {why}, and there is no /sh\n"));
+                complain(&alloc::format!("system: cannot run \"{command}\": {why}, and there is no /sh or /bin/sh\n"));
                 return Err(Failed::Refused(ENOSYS));
             }
             let words = ["sh", "-c", command].map(String::from).to_vec();

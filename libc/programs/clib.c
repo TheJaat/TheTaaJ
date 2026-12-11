@@ -2026,8 +2026,69 @@ static void for_cmake(void)
     check(socketpair(AF_INET, SOCK_DGRAM, 0, pair) == -1 && errno == EOPNOTSUPP, "socketpair AF_INET: EOPNOTSUPP");
 }
 
+/* ---- a child's SIGCHLD, and then waitpid WNOHANG (cmake-3) ---- */
+
+static volatile sig_atomic_t child_told;
+
+static void on_child(int signal)
+{
+    (void)signal;
+    child_told = 1;
+}
+
+/* POSIX: when SIGCHLD comes, the child is there to be waited for. A
+ * program that waits for the signal and then asks with WNOHANG - as
+ * libuv (ctest) and shells do - must find it, every time. The kernel
+ * sends SIGCHLD just before it publishes the end (entry 105): this is
+ * the tightest test of that order - the handler, then at once WNOHANG.
+ * Fifty children, each this program again, ending at once. */
+static void child_signals(void)
+{
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (named <= 0) {
+        check(0, "child signals: /proc/self/exe");
+        return;
+    }
+    self[named] = '\0';
+    struct sigaction action = {0}, old;
+    action.sa_handler = on_child;
+    sigaction(SIGCHLD, &action, &old);
+    sigset_t child_set, before;
+    sigemptyset(&child_set);
+    sigaddset(&child_set, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &child_set, &before);
+    int started = 0, missed = 0;
+    for (int n = 0; n < 50; n++) {
+        child_told = 0;
+        pid_t child;
+        char *argv[] = {self, "exit", NULL};
+        if (posix_spawn(&child, self, NULL, NULL, argv, environ) != 0)
+            break;
+        started++;
+        while (!child_told)
+            sigsuspend(&before); /* SIGCHLD let in only here */
+        int status;
+        if (waitpid(child, &status, WNOHANG) != child) {
+            missed++;
+            waitpid(child, &status, 0);
+        }
+    }
+    sigprocmask(SIG_SETMASK, &before, NULL);
+    sigaction(SIGCHLD, &old, NULL);
+    if (started == 0) {
+        printf("clib: child signals not checked: this program may not start programs\n");
+        return;
+    }
+    if (missed)
+        printf("clib: waitpid WNOHANG did not find %d of %d children after their SIGCHLD\n", missed, started);
+    check(started == 50 && missed == 0, "a child's SIGCHLD, then waitpid WNOHANG finds it: 50 times");
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "exit") == 0)
+        return 0; /* child_signals' children */
     if (argc > 1 && strcmp(argv[1], "smash") == 0) {
         smash(48);
         printf("clib: wrote past an array on the stack, and nobody saw\n");
@@ -2066,6 +2127,7 @@ int main(int argc, char **argv)
     for_cmake();
     for_cargo();
     locks();
+    child_signals();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else
