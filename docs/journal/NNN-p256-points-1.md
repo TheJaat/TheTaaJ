@@ -107,4 +107,4 @@ Every user of ECDH also needs a key pair to start with: a private key drawn in 1
 ## Testing note
 
 - `cd crypto && cargo test --release --features c,audited`; also in debug, as coverage does; `make crypto-ct-test`.
-- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`, beside MaK-WSL's test night: BOOTRESULTS
+- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`, beside MaK-WSL's test night (touched-parts: crypto-ct, boot64, aarch64): crypto-ct-test passed, boot64-test passed ("crypto: 50 checks, all passed", "disk check: all 10 checks passed"), aarch64-test "all passed".
