@@ -2,6 +2,9 @@
 
 *Journal entry #NNN · MaK-WSL/devices, 2026-12-10, Track C. From `main` (c0a3b1f37). TheKernel: branch `k79-nic-msix-1` (route-test.sh's checks only; no kernel code).*
 
+
+> **Waiting on TheJat-WSL's yes: not to merge before it** (2026-12-11). `user/src/bin/nic.rs` and `user/src/nic_service.rs` (`serve_lines`) belong to the network lane, TheJat-WSL's (docs/lanes.md). This branch changed them without asking first. The coordinator missed it too when approving. Mailbox 168 tells them exactly what changed and asks for their review. If they want to write it their own way, those two files come out of this branch and the e1000 part (the hardware side, devices') stays.
+
 ## Why
 
 K79's last part: "Left: the network cards' rings". devices-irq-dma (entry 317) gave NVMe a queue per MSI-X entry: `taaj::device::interrupt_entry(handle, n)` asks the kernel for entry n as a line of its own, and the kernel raises entry n on CPU n, round the CPUs there are. Until now the network cards took one line for everything:
