@@ -1335,6 +1335,18 @@ paint64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/paint-test.sh $(ISO64_IMG) $(PAINT64_LOG).disk $(PAINT64_LOG)
 	@echo "paint64-test passed"
 
+# The file chooser (K279, chooser-1): paint with no files saves, replaces
+# (asked first) and opens through the chooser's window; a second request
+# at once refused; a program that ends before its save is done leaves
+# the file as it was, and no FILE.saving (scripts/chooser-test.sh).
+# choosecheck is the test's own program, on its disk only.
+CHOOSER64_LOG = $(BUILD_DIR)/chooser64.log
+.PHONY: chooser64-test
+chooser64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(CHOOSER64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),paint choosecheck)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/chooser-test.sh $(ISO64_IMG) $(CHOOSER64_LOG).disk $(CHOOSER64_LOG)
+	@echo "chooser64-test passed"
+
 # Each disk driver killed in the middle of its I/O (K82, Era 15's
 # measure): four PCs at once - virtio, SATA, NVMe and USB disks - each
 # driver made to die mid-write three times; every write acknowledged
@@ -3788,6 +3800,7 @@ TEST64_PARTS = \
 	speech64-test \
 	video64-test \
 	paint64-test \
+	chooser64-test \
 	kill64-test \
 	power64-test \
 	log64-test \

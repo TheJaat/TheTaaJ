@@ -1,6 +1,6 @@
 # The toolkit's stable interface (K275): gui/tests/toolkit_api.rs. Written by
 # TOOLKIT_LOCK=write cargo test --test toolkit_api - never by hand.
-version 1.1
+version 2.0
 app: App.pub format: Format
 app: App.pub glyphs: Option<Glyphs>
 app: App.pub looks: Looks
@@ -10,14 +10,19 @@ app: App.pub theme: Theme
 app: App.pub window: Window
 app: App::pub fn attention(&self)
 app: App::pub fn bounds(&self) -> Rect
+app: App::pub fn choose_open(&self, title: &str) -> bool
+app: App::pub fn choose_save(&self, title: &str, name: &str) -> bool
 app: App::pub fn draw(&mut self, form: &Form)
 app: App::pub fn draw_with(&mut self, form: &Form, also: impl FnOnce(&mut Surface, &Theme, &mut Option<Glyphs>, &Format))
 app: App::pub fn next(&mut self) -> AppEvent
 app: App::pub fn next_until(&mut self, at: u64) -> Option<AppEvent>
 app: App::pub fn notify(&self, text: &str)
 app: App::pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError>
+app: App::pub fn open_on(server: crate::Handle, title: &[u8], width: u32, height: u32) -> Result<App, WindowError>
 app: App::pub fn read(&mut self, form: &Form)
+app: App::pub fn saved(&self, kept: bool)
 app: App::pub fn say(&mut self, text: &str)
+app: AppEvent.Chosen { status: gui::chooser::Status, name: String, file: Option<crate::files::File> }
 app: AppEvent.Close
 app: AppEvent.Copy
 app: AppEvent.Escape

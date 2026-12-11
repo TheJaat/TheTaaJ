@@ -29,6 +29,7 @@
 #define DISPLAY_OP_MONITORS 23
 #define DISPLAY_OP_REDUCE_MOTION 24
 #define DISPLAY_OP_TOUCH 26
+#define DISPLAY_OP_CHOSEN 27
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t display_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -297,6 +298,19 @@ static inline size_t display_touch_encode(unsigned char *out, size_t room, const
     if (!taaj_put_u8(out, room, &at, 26))
         return 0;
     if (!taaj_put_bytes(out, room, &at, contacts, contacts_length))
+        return 0;
+    return at;
+}
+
+/* From the file chooser, on a choice's own channel only (K279) - the channel the display made for one window's Choose, never "display": the user's answer, `status` as the window protocol's Chosen, the plain name picked, and when picked the one file, passed on to the window that asked. On that channel the chooser also opens its window (window protocol OPEN), which the display then keeps for the user's own keys and clicks. Handles: file. Its length, or 0 if it does not fit. */
+static inline size_t display_chosen_encode(unsigned char *out, size_t room, uint8_t status, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 27))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
         return 0;
     return at;
 }

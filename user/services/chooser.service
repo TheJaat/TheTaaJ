@@ -1,0 +1,11 @@
+# The file chooser (K279): the user picks a file in its window, and the
+# program that asked is given that file alone, open to read or to write.
+# Its requests come from the display only, on a channel no other program
+# has (not a name in the registry: a program that could ask for it could
+# pose as the display). It has the files, to read and to change, so that
+# the programs that ask need not.
+when framebuffer
+unless serial-terminal
+grant chooser.in receive
+grant files.out send
+priority interactive

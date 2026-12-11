@@ -1,4 +1,4 @@
-//! paint FILE.png [WIDTHxHEIGHT] - a drawing program (paint-1, K236).
+//! paint [FILE.png] [WIDTHxHEIGHT] - a drawing program (paint-1, K236).
 //!
 //! The picture is FILE, a PNG: read if it is there (the PNG decoder's own
 //! limits, then the canvas's: at most 1920x1200 pixels, `gui::canvas`),
@@ -6,6 +6,13 @@
 //! as a PNG (`image::png::encode`) with Ctrl+S: written beside it first
 //! (FILE.saving), then renamed over it in one step - the old picture or
 //! the new one is there whatever happens.
+//!
+//! **Without FILE** (chooser-1, K279) - a new canvas, 640x400 or the
+//! size given - it has no files at all: Ctrl+O asks
+//! the file chooser for a picture to open, Ctrl+S for where to save, and
+//! paint is given that one file, nothing else. The chooser writes the
+//! save beside the old file and puts it in place when paint says it is
+//! written (`App::saved`) - the same one-step replace as above.
 //!
 //! The left button paints with a round brush; the bar at the top holds
 //! the colours, clicked to choose one. Keys: 1 to 8 a colour, `[` and `]`
@@ -17,7 +24,9 @@
 //!
 //! The log, for tests: `[paint] FILE: WxH (new)` (or `(opened)`),
 //! `saved FILE: N bytes`, `undone` / `nothing to undo`,
-//! `closed: N strokes kept for undo`.
+//! `closed: N strokes kept for undo`; through the chooser `asked for a
+//! file to open|save`, `chose NAME: WxH`, `saved NAME: N bytes`, `the
+//! chooser: cancelled|refused|failed`.
 
 #![no_std]
 #![no_main]
@@ -34,7 +43,8 @@ use gui::canvas::{self, Area, Canvas, Pixel};
 use gui::text::Key;
 use image::{Limits, Picture};
 use taaj::app::{App, AppEvent};
-use taaj::files::{Files, Kind};
+use gui::chooser::Status;
+use taaj::files::{File, Files, Kind};
 use taaj::{eprintln, Buffer};
 
 taaj::program!(main);
@@ -72,6 +82,32 @@ macro_rules! log {
     }};
 }
 
+/// The canvas from `bytes`, a PNG.
+fn decode(bytes: &[u8]) -> Result<Canvas, String> {
+    let picture = image::png::decode(bytes, Limits::default()).map_err(|e| String::from(e.describe()))?;
+    Canvas::open(picture.width, picture.height, picture.pixels)
+        .map_err(|_| format!("too big to paint ({}x{}; at most {} pixels)", picture.width, picture.height, canvas::PIXELS_MAX))
+}
+
+/// All of a file the chooser gave, at most FILE_MAX.
+fn read_file(file: &File) -> Result<Vec<u8>, String> {
+    let size = file.size().map_err(|e| String::from(e.describe()))?;
+    if size > FILE_MAX {
+        return Err("it is too big".into());
+    }
+    let mut bytes = alloc::vec![0u8; size as usize];
+    let mut at = 0;
+    while at < bytes.len() {
+        match file.read_at(at as u64, &mut bytes[at..]) {
+            Ok(0) => break,
+            Ok(n) => at += n,
+            Err(e) => return Err(e.describe().into()),
+        }
+    }
+    bytes.truncate(at);
+    Ok(bytes)
+}
+
 /// The canvas from FILE, or `None` when there is no such file.
 fn read(files: &Files, name: &str) -> Result<Option<Canvas>, String> {
     match files.stat(name) {
@@ -82,11 +118,7 @@ fn read(files: &Files, name: &str) -> Result<Option<Canvas>, String> {
     }
     let mut bytes = Vec::new();
     files.read(name, |piece| bytes.extend_from_slice(piece)).map_err(|e| String::from(e.describe()))?;
-    let picture = image::png::decode(&bytes, Limits::default()).map_err(|e| String::from(e.describe()))?;
-    drop(bytes);
-    Canvas::open(picture.width, picture.height, picture.pixels)
-        .map(Some)
-        .map_err(|_| format!("too big to paint ({}x{}; at most {} pixels)", picture.width, picture.height, canvas::PIXELS_MAX))
+    decode(&bytes).map(Some)
 }
 
 /// "WxH" as a size.
@@ -97,8 +129,13 @@ fn size(text: &str) -> Option<(u32, u32)> {
 
 struct Paint {
     app: App,
-    files: Files,
+    /// The file service and FILE, when started with one; without, every
+    /// file comes from the chooser (K279).
+    files: Option<Files>,
     name: String,
+    /// What the chooser was asked for, until it answers: a save (true)
+    /// or an open.
+    asked: Option<bool>,
     canvas: Canvas,
     colour: usize,
     radius: usize,
@@ -166,10 +203,85 @@ impl Paint {
         self.draw_area(Area { x: 0, y: 0, width: w, height: h });
     }
 
-    fn save(&mut self) {
+    fn encode(&self) -> Vec<u8> {
         let picture = Picture { width: self.canvas.width(), height: self.canvas.height(), pixels: self.canvas.pixels().to_vec() };
-        let bytes = image::png::encode(&picture);
-        drop(picture);
+        image::png::encode(&picture)
+    }
+
+    /// Asks the chooser (K279) for a file to open, or where to save.
+    fn ask(&mut self, save: bool) {
+        if self.asked.is_some() {
+            return; // one at a time: the chooser's window is open
+        }
+        let asked = if save { self.app.choose_save("Save the picture", &self.name) } else { self.app.choose_open("Open a picture") };
+        if asked {
+            self.asked = Some(save);
+            log!("asked for a file to {}", if save { "save" } else { "open" });
+        }
+    }
+
+    /// The chooser's answer.
+    fn chosen(&mut self, status: Status, name: String, file: Option<File>) {
+        let Some(save) = self.asked.take() else {
+            // Nothing asked for: a save's file is given up all the same.
+            drop(file);
+            return;
+        };
+        let file = match (status, file) {
+            (Status::Picked, Some(file)) => file,
+            (status, _) => {
+                let said = match status {
+                    Status::Cancelled => "cancelled",
+                    Status::Refused => "refused",
+                    _ => "failed",
+                };
+                log!("the chooser: {said}");
+                if status != Status::Cancelled {
+                    self.app.say("no file");
+                }
+                return;
+            }
+        };
+        if save {
+            let bytes = self.encode();
+            let written = file.write_at(0, &bytes);
+            drop(file);
+            // Only now does the chooser put it in place - or remove it.
+            self.app.saved(written.is_ok());
+            match written {
+                Ok(_) => {
+                    self.canvas.saved();
+                    self.warned = false;
+                    self.name = name;
+                    log!("saved {}: {} bytes", self.name, bytes.len());
+                    self.app.say("saved");
+                }
+                Err(error) => {
+                    log!("not saved {name}: {}", error.describe());
+                    self.app.say("not saved");
+                }
+            }
+            return;
+        }
+        match read_file(&file).and_then(|bytes| decode(&bytes)) {
+            Ok(canvas) => {
+                log!("chose {name}: {}x{}", canvas.width(), canvas.height());
+                self.canvas = canvas;
+                self.name = name;
+                (self.left, self.top) = (0, 0);
+                self.warned = false;
+                self.draw_all();
+            }
+            Err(why) => {
+                log!("{name}: {why}");
+                self.app.say("not opened");
+            }
+        }
+    }
+
+    fn save(&mut self) {
+        let Some(files) = &self.files else { return self.ask(true) };
+        let bytes = self.encode();
         // Beside it first, then renamed over it in one step: a crash at
         // any point leaves either the old picture or the new one under
         // FILE, never neither. That holds because (a) every write is
@@ -182,7 +294,7 @@ impl Paint {
         // crash. Not remove, then rename: a crash between them lost the
         // picture.
         let saving = format!("{}.saving", self.name);
-        let done = self.files.write(&saving, &bytes).and_then(|_| self.files.rename(&saving, &self.name));
+        let done = files.write(&saving, &bytes).and_then(|_| files.rename(&saving, &self.name));
         match done {
             Ok(()) => {
                 self.canvas.saved();
@@ -248,6 +360,16 @@ impl Paint {
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let (name, given) = match arguments.as_slice() {
+        // No file: a new picture; files only through the chooser (K279).
+        [] => return run(None, String::from("picture.png"), Canvas::new(NEW_SIZE.0, NEW_SIZE.1, WHITE).ok(), "new"),
+        [s] if !s.ends_with(".png") && size(s).is_some() => {
+            let (w, h) = size(s).unwrap_or(NEW_SIZE);
+            let Ok(canvas) = Canvas::new(w, h, WHITE) else {
+                eprintln!("paint: {w}x{h}: at most {} a side and {} pixels", canvas::SIDE_MAX, canvas::PIXELS_MAX);
+                return 1;
+            };
+            return run(None, String::from("picture.png"), Some(canvas), "new");
+        }
         [name] => (name, None),
         [name, s] => match size(s) {
             Some(s) => (name, Some(s)),
@@ -257,7 +379,7 @@ fn main() -> i64 {
             }
         },
         _ => {
-            eprintln!("usage: paint FILE.png [WIDTHxHEIGHT]");
+            eprintln!("usage: paint [FILE.png] [WIDTHxHEIGHT]");
             return 1;
         }
     };
@@ -286,6 +408,11 @@ fn main() -> i64 {
             return 1;
         }
     };
+    run(Some(files), name.clone(), Some(canvas), how)
+}
+
+fn run(files: Option<Files>, name: String, canvas: Option<Canvas>, how: &str) -> i64 {
+    let Some(canvas) = canvas else { return 1 };
     let (vw, vh) = (canvas.width().min(VIEW_MOST.0), canvas.height().min(VIEW_MOST.1));
     let mut title = String::from("paint ");
     title.extend(name.chars().take(26));
@@ -298,7 +425,7 @@ fn main() -> i64 {
         }
     };
     log!("{name}: {}x{} ({how})", canvas.width(), canvas.height());
-    let mut paint = Paint { app, files, name: name.clone(), canvas, colour: 0, radius: 2, left: 0, top: 0, painting: false, warned: false };
+    let mut paint = Paint { app, files, name, asked: None, canvas, colour: 0, radius: 2, left: 0, top: 0, painting: false, warned: false };
     paint.draw_all();
     loop {
         match paint.app.next() {
@@ -329,6 +456,18 @@ fn main() -> i64 {
                 }
             }
             AppEvent::Key(Key::Control(b's')) => paint.save(),
+            // Another picture: only through the chooser, and only once
+            // this one is saved or the warning was given.
+            AppEvent::Key(Key::Control(b'o')) if paint.files.is_none() => {
+                if paint.canvas.changed() && !paint.warned {
+                    paint.warned = true;
+                    log!("{}: not saved - Ctrl+S saves; Ctrl+O again opens another", paint.name);
+                    paint.app.say("not saved: Control S saves, Control O again opens another");
+                } else {
+                    paint.ask(false);
+                }
+            }
+            AppEvent::Chosen { status, name, file } => paint.chosen(status, name, file),
             AppEvent::Key(Key::Delete) => {
                 let area = paint.canvas.clear(WHITE);
                 paint.draw_area(area);

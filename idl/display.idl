@@ -99,6 +99,12 @@ request ReduceMotion 24
 request Touch 26
     contacts: bytes
 
+# From the file chooser, on a choice's own channel only (K279) - the channel the display made for one window's Choose, never "display": the user's answer, `status` as the window protocol's Chosen, the plain name picked, and when picked the one file, passed on to the window that asked. On that channel the chooser also opens its window (window protocol OPEN), which the display then keeps for the user's own keys and clicks.
+request Chosen 27
+    status: u8
+    name: text
+    handle file
+
 # The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 reply SizeAnswer
     kind: u8

@@ -21,6 +21,9 @@ grant hold send receive
 # where reduce motion is kept (K231, `desktop.reduce-motion`) - read and
 # watched as the display starts, written when the user changes it.
 grant names send
+# The file chooser's requests (K279), startup handle 11: programs' requests
+# for a file, passed on with a channel for each.
+grant chooser.out send
 uses settings.change
 serves display screen send delegable
 serves windows windows.out send

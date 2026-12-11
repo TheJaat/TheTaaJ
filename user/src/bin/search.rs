@@ -328,7 +328,7 @@ fn main() -> i64 {
             }
             AppEvent::Gone => return 2,
             AppEvent::Theme => search.show(),
-            AppEvent::Copy | AppEvent::Focus(_) => {}
+            AppEvent::Copy | AppEvent::Focus(_) | AppEvent::Chosen { .. } => {}
         }
     }
 }

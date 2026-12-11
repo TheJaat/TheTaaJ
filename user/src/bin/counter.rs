@@ -242,7 +242,7 @@ fn main() -> i64 {
                 counter.draw_all();
                 log!("asked to draw again");
             }
-            Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) => {}
+            Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Chosen { .. } => {}
         }
     }
 }

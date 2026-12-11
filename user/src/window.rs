@@ -33,7 +33,7 @@ use crate::{Error, Handle};
 pub const MESSAGE: usize = abi::MESSAGE_MAX as usize;
 
 /// How long the server has to answer an OPEN, in ticks.
-const OPEN_WAIT: u64 = 300;
+pub const OPEN_WAIT: u64 = 300;
 
 /// Why a window could not be opened.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,6 +80,9 @@ pub struct Window {
     /// The server's copy of new pixels after `resize` (K40), handed over
     /// with the next `damage` - once they are drawn.
     resized: Cell<Option<Handle>>,
+    /// The file that came with the last `Event::Chosen` (K279), until
+    /// `chosen` takes it.
+    chosen: Cell<Option<Handle>>,
 }
 
 /// A notification (K126): `text` shown by the window server for a while,
@@ -133,7 +136,7 @@ impl Window {
         };
         // From here on, a failure must undo the mapping and the memory:
         // `Window`'s Drop does, so build one now with what there is.
-        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None), resized: Cell::new(None) };
+        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None), resized: Cell::new(None), chosen: Cell::new(None) };
         let (ours, theirs) = crate::channel_create()?;
         window.channel = ours;
         // The server gets a copy it can only read.
@@ -461,6 +464,34 @@ impl Window {
     /// display takes the nearest of its steps and never goes below a
     /// little over half (`gui::desktop::opacity`); the title bar and
     /// border stay solid.
+    /// Asks the user for a file, in the file chooser's window (K279):
+    /// to open, or to save with `name` suggested (a plain name, never a
+    /// path). The answer is `Event::Chosen`, then `chosen` gives the file.
+    /// False if the request is not one the server takes (a name with a
+    /// `/`, too long a title).
+    pub fn choose(&self, save: bool, title: &str, name: &str) -> bool {
+        let mut message = [0u8; 4 + gui::chooser::TITLE_MAX + gui::chooser::NAME_MAX];
+        match (Request::Choose { save, title, name }).encode(&mut message) {
+            Some(n) => crate::send(self.channel, &message[..n], &[]).is_ok(),
+            None => false,
+        }
+    }
+
+    /// The file the last `Event::Chosen` brought: open to read for an
+    /// open, to write for a save. Taken once.
+    pub fn chosen(&self) -> Option<Handle> {
+        self.chosen.take()
+    }
+
+    /// A save's file is written (`kept`) or given up: the chooser puts
+    /// it in place of the file chosen, or removes it.
+    pub fn done(&self, kept: bool) {
+        let mut message = [0u8; 2];
+        if let Some(n) = Request::Done(kept).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
     pub fn opacity(&self, opacity: u8) {
         let mut message = [0u8; 4];
         if let Some(n) = Request::Opacity(opacity).encode(&mut message) {
@@ -510,6 +541,12 @@ impl Window {
             }
             handles = rest;
         }
+        if let (Some(Event::Chosen { status: gui::chooser::Status::Picked, .. }), [file, rest @ ..]) = (Event::decode(&buffer[..n]), handles) {
+            if let Some(old) = self.chosen.replace(Some(*file)) {
+                let _ = crate::close(old);
+            }
+            handles = rest;
+        }
         for &handle in handles {
             let _ = crate::close(handle);
         }
@@ -524,6 +561,9 @@ impl Drop for Window {
         }
         if let Some(memory) = self.resized.take() {
             let _ = crate::close(memory);
+        }
+        if let Some(file) = self.chosen.take() {
+            let _ = crate::close(file);
         }
         if self.channel != 0 {
             let _ = crate::close(self.channel);

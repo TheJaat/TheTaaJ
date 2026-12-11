@@ -35,6 +35,8 @@ The whole program is `user/src/bin/greet.rs`; its comments are numbered as the s
 
 **More than a form (1.1).** A program that shows time passing waits with `app.next_until(tick)`, which gives the next event or None at the tick: draw again then. One that has more than a form can show - a month's days, a large clock - draws it with `app.draw_with(&form, |surface, theme, glyphs, format| ...)`: a `Grid` (`grid.draw(...)`, its `key` and `pointer` given what the form does not take), or `Label { rect }.draw_large(surface, text, scale, theme)`. `app.attention()` marks the window's task bar button; `app.notify(text)` shows a notification. `clock` and `calendar` use them all.
 
+**Files, through the chooser (2.0).** A program need not have the files at all: `app.choose_open(title)` or `app.choose_save(title, suggested)` (a plain name, never a path) asks the file chooser, a service of its own, and the user picks in the chooser's window - nothing else can pick for them. The answer is `AppEvent::Chosen { status, name, file }`: `Picked` with the one file, open only to read (an open) or only to write (a save: an empty file beside the one chosen); `Cancelled`; `Refused` (one request at a time per window); `Failed`. After writing a save, `app.saved(true)` - the chooser then puts it in place of the old file in one step; `app.saved(false)`, or the program ending, leaves the old file as it was. `paint` with no FILE works so.
+
 Write to the kernel's log with a `[name]` prefix (`taaj::debug_write`), as greet's `log!` does: it is what the boot tests read, and what you read when something goes wrong.
 
 ## Putting it on the disk
@@ -77,6 +79,7 @@ Writing the lock refuses a version that does not fit the change.
 |---|---|
 | 1.0 | The first stable interface (K275, `toolkit-1`). |
 | 1.1 | Added (desktop-9, for K236's `clock` and `calendar`): `widgets::Grid` and `GridOutcome` (cells of text, one selected, one marked; drawn beside a form, not in it); `toolkit::Label::draw_large`; `App::attention`, `App::notify`, `App::draw_with` (a form, then what the program draws over it) and `App::next_until` (an event or a deadline). Also `toolkit::Looks` and `App::looks`, made by desktop-4/desktop-5 before the lock knew them. |
+| 2.0 | Added (chooser-1, K279: the file chooser): `App::choose_open`, `App::choose_save` and `App::saved` (a file asked of the chooser; a save's file written, or given up), `App::open_on` (a window on a channel given - the chooser's own), and `AppEvent::Chosen { status, name, file }` (the answer: `gui::chooser::Status`, the plain name, the one file). A variant added to `AppEvent` is a change by the table above - a program's `match` with no `_` arm no longer covers it - so the major goes up. A program written for 1.x needs only `AppEvent::Chosen { .. }` in an arm it ignores. |
 
 ## Later
 

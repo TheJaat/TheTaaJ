@@ -1,0 +1,17 @@
+# The file chooser (K279, gui::chooser): the display passes a window's request for a file on "chooser.in", a channel only the display and the chooser have (init's pair, never a name in the registry), with a channel made for that one choice. On the choice's channel the chooser opens its window and answers (display protocol Chosen, 27); the display then sends a save's end - Done or Abandoned - and closes it. A choice's channel closed before its end gives the save up.
+protocol chooser 1
+
+# Display to chooser, on "chooser.in": window `window` asks for a file - `save` 1 a save, 0 an open; its title (at most 48 bytes) and suggested plain name (window protocol Choose). The handle: the choice's channel, the chooser's end.
+request Forward 1
+    window: u32
+    save: u8
+    title: text8
+    name: text
+    handle choice
+
+# Display to chooser, on a save's choice channel: the program wrote the file (`kept` 1) - FILE.saving is renamed over FILE in one step - or gave it up (0) - FILE.saving is removed.
+request Done 2
+    kept: u8
+
+# Display to chooser, on a choice's channel: the window that asked has closed - a save is given up, FILE.saving removed.
+request Abandoned 3

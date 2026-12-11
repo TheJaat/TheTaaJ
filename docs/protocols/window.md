@@ -166,6 +166,26 @@ Program to server: how opaque the window's content is (K231), 255 solid (as ever
 | 0 | (what it is) | u8 = 15 |
 | 1 | opacity | u8 |
 
+## Choose (request 16)
+
+Program to server: a file asked of the file chooser (K279) - `save` 1 for a save, 0 an open; a title of at most 48 bytes (gui::chooser::TITLE_MAX) shown in the chooser's window; a suggested name, for a save, a plain name (no '/', not . or .., at most NAME_MAX 64 bytes, not ending .saving) - never a path: where the chooser starts is its own choice. One at a time per window: a second while one is open is answered Chosen (Refused). The answer is the event Chosen.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 16 |
+| 1 | save | u8 |
+| 2 | title | text8 |
+| after | name | text |
+
+## Done (request 17)
+
+Program to server: the file a save was given is written (`kept` 1), and the chooser may put it in place of the old one in one step; 0, given up - the chooser removes it, and the old file stays as it was. A window that closes first has given up.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 17 |
+| 1 | kept | u8 |
+
 ## Open (a reply)
 
 Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
@@ -370,4 +390,16 @@ Server to program, to the terminal only: kind 19 (SPEAK_AFTER), the focused wind
 |---|---|---|
 | 0 | kind | u8 |
 | 1 | text | bytes |
+
+## Chosen (a reply)
+
+Server to program: kind 21 (CHOSEN), the file chooser's answer to Choose (K279) - `status` 0 picked, 1 cancelled, 2 failed, 3 refused - and, when picked, the plain name the user chose and the one file: open only to read for an open, only to write for a save (an empty file beside the one chosen, put in place on Done). No handle when not picked.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | status | u8 |
+| 2 | name | text |
+
+Handles, in order: file.
 

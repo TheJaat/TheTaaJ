@@ -1209,6 +1209,11 @@ fn main() -> i64 {
     // where things are (gui::wm).
     let Ok((wm_reports_tx, wm_reports_rx)) = keeper.pair("wm.reports.tx") else { return 2 };
     let Ok((wm_decisions_tx, wm_decisions_rx)) = keeper.pair("wm.decisions.tx") else { return 2 };
+    // Between the display and the file chooser (K279): the display's
+    // requests for files, on a channel only the two have - never a name
+    // in the registry, which any program could ask for and then pose as
+    // the display to the chooser.
+    let Ok((chooser_out, chooser_in)) = keeper.pair("chooser.out") else { return 2 };
     // The terminal's own channel (K44): where there is a terminal
     // program, this is the shell's screen - its text, and every
     // program's it gives the screen to, goes straight to the terminal.
@@ -1337,7 +1342,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 109] = [
+    let named: [(&str, Handle); 111] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1456,6 +1461,8 @@ fn main() -> i64 {
         ("wm.reports.rx", wm_reports_rx),
         ("wm.decisions.tx", wm_decisions_tx),
         ("wm.decisions.rx", wm_decisions_rx),
+        ("chooser.out", chooser_out),
+        ("chooser.in", chooser_in),
         // The other disks' drivers (K12, K76) and the sound card's (K47).
         ("target.out", target_out),
         ("target.out.2", target_out_2),

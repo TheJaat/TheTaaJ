@@ -129,6 +129,8 @@ The boot test `make boot64-test` (run on the host; it boots TheTaaJ and types a 
 
 `ls` is given only the read-only ("look") channels of the file services. Chapter 07 has the full story.
 
+A program that needs one file need not be given the files at all (chooser-1, K279): it asks the display, and the file chooser - a service of its own, which holds the files - shows the user a window that only the user's keys and clicks reach. The program gets one open file, with only the right it asked for (read, or write), and the name: never a path, never a directory. `paint` started without a file runs so; its manifest still lists `files` for `paint FILE.png`. Chapter 15, "A file chooser, in brief".
+
 ### Read more
 
 - [327 The keyring: keys a program may use but never read](../docs/journal/327-crypto-2b.md) (the manifest check at build time)

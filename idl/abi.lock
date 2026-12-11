@@ -233,3 +233,11 @@ window 1 Drag 14 length:u32 &memory
 window 1 Opacity 15 opacity:u8
 display 1 Touch 26 contacts:bytes
 window 1 SpeakAfter reply kind:u8 text:bytes
+chooser 1 Version 0 version:u16 &answer
+chooser 1 Forward 1 window:u32 save:u8 title:text8 name:text &choice
+chooser 1 Done 2 kept:u8
+chooser 1 Abandoned 3
+display 1 Chosen 27 status:u8 name:text &file
+window 1 Choose 16 save:u8 title:text8 name:text
+window 1 Done 17 kept:u8
+window 1 Chosen reply kind:u8 status:u8 name:text &file

@@ -30,6 +30,7 @@ pub const OP_THEME: u8 = 21;
 pub const OP_MONITORS: u8 = 23;
 pub const OP_REDUCE_MOTION: u8 = 24;
 pub const OP_TOUCH: u8 = 26;
+pub const OP_CHOSEN: u8 = 27;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -724,6 +725,40 @@ impl<'a> Touch<'a> {
     }
 }
 
+/// From the file chooser, on a choice's own channel only (K279) - the channel the display made for one window's Choose, never "display": the user's answer, `status` as the window protocol's Chosen, the plain name picked, and when picked the one file, passed on to the window that asked. On that channel the chooser also opens its window (window protocol OPEN), which the display then keeps for the user's own keys and clicks.
+///
+/// Its handles, in order: file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chosen<'a> {
+    pub status: u8,
+    pub name: &'a str,
+}
+
+impl<'a> Chosen<'a> {
+    pub const OP: u8 = 27;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.status)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let status = get_u8(message, &mut at)?;
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Chosen { status, name })
+    }
+}
+
 /// The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeAnswer {
@@ -780,6 +815,7 @@ pub enum Request<'a> {
     Monitors(Monitors),
     ReduceMotion(ReduceMotion),
     Touch(Touch<'a>),
+    Chosen(Chosen<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -809,6 +845,7 @@ impl<'a> Request<'a> {
             Monitors::OP => Monitors::decode(message).map(Request::Monitors),
             ReduceMotion::OP => ReduceMotion::decode(message).map(Request::ReduceMotion),
             Touch::OP => Touch::decode(message).map(Request::Touch),
+            Chosen::OP => Chosen::decode(message).map(Request::Chosen),
             _ => None,
         }
     }
@@ -933,6 +970,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Touch::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Touch(sent)));
+        let sent = Chosen { status: 7, name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Chosen::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Chosen(sent)));
         let sent = SizeAnswer { kind: 7, columns: 0x1234, rows: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SizeAnswer::decode(&out[..n]), Some(sent));

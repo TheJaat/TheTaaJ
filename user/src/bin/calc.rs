@@ -154,7 +154,7 @@ fn main() -> i64 {
             AppEvent::Gone => return 2,
             // High contrast (K127): drawn again in the new colours.
             AppEvent::Theme => calc.show(),
-            AppEvent::Wheel { .. } | AppEvent::Focus(_) => {}
+            AppEvent::Wheel { .. } | AppEvent::Focus(_) | AppEvent::Chosen { .. } => {}
         }
     }
 }
