@@ -2,7 +2,7 @@
 BOOTLOADER_DIR = bootloader
 KERNEL_DIR = kernel
 
-.PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck exfatmake \
+.PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck ext4check exfatmake \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
@@ -160,6 +160,15 @@ fatcheck:
 	cd fat && cargo build --release --example fattool
 	sh tools/fat-check.sh fat/target/release/examples/fattool
 	sh tools/exfat-check.sh fat/target/release/examples/fattool $(EXFAT_SAMPLES)
+
+# The ext4 crate (J119): its tests, which make volumes with mkfs.ext4,
+# then tools/ext4-check.sh - volumes of seven kinds read back by ext4tool
+# as the tree they were made from. Both need e2fsprogs, and say so
+# without it.
+ext4check:
+	cd ext4 && cargo test
+	cd ext4 && cargo build --release --example ext4tool
+	sh tools/ext4-check.sh ext4/target/release/examples/ext4tool
 
 TFS_IMG = $(BUILD_DIR)/tfs.img
 
@@ -2997,6 +3006,9 @@ endif
 # (exfatmake) on the whole disk, read and written there, then held to
 # fsck.exfat and read back by fattool; and one in an MBR partition with
 # its dirty flag set, which mnt must serve read only.
+# Then ext4 (J119, tools/mnt-ext4-test.sh): a volume mkfs.ext4 makes, in
+# a Linux partition, read - links followed, a hashed directory searched -
+# and not written.
 MNT64_LOG = $(BUILD_DIR)/mnt64.log
 EXFATMAKE = fat/target/release/examples/exfatmake
 FATTOOL = fat/target/release/examples/fattool
@@ -3004,6 +3016,7 @@ mnt64-test: iso64 cprogs64 tfstool-rs exfatmake
 	$(call make-test-disk,$(MNT64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/mnt-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG)
 	@sh tools/mnt-exfat-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts $(FATTOOL)
+	@sh tools/mnt-ext4-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).ext4 $(KERNEL64_DIR)/scripts
 	@echo "mnt64-test passed"
 
 exfatmake:
@@ -3017,6 +3030,7 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(MNT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@$(KERNEL64_DIR)/scripts/mnt-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG)
 	@sh tools/mnt-exfat-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts $(FATTOOL)
+	@sh tools/mnt-ext4-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).ext4 $(KERNEL64_DIR)/scripts
 	@echo "aarch64-mnt-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
@@ -4402,6 +4416,7 @@ TEST64_PARTS = \
 	aarch64-libmake-test \
 	kernel64-test \
 	fatcheck \
+	ext4check \
 	coverage \
 	$(BIGENDIAN_PARTS) \
 	unsafe-check \
