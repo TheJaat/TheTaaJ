@@ -488,8 +488,13 @@ impl<D: Sectors> ExFat<D> {
                 i += 1;
                 continue;
             }
+            // A secondary entry with no primary before it: what is left of
+            // a set whose primary was deleted first, or not yet written -
+            // the order writing keeps for a set longer than a sector (see
+            // write.rs). Passed over, as fsck.exfat offers to delete it.
             if kind & SECONDARY != 0 {
-                return Err(Error::Corrupt("a directory has a secondary entry with no primary entry before it"));
+                i += 1;
+                continue;
             }
             let secondaries = usize::from(entry(i)[1]);
             match kind {

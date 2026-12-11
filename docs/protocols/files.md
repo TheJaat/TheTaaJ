@@ -539,7 +539,7 @@ Handles, in order: answer.
 
 ## Answer (a reply)
 
-What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says.
+What most requests are answered: a Status (0 Ok ... 25 NameTooLong), then what the request says.
 
 | Byte | Field | Type |
 |---|---|---|

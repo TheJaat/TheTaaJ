@@ -186,7 +186,10 @@ impl<D: Sectors> Store for ExFatStore<D> {
         }
         let mut entries: Vec<ExEntry> = self.volume.list(directory).map_err(status)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        for entry in entries.iter().skip(from) {
+        // A name of up to 255 UTF-16 units can be longer than 255 bytes
+        // in UTF-8 (J118): no request can name it, and a listing's entry
+        // could not hold it. Left out - before `from` counts.
+        for entry in entries.iter().filter(|e| e.name.len() <= protocol::COMPONENT_MAX).skip(from) {
             let size = if entry.directory { 0 } else { entry.size };
             if !each(&entry.name, kind(entry), size) {
                 break;

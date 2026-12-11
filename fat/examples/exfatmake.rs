@@ -14,6 +14,8 @@
 //!                      apart and linked in the table
 //!   straight.txt       the same lines, its clusters in a row with no
 //!                      links (NoFatChain)
+//!   ppp...p            100 p's (J118): "kept for the host"
+//!   kkk...k            100 k's: "for the shell to remove"
 //!
 //! Built with: cargo run --release --features make --example exfatmake
 
@@ -32,6 +34,8 @@ fn main() {
         dir("dir", vec![file("note.txt", b"a note in a directory\n".to_vec(), Layout::Chained)]),
         file("big.txt", lines.clone(), Layout::Fragmented),
         file("straight.txt", lines, Layout::Contiguous),
+        file(&"p".repeat(100), b"kept for the host\n".to_vec(), Layout::Contiguous),
+        file(&"k".repeat(100), b"for the shell to remove\n".to_vec(), Layout::Chained),
     ];
     let mut builder = Builder::new(9, 3, 2048);
     builder.label = "TAAJEXFAT";

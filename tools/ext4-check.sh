@@ -40,6 +40,15 @@ truncate -s 3000000 "$SRC/sparse"
 printf 'unicode\n' > "$SRC/dé jà vu"
 printf 'deep\n' > "$SRC/deep/a/b/c/d/e/f/g/h/i/j/k/l/bottom"
 printf 'spaced\n' > "$SRC/with space/a file"
+# Names of 255 bytes (J118's protocol version 2): ASCII, euro signs (85
+# characters), and a directory of 200 with one of 255 in it.
+L255=$(printf 'l%.0s' $(seq 255))
+EURO=$(printf '€%.0s' $(seq 85))
+D200=$(printf 'n%.0s' $(seq 200))
+printf 'long\n' > "$SRC/$L255"
+printf 'euro\n' > "$SRC/$EURO"
+mkdir "$SRC/$D200"
+printf 'deep and long\n' > "$SRC/$D200/$L255"
 i=0
 while [ $i -lt 3000 ]; do
     printf '%s\n' $i > "$SRC/many/name $i of the many"
@@ -85,7 +94,7 @@ for shape in "ext4|-b 4096" "csum-off|-b 1024 -O ^metadata_csum,^64bit,uninit_bg
         cmp -s "$WORK/want" "$WORK/got" || fail "$name: the tree is not the one made: $(diff "$WORK/want" "$WORK/got" | head -5)"
     fi
     checks=$((checks + $(wc -l < "$WORK/want")))
-    for path in small.txt empty big.bin sparse "dé jà vu" "deep/a/b/c/d/e/f/g/h/i/j/k/l/bottom" "with space/a file" "many/name 2999 of the many"; do
+    for path in small.txt empty big.bin sparse "dé jà vu" "deep/a/b/c/d/e/f/g/h/i/j/k/l/bottom" "with space/a file" "$L255" "$EURO" "$D200/$L255" "many/name 2999 of the many"; do
         [ "$name" = inline ] && [ "$path" = sparse ] && continue
         "$TOOL" "$image" cat "$path" | cmp -s - "$SRC/$path" || fail "$name: $path is not what was put there"
         checks=$((checks + 1))

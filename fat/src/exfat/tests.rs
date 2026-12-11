@@ -402,10 +402,16 @@ fn damaged_entries_and_chains_are_refused_with_what_is_wrong() {
         b[at + 96] = 0xC0;
         reseal(b, at);
     }), "name entries");
-    says(damaged(|b, l| {
-        let at = l.find(b, "chained");
-        b[at] = 0x05;
-    }), "no primary entry");
+    // A set whose primary is deleted and its secondaries not (a delete cut
+    // off between its two writes): the secondaries are passed over, and
+    // the rest is read.
+    assert_eq!(
+        damaged(|b, l| {
+            let at = l.find(b, "chained");
+            b[at] = 0x05;
+        }),
+        Ok(())
+    );
     // A critical entry of a kind not known.
     says(damaged(|b, l| {
         let at = l.find(b, "chained");

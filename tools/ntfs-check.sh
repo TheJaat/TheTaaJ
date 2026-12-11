@@ -38,6 +38,15 @@ truncate -s 3000000 "$SRC/sparse"
 printf 'unicode\n' > "$SRC/dé jà vu"
 printf 'deep\n' > "$SRC/deep/a/b/c/d/e/f/g/h/i/j/bottom"
 printf 'spaced\n' > "$SRC/with space/a file"
+# Names of 255 bytes (J118's protocol version 2): ASCII, euro signs (85
+# characters), and a directory of 200 with one of 255 in it.
+L255=$(printf 'l%.0s' $(seq 255))
+EURO=$(printf '€%.0s' $(seq 85))
+D200=$(printf 'n%.0s' $(seq 200))
+printf 'long\n' > "$SRC/$L255"
+printf 'euro\n' > "$SRC/$EURO"
+mkdir "$SRC/$D200"
+printf 'deep and long\n' > "$SRC/$D200/$L255"
 i=0
 while [ $i -lt 2000 ]; do
     printf '%s\n' $i > "$SRC/many/name $i of the many"
@@ -71,7 +80,7 @@ for shape in "4k|" "512|-c 512 -s 512" "64k|-c 65536"; do
     "$TOOL" "$image" tree | LC_ALL=C sort > "$WORK/got" || fail "$name: ntfstool cannot walk it"
     cmp -s "$WORK/want" "$WORK/got" || fail "$name: the tree is not the one made: $(diff "$WORK/want" "$WORK/got" | head -5)"
     checks=$((checks + $(wc -l < "$WORK/want")))
-    for path in small.txt "hard link" empty big.bin sparse "dé jà vu" "deep/a/b/c/d/e/f/g/h/i/j/bottom" "with space/a file" "many/name 1999 of the many"; do
+    for path in small.txt "hard link" empty big.bin sparse "dé jà vu" "deep/a/b/c/d/e/f/g/h/i/j/bottom" "with space/a file" "$L255" "$EURO" "$D200/$L255" "many/name 1999 of the many"; do
         "$TOOL" "$image" cat "$path" | cmp -s - "$SRC/$path" || fail "$name: $path is not what was put there"
         checks=$((checks + 1))
     done

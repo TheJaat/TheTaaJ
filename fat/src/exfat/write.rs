@@ -43,11 +43,18 @@
 //!   two. fsck -y empties one of the two names; the other keeps the
 //!   file.
 //!
-//! An entry set is written in one piece. A new one of up to 16 entries
-//! (a name of up to 210 units) is placed inside one 512-byte sector, so
-//! that its one write is a single sector's; a longer one, or one another
-//! system placed across sectors, can be cut in two - then its checksum
-//! fails, which fsck reports. A file that grows keeps its clusters in a
+//! An entry set of up to 16 entries (a name of up to 210 units) is
+//! placed inside one 512-byte sector, so that its one write is a single
+//! sector's. A longer one (to 19 entries, a name of 255 units) cannot be:
+//! it is written in two steps, its secondary entries first with its file
+//! entry not yet in use, then the file entry alone - one sector - and
+//! deleted the other way round, the file entry first. A cut between
+//! leaves secondary entries with no file entry before them, which the
+//! reader passes over and fsck.exfat deletes ("unknown entry type"):
+//! never a set half in use. A set is rewritten (sizes, times) by its first
+//! two entries only, which a long set is placed to keep in one sector. (A
+//! set another system placed across sectors can still be cut in two by a
+//! rewrite: then its checksum fails, which fsck reports.) A file that grows keeps its clusters in a
 //! row with no table links (NoFatChain) while the clusters after it are
 //! free; when they are not, its table chain is written and it goes on
 //! anywhere.
@@ -118,6 +125,12 @@ fn find_slots(bytes: &[u8], count: usize) -> Option<(usize, Option<usize>)> {
         if count <= SET_IN_SECTOR && start / SET_IN_SECTOR != (start + count - 1) / SET_IN_SECTOR {
             // Across a sector: from the next one.
             start = (start / SET_IN_SECTOR + 1) * SET_IN_SECTOR;
+            continue;
+        }
+        if count > SET_IN_SECTOR && start % SET_IN_SECTOR == SET_IN_SECTOR - 1 {
+            // A longer set's file and stream entries in one sector: they
+            // are what a rewrite writes.
+            start += 1;
             continue;
         }
         let past_end = |i: usize| end.is_some_and(|e| i >= e);
@@ -451,7 +464,10 @@ impl<D: Sectors> ExFat<D> {
         put_stream(&mut set, &stream);
         self.stamp(&mut set, false);
         seal(&mut set);
-        self.write_stream(&dir, at, &set)?;
+        // Only the file entry and the stream entry change (the checksum,
+        // the times, the place and sizes): those two are written, which
+        // a set is placed to keep in one sector.
+        self.write_stream(&dir, at, &set[..2 * ENTRY])?;
         let (mut new, _) = self.file_set(&set)?;
         new.place = entry.place;
         Ok(new)
@@ -459,13 +475,22 @@ impl<D: Sectors> ExFat<D> {
 
     /// The entry's set marked unused: the file is gone (its clusters are
     /// still to be freed).
+    ///
+    /// The file entry first, alone, then the rest: a set longer than a
+    /// sector cut off between them leaves secondary entries with no
+    /// primary, which readers pass over and fsck.exfat deletes - never a
+    /// set half in use.
     fn delete_set(&mut self, entry: &ExEntry) -> Result<(), Error> {
         let (dir, at) = entry.place.ok_or(Error::Name)?;
         let mut set = entry.set.clone();
         for e in set.chunks_exact_mut(ENTRY) {
             e[0] &= !IN_USE;
         }
-        self.write_stream(&dir, at, &set)
+        if set.len() / ENTRY <= SET_IN_SECTOR {
+            return self.write_stream(&dir, at, &set);
+        }
+        self.write_stream(&dir, at, &set[..ENTRY])?;
+        self.write_stream(&dir, at + ENTRY as u64, &set[ENTRY..])
     }
 
     /// Puts the sealed `set` into `dir`, which grows by a cluster at a
@@ -480,8 +505,20 @@ impl<D: Sectors> ExFat<D> {
                 for e in out.chunks_exact_mut(ENTRY) {
                     e[0] = TYPE_SKIPPED;
                 }
-                out.extend_from_slice(set);
+                if count <= SET_IN_SECTOR {
+                    out.extend_from_slice(set);
+                    self.write_stream(&dir.stream, (from * ENTRY) as u64, &out)?;
+                    return Ok((start * ENTRY) as u64);
+                }
+                // Longer than a sector: its secondary entries first, its
+                // file entry not yet in use - a cut leaves secondaries with
+                // no primary, which readers pass over - then the file entry
+                // alone, in one sector: the set is there whole, or not.
+                let mut first = set.to_vec();
+                first[0] &= !IN_USE;
+                out.extend_from_slice(&first);
                 self.write_stream(&dir.stream, (from * ENTRY) as u64, &out)?;
+                self.write_stream(&dir.stream, (start * ENTRY) as u64, &set[..ENTRY])?;
                 return Ok((start * ENTRY) as u64);
             }
             self.grow_directory(dir)?;

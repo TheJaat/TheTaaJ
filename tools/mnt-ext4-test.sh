@@ -24,6 +24,7 @@
 #   cat /mnt/deep/a/b/c/bottom
 #   cat /mnt/link                        a fast link, followed
 #   cat /mnt/longlink                    a slow one
+#   cat /mnt/ppp...                      a name of 100 bytes (J118)
 #   write /mnt/made.txt by taaj          refused: read only
 #
 # Then here: the disk is byte for byte as it was.
@@ -45,13 +46,15 @@ for tool in mkfs.ext4 e2fsck sfdisk; do
     command -v $tool > /dev/null || { echo "mnt-ext4: $tool is not installed (sudo apt install e2fsprogs fdisk): not checked"; exit 0; }
 done
 
+# The keys that type a text: the kernel's key-names.py, which knows
+# every character on a US keyboard ('*' is Shift-8).
 keys() {
-    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g' -e 's/\./dot/g' -e 's/\//slash/g'
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
 }
 
 KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'wc /mnt/big.txt') ret ~ \
 $(keys 'cat /mnt/many/n2999') ret ~ $(keys 'cat /mnt/deep/a/b/c/bottom') ret ~ $(keys 'cat /mnt/link') ret ~ \
-$(keys 'cat /mnt/longlink') ret ~ $(keys 'write /mnt/made.txt by taaj') ret ~"
+$(keys 'cat /mnt/longlink') ret ~ $(keys "cat /mnt/$(printf 'p%.0s' $(seq 100))") ret ~ $(keys 'write /mnt/made.txt by taaj') ret ~"
 
 TREE=$LOG.tree
 rm -rf "$TREE"
@@ -65,6 +68,8 @@ while [ $i -lt 3000 ]; do
     i=$((i + 1))
 done
 ln -s hello.txt "$TREE/link"
+# A name of 255 bytes (J118), opened through the shell's wildcard.
+printf 'kept for the host\n' > "$TREE/$(printf 'p%.0s' $(seq 100))"
 # (A target of 60 bytes or more does not fit in the inode; each name in
 # it within the file protocol's 64 bytes.)
 LONG="first directory of a long target/second directory of it"
@@ -93,10 +98,10 @@ log=$LOG.boot
 echo "Booting $ARCH with ext4 in a Linux partition on a second disk (log: $log)..."
 if [ "$ARCH" = aarch64 ]; then
     KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$file,format=raw,if=none,id=m0 -device $DEVICE,drive=m0" \
-        "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 90
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 150
 else
     DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-drive file=$file,format=raw,if=none,id=m0 -device $DEVICE,drive=m0" \
-        "$HERE/qemu-boot.sh" "$IMAGE" "$log" 60
+        "$HERE/qemu-boot.sh" "$IMAGE" "$log" 100
 fi
 
 said() {
@@ -111,6 +116,7 @@ said '^name 2999 of the many' "cat did not find many/n2999 through the hash inde
 said '^the bottom of a deep tree' "cat did not read the deep file"
 [ "$(grep -ac '^hello from the host' "$log")" -ge 2 ] || fail "ext4: cat did not follow the fast link"
 said '^the far end of a slow link' "cat did not follow the slow link"
+said '^kept for the host' "cat did not read the file of a 100-byte name"
 said 'made\.txt: the files are read-only here' "write was not refused as read-only"
 cmp -s "$file" "$file.before" || fail "ext4: the disk was changed"
 rm -f "$file" "$file.before" "$LOG.mkfs" "$LOG.fsck"

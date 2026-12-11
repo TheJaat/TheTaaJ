@@ -288,7 +288,7 @@ request Resize 104
     data: bytes
     handle answer
 
-# What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says.
+# What most requests are answered: a Status (0 Ok ... 25 NameTooLong), then what the request says.
 reply Answer
     status: u8
     payload: bytes

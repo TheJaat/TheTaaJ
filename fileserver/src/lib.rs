@@ -33,6 +33,8 @@ pub mod dev;
 pub mod disk;
 pub mod exfat;
 pub mod ext4;
+#[cfg(test)]
+mod long_names;
 pub mod ntfs;
 pub mod fat;
 pub mod live;
@@ -751,6 +753,10 @@ pub mod protocol {
         /// was one byte. Not read, and nothing done: the client must be
         /// built again.
         OldProtocol = 24,
+        /// A name in the path is longer than COMPONENT_MAX bytes (C's
+        /// ENAMETOOLONG): a name a FAT, exFAT or NTFS volume can hold -
+        /// 255 UTF-16 units - can be longer than that in UTF-8.
+        NameTooLong = 25,
     }
 
     impl Status {
@@ -780,6 +786,7 @@ pub mod protocol {
                 22 => Status::NotIndexed,
                 23 => Status::Quota,
                 24 => Status::OldProtocol,
+                25 => Status::NameTooLong,
                 _ => Status::BadRequest,
             }
         }
@@ -811,6 +818,7 @@ pub mod protocol {
                 Status::NotIndexed => "no index answers the query",
                 Status::Quota => "over the disk quota",
                 Status::OldProtocol => "the program speaks an older file protocol: it needs building again",
+                Status::NameTooLong => "a name is longer than 255 bytes",
             }
         }
     }
@@ -1455,6 +1463,13 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
     );
     if changes && access == Access::ReadOnly {
         return Err(Status::ReadOnly);
+    }
+    // A name past COMPONENT_MAX bytes is too long, not "not valid" (C's
+    // ENAMETOOLONG) - the path's, and the new name of a RENAME or LINK.
+    let too_long = |path: &str| names(path).any(|n| n.len() > COMPONENT_MAX);
+    let second = matches!(request.op, protocol::RENAME | protocol::LINK).then(|| core::str::from_utf8(request.data).ok()).flatten();
+    if too_long(request.name) || second.is_some_and(too_long) {
+        return Err(Status::NameTooLong);
     }
     let name = request.name;
     let put_number = |out: &mut [u8], n: u64| {
@@ -2176,8 +2191,11 @@ mod tests {
             assert_eq!((status, &data[..]), (Status::Ok, &b"long"[..]), "{length} read back");
             assert_eq!(ask(store, rw, protocol::REMOVE, &renamed, &[]).0, Status::Ok, "{length}");
         }
-        assert_eq!(ask(store, rw, WRITE, &"c".repeat(256), b"x").0, Status::BadName, "256");
-        assert_eq!(ask(store, rw, protocol::RENAME, "nothing", "d".repeat(256).as_bytes()).0, Status::BadName);
+        assert_eq!(ask(store, rw, WRITE, &"c".repeat(256), b"x").0, Status::NameTooLong, "256");
+        assert_eq!(ask(store, rw, protocol::RENAME, "nothing", "d".repeat(256).as_bytes()).0, Status::NameTooLong);
+        assert_eq!(ask(store, rw, protocol::LIST, &format!("{}/x", "e".repeat(256)), &[]).0, Status::NameTooLong);
+        assert_eq!(Status::NameTooLong.describe(), "a name is longer than 255 bytes");
+        assert_eq!(Status::from_u8(25), Status::NameTooLong);
         // 15 directories of 255 bytes and a name of 255: 15 * 256 + 255.
         let mut path = String::new();
         for depth in 0..15 {

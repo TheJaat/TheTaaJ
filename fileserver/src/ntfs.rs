@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 
 use ntfs::{Device, Error, Kind as NtfsKind, Ntfs};
 
-use crate::protocol::{FileMeta, Kind, Status};
+use crate::protocol::{self, FileMeta, Kind, Status};
 use crate::{valid_directory, valid_path, Store};
 
 pub struct NtfsStore<D: Device> {
@@ -111,7 +111,10 @@ impl<D: Device> Store for NtfsStore<D> {
     fn list(&mut self, directory: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
         let record = self.record(directory)?;
         let entries = self.volume.list(record).map_err(status)?;
-        for entry in entries.iter().skip(from) {
+        // A name of up to 255 UTF-16 units can be longer than 255 bytes
+        // in UTF-8 (J118): no request can name it, and a listing's entry
+        // could not hold it. Left out - before `from` counts.
+        for entry in entries.iter().filter(|e| e.name.len() <= protocol::COMPONENT_MAX).skip(from) {
             let size = match entry.kind {
                 NtfsKind::Directory | NtfsKind::Reparse => 0,
                 // A link's size is its target's, as on every store.
