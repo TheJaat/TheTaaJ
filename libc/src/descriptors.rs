@@ -342,6 +342,7 @@ pub(crate) fn reason(error: FileError) -> c_int {
         // A query (J112) that is not one, or that no index answers.
         FileError::Refused(No::BadQuery) => EINVAL,
         FileError::Refused(No::NotIndexed) => crate::errno::ENOTSUP,
+        FileError::Refused(No::Quota) => crate::errno::EDQUOT,
         // Still a link after LINKS_MAX of them were followed (J77).
         FileError::Refused(No::Link) => crate::errno::ELOOP,
         FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned) => EIO,

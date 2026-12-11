@@ -1332,7 +1332,7 @@ impl<'a> Live<'a> {
     }
 }
 
-/// What most requests are answered: a Status (0 Ok ... 22 NotIndexed), then what the request says.
+/// What most requests are answered: a Status (0 Ok ... 23 Quota), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
     pub status: u8,

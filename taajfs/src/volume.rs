@@ -56,7 +56,9 @@ use crate::format::{
     VERSION_LINKS, attributes_block, parse_attributes, valid_attribute_name, valid_attribute_value, Attribute, VERSION_ATTRIBUTES,
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
     hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES, VERSION_LIMITS, FEATURE_COPIES,
-    OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks,
+    OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, Quota,
+    FEATURE_COMPRESSION, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
+    quotas_from_bytes, quotas_to_bytes,
 };
 use crate::btree::{self, Record, Tree};
 use crate::names::NameTree;
@@ -123,6 +125,8 @@ pub enum Error {
     /// A volume made smaller over blocks still in use (`resize`, J118):
     /// how many there are at or past the new end.
     InUse(u32),
+    /// The change would take the owner past its quota (J117).
+    Quota(u32),
 }
 
 impl fmt::Display for Error {
@@ -146,6 +150,7 @@ impl fmt::Display for Error {
             Error::NotLink => f.write_str("not a symbolic link"),
             Error::Query(why) => write!(f, "not a query: {why}"),
             Error::NotIndexed => f.write_str("no index answers the query"),
+            Error::Quota(owner) => write!(f, "owner {owner} would be past its quota"),
             Error::InUse(count) => write!(f, "{count} blocks at or past the new end are in use: a volume is made smaller only over free blocks"),
             Error::Checksum(block) => write!(f, "volume is damaged: block {block} is not what was written there (its checksum does not match)"),
         }
@@ -668,6 +673,34 @@ impl Bitmap {
     }
 }
 
+/// The blocks in use in `before` and free in `after`, in order.
+/// The slots of cluster `c` of a file of `count` data slots.
+fn cluster_range(c: usize, count: usize) -> core::ops::Range<usize> {
+    (c * CLUSTER_BLOCKS).min(count)..((c + 1) * CLUSTER_BLOCKS).min(count)
+}
+
+/// How many blocks the stream of a cluster whose slots are `slots`
+/// takes, if it is compressed (its last slot a marker).
+fn compressed_in(slots: &[Ptr]) -> Option<usize> {
+    slots.last().and_then(|&p| marker_of(p)).filter(|&m| m < slots.len())
+}
+
+/// How many data slots a file of `inode` has.
+fn slot_count(inode: &Inode) -> usize {
+    if inode.is_big() { inode.block_count as usize } else { inode.blocks.len() }
+}
+
+fn freed_between(before: &Bitmap, after: &Bitmap) -> Vec<u32> {
+    let mut freed = Vec::new();
+    for (i, (&old, &new)) in before.bytes.iter().zip(after.bytes.iter()).enumerate() {
+        let gone = old & !new;
+        for bit in (0..8).filter(|bit| gone & (1 << bit) != 0) {
+            freed.push((i * 8 + bit) as u32);
+        }
+    }
+    freed
+}
+
 /// Whether an error says the disk holds something damaged - not a
 /// failure to reach it.
 fn damage(error: &Error) -> bool {
@@ -794,6 +827,19 @@ pub struct Volume<D: BlockDevice> {
     /// again only when that directory changes - a snapshot taken or
     /// deleted - since a snapshot itself never does.
     pinned: Option<(Ptr, Bitmap)>,
+    /// Whether the blocks commits free are told to the device (J117,
+    /// `set_discard`), and those the last commit freed: told at the next
+    /// commit, if still free then.
+    discarding: bool,
+    freed: Vec<u32>,
+    /// The quotas (version 18, J117) as the tree read as has them: each
+    /// owner's limits and use. None: the volume keeps none.
+    quotas: Option<BTreeMap<u32, Quota>>,
+    /// Whether the volume may hold compressed clusters (version 18, J117).
+    compression: bool,
+    /// While true, changes are counted against the quotas but no limit
+    /// refuses them: a roll back.
+    over_quota_allowed: bool,
     /// Whether every metadata block of the tree has a copy (version 16,
     /// J116): written with each, read when it is bad, and reached - so
     /// used - with it. Set by the mount, and by `allow_copies` for the
@@ -835,6 +881,7 @@ impl<D: BlockDevice> Volume<D> {
             assert!(newest >= volume.newest, "the map's newest time is older than an inode's");
             volume.newest = newest;
         }
+        volume.load_quotas()?;
         Ok(volume)
     }
 
@@ -897,6 +944,11 @@ impl<D: BlockDevice> Volume<D> {
             repairing: false,
             own_indexes: None,
             pinned: None,
+            discarding: false,
+            freed: Vec::new(),
+            quotas: None,
+            over_quota_allowed: false,
+            compression: false,
             copies: false,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
@@ -904,6 +956,7 @@ impl<D: BlockDevice> Volume<D> {
             low_mark: 0,
         };
         volume.copies = volume.sb.copies();
+        volume.compression = volume.sb.features() & FEATURE_COMPRESSION != 0;
         Ok(volume)
     }
 
@@ -1815,12 +1868,445 @@ impl<D: BlockDevice> Volume<D> {
     ///
     /// While holding, nothing is written: the new root is the pending
     /// one, which the next change builds on and `commit_held` publishes.
+    ///
+    /// With quotas (J117), what the change does to each owner's use is
+    /// counted first - from the trees' difference, as the free map's - and
+    /// a change that takes an owner past a limit is refused, nothing
+    /// written; else the quotas' file goes into the tree with it.
     fn commit(&mut self, new_root: Ptr) -> Result<()> {
+        let (new_root, counted) = self.count_quotas(new_root)?;
         if self.holding {
             self.pending = Some(new_root);
+            if counted.is_some() {
+                self.quotas = counted;
+            }
             return Ok(());
         }
-        self.commit_as(new_root, self.sb.version)
+        self.commit_as(new_root, self.sb.version)?;
+        if counted.is_some() {
+            self.quotas = counted;
+        }
+        #[cfg(test)]
+        self.quotas_against_walk()?;
+        Ok(())
+    }
+
+    /// (Tests: the quotas kept up to date are what a walk counts, and
+    /// what the tree's file says.)
+    #[cfg(test)]
+    fn quotas_against_walk(&mut self) -> Result<()> {
+        let Some(kept) = self.quotas.clone() else { return Ok(()) };
+        let root = self.root();
+        let counted = self.counted_quotas(kept.clone())?;
+        if counted != kept {
+            return Err(Error::Corrupt(format!("the quotas kept up to date, {kept:?}, are not the counted ones, {counted:?}")));
+        }
+        if self.stored_quotas(root)? != Some(kept) {
+            return Err(Error::Corrupt("the quotas' file is not the quotas kept".into()));
+        }
+        Ok(())
+    }
+
+    /// The quotas after the change from the tree read as to `new_root`,
+    /// and the tree with them: unchanged (None) if the change moves no
+    /// owner's use. Error::Quota for an owner it takes past a limit.
+    fn count_quotas(&mut self, new_root: Ptr) -> Result<(Ptr, Option<BTreeMap<u32, Quota>>)> {
+        let Some(mut quotas) = self.quotas.clone().filter(|_| !self.repairing) else { return Ok((new_root, None)) };
+        let mut delta = BTreeMap::new();
+        self.usage_changes(Some(self.root()), Some(new_root), &mut delta)?;
+        delta.retain(|_, &mut (blocks, files)| blocks != 0 || files != 0);
+        if delta.is_empty() {
+            return Ok((new_root, None));
+        }
+        for (&owner, &(blocks, files)) in &delta {
+            let quota = quotas.entry(owner).or_default();
+            quota.blocks = quota.blocks.saturating_add_signed(blocks);
+            quota.files = quota.files.saturating_add_signed(files);
+            // Only what grows is held to a limit: anything may shrink.
+            if (blocks > 0 || files > 0) && quota.over() && !self.over_quota_allowed {
+                return Err(Error::Quota(owner));
+            }
+        }
+        quotas.retain(|_, q| *q != Quota::default());
+        let root = self.store_quotas(new_root, &quotas)?;
+        Ok((root, Some(quotas)))
+    }
+
+    /// The tree at `root` with the quotas' file saying `quotas`.
+    fn store_quotas(&mut self, root: Ptr, quotas: &BTreeMap<u32, Quota>) -> Result<Ptr> {
+        let entry = self.write_whole(QUOTAS_FILE, &quotas_to_bytes(quotas))?;
+        self.rewrite_path_from(root, &[], QUOTAS_FILE, Some(entry))
+    }
+
+    /// The quotas the tree at `root` keeps, if its file reads as one.
+    fn stored_quotas(&mut self, root: Ptr) -> Result<Option<BTreeMap<u32, Quota>>> {
+        let Some(entry) = self.find_in(root, QUOTAS_FILE)? else { return Ok(None) };
+        Ok(quotas_from_bytes(&self.read_whole(&entry)?))
+    }
+
+    /// What each owner uses changes from the tree `old` to `new` (either
+    /// may be none: a whole tree counted, or uncounted), added to
+    /// `delta`: blocks and files. Only the directories whose blocks
+    /// differ are read, as `changed_blocks` does - and a directory that
+    /// moved whole is not counted out and in again. The snapshots, the
+    /// indexes and the quotas' own file are charged to no one.
+    fn usage_changes(&mut self, old: Option<Ptr>, new: Option<Ptr>, delta: &mut BTreeMap<u32, (i64, i64)>) -> Result<()> {
+        // Whole directories gone and come: counted at the end, those in
+        // both (moved) left out.
+        let mut gone_dirs: Vec<(Ptr, usize)> = Vec::new();
+        let mut came_dirs: Vec<(Ptr, usize)> = Vec::new();
+        let mut pairs = vec![(old, new, 0usize)];
+        while let Some((old, new, depth)) = pairs.pop() {
+            if old.map(|p| p.0) == new.map(|p| p.0) {
+                continue;
+            }
+            if depth > MAX_DEPTH {
+                return Err(Error::Corrupt(format!("directories nest deeper than {MAX_DEPTH}")));
+            }
+            let mut before = BTreeMap::new();
+            if let Some(old) = old {
+                for entry in self.entries(old)?.into_iter().filter(|e| e.inode != 0) {
+                    before.insert(entry.name, entry);
+                }
+            }
+            let after = match new {
+                Some(new) => self.entries(new)?.into_iter().filter(|e| e.inode != 0).collect(),
+                None => Vec::new(),
+            };
+            let skip = |entry: &DirEntry| depth == 0 && [INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE].iter().any(|name| entry.is_named(name));
+            for entry in after {
+                let old = before.remove(&entry.name);
+                if skip(&entry) {
+                    continue;
+                }
+                match old {
+                    Some(old) if old.inode == entry.inode && old.check == entry.check && old.kind == entry.kind => {}
+                    Some(old) if old.kind == TYPE_DIR && entry.kind == TYPE_DIR => {
+                        pairs.push((Some((old.inode, old.check)), Some((entry.inode, entry.check)), depth + 1));
+                    }
+                    old => {
+                        if let Some(old) = old {
+                            self.charge_entry(&old, -1, depth, delta, &mut gone_dirs)?;
+                        }
+                        self.charge_entry(&entry, 1, depth, delta, &mut came_dirs)?;
+                    }
+                }
+            }
+            for old in before.into_values() {
+                if !skip(&old) {
+                    self.charge_entry(&old, -1, depth, delta, &mut gone_dirs)?;
+                }
+            }
+        }
+        // A directory both gone and come is one moved: no change.
+        let came: BTreeSet<u32> = came_dirs.iter().map(|d| d.0 .0).collect();
+        let gone: BTreeSet<u32> = gone_dirs.iter().map(|d| d.0 .0).collect();
+        for (dirs, sign, other) in [(gone_dirs, -1, &came), (came_dirs, 1, &gone)] {
+            for (dir, depth) in dirs.into_iter().filter(|d| !other.contains(&d.0 .0)) {
+                let (old, new) = if sign < 0 { (Some(dir), None) } else { (None, Some(dir)) };
+                self.usage_changes_below(old, new, depth + 1, delta)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `usage_changes` for a directory gone or come whole, at `depth`.
+    fn usage_changes_below(&mut self, old: Option<Ptr>, new: Option<Ptr>, depth: usize, delta: &mut BTreeMap<u32, (i64, i64)>) -> Result<()> {
+        let mut to_visit = vec![(old.or(new).expect("one of them"), depth)];
+        let sign = if old.is_some() { -1 } else { 1 };
+        while let Some((dir, depth)) = to_visit.pop() {
+            if depth > MAX_DEPTH {
+                return Err(Error::Corrupt(format!("directories nest deeper than {MAX_DEPTH}")));
+            }
+            for entry in self.entries(dir)?.into_iter().filter(|e| e.inode != 0) {
+                if entry.kind == TYPE_DIR {
+                    to_visit.push(((entry.inode, entry.check), depth + 1));
+                } else {
+                    self.charge_entry(&entry, sign, depth, delta, &mut Vec::new())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One entry's charge, `sign` times, into `delta`: a file's or a
+    /// symbolic link's (its inode read); a directory put on `dirs`, to
+    /// be counted whole; a linked name nothing (the inode table's entry
+    /// is charged). An inode that cannot be read, being damaged, is
+    /// charged nothing: what it used is not known, and a check counts
+    /// again.
+    fn charge_entry(&mut self, entry: &DirEntry, sign: i64, depth: usize, delta: &mut BTreeMap<u32, (i64, i64)>, dirs: &mut Vec<(Ptr, usize)>) -> Result<()> {
+        match entry.kind {
+            TYPE_DIR => dirs.push(((entry.inode, entry.check), depth)),
+            TYPE_FILE | TYPE_SYMLINK => match self.read_inode((entry.inode, entry.check)) {
+                Ok(inode) => {
+                    let (owner, blocks) = inode.charge();
+                    let use_ = delta.entry(owner).or_default();
+                    use_.0 += sign * blocks as i64;
+                    use_.1 += sign;
+                }
+                Err(error) if damage(&error) => {}
+                Err(error) => return Err(error),
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// What each owner uses in the tree at `root`, counted whole.
+    fn usage_of(&mut self, root: Ptr) -> Result<BTreeMap<u32, (u64, u64)>> {
+        let mut delta = BTreeMap::new();
+        self.usage_changes(None, Some(root), &mut delta)?;
+        Ok(delta.into_iter().map(|(owner, (blocks, files))| (owner, (blocks.max(0) as u64, files.max(0) as u64))).collect())
+    }
+
+    /// Sets owner `owner`'s limits (J117): at most `blocks` blocks and
+    /// `files` files (0: no limit). The first quota raises the volume to
+    /// 18 and counts what every owner uses, walking the tree once; from
+    /// then on every commit keeps the counts. A limit below what the
+    /// owner uses already is set: it can only shrink until under it.
+    pub fn set_quota(&mut self, owner: u32, blocks: u64, files: u64) -> Result<()> {
+        self.allow_checksums()?;
+        self.raise_version(VERSION_QUOTAS)?;
+        self.commit_held_first()?;
+        let first = self.quotas.is_none();
+        let mut quotas = match self.quotas.clone() {
+            Some(quotas) => quotas,
+            None => self.counted_quotas(BTreeMap::new())?,
+        };
+        let quota = quotas.entry(owner).or_default();
+        (quota.block_limit, quota.file_limit) = (blocks, files);
+        // (An owner with no limits and nothing is kept by no one.)
+        quotas.retain(|_, q| *q != Quota::default());
+        let before = self.quotas.replace(quotas.clone());
+        let result = self.change(|v| {
+            let root = v.store_quotas(v.root(), &quotas)?;
+            v.commit_as(root, v.sb.version)
+        });
+        if result.is_err() {
+            self.quotas = before;
+        } else if first {
+            // The other slot too says quotas, as raising does.
+            self.commit_as(self.committed_root(), self.sb.version)?;
+        }
+        result
+    }
+
+    /// The quotas: each owner with a limit or anything charged, its
+    /// limits and use. None: the volume keeps none.
+    pub fn quotas(&self) -> Option<&BTreeMap<u32, Quota>> {
+        self.quotas.as_ref()
+    }
+
+    /// The limits of `limits`, with what each owner uses in the tree
+    /// read as, counted whole.
+    fn counted_quotas(&mut self, limits: BTreeMap<u32, Quota>) -> Result<BTreeMap<u32, Quota>> {
+        let root = self.root();
+        let usage = self.usage_of(root)?;
+        let mut quotas: BTreeMap<u32, Quota> = limits.into_iter().map(|(owner, q)| (owner, Quota { blocks: 0, files: 0, ..q })).collect();
+        for (owner, (blocks, files)) in usage {
+            let quota = quotas.entry(owner).or_default();
+            (quota.blocks, quota.files) = (blocks, files);
+        }
+        quotas.retain(|_, q| *q != Quota::default());
+        Ok(quotas)
+    }
+
+    /// What every owner uses counted again from the tree, the limits
+    /// kept, and written (check's repair, J117). Nothing on a volume
+    /// without quotas.
+    pub fn recount_quotas(&mut self) -> Result<()> {
+        if !self.quotas_on() {
+            return Ok(());
+        }
+        let root = self.root();
+        let limits = self.stored_quotas(root).ok().flatten().or_else(|| self.quotas.clone()).unwrap_or_default();
+        let quotas = self.counted_quotas(limits)?;
+        let before = self.quotas.replace(quotas.clone());
+        let result = self.change(|v| {
+            let root = v.store_quotas(v.root(), &quotas)?;
+            v.commit_as(root, v.sb.version)
+        });
+        if result.is_err() {
+            self.quotas = before;
+        }
+        result
+    }
+
+    /// Compression allowed (J117): the volume raised to 18 and its
+    /// feature bit in both slots - two commits, the tree unchanged -
+    /// before any cluster is written compressed.
+    fn allow_compression(&mut self) -> Result<()> {
+        if self.compression {
+            return Ok(());
+        }
+        self.allow_checksums()?;
+        self.raise_version(VERSION_QUOTAS)?;
+        self.commit_held_first()?;
+        self.compression = true;
+        let result = self.commit_as(self.committed_root(), self.sb.version).and_then(|()| self.commit_as(self.committed_root(), self.sb.version));
+        if result.is_err() && self.sb.features() & FEATURE_COMPRESSION == 0 {
+            self.compression = false;
+        }
+        result
+    }
+
+    /// The file at `path` compressed (J117): COMPRESS_ATTRIBUTE set, and
+    /// its data written again, a cluster at a time - two commits. Its
+    /// blocks saved: what it took before less what it takes now.
+    pub fn compress_file(&mut self, path: &str) -> Result<i64> {
+        self.set_attribute(path, Attribute::new(COMPRESS_ATTRIBUTE, crate::format::attribute_type::RAW, b""))?;
+        let file = self.lookup(path)?;
+        let before = self.used_count;
+        let data = self.read_all(&file)?;
+        if !data.is_empty() {
+            self.write_at(path, 0, &data)?;
+        }
+        Ok(i64::from(before) - i64::from(self.used_count))
+    }
+
+    /// Whether data written to the file of `inode` is compressed: it has
+    /// COMPRESS_ATTRIBUTE, on a volume that allows it.
+    fn wants_compression(&mut self, inode: &Inode) -> Result<bool> {
+        Ok(self.compression && self.attributes_of(inode)?.iter().any(|a| a.name == COMPRESS_ATTRIBUTE))
+    }
+
+    /// The bytes of a cluster whose slots are `slots`: as many blocks'
+    /// worth, decompressed or read block by block, holes zeros.
+    fn cluster_bytes(&mut self, slots: &[Ptr]) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; slots.len() * BLOCK_SIZE];
+        if let Some(m) = compressed_in(slots) {
+            let data = self.read_stream(&slots[..m], slots.len())?;
+            out[..data.len()].copy_from_slice(&data);
+            return Ok(out);
+        }
+        for (i, &pointer) in slots.iter().enumerate() {
+            if pointer.0 != 0 {
+                let block = self.read_checked(pointer)?;
+                out[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].copy_from_slice(&block);
+            }
+        }
+        Ok(out)
+    }
+
+    /// What the compressed stream in `blocks` makes, a cluster of at
+    /// most `slots` blocks.
+    fn read_stream(&mut self, blocks: &[Ptr], slots: usize) -> Result<Vec<u8>> {
+        let mut raw = Vec::with_capacity(blocks.len() * BLOCK_SIZE);
+        for &pointer in blocks {
+            if pointer.0 == 0 {
+                return Err(Error::Corrupt("a compressed cluster names no block".into()));
+            }
+            raw.extend_from_slice(&self.read_checked(pointer)?);
+        }
+        cluster_stream(&raw, slots).map_err(Error::Corrupt)
+    }
+
+    /// A cluster's `data`, whole blocks, written: compressed if `compress`
+    /// and that saves a block at least; else block by block, a block of
+    /// zeros a hole. Its slots.
+    fn store_cluster(&mut self, data: &[u8], compress: bool) -> Result<Vec<Ptr>> {
+        let slots = data.len() / BLOCK_SIZE;
+        if compress && data.iter().any(|&b| b != 0) {
+            if let Some(raw) = cluster_packed(data, slots) {
+                let mut out = Vec::with_capacity(slots);
+                for chunk in raw.chunks(BLOCK_SIZE) {
+                    let mut block = empty_block();
+                    block.copy_from_slice(chunk);
+                    out.push(self.write_new(&block)?);
+                }
+                let m = out.len();
+                out.resize(slots, marker(m));
+                return Ok(out);
+            }
+        }
+        let mut out = Vec::with_capacity(slots);
+        for chunk in data.chunks(BLOCK_SIZE) {
+            if chunk.iter().all(|&b| b == 0) {
+                out.push((0, 0));
+            } else {
+                let mut block = empty_block();
+                block.copy_from_slice(chunk);
+                out.push(self.write_new(&block)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `data` written at `offset` into a file whose data blocks are
+    /// `blocks`, on a volume that allows compression: cluster by cluster.
+    /// A cluster neither compressed nor to be is written block by block,
+    /// as anywhere else; one that is, or is to be, is read whole,
+    /// changed, and written again whole. So is a compressed cluster at
+    /// the old end that the file now grows past: its markers stay last
+    /// in it, which is how it is known.
+    fn write_clusters(&mut self, blocks: &mut Vec<Ptr>, offset: u64, data: &[u8], compress: bool) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let block = BLOCK_SIZE as u64;
+        let end = offset + data.len() as u64;
+        let old_count = blocks.len();
+        let new_count = old_count.max(end.div_ceil(block) as usize);
+        let first = (offset / block) as usize / CLUSTER_BLOCKS;
+        let last = ((end - 1) / block) as usize / CLUSTER_BLOCKS;
+        let mut touched: BTreeSet<usize> = (first..=last).collect();
+        if new_count > old_count && old_count > 0 {
+            let c = (old_count - 1) / CLUSTER_BLOCKS;
+            if compressed_in(&blocks[cluster_range(c, old_count)]).is_some() {
+                touched.insert(c);
+            }
+        }
+        blocks.resize(new_count, (0, 0));
+        for c in touched {
+            let old_range = cluster_range(c, old_count);
+            let range = cluster_range(c, new_count);
+            let was = compressed_in(&blocks[old_range.clone()]);
+            let from = (range.start * BLOCK_SIZE) as u64;
+            let (start, stop) = (offset.max(from), end.min((range.end * BLOCK_SIZE) as u64));
+            if was.is_none() && !compress {
+                for i in range {
+                    let at = (i * BLOCK_SIZE) as u64;
+                    let (s, e) = (start.max(at), stop.min(at + block));
+                    if s >= e {
+                        continue;
+                    }
+                    let mut new = if blocks[i].0 != 0 { self.read_checked(blocks[i])? } else { empty_block() };
+                    new[(s - at) as usize..(e - at) as usize].copy_from_slice(&data[(s - offset) as usize..(e - offset) as usize]);
+                    blocks[i] = self.write_new(&new)?;
+                }
+                continue;
+            }
+            let mut bytes = self.cluster_bytes(&blocks[old_range])?;
+            bytes.resize(range.len() * BLOCK_SIZE, 0);
+            if start < stop {
+                bytes[(start - from) as usize..(stop - from) as usize].copy_from_slice(&data[(start - offset) as usize..(stop - offset) as usize]);
+            }
+            let new = self.store_cluster(&bytes, compress)?;
+            blocks[range].copy_from_slice(&new);
+        }
+        Ok(())
+    }
+
+    /// Whether the superblock says quotas.
+    fn quotas_on(&self) -> bool {
+        self.sb.features() & FEATURE_QUOTAS != 0
+    }
+
+    /// The quotas as the tree read as keeps them, after a mount or a
+    /// failed commit: its file, or - unreadable - counted again, with no
+    /// limits known.
+    fn load_quotas(&mut self) -> Result<()> {
+        self.quotas = None;
+        if self.quotas_on() {
+            let root = self.root();
+            let stored = match self.stored_quotas(root) {
+                Ok(Some(quotas)) => quotas,
+                _ => self.counted_quotas(BTreeMap::new())?,
+            };
+            self.quotas = Some(stored);
+        }
+        Ok(())
     }
 
     /// The root of the tree the volume reads as: the pending one while
@@ -1851,6 +2337,7 @@ impl<D: BlockDevice> Volume<D> {
             // after it was built on that: none of it is committed.
             if pending.is_some() {
                 let _ = self.rebuild_free_map();
+                let _ = self.load_quotas();
             }
             return Err(error);
         }
@@ -1859,8 +2346,9 @@ impl<D: BlockDevice> Volume<D> {
         };
         if let Err(error) = self.commit_as(root, self.sb.version) {
             // The committed tree is the old one: what only the held
-            // changes reached is free again.
+            // changes reached is free again, and its quotas are the ones.
             let _ = self.rebuild_free_map();
+            let _ = self.load_quotas();
             return Err(error);
         }
         Ok(())
@@ -1872,7 +2360,85 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The same, saying which version of the format the volume now is.
+    ///
+    /// Discarding (J117): the blocks this commit frees are remembered,
+    /// and the ones the commit before freed are told to the device - once
+    /// this commit is on the medium, and only those still free. Not this
+    /// commit's own: until the next one, the other superblock slot still
+    /// names the tree before, which `check::repair` falls back to.
     fn commit_as(&mut self, new_root: Ptr, version: u32) -> Result<()> {
+        let before = self.discarding.then(|| self.used.clone());
+        self.commit_now(new_root, version)?;
+        if let Some(before) = before {
+            let freed = freed_between(&before, &self.used);
+            let told = core::mem::replace(&mut self.freed, freed);
+            self.discard_free(told.into_iter());
+        }
+        Ok(())
+    }
+
+    /// Tells the device the blocks of `blocks` (in order) that are free,
+    /// in runs. A discard that fails is no error: it was a hint, and the
+    /// commit before it is on the medium already.
+    fn discard_free(&mut self, blocks: impl Iterator<Item = u32>) -> u32 {
+        let mut told = 0;
+        let mut run: Option<(u32, u32)> = None;
+        for number in blocks.map(Some).chain(core::iter::once(None)) {
+            let free = number.filter(|&n| n >= FIRST_DATA && self.used.get(n as usize) == Some(false));
+            match (run, free) {
+                (Some((first, count)), Some(n)) if first + count == n => run = Some((first, count + 1)),
+                (current, next) => {
+                    if let Some((first, count)) = current {
+                        if self.device.discard(first, count).is_ok() {
+                            told += count;
+                        }
+                    }
+                    run = next.map(|n| (n, 1));
+                }
+            }
+        }
+        told
+    }
+
+    /// Whether the blocks each commit frees are told to the device
+    /// (J117: an SSD's TRIM). Off at first: a device that cannot would
+    /// only be asked for nothing.
+    pub fn set_discard(&mut self, on: bool) {
+        self.discarding = on;
+        self.freed.clear();
+    }
+
+    /// Every free block told to the device (J117, `fstrim`'s pass), but
+    /// those the tree of the other superblock slot reaches - the tree
+    /// before the last commit, which `check::repair` falls back to (see
+    /// `commit_as`). How many were told.
+    pub fn trim(&mut self) -> Result<u32> {
+        self.commit_held_first()?;
+        let held: alloc::collections::BTreeSet<u32> = self.freed.iter().copied().collect();
+        let older = self.older_tree();
+        let total = self.sb.total_blocks;
+        let keep = |n: &u32| !held.contains(n) && older.as_ref().is_none_or(|reached| reached.get(*n as usize) != Some(true));
+        Ok(self.discard_free((FIRST_DATA..total).filter(keep)))
+    }
+
+    /// The blocks the other slot's tree reaches, if that slot holds an
+    /// older tree that can be walked whole. (One that cannot is no
+    /// fallback any more: nothing of it is kept.)
+    fn older_tree(&mut self) -> Option<Bitmap> {
+        let other = if self.slot == SUPER_A { SUPER_B } else { SUPER_A };
+        let mut block = empty_block();
+        self.device.read_block(other, &mut block).ok()?;
+        if !Superblock::block_is_valid(&block) {
+            return None;
+        }
+        let sb = Superblock::parse(&block);
+        if sb.generation >= self.sb.generation {
+            return None;
+        }
+        self.walked((sb.root_dir, sb.root_check)).ok().map(|(reached, _)| reached)
+    }
+
+    fn commit_now(&mut self, new_root: Ptr, version: u32) -> Result<()> {
         let target = if self.slot == SUPER_A {
             SUPER_B
         } else {
@@ -1909,6 +2475,12 @@ impl<D: BlockDevice> Volume<D> {
         // keeps copies.
         if version >= VERSION_LIMITS {
             reserved[1] = if self.copies { FEATURE_COPIES } else { 0 };
+            if version >= VERSION_QUOTAS && self.quotas.is_some() {
+                reserved[1] |= FEATURE_QUOTAS;
+            }
+            if version >= VERSION_QUOTAS && self.compression {
+                reserved[1] |= FEATURE_COMPRESSION;
+            }
         }
         let mut map_check = 0;
         if let Some(map) = &written_map {
@@ -3298,7 +3870,7 @@ impl<D: BlockDevice> Volume<D> {
         let firsts = self.descend_from(root, &dirs)?;
         let mut listed = Vec::new();
         for entry in self.entries(firsts[dirs.len()])? {
-            if dirs.is_empty() && (entry.is_named(TABLE_NAME) || entry.is_named(INDEX_DIR) || entry.is_named(SNAPSHOTS_DIR)) {
+            if dirs.is_empty() && [TABLE_NAME, INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE].iter().any(|name| entry.is_named(name)) {
                 continue;
             }
             let entry = self.resolve(root, entry)?;
@@ -3509,6 +4081,9 @@ impl<D: BlockDevice> Volume<D> {
         if !valid_attribute_value(attribute.kind, attribute.value.len()) {
             return Err(Error::BadSize);
         }
+        if attribute.name == COMPRESS_ATTRIBUTE {
+            self.allow_compression()?;
+        }
         self.change_attributes(path, |list| {
             match list.binary_search_by(|a| a.name.as_str().cmp(&attribute.name)) {
                 Ok(at) if list[at] == attribute => return false,
@@ -3539,6 +4114,9 @@ impl<D: BlockDevice> Volume<D> {
         }
         if list.iter().any(|a| !valid_attribute_value(a.kind, a.value.len())) {
             return Err(Error::BadSize);
+        }
+        if list.iter().any(|a| a.name == COMPRESS_ATTRIBUTE) {
+            self.allow_compression()?;
         }
         self.change_attributes(path, |now| {
             let changed = *now != list;
@@ -4332,7 +4910,12 @@ impl<D: BlockDevice> Volume<D> {
         // Which block each piece of the buffer comes from, gathered
         // first: then a run of neighbouring blocks - a file written in
         // one go is mostly one - is read from the device in one go.
-        let mut pieces: Vec<(Ptr, usize, usize)> = Vec::new();
+        // (A piece of a compressed cluster (J117) carries its block's
+        // index and its cluster's stream length: it is read from the
+        // cluster, decompressed once.)
+        let mut pieces: Vec<(Ptr, usize, usize, Option<(usize, usize)>)> = Vec::new();
+        let slots = slot_count(&inode);
+        let mut cluster_seen: Option<(usize, Option<usize>)> = None;
 
         while done < length {
             let at = offset + done as u64;
@@ -4346,14 +4929,52 @@ impl<D: BlockDevice> Volume<D> {
             let Some(pointer) = self.data_pointer(&inode, block_index, &mut cache)? else {
                 break;
             };
-            pieces.push((pointer, within, chunk));
+            let mut compressed = None;
+            if self.compression {
+                let c = block_index / CLUSTER_BLOCKS;
+                if cluster_seen.is_none_or(|(seen, _)| seen != c) {
+                    let range = cluster_range(c, slots);
+                    let last = match range.end.checked_sub(1) {
+                        Some(last) if last >= range.start => self.data_pointer(&inode, last, &mut cache)?,
+                        _ => None,
+                    };
+                    let m = last.and_then(marker_of).filter(|&m| m < range.len());
+                    cluster_seen = Some((c, m));
+                }
+                compressed = cluster_seen.and_then(|(_, m)| m).map(|m| (block_index, m));
+            }
+            pieces.push((pointer, within, chunk, compressed));
             done += chunk;
         }
 
         let mut at = 0;
         let mut run = Vec::new();
         let mut piece = 0;
+        let mut decoded: Option<(usize, Vec<u8>)> = None;
         while piece < pieces.len() {
+            if let Some((index, m)) = pieces[piece].3 {
+                let c = index / CLUSTER_BLOCKS;
+                if decoded.as_ref().is_none_or(|(seen, _)| *seen != c) {
+                    let mut stream = Vec::with_capacity(m);
+                    for k in 0..m {
+                        stream.push(self.data_pointer(&inode, c * CLUSTER_BLOCKS + k, &mut cache)?.unwrap_or((0, 0)));
+                    }
+                    let bytes = self.read_stream(&stream, cluster_range(c, slots).len())?;
+                    decoded = Some((c, bytes));
+                }
+                let bytes = &decoded.as_ref().expect("decoded just now").1;
+                let (_, within, chunk, _) = pieces[piece];
+                let from = (index % CLUSTER_BLOCKS) * BLOCK_SIZE + within;
+                // (Past what the stream makes: zeros.)
+                let have = bytes.len().saturating_sub(from).min(chunk);
+                if have > 0 {
+                    buffer[at..at + have].copy_from_slice(&bytes[from..from + have]);
+                }
+                buffer[at + have..at + chunk].fill(0);
+                at += chunk;
+                piece += 1;
+                continue;
+            }
             let first = pieces[piece].0 .0;
             // A hole (version 8): zeros, read from nowhere.
             if first == 0 {
@@ -4364,12 +4985,12 @@ impl<D: BlockDevice> Volume<D> {
                 continue;
             }
             let mut end = piece + 1;
-            while end < pieces.len() && end - piece < READ_RUN_MAX && pieces[end].0 .0 == first + (end - piece) as u32 {
+            while end < pieces.len() && end - piece < READ_RUN_MAX && pieces[end].3.is_none() && pieces[end].0 .0 == first + (end - piece) as u32 {
                 end += 1;
             }
             run.resize((end - piece) * BLOCK_SIZE, 0);
             self.device.read_blocks(first, &mut run)?;
-            for (n, &((number, check), within, chunk)) in pieces[piece..end].iter().enumerate() {
+            for (n, &((number, check), within, chunk, _)) in pieces[piece..end].iter().enumerate() {
                 // Each block of the run is checked whole, though only a
                 // piece of it may be wanted: a block that is not what was
                 // written is not read from at all.
@@ -4567,6 +5188,13 @@ impl<D: BlockDevice> Volume<D> {
             let mut blocks = v.file_blocks(&inode)?;
             let new_size = file.size.max(end);
             let mut done = 0;
+            // A volume that may hold compressed clusters: written a
+            // cluster at a time (J117).
+            if v.compression {
+                let compress = v.wants_compression(&inode)?;
+                v.write_clusters(&mut blocks, offset, data, compress)?;
+                done = data.len();
+            }
 
             while done < data.len() {
                 let at = offset + done as u64;
@@ -4662,10 +5290,18 @@ impl<D: BlockDevice> Volume<D> {
             self.allow_big_files()?;
         }
         self.allow_name(name)?;
+        let compress = match &old {
+            Some(inode) => self.wants_compression(inode)?,
+            None => false,
+        };
 
         self.change(|v| {
             let mut blocks = Vec::with_capacity(count as usize);
-            for i in 0..count {
+            if compress {
+                v.write_clusters(&mut blocks, offset, data, true)?;
+                blocks.resize(count as usize, (0, 0));
+            }
+            for i in blocks.len() as u64..count {
                 let (from, to) = (i * BLOCK_SIZE as u64, (i + 1) * BLOCK_SIZE as u64);
                 if to <= offset {
                     blocks.push(v.gap_block()?);
@@ -4712,12 +5348,29 @@ impl<D: BlockDevice> Volume<D> {
         self.spending(spending, |v| v.change(|v| {
             let inode = v.read_inode((file.inode, file.check))?;
             let mut blocks = v.file_blocks(&inode)?;
+            // A compressed cluster (J117) the cut falls in, or the file
+            // grows past the end of: read whole, cut, written again.
+            let old_count = blocks.len();
+            let mut cluster = None;
+            let reaching = if count <= old_count { count.checked_sub(1) } else { old_count.checked_sub(1) };
+            if let Some(c) = reaching.map(|n| n / CLUSTER_BLOCKS).filter(|_| v.compression) {
+                let old_range = cluster_range(c, old_count);
+                if compressed_in(&blocks[old_range.clone()]).is_some() {
+                    let range = cluster_range(c, count);
+                    let mut bytes = v.cluster_bytes(&blocks[old_range])?;
+                    bytes.resize(range.len() * BLOCK_SIZE, 0);
+                    let keep = (length - (range.start * BLOCK_SIZE) as u64).min(bytes.len() as u64) as usize;
+                    bytes[keep..].fill(0);
+                    let compress = v.wants_compression(&inode)?;
+                    cluster = Some((range, v.store_cluster(&bytes, compress)?));
+                }
+            }
             blocks.truncate(count);
             // A cut inside a block: the bytes after it are zeroed, in a
             // new copy of the block - past a file's end there are only
             // zeros, which a file grown again later reads.
             let tail = (length % BLOCK_SIZE as u64) as usize;
-            if length < file.size && tail != 0 {
+            if length < file.size && tail != 0 && cluster.is_none() {
                 if let Some(&last) = blocks.get(count - 1).filter(|p| p.0 != 0) {
                     let mut block = v.read_checked(last)?;
                     block[tail..].fill(0);
@@ -4727,6 +5380,9 @@ impl<D: BlockDevice> Volume<D> {
             while blocks.len() < count {
                 let gap = v.gap_block()?;
                 blocks.push(gap);
+            }
+            if let Some((range, slots)) = cluster {
+                blocks[range].copy_from_slice(&slots);
             }
             let new_inode = v.write_inode(length, inode.kind, blocks, Some(&inode))?;
             let entry = DirEntry::new(&file.name, new_inode.0, length, TYPE_FILE).checked(new_inode.1);
@@ -4845,12 +5501,18 @@ impl<D: BlockDevice> Volume<D> {
         let kept = self.snapshot_root(name)?;
         let root = self.root();
         let snapshots = self.find_in(root, SNAPSHOTS_DIR)?.ok_or(Error::NotFound)?;
-        self.spending(Spending::Removal, |v| {
+        // (No quota refuses it (J117): the way back from a failed update
+        // must not be shut by what the update deleted. The use is
+        // counted, and the limits are today's.)
+        self.over_quota_allowed = true;
+        let result = self.spending(Spending::Removal, |v| {
             v.change(|v| {
                 let root = v.rewrite_path_from(kept, &[], SNAPSHOTS_DIR, Some(snapshots))?;
                 v.commit(root)
             })
-        })
+        });
+        self.over_quota_allowed = false;
+        result
     }
 
     /// The root directory of the snapshot `name`.
@@ -5038,6 +5700,12 @@ impl<D: BlockDevice> Volume<D> {
         volume.used_count = volume.used.count();
         volume.newest = volume.newest.max(newest);
         volume.repairing = true;
+        // The quotas as stored, if they read (none counted while
+        // repairing: `repair` counts them again after).
+        if volume.quotas_on() {
+            let root = volume.root();
+            volume.quotas = Some(volume.stored_quotas(root).ok().flatten().unwrap_or_default());
+        }
         volume.hold();
         Ok(volume)
     }
@@ -10008,4 +10676,601 @@ mod tests {
         get_u32(&v.read(number).unwrap(), 0)
     }
 
+
+    // ---- discards (J117) ---------------------------------------------------
+
+    use crate::device::DISCARDED;
+
+    fn discarded(device: &MemDevice, number: u32) -> bool {
+        device.blocks[number as usize].iter().all(|&b| b == DISCARDED)
+    }
+
+    /// The data blocks of the file at `path`.
+    fn data_of(v: &mut Volume<MemDevice>, path: &str) -> Vec<u32> {
+        let file = v.lookup(path).unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
+        v.file_blocks(&inode).unwrap().into_iter().map(|p| p.0).collect()
+    }
+
+    #[test]
+    fn blocks_a_commit_frees_are_discarded_at_the_next_commit_if_still_free() {
+        let mut v = checked();
+        v.set_discard(true);
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.put("a", &bytes(40 * BLOCK_SIZE, 2)).unwrap();
+        let blocks = data_of(&mut v, "a");
+        v.delete("a").unwrap();
+        // Not yet: the other slot still names the tree that has "a".
+        assert!(blocks.iter().all(|&n| !discarded(&v.device, n)), "discarded with the commit that freed them");
+        let other = if v.slot == SUPER_A { SUPER_B } else { SUPER_A };
+        let device = MemDevice { blocks: v.device.blocks.clone(), writes_left: None };
+        let Ok(mut older) = Volume::open(device, Some(other)) else { panic!("the other slot") };
+        assert_eq!(read(&mut older, "a"), bytes(40 * BLOCK_SIZE, 2), "the tree before, whole");
+        // The next commit: a's blocks told, but for those it uses again.
+        v.put("b", &bytes(5 * BLOCK_SIZE, 3)).unwrap();
+        let used: Vec<u32> = blocks.iter().copied().filter(|&n| v.used.get(n as usize) == Some(true)).collect();
+        assert!(used.len() < blocks.len());
+        for &n in &blocks {
+            assert_eq!(discarded(&v.device, n), !used.contains(&n), "block {n}");
+        }
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1));
+        assert_eq!(read(&mut v, "b"), bytes(5 * BLOCK_SIZE, 3));
+    }
+
+    #[test]
+    fn a_snapshot_keeps_its_blocks_from_discards_and_from_trim() {
+        let mut v = checked();
+        v.set_discard(true);
+        v.put("a", &bytes(20 * BLOCK_SIZE, 4)).unwrap();
+        v.snapshot("s").unwrap();
+        v.delete("a").unwrap();
+        v.put("b", b"b").unwrap();
+        v.put("c", b"c").unwrap();
+        assert!(v.trim().unwrap() > 0);
+        let mut v = clean(v);
+        assert_eq!(snapshot_bytes(&mut v, "s", "a"), bytes(20 * BLOCK_SIZE, 4));
+        v.delete_snapshot("s").unwrap();
+        v.put("d", b"d").unwrap();
+        v.trim().unwrap();
+        clean(v);
+    }
+
+    #[test]
+    fn trim_tells_every_free_block_but_the_older_slots_tree() {
+        let mut v = checked();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.put("gone", &bytes(30 * BLOCK_SIZE, 2)).unwrap();
+        let gone = data_of(&mut v, "gone");
+        v.delete("gone").unwrap();
+        // The other slot's tree still has "gone": kept.
+        let free = v.free_blocks();
+        let told = v.trim().unwrap();
+        assert!(told < free && told > free - 40, "{told} of {free}");
+        assert!(gone.iter().all(|&n| !discarded(&v.device, n)));
+        // One commit more: now they go.
+        v.put("y", b"y").unwrap();
+        v.trim().unwrap();
+        assert!(gone.iter().all(|&n| discarded(&v.device, n) || v.used.get(n as usize) == Some(true)));
+        let older = v.older_tree().unwrap();
+        let total = v.superblock().total_blocks;
+        for n in FIRST_DATA..total {
+            let free = v.used.get(n as usize) == Some(false);
+            assert_eq!(discarded(&v.device, n), free && older.get(n as usize) != Some(true), "block {n}");
+        }
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1));
+        assert_eq!(read(&mut v, "y"), b"y");
+    }
+
+    #[test]
+    fn a_power_cut_while_discarding_leaves_old_or_new() {
+        let mut v = checked();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.put("a", &bytes(12 * BLOCK_SIZE, 2)).unwrap();
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            v.set_discard(true);
+            let done = v.delete("a").is_ok() && v.put("b", &bytes(2 * BLOCK_SIZE, 3)).is_ok() && v.put("c", b"c").is_ok() && v.trim().is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1), "after {writes_allowed} writes");
+            if done {
+                break;
+            }
+        }
+    }
+
+    // ---- quotas (J117) -----------------------------------------------------
+
+    /// What `owner` uses, as the volume keeps it: blocks and files.
+    fn use_of(v: &Volume<MemDevice>, owner: u32) -> (u64, u64) {
+        v.quotas().and_then(|q| q.get(&owner)).map_or((0, 0), |q| (q.blocks, q.files))
+    }
+
+    /// A file of `len` bytes at `path`, owned by `owner`.
+    fn owned(v: &mut Volume<MemDevice>, path: &str, len: usize, owner: u32) -> Result<()> {
+        v.put(path, &bytes(len, owner as u8))?;
+        v.set_owner(path, owner, owner)
+    }
+
+    #[test]
+    fn a_quota_counts_what_its_owner_has_and_refuses_more() {
+        let mut v = checked();
+        owned(&mut v, "before", 3 * BLOCK_SIZE, 7).unwrap();
+        // The first quota counts what is there; nobody else is limited.
+        v.set_quota(7, 20, 4).unwrap();
+        assert_eq!(v.superblock().version, VERSION_QUOTAS);
+        assert_ne!(v.superblock().features() & FEATURE_QUOTAS, 0);
+        assert_eq!(use_of(&v, 7), (1 + 3, 1), "its inode and three blocks");
+        assert!(!names(&mut v, "").iter().any(|n| n.starts_with('\x7f')), "the quotas' file is hidden");
+        // Growing: within the limit, then past it - refused, nothing
+        // changed.
+        v.write_at("before", 3 * BLOCK_SIZE as u64, &bytes(10 * BLOCK_SIZE, 1)).unwrap();
+        assert_eq!(use_of(&v, 7), (14, 1));
+        let generation = v.superblock().generation;
+        assert!(matches!(v.write_at("before", 13 * BLOCK_SIZE as u64, &bytes(7 * BLOCK_SIZE, 2)), Err(Error::Quota(7))));
+        assert_eq!(v.superblock().generation, generation, "nothing committed");
+        assert_eq!(v.metadata("before").unwrap().size, 13 * BLOCK_SIZE as u64);
+        assert_eq!(use_of(&v, 7), (14, 1));
+        // Others are not held to it.
+        owned(&mut v, "other", 30 * BLOCK_SIZE, 8).unwrap();
+        assert_eq!(use_of(&v, 8), (31, 1));
+        // Giving a file to 7 is growing 7: refused past the limit.
+        assert!(matches!(v.set_owner("other", 7, 7), Err(Error::Quota(7))));
+        assert_eq!(v.metadata("other").unwrap().owner, 8);
+        // Files: four at most.
+        for name in ["f1", "f2", "f3"] {
+            owned(&mut v, name, 1, 7).unwrap();
+        }
+        assert_eq!(use_of(&v, 7), (14 + 3 * 2, 4));
+        assert!(matches!(owned(&mut v, "f4", 1, 7), Err(Error::Quota(7))));
+        assert_eq!(v.metadata("f4").unwrap().owner, 0, "made, as 0's, and not given");
+        v.delete("f4").unwrap();
+        // Shrinking and deleting always may: past a limit set lower, too.
+        v.set_quota(7, 10, 4).unwrap();
+        v.truncate("before", BLOCK_SIZE as u64).unwrap();
+        assert_eq!(use_of(&v, 7), (2 + 3 * 2, 4));
+        v.delete("f1").unwrap();
+        assert_eq!(use_of(&v, 7), (2 + 2 * 2, 3));
+        // Kept on the disk.
+        let mut v = clean(v);
+        assert_eq!(use_of(&v, 7), (6, 3));
+        assert_eq!(v.quotas().unwrap()[&7].block_limit, 10);
+        assert!(matches!(owned(&mut v, "big", 5 * BLOCK_SIZE, 7), Err(Error::Quota(7))));
+        // A limit taken away: 0 is none.
+        v.set_quota(7, 0, 0).unwrap();
+        owned(&mut v, "big", 5 * BLOCK_SIZE, 7).unwrap();
+        clean(v);
+    }
+
+    #[test]
+    fn directories_links_and_snapshots_are_counted_once() {
+        let mut v = checked();
+        v.set_quota(5, 0, 0).unwrap();
+        v.make_directory("d").unwrap();
+        v.make_directory("d/e").unwrap();
+        owned(&mut v, "d/e/a", 2 * BLOCK_SIZE, 5).unwrap();
+        owned(&mut v, "d/b", 1, 5).unwrap();
+        v.symlink("d/s", b"b").unwrap();
+        v.set_owner("d/s", 5, 5).unwrap();
+        assert_eq!(use_of(&v, 5), (3 + 2 + 1, 3), "a symbolic link: its inode");
+        // A directory moved whole changes no one's use.
+        v.rename("d", "moved").unwrap();
+        assert_eq!(use_of(&v, 5), (6, 3));
+        // A second name is no second file.
+        v.link("moved/b", "again").unwrap();
+        assert_eq!(use_of(&v, 5), (6, 3));
+        v.delete("moved/b").unwrap();
+        assert_eq!(use_of(&v, 5), (6, 3), "the other name keeps it");
+        // What a snapshot keeps is no one's: deleting frees the quota.
+        v.snapshot("s").unwrap();
+        v.delete("moved/e/a").unwrap();
+        v.delete("moved/e").unwrap();
+        assert_eq!(use_of(&v, 5), (3, 2));
+        // A roll back is never refused, and counted.
+        v.set_quota(5, 3, 0).unwrap();
+        v.roll_back("s").unwrap();
+        assert_eq!(use_of(&v, 5), (6, 3));
+        assert_eq!(v.quotas().unwrap()[&5].block_limit, 3, "today's limits");
+        assert!(matches!(owned(&mut v, "more", 1, 5), Err(Error::Quota(5))));
+        // A whole directory gone.
+        v.delete("moved/e/a").unwrap();
+        v.delete("moved/e").unwrap();
+        v.delete("again").unwrap();
+        v.delete("moved/s").unwrap();
+        assert_eq!(use_of(&v, 5), (0, 0));
+        clean(v);
+    }
+
+    #[test]
+    fn held_changes_are_counted_together_and_a_failed_commit_forgets_them() {
+        let mut v = checked();
+        v.set_quota(3, 6, 0).unwrap();
+        v.hold();
+        owned(&mut v, "a", 2 * BLOCK_SIZE, 3).unwrap();
+        owned(&mut v, "b", 2 * BLOCK_SIZE, 3).unwrap();
+        assert_eq!(use_of(&v, 3), (6, 2));
+        assert!(matches!(owned(&mut v, "c", 1, 3), Err(Error::Quota(3))), "each held change alone");
+        v.commit_held().unwrap();
+        assert_eq!(use_of(&v, 3), (6, 2));
+        let mut v = clean(v);
+        v.hold();
+        v.delete("a").unwrap();
+        assert_eq!(use_of(&v, 3), (3, 1));
+        v.device.writes_left = Some(0);
+        assert!(v.commit_held().is_err());
+        v.device.writes_left = None;
+        assert_eq!(use_of(&v, 3), (6, 2), "as the tree on the disk");
+        clean(v);
+    }
+
+    #[test]
+    fn check_finds_a_wrong_count_and_repair_counts_again() {
+        let mut v = checked();
+        owned(&mut v, "a", 4 * BLOCK_SIZE, 9).unwrap();
+        v.set_quota(9, 100, 0).unwrap();
+        // The file says 9 uses 1 block and 7 files, and 2 has some.
+        let mut wrong = v.quotas().unwrap().clone();
+        wrong.get_mut(&9).unwrap().blocks = 1;
+        wrong.insert(2, Quota { blocks: 3, ..Quota::default() });
+        let root = v.store_quotas(v.root(), &wrong).unwrap();
+        v.commit_as(root, v.sb.version).unwrap();
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+        assert_eq!(report.problems[0].kind, crate::check::Kind::Quotas);
+        assert!(report.problems[0].what.contains("owner 9 uses 5 blocks and 1 files, the file says 1 and 1"), "{}", report.problems[0].what);
+        let (device, done, report) = crate::check::repair(device).map_err(|(_, why)| why).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        assert!(done.iter().any(|d| d.contains("counted again")), "{done:?}");
+        let v = Volume::mount(device).unwrap();
+        assert_eq!(use_of(&v, 9), (5, 1));
+        assert_eq!(v.quotas().unwrap()[&9].block_limit, 100, "the limits kept");
+        assert_eq!(use_of(&v, 2), (0, 0));
+        // A file that is not one: found, and written again.
+        let mut v = v;
+        let entry = v.write_whole(QUOTAS_FILE, b"nonsense").unwrap();
+        let root = v.rewrite_path_from(v.root(), &[], QUOTAS_FILE, Some(entry)).unwrap();
+        v.commit_as(root, v.sb.version).unwrap();
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(report.problems.iter().any(|p| p.kind == crate::check::Kind::Quotas && p.what.contains("not one")), "{:?}", report.problems);
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(use_of(&v, 9), (5, 1), "counted at the mount instead");
+        owned(&mut v, "b", 1, 9).unwrap();
+        clean(v);
+    }
+
+    #[test]
+    fn a_version_17_volume_saying_quotas_is_not_valid() {
+        let mut v = checked();
+        v.set_quota(1, 1, 1).unwrap();
+        use crate::format::features_of;
+        let mut sb = *v.superblock();
+        assert!(sb.is_valid());
+        sb.version = VERSION_LIMITS;
+        assert!(!sb.is_valid(), "17 knows only copies");
+        assert_eq!(features_of(VERSION_LIMITS) & FEATURE_QUOTAS, 0);
+        assert_eq!(features_of(VERSION_QUOTAS) & FEATURE_QUOTAS, FEATURE_QUOTAS);
+    }
+
+    #[test]
+    fn a_power_cut_with_quotas_leaves_old_or_new_counted_right() {
+        let mut v = checked();
+        owned(&mut v, "keep", 3 * BLOCK_SIZE, 4).unwrap();
+        owned(&mut v, "a", 12 * BLOCK_SIZE, 4).unwrap();
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.set_quota(4, 40, 10).is_ok()
+                && v.delete("a").is_ok()
+                && owned(&mut v, "b", 2 * BLOCK_SIZE, 4).is_ok()
+                && v.set_quota(4, 14, 10).is_ok()
+                && v.write_at("b", 0, &bytes(8 * BLOCK_SIZE, 5)).is_ok();
+            assert!(writes_allowed < 100_000, "never done");
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = crate::check::check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 4), "after {writes_allowed} writes");
+            if v.quotas().is_some() {
+                v.quotas_against_walk().unwrap();
+            }
+            if done {
+                break;
+            }
+        }
+    }
+
+    // ---- compression (J117) ------------------------------------------------
+
+    use crate::format::COMPRESSED_MARK;
+
+    /// Text much like a log's: LZ4 makes it far smaller.
+    fn compressible(len: usize, seed: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len + 64);
+        let mut line = 0u32;
+        while out.len() < len {
+            out.extend_from_slice(format!("{seed} line {line}: the service answered in {} ms\n", line % 97).as_bytes());
+            line += 1;
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// Bytes LZ4 cannot make smaller.
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    fn compressed(v: &mut Volume<MemDevice>, path: &str) {
+        v.set_attribute(path, Attribute::new(COMPRESS_ATTRIBUTE, attribute_type::RAW, b"")).unwrap();
+    }
+
+    /// The data blocks the file at `path` takes, and its slots.
+    fn taken(v: &mut Volume<MemDevice>, path: &str) -> (usize, usize) {
+        let file = v.lookup(path).unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
+        let blocks = v.file_blocks(&inode).unwrap();
+        (blocks.iter().filter(|p| p.0 != 0).count(), blocks.len())
+    }
+
+    /// The file at `path` is `model`, read whole and in pieces.
+    fn same(v: &mut Volume<MemDevice>, path: &str, model: &[u8], what: &str) {
+        assert_eq!(v.metadata(path).unwrap().size, model.len() as u64, "{what}: its size");
+        assert!(read(v, path) == model, "{what}: its contents");
+        let file = v.lookup(path).unwrap();
+        for (offset, len) in [(0, 10), (BLOCK_SIZE - 3, 9), (CLUSTER_BLOCKS * BLOCK_SIZE - 5, 2 * BLOCK_SIZE), (model.len().saturating_sub(7), 50)] {
+            if offset >= model.len() {
+                continue;
+            }
+            let mut buffer = vec![0xEE; len];
+            let got = v.read_at(&file, offset as u64, &mut buffer).unwrap();
+            let want = &model[offset..(offset + len).min(model.len())];
+            assert!(&buffer[..got] == want, "{what}: {len} bytes at {offset}");
+        }
+    }
+
+    #[test]
+    fn a_compressed_file_reads_back_and_takes_fewer_blocks() {
+        let mut v = checked();
+        v.create("c").unwrap();
+        compressed(&mut v, "c");
+        assert_eq!(v.superblock().version, VERSION_QUOTAS);
+        assert_ne!(v.superblock().features() & FEATURE_COMPRESSION, 0);
+        // 25 blocks: three clusters and one block.
+        let mut model = compressible(25 * BLOCK_SIZE - 100, 1);
+        v.write_at("c", 0, &model).unwrap();
+        same(&mut v, "c", &model, "written");
+        let (blocks, slots) = taken(&mut v, "c");
+        assert_eq!(slots, 25);
+        assert!(blocks <= 7, "{blocks} blocks for 25 of text");
+        // Across a cluster's edge, in the middle.
+        let hello = b"HELLO ".repeat(1000);
+        v.write_at("c", 30000, &hello).unwrap();
+        model[30000..30000 + hello.len()].copy_from_slice(&hello);
+        same(&mut v, "c", &model, "overwritten");
+        // Grown: the last cluster, compressed, written again with its new
+        // blocks; then a gap far past the end.
+        let more = compressible(3 * BLOCK_SIZE, 2);
+        v.write_at("c", model.len() as u64, &more).unwrap();
+        model.extend_from_slice(&more);
+        same(&mut v, "c", &model, "appended");
+        let far = model.len() + 50000;
+        v.write_at("c", far as u64, b"tail").unwrap();
+        model.resize(far, 0);
+        model.extend_from_slice(b"tail");
+        same(&mut v, "c", &model, "past a gap");
+        // Noise stays as it is: no block saved.
+        let rough = noise(CLUSTER_BLOCKS * BLOCK_SIZE, 3);
+        v.write_at("c", 0, &rough).unwrap();
+        model[..rough.len()].copy_from_slice(&rough);
+        same(&mut v, "c", &model, "noise");
+        // Cut inside a compressed cluster, then grown: zeros after the cut.
+        v.truncate("c", 70001).unwrap();
+        model.truncate(70001);
+        same(&mut v, "c", &model, "cut");
+        v.truncate("c", 90000).unwrap();
+        model.resize(90000, 0);
+        same(&mut v, "c", &model, "grown");
+        v.truncate("c", 5).unwrap();
+        model.truncate(5);
+        same(&mut v, "c", &model, "cut short");
+        let mut v = clean(v);
+        same(&mut v, "c", &model, "remounted");
+    }
+
+    #[test]
+    fn random_writes_and_cuts_read_as_a_plain_copy_would() {
+        let mut v = checked();
+        v.create("c").unwrap();
+        compressed(&mut v, "c");
+        let mut model = Vec::new();
+        let mut x = 0x1234_5678_9abc_def1u64;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for step in 0..120 {
+            match next(6) {
+                0 => {
+                    let length = next(30 * BLOCK_SIZE);
+                    v.truncate("c", length as u64).unwrap();
+                    model.resize(length, 0);
+                }
+                kind => {
+                    let offset = next(model.len() + 3 * BLOCK_SIZE);
+                    let len = 1 + next(12 * BLOCK_SIZE);
+                    let data = if kind == 1 { noise(len, step) } else { compressible(len, step as u8) };
+                    v.write_at("c", offset as u64, &data).unwrap();
+                    if model.len() < offset + len {
+                        model.resize(offset + len, 0);
+                    }
+                    model[offset..offset + len].copy_from_slice(&data);
+                }
+            }
+            same(&mut v, "c", &model, &format!("step {step}"));
+        }
+        clean(v);
+    }
+
+    #[test]
+    fn put_snapshots_copies_and_the_attribute_taken_away() {
+        let mut v = checked();
+        v.put("c", b"").unwrap();
+        compressed(&mut v, "c");
+        // A whole file replaced keeps its attributes, and is compressed.
+        let first = compressible(20 * BLOCK_SIZE, 1);
+        v.put("c", &first).unwrap();
+        assert!(taken(&mut v, "c").0 < 10);
+        same(&mut v, "c", &first, "put");
+        v.snapshot("before").unwrap();
+        let mut model = first.clone();
+        v.write_at("c", 9000, b"changed").unwrap();
+        model[9000..9007].copy_from_slice(b"changed");
+        same(&mut v, "c", &model, "after the snapshot");
+        let old = v.snapshot_lookup("before", "c").unwrap();
+        let mut buffer = vec![0; first.len()];
+        assert_eq!(v.snapshot_read_at(&old, 0, &mut buffer).unwrap(), first.len());
+        assert!(buffer == first, "the snapshot's");
+        // A file written before it asked: compressed by writing it again.
+        v.put("late", &first).unwrap();
+        let saved = v.compress_file("late").unwrap();
+        assert!(saved >= 10, "{saved}");
+        same(&mut v, "late", &first, "compressed late");
+        // Copies of the metadata, with compressed data.
+        v.allow_copies().unwrap();
+        same(&mut v, "c", &model, "with copies");
+        // The attribute gone: what is written is plain - a compressed
+        // cluster written into is written plain, whole; the rest stays.
+        assert!(v.remove_attribute("c", COMPRESS_ATTRIBUTE).unwrap());
+        v.write_at("c", 1, b"x").unwrap();
+        model[1] = b'x';
+        same(&mut v, "c", &model, "plain again");
+        let (blocks, _) = taken(&mut v, "c");
+        assert!(blocks > CLUSTER_BLOCKS && blocks < 20, "{blocks}");
+        let mut v = clean(v);
+        v.roll_back("before").unwrap();
+        same(&mut v, "c", &first, "rolled back");
+        clean(v);
+    }
+
+    /// The file `path`'s data pointers made `slots`, its size kept: one
+    /// commit.
+    fn with_slots(v: &mut Volume<MemDevice>, path: &str, slots: Vec<Ptr>) {
+        let file = v.lookup(path).unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
+        let new = v.write_inode(file.size, TYPE_FILE, slots, Some(&inode)).unwrap();
+        let entry = DirEntry::new(path, new.0, file.size, TYPE_FILE).checked(new.1);
+        let root = v.rewrite_path(&[], path, Some(entry)).unwrap();
+        v.commit(root).unwrap();
+    }
+
+    fn problems(v: Volume<MemDevice>) -> Vec<String> {
+        let mut device = v.into_device();
+        crate::check::check(&mut device).unwrap().problems.into_iter().map(|p| p.what).collect()
+    }
+
+    #[test]
+    fn check_finds_a_cluster_that_is_not_one() {
+        let make = || {
+            let mut v = checked();
+            v.create("c").unwrap();
+            compressed(&mut v, "c");
+            v.write_at("c", 0, &compressible(CLUSTER_BLOCKS * BLOCK_SIZE, 1)).unwrap();
+            v
+        };
+        let mut v = make();
+        let file = v.lookup("c").unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
+        let slots = v.file_blocks(&inode).unwrap();
+        let m = marker_of(slots[CLUSTER_BLOCKS - 1]).unwrap();
+        assert!(m < 3);
+        assert!(problems(v).is_empty());
+        // A stream that is not LZ4, its block whole.
+        let mut v = make();
+        let mut raw = empty_block();
+        put_u32(&mut raw, 0, crate::format::MAGIC_COMPRESSED);
+        put_u32(&mut raw, 4, 3);
+        put_u32(&mut raw, 8, 100);
+        raw[12..15].copy_from_slice(&[0xF0, 0xFF, 0xFF]);
+        let bad = v.write_new(&raw).unwrap();
+        let mut broken = vec![bad];
+        broken.resize(CLUSTER_BLOCKS, marker(1));
+        with_slots(&mut v, "c", broken);
+        let file = v.lookup("c").unwrap();
+        assert!(matches!(v.read_all(&file), Err(Error::Corrupt(_))));
+        let found = problems(v);
+        assert!(found.iter().any(|p| p.contains("not LZ4")), "{found:?}");
+        // Markers out of place: in a plain cluster, and saying another m.
+        for wrong in [
+            vec![(0, 0), marker(1), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)],
+            {
+                let mut s = slots.clone();
+                s[CLUSTER_BLOCKS - 2] = marker(m + 1);
+                s
+            },
+        ] {
+            let mut v = make();
+            with_slots(&mut v, "c", wrong);
+            let found = problems(v);
+            assert!(found.iter().any(|p| p.contains("compressed cluster")), "{found:?}");
+        }
+        // A hole with a check, where the volume keeps no compression.
+        let mut v = checked();
+        v.put("p", &[1; 3 * BLOCK_SIZE]).unwrap();
+        with_slots(&mut v, "p", vec![(0, COMPRESSED_MARK | 1), (0, 0), (0, 0)]);
+        let found = problems(v);
+        assert!(found.iter().any(|p| p.contains("a hole with a check")), "{found:?}");
+    }
+
+    #[test]
+    fn a_power_cut_while_compressing_leaves_old_or_new() {
+        let mut v = checked();
+        v.create("c").unwrap();
+        compressed(&mut v, "c");
+        let first = compressible(12 * BLOCK_SIZE, 1);
+        v.write_at("c", 0, &first).unwrap();
+        let base = v.into_device();
+        let mut second = first.clone();
+        second[20000..20010].copy_from_slice(b"0123456789");
+        second.truncate(30001);
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.write_at("c", 20000, b"0123456789").is_ok() && v.truncate("c", 30001).is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = crate::check::check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            let now = read(&mut v, "c");
+            let mut between = first.clone();
+            between[20000..20010].copy_from_slice(b"0123456789");
+            assert!(now == first || now == between || now == second, "after {writes_allowed} writes");
+            if done {
+                assert!(now == second);
+                break;
+            }
+            assert!(writes_allowed < 10_000, "never done");
+        }
+    }
 }

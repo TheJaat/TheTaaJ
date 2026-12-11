@@ -21,6 +21,9 @@
 //!   tfstool write <image> <name> <offset> <file>
 //!   tfstool copies <image>                    a copy of every metadata block from now on (version 16, J116)
 //!   tfstool grow <image> <blocks>             the volume made <blocks> long, the new blocks free (J118)
+//!   tfstool trim <image>                      every free block's space given back to the host (J117)
+//!   tfstool compress <image> <name>           the file compressed: its clusters LZ4 where that saves a block (J117)
+//!   tfstool quota <image> [<owner> <blocks> <files>]  each owner's limits and use; or one's limits set, 0 none (J117)
 //!   tfstool shrink <image> <blocks>           the same, smaller: only over free blocks
 //!   tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15, J114)
 //!   tfstool snapshot <image> list                 the snapshots' names
@@ -63,6 +66,10 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool write <image> <name> <offset> <file>
        tfstool copies <image>              a copy of every metadata block (version 16)
        tfstool grow <image> <blocks>       the volume made bigger (17 past 32 GiB)
+       tfstool trim <image>                every free block's space given back (a hole in the image)
+       tfstool compress <image> <name>     the file compressed, now and as it is written
+       tfstool quota <image> [<owner> <blocks> <files>]
+                                           each owner's limits and use; or one owner's limits set (0: none)
        tfstool shrink <image> <blocks>     the volume made smaller, over free blocks
        tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15)
        tfstool snapshot <image> list
@@ -126,6 +133,48 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         ["grow" | "shrink", image, blocks] => {
             let blocks = blocks.parse::<u32>().map_err(|_| format!("{}: '{blocks}' is not a block count", args[0]))?;
             resize(image, blocks, args[0] == "grow")
+        }
+
+        ["trim", image] => {
+            let mut v = open(image)?;
+            let free = v.free_blocks();
+            let told = v.trim().map_err(|e| format!("trim: {e}"))?;
+            println!("trim: {told} of {free} free blocks given back to the host");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        ["compress", image, name] => {
+            let mut v = open(image)?;
+            let saved = v.compress_file(name).map_err(|e| format!("compress: {e}"))?;
+            println!("compress: {name}: {saved} blocks saved");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        ["quota", image] => {
+            let v = open(image)?;
+            match v.quotas() {
+                None => println!("quota: none kept"),
+                Some(quotas) => {
+                    let limit = |n: u64| if n == 0 { "-".to_string() } else { n.to_string() };
+                    println!("{:>10} {:>12} {:>12} {:>10} {:>10}", "owner", "blocks", "limit", "files", "limit");
+                    for (owner, q) in quotas {
+                        let over = if q.over() { "  over" } else { "" };
+                        println!("{owner:>10} {:>12} {:>12} {:>10} {:>10}{over}", q.blocks, limit(q.block_limit), q.files, limit(q.file_limit));
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        ["quota", image, owner, blocks, files] => {
+            let number = |what: &str, text: &str| text.parse::<u64>().map_err(|_| format!("quota: {what} {text:?} is not a number"));
+            let owner = u32::try_from(number("owner", owner)?).map_err(|_| "quota: no such owner".to_string())?;
+            let (blocks, files) = (number("blocks", blocks)?, number("files", files)?);
+            let mut v = open(image)?;
+            v.set_quota(owner, blocks, files).map_err(|e| format!("quota: {e}"))?;
+            let q = v.quotas().and_then(|q| q.get(&owner).copied()).unwrap_or_default();
+            println!("quota: owner {owner} uses {} blocks and {} files; limits {blocks} and {files} (0: none)", q.blocks, q.files);
+            Ok(ExitCode::SUCCESS)
         }
 
         ["copies", image] => {

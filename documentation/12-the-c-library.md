@@ -457,7 +457,7 @@ A shop has a counter where it hands out what customers bought, and a separate co
 
 A program on TheTaaJ receives its streams as **startup handles**, with a bit in the startup flags for each one it got (chapter 06). Entry 037 added one constant, `STDERR`, bit 5. The shell offers standard error as a copy of its own handle on the display, whatever the line typed did with standard output. In the C library, descriptor 2 is just an entry in the descriptor table whose `write` goes to the runtime's `write_error`:
 
-`libc/src/descriptors.rs:567-569`
+`libc/src/descriptors.rs:568-570`
 ```rust
     match open {
         Open::Output => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
@@ -1208,7 +1208,7 @@ The table starts with 0, 1 and 2 as ordinary entries, which is why `write(1, ...
 
 `lseek` shows best that the offset is just a number someone has to hold:
 
-`libc/src/descriptors.rs:784-813`
+`libc/src/descriptors.rs:785-814`
 ```rust
 pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
     let file = match with(|state| state.entry(fd)) {

@@ -91,7 +91,22 @@ pub trait BlockDevice {
         }
         Ok(())
     }
+
+    /// Blocks `first` to `first + count - 1` hold nothing anyone will
+    /// read again (J117): an SSD may forget them (TRIM, NVMe's
+    /// deallocate), an image file may give their space back. After it,
+    /// what they read as is not known - zeros, or what was there. A
+    /// hint: a device that cannot does nothing, which is the default.
+    fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+        let _ = (first, count);
+        Ok(())
+    }
 }
+
+/// What MemDevice leaves in a block it is told to discard: bytes no
+/// volume writes, so a test finds a discarded block that was still in
+/// use as damage.
+pub const DISCARDED: u8 = 0xD5;
 
 /// A disk held in memory, for tests.
 ///
@@ -132,6 +147,19 @@ impl BlockDevice for MemDevice {
     /// Memory has no cache in front of it: every write is "on the
     /// medium" when it returns.
     fn flush(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    /// Each block filled with DISCARDED. After a power cut, nothing (as
+    /// a write).
+    fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+        if self.writes_left == Some(0) {
+            return Err(DeviceError::new("simulated power loss"));
+        }
+        let blocks = self.blocks.get_mut(first as usize..(first + count) as usize).ok_or(DeviceError::new("discard past the end"))?;
+        for block in blocks {
+            block.fill(DISCARDED);
+        }
         Ok(())
     }
 }

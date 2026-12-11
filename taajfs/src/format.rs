@@ -150,13 +150,36 @@ pub const VERSION_COPIES: u32 = 16;
 ///     are one, kept or not - a volume of 17 has them only if it says so.
 ///     Older code takes the word for nothing.
 pub const VERSION_LIMITS: u32 = 17;
+/// Version 18 (J117): features of the features word older code does not
+/// know - quotas (`FEATURE_QUOTAS`): a limit per owner, in blocks and
+/// files, with what each owner uses, kept in a hidden file of the root
+/// (QUOTAS_FILE) and brought up to date by every commit. A volume of 17
+/// saying one of them is not valid; code of 17 refuses the volume by
+/// its version first.
+pub const VERSION_QUOTAS: u32 = 18;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_LIMITS;
+pub const VERSION_NEWEST: u32 = VERSION_QUOTAS;
 /// A version-17 feature (`Superblock::features`): every metadata block
 /// has its copy, as on every volume of version 16.
 pub const FEATURE_COPIES: u32 = 1;
+/// A version-18 feature: quotas (J117), kept in QUOTAS_FILE.
+pub const FEATURE_QUOTAS: u32 = 2;
+/// A version-18 feature: compressed clusters (J117) in files that ask
+/// for them (COMPRESS_ATTRIBUTE).
+pub const FEATURE_COMPRESSION: u32 = 4;
 /// The features this code knows: a volume saying any other is refused.
-pub const FEATURES_KNOWN: u32 = FEATURE_COPIES;
+pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION;
+
+/// The features a volume of `version` may say.
+pub const fn features_of(version: u32) -> u32 {
+    if version >= VERSION_QUOTAS {
+        FEATURES_KNOWN
+    } else if version >= VERSION_LIMITS {
+        FEATURE_COPIES
+    } else {
+        0
+    }
+}
 pub const BLOCK_SIZE: usize = 4096;
 /// The name field of a slot. A name shorter than this has a NUL after
 /// it there and takes one slot; one this long or longer takes two.
@@ -705,7 +728,7 @@ impl Superblock {
             && self.block_size == BLOCK_SIZE as u32
             && self.total_blocks != 0
             && self.total_blocks <= max_blocks(self.version)
-            && self.features() & !FEATURES_KNOWN == 0
+            && self.features() & !features_of(self.version) == 0
             && self.checksum == self.compute_checksum()
     }
 }
@@ -1205,6 +1228,15 @@ pub struct Inode {
 }
 
 impl Inode {
+    /// What the file is charged against its owner's quota (version 18,
+    /// J117): its owner, and blocks - its inode, its attribute block, and
+    /// its length in blocks (a hole counted as a block; index blocks, 1
+    /// in 341, not) - and one file. A symbolic link: its inode alone.
+    pub fn charge(&self) -> (u32, u64) {
+        let data = if self.kind == TYPE_SYMLINK { 0 } else { self.size.div_ceil(BLOCK_SIZE as u64) };
+        (self.meta.owner, 1 + u64::from(self.attributes.0 != 0) + data)
+    }
+
     /// An unstamped inode, as before version 4.
     pub fn new(size: u64, kind: u32, blocks: Vec<u32>) -> Inode {
         Inode {
@@ -1648,7 +1680,140 @@ pub const SNAPSHOTS_DIR: &str = "\x7fsnapshots";
 /// directories - the inode table, the indexes, the snapshots - not a
 /// user's.
 pub fn hidden_in_root(name: &str) -> bool {
-    name == TABLE_NAME || name == INDEX_DIR || name == SNAPSHOTS_DIR
+    name == TABLE_NAME || name == INDEX_DIR || name == SNAPSHOTS_DIR || name == QUOTAS_FILE
+}
+
+/// The quotas' file in the root (version 18, J117): DEL first, as the
+/// other hidden names.
+pub const QUOTAS_FILE: &str = "\x7fquotas";
+/// Its start, "JQT1": then the count of owners (u32), then for each, in
+/// order of owner, QUOTA_RECORD bytes - the owner (u32), a spare word,
+/// the limits in blocks and in files (u64 each, 0 for none), and what the
+/// owner uses, in blocks and in files (u64 each).
+pub const MAGIC_QUOTAS: u32 = u32::from_be_bytes(*b"JQT1");
+pub const QUOTA_RECORD: usize = 40;
+
+// ---- compression (version 18, J117) ---------------------------------
+
+/// A file with an attribute of this name (any type, any value) has its
+/// data compressed as it is written: each cluster of CLUSTER_BLOCKS
+/// blocks that LZ4 makes at least a block smaller.
+pub const COMPRESS_ATTRIBUTE: &str = "taaj:compress";
+/// The blocks of a file compressed together: 32 KiB.
+pub const CLUSTER_BLOCKS: usize = 8;
+/// A compressed cluster of `n` slots kept in `m` blocks (m < n): its
+/// first `m` pointers name the blocks of its stream, the others are
+/// markers - no block, and a check of COMPRESSED_MARK | m, which no
+/// hole (0, 0) is. Older code would read a marker as a hole; the
+/// feature bit keeps it from the volume.
+pub const COMPRESSED_MARK: u32 = 0xC1D5_0000;
+/// The start of a compressed cluster's stream, "JLZ1"; then the bytes of
+/// LZ4 that follow (u32) and the bytes they make (u32).
+pub const MAGIC_COMPRESSED: u32 = u32::from_be_bytes(*b"JLZ1");
+pub const COMPRESSED_HEADER: usize = 12;
+
+/// The marker for a cluster kept in `m` blocks.
+pub const fn marker(m: usize) -> (u32, u32) {
+    (0, COMPRESSED_MARK | m as u32)
+}
+
+/// How many blocks a cluster's stream takes, if `pointer` is a marker.
+pub fn marker_of(pointer: (u32, u32)) -> Option<usize> {
+    let m = (pointer.1 & 0xFFFF) as usize;
+    (pointer.0 == 0 && pointer.1 & 0xFFFF_0000 == COMPRESSED_MARK && (1..CLUSTER_BLOCKS).contains(&m)).then_some(m)
+}
+
+/// A cluster's `data` (`slots` blocks of it) as the blocks of a
+/// compressed stream - its zeros at the end left out, the header first -
+/// if that takes fewer blocks than `slots`; else None.
+pub fn cluster_packed(data: &[u8], slots: usize) -> Option<Vec<u8>> {
+    let size = data.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
+    let packed = crate::lz4::compress(&data[..size]);
+    let blocks = (COMPRESSED_HEADER + packed.len()).div_ceil(BLOCK_SIZE);
+    if blocks >= slots {
+        return None;
+    }
+    let mut raw = alloc::vec![0u8; blocks * BLOCK_SIZE];
+    put_u32(&mut raw, 0, MAGIC_COMPRESSED);
+    put_u32(&mut raw, 4, packed.len() as u32);
+    put_u32(&mut raw, 8, size as u32);
+    raw[COMPRESSED_HEADER..COMPRESSED_HEADER + packed.len()].copy_from_slice(&packed);
+    Some(raw)
+}
+
+/// What a compressed stream - `raw`, its blocks - makes, for a cluster of
+/// `slots` blocks; or why it is not one.
+pub fn cluster_stream(raw: &[u8], slots: usize) -> Result<Vec<u8>, String> {
+    if raw.len() < COMPRESSED_HEADER || get_u32(raw, 0) != MAGIC_COMPRESSED {
+        return Err(String::from("a compressed cluster's first block is not its start"));
+    }
+    let (packed, size) = (get_u32(raw, 4) as usize, get_u32(raw, 8) as usize);
+    if size > slots * BLOCK_SIZE || packed > raw.len() - COMPRESSED_HEADER || (COMPRESSED_HEADER + packed).div_ceil(BLOCK_SIZE) != raw.len() / BLOCK_SIZE {
+        return Err(alloc::format!("a compressed cluster says {packed} bytes making {size}, in {} blocks of {slots}", raw.len() / BLOCK_SIZE));
+    }
+    crate::lz4::decompress(&raw[COMPRESSED_HEADER..COMPRESSED_HEADER + packed], size).ok_or_else(|| String::from("a compressed cluster's stream is not LZ4"))
+}
+
+/// One owner's quota: its limits (0: none) and what it uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Quota {
+    pub block_limit: u64,
+    pub file_limit: u64,
+    pub blocks: u64,
+    pub files: u64,
+}
+
+impl Quota {
+    /// Whether it uses more than a limit allows.
+    pub fn over(&self) -> bool {
+        (self.block_limit != 0 && self.blocks > self.block_limit) || (self.file_limit != 0 && self.files > self.file_limit)
+    }
+}
+
+/// The quotas' file's bytes.
+pub fn quotas_to_bytes(quotas: &alloc::collections::BTreeMap<u32, Quota>) -> Vec<u8> {
+    let mut bytes = alloc::vec![0u8; 8 + QUOTA_RECORD * quotas.len()];
+    put_u32(&mut bytes, 0, MAGIC_QUOTAS);
+    put_u32(&mut bytes, 4, quotas.len() as u32);
+    for (i, (&owner, quota)) in quotas.iter().enumerate() {
+        let at = 8 + QUOTA_RECORD * i;
+        put_u32(&mut bytes, at, owner);
+        put_u64(&mut bytes, at + 8, quota.block_limit);
+        put_u64(&mut bytes, at + 16, quota.file_limit);
+        put_u64(&mut bytes, at + 24, quota.blocks);
+        put_u64(&mut bytes, at + 32, quota.files);
+    }
+    bytes
+}
+
+/// The quotas a file of `bytes` holds; None if it is not one - the
+/// wrong start or length, owners out of order.
+pub fn quotas_from_bytes(bytes: &[u8]) -> Option<alloc::collections::BTreeMap<u32, Quota>> {
+    if bytes.len() < 8 || get_u32(bytes, 0) != MAGIC_QUOTAS {
+        return None;
+    }
+    let count = get_u32(bytes, 4) as usize;
+    if bytes.len() != 8 + QUOTA_RECORD * count {
+        return None;
+    }
+    let mut quotas = alloc::collections::BTreeMap::new();
+    let mut last = None;
+    for i in 0..count {
+        let at = 8 + QUOTA_RECORD * i;
+        let owner = get_u32(bytes, at);
+        if last.is_some_and(|last| owner <= last) {
+            return None;
+        }
+        last = Some(owner);
+        let quota = Quota {
+            block_limit: get_u64(bytes, at + 8),
+            file_limit: get_u64(bytes, at + 16),
+            blocks: get_u64(bytes, at + 24),
+            files: get_u64(bytes, at + 32),
+        };
+        quotas.insert(owner, quota);
+    }
+    Some(quotas)
 }
 /// The start of an index file, "JIX1".
 pub const MAGIC_INDEX: u32 = u32::from_be_bytes(*b"JIX1");

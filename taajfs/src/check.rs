@@ -36,7 +36,7 @@ use crate::format::{
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
     TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
-    Attribute, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
+    Attribute, QUOTAS_FILE, FEATURE_QUOTAS, quotas_from_bytes, FEATURE_COMPRESSION, CLUSTER_BLOCKS, marker_of, cluster_stream, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
 };
 use crate::volume::{Bitmap, Volume, MAX_DEPTH};
 
@@ -85,6 +85,9 @@ pub enum Kind {
     /// Metadata block `0` is not what was written, and its copy is: the
     /// walk read the copy. Repair writes the block again from it.
     Mend(u32),
+    /// The quotas' file (version 18, J117) does not say what the tree
+    /// has each owner use, or cannot be read: repair counts again.
+    Quotas,
 }
 
 /// Where a problem with the indexes is said to be: they are no path.
@@ -161,6 +164,11 @@ pub struct Walker<'d, D: BlockDevice> {
     /// live tree is no fault, one it reaches twice itself is.
     snapshots: Vec<(String, Ptr)>,
     tree: Option<Bitmap>,
+    /// Quotas (version 18, J117): what each owner's files in the live
+    /// tree use, blocks and files, as `Inode::charge` says; and the
+    /// quotas' file's bytes, read as an index's are.
+    usage: BTreeMap<u32, (u64, u64)>,
+    quota_file: Option<Vec<u8>>,
     /// Whether metadata blocks have copies (version 16): each read
     /// through `read_meta`, its copy read too, and reached.
     copies: bool,
@@ -197,6 +205,8 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             attributes: Vec::new(),
             snapshots: Vec::new(),
             tree: None,
+            usage: BTreeMap::new(),
+            quota_file: None,
             copies: sb.copies(),
         }
     }
@@ -476,6 +486,20 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             }
             return;
         }
+        // The quotas' file (J117): read whole, to compare with the
+        // walk's count once the tree has been.
+        if directory.is_empty() && entry.is_named(QUOTAS_FILE) && self.sb.features() & FEATURE_QUOTAS != 0 && self.tree.is_none() {
+            if entry.kind == TYPE_FILE {
+                self.keeping = Some(Vec::new());
+                let before = self.problems.len();
+                self.file(entry, &path, at, visit);
+                let kept = self.keeping.take().unwrap_or_default();
+                if self.problems.len() == before {
+                    self.quota_file = Some(kept);
+                }
+            }
+            return;
+        }
         // A file of the inode table (J109): named by its number.
         if links && directory == TABLE_NAME {
             let number = u32::from_str_radix(&entry.name_lossy(), 16).ok().filter(|&n| n != 0);
@@ -636,6 +660,11 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             self.problem(depth, path, Some(entry.inode), format!("block {} is not an inode", entry.inode), Kind::Damaged, visit);
             return;
         }
+        if self.keeping.is_none() && self.tree.is_none() {
+            let (owner, blocks) = inode.charge();
+            let use_ = self.usage.entry(owner).or_default();
+            (use_.0, use_.1) = (use_.0 + blocks, use_.1 + 1);
+        }
         if self.keeping.is_some() {
             // (An index is no file of the user's.)
         } else if inode.kind == TYPE_SYMLINK {
@@ -759,8 +788,20 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             }
             data = level;
         }
+        // Compressed clusters (J117): each of its shape, and - reading the
+        // data - its stream whole.
+        let compression = self.sb.features() & FEATURE_COMPRESSION != 0;
+        if compression {
+            self.clusters(&data)?;
+        }
         let mut holes = 0;
         for &(number, check) in &data {
+            if number == 0 && check != 0 {
+                if compression && marker_of((number, check)).is_some() {
+                    continue;
+                }
+                return Err((None, format!("a hole with a check, {check:#x}")));
+            }
             if number == 0 {
                 holes += 1;
                 if let Some(kept) = &mut self.keeping {
@@ -785,6 +826,40 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             }
         }
         Ok(holes)
+    }
+}
+
+impl<D: BlockDevice> Walker<'_, D> {
+    /// The compressed clusters among a file's data pointers `data`: in
+    /// each cluster of CLUSTER_BLOCKS slots (the last perhaps fewer), a
+    /// marker only last, after the stream's m blocks, and as many markers
+    /// as the rest, each saying m; the stream decompressing, when data is
+    /// verified.
+    fn clusters(&mut self, data: &[Ptr]) -> core::result::Result<(), (Option<u32>, String)> {
+        for (c, slots) in data.chunks(CLUSTER_BLOCKS).enumerate() {
+            let at = c * CLUSTER_BLOCKS;
+            let Some(m) = slots.last().copied().and_then(marker_of) else {
+                if let Some(i) = slots.iter().position(|&p| marker_of(p).is_some()) {
+                    return Err((None, format!("data block {} is a compressed cluster's marker, in a cluster that is not one", at + i)));
+                }
+                continue;
+            };
+            if m >= slots.len() || slots[..m].iter().any(|p| p.0 == 0) || slots[m..].iter().any(|&p| marker_of(p) != Some(m)) {
+                return Err((None, format!("the compressed cluster at data block {at} is not of a compressed cluster's shape")));
+            }
+            if self.verify_data {
+                let mut raw = Vec::with_capacity(m * BLOCK_SIZE);
+                for &pointer in &slots[..m] {
+                    if pointer.0 < FIRST_DATA || pointer.0 >= self.sb.total_blocks {
+                        return Err((Some(pointer.0), format!("a data block, {}, is outside the volume", pointer.0)));
+                    }
+                    let block = self.read(pointer).map_err(|why| (Some(pointer.0), format!("a compressed block: {why}")))?;
+                    raw.extend_from_slice(&block);
+                }
+                cluster_stream(&raw, slots.len()).map_err(|why| (Some(slots[0].0), why))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -893,6 +968,8 @@ pub struct Report {
     /// Whether the other slot's tree reads whole, and its root - for a
     /// live tree that cannot be read from its root.
     pub fallback: Option<usize>,
+    /// Whether the volume keeps quotas (J117).
+    pub quotas: bool,
 }
 
 impl Report {
@@ -929,6 +1006,32 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
     let mut problems = core::mem::take(&mut walker.problems);
     let (files, directories, links, checked, newest) = (walker.files, walker.directories, walker.links, walker.checked, walker.newest);
     let mut reached = core::mem::replace(&mut walker.reached, Bitmap::new(0));
+    let quotas = sb.features() & FEATURE_QUOTAS != 0;
+    // The quotas (J117) against the walk's count - unless damage hid
+    // files from it: repair, removing them, counts again anyway.
+    let damaged = problems.iter().any(|p| matches!(p.kind, Kind::Damaged | Kind::Directory | Kind::Root));
+    if quotas && whole && !damaged {
+        let stored = walker.quota_file.take().map(|bytes| quotas_from_bytes(&bytes));
+        let what = match stored {
+            None => Some("the quotas' file is missing or cannot be read".to_string()),
+            Some(None) => Some("the quotas' file is not one".to_string()),
+            Some(Some(stored)) => {
+                let mut wrong = Vec::new();
+                let owners: BTreeSet<u32> = stored.keys().chain(walker.usage.keys()).copied().collect();
+                for owner in owners {
+                    let said = stored.get(&owner).map_or((0, 0), |q| (q.blocks, q.files));
+                    let counted = walker.usage.get(&owner).copied().unwrap_or((0, 0));
+                    if said != counted {
+                        wrong.push(format!("owner {owner} uses {} blocks and {} files, the file says {} and {}", counted.0, counted.1, said.0, said.1));
+                    }
+                }
+                (!wrong.is_empty()).then(|| wrong.join("; "))
+            }
+        };
+        if let Some(what) = what {
+            problems.push(Problem { path: QUOTAS_FILE.into(), block: None, what, kind: Kind::Quotas });
+        }
+    }
     reached.set(SUPER_A as usize, true);
     reached.set(SUPER_B as usize, true);
     let mut in_use = u64::from(reached.count());
@@ -1010,6 +1113,7 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
         newest,
         reached,
         fallback,
+        quotas,
     })
 }
 
@@ -1129,7 +1233,7 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
                     fixes.entry((depth_of(&directory), directory)).or_default().1.push((name, size));
                     done.push(format!("{}: the directory now says the inode's size, {size}", problem.path));
                 }
-                Kind::Leaked | Kind::Unmarked | Kind::Map | Kind::Root | Kind::Links { .. } | Kind::Indexes | Kind::Copy(_) | Kind::Mend(_) => {}
+                Kind::Leaked | Kind::Unmarked | Kind::Map | Kind::Root | Kind::Links { .. } | Kind::Indexes | Kind::Copy(_) | Kind::Mend(_) | Kind::Quotas => {}
             }
         }
         // A directory that goes with its parent needs no repair of its own.
@@ -1178,6 +1282,15 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
                     }
                 }
                 Err(error) => failed = Some(format!("the commit: {error}")),
+            }
+        }
+        // The quotas (J117), counted again once the tree is sound: for a
+        // count that was wrong, and after anything was removed.
+        let recount = report.problems.iter().any(|p| matches!(p.kind, Kind::Quotas | Kind::Damaged | Kind::Directory));
+        if failed.is_none() && recount && report.quotas {
+            match volume.recount_quotas() {
+                Ok(()) => done.push("counted again what each owner uses, for the quotas".to_string()),
+                Err(error) => failed = Some(format!("the quotas: {error}")),
             }
         }
         device = volume.into_device();
