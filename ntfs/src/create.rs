@@ -264,7 +264,9 @@ impl<D: Device> Ntfs<D> {
         let size = bitmap.size().min(records.div_ceil(8));
         let mut bytes = vec![0u8; size as usize];
         match &bitmap.form {
-            Form::Resident(value) => bytes.copy_from_slice(&value[..size as usize]),
+            // In $MFT's own record, which $MFTMirr mirrors: a cut between
+            // the two copies would leave a volume ntfs-3g will not mount.
+            Form::Resident(_) => return Err(Error::NotWritten("a volume whose $MFT bitmap is in $MFT's own (mirrored) record")),
             Form::NonResident { runs, .. } => {
                 self.read_runs(&runs.clone(), 0, &mut bytes)?;
             }
@@ -274,7 +276,7 @@ impl<D: Device> Ntfs<D> {
 
     /// Marks record `number` used or free in $MFT's bitmap.
     fn mark_record(&mut self, number: u64, used: bool) -> Result<(), Error> {
-        let mut mft = self.record(MFT)?;
+        let mft = self.record(MFT)?;
         let (at, _) = find_attribute(&mft.bytes, AT_BITMAP, &[]).ok_or(Error::Corrupt("$MFT has no bitmap"))?;
         let set = |byte: &mut u8| {
             if used {
@@ -284,9 +286,7 @@ impl<D: Device> Ntfs<D> {
             }
         };
         if mft.bytes[at + 8] == 0 {
-            let value = at + usize::from(u16_at(&mft.bytes, at + 0x14));
-            set(&mut mft.bytes[value + (number / 8) as usize]);
-            return self.write_record(&mut mft);
+            return Err(Error::NotWritten("a volume whose $MFT bitmap is in $MFT's own (mirrored) record"));
         }
         let runs = self.data_runs(&mft, AT_BITMAP, &[])?;
         let mut byte = [0u8];

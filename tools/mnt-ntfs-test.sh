@@ -31,7 +31,12 @@
 #   write /mnt/gone.txt to go            made, then
 #   rm /mnt/gone.txt                     removed
 #   ls /mnt                              made.txt, not gone.txt
-#   mkdir /mnt/newdir                    refused: not written here
+#   mkdir /mnt/newdir                    a directory made (ntfs-3)
+#   mv /mnt/made.txt /mnt/newdir/moved.txt   moved across directories
+#   mv /mnt/big.txt /mnt/renamed.txt     renamed in place
+#   mkdir /mnt/empty                     made, then
+#   rm /mnt/empty                        removed
+#   ls /mnt/newdir                       moved.txt
 #
 # Then here: ntfsfix -n finds the volume whole, and ntfs-3g reads it as
 # TheTaaJ left it - made.txt there, gone.txt not, the rest as it was.
@@ -64,7 +69,9 @@ KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/HELLO.TXT') ret ~ $(keys 'wc /mnt
 $(keys 'cat /mnt/many/n1999') ret ~ $(keys 'cat /mnt/deep/a/b/c/bottom') ret ~ $(keys 'cat /mnt/link') ret ~ \
 $(keys 'cat /mnt/hardlink') ret ~ $(keys 'wc /mnt/packed/text.txt') ret ~ $(keys "cat /mnt/$(printf 'p%.0s' $(seq 100))") ret ~ \
 $(keys 'write /mnt/made.txt written by taaj') ret ~ $(keys 'cat /mnt/made.txt') ret ~ $(keys 'write /mnt/gone.txt to go') ret ~ \
-$(keys 'rm /mnt/gone.txt') ret ~ $(keys 'ls /mnt') ret ~ $(keys 'mkdir /mnt/newdir') ret ~"
+$(keys 'rm /mnt/gone.txt') ret ~ $(keys 'ls /mnt') ret ~ $(keys 'mkdir /mnt/newdir') ret ~ \
+$(keys 'mv /mnt/made.txt /mnt/newdir/moved.txt') ret ~ $(keys 'mv /mnt/big.txt /mnt/renamed.txt') ret ~ $(keys 'mkdir /mnt/empty') ret ~ \
+$(keys 'rm /mnt/empty') ret ~ $(keys 'ls /mnt/newdir') ret ~"
 
 VOLUME=$LOG.volume.img
 M=$LOG.m
@@ -134,7 +141,8 @@ said '^written by taaj' "cat did not read made.txt back"
 said '/mnt/gone\.txt: 6 bytes' "write did not write gone.txt"
 grep -aEq 'rm: /mnt/gone' "$log" && fail "ntfs: rm did not remove gone.txt"
 grep -aEq ' gone\.txt.?$' "$log" && fail "ntfs: ls still lists gone.txt"
-said 'mkdir: /mnt/newdir: ' "mkdir was not refused"
+grep -aEq 'mkdir: /mnt/newdir: |mv: |rm: /mnt/empty' "$log" && fail "ntfs: mkdir, mv or rm of a directory failed"
+said ' moved\.txt.?$' "ls /mnt/newdir did not list the moved file"
 # Here: the volume taken out of the disk, whole by ntfsfix, and read by
 # ntfs-3g as TheTaaJ left it.
 cmp -s "$file" "$file.before" && fail "ntfs: nothing was written"
@@ -147,14 +155,14 @@ mkdir -p "$M"
 ntfs-3g -o ro "$VOLUME" "$M" || fail "ntfs: ntfs-3g cannot mount the volume TheTaaJ wrote"
 (
     set -e
-    [ "$(cat "$M/made.txt")" = "written by taaj" ]
-    [ ! -e "$M/gone.txt" ]
+    [ "$(cat "$M/newdir/moved.txt")" = "written by taaj" ]
+    [ ! -e "$M/made.txt" ] && [ ! -e "$M/gone.txt" ] && [ ! -e "$M/empty" ] && [ ! -e "$M/big.txt" ]
+    [ "$(wc -l < "$M/renamed.txt")" = 3000 ]
     [ "$(cat "$M/hello.txt")" = "hello from the host" ]
     [ "$(ls "$M/many" | wc -l)" = 2000 ]
-    [ ! -e "$M/newdir" ]
 ) || { fusermount -u "$M"; fail "ntfs: ntfs-3g does not read what TheTaaJ wrote"; }
 fusermount -u "$M"
 rmdir "$M"
 rm -f "$file" "$file.before" "$LOG.mkntfs" "$LOG.ntfsfix" "$VOLUME"
-echo "mnt-ntfs: read and written through a partition of type 0x07 - names in any case, an index of several levels, a link, a hard link, a compressed file; a file made, written, removed; ntfsfix and ntfs-3g agree"
+echo "mnt-ntfs: read and written through a partition of type 0x07 - names in any case, an index of several levels, a link, a hard link, a compressed file; a file made, written, moved, removed; a directory made and removed; ntfsfix and ntfs-3g agree"
 exit 0

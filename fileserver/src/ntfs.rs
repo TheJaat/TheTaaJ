@@ -73,6 +73,8 @@ fn status(error: Error) -> Status {
         Error::NotWritten(_) => Status::NotSupported,
         Error::Full => Status::Full,
         Error::Exists => Status::Exists,
+        Error::NotEmpty => Status::NotEmpty,
+        Error::IntoItself => Status::IntoItself,
     }
 }
 
@@ -330,12 +332,16 @@ impl<D: Device> Store for NtfsStore<D> {
         if !valid_path(path) {
             return Err(Status::BadName);
         }
-        Err(match self.stat_of(path) {
-            Ok(_) => Status::Exists,
-            Err(Status::NotFound) if self.writable() => Status::NotSupported,
-            Err(Status::NotFound) => Status::ReadOnly,
-            Err(status) => status,
-        })
+        match self.stat_of(path) {
+            Ok(_) => Err(Status::Exists),
+            Err(Status::NotFound) if self.writable() => {
+                let (parent, name) = self.parent_of(path)?;
+                let result = self.volume.make_directory(parent, name).map(drop).map_err(status);
+                self.done(result)
+            }
+            Err(Status::NotFound) => Err(Status::ReadOnly),
+            Err(status) => Err(status),
+        }
     }
 
     fn read(&mut self, name: &str, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
@@ -395,7 +401,8 @@ impl<D: Device> Store for NtfsStore<D> {
         }
         let record = self.record(name)?;
         let (parent, leaf) = self.parent_of(name)?;
-        let result = self.volume.remove(parent, leaf).map_err(status);
+        let directory = self.volume.stat(record).map_err(status)?.kind == NtfsKind::Directory;
+        let result = if directory { self.volume.remove_directory(parent, leaf) } else { self.volume.remove(parent, leaf) }.map_err(status);
         if result.is_ok() {
             self.stamps.remove(&record);
         }
@@ -406,11 +413,11 @@ impl<D: Device> Store for NtfsStore<D> {
         if !valid_path(from) || !valid_path(to) {
             return Err(Status::BadName);
         }
-        if self.writable() {
-            self.record(from)?;
-            return Err(Status::NotSupported);
+        if !self.writable() {
+            return Err(self.refuse_existing(from));
         }
-        Err(self.refuse_existing(from))
+        let result = self.rename_over(from, to);
+        self.done(result)
     }
 
     fn hold(&mut self) {
@@ -420,6 +427,34 @@ impl<D: Device> Store for NtfsStore<D> {
     fn commit_held(&mut self) -> Result<(), Status> {
         self.held = false;
         self.volume.flush().map_err(status)
+    }
+}
+
+impl<D: Device> NtfsStore<D> {
+    /// `from` given the name `to`, what is there first removed as POSIX
+    /// says: a file over a file, a directory over an empty directory.
+    fn rename_over(&mut self, from: &str, to: &str) -> Result<(), Status> {
+        let moving = self.record(from)?;
+        let moving_directory = self.volume.stat(moving).map_err(status)?.kind == NtfsKind::Directory;
+        let (from_parent, from_name) = self.parent_of(from)?;
+        let (to_parent, to_name) = self.parent_of(to)?;
+        match self.record(to) {
+            // The same file (its name in other letters): just renamed.
+            Ok(there) if there == moving => {}
+            Ok(there) => {
+                let there_directory = self.volume.stat(there).map_err(status)?.kind == NtfsKind::Directory;
+                match (moving_directory, there_directory) {
+                    (false, true) => return Err(Status::IsDirectory),
+                    (true, false) => return Err(Status::NotDirectory),
+                    (true, true) => self.volume.remove_directory(to_parent, to_name).map_err(status)?,
+                    (false, false) => self.volume.remove(to_parent, to_name).map_err(status)?,
+                }
+                self.stamps.remove(&there);
+            }
+            Err(Status::NotFound) => {}
+            Err(status) => return Err(status),
+        }
+        self.volume.rename(from_parent, from_name, to_parent, to_name).map_err(status)
     }
 }
 
@@ -506,9 +541,22 @@ mod tests {
         s.remove("docs/deeper/note").unwrap();
         assert_eq!(s.stat("docs/deeper/note"), Err(Status::NotFound));
         // Not written here: NotSupported, nothing changed.
-        assert_eq!(s.make_directory("newdir"), Err(Status::NotSupported));
-        assert_eq!(s.rename("big", "bigger"), Err(Status::NotSupported));
-        assert_eq!(s.remove("docs"), Err(Status::NotSupported));
+        // Directories made and removed; renames (ntfs-3).
+        s.make_directory("newdir").unwrap();
+        s.write("newdir/in it", 0, b"x").unwrap();
+        assert_eq!(s.remove("newdir"), Err(Status::NotEmpty));
+        s.rename("newdir/in it", "moved out").unwrap();
+        s.remove("newdir").unwrap();
+        assert_eq!(s.stat("newdir"), Err(Status::NotFound));
+        s.rename("big", "bigger").unwrap();
+        assert_eq!(s.stat("big"), Err(Status::NotFound));
+        s.rename("bigger", "BIG").unwrap();
+        s.write("victim", 0, b"replaced").unwrap();
+        s.rename("moved out", "victim").unwrap();
+        assert_eq!(contents(&mut s, "victim"), b"x");
+        assert_eq!(s.rename("docs", "victim"), Err(Status::NotDirectory));
+        assert_eq!(s.rename("victim", "docs"), Err(Status::IsDirectory));
+        assert_eq!(s.rename("docs", "docs/deeper/inside"), Err(Status::IntoItself));
         assert_eq!(s.remove("also hello"), Err(Status::NotSupported));
         assert_eq!(s.make_directory("docs"), Err(Status::Exists));
         // Modes, owners and times: taken, kept nowhere.
