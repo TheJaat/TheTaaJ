@@ -88,6 +88,18 @@ static int newer(const struct stat *a, const struct stat *b)
         || (a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec > b->st_mtim.tv_nsec);
 }
 
+/* Checks a machine cannot run - no complex numbers in this compiler,
+ * no programs to start, no zone files on this disk - each said once, with
+ * how many, so that every run's count adds up to the same whole
+ * (clib-count-1): those run, and those skipped. */
+static int skipped;
+
+static void skip(int count, const char *what, const char *why)
+{
+    skipped += count;
+    printf("clib: %d check%s skipped: %s not checked: %s\n", count, count == 1 ? "" : "s", what, why);
+}
+
 static void check(int ok, const char *what)
 {
     checks++;
@@ -1048,7 +1060,7 @@ static void complex_numbers(void)
     check(close_to(cabsl(zl), 5.0L, 1e-18L), "cabsl");
 
 #else
-    printf("clib: complex numbers not checked: this compiler has none\n");
+    skip(11, "complex numbers", "this compiler has none");
 #endif
 
     /* Long double's own functions: on AArch64 these did not link before
@@ -1082,6 +1094,8 @@ static void complex_numbers(void)
     check(close_to(log2l(expl(one)) * logl(two), one, to113), "log2l and logl to 113 bits");
     check(close_to(tgammal(three + one), 6.0L, 6 * to113) && close_to(expl(lgammal(three + one)), 6.0L, 6 * to113), "tgammal, lgammal to 113 bits");
     check(close_to(erfl(one / 1024) + erfcl(one / 1024), one, to113), "erfl + erfcl to 113 bits");
+#else
+    skip(6, "long double to 113 bits", "long double here is not 113 bits");
 #endif
 }
 
@@ -1164,7 +1178,7 @@ static void words(void)
         check(wordexp("$(echo hi there)", &we, 0) == 0 && fields_are(&we, 0, said, 2), "wordexp: command substitution, by sh");
         wordfree(&we);
     } else {
-        printf("clib: wordexp's command substitution not checked: this program may not start programs\n");
+        skip(1, "wordexp's command substitution", "this program may not start programs");
     }
 }
 
@@ -1411,7 +1425,7 @@ static void zones(void)
         setenv("TZ", "No/Such_Zone", 1);
         check(localtime_r(&zero, &t) && t.tm_hour == 0, "a zone there is no file for: UTC");
     } else {
-        printf("clib: zone files not checked: no /share/zoneinfo on this disk\n");
+        skip(3, "zone files", "no /share/zoneinfo on this disk");
     }
     unsetenv("TZ");
     tzset();
@@ -1967,5 +1981,7 @@ int main(int argc, char **argv)
         printf("library: %d checks, all passed\n", checks);
     else
         printf("library: %d of %d checks failed\n", failures, checks);
+    if (skipped > 0)
+        printf("library: and %d skipped, said above: %d in all\n", skipped, checks + skipped);
     return failures != 0;
 }
