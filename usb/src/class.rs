@@ -94,7 +94,9 @@ const BULK: u8 = 6;
 const CLEAR_STALL: u8 = 7;
 const RESET: u8 = 8;
 const DONE: u8 = 9;
-const DUMP: u8 = 10;
+// 18: Track E's line 13 numbers its messages 10 to 16, and ISO
+// (usb-iso-1) is 17 - docs/merge-plans/devices.md, J; drivers.md, U.
+const DUMP: u8 = 18;
 
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
