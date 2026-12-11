@@ -37,6 +37,12 @@ impl Machine {
         }
     }
 
+    /// The kernel's answer as it came: every `key=value` line - for a
+    /// program that shows or passes on all of it (`/proc`'s files, K227).
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// Every value of `key`, in order.
     pub fn all<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         abi::machine::values(&self.text, key)
@@ -158,7 +164,8 @@ fn plural(n: u64) -> &'static str {
 pub const RELEASE: &str = "0.6";
 
 /// What a program was built from: baked in by the Makefile's
-/// TAAJ_COMMIT, TAAJ_KERNEL_COMMIT and TAAJ_BUILD_DATE. A macro's
+/// TAAJ_COMMIT, TAAJ_KERNEL_COMMIT and TAAJ_BUILD_DATE (the commit's
+/// day, so that the same source builds the same image). A macro's
 /// constant, expanded in the program that uses it: `option_env!` here,
 /// in the library, would rebuild every program at every commit.
 pub struct Build {
