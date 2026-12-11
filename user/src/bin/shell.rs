@@ -143,6 +143,11 @@ const TYPED_AHEAD_MAX: usize = 256;
 /// How long a READ waits for room on the screen before it is kept to
 /// send again, in ticks (`Shell::ask_to_read`).
 const READ_PATIENCE: u64 = 20;
+/// How long the programs a shell started have to end on its SIGTERM,
+/// at its session's end (stop-2): less than init gives the shell itself
+/// (`STOP_GRACE` in init.rs, 3 s), so that the shell can still kill the
+/// rest and end before init kills it.
+const CHILD_GRACE: u64 = 2 * abi::TICKS_PER_SECOND;
 /// The most keys `stty raw N` reads.
 const RAW_KEYS_MAX: usize = 16;
 
@@ -163,7 +168,7 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
 /// stand first. (echo, cd, pwd, exit and source are the language's
 /// builtins, sh.rs's, since J82.)
 const OWN_COMMANDS: &[&str] =
-    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "fg", "bg", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal"];
+    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "fg", "bg", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "history"];
 /// The largest script `source` and `.` read - and the most a `read`
 /// takes in from a file at once.
 const SCRIPT_MAX: u64 = 64 * 1024;
@@ -257,6 +262,7 @@ const HELP: &[(&str, &str)] = &[
     ("; && ||", "A; B, A && B, A || B   one, then the other; B if A worked; B if it did not\n"),
     ("if while for case function", "if, while, for, case, NAME() { ...; }   the shell's language (sh)\n"),
     ("variables $ $? $( *", "NAME=value, $NAME, $?, $(COMMAND), *.c   variables; the last status;\n  a command's output; the files that match\n"),
+    ("history", "history   the lines typed, numbered, oldest first\nhistory N   the last N\nhistory TEXT   those holding TEXT (history -- TEXT: even a number or -c)\nhistory -c   forget them, here and in the history file, at once\n"),
     ("& jobs fg bg kill wait", "COMMAND &   run in the background\njobs   list the jobs in the background (+ the current, - the previous)\nfg [JOB]   continue JOB (the current one) in the foreground\nbg [JOB]   continue the stopped JOB in the background\nkill JOB   end JOB, stopped or not\nwait   wait for them all - not the stopped ones (Ctrl+C: stop waiting)\n  JOB: N, %N, %%, %-, %NAME (its line starts so), %?TEXT (has TEXT)\nCtrl+Z stops the foreground job and gives the prompt back: fg or bg\n  continue it, kill ends it\n"),
     ("cd pwd", "cd [DIR], pwd   go to DIR (to the root); say where this is\n"),
     ("time", "time COMMAND   run COMMAND, and say how long it took\n"),
@@ -291,6 +297,16 @@ struct Shell {
     /// goes to whoever reads next: the program, if it asks after all, or
     /// else the shell, as its next commands.
     typed_ahead: RefCell<VecDeque<Vec<u8>>>,
+    /// The directory last told to the terminal (term-18,
+    /// display::DIRECTORY): told again only when it changes.
+    told_directory: RefCell<Option<String>>,
+    /// Whether a line has been run (term-20): until then the terminal
+    /// may tell the first pane's shell where its kept layout had it
+    /// (`abi::stream::START_IN`).
+    ran_a_line: Cell<bool>,
+    /// The terminal moved this shell before its first line (START_IN):
+    /// the prompt, drawn with the old directory, is drawn again.
+    moved_at_start: Cell<bool>,
     screen: Option<Handle>,
     init: Option<Handle>,
     /// Switching off and resetting (K28): this shell's alone, never given
@@ -298,6 +314,12 @@ struct Shell {
     power: Option<Handle>,
     system: Option<Handle>,
     files: Option<Files>,
+    /// `/bin` watched while colours are on (shell-13): when a program is
+    /// added or taken away, the commands known are listed again - at the
+    /// next key, not at each one (one wait that returns at once).
+    /// COMMAND_DIRECTORIES' watches, while the colours are on (shell-13,
+    /// 15): each with its directory, "" the root.
+    command_watches: RefCell<Vec<(&'static str, taaj::files::Watch)>>,
     /// The file service again, by its read-only channel: what the shell
     /// itself uses - it only ever reads the programs it runs.
     look: Option<Files>,
@@ -339,6 +361,15 @@ struct Shell {
     /// Ctrl+C was pressed while the line read a typed line (`read x`):
     /// the language is told so at its next question (`interrupted`).
     interrupt: Cell<bool>,
+    /// What `trap` asked for SIGINT (sh-1's `System::trap_signal`): the
+    /// keyboard's Ctrl+C is the only signal this shell is sent, so the
+    /// only one it can catch or ignore.
+    int_trap: Cell<IntTrap>,
+    /// Ctrl+C came while SIGINT was caught: `caught` says so once.
+    int_caught: Cell<bool>,
+    /// Each command's status in the pipeline being run, for `set -o
+    /// pipefail` (J123): collected by `run_pipeline` while Some.
+    statuses: RefCell<Option<Vec<i32>>>,
     /// This shell is an extra terminal's (K?-more-terminals), started by
     /// another shell: `exit` ends it. The first terminal's shell is
     /// init's, which would only start it again.
@@ -360,6 +391,10 @@ struct Shell {
     editor: RefCell<lineedit::Editor>,
     /// The terminal's width, as it last said (0: not known yet).
     columns: Cell<usize>,
+    /// The lines typed so far of a command not finished on them (K266):
+    /// an `if` with no `fi`, a quote not closed, a `|` or `\` at the end.
+    /// The next line goes after them, at PS2's prompt.
+    continued: RefCell<String>,
 }
 
 /// A whole file as text, if it is there, a file, at most `most` bytes,
@@ -820,24 +855,164 @@ impl Shell {
         }
     }
 
-    /// The prompt says where the shell is: "taaj:/docs> ". On the
-    /// screen only - the log has the line that follows it.
-    fn prompt(&self) -> String {
+    /// The prompt (K266): PS1's - or PS2's, for the next line of a
+    /// command not finished - with its escapes (`lineedit::expand_prompt`)
+    /// and its `$` expansions (shell-8, `lineedit::prompt_word`).
+    /// Unset, PS1 is "taaj:\w> " - "taaj:/docs> ", the prompt there has
+    /// always been - and PS2 "> ". On the screen only - the log has the
+    /// line that follows it.
+    fn prompt(&self, language: &mut sh::Shell<Keyboard>, more: bool) -> String {
         // Before the prompt is the moment to say which background jobs
         // have ended: never in the middle of another command's output.
         self.report_jobs();
-        let text = alloc::format!("taaj:{}> ", path::display(&self.directory.borrow()));
+        self.let_go_of_ended_terminals();
+        let variable = |language: &mut sh::Shell<Keyboard>, word: &str| language.fields_of(word).ok().and_then(|fields| fields.into_iter().next()).unwrap_or_default();
+        let template = variable(language, if more { "\"${PS2-> }\"" } else { "\"${PS1-taaj:\\w> }\"" });
+        // Read before anything else runs: the status of the line before.
+        let status = language.status();
+        let directory = alloc::format!("{}", path::display(&self.directory.borrow()));
+        // No one logs in here: $USER if a .shrc set it. The machine's
+        // name is TheTaaJ's own.
+        let user = variable(language, "\"${USER-user}\"");
+        let host = variable(language, "\"${HOSTNAME-taaj}\"");
+        let facts = lineedit::PromptFacts { directory: &directory, user: &user, host: &host, time: taaj::realtime_ns() / 1_000_000_000, status };
+        // $VARIABLES, ${...}, $(...) in it (shell-8, K266): the escapes
+        // first, their text quoted, then one expansion by the language -
+        // as bash's promptvars. A template the language cannot read (an
+        // unclosed quote or substitution) is shown with its escapes only.
+        let text = if template.contains(['$', '`']) {
+            let word = lineedit::prompt_word(&template, &facts);
+            let text = match language.fields_of(&word) {
+                Ok(fields) => fields.into_iter().next().unwrap_or_default(),
+                Err(_) => lineedit::expand_prompt(&template, &facts),
+            };
+            // In the log too (the prompt is on the screen only): the boot
+            // tests read it there. Only a prompt with expansions, never
+            // the default.
+            println!("[shell] the prompt, expanded: {text:?}");
+            text
+        } else {
+            lineedit::expand_prompt(&template, &facts)
+        };
         self.screen_only(text.as_bytes());
         text
     }
 
     /// The prompt, and the line editor ready for a new line (J83): the
     /// terminal asked for every key, unshown - the editor shows them.
-    fn begin_line(&self) {
-        let prompt = self.prompt();
-        self.set_mode(abi::display::MODE_SIGNALS);
+    /// `more`: the next line of a command not finished (PS2).
+    fn begin_line(&self, language: &mut sh::Shell<Keyboard>, more: bool) {
+        // A move told before this prompt is in it (term-20).
+        self.moved_at_start.set(false);
+        let prompt = self.prompt(language, more);
+        // Every key, unshown - and a paste between ESC [ 200 ~ and
+        // ESC [ 201 ~ (term-16), so the editor puts its line ends in the
+        // line instead of running each: asked by the mode, not by DECSET
+        // 2004 on the screen, which a serial console would show as text.
+        // run_typed puts MODE_DEFAULT back before anything runs.
+        self.set_mode(abi::display::MODE_SIGNALS | abi::display::MODE_PASTE);
+        self.tell_directory();
         let columns = self.columns();
-        self.editor.borrow_mut().begin(&prompt, columns);
+        // The colours (K268), if a .shrc asked for them: HIGHLIGHT for
+        // the command typed, SUGGEST for the history's suggestion - each
+        // on when set and not "0". Off unless asked: they are escape
+        // sequences, which a serial console shows as text, and the
+        // boot tests read the screen.
+        let on = |language: &mut sh::Shell<Keyboard>, word: &str| language.fields_of(word).ok().and_then(|fields| fields.into_iter().next()).is_some_and(|value| !value.is_empty() && value != "0");
+        let (highlight, suggest) = (on(language, "\"${HIGHLIGHT-}\""), on(language, "\"${SUGGEST-}\""));
+        // The commands known, for the colour of the one typed: the
+        // shell's, the language's and the programs on the disk -
+        // Tab's list (`completions`).
+        let commands = if highlight { self.completions("", true) } else { Vec::new() };
+        // The directories the commands come from - the root and /bin -
+        // watched while the colours are on (shell-13, 15), from the first
+        // prompt that has them; dropped (the watches ended) when they are
+        // turned off.
+        self.watch_commands(highlight);
+        let mut editor = self.editor.borrow_mut();
+        editor.set_colours(highlight, suggest, commands);
+        // Syntax errors marked as typed (shell-12), with the colours: the
+        // line read after what PS2 continues, so that `fi` on its own
+        // line after `if true` is right. sh::parse only reads text - no
+        // expansion, no command run, no file or variable touched.
+        let before = self.continued.borrow().clone();
+        // With where it goes wrong, why: sh-1's own message, as Enter
+        // would say it (shell-14), greyed after the line.
+        editor.set_checker(highlight.then(|| -> lineedit::Checker {
+            alloc::boxed::Box::new(move |text: &str| {
+                let whole = if before.is_empty() { String::from(text) } else { alloc::format!("{before}\n{text}") };
+                let at = lineedit::syntax::first_error(&whole, syntax_verdict)?.checked_sub(if before.is_empty() { 0 } else { before.len() + 1 })?;
+                let why = match sh::parse(&whole) {
+                    Err(refused) => refused.describe(),
+                    Ok(_) => return None,
+                };
+                Some((at, why))
+            })
+        }));
+        editor.begin(&prompt, columns);
+    }
+
+    /// COMMAND_DIRECTORIES watched (`on`), or their watches dropped: the
+    /// one place both are made (shell-13's /bin, shell-15's root). One
+    /// that cannot be watched (no file service, a read-only one that
+    /// refuses) is left out: its programs keep the colour they were
+    /// listed with until the next prompt.
+    fn watch_commands(&self, on: bool) {
+        let mut watches = self.command_watches.borrow_mut();
+        if !on {
+            watches.clear();
+            return;
+        }
+        if !watches.is_empty() {
+            return;
+        }
+        let Some(files) = self.files.as_ref() else { return };
+        for directory in lineedit::complete::COMMAND_DIRECTORIES {
+            if let Ok(watch) = files.watch(directory) {
+                watches.push((directory, watch));
+            }
+        }
+    }
+
+    /// A directory the commands come from changed since they were listed
+    /// (shell-13, 15): what the watches heard drained, and if a name came
+    /// or went (`complete::changes_commands` - not the history written in
+    /// the root at each line), the commands listed again and the line's
+    /// colours brought up to date. Called when a watch's channel wakes
+    /// the prompt's wait (`attend`): nothing is asked at a key, and
+    /// nothing listed but when a name changed.
+    fn commands_changed(&self) {
+        use lineedit::complete::{changes_commands, Heard};
+        use taaj::files::Event;
+        let mut heard = 0;
+        let mut changed: Vec<&str> = Vec::new();
+        for (directory, watch) in self.command_watches.borrow().iter() {
+            // Drained: many programs put in at once are one listing.
+            let mut n = 0;
+            while n < 64 {
+                let Some(event) = watch.next(0) else { break };
+                n += 1;
+                let what = match &event {
+                    Event::Made(name) | Event::Removed(name) => Heard::Names(name, None),
+                    Event::Renamed(from, to) => Heard::Names(from, Some(to)),
+                    Event::Changed(_) => Heard::Changed,
+                    Event::Overflowed => Heard::Overflowed,
+                };
+                if changes_commands(what) && !changed.contains(directory) {
+                    changed.push(directory);
+                }
+            }
+            heard += n;
+        }
+        if changed.is_empty() {
+            return;
+        }
+        let commands = self.completions("", true);
+        let names: Vec<String> = changed.iter().map(|d| if d.is_empty() { String::from("the root") } else { alloc::format!("/{d}") }).collect();
+        println!("[shell] {} changed ({heard} events): {} commands known", names.join(" and "), commands.len());
+        let mut out = Vec::new();
+        self.editor.borrow_mut().set_commands(commands, &mut out);
+        self.screen_only(&out);
     }
 
     /// The terminal's width: asked at each prompt - a window may have
@@ -897,7 +1072,7 @@ impl Shell {
                     words.push(String::from(name));
                 }
             }
-            for directory in ["", "bin"] {
+            for directory in lineedit::complete::COMMAND_DIRECTORIES {
                 let _ = files.list(directory, |name, kind, _| {
                     if kind != Kind::Directory && name.starts_with(word) && !hidden(name, word) && words.len() < COMPLETIONS_MAX {
                         words.push(String::from(name));
@@ -1020,6 +1195,7 @@ impl Shell {
                 }
                 None => self.run_words(&commands[0].words),
             }
+            self.record_status(self.outcome());
             let mut redirection = self.redirection.borrow_mut();
             redirection.output = output;
             redirection.background = background;
@@ -1108,12 +1284,30 @@ impl Shell {
             Ok(Waited::Ended(codes)) => Ok(codes),
             Err(error) => Err(error),
         };
+        let mut last = 0;
         for (n, &process) in started.iter().enumerate() {
             if !failed {
                 let code = codes.as_ref().map(|codes| codes[n]).map_err(|&error| error);
                 self.report(name(&programs[n]), code, false);
+                last = status_of(code);
+                self.record_status(last);
             }
             let _ = taaj::close(process);
+        }
+        // A pipeline's status is its last command's, as POSIX says:
+        // `false | true` is 0. `report` above set it from any that
+        // failed, so `false | true` was 1 - what `set -o pipefail` asks
+        // for, which is now `pipeline_statuses`' to say.
+        if !failed {
+            self.status.set(last);
+            self.failed.set(last != 0);
+        }
+    }
+
+    /// One command's status, kept for `pipeline_statuses` if it asked.
+    fn record_status(&self, status: i32) {
+        if let Some(statuses) = self.statuses.borrow_mut().as_mut() {
+            statuses.push(status);
         }
     }
 
@@ -1146,12 +1340,22 @@ impl Shell {
             "jobs" => self.list_jobs(),
             "fg" => self.to_foreground(arguments),
             "bg" => self.to_background(arguments),
+            "history" => self.history(arguments),
             // Until every background job is over, or Ctrl+C. The next
             // prompt says how each ended.
             "wait" => {
                 let _ = self.attend(Until::Jobs, &mut [0u8; PIECE_MAX]);
             }
             "kill" => match arguments {
+                // A signal (shell-7): `kill -TERM %1`, `kill -s HUP $$`,
+                // `kill -15 2` - to a job's programs, or to this shell.
+                [flag, target] | [_, flag, target] if flag.starts_with('-') && (arguments.len() == 2 || arguments[0] == "-s") => {
+                    let name = if arguments.len() == 3 { flag.as_str() } else { &flag[1..] };
+                    match signals::named(name) {
+                        Some(signal) => self.signal_job(target, signal),
+                        None => say!(self, "kill: {name}: no such signal\n"),
+                    }
+                }
                 // A job spec (K45): N, %N, %%, %-, %NAME, %?TEXT.
                 [job] => match self.job_named(job) {
                     Ok(number) => self.kill_job(number),
@@ -1256,6 +1460,17 @@ impl Shell {
                     (_, None) => self.write(b"no display\n"),
                     _ => self.write(b"usage: display contrast on|off\n"),
                 },
+                // The light or the dark theme (K231, term-4): the
+                // display's frames and desktop, and every window's
+                // program told (`Event::Light`) - the terminal too.
+                _ if rest.starts_with("theme") => match (rest["theme".len()..].trim(), self.screen) {
+                    (look @ ("light" | "dark"), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::THEME, u8::from(look == "light")], &[]);
+                        say!(self, "display: the {look} theme\n");
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display theme light|dark\n"),
+                },
                 // The screen reader (K127): Ctrl+Alt+S does the same.
                 _ if rest.starts_with("reader") => match (rest["reader".len()..].trim(), self.screen) {
                     (on @ ("on" | "off"), Some(screen)) => {
@@ -1321,7 +1536,7 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display keys COUNT, display layout NAME, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display keys COUNT, display layout NAME, display theme light|dark, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),
@@ -1381,6 +1596,70 @@ impl Shell {
         };
         self.terminals.borrow_mut().extend([terminal, shell]);
         self.write(b"terminal: opened, with a shell of its own\n");
+    }
+
+    /// The extra terminals and pane shells that have ended: their handles
+    /// closed, so they leave the process table. A pane's shell ends when
+    /// its pane is closed (Ctrl+Shift+W) or its terminal crashed; holding
+    /// its handle kept it in `ps` as "ended" for good, and boot64-test's
+    /// last `ps` then had more processes than its first (term-4).
+    fn let_go_of_ended_terminals(&self) {
+        self.terminals.borrow_mut().retain(|&process| {
+            if let Ok(Some(_)) = taaj::poll(&[process]) {
+                let _ = taaj::close(process);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// A shell for a new tab or pane of this shell's terminal (K271,
+    /// Ctrl+Shift+T, Ctrl+Shift+D): started as `terminal` starts one, with
+    /// a screen and keys of its own, and their other ends sent to the
+    /// terminal on this shell's screen (`abi::display::PANE`), which
+    /// draws and types for it. The terminal closing them ends it.
+    /// A new pane's shell (K271), started where this one is - or, for a
+    /// kept layout (term-18), in the directory the terminal asked: if it
+    /// is still a directory; else here, said (without the path, which
+    /// may be private: the log is everyone's).
+    fn open_pane(&self, directory: Option<&str>, asked: bool) {
+        let Some(screen) = self.screen else { return };
+        let wanted = directory.map(|directory| path::resolve("", directory)).filter(|wanted| {
+            let files = self.look.as_ref().or(self.files.as_ref());
+            matches!(files.map(|files| files.stat(wanted)), Some(Ok((Kind::Directory, _))))
+        });
+        if asked && wanted.is_none() {
+            println!("[shell] the directory asked for a new pane is not one now: it starts here");
+        }
+        let (Ok((keys_out, keys_in)), Ok((screen_out, screen_in))) = (taaj::channel_create(), taaj::channel_create()) else {
+            println!("[shell] no channels for a new pane");
+            return;
+        };
+        // `start` gives the program this shell's directory: the one
+        // asked, for this one start, and this shell's back after.
+        let here = wanted.map(|wanted| self.directory.replace(wanted));
+        let started = self.start("shell", &[], None, Grant::Shell, Output::Channel(screen_out), Stdin { channel: Some(keys_in), keyboard: false });
+        if let Some(here) = here {
+            *self.directory.borrow_mut() = here;
+        }
+        let Some(shell) = started else {
+            close_all([keys_out, screen_in]);
+            return;
+        };
+        match taaj::send(screen, &[abi::display::PANE], &[screen_in, keys_out]) {
+            Ok(()) => {
+                self.terminals.borrow_mut().push(shell);
+                println!("[shell] a new pane's shell started");
+            }
+            Err(error) => {
+                // The terminal never got its ends: the shell's keys and
+                // screen are closed here, and it ends.
+                close_all([keys_out, screen_in]);
+                self.terminals.borrow_mut().push(shell);
+                println!("[shell] the terminal took no new pane: {error:?}");
+            }
+        }
     }
 
     fn system_info(&self) -> Option<abi::SystemInfo> {
@@ -1454,6 +1733,27 @@ impl Shell {
 
     /// Asks the terminal to treat the keys so (abi::display::MODE);
     /// false if there is no terminal to ask.
+    /// The shell's directory told to its terminal (term-18), when it
+    /// changed since the last prompt: the terminal keeps each pane's, for
+    /// a kept layout to start its shell there again. One that
+    /// `directory_of` refuses (too long, a control character) is told as
+    /// none, so the terminal does not keep an old one. A serial console
+    /// drops the message.
+    fn tell_directory(&self) {
+        let Some(screen) = self.screen else { return };
+        let now = alloc::format!("{}", path::display(&self.directory.borrow()));
+        if self.told_directory.borrow().as_deref() == Some(now.as_str()) {
+            return;
+        }
+        let path = if abi::stream::directory_of(now.as_bytes()).is_some() { now.as_bytes() } else { &[] };
+        let mut message = Vec::with_capacity(1 + path.len());
+        message.push(abi::display::DIRECTORY);
+        message.extend_from_slice(path);
+        if taaj::send(screen, &message, &[]).is_ok() {
+            *self.told_directory.borrow_mut() = Some(now);
+        }
+    }
+
     fn set_mode(&self, mode: u8) -> bool {
         self.screen.is_some_and(|screen| taaj::send(screen, &[abi::display::MODE, mode], &[]).is_ok())
     }
@@ -1568,10 +1868,27 @@ impl Shell {
         if taaj::send(power, ask, &[]).is_err() {
             return self.write(b"cannot reach init\n");
         }
+        // init answers only if it cannot. Meanwhile it stops the services,
+        // this shell among them: with SIGTERM first (stop-1). A signal
+        // with a trap ends the wait, so that its trap runs (between
+        // commands, after this one) while init gives it time.
         let mut reply = [0u8; 128];
-        if let Ok((n, _)) = taaj::receive(power, &mut reply, &mut []) {
-            self.write(&reply[..n]);
-            self.write(b"\n");
+        loop {
+            match taaj::object_wait_until(&[power], taaj::ticks() + 10) {
+                Ok(Some(_)) => {
+                    if let Ok((n, _)) = taaj::receive(power, &mut reply, &mut []) {
+                        self.write(&reply[..n]);
+                        self.write(b"\n");
+                    }
+                    return;
+                }
+                Ok(None) if signals::CAUGHT.load(core::sync::atomic::Ordering::Acquire) != 0 => {
+                    println!("[shell] a signal while switching off: its trap runs, or the session ends");
+                    return;
+                }
+                Ok(None) => {}
+                Err(_) => return,
+            }
         }
     }
 
@@ -2026,6 +2343,17 @@ impl Shell {
     ) -> Option<Handle> {
         let Stdin { channel: stdin, keyboard } = stdin;
         let on_screen = matches!(stdout, Output::Screen);
+        // Standard error is this shell's screen - except for a program
+        // that gets a screen of its own: a pane's or another terminal's
+        // shell writes its complaints to its own screen, and a terminal
+        // has none to write (it logs). Given ours, it held our screen's
+        // channel open after we ended, so `exit` in a pane whose shell
+        // had opened other panes never closed it (term-5, term-4's bug 4).
+        let stderr = match (&grant, &stdout) {
+            (Grant::Shell, Output::Channel(own)) => Self::delegate(Some(*own)),
+            (Grant::Terminal, _) => None,
+            _ => Self::delegate(self.screen),
+        };
         let stdout = match stdout {
             Output::Screen => Self::delegate(self.screen),
             Output::Channel(handle) => Some(handle),
@@ -2099,7 +2427,7 @@ impl Shell {
             // Standard error is the screen, wherever the output goes:
             // a complaint is for whoever is watching, not for the file
             // or the next program.
-            (abi::startup::STDERR, Self::delegate(self.screen)),
+            (abi::startup::STDERR, stderr),
         ];
         for (flag, handle) in offered {
             if let Some(handle) = handle {
@@ -2147,7 +2475,13 @@ impl Shell {
         let mut reply = [0u8; 64];
         let mut handle = [0u64; 1];
         match taaj::receive(init, &mut reply, &mut handle) {
-            Ok((2, 1)) if &reply[..2] == b"ok" => Some(handle[0]),
+            Ok((2, 1)) if &reply[..2] == b"ok" => {
+                // SIGCHLD when it ends (shell-7, `trap CMD CHLD`), as libc
+                // asks for its children. Not caught, the kernel drops it
+                // (it is ignored by default): one call a program.
+                let _ = taaj::process_notify(handle[0], abi::signal::SIGCHLD);
+                Some(handle[0])
+            }
             Ok((n, _)) => {
                 self.tell(&reply[..n]);
                 self.tell(b"\n");
@@ -2297,9 +2631,43 @@ impl Shell {
             /// This job's input channel, when its input is the
             /// keyboard: where the program says it wants a line.
             Asking(usize),
+            /// The root or /bin changed (shell-13, 15): the commands known
+            /// listed again.
+            Bin,
         }
         let mut keys = Some(self.keys);
+        // When the foreground job was told of an untrapped SIGTERM
+        // (stop-2): once; CHILD_GRACE later, what is left of it is killed.
+        let mut foreground_termed: Option<u64> = None;
+        let mut foreground_killed = false;
         loop {
+            // At the prompt, a signal ends the wait (stop-2): an untrapped
+            // SIGTERM ends the shell, a trapped signal's trap runs - the
+            // shell's main loop does both. Waiting for a job, an untrapped
+            // SIGTERM goes on to the foreground job, and `wait` ends.
+            if until == Until::Key && (signals::ending() || signals::trap_pending()) {
+                return Err(Error::Interrupted);
+            }
+            if signals::ending() {
+                if until == Until::Jobs {
+                    return Ok(Attended::Ended(Vec::new()));
+                }
+                match foreground_termed {
+                    None => {
+                        foreground_termed = Some(taaj::ticks());
+                        let told = self.signal_jobs(&self.jobs.borrow(), true, abi::signal::SIGTERM);
+                        println!("[shell] SIGTERM: to the foreground job too ({told} programs)");
+                    }
+                    Some(at) if !foreground_killed && taaj::ticks() >= at + CHILD_GRACE => {
+                        foreground_killed = true;
+                        let killed = self.signal_jobs(&self.jobs.borrow(), true, abi::signal::SIGKILL);
+                        if killed > 0 {
+                            println!("[shell] SIGTERM: the foreground job still ran after {} s - killed ({killed} programs)", CHILD_GRACE / abi::TICKS_PER_SECOND);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
             // The list is borrowed for one turn of the loop. Nothing
             // called below looks at it: they are given the job.
             let mut jobs = self.jobs.borrow_mut();
@@ -2361,6 +2729,15 @@ impl Shell {
             if let Some(keys) = keys {
                 watch(keys, abi::wait::READY, Source::Keys);
             }
+            // At the prompt, with the colours on: the root's and /bin's
+            // watches, so that a program put in while a line is typed
+            // turns its name green at once (shell-13, 15) - nothing is
+            // asked at each key.
+            if until == Until::Key {
+                for (_, directory) in self.command_watches.borrow().iter() {
+                    watch(directory.channel(), Source::Bin);
+                }
+            }
             for (at, job) in jobs.iter().enumerate() {
                 for (n, &process) in job.processes.iter().enumerate() {
                     if job.codes[n].is_none() {
@@ -2383,10 +2760,22 @@ impl Shell {
             // With input still to send, the wait is short: there is no
             // way to wait for room in a channel, so the shell looks
             // again a tick later. So with a READ still to send.
-            let deadline = (feeding || self.read_unsent.get()).then(|| taaj::ticks() + 1);
-            let ready = taaj::object_wait_for(&handles, deadline)?;
+            // A signal's handler ends the wait (stop-2), so that the top
+            // of the loop sees it: with a plain wait, the kernel would
+            // wait on through it, and SIGTERM at the prompt would wait
+            // for a key.
+            // Ending (stop-2): woken at the foreground job's grace's end.
+            let deadline = match ((feeding || self.read_unsent.get()).then(|| taaj::ticks() + 1), foreground_termed.filter(|_| !foreground_killed).map(|at| at + CHILD_GRACE)) {
+                (Some(soon), Some(grace)) => Some(soon.min(grace)),
+                (soon, grace) => soon.or(grace),
+            };
+            let ready = match taaj::object_wait_or_signal(&handles, deadline) {
+                Err(Error::Interrupted) => None,
+                other => other?,
+            };
             match ready.map(|index| sources[index]) {
                 None => {} // time to try the input again
+                Some(Source::Bin) => self.commands_changed(),
                 // Its end, a stop or a continue - each told once, the
                 // end first (k45-shell-1). An end is collected here as
                 // before (PROCESS_WAIT_EVENTS reports it as
@@ -2448,10 +2837,18 @@ impl Shell {
                     // The panel's menu (K119), through the terminal: the
                     // program's command line, as if typed - run at the
                     // prompt, or after the program running now.
-                    Ok((n, _)) if abi::stream::launched(&input[..n]).is_some() => {
-                        let name = abi::stream::launched(&input[..n]).unwrap_or("");
-                        let line = if name == "terminal" { alloc::format!("{name}\n") } else { alloc::format!("{name} &\n") };
-                        println!("[shell] the panel asked for {name}: \"{}\"", line.trim_end());
+                    // A path Ctrl+clicked in the terminal (K274): its
+                    // program started at once (no line: edit-3).
+                    // And a new tab's or pane's shell (K271), started at once.
+                    Ok((n, _)) if is_marked(&input[..n]) => {
+                        let Some(line) = self.marked_line(&input[..n]) else {
+                            // Moved at the prompt (term-20): no key, but
+                            // the prompt is to be drawn again.
+                            if until == Until::Key && self.moved_at_start.get() {
+                                return Ok(Attended::Key(0));
+                            }
+                            continue;
+                        };
                         if until == Until::Key && line.len() <= input.len() {
                             input[..line.len()].copy_from_slice(line.as_bytes());
                             return Ok(Attended::Key(line.len()));
@@ -2517,8 +2914,18 @@ impl Shell {
                         }
                     }
                     Err(error) if until == Until::Key => return Err(error),
-                    // No keyboard: nothing to watch there any more.
-                    Err(_) => keys = None,
+                    // No keyboard: nothing to watch there any more. The
+                    // terminal is gone (stop-1): the program it was
+                    // waiting on gets SIGHUP, as a terminal's hang-up
+                    // reaches its foreground process group; the other
+                    // jobs get theirs when the shell ends.
+                    Err(_) => {
+                        keys = None;
+                        let told = self.hang_up_jobs(&jobs, true);
+                        if told > 0 {
+                            println!("[shell] the terminal is gone: SIGHUP to the foreground job ({told} programs)");
+                        }
+                    }
                 },
             }
         }
@@ -2616,6 +3023,47 @@ impl Shell {
     }
 
     /// `jobs`: the background jobs, by number.
+    /// `history` (shell-17): lists the lines typed, or forgets them.
+    /// Shown with control characters made visible: the lines are what
+    /// was typed or pasted, and listing one must not act on the screen.
+    fn history(&self, arguments: &[String]) {
+        let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let ask = match lineedit::history_ask(&words) {
+            Ok(ask) => ask,
+            Err(error) => return say!(self, "{error}\n"),
+        };
+        if ask == lineedit::HistoryAsk::Clear {
+            return self.clear_history();
+        }
+        // Made first, written after: the editor is not borrowed while
+        // writing.
+        let lines = self.editor.borrow().history_listing(&ask);
+        let width = lines.last().map_or(1, |(n, _)| alloc::format!("{n}").len());
+        for (n, line) in lines {
+            let mut text = String::new();
+            let _ = write!(text, "{n:>width$}  {line}\n");
+            self.write(text.as_bytes());
+        }
+    }
+
+    /// `history -c` (shell-17): the lines forgotten here, and the
+    /// history file removed now, not at the next save - whoever clears
+    /// it (a password typed at the prompt by mistake) wants it gone at
+    /// once, and a crash before `exit` would have kept it. One request,
+    /// so whole or nothing: the file is there as it was, or not at all.
+    /// Another terminal's shell still holds what it read, and saves its
+    /// own lines at its `exit`.
+    fn clear_history(&self) {
+        self.editor.borrow_mut().clear_history();
+        let Some(files) = self.history_files() else {
+            return self.write(b"history: forgotten here; there is no file service for the file\n");
+        };
+        match files.remove(HISTORY_FILE) {
+            Ok(()) | Err(FileError::Refused(taaj::files::Status::NotFound)) => self.write(b"history: forgotten, and the file removed\n"),
+            Err(error) => say!(self, "history: forgotten here, but {HISTORY_FILE} was not removed: {}\n", error.describe()),
+        }
+    }
+
     fn list_jobs(&self) {
         let (current, previous) = lineedit::jobs::current_and_previous(&self.listed());
         // The lines are made first and written after: `write` must not
@@ -2767,6 +3215,143 @@ impl Shell {
     /// and waits until each has ended - which is at once: the kernel
     /// ends a program wherever it is. The next prompt says the job
     /// was stopped.
+    /// `kill -SIG TARGET` (shell-7): `signal` to this shell itself (its
+    /// process number, `$$`) or to each program of a job still running
+    /// (`%N` or N). A program that does not catch it ends as the signal
+    /// says; its end is noticed as any other's.
+    /// SIGHUP to every program of every job still running (stop-1): the
+    /// terminal they were typed at is gone - its window or pane closed -
+    /// as a Unix shell passes on the hang-up it gets. `only_foreground`:
+    /// the job the terminal was waiting on, the terminal's foreground
+    /// process group, while the shell itself waits for it. How many were
+    /// told.
+    fn hang_up_jobs(&self, jobs: &[Job], only_foreground: bool) -> usize {
+        self.signal_jobs(jobs, only_foreground, abi::signal::SIGHUP)
+    }
+
+    /// `signal` to every program still running of the jobs (or of the
+    /// foreground job only): how many were told.
+    fn signal_jobs(&self, jobs: &[Job], only_foreground: bool, signal: u64) -> usize {
+        let mut told = 0;
+        for job in jobs.iter().filter(|job| !only_foreground || job.number == 0) {
+            for (n, &process) in job.processes.iter().enumerate() {
+                if job.codes[n].is_none() && taaj::signal_send(process, signal).is_ok() {
+                    told += 1;
+                }
+            }
+        }
+        told
+    }
+
+    /// The session's end (stop-2): what this shell started - its jobs'
+    /// programs, its extra terminals and pane shells - asked to end with
+    /// SIGTERM, as init asked the shell. Each has CHILD_GRACE; the jobs'
+    /// output is still taken meanwhile, so that a program saying
+    /// something as it ends is not stuck on a full channel. Then SIGKILL
+    /// for the rest. A pane's or a terminal's shell does the same for
+    /// what it started, at the same time: the tree ends together.
+    ///
+    /// init holds no handle to these programs, and is given none: each
+    /// parent ends its own children, which it alone may signal.
+    fn end_children(&self) {
+        self.let_go_of_ended_terminals();
+        let started = taaj::ticks();
+        let deadline = started + CHILD_GRACE;
+        let mut told = self.signal_jobs(&self.jobs.borrow(), false, abi::signal::SIGTERM);
+        for &process in self.terminals.borrow().iter() {
+            if taaj::signal_send(process, abi::signal::SIGTERM).is_ok() {
+                told += 1;
+            }
+        }
+        // Each turn: what is still running, and the jobs' output.
+        loop {
+            let terminals: Vec<Handle> = self.terminals.borrow().clone();
+            let mut jobs = self.jobs.borrow_mut();
+            let (mut handles, mut what) = (Vec::new(), Vec::new());
+            for (at, job) in jobs.iter().enumerate() {
+                for (n, &process) in job.processes.iter().enumerate() {
+                    if job.codes[n].is_none() {
+                        handles.push(process);
+                        what.push((at, Some(n)));
+                    }
+                }
+                if let Some(output) = job.output {
+                    handles.push(output);
+                    what.push((at, None));
+                }
+            }
+            if what.iter().all(|&(_, n)| n.is_none()) && terminals.is_empty() {
+                break;
+            }
+            let first_terminal = handles.len();
+            handles.extend(&terminals);
+            match taaj::object_wait_until(&handles, deadline) {
+                Ok(Some(index)) if index >= first_terminal => {
+                    drop(jobs);
+                    self.let_go_of_ended_terminals();
+                }
+                Ok(Some(index)) => {
+                    let (at, program) = what[index];
+                    let job = &mut jobs[at];
+                    match program {
+                        Some(n) => job.codes[n] = Some(taaj::wait_any(&[job.processes[n]]).map_or(-1, |(_, code)| code)),
+                        None => {
+                            if let Some(channel) = job.output {
+                                if !self.take_output(channel, &job.sink, &mut job.failed) {
+                                    let _ = taaj::close(channel);
+                                    job.output = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        // The rest: SIGKILL. Not waited for - the shell ends next.
+        let mut killed = 0;
+        for job in self.jobs.borrow().iter() {
+            for (n, &process) in job.processes.iter().enumerate() {
+                if job.codes[n].is_none() && taaj::kill(process).is_ok() {
+                    killed += 1;
+                }
+            }
+        }
+        for &process in self.terminals.borrow().iter() {
+            if taaj::kill(process).is_ok() {
+                killed += 1;
+            }
+        }
+        let ms = (taaj::ticks() - started) * 1000 / abi::TICKS_PER_SECOND;
+        println!("[shell] the session ends: SIGTERM to {told} programs it started, {killed} still running after {ms} ms and killed (process {})", taaj::process_id());
+    }
+
+    fn signal_job(&self, target: &str, signal: u64) {
+        if target.parse::<u64>().ok() == Some(taaj::process_id()) {
+            if let Err(error) = taaj::signal_send(abi::signal::SELF, signal) {
+                say!(self, "kill: {error:?}\n");
+            }
+            return;
+        }
+        // A job spec (K45's, as `kill JOB` takes): N, %N, %%, %-, %NAME,
+        // %?TEXT. night-b8's merge: shell-7's signals came before K45's
+        // specs, and read only N and %N.
+        let number = match self.job_named(target) {
+            Ok(number) => number,
+            Err(problem) => return say!(self, "kill: {}\n", lineedit::jobs::describe_for(target, problem)),
+        };
+        let jobs = self.jobs.borrow();
+        let Some(job) = jobs.iter().find(|job| job.number == number) else {
+            drop(jobs);
+            return say!(self, "kill: no job {number} (see jobs)\n");
+        };
+        for (n, &process) in job.processes.iter().enumerate() {
+            if job.codes[n].is_none() {
+                let _ = taaj::signal_send(process, signal);
+            }
+        }
+    }
+
     fn kill_job(&self, number: usize) {
         let mut jobs = self.jobs.borrow_mut();
         let Some(job) = jobs.iter_mut().find(|job| job.number == number) else {
@@ -3031,9 +3616,279 @@ impl sh::System for Keyboard<'_> {
         println!("[shell] {name} line {line}: {text:?}");
     }
 
+    /// Ctrl+C asked for a stop: with SIGINT caught the stop still
+    /// happens - the loop ends - and the trap runs after it, as bash
+    /// does at its prompt; with SIGINT ignored, Ctrl+C stops nothing.
     fn interrupted(&mut self) -> bool {
-        self.shell.interrupted()
+        let asked = self.shell.interrupted();
+        match (asked, self.shell.int_trap.get()) {
+            (true, IntTrap::Ignore) => false,
+            (true, IntTrap::Catch) => {
+                self.shell.int_caught.set(true);
+                true
+            }
+            (asked, _) => asked,
+        }
     }
+
+    // ---- sh-1's System (J120-J123), as libc's sh_system.rs does them ----
+
+    /// Each command's status (`set -o pipefail`): `run_pipeline` keeps
+    /// them as it waits. One command, or a pipeline that could not be
+    /// started, has one: the whole's.
+    fn pipeline_statuses(&mut self, commands: &[sh::Command]) -> Vec<i32> {
+        *self.shell.statuses.borrow_mut() = Some(Vec::new());
+        let status = self.shell.run_commands(commands, None);
+        let statuses = self.shell.statuses.borrow_mut().take().unwrap_or_default();
+        // A pipeline cut short, or its redirection not put back (a
+        // status with every command's 0): the whole's status.
+        if statuses.len() != commands.len() || commands.len() < 2 || (status != 0 && statuses.iter().all(|&s| s == 0)) {
+            return alloc::vec![status];
+        }
+        statuses
+    }
+
+    /// SIGINT as the Ctrl+C key (the keyboard shell's Ctrl+C is a key it
+    /// reads, not a signal), and every signal the kernel can deliver -
+    /// TERM, HUP, CHLD, USR1, ... - caught by `signals`' entry (shell-7).
+    /// KILL and STOP, which nothing catches, are refused.
+    fn trap_signal(&mut self, signal: i32, how: sh::Disposition) -> bool {
+        if signal == abi::signal::SIGINT as i32 {
+            self.shell.int_trap.set(match how {
+                sh::Disposition::Catch => IntTrap::Catch,
+                sh::Disposition::Ignore => IntTrap::Ignore,
+                sh::Disposition::Default => IntTrap::Default,
+            });
+        }
+        // Every signal - SIGINT too, sent by `kill` rather than typed -
+        // through the kernel (shell-7): `signals::set`.
+        signals::set(signal, how)
+    }
+
+    /// Ctrl+C's SIGINT first, then the signals the kernel delivered.
+    fn caught(&mut self) -> Option<i32> {
+        if self.shell.int_caught.replace(false) {
+            return Some(abi::signal::SIGINT as i32);
+        }
+        signals::take()
+    }
+
+    /// Where `run_words` would find the program: the root, then /bin.
+    fn find_program(&mut self, name: &str) -> Option<String> {
+        let files = self.shell.look.as_ref().or(self.shell.files.as_ref())?;
+        let path = self.shell.program_path(name);
+        matches!(files.stat(&path), Ok((Kind::File, _))).then(|| alloc::format!("/{path}"))
+    }
+
+    /// As libc's getrlimit says them, for the programs this shell starts:
+    /// memory (RLIMIT_DATA 2, RLIMIT_AS 9) is the process's memory limit,
+    /// which they inherit; descriptors (RLIMIT_NOFILE 7) libc's table of
+    /// 32; the rest of 0 to 15 none.
+    fn limit(&mut self, resource: i32) -> Option<(u64, u64)> {
+        match resource {
+            RLIMIT_NOFILE => Some((32, 32)),
+            RLIMIT_DATA | RLIMIT_AS => {
+                let bytes = taaj::memory_limit(0);
+                Some((bytes, bytes))
+            }
+            0..=15 => Some((u64::MAX, u64::MAX)),
+            _ => None,
+        }
+    }
+
+    /// Memory's limit can be lowered (and the programs started after it
+    /// get it), never raised; the others cannot be changed.
+    fn set_limit(&mut self, resource: i32, soft: Option<u64>, hard: Option<u64>) -> Result<(), String> {
+        let (now_soft, now_hard) = self.limit(resource).ok_or_else(|| String::from("no such limit"))?;
+        let (soft, hard) = (soft.unwrap_or(now_soft), hard.unwrap_or(now_hard));
+        if (resource == RLIMIT_DATA || resource == RLIMIT_AS) && soft <= hard && soft <= now_soft {
+            taaj::memory_limit(soft.max(taaj::page_size()));
+            return Ok(());
+        }
+        if (soft, hard) == (now_soft, now_hard) {
+            return Ok(());
+        }
+        Err(String::from("this limit cannot be raised, or changed, here"))
+    }
+
+    /// TheTaaJ's files have no permission bits yet: the mask is kept by
+    /// the language (`umask` says it) and changes nothing made - as
+    /// libc's `umask` does.
+    fn set_umask(&mut self, _mask: u32) {}
+
+    /// This shell's own processor time; its children's is not counted.
+    fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
+        (Some(taaj::process_cpu_ns()), None)
+    }
+}
+
+/// Signals for `trap` at the keyboard (shell-7): the kernel delivers a
+/// caught signal by starting a thread at an entry the program names,
+/// with the signal and the registers it had (abi `SIGNAL_SETUP`, kernel64
+/// signals.rs). libc's entry saves the vector registers and calls C
+/// handlers; this one needs neither: it only sets the signal's bit in
+/// CAUGHT - a few instructions that touch no vector register and no
+/// stack - and gives the registers back (`SIGNAL_RETURN`). The shell
+/// runs the trap between commands (`System::caught`), as sh.rs asks.
+/// A wait cut short by the signal is made again by `taaj` (`restarting`).
+mod signals {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Bit n: signal n came and its trap has not run yet.
+    pub static CAUGHT: AtomicU64 = AtomicU64::new(0);
+    /// What `trap` chose: caught, ignored. The kernel is told these, and
+    /// ALWAYS.
+    static TOLD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    /// Caught whatever `trap` says (stop-2): SIGTERM, which ends the
+    /// shell's session. Uncaught, the kernel would end the shell at once
+    /// and leave what it started running; caught, the shell first asks
+    /// its programs to end (`Shell::end_children`). Not caught when
+    /// `trap '' TERM` ignores it: that is the user's choice.
+    const ALWAYS: u64 = 1 << abi::signal::SIGTERM;
+    /// SIGTERM came, trapped or not (stop-2): whatever its trap does,
+    /// the shell's end is its session's.
+    static TERM_CAME: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(target_arch = "x86_64")]
+    core::arch::global_asm!(
+        ".global taaj_shell_signal_entry",
+        "taaj_shell_signal_entry:",
+        // rdi the signal, rsi the context (kernel64 signals.rs).
+        "lock bts qword ptr [rip + {caught}], rdi",
+        "mov rdi, rsi",
+        "mov eax, {back}",
+        "syscall",
+        "ud2",
+        caught = sym CAUGHT,
+        back = const abi::call::SIGNAL_RETURN,
+    );
+
+    #[cfg(target_arch = "aarch64")]
+    core::arch::global_asm!(
+        ".global taaj_shell_signal_entry",
+        "taaj_shell_signal_entry:",
+        // x0 the signal, x1 the context; x9-x12 are free - the context
+        // has every register, and signal_return puts them all back.
+        "mov x9, #1",
+        "lsl x9, x9, x0",
+        "adrp x10, {caught}",
+        "add x10, x10, :lo12:{caught}",
+        "2: ldxr x11, [x10]",
+        "orr x11, x11, x9",
+        "stxr w12, x11, [x10]",
+        "cbnz w12, 2b",
+        "mov x0, x1",
+        "mov x8, #{back}",
+        "svc #0",
+        "brk #0",
+        caught = sym CAUGHT,
+        back = const abi::call::SIGNAL_RETURN,
+    );
+
+    extern "C" {
+        fn taaj_shell_signal_entry();
+    }
+
+    /// `trap`'s choice for `signal`, told to the kernel. False for one
+    /// that cannot be caught or ignored (KILL, STOP), or out of range.
+    pub fn set(signal: i32, how: crate::sh::Disposition) -> bool {
+        let Ok(signal @ 1..=63) = u64::try_from(signal) else { return false };
+        if signal == abi::signal::SIGKILL || signal == abi::signal::SIGSTOP {
+            return false;
+        }
+        let bit = abi::signal::bit(signal);
+        let (mut caught, mut ignored) = (TOLD[0].load(Ordering::Relaxed) & !bit, TOLD[1].load(Ordering::Relaxed) & !bit);
+        match how {
+            crate::sh::Disposition::Catch => caught |= bit,
+            crate::sh::Disposition::Ignore => ignored |= bit,
+            crate::sh::Disposition::Default => {}
+        }
+        let told = caught | (ALWAYS & !ignored);
+        let entry = if told != 0 { taaj_shell_signal_entry as *const () as usize as u64 } else { 0 };
+        if taaj::signal_setup(entry, told, ignored, 0).is_err() {
+            return false;
+        }
+        TOLD[0].store(caught, Ordering::Relaxed);
+        TOLD[1].store(ignored, Ordering::Relaxed);
+        // One that came before it was caught no longer runs a trap.
+        CAUGHT.fetch_and(!bit | told, Ordering::AcqRel);
+        true
+    }
+
+    /// At the shell's start (stop-2): SIGTERM caught (ALWAYS), before
+    /// any trap is set.
+    pub fn start() {
+        set(abi::signal::SIGTERM as i32, crate::sh::Disposition::Default);
+    }
+
+    /// Whether SIGTERM came with no trap for it (stop-2): the shell is to
+    /// end its programs and itself.
+    pub fn ending() -> bool {
+        CAUGHT.load(Ordering::Acquire) & ALWAYS & !TOLD[0].load(Ordering::Relaxed) != 0
+    }
+
+    /// Whether SIGTERM has come, trapped or not (stop-2).
+    pub fn term_came() -> bool {
+        TERM_CAME.load(Ordering::Relaxed) || ending()
+    }
+
+    /// Whether `trap` asked for `signal` to be caught (stop-1: a hang-up
+    /// the shell finds itself, its terminal gone, runs HUP's trap only
+    /// if there is one - raised for real, uncaught, it would end the
+    /// shell before its EXIT trap).
+    pub fn trapped(signal: u64) -> bool {
+        signal < 64 && TOLD[0].load(Ordering::Relaxed) & abi::signal::bit(signal) != 0
+    }
+
+    /// `signal` as if it had come: its trap runs between commands.
+    pub fn mark(signal: u64) {
+        if signal < 64 {
+            CAUGHT.fetch_or(1 << signal, Ordering::AcqRel);
+        }
+    }
+
+    /// The lowest signal that came with a trap, taken: one at a time.
+    /// An untrapped SIGTERM is left for `ending` (stop-2).
+    pub fn take() -> Option<i32> {
+        let pending = CAUGHT.load(Ordering::Acquire) & !(ALWAYS & !TOLD[0].load(Ordering::Relaxed));
+        if pending == 0 {
+            return None;
+        }
+        let signal = pending.trailing_zeros();
+        CAUGHT.fetch_and(!(1 << signal), Ordering::AcqRel);
+        if u64::from(signal) == abi::signal::SIGTERM {
+            TERM_CAME.store(true, Ordering::Relaxed);
+        }
+        Some(signal as i32)
+    }
+
+    /// Whether a signal with a trap has come and its trap not run yet.
+    pub fn trap_pending() -> bool {
+        CAUGHT.load(Ordering::Acquire) & !(ALWAYS & !TOLD[0].load(Ordering::Relaxed)) != 0
+    }
+
+    /// A signal as `kill` takes it: TERM, SIGTERM, term, or 15.
+    pub fn named(name: &str) -> Option<u64> {
+        if let Ok(number @ 1..=63) = name.parse::<u64>() {
+            return Some(number);
+        }
+        let upper = name.to_ascii_uppercase();
+        let upper = upper.strip_prefix("SIG").unwrap_or(&upper);
+        (1..=63).find(|&n| abi::signal::name(n).strip_prefix("SIG") == Some(upper))
+    }
+}
+
+/// libc's resource numbers (sys/resource.h, Linux's), as `ulimit` asks.
+const RLIMIT_DATA: i32 = 2;
+const RLIMIT_NOFILE: i32 = 7;
+const RLIMIT_AS: i32 = 9;
+
+/// What `trap` asked for SIGINT, the one signal the keyboard shell gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntTrap {
+    Default,
+    Catch,
+    Ignore,
 }
 
 /// A redirection the keyboard's shell does not have yet, said.
@@ -3423,9 +4278,10 @@ impl Shell {
                 Ok((n, _)) => {
                     // The panel's menu (K119): a command line, as attend
                     // makes it.
-                    let piece = match abi::stream::launched(&input[..n]) {
-                        Some("terminal") => b"terminal\n".to_vec(),
-                        Some(name) => alloc::format!("{name} &\n").into_bytes(),
+                    // A path Ctrl+clicked (K274): started at once.
+                    let piece = match self.marked_line(&input[..n]) {
+                        Some(line) => line.into_bytes(),
+                        None if is_marked(&input[..n]) => continue,
                         None => input[..n].to_vec(),
                     };
                     let mut typed = self.typed_ahead.borrow_mut();
@@ -3437,6 +4293,85 @@ impl Shell {
             }
         }
         false
+    }
+
+    /// The command line a marked piece of keys stands for: the panel's
+    /// LAUNCH (K119) - the program, in the background but `terminal`.
+    /// None for keys that are not one - and for the terminal's OPEN
+    /// (K274), a path Ctrl+clicked, whose program is started here at
+    /// once, never as a line (edit-3: `open_clicked`).
+    fn marked_line(&self, piece: &[u8]) -> Option<String> {
+        // The first pane's kept directory (term-20), told by the terminal
+        // after the shell started: taken only before any line has run -
+        // after one, the user is somewhere on purpose.
+        if piece.starts_with(abi::stream::START_IN) {
+            match abi::stream::start_in(piece) {
+                Some(directory) if !self.ran_a_line.get() => match self.chdir(directory) {
+                    Ok(()) => {
+                        println!("[shell] started in {}, the terminal's kept directory", directory.escape_debug());
+                        self.moved_at_start.set(true);
+                    }
+                    Err(why) => println!("[shell] the terminal's kept directory {}: {why} - staying", directory.escape_debug()),
+                },
+                Some(_) => println!("[shell] the terminal's kept directory came after a line was run: staying"),
+                None => {}
+            }
+            return None;
+        }
+        // A new pane's shell (K271): no line - started here, now, even
+        // while a program has the keys.
+        if let Some(directory) = abi::stream::pane_asked(piece) {
+            self.open_pane(directory, piece.len() > abi::stream::PANE.len());
+            return None;
+        }
+        if let Some(name) = abi::stream::launched(piece) {
+            let line = if name == "terminal" { alloc::format!("{name}\n") } else { alloc::format!("{name} &\n") };
+            println!("[shell] the panel asked for {name}: \"{}\"", line.trim_end());
+            return Some(line);
+        }
+        let path = abi::stream::opened(piece)?;
+        self.open_clicked(path);
+        None
+    }
+
+    /// A path Ctrl+clicked in the terminal (K274): its program started at
+    /// once, in the background, with the path - and its place, edit-3's
+    /// `+LINE:COLUMN` - as arguments of their own. Never a command line:
+    /// the path is a program's output, and the language would read a
+    /// `;` or a `$(...)` in it (`gui::terminal::open_link` decides).
+    fn open_clicked(&self, path: &str) {
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return };
+        let (program, arguments) = match gui::terminal::open_link(path, |p| files.stat(p).map(|(kind, _)| kind == Kind::Directory)) {
+            Ok(found) => found,
+            Err(gui::terminal::NotOpened::Control) => {
+                println!("[shell] the terminal asked to open a path with a control character in it: refused");
+                say!(self, "open: a path with a control character in it is not opened\n");
+                return;
+            }
+            Err(gui::terminal::NotOpened::NotAbsolute) => {
+                println!("[shell] the terminal asked to open a path not starting with '/': refused");
+                return;
+            }
+            Err(gui::terminal::NotOpened::Missing(error)) => {
+                say!(self, "open {path}: {}\n", error.describe());
+                return;
+            }
+        };
+        let image = match self.program_image(program) {
+            Ok(Some(image)) => image,
+            Ok(None) => return say!(self, "open {path}: there is no {program}\n"),
+            Err(why) => return say!(self, "open {path}: {program} {why}\n"),
+        };
+        let Some(process) = self.start(program, &arguments, Some(image), Grant::Usual, Output::Screen, Stdin { channel: None, keyboard: false }) else {
+            return;
+        };
+        println!("[shell] the terminal asked to open {path}: {program} started, its arguments {arguments:?}");
+        // A job, as `&` makes one: `jobs` lists it, its end is said.
+        let text = core::iter::once(program).chain(arguments.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+        let mut jobs = self.jobs.borrow_mut();
+        let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
+        tell!(self, "[{number}] {text}\n");
+        jobs.push(Job { number, text, names: alloc::vec![String::from(program)], processes: alloc::vec![process], codes: alloc::vec![None], output: None, sink: None, feed: None, failed: None });
     }
 
     /// The two clocks `time` reads: the ticks since boot, and the work
@@ -3532,6 +4467,9 @@ fn main() -> i64 {
     let shell = Shell {
         keys,
         typed_ahead: RefCell::new(VecDeque::new()),
+        told_directory: RefCell::new(None),
+        ran_a_line: Cell::new(false),
+        moved_at_start: Cell::new(false),
         screen: if extra { own_screen } else { service("display") },
         init: service("init"),
         power: service("init.power"),
@@ -3541,6 +4479,7 @@ fn main() -> i64 {
         // `> /dev/null`, `cat /proc/uptime` here mean what they mean
         // there.
         files: service("files").map(|files| with_mounts(Files::new(files), [("/tmp", service("tmp")), ("/dev", service("dev")), ("/proc", service("proc"))])),
+        command_watches: RefCell::new(Vec::new()),
         disk: service("disk.look").map(Disk::new),
         look: service("files.look").map(|look| with_mounts(Files::new(look), [("/tmp", service("tmp.look")), ("/dev", service("dev")), ("/proc", service("proc"))])),
         directory: RefCell::new(String::new()),
@@ -3552,12 +4491,16 @@ fn main() -> i64 {
         timings: RefCell::new(Vec::new()),
         copies: Cell::new(0),
         interrupt: Cell::new(false),
+        int_trap: Cell::new(IntTrap::Default),
+        int_caught: Cell::new(false),
+        statuses: RefCell::new(None),
         extra,
         read_unsent: Cell::new(false),
         exit_warned: Cell::new(false),
         terminals: RefCell::new(Vec::new()),
         editor: RefCell::new(lineedit::Editor::new()),
         columns: Cell::new(0),
+        continued: RefCell::new(String::new()),
         // Last: the lookups above borrow it, and this moves it.
         services,
     };
@@ -3568,6 +4511,16 @@ fn main() -> i64 {
     // so `cd` alone goes to the root, as it always has here.
     let mut language = sh::Shell::new(Keyboard { shell: &shell }, &[], String::from("shell"), Vec::new());
     language.set_interactive(true);
+    // SIGTERM caught from the start (stop-2): the session's end, passed on
+    // to what the shell starts before the shell ends.
+    signals::start();
+    // TERM (K269): what the terminal understands - the part of xterm's
+    // 256-colour control sequences that `console::Grid` reads (the list:
+    // docs/terminal.md). The shell's own variable, not exported: the
+    // programs started here get no environment yet (`commands`), and an
+    // exported one would make it refuse to start them all. Scripts, and
+    // the copies `sh -c` makes, read it as $TERM.
+    language.run("TERM=xterm-256color");
     // The greeting and the prompt first, then "ready" in the log: the
     // tests start typing when they see "ready", and the terminal shows
     // what is typed at once. Said the other way round, a key could reach
@@ -3578,14 +4531,31 @@ fn main() -> i64 {
     // prompt, so that what .shrc says comes before it. A file service
     // not up yet: neither, this time.
     shell.load_history();
-    if shell.read_file(START_FILE).is_ok() {
+    // The directory it was started in (shell-16): a new tab's or pane's
+    // shell, or one typed, starts where the shell that started it was,
+    // as a Unix shell does. Given as every program is told it
+    // (abi::startup::DIRECTORY); the first shell is given none. One that
+    // is not a directory now - removed meanwhile - is the root, said.
+    if let Some(given) = taaj::start_directory() {
+        let wanted = path::resolve("", &given);
+        if !wanted.is_empty() {
+            match shell.chdir(&wanted) {
+                // Escaped (term-18): a directory may hold anything but
+                // '/' and NUL, and the log is a line each.
+                Ok(()) => println!("[shell] started in {}", alloc::format!("{}", path::display(&wanted)).escape_debug()),
+                Err(why) => println!("[shell] started in {}: {why} - in / instead", alloc::format!("{}", path::display(&wanted)).escape_debug()),
+            }
+        }
+    }
+    // Before .shrc, which may `cd` elsewhere: /.shrc, wherever it starts.
+    if shell.read_file(&alloc::format!("/{START_FILE}")).is_ok() {
         println!("[shell] running /{START_FILE}");
         run_line(&shell, &mut language, &alloc::format!(". /{START_FILE}"));
         if language.take_exit().is_some() {
             shell.tell(b"exit in /.shrc: the shell stays\n");
         }
     }
-    shell.begin_line();
+    shell.begin_line(&mut language, false);
     if extra {
         println!("[shell] ready in another terminal (process {})", taaj::process_id());
     } else {
@@ -3603,17 +4573,72 @@ fn main() -> i64 {
             Ok(n) => n,
             Err(Error::PeerClosed) => {
                 println!("[shell] the keyboard driver is gone");
+                // A hang-up (stop-1): the terminal's window or pane was
+                // closed. HUP's trap runs, if there is one, and every
+                // job still running gets SIGHUP, as a Unix shell passes
+                // on the hang-up it gets.
+                if signals::trapped(abi::signal::SIGHUP) {
+                    signals::mark(abi::signal::SIGHUP);
+                    language.run(":");
+                }
+                let told = shell.hang_up_jobs(&shell.jobs.borrow(), false);
+                println!("[shell] a hang-up: HUP's trap {}, SIGHUP to {told} programs of its jobs", if signals::trapped(abi::signal::SIGHUP) { "ran" } else { "not set" });
+                // The end of input ends the shell: its EXIT trap runs
+                // (what it writes may have nowhere to go).
+                // Its terminal closed (k45-shell-1): stopped jobs get no
+                // SIGCONT from anybody now, so they are ended; the running
+                // ones had SIGHUP above (stop-1). night-b8's merge.
                 // Its terminal closed: nobody is left to continue them.
                 shell.end_stopped_jobs();
+                language.finish();
                 return 0;
+            }
+            // A signal at the prompt (stop-2). A trapped one: its trap,
+            // now - which may exit; after SIGTERM, that ends the session.
+            Err(Error::Interrupted) => {
+                if signals::trap_pending() {
+                    language.run(":");
+                    if language.take_exit().is_some() && signals::term_came() {
+                        println!("[shell] SIGTERM's trap ran and exited");
+                        shell.end_children();
+                        shell.save_history();
+                        language.finish();
+                        return 0;
+                    }
+                }
+                // SIGTERM with no trap: the programs this shell started
+                // first, then the shell, with its EXIT trap.
+                if signals::ending() {
+                    println!("[shell] SIGTERM: the session ends");
+                    shell.end_children();
+                    shell.save_history();
+                    language.finish();
+                    return 128 + abi::signal::SIGTERM as i64;
+                }
+                continue;
             }
             Err(_) => return 1,
         };
         match &input[..n] {
+            // The terminal moved this shell before its first line
+            // (term-20): the prompt drawn again with the new directory -
+            // over the old one, if nothing has been typed on it yet.
+            [] => {
+                if shell.moved_at_start.replace(false) && shell.editor.borrow().is_blank() {
+                    shell.screen_only(b"\r\x1b[2K");
+                    shell.begin_line(&mut language, false);
+                }
+            }
             CTRL_C => {
+                // A trapped SIGINT (`trap CMD INT`) runs at the next line.
+                if shell.int_trap.get() == IntTrap::Catch {
+                    shell.int_caught.set(true);
+                }
                 shell.screen_only(b"^C\n");
                 shell.editor.borrow_mut().cancel();
-                shell.begin_line();
+                // A command half typed over several lines goes too.
+                shell.continued.borrow_mut().clear();
+                shell.begin_line(&mut language, false);
             }
             [_, .., b'\n'] => {
                 let mut text = shell.editor.borrow_mut().take_line();
@@ -3632,17 +4657,32 @@ fn main() -> i64 {
                     match step {
                         lineedit::Step::Going => {}
                         lineedit::Step::Complete => {
-                            let (word, command) = shell.editor.borrow().word();
-                            let words = shell.completions(&word, command);
+                            // The word as the language reads it (shell-11):
+                            // `'my fi` is `my fi`.
+                            let (word, _) = shell.editor.borrow().word_value();
+                            let before = shell.editor.borrow().before_cursor();
+                            let context = lineedit::complete::context(&before);
+                            // With what each option does, where its
+                            // description says (shell-9).
+                            let (words, notes) = lineedit::complete::candidates_noted(&context, &word, &mut Completing { shell: &shell, language: &mut language });
+                            // A name with a control character is never
+                            // completed (the editor leaves it out): said
+                            // here, so a file that cannot be reached by
+                            // Tab is not a mystery.
+                            let hidden = words.iter().filter(|w| w.chars().any(char::is_control)).count();
+                            if hidden > 0 {
+                                println!("[shell] Tab: {hidden} names with a control character left out (a newline or an escape cannot be typed safely)");
+                            }
                             let mut out = Vec::new();
-                            let listed = shell.editor.borrow_mut().complete(&words, &mut out);
+                            let listed = shell.editor.borrow_mut().complete_noted(&words, &notes, &mut out);
                             shell.screen_only(&out);
                             // The list is on the screen only, as what is
                             // typed is; for the record, what it said.
                             if listed {
                                 let shown: Vec<&str> = words.iter().take(10).map(String::as_str).collect();
                                 let more = if words.len() > 10 { " ..." } else { "" };
-                                println!("[shell] Tab listed {} names: {}{more}", words.len(), shown.join(" "));
+                                let noted = if notes.is_empty() { String::new() } else { alloc::format!(", {} with what they do", notes.len()) };
+                                println!("[shell] Tab listed {} names{noted}: {}{more}", words.len(), shown.join(" "));
                             }
                         }
                         lineedit::Step::Line(text) => {
@@ -3671,6 +4711,21 @@ fn run_typed(shell: &Shell, language: &mut sh::Shell<Keyboard>, mut text: String
         end -= 1;
     }
     text.truncate(end);
+    shell.ran_a_line.set(true);
+    // A command not finished on its line (K266): kept, and PS2 for the
+    // next. Up to CONTINUED_MAX: past that it is run, and its error said.
+    let mut whole = core::mem::take(&mut *shell.continued.borrow_mut());
+    if !whole.is_empty() {
+        whole.push('\n');
+    }
+    whole.push_str(&text);
+    if unfinished(&whole) && whole.len() < CONTINUED_MAX {
+        println!("[shell] line: {text:?} - not finished, PS2 for the next (process {})", taaj::process_id());
+        *shell.continued.borrow_mut() = whole;
+        shell.begin_line(language, true);
+        return true;
+    }
+    let text = whole;
     // The terminal as it always was, for what the line runs - programs,
     // `read` - which edits their lines itself.
     shell.set_mode(abi::display::MODE_DEFAULT);
@@ -3680,26 +4735,67 @@ fn run_typed(shell: &Shell, language: &mut sh::Shell<Keyboard>, mut text: String
     // `exit`: an extra terminal's shell ends; the first terminal's is
     // init's, which would only start it again.
     if language.take_exit().is_some() {
-        if shell.extra {
-            // Stopped jobs: warned once, as other shells do; `exit`
-            // again ends them with the shell.
-            if shell.has_stopped_jobs() && !shell.exit_warned.get() {
+        // After SIGTERM (stop-2), the first terminal's shell ends too: init
+        // is stopping it, and will not start it again.
+        if shell.extra || signals::term_came() {
+            if signals::term_came() {
+                shell.end_children();
+            } else if shell.has_stopped_jobs() && !shell.exit_warned.get() {
+                // Stopped jobs (k45-shell-1): warned once, as other shells
+                // do; `exit` again ends them with the shell. Not after
+                // SIGTERM: init is ending the session, and end_children
+                // has ended them (a kill ends a stopped process).
                 shell.exit_warned.set(true);
                 println!("[shell] exit: stopped jobs - warned once");
                 shell.tell(b"exit: there are stopped jobs (jobs, fg, kill) - exit again ends them\n");
-                shell.begin_line();
+                shell.begin_line(language, false);
                 return true;
             }
             shell.end_stopped_jobs();
             shell.save_history();
+            // The shell's end: its EXIT trap (`trap CMD EXIT`, J120) runs
+            // now, while the terminal is still there to show it.
+            shell.set_mode(abi::display::MODE_DEFAULT);
+            language.finish();
             println!("[shell] exit: this terminal's shell ends (process {})", taaj::process_id());
             return false;
         }
         shell.tell(b"exit: this is the first terminal's shell - it stays\n");
     }
     shell.exit_warned.set(false);
-    shell.begin_line();
+    shell.begin_line(language, false);
     true
+}
+
+/// The most a command typed over several lines can be (K266): the
+/// language's longest script is far more; this is what a person types.
+const CONTINUED_MAX: usize = 16 * 1024;
+
+/// Whether `script` is a command not finished - one more line could make
+/// it whole (K266, PS2): the language says it ended too soon (an `if`
+/// with no `fi`, a `|` or `&&` with nothing after it), a quote or a
+/// substitution is not closed, a here-document has no end line, or the
+/// line ends in a `\`. Any other mistake is said at once.
+fn unfinished(script: &str) -> bool {
+    syntax_verdict(script) == lineedit::syntax::Verdict::Unfinished
+}
+
+/// What the language makes of `text` (shell-12): right, unfinished (PS2's
+/// - a trailing `\`, or sh-1 saying it ends too soon) or wrong. Only
+/// `sh::parse`: a function of the text alone, given no `System`, so
+/// nothing is expanded, run, read or set. lineedit's tests run this same
+/// code with sh-1's parser (`tests/with_sh.rs`).
+fn syntax_verdict(text: &str) -> lineedit::syntax::Verdict {
+    use lineedit::syntax::Verdict;
+    if text.ends_with('\\') && !text.ends_with("\\\\") {
+        return Verdict::Unfinished;
+    }
+    match sh::parse(text) {
+        Ok(_) => Verdict::Right,
+        Err(sh::Refused::Syntax(what)) if lineedit::syntax::ends_too_soon(&what) => Verdict::Unfinished,
+        Err(sh::Refused::Syntax(_)) => Verdict::Wrong,
+        Err(_) => Verdict::Right,
+    }
 }
 
 /// A line run by the language.
@@ -3708,4 +4804,77 @@ fn run_line(shell: &Shell, language: &mut sh::Shell<Keyboard>, text: &str) {
     // this one's.
     shell.interrupt.set(false);
     language.run(text);
+}
+
+/// Whether a piece of keys is a terminal's mark, not typing: the panel's
+/// LAUNCH (K119), a path to OPEN (K274), a PANE asked for (K271).
+fn is_marked(piece: &[u8]) -> bool {
+    abi::stream::launched(piece).is_some() || abi::stream::opened(piece).is_some() || abi::stream::pane_asked(piece).is_some() || piece.starts_with(abi::stream::START_IN)
+}
+
+/// Where Tab's words come from (K267): this shell's files, commands and
+/// services, the language's variables, and the programs' descriptions.
+struct Completing<'a, 'b> {
+    shell: &'a Shell,
+    language: &'a mut sh::Shell<Keyboard<'b>>,
+}
+
+/// Where descriptions of programs are looked for (`lineedit::complete`):
+/// `/etc/complete/NAME`, before the built-in ones.
+const COMPLETE_DIRECTORY: &str = "etc/complete";
+/// The biggest description read: a description is a few lines.
+const COMPLETE_FILE_MAX: u64 = 16 * 1024;
+
+impl lineedit::complete::Sources for Completing<'_, '_> {
+    fn files(&mut self, word: &str, dirs: bool) -> Vec<String> {
+        let mut words = self.shell.completions(word, false);
+        if dirs {
+            words.retain(|w| w.ends_with('/'));
+        }
+        words
+    }
+
+    fn commands(&mut self, word: &str) -> Vec<String> {
+        self.shell.completions(word, true)
+    }
+
+    fn services(&mut self) -> Vec<String> {
+        self.shell.services.list().unwrap_or_default()
+    }
+
+    /// The language's variables, as `set` lists them (`NAME=value`, a
+    /// line each, values quoted), its output kept in memory, not shown.
+    fn variables(&mut self) -> Vec<String> {
+        let previous = self.shell.redirection.replace(Redirection { output: Some(Sink::Memory), ..Redirection::default() });
+        self.language.builtin(&[String::from("set")]);
+        let done = self.shell.redirection.replace(previous);
+        let text = String::from_utf8_lossy(&done.kept);
+        // A quoted value can hold a new line: only lines that start with
+        // a name and '=' are names.
+        let is_name = |name: &str| name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        text.lines().filter_map(|line| line.split_once('=').map(|(name, _)| name)).filter(|name| is_name(name)).map(String::from).collect()
+    }
+
+    /// `/etc/complete/NAME` (only a plain name: no '/' or "..") if it is
+    /// there, else the built-in one.
+    fn spec(&mut self, program: &str) -> Option<lineedit::complete::Spec> {
+        let name = program.rsplit('/').next().unwrap_or(program);
+        if !name.is_empty() && name != "." && name != ".." {
+            if let Some(files) = self.shell.files.as_ref() {
+                if let Some(text) = read_whole(files, &alloc::format!("{COMPLETE_DIRECTORY}/{name}"), COMPLETE_FILE_MAX) {
+                    return Some(lineedit::complete::Spec::parse(&text));
+                }
+            }
+        }
+        lineedit::complete::built_in(name)
+    }
+
+    /// The packages installed (shell-13, `pkg remove`): `pkg`'s own list,
+    /// read with `pkg`'s own parser - only read; a list that is not there
+    /// or not readable offers nothing.
+    fn packages(&mut self) -> Vec<String> {
+        let Some(files) = self.shell.files.as_ref() else { return Vec::new() };
+        let Some(text) = read_whole(files, pkg::active::LIST, COMPLETE_FILE_MAX) else { return Vec::new() };
+        pkg::active::Active::parse(&text).map(|active| active.packages.into_iter().map(|(name, _)| name).collect()).unwrap_or_default()
+    }
 }

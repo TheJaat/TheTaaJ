@@ -26,6 +26,28 @@ taaj::program!(main);
 /// Where they are kept on the disk.
 const FILE: &str = "etc/settings";
 
+/// Where they are written first (term-13), then renamed over FILE.
+const NEW_FILE: &str = "etc/settings.new";
+
+/// The settings written whole or not at all (term-13): to NEW_FILE,
+/// then renamed over FILE - a rename replaces a file in one commit
+/// (TaajFS's, as POSIX's) - so a crash or a full disk mid-write leaves
+/// the settings as they were, never half of them. A NEW_FILE left by
+/// such a crash is written over the next time.
+fn save(files: &Files, text: &[u8]) -> Result<(), &'static str> {
+    match files.write(NEW_FILE, text) {
+        Ok(written) if written == text.len() as u64 => {}
+        _ => {
+            let _ = files.remove(NEW_FILE);
+            return Err("the new copy was not written");
+        }
+    }
+    files.rename(NEW_FILE, FILE).map_err(|_| {
+        let _ = files.remove(NEW_FILE);
+        "the new copy could not replace it"
+    })
+}
+
 /// How many requests are kept while the settings are read (beyond
 /// pings): past that, the channels are not read until they are.
 const PENDING_MAX: usize = 64;
@@ -180,8 +202,8 @@ impl Service {
                     if changed {
                         // /etc may not be there yet; made if not.
                         let _ = files.make_directory("etc");
-                        if files.write(FILE, table.text().as_bytes()).is_err() {
-                            println!("[settings] could not write /{FILE}");
+                        if let Err(why) = save(files, table.text().as_bytes()) {
+                            println!("[settings] could not write /{FILE}: {why}");
                         }
                         // A private one's value is left out (PRIVATE_PREFIXES).
                         println!("{}", log_line(name, value));

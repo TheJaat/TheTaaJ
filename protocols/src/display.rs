@@ -27,7 +27,9 @@ pub const OP_CONTRAST: u8 = 16;
 pub const OP_ZOOM: u8 = 17;
 pub const OP_READER: u8 = 18;
 pub const OP_THEME: u8 = 21;
+pub const OP_PANE: u8 = 22;
 pub const OP_MONITORS: u8 = 23;
+pub const OP_DIRECTORY: u8 = 25;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -635,6 +637,33 @@ impl Theme {
     }
 }
 
+/// To the terminal, from one of its shells (K271): a new tab's or pane's shell - the channel its screen comes on and the one its keys go to. Asked for by the terminal on the shell's keys (abi::stream::PANE). (19 is CRASH, 20 BLANK, 21 THEME.)
+///
+/// Its handles, in order: screen, keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pane;
+
+impl Pane {
+    pub const OP: u8 = 22;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Pane)
+    }
+}
+
 /// The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Monitors {
@@ -661,6 +690,35 @@ impl Monitors {
         }
         let count = get_u8(message, &mut at)?;
         (at == message.len()).then_some(Monitors { count })
+    }
+}
+
+/// To the terminal, from its shell (term-18): the shell's directory, told at a prompt when it changed - absolute, at most 240 bytes, UTF-8 with no control character (abi::stream::directory_of); empty when the shell's cannot be told, and the terminal forgets the one it had. The terminal keeps each pane's for the next start. (24 is desktop-18's ReduceMotion.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Directory<'a> {
+    pub path: &'a [u8],
+}
+
+impl<'a> Directory<'a> {
+    pub const OP: u8 = 25;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes(out, &mut at, self.path)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let path = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Directory { path })
     }
 }
 
@@ -717,7 +775,9 @@ pub enum Request<'a> {
     Zoom(Zoom),
     Reader(Reader),
     Theme(Theme),
+    Pane(Pane),
     Monitors(Monitors),
+    Directory(Directory<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -744,7 +804,9 @@ impl<'a> Request<'a> {
             Zoom::OP => Zoom::decode(message).map(Request::Zoom),
             Reader::OP => Reader::decode(message).map(Request::Reader),
             Theme::OP => Theme::decode(message).map(Request::Theme),
+            Pane::OP => Pane::decode(message).map(Request::Pane),
             Monitors::OP => Monitors::decode(message).map(Request::Monitors),
+            Directory::OP => Directory::decode(message).map(Request::Directory),
             _ => None,
         }
     }
@@ -855,11 +917,20 @@ mod written_tests {
         assert_eq!(Theme::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Theme(sent)));
         assert_eq!(Theme::decode(&out[..n + 1]), None);
+        let sent = Pane;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Pane::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Pane(sent)));
+        assert_eq!(Pane::decode(&out[..n + 1]), None);
         let sent = Monitors { count: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Monitors::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Monitors(sent)));
         assert_eq!(Monitors::decode(&out[..n + 1]), None);
+        let sent = Directory { path: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Directory::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Directory(sent)));
         let sent = SizeAnswer { kind: 7, columns: 0x1234, rows: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SizeAnswer::decode(&out[..n]), Some(sent));

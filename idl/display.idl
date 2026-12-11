@@ -87,9 +87,18 @@ request Reader 18
 request Theme 21
     look: u8
 
+# To the terminal, from one of its shells (K271): a new tab's or pane's shell - the channel its screen comes on and the one its keys go to. Asked for by the terminal on the shell's keys (abi::stream::PANE). (19 is CRASH, 20 BLANK, 21 THEME.)
+request Pane 22
+    handle screen
+    handle keys
+
 # The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by side.
 request Monitors 23
     count: u8
+
+# To the terminal, from its shell (term-18): the shell's directory, told at a prompt when it changed - absolute, at most 240 bytes, UTF-8 with no control character (abi::stream::directory_of); empty when the shell's cannot be told, and the terminal forgets the one it had. The terminal keeps each pane's for the next start. (24 is desktop-18's ReduceMotion.)
+request Directory 25
+    path: bytes
 
 # The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 reply SizeAnswer

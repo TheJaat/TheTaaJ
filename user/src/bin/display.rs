@@ -71,7 +71,7 @@ use abi::rights::{READ, TRANSFER};
 use abi::FramebufferInfo;
 use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
-use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
+use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, SHADOW, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::glyphs::Glyphs;
 use gui::screen::Layout as Monitors;
 use gui::protocol::{Event, Notice, Open, Request};
@@ -638,6 +638,12 @@ struct Server {
     /// Settings windows asked for (K121's `settings`), done after the
     /// batch as the shell's `display` commands are.
     settings: Vec<(u8, u8)>,
+    /// The last move with no button held, for a window that asked for
+    /// every move (`Request::Motion`): held, and sent once the batch is
+    /// read - one a frame, however many the mouse reported. A delivery
+    /// (a press, a release) sends it first, so the program sees the moves
+    /// and the buttons in the order they came.
+    hover: Option<(Id, i32, i32)>,
     /// The screen reader (K127): on or off. What it says goes to the
     /// terminal, which has the voice (`Event::Speak`).
     reader: bool,
@@ -709,6 +715,18 @@ impl Server {
         self.clients.iter().flatten().find(|client| client.id == id)
     }
 
+    /// The move held for a window that asked for every move, sent: as
+    /// `Event::Pointer` with no buttons - what a program already takes
+    /// for the release's last report, so one that asked needs nothing
+    /// new to read it.
+    fn send_hover(&mut self) {
+        if let Some((id, x, y)) = self.hover.take() {
+            if let Some(client) = self.client(id) {
+                client.send(Event::Pointer { x, y, buttons: 0 });
+            }
+        }
+    }
+
     fn title(&self, id: Id) -> Buffer<40> {
         let mut title = Buffer::<40>::new();
         if let Some(window) = self.desktop.window(id) {
@@ -726,6 +744,7 @@ impl Server {
             self.damage.add(*rect);
         }
         if let Some((id, x, y, buttons)) = response.deliver {
+            self.send_hover();
             if let Some(client) = self.client(id) {
                 client.send(Event::Pointer { x, y, buttons });
             }
@@ -1655,6 +1674,14 @@ impl Server {
             }
             // A window asking for attention (K126): its task bar button
             // marked, until it has the focus - not if it has it now.
+            // Every move over it, or only a press's (`Window::motion`):
+            // kept here (a new display reads it back from the hold) and
+            // told the window manager, which decides the hovers.
+            Some(Request::Motion(on)) => {
+                self.desktop.set_motion(id, on);
+                self.keep_window(id);
+                self.tell_wm(WmReport::Motion { id, on });
+            }
             Some(Request::Attention) => {
                 if self.desktop.focus() != Some(id) {
                     if let Some(client) = self.clients[slot].as_mut() {
@@ -1765,7 +1792,7 @@ impl Server {
                     let _ = taaj::close(handle);
                 }
             };
-            let (Some(id), Some(gui::desktop::Kept { width, height, x, y, closable, minimised, title }), &[channel, memory]) =
+            let (Some(id), Some(gui::desktop::Kept { width, height, x, y, closable, minimised, motion, title }), &[channel, memory]) =
                 (name.strip_prefix("window.").and_then(|n| n.parse::<Id>().ok()), gui::desktop::Kept::read(&data), handles.as_slice())
             else {
                 give_up(hold, &handles);
@@ -1792,6 +1819,7 @@ impl Server {
             if minimised {
                 self.desktop.minimise(id);
             }
+            self.desktop.set_motion(id, motion);
             let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None };
             // Paint again: a program draws everything when its colours
             // change (`taaj::app`'s Theme), and a new display has high
@@ -1800,6 +1828,9 @@ impl Server {
             self.clients[slot] = Some(client);
             let frame = self.desktop.window(id).map(|window| window.frame()).unwrap_or_default();
             self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised, desk: self.desktop.desk() });
+            if motion {
+                self.tell_wm(WmReport::Motion { id, on: true });
+            }
             println!(
                 "[display] window {id} \"{}\" kept across the restart: {width}x{height} at ({}, {})",
                 core::str::from_utf8(title).unwrap_or("?"),
@@ -1879,6 +1910,14 @@ impl Server {
                 for report in windows.into_iter().flatten() {
                     self.tell_wm(report);
                 }
+                // Which of them asked for every move: after them.
+                let mut motion = [None; WINDOWS_MAX];
+                for (slot, window) in motion.iter_mut().zip(self.desktop.stack().filter(|window| window.motion)) {
+                    *slot = Some(window.id);
+                }
+                for id in motion.into_iter().flatten() {
+                    self.tell_wm(WmReport::Motion { id, on: true });
+                }
                 if let Some(id) = self.desktop.focus() {
                     self.tell_wm(WmReport::Focused { id });
                 }
@@ -1895,6 +1934,11 @@ impl Server {
             Decision::Raise { id } => self.desktop.bring_to_top(id),
             Decision::Focus { id } => self.desktop.focus_on(id),
             Decision::Deliver { id, x, y, buttons } => Response { deliver: Some((id, x, y, buttons)), ..Response::default() },
+            // Held: only the batch's last is sent (`send_hover`).
+            Decision::Hover { id, x, y } => {
+                self.hover = Some((id, x, y));
+                return;
+            }
             Decision::Close { id } => Response { close: Some(id), ..Response::default() },
             Decision::Moved { id, x, y } => {
                 self.keep_window(id);
@@ -2075,14 +2119,17 @@ impl Server {
         // notifications (K119, K126).
         let over = (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty());
-        let top = self.desktop.stack().rev().find(|window| !window.hidden() && !window.frame().clip(&area).is_empty()).copied().filter(|_| !over);
+        // By frame and shadow (K231): a window whose shadow alone falls
+        // in the area is the top one there too, and its content does
+        // not cover the area - so it is all drawn, the shadow with it.
+        let top = self.desktop.stack().rev().find(|window| !window.hidden() && !window.outer().clip(&area).is_empty()).copied().filter(|_| !over);
         let notice_rects: [Rect; NOTICES] = core::array::from_fn(|n| self.notice_rect(n));
         if self.trusted.active() {
             self.compose_trusted(area);
             return;
         }
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -2106,8 +2153,13 @@ impl Server {
                     }
                     for window in desktop.stack() {
                         // Put away (K40): not drawn.
-                        if window.hidden() || window.frame().clip(&area).is_empty() {
+                        if window.hidden() || window.outer().clip(&area).is_empty() {
                             continue;
+                        }
+                        // Its shadow first, over the windows below (K231);
+                        // none in high contrast, where nothing is shaded.
+                        if !*contrast {
+                            draw_shadow(&mut region, window.frame(), format, -area.x, -area.y);
                         }
                         draw_frame(&mut region, window, focus == Some(window.id), theme, -area.x, -area.y);
                         if let Some(image) = content_of(window.id) {
@@ -2161,6 +2213,53 @@ impl Server {
         // To the screen: as it is, or each pixel a square (K124).
         let back = self.back.image();
         self.screen.present(&back, area);
+    }
+}
+
+/// How dark a shadow is where it is darkest, of 255 (K231): a hint of
+/// depth on dark and light themes alike, never hiding what is under it.
+const SHADOW_DARKEST: u32 = 96;
+/// How far the shadow's core sits right of and below the frame; it then
+/// fades over the rest of `SHADOW` - light from above left, as the
+/// title bar's highlight and the buttons' edges already assume.
+const SHADOW_OFFSET: i32 = 3;
+
+/// Draws a window's shadow (K231) - the display's own, not the
+/// toolkit's: programs draw no frames, so none draws a shadow: the frame's shape moved right and
+/// down by `SHADOW_OFFSET`, its edge fading to nothing at `SHADOW` from
+/// the frame - only outside the frame, which is drawn over it next. A
+/// mix towards black, each pixel by its distance from the core (the
+/// square of it, so no square root: the fade is a little faster than a
+/// blur's, and as smooth to the eye). Within `desktop::with_shadow`
+/// (the desktop damages that much on every change to the frame).
+fn draw_shadow(surface: &mut Surface, frame: Rect, format: &Format, dx: i32, dy: i32) {
+    let f = frame.offset(dx, dy);
+    let s = SHADOW as i32;
+    let fade = s - SHADOW_OFFSET;
+    let (right, bottom) = (f.x + f.width as i32, f.y + f.height as i32);
+    let black = format.pixel(0, 0, 0);
+    // The core: the frame moved; its distance in x and in y.
+    let (core_x, core_y) = (f.x + SHADOW_OFFSET, f.y + SHADOW_OFFSET);
+    let away = |at: i32, start: i32, end: i32| if at < start { start - at } else if at >= end { at - end + 1 } else { 0 };
+    // Two bands, no pixel twice: right of the frame (the corner too),
+    // and under it.
+    let bands = [Rect::new(right, f.y, SHADOW, f.height + SHADOW), Rect::new(f.x, bottom, f.width, SHADOW)];
+    for band in bands {
+        let band = band.clip(&surface.bounds());
+        for y in band.y..band.y + band.height as i32 {
+            let ay = away(y, core_y, bottom + SHADOW_OFFSET);
+            for x in band.x..band.x + band.width as i32 {
+                let ax = away(x, core_x, right + SHADOW_OFFSET);
+                let d2 = ax * ax + ay * ay;
+                if d2 >= fade * fade {
+                    continue;
+                }
+                let alpha = SHADOW_DARKEST * (fade * fade - d2) as u32 / (fade * fade) as u32;
+                if let Some(under) = surface.get(x, y) {
+                    surface.put(x, y, format.mix(under, black, alpha as u8));
+                }
+            }
+        }
     }
 }
 
@@ -2350,6 +2449,7 @@ fn main() -> i64 {
         zoom: 1,
         pointer_at: (width as i32 / 2, height as i32 / 2),
         settings: Vec::new(),
+        hover: None,
         reader: false,
         ime: None,
         ime_on: false,
@@ -2554,6 +2654,9 @@ fn main() -> i64 {
             println!("[display] a window asked for a setting: {kind} {value}");
             server.take(&message[..length], &mut mouse, &mut batch);
         }
+        // The batch's last hover, if a window that asked for every move
+        // was under the pointer (`Request::Motion`): one a frame.
+        server.send_hover();
         // Everything damaged, to the screen - the arrow off while that
         // is drawn, back on after.
         let damage = core::mem::take(&mut server.damage);

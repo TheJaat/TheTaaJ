@@ -399,6 +399,7 @@ const SAY: u8 = 8;
 const INPUT_METHOD: u8 = 9;
 const COMMIT: u8 = 10;
 const CARET: u8 = 11;
+const MOTION: u8 = 12;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -459,6 +460,13 @@ pub enum Request<'a> {
     /// Where the window's caret is, in its pixels: an input method's
     /// window is put under it (K234). Each side at most SIZE_MAX.
     Caret { x: u16, y: u16, height: u16 },
+    /// true: send this window every move of the pointer over its content
+    /// as `Event::Pointer` with the buttons held, 0 when none are - not
+    /// only the moves from a press to its release; false: only those
+    /// again (as every window starts). For a terminal whose program asked
+    /// for xterm's any-motion mode (1003), a drawing program's hover.
+    /// The moves are sent at most one a frame: the last.
+    Motion(bool),
 }
 
 impl<'a> Request<'a> {
@@ -528,6 +536,10 @@ impl<'a> Request<'a> {
                     writer.bytes(&field.to_le_bytes())?;
                 }
             }
+            Request::Motion(on) => {
+                writer.byte(MOTION)?;
+                writer.byte(u8::from(on))?;
+            }
         }
         Some(writer.length)
     }
@@ -556,6 +568,7 @@ impl<'a> Request<'a> {
                 let field = |n: usize| u16::from_le_bytes([rest[2 * n], rest[2 * n + 1]]);
                 Some(Request::Caret { x: field(0), y: field(1), height: field(2) })
             }
+            (MOTION, 1) if rest[0] <= 1 => Some(Request::Motion(rest[0] == 1)),
             _ => None,
         }
     }
@@ -718,10 +731,13 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
+        // Motion is 0 or 1, nothing else.
+        assert_eq!(Request::decode(&[MOTION, 2]), None);
+        assert_eq!(Request::decode(&[MOTION]), None);
         assert_eq!(Request::Damage(Rect::new(-1, 0, 5, 5)).encode(&mut out), None);
         assert_eq!(Request::Damage(Rect::new(0, 0, SIZE_MAX + 1, 5)).encode(&mut out), None);
         assert_eq!(Request::Damage(Rect::new(0, 0, u32::MAX, 5)).encode(&mut out), None);

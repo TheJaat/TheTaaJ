@@ -104,7 +104,16 @@ fn speak(services: Services, from: Handle) {
     // Below the program's other threads: the synthesis is minutes of a
     // CPU per hour of speech, and the screen must not wait for it.
     let _ = crate::sched_set(abi::sched::THREAD, 0, abi::sched::PRIORITY, abi::sched::level(abi::sched::DEFAULT));
-    let voice = speech::Voice::default();
+    // The voice's settings (voice-1): read once, then watched - changes
+    // drained before each phrase, so a new rate is heard at the next.
+    let mut voice = speech::Voice::default();
+    let settings = ["settings", "settings.change"].iter().find_map(|name| services.lookup(name).ok());
+    let changes = settings.and_then(|settings| {
+        for line in voice_settings(settings) {
+            take(&mut voice, &line);
+        }
+        watch_voice(settings)
+    });
     let mut card: Option<(Audio, Shape)> = None;
     let mut next_look = 0u64;
     let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
@@ -133,6 +142,18 @@ fn speak(services: Services, from: Handle) {
             }
         }
         let Some((audio, shape)) = card.as_ref() else { continue };
+        if let Some(changes) = changes {
+            let mut event = [0u8; 1 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
+            while let Ok(Some(_)) = crate::poll(&[changes]) {
+                match crate::receive(changes, &mut event, &mut []) {
+                    Ok((n, _)) if n > 1 && event[0] == abi::settings::CHANGED => {
+                        take(&mut voice, core::str::from_utf8(&event[1..n]).unwrap_or(""));
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
         let samples = speech::speak(text, &voice, RATE);
         // For the record, how long - never what: the text may be what
         // the user types.
@@ -148,6 +169,76 @@ fn speak(services: Services, from: Handle) {
                 next_look = crate::ticks() + RETRY_TICKS;
             }
         }
+    }
+}
+
+/// How long the speaker waits for the settings service as it starts: a
+/// quarter of a second - past that, the default voice.
+const SETTINGS_WAIT: u64 = abi::TICKS_PER_SECOND / 4;
+
+/// The voice's settings now (voice-1): `name=value` lines, those whose
+/// names begin with `speech.`; none if the service does not answer.
+pub fn voice_settings(settings: Handle) -> Vec<alloc::string::String> {
+    let Ok((answer, theirs)) = crate::channel_create() else { return Vec::new() };
+    let mut request = alloc::vec![abi::settings::LIST];
+    request.extend_from_slice(speech::SETTINGS_PREFIX.as_bytes());
+    if crate::send(settings, &request, &[theirs]).is_err() {
+        let _ = (crate::close(theirs), crate::close(answer));
+        return Vec::new();
+    }
+    let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let got = crate::receive_until(answer, &mut reply, &mut [], crate::ticks() + SETTINGS_WAIT);
+    let _ = crate::close(answer);
+    match got {
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => {
+            core::str::from_utf8(&reply[1..n]).unwrap_or("").lines().map(alloc::string::String::from).collect()
+        }
+        _ => {
+            println!("[speaker] no answer from the settings service: the default voice");
+            Vec::new()
+        }
+    }
+}
+
+/// A channel on which the settings service tells each change of a
+/// `speech.` setting (voice-1); None if it would not.
+fn watch_voice(settings: Handle) -> Option<Handle> {
+    let (answer, theirs) = crate::channel_create().ok()?;
+    let (events, given) = match crate::channel_create() {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = (crate::close(answer), crate::close(theirs));
+            return None;
+        }
+    };
+    let mut request = alloc::vec![abi::settings::WATCH];
+    request.extend_from_slice(speech::SETTINGS_PREFIX.as_bytes());
+    if crate::send(settings, &request, &[theirs, given]).is_err() {
+        let _ = (crate::close(theirs), crate::close(given), crate::close(answer), crate::close(events));
+        return None;
+    }
+    let mut reply = [0u8; 8];
+    let got = crate::receive_until(answer, &mut reply, &mut [], crate::ticks() + SETTINGS_WAIT);
+    let _ = crate::close(answer);
+    match got {
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => Some(events),
+        _ => {
+            let _ = crate::close(events);
+            None
+        }
+    }
+}
+
+/// One `name=value` taken into `voice`, and what became of it logged: a
+/// value clamped or refused is said, so that a voice that sounds wrong
+/// can be traced to its setting.
+pub fn take(voice: &mut speech::Voice, line: &str) {
+    let Some((name, value)) = line.split_once('=') else { return };
+    match voice.take(name, value) {
+        speech::Taken::Kept => println!("[speaker] {name}={}", value.trim()),
+        speech::Taken::Clamped(to) => println!("[speaker] {name}={:?} is past its range: {to}", value),
+        speech::Taken::Refused => println!("[speaker] {name}={:?} is not a whole number: left as it was", value),
+        speech::Taken::Unknown => {}
     }
 }
 

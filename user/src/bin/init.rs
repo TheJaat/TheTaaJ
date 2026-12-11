@@ -2539,13 +2539,31 @@ fn describe(service: &Service, out: &mut alloc::string::String) {
 }
 
 /// Stops a running service: ended, its handle closed. Whether it ended
-/// within 2 s.
+/// within 2 s of SIGKILL, if it came to that.
 fn stop_service(service: &mut Service) -> bool {
-    let _ = taaj::kill(service.process);
-    let ended = matches!(taaj::object_wait_until(&[service.process], taaj::ticks() + 200), Ok(Some(_)));
+    let ended = end_gently(service.process, service.name, service.file.stop_grace * TICKS_PER_SECOND);
     let _ = taaj::close(service.process);
     service.given_up = true;
     ended
+}
+
+/// Ends a service as Unix's init does (stop-1): SIGTERM, which it may
+/// catch to save what it holds, then `grace` ticks, then SIGKILL - and
+/// says which ended it. (The watchdog still kills at once: a service
+/// that does not answer would not run a handler either.) Whether it
+/// ended within 2 s of SIGKILL, if it came to that.
+fn end_gently(process: Handle, name: &str, grace: u64) -> bool {
+    let ended = |ticks: u64| matches!(taaj::object_wait_until(&[process], taaj::ticks() + ticks), Ok(Some(_)));
+    let start = taaj::ticks();
+    if grace > 0 && taaj::signal_send(process, abi::signal::SIGTERM).is_ok() && ended(grace) {
+        println!("[init] {name} ended on SIGTERM, in {} ms", (taaj::ticks() - start) * 1000 / TICKS_PER_SECOND);
+        return true;
+    }
+    let _ = taaj::kill(process);
+    if grace > 0 {
+        println!("[init] {name} needed SIGKILL: still running {} s after SIGTERM", grace / TICKS_PER_SECOND);
+    }
+    ended(200)
 }
 
 /// Answers one request on "init.services" (K144, abi::init::services):
@@ -2679,10 +2697,21 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
 /// file says it must finish: the file service between two requests,
 /// the disk's driver told to write its cache and that the power is
 /// going (K8). Each is given 2 s to end. Then power is asked.
+/// The longest a shutdown waits, in all, for services to end on
+/// SIGTERM (stop-1).
+const SHUTDOWN_GRACE: u64 = 10;
+// Seconds a service has between SIGTERM and SIGKILL (stop-1): its file's
+// `stop after SECONDS`, 0 to 30, `servicefile::STOP_GRACE_DEFAULT` (3) if
+// it says none - `service.file.stop_grace`.
+
 fn shut_down(services: &mut [Service], action: u8, power: Handle) {
     let what = if action == abi::power::OFF { "switching off" } else { "resetting" };
     println!("[init] {what}: stopping the services");
     audit(&alloc::format!("init: {what}"));
+    // The services' graces together are bounded (stop-1): a machine
+    // switched off waits at most this long for them to save, then
+    // SIGKILL for the rest.
+    let deadline = taaj::ticks() + SHUTDOWN_GRACE * TICKS_PER_SECOND;
     for service in services.iter_mut().rev() {
         // power switches off; it is not stopped.
         if service.given_up || service.file.stays {
@@ -2695,8 +2724,10 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle) {
                 servicefile::Finish::ShutDown(_) => println!("[init] the disk: {}", disk_shut_down(on)),
             }
         }
-        let _ = taaj::kill(service.process);
-        let ended = matches!(taaj::object_wait_until(&[service.process], taaj::ticks() + 200), Ok(Some(_)));
+        // Its grace, within what is left of the whole shutdown's (stop-1):
+        // none once that is spent, so SIGKILL at once.
+        let left = deadline.saturating_sub(taaj::ticks());
+        let ended = end_gently(service.process, service.name, (service.file.stop_grace * TICKS_PER_SECOND).min(left));
         let _ = taaj::close(service.process);
         service.given_up = true; // never restarted: nothing watches any more
         println!(

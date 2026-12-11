@@ -1,0 +1,321 @@
+# The terminal's control sequences
+
+What TheTaaJ's terminal (`term`, drawing a `console::Grid`) does with the
+bytes a program writes to it - since K269 (branch term-1), a subset of
+xterm's. The shell sets `TERM=xterm-256color` (its own variable, not
+exported: programs started from the shell get no environment yet), and
+everything below is what a program told that may send.
+
+## Characters and control codes
+
+| Bytes | What happens |
+|---|---|
+| UTF-8 | A character in a cell (two for a wide one, none for a mark: with the character before it) |
+| `\n` | To the start of the next line (the shell's line ends: no `\r` needed); at the scrolling region's bottom, the region scrolls |
+| `\r` | To column 1 |
+| `\b` | Left one column (nothing erased: `"\b \b"` erases) |
+| `\t` | To the next multiple of 8 |
+| `\v` | Down a line |
+| `\f` (form feed) | Clears the screen, cursor home |
+| BEL and the rest | Nothing |
+
+## ESC sequences
+
+| Sequence | Name | What happens |
+|---|---|---|
+| `ESC 7`, `ESC 8` | DECSC, DECRC | Save, restore the cursor and the colours |
+| `ESC D` | IND | Down a line, scrolling the region at its bottom |
+| `ESC E` | NEL | To the start of the next line, scrolling at the bottom |
+| `ESC M` | RI | Up a line, scrolling the region down at its top |
+| `ESC c` | RIS | Full reset: the main screen, cleared; colours, modes and region as new. The history stays |
+| `ESC ( B` and `ESC )`, `*`, `+`, `-`, `.`, `/`, `#`, `%`, space with a byte | Character sets, line sizes | Swallowed: one character set, UTF-8 |
+| `ESC ]` ... BEL or `ESC \` | OSC | Never shown. `0` and `2` (term-17): the pane's title, its tab's name in the tabs' bar - control and bidi controls taken out, 64 characters at most. `52`: the clipboard set, **only with the setting `terminal.clipboard-write=allow`** (off by default: any output could put a command there), with a notice on the screen each time; asking what it holds (`?`) is never answered; more than 9 KiB, or not base64, refused. `10;?`, `11;?` (term-22): the terminal's text and background colours told, and `4;N;?` palette entry N's (at most four in one), always as `ESC ] 11 ; rgb:RRRR/GGGG/BBBB ESC \`, made from numbers alone, never from what the program sent, so no question can make the terminal type text back to the shell. Setting colours is not done: they are the user's (theme, high contrast). `7;file://HOST/PATH` (term-23): where the program is, recorded as the pane's directory, for the next start's layout (as the shell's own is, term-18), only for this machine (no host, or `localhost`), %-decoded, and only a path `abi::stream::directory_of` takes (absolute, UTF-8, no control character, 240 bytes at most). Never logged. `8;params;ADDRESS` ... `8;;` (term-24): a link. Its text is drawn underlined, in its colour, and keeps its link as it scrolls into the history. A Ctrl+click on it **shows its whole address** over the pane's bottom rows, inverted, until the next key or click. A second Ctrl+click on the same link within 10 s opens it, only if the address is a file's path: one starting with `/`, or `file:///...` (`file://localhost/...`) %-decoded. It opens the way a path Ctrl+clicked in the text does (the shell's OPEN, the path its own argument). Any other address (`http:`, `mailto:`, another machine's file) is shown and never opened: there is no browser yet. The address is kept cleaned as a title is (no control or bidi characters) and at most 512 bytes; one so changed is shown and never opened. 64 links at once per pane: past them the oldest becomes plain text. The address is never logged. Others (an icon's name): nothing |
+| `ESC P`, `ESC X`, `ESC ^`, `ESC _` ... `ESC \` | DCS, SOS, PM, APC | Swallowed whole |
+| `ESC =`, `ESC >` | DECKPAM, DECKPNM | The keypad in the application's form (term-6): its digits, `.`, `+`, `-` and `*` send `ESC O` and xterm's letter (`p` to `y`, `n`, `k`, `m`, `j`), whatever Num Lock says; back to its own characters. The keypad's Enter and `/` reach the terminal as the main keys, so they stay `\r` and `/` |
+| Any other | | Nothing |
+
+## CSI sequences (`ESC [` ... final byte)
+
+A missing number, or 0, is 1 for the counts. Up to 16 numbers; more and
+the sequence is ignored. `:` is read as `;`.
+
+| Sequence | Name | What happens |
+|---|---|---|
+| `CSI n A`, `B`, `C`, `D` | CUU, CUD, CUF, CUB | Up, down, right, left n; not out of the scrolling region from inside it |
+| `CSI n e`, `a` | VPR, HPR | Down, right n |
+| `CSI n E`, `F` | CNL, CPL | Down, up n, to column 1 |
+| `CSI n G`, `` ` `` | CHA, HPA | To column n |
+| `CSI n d` | VPA | To row n |
+| `CSI r ; c H`, `f` | CUP, HVP | To row r, column c (from 1) |
+| `CSI n J` | ED | 0 to the end of the screen, 1 from its start, 2 all of it, 3 all and the history |
+| `CSI n K` | EL | 0 to the end of the line, 1 from its start, 2 all of it |
+| `CSI n L`, `M` | IL, DL | Lines in, out at the cursor's (inside the region) |
+| `CSI n @`, `P`, `X` | ICH, DCH, ECH | Blanks in, characters out, characters blanked at the cursor |
+| `CSI n S`, `T` | SU, SD | The region up, down n |
+| `CSI t ; b r` | DECSTBM | The scrolling region rows t to b (none: the whole screen); the cursor home |
+| `CSI s`, `CSI u` | SCOSC, SCORC | Save, restore the cursor |
+| `CSI ... m` | SGR | Colours and style, below |
+| `CSI ? 25 h`, `l` | DECTCEM | Show, hide the cursor |
+| `CSI ? 7 h`, `l` | DECAWM | Wrap at the right edge (the default), or write over the last column |
+| `CSI ? 1049 h`, `l` (and 47, 1047) | | The alternate screen: the main one kept aside with its cursor, a blank one shown; back as it was |
+| `CSI ? 1000 h`, `l`; `CSI ? 1002 h`, `l` | | Mouse reports (K273): presses and releases; with moves while a button is held. One at a time: setting one replaces the other, resetting either ends them |
+| `CSI ? 1006 h`, `l` | | The reports in SGR's form, `CSI < b ; x ; y M` (`m` for a release), any column |
+| `CSI ? 1048 h`, `l` | | Save, restore the cursor |
+| `CSI ? 1 h`, `l` | DECCKM | The cursor keys (and Home, End) in the application's form, `ESC O A`, or the normal one, `ESC [ A` (term-6) |
+| `CSI ? 1003 h`, `l` | | Any-motion tracking (term-6): every move of the pointer over the pane reported, a button held or not - a move with none as button 3 and 32, xterm's `35`. One tracking mode with 1000 and 1002. The terminal asks the desktop for the moves with no button held only while some pane's program has 1003 on (term-8) |
+| `CSI ? 1004 h`, `l` | | Focus reports (term-6): `CSI I` when the window gets the keys, `CSI O` when it loses them, to the pane that has the keys |
+| `CSI ? 2004 h`, `l` | | Bracketed paste (term-6): a Ctrl+Shift+V paste, or a drop, comes between `CSI 200 ~` and `CSI 201 ~`. A program can ask the same with the mode (`abi::display::MODE_PASTE`, term-16), writing nothing to the screen: the shell's line editor does. Outside the canonical mode the marks go through the line discipline with the paste, so the end never overtakes it, and always arrives. A paste cannot end itself early: its escapes are dropped |
+| `CSI 5 n` | DSR | Answered `CSI 0 n`: "in working order" (term-6) |
+| `CSI 6 n` | DSR, CPR | Answered `CSI r ; c R`: the cursor's row and column, from 1 (term-6) |
+| `CSI c`, `CSI 0 c` | DA | Answered `CSI ? 1 ; 2 c`: a VT100 with advanced video, what programs test for (term-6) |
+| `CSI > c` | DA2 | Answered `CSI > 1 ; 10 ; 0 c`: a VT220, firmware 10 (term-6) |
+| Any other | | Swallowed to its final byte, nothing done |
+
+The answers to reports (term-6) are typed back to the program as if from
+the keyboard, past the line discipline, as the mouse's reports are: a
+program that asks reads raw keys. They are kept in the grid until the
+terminal takes them, after each piece of the program's text; at most
+`console::REPLIES_MAX` (128) bytes between two looks - an answer that
+does not fit is dropped whole, never cut.
+
+Erasing (ED, EL, ECH, IL, DL, ICH, DCH, the scrolls) fills with the
+current background colour, as xterm's `bce`.
+
+## SGR: colours and style
+
+| Numbers | What |
+|---|---|
+| 0 (or none) | Everything back to the terminal's own |
+| 1, 3, 4 (21), 7 | Bold, italic, underlined, inverse |
+| 22, 23, 24, 27 | Each off again |
+| 30-37, 90-97; 40-47, 100-107 | The 16 colours, text and background |
+| 39, 49 | The terminal's own text, background colour |
+| 38;5;n, 48;5;n | One of xterm's 256 |
+| 38;2;r;g;b, 48;2;r;g;b | 24-bit colour, exact (term-7): up to 4096 different ones at once in a terminal's screen and history; one of xterm's 256 takes none of them. Past that, the history's colours that are not on the screen become the nearest of the 256, and what is on the screen stays exact |
+| 2, 5, 8, 9 and the rest | Not drawn |
+
+Bold, italic and underline are drawn from the 5x8 bitmap font (bold
+doubled a pixel, italic slanted, underline its bottom row); characters
+beyond ASCII, and every character in the TrueType face (below), get
+bold and italic made from the regular face (term-2, K272). In high contrast every cell is pale text
+on black, whatever colours it asked for; inverse is kept.
+
+## The history
+
+The last 1000 lines that scrolled off the top of the main screen
+(`console::HISTORY_LINES`), fewer if they are long - they share 768 KiB.
+Shift+Page Up and Shift+Page Down move a page (the window's rows less
+one), the wheel three lines a click; any key typed, or any text shown,
+goes back to the bottom. The history is kept through a crash of the
+terminal, with the rest of its text, in the memory init keeps for it.
+The alternate screen has none.
+
+## A new width: the text wrapped again (term-19)
+
+When the window, or a pane, gets narrower or wider, the text is wrapped again at the new width:
+- what a long line wrapped onto several rows is joined again when the window widens;
+- what would now cross the edge goes onto the next row when it narrows.
+
+That holds for the history and for the screen, as in VTE's and kitty's terminals; xterm cuts instead.
+
+- **Which rows are one line:** a row that a long line filled to the edge and went on from is marked as going on (`Grid::wrapped`; in the history, a flag in the line's header). Those rows are one logical line.
+- **Erasing breaks a line:** erasing a row to its end (`ESC [ K`) ends its line there. Clearing the screen ends the history's last line.
+- **Wide characters** never part. One that does not fit at a row's end starts the next row, and the blanks it leaves are not part of the line.
+- **The cursor** stays on the same character. If it was past its line's text (after blanks typed at the prompt), it stays as far past, and the rows up to it go on, so the line stays one.
+- **Overflow:** rows that no longer fit above the cursor go into the history. Blank lines below the cursor give way first.
+- **A selection** stays on the same characters, its ends found again by their logical line and cell (`Grid::spot`, `Grid::place`). The view scrolls to show where it starts.
+- **The alternate screen** (`ESC [ ? 1049 h`) is not wrapped again: it is cut, as before. A full-screen program draws itself again at the new size. The main screen set aside meanwhile keeps the size it had. When the program leaves the alternate screen, the main screen is wrapped again at the window's size then (term-21), so a shell's lines come back whole after a resize while such a program was open. (No program of TheTaaJ's own uses the alternate screen yet: `edit` is a window of its own. Ported programs such as `vi` and `less` will.)
+- **The cost is bounded:**
+  - no memory is taken: the alternate screen's copy of the main one is the scratch space while the main screen is shown;
+  - the history is walked a few times, and the screen once;
+  - the worst case, a full history of 319-cell lines, takes about 1 ms (release build, host);
+  - a window drag that sends many sizes is wrapped again once per batch of events, before drawing, not once per size.
+- **When the history does not fit** at the new width, its oldest lines are dropped. A line longer than the scratch space (38,400 cells), or a history whose lines would grow and shrink at once, is not wrapped again: the history is emptied instead.
+
+## Fonts and zoom (K272)
+
+The terminal starts in TheTaaJ's 5x8 bitmap font, each of its pixels
+2x2 on a screen 800 or more wide: sharp, and what the boot tests read
+the screen by. **Ctrl+=** (or Ctrl+plus, or the keypad's +) and
+**Ctrl+-** step through DejaVu Sans Mono's sizes - 10, 12, 14, 16, 18,
+20, 22, 24, 28, 32, 36, 40 and 48 pixels per em
+(`gui::terminal::ZOOM_SIZES`) - drawn by TheTaaJ's TrueType rasteriser,
+ASCII too; **Ctrl+0** goes back to the bitmap font. One step up from
+the bitmap font at scale 2 (19 pixels per em) is 20, one down 18.
+
+- **The window keeps its size**: as many cells as fit in it are used
+  (`gui::terminal::zoomed`), and the text is wrapped again at the new
+  width, as when the window is resized (below, term-19). A program asking the size
+  (`stty size`) is told the new one.
+- **The cell** is DejaVu Sans Mono's advance wide, its ascender to its
+  descender high and a pixel more (`gui::terminal::mono_cell`): 12x25
+  at 20 pixels per em.
+- **Bold and italic** are made from the regular face: bold drawn twice,
+  a sixteenth of the size apart (at least a pixel); italic each row
+  moved right by a fifth of its height above the baseline. TheTaaJ
+  carries no separate bold or italic faces: each would be another
+  0.5 MB in the kernel's image, which is near what the UEFI loader can
+  place (`fonts/README.txt`).
+- **The zoom is not kept**: a new terminal, or one started again after
+  a crash, starts in the bitmap font.
+
+## Search and links (K274)
+
+**Ctrl+Shift+F** opens a bar over the bottom row: what is typed there
+is looked for in the screen and the whole history, from the newest
+line back, ASCII's letters whatever their case. The match is shown
+selected (Ctrl+Shift+C copies it), the view moved to it. Every other
+match in sight is highlighted, dark on yellow, while the bar is open
+(term-10; inverted in high contrast, which has no colours).
+
+| Key | |
+|---|---|
+| typing, Backspace | the text looked for; looked for again from the end |
+| Enter, Up, Ctrl+Shift+F | the next match further back |
+| Down | the next match further on |
+| Escape | closes the bar; the match stays selected |
+
+A match lies within one line of the screen; "(not found)" on the bar
+says there is none further that way (the search does not wrap round).
+New output moves the view back to the bottom, as any output does.
+
+**Ctrl+click** on an address or an absolute path
+(`gui::terminal::link_at`):
+
+- **a path** - '/' at the start of a word - is opened by the shell
+  (`abi::stream::OPEN`): a directory in `fileman`, a `.png` or `.jpg`
+  in `view`, any other file in `edit`, each in the background. A path
+  that is not there is said on the screen. A place after it, as
+  compilers and grep write one (`/src/a.c:12:5`), opens the editor
+  there (edit-3) - unless a file has that whole name. The program is
+  started with the path as an argument of its own, never as a line the
+  shell's language reads (`gui::terminal::open_link`), and a path with
+  a control character in it is refused.
+- **an address** (`http://`, `https://`, `ftp://`, `file://`) is copied
+  to the clipboard: TheTaaJ has no browser yet (K235). The log says
+  so.
+
+The punctuation after a link in a sentence (`.,;:!?`, a closing bracket
+it did not open) is not part of it.
+
+## Tabs and panes (K271)
+
+| Key | |
+|---|---|
+| Ctrl+Shift+T | a new tab, with a shell of its own |
+| Ctrl+Shift+D | the pane with the keys split: a new one beside it, with a shell of its own |
+| Ctrl+Shift+E | the pane with the keys split: a new one below it (term-4) |
+| Ctrl+Page Up, Ctrl+Page Down | the tab before, the next (round at the ends) |
+| Ctrl+Shift+Left, Right, Up, Down | the keys to the pane that way in the tab shown (term-9): the nearest wholly on that side, the one sharing most of the edge if several are as near, the first if they share as much; at the window's edge they stay |
+| Alt+Shift+Left, Right, Up, Down | the line nearest the pane with the keys that way (beside it for Left and Right, above or below for Up and Down) moved a twentieth of its part, a cell at least (term-11). Dragging the line with the pointer moves it too. Each pane keeps 8 columns and 2 rows; the shape is kept through a crash with the tabs |
+| Ctrl+Shift+W | the pane with the keys closed (not the terminal's own first one) |
+| a click | in a pane: it gets the keys; on the tabs' bar: that tab |
+
+A new tab's or pane's shell **starts in the directory of the shell it
+was opened from** - the one with the keys (shell-16), as any shell
+started from a shell does. A layout put back at a start on purpose
+(term-15) starts each pane's shell in the directory it was in when the
+terminal last ran (`terminal.directory.N` in the settings, term-18).
+The first pane's shell was started before the terminal read its
+settings, so it is told afterwards (`\0start-in\0` and the directory,
+`abi::stream::START_IN`, term-20): it goes there only if it has run no
+line yet, and draws its prompt again if nothing has been typed on it.
+
+`exit` in a pane's shell closes the pane; the last pane of a tab closes
+the tab. The tabs' bar, across the top, is there only with more than one
+tab: each tab's number, "split" if it has more than one pane, the one
+shown inverted, the one with the keys underlined. A split shares its
+part of the window half and half, a line between the halves, and either
+half can be split again, either way (term-4); each is its own grid, history,
+view, selection and search, and `stty size` in it says its own size.
+Zoom (Ctrl+=) and high contrast are the window's, every pane's.
+
+- **At most four shells** in one window (`PANES_MAX`): a pane's grid
+  with its history is 1.4 MiB, what it shows 0.3 MiB more.
+- **How a pane's shell is started**: the terminal sends `\0pane\0`
+  (`abi::stream::PANE`) on the keys of the shell with the keys, which
+  starts a shell as `terminal` does and sends the terminal its screen
+  and keys (`abi::display::PANE`, display message 22). The terminal
+  starts nothing itself: it has no right to.
+- **A crash** (term-4): the first pane's grid is init's kept memory
+  itself; the other panes' text - their screen and the newest of their
+  history, about 200 KiB each, without colours - is copied into the rest
+  of that memory at most every half second, with the tabs' shapes. A
+  restarted terminal asks its first shell for a new shell for each, puts
+  each one's text back, then a line saying so, and the tabs as they
+  were. The other panes' **shells** do not survive: their screens and
+  keys were the crashed terminal's. Keeping them would need init to hold
+  every pane's channels, as it holds the first's.
+- **The panel's menu** starts programs through the first pane's shell.
+- **The theme** (K231, term-4): `display theme light` (or the settings
+  window) draws the terminal's own colours dark on pale (`gui::terminal::
+  LIGHT`), `display theme dark` back. High contrast, when on, wins over
+  both. A program's own colours are drawn as they are in either theme.
+
+## Pasting at the shell's prompt (term-16)
+
+Text pasted (Ctrl+Shift+V) or dropped on the terminal while the shell
+waits for a line goes **into the line, not run**: its line ends and
+tabs show as `↵` and `⇥`, it can be edited, and Enter runs all of it,
+as the language reads a script. Before, each line end was an Enter, so
+copied text holding a newline ran its lines one by one. A line of
+several is kept for Up in the session, not in `.sh_history` (a line
+each there).
+
+A paste **cut short** - longer than a line holds (256 bytes), or than the
+terminal keeps while the shell is busy (4 KiB) - is said on a row of its
+own, and the line then needs **Enter twice** to run: a path cut short is
+another path. The first Enter only says it was seen.
+
+## The mouse (K273)
+
+- **Selecting**: drag with the left button; a **double click** selects
+  a word (letters, digits and what a path or an address holds,
+  `-_.~/:@%+#=`). Either is copied to the clipboard when the button
+  comes up, as Ctrl+Shift+C does.
+- **Reports for programs**: a program that sets mode 1000 (presses and
+  releases) or 1002 (also moves with a button held), in xterm's first
+  form or SGR's (1006), gets the clicks, the drags and the wheel as
+  xterm sends them, instead of the terminal selecting or scrolling.
+  **Shift** with the pointer selects and scrolls all the same, as in
+  xterm. Any-motion tracking (1003, term-6) reports a move with no
+  button held too, one report a cell. The desktop tells a window of
+  those moves only if it asks (desktop-11's `Window::motion`), and the
+  terminal asks only while some pane's program has 1003 on, or Ctrl is
+  held (below), and gives them back after (term-8): a move a frame is
+  work nothing else needs.
+- **Links under the pointer** (term-8, K274): with **Ctrl** held, the
+  address or path under the pointer is underlined - what Ctrl+click
+  opens. In rows of plain text; a row drawn whole (text beyond ASCII)
+  shows no underline.
+
+## A terminfo description
+
+There is no terminfo database on TheTaaJ yet (no curses has been ported).
+For a port that wants one, this is the subset above, in terminfo's own
+source form:
+
+```
+taaj|TheTaaJ's terminal,
+	am, bce, msgr, xenl,
+	colors#256, cols#80, it#8, lines#24, pairs#65536,
+	bel=^G, bold=\E[1m, clear=\E[H\E[2J, cr=\r,
+	csr=\E[%i%p1%d;%p2%dr, cub=\E[%p1%dD, cub1=^H,
+	cud=\E[%p1%dB, cud1=\n, cuf=\E[%p1%dC, cuf1=\E[C,
+	cup=\E[%i%p1%d;%p2%dH, cuu=\E[%p1%dA, cuu1=\E[A,
+	civis=\E[?25l, cnorm=\E[?25h, dch=\E[%p1%dP, dch1=\E[P,
+	dl=\E[%p1%dM, dl1=\E[M, ech=\E[%p1%dX, ed=\E[J, el=\E[K,
+	el1=\E[1K, home=\E[H, hpa=\E[%i%p1%dG, ht=^I, ich=\E[%p1%d@,
+	il=\E[%p1%dL, il1=\E[L, ind=\n, indn=\E[%p1%dS, rev=\E[7m,
+	ri=\EM, rin=\E[%p1%dT, rc=\E8, sc=\E7, rmcup=\E[?1049l,
+	smcup=\E[?1049h, rmso=\E[27m, smso=\E[7m, rmul=\E[24m,
+	smul=\E[4m, sitm=\E[3m, ritm=\E[23m, sgr0=\E[m,
+	setaf=\E[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m,
+	setab=\E[%?%p1%{8}%<%t4%p1%d%e%p1%{16}%<%t10%p1%{8}%-%d%e48;5;%p1%d%;m,
+	op=\E[39;49m, vpa=\E[%i%p1%dd, rmam=\E[?7l, smam=\E[?7h,
+	kcuu1=\E[A, kcud1=\E[B, kcuf1=\E[C, kcub1=\E[D, khome=\E[H,
+	kend=\E[F, kich1=\E[2~, kdch1=\E[3~, kpp=\E[5~, knp=\E[6~,
+	kbs=^H, kmous=\E[M,
+```
+
+There is no insert mode (`smir`): a curses library inserts with `ich`.

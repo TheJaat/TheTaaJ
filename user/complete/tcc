@@ -1,0 +1,18 @@
+# TinyCC (J19): what Tab offers after `tcc` (shell-9, K267).
+# One rule a line: an option and what it does; `* files` for the rest.
+-c        compile only: an object file, no link
+-o        the output file's name (next word)
+-E        preprocess only, to the screen
+-I        a directory searched for headers
+-L        a directory searched for libraries
+-l        link with a library (-lz: libz.a)
+-D        define a macro (-DNAME or -DNAME=VALUE)
+-U        undefine a macro
+-g        debugging information
+-O2       optimise (TinyCC does little)
+-Wall     every warning
+-Werror   a warning is an error
+-run      compile and run at once, the arguments after it the program's
+-static   link statically
+-v        the version, and the files it reads
+* files

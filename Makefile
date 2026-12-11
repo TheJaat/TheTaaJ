@@ -456,12 +456,17 @@ CRASHED_DRIVER = kbd
 # own, `term`. Not on AArch64's serial terminal, whose driver is keyboard
 # and screen in one (aarch64-keys-test empties both). see: waits for the
 # new terminal, so that what is typed next goes to its window.
-TERMINAL_KEYS   = d i s p l a y spc c r a s h spc t e r m i n a l ret see:was,kept: e c h o spc a f t e r ret ~
+# Since term-4 with a second tab open (Ctrl+Shift+T), whose text is kept
+# too: the restarted terminal asks for a new shell for it and puts its
+# text back; Ctrl+Shift+W then closes it.
+TERMINAL_KEYS   = ctrl-shift-t see:pane,1,opened e c h o spc k e p t spc i n spc a spc t a b ret ~ ctrl-pgup see:tab,1,of,2 \
+                  d i s p l a y spc c r a s h spc t e r m i n a l ret see:was,kept: see:pane,1,put,back \
+                  ctrl-pgdn next:tab,2,of,2 ctrl-shift-w see:pane,1,closed e c h o spc a f t e r ret ~
 # `stty size` (K44): the terminal's rows and columns - term's on the PC
 # (31 81 on 1024x768, 33 102 on 1280x800), the serial driver's 80 by 24
 # on AArch64 (aarch64-keys-test).
 EXPECT_SIZE     = ^(31 81|33 102)\s*$$
-EXPECT_TERMINAL = \[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the text on the screen was kept: [0-9]+ lines shown again;^after\s*$$
+EXPECT_TERMINAL = \[shell\] line: .echo kept in a tab.;\[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the text on the screen was kept: [0-9]+ lines shown again;\[term\] 1 more panes were kept through the crash;\[term\] window [0-9]+: pane 1 put back, its text kept \([1-9][0-9]* bytes\);\[term\] window [0-9]+: pane 1 closed;^after\s*$$
 # The shell's language (J82, libc/src/sh.rs at the keyboard): $(...)
 # and variables, a for loop, $? of a command not there, a wildcard, an
 # if, and Ctrl+C stopping a loop of builtins - none of which starts the
@@ -472,8 +477,13 @@ LANGUAGE_KEYS = x equal shift-4 shift-9 e c h o spc i n n e r shift-0 semicolon 
                 e c h o spc w e l c shift-8 ret \
                 i f spc c a t spc n o f i l e 2 semicolon spc t h e n spc e c h o spc y e s semicolon spc e l s e spc e c h o spc shift-apostrophe n o spc f i l e shift-apostrophe semicolon spc f i ret \
                 w h i l e spc shift-semicolon semicolon spc d o spc shift-semicolon semicolon spc d o n e ret ~ ctrl-c ~ \
-                e c h o spc a f t e r spc s t o p ret
-EXPECT_LANGUAGE = ^got inner\s*$$;^loop a\s*$$;^loop b\s*$$;^unknown command: nosuch3;^status 127\s*$$;^welcome\s*$$;^cat: nofile2: no such file;^no file\s*$$;^stopped \(Ctrl\+C\);^after stop\s*$$
+                e c h o spc a f t e r spc s t o p ret \
+                shift-p shift-s 1 equal apostrophe bracket_left shift-4 x shift-semicolon shift-4 shift-9 shift-9 2 shift-equal 3 shift-0 shift-0 bracket_right shift-dot spc apostrophe ret \
+                x equal apostrophe shift-4 shift-9 e c h o spc n o shift-0 apostrophe ret \
+                u n s e t spc shift-p shift-s 1 ret
+# shell-8: PS1's $VARIABLES and $((...)) expanded at each prompt - once:
+# X holding "$(echo no)" is shown as it is, not run.
+EXPECT_LANGUAGE = \[shell\] the prompt, expanded: "\[inner:5\]> ";\[shell\] the prompt, expanded: "\[\$$\(echo no\):5\]> ";^got inner\s*$$;^loop a\s*$$;^loop b\s*$$;^unknown command: nosuch3;^status 127\s*$$;^welcome\s*$$;^cat: nofile2: no such file;^no file\s*$$;^stopped \(Ctrl\+C\);^after stop\s*$$
 # J83: the line edited at the prompt. Each check's output is its own, as
 # the expectations are looked for anywhere in the log: the line before,
 # taken back with Up and changed ("histtwo"); a letter put in where the
@@ -484,11 +494,13 @@ EXPECT_LANGUAGE = ^got inner\s*$$;^loop a\s*$$;^loop b\s*$$;^unknown command: no
 # Tab filling in a command's name ("cmdtab"); words: Ctrl+Left, Alt+B,
 # Ctrl+Right and Alt+F each taking the cursor to where a letter goes in
 # ("wm b d" becomes "wm abc de" - through the keyboard's driver, which
-# sends Ctrl and Alt with them since word-move).
+# sends Ctrl and Alt with them since word-move); Ctrl+Backspace taking
+# "xyz" back and Ctrl+Delete the next "xyz" ("wd k q", lineedit-words).
 EDIT_KEYS     = e c h o spc h i s t o n e ret \
                 up backspace backspace backspace t w o ret \
                 e c h o spc a r r o o k left left w ret \
                 e c h o spc w m spc b spc d ctrl-left alt-b a ctrl-right c alt-f e ret \
+                e c h o spc w d spc x y z ctrl-backspace k spc x y z spc q ctrl-left ctrl-left ctrl-delete ret \
                 c h o spc s t a r t e d home e ret \
                 ctrl-r h i s t o end s r ret \
                 w r i t e spc t a b f i l e q spc a ret w r i t e spc t a b f i l e z spc a ret \
@@ -496,7 +508,7 @@ EDIT_KEYS     = e c h o spc h i s t o n e ret \
                 e c h tab spc c m d t a b ret \
                 r m spc t a b f i l e q spc t a b f i l e z ret \
                 h e l p spc l e s s ret h e l p spc n o s u c h ret
-EXPECT_EDIT   = ^histone\s*$$;^histtwo\s*$$;^arrowok\s*$$;^wm abc de\s*$$;^started\s*$$;^histonesr\s*$$;\[shell\] Tab listed 2 names: tabfileq tabfilez\s*$$;^tabfileq\s*$$;^cmdtab\s*$$;^less FILE, COMMAND \| less ;^help: nothing on nosuch - help lists the names
+EXPECT_EDIT   = ^histone\s*$$;^histtwo\s*$$;^arrowok\s*$$;^wm abc de\s*$$;^wd k q\s*$$;^started\s*$$;^histonesr\s*$$;\[shell\] Tab listed 2 names: tabfileq tabfilez\s*$$;^tabfileq\s*$$;^cmdtab\s*$$;^less FILE, COMMAND \| less ;^help: nothing on nosuch - help lists the names
 TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e ret \
                p s ret m e m ret r u n spc h e l l o ret r u n spc p e e k ret \
                w r i t e spc n o t e s spc h e l l o ret \
@@ -545,7 +557,7 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                c d spc m y backslash spc d o c s ret p w d ret l s ret c d ret \
                g i v e n spc apostrophe a spc b apostrophe spc c spc shift-apostrophe shift-apostrophe ret \
                e c h o spc a shift-apostrophe b spc c shift-apostrophe d ret \
-               e c h o spc shift-apostrophe u n c l o s e d ret e c h o spc e n d backslash ret \
+               e c h o spc shift-apostrophe u n c l o s e d ret s t i l l shift-apostrophe ret e c h o spc e n d backslash ret i n g ret \
                e c h o spc f i r s t spc shift-dot spc o u t ret e c h o spc s e c o n d spc shift-dot shift-dot spc o u t ret \
                c a t spc o u t ret l s spc d o c s shift-dot l i s t ret w c spc shift-comma spc l i s t ret \
                w c spc l o n g ret w c spc shift-comma spc l o n g ret \
@@ -562,7 +574,7 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                t i m e spc c a t spc l o n g spc shift-backslash spc w c ret \
                y e s spc shift-backslash spc g i v e n spc x p i p e ret \
                e c h o spc shift-apostrophe p spc shift-backslash spc q shift-apostrophe ret \
-               l s spc shift-backslash ret \
+               e c h o spc t w o spc w o r d s spc shift-backslash ret w c ret \
                l s spc shift-backslash spc n o s u c h 2 ret \
                l s spc shift-dot spc x spc shift-backslash spc w c ret \
                c a t spc b i n slash l s spc b i n slash l s spc shift-backslash spc c a t spc shift-dot spc b i g 4 spc shift-7 ret \
@@ -592,6 +604,7 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                $(EDIT_KEYS) \
                $(C_KEYS) \
                $(KEYBOARD_KEYS) \
+               $(SH1_KEYS) \
                s e r v i c e s ret \
                s e r v i c e s spc f i l e s ret \
                s e r v i c e s spc d i s k ret \
@@ -640,12 +653,12 @@ EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 
 EXPECT_DIRS  = ^ +23  readme;^1 file, 23 bytes;^Read me, from the host;^docs/deep/note: 7 bytes;^docs:;^ +dir  deep/;^1 directory, 1 file, 23 bytes;^docs/deep:;^ +7  note;^rm: docs: the directory is not empty;^mkdir: docs: there is already something with that name;^cat: docs: is a directory;^write: welcome/x: not a directory;^ls: work: no such file or directory;\[init\] started tools/given for the shell, from a file;^mkdir: x: the files are read-only here
 EXPECT_CD    = ^/\s*$$;^/docs\s*$$;^here: 7 bytes;^1 directory, 2 files, 30 bytes;^/docs/deep\s*$$;^inside\s*$$;^/docs/here: 12 bytes;\[init\] started \./given for the shell, from a file;^given: started in /tools;^cd: /welcome: not a directory;^cd: nowhere: no such file or directory;^cd: too many arguments;^ls: \.: no such file or directory;^rooted: 4 bytes;^home: 4 bytes
 EXPECT_MOVE  = ^thatched\s*$$;^roof\s*$$;^ln: docs as hut2: is a directory;^ln: hut as tmp/hut: not under the same mount;^cat: hut: no such file;^yes\s*$$;^ +4  docs/house;^docs/welcome: 20 bytes;^docs/long2: [0-9]+ bytes;^nested\s*$$;^mv: docs to docs/docs: a directory cannot be moved into itself;^mv: docs to rooted: not a directory;^mv: none to x: no such file or directory;^cp: docs: is a directory;^cp: welcome: there is already something with that name;^usage: mv FROM... TO;^mv: rooted to x: the files are read-only here
-EXPECT_QUOTE = ^quoted: 11 bytes;^plain: 10 bytes;^my docs/a file: 2 bytes;^/my docs\s*$$;^ +2  a file;^given: arguments .a b. .c. ..\s*$$;^ab cd\s*$$;^syntax error: a . with no . after it;^syntax error: a . at the end
+EXPECT_QUOTE = ^quoted: 11 bytes;^plain: 10 bytes;^my docs/a file: 2 bytes;^/my docs\s*$$;^ +2  a file;^given: arguments .a b. .c. ..\s*$$;^ab cd\s*$$;^unclosed\s*$$;^still\s*$$;^ending\s*$$
 EXPECT_REDIR = ^first\s*$$;^second\s*$$;^6 lines, [0-9]+ words, [0-9]+ bytes;^long: 300 lines, 1200 words, 4692 bytes;^300 lines, 1200 words, 4692 bytes;^a > b\s*$$;^none: no such file or directory;^docs: is a directory;^syntax error: the end after .>., where a file should be;^unknown command: nosuch
 EXPECT_GIVEN = ^given: the screen, no files;^given: arguments .a. .b.\s*$$;^given: the screen, and the files \([0-9]+ of them\), to read and to change;^given: the screen, and the files \([0-9]+ of them\), to read only;^usage: with files COMMAND, with readonly COMMAND;^write: saved: the files are read-only here;^rm: saved: the files are read-only here;\[fs\] asked to stall;^fs: the file service will answer nothing for 6 s;\[init\] fs has not answered for 4 s - stopping it;\[process\] [0-9]+ .fs. stopped: killed by request;\[init\] fs ended with code -1001 - restarting it
 EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - stopping it;\[init\] blk ended with code -1001 - restarting it;^during: 2 bytes;\[display\] asked to stall;\[init\] display has not answered for 2 s - stopping it;\[init\] display ended with code -1001 - restarting it;\[term\] the display was replaced: [0-9]+ lines shown again in window [0-9]+;\[display\] [0-9]+ key events from before the screen was set up taken, 0 lost;^unseen;$(EXPECT_TERMINAL);$(EXPECT_SIZE);^stty: reading 3 keys, raw;^raw: 61 \| 09 \| 0a;\[kbd\] F11: simulating a driver bug;\[init\] kbd has not answered for 2 s - stopping it;\[init\] kbd ended with code -1001 - restarting it;\[shell\] line: .echo keys.
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
-EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^syntax error: the end where a command should be;^unknown command: nosuch2;^only the last command of a pipeline
+EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^1 line, 2 words, 10 bytes;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\]- running  forever sleep > flog;^\[3\]\+ running  forever yield;^\[3\] killed  forever yield;^\[2\] killed  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^\[[0-9]+\] forever sleep\s*$$;^\[[0-9]+\]\+ running  forever sleep\s*$$;\[shell\] fg: job [0-9]+ in the foreground;\[shell\] ctrl\+z: SIGTSTP to 1 program;\[shell\] job [0-9]+ stopped by SIGTSTP;^\[[0-9]+\]\+ stopped  forever sleep\s*$$;\[shell\] bg: job [0-9]+ continued \(SIGCONT\);^\[[0-9]+\]\+ forever sleep &;\[shell\] fg: job [0-9]+ over, no job in the foreground;^fg: no current job;^bg: no current job;^kill: no such job;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
 EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin packages\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
@@ -676,6 +689,45 @@ EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt
 # and the next line is the shell's, whole.
 KEYBOARD_KEYS = w c ret t w o spc w o r d s ret ctrl-d c a t spc shift-dot spc t y p e d ret k e p t spc l i n e ret ctrl-d c a t ret a b c ctrl-c e c h o spc c l e a n ret
 EXPECT_KEYBOARD = ^1 line, 2 words, 10 bytes;^\[shell\] line: .echo clean.;^cat was stopped
+# sh-1's language at the keyboard (shell-6): `command -v` finds a program
+# where the keyboard's shell would run it; `set -o pipefail` gives a
+# pipeline's last failing status, and without it the last command's;
+# `trap` keeps an EXIT trap, and a trap on INT runs after Ctrl+C at the
+# prompt. Tab after `service st` lists its subcommands, and after `$`
+# a variable's name is completed (K267). Since shell-7 traps on the
+# kernel's signals too: TERM and HUP sent to the shell itself (`kill -TERM
+# $$`), CHLD when a background program ends. (The EXIT trap running is
+# gui-test's: a second terminal's shell ends. The first terminal's never
+# does.) shell-9: `wc -` and Tab twice lists its options with what they
+# do. shell-10: with HIGHLIGHT=1, a quoted argument is sent in yellow
+# from its opening quote (SGR 33) when its closing quote is typed; then
+# HIGHLIGHT is unset, so nothing after it is coloured. shell-12: before
+# that, `echo a | | x` is typed (and dropped with Ctrl+U): the second
+# `|` is shown on red (SGR 41), where sh-1's parser refuses the line;
+# shell-14: and sh-1's reason greyed after it (Ctrl+U drops the line, so
+# the reason in the log can only be the hint's).
+# shell-13: a file put in /bin while the colours are on wakes the prompt
+# (its watch): the commands known are listed again. shell-15: and one
+# put in the root (where LLVM's tools go). After HIGHLIGHT is unset (the
+# watches closed), one more change in /bin and in the root: the file
+# service drops a closed watch only when it next tells of a change - a
+# workaround, kept until mailbox 83 is fixed - and the second `ps` must
+# count the same channels as the first. hlnew and hlroot are removed
+# each time: /bin and the root are left as they were found.
+SH1_KEYS = c o m m a n d spc minus v spc l s ret \
+           s e t spc minus o spc p i p e f a i l semicolon spc f a l s e spc shift-backslash spc t r u e semicolon spc e c h o spc p i p e f a i l equal shift-4 shift-slash ret \
+           s e t spc shift-equal o spc p i p e f a i l semicolon spc f a l s e spc shift-backslash spc t r u e semicolon spc e c h o spc p l a i n equal shift-4 shift-slash ret \
+           t r a p spc apostrophe e c h o spc b y e apostrophe spc shift-e shift-x shift-i shift-t ret t r a p ret \
+           t r a p spc apostrophe e c h o spc g o t spc i n t apostrophe spc shift-i shift-n shift-t ret ctrl-c t r u e ret t r a p spc minus spc shift-i shift-n shift-t ret \
+           s e r v i c e spc s t tab tab ctrl-u \
+           w c spc minus tab tab ctrl-u \
+           t a b v a r equal 7 ret e c h o spc shift-4 t a b v tab ret \
+           t r a p spc apostrophe e c h o spc g o t spc t e r m apostrophe spc shift-t shift-e shift-r shift-m semicolon spc k i l l spc minus shift-t shift-e shift-r shift-m spc shift-4 shift-4 semicolon spc t r u e ret \
+           t r a p spc apostrophe e c h o spc g o t spc h u p apostrophe spc shift-h shift-u shift-p semicolon spc k i l l spc minus s spc shift-h shift-u shift-p spc shift-4 shift-4 semicolon spc t r u e ret \
+           t r a p spc apostrophe e c h o spc g o t spc c h l d apostrophe spc shift-c shift-h shift-l shift-d semicolon spc h e l l o spc shift-7 ret \
+           w a i t semicolon spc t r u e semicolon spc t r a p spc minus spc shift-t shift-e shift-r shift-m spc shift-h shift-u shift-p spc shift-c shift-h shift-l shift-d ret \
+           shift-h shift-i shift-g shift-h shift-l shift-i shift-g shift-h shift-t equal 1 ret e c h o spc apostrophe q spc q apostrophe spc h l ret e c h o spc a spc shift-backslash spc shift-backslash spc x ctrl-u w r i t e spc b i n slash h l n e w spc x ret see:[shell],/bin,changed r m spc b i n slash h l n e w ret w r i t e spc h l r o o t spc x ret see:[shell],the,root,changed r m spc h l r o o t ret u n s e t spc shift-h shift-i shift-g shift-h shift-l shift-i shift-g shift-h shift-t ret w r i t e spc b i n slash h l n e w spc x semicolon spc r m spc b i n slash h l n e w semicolon spc w r i t e spc h l r o o t spc x semicolon spc r m spc h l r o o t ret
+EXPECT_SH1 = ^/(bin/)?ls\s*$$;^pipefail=1\s*$$;^plain=0\s*$$;^trap -- 'echo bye' EXIT;^got int\s*$$;\[shell\] Tab listed 3 names: start status stop\s*$$;\[shell\] Tab listed 3 names, 3 with what they do: -c -l -w\s*$$;^-c  bytes\s*$$;\[shell\] line: .echo [$$]tabvar .;^7\s*$$;^got term\s*$$;^got hup\s*$$;^got chld\s*$$;33m'q q';41m\|;syntax error: '\|' where a command should be;\[shell\] /bin changed \([0-9]+ events\): [0-9]+ commands known;\[shell\] the root changed \([0-9]+ events\): [0-9]+ commands known
 EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 bytes;^ls: nodir: no such file or directory
 # Keys typed while the display lags (K?-lost-key): it reads nothing for
 # 3 s but answers init, and a line of 36 keys is typed meanwhile - 72
@@ -686,7 +738,7 @@ EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 byte
 # terminal the keys go straight to the shell, and the same line runs.
 HELD_KEYS    = d i s p l a y spc d e a f spc 3 ret ~ e c h o spc a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d ret ~
 EXPECT_HELD  = ^abcdefghijklmnopqrstuvwxyzabcd\s*$$
-TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_SERVICE);$(EXPECT_POISON);$(EXPECT_SURVIVE);$(EXPECT_SETTINGS);$(EXPECT_LOGRIGHT);$(EXPECT_ASKOFF);$(EXPECT_KEEPER);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD)$(EXPECT_C)
+TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_SERVICE);$(EXPECT_POISON);$(EXPECT_SURVIVE);$(EXPECT_SETTINGS);$(EXPECT_LOGRIGHT);$(EXPECT_ASKOFF);$(EXPECT_KEEPER);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD);$(EXPECT_SH1)$(EXPECT_C)
 # The disk the boot tests attach: a 4 MiB TaajFS volume made on the host
 # by tfstool, with one file in it for the OS to read. After the boot,
 # check-boot.sh reads back - with tfstool again - the file the OS wrote.
@@ -767,6 +819,17 @@ define put-site
 	@for file in $(SITE_FILES); do \
 	    $(TFSTOOL_RS) rm $(1) www/$$file > /dev/null 2>&1; \
 	    $(TFSTOOL_RS) put $(1) www/$$file $(SITE_DIR)/$$file > /dev/null || exit 1; \
+	done
+endef
+# What Tab offers after the ported programs (shell-9, K267): their
+# descriptions (user/complete), put in /etc/complete of a run disk - the
+# disks with TCC and LLVM. put-complete DISK.
+COMPLETE_FILES = tcc clang ld.lld llc llvm-mc
+define put-complete
+	@$(TFSTOOL_RS) mkdir $(1) etc > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(1) etc/complete > /dev/null 2>&1; true
+	@for file in $(COMPLETE_FILES); do \
+	    $(TFSTOOL_RS) rm $(1) etc/complete/$$file > /dev/null 2>&1; \
+	    $(TFSTOOL_RS) put $(1) etc/complete/$$file user/complete/$$file > /dev/null || exit 1; \
 	done
 endef
 # The desktop's programs (K126: notify), on a line of their own: the
@@ -997,6 +1060,7 @@ run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 tfstool-rs $(if $(
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(RUN_DISK)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_DISK)
 	$(call put-site,$(RUN_DISK))
+	$(call put-complete,$(RUN_DISK))
 ifeq ($(RUN_DISK_BOOT),yes)
 	$(call put-boot,$(RUN_DISK))
 endif
@@ -2352,6 +2416,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(RUN_A64_DISK)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_A64_DISK)
 	$(call put-site,$(RUN_A64_DISK))
+	$(call put-complete,$(RUN_A64_DISK))
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_A64_DISK) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zlib.sh $(RUN_A64_DISK) $(C_A64_BIN)/libz.a
@@ -3328,7 +3393,7 @@ gui64-test: iso64 cprogs64 tfstool-rs
 	@# them (desktop-5's journal entry, bug 1).
 	$(call make-test-disk,$(GUI64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),ime gldemo browse clock calendar)
 	$(call put-site,$(GUI64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
 
 # The browser on the web (browse-3): `browse` fetching pages, a sheet, a
@@ -3388,7 +3453,8 @@ endif
 # Chinese, Japanese, Korean, nine Indian scripts, Hebrew, Arabic and Thai
 # from the fonts in /fonts, and the screen is searched for each row as
 # the same code draws it on the host (languages-test.sh). 16 MiB: the
-# fonts are 4.1 MB, 1010 blocks more than a test disk's 2048 hold.
+# fonts are 4.7 MB with the terminal's bold and oblique faces (term-14),
+# 1208 blocks with their licences - more than a test disk's 2048 hold.
 LANGUAGES64_LOG     = $(BUILD_DIR)/languages64.log
 LANGUAGES_A64_LOG   = $(BUILD_DIR)/aarch64/languages.log
 LANGUAGES_DISK_BLOCKS = 4096

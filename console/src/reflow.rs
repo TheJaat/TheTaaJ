@@ -1,0 +1,794 @@
+//! Text wrapped again when the terminal's width changes (term-19).
+//!
+//! A row that a long line filled to the right edge is marked as going on
+//! in the next one (`Grid::wrapped` on the screen; `CONTINUES` in the
+//! header of a line of the history). The rows of one such line are a
+//! *logical line*. When the width changes, every logical line - in the
+//! history and on the screen - is cut into rows of the new width again,
+//! so a narrower terminal wraps what it would have cut off, and a wider
+//! one joins what it had wrapped.
+//!
+//! No memory is taken (the kernel's console uses this crate too). While
+//! the main screen is shown, the alternate screen's copy of it
+//! (`main_cells`, `main_attrs`) is unused, and a logical line is copied
+//! there while it is written again. The cost is bounded by the grid's
+//! fixed sizes: the history is walked a few times (HISTORY_WORDS at
+//! most), the screen once.
+//!
+//! What a re-wrap keeps in place: the cursor, on the same character (or
+//! as far past the line's end as it was), and - through `spot` and
+//! `place` - any other point the terminal holds, such as a selection's
+//! ends.
+
+use crate::{Grid, History, BLANK, HISTORY_LINES, HISTORY_WORDS, MARKED, MARK_ENTRIES, MAX_COLUMNS, MAX_ROWS, WIDE};
+
+/// In a history line's header: the line goes on in the next one.
+pub(crate) const CONTINUES: u32 = 1 << 31;
+/// The header's cell count.
+pub(crate) const LENGTH: u32 = !CONTINUES;
+/// How many cells the scratch space holds: the alternate screen's copy
+/// of the main one, flattened.
+const SCRATCH: usize = MAX_COLUMNS * MAX_ROWS;
+/// In the scratch's cells, while the screen is being wrapped again: a
+/// logical line ends here. Not a character, WIDE or a marked cell.
+const END: u32 = 0x7FFF_FFFE;
+
+/// A point in the text that a re-wrap keeps (term-19, `Grid::spot`): its
+/// logical line counted from the cursor's (negative above it), and the
+/// cell in that line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Spot {
+    pub from_cursor: isize,
+    pub offset: usize,
+}
+
+/// Where the row that starts at cell `start` of a line `len` long ends,
+/// cut at `width`: a wide character (a head, then WIDE) never parts -
+/// one that would cross the edge starts the next row. A row holds one
+/// cell at least, whatever the width.
+fn row_end(cells: &mut impl FnMut(usize) -> u32, len: usize, width: usize, start: usize) -> usize {
+    let mut column = 0;
+    let mut i = start;
+    while i < len {
+        let w = if i + 1 < len && cells(i + 1) == WIDE && cells(i) != WIDE { 2 } else { 1 };
+        if column + w > width && column > 0 {
+            return i;
+        }
+        column += w;
+        i += w;
+    }
+    len
+}
+
+/// The rows a line `len` long makes at `width`: for each, the cells
+/// `from..to` and whether the line goes on in the next. An empty line is
+/// one row.
+fn rows_of(mut cells: impl FnMut(usize) -> u32, len: usize, width: usize, mut row: impl FnMut(usize, usize, bool)) {
+    let mut start = 0;
+    loop {
+        let end = row_end(&mut cells, len, width, start);
+        row(start, end, end < len);
+        if end >= len {
+            return;
+        }
+        start = end;
+    }
+}
+
+/// How many rows `rows_of` makes.
+fn count_rows(cells: impl FnMut(usize) -> u32, len: usize, width: usize) -> usize {
+    let mut n = 0;
+    rows_of(cells, len, width, |_, _, _| n += 1);
+    n
+}
+
+impl History {
+    /// Row `i` of the history, counted from the oldest: its slot in
+    /// `starts`.
+    fn slot(&self, i: usize) -> usize {
+        (self.first as usize + i) % HISTORY_LINES
+    }
+
+    fn row_start(&self, i: usize) -> usize {
+        self.starts[self.slot(i)] as usize % HISTORY_WORDS
+    }
+
+    /// Row `i`'s cells, and whether it goes on in the next.
+    pub(crate) fn row_header(&self, i: usize) -> (usize, bool) {
+        let header = self.words[self.row_start(i)];
+        (((header & LENGTH) as usize).min(MAX_COLUMNS), header & CONTINUES != 0)
+    }
+
+    /// Cell `k` of row `i` (`k` < its length).
+    fn row_cell(&self, i: usize, k: usize) -> (u32, u32) {
+        let start = self.row_start(i);
+        (self.words[(start + 1 + 2 * k) % HISTORY_WORDS], self.words[(start + 2 + 2 * k) % HISTORY_WORDS])
+    }
+
+    /// The logical line whose first row is `first`: its rows, and its cells.
+    fn line_at(&self, first: usize) -> (usize, usize) {
+        let (mut rows, mut cells) = (0, 0);
+        while first + rows < self.len() {
+            let (n, more) = self.row_header(first + rows);
+            rows += 1;
+            cells += n;
+            if !more {
+                break;
+            }
+        }
+        (rows, cells)
+    }
+
+    /// Cell `k` of the logical line whose first row is `first`, found row
+    /// by row from `at` (row, cells before it), which it moves on - so a
+    /// line read in order is read once.
+    fn line_cell(&self, at: &mut (usize, usize), k: usize) -> (u32, u32) {
+        loop {
+            let (n, _) = self.row_header(at.0);
+            if k < at.1 + n || n == 0 && k == at.1 {
+                return self.row_cell(at.0, k - at.1);
+            }
+            *at = (at.0 + 1, at.1 + n);
+        }
+    }
+
+    /// The newest row marked as going on (into the screen): no longer.
+    pub(crate) fn end_newest(&mut self) {
+        if self.len() > 0 {
+            let start = self.row_start(self.len() - 1);
+            self.words[start] &= LENGTH;
+        }
+    }
+
+    /// The history's rows wrapped again at `width` (`Grid::resize`), in
+    /// place: a wider width forwards from the oldest line, a narrower one
+    /// backwards from the newest, so nothing is written over before it
+    /// has been read; each logical line copied to `scratch` first. The
+    /// oldest lines are dropped if the new rows do not fit. False if it
+    /// cannot be done safely - a line longer than the scratch, or one
+    /// that would grow while others shrink (rows a wide character's
+    /// padding left short) - and then the caller empties the history.
+    fn rewrap(&mut self, width: usize, scratch: &mut [u32], scratch_attrs: &mut [u32]) -> bool {
+        let rows = self.len();
+        if rows == 0 {
+            return true;
+        }
+        // Pass 1: each logical line's rows and words, old and new.
+        let (mut new_words, mut new_rows) = (0usize, 0usize);
+        let (mut grows, mut shrinks) = (false, false);
+        let mut first = 0;
+        while first < rows {
+            let (r, c) = self.line_at(first);
+            if c > SCRATCH {
+                return false;
+            }
+            let n = count_rows(reader(self, first), c, width);
+            grows |= n > r;
+            shrinks |= n < r;
+            new_words += n + 2 * c;
+            new_rows += n;
+            first += r;
+        }
+        if grows && shrinks {
+            return false;
+        }
+        if !grows && !shrinks {
+            // The same rows: nothing to move. Only the oldest dropped if
+            // need be - never needed, as nothing grew.
+            return true;
+        }
+        // The oldest lines dropped until the rest fits: rows in `starts`,
+        // words in the ring with one to spare (`push`'s rule).
+        let (mut kept_first, mut kept_new_words, mut kept_new_rows) = (0, new_words, new_rows);
+        while kept_new_rows > HISTORY_LINES || kept_new_words + 1 > HISTORY_WORDS {
+            let (r, c) = self.line_at(kept_first);
+            let n = count_rows(reader(self, kept_first), c, width);
+            kept_new_words -= n + 2 * c;
+            kept_new_rows -= n;
+            kept_first += r;
+        }
+        if kept_first >= rows {
+            self.clear();
+            return true;
+        }
+        let base = self.row_start(kept_first);
+        // Pass 2. Positions unrolled (from `base`), each taken % the ring.
+        if shrinks {
+            // Wider: forwards, each line written no further than it was.
+            let (mut word, mut row) = (base, kept_first);
+            let mut first = kept_first;
+            while first < rows {
+                let (r, c) = self.line_at(first);
+                let goes_on = self.row_header(first + r - 1).1;
+                self.copy_line(first, c, scratch, scratch_attrs);
+                self.write_line(&mut word, &mut row, c, width, goes_on, scratch, scratch_attrs);
+                first += r;
+            }
+            (self.count, self.end) = ((row - kept_first) as u32, (word % HISTORY_WORDS) as u32);
+            self.first = ((self.first as usize + kept_first) % HISTORY_LINES) as u32;
+        } else {
+            // Narrower: backwards, the kept lines ending where they now
+            // need to; each line's start no earlier than it was.
+            let end = base + kept_new_words;
+            let (mut word_end, mut row_end) = (end, kept_first + kept_new_rows);
+            // The lines' first rows, newest first: found by walking back.
+            let mut last = rows;
+            while last > kept_first {
+                let mut first = last - 1;
+                while first > kept_first && self.row_header(first - 1).1 {
+                    first -= 1;
+                }
+                let (r, c) = self.line_at(first);
+                let goes_on = self.row_header(first + r - 1).1;
+                self.copy_line(first, c, scratch, scratch_attrs);
+                let n = count_rows(|k| scratch[k], c, width);
+                let (mut word, mut row) = (word_end - (n + 2 * c), row_end - n);
+                (word_end, row_end) = (word, row);
+                self.write_line(&mut word, &mut row, c, width, goes_on, scratch, scratch_attrs);
+                last = first;
+            }
+            self.first = ((self.first as usize + kept_first) % HISTORY_LINES) as u32;
+            (self.count, self.end) = (kept_new_rows as u32, (end % HISTORY_WORDS) as u32);
+        }
+        true
+    }
+
+    /// The logical line at `first`, `c` cells, into the scratch.
+    fn copy_line(&self, first: usize, c: usize, scratch: &mut [u32], scratch_attrs: &mut [u32]) {
+        let mut at = (first, 0);
+        for k in 0..c {
+            (scratch[k], scratch_attrs[k]) = self.line_cell(&mut at, k);
+        }
+    }
+
+    /// The `c` cells in the scratch written as rows of `width`, from word
+    /// `word` and row `row` (counted from the old oldest), which it moves
+    /// on.
+    /// `goes_on`: the line's last row still goes on, onto the screen.
+    #[allow(clippy::too_many_arguments)]
+    fn write_line(&mut self, word: &mut usize, row: &mut usize, c: usize, width: usize, goes_on: bool, scratch: &[u32], scratch_attrs: &[u32]) {
+        let (words, starts, first) = (&mut self.words, &mut self.starts, self.first as usize);
+        rows_of(|k| scratch[k], c, width, |from, to, more| {
+            let more = more || (to >= c && goes_on);
+            let start = *word % HISTORY_WORDS;
+            starts[(first + *row) % HISTORY_LINES] = start as u32;
+            words[start] = (to - from) as u32 | if more { CONTINUES } else { 0 };
+            for (k, cell) in (from..to).enumerate() {
+                words[(start + 1 + 2 * k) % HISTORY_WORDS] = scratch[cell];
+                words[(start + 2 + 2 * k) % HISTORY_WORDS] = scratch_attrs[cell];
+            }
+            *word += 1 + 2 * (to - from);
+            *row += 1;
+        });
+    }
+}
+
+/// A logical line's cells, from its first row `first`, read in order
+/// row by row (pass 1); asked for an earlier cell, from the start again.
+fn reader(history: &History, first: usize) -> impl FnMut(usize) -> u32 + '_ {
+    let mut at = (first, 0);
+    move |k| {
+        if k < at.1 {
+            at = (first, 0);
+        }
+        history.line_cell(&mut at, k).0
+    }
+}
+
+impl Grid {
+    /// The scratch space: the alternate screen's copy of the main one,
+    /// free while the main screen is shown.
+    fn scratch(&mut self) -> (&mut History, &mut [u32], &mut [u32]) {
+        (&mut self.history, self.main_cells.as_flattened_mut(), self.main_attrs.as_flattened_mut())
+    }
+
+    /// Everything wrapped again at `columns` (`resize`, term-19): the
+    /// history, then the screen, `rows` tall. The main screen only: the
+    /// alternate one is a program's to draw again.
+    pub(crate) fn reflow(&mut self, columns: usize, rows: usize) {
+        let (history, scratch, scratch_attrs) = self.scratch();
+        if !history.rewrap(columns, scratch, scratch_attrs) {
+            history.clear();
+        }
+        self.reflow_screen(columns, rows);
+    }
+
+    /// Whether the screen's text fits the scratch, with a mark after each
+    /// line - not if every row of the biggest screen is full to its edge
+    /// and none wrapped; then it is cut as before.
+    pub(crate) fn reflow_fits(&self) -> bool {
+        (0..self.rows).map(|r| self.row_cells(r, self.columns) + 1).sum::<usize>() <= SCRATCH
+    }
+
+    /// The screen wrapped again: its logical lines - with the history's
+    /// last one, if it goes on onto the screen - into the scratch, then
+    /// back as rows of `columns`, the cursor on the same character. Rows
+    /// that no longer fit above the cursor go into the history; blank
+    /// lines below the cursor are what gives way first.
+    fn reflow_screen(&mut self, columns: usize, rows: usize) {
+        let (old_columns, old_rows) = (self.columns, self.rows);
+        // How much the screen puts in the scratch, at most.
+        let screen_cells: usize = (0..old_rows).map(|r| self.row_cells(r, old_columns) + 1).sum();
+        let mut n = 0;
+        // The history's last logical line, if it goes on onto the screen
+        // and fits: taken out of the history, to be wrapped with it.
+        let history_rows = self.history.len();
+        if history_rows > 0 && self.history.row_header(history_rows - 1).1 {
+            let mut first = history_rows - 1;
+            while first > 0 && self.history.row_header(first - 1).1 {
+                first -= 1;
+            }
+            let (_, c) = self.history.line_at(first);
+            if c + screen_cells <= SCRATCH {
+                let (history, scratch, scratch_attrs) = self.scratch();
+                history.copy_line(first, c, scratch, scratch_attrs);
+                n = c;
+                let start = history.row_start(first);
+                (history.count, history.end) = (first as u32, start as u32);
+            } else {
+                self.history.end_newest();
+            }
+        }
+        // The screen, row by row: a row that wrapped in full, any other
+        // without its trailing blanks; the cursor's place in its line.
+        let (mut line, mut cursor) = (0usize, (0usize, 0usize));
+        let mut line_start = 0;
+        let mut last_text_line = 0;
+        let (cursor_column, cursor_row) = (self.column, self.row);
+        for r in 0..old_rows {
+            let count = self.row_cells(r, old_columns);
+            if r == cursor_row {
+                cursor = (line, n - line_start + cursor_column);
+            }
+            let wraps = self.wrapped[r] != 0 && r + 1 < old_rows;
+            let (scratch, scratch_attrs) = (self.main_cells.as_flattened_mut(), self.main_attrs.as_flattened_mut());
+            scratch[n..n + count].copy_from_slice(&self.cells[r][..count]);
+            scratch_attrs[n..n + count].copy_from_slice(&self.attrs[r][..count]);
+            n += count;
+            if count > 0 {
+                last_text_line = line;
+            }
+            if !wraps {
+                scratch[n] = END;
+                n += 1;
+                line += 1;
+                line_start = n;
+            }
+        }
+        // The lines kept: through the cursor's, and any with text after it.
+        let lines = last_text_line.max(cursor.0) + 1;
+        // Where each row goes: counted first, so that the rows above the
+        // cursor that do not fit are known before any is written.
+        let scratch: &[u32] = self.main_cells.as_flattened();
+        let mut total = 0;
+        let mut cursor_at = (0, 0);
+        let mut start = 0;
+        for l in 0..lines {
+            let mut len = 0;
+            while scratch[start + len] != END {
+                len += 1;
+            }
+            let row0 = total;
+            total += count_rows(|k| scratch[start + k], len, columns);
+            if l == cursor.0 {
+                cursor_at = place_in_line(|k| scratch[start + k], len, columns, cursor.1);
+                cursor_at.1 += row0;
+                total = total.max(cursor_at.1 + 1);
+            }
+            start += len + 1;
+        }
+        let shift = if total > rows { (total - rows).min(cursor_at.1) } else { 0 };
+        // Written: rows above `shift` into the history, the next `rows`
+        // onto the screen, any further dropped.
+        for row in 0..MAX_ROWS {
+            self.cells[row] = [BLANK; MAX_COLUMNS];
+            self.attrs[row] = [0; MAX_COLUMNS];
+            self.wrapped[row] = 0;
+        }
+        let mut row = 0;
+        let mut start = 0;
+        for l in 0..lines {
+            let mut len = 0;
+            while self.main_cells.as_flattened()[start + len] != END {
+                len += 1;
+            }
+            // The cursor past its line's text, on a row of its own below
+            // it (blanks typed at a narrow width): the rows up to the
+            // cursor's go on, full of blanks, so the line stays one.
+            let line_row0 = row;
+            let spill = if l == cursor.0 { cursor_at.1.saturating_sub(line_row0) } else { 0 };
+            let mut from = 0;
+            loop {
+                let to = {
+                    let scratch = self.main_cells.as_flattened();
+                    row_end(&mut |k| scratch[start + k], len, columns, from)
+                };
+                let more = to < len || row - line_row0 < spill;
+                let keep = if to >= len && more { columns } else { to - from };
+                self.place_row(row, shift, rows, start + from, start + to, more, keep);
+                row += 1;
+                if to >= len {
+                    break;
+                }
+                from = to;
+            }
+            while row - line_row0 <= spill && l == cursor.0 {
+                let more = row - line_row0 < spill;
+                self.place_row(row, shift, rows, start, start, more, if more { columns } else { 0 });
+                row += 1;
+            }
+            start += len + 1;
+        }
+        self.column = cursor_at.0;
+        self.row = cursor_at.1.saturating_sub(shift).min(rows - 1);
+    }
+
+    /// Row `row` of the re-wrapped text, the scratch's cells `from..to`:
+    /// into the history above `shift`, onto the screen below it, dropped
+    /// past the screen's bottom.
+    /// `keep`: the cells that are the line's - `to - from`, or a whole
+    /// row (blanks after the text) when the line goes on past them.
+    #[allow(clippy::too_many_arguments)]
+    fn place_row(&mut self, row: usize, shift: usize, rows: usize, from: usize, to: usize, more: bool, keep: usize) {
+        if row < shift {
+            let marks = &self.marks;
+            let base = |v: u32| if v & MARKED != 0 && v != WIDE { marks[((v & !MARKED) as usize) % MARK_ENTRIES][0] } else { v };
+            let (cells, attrs) = (self.main_cells.as_flattened(), self.main_attrs.as_flattened());
+            self.history.push(keep.max(to - from), |k| if from + k < to { (base(cells[from + k]), attrs[from + k]) } else { (BLANK, 0) });
+            if more {
+                self.history.mark_newest();
+            }
+            for k in from..to {
+                let v = self.main_cells.as_flattened()[k];
+                self.free(v);
+            }
+        } else if row - shift < rows {
+            let r = row - shift;
+            let n = to - from;
+            self.cells[r][..n].copy_from_slice(&self.main_cells.as_flattened()[from..to]);
+            self.attrs[r][..n].copy_from_slice(&self.main_attrs.as_flattened()[from..to]);
+            self.wrapped[r] = if more { keep.max(n) as u32 + 1 } else { 0 };
+        } else {
+            for k in from..to {
+                let v = self.main_cells.as_flattened()[k];
+                self.free(v);
+            }
+        }
+    }
+
+    /// The cells of screen row `r` that are text: all `columns` if it
+    /// wrapped, else up to its last cell that is not a plain blank.
+    fn row_cells(&self, r: usize, columns: usize) -> usize {
+        if self.wrapped[r] != 0 {
+            return (self.wrapped[r] as usize - 1).min(columns);
+        }
+        let mut n = columns;
+        while n > 0 && self.cells[r][n - 1] == BLANK && self.attrs[r][n - 1] == 0 {
+            n -= 1;
+        }
+        n
+    }
+
+    /// Every row there is to read (`lines`, history then screen), each
+    /// with its cells and whether it goes on in the next.
+    fn row_info(&self, line: usize) -> (usize, bool) {
+        let history = self.history_len();
+        if line < history {
+            self.history.row_header(line)
+        } else {
+            let r = line - history;
+            let more = self.wrapped[r] != 0 && r + 1 < self.rows;
+            (if more { self.row_cells(r, self.columns) } else { self.columns }, more)
+        }
+    }
+
+    /// The logical line `line` (`lines`) is in, counted from the first,
+    /// and the cells of it before `line`.
+    fn logical(&self, line: usize) -> (usize, usize) {
+        let (mut index, mut before) = (0, 0);
+        for l in 0..line {
+            let (n, more) = self.row_info(l);
+            if more {
+                before += n;
+            } else {
+                index += 1;
+                before = 0;
+            }
+        }
+        (index, before)
+    }
+
+    /// A point in the text (line `line` of `lines`, cell `column`) as a
+    /// re-wrap keeps it (term-19): `place` finds it again after `resize`.
+    pub fn spot(&self, line: usize, column: usize) -> Spot {
+        let (index, before) = self.logical(line.min(self.lines().saturating_sub(1)));
+        let (cursor, _) = self.logical(self.history_len() + self.row);
+        Spot { from_cursor: index as isize - cursor as isize, offset: before + column }
+    }
+
+    /// Where `spot` is now: its line (`lines`) and cell - in the same
+    /// logical line, at the same cell of it, clamped to the text there is.
+    pub fn place(&self, spot: Spot) -> (usize, usize) {
+        let (cursor, _) = self.logical(self.history_len() + self.row);
+        let want = (cursor as isize + spot.from_cursor).max(0) as usize;
+        let total = self.lines();
+        let (mut index, mut line) = (0, 0);
+        while index < want && line < total {
+            if !self.row_info(line).1 {
+                index += 1;
+            }
+            line += 1;
+        }
+        if line >= total {
+            return (total.saturating_sub(1), 0);
+        }
+        let mut offset = spot.offset;
+        loop {
+            let (n, more) = self.row_info(line);
+            if !more || offset < n || line + 1 >= total {
+                return (line, offset.min(self.columns.saturating_sub(1)));
+            }
+            offset -= n;
+            line += 1;
+        }
+    }
+}
+
+/// Where cell `offset` of a line `len` long goes when it is cut at
+/// `width`: (column, row in the line). Past the line's end, as many
+/// blanks further on (the cursor after spaces it typed); at the right
+/// edge, `width` itself - about to wrap, as the grid keeps it.
+fn place_in_line(mut cells: impl FnMut(usize) -> u32, len: usize, width: usize, offset: usize) -> (usize, usize) {
+    let width = width.max(1);
+    let (mut start, mut row) = (0, 0);
+    loop {
+        let end = row_end(&mut cells, len, width, start);
+        if offset < end {
+            return (offset - start, row);
+        }
+        if end >= len {
+            let past = offset - start;
+            let (more, column) = (past / width, past % width);
+            return if column == 0 && more > 0 { (width, row + more - 1) } else { (column, row + more) };
+        }
+        start = end;
+        row += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::boxed::Box;
+    use std::string::String;
+    use std::vec::Vec;
+
+    fn grid(columns: usize, rows: usize) -> Box<Grid> {
+        // SAFETY: every field of Grid is a plain integer (`Grid::zeroed`).
+        let mut g = unsafe { Box::<Grid>::new_zeroed().assume_init() };
+        g.reset(columns, rows);
+        g
+    }
+
+    fn write(g: &mut Grid, s: &str) {
+        g.write_all(s.as_bytes(), &mut |_| {});
+    }
+
+    /// Every logical line there is - the history's and the screen's - as
+    /// text, without the trailing blanks of each; trailing empty lines
+    /// dropped.
+    fn logical_lines(g: &Grid) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut line = String::new();
+        for l in 0..g.lines() {
+            let (_, more) = g.row_info(l);
+            let n = if l < g.history_len() { g.history.row_header(l).0 } else { g.size().0 };
+            for column in 0..n {
+                let c = g.line_at(l, column);
+                // A wide character's tail is a blank to `line_at`: skipped.
+                if l < g.history_len() && g.history.row_cell(l, column).0 == WIDE {
+                    continue;
+                }
+                if l >= g.history_len() && g.cells[l - g.history_len()][column] == WIDE {
+                    continue;
+                }
+                line.push(c);
+            }
+            if !more {
+                out.push(String::from(line.trim_end()));
+                line.clear();
+            }
+        }
+        while out.last().is_some_and(|l| l.is_empty()) {
+            out.pop();
+        }
+        out
+    }
+
+    fn text_lines() -> Vec<String> {
+        (0..60).map(|n| {
+            let mut s = std::format!("{n}: ");
+            for k in 0..(n * 7) % 130 {
+                s.push(char::from(b'a' + (k % 26) as u8));
+            }
+            s
+        }).collect()
+    }
+
+    #[test]
+    fn narrowing_and_widening_keep_every_line_whole() {
+        let mut g = grid(80, 24);
+        let lines = text_lines();
+        for line in &lines {
+            write(&mut g, line);
+            write(&mut g, "\r\n");
+        }
+        write(&mut g, "prompt> ");
+        let mut expected: Vec<String> = lines.iter().map(|l| String::from(l.trim_end())).collect();
+        expected.push(String::from("prompt>"));
+        assert_eq!(logical_lines(&g), expected);
+        for (columns, rows) in [(33, 24), (7, 10), (120, 30), (12, 5), (80, 24), (79, 24), (81, 25)] {
+            g.resize(columns, rows);
+            assert_eq!(logical_lines(&g), expected, "at {columns}x{rows}");
+            // The cursor still after "prompt> ".
+            let (column, row) = g.cursor();
+            assert!(row < rows && column <= columns);
+            // Still 8 cells into the prompt's line: after "prompt> " -
+            // at 7 columns, on the row below "prompt>", which goes on.
+            assert_eq!(g.spot(g.history_len() + row, column).offset, 8, "at {columns}x{rows}");
+        }
+        // The cursor is after the prompt's blank: typing goes on there.
+        write(&mut g, "ls");
+        assert_eq!(logical_lines(&g).last().map(String::as_str), Some("prompt> ls"));
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_character() {
+        let mut g = grid(20, 5);
+        // The cursor put on the second row of a wrapped line.
+        write(&mut g, "first\r\nabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\x1b[3;4H");
+        let under = |g: &Grid| {
+            let (column, row) = g.cursor();
+            g.at(column, row)
+        };
+        let before = under(&g);
+        assert_eq!(before, 'x', "the line's second row, its fourth cell");
+        for (columns, rows) in [(9, 5), (4, 3), (40, 5), (13, 2), (20, 5)] {
+            g.resize(columns, rows);
+            assert_eq!(under(&g), before, "at {columns}x{rows}: cursor {:?}", g.cursor());
+        }
+    }
+
+    #[test]
+    fn a_wide_character_never_parts_and_marks_stay() {
+        let mut g = grid(10, 4);
+        write(&mut g, "ab中文e\u{301}x");
+        g.resize(3, 4);
+        // "ab", then 中 (two cells, would cross the edge at column 2), 文,
+        // then é with its accent and x.
+        // "ab"; 中 would cross the edge at column 2: the next row; 文
+        // likewise; é (with its accent) after it, then x.
+        assert_eq!((g.at(0, 0), g.at(1, 0)), ('a', 'b'));
+        assert_eq!(g.at(0, 1), '中');
+        assert_eq!((g.at(0, 2), g.at(2, 2)), ('文', 'e'));
+        assert!(matches!(g.cell(2, 2), crate::Cell::Char { count: 1, .. }), "the accent kept with its letter");
+        assert_eq!(g.at(0, 3), 'x');
+        g.resize(10, 4);
+        assert_eq!((g.at(0, 0), g.at(2, 0), g.at(4, 0), g.at(6, 0), g.at(7, 0)), ('a', '中', '文', 'e', 'x'));
+        assert!(matches!(g.cell(6, 0), crate::Cell::Char { count: 1, .. }));
+    }
+
+    #[test]
+    fn a_selection_kept_by_spots_stays_on_its_characters() {
+        let mut g = grid(30, 6);
+        for n in 0..12 {
+            write(&mut g, &std::format!("line {n} with some words to wrap\r\n"));
+        }
+        // Points on screen row 2 and in the history (line 3).
+        let at = |g: &Grid, (line, column): (usize, usize)| g.line_at(line, column);
+        let points = [(g.history_len() + 2, 5), (3, 8), (g.history_len() + 4, 0)];
+        let chars: Vec<char> = points.iter().map(|&p| at(&g, p)).collect();
+        let spots: Vec<Spot> = points.iter().map(|&(line, column)| g.spot(line, column)).collect();
+        for (columns, rows) in [(11, 6), (50, 8), (7, 3), (30, 6)] {
+            g.resize(columns, rows);
+            for (k, spot) in spots.iter().enumerate() {
+                let place = g.place(*spot);
+                assert_eq!(at(&g, place), chars[k], "point {k} at {columns}x{rows}: {place:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_history_narrowed_to_one_column_is_bounded_and_whole() {
+        let mut g = grid(MAX_COLUMNS, 50);
+        let long: String = (0..MAX_COLUMNS - 1).map(|k| char::from(b'a' + (k % 26) as u8)).collect();
+        for _ in 0..(HISTORY_LINES + 200) {
+            write(&mut g, &long);
+            write(&mut g, "\r\n");
+        }
+        assert!(g.history_len() > 0);
+        g.resize(1, 50);
+        // The oldest lines dropped to fit: the newest kept, whole.
+        assert!(g.history_len() <= HISTORY_LINES);
+        assert!(g.history.sound());
+        let lines = logical_lines(&g);
+        assert!(lines.iter().all(|l| l.is_empty() || long.ends_with(l.as_str())), "every line kept is a tail of one written");
+        g.resize(MAX_COLUMNS, 50);
+        assert!(g.history.sound());
+        let lines = logical_lines(&g);
+        assert!(lines.iter().filter(|l| !l.is_empty()).last().is_some_and(|l| *l == long), "the newest line whole again");
+    }
+
+    #[test]
+    fn the_main_screen_is_wrapped_again_when_it_comes_back() {
+        // term-21: resized while a full-screen program has the alternate
+        // screen, the main one is wrapped again when the program ends.
+        let mut g = grid(20, 5);
+        write(&mut g, "first line\r\nabcdefghijklmnopqrstuvwxyz0123\r\n$ ");
+        let before = logical_lines(&g);
+        write(&mut g, "\x1b[?1049h\x1b[Hfull screen");
+        g.resize(8, 4);
+        write(&mut g, "\x1b[Hredrawn");
+        g.resize(11, 6);
+        write(&mut g, "\x1b[?1049l");
+        assert_eq!(g.size(), (11, 6));
+        assert_eq!(logical_lines(&g), before, "every line whole, at 11 columns");
+        assert_eq!((g.at(0, 1), g.at(0, 2), g.at(0, 3)), ('a', 'l', 'w'), "the long line wrapped at 11");
+        // The cursor after the prompt, as it was.
+        let (column, row) = g.cursor();
+        assert_eq!((g.at(0, row), column), ('$', 2));
+        write(&mut g, "ls");
+        assert_eq!(logical_lines(&g).last().map(String::as_str), Some("$ ls"));
+        // Widened again while aside: joined.
+        write(&mut g, "\x1b[?1049h");
+        g.resize(40, 6);
+        write(&mut g, "\x1b[?1049l");
+        assert_eq!(g.at(0, 1), 'a');
+        assert_eq!(g.at(29, 1), '3', "the long line on one row at 40");
+    }
+
+    #[test]
+    fn the_alternate_screen_is_cut_not_wrapped_and_erasing_ends_a_wrap() {
+        let mut g = grid(10, 3);
+        write(&mut g, "0123456789abc");
+        assert_ne!(g.wrapped[0], 0);
+        write(&mut g, "\x1b[?1049h\x1b[H");
+        write(&mut g, "full screen program");
+        g.resize(5, 3);
+        assert_eq!(g.at(0, 0), 'f');
+        assert_eq!(g.at(4, 0), ' ', "cut at the edge: the rest hidden, not wrapped");
+        write(&mut g, "\x1b[?1049l");
+        // Back on the main screen, its rows as they were (its own wrap
+        // kept for the next change of width).
+        assert_ne!(g.wrapped[0], 0);
+        // An erase to the row's end breaks the wrap.
+        write(&mut g, "\x1b[1;1H\x1b[K");
+        assert_eq!(g.wrapped[0], 0);
+    }
+}
+
+#[cfg(test)]
+mod cost {
+    use super::*;
+    use std::boxed::Box;
+
+    /// How long the worst re-wrap takes (term-19): a full history of
+    /// the widest lines, narrowed and widened again - run by hand,
+    /// `cargo test --release -- --ignored --nocapture reflow_cost`.
+    #[test]
+    #[ignore]
+    fn reflow_cost() {
+        let mut g = unsafe { Box::<Grid>::new_zeroed().assume_init() };
+        g.reset(MAX_COLUMNS, MAX_ROWS);
+        let long: std::string::String = (0..MAX_COLUMNS - 1).map(|k| char::from(b'a' + (k % 26) as u8)).collect();
+        for _ in 0..HISTORY_LINES {
+            g.write_all(long.as_bytes(), &mut |_| {});
+            g.write_all(b"\r\n", &mut |_| {});
+        }
+        for (columns, rows) in [(MAX_COLUMNS - 1, MAX_ROWS), (200, 60), (80, 24), (MAX_COLUMNS, MAX_ROWS)] {
+            let started = std::time::Instant::now();
+            g.resize(columns, rows);
+            std::println!("{columns}x{rows}: {:?}, {} history rows", started.elapsed(), g.history_len());
+        }
+    }
+}

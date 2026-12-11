@@ -36,7 +36,7 @@ pub mod text;
 use alloc::vec::Vec;
 
 pub use phoneme::Phoneme;
-pub use synth::Voice;
+pub use synth::{Taken, Voice, PITCH_RANGE, RATE_RANGE, SETTINGS_PREFIX, VOLUME_RANGE};
 
 /// The phonemes `text` is said as, with `Phoneme::Pause`s for its
 /// punctuation and between phrases.
@@ -73,6 +73,45 @@ pub fn speak(text: &str, voice: &Voice, sample_rate: u32) -> Vec<i16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_voice_takes_its_settings_whatever_they_hold() {
+        // voice-1: any text, never a panic; past a range, the nearer end.
+        let mut voice = Voice::default();
+        assert_eq!(voice.take("speech.rate", "200"), Taken::Kept);
+        assert_eq!(voice.take("speech.pitch", " 90 "), Taken::Kept);
+        assert_eq!((voice.rate, voice.pitch), (200, 90));
+        assert_eq!(voice.take("speech.rate", "1000"), Taken::Clamped(400));
+        assert_eq!(voice.take("speech.rate", "99999999999999999999999"), Taken::Clamped(400));
+        assert_eq!(voice.take("speech.pitch", "1"), Taken::Clamped(50));
+        for bad in ["-5", "fast", "1.5", "0x20", "+3", "\u{1b}[0m", "١٢٠"] {
+            let before = voice;
+            assert_eq!(voice.take("speech.rate", bad), Taken::Refused, "{bad:?}");
+            assert_eq!(voice, before, "a refused value changes nothing");
+        }
+        assert_eq!(voice.take("speech.language", "en"), Taken::Unknown);
+        assert_eq!(voice.take("speech.rate", ""), Taken::Kept);
+        assert_eq!(voice.rate, Voice::default().rate, "an empty value is the default again");
+        let defaults = Voice::default();
+        assert!((RATE_RANGE.0..=RATE_RANGE.1).contains(&defaults.rate));
+        assert!((PITCH_RANGE.0..=PITCH_RANGE.1).contains(&defaults.pitch));
+        assert!((VOLUME_RANGE.0..=VOLUME_RANGE.1).contains(&u16::from(defaults.volume)));
+    }
+
+    #[test]
+    fn the_voice_cannot_be_set_silent() {
+        // voice-1: volume 0 is the floor, not silence - the screen
+        // reader's user may not be able to read the screen to undo it.
+        let mut voice = Voice::default();
+        assert_eq!(voice.take("speech.volume", "0"), Taken::Clamped(VOLUME_RANGE.0));
+        assert_eq!(u16::from(voice.volume), VOLUME_RANGE.0);
+        let quiet = speak("Hello world", &voice, 22050);
+        let loud = speak("Hello world", &Voice::default(), 22050);
+        let peak = |s: &[i16]| s.iter().map(|x| i32::from(*x).abs()).max().unwrap_or(0);
+        std::println!("peak at the floor {}, at the default {}", peak(&quiet), peak(&loud));
+        assert!(peak(&quiet) * 8 > peak(&loud), "the floor is still heard: within 18 dB of the default");
+        assert!(peak(&quiet) > 1000);
+    }
 
     #[test]
     fn one_character_is_said_by_its_name() {

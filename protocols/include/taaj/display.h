@@ -26,7 +26,9 @@
 #define DISPLAY_OP_ZOOM 17
 #define DISPLAY_OP_READER 18
 #define DISPLAY_OP_THEME 21
+#define DISPLAY_OP_PANE 22
 #define DISPLAY_OP_MONITORS 23
+#define DISPLAY_OP_DIRECTORY 25
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t display_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -266,6 +268,15 @@ static inline size_t display_theme_encode(unsigned char *out, size_t room, uint8
     return at;
 }
 
+/* To the terminal, from one of its shells (K271): a new tab's or pane's shell - the channel its screen comes on and the one its keys go to. Asked for by the terminal on the shell's keys (abi::stream::PANE). (19 is CRASH, 20 BLANK, 21 THEME.) Handles: screen, keys. Its length, or 0 if it does not fit. */
+static inline size_t display_pane_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 22))
+        return 0;
+    return at;
+}
+
 /* The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by side. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t display_monitors_encode(unsigned char *out, size_t room, uint8_t count)
 {
@@ -273,6 +284,17 @@ static inline size_t display_monitors_encode(unsigned char *out, size_t room, ui
     if (!taaj_put_u8(out, room, &at, 23))
         return 0;
     if (!taaj_put_u8(out, room, &at, count))
+        return 0;
+    return at;
+}
+
+/* To the terminal, from its shell (term-18): the shell's directory, told at a prompt when it changed - absolute, at most 240 bytes, UTF-8 with no control character (abi::stream::directory_of); empty when the shell's cannot be told, and the terminal forgets the one it had. The terminal keeps each pane's for the next start. (24 is desktop-18's ReduceMotion.) Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_directory_encode(unsigned char *out, size_t room, const void *path, size_t path_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 25))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, path, path_length))
         return 0;
     return at;
 }

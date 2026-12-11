@@ -1458,6 +1458,20 @@ pub fn services() -> Option<services::Services> {
     flagged_handle(abi::startup::SERVICES).map(services::Services::new)
 }
 
+/// The directory this program was started in (abi::startup::DIRECTORY),
+/// for a program that keeps its own (the shell, shell-16) rather than
+/// asking `file_service`: None if none was given, or it is not text.
+/// The directory arrives as one message: a program calls this or
+/// `file_service` (whose `Files::directory` has it), not both.
+pub fn start_directory() -> Option<alloc::string::String> {
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    let length = match flagged_handle(abi::startup::DIRECTORY).map(|from| receive(from, &mut message, &mut [])) {
+        Some(Ok((length, _))) => length,
+        _ => return None,
+    };
+    core::str::from_utf8(&message[..length]).ok().map(alloc::string::String::from)
+}
+
 /// The file service, if this program was given it - asked for by its
 /// name, "files", which is all a program knows of it: whether that
 /// means the channel that can change files or the one that can only

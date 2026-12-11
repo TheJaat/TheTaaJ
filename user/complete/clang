@@ -1,0 +1,22 @@
+# clang (LLVM, J73-J76): what Tab offers after `clang` (shell-9, K267).
+-c              compile only: an object file, no link
+-o              the output file's name (next word)
+-S              assembly, not an object file
+-E              preprocess only, to the screen
+-I              a directory searched for headers
+-L              a directory searched for libraries
+-l              link with a library
+-D              define a macro (-DNAME or -DNAME=VALUE)
+-O0             no optimisation (the default)
+-O2             optimise
+-Os             optimise for size
+-g              debugging information
+-Wall           the usual warnings
+-Werror         a warning is an error
+-std=           the language's standard (-std=c11, -std=c17)
+--target=       the machine to compile for (x86_64-unknown-none-elf)
+-ffreestanding  no hosted C library assumed
+-nostdlibinc    no system headers
+-fuse-ld=lld    link with ld.lld
+-v              the commands it runs
+* files

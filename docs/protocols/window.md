@@ -125,6 +125,15 @@ Program to server: where the window's caret is, in its pixels - an input method'
 | 3 | y | u16 |
 | 5 | height | u16 |
 
+## Motion (request 12)
+
+Program to server: `on` 1 - send this window every move of the pointer over its content as a Pointer event (buttons 0 when none are held), at most one a frame; 0 - only the moves from a press to its release, as every window starts.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 12 |
+| 1 | on | u8 |
+
 ## Open (a reply)
 
 Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.

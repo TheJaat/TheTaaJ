@@ -383,6 +383,15 @@ pub fn terminal_bytes(event: KeyEvent, control: bool, alt: bool) -> Option<Termi
             let modifier = b'1' + if alt { 2 } else { 0 } + if control { 4 } else { 0 };
             return Some(TerminalBytes::new(&[0x1b, b'[', b'1', b';', modifier, letter]));
         }
+        // A word deleted (lineedit-words): Ctrl or Alt with Backspace as
+        // ESC and Backspace (readline's Alt+Backspace), with Delete as
+        // xterm's ESC [ 3 ; m ~. A program that knows neither reads ESC
+        // and the key, which it takes as the key.
+        Key::Backspace if control || alt => return Some(TerminalBytes::new(&[0x1b, 0x08])),
+        Key::Delete if control || alt => {
+            let modifier = b'1' + if alt { 2 } else { 0 } + if control { 4 } else { 0 };
+            return Some(TerminalBytes::new(&[0x1b, b'[', b'3', b';', modifier, b'~']));
+        }
         Key::Char(c) => {
             let mut buffer = [0; 4];
             return Some(TerminalBytes::new(c.encode_utf8(&mut buffer).as_bytes()));
@@ -408,6 +417,32 @@ pub fn terminal_bytes(event: KeyEvent, control: bool, alt: bool) -> Option<Termi
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_keypads_enter_and_slash_have_codes_of_their_own() {
+        // term-12: the terminal sends them in the keypad's application form
+        // (ESC O M, ESC O o) by these codes; term-6 had thought they came
+        // as the main Enter's and slash's.
+        let mut d = Decoder::new();
+        assert!(d.feed(0xE0).is_none());
+        assert!(d.feed(0x1C).is_some());
+        assert_eq!(d.code(), 96, "the keypad's Enter");
+        d.feed(0x1C);
+        assert_eq!(d.code(), 28, "the main Enter");
+        d.feed(0xE0);
+        d.feed(0x35);
+        assert_eq!(d.code(), 98, "the keypad's slash");
+        d.feed(0x35);
+        assert_eq!(d.code(), 53, "the main slash");
+        // And a virtio keyboard's keypad Enter, through its set-1 bytes.
+        let (bytes, n) = evdev::scancode(96, true).unwrap();
+        let mut d = Decoder::new();
+        for b in &bytes[..n] {
+            d.feed(*b);
+        }
+        assert_eq!(d.code(), 96);
+    }
+
     use super::*;
 
     fn press(d: &mut Decoder, codes: &[u8]) -> Vec<KeyEvent> {
@@ -523,10 +558,16 @@ mod tests {
         assert_eq!(bytes(Key::Char('F'), false, true), Some(b"\x1bF".to_vec()));
         // Ctrl wins over Alt for a letter: Ctrl+Alt+C is still 0x03.
         assert_eq!(bytes(Key::Char('c'), true, true), Some(vec![3]));
-        // Alt with what is not a letter or digit, and Delete with Ctrl: as
-        // without them.
+        // Alt with what is not a letter or digit: as without it.
         assert_eq!(bytes(Key::Char('.'), false, true), Some(b".".to_vec()));
-        assert_eq!(bytes(Key::Delete, true, false), Some(b"\x1b[3~".to_vec()));
+        // A word deleted (lineedit-words): Ctrl or Alt with Backspace,
+        // with Delete; alone, as before.
+        assert_eq!(bytes(Key::Backspace, true, false), Some(b"\x1b\x08".to_vec()));
+        assert_eq!(bytes(Key::Backspace, false, true), Some(b"\x1b\x08".to_vec()));
+        assert_eq!(bytes(Key::Backspace, false, false), Some(b"\x08".to_vec()));
+        assert_eq!(bytes(Key::Delete, true, false), Some(b"\x1b[3;5~".to_vec()));
+        assert_eq!(bytes(Key::Delete, false, true), Some(b"\x1b[3;3~".to_vec()));
+        assert_eq!(bytes(Key::Delete, false, false), Some(b"\x1b[3~".to_vec()));
         assert_eq!(bytes(Key::Left, false, false), Some(b"\x1b[D".to_vec()));
     }
 

@@ -30,6 +30,15 @@ enum Escape {
     Start,
     /// Inside "ESC [": up to a byte from 0x40 to 0x7E.
     Control,
+    /// Inside a string - "ESC ]" (a window's title), DCS, SOS, PM, APC -
+    /// up to BEL or "ESC \\" (K269): none of it is shown, so none said.
+    String,
+    /// ESC inside a string: "\\" ends it; anything else ends it too, and
+    /// starts another sequence.
+    StringEscape,
+    /// "ESC (" and the like - a character set's name follows: that one
+    /// byte more (K269: "ESC ( B" is not a "B").
+    Designate,
 }
 
 #[derive(Default)]
@@ -50,10 +59,23 @@ impl Spoken {
         for &byte in bytes {
             match (self.escape, byte) {
                 (Escape::Start, b'[') => self.escape = Escape::Control,
+                (Escape::Start, b']' | b'P' | b'X' | b'^' | b'_') => self.escape = Escape::String,
+                (Escape::Start, b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#' | b'%' | b' ') => self.escape = Escape::Designate,
+                (Escape::Start, 0x1B) => {}
                 // Another kind (ESC 7, ESC c): that one byte.
                 (Escape::Start, _) => self.escape = Escape::None,
                 (Escape::Control, 0x40..=0x7E) => self.escape = Escape::None,
+                // Cancelled, or a new sequence: as the terminal reads it.
+                (Escape::Control, 0x18 | 0x1A) => self.escape = Escape::None,
+                (Escape::Control, 0x1B) => self.escape = Escape::Start,
                 (Escape::Control, _) => {}
+                (Escape::String, 0x07 | 0x18 | 0x1A) => self.escape = Escape::None,
+                (Escape::String, 0x1B) => self.escape = Escape::StringEscape,
+                (Escape::String, _) => {}
+                (Escape::StringEscape, b'\\') => self.escape = Escape::None,
+                (Escape::StringEscape, b'[') => self.escape = Escape::Control,
+                (Escape::StringEscape, _) => self.escape = Escape::None,
+                (Escape::Designate, _) => self.escape = Escape::None,
                 (Escape::None, 0x1B) => self.escape = Escape::Start,
                 (Escape::None, b'\n') => self.text.push(b'\n'),
                 (Escape::None, b'\t') => self.text.push(b' '),
@@ -97,7 +119,8 @@ impl Spoken {
             return None;
         }
         self.due = None;
-        self.escape = Escape::None;
+        // The escape state is kept: a sequence cut by a pause goes on
+        // in the next piece, as it does on the screen (K269).
         let text = core::mem::take(&mut self.text);
         let mut start = text.len().saturating_sub(SAY_MAX);
         if start > 0 {
@@ -145,6 +168,20 @@ mod tests {
         spoken.shown("ab中".as_bytes(), 0);
         spoken.shown(b"\x7f", 0);
         assert_eq!(spoken.take(100).as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn titles_and_character_sets_are_not_said() {
+        // A window's title (OSC) ended by BEL and by ST, a DCS, "ESC ( B",
+        // a sequence cancelled - none of them is text (K269).
+        let mut spoken = Spoken::new();
+        spoken.shown(b"a\x1b]0;my title\x07b\x1b]2;x\x1b\\c\x1bPq#0\x1b\\d\x1b(Be\x1b[3\x18f", 0);
+        assert_eq!(spoken.take(100).as_deref(), Some("abcdef"));
+        // A title cut by a pause: the rest is still the title's.
+        spoken.shown(b"g\x1b]0;half", 0);
+        assert_eq!(spoken.take(100).as_deref(), Some("g"));
+        spoken.shown(b" a title\x07h", 200);
+        assert_eq!(spoken.take(300).as_deref(), Some("h"));
     }
 
     #[test]

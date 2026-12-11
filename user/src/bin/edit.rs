@@ -1,10 +1,15 @@
 //! edit FILE - a text editor in a window.
+//! edit +LINE[:COLUMN] FILE, edit FILE:LINE[:COLUMN] - opened at that
+//! place (edit-3; clamped to the text), as vi and compilers write it.
 //!
 //! It reads FILE (or starts it empty, if there is none), shows it in a
 //! window of 76 x 23 characters with a menu bar over them and a status
 //! line under them, and takes keys while the window has the focus:
 //!
 //!   characters, Enter, Tab      typed in at the cursor
+//!                               (Enter keeps the indentation; Tab over
+//!                               lines selected, Shift+Tab: a stop in,
+//!                               out - edit-4)
 //!   Backspace, Delete           remove before / under the cursor
 //!   arrows, Home, End           move
 //!   Page Up, Page Down          move a page, the view with the cursor
@@ -13,6 +18,10 @@
 //!   Ctrl+Z, Ctrl+Y              undo, redo
 //!   Ctrl+F, then Ctrl+N         find, find the next (asked in a dialog)
 //!   Ctrl+L                      go to a line (asked in a dialog)
+//!   Ctrl+R                      replace (edit-1): what, with what, then
+//!                               each match - Replace, Stop, or All
+//!                               (find and replace: lower case matches
+//!                               any case, a capital exactly - edit-2)
 //!   F10, or a click on a title  the menu bar: File, Edit, Search (K118)
 //!   Ctrl+W                      wrap long lines, or cut them
 //!   Escape                      drop the question, or the selection
@@ -43,7 +52,7 @@ use core::fmt::Write;
 use gfx::Rect;
 use gui::protocol::{Event, TITLE_MAX};
 use gui::glyphs::Glyphs;
-use gui::text::{Damage, Editor, Keys, Outcome, Prompt, FILE_MAX};
+use gui::text::{Damage, Editor, Keys, Outcome, Prompt, Replace, FILE_MAX};
 use gui::widgets::{text_laid_out, text_line, BarOutcome, Dialog, MenuBar};
 use gui::toolkit::{Looks, Theme};
 use taaj::files::{FileError, Files, Kind, Status};
@@ -76,7 +85,7 @@ const ANSWER_MAX: usize = 200;
 const MENUS: &[(&str, &[&str])] = &[
     ("File", &["Save        ctrl+s", "Quit        ctrl+q"]),
     ("Edit", &["Undo        ctrl+z", "Redo        ctrl+y", "Cut   ctrl+shift+x", "Copy  ctrl+shift+c", "Select all  ctrl+a", "Wrap lines  ctrl+w"]),
-    ("Search", &["Find        ctrl+f", "Find next   ctrl+n", "Go to line  ctrl+l"]),
+    ("Search", &["Find        ctrl+f", "Find next   ctrl+n", "Go to line  ctrl+l", "Replace     ctrl+r"]),
 ];
 
 /// What a menu's entry does: the key's byte it stands for - or the copy
@@ -100,6 +109,7 @@ fn command(menu: usize, entry: usize) -> Option<Command> {
         (2, 0) => control(b'f'),
         (2, 1) => control(b'n'),
         (2, 2) => control(b'l'),
+        (2, 3) => control(b'r'),
         _ => None,
     }
 }
@@ -305,11 +315,19 @@ impl Edit {
         if self.dialog.is_some() {
             return;
         }
+        let area = Rect::new(0, BAR as i32, WIDTH, HEIGHT - BAR);
         let (message, kind) = match prompt {
             Prompt::Find => ("Find:", "find"),
             Prompt::GoTo => ("Go to line:", "go to a line"),
+            Prompt::Replace => ("Replace:", "replace"),
+            Prompt::ReplaceWith => ("With:", "replace with"),
+            Prompt::Confirm => {
+                // The match is selected in the text: buttons, no field.
+                self.dialog = Some(Dialog::new(area, 480, "Replace this one?", &["Replace", "Stop", "All"]));
+                log!("asked in a dialog: replace this one");
+                return;
+            }
         };
-        let area = Rect::new(0, BAR as i32, WIDTH, HEIGHT - BAR);
         self.dialog = Some(Dialog::asking(area, 480, message, "", ANSWER_MAX, &["OK", "Cancel"]));
         log!("asked in a dialog: {kind}");
     }
@@ -318,6 +336,22 @@ impl Edit {
     /// the editor the text; the other drops the question.
     fn answered(&mut self, button: usize) {
         let Some(dialog) = self.dialog.take() else { return };
+        if self.editor.asking() == Some(Prompt::Confirm) {
+            // Replace, Stop, All. Escape answers button 1, so Stop is
+            // second: Escape must never replace everything.
+            let choice = match button {
+                0 => Replace::This,
+                2 => Replace::All,
+                _ => Replace::Stop,
+            };
+            log!("replace: {choice:?}");
+            self.editor.confirm(choice);
+            if choice == Replace::All {
+                log!("{}", self.editor.message());
+            }
+            self.whole = true;
+            return;
+        }
         match (button, dialog.answer()) {
             (0, Some(text)) => {
                 log!("the dialog answered: {text}");
@@ -465,14 +499,37 @@ fn read(files: &Files, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
 
 fn main() -> i64 {
     let arguments = taaj::arguments();
-    let [name] = arguments.as_slice() else {
-        eprintln!("usage: edit FILE");
-        return 1;
+    // `edit FILE`, `edit +LINE[:COLUMN] FILE` (edit-3, as vi), or
+    // `edit FILE:LINE[:COLUMN]`, as compilers and grep write a place.
+    let (name, mut place) = match arguments.as_slice() {
+        [name] => (name.as_str(), None),
+        [place, name] => match gui::text::place_argument(place) {
+            Some(place) => (name.as_str(), Some(place)),
+            None => {
+                eprintln!("edit: {place}: not +LINE or +LINE:COLUMN");
+                return 1;
+            }
+        },
+        _ => {
+            eprintln!("usage: edit [+LINE[:COLUMN]] FILE");
+            return 1;
+        }
     };
     let Some(files) = taaj::file_service() else {
         eprintln!("edit: there is no file service for it");
         return 1;
     };
+    // FILE:LINE - unless a file has that whole name, or the name before
+    // the place is not a file either (then it is a new file so named).
+    let is_file = |name: &str| matches!(files.stat(name), Ok((kind, _)) if kind != Kind::Directory);
+    let mut name = name;
+    if place.is_none() && !is_file(name) {
+        if let Some((base, line, column)) = gui::text::split_place(name) {
+            if is_file(base) {
+                (name, place) = (base, Some((line, column)));
+            }
+        }
+    }
     let path = files.resolve(name);
     let mut editor = Editor::new(ROWS, COLUMNS);
     match read(&files, name) {
@@ -482,6 +539,11 @@ fn main() -> i64 {
                 return 1;
             }
             log!("opened {}: {} lines, {} bytes", path, editor.line_count(), bytes.len());
+            if let Some((line, column)) = place {
+                let (line, column) = editor.go_to_place(line, column);
+                editor.take_action();
+                log!("opened at line {line}, column {column}");
+            }
         }
         Ok(None) => {
             editor.set_message("a new file");
@@ -513,7 +575,7 @@ fn main() -> i64 {
     let bounds = Rect::new(0, 0, WIDTH, HEIGHT);
     let bar = MenuBar::new(Rect::new(0, 0, WIDTH, BAR), bounds, MENUS);
     let glyphs = taaj::fonts::toolkit_glyphs(&files, "edit");
-    let mut edit = Edit { looks: Looks::default(), window, theme, glyphs, editor, files, name: name.clone(), path, focused: true, reader: false, buttons: 0, bar, dialog: None, keys: Keys::new(), shift: false, whole: true };
+    let mut edit = Edit { looks: Looks::default(), window, theme, glyphs, editor, files, name: String::from(name), path, focused: true, reader: false, buttons: 0, bar, dialog: None, keys: Keys::new(), shift: false, whole: true };
     edit.window.surface().fill(bounds, theme.panel);
     edit.redraw();
     log!("window {} open, {}x{}: {} x {} characters", edit.window.id(), WIDTH, HEIGHT, COLUMNS, ROWS);

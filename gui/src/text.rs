@@ -63,6 +63,8 @@ enum State {
     Escape,
     /// After ESC [, with the number so far.
     Csi(u8),
+    /// After ESC [ NUMBER ;: the modifier's digits, passed over.
+    Modifier(u8),
 }
 
 /// Turns the bytes a keyboard driver sends (`input::terminal_bytes`)
@@ -97,17 +99,26 @@ impl Keys {
                     self.ground(byte)
                 }
             }
+            State::Modifier(number) => {
+                if byte.is_ascii_digit() {
+                    return None;
+                }
+                self.state = State::Csi(number);
+                self.feed(byte)
+            }
             State::Csi(number) => {
                 if byte.is_ascii_digit() {
                     self.state = State::Csi(number.saturating_mul(10).saturating_add(byte - b'0'));
                     return None;
                 }
                 if byte == b';' {
-                    // Modifiers (ESC [ 1 ; 5 D, Ctrl+Left, which the
-                    // keyboard sends since the shell moves by words with
-                    // it): the key is what counts here - Ctrl+Left is
-                    // Left. Ended at the ';', the rest was typed ("5D").
-                    self.state = State::Csi(0);
+                    // Modifiers (ESC [ 1 ; 5 D, Ctrl+Left; ESC [ 3 ; 5 ~,
+                    // Ctrl+Delete): the key is what counts here - the
+                    // editor has Control from `set_modifiers`. The key's
+                    // number is kept and the modifier's digits passed
+                    // over: lineedit-words found ESC [ 3 ; 5 ~ read as
+                    // 5 ~, Page Up.
+                    self.state = State::Modifier(number);
                     return None;
                 }
                 self.state = State::Ground;
@@ -225,6 +236,24 @@ struct Change {
 pub enum Prompt {
     Find,
     GoTo,
+    /// Ctrl+R (edit-1): what to replace...
+    Replace,
+    /// ...and with what (empty: taken out).
+    ReplaceWith,
+    /// A match selected: replace it (Enter), all of them (`a`), or stop
+    /// (Escape) - `confirm`.
+    Confirm,
+}
+
+/// What to do with the match selected while replacing (edit-1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Replace {
+    /// This one, then on to the next.
+    This,
+    /// Every one in the text, from its start - one undo.
+    All,
+    /// No more.
+    Stop,
 }
 
 /// How many changes are kept to undo; the oldest go first.
@@ -260,6 +289,11 @@ pub struct Editor {
     /// Shift held, as the window was last told (`set_modifiers`): the
     /// moves then select.
     shift: bool,
+    /// Control held (edit-6): the arrows, Backspace and Delete then go
+    /// by words.
+    control: bool,
+    /// Alt held (edit-7): Up and Down then move the lines.
+    alt: bool,
     undo: Vec<Change>,
     redo: Vec<Change>,
     /// How many changes the undo list held when the text was last as
@@ -274,6 +308,9 @@ pub struct Editor {
     answer: String,
     /// What was last searched for, for Ctrl+N.
     found: Vec<char>,
+    /// What Ctrl+R replaces, and with what (edit-1).
+    replacing: Vec<char>,
+    replacement: Vec<char>,
     /// What the last key did, said once (`take_action`): for the program
     /// to put in its log, where a test reads it.
     action: Option<&'static str>,
@@ -307,6 +344,8 @@ impl Editor {
             message: String::new(),
             anchor: None,
             shift: false,
+            control: false,
+            alt: false,
             undo: Vec::new(),
             redo: Vec::new(),
             saved_at: Some(0),
@@ -315,6 +354,8 @@ impl Editor {
             prompt: None,
             answer: String::new(),
             found: Vec::new(),
+            replacing: Vec::new(),
+            replacement: Vec::new(),
             action: None,
         }
     }
@@ -515,6 +556,8 @@ impl Editor {
     /// the window is told of: with Shift, the moves select.
     pub fn set_modifiers(&mut self, modifiers: u8) {
         self.shift = modifiers & crate::protocol::SHIFT != 0;
+        self.control = modifiers & crate::protocol::CONTROL != 0;
+        self.alt = modifiers & crate::protocol::ALT != 0;
     }
 
     /// The next byte from the keyboard.
@@ -619,24 +662,61 @@ impl Editor {
         self.message.clear();
         let mut outcome = Outcome::Nothing;
         let typing = core::mem::replace(&mut self.typing, false);
-        let moving = matches!(key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown);
+        // Alt+Up and Down (edit-7) move lines, not the cursor: the
+        // selection stays.
+        let lines_moved = self.alt && matches!(key, Key::Up | Key::Down);
+        let moving = !lines_moved && matches!(key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown);
         if moving {
             self.select_from((self.row, self.column), self.shift);
         }
         match key {
             Key::Char(c) => self.type_char(c, typing),
+            // Shift+Tab (edit-4): the line, or the selected lines, a stop
+            // back.
+            Key::Tab if self.shift => self.outdent(),
+            // Tab over several lines selected (edit-4): each a stop in.
+            Key::Tab if self.selection().is_some_and(|(from, to)| from.0 != to.0) => self.indent(),
             Key::Tab => {
                 let joined = self.delete_selection();
                 let spaces = vec![' '; TAB - cells(&self.lines[self.row], 0, self.column) % TAB];
                 self.put(&spaces, joined);
             }
+            // Enter keeps the line's indentation (edit-4): the blanks it
+            // starts with, as far as the cursor.
             Key::Enter => {
                 let joined = self.delete_selection();
-                self.put(&['\n'], joined);
+                let line = &self.lines[self.row];
+                let blanks = line.iter().take(self.column).take_while(|&&c| c == ' ' || c == '\t').count();
+                let mut text = vec!['\n'];
+                text.extend_from_slice(&line[..blanks]);
+                self.put(&text, joined);
+            }
+            // A word back (edit-6), or the line joined at its start.
+            Key::Backspace if self.control && self.selection().is_none() && self.column > 0 => {
+                let from = script::words::before(&self.lines[self.row], self.column);
+                self.remove((self.row, from), (self.row, self.column), false);
+            }
+            // A word forward (edit-6), or the next line joined at the end.
+            Key::Delete if self.control && self.selection().is_none() && self.column < self.lines[self.row].len() => {
+                let to = script::words::after(&self.lines[self.row], self.column);
+                self.remove((self.row, self.column), (self.row, to), false);
+            }
+            // In the indentation (edit-6): a stop forward, as far as the
+            // spaces go - what Backspace does back (edit-5).
+            Key::Delete if self.selection().is_none() && self.lines[self.row][..self.column].iter().all(|&c| c == ' ') && self.lines[self.row].get(self.column) == Some(&' ') => {
+                let line = &self.lines[self.row];
+                let spaces = line[self.column..].iter().take_while(|&&c| c == ' ').count();
+                let gone = spaces.min(TAB - self.column % TAB);
+                self.remove((self.row, self.column), (self.row, self.column + gone), false);
             }
             Key::Backspace => {
                 if self.selection().is_some() {
                     self.delete_selection();
+                } else if self.column > 0 && self.lines[self.row][..self.column].iter().all(|&c| c == ' ') {
+                    // In the indentation (edit-5): back to the stop before,
+                    // as Tab put it in.
+                    let gone = (self.column - 1) % TAB + 1;
+                    self.remove((self.row, self.column - gone), (self.row, self.column), false);
                 } else if self.column > 0 {
                     self.remove((self.row, self.column - 1), (self.row, self.column), false);
                 } else if self.row > 0 {
@@ -655,6 +735,11 @@ impl Editor {
                     self.remove((self.row, self.column), (self.row + 1, 0), false);
                 }
             }
+            // By words (edit-6): to the start of this word or the one
+            // before; at a line's start, the end of the line above.
+            Key::Left if self.control && self.column > 0 => self.column = script::words::before(&self.lines[self.row], self.column),
+            // To the end of this word or the next.
+            Key::Right if self.control && self.column < self.lines[self.row].len() => self.column = script::words::after(&self.lines[self.row], self.column),
             Key::Left => {
                 if self.column > 0 {
                     self.column = cluster_before(&self.lines[self.row], self.column);
@@ -671,9 +756,20 @@ impl Editor {
                     self.column = 0;
                 }
             }
+            // The lines, or the selection's, copied below them (edit-7);
+            // the cursor on the copy with Down, on the first with Up.
+            Key::Up | Key::Down if lines_moved && self.shift => self.duplicate_lines(key == Key::Down),
+            // The lines, or the selection's, one up or down (edit-7).
+            Key::Up | Key::Down if lines_moved => self.move_lines(key == Key::Down),
             Key::Up => self.up(),
             Key::Down => self.down(),
-            Key::Home => self.column = 0,
+            // Home (edit-5): to the first character after the line's
+            // indentation; there, to the line's start.
+            Key::Home => {
+                let line = &self.lines[self.row];
+                let first = line.iter().take_while(|&&c| c == ' ' || c == '\t').count();
+                self.column = if self.column == first { 0 } else { first };
+            }
             Key::End => self.column = self.lines[self.row].len(),
             // A page is the view less one line, so the line that was
             // last stays in sight as the first: the view and the
@@ -718,6 +814,7 @@ impl Editor {
             }
             Key::Control(b'f') => self.ask(Prompt::Find, "find: "),
             Key::Control(b'l') => self.ask(Prompt::GoTo, "go to line: "),
+            Key::Control(b'r') => self.ask(Prompt::Replace, "replace: "),
             Key::Control(b'n') => {
                 let what = self.found.clone();
                 self.find(&what);
@@ -763,20 +860,55 @@ impl Editor {
                 let what = self.found.clone();
                 self.find(&what);
             }
+            Prompt::Replace => {
+                // Nothing to look for would match everywhere, and
+                // forever: refused.
+                if answer.is_empty() {
+                    self.set_message("nothing to replace");
+                    self.action = Some("nothing to replace");
+                    return;
+                }
+                self.replacing = answer.chars().collect();
+                self.ask(Prompt::ReplaceWith, "with: ");
+            }
+            Prompt::ReplaceWith => {
+                self.replacement = answer.chars().collect();
+                self.found = self.replacing.clone();
+                self.next_to_replace();
+            }
+            Prompt::Confirm => self.confirm(match answer {
+                "all" => Replace::All,
+                "stop" => Replace::Stop,
+                _ => Replace::This,
+            }),
             Prompt::GoTo => match answer.trim().parse::<usize>() {
                 Ok(line) if line >= 1 => {
-                    let before = (self.row, self.top, self.left);
-                    self.anchor = None;
-                    self.row = (line - 1).min(self.lines.len() - 1);
-                    self.column = 0;
-                    self.wanted = 0;
-                    self.follow(before);
-                    self.damage = Damage::All;
-                    self.action = Some("went to a line");
+                    self.go_to_place(line, None);
                 }
                 _ => self.set_message("no such line"),
             },
         }
+    }
+
+    /// The cursor to `line` and `column` (edit-3), both counted from 1 - not `go_to`, the pages' move:
+    /// as near as the text allows - past the last line, the last; past a
+    /// line's end, its end; 0 as 1 - and at a cluster's start, never
+    /// between a letter and its marks. Where it went (from 1).
+    pub fn go_to_place(&mut self, line: usize, column: Option<usize>) -> (usize, usize) {
+        let before = (self.row, self.top, self.left);
+        self.anchor = None;
+        self.row = line.saturating_sub(1).min(self.lines.len() - 1);
+        let text = &self.lines[self.row];
+        let mut at = column.unwrap_or(1).saturating_sub(1).min(text.len());
+        while at > 0 && at < text.len() && script::extends(text[at]) {
+            at -= 1;
+        }
+        self.column = at;
+        self.wanted = at;
+        self.follow(before);
+        self.damage = Damage::All;
+        self.action = Some("went to a line");
+        (self.row + 1, self.column + 1)
     }
 
     fn ask(&mut self, prompt: Prompt, question: &str) {
@@ -789,9 +921,21 @@ impl Editor {
         let question = match prompt {
             Prompt::Find => "find: ",
             Prompt::GoTo => "go to line: ",
+            Prompt::Replace => "replace: ",
+            Prompt::ReplaceWith => "with: ",
+            Prompt::Confirm => {
+                // Not typed: a key each.
+                match key {
+                    Key::Enter => self.confirm(Replace::This),
+                    Key::Char('a' | 'A') => self.confirm(Replace::All),
+                    Key::Control(b'g') => self.confirm(Replace::Stop),
+                    _ => {}
+                }
+                return;
+            }
         };
         match key {
-            Key::Char(c) if prompt == Prompt::Find || c.is_ascii_digit() => self.answer.push(c),
+            Key::Char(c) if prompt != Prompt::GoTo || c.is_ascii_digit() => self.answer.push(c),
             Key::Backspace => {
                 self.answer.pop();
             }
@@ -813,6 +957,114 @@ impl Editor {
         let answer = core::mem::take(&mut self.answer);
         self.message.push_str(&answer);
         self.answer = answer;
+    }
+
+    /// The match selected while replacing (edit-1, `Prompt::Confirm`):
+    /// replaced and on to the next, every one replaced, or no more.
+    pub fn confirm(&mut self, choice: Replace) {
+        self.prompt = None;
+        self.message.clear();
+        match choice {
+            Replace::Stop => {
+                self.anchor = None;
+                self.damage = Damage::All;
+                self.action = Some("replacing stopped");
+            }
+            Replace::This => {
+                let chosen: Option<Vec<char>> = self.selected_text().map(|t| t.chars().collect());
+                if chosen.is_some_and(|t| same(&t, &self.replacing)) {
+                    let before = (self.row, self.top, self.left);
+                    let joined = self.delete_selection();
+                    if !self.replacement.is_empty() {
+                        let replacement = self.replacement.clone();
+                        self.put(&replacement, joined);
+                    }
+                    self.typing = false;
+                    self.wanted = self.column;
+                    self.follow(before);
+                }
+                // On from after what was put in: a replacement that holds
+                // what is replaced is never looked in.
+                self.next_to_replace();
+            }
+            Replace::All => {
+                let count = self.replace_all();
+                self.action = Some("replaced all");
+                self.set_message(&alloc::format!("replaced {count}"));
+            }
+        }
+    }
+
+    /// The next match of what is replaced, selected and asked about; or
+    /// none left, said.
+    fn next_to_replace(&mut self) {
+        let what = self.replacing.clone();
+        self.anchor = None;
+        self.find(&what);
+        if self.action == Some("found") {
+            self.prompt = Some(Prompt::Confirm);
+            self.set_message("replace? enter: this one, a: all, escape: stop");
+        } else {
+            self.action = Some("nothing more to replace");
+        }
+    }
+
+    /// Every match in the text replaced, from its start, left to right:
+    /// each looked for after the last one put in, so a replacement that
+    /// holds what is replaced ("a" with "aa") is not replaced again, and
+    /// it ends. Within a line - a match never spans a line's end - and
+    /// whole clusters only (`matches_at`). One undo for them all. How
+    /// many.
+    fn replace_all(&mut self) -> usize {
+        let what = self.replacing.clone();
+        if what.is_empty() {
+            return 0;
+        }
+        let mut count = 0;
+        let mut lines: Vec<Vec<char>> = Vec::with_capacity(self.lines.len());
+        for line in &self.lines {
+            let mut out = Vec::with_capacity(line.len());
+            let mut at = 0;
+            while at < line.len() {
+                if matches_at(line, at, &what) {
+                    out.extend_from_slice(&self.replacement);
+                    at += what.len();
+                    count += 1;
+                } else {
+                    out.push(line[at]);
+                    at += 1;
+                }
+            }
+            lines.push(out);
+        }
+        if count == 0 {
+            self.set_message("nothing to replace");
+            return 0;
+        }
+        // As two changes undone as one: the whole text out, the new in.
+        let before = (self.row, self.top, self.left);
+        let (row, column) = (self.row, self.column);
+        let last = self.lines.len() - 1;
+        let end = (last, self.lines[last].len());
+        self.anchor = None;
+        self.remove((0, 0), end, false);
+        let mut text: Vec<char> = Vec::new();
+        for (n, line) in lines.iter().enumerate() {
+            if n > 0 {
+                text.push('\n');
+            }
+            text.extend_from_slice(line);
+        }
+        (self.row, self.column) = (0, 0);
+        self.put(&text, true);
+        // The cursor where it was, as near as the new text allows.
+        self.row = row.min(self.lines.len() - 1);
+        self.column = column.min(self.lines[self.row].len());
+        self.typing = false;
+        self.wanted = self.column;
+        self.follow(before);
+        self.damage = Damage::All;
+        count
     }
 
     /// The next place `what` is, after the cursor (after the selection,
@@ -842,7 +1094,7 @@ impl Editor {
                     None => continue,
                 }
             }
-            if let Some(at) = (lowest..=highest).find(|&at| text[at..at + what.len()] == *what) {
+            if let Some(at) = (lowest..=highest).find(|&at| matches_at(text, at, what)) {
                 let before = (self.row, self.top, self.left);
                 self.anchor = Some((line, at));
                 self.row = line;
@@ -886,6 +1138,133 @@ impl Editor {
         let before = (self.row, self.column);
         self.insert_at(before, text);
         self.record(Change { inserted: true, at: before, text: text.to_vec(), before, after: (self.row, self.column), with_previous });
+    }
+
+    /// The lines Tab and Shift+Tab work on (edit-4): the selection's -
+    /// not the last if the selection ends at its start - or the cursor's.
+    fn indented_lines(&self) -> core::ops::RangeInclusive<usize> {
+        match self.selection() {
+            Some((from, to)) if to.0 > from.0 && to.1 == 0 => from.0..=to.0 - 1,
+            Some((from, to)) => from.0..=to.0,
+            None => self.row..=self.row,
+        }
+    }
+
+    /// Each line selected a stop in (edit-4): TAB spaces at its start,
+    /// empty lines left as they are. One undo for them all; the
+    /// selection moved with its text.
+    fn indent(&mut self) {
+        let lines = self.indented_lines();
+        let (cursor, anchor) = ((self.row, self.column), self.anchor);
+        let mut count = 0;
+        for line in lines.clone() {
+            if self.lines[line].is_empty() {
+                continue;
+            }
+            let spaces = [' '; TAB];
+            self.insert_at((line, 0), &spaces);
+            self.record(Change { inserted: true, at: (line, 0), text: spaces.to_vec(), before: cursor, after: cursor, with_previous: count > 0 });
+            count += 1;
+        }
+        let moved = |(row, column): Place, this: &Self| if lines.contains(&row) && !this.lines[row].is_empty() { (row, column + TAB) } else { (row, column) };
+        (self.row, self.column) = moved(cursor, self);
+        self.anchor = anchor.map(|a| moved(a, self));
+        self.redone_at(count);
+        self.action = Some("indented");
+        self.damage = Damage::All;
+    }
+
+    /// The cursor's line, or the selection's lines, one place up or down
+    /// (edit-7, Alt+Up, Alt+Down): the line they pass taken round to
+    /// the other side. The cursor and the selection go with them. At the
+    /// first or last line, nothing. One undo: the lines' text taken out
+    /// and put back in the new order.
+    fn move_lines(&mut self, down: bool) {
+        let lines = self.indented_lines();
+        let (first, last) = (*lines.start(), *lines.end());
+        if (!down && first == 0) || (down && last + 1 >= self.lines.len()) {
+            return;
+        }
+        let (low, high) = if down { (first, last + 1) } else { (first - 1, last) };
+        let mut order: Vec<Vec<char>> = self.lines[low..=high].to_vec();
+        if down {
+            let passed = order.pop().unwrap_or_default();
+            order.insert(0, passed);
+        } else {
+            let passed = order.remove(0);
+            order.push(passed);
+        }
+        let text = order.join(&'\n');
+        let (cursor, anchor) = ((self.row, self.column), self.anchor);
+        let end = self.lines[high].len();
+        self.remove((low, 0), (high, end), false);
+        self.put(&text, true);
+        let shift = |(row, column): Place| if down { (row + 1, column) } else { (row - 1, column) };
+        (self.row, self.column) = shift(cursor);
+        self.anchor = anchor.map(shift);
+        self.redone_at(2);
+        self.action = Some("moved");
+        self.damage = Damage::All;
+    }
+
+    /// The cursor's line, or the selection's lines, copied below them
+    /// (edit-7, Alt+Shift+Down; Up the same, the cursor left on the
+    /// first). One undo.
+    fn duplicate_lines(&mut self, down: bool) {
+        let lines = self.indented_lines();
+        let (first, last) = (*lines.start(), *lines.end());
+        let mut text = vec!['\n'];
+        text.extend(self.lines[first..=last].join(&'\n'));
+        let (cursor, anchor) = ((self.row, self.column), self.anchor);
+        (self.row, self.column) = (last, self.lines[last].len());
+        self.put(&text, false);
+        let count = last - first + 1;
+        let shift = |(row, column): Place| if down { (row + count, column) } else { (row, column) };
+        (self.row, self.column) = shift(cursor);
+        self.anchor = anchor.map(shift);
+        self.redone_at(1);
+        self.action = Some("duplicated");
+        self.damage = Damage::All;
+    }
+
+    /// The last `changes` recorded (edit-4's lines) end with the cursor
+    /// where it is now: a redo puts it there, as the change did.
+    fn redone_at(&mut self, changes: usize) {
+        let now = (self.row, self.column);
+        let from = self.undo.len().saturating_sub(changes);
+        for change in &mut self.undo[from..] {
+            change.after = now;
+        }
+    }
+
+    /// Each line selected, or the cursor's, a stop out (edit-4): a tab
+    /// at its start taken out, or up to TAB spaces. One undo.
+    fn outdent(&mut self) {
+        let lines = self.indented_lines();
+        let (cursor, anchor) = ((self.row, self.column), self.anchor);
+        let mut taken: Vec<(usize, usize)> = Vec::new();
+        for line in lines {
+            let text = &self.lines[line];
+            let n = if text.first() == Some(&'\t') { 1 } else { text.iter().take(TAB).take_while(|&&c| c == ' ').count() };
+            if n == 0 {
+                continue;
+            }
+            let gone = self.delete_range((line, 0), (line, n));
+            self.record(Change { inserted: false, at: (line, 0), text: gone, before: cursor, after: cursor, with_previous: !taken.is_empty() });
+            taken.push((line, n));
+        }
+        if taken.is_empty() {
+            return;
+        }
+        let moved = |(row, column): Place| match taken.iter().find(|(line, _)| *line == row) {
+            Some((_, n)) => (row, column.saturating_sub(*n)),
+            None => (row, column),
+        };
+        (self.row, self.column) = moved(cursor);
+        self.anchor = anchor.map(moved);
+        self.redone_at(taken.len());
+        self.action = Some("outdented");
+        self.damage = Damage::All;
     }
 
     /// Takes out `from` to `to`, the cursor left at `from`.
@@ -1415,6 +1794,69 @@ pub fn glyph(c: char) -> u8 {
     }
 }
 
+
+/// A number of a place (edit-3): digits only, at most 19 of them -
+/// more is past any text, so it is the most there is.
+fn place_number(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(text.parse::<usize>().unwrap_or(usize::MAX))
+}
+
+/// A file's name with a place after it (edit-3), as compilers and grep
+/// write them: `NAME:LINE` or `NAME:LINE:COLUMN`. None if there are no
+/// numbers at its end, or nothing before them. The name is not looked
+/// at: whether it, or the whole, is a file is the caller's to find.
+pub fn split_place(name: &str) -> Option<(&str, usize, Option<usize>)> {
+    let (rest, last) = name.rsplit_once(':')?;
+    let last = place_number(last)?;
+    let (base, line, column) = match rest.rsplit_once(':') {
+        Some((base, line)) if place_number(line).is_some() => (base, place_number(line)?, Some(last)),
+        _ => (rest, last, None),
+    };
+    (!base.is_empty()).then_some((base, line, column))
+}
+
+/// `+LINE` or `+LINE:COLUMN` (edit-3): `edit +12 FILE`, as vi takes it.
+pub fn place_argument(argument: &str) -> Option<(usize, Option<usize>)> {
+    let place = argument.strip_prefix('+')?;
+    match place.split_once(':') {
+        Some((line, column)) => Some((place_number(line)?, Some(place_number(column)?))),
+        None => Some((place_number(place)?, None)),
+    }
+}
+
+/// Whether `text` is `what` (edit-2's smart case, as `matches_at`).
+fn same(text: &[char], what: &[char]) -> bool {
+    if text.len() != what.len() {
+        return false;
+    }
+    if what.iter().any(|c| c.is_uppercase()) {
+        return text == what;
+    }
+    text.iter().zip(what).all(|(&a, &b)| a == b || a.to_lowercase().eq(b.to_lowercase()))
+}
+
+/// Whether `what` is in `line` at `at` (edit-1): the same characters,
+/// and whole clusters - not a letter whose accent follows as a mark of
+/// its own ("e" is not found in "e\u{301}", é written in two), nor from
+/// the middle of one unless what is looked for begins with a mark.
+///
+/// Smart case (edit-2): `what` with no capital letter matches any case
+/// ("taaj" finds "TaaJ"); with one, exactly. Letter for letter, as
+/// core's Unicode lowercase has them: "ß" finds "ẞ", but not "ss" (one
+/// letter is never two), and "i" not "İ" (whose lowercase is two).
+fn matches_at(line: &[char], at: usize, what: &[char]) -> bool {
+    let end = at + what.len();
+    if what.is_empty() || end > line.len() || !same(&line[at..end], what) {
+        return false;
+    }
+    let ends_whole = line.get(end).is_none_or(|&c| !script::extends(c));
+    let starts_whole = at == 0 || !script::extends(line[at]) || script::extends(what[0]);
+    ends_whole && starts_whole
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1527,6 +1969,10 @@ mod tests {
         assert_eq!(keys(b"\x1b[2~x\x1bq"), [Key::Char('x'), Key::Char('q')]);
         // With Ctrl or Alt (ESC [ 1 ; m): the key alone, nothing typed.
         assert_eq!(keys(b"\x1b[1;5D\x1b[1;3C\x1b[1;7H"), [Key::Left, Key::Right, Key::Home]);
+        // lineedit-words: the key's number kept past the modifier -
+        // Ctrl+Delete is Delete, not Page Up; Ctrl+Backspace (ESC BS)
+        // is Backspace.
+        assert_eq!(keys(b"\x1b[3;5~\x1b[3;3~\x1b[5;5~\x1b\x08"), [Key::Delete, Key::Delete, Key::PageUp, Key::Backspace]);
     }
 
     #[test]
@@ -1873,6 +2319,491 @@ mod tests {
         e.set_modifiers(crate::protocol::SHIFT);
         e.click(2, 1);
         assert_eq!(e.selection(), Some(((0, 0), (1, 2))));
+    }
+
+    /// Ctrl+R, `what`, Enter, `with`, Enter.
+    fn ask_replace(e: &mut Editor, what: &str, with: &str) {
+        type_bytes(e, b"\x12");
+        assert_eq!(e.asking(), Some(Prompt::Replace));
+        type_bytes(e, what.as_bytes());
+        type_bytes(e, b"\n");
+        if what.is_empty() {
+            return;
+        }
+        assert_eq!(e.asking(), Some(Prompt::ReplaceWith));
+        type_bytes(e, with.as_bytes());
+        type_bytes(e, b"\n");
+    }
+
+    #[test]
+    fn replace_asks_at_each_match_and_all_replaces_the_rest() {
+        // edit-1: Ctrl+R, what, with; Enter replaces the match selected
+        // and goes on, `a` replaces every one, Escape stops.
+        let mut e = editor("cat dog\nbird cat\ncat");
+        ask_replace(&mut e, "cat", "cow");
+        assert_eq!(e.asking(), Some(Prompt::Confirm));
+        assert_eq!(e.selection(), Some(((0, 0), (0, 3))));
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.text(), "cow dog\nbird cat\ncat");
+        assert_eq!(e.selection(), Some(((1, 5), (1, 8))), "on to the next");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "cow dog\nbird cow\ncow");
+        assert_eq!(e.message(), "replaced 2");
+        assert_eq!(e.asking(), None);
+        // Undo: all of them at once, then the first.
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "cow dog\nbird cat\ncat");
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "cat dog\nbird cat\ncat");
+        // Stopped: nothing more changes.
+        ask_replace(&mut e, "dog", "");
+        e.cancel();
+        assert_eq!(e.asking(), None);
+        assert_eq!(e.text(), "cat dog\nbird cat\ncat");
+        // With nothing: taken out.
+        ask_replace(&mut e, " dog", "");
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.text(), "cat\nbird cat\ncat");
+        assert_eq!(e.take_action(), Some("nothing more to replace"));
+    }
+
+    #[test]
+    fn a_replacement_holding_what_it_replaces_ends() {
+        // edit-1: "a" with "aa" - all, and one at a time from the start
+        // round again - never replaces its own replacement, never loops.
+        let mut e = editor("a b a\naa");
+        ask_replace(&mut e, "a", "aa");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "aa b aa\naaaa");
+        assert_eq!(e.message(), "replaced 4");
+        let mut e = editor("xa");
+        ask_replace(&mut e, "a", "aa");
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.text(), "xaa");
+        // The next is looked for after what was put in: round to the
+        // start, the only "a"s are the replacement's - the user's to
+        // stop, one Enter at a time, never a loop of its own.
+        let mut steps = 0;
+        while e.asking() == Some(Prompt::Confirm) && steps < 10 {
+            e.confirm(Replace::Stop);
+            steps += 1;
+        }
+        assert!(steps <= 1);
+        // Empty: refused, nothing asked after it.
+        let mut e = editor("abc");
+        ask_replace(&mut e, "", "x");
+        assert_eq!(e.asking(), None);
+        assert_eq!(e.message(), "nothing to replace");
+        assert_eq!(e.text(), "abc");
+    }
+
+    #[test]
+    fn replace_matches_within_lines_and_whole_clusters() {
+        // edit-1: a match never spans a line's end; multi-byte letters
+        // as any; and not a letter whose accent is a mark after it.
+        let mut e = editor("ab\nab");
+        ask_replace(&mut e, "ba", "X");
+        assert_eq!(e.asking(), None, "\"b\" then \"a\" across a line's end is no match");
+        assert_eq!(e.text(), "ab\nab");
+        let mut e = editor("日本語 日本\nñandú");
+        ask_replace(&mut e, "日本", "にほん");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "にほん語 にほん\nñandú");
+        ask_replace(&mut e, "ú", "u");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "にほん語 にほん\nñandu");
+        // é in two (e and U+0301): "e" is not found inside it; a plain
+        // e is.
+        let mut e = editor("cafe\u{301} fe");
+        ask_replace(&mut e, "e", "E");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "cafe\u{301} fE", "the accented e left whole");
+        // The cluster looked for whole is found.
+        ask_replace(&mut e, "e\u{301}", "é");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "café fE");
+        // Find follows the same rule.
+        let mut e = editor("e\u{301} e");
+        type_bytes(&mut e, b"\x06e\n");
+        assert_eq!(e.selection(), Some(((0, 3), (0, 4))));
+    }
+
+    #[test]
+    fn smart_case_lowercase_finds_any_case_a_capital_exactly() {
+        // edit-2: as less and vim's smartcase.
+        let mut e = editor("TaaJ taaj TAAJ");
+        ask_replace(&mut e, "taaj", "x");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "x x x");
+        assert_eq!(e.message(), "replaced 3");
+        let mut e = editor("TaaJ taaj TAAJ");
+        ask_replace(&mut e, "TaaJ", "x");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "x taaj TAAJ", "a capital: exactly");
+        // Beyond ASCII: Cyrillic, Greek; one at a time keeps the case
+        // rule when it replaces the match selected.
+        let mut e = editor("Жук ЖУК ΣΟΦΙΑ σοφια");
+        ask_replace(&mut e, "жук", "жук");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "жук жук ΣΟΦΙΑ σοφια");
+        ask_replace(&mut e, "σοφια", "s");
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.text(), "жук жук s σοφια", "the capitals first: the next after the cursor");
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.text(), "жук жук s s");
+        // Letters whose case is not one letter: ẞ's lowercase is ß, so ß
+        // finds it; İ's is two letters, so i does not; ß is not ss.
+        let mut e = editor("Straẞe İzmir strasse");
+        type_bytes(&mut e, b"\x06");
+        type_bytes(&mut e, "ß".as_bytes());
+        type_bytes(&mut e, b"\n");
+        assert_eq!(e.selection(), Some(((0, 4), (0, 5))));
+        ask_replace(&mut e, "i", "I");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "Straẞe İzmIr strasse", "İ is not i");
+        // A match is the same number of letters in the text as in what
+        // was asked - never more or fewer, as lowercasing could make it
+        // - so a replace takes whole letters out, never part of one:
+        // the text around İ, ẞ and the i + U+0307 written out stays
+        // whole, and every match is where it was asked.
+        let mut e = editor("İ1 ẞ2 i\u{307}3 ß4");
+        ask_replace(&mut e, "ß", "ss");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "İ1 ss2 i\u{307}3 ss4");
+        ask_replace(&mut e, "i\u{307}", "I");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "İ1 ss2 I3 ss4", "İ is one letter: not its two-letter lowercase");
+        ask_replace(&mut e, "1", "-");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "İ- ss2 I3 ss4", "the letter before the match left whole");
+        ask_replace(&mut e, "s2", "");
+        type_bytes(&mut e, b"a");
+        assert_eq!(e.text(), "İ- s I3 ss4");
+        // Find too, and still whole clusters.
+        let mut e = editor("E\u{301} WORD");
+        type_bytes(&mut e, b"\x06e\n");
+        assert_eq!(e.take_action(), Some("not found"));
+        type_bytes(&mut e, b"\x06word\n");
+        assert_eq!(e.selection(), Some(((0, 3), (0, 7))));
+    }
+
+    #[test]
+    fn places_after_names_and_going_to_them() {
+        // edit-3: what compilers and grep write, and vi's +LINE.
+        assert_eq!(split_place("/src/main.rs:12:5"), Some(("/src/main.rs", 12, Some(5))));
+        assert_eq!(split_place("notes:7"), Some(("notes", 7, None)));
+        assert_eq!(split_place("a:b:3"), Some(("a:b", 3, None)));
+        assert_eq!(split_place("a:x:3:4"), Some(("a:x", 3, Some(4))));
+        for none in ["notes", "notes:", ":12", "a:1x", "a:-1", "a:+1", "a: 1", "a:\u{661}"] {
+            assert_eq!(split_place(none), None, "{none:?}");
+        }
+        assert_eq!(split_place("a:99999999999999999999999"), Some(("a", usize::MAX, None)));
+        assert_eq!(place_argument("+12"), Some((12, None)));
+        assert_eq!(place_argument("+12:5"), Some((12, Some(5))));
+        for none in ["12", "+", "+x", "+1:", "+:2", "+1:2:3", "-12"] {
+            assert_eq!(place_argument(none), None, "{none:?}");
+        }
+        // Going there: clamped, never a panic; at a cluster's start.
+        let mut e = editor("one\ntwo\ncafe\u{301}s");
+        assert_eq!(e.go_to_place(2, Some(2)), (2, 2));
+        assert_eq!(e.cursor(), (1, 1));
+        assert_eq!(e.go_to_place(usize::MAX, Some(usize::MAX)), (3, 7), "the last line's end");
+        assert_eq!(e.go_to_place(0, Some(0)), (1, 1));
+        assert_eq!(e.go_to_place(3, Some(5)), (3, 4), "on the accent: back to its e");
+        assert_eq!(e.go_to_place(3, None), (3, 1));
+        assert_eq!(e.take_action(), Some("went to a line"));
+    }
+
+    #[test]
+    fn enter_keeps_the_indentation() {
+        // edit-4: the blanks the line starts with, as far as the cursor.
+        let mut e = editor("    if x {\n\tfoo");
+        e.command(Key::End);
+        e.command(Key::Enter);
+        assert_eq!(e.text(), "    if x {\n    \n\tfoo");
+        assert_eq!(e.cursor(), (1, 4));
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.command(Key::Enter);
+        assert_eq!(e.text(), "    if x {\n    \n\tfoo\n\t", "a tab kept as a tab");
+        // In the indentation: only what is before the cursor.
+        let mut e = editor("      x");
+        e.command(Key::Right);
+        e.command(Key::Right);
+        e.command(Key::Enter);
+        assert_eq!(e.text(), "  \n      x");
+        // No indentation: a plain new line; one undo takes it all back.
+        let mut e = editor("ab");
+        e.command(Key::End);
+        e.command(Key::Enter);
+        assert_eq!(e.text(), "ab\n");
+        let mut e = editor("  ab");
+        e.command(Key::End);
+        e.command(Key::Enter);
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "  ab");
+    }
+
+    #[test]
+    fn tab_and_shift_tab_move_lines_a_stop() {
+        // edit-4: several lines selected, Tab: each a stop in, empty
+        // ones left; Shift+Tab: a stop out - a tab, or up to TAB spaces.
+        let mut e = editor("a\n\nb\nc");
+        e.set_modifiers(crate::protocol::SHIFT);
+        e.command(Key::Down);
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.set_modifiers(0);
+        e.command(Key::Tab);
+        assert_eq!(e.text(), "    a\n\n    b\nc");
+        assert_eq!(e.selection(), Some(((0, 4), (2, 5))), "the selection moved with its text");
+        assert_eq!(e.take_action(), Some("indented"));
+        // One undo, one redo.
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "a\n\nb\nc");
+        e.command(Key::Control(b'y'));
+        assert_eq!(e.text(), "    a\n\n    b\nc");
+        assert_eq!(e.cursor(), (2, 5));
+        // Shift+Tab, mixed: a tab, two spaces, six spaces (four go).
+        let mut e = editor("\tx\n  y\n      z\nw");
+        e.set_modifiers(crate::protocol::SHIFT);
+        e.command(Key::Down);
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.command(Key::Tab);
+        assert_eq!(e.text(), "x\ny\n  z\nw");
+        assert_eq!(e.take_action(), Some("outdented"));
+        e.set_modifiers(0);
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "\tx\n  y\n      z\nw");
+        // Without a selection, Shift+Tab is the cursor's line; nothing
+        // to take, nothing recorded.
+        let mut e = editor("    q\nr");
+        e.command(Key::End);
+        e.set_modifiers(crate::protocol::SHIFT);
+        e.command(Key::Tab);
+        assert_eq!(e.text(), "q\nr");
+        assert_eq!(e.cursor(), (0, 1));
+        let undoable = e.undo.len();
+        e.cancel();
+        e.command(Key::Down);
+        e.set_modifiers(crate::protocol::SHIFT);
+        e.cancel();
+        e.command(Key::Tab);
+        assert_eq!(e.undo.len(), undoable, "r has nothing to take out");
+        // A selection ending at a line's start leaves that line be.
+        let mut e = editor("a\nb\nc");
+        e.set_modifiers(crate::protocol::SHIFT);
+        e.command(Key::Down);
+        e.command(Key::Down);
+        e.set_modifiers(0);
+        assert_eq!(e.selection(), Some(((0, 0), (2, 0))));
+        e.command(Key::Tab);
+        assert_eq!(e.text(), "    a\n    b\nc");
+    }
+
+    #[test]
+    fn alt_moves_and_duplicates_lines() {
+        // edit-7.
+        use crate::protocol::{ALT, SHIFT};
+        let mut e = editor("one\ntwo\nthree\nfour");
+        e.command(Key::Down);
+        e.command(Key::Right);
+        e.set_modifiers(ALT);
+        e.command(Key::Down);
+        assert_eq!(e.text(), "one\nthree\ntwo\nfour");
+        assert_eq!(e.cursor(), (2, 1), "the cursor with its line");
+        e.command(Key::Down);
+        e.command(Key::Down);
+        assert_eq!(e.text(), "one\nthree\nfour\ntwo", "at the last line: no further");
+        assert_eq!(e.cursor(), (3, 1));
+        e.set_modifiers(0);
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "one\nthree\ntwo\nfour", "one undo a move");
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "one\ntwo\nthree\nfour");
+        e.command(Key::Control(b'y'));
+        assert_eq!(e.text(), "one\nthree\ntwo\nfour");
+        assert_eq!(e.cursor(), (2, 1), "redo puts the cursor with the line");
+        // A selection over two lines moves up as one, and stays.
+        let mut e = editor("a\nb\nc\nd");
+        e.command(Key::Down);
+        e.command(Key::Down);
+        e.set_modifiers(SHIFT);
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.set_modifiers(ALT);
+        e.command(Key::Up);
+        assert_eq!(e.text(), "a\nc\nd\nb");
+        assert_eq!(e.selection(), Some(((1, 0), (2, 1))));
+        e.command(Key::Up);
+        assert_eq!(e.text(), "c\nd\na\nb");
+        e.command(Key::Up);
+        assert_eq!(e.text(), "c\nd\na\nb", "at the first line: no further");
+        // A selection ending at a line's start leaves that line be.
+        let mut e = editor("x\ny\nz");
+        e.set_modifiers(SHIFT);
+        e.command(Key::Down);
+        e.set_modifiers(ALT);
+        e.command(Key::Down);
+        assert_eq!(e.text(), "y\nx\nz");
+        // Duplicate: below, the cursor on the copy with Down; on the
+        // first with Up; a selection's lines all.
+        let mut e = editor("p\nq");
+        e.command(Key::Right);
+        e.set_modifiers(ALT | SHIFT);
+        e.command(Key::Down);
+        assert_eq!(e.text(), "p\np\nq");
+        assert_eq!(e.cursor(), (1, 1));
+        e.command(Key::Up);
+        assert_eq!(e.text(), "p\np\np\nq");
+        assert_eq!(e.cursor(), (1, 1));
+        e.set_modifiers(0);
+        e.command(Key::Control(b'z'));
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "p\nq", "one undo each");
+        let mut e = editor("1\n2\n3");
+        e.set_modifiers(SHIFT);
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.set_modifiers(ALT | SHIFT);
+        e.command(Key::Down);
+        assert_eq!(e.text(), "1\n2\n1\n2\n3");
+        assert_eq!(e.selection(), Some(((2, 0), (3, 1))), "the copy selected");
+        // A single line file: a move does nothing; a copy works.
+        let mut e = editor("only");
+        e.set_modifiers(ALT);
+        e.command(Key::Up);
+        e.command(Key::Down);
+        assert_eq!(e.text(), "only");
+        assert!(!e.modified());
+    }
+
+    #[test]
+    fn control_moves_and_deletes_by_words() {
+        // edit-6.
+        use crate::protocol::{CONTROL, SHIFT};
+        let mut e = editor("let x_1 = foo(bar);\nnext");
+        e.set_modifiers(CONTROL);
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (0, 3), "the end of `let`");
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (0, 7), "x_1 is one word");
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (0, 9), "`=` a word of its own");
+        e.command(Key::Right);
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (0, 14), "`foo` then `(`");
+        e.command(Key::End);
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (1, 0), "past the end: the next line");
+        e.command(Key::Left);
+        assert_eq!(e.cursor(), (0, 19), "and back");
+        e.command(Key::Left);
+        assert_eq!(e.cursor(), (0, 17), "`);` back");
+        e.command(Key::Left);
+        assert_eq!(e.cursor(), (0, 14), "`bar`");
+        // With Shift: a word selected.
+        e.set_modifiers(CONTROL | SHIFT);
+        e.command(Key::Left);
+        e.set_modifiers(0);
+        assert_eq!(e.selection(), Some(((0, 13), (0, 14))));
+        e.cancel();
+        // Ctrl+Backspace and Ctrl+Delete: a word, one undo each.
+        let mut e = editor("one two three");
+        e.command(Key::End);
+        e.set_modifiers(CONTROL);
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "one two ");
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "one ");
+        e.command(Key::Home);
+        e.command(Key::Delete);
+        assert_eq!(e.text(), " ");
+        e.set_modifiers(0);
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "one ");
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "one two ");
+        // At a line's ends: the lines joined, as without Control.
+        let mut e = editor("ab\ncd");
+        e.command(Key::Down);
+        e.set_modifiers(CONTROL);
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "abcd");
+        // Accents stay with their letters: "café" one word, decomposed.
+        let mut e = editor("cafe\u{301} x");
+        e.set_modifiers(CONTROL);
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (0, 5));
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), " x");
+        let mut e = editor("ε\u{301}ναι, δύο");
+        e.set_modifiers(CONTROL);
+        e.command(Key::Right);
+        assert_eq!(e.cursor(), (0, 5), "a Greek word, its accent kept");
+        // Delete in the indentation: a stop forward.
+        let mut e = editor("      x");
+        e.command(Key::Delete);
+        assert_eq!(e.text(), "  x");
+        e.command(Key::Delete);
+        assert_eq!(e.text(), "x");
+        let mut e = editor("      x");
+        e.command(Key::Right);
+        e.command(Key::Delete);
+        assert_eq!(e.text(), "   x", "from column 1 to the stop at 4: three");
+        let mut e = editor("a   b");
+        e.command(Key::Right);
+        e.command(Key::Delete);
+        assert_eq!(e.text(), "a  b", "after text: one character");
+    }
+
+    #[test]
+    fn home_goes_to_the_text_then_the_start_and_backspace_takes_a_stop() {
+        // edit-5.
+        let mut e = editor("      word\nplain\n\t x");
+        e.command(Key::End);
+        e.command(Key::Home);
+        assert_eq!(e.cursor(), (0, 6), "first to the text");
+        e.command(Key::Home);
+        assert_eq!(e.cursor(), (0, 0), "then the start");
+        e.command(Key::Home);
+        assert_eq!(e.cursor(), (0, 6), "and back");
+        // Shift+Home selects to the text.
+        e.command(Key::End);
+        e.set_modifiers(crate::protocol::SHIFT);
+        e.command(Key::Home);
+        e.set_modifiers(0);
+        assert_eq!(e.selection(), Some(((0, 6), (0, 10))));
+        e.cancel();
+        // No indentation: Home is the start, as before; tabs count.
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.command(Key::Home);
+        assert_eq!(e.cursor(), (1, 0));
+        e.command(Key::Down);
+        e.command(Key::End);
+        e.command(Key::Home);
+        assert_eq!(e.cursor(), (2, 2));
+        // Backspace in spaces: to the stop before - 6 to 4, 4 to 0.
+        let mut e = editor("      word");
+        e.command(Key::Home);
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "    word");
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "word");
+        e.command(Key::Control(b'z'));
+        assert_eq!(e.text(), "    word", "one undo a stop");
+        // After text, or after a tab, one character.
+        let mut e = editor("  a  b");
+        e.command(Key::End);
+        e.command(Key::Left);
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "  a b");
+        let mut e = editor("\t  x");
+        e.command(Key::Home);
+        e.command(Key::Backspace);
+        assert_eq!(e.text(), "\t x");
     }
 
     #[test]

@@ -3,7 +3,11 @@
 //! lists each directory named (and, for a file, shows its line).
 //! `ls -l` adds when each file last changed, in UTC, on disks that keep
 //! times (TaajFS version 6); a file changed before its disk began
-//! keeping them shows "-".
+//! keeping them shows "-". `ls --color` (K268) shows directories in
+//! bold blue and links in cyan, as GNU's ls does - escape sequences, for
+//! a terminal that reads them (`term`'s, K269). Asked for, not by
+//! itself: a program cannot tell yet whether its output is a screen, a
+//! file or a pipe, and the colours in a file would be noise.
 //!
 //! It can, because whoever starts it hands it a channel to the file
 //! service (taaj::file_service). Without one it has no files to list:
@@ -27,24 +31,29 @@ fn main() -> i64 {
         eprintln!("ls: started without the file service");
         return 2;
     };
-    let long = arguments.first().is_some_and(|first| first == "-l");
-    let paths = &arguments[usize::from(long)..];
+    // The options, first, in any order: -l, --color.
+    let options = arguments.iter().take_while(|a| *a == "-l" || *a == "--color").count();
+    let long = arguments[..options].iter().any(|a| a == "-l");
+    let colour = arguments[..options].iter().any(|a| a == "--color");
+    let paths = &arguments[options..];
     let several = paths.len() > 1;
     let mut failed = false;
     if paths.is_empty() {
         // "." and not "": if the directory is gone, the message has
         // something to name.
-        failed = !show(&files, ".", several, long);
+        failed = !show(&files, ".", several, long, colour);
     }
     for path in paths {
-        failed |= !show(&files, path, several, long);
+        failed |= !show(&files, path, several, long, colour);
     }
     i64::from(failed)
 }
 
 /// Lists the directory `path`, or shows the file it names. Whether it
 /// could.
-fn show(files: &Files, path: &str, headed: bool, long: bool) -> bool {
+fn show(files: &Files, path: &str, headed: bool, long: bool, colour: bool) -> bool {
+    // A name in its colour (K268), or as it is.
+    let paint = |name: &str, sgr: &str| if colour { format!("\x1b[{sgr}m{name}\x1b[0m") } else { String::from(name) };
     match files.stat(path) {
         // (stat follows links: one still a link leads nowhere, and is
         // shown as the name it is.)
@@ -68,14 +77,14 @@ fn show(files: &Files, path: &str, headed: bool, long: bool) -> bool {
     let (mut directories, mut bytes) = (0, 0);
     let listed = files.list(path, |name, kind, size| match kind {
         Kind::Directory => {
-            println!("     dir  {name}/");
+            println!("     dir  {}", paint(&format!("{name}/"), "1;34"));
             directories += 1;
         }
         // A symbolic link (J77): where it points.
         Kind::Symlink => {
             let full = if path == "." { String::from(name) } else { format!("{path}/{name}") };
             let target = files.read_link(&full).unwrap_or_else(|_| String::from("?"));
-            println!("    link  {name} -> {target}");
+            println!("    link  {} -> {target}", paint(name, "36"));
         }
         Kind::File => {
             if long {

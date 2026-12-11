@@ -199,6 +199,16 @@ The theme (K231): 0 dark, 1 light. High contrast, when on, wins over both. (19 i
 | 0 | (what it is) | u8 = 21 |
 | 1 | look | u8 |
 
+## Pane (request 22)
+
+To the terminal, from one of its shells (K271): a new tab's or pane's shell - the channel its screen comes on and the one its keys go to. Asked for by the terminal on the shell's keys (abi::stream::PANE). (19 is CRASH, 20 BLANK, 21 THEME.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 22 |
+
+Handles, in order: screen, keys.
+
 ## Monitors (request 23)
 
 The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by side.
@@ -207,6 +217,15 @@ The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by si
 |---|---|---|
 | 0 | (what it is) | u8 = 23 |
 | 1 | count | u8 |
+
+## Directory (request 25)
+
+To the terminal, from its shell (term-18): the shell's directory, told at a prompt when it changed - absolute, at most 240 bytes, UTF-8 with no control character (abi::stream::directory_of); empty when the shell's cannot be told, and the terminal forgets the one it had. The terminal keeps each pane's for the next start. (24 is desktop-18's ReduceMotion.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 25 |
+| 1 | path | bytes |
 
 ## SizeAnswer (a reply)
 

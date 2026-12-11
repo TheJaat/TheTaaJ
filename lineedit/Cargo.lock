@@ -3,9 +3,17 @@
 version = 4
 
 [[package]]
+name = "console"
+version = "0.1.0"
+dependencies = [
+ "script",
+]
+
+[[package]]
 name = "lineedit"
 version = "0.1.0"
 dependencies = [
+ "console",
  "script",
 ]
 
