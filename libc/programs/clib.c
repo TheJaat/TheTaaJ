@@ -599,6 +599,98 @@ static void clocks_and_dates(void)
 
 /* ---- files and the process ---- */
 
+/* The byte a big test file has at `i`: not the same on every page. */
+static unsigned char big_byte(size_t i)
+{
+    return (unsigned char)(i % 251 + 1);
+}
+
+/* A file at `path` of `size` bytes of big_byte. 0, or -1. */
+static int big_file(const char *path, size_t size)
+{
+    static unsigned char piece[65536];
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return -1;
+    for (size_t done = 0; done < size;) {
+        size_t n = size - done < sizeof piece ? size - done : sizeof piece;
+        for (size_t i = 0; i < n; i++)
+            piece[i] = big_byte(done + i);
+        if (write(fd, piece, n) != (ssize_t)n) {
+            close(fd);
+            return -1;
+        }
+        done += n;
+    }
+    return close(fd);
+}
+
+/* Whether `length` bytes at `mapped` are the first `file` bytes of a
+ * big file, then zeros. */
+static int big_as_mapped(const unsigned char *mapped, size_t length, size_t file)
+{
+    for (size_t i = 0; i < length; i++)
+        if (mapped[i] != (i < file ? big_byte(i) : 0))
+            return 0;
+    return 1;
+}
+
+/* A private mapping too big for the file service's shared copies (MAP:
+ * 4 MiB at most) is filled by READ_INTO, and pread after it (mmap.c,
+ * rustc-startup-1). Past the end of the file - the rest of its last
+ * page, and whole pages after it - are zeros, as when pread did it all;
+ * and a file that shrank gives the new bytes, then zeros, nothing of
+ * what an earlier mapping had there. The file is on the disk, as
+ * rustc's are, and 1 MiB (the test disk has little room; /tmp's files
+ * are 1 MiB at most): the mapping is what must be over 4 MiB. More
+ * than one READ_INTO piece is rustc64-test's (core's 68 MB). */
+static void big_mappings(void)
+{
+    const char *path = "clibbig";
+    long page = sysconf(_SC_PAGESIZE);
+    /* Ending inside a page. */
+    size_t file = (1u << 20) + (size_t)page + 100;
+    /* The mapping: past MAP's 4 MiB, nearly all of it past the file. */
+    size_t length = (4u << 20) + 2 * (size_t)page;
+    if (big_file(path, file) != 0) {
+        check(0, "a 1 MiB file to map");
+        unlink(path);
+        return;
+    }
+    int fd = open(path, O_RDONLY);
+    unsigned char *first = fd >= 0 ? mmap(NULL, length, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    check(first != MAP_FAILED && big_as_mapped(first, length, file),
+          "mmap over 4 MiB: the file's bytes, then zeros to its page's end and in whole pages past it");
+    if (fd >= 0)
+        close(fd);
+
+    /* Shrunk to a page boundary under the first mapping, which keeps
+     * what it had. */
+    size_t shrunk = 1u << 20;
+    check(truncate(path, (off_t)shrunk) == 0, "truncate the big file to 1 MiB");
+    fd = open(path, O_RDONLY);
+    unsigned char *second = fd >= 0 ? mmap(NULL, length, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    check(second != MAP_FAILED && big_as_mapped(second, length, shrunk),
+          "mmap of the shrunk file: its 1 MiB, then zeros - nothing of the earlier copy");
+    check(first != MAP_FAILED && big_as_mapped(first, length, file), "the earlier mapping unchanged");
+    /* Written privately: the page is this program's, not the file's. */
+    unsigned char *third = fd >= 0 ? mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    if (third != MAP_FAILED)
+        third[shrunk + 1] = 7;
+    check(third != MAP_FAILED && third[shrunk + 1] == 7 && third[shrunk - 1] == big_byte(shrunk - 1)
+              && second != MAP_FAILED && second[shrunk + 1] == 0,
+          "a writable private mapping over 4 MiB: its own copy");
+    if (fd >= 0)
+        close(fd);
+    if (first != MAP_FAILED)
+        munmap(first, length);
+    if (second != MAP_FAILED)
+        munmap(second, length);
+    if (third != MAP_FAILED)
+        munmap(third, length);
+    unlink(path);
+}
+
 static void files(void)
 {
     char where[PATH_MAX];
@@ -1421,6 +1513,7 @@ static void for_llvm(void)
           "mmap: no executable memory");
     if (fd >= 0)
         close(fd);
+    big_mappings();
 
     /* A directory made, gone into, a file made and cut, read back,
      * listed, and all of it removed. */

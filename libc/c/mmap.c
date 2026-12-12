@@ -199,14 +199,24 @@ static void *map_private(size_t rounded, int writable, int fd, off_t offset)
      * From the file's start, the file service writes it into the object
      * itself, a few MiB an exchange (READ_INTO); pread takes one per
      * message - rustc's 68 MB of core's metadata, too big for MAP, took
-     * 0.9 s that way (rustc-startup-1). Elsewhere, or if that fails,
-     * pread. */
+     * 0.9 s that way (rustc-startup-1). pread goes on from wherever
+     * that stopped - at the file's end it finds nothing, one exchange;
+     * short of it (the service answered less), it reads the rest - and
+     * does it all if READ_INTO could not be used. The object is new, so
+     * what neither wrote is zeros: past the end of the file, as before.
+     * But a READ_INTO that failed part way may have written some pieces
+     * of a file that has since shrunk: then what pread did not reach is
+     * zeroed here. */
     size_t got = 0;
     unsigned long long into;
-    int whole = offset == 0 && __taaj_file_read_into(fd, m.object, &into) == 0;
-    if (whole)
-        got = into < rounded ? (size_t)into : rounded;
-    while (!whole && got < rounded) {
+    int failed = 0;
+    if (offset == 0) {
+        if (__taaj_file_read_into(fd, m.object, &into) == 0)
+            got = into < rounded ? (size_t)into : rounded;
+        else
+            failed = 1;
+    }
+    while (got < rounded) {
         ssize_t n = pread(fd, fill + got, rounded - got, offset + (off_t)got);
         if (n < 0) {
             int why = errno;
@@ -219,6 +229,8 @@ static void *map_private(size_t rounded, int writable, int fd, off_t offset)
             break; /* past the end of the file: zeros, as on Unix */
         got += (size_t)n;
     }
+    if (failed && got < rounded)
+        memset(fill + got, 0, rounded - got);
     m.file_bytes = got;
     m.start = __taaj_object_private(m.object, fill, writable);
     pthread_mutex_lock(&lock);
