@@ -37,13 +37,43 @@
  * library's: the linker would define these four names in libc.so itself,
  * as its own empty arrays. The program's start object
  * (dynamic_start.c, in libc_nonshared.a) says where its own are, and
- * imaged links this call to it ahead of time. A library's own
- * constructors are not run (imaged refuses a library that has any). */
+ * imaged links this call to it ahead of time.
+ *
+ * If a library linked with the program has constructors or destructors,
+ * imaged makes one array of each for the whole image - every library's
+ * and the program's, in the order they run - and names them in two
+ * headers of TheTaaJ's own (shlib-4; user/src/bin/imaged/link.rs,
+ * PT_TAAJ_INIT_ARRAY and PT_TAAJ_FINI_ARRAY). Those are run instead of
+ * the program's own, which they include. */
+#include <elf.h>
+#include <sys/auxv.h>
+
+#define PT_TAAJ_INIT_ARRAY 0x60007a01u
+#define PT_TAAJ_FINI_ARRAY 0x60007a02u
+
 void (**__taaj_program_array(int which))(void);
-#define INIT_START (__taaj_program_array(0))
-#define INIT_END (__taaj_program_array(1))
-#define FINI_START (__taaj_program_array(2))
-#define FINI_END (__taaj_program_array(3))
+
+/* One end of one of the image's arrays (which as for
+ * __taaj_program_array), from the program's headers - the kernel gives
+ * them moved with the image (getauxval, AT_PHDR) - or the program's own
+ * if the image has none. */
+static void (**image_array(int which))(void)
+{
+    const Elf64_Phdr *headers = (const Elf64_Phdr *)getauxval(AT_PHDR);
+    unsigned long count = getauxval(AT_PHNUM);
+    unsigned wanted = which < 2 ? PT_TAAJ_INIT_ARRAY : PT_TAAJ_FINI_ARRAY;
+    for (unsigned long n = 0; headers != NULL && n < count; n++) {
+        if (headers[n].p_type == wanted) {
+            char *start = (char *)headers[n].p_vaddr;
+            return (void (**)(void))(which % 2 == 0 ? start : start + headers[n].p_memsz);
+        }
+    }
+    return __taaj_program_array(which);
+}
+#define INIT_START (image_array(0))
+#define INIT_END (image_array(1))
+#define FINI_START (image_array(2))
+#define FINI_END (image_array(3))
 #else
 extern void (*__init_array_start[])(void) __attribute__((weak));
 extern void (*__init_array_end[])(void) __attribute__((weak));
