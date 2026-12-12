@@ -78,9 +78,10 @@ K185 is SSH on TheTaaJ. git (K260) needs it to clone and push, and a machine you
     - an unknown host, refused;
     - the same with `accept-new`, `-v` showing ML-KEM and ChaCha20;
     - the key known now;
-    - a stranger's key, refused.
+    - a stranger's key, refused;
+    - a second sshd on another port whose key is not the one known_hosts has for that port, refused even with `accept-new`.
 
-    sshd's log must show two accepted keys.
+    sshd's log must show two accepted keys, and the second sshd's none.
 
 ## Design decisions
 
@@ -102,7 +103,7 @@ K185 is SSH on TheTaaJ. git (K260) needs it to clone and push, and a machine you
 
 ### 1. On the machine, ssh had no files
 
-**Evidence:** the first boot (a partial run of my own, below: no sshd) printed `ssh: no files for this program` for every ssh line, exit 255. Only the usage line came out right.
+**Evidence:** the first boot (a partial run of my own, before sshd was installed) printed `ssh: no files for this program` for every ssh line, exit 255. Only the usage line came out right.
 
 **Cause:** the shell gives a program the services its manifest names (K105, `user/manifests/NAME.manifest`, built into the shell). ssh had none, so it got neither files nor the network.
 
@@ -158,9 +159,54 @@ K185 is SSH on TheTaaJ. git (K260) needs it to clone and push, and a machine you
 
 **Proof:** one problem is left: `net/src/stack.rs:1103`, `1163`, `832`, `1332` quotes four signatures under one reference. doc-check checks them all against line 1103 alone, so it is a limit of the checker, not a stale quote, and it is not mine.
 
+### 6. The boot test put `accept-new` after the destination
+
+**Evidence:** the first `make ssh64-test` against sshd failed: "ssh did not add the host's key with accept-new". The machine had refused the host as unknown again.
+
+**Cause:** the test typed `ssh -i id_ed25519 USER@HOST -o StrictHostKeyChecking=accept-new uname -s`. As in OpenSSH, everything after the destination is the command, so ssh ran `-o ... uname -s` and took the host as unknown. The program was right; the test was wrong.
+
+**Fix:** the option before the destination.
+
+**Proof:** the next run said `added [10.0.2.2]:PORT's key (SHA256:...) to known_hosts`.
+
+### 7. sshd read authorized_keys from the wrong place
+
+**Evidence:** the second run failed: "uname -s's output did not come back". sshd's log said `Failed publickey for thejat ... ED25519 SHA256:3fos...`, which is the right user key.
+
+**Cause:** the test's work directory was relative (`build/ssh64.log.d`), and sshd takes a relative `AuthorizedKeysFile` from the user's home directory, where there is no such file.
+
+**Fix:** the work directory made absolute, with a comment saying why.
+
+**Proof:** the third run logged in with the key and ran every command.
+
+### 8. The boot test's fault check matched the boot's own crash demos
+
+**Evidence:** the third run passed every ssh check, then failed with "the machine faulted" on `27 "echod" killed: page fault`.
+
+**Cause:** the check was `grep -i 'panic|page fault'`. The boot deliberately crashes programs (peek, memro, gs, echod) to show that a fault kills only the program, so every boot has those lines. The earlier runs never got this far.
+
+**Fix:** the pattern every other boot test uses: `KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED`.
+
+**Proof:** the fourth x86 run passed.
+
+### 9. `~~~` is not a wait
+
+**Evidence:** `make aarch64-ssh-test` failed: `serial-type: no bytes known for the key '~~~'`, then "ssh took a host key it did not know" (nothing had been typed).
+
+**Cause:** I wrote `~~~` after the two slowest lines, meaning a longer wait. The typers know only `~` (10 s) and `~~` (90 s). AArch64's serial-type refuses anything else; x86's qmp-type took `~~~` as a key name, not a wait, so the x86 run passed without waiting there.
+
+**Fix:** `~~`.
+
+**Proof:** both CPUs passed (below).
+
 ## How I checked it
 
-- **Host, the ssh crate:** `cargo test --release --features audited` passes: 26 unit tests, the key test, and 2 vector tests in both suites. The OpenSSH test is passed over here (see Not done). Clippy (1.100) is clean.
+- **Host, the ssh crate:** `cargo test --release --features audited` passes: 26 unit tests, the key test, and 2 vector tests in both suites. Clippy (1.100) is clean.
+- **Host, against OpenSSH 10.2p1** (Ubuntu's openssh-server, `/usr/sbin/sshd`; the system's ssh service disabled, and nothing on port 22 used): `tests/openssh.rs` starts its own sshd as me, on a free high port, with a temporary config, host key and authorized_keys. Every combination ran, in both suites (12 in all):
+  - mlkem768x25519-sha256, curve25519-sha256 and curve25519-sha256@libssh.org;
+  - each with chacha20-poly1305@openssh.com and with aes256-gcm@openssh.com.
+
+  Each ran a command, sent 3 MB out, 3 MB through `cat`, and a signal, and a stranger's key was refused. This is the hybrid method's first independent check, as make-vectors.py has no ML-KEM: OpenSSH derived the same keys.
 - **Host, crypto:** `--test differential` passes, with the new `chacha20_djb_and_poly1305` (ours against Monocypher).
 - **Fuzzing:** `tools/fuzz.sh run 60 ssh`: 60 s, coverage 458, corpus 281, no crashes. The stream test ran 20000 rounds, no panic.
 - **Coverage:** ssh 97.4% of lines; the floor is set at 97 (tools/coverage-floor).
@@ -179,21 +225,20 @@ K185 is SSH on TheTaaJ. git (K260) needs it to clone and push, and a machine you
   - `make crypto-ct-test`: the new `chacha20::xor_djb` has 5 branches (x86_64) and 6 (AArch64). I read them all: the data's length, the 64-byte chunk count, and the per-byte loop. They are recorded in branches.txt.
   - `make crypto-timing` (1 s a row): ChaCha20 (Bernstein's) and Poly1305 show no leak, in ours with hardware, ours portable and the audited suite; |t| 0.7 to 2.3, against the control's 1581.
   - The crate's own rows, `cargo run --release --features audited --example constant_time -- 3`, show no leak in either suite. The rows are packet seal (both ciphers), seal and open, the key derivation and the exchange hash; |t| 0.8 to 3.9, against the control's 3621.
-- **Boot:** `make ssh64-test` builds, makes its disk and passes over ("no sshd here"). On the machine I made a partial run of my own (not committed): a script booting the same image and disk under the test lock, with a host server that only sends `SSH-2.0-OpenSSH_only_a_version` and records what it gets. The results:
+- **Boot, against OpenSSH 10.2p1:** `make ssh64-test` and `make aarch64-ssh-test` pass, under the test lock. Each starts two sshds of its own as me, on free high ports (never port 22, where the host's ssh.socket listens). On the machine:
 
-| Typed | The machine said | The host saw |
-|---|---|---|
-| `ssh -i nothing ...` | `ssh: nothing: no such key (-i names one)` | - |
-| `ssh -i locked ...` (ssh-keygen's key with a passphrase) | `ssh: locked: a key under a passphrase, which this ssh cannot open yet` | - |
-| `ssh -i id_ed25519 -p 1 ...` | `ssh: 10.0.2.2:1: nothing is listening on that port there` | - |
-| `ssh -i id_ed25519 -p PORT ...`, twice | `ssh: the other side cut the connection off`, both times | `SSH-2.0-TheTaaJ_1` and a KEXINIT naming `mlkem768x25519-sha256` first; the two cookies differ (`ff9668a2...`, `e479a228...`) |
-| `ssh nonsense` | the usage line, exit 2 | - |
+| Typed | The machine said |
+|---|---|
+| `ssh -i id_ed25519 USER@10.0.2.2 uname -s` (an unknown host) | `... is not in known_hosts; -o StrictHostKeyChecking=accept-new takes it and adds it there`, refused |
+| the same with `-v -o StrictHostKeyChecking=accept-new` | `added [10.0.2.2]:PORT's key (SHA256:...) to known_hosts`; `SSH-2.0-OpenSSH_10.2p1 ...; mlkem768x25519-sha256, chacha20-poly1305@openssh.com out, chacha20-poly1305@openssh.com in; host key SHA256:... checked`; `Linux` |
+| `ssh -i id_ed25519 ... uname -n` (the key known now) | the host's name |
+| `ssh -i stranger ...` | `the server refused the key (it takes: publickey)` |
+| `ssh ... -p CHANGED -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new ...` (known_hosts has the first sshd's key for that port) | `[10.0.2.2]:CHANGED's key (SHA256:...) is NOT the one in known_hosts: someone may be in the middle, or the host's key changed. Refused` |
 
-So on the machine ssh reads its key file, connects through QEMU's network, and sends its version and KEXINIT with fresh random bytes. Everything after the server's version is still checked only on the host (see Not done). The ssh program also builds for AArch64 (`--target aarch64-unknown-none-softfloat --bin ssh`); `aarch64-ssh-test` was not run, as it would pass over in the same way.
+  The first sshd logged exactly two accepted keys, and the second none. Before sshd was installed, a partial run of my own (a host server that only sent a version line) showed the error paths: no key file, a key under a passphrase, a closed port, and fresh KEXINIT cookies per connection.
 
 ## Not done
 
-- **The interop and boot tests against sshd have not run.** This machine has the OpenSSH client but not sshd (`/usr/sbin/sshd` is missing; openssh-server is not installed). Running an sshd taken out of the Ubuntu package without installing it was refused here. So `tests/openssh.rs` and `ssh-test.sh` pass over and say so. The crate is checked against the known answers (independent code, OpenSSL's primitives) and its own server, but **not yet against OpenSSH itself**. That run needs `sudo apt install openssh-server` (then `sudo systemctl disable --now ssh` if no listening server is wanted: the tests start their own), or `SSHD=` naming one. The hybrid method (mlkem768x25519-sha256) has no independent check at all until then: make-vectors.py has no ML-KEM.
 - **The server, pty and shell sessions** (the terminal side is MaK's), agent and port forwarding, X11.
 - **Re-keying:** a server's second KEXINIT ends the connection (`Error::Rekey`). OpenSSH's default RekeyLimit for these ciphers is a great deal of data (and none by time), so a command's session rarely meets it.
 - **Keys:** keys under a passphrase (bcrypt-pbkdf), and RSA and ECDSA keys, user and host.
@@ -206,6 +251,7 @@ So on the machine ssh reads its key file, connects through QEMU's network, and s
 
 - `cd ssh && cargo test --release --features audited` is the crate. `SSH_FUZZ_ROUNDS=N` runs the stream test longer. `SSHD=/path/to/sshd` runs tests/openssh.rs against that sshd; without it, /usr/sbin/sshd or nothing.
 - `make kernel64-test` runs the crate's tests; `make coverage` includes it.
-- `make ssh64-test` and `make aarch64-ssh-test` need sshd on the host. Without it they say "no sshd here" and pass.
+- `make ssh64-test` and `make aarch64-ssh-test` need sshd on the host (`sudo apt install openssh-server`; `sudo systemctl disable --now ssh` if no listening server is wanted, as the tests start their own on high ports, as you, with no root). Without it they say "no sshd here" and pass: so a pass means something only where `/usr/sbin/sshd` exists. On TheJat-WSL it does now.
+- The boot tests type `~` (10 s) or `~~` (90 s) to wait; there is no `~~~`.
 - `tools/fuzz.sh run 60 ssh` is the fuzz target.
 - `python3 -I ssh/tests/make-vectors.py > ssh/tests/vectors.txt` remakes the known answers (Python's `cryptography`).

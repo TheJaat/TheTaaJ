@@ -2484,7 +2484,7 @@ From the ssh-1 journal entry:
 
 ### See it work
 
-`make ssh64-test` starts an sshd of its own on the host (no root: a configuration, host key and authorized_keys in a temporary directory, on a free port), and types on the machine an `ssh` to a host it does not know (refused), the same with `-o StrictHostKeyChecking=accept-new` (the key added, `uname -s` run), again now that the key is known, and with a key sshd does not have (refused). Without an sshd it says so and passes over.
+`make ssh64-test` starts an sshd of its own on the host (no root: a configuration, host key and authorized_keys in a temporary directory, on a free port), and types on the machine an `ssh` to a host it does not know (refused), the same with `-o StrictHostKeyChecking=accept-new` (the key added, `uname -s` run), again now that the key is known, with a key sshd does not have (refused), and to a second sshd whose key is not the one known_hosts has for its port (refused, even with `accept-new`). Without an sshd it says so and passes over.
 
 Host: `cd ssh && cargo test --release --features audited`: the client against a server made in the tests from the crate's pieces (every method and cipher, the windows, strictness, refusals, streams changed at random), known answers made by `ssh/tests/make-vectors.py` with Python's `cryptography`, and in `ssh/tests/openssh.rs` the client against sshd.
 
