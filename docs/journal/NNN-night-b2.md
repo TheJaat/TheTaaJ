@@ -90,6 +90,12 @@ Then night-b3's new tip (b0a369bd0) was merged in. It carries night-b1's startup
   - Fix: `user-riscv64`, `cprogs-riscv64`, `kernel-riscv64`, `riscv64-disk` and `kernel-loongarch64` build with `PATH := $(SYSTEM_PATH)` (the system's clang, LLVM 18.1.3 here), as `tools-check` and `libc-test` already do, with a comment saying why. (Building LLVM 23 for RISC-V and LoongArch too is the other way; it is a long build, for after the night.)
   - Proof: with the runner's LLVM 23 linked into the worktree's `host-tools/` and the RISC-V outputs deleted, `make unsafe-check` passed.
 
+- **The fix above was not whole: ready-check failed once more, in `crypto`'s build script, from unsafe-check's own lint.**
+  - Evidence: the runner's next try (2026-12-12, 06:58 UTC) got through `user-riscv64` and `cprogs-riscv64` and stopped inside `tools/unsafe-check.sh`.
+  - Cause: the script lints libc for RISC-V itself, and runs with the Makefile's PATH, LLVM 23 first. The proof given above was wrong: `libc/target/riscv64gc-unknown-none-elf` still held crypto's objects from a run before LLVM 23 was linked in, so nothing was compiled.
+  - Fix: the Makefile hands the script `SYSTEM_PATH`, and its two RISC-V lints run with it.
+  - Proof: with LLVM 23 in `host-tools/` and every RISC-V output deleted (user/, libc/, the kernel's and `build/`'s), `make unsafe-check` and `make riscv64-test` passed.
+
 ## Testing note
 
 - **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 493 pass, 2 ignored. `abi`'s tests: 74 pass.

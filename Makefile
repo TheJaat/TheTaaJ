@@ -1785,7 +1785,7 @@ idl-check:
 # ("couldn't read .../riscv64gc-unknown-none-elf/release/hello": night-b2's
 # night test, 2026-12-12).
 unsafe-check: user64 user-aarch64 user-riscv64 cprogs-riscv64
-	@USER_A64_BINS="$(USER_A64_BINS)" sh tools/unsafe-check.sh
+	@USER_A64_BINS="$(USER_A64_BINS)" SYSTEM_PATH="$(SYSTEM_PATH)" sh tools/unsafe-check.sh
 
 # The host tests under Miri, every crate with unsafe in it (K187): a
 # nightly job - minutes to an hour - not part of test64.
