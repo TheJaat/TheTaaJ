@@ -84,6 +84,12 @@ Then night-b3's new tip (b0a369bd0) was merged in. It carries night-b1's startup
   - Fix: `unsafe-check` also depends on `user-riscv64` and `cprogs-riscv64`, with a comment saying why.
   - Proof: `make unsafe-check` in that fresh worktree then passed ("every unsafe block, impl and public unsafe fn says why").
 
+- **ready-check failed again in the runner's tree: crypto's build script, `error: unable to create target: 'No available targets are compatible with triple "riscv64-unknown-unknown-elf"'`.**
+  - Evidence: try 4 (with ready-check keeping error lines) showed it; the same `make unsafe-check` in a worktree without `host-tools/` passed.
+  - Cause: the Makefile puts `host-tools/llvm-23.1.5/bin` first on PATH when it exists, and `tools/build-host-llvm.sh` builds LLVM 23 for X86 and AArch64 only. The runner's tree has it, so `clang` there could not compile RISC-V C (crypto's C in `user-riscv64`, libc and `ctls` in `cprogs-riscv64`). The branches' own trees had no host-tools, fell back to the system's clang, and passed.
+  - Fix: `user-riscv64`, `cprogs-riscv64`, `kernel-riscv64`, `riscv64-disk` and `kernel-loongarch64` build with `PATH := $(SYSTEM_PATH)` (the system's clang, LLVM 18.1.3 here), as `tools-check` and `libc-test` already do, with a comment saying why. (Building LLVM 23 for RISC-V and LoongArch too is the other way; it is a long build, for after the night.)
+  - Proof: with the runner's LLVM 23 linked into the worktree's `host-tools/` and the RISC-V outputs deleted, `make unsafe-check` passed.
+
 ## Testing note
 
 - **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 493 pass, 2 ignored. `abi`'s tests: 74 pass.

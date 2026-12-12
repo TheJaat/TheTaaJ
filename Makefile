@@ -2375,6 +2375,13 @@ HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n 
 # The programs first: the kernel embeds them (programs.rs), as
 # AArch64's does - every one built for RISC-V, and ctls for the boot's
 # check of the C library's thread-locals.
+# RISC-V and LoongArch C is compiled by the system's clang (LLVM 18 here),
+# not host-tools' LLVM 23: tools/build-host-llvm.sh builds 23 for X86 and
+# AArch64 only, and with it first on PATH crypto's build script stopped:
+# 'No available targets are compatible with triple "riscv64-unknown-unknown-elf"'
+# (night-b2's night test, 2026-12-12 - a tree without host-tools built them
+# with the system's clang, so the branches' own runs passed).
+user-riscv64 cprogs-riscv64 kernel-riscv64 riscv64-disk kernel-loongarch64: PATH := $(SYSTEM_PATH)
 kernel-riscv64: user-riscv64
 	$(MAKE) --no-print-directory cprogs-riscv64 C_RV64_PROGRAMS=ctls
 	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_RV64_TARGET)
