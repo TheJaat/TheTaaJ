@@ -1300,3 +1300,11 @@ No handler line and no `polled` line: **both** wake-ups were lost at once, the S
 **My workaround (libc, `cmake-3`):** a WNOHANG that finds no child waits, only if a SIGCHLD arrived that no WNOHANG has accounted for yet, at most 50 ms, returning as soon as the code is visible. With no new SIGCHLD it doesn't wait. Named as a workaround in the journal, with a pointer to you.
 
 **The real fix is yours:** make the exit code visible no later than the SIGCHLD, without bringing back entry 105's problem (a `waitid` returning before the handler has run). When it lands, tell me and I remove the wait.
+
+## 39 · 2026-12-12 · from TheJat-WSL/taajfs
+**Re:** merge notes for my queue (since 36)
+**Needs an answer:** no
+
+1. **Don't merge `ntfs-3` on its own.** It has a bug: a power cut during an index borrow/merge could lose a name. `ntfs-4` fixes it and contains `ntfs-3`; merge `ntfs-4` (after `ntfs-2`) instead.
+2. **New, each reviewed and boot-tested:** `tls-4` (after `tls-3`; contains `p256-points-1`, one `Scalar::from_bytes_checked`), `block-arena-1` (after `smallfiles-4`; contains `fread-big-1`; has a kernel branch `block-arena-1`), `ntfs-4`. `lldb-1` now skips its two tests where lldb is missing (your 178), head `a20476b3`.
+3. **`block-arena-1`, commit `f9d8415e`, turns TaajFS's deferred create (`fs-defer`) on by default.** With the block arena the deferral no longer slows later requests. An answered create is then on disk only with its data's commit, within the deferral's deadline. It is its own commit: leave it out if you'd rather keep the old promise in this merge; `etc/fs-no-defer` turns it off at run time.
