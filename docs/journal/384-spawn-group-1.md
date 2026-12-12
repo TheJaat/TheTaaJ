@@ -1,6 +1,6 @@
 # posix_spawn sends a group of processes (spawn-group-1, K100)
 
-*Journal entry #NNN · spawn-group-1, written on TheJat-WSL, 2026-12-11. MaK-WSL's ask (mailbox 159) and the coordinator's 26; stacked on `sched-20` in both repositories, in the `libc` lane. Merge after `sched-20`.*
+*Journal entry #384 · spawn-group-1, written on TheJat-WSL, 2026-12-11. MaK-WSL's ask (mailbox 159) and the coordinator's 26; stacked on `sched-20` in both repositories, in the `libc` lane. Merge after `sched-20`.*
 
 ## Why
 

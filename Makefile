@@ -815,6 +815,13 @@ endef
 # about 260 blocks free once its files were on, near TEST_DISK_MIN_FREE.
 # The ahci, nvme, usb and aarch64-pci tests check the size the drivers
 # read (32768 sectors, 16 MiB) and moved with it.
+# 16 MiB since night-b3 (2026-12-12): at 12 MiB its branches (sh-1,
+# git-1, ninja-1 - more of libc in every C program, about 50 KiB a tool,
+# 98 KiB in sh) left a new x86 disk 35 blocks free before its time
+# zones, whose put then failed ("put: not found": no room for the
+# directory), and AArch64's 189, under TEST_DISK_MIN_FREE. The ahci,
+# nvme, usb and aarch64-pci tests work the size they check out from the
+# image.
 TEST_DISK_BLOCKS = 4096
 # The three boot tests' disks (boot64, boot64-uefi, aarch64's: the long
 # session of TEST_KEYS, which writes the most): 16 MiB. At 12 MiB, in the
@@ -824,9 +831,8 @@ TEST_DISK_BLOCKS = 4096
 # them FAILED, and `cat` read no typed line. The two std tests (std64,
 # aarch64-std) use it too: they put rusthello (1.1 MiB) on a disk that
 # already holds every program, and with shell-3's the x86 one had too
-# little room left ("put: no free blocks"). The other tests' disks stay
-# 16 MiB now, as TEST_DISK_BLOCKS: the ahci, nvme, usb and aarch64-pci
-# tests check that size.
+# little room left ("put: no free blocks"). The other tests' disks were
+# 12 MiB then; they are 16 MiB too since night-b3 (TEST_DISK_BLOCKS).
 # EXPECT_DISK's size line is worked out from this.
 BOOT_TEST_DISK_BLOCKS = 4096
 # The disks the loader and kernel are put on as /boot (`put-boot`:
@@ -902,8 +908,10 @@ endef
 define make-test-disk
 	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN),$(2),$(3))
 endef
-# The disks with the web site on them (make-http-disk): 16 MiB.
-HTTP_DISK_BLOCKS = 4096
+# The disks with the web site on them (make-http-disk).
+# 20 MiB since night-b3: a test disk's 4096 and the site and big.bin
+# on top (TEST_DISK_BLOCKS).
+HTTP_DISK_BLOCKS = 5120
 
 # The disk `make run64` attaches: a 16 MiB TaajFS volume that is kept
 # from one run to the next, so files written in the OS are still there.
@@ -3290,7 +3298,9 @@ endif
 # fonts are 4.1 MB, 1010 blocks more than a test disk's 2048 hold.
 LANGUAGES64_LOG     = $(BUILD_DIR)/languages64.log
 LANGUAGES_A64_LOG   = $(BUILD_DIR)/aarch64/languages.log
-LANGUAGES_DISK_BLOCKS = 4096
+# 20 MiB since night-b3: with the programs night-b3's branches made
+# bigger, 16 MiB left the fonts no room ("put: no free blocks").
+LANGUAGES_DISK_BLOCKS = 5120
 
 languages64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(LANGUAGES64_LOG).disk,$(LANGUAGES_DISK_BLOCKS))
