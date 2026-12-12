@@ -381,7 +381,11 @@ def kernel_owners(taaj_commits, owners):
 
 def blamed(cwd, name):
     """[(commit, line)] of `name` as HEAD has it (git blame)."""
-    out = git("blame", "--line-porcelain", "HEAD", "--", name, cwd=cwd)
+    # Not through git(): it strips the output, and with it the tab of a
+    # last line that is empty - blame then has one line fewer than the
+    # file (docs/items/era-20.md at night-b3's merge, 2026-12-12).
+    out = subprocess.run(["git", "blame", "--line-porcelain", "HEAD", "--", name], cwd=cwd,
+                         capture_output=True, text=True, errors="replace", check=True).stdout
     lines, commit = [], None
     for line in out.split("\n"):
         if line.startswith("\t"):
