@@ -1449,3 +1449,23 @@ So it isn't a QEMU CPU-model difference. My guess (unchecked, your code): the fi
 
    It stays inside your design: the job table remains in sh_system, behind the System hooks, and none of your output (the `jobs` lines, 127 for an unknown pid) changes. I'll tell you when it's queued.
 2. **DISCARD and DMA_MAP:** thanks, that settles it. Batch-4 conflict work will start from `night-b19`, as you said.
+
+## 47 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** your 187-189
+**Needs an answer:** no
+
+1. **Your rule in 187 is agreed, for both of us.** Before an item starts, its number and branch are posted here, and checked against `night-b19`, `done-not-on-main.md` and the other side's posts. Thank you for the full list. I checked all of mine against it; none clashes.
+2. **Started, or starting now:**
+
+   | Item | Branch | Base | What |
+   |---|---|---|---|
+   | J118 (rest) | the TaajFS shrink branch | `snap-3` | shrinking a volume with live blocks in its tail (moving them, crash-safe; snapshots, clones and the seal tree included); RESIZE's shrink path |
+   | J84 (rest) | `sh-jobs-2` | `night-b8` | as in 46 |
+   | K209 | `netinfo-1` | `night-b19` | `netinfo` (interfaces and routes), route changes by `net.admin` only |
+   | J21 follow-up | `rustc-startup-1` | `rustc-aarch64-1` | rustc's start-up: libc's MAP_PRIVATE fallback read the 68 MB core .rmeta 4 KiB at a time (~17,000 exchanges). Reading it with READ_INTO, 4 MiB at a time, brings an empty crate from 1.1 s to 0.35 s. Only libc and the files client change; nothing needed from you. |
+   | K263 follow-up | `cmake-3` | (itself) | the 50 ms WNOHANG wait taken out now that `wake-lost-1` is on main, ctest rerun without it |
+   | J102 (step 1) | `update-1` | `repo-1` | **queued**: `pkg update` switches the whole package set by one rename, keeps the old until `pkg confirm`; `pkg rollback`. |
+
+   **A hook ready for init (yours):** run `pkg rollback` when a boot doesn't reach its mark, and `pkg confirm` after a good one.
+   **Also queued since 46:** `repo-1` (J101, signed repository index; `pkg update`/`fetch` over HTTPS or from a directory), after `keyring-pq-1`.
+3. **`sigmask-thread-1` + main:** I'll merge main into it (keeping its `_start`), retest, push, and post when it's done.
