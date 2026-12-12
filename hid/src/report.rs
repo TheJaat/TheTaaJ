@@ -387,6 +387,160 @@ pub struct Touches {
     pub button: bool,
 }
 
+/// A touchscreen's report (usb-touch-1): its fingers as `touchpad` reads
+/// them, each X and Y put on 0..=ABSOLUTE_MAX from its own field's
+/// logical range - a finger whose range is empty is left out. None if
+/// `report` is not one with fingers.
+pub fn touchscreen(d: &Descriptor, report: &[u8]) -> Option<Touches> {
+    let id = if d.has_ids { *report.first()? } else { 0 };
+    let mut touches = touchpad(d, report)?;
+    // The same fingers `touchpad` walked, in the same order: their
+    // fields' ranges.
+    let mut n = 0;
+    for (index, collection) in d.collections().iter().enumerate() {
+        if collection.usage != FINGER || n == touches.contacts.len() {
+            continue;
+        }
+        let index = index as u8;
+        let (Some(x), Some(y)) = (d.input(X, id, Some(index)), d.input(Y, id, Some(index))) else { continue };
+        if let Some(contact) = touches.contacts[n].as_mut() {
+            match (scale(contact.x, x.logical_min, x.logical_max), scale(contact.y, y.logical_min, y.logical_max)) {
+                (Some(sx), Some(sy)) => (contact.x, contact.y) = (sx, sy),
+                _ => touches.contacts[n] = None,
+            }
+        }
+        n += 1;
+    }
+    Some(touches)
+}
+
+/// The most fingers a frame has: the display's (abi::display::TOUCH_MAX).
+pub const FRAME_FINGERS: usize = 10;
+
+/// A frame of fingers, for the display: each finger's number (0 to
+/// FRAME_FINGERS - 1, the same while it is down), x and y on
+/// 0..=ABSOLUTE_MAX. No fingers: all lifted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Frame {
+    pub fingers: [(u8, i32, i32); FRAME_FINGERS],
+    pub count: usize,
+}
+
+impl Frame {
+    pub fn fingers(&self) -> &[(u8, i32, i32)] {
+        &self.fingers[..self.count]
+    }
+}
+
+/// The most fingers a frame's contact count is believed for: a report
+/// carries five, so a frame of this many is 51 reports. A count past it
+/// is a device's mistake, and is cut to it.
+const COUNT_MAX: usize = 255;
+
+/// Makes frames out of a touchscreen's reports (usb-touch-1).
+///
+/// A report carries up to five fingers, and its contact count says how
+/// many are in the frame (Microsoft's touchscreen rules): all of them in
+/// one report, the rest of a report's finger slots unused - or, on a
+/// "hybrid" device, the first part, with the next reports carrying the
+/// rest and a count of 0. So fingers are collected until the count is
+/// reached, and only that many are taken. A device with no count field
+/// has its fingers in one report.
+///
+/// The device's contact IDs are any numbers it likes; the display wants
+/// a finger's number to stay while it is down, and to be small. Each ID
+/// is given the lowest number free when it touches, and keeps it until
+/// it lifts. A frame with no finger touching is sent once - "all lifted"
+/// - not again for every report after it.
+#[derive(Default)]
+pub struct Frames {
+    /// Number n is held by contact ID ids[n].
+    ids: [Option<i32>; FRAME_FINGERS],
+    pending: [Option<Contact>; FRAME_FINGERS],
+    got: usize,
+    expected: usize,
+    lifted: bool,
+}
+
+impl Frames {
+    pub fn new() -> Frames {
+        Frames { lifted: true, ..Frames::default() }
+    }
+
+    /// A report's fingers; a frame when the report ends one.
+    pub fn feed(&mut self, touches: &Touches) -> Option<Frame> {
+        match touches.count {
+            // A frame's first report: how many fingers it has. All of
+            // them are counted off, to know where the frame ends - but
+            // only a frame's worth are kept.
+            Some(count) if count > 0 => self.start(usize::try_from(count).unwrap_or(0).min(COUNT_MAX)),
+            // A hybrid frame's next report.
+            Some(_) if self.expected > self.got => {}
+            // A count of 0 with no frame begun: no frame (a device's
+            // stray report), not "all lifted".
+            Some(_) => return None,
+            None => self.start(touches.contacts.iter().flatten().count()),
+        }
+        for contact in touches.contacts.iter().flatten() {
+            if self.got >= self.expected {
+                break;
+            }
+            if let Some(free) = self.pending.iter_mut().find(|p| p.is_none()) {
+                *free = Some(*contact);
+            }
+            self.got += 1;
+        }
+        if self.got < self.expected {
+            return None;
+        }
+        let frame = self.finish();
+        self.expected = 0;
+        self.got = 0;
+        let empty = frame.count == 0;
+        if empty && self.lifted {
+            return None;
+        }
+        self.lifted = empty;
+        Some(frame)
+    }
+
+    fn start(&mut self, expected: usize) {
+        self.pending = [None; FRAME_FINGERS];
+        self.got = 0;
+        self.expected = expected;
+    }
+
+    fn finish(&mut self) -> Frame {
+        let touching = |id: i32, pending: &[Option<Contact>]| pending.iter().flatten().any(|c| c.touching && c.id == id);
+        // Numbers of fingers no longer down are free again.
+        for slot in self.ids.iter_mut() {
+            if slot.is_some_and(|id| !touching(id, &self.pending)) {
+                *slot = None;
+            }
+        }
+        let mut frame = Frame::default();
+        for contact in self.pending.iter().flatten().filter(|c| c.touching) {
+            let number = match self.ids.iter().position(|&slot| slot == Some(contact.id)) {
+                Some(number) => number,
+                None => match self.ids.iter().position(Option::is_none) {
+                    Some(free) => {
+                        self.ids[free] = Some(contact.id);
+                        free
+                    }
+                    None => continue,
+                },
+            };
+            // The same ID twice in a frame (a device's mistake): once.
+            if frame.fingers().iter().any(|&(n, _, _)| usize::from(n) == number) {
+                continue;
+            }
+            frame.fingers[frame.count] = (number as u8, contact.x, contact.y);
+            frame.count += 1;
+        }
+        frame
+    }
+}
+
 /// The precision touchpad's input report (Windows' "PTP"): the touchpad
 /// application's report with fingers in it. Returns None if `report` is
 /// not that report.
@@ -499,16 +653,32 @@ pub fn absolute(d: &Descriptor, report: &[u8]) -> Option<Absolute> {
     })
 }
 
-/// What a device described this way is, for a driver to choose: an
-/// absolute pointer (X and Y not relative), a relative one, or neither.
+/// What a device described this way is, for a driver to choose: a
+/// touchscreen (its fingers, each with X and Y, in a touch screen
+/// application - touch-2/usb-touch-1), an absolute pointer (X and Y not
+/// relative), a relative one, or neither.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pointing {
+    Touchscreen,
     Absolute,
     Relative,
     Neither,
 }
 
 pub fn pointing(d: &Descriptor) -> Pointing {
+    // First: a touchscreen's fingers have absolute X and Y too, and read
+    // as a tablet they would be one finger (the first) and no gestures.
+    // A touch pad is not one: its fingers move a pointer, as a mouse's.
+    let screen = d.collections().iter().position(|c| c.kind == 1 && c.usage == TOUCH_SCREEN);
+    if let Some(screen) = screen {
+        let fingers = d.collections().iter().enumerate().filter(|(_, c)| c.usage == FINGER).any(|(index, _)| {
+            let within = |usage| d.fields().iter().any(|f| f.kind == Kind::Input && f.variable && !f.relative && f.usage == usage && f.collection as usize == index && f.application as usize == screen);
+            within(X) && within(Y)
+        });
+        if fingers {
+            return Pointing::Touchscreen;
+        }
+    }
     let xy = |relative: bool| {
         d.fields().iter().any(|f| f.kind == Kind::Input && f.variable && f.usage == X && f.relative == relative)
             && d.fields().iter().any(|f| f.kind == Kind::Input && f.variable && f.usage == Y && f.relative == relative)
