@@ -1001,3 +1001,31 @@ fn the_volume_is_found_on_a_stick_and_the_system_stick_chosen_by_its_id() {
     assert_eq!(disks::choose_by_volume(&[Some(Some(other)), Some(None), None, Some(Some(other))], &boot, &mut keep), None);
     assert_eq!(keep, [false, true, true, false]);
 }
+
+#[test]
+fn a_pin_is_let_down_when_seen_and_a_shared_wake_is_left_alone() {
+    // usb-pin-1 (K14): an xHCI with neither MSI nor MSI-X interrupts on
+    // its pin, level, possibly shared with another device.
+    let sim = Sim::new(4, 2);
+    let mut controller = start(&sim).expect("it starts");
+    controller.interrupt_seen();
+    while controller.next_event().is_some() {}
+    assert!(!sim.0.borrow().pin(), "nothing pending once seen");
+    // The other device's interrupt: the line woke usb, but nothing here
+    // is pending. Two reads, no write, and not ours.
+    let writes = sim.0.borrow().writes;
+    assert!(!controller.interrupt_seen(), "another device's wake");
+    assert_eq!(sim.0.borrow().writes, writes, "a shared wake costs no write");
+    // A keyboard plugged in: a port event, the pin raised and kept up
+    // until it is seen - whatever is read of the ring meanwhile.
+    sim.plug(1, make::keyboard(3));
+    assert!(sim.0.borrow().pin());
+    let _ = events(&mut controller);
+    assert!(sim.0.borrow().pin(), "reading the ring does not let the pin down");
+    assert!(controller.interrupt_seen(), "ours");
+    assert!(!sim.0.borrow().pin(), "seen: the pin is down");
+    // EINT cleared too: the next wake with nothing new is not ours.
+    let writes = sim.0.borrow().writes;
+    assert!(!controller.interrupt_seen());
+    assert_eq!(sim.0.borrow().writes, writes);
+}

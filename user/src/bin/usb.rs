@@ -52,8 +52,9 @@
 //!      adapters are not driven
 //!   7  power's selective suspend policy (usb-suspend-1)
 //!
-//! (The controller's interrupt is asked of its handle, K75: no longer
-//! a startup handle.)
+//! (The controller's interrupt - MSI, MSI-X, or its pin where init
+//! routed it (K14, usb-pin-1) - is asked of its handle (K75); none, and
+//! it is polled. No longer a startup handle.)
 
 #![no_std]
 #![no_main]
@@ -991,10 +992,11 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         info.function,
         controller.ports,
         controller.scratchpads,
-        match (interrupt, info.msix) {
-            (None, _) => "polled",
-            (Some(_), true) => "MSI-X interrupts",
-            (Some(_), false) => "MSI interrupts",
+        match (interrupt, info.msi, info.msix) {
+            (None, ..) => "polled",
+            (Some(_), true, _) => "MSI interrupts",
+            (Some(_), _, true) => "MSI-X interrupts",
+            (Some(_), false, false) => "its pin's interrupts (wired)",
         }
     );
     Ok(controller)
@@ -1063,8 +1065,13 @@ fn main() -> i64 {
     // (MSI-X then stays off for good). Only a controller without MSI
     // (QEMU's `qemu-xhci`) gets MSI-X, and the BAR cut short at the
     // table; `start` checks that its registers are all before the cut.
-    // (Until K75 the kernel knew this.)
-    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSI, abi::device::MSIX], "usb") {
+    // (Until K75 the kernel knew this.) The other drivers ask MSI-X
+    // first; this order is on purpose. Last, its pin (K14, usb-pin-1),
+    // where init told the kernel the firmware's `_PRT` routes it: level,
+    // raised while IMAN's pending bit is set, and perhaps shared
+    // (`Controller::interrupt_seen` writes nothing for another device's
+    // wake).
+    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSI, abi::device::MSIX, abi::device::WIRED], "usb") {
         Ok(claimed) => claimed,
         Err(error) => {
             println!("[usb] the controller's registers or interrupt: {error:?}");
@@ -1118,7 +1125,7 @@ fn main() -> i64 {
         }
     }
     loop {
-        driver.controller.interrupt_seen();
+        let _ = driver.controller.interrupt_seen();
         while let Some(event) = driver.controller.next_event() {
             driver.event(event);
         }
@@ -1205,7 +1212,11 @@ fn main() -> i64 {
             }
             Ok(Some(_)) => {
                 // The interrupt: taken, so the next can come. The
-                // controller is told at the top.
+                // controller is told at the top. On a pin this order is
+                // right too: the kernel switches a wired line back on
+                // only when it is next waited for with nothing pending
+                // (`InterruptLine::wait`, `is_pending`) - after the top
+                // has cleared IMAN's pending bit and let the pin down.
                 if let Some(line) = interrupt {
                     if taaj::interrupt_wait(line).is_err() {
                         return 3;

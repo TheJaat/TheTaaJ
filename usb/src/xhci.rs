@@ -800,12 +800,32 @@ impl<B: Bus> Controller<B> {
         Ok(Speed::from_id(((status >> port::SPEED_SHIFT) & 0xF) as u8))
     }
 
-    /// After an interrupt: says it was seen.
-    pub fn interrupt_seen(&mut self) {
+    /// After an interrupt: says it was seen - IMAN's pending bit and
+    /// USBSTS's Event Interrupt cleared, each only if set. True if either
+    /// was: the interrupt was this controller's.
+    ///
+    /// On a pin (K14, usb-pin-1) the line is level and stays raised
+    /// while IMAN's pending bit is set: this lets it down, before the
+    /// kernel switches the line back on (when it is next waited for
+    /// with nothing pending). A pin may be shared: a wake with neither bit set was
+    /// another device's, and costs two reads and no write. (With MSI or
+    /// MSI-X, the controller clears the pending bit itself once the
+    /// message is sent - xHCI 5.5.2.1 - and only EINT is left to clear.)
+    pub fn interrupt_seen(&mut self) -> bool {
         let iman = self.runtime + int::IMAN;
+        let usbsts = self.operational + op::USBSTS;
         let value = self.bus.read(iman);
-        self.bus.write(iman, value | int::IMAN_PENDING);
-        self.bus.write(self.operational + op::USBSTS, op::STS_EVENT);
+        let status = self.bus.read(usbsts);
+        let pending = value & int::IMAN_PENDING != 0;
+        if pending {
+            // Write 1 to clear; the enable bit kept as it is.
+            self.bus.write(iman, value | int::IMAN_PENDING);
+        }
+        if status & op::STS_EVENT != 0 {
+            // Only EINT written as 1: USBSTS's other changes are left.
+            self.bus.write(usbsts, op::STS_EVENT);
+        }
+        pending || status & op::STS_EVENT != 0
     }
 
     /// The next event: one kept from earlier, or a new one from the ring.
