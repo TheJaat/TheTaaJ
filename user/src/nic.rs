@@ -73,13 +73,15 @@ pub struct Nic {
     torn: bool,
     /// The ring frames are sent through, once `listen_ring` set it up.
     out: Option<(Producer, Rc<Mapping>)>,
+    /// Frames handed to the driver.
+    sent: u64,
 }
 
 const REPLY_MAX: usize = 1 + Stats::SIZE;
 
 impl Nic {
     pub fn new(requests: Handle) -> Nic {
-        Nic { requests, torn: false, out: None }
+        Nic { requests, torn: false, out: None, sent: 0 }
     }
 
     /// One exchange; returns the payload length (after the status).
@@ -292,6 +294,20 @@ impl Nic {
     /// bytes then) the card's to cut up - only what `info` says the card
     /// does.
     pub fn send_hinted(&mut self, frame: &[u8], hint: Option<nic::Hint>) -> Result<(), Error> {
+        let sent = self.push(frame, hint);
+        if sent.is_ok() {
+            self.sent += 1;
+        }
+        sent
+    }
+
+    /// The frames handed to the driver so far (K209: what `netinfo`
+    /// shows as an interface's frames out).
+    pub fn sent(&self) -> u64 {
+        self.sent
+    }
+
+    fn push(&mut self, frame: &[u8], hint: Option<nic::Hint>) -> Result<(), Error> {
         if let Some((ring, _)) = &mut self.out {
             let hinted = hint.map(|hint| hint.to_message());
             let pushed = match &hinted {

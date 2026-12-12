@@ -153,6 +153,56 @@ pub struct RouteRule {
     pub interface: usize,
 }
 
+/// What a route in the table is (K209), in the order a lookup prefers
+/// them between two as long: one set, then an interface's network,
+/// then a default by way of an interface's router.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum RouteKind {
+    Default = 0,
+    Network = 1,
+    Set = 2,
+}
+
+/// Where a line of the routing table came from (K209), as Linux's
+/// `proto kernel`, `proto dhcp` and `proto static`: what a new lease may
+/// replace (`Dhcp`), and what it may not (`Admin`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RouteOrigin {
+    /// An interface's own network: there while it has an address.
+    Link,
+    /// A lease's router.
+    Dhcp,
+    /// Set by a program given net.admin: there until one takes it away,
+    /// or its card goes.
+    Admin,
+}
+
+/// One line of the routing table, as `table` gives it (K209).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TableRoute {
+    pub network: Ipv4,
+    pub prefix: u8,
+    /// The router; `Ipv4::NONE`: straight to the machine.
+    pub via: Ipv4,
+    pub interface: usize,
+    pub kind: RouteKind,
+    pub origin: RouteOrigin,
+}
+
+/// Why a route, or a router, is not taken (K209).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RouteRefused {
+    /// No such interface.
+    NoInterface,
+    /// A prefix over 32, or an address with bits past the prefix.
+    BadNetwork,
+    /// The router is not a neighbour on that interface's network (or
+    /// is this machine, or the interface has no address yet).
+    NotNeighbour,
+    /// ROUTES_MAX set already.
+    NoRoom,
+}
+
 /// Routes set at most, and interfaces at most.
 pub const ROUTES_MAX: usize = 16;
 pub const INTERFACES_MAX: usize = 4;
@@ -451,8 +501,16 @@ pub struct Stack {
     /// router. The first is the one `config` and `set_config` speak of.
     interfaces: Vec<Config>,
     /// The routes set (K57), besides each interface's own network and
-    /// router.
+    /// router. Each is an admin's (K209): nothing learns routes, and a
+    /// lease does not touch them.
     routes: Vec<RouteRule>,
+    /// Each interface's router as an admin chose it (K209), `Ipv4::NONE`
+    /// for none: kept over what each new lease says, as Linux and the
+    /// BSDs keep a static route over a DHCP client's. None: the lease's.
+    admin_gateways: [Option<Ipv4>; INTERFACES_MAX],
+    /// Each interface's router as its last lease (or `set_interface`)
+    /// said, for when an admin's choice is let go.
+    learned_gateways: [Ipv4; INTERFACES_MAX],
     /// While a datagram is sent out of one interface whatever the routes
     /// say (`send_udp_on`: DHCP, asking a card's network for an address).
     pinned: Option<usize>,
@@ -493,8 +551,10 @@ pub struct Stack {
 impl Stack {
     pub fn new(config: Config) -> Stack {
         Stack {
+            learned_gateways: [config.gateway, Ipv4::NONE, Ipv4::NONE, Ipv4::NONE],
             interfaces: alloc::vec![config],
             routes: Vec::new(),
+            admin_gateways: [None; INTERFACES_MAX],
             pinned: None,
             neighbours: [Neighbour::Free; NEIGHBOURS],
             held: core::array::from_fn(|_| Held { used: false, next_hop: Ip::V4(Ipv4::NONE), on: 0, length: 0, frame: [0; FRAME_MAX], hint: None }),
@@ -573,7 +633,7 @@ impl Stack {
     /// A new address, network and router for the first interface (K30:
     /// what DHCP gave).
     pub fn set_config(&mut self, config: Config) {
-        self.interfaces[0] = config;
+        self.set_interface(0, config);
     }
 
     /// The first interface's.
@@ -587,17 +647,43 @@ impl Stack {
         if self.interfaces.len() >= INTERFACES_MAX {
             return None;
         }
+        let n = self.interfaces.len();
+        self.learned_gateways[n] = config.gateway;
+        self.admin_gateways[n] = None;
         self.interfaces.push(config);
         self.offloads.push(Offloads::default());
         self.six.push(six::Six::default());
         Some(self.interfaces.len() - 1)
     }
 
-    /// Interface `n`'s new address, network and router.
-    pub fn set_interface(&mut self, n: usize, config: Config) {
+    /// Interface `n`'s new address, network and router - a lease's. The
+    /// router is the lease's only if no admin chose one (K209): an
+    /// admin's stays, and the lease's is kept for when it is let go.
+    pub fn set_interface(&mut self, n: usize, mut config: Config) {
         if let Some(slot) = self.interfaces.get_mut(n) {
+            self.learned_gateways[n] = config.gateway;
+            if let Some(chosen) = self.admin_gateways[n] {
+                config.gateway = chosen;
+            }
             *slot = config;
         }
+    }
+
+    /// Where interface `n`'s router came from (K209): `Admin` if an
+    /// admin chose it, else `Dhcp` - its lease's (or the machine's
+    /// settings', on a machine with no DHCP).
+    pub fn gateway_origin(&self, n: usize) -> RouteOrigin {
+        if self.admin_gateways.get(n).copied().flatten().is_some() {
+            RouteOrigin::Admin
+        } else {
+            RouteOrigin::Dhcp
+        }
+    }
+
+    /// The router interface `n`'s last lease named, an admin's choice
+    /// aside (K209).
+    pub fn learned_gateway(&self, n: usize) -> Ipv4 {
+        self.learned_gateways.get(n).copied().unwrap_or(Ipv4::NONE)
     }
 
     /// Interface `n` given to another card (net-usb-1: a USB adapter
@@ -612,6 +698,9 @@ impl Stack {
             return;
         }
         self.interfaces[n] = config;
+        // The card is gone: so are an admin's choices for it (K209).
+        self.admin_gateways[n] = None;
+        self.learned_gateways[n] = config.gateway;
         self.offloads[n] = Offloads::default();
         self.routes.retain(|route| route.interface != n);
         for neighbour in &mut self.neighbours {
@@ -647,6 +736,101 @@ impl Stack {
 
     pub fn routes(&self) -> &[RouteRule] {
         &self.routes
+    }
+
+    /// Whether `via` is a router interface `on` can hand packets to: a
+    /// neighbour on its network, not this machine.
+    fn neighbour_router(&self, on: usize, via: Ipv4) -> bool {
+        let config = &self.interfaces[on];
+        config.address != Ipv4::NONE && via != config.address && via.same_network(config.address, config.prefix) && via != via.network_broadcast(config.prefix)
+    }
+
+    /// One route more (K209), or in place of the one set for the same
+    /// network and prefix. Its network must have no bits past its
+    /// prefix, and its router - if it has one - be a neighbour on its
+    /// interface's network.
+    pub fn add_route(&mut self, route: RouteRule) -> Result<(), RouteRefused> {
+        if route.interface >= self.interfaces.len() {
+            return Err(RouteRefused::NoInterface);
+        }
+        if route.prefix > 32 || route.network.to_u32() & !Ipv4::mask(route.prefix) != 0 {
+            return Err(RouteRefused::BadNetwork);
+        }
+        if route.via != Ipv4::NONE && !self.neighbour_router(route.interface, route.via) {
+            return Err(RouteRefused::NotNeighbour);
+        }
+        let full = self.routes.len() >= ROUTES_MAX;
+        match self.routes.iter_mut().find(|there| there.network == route.network && there.prefix == route.prefix) {
+            Some(there) => *there = route,
+            None if full => return Err(RouteRefused::NoRoom),
+            None => self.routes.push(route),
+        }
+        Ok(())
+    }
+
+    /// The route set for `network`/`prefix` taken away (K209): whether
+    /// there was one. An interface's own network and its router are not
+    /// routes set: `set_gateway` takes a router away.
+    pub fn remove_route(&mut self, network: Ipv4, prefix: u8) -> bool {
+        let before = self.routes.len();
+        self.routes.retain(|route| !(route.network == network && route.prefix == prefix));
+        self.routes.len() != before
+    }
+
+    /// Interface `n`'s router from now on, an admin's choice (K209): the
+    /// default by way of it, kept over each new lease's until
+    /// `forget_gateway` or the card goes. `Ipv4::NONE`: none - no
+    /// default through this interface, a lease's neither.
+    pub fn set_gateway(&mut self, n: usize, gateway: Ipv4) -> Result<(), RouteRefused> {
+        if n >= self.interfaces.len() {
+            return Err(RouteRefused::NoInterface);
+        }
+        if gateway != Ipv4::NONE && !self.neighbour_router(n, gateway) {
+            return Err(RouteRefused::NotNeighbour);
+        }
+        self.admin_gateways[n] = Some(gateway);
+        self.interfaces[n].gateway = gateway;
+        Ok(())
+    }
+
+    /// An admin's router for interface `n` let go (K209): its last
+    /// lease's again.
+    pub fn forget_gateway(&mut self, n: usize) -> Result<(), RouteRefused> {
+        if n >= self.interfaces.len() {
+            return Err(RouteRefused::NoInterface);
+        }
+        self.admin_gateways[n] = None;
+        self.interfaces[n].gateway = self.learned_gateways[n];
+        Ok(())
+    }
+
+    /// The whole routing table (K209), in the order a lookup prefers its
+    /// lines: the routes set, each interface's network and each default
+    /// by way of an interface's router - the longest prefix first, then
+    /// by kind (`RouteKind`), then the first interface first. Interfaces
+    /// with no address yet have no network, and their routes are not
+    /// used, so not listed.
+    pub fn table(&self) -> Vec<TableRoute> {
+        let mut table = Vec::new();
+        for route in &self.routes {
+            if self.interfaces[route.interface].address != Ipv4::NONE {
+                table.push(TableRoute { network: route.network, prefix: route.prefix, via: route.via, interface: route.interface, kind: RouteKind::Set, origin: RouteOrigin::Admin });
+            }
+        }
+        for (on, config) in self.interfaces.iter().enumerate() {
+            if config.address != Ipv4::NONE {
+                let network = Ipv4::from_u32(config.address.to_u32() & Ipv4::mask(config.prefix));
+                table.push(TableRoute { network, prefix: config.prefix, via: Ipv4::NONE, interface: on, kind: RouteKind::Network, origin: RouteOrigin::Link });
+            }
+        }
+        for (on, config) in self.interfaces.iter().enumerate() {
+            if config.gateway != Ipv4::NONE {
+                table.push(TableRoute { network: Ipv4::NONE, prefix: 0, via: config.gateway, interface: on, kind: RouteKind::Default, origin: self.gateway_origin(on) });
+            }
+        }
+        // Stable: among the routes set, the first set first.
+        table.sort_by(|a, b| (b.prefix, b.kind).cmp(&(a.prefix, a.kind)).then(a.interface.cmp(&b.interface)));
+        table
     }
 
     pub fn counters(&self) -> &Counters {
@@ -2992,6 +3176,152 @@ mod tests {
         assert_eq!(stack.send_udp(68, Ipv4::BROADCAST, 67, b"x", 0, &mut cards), Sent::Sent);
         assert_eq!(cards.0[1].0, 0, "unpinned again: the first card's");
         assert_eq!(stack.send_udp_on(7, 68, Ipv4::BROADCAST, 67, b"x", 0, &mut cards), Sent::NoRoute);
+    }
+
+    /// The table's first line that takes `to`: what a lookup should
+    /// pick, read from `table` alone.
+    fn first_in_table(stack: &Stack, to: Ipv4) -> Option<(usize, Ipv4)> {
+        stack.table().iter().find(|line| line.network.same_network(to, line.prefix)).map(|line| (line.interface, if line.via == Ipv4::NONE { to } else { line.via }))
+    }
+
+    #[test]
+    fn the_longest_prefix_wins() {
+        let mut stack = two_cards();
+        let host = Ipv4([172, 16, 4, 9]);
+        let wide = RouteRule { network: Ipv4([172, 16, 0, 0]), prefix: 12, via: GATEWAY, interface: 0 };
+        let narrow = RouteRule { network: Ipv4([172, 16, 4, 0]), prefix: 24, via: SECOND_ROUTER, interface: 1 };
+        let one = RouteRule { network: host, prefix: 32, via: GATEWAY, interface: 0 };
+        assert_eq!(stack.add_route(wide), Ok(()));
+        assert_eq!((stack.interface_for(host), stack.next_hop(host)), (Some(0), Some(Ip::V4(GATEWAY))));
+        assert_eq!(stack.add_route(narrow), Ok(()));
+        assert_eq!((stack.interface_for(host), stack.next_hop(host)), (Some(1), Some(Ip::V4(SECOND_ROUTER))));
+        assert_eq!(stack.add_route(one), Ok(()));
+        assert_eq!((stack.interface_for(host), stack.next_hop(host)), (Some(0), Some(Ip::V4(GATEWAY))));
+        // Its neighbour in the /24 still goes the /24's way, and the rest
+        // of the /12 the /12's.
+        assert_eq!(stack.next_hop(Ipv4([172, 16, 4, 10])), Some(Ip::V4(SECOND_ROUTER)));
+        assert_eq!(stack.interface_for(Ipv4([172, 17, 0, 1])), Some(0));
+        // The table says the same as the lookup, line by line.
+        for to in [host, Ipv4([172, 16, 4, 10]), Ipv4([172, 17, 0, 1]), Ipv4([8, 8, 8, 8]), PEER, SECOND_PEER] {
+            assert_eq!(first_in_table(&stack, to), stack.interface_for(to).zip(stack.next_hop(to).map(|hop| match hop {
+                Ip::V4(hop) => hop,
+                Ip::V6(_) => Ipv4::NONE,
+            })), "{to}");
+        }
+        let kinds: Vec<(u8, RouteKind)> = stack.table().iter().map(|line| (line.prefix, line.kind)).collect();
+        assert_eq!(kinds, [(32, RouteKind::Set), (24, RouteKind::Set), (24, RouteKind::Network), (24, RouteKind::Network), (12, RouteKind::Set), (0, RouteKind::Default)]);
+    }
+
+    #[test]
+    fn ties_between_routes_as_long() {
+        let mut stack = two_cards();
+        // A route set as long as the first card's own network, for that
+        // network, by way of a router: the route set wins.
+        let over = RouteRule { network: Ipv4([10, 0, 2, 0]), prefix: 24, via: GATEWAY, interface: 0 };
+        assert_eq!(stack.next_hop(PEER), Some(Ip::V4(PEER)));
+        assert_eq!(stack.add_route(over), Ok(()));
+        assert_eq!(stack.next_hop(PEER), Some(Ip::V4(GATEWAY)));
+        assert_eq!(first_in_table(&stack, PEER), Some((0, GATEWAY)));
+        // The same network and prefix again: in place of the first, not a
+        // second line.
+        assert_eq!(stack.add_route(RouteRule { via: Ipv4::NONE, ..over }), Ok(()));
+        assert_eq!(stack.routes().len(), 1);
+        assert_eq!(stack.next_hop(PEER), Some(Ip::V4(PEER)));
+        // Two defaults: the first card's router before the second's.
+        assert_eq!(stack.set_gateway(0, GATEWAY), Ok(()));
+        assert_eq!((stack.interface_for(FAR), stack.next_hop(FAR)), (Some(0), Some(Ip::V4(GATEWAY))));
+        assert_eq!(first_in_table(&stack, FAR), Some((0, GATEWAY)));
+        // Two cards on one network: the first card's.
+        let mut same = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE });
+        same.add_interface(Config { mac: SECOND_MAC, address: Ipv4([10, 0, 2, 16]), prefix: 24, gateway: Ipv4::NONE });
+        assert_eq!(same.interface_for(PEER), Some(0));
+        assert_eq!(first_in_table(&same, PEER), Some((0, PEER)));
+    }
+
+    #[test]
+    fn removing_the_default() {
+        let mut stack = two_cards();
+        assert_eq!(stack.next_hop(FAR), Some(Ip::V4(SECOND_ROUTER)));
+        assert_eq!(stack.set_gateway(1, Ipv4::NONE), Ok(()));
+        // No way out: only the two networks are reached.
+        assert_eq!((stack.next_hop(FAR), stack.interface_for(FAR)), (None, None));
+        assert_eq!(stack.next_hop(PEER), Some(Ip::V4(PEER)));
+        assert!(stack.table().iter().all(|line| line.kind != RouteKind::Default));
+        let mut cards = Cards::default();
+        assert_eq!(stack.send_udp(5000, FAR, 53, b"x", 0, &mut cards), Sent::NoRoute);
+        // A route set for everywhere is a default too; taken away, none.
+        let everywhere = RouteRule { network: Ipv4::NONE, prefix: 0, via: GATEWAY, interface: 0 };
+        assert_eq!(stack.add_route(everywhere), Ok(()));
+        assert_eq!(stack.next_hop(FAR), Some(Ip::V4(GATEWAY)));
+        assert!(stack.remove_route(Ipv4::NONE, 0));
+        assert!(!stack.remove_route(Ipv4::NONE, 0), "not there twice");
+        assert_eq!(stack.next_hop(FAR), None);
+        // And the router back.
+        assert_eq!(stack.set_gateway(1, SECOND_ROUTER), Ok(()));
+        assert_eq!(stack.next_hop(FAR), Some(Ip::V4(SECOND_ROUTER)));
+    }
+
+    #[test]
+    fn an_admins_router_and_routes_outlast_a_lease() {
+        let mut stack = two_cards();
+        let lease = |stack: &mut Stack, router: Ipv4| stack.set_interface(0, Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: router });
+        let other = Ipv4([10, 0, 2, 3]);
+        lease(&mut stack, GATEWAY);
+        assert_eq!(stack.gateway_origin(0), RouteOrigin::Dhcp);
+        // An admin's router: a new lease's does not replace it.
+        assert_eq!(stack.set_gateway(0, other), Ok(()));
+        let route = RouteRule { network: Ipv4([172, 16, 0, 0]), prefix: 12, via: GATEWAY, interface: 0 };
+        assert_eq!(stack.add_route(route), Ok(()));
+        lease(&mut stack, GATEWAY);
+        assert_eq!((stack.interfaces()[0].gateway, stack.gateway_origin(0), stack.learned_gateway(0)), (other, RouteOrigin::Admin, GATEWAY));
+        assert_eq!(stack.next_hop(FAR), Some(Ip::V4(other)));
+        assert_eq!(stack.routes(), &[route]);
+        let origins: Vec<(RouteKind, RouteOrigin)> = stack.table().iter().filter(|line| line.interface == 0).map(|line| (line.kind, line.origin)).collect();
+        assert_eq!(origins, [(RouteKind::Network, RouteOrigin::Link), (RouteKind::Set, RouteOrigin::Admin), (RouteKind::Default, RouteOrigin::Admin)]);
+        // Let go: the last lease's again, and a lease's from then on.
+        assert_eq!(stack.forget_gateway(0), Ok(()));
+        assert_eq!((stack.interfaces()[0].gateway, stack.gateway_origin(0)), (GATEWAY, RouteOrigin::Dhcp));
+        lease(&mut stack, other);
+        assert_eq!(stack.interfaces()[0].gateway, other);
+        // An admin's "none" outlasts a lease too.
+        assert_eq!(stack.set_gateway(0, Ipv4::NONE), Ok(()));
+        lease(&mut stack, GATEWAY);
+        assert_eq!((stack.interfaces()[0].gateway, stack.gateway_origin(0)), (Ipv4::NONE, RouteOrigin::Admin));
+        // The card gone: its admin's router and routes with it.
+        assert_eq!(stack.set_gateway(1, Ipv4([192, 168, 7, 2])), Ok(()));
+        assert_eq!(stack.add_route(RouteRule { via: SECOND_ROUTER, interface: 1, ..route }), Ok(()));
+        stack.reset_interface(1, Config { mac: SECOND_MAC, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE });
+        stack.set_interface(1, Config { mac: SECOND_MAC, address: SECOND, prefix: 24, gateway: SECOND_ROUTER });
+        assert_eq!((stack.interfaces()[1].gateway, stack.gateway_origin(1)), (SECOND_ROUTER, RouteOrigin::Dhcp));
+        assert!(stack.routes().iter().all(|route| route.interface == 0));
+        assert_eq!(stack.forget_gateway(4), Err(RouteRefused::NoInterface));
+    }
+
+    #[test]
+    fn routes_refused() {
+        let mut stack = two_cards();
+        let good = RouteRule { network: Ipv4([172, 16, 0, 0]), prefix: 12, via: GATEWAY, interface: 0 };
+        assert_eq!(stack.add_route(RouteRule { interface: 2, ..good }), Err(RouteRefused::NoInterface));
+        assert_eq!(stack.add_route(RouteRule { prefix: 33, ..good }), Err(RouteRefused::BadNetwork));
+        assert_eq!(stack.add_route(RouteRule { network: Ipv4([172, 16, 0, 1]), ..good }), Err(RouteRefused::BadNetwork));
+        // A router not on its interface's network, this machine, or the
+        // network's broadcast address.
+        for via in [SECOND_ROUTER, OURS, Ipv4([10, 0, 2, 255])] {
+            assert_eq!(stack.add_route(RouteRule { via, ..good }), Err(RouteRefused::NotNeighbour), "{via}");
+            assert_eq!(stack.set_gateway(0, via), Err(RouteRefused::NotNeighbour), "{via}");
+        }
+        assert_eq!(stack.set_gateway(4, GATEWAY), Err(RouteRefused::NoInterface));
+        assert!(stack.routes().is_empty());
+        // An interface with no address yet has no neighbours.
+        stack.set_interface(1, Config { mac: SECOND_MAC, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE });
+        assert_eq!(stack.add_route(RouteRule { via: SECOND_ROUTER, interface: 1, ..good }), Err(RouteRefused::NotNeighbour));
+        // Room for ROUTES_MAX; then only one in place of another.
+        for n in 0..ROUTES_MAX {
+            assert_eq!(stack.add_route(RouteRule { network: Ipv4([172, 16, n as u8, 0]), prefix: 24, ..good }), Ok(()));
+        }
+        assert_eq!(stack.add_route(good), Err(RouteRefused::NoRoom));
+        assert_eq!(stack.add_route(RouteRule { network: Ipv4([172, 16, 3, 0]), prefix: 24, via: Ipv4::NONE, ..good }), Ok(()));
+        assert_eq!(stack.routes().len(), ROUTES_MAX);
     }
 
     #[test]

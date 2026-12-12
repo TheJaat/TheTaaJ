@@ -84,7 +84,10 @@ pub struct Net {
     requests: Handle,
 }
 
-const REPLY_MAX: usize = 1 + max(max(max(Info::SIZE, FILTER_MAX), INFO6_MAX), max(net::HOSTS_ADDRESSES_MAX * 16, ::net::dns::NAME_MAX + 2));
+const REPLY_MAX: usize = 1 + max(
+    max(max(Info::SIZE, FILTER_MAX), INFO6_MAX),
+    max(max(net::HOSTS_ADDRESSES_MAX * 16, ::net::dns::NAME_MAX + 2), max(net::INTERFACES_MAX * net::Interface::SIZE, net::ROUTES_LINES_MAX * net::Route::SIZE)),
+);
 const INFO6_MAX: usize = 32 + net::INFO6_ADDRESSES_MAX * net::INFO6_ADDRESS;
 
 const fn max(a: usize, b: usize) -> usize {
@@ -240,6 +243,50 @@ impl Net {
             }
             _ => Err(NetError::Refused(net::BAD_REQUEST)),
         }
+    }
+
+    /// Each interface (K209): its card, addresses, link and frames.
+    pub fn interfaces(&self) -> Result<alloc::vec::Vec<net::Interface>, NetError> {
+        let mut reply = [0u8; REPLY_MAX];
+        let length = self.call(&[net::INTERFACES], None, 0, &mut reply)?;
+        reply[1..1 + length].chunks(net::Interface::SIZE).map(|bytes| net::Interface::from_bytes(bytes).ok_or(NetError::Refused(net::BAD_REQUEST))).collect()
+    }
+
+    /// The routing table (K209), in the order a lookup prefers its lines.
+    pub fn routes(&self) -> Result<alloc::vec::Vec<net::Route>, NetError> {
+        let mut reply = [0u8; REPLY_MAX];
+        let length = self.call(&[net::ROUTES], None, 0, &mut reply)?;
+        reply[1..1 + length].chunks(net::Route::SIZE).map(|bytes| net::Route::from_bytes(bytes).ok_or(NetError::Refused(net::BAD_REQUEST))).collect()
+    }
+
+    /// A route set (K209): packets for `network`/`prefix` out of
+    /// interface `interface`, by way of `via` (Ipv4::NONE: straight to
+    /// the machine). Only for a program given "net.admin".
+    pub fn route_add(&self, network: Ipv4, prefix: u8, via: Ipv4, interface: u8) -> Result<(), NetError> {
+        let mut request = [net::ROUTE_ADD, 0, 0, 0, 0, prefix, 0, 0, 0, 0, interface];
+        request[1..5].copy_from_slice(&network.0);
+        request[6..10].copy_from_slice(&via.0);
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&request, None, 0, &mut reply).map(|_| ())
+    }
+
+    /// The route set for `network`/`prefix` taken away (K209). Only for a
+    /// program given "net.admin".
+    pub fn route_remove(&self, network: Ipv4, prefix: u8) -> Result<(), NetError> {
+        let mut request = [net::ROUTE_REMOVE, 0, 0, 0, 0, prefix];
+        request[1..5].copy_from_slice(&network.0);
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&request, None, 0, &mut reply).map(|_| ())
+    }
+
+    /// Interface `interface`'s router from now on (K209), Ipv4::NONE for
+    /// none: kept over each new lease's, until `Ipv4(GATEWAY_FROM_DHCP)`
+    /// lets it go. Only for a program given "net.admin".
+    pub fn set_gateway(&self, interface: u8, gateway: Ipv4) -> Result<(), NetError> {
+        let mut request = [net::GATEWAY_SET, interface, 0, 0, 0, 0];
+        request[2..6].copy_from_slice(&gateway.0);
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&request, None, 0, &mut reply).map(|_| ())
     }
 
     /// The packet filter's rules (K56).

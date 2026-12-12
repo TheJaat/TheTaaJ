@@ -24,6 +24,11 @@
 #define NET_OP_RESTART 15
 #define NET_OP_HOSTS 16
 #define NET_OP_HOSTS_NAME 17
+#define NET_OP_INTERFACES 18
+#define NET_OP_ROUTES 19
+#define NET_OP_ROUTE_ADD 20
+#define NET_OP_ROUTE_REMOVE 21
+#define NET_OP_GATEWAY_SET 22
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t net_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -239,7 +244,68 @@ static inline size_t net_hosts_name_encode(unsigned char *out, size_t room, uint
     return at;
 }
 
-/* What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED). Handles: none. Its length, or 0 if it does not fit. */
+/* The machine's interfaces (K209): answered InterfacesDescribed. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_interfaces_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 18))
+        return 0;
+    return at;
+}
+
+/* The routing table (K209), in the order a lookup prefers its lines: answered RoutesDescribed. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_routes_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 19))
+        return 0;
+    return at;
+}
+
+/* net.admin's (K209): a route to `network`/`prefix` out of interface `interface`, by way of the router `via` (0: straight to the machine), in place of one set for the same network and prefix. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, bits past the prefix, or a router that is not a neighbour on that interface's network), NO_ROOM. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_route_add_encode(unsigned char *out, size_t room, uint32_t network, uint8_t prefix, uint32_t via, uint8_t interface)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 20))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, network))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, prefix))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, via))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, interface))
+        return 0;
+    return at;
+}
+
+/* net.admin's (K209): the route set for `network`/`prefix` taken away. Answered Status: OK, NOT_ALLOWED, NO_SUCH_ROUTE. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_route_remove_encode(unsigned char *out, size_t room, uint32_t network, uint8_t prefix)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 21))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, network))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, prefix))
+        return 0;
+    return at;
+}
+
+/* net.admin's (K209): interface `interface`'s router from now on, the default by way of it; 0: none. An admin's choice, kept over each new lease's; 255.255.255.255 (GATEWAY_FROM_DHCP) lets it go, for the lease's again. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, or not a neighbour there). Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_gateway_set_encode(unsigned char *out, size_t room, uint8_t interface, uint32_t gateway)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 22))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, interface))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, gateway))
+        return 0;
+    return at;
+}
+
+/* What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t net_status_encode(unsigned char *out, size_t room, uint8_t status)
 {
     size_t at = 0;
@@ -368,6 +434,28 @@ static inline size_t net_hosts_named_encode(unsigned char *out, size_t room, uin
     if (!taaj_put_u8(out, room, &at, status))
         return 0;
     if (!taaj_put_bytes(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* What Interfaces is answered: OK, then abi::net::Interface::SIZE (34) bytes each - the card's address (6), the IPv4 address (4), its prefix's length, the router (4), the MTU (u16), 1 if the link is up, and the frames in and out (u64 each), counted by the service. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_interfaces_described_encode(unsigned char *out, size_t room, uint8_t status, const void *interfaces, size_t interfaces_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, interfaces, interfaces_length))
+        return 0;
+    return at;
+}
+
+/* What Routes is answered: OK, then abi::net::Route::SIZE (12) bytes each - the network (4), its prefix's length, the router (4, 0 for none), the interface, the kind (abi::net::ROUTE_DEFAULT, ROUTE_NETWORK or ROUTE_SET), and where it came from (ORIGIN_LINK, ORIGIN_DHCP, or ORIGIN_ADMIN: kept over each new lease). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_routes_described_encode(unsigned char *out, size_t room, uint8_t status, const void *routes, size_t routes_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, routes, routes_length))
         return 0;
     return at;
 }

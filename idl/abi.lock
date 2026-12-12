@@ -363,3 +363,10 @@ imaged 3 Prepared reply status:u32 reason:text &image
 imaged 3 Load 2 version:u16 flags:u16 count:u8 length:u16 name:text &answer &images
 imaged 3 Image 3 index:u8 global:u8 &image
 imaged 3 Reserve 4 low:i64 high:i64
+net 1 Interfaces 18 &answer
+net 1 Routes 19 &answer
+net 1 RouteAdd 20 network:u32 prefix:u8 via:u32 interface:u8 &answer
+net 1 RouteRemove 21 network:u32 prefix:u8 &answer
+net 1 GatewaySet 22 interface:u8 gateway:u32 &answer
+net 1 InterfacesDescribed reply status:u8 interfaces:bytes
+net 1 RoutesDescribed reply status:u8 routes:bytes

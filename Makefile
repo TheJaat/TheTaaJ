@@ -814,7 +814,7 @@ PACKAGE_VERSION = 0.1.0
 export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_BUILD_DATE := $(or $(shell TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%d 2>/dev/null),$(shell date -u +%Y-%m-%d))
-DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo netbench netfilter timesync service poisoned askoff survive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
+DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
@@ -1306,11 +1306,13 @@ iso64: build-bootloader kernel64 uefi-loader mkiso
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(ISO64_DIR)/kernel/kernel.elf
 	mv $(ISO64_DIR)/kernel/kernel.elf.sig $(KERNEL64_SIG)
 ifeq ($(HAVE_CLANG),yes)
-# 8 MiB, as the big disk's and AArch64's: the kernel, with the programs
+# 16 MiB, as the big disk's and AArch64's: the kernel, with the programs
 # it carries, outgrew 4 (4.1 MB with the NIC rings, K54: "Disk full";
 # 4.2 MB once swapd sealed its pages with the audited library, K183; and
-# past 4 MiB when the programs became position-independent, K25).
-	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 8192 >/dev/null
+# past 4 MiB when the programs became position-independent, K25), then 8
+# (8.7 MB stripped on night-b19: "Disk full" again, netinfo-1). El
+# Torito counts the image in 512-byte sectors, 16 bits: 32 MiB at most.
+	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 16384 >/dev/null
 	mmd -i $(ESP64_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(ESP64_IMG) $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $(ESP64_IMG) $(ISO64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
@@ -2081,7 +2083,7 @@ big64-test: build-bootloader user64 uefi-loader mkiso
 	mv $(BIG64_DIR)/kernel/kernel.elf.sig $(BIG64_SIG)
 	head -c 8192 /dev/urandom > $(BIG64_DIR)/RAMDISK.MDR
 ifeq ($(HAVE_CLANG),yes)
-	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img 8192 >/dev/null
+	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img 16384 >/dev/null
 	mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
@@ -2998,7 +3000,7 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	$(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) aarch64
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(KERNEL_A64_IMAGE)
 	@rm -f $(A64_ESP_IMG)
-	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 8192 >/dev/null
+	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 16384 >/dev/null
 	mmd -i $(A64_ESP_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(A64_ESP_IMG) $(UEFI_A64_EFI) ::/EFI/BOOT/BOOTAA64.EFI
 	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE) ::/kernel/Image
@@ -3355,6 +3357,27 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(ROUTE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@$(KERNEL64_DIR)/scripts/route-test.sh aarch64 $(KERNEL_A64_IMAGE) $(ROUTE_A64_LOG).disk $(ROUTE_A64_LOG)
 	@echo "aarch64-route-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# The interfaces and the routing table from a program (K209): netinfo
+# shows them, route (net.admin) sets a route a ping then takes, and
+# takes it away; netinfo, given only net, is refused
+# (scripts/netinfo-test.sh).
+NETINFO64_LOG = $(BUILD_DIR)/netinfo64.log
+netinfo64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(NETINFO64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/netinfo-test.sh x86_64 $(ISO64_IMG) $(NETINFO64_LOG).disk $(NETINFO64_LOG)
+	@echo "netinfo64-test passed"
+
+NETINFO_A64_LOG = $(BUILD_DIR)/aarch64/netinfo.log
+aarch64-netinfo-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(NETINFO_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/netinfo-test.sh aarch64 $(KERNEL_A64_IMAGE) $(NETINFO_A64_LOG).disk $(NETINFO_A64_LOG)
+	@echo "aarch64-netinfo-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -5181,6 +5204,8 @@ TEST64_PARTS = \
 	std64-test \
 	aarch64-std-test \
 	route64-test \
+	netinfo64-test \
+	aarch64-netinfo-test \
 	lossy64-test \
 	aarch64-lossy-test \
 	aarch64-route-test \
