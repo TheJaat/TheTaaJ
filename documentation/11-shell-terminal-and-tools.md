@@ -371,7 +371,7 @@ A program receives the list with `taaj::arguments()`, a `Vec<String>`. Programs 
 
 **The splitter today is the `sh` language's lexer.** Entry 30 wrote a small three-state machine in `input::line`. Since entry 339 the keyboard's shell reads the full POSIX language (section 9), and `input::line` is gone: there is one parser, in `libc/src/sh.rs`. Its word reader keeps quoted and unquoted parts apart, because later steps (wildcards, field splitting) treat them differently:
 
-`libc/src/sh.rs:856-901`
+`libc/src/sh.rs:902-947`
 ```rust
     /// A word, up to a blank or an operator outside quotes.
     fn word(&mut self) -> Result<Word, Refused> {
@@ -425,7 +425,7 @@ Rust notes: `Result<Word, Refused>` is the return type of something that can fai
 
 A quote that is never closed is refused and nothing runs. A real shell would print a second prompt and wait for the rest; TheTaaJ does not have continuation lines yet. Guessing where the quote ends could run a command nobody wrote: `rm "old notes` would remove something.
 
-`libc/src/sh.rs:960-969`
+`libc/src/sh.rs:1006-1015`
 ```rust
     fn single_quoted(&mut self) -> Result<String, Refused> {
         let mut text = String::new();
@@ -1054,7 +1054,7 @@ TheTaaJ has an `sh` program on every disk with C programs (`/bin/sh`), built fro
 
 **The language does not know what system it runs on.** Everything it cannot do itself, it asks of a **trait**:
 
-`libc/src/sh.rs:111-125`
+`libc/src/sh.rs:111-132`
 ```rust
 /// What the shell needs done by the system it runs on.
 pub trait System {
@@ -1085,7 +1085,7 @@ The journal's lesson: "the language needs about eight things from the system. Be
 
 **The script is parsed whole before anything runs.** The parser makes lists of and-or lists of pipelines of commands, and a command is one of:
 
-`libc/src/sh.rs:1312-1337`
+`libc/src/sh.rs:1358-1383`
 ```rust
 enum Cmd {
     Simple(Simple),
@@ -1119,16 +1119,19 @@ This is a **syntax tree** written as Rust enums. `Box<Cmd>` puts the function's 
 
 **A fork without fork.** TheTaaJ has no `fork` (see [chapter 06](06-processes-and-system-calls.md)). Where a Unix shell would fork a copy of itself, TheTaaJ's `sh` starts its own program file again, with the text to run:
 
-`libc/src/sh_system.rs:148-156`
+`libc/src/sh_system.rs:326-337`
 ```rust
         let environment = environment_bytes(&command.environment);
         if let Some(copy) = &command.shell {
             let script = format!("{}{}", copy.functions, copy.script);
-            let mut words: Vec<String> = alloc::vec![String::from("sh"), String::from("-c"), script, copy.zero.clone()];
-            words.extend(command.words.iter().cloned());
+            // The copy's script and words go as text: kept bytes put back
+            // (sh::outside), and kept again when the copy reads them.
+            let mut words: Vec<String> = alloc::vec![String::from("sh"), String::from("-c"), crate::sh::outside(&script), crate::sh::outside(&copy.zero)];
+            words.extend(command.words.iter().map(|word| crate::sh::outside(word)));
             Ok(Job { path: self.myself.clone(), words, actions, environment })
         } else {
-            Ok(Job { path: command.words[0].clone(), words: command.words.clone(), actions, environment })
+            let words: Vec<String> = command.words.iter().map(|word| crate::sh::outside(word)).collect();
+            Ok(Job { path: words[0].clone(), words, actions, environment })
         }
 ```
 
@@ -1147,7 +1150,7 @@ A builtin in a pipeline (`echo x | wc`) runs as `sh -c '"$@"' sh echo x`. A comp
 - Quotes inside `${NAME-word}` within double quotes, and `~` starting a default word, now follow POSIX.
 - **A `case` inside `$( )`.** `$(case $A in a) echo x;; esac)` ended at the pattern's `)`. Counting parentheses cannot tell a `case` pattern's `)` from the end of the substitution. The fix asks the grammar instead: the end is the first `)` after which the text so far parses as a script.
 
-`libc/src/sh.rs:379-396`
+`libc/src/sh.rs:425-442`
 ```rust
 fn command_end(chars: &[char], start: usize) -> Option<usize> {
     let mut depth = 1;
@@ -1213,7 +1216,7 @@ Entry 376 (`sh-1`) added what portable scripts use and the shell still refused, 
 - **`getopts`, `command`, `type`, `hash`, `readonly`, `umask`, `ulimit`, `times`**.
 - **`local`** in a function, and **`set -o pipefail`**: a pipeline's status is its last failing command's.
 
-`libc/src/sh.rs:1433-1468`
+`libc/src/sh.rs:1480-1514`
 
 ```rust
     fn expand_alias(&mut self) -> Result<(), Refused> {
@@ -1306,6 +1309,16 @@ What the keyboard's shell keeps of its own, through the trait's extra methods (e
 - **Ctrl+C in a loop of builtins** (`interrupted`). `while :; do :; done` starts no program for Ctrl+C to stop. The language asks the system at each turn of a loop and each function call; the shell polls its keys and answers yes for a Ctrl+C. The line ends with `stopped (Ctrl+C)`, status 130.
 - **`$?`** is now kept: a program's exit code; 127 for a command that is not there; 126 for one that cannot be run; 128 + N for a program ended by signal N; for a pipeline, the last command that failed (as bash's `pipefail`).
 - **Subshells and `$(...)`** run as a copy of the language inside the shell's own process (`run_copy`), with what they change kept to themselves; their nesting is bounded (`COPIES_MAX`, 8), and functions calling functions are bounded at 200 deep (`CALLS_MAX`), because `f() { f; }; f` used to end the shell by running out of stack.
+
+**A script's jobs (J84: shell-4b, sh-jobs-2).** `/sh`, the shell for scripts, `system` and make, runs `&` too. Its `System` keeps the jobs (`sh_system.rs`), as the keyboard's does its own. shell-4b gave `$!`, `wait` (none, process numbers, `%N`; 127 for one that is not a job) and `jobs` (`[N] Running TEXT`, `Done`, `Done(STATUS)`), with a job's standard input from `/dev/null` unless redirected. sh-jobs-2 added:
+- `kill` (`-s SIGNAL`, `-SIGNAL`, `-l`; a process or a job);
+- `wait -n`;
+- the job specs `%%`, `%+`, `%-`, `%TEXT` and `%?TEXT`;
+- reaping ended jobs before each command;
+- a signal with a trap ending `wait` (status 128 + N, the trap run, the job kept);
+- `set -m`, which here only keeps a job's input.
+
+`wait`, `jobs` and `kill` are regular builtins, so at the keyboard its own commands of those names come first, as before.
 
 The keyboard's shell refuses what its programs cannot be given yet, by name: the programs it starts get **no environment** (`export X=1; prog` is refused: "the programs started here are given no environment yet"), because running them without it would quietly do something else than asked.
 

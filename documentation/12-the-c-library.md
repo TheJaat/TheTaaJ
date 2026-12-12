@@ -2804,7 +2804,7 @@ Handing a sentence to the shell's own interpreter and asking only for the list o
 
 glibc and musl start a shell process for every call. TheTaaJ's libc contains a shell (`libc/src/sh.rs`, the one `sh -c` and `system` use; chapter 11), so `wordexp` calls its expansion directly, after a check of the words:
 
-`libc/src/sh_system.rs:583-603`
+`libc/src/sh_system.rs:931-951`
 ```rust
 pub unsafe extern "C" fn wordexp(words: *const c_char, result: *mut WordExp, flags: c_int) -> c_int {
     // SAFETY: the caller's promise.
@@ -2826,7 +2826,7 @@ pub unsafe extern "C" fn wordexp(words: *const c_char, result: *mut WordExp, fla
     }
     // A command substitution runs sh, found as system() finds it - not
     // this program, which is not a shell.
-    let system = TheTaaJ { myself: String::from("sh") };
+    let system = TheTaaJ::new(String::from("sh"), false);
 ```
 
 `CStr::from_ptr` wraps a C string (a pointer to bytes ending in zero) so Rust can read it; `to_string_lossy` turns it into Rust text, replacing invalid UTF-8. The `while let Some(entry) = at.read().as_ref()` loop walks the C array `environ` until its null pointer: `as_ref()` on a raw pointer gives `None` for null.
