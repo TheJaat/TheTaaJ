@@ -152,4 +152,7 @@ impl BlockDevice for Disk {
     fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
         each!(self, d => d.read_medium(number, buffer))
     }
+    fn scrub_own(&mut self) -> Result<Option<(u64, u64, u64)>, DeviceError> {
+        each!(self, d => d.scrub_own())
+    }
 }

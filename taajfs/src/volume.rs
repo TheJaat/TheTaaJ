@@ -1741,6 +1741,14 @@ impl<D: BlockDevice> Volume<D> {
         let done = scrub.stack.is_empty() && map_done;
         if done {
             self.scrub_log = None;
+            // What the device keeps of its own - an encrypted volume's
+            // seal tree (K184) - scrubbed with the rest: its pieces counted
+            // as pairs (each read in all its copies), mended and lost.
+            if let Some((pieces, mended, lost)) = self.device.scrub_own()? {
+                scrub.counts.pairs += pieces;
+                scrub.counts.mended += mended;
+                scrub.counts.lost += lost;
+            }
         }
         Ok(done)
     }

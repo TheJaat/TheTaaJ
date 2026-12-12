@@ -351,6 +351,11 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     fn blocks(&mut self) -> Option<u32> {
         self.device.blocks()
     }
+
+    /// The device's own (its seal tree): nothing of it is cached here.
+    fn scrub_own(&mut self) -> Result<Option<(u64, u64, u64)>, DeviceError> {
+        self.device.scrub_own()
+    }
 }
 
 #[cfg(test)]

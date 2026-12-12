@@ -454,10 +454,11 @@ fn what_an_encrypted_volume_does_not_do_it_says() {
     v.put("x", b"y").unwrap();
     v.delete("x").unwrap();
     assert!(v.trim().is_ok());
-    // A device too small for its seal tree; the tree's size.
+    // A device too small for its seal tree; the tree's size, with its
+    // two copies (about 3.1%).
     assert_eq!(volume_blocks(7), None);
     let (blocks, region) = volume_blocks(1 << 20).unwrap();
-    assert!(u64::from(blocks) + region <= 1 << 20 && region < (1 << 20) / 50, "{blocks} {region}");
+    assert!(u64::from(blocks) + region <= 1 << 20 && region < (1 << 20) / 30, "{blocks} {region}");
 }
 
 #[test]
@@ -521,4 +522,133 @@ fn a_new_encrypted_volume_refuses_what_it_cannot_be() {
     // A disk that cannot be read: its error, as the device gave it.
     let device_error: OpenError = DeviceError::new("x").into();
     assert!(matches!(device_error, OpenError::Device(_)));
+}
+
+/// The places of every piece of the committed seal tree on `disk`, in
+/// each copy.
+fn pieces(crypto: &Test, disk: &MemDevice) -> Vec<Vec<u32>> {
+    let mut sealed = Sealed::open(disk.clone_blocks(), crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    sealed.committed_pieces().unwrap()
+}
+
+fn scrub_seals(crypto: &Test, disk: MemDevice) -> (taajfs::seal::SealCounts, MemDevice) {
+    let mut sealed = Sealed::open(disk, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    let counts = sealed.scrub_seals().unwrap();
+    (counts, sealed.into_inner())
+}
+
+#[test]
+fn a_damaged_seal_tree_piece_is_read_from_its_copy_and_mended_by_the_scrub() {
+    let crypto = Test::new();
+    let start = disk(filled(&crypto));
+    let expected = read_whole(&crypto, start.clone_blocks()).unwrap();
+    let all = pieces(&crypto, &start);
+    assert!(all.len() >= 3 && all.iter().all(|p| p.len() == 2), "{all:?}");
+    let (clean, _) = scrub_seals(&crypto, start.clone_blocks());
+    assert_eq!((clean.pieces, clean.mended, clean.lost), (all.len() as u64, 0, 0));
+    let (mut both_found, mut both_read) = (0, 0);
+    for piece in &all {
+        // Every copy combination short of all: each copy alone damaged.
+        for damaged in 0..piece.len() {
+            let mut disk = start.clone_blocks();
+            disk.blocks[piece[damaged] as usize][777] ^= 0x10;
+            // Read as before: from the other copy.
+            assert_eq!(read_whole(&crypto, disk.clone_blocks()).as_ref(), Ok(&expected), "piece {piece:?}, copy {damaged} damaged");
+            // The scrub finds it and writes it again from the other.
+            let (counts, mended) = scrub_seals(&crypto, disk);
+            assert_eq!((counts.mended, counts.lost), (1, 0), "piece {piece:?}, copy {damaged}");
+            assert_eq!(mended.blocks[piece[damaged] as usize], start.blocks[piece[damaged] as usize], "mended as it was");
+            let (again, _) = scrub_seals(&crypto, mended);
+            assert_eq!((again.mended, again.lost), (0, 0));
+        }
+        // All of them: what is under it is lost - an error, never data.
+        let mut disk = start.clone_blocks();
+        for &at in piece {
+            disk.blocks[at as usize][777] ^= 0x10;
+        }
+        match read_whole(&crypto, disk.clone_blocks()) {
+            Ok(got) => {
+                assert_eq!(got, expected, "piece {piece:?} lost and read as other data");
+                both_read += 1;
+            }
+            Err(_) => both_found += 1,
+        }
+        let (counts, _) = scrub_seals(&crypto, disk);
+        assert!(counts.lost >= 1, "piece {piece:?}: all copies damaged, and the scrub did not say so");
+    }
+    println!("{} pieces; with every copy damaged, {both_found} found, {both_read} held only blocks not read", all.len());
+    assert!(both_found > 0);
+}
+
+#[test]
+fn the_volumes_scrub_mends_the_seal_tree_too_and_a_cut_mend_leaves_it_whole() {
+    let crypto = Test::new();
+    let mut v = filled(&crypto);
+    v.allow_copies().unwrap();
+    let start = disk(v);
+    let expected = read_whole(&crypto, start.clone_blocks()).unwrap();
+    let all = pieces(&crypto, &start);
+    // One copy of every other piece damaged, alternating copies.
+    let mut damaged = start.clone_blocks();
+    let mut count = 0;
+    for (n, piece) in all.iter().enumerate().step_by(2) {
+        damaged.blocks[piece[n / 2 % 2] as usize][5] ^= 1;
+        count += 1;
+    }
+    // The volume's scrub (J116) ends with the seal tree's.
+    let mut v = mounted(&crypto, damaged.clone_blocks()).unwrap();
+    let mut scrub = v.scrub_start().unwrap();
+    while !v.scrub_step(&mut scrub, 32).unwrap() {}
+    let counts = scrub.counts();
+    // Those the volume's reads came to were mended as they were read
+    // (from the good copy); the scrub mended the rest.
+    let as_read = v.device().seal_copies().1;
+    assert!(counts.mended + as_read == count && counts.lost == 0, "{counts:?}, {as_read} as read, {count} damaged");
+    let after = disk(v);
+    let (again, _) = scrub_seals(&crypto, after.clone_blocks());
+    assert_eq!((again.mended, again.lost), (0, 0));
+    // A scrub of the seal tree cut at every write: the volume reads as
+    // it did, and a scrub after the cut finishes the mending.
+    let (whole, _) = {
+        let mut d = damaged.clone_blocks();
+        d.writes_left = Some(usize::MAX);
+        let (c, d) = scrub_seals(&crypto, d);
+        (usize::MAX - d.writes_left.unwrap(), c)
+    };
+    assert_eq!(whole as u64, count);
+    for allowed in 0..whole {
+        let mut d = damaged.clone_blocks();
+        d.writes_left = Some(allowed);
+        let mut sealed = Sealed::open(d, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+        assert!(sealed.scrub_seals().is_err(), "the cut was not felt");
+        let mut d = sealed.into_inner();
+        d.writes_left = None;
+        assert_eq!(read_whole(&crypto, d.clone_blocks()).as_ref(), Ok(&expected), "cut after {allowed} of {whole} writes");
+        let (rest, _) = scrub_seals(&crypto, d);
+        assert_eq!((rest.mended, rest.lost), (count - allowed as u64, 0));
+    }
+}
+
+#[test]
+fn a_volume_with_one_copy_of_its_seal_tree_still_opens_and_works() {
+    let crypto = Test::new();
+    let mut c = crypto.clone();
+    let mut master = [0u8; 32];
+    c.random(&mut master);
+    let wrapped = wrap(&mut c, &WRAPPING, &master);
+    let mut sealed = Sealed::create_with_copies(MemDevice::new(1024), c, 1024, &master, ID, KEY_NAME, &wrapped, 1).unwrap();
+    let total = sealed.blocks();
+    assert!(total > volume_blocks(1024).unwrap().0, "one copy takes less room");
+    format_encrypted(&mut sealed, total, ID).unwrap();
+    let mut v = Volume::mount(sealed).unwrap();
+    v.put("one.txt", b"one copy").unwrap();
+    let mut v = mounted(&crypto, disk(v)).unwrap();
+    assert_eq!(v.device().seal_copies().0, 1);
+    v.put("two.txt", b"written again").unwrap();
+    let mut v = mounted(&crypto, disk(v)).unwrap();
+    let got = tree(&mut v).unwrap();
+    assert_eq!(got.get("one.txt").map(Vec::as_slice), Some(&b"one copy"[..]));
+    assert_eq!(got.get("two.txt").map(Vec::as_slice), Some(&b"written again"[..]));
+    assert_eq!(v.device().seal_copies().0, 1);
+    assert!(Sealed::create_with_copies(MemDevice::new(64), crypto.clone(), 64, &master, ID, KEY_NAME, &wrapped, 3).is_err());
 }

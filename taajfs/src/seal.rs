@@ -72,13 +72,23 @@ pub trait Crypto {
 pub const SEAL_FAILED: &str = "a block is not what was sealed there";
 
 /// The crypto header's version, and the algorithm: ChaCha20-Poly1305
-/// with a BLAKE2b key per block.
-const CRYPTO_VERSION: u8 = 1;
+/// with a BLAKE2b key per block. Version 1 (tfs-crypt-2): one copy of
+/// the seal tree. Version 2 (tfs-crypt-3): the byte after the algorithm
+/// says how many copies of it there are - two, as mkfs makes it now.
+const CRYPTO_VERSION: u8 = 2;
+const CRYPTO_VERSIONS: [u8; 2] = [1, 2];
 const ALGORITHM: u8 = 1;
+/// Copies of every leaf and node of the seal tree (crypto version 2):
+/// each in both copies' places, the copies a half of the region apart.
+/// A piece whose seal does not hold is read from the other copy, and
+/// written again from it (`scrub_seals`). Without them one damaged leaf
+/// would lose 128 blocks, copies of them or not.
+pub const SEAL_COPIES: u8 = 2;
 
 /// The crypto header, in the superblock's sector after version 20's 92
 /// bytes (the design's table).
 const HEADER_AT: usize = 92;
+const COPIES_AT: usize = HEADER_AT + 2;
 const REGION_AT: usize = 96;
 const LEAVES_AT: usize = 104;
 const LEVELS_AT: usize = 112;
@@ -165,18 +175,23 @@ fn geometry(total: u32) -> (u32, Vec<u32>) {
     (leaves, levels)
 }
 
-/// The blocks the seal tree takes: two places for each leaf and node.
-fn region_blocks(total: u32) -> u64 {
+/// The blocks one copy of the seal tree takes: two places for each leaf
+/// and node.
+fn copy_blocks(total: u32) -> u64 {
     let (leaves, levels) = geometry(total);
     2 * (u64::from(leaves) + levels.iter().map(|&n| u64::from(n)).sum::<u64>())
 }
 
 /// The biggest volume a device of `device_blocks` holds with its seal
-/// tree after it, and the tree's blocks.
+/// tree after it, and the tree's blocks (its copies included).
 pub fn volume_blocks(device_blocks: u64) -> Option<(u32, u64)> {
+    volume_blocks_with(device_blocks, SEAL_COPIES)
+}
+
+fn volume_blocks_with(device_blocks: u64, copies: u8) -> Option<(u32, u64)> {
     let mut total = u32::try_from(device_blocks.min(u64::from(u32::MAX))).ok()?;
     while total >= 8 {
-        let region = region_blocks(total);
+        let region = u64::from(copies) * copy_blocks(total);
         if u64::from(total) + region <= device_blocks {
             return Some((total, region));
         }
@@ -209,6 +224,25 @@ pub struct Sealed<D: BlockDevice, C: Crypto> {
     /// Whether discards reach the disk (TRIM on an encrypted volume is
     /// off unless asked for: it shows which blocks are free).
     discarding: bool,
+    /// Copies of the seal tree: 1 on a volume of crypto version 1, else
+    /// SEAL_COPIES.
+    copies: u8,
+    /// Pieces of the seal tree read from another copy than the first,
+    /// and copies written again from a good one, since the mount.
+    mended: SealCounts,
+}
+
+/// The seal tree's pieces read with their copies, and what was done
+/// (`Sealed::scrub_seals`; the volume's scrub adds them to its own).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SealCounts {
+    /// Pieces (leaves and nodes) read with all their copies.
+    pub pieces: u64,
+    /// Copies that were not what was sealed, written again from a good one.
+    pub mended: u64,
+    /// Pieces of which no copy is what was sealed: the blocks under them
+    /// cannot be read.
+    pub lost: u64,
 }
 
 /// The bytes a seal binds a block to, besides itself: the volume id,
@@ -242,20 +276,41 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// writes the volume on it, of `blocks()` blocks.
     pub fn create(
         inner: D,
-        mut crypto: C,
+        crypto: C,
         device_blocks: u64,
         master: &[u8; 32],
         volume_id: [u8; VOLUME_ID_SIZE],
         key_name: &str,
         wrapped: &[u8; WRAPPED_SIZE],
     ) -> Result<Sealed<D, C>, OpenError> {
+        Sealed::create_with_copies(inner, crypto, device_blocks, master, volume_id, key_name, wrapped, SEAL_COPIES)
+    }
+
+    /// The same, with `copies` of the seal tree: 1 makes a volume as
+    /// tfs-crypt-2 made them (crypto version 1), for the tests that such
+    /// volumes still open and work.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_copies(
+        inner: D,
+        mut crypto: C,
+        device_blocks: u64,
+        master: &[u8; 32],
+        volume_id: [u8; VOLUME_ID_SIZE],
+        key_name: &str,
+        wrapped: &[u8; WRAPPED_SIZE],
+        copies: u8,
+    ) -> Result<Sealed<D, C>, OpenError> {
+        if !(1..=SEAL_COPIES).contains(&copies) {
+            return Err(OpenError::Damaged("the seal tree's copies are 1 or 2"));
+        }
         if key_name.is_empty() || key_name.len() > KEY_NAME_MAX || key_name.contains('\0') {
             return Err(OpenError::Damaged("a key's name is 1 to 64 bytes, with no NUL"));
         }
         if volume_id == [0; VOLUME_ID_SIZE] {
             return Err(OpenError::Damaged("an encrypted volume needs a volume id"));
         }
-        let (total, _) = volume_blocks(device_blocks).ok_or(OpenError::Damaged("too small a device for an encrypted volume"))?;
+        let (total, _) = volume_blocks_with(device_blocks, copies).ok_or(OpenError::Damaged("too small a device for an encrypted volume"))?;
         let (leaves, levels) = geometry(total);
         let mut slots = [[0u8; SLOT_SIZE]; 2];
         slots[0][..key_name.len()].copy_from_slice(key_name.as_bytes());
@@ -276,6 +331,8 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             count: 0,
             slots,
             discarding: false,
+            copies,
+            mended: SealCounts::default(),
         };
         sealed.mount_id = sealed.new_mount_id(&[0; 16]);
         Ok(sealed)
@@ -293,7 +350,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         for (slot, block) in blocks.iter_mut().enumerate() {
             if inner.read_block(slot as u32, block).is_ok() && Superblock::block_is_valid(block) {
                 let sb = Superblock::parse(block);
-                encrypted[slot] = sb.version >= VERSION_ENCRYPTED && sb.features() & FEATURE_ENCRYPTED != 0 && block[HEADER_AT] == CRYPTO_VERSION && block[HEADER_AT + 1] == ALGORITHM;
+                encrypted[slot] = sb.version >= VERSION_ENCRYPTED && sb.features() & FEATURE_ENCRYPTED != 0 && CRYPTO_VERSIONS.contains(&block[HEADER_AT]) && block[HEADER_AT + 1] == ALGORITHM;
             }
         }
         if !encrypted.contains(&true) {
@@ -351,6 +408,10 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         {
             return Err(OpenError::Damaged("the seal tree's shape is not the volume's"));
         }
+        let copies = if block[HEADER_AT] == 1 { 1 } else { block[COPIES_AT] };
+        if !(1..=SEAL_COPIES).contains(&copies) {
+            return Err(OpenError::Damaged("the seal tree's copies are not 1 or 2"));
+        }
         let root = read_seal(&block[ROOT_AT..ROOT_AT + 40]);
         let mut slots = [[0u8; SLOT_SIZE]; 2];
         for (k, s) in slots.iter_mut().enumerate() {
@@ -372,6 +433,8 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             count: 0,
             slots,
             discarding: false,
+            copies,
+            mended: SealCounts::default(),
         };
         sealed.mount_id = sealed.new_mount_id(&last);
         Ok(sealed)
@@ -462,9 +525,9 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         self.crypto.open(&key, &aad(&self.volume_id, number), block, &seal.tag)
     }
 
-    /// Where a leaf (level 0) or node is: its two places.
-    fn place_of(&self, level: u8, index: u32, place: u8) -> u32 {
-        let mut base = u64::from(self.total);
+    /// Where a leaf (level 0) or node is: its two places, in each copy.
+    fn place_of(&self, level: u8, index: u32, place: u8, copy: u8) -> u32 {
+        let mut base = u64::from(self.total) + u64::from(copy) * copy_blocks(self.total);
         let mut counts = core::iter::once(self.leaves).chain(self.levels.iter().copied());
         for _ in 0..level {
             base += 2 * u64::from(counts.next().expect("a level"));
@@ -494,12 +557,8 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         if !self.nodes.contains_key(&(level, index)) {
             let seal = self.seal_of(level, index)?;
             let node = if seal.written() {
-                let mut bytes = empty_block();
-                let number = self.place_of(level, index, seal.place);
-                self.inner.read_block(number, &mut bytes)?;
-                if !self.open_block(tree_number(level, index, seal.place), &seal, &mut bytes) {
-                    return Err(DeviceError::new(SEAL_FAILED));
-                }
+                let (bytes, _) = self.read_piece(level, index, &seal, false)?;
+                let Some(bytes) = bytes else { return Err(DeviceError::new(SEAL_FAILED)) };
                 Node { bytes, committed: Some(seal.place), dirty: false }
             } else {
                 Node { bytes: empty_block(), committed: None, dirty: false }
@@ -507,6 +566,124 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
             self.nodes.insert((level, index), node);
         }
         Ok(self.nodes.get_mut(&(level, index)).expect("just put there"))
+    }
+
+    /// Leaf or node (`level`, `index`) as `seal` says it was committed:
+    /// read from its first copy that opens - each copy holds the same
+    /// sealed bytes - and the copies before it that did not written again
+    /// from it. With `all`, every copy is read (the scrub), and any that
+    /// does not hold is mended. Its bytes opened (None: no copy holds);
+    /// what was found.
+    fn read_piece(&mut self, level: u8, index: u32, seal: &Seal, all: bool) -> Result<(Option<Block>, SealCounts), DeviceError> {
+        let number = tree_number(level, index, seal.place);
+        let mut counts = SealCounts { pieces: 1, ..SealCounts::default() };
+        let mut bad = Vec::new();
+        let mut good: Option<(Block, Block)> = None;
+        let mut last_error = None;
+        let mut unreadable = 0;
+        for copy in 0..self.copies {
+            if good.is_some() && !all {
+                break;
+            }
+            let at = self.place_of(level, index, seal.place, copy);
+            let mut sealed = empty_block();
+            if let Err(error) = self.inner.read_block(at, &mut sealed) {
+                last_error = Some(error);
+                unreadable += 1;
+                continue;
+            }
+            let mut bytes = sealed.clone();
+            if self.open_block(number, seal, &mut bytes) {
+                if good.is_none() {
+                    good = Some((sealed, bytes));
+                }
+            } else {
+                bad.push(at);
+            }
+        }
+        let Some((sealed, bytes)) = good else {
+            counts.lost = 1;
+            // Every copy unreadable by the disk: its error; else the seal's.
+            return match last_error {
+                Some(error) if unreadable == self.copies => Err(error),
+                _ => Ok((None, counts)),
+            };
+        };
+        // The same sealed bytes in every copy: the bad ones written again.
+        // (What the committed tree reaches, unchanged: a cut here leaves
+        // either what was there or what should be.)
+        for at in bad {
+            self.inner.write_block(at, &sealed)?;
+            counts.mended += 1;
+        }
+        if !all {
+            self.mended.mended += counts.mended;
+        }
+        Ok((Some(bytes), counts))
+    }
+
+    /// Every leaf and node of the committed seal tree read in all its
+    /// copies, each copy that does not hold written again from one that
+    /// does (J116's scrub, for the seal tree: the volume's scrub does it
+    /// when it ends). Then flushed.
+    pub fn scrub_seals(&mut self) -> Result<SealCounts, DeviceError> {
+        let mut counts = SealCounts::default();
+        let mut stack = Vec::new();
+        if self.root.written() {
+            stack.push((self.top(), 0u32, self.root));
+        }
+        while let Some((level, index, seal)) = stack.pop() {
+            let (bytes, found) = self.read_piece(level, index, &seal, true)?;
+            counts.pieces += found.pieces;
+            counts.mended += found.mended;
+            counts.lost += found.lost;
+            let Some(bytes) = bytes else { continue };
+            if level == 0 {
+                continue;
+            }
+            for k in 0..NODE_CHILDREN {
+                let child = read_seal(&bytes[k as usize * 40..k as usize * 40 + 40]);
+                if child.written() {
+                    stack.push((level - 1, index * NODE_CHILDREN + k, child));
+                }
+            }
+        }
+        if counts.mended > 0 {
+            self.inner.flush()?;
+        }
+        Ok(counts)
+    }
+
+    /// Copies of the seal tree's pieces written again from a good one
+    /// since the mount, as they were read (`mended`), and the copies the
+    /// tree has.
+    pub fn seal_copies(&self) -> (u8, u64) {
+        (self.copies, self.mended.mended)
+    }
+
+    /// The places of every leaf and node of the committed seal tree, in
+    /// each copy (for the tests: what to damage).
+    #[doc(hidden)]
+    pub fn committed_pieces(&mut self) -> Result<Vec<Vec<u32>>, DeviceError> {
+        let mut out = Vec::new();
+        let mut stack = Vec::new();
+        if self.root.written() {
+            stack.push((self.top(), 0u32, self.root));
+        }
+        while let Some((level, index, seal)) = stack.pop() {
+            out.push((0..self.copies).map(|c| self.place_of(level, index, seal.place, c)).collect());
+            if level == 0 {
+                continue;
+            }
+            let (Some(bytes), _) = self.read_piece(level, index, &seal, false)? else { continue };
+            for k in 0..NODE_CHILDREN {
+                let child = read_seal(&bytes[k as usize * 40..k as usize * 40 + 40]);
+                if child.written() {
+                    stack.push((level - 1, index * NODE_CHILDREN + k, child));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Block `number`'s seal.
@@ -553,7 +730,7 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
     /// unmasked - or nothing (zeros) if it is not this volume's.
     fn superblock_read(&mut self, buffer: &mut Block) {
         let valid = Superblock::block_is_valid(buffer)
-            && buffer[HEADER_AT] == CRYPTO_VERSION
+            && CRYPTO_VERSIONS.contains(&buffer[HEADER_AT])
             && buffer[VOLUME_ID_AT..VOLUME_ID_AT + VOLUME_ID_SIZE] == self.volume_id
             && mac_holds(&mut self.crypto, &self.super_key, buffer);
         if !valid {
@@ -581,8 +758,10 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
                 let mut bytes = node.bytes.clone();
                 let mut seal = self.seal_block(tree_number(level, index, place), &mut bytes);
                 seal.place = place;
-                let at = self.place_of(level, index, place);
-                self.inner.write_block(at, &bytes)?;
+                for copy in 0..self.copies {
+                    let at = self.place_of(level, index, place, copy);
+                    self.inner.write_block(at, &bytes)?;
+                }
                 written.push((level, index, place));
                 if level == self.top() {
                     root = seal;
@@ -596,8 +775,11 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         }
         self.inner.flush()?;
         let mut out = block.clone();
-        out[HEADER_AT] = CRYPTO_VERSION;
+        // A volume of crypto version 1 stays one: its region has room for
+        // one copy of the tree.
+        out[HEADER_AT] = if self.copies == 1 { 1 } else { CRYPTO_VERSION };
         out[HEADER_AT + 1] = ALGORITHM;
+        out[COPIES_AT] = if self.copies == 1 { 0 } else { self.copies };
         out[REGION_AT..REGION_AT + 8].copy_from_slice(&u64::from(self.total).to_le_bytes());
         out[LEAVES_AT..LEAVES_AT + 8].copy_from_slice(&u64::from(self.leaves).to_le_bytes());
         for k in 0..MOST_LEVELS {
@@ -781,6 +963,11 @@ impl<D: BlockDevice, C: Crypto> BlockDevice for Sealed<D, C> {
     fn blocks(&mut self) -> Option<u32> {
         // Not grown in place (the seal tree would have to move).
         Some(self.total)
+    }
+
+    fn scrub_own(&mut self) -> Result<Option<(u64, u64, u64)>, DeviceError> {
+        let counts = self.scrub_seals()?;
+        Ok(Some((counts.pieces, counts.mended, counts.lost)))
     }
 
     fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
