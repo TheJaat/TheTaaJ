@@ -261,8 +261,7 @@ fn early_exit_equal(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-fn suite<S: Suite>(budget: Duration) {
-    let name = S::NAME;
+fn suite<S: Suite>(budget: Duration, name: &str) {
     let message = [7u8; 64];
     let mut sink = 0u8;
     measure("HMAC-SHA-256, the key", name, budget, |key| sink ^= S::hmac_sha256(key, &message)[0]);
@@ -362,8 +361,16 @@ fn main() {
     } else {
         println!("| (mlkem-native's and mldsa-native's AVX2 build: no AVX2 here) | - | - | - | - |");
     }
-    suite::<Ours>(budget);
-    suite::<Audited>(budget);
+    // Ours on the CPU's own instructions where it has them (K181:
+    // AES-NI, PCLMULQDQ, SHA-NI, SHA512), then on the portable code.
+    let engine = crypto::hw::features().describe();
+    if engine != "portable" {
+        suite::<Ours>(budget, &format!("ours ({engine})"));
+    }
+    crypto::hw::set_portable(true);
+    suite::<Ours>(budget, "ours (portable)");
+    crypto::hw::set_portable(false);
+    suite::<Audited>(budget, Audited::NAME);
 }
 
 /// mlkem-native's and mldsa-native's rows: build `B` of the audited

@@ -3,11 +3,13 @@
  * standards' examples and checked against the answers OpenSSL gives for
  * them (crypto/tests/vectors/rfc.txt, host-argon2id.txt). The host tests
  * check every case; this checks that the library works where it runs -
- * compiled for x86_64 and AArch64, no_std, inside libc.a. Twice: ours
- * (taaj_*), then the audited libraries beside it (taaj_audited_*,
- * Monocypher and BearSSL, K177), through the same table of functions.
+ * compiled for x86_64 and AArch64, no_std, inside libc.a. Three times:
+ * ours (taaj_*) on the CPU's own instructions where it has them (K181),
+ * ours on the portable code, then the audited libraries beside it
+ * (taaj_audited_*, Monocypher and BearSSL, K177), through the same table
+ * of functions.
  *
- *   ccrypto      "crypto: N checks, all passed" */
+ *   ccrypto      "crypto: ours runs on WHAT", "crypto: N checks, all passed" */
 
 #include <stdio.h>
 #include <string.h>
@@ -228,15 +230,21 @@ static void passwords(void)
 
 int main(void)
 {
-    const struct suite *suites[] = {&OURS, &AUDITED};
-    for (int i = 0; i < 2; i++) {
+    /* Ours twice (K181): on what the CPU offers - its AES, GHASH and
+     * SHA instructions, where it has them - and then on the portable
+     * code, forced; the same checks both times. Then the audited. */
+    printf("crypto: ours runs on %s\n", taaj_crypto_engine());
+    const struct suite *suites[] = {&OURS, &OURS, &AUDITED};
+    for (int i = 0; i < 3; i++) {
         S = suites[i];
+        taaj_crypto_portable(i == 1);
         hashes();
         aeads();
         curves();
         post_quantum();
         passwords();
     }
+    taaj_crypto_portable(0);
     across();
     if (failures == 0)
         printf("crypto: %d checks, all passed\n", checks);

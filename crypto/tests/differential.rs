@@ -17,6 +17,16 @@
 use crypto::argon2::Params;
 use crypto::{Audited, Error, Ours, Suite};
 
+/// TAAJ_CRYPTO_HW=portable: the portable code, not the CPU's
+/// instructions (K181, crate::hw) - so that `make` runs these tests both
+/// ways. Called first by every test.
+fn knob() {
+    if std::env::var("TAAJ_CRYPTO_HW").as_deref() == Ok("portable") {
+        crypto::hw::set_portable(true);
+        assert_eq!(crypto::hw::features(), crypto::hw::Features::default());
+    }
+}
+
 /// SplitMix64: small, fast, and the same everywhere for a seed.
 struct Random(u64);
 
@@ -91,6 +101,7 @@ fn same<T: PartialEq + std::fmt::Debug>(what: &str, ours: T, audited: T) -> Resu
 
 #[test]
 fn hashes_and_macs() {
+    knob();
     differential("hashes and MACs", rounds(), |r| {
         let data = r.some();
         let key = r.bytes_between(0, 200);
@@ -109,6 +120,7 @@ fn hashes_and_macs() {
 
 #[test]
 fn hkdf() {
+    knob();
     differential("HKDF", rounds(), |r| {
         let (salt, ikm, info) = (r.bytes_between(0, 100), r.bytes_between(0, 100), r.bytes_between(0, 100));
         // Up to a little past the most each may give (255 outputs).
@@ -141,6 +153,7 @@ fn maybe_change(r: &mut Random, tag: &mut [u8; 16], data: &mut [u8]) -> bool {
 
 #[test]
 fn chacha20_poly1305() {
+    knob();
     differential("ChaCha20-Poly1305", rounds(), |r| {
         let (key, nonce) = (r.array::<32>(), r.array::<12>());
         let (aad, message) = (r.bytes_between(0, 80), r.some());
@@ -157,6 +170,7 @@ fn chacha20_poly1305() {
 
 #[test]
 fn aes_gcm() {
+    knob();
     differential("AES-GCM", rounds(), |r| {
         // Mostly good keys and nonces, sometimes bad ones.
         let key_length = [16, 24, 32, 16, 24, 32, 0, 20][r.between(0, 7)];
@@ -177,6 +191,7 @@ fn aes_gcm() {
 
 #[test]
 fn x25519() {
+    knob();
     differential("X25519", rounds(), |r| {
         let (scalar, point) = (r.array::<32>(), r.array::<32>());
         same("public", Ours::x25519_public(&scalar), Audited::x25519_public(&scalar))?;
@@ -198,6 +213,7 @@ const P256_G: [u8; 64] = [
 
 #[test]
 fn p256() {
+    knob();
     // The generator times a random scalar, then that point times another,
     // and the point changed by a bit (off the curve, both must refuse).
     differential("P-256", rounds(), |r| {
@@ -229,6 +245,7 @@ fn p256() {
 
 #[test]
 fn ed25519() {
+    knob();
     differential("Ed25519", rounds(), |r| {
         let (seed, message) = (r.array::<32>(), r.bytes_between(0, 300));
         let public = Ours::ed25519_public(&seed);
@@ -275,6 +292,7 @@ fn ed25519() {
 
 #[test]
 fn argon2id() {
+    knob();
     differential("Argon2id", (rounds() / 10).max(1), |r| {
         let lanes = r.between(1, 4) as u32;
         // Now and then too little memory, a salt too short or a tag too
@@ -295,6 +313,7 @@ fn argon2id() {
 
 #[test]
 fn the_seed_replays() {
+    knob();
     // The same seed gives the same cases: what CRYPTO_SEED relies on.
     let (mut a, mut b) = (Random(42), Random(42));
     assert_eq!(a.bytes(100), b.bytes(100));
@@ -307,6 +326,7 @@ fn the_seed_replays() {
 /// or nothing - and checked by both suites: the same answer each time.
 #[test]
 fn signatures() {
+    knob();
     // ("-" is an empty field.)
     let hex = |text: &str| -> Vec<u8> { (0..text.len()).step_by(2).filter(|_| text != "-").map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect() };
     let mut cases = Vec::new();
@@ -368,6 +388,7 @@ fn signatures() {
 /// refused by both.
 #[test]
 fn ecdsa_p256_signing() {
+    knob();
     differential("ECDSA P-256 signing", rounds(), |r| {
         let key = r.array::<32>();
         let digest = match r.between(0, 2) {
@@ -390,6 +411,7 @@ fn ecdsa_p256_signing() {
 /// refuse.
 #[test]
 fn p256_ecdh() {
+    knob();
     let n: [u8; 32] = [
         0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
     ];
@@ -416,6 +438,7 @@ fn p256_ecdh() {
 /// of q or more (both refuse it).
 #[test]
 fn mlkem768() {
+    knob();
     mlkem768_against::<crypto::audited::AuditedOn<{ crypto::audited::BASELINE }>>();
     if crypto::audited::avx2_usable() {
         mlkem768_against::<crypto::audited::AuditedOn<{ crypto::audited::AVX2 }>>();
@@ -498,6 +521,7 @@ fn mlkem768_against<A: Suite>() {
 /// 255 bytes is refused by both, signing and verifying.
 #[test]
 fn mldsa65() {
+    knob();
     mldsa65_against::<crypto::audited::AuditedOn<{ crypto::audited::BASELINE }>>();
     if crypto::audited::avx2_usable() {
         mldsa65_against::<crypto::audited::AuditedOn<{ crypto::audited::AVX2 }>>();

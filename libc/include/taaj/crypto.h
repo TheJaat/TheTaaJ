@@ -107,6 +107,12 @@ int taaj_audited_mldsa65_verify(const uint8_t signature[TAAJ_MLDSA65_SIGNATURE],
 int taaj_equal(const uint8_t *a, const uint8_t *b, size_t length);
 void taaj_wipe(uint8_t *secret, size_t length);
 
+/* The CPU's own instructions (K181): what ours runs on - "portable", or
+ * e.g. "AES-NI and PCLMULQDQ, SHA-NI, SHA512" - and the knob: nonzero
+ * for the portable code from now on, 0 for the CPU's again. */
+const char *taaj_crypto_engine(void);
+void taaj_crypto_portable(int portable);
+
 #ifdef __cplusplus
 }
 #endif

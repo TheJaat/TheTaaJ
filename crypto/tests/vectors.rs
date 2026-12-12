@@ -13,6 +13,16 @@ use crypto::argon2::Params;
 use crypto::sha2::{sha256, sha512, Sha256, Sha512};
 use crypto::{Error, Ours, Suite};
 
+/// TAAJ_CRYPTO_HW=portable: the portable code, not the CPU's
+/// instructions (K181, crate::hw) - so that `make` runs these tests both
+/// ways. Called first by every test.
+fn knob() {
+    if std::env::var("TAAJ_CRYPTO_HW").as_deref() == Ok("portable") {
+        crypto::hw::set_portable(true);
+        assert_eq!(crypto::hw::features(), crypto::hw::Features::default());
+    }
+}
+
 fn hex(field: &str) -> Vec<u8> {
     if field == "-" {
         return Vec::new();
@@ -164,6 +174,7 @@ fn standards<S: Suite>() {
 
 #[test]
 fn the_standards_examples() {
+    knob();
     for_each_suite!(standards);
 }
 
@@ -184,6 +195,7 @@ fn openssl<S: Suite>() {
 
 #[test]
 fn openssl_agrees() {
+    knob();
     for_each_suite!(openssl);
 }
 
@@ -210,6 +222,7 @@ fn hmac<S: Suite>() {
 
 #[test]
 fn wycheproof_hmac() {
+    knob();
     for_each_suite!(hmac);
 }
 
@@ -232,6 +245,7 @@ fn hkdf<S: Suite>() {
 
 #[test]
 fn wycheproof_hkdf() {
+    knob();
     for_each_suite!(hkdf);
 }
 
@@ -273,6 +287,7 @@ fn aeads<S: Suite>() {
 
 #[test]
 fn wycheproof_aeads() {
+    knob();
     for_each_suite!(aeads);
 }
 
@@ -297,6 +312,7 @@ fn x25519<S: Suite>() {
 
 #[test]
 fn wycheproof_x25519() {
+    knob();
     for_each_suite!(x25519);
 }
 
@@ -338,11 +354,13 @@ fn ed25519<S: Suite>() {
 
 #[test]
 fn wycheproof_ed25519() {
+    knob();
     for_each_suite!(ed25519);
 }
 
 #[test]
 fn pieces_at_a_time_are_the_same() {
+    knob();
     let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
     for split in [0, 1, 63, 64, 65, 127, 128, 129, 500] {
         let mut a = Sha256::new();
@@ -395,6 +413,7 @@ fn refusals<S: Suite>() {
 
 #[test]
 fn both_refuse_the_same() {
+    knob();
     for_each_suite!(refusals);
 }
 
@@ -448,6 +467,7 @@ fn rsa_pss<S: Suite>() {
 
 #[test]
 fn wycheproof_signatures() {
+    knob();
     for_each_suite!(ecdsa_p256);
     for_each_suite!(ecdsa_p384);
     for_each_suite!(rsa_pkcs1);
@@ -508,6 +528,7 @@ fn openssl_signatures<S: Suite>() {
 
 #[test]
 fn openssl_signatures_check() {
+    knob();
     for_each_suite!(openssl_signatures);
 }
 
@@ -561,6 +582,7 @@ fn ecdsa_p256_signing<S: Suite>() {
 
 #[test]
 fn ecdsa_p256_signs_exactly() {
+    knob();
     for_each_suite!(ecdsa_p256_signing);
 }
 
@@ -619,6 +641,7 @@ fn p256_ecdh<S: Suite>() {
 
 #[test]
 fn p256_ecdh_as_the_standards_have_it() {
+    knob();
     for_each_suite!(p256_ecdh);
 }
 
@@ -628,6 +651,7 @@ fn p256_ecdh_as_the_standards_have_it() {
 /// `ecdh_uncompressed` too.
 #[test]
 fn p256_sec1_points_as_wycheproof_has_them() {
+    knob();
     use crypto::p256::{ecdh, ecdh_uncompressed, EcPoint};
     let mut results = Vec::new();
     let mut compressed = 0;
@@ -655,6 +679,7 @@ fn p256_sec1_points_as_wycheproof_has_them() {
 /// refusals.
 #[test]
 fn p256_sec1_round_trips_and_refusals() {
+    knob();
     use crypto::p256::{ecdh_uncompressed, EcPoint};
     let mut count = 0;
     for fields in lines(include_str!("vectors/nist-ecdh-p256.txt")) {
@@ -732,6 +757,7 @@ fn p256_sec1_round_trips_and_refusals() {
 /// never gives a key is given up on after 32 draws.
 #[test]
 fn p256_keypair() {
+    knob();
     use crypto::p256::{ecdh, keypair, EcPoint};
     let n = array::<32>(&hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")).unwrap();
     let good = array::<32>(&hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")).unwrap();
@@ -794,6 +820,7 @@ fn p256_ecdh_uncompressed_cases<S: Suite>() {
 
 #[test]
 fn p256_ecdh_uncompressed_as_tls_has_it() {
+    knob();
     for_each_suite!(p256_ecdh_uncompressed_cases);
 }
 
@@ -851,6 +878,7 @@ fn mlkem768_nist<S: Suite>() {
 
 #[test]
 fn mlkem768_nist_each_suite() {
+    knob();
     for_each_pq_build!(mlkem768_nist);
 }
 
@@ -912,12 +940,14 @@ fn mlkem768_wycheproof<S: Suite>() {
 
 #[test]
 fn mlkem768_wycheproof_each_suite() {
+    knob();
     for_each_pq_build!(mlkem768_wycheproof);
 }
 
 /// SHA-3 and SHAKE against hashlib, at lengths around every rate.
 #[test]
 fn sha3_and_shake() {
+    knob();
     use crypto::sha3;
     for fields in lines(include_str!("vectors/host-sha3.txt")) {
         let message = hex(fields[0]);
@@ -947,6 +977,7 @@ fn mlkem768_through_the_suite<S: Suite>() {
 
 #[test]
 fn mlkem768_each_suite() {
+    knob();
     for_each_pq_build!(mlkem768_through_the_suite);
 }
 
@@ -1025,6 +1056,7 @@ fn mldsa65_nist<S: Suite>() {
 
 #[test]
 fn mldsa65_nist_each_suite() {
+    knob();
     for_each_pq_build!(mldsa65_nist);
 }
 
@@ -1081,6 +1113,7 @@ fn mldsa65_wycheproof<S: Suite>() {
 
 #[test]
 fn mldsa65_wycheproof_each_suite() {
+    knob();
     for_each_pq_build!(mldsa65_wycheproof);
 }
 
@@ -1117,5 +1150,6 @@ fn mldsa65_mutations<S: Suite>() {
 
 #[test]
 fn mldsa65_mutations_each_suite() {
+    knob();
     for_each_pq_build!(mldsa65_mutations);
 }

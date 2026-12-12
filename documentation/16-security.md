@@ -763,7 +763,7 @@ pub unsafe extern "C" fn getrandom(buffer: *mut c_void, length: usize, flags: c_
 
 Where one reason covers many calls, the code says so once. The audited crypto shim does that for every C call in its `impl`:
 
-`crypto/src/audited.rs:289-304`
+`crypto/src/audited.rs:290-305`
 
 ```rust
 // SAFETY (for every call below): each pointer comes from a slice or an
@@ -1147,10 +1147,11 @@ On TheTaaJ, typed by `make boot64-test` and `make aarch64-keys-test`:
 ccrypto
 ```
 
-Expected (36 checks through the C names for each of the two suites, ML-DSA-65 since mldsa-1; and 3 across them, since mldsa-2 made the audited ML-DSA-65 mldsa-native's):
+Expected (36 checks through the C names three times since aes-ni-1: ours on what the CPU offers, ours forced onto the portable code, and the audited suite; and 3 across them, since mldsa-2 made the audited ML-DSA-65 mldsa-native's). The first line says what ours ran on, here QEMU's own CPU, which has none of the instructions:
 
 ```text
-crypto: 75 checks, all passed
+crypto: ours runs on portable
+crypto: 111 checks, all passed
 ```
 
 ### Read more
@@ -1269,7 +1270,7 @@ Two clocks side by side: you do not need to know the exact time to notice they d
 
 `crypto/tests/differential.rs` has eight tests, one per family of algorithms. Each draws random inputs, gives them to `Ours` and `Audited`, and compares outputs *and* refusals. A new seed is taken from the clock on every run, and every failure names its seed:
 
-`crypto/tests/differential.rs:72-82`
+`crypto/tests/differential.rs:82-92`
 
 ```rust
 /// Runs `case` for `rounds` cases from a new seed; a difference names
@@ -1289,7 +1290,7 @@ fn differential(what: &str, rounds: usize, mut case: impl FnMut(&mut Random) -> 
 
 The AEAD test seals the same message with both, then opens it as sealed, or with one bit of the tag or the ciphertext flipped, and requires both to agree on the outcome and on the data left behind:
 
-`crypto/tests/differential.rs:142-156`
+`crypto/tests/differential.rs:154-169`
 
 ```rust
 #[test]

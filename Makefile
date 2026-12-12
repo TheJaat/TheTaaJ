@@ -1660,6 +1660,7 @@ kernel64-test:
 	cd tools/mkiso && cargo test
 	cd syslog && cargo test
 	cd crypto && cargo test --release --features c,audited
+	cd crypto && TAAJ_CRYPTO_HW=portable cargo test --release --features c,audited --test vectors --test differential
 	cd gfx && cargo test
 	cd ttf && cargo test
 	cd image && cargo test --release

@@ -14,6 +14,11 @@ use crate::Error;
 /// the field's polynomial is x^128 + x^7 + x^2 + x + 1 (0xe1 at the
 /// top, bits reflected).
 fn multiply(x: u128, y: u128) -> u128 {
+    // PCLMULQDQ where the CPU has it (K181, crate::hw).
+    #[cfg(target_arch = "x86_64")]
+    if crate::hw::ghash() {
+        return crate::hw::gf128_multiply(x, y);
+    }
     let mut product = 0u128;
     let mut v = y;
     for i in 0..128 {
@@ -98,15 +103,23 @@ impl AesGcm {
     }
 
     /// Counter mode from `counter` + 1: the low 32 bits count, and wrap.
+    /// Eight counter blocks at a time, so that AES-NI can overlap them.
     fn ctr(&self, counter: u128, data: &mut [u8]) {
         let mut low = counter as u32;
-        for chunk in data.chunks_mut(16) {
-            low = low.wrapping_add(1);
-            let mut block = ((counter & !0xffff_ffff) | u128::from(low)).to_be_bytes();
-            self.aes.encrypt(&mut block);
-            for (byte, k) in chunk.iter_mut().zip(block) {
+        let mut stream = [[0u8; 16]; 8];
+        for piece in data.chunks_mut(128) {
+            let blocks = piece.len().div_ceil(16);
+            for block in stream.iter_mut().take(blocks) {
+                low = low.wrapping_add(1);
+                *block = ((counter & !0xffff_ffff) | u128::from(low)).to_be_bytes();
+            }
+            self.aes.encrypt_blocks(&mut stream[..blocks]);
+            for (byte, k) in piece.iter_mut().zip(stream.iter().flatten()) {
                 *byte ^= k;
             }
+        }
+        for block in stream.iter_mut() {
+            crate::ct::wipe(block);
         }
     }
 
