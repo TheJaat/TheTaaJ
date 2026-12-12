@@ -272,7 +272,7 @@ extern "C" fn start(startup_handles: u64, argument: u64, entry_stack: usize) -> 
     let above = entry_stack + ENTRY_GAP;
     let exec = argument & abi::startup::EXEC != 0;
     let top = if exec { above + abi::startup::EXEC_WORDS as usize } else { above };
-    threads::stack_top_near(top);
+    threads::stack_top(top);
     // First: the main thread's record and thread pointer, which errno
     // and the locks need (threads.rs).
     threads::init();

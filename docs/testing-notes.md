@@ -8246,3 +8246,1012 @@ To be filled in after the runs below. The tests run: `escape64-test`, `aarch64-e
 
 - Every test disk is 4 MiB bigger, and so is each copy a test makes of it (usb-test makes nine). They are in `build/`, not in `/tmp`.
 - `escape` no longer probes `FUTEX_WAIT_SHARED` at random. It never probed the other waits either. A shared futex is no handle, so this probe could not find an escape.
+
+---
+
+## 388 · Where a boot's time goes, again, and the self-tests only when asked for (boot-5, K259 steps 1-2)
+
+[The entry](journal/388-boot-5.md)
+
+- `make boot-timeline`: the three tables' rows (BIOS, UEFI, UEFI with `selftest=quick`), each with the loader, kernel, self-tests, boot done, desktop, services and shell. The quick row's shell should be about 2.3 s under KVM, the others 7-8 s.
+- `python3 tools/boot-timeline.py build/image64.iso --disk build/boot-timeline.disk`: one BIOS boot, every line stamped, the biggest gaps, each self-test's time and each service's first line.
+- `make boot64-test boot64-uefi-test smp64-test aarch64-test`: pass, as before (the default boot runs every self-test).
+
+---
+
+## 389 · What the system is and runs on: sysinfo, lsdev and an About page (sysinfo-1, K227)
+
+[The entry](journal/389-sysinfo-1.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `sysinfo` | `TheTaaJ 0.6 (x86_64), built` the day; the commits; `booted by TheTaaJBoot (BIOS)`; `Machine QEMU Standard PC ...`; `firmware SeaBIOS, ...`; the CPU, its cores and caches; memory, uptime, the disk's controller `driven by blk` |
+| `lsdev` | one line per PCI function, `00:00.0  8086:1237  Intel host bridge  -` first; the disk, network card and display with their drivers; `N PCI functions, M with a driver running` |
+| `sysinfo` with QEMU's `-smbios type=2,manufacturer=M,product=P` | `  board        M P` under `Machine` |
+| `settings`, then "About this system" | the same in the window; "Back" returns to the settings |
+
+Automated: `make sysinfo64-test` (BIOS and UEFI), `make aarch64-sysinfo-test`; `cargo test` in `kernel/abi` (machine) and `make kernel64-test` (smbios); `make ahci64-test nvme64-test usb64-test aarch64-pci-test` for the 16 MiB disks.
+
+---
+
+## 390 · The last boot's crash, kept through a power-off: the loader's side (crash-rec-1, K224)
+
+[The entry](journal/390-crash-rec-1.md)
+
+The record cannot be seen in `make run64`: it needs a firmware variables file kept from one boot to the next, and a crash.
+
+| Type | You should see |
+|---|---|
+| `make crashrec64-test` | `the crash record (x86_64): planted by the loader, handed over and deleted; written by the kernel through SetVariable, handed over and deleted`, then `crashrec64-test passed` |
+| `make aarch64-crashrec-test` | `the crash record (AArch64): planted by the loader, handed over in /chosen and deleted`, then `aarch64-crashrec-test passed` |
+
+---
+
+## 391 · A panic's last words, kept by the firmware (crash-words-1)
+
+[The entry](journal/391-crash-words-1.md)
+
+`make crashwords64-test`. Its last line says what it checked: "the panic's last words through the firmware: written by the panic handler, handed over and logged after a power cut; ...".
+
+---
+
+## 392 · Every way the kernel stops leaves its last words in the firmware (crash-words-2, K224)
+
+[The entry](journal/392-crash-words-2.md)
+
+The words cannot be seen in `make run64`: they need a crash and a variables file kept from one boot to the next.
+
+| Type | You should see |
+|---|---|
+| `make crashstop64-test` | `the last words through the firmware: a CPU exception's and init's end's, written as the kernel halted, handed over at the next boot`, then `crashstop64-test passed` |
+
+---
+
+## 393 · The AArch64 kernel writes its crash record to the firmware too (crash-rec-2, K224)
+
+[The entry](journal/393-crash-rec-2.md)
+
+- `cargo test --lib` (kernel) for `efiruntime`; `make -C bootloader test` (265 checks).
+- For the night: `aarch64-crashrec-test` (seven boots: plant, handed over, `crashrec=write`, handed over, nothing; a `fault-null` kernel stops and writes, the next boot is handed it), `crashrec64-test`, `crashstop64-test`, `aarch64-uefi-test`, `aarch64-menu-test`, `aarch64-secureboot-test`, `aarch64-test`, `smp64-test`, `boot64-uefi-test`.
+- What to look for on AArch64: `[efi] runtime services at 0x...: N regions, M pages mapped where they are`. A fault kernel says `[crash] these last words (N bytes) are in the firmware's variable TaajCrash`. If it says `was not written: Status(...)`, the firmware refused, and its status is the lead.
+
+---
+
+## 394 · The debugger's kernel side, 1: stable thread ids, a thread list, start stopped, detach (debug-kernel-1)
+
+[The entry](journal/394-debug-kernel-1.md)
+
+- Builds: `make kernel64 kernel-aarch64` (all programs, both CPUs).
+- `make unsafe-check`: clean.
+- The kernel's host tests: 334 passed, the new `CapTable::any` test among them.
+- The ABI's host tests: 62 passed.
+- `sh -n` on `debug-test.sh`: the syntax is fine.
+- **For the night:** `debug-test` (in `make test64`). Also `boot64-test` and `aarch64-test`: process start and handle close are on every program's path.
+
+---
+
+## 395 · Starting a program stopped through init, and the debugger-ends test (debug-init-stopped)
+
+[The entry](journal/395-debug-init-stopped.md)
+
+- `make user64 user-aarch64`: builds.
+- `cargo check` of both kernels: clean.
+- The kernel's host tests: 334 passed.
+- The ABI's host tests: 63 passed, the new `a_stopped_run_is_still_what_it_starts_and_says_so` among them.
+- `sh -n` on `debug-test.sh`: the syntax is fine.
+- **For the night:** `debug-test`, and `boot64-test` and `aarch64-test` (init's run path, and every process's end).
+
+---
+
+## 396 · The debugger's kernel side, 2: hardware single-step, breakpoints and watchpoints (debug-kernel-2)
+
+[The entry](journal/396-debug-kernel-2.md)
+
+- Builds: `make kernel64 kernel-aarch64` (all programs, both CPUs).
+- `cargo check`: x86 with `gdb-stub` and with `separate-tables`; AArch64.
+- `make unsafe-check`: clean.
+- The kernel's host tests: 342 passed, `hwdebug`'s 8 among them, including the held-back decision.
+- `hwdebug::debug_entry` was disassembled in the built kernel: it lies between `__user_entry_start` and `__user_entry_end`, and calls nothing.
+- The ABI's host tests: 63 passed.
+- stepee's table was read from both binaries and matches its code.
+- **For the night:**
+  - `boot64-test`, whose `check-boot.sh` needs the debugger self-test line.
+  - `aarch64-test`, which needs the same.
+  - `debug-test`.
+  - A boot with `separate-tables`, under KVM, for the held-back path on a real CPU. The `[selftest] held back: ...` line should then count at least 2.
+  - Under KVM and TCG both, since debug registers are emulated differently.
+- **The night's fix (2026-12-11, the Bugs above), booted under the test lock:**
+  - before it: stepcheck failed the same way under KVM with 1 and 2 CPUs and under TCG with 2 (exit 160);
+  - after it: `[selftest] debugger: entry stop, ...` under KVM with 1, 4 and 20 CPUs and under TCG with 2. `check-boot.sh` passes on each of the four logs with its own CPU count, and nothing panics;
+  - the `held back` line said 0 exceptions dropped in all of them. Neither QEMU's TCG nor this host's KVM held the trap back into the entry in a plain boot, so the separate-tables KVM boot above is still the night's.
+
+---
+
+## 397 · Exec that keeps the pid, step 1: the rules, host-tested (j57-1)
+
+[The entry](journal/397-j57-1.md)
+
+- `cargo test --lib --target x86_64-unknown-linux-gnu` in `kernel/kernel64`: 339 pass. Six are new (`exec::tests`):
+  - exec, exit and kill by one word;
+  - exec against end, 2000 races, exactly one wins;
+  - 1000 execs leave 2 records, one hop;
+  - no signal lost through 8 execs under 4 senders, 300 rounds; the test fails if either half of the protocol is removed;
+  - a waiter never takes an exec for an end;
+  - `now` stops at its bound.
+- `cargo test` in `kernel/abi`: 62 pass. The kernel's library builds for `x86_64-unknown-none`.
+- Boot tests: for the night (nothing in a boot changes).
+
+---
+
+## 398 · Exec that keeps the pid, step 2: the process record on the rules (j57-2)
+
+[The entry](journal/398-j57-2.md)
+
+- `cargo test --lib` in `kernel/kernel64` (host): 341 pass, among them the kill and watcher races of Track A's review (each fails without its fix).
+- The kernel checks for x86_64 and AArch64, with no warnings. Empty program stand-ins were used and then removed; a deliberate error proved `process.rs` was compiled for both.
+- Boot tests: for the night. All of `make test64`'s process tests: exit, kill, signals and wait pass through the changed code.
+
+---
+
+## 399 · Exec that keeps the pid, step 3: PROCESS_PREPARE (j57-3)
+
+[The entry](journal/399-j57-3.md)
+
+- `cargo test --lib` in `kernel/kernel64` (host): 342 pass, the forged-ticket refusal among them. `cargo test` in `kernel/abi`: 62 pass.
+- The kernel checks for x86_64 and AArch64 with no warnings.
+- Boot tests: for the night (every spawn and every process end pass through changed code). Call 85 itself is boot-tested from j57-5.
+
+---
+
+## 400 · Exec that keeps the pid, step 4: PROCESS_EXEC (j57-4)
+
+[The entry](journal/400-j57-4.md)
+
+- `cargo test --lib` in `kernel/kernel64` (host): 344 pass, the carried-signal decision and the debugger's hold on an exec among them. `cargo test` in `kernel/abi`: 62 pass. The kernel checks for x86_64 and AArch64. Boot tests: for the night (no program calls 86 before j57-5).
+
+---
+
+## 401 · Exec that keeps the pid, step 5: init, libc and a boot test (j57-5)
+
+[The entry](journal/401-j57-5.md)
+
+- `cargo test` in `kernel/abi`: 64 pass (the exec order: close-on-exec by the swap, a failed exec leaves the caller whole). `cargo test --lib` in `kernel/kernel64`: 347 pass (signals across the exec: a blocked one kept and delivered once, an unblocked one ends or is dropped, never an entry of 0). The kernel checks for x86_64 and AArch64. libc, init and the shell build for both. Boot tests: for the night (boot64's C programs now run cexec).
+
+---
+
+## 402 · Exec that keeps the pid, step 6: init can read an exec's request (j57-6)
+
+[The entry](journal/402-j57-6.md)
+
+- `cargo test` in `kernel/abi`: 65 pass, among them `an_exec_request_decodes_as_what_it_is`, which fails without the fix.
+- Boot tests are for the night, as for `j57-5`: `boot64-test` (the C programs, `cexec` among them), `spawn64-test`, `services64-test`, the signals tests and `debug-test`.
+
+---
+
+## 403 · The debugger and exec, joined (debug-kernel-2-j57)
+
+[The entry](journal/403-debug-kernel-2-j57.md)
+
+- **Host tests:**
+  - the kernel library's 356 pass, including `exec.rs`'s, which cover `stays_stopped` and `debuggable`;
+  - `abi`'s 67 pass (66 before, plus the new one).
+- **Builds:** `make kernel64 kernel-aarch64`, which also builds `user` (init, stepee, stepcheck, cexec) and libc, with no warnings beyond `play.rs`'s known one; `make unsafe-check`.
+- **For the night:**
+  - `debug64-test` and `aarch64-debug-test` (debug-kernel-1 and 2: stepcheck, the slots);
+  - J57's exec tests (`cexec`, the shell's `exec`);
+  - `boot64-test`, for init's request path.
+
+---
+
+## 404 · Windows that outlive the display, and 32 of them (desktop-3, K204)
+
+[The entry](journal/404-desktop-3.md)
+
+- `cd gui && cargo test`: 134 tests, among them `a_kept_window_reads_back_as_it_was` and `many_windows_share_the_task_bar`.
+- `cd servicefile && cargo test`: 11 tests.
+- `make gui64-test` (and `make aarch64-gui-test`) ends with a counter opened, `display crash`, and Alt+Tab and `+` into the kept window. Look for:
+  - `[display] asked to crash: ending, for init to start it again`
+  - `[init] display ended with code 1 - restarting it`
+  - `[display] window 6 "counter" kept across the restart: 240x110 at (328, 278)`
+  - `[term] the display was replaced`
+  - then `[counter] high contrast off` and `[counter] key +`.
+- The windows' picture is now `build/gui64.log.end.ppm`, taken before the crash.
+- By hand: `make run64`, `counter &`, Alt+Tab back to the terminal, `display crash`. counter's window comes back where it was, and its count goes on.
+
+---
+
+## 405 · What the GPU is sent: only what changed, in one go (gpu-2, K229's first step)
+
+[The entry](journal/405-gpu-2.md)
+
+- `cd virtio && cargo test`: 30, among them `a_batch_joins_rectangles_that_mostly_overlap`, among them `a_batch_keeps_far_apart_changes_apart`, `a_batch_drops_what_is_covered_and_ignores_the_empty`, `a_full_batch_joins_the_cheapest_pair`; the commands' layout test checks an unfenced flush.
+- `cd gui && cargo test`: `damage_beyond_four_rectangles_joins_the_cheapest_pair` (was `..._becomes_one_that_holds_them`).
+- `make deskbench64-test`: a third boot, a virtio GPU's screen, `display bench`. Look for `[gpu] bench part 1:`, `part 2:`, `part 3:` and `[display] two corners changed each frame: 100 frames`. The test checks they were printed and that no flush failed - not how fast.
+- `make screen64-test`'s virtio GPU boot (K123) draws and flushes through the new path.
+- Boots, on the whole stack (gpu-2, desktop-4, desktop-5), under the lock, KVM, on MaK-WSL, 2026-12-09: `deskbench64-test`, `gui64-test`, `screen64-test`, `edit64-test`, `boot64-test`, `aarch64-gui-test`, `aarch64-test` passed (with desktop-4 and desktop-5 on top; the ones `touched-parts.py` picks for virtio, gui and the display).
+
+---
+
+## 406 · A light theme, snapping, virtual desktops (desktop-4, K231 and K233's first steps)
+
+[The entry](journal/406-desktop-4.md)
+
+- `cd gui && cargo test` (140): `every_theme_s_text_is_readable`, `high_contrast_wins_over_light_and_dark`, `a_window_let_go_at_an_edge_snaps_there`, `a_window_let_go_in_the_panel_is_maximised`, `virtual_desktops_show_only_their_own_windows`, `desks_are_switched_and_windows_carried_there`, and the protocol's round trips with `Light`, `Desk`, `CarryToDesk`, `SendToDesk`.
+- `make idl-check`.
+- Boots, on the whole stack (gpu-2, desktop-4, desktop-5), under the lock, KVM, on MaK-WSL, 2026-12-09: `deskbench64-test`, `gui64-test`, `screen64-test`, `edit64-test`, `boot64-test`, `aarch64-gui-test`, `aarch64-test` passed (the ones `touched-parts.py` picks for the display, gui and the wm protocol).
+
+---
+
+## 407 · German and French keyboards, dead keys; a media player; the browser's design; two screens measured (desktop-5, K234, K236, K235, K232)
+
+[The entry](journal/407-desktop-5.md)
+
+- `make audio64-test`: last, `player tone.wav &` - the log's `[player] tone.wav: 250 ms at 22050 Hz, 1 channel(s)`, `playing from 0 ms`, `played to the end, 250 ms`; the driver's sixth stream (44096 bytes); a fifth tone in QEMU's recording, 735 Hz for 250 ms.
+- `cd input && cargo test` (83): `every_layout_s_tables_cover_every_key`, `german_is_qwertz_with_umlauts_altgr_and_dead_keys`, `french_is_azerty_with_its_digits_on_shift`, `marks_compose_with_the_letters_they_go_on`, and the US and Dvorak tests unchanged.
+- Boots, on the whole stack (gpu-2, desktop-4, desktop-5), under the lock, KVM, on MaK-WSL, 2026-12-09: `deskbench64-test`, `gui64-test`, `screen64-test`, `edit64-test`, `boot64-test`, `aarch64-gui-test`, `aarch64-test` passed (the ones `touched-parts.py` picks for the display, gui and the wm protocol). `audio64-test` passed after bugs 1 and 2: the player's lines (`[player] tone.wav: played to the end, 250 ms`), the driver's six streams, the five tones.
+
+---
+
+## 408 · Two monitors on one GPU, a scale each; the screens' memory in pieces (desktop-6, K232)
+
+[The entry](journal/408-desktop-6.md)
+
+- Host: `cd gui && cargo test` (145: `screen::` 4 new, `a_window_left_outside_a_smaller_desktop_comes_back_to_its_edge`), `cd virtio && cargo test` (32: `side_by_side`, `attach_backing_pieces`).
+- `make idl-check`: `display 1 Monitors 23 count:u8` appended to `idl/abi.lock`.
+  - It was 22 at first. `PANE` (Track B's term-3) had taken 22 and announced it in the mailbox; the clash was found on 2026-12-10, before either branch was merged.
+  - MONITORS is now 23 in `abi::display`, `idl/display.idl`, the lock, and the generated Rust, C and page. It was the highest number free on every branch of both machines, and is announced in the mailbox.
+- Boots under the lock, KVM, MaK-WSL, 2026-12-09 (the ones `touched-parts.py` picks, and the desktop's): `screen64-test` - the GPU boot at 1280x800 in pieces, and the new two-monitor boot (both outputs' pictures, the click on the second, the bench); `deskbench64-test`, `gui64-test`, `boot64-test`, `aarch64-screen-test`, `aarch64-test` passed.
+
+---
+
+## 409 · Input methods: Chinese typed as pinyin, through a window of its own (ime-1, K234)
+
+[The entry](journal/409-ime-1.md)
+
+- Host: `cd input && cargo test` (91, `ime::` 8: nihao, paging, digits, Backspace, Escape, Enter, a partial candidate), `cd gui && cargo test` (145: the protocol's new requests and event round trip; an empty Commit and a short Caret refused).
+- `cd protocols && cargo test` (41: the three new requests' bytes the same from the IDL and from `gui::protocol`).
+- `make idl-check`: `window 1 InputMethod 9`, `Commit 10 text:bytes`, `Caret 11 x:u16 y:u16 height:u16`, `InputMethodOn reply kind:u8 on:u8` appended to `idl/abi.lock`.
+- Boot, under the lock, KVM, MaK-WSL, 2026-12-09: `gui64-test`'s new boot - `ime pinyin &`, "echo " typed, Ctrl+Space, "nihao", space, Ctrl+Space, Enter: `[ime] committed "你好"`, `[display] the input method typed "你好" into window 1`, `[shell] line: "echo 你好"`. `screen64-test`, `aarch64-gui-test`, `kernel64-test` passed on the whole stack.
+
+---
+
+## 410 · A software rasteriser with OpenGL ES 2's model, and the paths to a GPU (gl-1, K230)
+
+[The entry](journal/410-gl-1.md)
+
+- Host: `cd gl && cargo test --release` (12): four reference images (`gl/tests/reference/{triangle,depth,perspective,cube}.ppm`, looked at before committing), shared edges drawn once, the nearer wins whichever is drawn first, alpha blending, near-plane clipping and a triangle behind the eye, culling and strips' winding, indices and one past the end, NaN and far-off coordinates, the scissor, the arithmetic. Added to `kernel64-test`.
+- Boot, under the lock, KVM, MaK-WSL, 2026-12-09: `gui64-test` runs `gldemo 120`: `[gldemo] 120 frames, 320x240: 15538 us a frame drawn, 49 frames a second shown; 720 triangles, 440 culled, 974234 pixels written`. `aarch64-gui-test` and `kernel64-test` passed on the whole stack.
+
+---
+
+## 411 · HTML read and laid out: `browse`, a reader of local pages (browse-1, K235)
+
+[The entry](journal/411-browse-1.md)
+
+- Host: `cd html && cargo test` (11): the tokenizer on attributes and references, raw text, broken input never a panic, the implied end tags, end tags closing what is inside, the site's front page (its links, its heading, its five bullets, its `pre`), narrower is taller, the about page's table rows, collapsing margins, resolving links inside the site. Added to `kernel64-test`.
+- Boot, under the lock, KVM, MaK-WSL, 2026-12-09: `gui64-test`'s disk has the site (`put-site`); `browse www` (the directory's index.html), Tab and Enter on the https link (`is off this machine`), Tab and Enter on `/about/` (`following /about/ to /www/about/index.html`, the about page laid out), Backspace (`back to /www/index.html`). `aarch64-gui-test` and `kernel64-test` passed on the whole stack.
+
+---
+
+## 412 · desktop-7: the lost "/" and "." found (a test's), a GPU's screens' memory sized by its outputs, and a clock and a calendar (K232, K236)
+
+[The entry](journal/412-desktop-7.md)
+
+- Host: `cd gui && cargo test` (`gui::clock`: five tests, among them days to dates and back over 800 000 days either side of 1970, February 2026's grid, and a timer done only once).
+- Boots, under the lock (KVM), the six `tools/touched-parts.py` names:
+  - First run: `screen64-test` (4000 KiB for one output, 20160 KiB for two), `aarch64-gui-test`, `aarch64-screen-test` and `boot64-test` passed. `gui64-test` failed (bug 3), and `aarch64-test` failed (bug 4, not this branch's).
+  - After the fix: `gui64-test` passes, with `[shell] line: "browse /www/index.html"`, the calendar's February and March 2026, the clock's timer done and its stopwatch started and stopped. `aarch64-test` passes.
+
+---
+
+## 413 · desktop-8: a display controller's screens' budget given back when freed, and a GPU driver started again on the same screen (K232)
+
+[The entry](journal/413-desktop-8.md)
+
+- Boots (KVM, under the lock): `screen64-test`, `aarch64-screen-test`, `boot64-test`, `aarch64-test` (`tools/touched-parts.py`).
+
+---
+
+## 414 · A stable toolkit, its lock, and a guide for app makers (toolkit-1)
+
+[The entry](journal/414-toolkit-1.md)
+
+- `cargo test --test toolkit_api` in `gui/`: the toolkit's stable interface held to `gui/toolkit.lock`. After a deliberate change: raise `gui::toolkit::VERSION`, then `TOOLKIT_LOCK=write cargo test --test toolkit_api`.
+- On TheTaaJ: `greet &`, type a name, Enter.
+- `docs/app-guide.md` is the guide.### 3. The test disks had no room for greet with term-3 and shell-6
+
+- **Evidence.** gui64-test and edit64-test, run on one merge of term-3, shell-6 and toolkit-1: `FAIL: disk-room: build/gui64.log.disk has 141 blocks free of 3072 (564 KiB) after its files; its tests need 192 at least (TEST_DISK_MIN_FREE)`.
+- **Cause.** greet is 461 KB (113 blocks): every program that draws text carries the toolkit, the shaper and Unicode's tables. It was in `DISK_PROGRAMS`, so it went on every test disk, and the terminal and the shell grew on the other two branches. Without greet the merge had 254 blocks free.
+- **Fix.** I first made every test disk 14 MiB. I took that back for the fix that already exists, on desktop-5 (Track F): an application goes in `APP_PROGRAMS`, onto the run disks and only onto the disks of the tests that use it. This branch is therefore a **detached merge with `origin/desktop-5`**, and TheKernel's toolkit-1 is merged with desktop-5's kernel (a42d973).
+  - `APP_PROGRAMS += greet`;
+  - edit64-test's and aarch64-edit-test's disks get greet, at 16 MiB (`BOOT_TEST_DISK_BLOCKS`), as desktop-5 did for audio64-test's player.
+
+  **The merge night must take desktop-5 (and so desktop-3 and desktop-4 under it) before toolkit-1.** (The other existing fix, sysinfo-1's 16 MiB test disks, would have put greet on every disk.)
+- **Proof.** edit64-test and aarch64-edit-test on the merge: see How I checked it.
+
+## How I checked it
+
+- **`cargo test --test toolkit_api` in `gui/`**: 4 tests - the interface matches its lock; it is read whole (a free function, a method, a field, a variant with fields, an enum of `gui::text`, and what is left out); each kind of change needs its version; braces in strings and characters do not count.
+- **The check fails when it should**: a parameter added to `Form::set_focus` by hand made it fail ("taken away or changed - the major version must go up (now 1.0): widgets: Form::pub fn set_focus(&mut self, index: usize)"), and it passed again when taken out.
+- **`cargo test` in `gui/`**: every other test still passes.
+- **edit64-test**, under the lock, on this branch's commits put on top of shell-6: greet opened, greeted Ada, closed.
+
+## Not done
+
+- **GTK or Qt** on the display (K275's last part; after K216 and K230).
+- **A C interface** to the toolkit.
+- **An application's own menu entry** from its manifest.
+- **`Theme` stable**: when the themes are done.
+
+## For the coordinator
+
+Item rows (on `spawn-1`) to get "Built on branch toolkit-1": **K275** (its first step: version, stability, the check, the guide, the example).
+
+## Testing note
+
+- `cargo test --test toolkit_api` in `gui/`: the toolkit's stable interface held to `gui/toolkit.lock`. After a deliberate change: raise `gui::toolkit::VERSION`, then `TOOLKIT_LOCK=write cargo test --test toolkit_api`.
+- On TheTaaJ: `greet &`, type a name, Enter.
+- `docs/app-guide.md` is the guide.
+
+---
+
+## 415 · desktop-9: the toolkit's gaps filled - a grid, a large label, attention and notices, a timed wait (toolkit 1.1); clock and calendar on them (K236, K275)
+
+[The entry](journal/415-desktop-9.md)
+
+- Host: `cd gui && cargo test` (151 + the API lock's 4; the grid's test among them).
+- Boots: see Testing notes.
+
+---
+
+## 416 · browse-2: a CSS subset, pictures and forward for TheTaaJ's own reader (K235)
+
+[The entry](journal/416-browse-2.md)
+
+- Host: `cd html && cargo test` (samples 11, css 8).
+- Boots: see Testing notes.
+
+---
+
+## 417 · ime-2: a second input method - Devanagari by transliteration, its words shaped as HarfBuzz shapes them (K234)
+
+[The entry](journal/417-ime-2.md)
+
+- Host: `cd input && cargo test` (93), `cd ttf && cargo test --test ime_words`.
+- Boots: see Testing notes.
+
+---
+
+## 418 · browse-3: pages from the web, and forms, for TheTaaJ's own reader (K235)
+
+[The entry](journal/418-browse-3.md)
+
+- Host:
+  - `cd html && cargo test`: samples 11, css 8, forms 1, url 3;
+  - `cd net && cargo test --test http_client`: 8.
+- Boots, under the lock (`flock /tmp/taaj-test64.lock`):
+  - `browse64-test` (new);
+  - `gui64-test` (the link to the web);
+  - `boot64-test` and `aarch64-test` (always, `tools/touched-parts.py`).
+  - Results: `browse64-test` passed after bug 1's fix, its HTTPS steps included; `gui64-test` passed. `boot64-test` and `aarch64-test` passed on text-1's top, which has this branch under it.
+
+---
+
+## 419 · text-1: small TrueType text drawn better (K231)
+
+[The entry](journal/419-text-1.md)
+
+- Host:
+  - `cd ttf && cargo test`: 16 in the library; `ime_words` 1; `text_quality` 5.
+  - `cd gfx && cargo test`: 17, the sRGB tables and the blending among them.
+  - `cd gui && cargo test`: 151, and toolkit_api 4: the toolkit's lock is unchanged.
+- Boots, under the lock, on this branch's top (with browse-3 under it):
+  - pass: `screen64-test`, `gui64-test`, `edit64-test`, `aarch64-gui-test`, `aarch64-test`;
+  - `boot64-test`: once failed, then passed (bug 4).
+
+---
+
+## 420 · Programs and GL ES 2's API for the software rasteriser (gl-2, K230)
+
+[The entry](journal/420-gl-2.md)
+
+- Host: `cd gl && cargo test` (20, debug): gl-1's 12 (the perspective reference rewritten, bug 4) and 8 new - the API's triangle equal to gl-1's reference drawn by the fixed shader, the depth test in either order and off, six blend pairs, robust reads and `glGetError`, the viewport and scissor from the bottom, the depth mask on draws and clears, the scene's two references (`gl/tests/reference/scene-{0,70}.ppm`, looked at before committing) with discards and culls counted, and the glass. `inverse_sqrt` against the host's 1/sqrt in the arithmetic test.
+- Boot, under the lock, KVM, MaK-WSL, 2026-12-10, on gl-2 (TheTaaJ `0d23c4f3`, TheKernel `09d8c80`): `gui64-test` passed twice (gldemo's cube and scene, the lines in Measured), `kernel64-test` passed (gl's 20 host tests in debug among them), `aarch64-gui-test` passed on its second run. Its first run failed at "counter was told Enter came up, but its down went to the terminal (K116)" - a focus check in counter's part of the test, before any gl program (gldemo is not run on AArch64); passed when run again, nothing changed.
+
+---
+
+## 421 · Hard float for every program (hardfloat-1)
+
+[The entry](journal/421-hardfloat-1.md)
+
+- **Host:**
+  - `make user64 libc64 cprogs64 user-aarch64 cprogs-aarch64 iso64 kernel-aarch64 unsafe-check kernel64-test` in this tree: all passed; kernel64-test 1670 tests in 91 suites, none failed.
+  - `cxx64` and `cxx-aarch64` were not run here: they need LLVM 23 for the host (`make host-llvm`, an hour or two), which this tree does not have. The night's build has it. The C++ programs are linked again at every `cxx64` run.
+  - **No old link left:** every program in `build/c` (28) and `build/c-aarch64` (26) is newer than its new `libc.a`.
+  - `cargo test` in `gl` and `ttf`: all passed.
+  - `rustc --print target-spec-json` diffed against the new spec: only the float lines differ.
+- **Boot, step 1 (day):** `smp64-test` and `aarch64-test` passed on the real kernel; both scratch kernels failed as in the table.
+- **Boot, step 2 (day):** the first hard-float build (`f0d630f3`) passed `gui64-test` and `aarch64-test`.
+- **For the night:**
+  - the full sweep: `make test64` (every x86_64 and AArch64 boot test), since every program changed;
+  - the after half of the measurements: `gui64-test` for the text line, `ipcbench64-test`, five timed boots to the shell.
+
+---
+
+## 422 · Chapter 15's code quotes brought back to the code (docs-ch15-quotes)
+
+[The entry](journal/422-docs-ch15-quotes.md)
+
+Documentation only: no code, no build or boot test changes. The quotes were checked by reading each against its file at this branch.
+
+---
+
+## 423 · RISC-V 64: the third architecture, as far as threads (arch-riscv64)
+
+[The entry](journal/423-arch-riscv64.md)
+
+- `make kernel-riscv64`: builds `build/riscv64/Image` (on every machine).
+- `make riscv64-test`: "riscv64-test: plain passed", "sbi-timer passed", "smp2 passed", the five "fault-... passed", then "riscv64-test: all passed". Without `qemu-system-riscv64`: "the RISC-V kernel was built, its boots are not run".
+- By hand: `qemu-system-riscv64 -M virt -m 512M -nographic -kernel build/riscv64/Image` - the lines above, and QEMU ends by itself.
+
+---
+
+## 424 · RISC-V 64: the other harts (arch-riscv64-2)
+
+[The entry](journal/424-arch-riscv64-2.md)
+
+Run tonight (development only, no boots):
+
+- `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu riscv64`: 11 passed (the 7 new `riscv64::harts` tests and the 4 of `riscv64`); the whole library: 345 passed.
+- `make kernel-riscv64`: builds, no warnings. The disassembly of `secondary_start` checked by hand: `boot_root`'s address by `auipc`, the Sv48 mode bits, the jump through the literal, `START`'s fields at 0, 8, 16.
+- `tools/unsafe-check.sh`'s lints on the RISC-V kernel (`cargo clippy --target riscv64imac-unknown-none-elf`, `undocumented_unsafe_blocks` and `missing_safety_doc` as errors): clean.
+- `cargo check --release` for `aarch64-unknown-none-softfloat` and `x86_64-unknown-none` (tlb.rs's cases were split): clean.
+
+For the night test, the boots (`make riscv64-test`, under the test lock):
+
+- `riscv64-test: plain passed`, `sbi-timer passed` - one hart, as before ("1 hart: no others to start").
+- `riscv64-test: smp2 passed` - "[smp] 2 harts awake: CPU 1 (hart N) started by the firmware (the SBI's HSM)", "[smp] counting together: 2 harts reached 200000 of 200000 with a lock", "[smp] 2 harts run threads".
+- `riscv64-test: smp4 passed` - the same with 4 (400000).
+- the five `fault-... passed`, then `riscv64-test: all passed`.
+
+---
+
+## 425 · RISC-V 64: a stack for running out, per hart (arch-riscv64-3)
+
+[The entry](journal/425-arch-riscv64-3.md)
+
+- `make kernel-riscv64`: builds, no warnings. The disassembly of the overflow path checked: `tp` compared with 256, the table's entry loaded, and the image's stack used when it is 0.
+- The unsafe lints (`cargo clippy --target riscv64imac-unknown-none-elf`, as `tools/unsafe-check.sh`): clean.
+- For the night test: `make riscv64-test`'s `fault-stack` (the boot hart overflows: "kernel stack overflow", the image's stack as before), and `smp2` and `smp4` (every hart started with its two stacks).
+
+---
+
+## 426 · RISC-V 64: user mode, the kernel's half (arch-riscv64-4)
+
+[The entry](journal/426-arch-riscv64-4.md)
+
+Run tonight (no boots):
+
+- `make kernel-riscv64`: builds, no warnings. The entry's disassembly checked: the swap and its branch, the two save paths meeting at `.Lsaved`, SPP tested on the way back, `sstatus` written before `sscratch` on the way to a program.
+- The unsafe lints on the RISC-V kernel (`cargo clippy --target riscv64imac-unknown-none-elf`, as `tools/unsafe-check.sh`): clean.
+- `cargo check --release` for AArch64 and x86_64: clean (threads.rs's new `pointer` is compiled for RISC-V only, so the others have no unused function).
+- `cargo test --lib --target x86_64-unknown-linux-gnu`: all pass, `riscv64::tests::causes` now checking the signals; abi's tests pass.
+
+For the night test: `make riscv64-test` must still pass all its boots (this step changes the entry every trap goes through, the kernel's included: the breakpoint and interrupt round-trips of every boot check it). No boot runs a program yet.
+
+---
+
+## 427 · RISC-V 64: a program's floating-point registers, and the idle loop's halt (arch-riscv64-5)
+
+[The entry](journal/427-arch-riscv64-5.md)
+
+- `cargo test --lib --target x86_64-unknown-linux-gnu`: 347 passed, `riscv64::fp`'s 2 among them.
+- `make kernel-riscv64`: builds, no warnings; `fp_save`/`fp_zero` disassembled. The unsafe lints on the RISC-V kernel: clean. `cargo check --release` for AArch64 and x86_64 (threads.rs's new field, the empty `fp_leave`/`fp_enter`): clean.
+- For the night: `make riscv64-test`, all boots. Every boot runs kernel threads through `fp_leave`/`fp_enter` with FS Off. No program uses FP until `user/` and libc are built for riscv64 (lp64d).
+
+---
+
+## 428 · RISC-V 64: the programs and the C library built for it (user-riscv64-1)
+
+[The entry](journal/428-user-riscv64-1.md)
+
+All built with this machine's LLVM 18.1.3, as on the other laptops.
+
+- **RISC-V builds:**
+  - `make user-riscv64`: all 118 programs, with `crypto/build.rs`'s RISC-V arm (committed after TheJat-WSL's yes).
+  - `make cprogs-riscv64`: libc.a and the C programs; ELF flags "RVC, double-float ABI"; `regs`'s `_start` disassembled.
+  - `make kernel-riscv64`: builds.
+- **The other CPUs, nothing broken:** `make user-aarch64`, `cprogs-aarch64` and `libc64` build; `cargo check` for the PC's programs passes.
+- **Lints and host tests:**
+  - `make unsafe-check`: clean, now with libc for RISC-V.
+  - `make libc-test`: passes.
+  - The kernel's host tests: 347 passed.
+  - `abi`'s tests: passed (`BREAKPOINT_RISCV64`).
+- `make crypto-ct-test` on x86-64, with the arm, on this branch: passed ("every branch is one that was read").
+- **For the night, after the merge:** `make crypto-ct-test` on x86-64 again, TheJat-WSL's check that the RISC-V arm in `crypto/build.rs` changes nothing for the PC. Also `make riscv64-test` (the FP selftest now runs on RISC-V), and `aarch64-test` and `test64` as for any change to libc's shared files.
+
+---
+
+## 429 · RISC-V 64: the first programs, built into the kernel (user-riscv64-2)
+
+[The entry](journal/429-user-riscv64-2.md)
+
+- `make kernel-riscv64`: builds the seven programs, `ctls` and the kernel, with `crypto/build.rs` as on `main`, untouched. `ctls`'s TLS segment: at 0x430ae0 (32 past a multiple of 64), aligned on 0x40; lld's warning seen by hand. The two new target directories were made, each with its `cc.stamp`.
+- The kernel's host tests: 348 passed, including the two loader tests above.
+- `make unsafe-check`: clean.
+- `cargo check` of the AArch64 and x86_64 kernels: clean.
+- `make cprogs64 C_PROGRAMS=ctls`: `ctls` builds for the PC.
+- **For the night:** `make riscv64-test`. Every boot must now say `[selftest] user: hello exited 42, spin, heapcheck, regs and ctls exited 0, peek, cli and memro were killed; 16 processes, nothing leaked`, then the ASLR line.
+
+---
+
+## 430 · RISC-V 64: the virtio devices, and a disk driven from user mode (rv-devices-1)
+
+[The entry](journal/430-rv-devices-1.md)
+
+- `make kernel-riscv64`: builds, with the 14 built-in programs and `ctls`; again after the merge of `user-riscv64-1`'s crypto arm and with the `CC` script gone.
+- The kernel's host tests: 348 passed.
+- `make unsafe-check`: clean.
+- `cargo check` of the AArch64 and x86_64 kernels: clean. Their code is unchanged; the `Mmio` cfgs now say "AArch64 or RISC-V".
+- `sh -n scripts/riscv64-test.sh`: the syntax is fine.
+- **For the night:** `make riscv64-test`, now five boots and the fault kernels. Also `aarch64-test`, since `device.rs` and `mmio_devices.rs`'s cfgs changed, though their code did not.
+
+---
+
+## 431 · RISC-V 64: init, the serial terminal and the shell (rv-devices-2)
+
+[The entry](journal/431-rv-devices-2.md)
+
+- `make kernel-riscv64`: builds all 118 programs for RISC-V, `ctls` and the kernel (image 4.6 MiB, inside the boot tables' 32 MiB).
+- `serial` builds for RISC-V and AArch64.
+- The kernel's host tests: 348 passed.
+- `make unsafe-check`: clean.
+- `cargo check` of the AArch64 and x86_64 kernels: clean.
+- `sh -n` on `riscv64-test.sh`: the syntax is fine.
+- **For the night:** `make riscv64-test`, six boots and the fault kernels. Also `aarch64-test` (`serial.rs` and `start_init` are shared with it).
+
+---
+
+## 432 · RISC-V 64, a screen, input and power (rv-screen-1)
+
+[The entry](journal/432-rv-screen-1.md)
+
+- **Builds:** `make kernel64 kernel-aarch64 kernel-riscv64` on top of `rv-devices-2-debug`.
+- **For the night:** `riscv64-test`, which now boots the screen too; `aarch64-test` and `screen-test` on AArch64, since `power.rs` changed.
+
+---
+
+## 433 · RISC-V 64, a disk of its own programs (rv-disk-1)
+
+[The entry](journal/433-rv-disk-1.md)
+
+- `make riscv64-disk` made the image without error:
+  - 92 programs in `bin/` (the disk programs, apps and C programs), each a RISC-V ELF (`file`: "UCB RISC-V, RVC, double");
+  - 11 fonts in `/fonts`;
+  - 28373 blocks free;
+  - `tfstool fsck` clean.
+- **For the night, once merged:** `make riscv64-disk-test`, which needs `qemu-system-riscv64`.
+
+---
+
+## 434 · RISC-V 64, the AIA: device messages for PCI (rv-aia-1)
+
+[The entry](journal/434-rv-aia-1.md)
+
+- **Host tests:** all 361 of the kernel's pass, among them 6 for RISC-V's tree and the AIA's numbers.
+- **Builds:** `make kernel64 kernel-aarch64 kernel-riscv64`; `make unsafe-check`.
+- **For the night, once merged:**
+  - `riscv64-test` (the PLIC's way, unchanged);
+  - `make riscv64-pci-test` (the AIA, NVMe and the network card on PCI).
+
+---
+
+## 435 · The IOMMU everywhere: AMD-Vi, ARM's SMMUv3, several VT-d units, and the disk drivers on clients' memory (iommu-2: K221, K80's rest)
+
+[The entry](journal/435-iommu-2.md)
+
+`iommu64-amd-test`: two q35 machines at once with `-device amd-iommu,dma-remap=on`, the disk on ahci and on blk, edu on each; `iommu-test.sh`'s checks with IOMMU=amd and DISK_ON. `aarch64-smmu-test`: aarch64-pci-test.sh's four machines on `virt,iommu=smmuv3`; any refusal fails the test. The `dma-remap=on` is needed by QEMU 10; QEMU 8 translated without it.
+
+---
+
+## 436 · VT-d's scopes followed through bridges: the graphics unit, RMRRs behind root ports (iommu-3: K27/K221's rest for Intel GPUs)
+
+[The entry](journal/436-iommu-3.md)
+
+`make kernel64-test` runs the `vtd` tests; `iommu64-test` and `iommu64-amd-test` boot with QEMU's IOMMUs.
+
+---
+
+## 437 · iommu-4: what only the superseded branches had - edu on AArch64, the GICv2m line, AHCI's PRD limits (K27, K80)
+
+[The entry](journal/437-iommu-4.md)
+
+Copied from this entry's "How I checked it" and "Boot tests: for the night", so that `docs/testing-notes.md` has it. The day's rule: develop only, tests at night - no boot of this branch has run.
+
+Host tests and builds, done:
+
+- `cargo test` in `ahci`: 28 passed (1 new: one PRD entry's limits).
+- `cargo test --lib` in `kernel/kernel64`: 350 passed.
+- `cargo check --release` of edu and ahci (AArch64), ahci (x86_64), and the kernel for both: clean.
+- `bash -n` on `aarch64-pci-test.sh`.
+
+For the night, on this branch as pushed:
+
+1. `make aarch64-smmu-test`: edu's lines and its one refusal on the AHCI machine; the v2m line.
+2. `make aarch64-pci-test` and the `GIC=3` and noncoherent runs: unchanged.
+3. `make iommu64-test`, `iommu64-amd-test`: unchanged.
+4. `make aarch64-test`: unchanged.
+
+---
+
+## 438 · RISC-V 64, the IOMMU: each PCI device's DMA and messages confined (rv-iommu-1)
+
+[The entry](journal/438-rv-iommu-1.md)
+
+- **Host tests:** all 392 of the kernel's pass (378 after the merge with `iommu-4`; 14 new).
+- **Builds:** `make kernel64 kernel-aarch64 kernel-riscv64`, no new warnings; `make unsafe-check`.
+- **For the night, once merged:**
+  - `riscv64-test`, and `make riscv64-pci-test` (no IOMMU: unchanged);
+  - `IOMMU=1 make riscv64-pci-test` (the IOMMU, NVMe and the network card translated, no refusal);
+  - Track E's IOMMU boots, since `iotables`' walk changed for all three formats (in form only): `iommu64-test` (VT-d - there is no `iommu64-vtd-test` target; this is it), `iommu64-amd-test` (AMD-Vi) and `aarch64-smmu-test` (SMMUv3).
+
+---
+
+## 439 · RISC-V 64, the IOMMU as a PCI function (rv-iommu-2)
+
+[The entry](journal/439-rv-iommu-2.md)
+
+- **Host tests:** all 397 of the kernel's pass (392 before; 1 in `devicetree`, 1 in `riscviommu`, 3 in `pci`).
+- **Builds:** `make kernel64 kernel-aarch64 kernel-riscv64`, with no new warnings once the dead-code one was fixed; `make unsafe-check`.
+- **For the night, once merged:**
+  - `IOMMU=pci make riscv64-pci-test` (new);
+  - `IOMMU=1 make riscv64-pci-test` and `make riscv64-pci-test` (unchanged in what they check);
+  - Track E's IOMMU boots (`iommu64-test`, `iommu64-amd-test`, `aarch64-smmu-test`): `settle` and `enable` now open the gate, which binds nowhere there, and BUS_MASTER asks it first.
+
+---
+
+## 440 · RISC-V 64, address-space tags (rv-asid-1)
+
+[The entry](journal/440-rv-asid-1.md)
+
+- **Host tests:** all 402 of the kernel's pass (397 before; 5 in `riscv64::asid`, the fifth for the RFENCE decision).
+- **Builds:** `make kernel64 kernel-aarch64 kernel-riscv64`, with no new warnings; `make unsafe-check`.
+- **For the night, once merged:**
+  - `make riscv64-test`, every boot (`plain`, `sbi-timer`, `smp2`, `smp4`, `disk`, ...), now also checking the ASID line and the kept switches;
+  - `make riscv64-disk-test` and `make riscv64-pci-test` (the shell and programs on several harts);
+  - nothing changes for x86_64 or AArch64 apart from `Space::tag`, which is unused there.
+
+---
+
+## 441 · RISC-V 64, a page given to a program fences one hart (rv-fill-fence-1)
+
+[The entry](journal/441-rv-fill-fence-1.md)
+
+- **Host tests:** all 406 of the kernel's pass (402 before; 4 in `riscv64::spurious`).
+- **Builds:** `make kernel64 kernel-aarch64 kernel-riscv64`, with no new warnings; `make unsafe-check`.
+- **For the night, once merged:**
+  - `make riscv64-test`, `make riscv64-disk-test` and `make riscv64-pci-test` (programs on several harts, faulting in pages);
+  - on x86_64 and AArch64, the usual test64 (the hook is `commit_mappings` there).
+
+---
+
+## 442 · LoongArch64, the first step: exceptions, the TLB refill, the timer, threads (arch-loongarch64)
+
+[The entry](journal/442-arch-loongarch64.md)
+
+- **Host tests:** all 402 of the kernel's pass (392 before; 8 in `kernel64::loongarch64`, 2 in `paging`).
+- **Builds:**
+  - `make kernel64 kernel-aarch64 kernel-riscv64`: unchanged, no new warnings.
+  - `make kernel-loongarch64`, and the five fault kernels (`--features fault-page` etc.): no warnings.
+  - `make unsafe-check`.
+- **Read from the build, not run:**
+  - The ELF's entry is 0x200000.
+  - Its segments' physical addresses are 0x200000 on.
+  - `_start` is its first instruction, and assembles as written (checked with `llvm-objdump`).
+- **For the night (opt-in, not `test64`):**
+  - `make loongarch64-test`, with Risks 1-14 checked against its log, `build/loongarch64/plain.log`.
+  - `riscv64-test`, since the RISC-V cases in `tlb.rs`, `power.rs`, `ipc.rs` and `symbols.rs` were widened (unchanged for RISC-V).
+
+---
+
+## 443 · The boot lane and Era 28's ports, joined for the night (boot-arch-join)
+
+[The entry](journal/443-boot-arch-join.md)
+
+- **Host tests:** the kernel library's 453 pass; `abi`'s 69 pass.
+- **`cargo check --release`** of the kernel for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings.
+- **Builds:** `make kernel64 kernel-aarch64 kernel-riscv64 kernel-loongarch64`, which builds `user`, `libc` and the C programs for each, with only `play.rs`'s known warning; `make unsafe-check`.
+- **For the night:** boot-arch.md's tests per line, all of them, on this one merge. Then `riscv64-test` and `loongarch64-test` on the merged whole, for the fixes above.
+
+---
+
+## 444 · K45's job control on RISC-V and LoongArch: checked, and the RISC-V test ready (boot-arch-join)
+
+[The entry](journal/444-k45-rv.md)
+
+- **Host tests and checks:** as above, on the trial merge.
+- **For the night**, once K45 is merged: `make riscv64-disk-test` with the patch applied.
+
+---
+
+## 445 · K?-blk-stall's close-out: not seen since entry 314 - every stop of `blk` came after the machine stood still
+
+[The entry](journal/445-blk-stall-2.md)
+
+Nothing to boot: `tools/stall-scan.py` reads logs only. To use it after a night test: `tools/stall-scan.py --since YYYYMMDD` (default service `blk`; `--service fs` for another). A stop whose "longest gap before" is a second or more is the machine standing still, not the service; see whether other logs were silent then.
+
+boot tests: none (analysis only).
+
+---
+
+## 446 · K?-oom-stall: one `mmap(PROT_NONE)` of 64 GiB walked 16M pages with interrupts off
+
+[The entry](journal/446-oom-stall-1.md)
+
+`tools/stall-scan.py --since YYYYMMDD` after the night test. A long gap during the memory tests on this branch is a regression of this fix. The host measurement: the command above.
+
+---
+
+## 447 · K?-long-unmap: `munmap` gives up its locks between chunks, its addresses held back meanwhile
+
+[The entry](journal/447-long-unmap-1.md)
+
+Boot tests (when tests run again):
+- `bigmem64-test` and `aarch64-bigmem-test` (a large touched `munmap`);
+- `pages64-test` and `aarch64-pages-test` (big pages unmapped whole);
+- `fault64-test` (a touch of unmapped memory);
+- `protect64-test`;
+- `aarch64-conformance-test` and `conformance64-test`.
+
+A program touching memory it is unmapping on another thread now faults at once - as on Linux, where the order is not promised.
+
+---
+
+## 448 · K?-long-unmap, the rest: `mprotect` and `MADV_DONTNEED` walk in chunks, the part walked marked
+
+[The entry](journal/448-long-unmap-2.md)
+
+Boot tests (when tests run again):
+- `protect64-test` (and its AArch64 half) - `mprotect`;
+- `bigmem64-test` and `aarch64-bigmem-test`;
+- `pages64-test` and `aarch64-pages-test`;
+- `fault64-test`;
+- `conformance64-test` and `aarch64-conformance-test` (libc-test's `mprotect` and `madvise` tests).
+
+---
+
+## 449 · The shell before the network (boot-6, K259 steps 3-4)
+
+[The entry](journal/449-boot-6.md)
+
+- `servicefile`'s `init_conf_keeps_its_order_promises` reads the real `init.conf`. It fails if the shell is moved after the network, if the registry, fs, logd, swapd or settingsd are moved after the shell, or if `power` is not last.
+- For the night: `make boot-timeline` on `main` and on this branch (the median of `[shell] ready` after `[kernel] boot done`), `boot64-test`, `boot64-uefi-test`, `smp64-test`, `power64-test`, `net64-test`, `handles64-test`.
+- Order changes in `init.conf` also change the stop order (K149, the reverse). Check what stops before what, not only what starts first.
+
+---
+
+## 450 · The BIOS loader moves the kernel too (boot-7, K135's BIOS half)
+
+[The entry](journal/450-boot-7.md)
+
+- `stage2-test` (host): `moves_a_kernel_whose_place_is_taken` and `the_window_follows_a_moved_kernel` cover the BIOS loader's move (K135). No QEMU boot can move it: SeaBIOS keeps nothing at 1 MiB.
+- For the night: `boot64-test`, `smp64-test`, `big64-test`, `la57-64-test`, `install64-test`, `ab64-test`, `uefi-place64-test`. They show the kernel is still put where it is linked when nothing is in the way.
+- Lesson: a host test that reuses one buffer across many tests can find it sitting on an address that is now in use. `elf_test.c`'s file buffer was the 32-bit staging buffer after the 32-bit tests (Bug 1).
+
+---
+
+## 451 · A boot as a chart: init's start times, and boot-timeline.py's chart, saved boots and self-test (boot-8, K259 step 1)
+
+[The entry](journal/451-boot-8.md)
+
+- `python3 -I tools/boot-timeline.py --self-test`: "boot-timeline: self-test passed" (also run by `tools/ready-check.py`).
+- A boot's log has, after `[init] started: ...; supervising`, a line `[init] start times, ms since boot: NAME@MS ... end@MS`, one stamp per service started.
+- `tools/boot-timeline.py IMAGE --chart` prints "the boot as a chart" with rows "firmware and loader", "kernel", "init starts NAME" and "shell".
+
+---
+
+## 452 · sysinfo-1's follow-up: the whole text, two keys listed, and the commit's day (sysinfo-1b, K227)
+
+[The entry](journal/452-sysinfo-1b.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `sysinfo` | `TheTaaJ 0.6 (x86_64), built` with the day of TheTaaJ's commit (`git log -1 --format=%cd`), not today |
+
+---
+
+## 453 · The system log never takes the last of the disk (logd-space-1)
+
+[The entry](journal/453-logd-space-1.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `logcheck flood 64` | `logcheck: flood: N lines, 64 KiB, written to the kernel log`; then `log -s logcheck -n 2` shows the last two flood lines |
+
+---
+
+## 454 · The AArch64 timer self-tests held to what a correct kernel prints after a host stall
+
+[The entry](journal/454-selftest-bounds-1.md)
+
+Boot tests (when tests run again): `aarch64-test` (every boot of it checks `timer_selftests`), `smp64-test` and `boot64-test` (x86's late-interrupt line).
+
+A `note: ... host stall suspected` in a part's output is not a failure. Many in one night mean the host was busy; look at it as at `CPU 0 had no tick`.
+
+---
+
+## 455 · Job control, first part: job specs, `fg`, and Ctrl+Z sent (k45-prep-1)
+
+[The entry](journal/455-k45-prep-1.md)
+
+- `cargo test` in `lineedit/`: 25 pass (`jobs::tests`: job specs, the current and previous jobs, `fg` never taking a job that is over, signal keys reaching only the foreground job's running programs; Ctrl+Z at the prompt changing nothing). `cargo test` in `input/`: 80 pass (Ctrl+Z a signal key under ISIG only). `shell`, `term` and `serial` build for both CPUs.
+- Boot tests for the night: `boot64-test` and `aarch64-test` (the jobs part: `fg %%`, Ctrl+Z said not to stop, Ctrl+C ending the job, `fg`, `bg`, `kill %?zz`; the `jobs` marks), `gui64-test` (the terminal's discipline).
+
+---
+
+## 456 · Job control, the kernel half: a process held stopped (k45-kernel-1)
+
+[The entry](journal/456-k45-kernel-1.md)
+
+- **Host tests:** `cargo test` in `kernel/abi` (68 pass) and `kernel/kernel64 --lib` (364 pass; `job::tests`: a stop and a continue told once, to one waiter of many, the newest change told, stops and continues racing, SIGKILL always ending a stopped process, SIGCONT letting every held thread go, system processes never stopped). The kernel checks for both CPUs.
+
+### Boot tests for the night
+
+- **`jobcheck`, new.** In any boot with the test disk, at the shell:
+  ```
+  with programs jobcheck
+  ```
+  Expect four `jobcheck: N passed` lines, then `jobcheck: all passed`, in about 6 seconds (check 1 holds 5 s). On both CPUs (`boot64-test`'s disk, `aarch64-test`). Also in the kernel's log, for each stop and continue: `[process] P "forever": stopped by SIGSTOP (K45)` and `continued (K45)`. Not yet in a `make` test's keys; the night adds them, or runs them by hand.
+- **`boot64-test` and `aarch64-test`**, unchanged keys (`k45-prep-1`'s jobs part). `fg %%` on `forever sleep`, then Ctrl+Z, now **really stops** it. The shell still says "nothing is stopped yet" (its text, Track B's), so `EXPECT_JOBS` still matches. Ctrl+C then ends the stopped job at once (the choice above), and the test goes on as before. A hang at that point would mean the SIGINT did not end a stopped process.
+- **Every boot:** init and the services start with `SPAWN_SYSTEM`. A failure there would be `starting init`/service errors (AccessDenied) at once. `smp64-test`, `boot64-uefi-test` and `gui64-test` cover it.
+- **`debug-test`:** j57-4's rule is shared. A regression would show as a debugger's stop not let go, or a kill of a stopped process hanging.
+
+---
+
+## 457 · Job control: a wait that never waits - NOHANG (k45-kernel-2)
+
+[The entry](journal/457-k45-kernel-2.md)
+
+- **Host tests:** `kernel/abi` (68), `kernel/kernel64 --lib` (366; `job::tests` covers NOHANG answering at once with nothing pending, a stop told once and then nothing, and an end before news).
+
+### Boot tests for the night
+
+- **`with programs jobcheck`**, on both CPUs. Expect five `jobcheck: N passed` lines (the fifth is `NOHANG`), then `jobcheck: all passed`.
+- Otherwise as `k45-kernel-1`'s journal says. The plain wait (no NOHANG) now looks before it blocks. A regression there would show as `jobcheck`'s checks 1-3 hanging, or the shell's jobs (k45-shell-1) not seeing a stop.
+
+---
+
+## 458 · Job control, the shell's half: Ctrl+Z, `fg`, `bg` (k45-shell-1)
+
+[The entry](journal/458-k45-shell-1.md)
+
+- **Host tests:**
+  - `cargo test` in `lineedit`: 27 pass, among them a pipeline's state by the coordinator's rule and `bg`'s choice of job.
+  - `cargo test` in `kernel/abi`: 69 pass (the wait kinds and `port::UNBIND` distinct).
+  - The kernel checks for both CPUs.
+
+### Boot tests for the night
+
+**`boot64-test` (and `boot64-uefi-test`), the jobs keys changed.** After `forever sleep &`, `jobs`:
+
+| Keys | Expect |
+|---|---|
+| `fg %%`, then Ctrl+Z | `[shell] ctrl+z: SIGTSTP to 1 program`, `[shell] job N stopped by SIGTSTP`, then on screen `[N]+ stopped  forever sleep` and the prompt (the `~` waits for `[shell] ran "fg %%"`) |
+| `jobs` | `[N]+ stopped  forever sleep` |
+| `bg` | `[shell] bg: job N continued (SIGCONT)`, `[N]+ forever sleep &` |
+| `jobs` | `[N]+ running  forever sleep` |
+| `fg`, then Ctrl+C | `[shell] fg: job N in the foreground`, `forever was stopped`, `[shell] fg: job N over, no job in the foreground` |
+| `fg` | `fg: no current job` |
+| `bg` | `bg: no current job` |
+| `kill %?zz` | `kill: no such job` |
+
+- The earlier `kill 3` and `kill 2` lines now end `[3] killed  forever yield` and `[2] killed  forever sleep > flog`. `EXPECT_JOBS` checks all of the above.
+- In the kernel's log: `[process] P "forever": stopped by SIGTSTP (K45)` and `continued (K45)`.
+- **A hang after Ctrl+Z** (the `~` never comes) would mean the stop was not seen. Look for `[shell] job N stopped` in the log: missing, the `JOB` wait did not wake; present, the prompt was not given back.
+
+**By hand, any boot with the test disk:**
+1. **A pipeline.** Type `forever sleep | wc`, then Ctrl+Z: `[N]+ stopped  forever sleep | wc` (both stopped). `kill %%` ends both: `[N] killed  ...` at the next prompt.
+2. **A job ending while another is stopped** (the coordinator's detail 2). Run `forever sleep`, press Ctrl+Z, then type `write a b &`. The next prompt says `[M] done  write a b`; `jobs` shows only the stopped one.
+3. **`exit` with stopped jobs.** In a second terminal (`terminal`), type `forever sleep`, Ctrl+Z, then `exit`: `exit: there are stopped jobs (jobs, fg, kill) - exit again ends them`, and the shell stays. Type `exit` again: `[shell] exit: ending stopped job N`, and the terminal closes. The kernel's log shows `forever` ended.
+4. **Inside `$(...)`.** Type `echo $(forever sleep)`, then Ctrl+Z: `Ctrl+Z: a command inside $(...) or before a | cannot be stopped - it goes on; Ctrl+C ends it`. Ctrl+C ends it.
+5. **`wait` with a stopped job:** after step 1's Ctrl+Z, `wait` returns at once.
+6. **AArch64** (`aarch64-test`'s disk): step 1 and `fg`/`bg` as above.
+
+---
+
+## 459 · What the machine is, as files: /proc/cpuinfo, /proc/devices and /proc/version (sysinfo-2)
+
+[The entry](journal/459-sysinfo-2.md)
+
+- `cd fileserver && cargo test --release`: "90 passed".
+- `make handles64-test`: "handles64-test passed", and "/proc (x86_64): 36 checks of uptime, meminfo, cpuinfo, stat, PID/status, self, exe and fd, version, devices and cpuinfo's description (K227), and the shell's cat /proc/uptime and /proc/version".
+- `make aarch64-handles-test`: "aarch64-handles-test passed", with the same line for aarch64.
+
+---
+
+## 460 · The host's gdb debugging a program on TheTaaJ (debug-server-1)
+
+[The entry](journal/460-debug-server-1.md)
+
+- `cd gdbremote && cargo test` (also in `make kernel64-test`); `python3 tools/coverage.py gdbremote`.
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`: debugserver64-test passed, boot64-test passed, aarch64-test "all passed"; no gdb left running after them.
+- `make debugserver64-test` (needs gdb on the host): "debugserver64-test passed"; gdb's session is `build/debugserver64.log.gdb`.
+- By hand, under QEMU with `-netdev user,id=n0,hostfwd=tcp:127.0.0.1:1234-:1234`: on TheTaaJ, `debugserver --from 10.0.2.2 1234 PROGRAM`; on the host, `gdb PROGRAM-WITH-SYMBOLS`, then `target remote 127.0.0.1:1234`.
+
+---
+
+## 461 · A program started by debug or debugserver prints where it should (start-stdout-1)
+
+[The entry](journal/461-start-stdout-1.md)
+
+- `make debugserver64-test`: "debugserver64-test passed"; the log holds the program's three lines three times.
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`: debugserver64-test passed (`debugee: 36`, `debugee: written` and `debugee: to stderr` each 3 times in the log), boot64-test passed, aarch64-test "all passed", debug64-test passed.
+- On TheTaaJ: `debug PROGRAM` - what the program prints is now on the serial line as well as the screen, and its errors on the screen as well as the log.
+
+---
+
+## 462 · debugserver on the kernel's new debugging calls (debug-server-2)
+
+[The entry](journal/462-debug-server-2.md)
+
+- `cd gdbremote && cargo test`; `python3 tools/coverage.py gdbremote`.
+- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`:
+  - debugserver64-test passed, debug64-test passed, aarch64-test "all passed" (MaK-WSL's `stepcheck` passing in its self-test).
+  - **Failing, in debug-kernel-2's own parts, merged here unchanged** (its journal left boot64 and aarch64 for the night, not run):
+    - boot64-test, smp64-test, la57-64-test and boot64-uefi-test all stop at smp64's 20-CPU boot. There `stepcheck` fails every time (4 runs of 4): three times "the step flag showed in the registers" (stepcheck.rs line 131: RFLAGS.TF left in a stopped thread's registers after STEP), and once "the watchpoint's stop was not HARDWARE, slot 0 of its kind" (line 217). With fewer CPUs it passed in all 34 other boots that ran it.
+    - aarch64-keys-test: `check-boot.sh`'s new "the mov ss check (CVE-2018-8897 ...)" is looked for on AArch64, where `heldback` (an x86 test) prints no such line.
+  - Neither is changed here: the kernel's debug code and check-boot.sh are MaK-WSL's.
+- `make debugserver64-test`: gdb's session is `build/debugserver64.log.gdb`.
+- By hand, under QEMU with a forwarded port: on TheTaaJ, `debugserver --from 10.0.2.2 1234 PROGRAM`; on the host, `gdb PROGRAM`, `target remote 127.0.0.1:1234`, then `info threads`, `watch VAR`, `hbreak FUNCTION`, `stepi`.
+
+---
+
+## 463 · waitpid reports stopped and continued children (waitpid-events-1, K45)
+
+[The entry](journal/463-waitpid-events-1.md)
+
+- `make tcc64-test` and `make aarch64-tcc-test` run clib `with programs`. If "clib: job control not checked" appears, clib could not start its own children, and the test fails.
+- clib's `job_control` has `alarm(60)` around it. If a stop is never reported, SIGALRM ends clib, and the test fails without hanging.
+- boot64's debugger failure comes from the base branch (see above). Rerun boot64 once `k45-kernel-1` has a fix.
+
+---
+
+## 464 · The night's batch 2, built (night-b2)
+
+[The entry](journal/464-night-b2.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 493 pass, 2 ignored. `abi`'s tests: 74 pass.
+- **`user`:** checked for x86-64, AArch64 and RISC-V, with only `play.rs`'s known warning.
+- **`libc`:** checked for all three CPUs.
+- **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`.
+- **`ready-check --full`:** run under the test lock.
+- **For the night:** order.md's tests for batch 2, as one `make test64` on `night-b2`.
+- **The FP self-test fix (Bugs, above),** in `~/scratch-taaj/b2fix`, booted under the test lock. Every boot printed `[selftest] fpu: new threads start with the reset FP state; two threads on one CPU kept their ... vector registers and rounding modes across 8 and 8 switches`:
+  - `make smp64-test` (20, 2 and 1 CPUs) on all three of the PC's save modes:
+    - KVM, QEMU's default CPU: FXSAVE (512 bytes);
+    - KVM, `TAAJ_CPU=host`: XSAVEC (832 bytes);
+    - TCG (`TAAJ_ACCEL=tcg`), `TAAJ_CPU=max`: XSAVE (832 bytes);
+    - TCG, QEMU's default CPU: FXSAVE.
+  - `make aarch64-test`: all passed, with 33 boots showing the fpu line.
+  - `make kernel64-test`: everything passed. The kernel's host tests were 493 passed, 2 ignored. `libc-test` was run with LLVM 18.1.3 on `PATH`: this machine's `make` wrapper does not cover a tree under `~/scratch-taaj`, and LLVM 21 has no sanitizer runtimes here.
+  - `cargo check --release` for AArch64, RISC-V and LoongArch, and the x86-64 kernel built by the boots: no errors, no warnings.
+
+---
+
+## 465 · ctest's lost child: a signal handler that waited for its own thread's lock, and an end told in the wrong order (wake-lost-1)
+
+[The entry](journal/465-wake-lost-1.md)
+
+- `make wake64-test` (in `test64`): 3000 children, about 30 s of boot (20000 took under 2 minutes with the build); `WAKE_CHILDREN=N` for more. It fails with "did not reap all" and the last progress line if the parent hangs. "SIGCHLDs that came before their child could be reaped: N" should say 0.
+- On night-b2 as it is, every boot panics in the FP self-test (bug 3) until that is fixed.
+- `cargo test --lib` in `kernel/kernel64` runs `ends::`'s three tests (about a second).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This branch was built on the old `night-b2`, so `night-b2`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict; wake-test's disk is its own (8 MiB).

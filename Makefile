@@ -345,12 +345,22 @@ LIBM_LD_A64  = $(filter-out $(LIBM_LD_MUSL_DOUBLE),$(LIBM_LD_X86)) $(LIBM_LD128)
 # - before the C half joins it: a C program then links with the C
 # library's own (libc/c/fp128.c, float.c), or not at all, never with
 # one that would read its arguments from the wrong registers.
+# Since hardfloat-1 the Rust half has floating-point registers, and its
+# support library has every maths function, as one object (build-std):
+# a program that needed anything of that object got its weak log1p,
+# expm1, sinh, tgamma and the rest too, before the linker came to ours.
+# Rust's do not raise C's exception flags as they must (libc-test's
+# math/log1p and seven more, in batch 2's night test). So every name
+# both halves define is made local in Rust's: the third and fourth
+# lines are the ones the first two did not have.
 # The Rust objects also carry their LLVM bitcode (.llvmbc, .llvmcmd), for
 # link-time optimisation by a linker that can do it; no linker here
 # does, and it is most of their size, so it goes too.
 LIBC_RUST_PRIVATE = --remove-section=.llvmbc --remove-section=.llvmcmd \
                     --regex --localize-symbol='^__[a-z]*tf[a-z]*[0-9]?$$' \
-                    --localize-symbol='^(sqrt|rint|cbrt|hypot|fmin|fmax|fma|floor|ceil|trunc|round|exp|exp2|log|log2|log10|pow|sin|cos|tan|atan|atan2|fabs|copysign|fmod|ldexp|frexp|scalbn)[fl]?$$'
+                    --localize-symbol='^(sqrt|rint|cbrt|hypot|fmin|fmax|fma|floor|ceil|trunc|round|exp|exp2|log|log2|log10|pow|sin|cos|tan|atan|atan2|fabs|copysign|fmod|ldexp|frexp|scalbn)[fl]?$$' \
+                    --localize-symbol='^(a?(sin|cos|tan)h?|erfc?|expm1|log1p|fdim|[lt]gamma)f?(_r)?$$' \
+                    --localize-symbol='^(lgammaf?_r|wcslen|__(mul|div)[sd]c3)$$'
 # The stack protector and stack probes (K26), for every C and C++ program
 # and libc's own C:
 #   -fstack-protector-strong   a function with an array, or a local whose
@@ -1780,8 +1790,12 @@ idl-check:
 	@for h in protocols/include/taaj/*.h; do printf '#include <taaj/%s>\nint main(void) { return 0; }\n' "$$(basename $$h)" | cc -x c -fsyntax-only -Wall -Werror -Iprotocols/include - || exit 1; done
 	@echo "idl-check: every protocol is what idl/ says, no released layout changed under its version, and the C headers compile"
 
-unsafe-check: user64 user-aarch64
-	@USER_A64_BINS="$(USER_A64_BINS)" sh tools/unsafe-check.sh
+# user-riscv64 and cprogs-riscv64 too: the RISC-V kernel it lints takes those programs in with
+# include_bytes!, and a tree that never built them stopped ready-check
+# ("couldn't read .../riscv64gc-unknown-none-elf/release/hello": night-b2's
+# night test, 2026-12-12).
+unsafe-check: user64 user-aarch64 user-riscv64 cprogs-riscv64
+	@USER_A64_BINS="$(USER_A64_BINS)" SYSTEM_PATH="$(SYSTEM_PATH)" sh tools/unsafe-check.sh
 
 # The host tests under Miri, every crate with unsafe in it (K187): a
 # nightly job - minutes to an hour - not part of test64.
@@ -2371,6 +2385,13 @@ HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n 
 # The programs first: the kernel embeds them (programs.rs), as
 # AArch64's does - every one built for RISC-V, and ctls for the boot's
 # check of the C library's thread-locals.
+# RISC-V and LoongArch C is compiled by the system's clang (LLVM 18 here),
+# not host-tools' LLVM 23: tools/build-host-llvm.sh builds 23 for X86 and
+# AArch64 only, and with it first on PATH crypto's build script stopped:
+# 'No available targets are compatible with triple "riscv64-unknown-unknown-elf"'
+# (night-b2's night test, 2026-12-12 - a tree without host-tools built them
+# with the system's clang, so the branches' own runs passed).
+user-riscv64 cprogs-riscv64 kernel-riscv64 riscv64-disk kernel-loongarch64: PATH := $(SYSTEM_PATH)
 kernel-riscv64: user-riscv64
 	$(MAKE) --no-print-directory cprogs-riscv64 C_RV64_PROGRAMS=ctls
 	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_RV64_TARGET)
@@ -2581,7 +2602,7 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	$(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) aarch64
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(KERNEL_A64_IMAGE)
 	@rm -f $(A64_ESP_IMG)
-	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 8192 >/dev/null
+	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 16384 >/dev/null
 	mmd -i $(A64_ESP_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(A64_ESP_IMG) $(UEFI_A64_EFI) ::/EFI/BOOT/BOOTAA64.EFI
 	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE) ::/kernel/Image
