@@ -763,7 +763,7 @@ pub unsafe extern "C" fn getrandom(buffer: *mut c_void, length: usize, flags: c_
 
 Where one reason covers many calls, the code says so once. The audited crypto shim does that for every C call in its `impl`:
 
-`crypto/src/audited.rs:69-80`
+`crypto/src/audited.rs:109-120`
 
 ```rust
 // SAFETY (for every call below): each pointer comes from a slice or an
@@ -1703,54 +1703,87 @@ A notary's stamp on a document, with the stamp also saying "deed of sale". The s
 `docs/signatures.md` defines one format, written by the first item that signed (packages, J98), for programs (K106) and the boot (K107) alike:
 
 ```text
-  Signature block, appended to what it signs (102 bytes):
-  +------+---------+-----------+-------------------------+--------------------+
-  | TSIG | version | algorithm | key id                  | signature          |
-  |  4   |  1 = 1  | 1 = Ed25519|  32: SHA-256(public key)|  64: Ed25519's     |
-  +------+---------+-----------+-------------------------+--------------------+
+  Signature block, appended to what it signs - read from its end:
+
+  version 1, an Ed25519 key's (102 bytes):
+  +------+---------+------------+--------------------------+--------------------+
+  | TSIG | version | algorithm  | key id                   | signature          |
+  |  4   |  1 = 1  | 1 = Ed25519|  32: SHA-256(public key) |  64: Ed25519's     |
+  +------+---------+------------+--------------------------+--------------------+
+
+  version 2, a hybrid key's (3411 bytes):
+  +-------------------+------+---------+------------+--------------+-------------+
+  | signature         | TSIG | version | algorithm  | key id       | signature   |
+  | 3309: ML-DSA-65's |  4   |  1 = 2  | 2 = both   | 32: one id   | 64: Ed25519 |
+  |                   |      |         |            | over both    |             |
+  +-------------------+------+---------+------------+--------------+-------------+
 
   What is signed:  context (ASCII, at most 64)  0x00  SHA-256(bytes before the block)
+                   [version 2: the 38 bytes TSIG..key id]
                    "TheTaaJ package 1"   a package
                    "TheTaaJ program 1"   reserved for signed programs
                    "TheTaaJ boot 1"      reserved for the boot
 ```
 
-Checking, in order: a `TSIG` block must be there ("not signed"); version and algorithm known; the key id a trusted key's ("signed by a key not trusted"); the signature good ("forged"); only then is anything else read:
+Since `pkgsig-pq-1` a key can be **hybrid**: an Ed25519 key and an ML-DSA-65 key (the post-quantum signature of the previous section) used as one, with one id over both. A hybrid signature is both signatures over the same message, and it checks only if both do. So it holds as long as either algorithm does: Ed25519 if ML-DSA turns out to have a flaw (it is young), and ML-DSA if a quantum computer breaks Ed25519. ML-DSA is also given the context as its own context string, which is domain separation again.
 
-`pkg/src/signature.rs:75-92`
+Checking, in order: a `TSIG` block must be there ("not signed"); version and algorithm a known pair; under a policy that takes only hybrid signatures, no version 1 ("hybrid signatures are required"); the key id a trusted key's of the block's kind ("signed by a key not trusted"); a version 1 block not by the Ed25519 half of a trusted hybrid key ("trusted only as hybrid"); every signature good ("forged"); only then is anything else read:
+
+`pkg/src/signature.rs:286-319`
 
 ```rust
-/// `signed` - bytes with a signature block at their end - checked: the
-/// bytes it signs, and the trusted key that signed them.
-pub fn verify<'a, S: Suite>(context: &str, signed: &'a [u8], trusted: &[[u8; 32]]) -> Result<(&'a [u8], [u8; 32]), Refused> {
-    let at = signed.len().checked_sub(BLOCK).ok_or(Refused::Unsigned)?;
-    let (bytes, block) = signed.split_at(at);
-    if block[..4] != MAGIC {
-        return Err(Refused::Unsigned);
+    if tail[4] == VERSION {
+        if policy == Policy::RequireHybrid {
+            return Err(Refused::ClassicOnly);
+        }
+        let key = trusted
+            .iter()
+            .find_map(|key| match key {
+                PublicKey::Ed25519(public) if key.id::<S>() == id => Some(public),
+                _ => None,
+            })
+            .ok_or(Refused::UntrustedKey)?;
+        // The Ed25519 half of a hybrid key, trusted on its own too: the
+        // hybrid key says both halves are needed.
+        if trusted.iter().any(|other| matches!(other, PublicKey::Hybrid(hybrid) if hybrid.ed25519 == *key)) {
+            return Err(Refused::Downgraded);
+        }
+        S::ed25519_verify(key, &message(context, digest, None), ed25519).map_err(|_| Refused::Forged)?;
+        return Ok(PublicKey::Ed25519(*key));
     }
-    if block[4] != VERSION || block[5] != ED25519 {
-        return Err(Refused::Unknown);
-    }
-    let id = &block[6..38];
-    let key = trusted.iter().find(|key| key_id::<S>(key) == id).ok_or(Refused::UntrustedKey)?;
-    let signature: &[u8; 64] = block[38..].try_into().map_err(|_| Refused::Unsigned)?;
-    let (message, length) = message::<S>(context, bytes);
-    S::ed25519_verify(key, &message[..length], signature).map_err(|_| Refused::Forged)?;
-    Ok((bytes, *key))
-}
+    let key = trusted
+        .iter()
+        .find_map(|key| match key {
+            PublicKey::Hybrid(public) if key.id::<S>() == id => Some(public),
+            _ => None,
+        })
+        .ok_or(Refused::UntrustedKey)?;
+    let message = message(context, digest, Some(&tail[..38]));
+    let mldsa: &[u8; mldsa::SIG] = block[..mldsa::SIG].try_into().map_err(|_| Refused::Unsigned)?;
+    // Both: neither half is enough alone. Ed25519's first, as it costs
+    // less; ML-DSA's is checked only if it passes - which refuses the
+    // same blocks, and nothing here is secret to keep the time of.
+    S::ed25519_verify(&key.ed25519, &message, ed25519).map_err(|_| Refused::Forged)?;
+    S::mldsa65_verify(&key.mldsa, &message, context.as_bytes(), mldsa).map_err(|_| Refused::Forged)?;
+    Ok(PublicKey::Hybrid(key.clone()))
 ```
 
-Rust notes: `'a` is a **lifetime**: it says the returned slice `&'a [u8]` points into the same memory as `signed`, so the caller cannot free `signed` while still using the result. The compiler checks this. `checked_sub` returns `None` for input shorter than a block, and `ok_or` turns `None` into the error.
+Rust notes: `find_map` walks the trusted keys and returns the first one the closure maps to `Some`: here the first key of the block's kind whose id matches. `matches!` asks whether a value fits a pattern, here "a hybrid key whose Ed25519 half is this key". Each `?` returns the error at once, so Ed25519's signature is checked before ML-DSA's, which costs more, and ML-DSA's only if Ed25519's passed.
+
+Two attacks are closed there. The **downgrade**: someone strips ML-DSA's half off a hybrid block and rewrites the rest as version 1. The Ed25519 half was made over a message holding the version 2 header, so it is no version 1 signature; and a version 1 block by a hybrid key's Ed25519 half is refused even where Ed25519 alone is allowed, since the key says both halves are needed. The **spliced key**: one key's Ed25519 half with another's ML-DSA half has an id of its own, so it is not trusted.
+
+The **policy** says whether Ed25519 alone is still taken: the file `packages/policy` on the machine, `--policy` for pkgtool. By default it is, so every key and package made before stays good. `pkgtool key` now makes hybrid keys.
 
 A package is then opened in exactly that order:
 
-`pkg/src/lib.rs:380-385`
+`pkg/src/lib.rs:430-436`
 
 ```rust
-/// A package's bytes opened: its signature checked against `trusted` -
-/// before anything else in it is read - and then all of it read.
-pub fn open<'a, S: Suite>(bytes: &'a [u8], trusted: &[[u8; 32]]) -> Result<Package<'a>, Error> {
-    let (signed, signer) = signature::verify::<S>(CONTEXT, bytes, trusted).map_err(Error::Signature)?;
+/// A package's bytes opened: its signature checked against `trusted`
+/// under `policy` - before anything else in it is read - and then all of
+/// it read.
+pub fn open<'a, S: Suite>(bytes: &'a [u8], trusted: &[PublicKey], policy: Policy) -> Result<Package<'a>, Error> {
+    let (signed, signer) = signature::verify::<S>(CONTEXT, bytes, trusted, policy).map_err(Error::Signature)?;
     parse::<S>(signed, signer)
 }
 ```
@@ -2066,13 +2099,15 @@ The `tls/` crate is taught in detail in chapter 14. For security, the points are
 
 - It is "bytes in, bytes out": no channels, no clock, no randomness of its own. So the whole protocol runs on the host and is tested byte for byte against RFC 8448's recorded handshake, and against OpenSSL 3.5 in both directions.
 - It is generic over `Suite`, and `tlsget` uses `Connection<crypto::Audited>`, as the Era's rule says.
-- Every secret is wiped when no longer needed. The handshake secret, from the X25519 shared secret:
+- Every secret is wiped when no longer needed. The handshake secret, from the key exchange's shared secret (X25519's, P-256's, or since mlkem-1 the hybrid X25519MLKEM768's):
 
-`tls/src/keys.rs:103-111`
+`tls/src/keys.rs:103-113`
 
 ```rust
 /// The handshake secret, from the X25519 shared secret.
-pub fn handshake_secret<S: Suite>(shared: &[u8; 32]) -> [u8; HASH] {
+/// `shared`: the key exchange's secret - 32 bytes for X25519 and
+/// P-256, 64 for X25519MLKEM768 (ML-KEM's and X25519's, mlkem-1).
+pub fn handshake_secret<S: Suite>(shared: &[u8]) -> [u8; HASH] {
     let mut early = extract::<S>(&[0; HASH], &[0; HASH]);
     let mut derived = derive_secret::<S>(&early, b"derived", &S::sha256(&[]));
     let secret = extract::<S>(&derived, shared);

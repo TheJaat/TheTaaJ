@@ -1,7 +1,9 @@
 //! pkgtool - packages on the host (J98, J100).
 //!
-//!   pkgtool key NAME
-//!       a new signing key: NAME.seed (private, 0600) and NAME.pub
+//!   pkgtool key NAME [--classic]
+//!       a new signing key: NAME.seed (private, 0600) and NAME.pub - hybrid,
+//!       Ed25519 and ML-DSA-65 (pkgsig-pq-1), or Ed25519 alone with
+//!       --classic (docs/signatures.md)
 //!   pkgtool pack OUT --key SEED --name NAME --version X.Y.Z
 //!                [--summary TEXT] [--needs NAME[:X.Y.Z]]... [--manifest FILE]
 //!                [--file PATH=SOURCE[:MODE]]... [--dir PATH] [--link PATH=TARGET]
@@ -10,9 +12,9 @@
 //!                    [--manifests MANIFESTS] NAME...
 //!       a package for each program: bin/NAME from BIN, mode 0755, and its
 //!       manifest MANIFESTS/NAME.manifest if there is one - DIRECTORY/NAME.pkg
-//!   pkgtool show PACKAGE --trust PUB...
+//!   pkgtool show PACKAGE --trust PUB... [--policy classic|hybrid]
 //!       what is in it, once its signature checks
-//!   pkgtool install IMAGE --trust PUB... PACKAGE...
+//!   pkgtool install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE...
 //!       installed into a TaajFS image: each checked against the keys,
 //!       what each needs there or among them, no file of another's or of
 //!       no package's written over; a package there already replaced (its
@@ -21,6 +23,11 @@
 //!   pkgtool installed IMAGE
 //!       the packages an image has, and their versions
 //!
+//! A key file (--key) is a private key of either kind; --trust each a
+//! public key of either kind. --policy: whether Ed25519 alone is taken
+//! (classic, the default) or only hybrid signatures (hybrid); a key
+//! trusted as hybrid never takes Ed25519 alone.
+//!
 //! Signed with the audited libraries (K177), as real secrets must be.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,8 +35,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::process::ExitCode;
 
-use crypto::{Audited, Suite};
-use pkg::{Entry, Header, Kind, Need, Version};
+use crypto::Audited;
+use pkg::{Entry, Header, Kind, Need, Policy, PublicKey, Signer, Version};
 use taajfs::format::TYPE_DIR;
 use taajfs::volume::{Error as FsError, Volume};
 use tfstool::device::FileDevice;
@@ -49,14 +56,15 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    String::from("usage: pkgtool key NAME | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... | install IMAGE --trust PUB... PACKAGE... | installed IMAGE")
+    String::from("usage: pkgtool key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE... | installed IMAGE")
 }
 
 fn run(arguments: &[String]) -> Result<(), String> {
     let (command, rest) = arguments.split_first().ok_or_else(usage)?;
     match command.as_str() {
         "key" => match rest {
-            [name] => make_key(name),
+            [name] => make_key(name, true),
+            [name, flag] if flag == "--classic" => make_key(name, false),
             _ => Err(usage()),
         },
         "pack" => pack(rest),
@@ -122,23 +130,42 @@ impl Options {
     }
 }
 
-fn read32(path: &str, what: &str) -> Result<[u8; 32], String> {
-    let bytes = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
-    bytes.try_into().map_err(|_| format!("{path} is not {what}: 32 bytes"))
+/// `out` filled from the host's random source.
+fn random(out: &mut [u8]) -> Result<(), String> {
+    fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(out)).map_err(|error| format!("no random bytes: {error}"))
 }
 
-fn make_key(name: &str) -> Result<(), String> {
+/// A private key's file: an Ed25519 seed (32 bytes) or a hybrid key's
+/// seeds (64).
+fn read_signer(path: &str) -> Result<Signer, String> {
+    let mut bytes = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+    let signer = Signer::from_seed::<Audited>(&bytes);
+    crypto::ct::wipe(&mut bytes);
+    signer.ok_or_else(|| format!("{path} is not a private key: {} or {} bytes", pkg::signature::SEED, pkg::signature::SEED_HYBRID))
+}
+
+/// A public key's file: Ed25519's (32 bytes) or a hybrid key's (1984).
+fn read_public(path: &str) -> Result<PublicKey, String> {
+    let bytes = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+    PublicKey::from_bytes(&bytes).ok_or_else(|| format!("{path} is not a public key: {} or {} bytes", pkg::signature::PUBLIC, pkg::signature::PUBLIC_HYBRID))
+}
+
+fn make_key(name: &str, hybrid: bool) -> Result<(), String> {
     let (seed_path, public_path) = (format!("{name}.seed"), format!("{name}.pub"));
-    let mut seed = [0u8; 32];
-    fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut seed)).map_err(|error| format!("no random bytes: {error}"))?;
+    let mut seed = vec![0u8; if hybrid { pkg::signature::SEED_HYBRID } else { pkg::signature::SEED }];
+    random(&mut seed)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&seed_path).map_err(|error| format!("{seed_path}: {error} (a key is never written over)"))?;
     std::io::Write::write_all(&mut file, &seed).map_err(|error| format!("{seed_path}: {error}"))?;
-    fs::write(&public_path, Audited::ed25519_public(&seed)).map_err(|error| format!("{public_path}: {error}"))?;
-    println!("pkgtool: {seed_path} (keep it to yourself) and {public_path}; its id {}", hex(&pkg::signature::key_id::<Audited>(&Audited::ed25519_public(&seed))));
+    let signer = Signer::from_seed::<Audited>(&seed).ok_or("a seed of the wrong length")?;
+    crypto::ct::wipe(&mut seed);
+    let public = signer.public::<Audited>();
+    fs::write(&public_path, public.to_bytes()).map_err(|error| format!("{public_path}: {error}"))?;
+    let kind = if hybrid { "hybrid, Ed25519 and ML-DSA-65" } else { "Ed25519 alone" };
+    println!("pkgtool: {seed_path} (keep it to yourself) and {public_path}, {kind}; its id {}", hex(&public.id::<Audited>()));
     Ok(())
 }
 
@@ -162,9 +189,12 @@ struct Contents {
 }
 
 impl Contents {
-    fn build(&self, seed: &[u8; 32]) -> Result<Vec<u8>, String> {
+    fn build(&self, key: &Signer) -> Result<Vec<u8>, String> {
         let entries: Vec<Entry> = self.entries.iter().map(|(kind, mode, path, bytes)| Entry { kind: *kind, mode: *mode, path, bytes }).collect();
-        pkg::build::<Audited>(&self.header, &self.manifest, &entries, seed).map_err(|error| format!("{}: {error}", self.header.name))
+        // ML-DSA's rnd: hedged signing (FIPS 204), fresh for each package.
+        let mut rnd = [0u8; 32];
+        random(&mut rnd)?;
+        pkg::build::<Audited>(&self.header, &self.manifest, &entries, key, &rnd).map_err(|error| format!("{}: {error}", self.header.name))
     }
 }
 
@@ -192,7 +222,7 @@ fn with_parents(entries: &mut Vec<(Kind, u16, String, Vec<u8>)>) {
 fn pack(arguments: &[String]) -> Result<(), String> {
     let options = Options::parse(arguments, &["key", "name", "version", "summary", "needs", "manifest", "file", "dir", "link"])?;
     let [out] = &options.words[..] else { return Err(usage()) };
-    let seed = read32(options.needed("key")?, "a private key")?;
+    let key = read_signer(options.needed("key")?)?;
     let mut needs = Vec::new();
     for need in options.all("needs") {
         let (name, least) = match need.split_once(':') {
@@ -229,7 +259,7 @@ fn pack(arguments: &[String]) -> Result<(), String> {
         entries.push((Kind::Link, 0o777, path.to_string(), target.as_bytes().to_vec()));
     }
     with_parents(&mut entries);
-    let bytes = Contents { header, manifest, entries }.build(&seed)?;
+    let bytes = Contents { header, manifest, entries }.build(&key)?;
     fs::write(out, &bytes).map_err(|error| format!("{out}: {error}"))?;
     println!("pkgtool: {out}, {} bytes", bytes.len());
     Ok(())
@@ -238,7 +268,7 @@ fn pack(arguments: &[String]) -> Result<(), String> {
 fn programs(arguments: &[String]) -> Result<(), String> {
     let options = Options::parse(arguments, &["key", "version", "bin", "manifests"])?;
     let (directory, names) = options.words.split_first().ok_or_else(usage)?;
-    let seed = read32(options.needed("key")?, "a private key")?;
+    let key = read_signer(options.needed("key")?)?;
     let version = version(options.needed("version")?)?;
     let bin = options.needed("bin")?;
     let manifests = options.one("manifests")?;
@@ -253,19 +283,27 @@ fn programs(arguments: &[String]) -> Result<(), String> {
         let mut entries = vec![(Kind::File, 0o755, format!("bin/{name}"), program)];
         with_parents(&mut entries);
         let header = Header { name: name.clone(), version, summary: format!("the program {name}"), needs: Vec::new() };
-        let bytes = Contents { header, manifest, entries }.build(&seed)?;
+        let bytes = Contents { header, manifest, entries }.build(&key)?;
         let out = format!("{directory}/{name}.pkg");
         fs::write(&out, bytes).map_err(|error| format!("{out}: {error}"))?;
     }
     Ok(())
 }
 
-fn trusted(options: &Options) -> Result<Vec<[u8; 32]>, String> {
-    options.all("trust").into_iter().map(|path| read32(path, "a public key")).collect()
+fn trusted(options: &Options) -> Result<Vec<PublicKey>, String> {
+    options.all("trust").into_iter().map(read_public).collect()
+}
+
+fn policy(options: &Options) -> Result<Policy, String> {
+    match options.one("policy")? {
+        None | Some("classic") => Ok(Policy::AcceptClassic),
+        Some("hybrid") => Ok(Policy::RequireHybrid),
+        Some(other) => Err(format!("--policy {other}: classic or hybrid")),
+    }
 }
 
 fn show(arguments: &[String]) -> Result<(), String> {
-    let options = Options::parse(arguments, &["trust"])?;
+    let options = Options::parse(arguments, &["trust", "policy"])?;
     let [path] = &options.words[..] else { return Err(usage()) };
     let bytes = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
     let keys = trusted(&options)?;
@@ -274,9 +312,10 @@ fn show(arguments: &[String]) -> Result<(), String> {
     if keys.is_empty() {
         return Err(String::from("show: no key to check it with (--trust PUB)"));
     }
-    let package = pkg::open::<Audited>(&bytes, &keys).map_err(|error| format!("{path}: {error}"))?;
+    let package = pkg::open::<Audited>(&bytes, &keys, policy(&options)?).map_err(|error| format!("{path}: {error}"))?;
     print!("{}", package.header.text());
-    println!("signer {}", hex(&pkg::signature::key_id::<Audited>(&package.signer)));
+    println!("signer {}", hex(&package.signer.id::<Audited>()));
+    println!("signature {}", if package.signer.is_hybrid() { "hybrid: Ed25519 and ML-DSA-65" } else { "Ed25519" });
     for entry in &package.files {
         let kind = match entry.kind {
             Kind::File => "file",
@@ -374,7 +413,7 @@ fn what_is(volume: &mut Volume<FileDevice>, path: &str) -> Result<Option<bool>, 
 /// A package's record: its header, its signer, what it has, its manifest.
 fn record_text(package: &pkg::Package, paths: &[(&str, &str)]) -> String {
     let mut record = package.header.text();
-    record.push_str(&format!("signer {}\n", hex(&pkg::signature::key_id::<Audited>(&package.signer))));
+    record.push_str(&format!("signer {}\n", hex(&package.signer.id::<Audited>())));
     for (kind, path) in paths {
         record.push_str(&format!("{kind} {path}\n"));
     }
@@ -392,16 +431,17 @@ fn entry_kind(kind: Kind) -> &'static str {
 }
 
 fn install(arguments: &[String]) -> Result<(), String> {
-    let options = Options::parse(arguments, &["trust"])?;
+    let options = Options::parse(arguments, &["trust", "policy"])?;
     let (image, paths) = options.words.split_first().ok_or_else(usage)?;
     let keys = trusted(&options)?;
+    let policy = policy(&options)?;
     if keys.is_empty() {
         return Err(String::from("install: no key to trust (--trust PUB)"));
     }
     let files: Vec<(String, Vec<u8>)> = paths.iter().map(|path| fs::read(path).map(|bytes| (path.clone(), bytes)).map_err(|error| format!("{path}: {error}"))).collect::<Result<_, _>>()?;
     let mut packages = Vec::new();
     for (path, bytes) in &files {
-        packages.push(pkg::open::<Audited>(bytes, &keys).map_err(|error| format!("{path}: {error}"))?);
+        packages.push(pkg::open::<Audited>(bytes, &keys, policy).map_err(|error| format!("{path}: {error}"))?);
     }
     let mut volume = open_image(image)?;
     let installed = records(&mut volume)?;

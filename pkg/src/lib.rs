@@ -17,7 +17,9 @@
 //!                               length, then UTF-8), size (u64 LE), SHA-256 of
 //!                               its bytes (32; zeros for a directory)
 //!   the bytes                   each file's, and each link's target, in order
-//!   signature block             docs/formats/signatures.md: "TheTaaJ package 1"
+//!   signature block             docs/signatures.md: "TheTaaJ package 1";
+//!                               version 1 (Ed25519) or 2 (Ed25519 and
+//!                               ML-DSA-65, pkgsig-pq-1)
 //! ```
 //!
 //! Reading is strict: the signature is checked first, by a key the
@@ -40,6 +42,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crypto::Suite;
+
+pub use signature::{Policy, PublicKey, Signer};
 
 pub const MAGIC: [u8; 8] = *b"TAAJPKG1";
 /// What a package's signature signs (docs/signatures.md).
@@ -88,6 +92,8 @@ impl fmt::Display for Error {
             Error::Signature(signature::Refused::Unknown) => write!(f, "signed in a way not known here"),
             Error::Signature(signature::Refused::UntrustedKey) => write!(f, "signed by a key not trusted"),
             Error::Signature(signature::Refused::Forged) => write!(f, "its signature does not check: changed, or forged"),
+            Error::Signature(signature::Refused::ClassicOnly) => write!(f, "signed with Ed25519 alone, and hybrid signatures are required"),
+            Error::Signature(signature::Refused::Downgraded) => write!(f, "signed with Ed25519 alone by a key trusted only as hybrid"),
             Error::NotAPackage => write!(f, "not a package"),
             Error::Truncated => write!(f, "not whole, or with bytes left over"),
             Error::TooBig => write!(f, "bigger than a package may be"),
@@ -172,7 +178,7 @@ pub struct Package<'a> {
     pub manifest: &'a str,
     pub files: Vec<Entry<'a>>,
     /// The public key that signed it.
-    pub signer: [u8; 32],
+    pub signer: PublicKey,
 }
 
 /// Whether `name` may name a package: a lower-case letter or digit,
@@ -388,7 +394,7 @@ pub fn valid_link_target(bytes: &[u8]) -> bool {
 
 /// The signed bytes of a package (its signature block taken off) read,
 /// with `signer` the key that signed it.
-fn parse<S: Suite>(bytes: &[u8], signer: [u8; 32]) -> Result<Package<'_>, Error> {
+fn parse<S: Suite>(bytes: &[u8], signer: PublicKey) -> Result<Package<'_>, Error> {
     let mut reader = Reader { bytes };
     let (header, manifest, table) = table(&mut reader)?;
     // The bytes: exactly what the table says, nothing left over.
@@ -421,16 +427,19 @@ pub fn peek_header(front: &[u8]) -> Result<Header, Error> {
     Header::parse(reader.text(HEADER_MAX, Error::Header("not text"))?)
 }
 
-/// A package's bytes opened: its signature checked against `trusted` -
-/// before anything else in it is read - and then all of it read.
-pub fn open<'a, S: Suite>(bytes: &'a [u8], trusted: &[[u8; 32]]) -> Result<Package<'a>, Error> {
-    let (signed, signer) = signature::verify::<S>(CONTEXT, bytes, trusted).map_err(Error::Signature)?;
+/// A package's bytes opened: its signature checked against `trusted`
+/// under `policy` - before anything else in it is read - and then all of
+/// it read.
+pub fn open<'a, S: Suite>(bytes: &'a [u8], trusted: &[PublicKey], policy: Policy) -> Result<Package<'a>, Error> {
+    let (signed, signer) = signature::verify::<S>(CONTEXT, bytes, trusted, policy).map_err(Error::Signature)?;
     parse::<S>(signed, signer)
 }
 
-/// A package made: `header`, `manifest` and `files`, signed with `seed`.
-/// What it makes is checked by reading it back as `open` would.
-pub fn build<S: Suite>(header: &Header, manifest: &str, files: &[Entry], seed: &[u8; 32]) -> Result<Vec<u8>, Error> {
+/// A package made: `header`, `manifest` and `files`, signed with `key`
+/// (`random`: ML-DSA's rnd, for a hybrid key). What it makes is checked
+/// by reading it back as `open` would - a hybrid key's as only hybrid
+/// signatures are taken.
+pub fn build<S: Suite>(header: &Header, manifest: &str, files: &[Entry], key: &Signer, random: &[u8; 32]) -> Result<Vec<u8>, Error> {
     let text = header.text();
     if text.len() > HEADER_MAX || manifest.len() > MANIFEST_MAX || files.len() > FILES_MAX || header.needs.len() > NEEDS_MAX {
         return Err(Error::TooBig);
@@ -457,9 +466,11 @@ pub fn build<S: Suite>(header: &Header, manifest: &str, files: &[Entry], seed: &
     for entry in files {
         out.extend_from_slice(entry.bytes);
     }
-    let block = signature::sign::<S>(CONTEXT, &out, seed);
+    let block = signature::sign::<S>(CONTEXT, &out, key, random);
     out.extend_from_slice(&block);
-    open::<S>(&out, &[S::ed25519_public(seed)])?;
+    let public = key.public::<S>();
+    let policy = if public.is_hybrid() { Policy::RequireHybrid } else { Policy::AcceptClassic };
+    open::<S>(&out, &[public], policy)?;
     Ok(out)
 }
 

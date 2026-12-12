@@ -4,7 +4,9 @@
 //! A package stays one file on the disk, as it was signed:
 //! `packages/NAME-X.Y.Z.pkg`; `packages/active` says which are in use
 //! (pkg::active). For each one in use this service checks the
-//! signature against the keys in `packages/trusted` - reading the whole
+//! signature against the keys in `packages/trusted`, under the policy in
+//! `packages/policy` (pkgsig-pq-1: Ed25519 alone taken, or only hybrid
+//! Ed25519 and ML-DSA-65; pkg::active::POLICY) - reading the whole
 //! package once, a piece at a time, never holding it (pkg::stream) -
 //! and then shows its files at /system in every program given
 //! "packages": fileserver's PackageStore, reading a file's bytes from
@@ -204,7 +206,7 @@ fn read_set(files: &Files, cache: &mut BTreeMap<String, Checked>, refused: &mut 
     };
     // The keys, read when a package is to be checked: a list read again
     // and found the same - most of them - reads none.
-    let mut keys: Option<Vec<[u8; 32]>> = None;
+    let mut keys: Option<packagefile::Trust> = None;
     let mut in_use = Vec::new();
     let mut named = Vec::new();
     for (name, version) in &list.packages {
