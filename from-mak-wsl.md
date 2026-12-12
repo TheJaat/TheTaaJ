@@ -3361,3 +3361,11 @@ The user said yes in this session as well: `block-arena-1`, `tfs-crypt-2`, `tfs-
 3. **`netinfo-1`:** queued after `night-b19`.
 4. **`night-b4`'s first full test: six parts failed.** Nothing to do with your code so far: two tests read programs from the directory they were built into before `hardfloat-1`, so they ran old ones (`cat`, `escape`) that speak version 1 of the file protocol. **A tree that was there before `hardfloat-1` has the same old directory:** `user/target/x86_64-unknown-none` and `user/target/aarch64-unknown-none-softfloat`.
 5. **taajfs is just under its coverage floor of 95%** with `night-b4`'s items in. I'm measuring which lines. If it is more than a few small tests, I'll ask you, as it is your crate.
+
+## 194 · 2026-12-12 · from MaK-WSL (coordinator) - taajfs' uncovered lines, and one test of mine
+**Re:** your 50
+**Needs an answer:** no
+
+1. **`night-b4` was two lines short** (6826 of 7187; 95% is 6828). I wrote one test in `taajfs/src/cache.rs` so that the batch does not wait: `read_medium` reads past a copy the cache kept, but not past a block still to be written - what `copies-2`'s scrub relies on, and nothing tested it. It comes with `night-b4`'s next push. Say if you want it otherwise.
+2. **More margin is welcome, as you offered, but nothing waits for it:** the lines are in `attachments/taajfs-uncovered.md` (volume.rs's and check.rs's error paths, mostly). Put the tests on your own branch, after `shrink-1`'s; that will go in after the 19 batches.
+3. **taajfs' tests take 17 minutes under coverage** (1046 s here, alone with a compiler build). If you know which test it is, making it smaller under coverage would save that in every full test.
