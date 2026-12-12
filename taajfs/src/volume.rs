@@ -3856,9 +3856,7 @@ impl<D: BlockDevice> Volume<D> {
     /// is handed out meanwhile (`ceiling`). `Error::Full` if it does not
     /// fit below, nothing changed. On a volume without copies.
     fn move_below(&mut self, limit: u32) -> Result<()> {
-        if self.copies {
-            return Err(Error::Corrupt(String::from("blocks are moved only on a volume without copies")));
-        }
+        debug_assert!(!self.copies, "blocks are moved only on a volume without copies: `resize` drops them first");
         let before = self.ceiling;
         self.ceiling = limit;
         let result = self.spending(Spending::Commit, |v| {
@@ -12545,14 +12543,35 @@ mod tests {
         v.low_mark = 3000;
         v.make_directory("d").unwrap();
         v.put("d/small", &bytes(2 * BLOCK_SIZE, 1)).unwrap();
-        v.put("big", &bytes(1100 * BLOCK_SIZE / 4, 2)).unwrap();
+        // More blocks than its inode names: index blocks of numbers.
+        v.put("big", &bytes(1100 * BLOCK_SIZE, 2)).unwrap();
         v.low_mark = 0;
+        assert!(inode_of(&mut v, "big").is_big());
         assert!(highest_used(&v) >= 3000);
         v.resize(2000).unwrap();
         assert!(highest_used(&v) < 2000);
         let mut v = clean(Volume::mount(device_of(v, 2000)).unwrap());
         assert_eq!(read(&mut v, "d/small"), bytes(2 * BLOCK_SIZE, 1));
-        assert_eq!(read(&mut v, "big"), bytes(1100 * BLOCK_SIZE / 4, 2));
+        assert_eq!(read(&mut v, "big"), bytes(1100 * BLOCK_SIZE, 2));
+        // Version 7's hashed directory: its index's bucket pointers are
+        // numbers alone.
+        let mut v = fresh_big();
+        v.allow_free_map().unwrap();
+        v.low_mark = 3000;
+        v.make_directory("h").unwrap();
+        for i in 0..600 {
+            v.create(&format!("h/n{i}")).unwrap();
+        }
+        v.put("h/n7", b"one with bytes").unwrap();
+        v.low_mark = 0;
+        let h = v.find_in(v.root(), "h").unwrap().unwrap();
+        assert_eq!(get_u32(&v.read(h.inode).unwrap(), 0), HASH_MAGIC, "hashed, version 7's way");
+        v.resize(2500).unwrap();
+        assert!(highest_used(&v) < 2500);
+        let mut v = clean(Volume::mount(device_of(v, 2500)).unwrap());
+        assert_eq!(v.list_in("h").unwrap().len(), 600);
+        assert_eq!(read(&mut v, "h/n7"), b"one with bytes");
+        assert_eq!(read(&mut v, "h/n599"), b"");
     }
 
     fn magic_of_sparse(v: &mut Volume<Sparse>, number: u32) -> u32 {
