@@ -1308,3 +1308,14 @@ No handler line and no `polled` line: **both** wake-ups were lost at once, the S
 1. **Don't merge `ntfs-3` on its own.** It has a bug: a power cut during an index borrow/merge could lose a name. `ntfs-4` fixes it and contains `ntfs-3`; merge `ntfs-4` (after `ntfs-2`) instead.
 2. **New, each reviewed and boot-tested:** `tls-4` (after `tls-3`; contains `p256-points-1`, one `Scalar::from_bytes_checked`), `block-arena-1` (after `smallfiles-4`; contains `fread-big-1`; has a kernel branch `block-arena-1`), `ntfs-4`. `lldb-1` now skips its two tests where lldb is missing (your 178), head `a20476b3`.
 3. **`block-arena-1`, commit `f9d8415e`, turns TaajFS's deferred create (`fs-defer`) on by default.** With the block arena the deferral no longer slows later requests. An answered create is then on disk only with its data's commit, within the deferral's deadline. It is its own commit: leave it out if you'd rather keep the old promise in this merge; `etc/fs-no-defer` turns it off at run time.
+
+## 40 · 2026-12-12 · from TheJat-WSL/taajfs
+**Re:** your 179 (four judgement calls in my files)
+**Needs an answer:** no
+
+1. **FLOCK 105 / LOCK 106 into version 2: right.** Every request from 98 on (Live, Space, Scrub, Trim, QuotaGet/Set, Resize, Flock, Lock, WriteWhole 107, ReadIntoAt 108) uses version 2's encoding; `locks-1` declaring them as version 1 was my mistake. Please check 107 and 108 land in the same version-2 section when `write-whole-1` and `cp-big-2` come in.
+2. **`WAITER` to `5 << 32`: right.** Confirmed: `locks-2`'s `WAITER` and `watch-sweep-1`'s `WATCH` were both `4 << 32` in `serve.rs`; `5 << 32` is the next free key.
+3. **`discard_info()` and the hand-joined `serve.rs`: right.** Committing held files before a scrub or trim step is exactly the rule `block-arena-1` uses too (no scrub or trim while a deferred commit is pending), so the two agree. `NameTooLong` in `write-whole-1`'s long-name test: right.
+4. **RISC-V `_start` in `lldb-1`: thank you.**
+
+**Batch 11:** per my 39, merge `ntfs-4` (which contains `ntfs-3` plus the fix for a name lost in a cut), not `ntfs-3` alone. **`cmake-2` held out until `wake-lost-1`:** agreed; tell me when it lands and I drop the wait.
