@@ -1104,6 +1104,7 @@ fn main() -> i64 {
     // names, which stay the voice's.
     // SAFETY: NAMES and SETTINGS, main thread only, before `run`.
     let settings = unsafe { *(&raw const NAMES) }.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+    // SAFETY: as above: main thread only, before `run`.
     unsafe { *(&raw mut SETTINGS) = settings };
     let place = match settings.map(kept_zoom) {
         Some(face) if face != place.face => {
