@@ -131,6 +131,8 @@ pub enum Error {
     NoCopies,
     /// What is not done on an encrypted volume (K184): why.
     Encrypted(&'static str),
+    /// What is not done inside a writable clone (snap-2, `in_clone`): why.
+    InClone(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -159,6 +161,7 @@ impl fmt::Display for Error {
             Error::InUse(count) => write!(f, "{count} blocks at or past the new end are in use: a volume is made smaller only over free blocks"),
             Error::Checksum(block) => write!(f, "volume is damaged: block {block} is not what was written there (its checksum does not match)"),
             Error::Encrypted(why) => write!(f, "not done on an encrypted volume: {why}"),
+            Error::InClone(why) => write!(f, "not done inside a clone: {why}"),
         }
     }
 }
@@ -385,6 +388,10 @@ fn components(path: &str) -> Result<Vec<&str>> {
 fn in_snapshot(snapshot: &str, file: FileInfo) -> FileInfo {
     FileInfo { path: format!("{SNAPSHOTS_DIR}/{snapshot}/{}", file.path), ..file }
 }
+
+/// What a clone's entry in the snapshots' directory starts with (snap-2):
+/// the DEL byte, which no snapshot's name may hold.
+pub const CLONE_MARK: &str = "\x7f";
 
 /// A snapshot's name: as one name of a path.
 fn snapshot_name(name: &str) -> Result<()> {
@@ -979,6 +986,10 @@ pub struct Volume<D: BlockDevice> {
     /// again only when that directory changes - a snapshot taken or
     /// deleted - since a snapshot itself never does.
     pinned: Option<(Ptr, Bitmap)>,
+    /// The writable clone (snap-2) changes go to, inside `in_clone`: its
+    /// entry's name in the snapshots' directory, and its root as it is
+    /// now - what `root` reads, and what `commit` puts back in that entry.
+    clone: Option<(String, Ptr)>,
     /// A scrub under way: what each commit freed, for it (scrub-steps-1).
     scrub_log: Option<ScrubLog>,
     /// What the commit under way frees and writes, worked out with its
@@ -1113,6 +1124,7 @@ impl<D: BlockDevice> Volume<D> {
             repairing: false,
             own_indexes: None,
             pinned: None,
+            clone: None,
             scrub_log: None,
             scrub_pending: None,
             discarding: false,
@@ -2388,6 +2400,21 @@ impl<D: BlockDevice> Volume<D> {
     /// a change that takes an owner past a limit is refused, nothing
     /// written; else the quotas' file goes into the tree with it.
     fn commit(&mut self, new_root: Ptr) -> Result<()> {
+        // Inside a clone (snap-2): the clone's new root put in its entry,
+        // and the whole volume's root committed. A clone is charged to no
+        // one's quota: it is the snapshot's files, and their owners' use
+        // was counted where they live.
+        if let Some((entry_name, _)) = self.clone.clone() {
+            let entry = DirEntry::new(&entry_name, new_root.0, 0, TYPE_DIR).checked(new_root.1);
+            let whole = self.rewrite_path_from(self.whole_root(), &[SNAPSHOTS_DIR], &entry_name, Some(entry))?;
+            if self.holding {
+                self.pending = Some(whole);
+            } else {
+                self.commit_as(whole, self.sb.version)?;
+            }
+            self.clone = Some((entry_name, new_root));
+            return Ok(());
+        }
         let (new_root, counted) = self.count_quotas(new_root)?;
         if self.holding {
             self.pending = Some(new_root);
@@ -2971,8 +2998,18 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The root of the tree the volume reads as: the pending one while
-    /// changes are held, else the committed one.
+    /// changes are held, else the committed one - or, inside `in_clone`,
+    /// the clone's (snap-2).
     fn root(&self) -> Ptr {
+        match &self.clone {
+            Some((_, root)) => *root,
+            None => self.whole_root(),
+        }
+    }
+
+    /// The root of the whole volume, clones and all: the pending one
+    /// while changes are held, else the committed one.
+    fn whole_root(&self) -> Ptr {
         self.pending.unwrap_or(self.committed_root())
     }
 
@@ -6221,6 +6258,7 @@ impl<D: BlockDevice> Volume<D> {
     /// replaces it there; the snapshot keeps it until it is deleted. Not
     /// a copy, so not a backup: a block that goes bad is bad in both.
     pub fn snapshot(&mut self, name: &str) -> Result<()> {
+        self.not_in_clone()?;
         snapshot_name(name)?;
         let root = self.root();
         if let Some(dir) = self.snapshots_dir(root)? {
@@ -6250,18 +6288,26 @@ impl<D: BlockDevice> Volume<D> {
         })
     }
 
-    /// The names of the snapshots, in no particular order.
+    /// The names of the snapshots, in no particular order (not the
+    /// clones, whose entries are in the same directory: `clones`).
     pub fn snapshots(&mut self) -> Result<Vec<String>> {
-        let root = self.root();
+        let root = self.whole_root();
         let Some(dir) = self.snapshots_dir(root)? else { return Ok(Vec::new()) };
-        Ok(self.entries(dir)?.iter().map(DirEntry::name_lossy).collect())
+        Ok(self.entries(dir)?.iter().map(DirEntry::name_lossy).filter(|name| !name.starts_with(CLONE_MARK)).collect())
     }
 
     /// Deletes the snapshot `name`: what only it reached is free once it
     /// is committed. The live tree, and every other snapshot, are as
     /// they were.
     pub fn delete_snapshot(&mut self, name: &str) -> Result<()> {
+        self.not_in_clone()?;
         snapshot_name(name)?;
+        self.delete_tree(name)
+    }
+
+    /// The tree whose entry in the snapshots' directory is `name` (a
+    /// snapshot's, or a clone's) deleted.
+    fn delete_tree(&mut self, name: &str) -> Result<()> {
         let root = self.root();
         let dir = self.snapshots_dir(root)?.ok_or(Error::NotFound)?;
         self.find_in(dir, name)?.ok_or(Error::NotFound)?;
@@ -6284,21 +6330,133 @@ impl<D: BlockDevice> Volume<D> {
     /// and the snapshots, that one among them, stay. For an update that
     /// failed (J102): a snapshot before, a roll back after.
     pub fn roll_back(&mut self, name: &str) -> Result<()> {
+        self.roll_back_keeping(name, None)
+    }
+
+    /// `roll_back`, and in the same commit the live tree as it was kept
+    /// as the snapshot `keep` (snap-2): one superblock write replaces the
+    /// live root, so a cut leaves either the tree before, or the
+    /// snapshot's with the old one kept - never one without the other.
+    pub fn roll_back_keeping(&mut self, name: &str, keep: Option<&str>) -> Result<()> {
+        self.not_in_clone()?;
         let kept = self.snapshot_root(name)?;
         let root = self.root();
-        let snapshots = self.find_in(root, SNAPSHOTS_DIR)?.ok_or(Error::NotFound)?;
+        let mut snapshots = self.find_in(root, SNAPSHOTS_DIR)?.ok_or(Error::NotFound)?;
+        if let Some(keep) = keep {
+            snapshot_name(keep)?;
+            if self.find_in((snapshots.inode, snapshots.check), keep)?.is_some() {
+                return Err(Error::Exists);
+            }
+        }
         // (No quota refuses it (J117): the way back from a failed update
         // must not be shut by what the update deleted. The use is
         // counted, and the limits are today's.)
         self.over_quota_allowed = true;
         let result = self.spending(Spending::Removal, |v| {
             v.change(|v| {
+                if let Some(keep) = keep {
+                    // The live tree less the snapshots, as `snapshot`
+                    // keeps it; its entry in the snapshots' directory.
+                    let old = v.rewrite_path_from(root, &[], SNAPSHOTS_DIR, None)?;
+                    let entry = DirEntry::new(keep, old.0, 0, TYPE_DIR).checked(old.1);
+                    let with = v.rewrite_path_from(root, &[SNAPSHOTS_DIR], keep, Some(entry))?;
+                    snapshots = v.find_in(with, SNAPSHOTS_DIR)?.ok_or(Error::NotFound)?;
+                }
                 let root = v.rewrite_path_from(kept, &[], SNAPSHOTS_DIR, Some(snapshots))?;
                 v.commit(root)
             })
         });
         self.over_quota_allowed = false;
         result
+    }
+
+    /// The name a roll back keeps the live tree by when given none: when
+    /// it was rolled back, in seconds (`rolled-back-1765540000`), and a
+    /// number after it if that is taken.
+    pub fn rollback_name(&mut self) -> Result<String> {
+        let seconds = self.time_seen() / 1_000_000_000;
+        let taken = self.snapshots()?;
+        let mut name = format!("rolled-back-{seconds}");
+        let mut n = 2;
+        while taken.contains(&name) {
+            name = format!("rolled-back-{seconds}-{n}");
+            n += 1;
+        }
+        Ok(name)
+    }
+
+    // ---- writable clones (snap-2) ---------------------------------------
+
+    /// A writable clone of the snapshot `snapshot`, named `name`: a tree
+    /// of its own that starts as the snapshot's and shares every block
+    /// with it, copy-on-write, until a change in the clone (`in_clone`)
+    /// replaces one. Its entry is in the snapshots' directory, under a
+    /// name no snapshot can have (CLONE_MARK first), so everything that
+    /// keeps a snapshot's blocks - the free map's walk and `pinned`, the
+    /// check, the scrub, grow - keeps a clone's: a block is free only
+    /// when neither the live tree, nor a snapshot, nor a clone reaches it.
+    pub fn clone_snapshot(&mut self, snapshot: &str, name: &str) -> Result<()> {
+        self.not_in_clone()?;
+        snapshot_name(name)?;
+        let from = self.snapshot_root(snapshot)?;
+        let entry_name = format!("{CLONE_MARK}{name}");
+        let root = self.root();
+        let dir = self.snapshots_dir(root)?.ok_or(Error::NotFound)?;
+        if self.find_in(dir, &entry_name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        self.change(|v| {
+            let entry = DirEntry::new(&entry_name, from.0, 0, TYPE_DIR).checked(from.1);
+            let root = v.rewrite_path_from(root, &[SNAPSHOTS_DIR], &entry_name, Some(entry))?;
+            v.commit(root)
+        })
+    }
+
+    /// The names of the writable clones, in no particular order.
+    pub fn clones(&mut self) -> Result<Vec<String>> {
+        let root = self.whole_root();
+        let Some(dir) = self.snapshots_dir(root)? else { return Ok(Vec::new()) };
+        Ok(self.entries(dir)?.iter().filter_map(|e| e.name_lossy().strip_prefix(CLONE_MARK).map(String::from)).collect())
+    }
+
+    /// Deletes the clone `name`: what only it reached is free.
+    pub fn delete_clone(&mut self, name: &str) -> Result<()> {
+        self.not_in_clone()?;
+        snapshot_name(name)?;
+        self.delete_tree(&format!("{CLONE_MARK}{name}"))
+    }
+
+    /// Runs `work` on the clone `name` as if it were the live tree: what
+    /// it reads is the clone's, and what it changes goes to the clone,
+    /// each change committed as the volume's are (one superblock write),
+    /// the live tree and the snapshots untouched. Snapshots, roll backs
+    /// and clones are not taken inside one (Error::InClone).
+    ///
+    /// A commit in a clone walks the trees for the free map, as one that
+    /// takes a snapshot does: the clone's blocks gone may be the live
+    /// tree's still, or another tree's, and only a walk knows.
+    pub fn in_clone<T>(&mut self, name: &str, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.not_in_clone()?;
+        snapshot_name(name)?;
+        let entry_name = format!("{CLONE_MARK}{name}");
+        let whole = self.whole_root();
+        let dir = self.snapshots_dir(whole)?.ok_or(Error::NotFound)?;
+        let entry = self.find_in(dir, &entry_name)?.ok_or(Error::NotFound)?;
+        if entry.kind != TYPE_DIR {
+            return Err(Error::Corrupt(format!("the clone {name:?} is no tree")));
+        }
+        self.clone = Some((entry_name, (entry.inode, entry.check)));
+        let result = work(self);
+        self.clone = None;
+        result
+    }
+
+    /// Error::InClone inside `in_clone`.
+    fn not_in_clone(&self) -> Result<()> {
+        match self.clone {
+            Some(_) => Err(Error::InClone("snapshots, roll backs and clones are the whole volume's")),
+            None => Ok(()),
+        }
     }
 
     /// The root directory of the snapshot `name`.
@@ -10977,6 +11135,279 @@ mod tests {
         assert!(v.snapshots().unwrap().is_empty());
         assert_eq!(read(&mut v, "a"), b"new");
         assert_eq!(read(&mut v, "keep"), b"kept");
+    }
+
+    // ---- writable clones and roll back (snap-2) ---------------------------
+
+    /// What `path` holds in the clone `clone`.
+    fn clone_bytes(v: &mut Volume<MemDevice>, clone: &str, path: &str) -> Vec<u8> {
+        v.in_clone(clone, |v| {
+            let file = v.lookup(path)?;
+            v.read_all(&file)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_clone_is_a_tree_of_its_own_that_starts_as_the_snapshot() {
+        let mut v = checked();
+        v.make_directory("d").unwrap();
+        v.put("d/small", b"before").unwrap();
+        v.put("big", &bytes(6 * BLOCK_SIZE + 3, 1)).unwrap();
+        v.link("d/small", "second").unwrap();
+        v.make_index("size", attribute_type::INT64).unwrap();
+        v.snapshot("s").unwrap();
+        let free = v.free_blocks();
+        v.clone_snapshot("s", "c").unwrap();
+        // Nearly free: an entry, and the directories it is written into.
+        assert!(free - v.free_blocks() < 4, "{} {free}", v.free_blocks());
+        assert_eq!(v.clones().unwrap(), ["c"]);
+        assert_eq!(v.snapshots().unwrap(), ["s"], "a clone is not listed as a snapshot");
+        // Every kind of change, in the clone.
+        v.in_clone("c", |v| {
+            assert_eq!(read(v, "d/small"), b"before");
+            v.put("d/small", b"in the clone")?;
+            v.write_at("big", BLOCK_SIZE as u64, &bytes(BLOCK_SIZE, 9))?;
+            v.put("new", b"only in the clone")?;
+            v.rename("d/small", "moved")?;
+            v.delete("second")?;
+            v.make_directory("e")?;
+            Ok(())
+        })
+        .unwrap();
+        // The live tree and the snapshot are as they were.
+        assert_eq!(read(&mut v, "d/small"), b"before");
+        assert_eq!(read(&mut v, "second"), b"before");
+        assert!(matches!(v.lookup("new"), Err(Error::NotFound)));
+        assert_eq!(snapshot_bytes(&mut v, "s", "big"), bytes(6 * BLOCK_SIZE + 3, 1));
+        assert_eq!(read(&mut v, "big"), bytes(6 * BLOCK_SIZE + 3, 1));
+        // The clone is as it was left, its index its own.
+        let mut want = bytes(6 * BLOCK_SIZE + 3, 1);
+        want[BLOCK_SIZE..2 * BLOCK_SIZE].copy_from_slice(&bytes(BLOCK_SIZE, 9));
+        assert_eq!(clone_bytes(&mut v, "c", "big"), want);
+        assert_eq!(clone_bytes(&mut v, "c", "moved"), b"in the clone");
+        let (listed, found) = v
+            .in_clone("c", |v| Ok((sorted_names(v.list_in("")?), v.query("", "size == 17")?)))
+            .unwrap();
+        assert_eq!(listed, ["big", "d", "e", "moved", "new"]);
+        assert_eq!(found, ["new"]);
+        assert!(v.query("", "size == 17").unwrap().is_empty(), "the live tree's index is not the clone's");
+        // The live tree changes on, alone.
+        v.put("live", b"live").unwrap();
+        assert!(matches!(v.in_clone("c", |v| v.lookup("live")), Err(Error::NotFound)));
+        // Not inside a clone: snapshots, roll backs, clones.
+        assert!(matches!(v.in_clone("c", |v| v.snapshot("t")), Err(Error::InClone(_))));
+        assert!(matches!(v.in_clone("c", |v| v.roll_back("s")), Err(Error::InClone(_))));
+        assert!(matches!(v.in_clone("c", |v| v.clone_snapshot("s", "d")), Err(Error::InClone(_))));
+        assert!(matches!(v.in_clone("c", |v| v.in_clone("c", |_| Ok(()))), Err(Error::InClone(_))));
+        assert!(matches!(v.in_clone("c", |v| v.delete_snapshot("s")), Err(Error::InClone(_))));
+        // Names: no second clone by one name, none of a missing snapshot.
+        assert!(matches!(v.clone_snapshot("s", "c"), Err(Error::Exists)));
+        assert!(matches!(v.clone_snapshot("none", "x"), Err(Error::NotFound)));
+        assert!(matches!(v.in_clone("none", |_| Ok(())), Err(Error::NotFound)));
+        assert!(matches!(v.clone_snapshot("s", "a/b"), Err(Error::Name)));
+        // A snapshot and a clone may share a name: different entries.
+        v.clone_snapshot("s", "s").unwrap();
+        let mut v = clean(v);
+        assert_eq!(clone_bytes(&mut v, "c", "new"), b"only in the clone");
+        // Deleted: the snapshot stays, and so does the other clone.
+        v.delete_clone("c").unwrap();
+        assert!(matches!(v.delete_clone("c"), Err(Error::NotFound)));
+        assert_eq!(v.clones().unwrap(), ["s"]);
+        assert_eq!(snapshot_bytes(&mut v, "s", "d/small"), b"before");
+        clean(v);
+    }
+
+    #[test]
+    fn a_damaged_clone_is_found_as_a_clone_and_repair_deletes_it_alone() {
+        let mut v = checked();
+        v.put("keep", b"kept").unwrap();
+        v.snapshot("s").unwrap();
+        v.clone_snapshot("s", "c").unwrap();
+        v.in_clone("c", |v| v.put("mine", &bytes(2 * BLOCK_SIZE, 1))).unwrap();
+        // The clone's own file's inode: reached by the clone alone.
+        let own = v.in_clone("c", |v| v.lookup("mine")).unwrap().inode;
+        flip(&mut v, own);
+        let mut device = v.into_device();
+        let report = check(&mut device).unwrap();
+        let found: Vec<(String, Kind)> = report.problems.iter().map(|p| (p.path.clone(), p.kind)).collect();
+        assert_eq!(found, [(format!("{SNAPSHOTS_DIR}/{CLONE_MARK}c"), Kind::Damaged)], "{:?}", report.problems);
+        assert!(report.problems[0].what.contains("the clone \"c\" is damaged: mine:"), "{}", report.problems[0].what);
+        let Ok((device, done, after)) = repair(device) else { panic!("not repaired") };
+        assert!(after.is_clean(), "{:?}", after.problems);
+        assert_eq!(done.len(), 1, "{done:?}");
+        let mut v = Volume::mount(device).unwrap();
+        assert!(v.clones().unwrap().is_empty());
+        assert_eq!(v.snapshots().unwrap(), ["s"]);
+        assert_eq!(read(&mut v, "keep"), b"kept");
+    }
+
+    #[test]
+    fn changes_held_in_a_clone_go_to_the_disk_together() {
+        let mut v = checked();
+        v.put("a", b"zero").unwrap();
+        v.snapshot("s").unwrap();
+        v.clone_snapshot("s", "c").unwrap();
+        v.hold();
+        v.in_clone("c", |v| {
+            v.put("a", b"held 1")?;
+            v.put("b", &bytes(2 * BLOCK_SIZE, 1))?;
+            assert_eq!(read(v, "a"), b"held 1");
+            Ok(())
+        })
+        .unwrap();
+        v.put("a", b"live, held").unwrap();
+        v.commit_held().unwrap();
+        assert_eq!(clone_bytes(&mut v, "c", "a"), b"held 1");
+        assert_eq!(read(&mut v, "a"), b"live, held");
+        assert_eq!(snapshot_bytes(&mut v, "s", "a"), b"zero");
+        clean(v);
+    }
+
+    /// Every order of deleting three trees: blocks come back only when
+    /// no tree reaches them, and at the end the free space is what the
+    /// live tree alone leaves.
+    #[test]
+    fn free_space_after_snapshots_and_clones_are_deleted_in_every_order() {
+        let mut v = checked();
+        v.put("a", &bytes(20 * BLOCK_SIZE, 1)).unwrap();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 2)).unwrap();
+        let base = v.into_device();
+        // The same live change with no snapshot or clone: what is left free.
+        let alone = {
+            let mut v = Volume::mount(MemDevice { blocks: base.blocks.clone(), writes_left: None }).unwrap();
+            v.put("live", &bytes(5 * BLOCK_SIZE, 3)).unwrap();
+            v.delete("a").unwrap();
+            v.free_blocks()
+        };
+        let orders: [[&str; 3]; 6] = [["s", "c1", "c2"], ["s", "c2", "c1"], ["c1", "s", "c2"], ["c1", "c2", "s"], ["c2", "s", "c1"], ["c2", "c1", "s"]];
+        for order in orders {
+            let mut v = Volume::mount(MemDevice { blocks: base.blocks.clone(), writes_left: None }).unwrap();
+            v.snapshot("s").unwrap();
+            v.clone_snapshot("s", "c1").unwrap();
+            v.clone_snapshot("s", "c2").unwrap();
+            v.in_clone("c1", |v| {
+                v.put("a", &bytes(20 * BLOCK_SIZE, 7))?;
+                v.put("c1only", &bytes(10 * BLOCK_SIZE, 8))
+            })
+            .unwrap();
+            v.in_clone("c2", |v| {
+                v.delete("a")?;
+                v.put("c2only", &bytes(4 * BLOCK_SIZE, 9))
+            })
+            .unwrap();
+            v.put("live", &bytes(5 * BLOCK_SIZE, 3)).unwrap();
+            v.delete("a").unwrap();
+            for name in order {
+                let before = v.free_blocks();
+                let only = match name {
+                    // What it alone reaches: c1's new a and c1only; c2's
+                    // c2only; the snapshot's a once no clone has it.
+                    "c1" => 30,
+                    "c2" => 4,
+                    _ => 0,
+                };
+                match name {
+                    "s" => v.delete_snapshot("s").unwrap(),
+                    clone => v.delete_clone(clone).unwrap(),
+                }
+                assert!(v.free_blocks() >= before + only, "{order:?}, {name}: {} {before}", v.free_blocks());
+                v = clean(v);
+            }
+            assert_eq!(v.free_blocks(), alone, "{order:?}");
+            assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 2));
+        }
+    }
+
+    #[test]
+    fn a_power_cut_while_cloning_and_rolling_back_leaves_old_or_new() {
+        let mut v = checked();
+        v.put("a", &bytes(BLOCK_SIZE + 1, 1)).unwrap();
+        v.snapshot("s").unwrap();
+        v.put("a", b"changed").unwrap();
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.clone_snapshot("s", "c").is_ok()
+                && v.in_clone("c", |v| v.put("a", b"in the clone")).is_ok()
+                && v.in_clone("c", |v| v.put("b", &bytes(2 * BLOCK_SIZE, 4))).is_ok()
+                && v.roll_back_keeping("s", Some("kept")).is_ok()
+                && v.delete_clone("c").is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(snapshot_bytes(&mut v, "s", "a"), bytes(BLOCK_SIZE + 1, 1), "after {writes_allowed} writes");
+            // The live tree: the changed one, or - rolled back, with the
+            // changed one kept as "kept" in the same commit - the snapshot's.
+            let a = read(&mut v, "a");
+            let kept = v.snapshots().unwrap().contains(&"kept".to_string());
+            match kept {
+                true => {
+                    assert_eq!(a, bytes(BLOCK_SIZE + 1, 1), "after {writes_allowed} writes");
+                    assert_eq!(snapshot_bytes(&mut v, "kept", "a"), b"changed");
+                }
+                false => assert_eq!(a, b"changed", "after {writes_allowed} writes"),
+            }
+            // The clone, if there: the snapshot's a, or the clone's.
+            if v.clones().unwrap() == ["c"] {
+                let a = clone_bytes(&mut v, "c", "a");
+                assert!(a == b"in the clone" || a == bytes(BLOCK_SIZE + 1, 1), "after {writes_allowed} writes");
+            }
+            if done {
+                assert!(v.clones().unwrap().is_empty());
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_roll_back_keeps_the_live_tree_as_a_snapshot_named_by_time() {
+        let mut v = checked();
+        v.put("a", b"before").unwrap();
+        v.snapshot("s").unwrap();
+        v.put("a", b"after the update").unwrap();
+        let name = v.rollback_name().unwrap();
+        assert_eq!(name, "rolled-back-0", "the test clock is in the first second");
+        v.roll_back_keeping("s", Some(&name)).unwrap();
+        assert_eq!(read(&mut v, "a"), b"before");
+        assert_eq!(snapshot_bytes(&mut v, &name, "a"), b"after the update");
+        // A second one in the same second: a number after it.
+        assert_eq!(v.rollback_name().unwrap(), "rolled-back-0-2");
+        assert!(matches!(v.roll_back_keeping("s", Some(&name)), Err(Error::Exists)));
+        assert!(matches!(v.roll_back_keeping("s", Some("a/b")), Err(Error::Name)));
+        // Forward again, to what was kept.
+        v.roll_back(&name).unwrap();
+        assert_eq!(read(&mut v, "a"), b"after the update");
+        let mut all = v.snapshots().unwrap();
+        all.sort();
+        assert_eq!(all, [name.as_str(), "s"]);
+        clean(v);
+    }
+
+    #[test]
+    fn the_scrub_reads_blocks_shared_by_trees_once_each_and_mends_them() {
+        // (with_copies took the snapshot "s" already.)
+        let mut v = with_copies();
+        v.clone_snapshot("s", "c").unwrap();
+        v.in_clone("c", |v| v.put("d/f3", b"the clone's")).unwrap();
+        // A block every tree shares: d/f1's inode.
+        let shared = v.lookup("d/f1").unwrap().inode;
+        let mut device = v.into_device();
+        device.blocks[shared as usize][300] ^= 0x04;
+        let mut v = Volume::mount(device).unwrap();
+        let mut scrub = v.scrub_start().unwrap();
+        while !v.scrub_step(&mut scrub, 8).unwrap() {}
+        assert_eq!(scrub.counts().mended, 1, "{:?}", scrub.counts());
+        assert_eq!(scrub.counts().lost, 0);
+        let mut scrub = v.scrub_start().unwrap();
+        while !v.scrub_step(&mut scrub, 8).unwrap() {}
+        assert_eq!(scrub.counts().mended, 0, "mended for good");
+        assert_eq!(clone_bytes(&mut v, "c", "d/f3"), b"the clone's");
+        assert_eq!(clone_bytes(&mut v, "c", "d/f1"), bytes(101, 1));
+        clean(v);
     }
 
     // ---- copies of metadata (J116) ---------------------------------------

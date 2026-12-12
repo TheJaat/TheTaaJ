@@ -355,7 +355,12 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
                 self.problems.push(Problem {
                     path: format!("{SNAPSHOTS_DIR}/{name}"),
                     block: first.block,
-                    what: format!("the snapshot {name:?} is damaged: {}: {}{more}", display(&first.path), first.what),
+                    // (A writable clone, snap-2, has its entry here too,
+                    // under its name with the DEL byte first.)
+                    what: match name.strip_prefix('\x7f') {
+                        Some(clone) => format!("the clone {clone:?} is damaged: {}: {}{more}", display(&first.path), first.what),
+                        None => format!("the snapshot {name:?} is damaged: {}: {}{more}", display(&first.path), first.what),
+                    },
                     kind: Kind::Damaged,
                 });
             }
