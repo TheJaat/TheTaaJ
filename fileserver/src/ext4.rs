@@ -34,10 +34,10 @@ use crate::{valid_directory, valid_path, Store};
 pub struct Ext4Store<D: Device> {
     volume: Ext4<D>,
     /// REMOVED (ext4-4): files removed while open, by the name the file
-    /// service gave each there - on the volume's orphan list, with no
-    /// name of their own. None: REMOVED is not there. It is never on
-    /// the volume, so a cut leaves nothing for Linux to show: e2fsck and
-    /// every mount free what the orphan list holds.
+    /// service gave each there - orphans on the volume (in its orphan
+    /// file, else on its orphan list), with no name of their own. None:
+    /// REMOVED is not there. It is never on the volume, so a cut leaves
+    /// nothing for Linux to show: e2fsck and every mount free orphans.
     removed: Option<BTreeMap<String, u32>>,
     clock: Option<fn() -> u64>,
 }
@@ -354,7 +354,7 @@ impl<D: Device> Store for Ext4Store<D> {
             return Err(Status::BadName);
         }
         if path == REMOVED && self.writable() {
-            // Kept in memory: what goes into it is on the orphan list.
+            // Kept in memory: what goes into it is in the orphan file or on the orphan list.
             return match self.removed {
                 Some(_) => Err(Status::Exists),
                 None => {
@@ -437,7 +437,7 @@ impl<D: Device> Store for Ext4Store<D> {
             };
         }
         if let Some(aside) = Self::aside(name) {
-            // Let go by its last reader: freed, off the orphan list.
+            // Let go by its last reader: freed, no longer an orphan.
             let inode = self.inode(name)?;
             self.volume.release_orphan(inode).map_err(status)?;
             if let Some(r) = self.removed.as_mut() {
@@ -464,7 +464,7 @@ impl<D: Device> Store for Ext4Store<D> {
         let number = self.inode(from)?;
         match (Self::aside(from), Self::aside(to)) {
             (None, None) => {}
-            // Removed while open: on the orphan list, not in a directory.
+            // Removed while open: an orphan (orphan file or list), not in a directory.
             (None, Some(aside)) => {
                 if self.removed.as_ref().is_none_or(|r| r.contains_key(aside)) {
                     return Err(Status::NotFound);

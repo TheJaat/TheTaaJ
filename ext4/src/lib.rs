@@ -53,6 +53,7 @@ mod extent;
 mod change;
 mod names;
 mod attrs;
+mod orphan;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
