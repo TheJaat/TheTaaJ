@@ -919,6 +919,23 @@ fn an_encrypted_volume_with_copies_or_one_seal_copy_shrinks_too() {
     assert_eq!(v.superblock().total_blocks, 1500);
     assert_ne!(v.superblock().features() & FEATURE_COPIES, 0);
     assert_eq!(tree(&mut v).unwrap(), before);
+    let mut sealed = v.into_device();
+    let report = taajfs::check::check(&mut sealed).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let d_after = sealed.into_inner();
+    // Through a cache, as the file service mounts it: shrunk again, the
+    // writes held in the cache before the superblock that switches.
+    let sealed = Sealed::open(d_after, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+    let mut v = Volume::mount(taajfs::Cache::new(sealed, 64)).unwrap();
+    v.put("through-the-cache.txt", b"held, then sealed").unwrap();
+    v.resize(1300).unwrap();
+    v.put("after.txt", b"after the second shrink").unwrap();
+    let d = v.into_device().into_device().into_inner();
+    let mut v = mounted(&crypto, d).unwrap();
+    assert_eq!(v.superblock().total_blocks, 1300);
+    let got = tree(&mut v).unwrap();
+    assert_eq!(got.get("through-the-cache.txt").map(Vec::as_slice), Some(&b"held, then sealed"[..]));
+    assert_eq!(got.get("docs/high.bin"), before.get("docs/high.bin"));
     let report = taajfs::check::check(&mut v.into_device()).unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     // A seal tree of one copy (crypto version 1) stays one.

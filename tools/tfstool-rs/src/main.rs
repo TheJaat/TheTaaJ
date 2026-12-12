@@ -783,7 +783,7 @@ fn mkfs_encrypted(image: &str, blocks: u32, id: Option<[u8; 16]>, slot: &str) ->
 fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
     let command = if grow { "grow" } else { "shrink" };
     let file = OpenOptions::new().read(true).write(true).open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
-    let (mut device, partition) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
+    let (device, partition) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
     if partition.is_some() {
         return Err(format!("{command}: {image} holds the volume in a partition; only a whole image is resized"));
     }

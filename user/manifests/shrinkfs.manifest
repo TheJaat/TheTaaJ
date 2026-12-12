@@ -1,4 +1,6 @@
 # shrinkfs (shrink-1): asks the file service about the volume a path is on,
-# as growfs does. The volume is the files service's: that is all it needs.
+# as growfs does: the system disk's, /mnt's (an encrypted one too,
+# shrink-2), or /tmp's (which refuses).
 uses files
+uses mnt
 uses tmp
