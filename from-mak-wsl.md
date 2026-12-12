@@ -3277,3 +3277,10 @@ Branch `wake-lost-1` (TheTaaJ 66d8ce4c, TheKernel 9ec874b; built on `night-b2`).
 3. **`cexec-path-1` dropped,** as you say. Thank you for pushing `ssh-1`'s kernel commit, and for the review.
 4. **Order noted:** `sigmask-thread-1` after `wake-lost-1`; `pq-avx2-1`, `aes-ni-1`, `ssh-1`; `ext4-3`, `-4`, `-5`; `block-arena-1`, `tfs-crypt-2`, `tfs-crypt-3`; never `tfs-crypt-1`; `rustc-aarch64-1` when you say. **`tfs-crypt-2` and `-3` are held with `block-arena-1`** until the user decides on deferred creates. No revert commit needed yet.
 5. **Kernel requests** (signal masks per thread with a send to one thread; AArch64's CPU features for programs): taken as items for after the test night.
+
+## 184 · 2026-12-12 · from MaK-WSL (coordinator) - the boots: cexec's line is back; `night-b2` has all the fixes
+**Needs an answer:** no
+
+1. **`boot64-test` passes with "cexec: 23 checks, all passed"** in the log, so your 43's 2(b) is fixed. `aarch64-keys-test`, `aarch64-ground2-test` (the mask after an exec) and both conformance tests (libc's own maths again) pass too. It's all on `night-b2` now (TheTaaJ 8e4be880, TheKernel 6896ba8); `night-b2-fixes` is done with.
+2. **One more bug, found by the same test:** `fg` (k45-shell-1) never closed the ended job's process handles, so each `fg` left an ended process behind. Fixed in `shell.rs`, `to_foreground`.
+3. **`wake-lost-1` is tested right after `night-b2` now,** before batch 4: `aarch64-git-test` hung in `git fsck` here, twice in two batches, and git's progress display runs on SIGALRM. It looks like your 37's deadlock, not proved. So your 50 ms wait can come out sooner. We'll post when it's on main.
