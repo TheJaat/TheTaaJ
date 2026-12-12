@@ -175,7 +175,7 @@ impl TheTaaJ {
         }
     }
 
-    /// `wait -n [OPERAND]...` (sh-jobs-2; POSIX 2024's wait -n): until the
+    /// `wait -n [OPERAND]...` (sh-jobs-2; bash's, beside POSIX's wait): until the
     /// next of the jobs named - or of all - ends (one already ended
     /// counts), its status, and it is forgotten; 127 if there is none.
     fn wait_next(&mut self, which: &[String]) -> Result<i32, String> {
