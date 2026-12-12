@@ -40,8 +40,12 @@ extern crate alloc;
 
 use fat::{DeviceError, Sectors};
 use fileserver::protocol::{Kind, Status};
-use fileserver::{ExFatStore, Ext4Store, FatStore, NtfsStore, Store};
-use taaj::disk::{Disk, Window};
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use fileserver::mounts::{mount_name, Mounted, Mounts, Sticks, SLOTS};
+use fileserver::{DiskStore, ExFatStore, Ext4Store, FatStore, NtfsStore, Store};
+use taaj::disk::{Disk, DiskError, Region, Window};
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Handle};
 
@@ -169,14 +173,6 @@ impl Store for Nothing {
     }
 }
 
-/// What was mounted: FAT, read and written, or exFAT, read only.
-enum Volume {
-    Fat(FatStore<DiskSectors>),
-    ExFat(ExFatStore<DiskSectors>),
-    Ext4(Ext4Store<DiskSectors>),
-    Ntfs(NtfsStore<DiskSectors>),
-}
-
 /// The ntfs crate reads bytes too: as the ext4 crate's.
 impl ntfs::Device for DiskSectors {
     fn size(&self) -> u64 {
@@ -220,16 +216,22 @@ fn is_ext4(superblock: &[u8; SECTOR]) -> bool {
     superblock[0x38] == 0x53 && superblock[0x39] == 0xEF
 }
 
-/// The FAT or exFAT volume on disk `name`, if there is one.
-fn mount(name: &str, disk: Handle) -> Option<Volume> {
-    let disk = Disk::new(disk);
-    let (sectors, read_only) = match disk.info() {
+/// The volume on disk `name` (its channel `handle`), served at `at`:
+/// the store, and whether it is only to be read. `stick`: a USB stick
+/// (TaajFS looked for too, and a medium only to be read - `look_only`,
+/// or its write-protect switch - mounted read only, FAT too); else one of
+/// the other disks the installer may write, as since J67. None if there
+/// is no volume this knows, said why.
+fn open(name: &str, handle: Handle, at: &str, stick: bool, look_only: bool) -> Option<(Box<dyn Store>, bool)> {
+    let disk = Disk::new(handle);
+    let (sectors, protected) = match disk.info() {
         Ok(info) => info,
         // No such disk: its channel is closed (init's way of saying so).
         Err(_) => return None,
     };
+    let read_only = protected || look_only;
     // A disk that is one volume throughout (as many sticks are made) has
-    // its boot sector at sector 0; else a FAT or exFAT partition, if any.
+    // its boot sector at sector 0; else a partition, if any.
     let mut sector0 = [0u8; SECTOR];
     if disk.read(0, &mut sector0).is_err() {
         println!("[mnt] cannot read {name}: not mounted");
@@ -237,14 +239,12 @@ fn mount(name: &str, disk: Handle) -> Option<Volume> {
     }
     let mut sector2 = [0u8; SECTOR];
     let whole_ext4 = sectors > 2 && disk.read(2, &mut sector2).is_ok() && is_ext4(&sector2);
-    let (start, count) = if fat::boot::layout(&sector0, sectors).is_ok() || fat::exfat::is_exfat(&sector0) || is_ntfs(&sector0) || whole_ext4 {
-        (0, sectors)
+    let known = fat::boot::layout(&sector0, sectors).is_ok() || fat::exfat::is_exfat(&sector0) || is_ntfs(&sector0) || whole_ext4;
+    let found = if known {
+        Some((0, sectors))
     } else {
         let fat = taajfs::partition::find_fat(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
-        match fat.or_else(|| taajfs::partition::find_linux(sectors, &mut |lba, out| disk.read(lba, out).is_ok())) {
-            Some(found) => found,
-            None => return None,
-        }
+        fat.or_else(|| taajfs::partition::find_linux(sectors, &mut |lba, out| disk.read(lba, out).is_ok()))
     };
     let window = match Window::new(abi::block::SECTORS_MAX) {
         Ok(window) => window,
@@ -253,29 +253,45 @@ fn mount(name: &str, disk: Handle) -> Option<Volume> {
             return None;
         }
     };
+    let Some((start, count)) = found else {
+        // A stick of TheTaaJ's own: TaajFS, whole or in its partition.
+        if !stick {
+            return None;
+        }
+        let (start, count) = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok()).unwrap_or((0, sectors));
+        return match DiskStore::mount(Region::new(disk, window, start, count)) {
+            Ok(mut store) => {
+                store.set_clock(taaj::realtime_ns);
+                println!("[mnt] ready: {name}'s TaajFS at sectors {start} to {}, at {at}{}", start + count - 1, if read_only { ", read only" } else { "" });
+                Some((Box::new(store), read_only))
+            }
+            Err(_) => {
+                println!("[mnt] {name}: no FAT, exFAT, ext4, NTFS or TaajFS volume on it: not mounted");
+                None
+            }
+        };
+    };
     let mut boot = [0u8; SECTOR];
     if disk.read(start, &mut boot).is_err() {
         println!("[mnt] cannot read {name}: not mounted");
         return None;
     }
+    let last = start + count - 1;
     let device = DiskSectors { disk, window, start, sectors: count, boot };
+    let refused = |error: &dyn core::fmt::Display| println!("[mnt] {name}, sectors {start} to {last}: {error}: not mounted");
     if fat::exfat::is_exfat(&boot) {
         return match ExFatStore::mount(device, !read_only) {
             Ok(mut store) => {
                 store.set_clock(taaj::realtime_ns);
-                println!(
-                    "[mnt] ready: {name}'s exFAT at sectors {start} to {}, {} of {} KiB free, at /mnt",
-                    start + count - 1,
-                    store.free_bytes() / 1024,
-                    store.total_bytes() / 1024
-                );
+                println!("[mnt] ready: {name}'s exFAT at sectors {start} to {last}, {} of {} KiB free, at {at}", store.free_bytes() / 1024, store.total_bytes() / 1024);
                 if let Some(why) = store.read_only_because() {
                     println!("[mnt] {name}'s exFAT volume is read only: {why}");
                 }
-                Some(Volume::ExFat(store))
+                let read_only = store.read_only_because().is_some();
+                Some((Box::new(store), read_only))
             }
             Err(error) => {
-                println!("[mnt] {name}, sectors {start} to {}: {error}: not mounted", start + count - 1);
+                refused(&error);
                 None
             }
         };
@@ -283,19 +299,14 @@ fn mount(name: &str, disk: Handle) -> Option<Volume> {
     if is_ntfs(&boot) {
         return match NtfsStore::mount(device) {
             Ok(mut store) => {
-                println!(
-                    "[mnt] ready: {name}'s NTFS at sectors {start} to {}, {} of {} KiB free, at /mnt, read only",
-                    start + count - 1,
-                    store.free_bytes() / 1024,
-                    store.total_bytes() / 1024
-                );
+                println!("[mnt] ready: {name}'s NTFS at sectors {start} to {last}, {} of {} KiB free, at {at}, read only", store.free_bytes() / 1024, store.total_bytes() / 1024);
                 if store.dirty() {
                     println!("[mnt] {name}'s NTFS volume is marked dirty: Windows wants chkdsk run on it");
                 }
-                Some(Volume::Ntfs(store))
+                Some((Box::new(store), true))
             }
             Err(error) => {
-                println!("[mnt] {name}, sectors {start} to {}: {error}: not mounted", start + count - 1);
+                refused(&error);
                 None
             }
         };
@@ -304,27 +315,22 @@ fn mount(name: &str, disk: Handle) -> Option<Volume> {
     if count > 2 && device.disk.read(start + 2, &mut superblock).is_ok() && is_ext4(&superblock) {
         return match Ext4Store::mount(device) {
             Ok(store) => {
-                println!(
-                    "[mnt] ready: {name}'s ext4 at sectors {start} to {}, {} of {} KiB free, at /mnt, read only",
-                    start + count - 1,
-                    store.free_bytes() / 1024,
-                    store.total_bytes() / 1024
-                );
+                println!("[mnt] ready: {name}'s ext4 at sectors {start} to {last}, {} of {} KiB free, at {at}, read only", store.free_bytes() / 1024, store.total_bytes() / 1024);
                 if !store.clean() {
                     println!("[mnt] {name}'s ext4 volume was not unmounted cleanly (its journal needs nothing replayed): what it holds may be partly written");
                 }
                 if store.has_errors() {
                     println!("[mnt] {name}'s ext4 volume has errors Linux found and e2fsck has not mended");
                 }
-                Some(Volume::Ext4(store))
+                Some((Box::new(store), true))
             }
             Err(error) => {
-                println!("[mnt] {name}, sectors {start} to {}: {error}: not mounted", start + count - 1);
+                refused(&error);
                 None
             }
         };
     }
-    if read_only {
+    if read_only && !stick {
         println!("[mnt] {name} is read-only: not mounted (FAT is mounted only to be written)");
         return None;
     }
@@ -332,18 +338,106 @@ fn mount(name: &str, disk: Handle) -> Option<Volume> {
         Ok(mut store) => {
             store.set_clock(taaj::realtime_ns);
             println!(
-                "[mnt] ready: {name}'s {:?} at sectors {start} to {}, {} of {} KiB free, at /mnt",
+                "[mnt] ready: {name}'s {:?} at sectors {start} to {last}, {} of {} KiB free, at {at}{}",
                 store.kind(),
-                start + count - 1,
                 store.free_bytes() / 1024,
-                store.total_bytes() / 1024
+                store.total_bytes() / 1024,
+                if read_only { ", read only" } else { "" }
             );
-            Some(Volume::Fat(store))
+            Some((Box::new(store), read_only))
         }
         Err(error) => {
-            println!("[mnt] {name}, sectors {start} to {}: {error}: not mounted", start + count - 1);
+            refused(&error);
             None
         }
+    }
+}
+
+/// usbstorage's name for the stick in `slot`: `usb.disk`, `usb.disk.2`...
+fn stick_name(slot: usize) -> String {
+    if slot == 0 { String::from("usb.disk") } else { format!("usb.disk.{}", slot + 1) }
+}
+
+/// The sticks, found in the registry when asked for (K78's rest,
+/// mnt-usb-1). A name not found is no stick there, quietly. Each stick's
+/// channel is kept while it is mounted, or - for a stick with no volume
+/// mnt knows - while it is in, so that it is not looked at again until it
+/// is taken out.
+struct UsbSticks {
+    services: Option<Services>,
+    /// When each empty slot was last looked for by a listing (ticks):
+    /// a listing looks at most once a second, as each look the registry
+    /// does not find, it logs.
+    looked: [Option<u64>; SLOTS],
+    mounted: [Option<Handle>; SLOTS],
+    unknown: [Option<Handle>; SLOTS],
+}
+
+/// Whether the stick behind `handle` is there: its driver answers, and
+/// says there is something in the drive. ("Nothing in the drive", or a
+/// channel closed - the stick pulled out - is no.)
+fn in_drive(handle: Handle) -> bool {
+    !matches!(
+        Disk::new(handle).info(),
+        Err(DiskError::Refused(abi::block::NO_MEDIUM)) | Err(DiskError::Unreachable(taaj::Error::PeerClosed))
+    )
+}
+
+impl Sticks for UsbSticks {
+    fn arrive(&mut self, slot: usize, listing: bool) -> Option<Mounted> {
+        if let Some(handle) = self.unknown[slot] {
+            if in_drive(handle) {
+                return None;
+            }
+            let _ = taaj::close(handle);
+            self.unknown[slot] = None;
+        }
+        let now = taaj::ticks();
+        if listing && self.looked[slot].is_some_and(|then| now.saturating_sub(then) < abi::TICKS_PER_SECOND) {
+            return None;
+        }
+        self.looked[slot] = Some(now);
+        let services = self.services.as_ref()?;
+        let name = stick_name(slot);
+        let look = format!("{name}.look");
+        // The name that may write; else the one that only reads.
+        let (handle, which, look_only) = match services.lookup(&name) {
+            Ok(handle) => (handle, name, false),
+            Err(ServiceError::NotFound) => match services.lookup(&look) {
+                Ok(handle) => (handle, look, true),
+                Err(ServiceError::NotFound) => return None,
+                Err(error) => {
+                    println!("[mnt] cannot ask for {look}: {}", error.describe());
+                    return None;
+                }
+            },
+            Err(error) => {
+                println!("[mnt] cannot ask for {name}: {}", error.describe());
+                return None;
+            }
+        };
+        let at = format!("/mnt/{}", mount_name(slot));
+        match open(&which, handle, &at, true, look_only) {
+            Some((volume, read_only)) => {
+                self.mounted[slot] = Some(handle);
+                Some(Mounted { volume, read_only })
+            }
+            None => {
+                self.unknown[slot] = Some(handle);
+                None
+            }
+        }
+    }
+
+    fn present(&mut self, slot: usize) -> bool {
+        self.mounted[slot].is_some_and(in_drive)
+    }
+
+    fn left(&mut self, slot: usize) {
+        if let Some(handle) = self.mounted[slot].take() {
+            let _ = taaj::close(handle);
+        }
+        println!("[mnt] {}: nothing in the drive - /mnt/{} gone", stick_name(slot), mount_name(slot));
     }
 }
 
@@ -356,14 +450,16 @@ fn main() -> i64 {
     // (Started with no registry - its third handle then its record of
     // the requests it died serving, a page - it has no disks.)
     let registry = taaj::startup_handle(2).filter(|&handle| taaj::memory_size(handle).is_err());
-    let mut store = None;
-    if let Some(registry) = registry {
-        let services = Services::new(registry);
+    let services = registry.map(Services::new);
+    // The other disks', at /mnt itself: the first with a volume, looked
+    // for once (they are there from the boot, or not at all).
+    let mut base: Option<Box<dyn Store>> = None;
+    if let Some(services) = &services {
         for name in ["install.disk", "install.disk.2", "install.disk.3"] {
             match services.lookup(name) {
                 Ok(disk) => {
-                    store = mount(name, disk);
-                    if store.is_some() {
+                    base = open(name, disk, "/mnt", false, false).map(|(store, _)| store);
+                    if base.is_some() {
                         break;
                     }
                 }
@@ -372,14 +468,13 @@ fn main() -> i64 {
             }
         }
     }
-    match store {
-        Some(Volume::Fat(mut store)) => serve::serve("mnt", &mut store, requests, look),
-        Some(Volume::ExFat(mut store)) => serve::serve("mnt", &mut store, requests, look),
-        Some(Volume::Ext4(mut store)) => serve::serve("mnt", &mut store, requests, look),
-        Some(Volume::Ntfs(mut store)) => serve::serve("mnt", &mut store, requests, look),
-        None => {
-            println!("[mnt] no FAT, exFAT, ext4 or NTFS volume on another disk: /mnt is empty");
-            serve::serve("mnt", &mut Nothing, requests, look)
-        }
-    }
+    let base = base.unwrap_or_else(|| {
+        println!("[mnt] no FAT, exFAT, ext4 or NTFS volume on another disk: /mnt is empty but for USB sticks");
+        Box::new(Nothing)
+    });
+    // USB sticks, at /mnt/usb, /mnt/usb.2 ...: looked for as they are
+    // asked for (mnt is a service; there is no "each run" to look in).
+    let sticks = UsbSticks { services, looked: [None; SLOTS], mounted: [None; SLOTS], unknown: [None; SLOTS] };
+    let mut mounts = Mounts::new(base, sticks);
+    serve::serve("mnt", &mut mounts, requests, look)
 }

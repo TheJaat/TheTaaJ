@@ -98,6 +98,7 @@ extern int *__errno_location(void);
 #define EINPROGRESS     115 /* under way, not finished */
 #define ESTALE          116 /* a file that is no longer there */
 #define EDQUOT          122 /* over the disk quota */
+#define ENOMEDIUM       123 /* nothing in the drive */
 #define ECANCELED       125 /* cancelled */
 #define EOWNERDEAD      130 /* its owner died holding it */
 #define ENOTRECOVERABLE 131 /* broken past repair */

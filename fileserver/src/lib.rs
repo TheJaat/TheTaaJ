@@ -40,6 +40,7 @@ pub mod fat;
 pub mod live;
 pub mod locks;
 pub mod mapcache;
+pub mod mounts;
 pub mod nodes;
 pub mod packages;
 pub mod path;
@@ -822,6 +823,9 @@ pub mod protocol {
         /// Waiting for the lock would never end: what holds it waits,
         /// in the end, for this channel (`locks`). C's EDEADLK.
         Deadlock = 27,
+        /// Nothing in the drive: the medium the name was on - a USB stick
+        /// at /mnt/usb - was taken out (C's ENOMEDIUM).
+        NoMedium = 28,
     }
 
     impl Status {
@@ -854,6 +858,7 @@ pub mod protocol {
                 25 => Status::NameTooLong,
                 26 => Status::WouldBlock,
                 27 => Status::Deadlock,
+                28 => Status::NoMedium,
                 _ => Status::BadRequest,
             }
         }
@@ -888,6 +893,7 @@ pub mod protocol {
                 Status::NameTooLong => "a name is longer than 255 bytes",
                 Status::WouldBlock => "a lock is in the way",
                 Status::Deadlock => "waiting for the lock would never end",
+                Status::NoMedium => "nothing in the drive",
             }
         }
     }

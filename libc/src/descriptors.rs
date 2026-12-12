@@ -355,6 +355,8 @@ pub(crate) fn reason(error: FileError) -> c_int {
         FileError::Refused(No::Quota) => crate::errno::EDQUOT,
         // A name past 255 bytes (J118).
         FileError::Refused(No::NameTooLong) => crate::errno::ENAMETOOLONG,
+        // A USB stick taken out from under /mnt/usb.
+        FileError::Refused(No::NoMedium) => crate::errno::ENOMEDIUM,
         // Still a link after LINKS_MAX of them were followed (J77).
         FileError::Refused(No::Link) => crate::errno::ELOOP,
         // Locks (locks-1): another's in the way, and not to wait; or a

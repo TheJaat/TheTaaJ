@@ -317,7 +317,7 @@ request ReadIntoAt 108
     handle answer
     handle memory
 
-# What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock), then what the request says.
+# What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium), then what the request says.
 reply Answer
     status: u8
     payload: bytes

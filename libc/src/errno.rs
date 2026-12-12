@@ -134,6 +134,7 @@ pub const EALREADY: c_int = 114;
 pub const EINPROGRESS: c_int = 115;
 pub const ESTALE: c_int = 116;
 pub const EDQUOT: c_int = 122;
+pub const ENOMEDIUM: c_int = 123;
 pub const ECANCELED: c_int = 125;
 pub const EOWNERDEAD: c_int = 130;
 pub const ENOTRECOVERABLE: c_int = 131;
@@ -220,6 +221,7 @@ pub const MESSAGES: &[(c_int, &str)] = &[
     (EINPROGRESS, "under way, not finished\0"),
     (ESTALE, "a file that is no longer there\0"),
     (EDQUOT, "over the disk quota\0"),
+    (ENOMEDIUM, "nothing in the drive\0"),
     (ECANCELED, "cancelled\0"),
     (EOWNERDEAD, "its owner died holding it\0"),
     (ENOTRECOVERABLE, "broken past repair\0"),
