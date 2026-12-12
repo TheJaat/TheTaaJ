@@ -26,6 +26,7 @@ pub const OP_ACCEL: u8 = 15;
 pub const OP_CONTRAST: u8 = 16;
 pub const OP_ZOOM: u8 = 17;
 pub const OP_READER: u8 = 18;
+pub const OP_BLANK: u8 = 20;
 pub const OP_THEME: u8 = 21;
 pub const OP_PANE: u8 = 22;
 pub const OP_MONITORS: u8 = 23;
@@ -611,6 +612,35 @@ impl Reader {
     }
 }
 
+/// The screen off after this many minutes without a key or the pointer (K244): 0 never, at most 240.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blank {
+    pub minutes: u8,
+}
+
+impl Blank {
+    pub const OP: u8 = 20;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.minutes)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let minutes = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Blank { minutes })
+    }
+}
+
 /// The theme (K231): 0 dark, 1 light. High contrast, when on, wins over both. (19 is desktop-3's display crash test, 20 power-1's Blank.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
@@ -869,6 +899,7 @@ pub enum Request<'a> {
     Contrast(Contrast),
     Zoom(Zoom),
     Reader(Reader),
+    Blank(Blank),
     Theme(Theme),
     Pane(Pane),
     Monitors(Monitors),
@@ -901,6 +932,7 @@ impl<'a> Request<'a> {
             Contrast::OP => Contrast::decode(message).map(Request::Contrast),
             Zoom::OP => Zoom::decode(message).map(Request::Zoom),
             Reader::OP => Reader::decode(message).map(Request::Reader),
+            Blank::OP => Blank::decode(message).map(Request::Blank),
             Theme::OP => Theme::decode(message).map(Request::Theme),
             Pane::OP => Pane::decode(message).map(Request::Pane),
             Monitors::OP => Monitors::decode(message).map(Request::Monitors),
@@ -1013,6 +1045,11 @@ mod written_tests {
         assert_eq!(Reader::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Reader(sent)));
         assert_eq!(Reader::decode(&out[..n + 1]), None);
+        let sent = Blank { minutes: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Blank::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Blank(sent)));
+        assert_eq!(Blank::decode(&out[..n + 1]), None);
         let sent = Theme { look: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Theme::decode(&out[..n]), Some(sent));

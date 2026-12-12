@@ -168,7 +168,7 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
 /// stand first. (echo, cd, pwd, exit and source are the language's
 /// builtins, sh.rs's, since J82.)
 const OWN_COMMANDS: &[&str] =
-    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "fg", "bg", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "history"];
+    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "fg", "bg", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "profile", "history"];
 /// The largest script `source` and `.` read - and the most a `read`
 /// takes in from a file at once.
 const SCRIPT_MAX: u64 = 64 * 1024;
@@ -255,6 +255,7 @@ const HELP: &[(&str, &str)] = &[
     ("echo", "echo TEXT   print TEXT (a word with spaces: \"two words\", 'two words', two\\ words)\n"),
     ("clear", "clear   clear the screen\n"),
     ("uptime", "uptime   the time since the machine started\n"),
+    ("profile", "profile [saver|balanced|performance|auto]  the power profile (K246)\n"),
     ("mem", "mem   the memory: in use, free, the kernel's\n"),
     ("ps", "ps   the processes\n"),
     ("> >> <", "COMMAND > FILE, >> FILE, < FILE   output into FILE, added to it; input from it\n  (with no input given, a program reads what is typed; Ctrl+D ends it)\n"),
@@ -1326,6 +1327,7 @@ impl Shell {
             "help" => self.help(arguments),
             "clear" => self.screen_only(b"\x0c"),
             "uptime" => self.uptime(),
+            "profile" => self.profile(rest.trim()),
             "terminal" => self.open_terminal(),
             "stty" => match arguments {
                 [word] if word == "size" => self.terminal_size(),
@@ -1487,6 +1489,20 @@ impl Shell {
                     }
                     (Some(_), None) => self.write(b"no display\n"),
                     (None, _) => self.write(b"usage: display zoom N (1, none, to 3)\n"),
+                },
+                // The screen off when idle (K244): after N minutes without
+                // a key or the pointer, 0 never.
+                _ if rest.starts_with("blank") => match (rest["blank".len()..].trim().parse::<u8>().ok().filter(|m| *m <= gui::idle::MOST_MINUTES), self.screen) {
+                    (Some(minutes), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::BLANK, minutes], &[]);
+                        if minutes == 0 {
+                            self.write(b"display: the screen never goes off by itself\n");
+                        } else {
+                            say!(self, "display: the screen goes off after {minutes} minute{} idle\n", if minutes == 1 { "" } else { "s" });
+                        }
+                    }
+                    (Some(_), None) => self.write(b"no display\n"),
+                    (None, _) => say!(self, "usage: display blank MINUTES (0, never, to {})\n", gui::idle::MOST_MINUTES),
                 },
                 // The keyboard layout (K116): the display makes every
                 // keyboard's characters, in the layout chosen here.
@@ -1791,6 +1807,46 @@ impl Shell {
         };
         let _ = taaj::close(answers);
         size
+    }
+
+    /// The power profile (K246): shown, or set - the CPU's side by the
+    /// kernel (ENERGY_INFO), the screen's blank time by the display
+    /// (as `display blank`). `auto`: the saver on battery, else
+    /// balanced (devices::power::automatic) - no battery is read yet
+    /// (K17), so it is balanced, and says so.
+    fn profile(&self, name: &str) {
+        use devices::power;
+        let Some(system) = self.system else {
+            self.write(b"profile: this shell was not given the system's handle\n");
+            return;
+        };
+        let chosen = match name {
+            "" => None,
+            "auto" => Some(power::automatic(None)),
+            other => match power::by_name(other) {
+                Some(p) => Some(p),
+                None => {
+                    self.write(b"usage: profile [saver|balanced|performance|auto]\n");
+                    return;
+                }
+            },
+        };
+        let words = match taaj::energy_info(system, chosen.map_or(abi::energy::KEEP, |p| p.number)) {
+            Ok(words) => words,
+            Err(error) => {
+                say!(self, "profile: the kernel did not say ({error:?})\n");
+                return;
+            }
+        };
+        let Some(now) = power::by_number(words[6]) else { return };
+        if let Some(p) = chosen {
+            if let Some(screen) = self.screen {
+                let _ = taaj::send(screen, &[abi::display::BLANK, p.blank_minutes], &[]);
+            }
+        }
+        let cpu = if words[7] != 0 { "the CPU's speed preference set" } else { "no CPU speed control here (no HWP; K157 for others)" };
+        let why = if name == "auto" { " (auto: no battery is read yet - K17 - so balanced)" } else { "" };
+        say!(self, "profile: {}{why} - {}; {cpu}\n", now.name, now.about);
     }
 
     fn uptime(&self) {

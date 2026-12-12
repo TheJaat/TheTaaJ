@@ -843,6 +843,8 @@ endef
 DISK_PROGRAMS += notify calc settings view fileman
 # The sound card's test tone (K47), and WAV files played (K48).
 DISK_PROGRAMS += beep play record
+# The CPU's temperature (K243), on a line of its own.
+DISK_PROGRAMS += temp energy
 # The voice (K127): text spoken, by the screen reader's synthesizer.
 DISK_PROGRAMS += say
 # The installer (K12), on a line of its own too, and the kernels' A and

@@ -21,7 +21,8 @@
 //!      - up to `gpu::BATCH_MAX` in a message. A rectangle whose x is
 //!      `REPORT` is a request: what the flushes since the last cost,
 //!      printed (`display bench`), `y` the part of the bench it closes
-//!      (0: what came before the bench).
+//!      (0: what came before the bench). Or one byte: the screen off
+//!      (0) or on (1) (K244: idle) - on every scanout showing it.
 //!
 //! Several monitors (K232): the driver asks the kernel for "pieces" - a
 //! memory object of up to 32 MiB, physically in runs of at most 2 MiB
@@ -97,6 +98,9 @@ struct Gpu {
     resource: u32,
     /// The scanouts showing it.
     scanouts: u32,
+    /// Each of those scanouts and its rectangle of the resource: what is
+    /// shown again when the screen comes back on (K244).
+    shown: [(u32, Rect); MONITORS_MAX],
     /// How many outputs the device has (its configuration's
     /// `num_scanouts`): what the screens' memory is sized for.
     outputs: u32,
@@ -287,7 +291,7 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let commands_at = queue_at + QUEUE_AREA;
     // SAFETY: the command page, inside the DMA memory.
     let commands = unsafe { memory.add(commands_at as usize) };
-    Ok((Gpu { queue, notify, interrupt, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, outputs }, memory))
+    Ok((Gpu { queue, notify, interrupt, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs }, memory))
 }
 
 fn main() -> i64 {
@@ -424,6 +428,7 @@ fn main() -> i64 {
             return 5;
         }
     }
+    gpu.shown[0] = (0, full);
     let mut whole = Batch::default();
     whole.add(full);
     if !gpu.flush(&whole, stride) {
@@ -494,6 +499,20 @@ fn monitors_of(bytes: &[u8]) -> Option<([Rect; MONITORS_MAX], usize)> {
     Some((monitors, count))
 }
 
+/// The screen off or on (K244): each scanout in `gpu.shown` set to no
+/// resource, or to its rectangle of the one the flushes show. Whether
+/// the device took every command.
+fn screen_power(gpu: &mut Gpu, on: bool) -> bool {
+    let mut ok = true;
+    for n in 0..(gpu.scanouts as usize).min(MONITORS_MAX) {
+        let (scanout, r) = gpu.shown[n];
+        let resource = if on { gpu.resource } else { 0 };
+        let length = gpu::set_scanout(gpu.page(), scanout, resource, if on { r } else { Rect::default() });
+        ok &= length.and_then(|length| gpu.command(length, gpu::HEADER)) == Some(gpu::OK_NODATA);
+    }
+    ok
+}
+
 /// The screens laid out again (K232): the scanouts showing the old one
 /// turned off, the old resource gone, a new one as wide as `monitors`
 /// side by side in the same pieces, each shown its rectangle. Its size;
@@ -527,6 +546,7 @@ fn relayout(gpu: &mut Gpu, runs: &[(u64, u64)], room: u64, monitors: &[Rect]) ->
             println!("[gpu] output {scanout} refused its part of the screen");
             return None;
         }
+        gpu.shown[scanout] = (scanout as u32, *r);
         gpu.scanouts += 1;
     }
     print!("[gpu] the screen laid out again: {} output(s),", monitors.len());
@@ -573,6 +593,7 @@ fn several(gpu: &mut Gpu, info: &PciDeviceInfo, interrupt: Option<Handle>, runs:
         for (k, field) in [r.x, r.y, r.width, r.height].iter().enumerate() {
             monitors[1 + 16 * count + 4 * k..1 + 16 * count + 4 * k + 4].copy_from_slice(&field.to_le_bytes());
         }
+        gpu.shown[count] = (scanout as u32, r);
         count += 1;
     }
     monitors[0] = count as u8;
@@ -637,6 +658,23 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                 break;
             }
             match taaj::receive(flushes, &mut message, &mut []) {
+                // The screen off or on (K244, power-2): every scanout
+                // showing the desktop shows no resource (resource 0) - the
+                // host's window, or a monitor, sees no picture - then
+                // shows its part again, all of it drawn anew. (night-b12's
+                // merge: power-2 turned off scanout 0 of one screen; since
+                // K232 the desktop may be on several.)
+                Ok((1, _)) => {
+                    let on = message[0] == 1;
+                    if screen_power(&mut gpu, on) {
+                        println!("[gpu] the screen {}", if on { "on" } else { "off" });
+                    } else {
+                        println!("[gpu] the device refused to turn the screen {}", if on { "on" } else { "off" });
+                    }
+                    if on {
+                        batch.add(Rect { x: 0, y: 0, width, height });
+                    }
+                }
                 Ok((n, _)) => {
                     let mut rects = message[..n - n % FLUSH_SIZE].chunks_exact(FLUSH_SIZE);
                     while let Some(one) = rects.next() {
