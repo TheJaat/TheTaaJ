@@ -91,6 +91,20 @@ The project is a static library `tally` (counts words into a `std::map`, and thr
 
 **How often ctest hangs:** in all the runs that use ctest, 5 of 14 hung, all on x86-64. In the traced boots, it was 1 child in 247.
 
+**The WNOHANG wait taken out (a9f4b450e, reverting 678872a6d).** cmake-3 now relies on wake-lost-1 (entry 465, on main), which fixed the cause:
+- the kernel publishes a child's exit code before its SIGCHLD, and no reader sees the code until every signal is sent;
+- libc runs no signal handler inside the descriptor table's lock.
+
+**Untested after the revert:** the cmake-cxx64 ×10 runs are not done, nor aarch64-cmake-cxx, cmake64, tcc64 or boot64. The session's usage limit ran out while the test programs were building.
+- **Test branch: cmake-3-wake-test** in both repos. It is pushed only so it is not lost, and **must never be merged**: it carries copies of wake-lost-1's commits, which main already has.
+  - TheTaaJ 49d0332be: cmake-3 plus 66d8ce4cd's libc files.
+  - TheKernel de862bf: cmake-3's 07ae924 plus 89c4955.
+- **89c4955 was adapted:** cmake-3's kernel has no J57 exec link, so `ending` stays, `told` is added, `exit_code()` reads its own field through `ends::seen`, and `end_current` uses `ends::end` without `link.life.ended()`.
+- **Still to do** (the handover is in ~/.cache/taaj-night/handover-cmake3.md):
+  - cmake-cxx64-test ten times under the test lock (it hung 1 in 3 before);
+  - aarch64-cmake-cxx-test, cmake64-test, tcc64-test and boot64-test (clib's `child_signals`);
+  - all on cmake-3-wake-test, or on cmake-3 once main is merged into it.
+
 ## Not done
 
 - **The kernel's lost wake-up** (Bugs): MaK-WSL's, with the evidence. Until it is fixed, cmake-cxx64-test can hang in ctest, as anything can that waits in `poll` for a child.
