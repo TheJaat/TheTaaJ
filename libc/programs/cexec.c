@@ -24,6 +24,11 @@
 #include <string.h>
 #include <unistd.h>
 
+/* libc's (lib.rs): the program's own file, as /proc/self/exe names it -
+ * where the shell found it (/bin/cexec now); null for a program built
+ * into the kernel image. cexec's namespace has no /proc to ask. */
+const char *__taaj_executable(void);
+
 static int checks, failed;
 static volatile sig_atomic_t usr1;
 
@@ -123,7 +128,12 @@ int main(int argc, char **argv)
     snprintf(words[4], sizeof words[4], "%d", failed);
     char *again[] = {"cexec", "after", words[0], words[1], words[2], words[3], words[4], NULL};
     fflush(stdout); /* what is buffered would go with this program */
-    execv("/cexec", again);
-    printf("cexec: the exec of itself failed: %s\n", strerror(errno));
+    /* Its own file, wherever it was started from: the C programs are
+     * in /bin, and "/cexec" was not found. */
+    const char *self = __taaj_executable();
+    if (!self)
+        self = "/cexec";
+    execv(self, again);
+    printf("cexec: the exec of itself (%s) failed: %s\n", self, strerror(errno));
     return 1;
 }
