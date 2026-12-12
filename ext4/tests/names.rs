@@ -59,9 +59,12 @@ fn names_are_made_removed_renamed_and_linked() {
     if !have_tools() {
         return;
     }
-    for (name, args) in [("default", &[][..]), ("1k", &["-b", "1024"][..]), ("no-csum", &["-O", "^metadata_csum"][..]), ("32bit", &["-O", "^64bit,^metadata_csum"][..])] {
+    for (name, args) in [("default", &[][..]), ("csum-64bit", &["-b", "4096", "-O", "metadata_csum,64bit"][..]), ("1k", &["-b", "1024"][..]), ("no-csum", &["-O", "^metadata_csum"][..]), ("32bit", &["-O", "^64bit,^metadata_csum"][..])] {
         let d = scratch(&format!("n-{name}"));
-        let mut v = Ext4::mount(MemDevice(make(&d, args, 32, &fill))).unwrap();
+        let image = make(&d, args, 32, &fill);
+        features(&d, name, &image);
+        let mut v = Ext4::mount(MemDevice(image)).unwrap();
+        assert_eq!(v.read_only_because(), None, "{name}");
         v.set_clock(|| 1_765_432_100_123_456_789);
         let mut m = model();
         let root = ROOT;
@@ -144,9 +147,10 @@ fn hashed_directories_take_names_and_split_their_leaves() {
     if !have_tools() {
         return;
     }
-    for (name, args) in [("default", &[][..]), ("1k", &["-b", "1024"][..]), ("no-csum", &["-O", "^metadata_csum"][..])] {
+    for (name, args) in [("default", &[][..]), ("csum-64bit", &["-b", "4096", "-O", "metadata_csum,64bit"][..]), ("1k", &["-b", "1024"][..]), ("no-csum", &["-O", "^metadata_csum"][..])] {
         let d = scratch(&format!("n-htree-{name}"));
         let image = index(&d, &make(&d, args, 32, &fill_big));
+        features(&d, name, &image);
         let mut v = Ext4::mount(MemDevice(image)).unwrap();
         let big = at(&mut v, "big");
         assert!(v.directory_hash(big).unwrap().is_some(), "{name}: e2fsck -D did not hash it");
@@ -299,51 +303,57 @@ fn a_cut_at_any_write_of_a_name_change_leaves_it_whole_or_not_at_all() {
     if !have_tools() {
         return;
     }
-    let d = scratch("n-cut");
-    let start = index(&d, &make(&d, &[], 32, &fill_big));
-    // The filler whose name splits a leaf of big: the volume made with
-    // those before it, so the change is that one name.
-    let mut v = Ext4::mount(MemDevice(start.clone())).unwrap();
-    let big = v.lookup("big").unwrap();
-    let size = v.stat(big).unwrap().size;
-    let mut k = 0;
-    loop {
-        v.create(big, format!("filler {k}").as_bytes(), 0o644).unwrap();
-        if v.stat(big).unwrap().size != size {
-            break;
+    for (name, args) in [("default", &[][..]), ("csum-64bit", &["-b", "4096", "-O", "metadata_csum,64bit"][..]), ("journal-v3", &[][..])] {
+        let d = scratch(&format!("n-cut-{name}"));
+        let mut start = index(&d, &make(&d, args, 32, &fill_big));
+        if name == "journal-v3" {
+            start = journal_v3(&d, &start);
         }
-        k += 1;
+        features(&d, name, &start);
+        // The filler whose name splits a leaf of big: the volume made with
+        // those before it, so the change is that one name.
+        let mut v = Ext4::mount(MemDevice(start.clone())).unwrap();
+        let big = v.lookup("big").unwrap();
+        let size = v.stat(big).unwrap().size;
+        let mut k = 0;
+        loop {
+            v.create(big, format!("filler {k}").as_bytes(), 0o644).unwrap();
+            if v.stat(big).unwrap().size != size {
+                break;
+            }
+            k += 1;
+        }
+        SPLITTER.store(k, Ordering::Relaxed);
+        let mut v = Ext4::mount(MemDevice(start)).unwrap();
+        for k in 0..k {
+            v.create(big, format!("filler {k}").as_bytes(), 0o644).unwrap();
+        }
+        let image = v.into_device().0;
+        let cases: [(&str, Op); 8] = [
+            ("a file made", |v| v.create(ROOT, b"made", 0o644).map(drop)),
+            ("a directory made", |v| v.make_directory(ROOT, b"made", 0o755).map(drop)),
+            ("a file removed", |v| v.unlink(ROOT, b"b.bin")),
+            ("a directory removed", |v| v.remove_directory(ROOT, b"empty")),
+            ("a directory moved", |v| {
+                let docs = v.lookup("docs")?;
+                let empty = v.lookup("empty")?;
+                v.rename(docs, b"deep", empty, b"deeper")
+            }),
+            ("renamed over a file", |v| v.rename(ROOT, b"a.txt", ROOT, b"b.bin")),
+            ("linked", |v| {
+                let b = v.lookup("b.bin")?;
+                let docs = v.lookup("docs")?;
+                v.link(b, docs, b"b linked")
+            }),
+            ("a hashed directory's leaf split", |v| {
+                let big = v.lookup("big")?;
+                // (Split: as the filler loop above found.)
+                v.create(big, format!("filler {}", SPLITTER.load(Ordering::Relaxed)).as_bytes(), 0o644).map(drop)
+            }),
+        ];
+        for (what, op) in cases {
+            cut_everywhere(&d, &format!("{name}: {what}"), &image, op);
+        }
+        fs::remove_dir_all(&d).unwrap();
     }
-    SPLITTER.store(k, Ordering::Relaxed);
-    let mut v = Ext4::mount(MemDevice(start)).unwrap();
-    for k in 0..k {
-        v.create(big, format!("filler {k}").as_bytes(), 0o644).unwrap();
-    }
-    let image = v.into_device().0;
-    let cases: [(&str, Op); 8] = [
-        ("a file made", |v| v.create(ROOT, b"made", 0o644).map(drop)),
-        ("a directory made", |v| v.make_directory(ROOT, b"made", 0o755).map(drop)),
-        ("a file removed", |v| v.unlink(ROOT, b"b.bin")),
-        ("a directory removed", |v| v.remove_directory(ROOT, b"empty")),
-        ("a directory moved", |v| {
-            let docs = v.lookup("docs")?;
-            let empty = v.lookup("empty")?;
-            v.rename(docs, b"deep", empty, b"deeper")
-        }),
-        ("renamed over a file", |v| v.rename(ROOT, b"a.txt", ROOT, b"b.bin")),
-        ("linked", |v| {
-            let b = v.lookup("b.bin")?;
-            let docs = v.lookup("docs")?;
-            v.link(b, docs, b"b linked")
-        }),
-        ("a hashed directory's leaf split", |v| {
-            let big = v.lookup("big")?;
-            // (Split: as the filler loop above found.)
-            v.create(big, format!("filler {}", SPLITTER.load(Ordering::Relaxed)).as_bytes(), 0o644).map(drop)
-        }),
-    ];
-    for (what, op) in cases {
-        cut_everywhere(&d, what, &image, op);
-    }
-    fs::remove_dir_all(&d).unwrap();
 }

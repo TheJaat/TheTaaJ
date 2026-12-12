@@ -36,6 +36,23 @@ The journal is empty again after every transaction, so no revoke records are nee
 
 **The boot (`tools/mnt-ext4-test.sh`):** the first boot now writes made.txt, writes and removes gone.txt, adds a name to the hashed directory `many` and removes another, makes newdir, moves made.txt into it, renames big.txt, makes and removes empty. Then on the host, e2fsck -fn finds the partition clean and debugfs reads every change. The second boot (the unclean volume) also types a write, refused, and mnt says why it is read only.
 
+**Linux's disks as made today.** The coordinator asked whether mkfs.ext4's real defaults are written. They are: this host's e2fsprogs 1.47.2 makes `has_journal ext_attr resize_inode dir_index orphan_file filetype extent 64bit flex_bg metadata_csum_seed sparse_super large_file huge_file dir_nlink extra_isize metadata_csum`, 4 KiB blocks, 256-byte inodes, and every test's "default" volume is exactly that (plain `mkfs.ext4`, no options). Per feature:
+
+| Feature | Kind | Written? |
+|---|---|---|
+| has_journal | compat | Required: every change goes through it |
+| ext_attr | compat | Yes (attributes in the inode kept as they are; a file with an attribute block is not removed) |
+| resize_inode | compat | Yes: its reserved descriptor blocks counted when a never-used group's block bitmap is made; nothing here resizes |
+| dir_index | compat | Yes: hashed directories written, leaves split, dx tail checksums |
+| orphan_file | compat | Yes: left untouched (nothing here keeps an orphan); a volume with orphan_present set is refused |
+| filetype, extent, 64bit, flex_bg | incompat | Yes (64-bit descriptors and block numbers, the high halves of every count) |
+| metadata_csum_seed | incompat | Yes: the seed from the superblock |
+| sparse_super, large_file, huge_file, dir_nlink, extra_isize | ro_compat | Yes (huge_file: a file flagged HUGE_FILE is not written, the volume is) |
+| metadata_csum | ro_compat | Yes: superblock, group descriptor, block and inode bitmap, inode, extent node tail, directory leaf tail and dx tail checksums |
+| journal_checksum_v3, journal_64bit | journal | Yes, when the journal has them (Linux's mount turns v3 on with metadata_csum; mkfs leaves it off) |
+
+The tests print `dumpe2fs -h` for every volume they make (`cargo test -- --nocapture`), and for "default" and "csum-64bit" (`-b 4096 -O metadata_csum,64bit`, asked for explicitly) assert the features above and 4 KiB blocks, so a host whose mkfs.ext4 makes something else says so.
+
 ## Design decisions
 
 | Decision | Chosen | Rejected, and why |
@@ -64,15 +81,15 @@ The journal is empty again after every transaction, so no revoke records are nee
 
 - **`cd ext4 && cargo test`:** all pass.
   - **`tests/writes.rs`:**
-    - `files_are_written_in_place_grown_and_cut`: on mkfs.ext4's default volume, 1 KiB blocks, no metadata_csum, and 32-bit without metadata_csum: in place within a block and across blocks, appended, past a gap, into a hole, cut within a block, cut to nothing, grown with a hole, written past the old end. Then a file of 400 extents (debugfs `ex` shows two levels of nodes with 1 KiB blocks, one with 4 KiB), cut back to one block. e2fsck -fn clean, debugfs `dump` byte for byte, ours mounted again the same.
-    - `a_cut_at_any_write_of_a_file_change_leaves_it_whole_or_not_at_all`: appended, cut within a block, written in place, a fifth extent (a node block), on the default volume, 1 KiB blocks, and the journal with checksum v3 (`jo -c`). Cut after every write: ext4-2's replay and e2fsck -fy's each hold every file as before or as after, and e2fsck -fn is clean after.
+    - `files_are_written_in_place_grown_and_cut`: on mkfs.ext4's default volume, one asked for with `-b 4096 -O metadata_csum,64bit`, 1 KiB blocks, no metadata_csum, and 32-bit without metadata_csum: in place within a block and across blocks, appended, past a gap, into a hole, cut within a block, cut to nothing, grown with a hole, written past the old end. Then a file of 400 extents (debugfs `ex` shows two levels of nodes with 1 KiB blocks, one with 4 KiB), cut back to one block. e2fsck -fn clean, debugfs `dump` byte for byte, ours mounted again the same.
+    - `a_cut_at_any_write_of_a_file_change_leaves_it_whole_or_not_at_all`: appended, cut within a block, written in place, a fifth extent (a node block), on the default volume, the explicit metadata_csum,64bit one, 1 KiB blocks, and the default one with the journal with checksum v3 (`jo -c`). Cut after every write: ext4-2's replay and e2fsck -fy's each hold every file as before or as after, and e2fsck -fn is clean after.
     - `volumes_not_written_say_why`: no journal, inline_data, bigalloc, unclean, the disk read-only, ext3, each with its reason; a write and a truncate get ReadOnly.
   - **`tests/names.rs`:**
-    - `names_are_made_removed_renamed_and_linked` on four volumes: files and directories made, removed (and refused: Exists, NotEmpty, IsDirectory, Name), linked, renamed in place, across directories, a directory across (its `..` and the link counts), over a file, over an empty directory, into itself refused. debugfs's tree (every name, its link count, each file's bytes) equals the expected one, and so does ours; e2fsck -fn clean.
-    - `hashed_directories_take_names_and_split_their_leaves`: 600 names hashed by e2fsck -D, 900 added (leaves split), 200 removed, a directory made in it; default, 1 KiB and no-csum. e2fsck -fn clean (it checks every leaf's hashes against the index), debugfs `htree` reads it.
+    - `names_are_made_removed_renamed_and_linked` on five volumes (default, explicit metadata_csum,64bit, 1 KiB, no metadata_csum, 32-bit): files and directories made, removed (and refused: Exists, NotEmpty, IsDirectory, Name), linked, renamed in place, across directories, a directory across (its `..` and the link counts), over a file, over an empty directory, into itself refused. debugfs's tree (every name, its link count, each file's bytes) equals the expected one, and so does ours; e2fsck -fn clean.
+    - `hashed_directories_take_names_and_split_their_leaves`: 600 names hashed by e2fsck -D, 900 added (leaves split), 200 removed, a directory made in it; default, explicit metadata_csum,64bit, 1 KiB and no-csum. e2fsck -fn clean (it checks every leaf's hashes against the index), debugfs `htree` reads it.
     - `a_linear_directory_grows_by_blocks`: 300 names in a new directory with 1 KiB blocks, half removed.
     - `files_debugfs_made_are_changed_and_removed`: debugfs's `write` and `mkdir` make them; ours writes past the end, renames, then removes both.
-    - `a_cut_at_any_write_of_a_name_change_leaves_it_whole_or_not_at_all`: a file made, a directory made, a file removed, a directory removed, a directory moved, renamed over a file, linked, a hashed leaf split. Cut after every write: ext4-2's replay and e2fsck -fy's each read the whole tree as before or as after, every name; e2fsck -fn clean after -fy.
+    - `a_cut_at_any_write_of_a_name_change_leaves_it_whole_or_not_at_all`: a file made, a directory made, a file removed, a directory removed, a directory moved, renamed over a file, linked, a hashed leaf split; on the default volume, the explicit metadata_csum,64bit one, and the default one with journal checksum v3. Cut after every write: ext4-2's replay and e2fsck -fy's each read the whole tree as before or as after, every name; e2fsck -fn clean after -fy.
 - **`cd fileserver && cargo test`:** 123 passed. `changes_are_written_and_e2fsck_finds_them_clean`: write, append, truncate, touch, mkdir, rename, link, remove, a rename over a file, through the store; e2fsck -fn clean.
 - **`tools/coverage.py`:** ext4 89.3% (floor 87), fileserver 88.5% (floor 88).
 - **Boots, one at a time under the lock, all passed on their first run:**

@@ -251,3 +251,26 @@ pub fn ours_tree(image: Vec<u8>) -> Tree {
     }
     tree
 }
+
+/// What dumpe2fs -h says of `image`'s features, block size and journal,
+/// printed into the test's log (cargo test -- --nocapture shows it);
+/// for `name` "default" (mkfs.ext4 with this host's own defaults), also
+/// checked to be what Linux disks are made with today.
+pub fn features(dir: &Path, name: &str, image: &[u8]) -> String {
+    let path = dir.join("features.img");
+    fs::write(&path, image).unwrap();
+    let out = Command::new(tool("dumpe2fs").unwrap()).arg("-h").arg(&path).output().unwrap();
+    fs::remove_file(&path).unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let wanted = ["Filesystem features:", "Block size:", "Inode size:", "Journal features:", "Journal checksum type:"];
+    let said: String = text.lines().filter(|l| wanted.iter().any(|w| l.starts_with(w))).map(|l| format!("  {l}\n")).collect();
+    println!("{name}: dumpe2fs -h\n{said}");
+    if name == "default" || name == "csum-64bit" {
+        let line = text.lines().find(|l| l.starts_with("Filesystem features:")).unwrap_or("");
+        for feature in ["has_journal", "extent", "64bit", "flex_bg", "metadata_csum", "dir_index", "huge_file", "dir_nlink", "extra_isize", "sparse_super", "large_file", "filetype"] {
+            assert!(line.split_whitespace().any(|f| f == feature), "{name}: mkfs.ext4 made no {feature}: {said}");
+        }
+        assert!(text.lines().any(|l| l.starts_with("Block size:") && l.ends_with(" 4096")), "{name}: not 4 KiB blocks: {said}");
+    }
+    said
+}

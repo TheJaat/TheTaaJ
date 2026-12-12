@@ -85,9 +85,10 @@ fn files_are_written_in_place_grown_and_cut() {
     if !have_tools() {
         return;
     }
-    for (name, args) in [("default", &[][..]), ("1k", &["-b", "1024"][..]), ("no-csum", &["-O", "^metadata_csum"][..]), ("ext4-32bit", &["-O", "^64bit,^metadata_csum"][..])] {
+    for (name, args) in [("default", &[][..]), ("csum-64bit", &["-b", "4096", "-O", "metadata_csum,64bit"][..]), ("1k", &["-b", "1024"][..]), ("no-csum", &["-O", "^metadata_csum"][..]), ("ext4-32bit", &["-O", "^64bit,^metadata_csum"][..])] {
         let dir = scratch(&format!("w-{name}"));
         let image = make(&dir, args, 32, &fill);
+        features(&dir, name, &image);
         let mut v = Ext4::mount(MemDevice(image)).unwrap();
         assert_eq!(v.read_only_because(), None, "{name}");
         v.set_clock(|| 1_765_432_100_123_456_789);
@@ -196,12 +197,13 @@ fn a_cut_at_any_write_of_a_file_change_leaves_it_whole_or_not_at_all() {
     if !have_tools() {
         return;
     }
-    for (name, args) in [("default", &[][..]), ("1k", &["-b", "1024"][..]), ("journal-v3", &[][..])] {
+    for (name, args) in [("default", &[][..]), ("csum-64bit", &["-b", "4096", "-O", "metadata_csum,64bit"][..]), ("1k", &["-b", "1024"][..]), ("journal-v3", &[][..])] {
         let dir = scratch(&format!("w-cut-{name}"));
         let mut image = make(&dir, args, 32, &fill);
         if name == "journal-v3" {
             image = journal_v3(&dir, &image);
         }
+        features(&dir, name, &image);
         // d/inner as four extents (every other block): the fifth needs a
         // node block.
         let mut v = Ext4::mount(MemDevice(image)).unwrap();
