@@ -28,6 +28,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use abi::{block, PciDeviceInfo};
 use ahci::{layout, Dma, Failure, Hba};
 use taaj::block_service::{self, Queued, DEPTH_MAX};
@@ -83,14 +85,33 @@ impl Hba for Registers {
 
 struct Sata {
     disk: ahci::Disk<Registers>,
+    /// The controller's interrupt line - or, with several disks
+    /// (ahci-ports-2), this disk's doorbell: a channel the line's thread
+    /// rings at each interrupt, as one line cannot be waited on by
+    /// several threads (whoever takes the count, the others miss it).
     interrupt: Option<Handle>,
+    bell: bool,
     /// What each slot's command is, for the log if it fails: whether a
     /// write, its first sector, how many.
     flight: [(bool, u64, u32); DEPTH_MAX],
+    /// Transfers that ended while an unaligned write waited for the disk
+    /// to be idle (ahci-4kn-1), and the write itself: said by `finished`
+    /// before the disk is asked.
+    done: [Option<(usize, u8)>; DEPTH_MAX],
     /// The device's handle, for clients' memory to be mapped for it
     /// (K80); None if its DMA does not see the caches - its transfers
     /// are then copied through the slots, which are kept in step.
     direct: Option<Handle>,
+}
+
+/// A disk's own sector size in its startup line (ahci-4kn-1): nothing
+/// for 512 bytes, as before; ", 4096-byte sectors" for a 4Kn disk.
+struct Logical(u32);
+
+impl core::fmt::Display for Logical {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        if self.0 as usize == block::SECTOR { Ok(()) } else { write!(f, ", {}-byte sectors", self.0) }
+    }
 }
 
 /// A failed command's block status, said in the log.
@@ -108,6 +129,28 @@ fn status(what: core::fmt::Arguments, result: Result<(), Failure>) -> u8 {
         Err(Failure::Aborted) => {
             println!("[ahci] {what}: aborted by another queued command's failure");
             block::IO_ERROR
+        }
+    }
+}
+
+impl Sata {
+    /// A transfer that ended: its slot and block status, a failure said
+    /// in the log.
+    fn report(&mut self, slot: usize, result: Result<(), Failure>) -> (usize, u8) {
+        if self.disk.lpm_dropped() {
+            println!("[ahci] port {}: a link error with link power management on - the link is kept awake from now on", self.disk.port());
+        }
+        let (write, sector, count) = self.flight[slot];
+        let what = if write { "write" } else { "read" };
+        (slot, status(format_args!("{what} of sector {sector} (+{count})"), result))
+    }
+
+    /// `report`, kept for `finished` to say (ahci-4kn-1). A slot each, so
+    /// there is always room.
+    fn keep(&mut self, slot: usize, result: Result<(), Failure>) {
+        let ended = self.report(slot, result);
+        if let Some(free) = self.done.iter_mut().find(|d| d.is_none()) {
+            *free = Some(ended);
         }
     }
 }
@@ -135,6 +178,25 @@ impl Queued for Sata {
 
     fn start(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> u8 {
         self.flight[slot] = (write, sector, count);
+        if write && !self.disk.aligned(sector, count) {
+            // A write not on a 4Kn disk's sectors' edges (ahci-4kn-1):
+            // read back around it and written whole, start to finish -
+            // so what is in flight ends first, kept for `finished`. No
+            // other command starts until it is written: this returns
+            // only then, and the service starts nothing meanwhile - a
+            // queued write to the same disk sector between the read and
+            // the write would be lost.
+            let mut ended = [None; DEPTH_MAX];
+            self.disk.finish_all(|other, result| ended[other] = Some(result));
+            for (other, result) in ended.into_iter().enumerate() {
+                if let Some(result) = result {
+                    self.keep(other, result);
+                }
+            }
+            let result = self.disk.write_unaligned(slot, sector, count);
+            self.keep(slot, result);
+            return block::OK;
+        }
         self.disk.begin(slot, write, sector, count);
         block::OK
     }
@@ -150,30 +212,54 @@ impl Queued for Sata {
         if !ahci::prd_can_say(at, count.checked_mul(ahci::SECTOR as u32)?) {
             return None;
         }
+        // Off a 4Kn disk's own sectors (ahci-4kn-1), through the slot too:
+        // a read there needs the scratch around the client's bytes, and a
+        // write a read of the sectors it shares first - `start` does both
+        // (`write_unaligned`). Never refused: fs writes 512-byte sectors.
+        if !self.disk.aligned(sector, count) {
+            return None;
+        }
         self.flight[slot] = (write, sector, count);
         self.disk.begin_at(slot, write, sector, count, at);
         Some(block::OK)
     }
 
     fn finished(&mut self) -> Option<(usize, u8)> {
+        if let Some(done) = self.done.iter_mut().find_map(Option::take) {
+            return Some(done);
+        }
         let (slot, result) = self.disk.poll()?;
-        let (write, sector, count) = self.flight[slot];
-        let what = if write { "write" } else { "read" };
-        Some((slot, status(format_args!("{what} of sector {sector} (+{count})"), result)))
+        Some(self.report(slot, result))
     }
 
     fn interrupt(&self) -> Option<Handle> {
         self.interrupt
     }
 
+    /// A doorbell's rings are messages: taken, all of them, so the wait
+    /// does not return at once for ever. (The service's interrupt_wait
+    /// on a channel fails at once, WrongType, and is harmless.) A ring
+    /// that comes after this is kept for the next wait: none is lost.
+    fn interrupt_seen(&mut self) {
+        if let (true, Some(bell)) = (self.bell, self.interrupt) {
+            let mut ring = [0u8; 1];
+            while matches!(taaj::object_wait_until(&[bell], taaj::ticks()), Ok(Some(_))) {
+                if taaj::receive(bell, &mut ring, &mut []).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
     fn flush(&mut self) -> u8 {
         status(format_args!("flush"), self.disk.flush())
     }
 
-    /// J117: TRIM, where the disk says it takes it - any sector, one
-    /// block of ranges a request.
+    /// J117: TRIM, where the disk says it takes it - in the disk's own
+    /// sectors (8 of 512 bytes on a 4Kn disk: only whole ones are
+    /// trimmed), one block of ranges a request.
     fn discard_limits(&self) -> Option<(u32, u32)> {
-        self.disk.identity.trim.then_some((1, ahci::TRIM_SECTORS_MAX))
+        self.disk.identity.trim.then_some((self.disk.logical() / ahci::SECTOR as u32, ahci::TRIM_SECTORS_MAX))
     }
 
     fn discard(&mut self, first: u64, count: u32) -> u8 {
@@ -197,7 +283,8 @@ fn map(memory: Handle, what: &str) -> Result<*mut u8, i64> {
     })
 }
 
-fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Sata, i64> {
+/// The controller's registers mapped, checked: their base and size.
+fn registers_of(info: &PciDeviceInfo, registers: Handle) -> Result<(*mut u8, usize), i64> {
     let is_ahci = (info.class, info.subclass, info.interface) == (ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE);
     // Where the registers begin in the mapping, and whether they all
     // fit in it: asked of the kernel, not taken from the description.
@@ -209,16 +296,85 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         return Err(2);
     }
     let page = map(registers, "the controller's registers")?;
-    let memory = map(dma, "the DMA memory")?;
     // SAFETY: inside the mapping (checked above).
-    let base = unsafe { page.add(offset) };
+    Ok((unsafe { page.add(offset) }, size))
+}
+
+/// A DMA memory handle, mapped, as `Dma`: all of it - how much there is
+/// decides how many commands may be in flight (the device table gives
+/// room for 8). An extra disk's (ahci-ports-2) size is asked of the
+/// kernel; its physical address is init's, told after the description.
+fn dma_of(dma: Handle, physical: u64, size: Option<usize>) -> Result<Dma, i64> {
+    let size = match size {
+        Some(size) => size,
+        None => taaj::memory_size(dma).map_err(|_| 4)? as usize,
+    };
+    if size < layout::needed(DATA_MAX) {
+        println!("[ahci] too little DMA memory for a disk");
+        return Err(4);
+    }
+    let memory = map(dma, "the DMA memory")?;
     // SAFETY: the DMA memory, all of it, mapped here and used for
-    // nothing else; `dma_physical` is where the kernel says it is. All
-    // of it: how much there is decides how many commands may be in
-    // flight (the device table gives room for 8).
-    let dma = unsafe { Dma::new(memory, info.dma_physical, info.dma_size as usize) };
+    // nothing else; `physical` is where the kernel says it is.
+    Ok(unsafe { Dma::new(memory, physical, size) })
+}
+
+/// A disk started on `port` (None: the first with a disk), said in the
+/// log as before.
+/// `ahci.lpm=` from the command line (ahci-alpm-1): 0 as given by
+/// default, 1 off, 2 force - set once in `main`, read by every disk's
+/// `start`.
+static LPM_OPTION: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn lpm_option() -> ahci::lpm::Option<'static> {
+    match LPM_OPTION.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => ahci::lpm::Option::Off,
+        2 => ahci::lpm::Option::Force,
+        _ => ahci::lpm::Option::Default,
+    }
+}
+
+/// Link power management for a disk just started (ahci-alpm-1, K83),
+/// and the log line saying which applied.
+fn start_lpm(disk: &mut ahci::Disk<Registers>, hba_vendor: u16) {
+    use ahci::lpm::{Off, Plan};
+    let port = disk.port();
+    let plan = disk.lpm_plan(lpm_option(), hba_vendor);
+    match plan {
+        Plan::Off(Off::ByOption) => println!("[ahci] port {port}: link power management off (ahci.lpm=off on the command line)"),
+        Plan::Off(Off::External) => println!("[ahci] port {port}: link power management off - a hot-plug or external port"),
+        Plan::Off(Off::HostHasNone) => println!("[ahci] port {port}: link power management: the controller has no partial or slumber state"),
+        Plan::Off(Off::NothingToUse) => println!("[ahci] port {port}: link power management: neither HIPM nor DIPM can be used"),
+        Plan::Off(Off::Quirk(q)) => println!(
+            "[ahci] port {port}: link power management off - \"{}\" is known to fail with it{} (Linux's quirk list); ahci.lpm=force turns it on",
+            q.model,
+            match q.when {
+                ahci::lpm::When::Always => "",
+                ahci::lpm::When::Sata1 => " as a SATA-1 disk",
+                ahci::lpm::When::AtiOrAmdHba => " behind an ATI or AMD controller",
+            }
+        ),
+        Plan::On { hipm, dipm, ipm, forced } => {
+            if let Some(q) = forced {
+                println!("[ahci] port {port}: link power management forced on (ahci.lpm=force), though \"{}\" is known to fail with it", q.model);
+            }
+            match disk.enable_lpm(plan) {
+                Ok(()) => println!(
+                    "[ahci] port {port}: link power management on (Linux's med_power_with_dipm): HIPM {}, DIPM {}, partial {}, slumber {}",
+                    if hipm { "on" } else { "off" },
+                    if dipm { "on" } else { "off" },
+                    if ipm & ahci::port::SCTL_IPM_NO_PARTIAL == 0 { "allowed" } else { "not" },
+                    if ipm & ahci::port::SCTL_IPM_NO_SLUMBER == 0 { "allowed" } else { "not" },
+                ),
+                Err(failure) => println!("[ahci] port {port}: link power management: the disk refused DIPM ({failure:?}) - the link kept awake"),
+            }
+        }
+    }
+}
+
+fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interrupt: Option<Handle>, port: Option<usize>) -> Result<Sata, i64> {
     let hba = Registers { base, size, interrupt };
-    let disk = ahci::Disk::start(hba, dma, interrupt.is_some()).map_err(|why| {
+    let disk = ahci::Disk::start_on(hba, dma, interrupt.is_some(), port).map_err(|why| {
         println!("[ahci] the controller would not start: {why}");
         5
     })?;
@@ -229,7 +385,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     let (major, minor, _) = disk.version;
     let sectors = disk.identity.sectors;
     println!(
-        "[ahci] AHCI {major}.{minor} controller at {:02x}:{:02x}.{}, {} ports; disk on port {}: {}, {} sectors ({} MiB), {}, {}",
+        "[ahci] AHCI {major}.{minor} controller at {:02x}:{:02x}.{}, {} ports; disk on port {}: {}, {} sectors ({} MiB){}, {}, {}",
         info.bus,
         info.device,
         info.function,
@@ -238,6 +394,8 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         disk.identity.model(),
         sectors,
         sectors / 2048,
+        // A 4Kn disk (ahci-4kn-1) says so; 512-byte ones as before.
+        Logical(disk.logical()),
         Depth(disk.queued(), disk.depth().min(DEPTH_MAX)),
         match (info.msix, info.msi) {
             (true, _) => "MSI-X interrupts",
@@ -245,12 +403,27 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
             _ => "polled",
         }
     );
+    let mut disk = disk;
+    start_lpm(&mut disk, info.vendor_id);
     // J117: a line of its own, as nvme's.
     if disk.identity.trim {
         println!("[ahci] takes discards: TRIM, up to {} sectors each", ahci::TRIM_SECTORS_MAX);
     }
-    Ok(Sata { disk, interrupt, flight: [(false, 0, 0); DEPTH_MAX], direct: None })
+    Ok(Sata { disk, interrupt, bell: false, flight: [(false, 0, 0); DEPTH_MAX], done: [None; DEPTH_MAX], direct: None })
 }
+
+/// A Sata moved to the thread that serves it (ahci-ports-2). Not Send by
+/// itself, for its raw pointers: the registers' mapping, shared by every
+/// disk - each writes only its own port's registers and its own bit of
+/// the controller's interrupt status (ahci::Disk::start_on) - and its
+/// own DMA memory, which only that thread touches from then on.
+struct Moved(Sata);
+// SAFETY: as above - moved once, used by one thread only.
+unsafe impl Send for Moved {}
+
+/// How many disks one controller is driven for, the first included: the
+/// first and init's three more for the installer (devices::TARGETS).
+const DISKS_MAX: usize = 4;
 
 /// "8 at once (NCQ)", or "one at a time": what the log says.
 struct Depth(bool, usize);
@@ -266,7 +439,8 @@ impl core::fmt::Display for Depth {
 
 fn main() -> i64 {
     // The device's handle (K75: its registers and interrupt are asked
-    // of it), its DMA memory (init's), its description, and requests.
+    // of it), its DMA memory (init's), its description (and the extra
+    // disks', ahci-ports-3), and requests.
     let (Some(handle), Some(dma), Some(device), Some(writers), Some(readers)) = (
         taaj::startup_handle(0),
         taaj::startup_handle(1),
@@ -278,10 +452,43 @@ fn main() -> i64 {
         return 1;
     };
 
+    // The description - after init's extra disks, if it offers any
+    // (ahci-ports-3): a message each of the DMA memory's physical address
+    // (8 bytes, little-endian) with its handle, writers and readers, for
+    // each more disk it would name. They come first, so that all of them
+    // are here when the description is.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    let described = match taaj::receive(device, &mut message, &mut []) {
-        Ok((n, _)) => &message[..n],
-        Err(_) => &[],
+    let mut extras: alloc::vec::Vec<(Handle, u64, Handle, Handle)> = alloc::vec::Vec::new();
+    let described = loop {
+        let mut handles = [0u64; 3];
+        match taaj::receive(device, &mut message, &mut handles) {
+            Ok((8, 3)) if extras.len() < DISKS_MAX - 1 => {
+                let physical = u64::from_le_bytes(message[..8].try_into().unwrap_or([0; 8]));
+                extras.push((handles[0], physical, handles[1], handles[2]));
+            }
+            Ok((_, 3)) => {
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+            }
+            // Its options from the command line (ahci-alpm-1): before
+            // the description, with no handles.
+            Ok((n, 0)) if devices::options_words(&message[..n]).is_some() => {
+                let words = devices::options_words(&message[..n]).unwrap_or("");
+                let option = match ahci::lpm::option(words) {
+                    ahci::lpm::Option::Off => 1,
+                    ahci::lpm::Option::Force => 2,
+                    ahci::lpm::Option::Unknown(word) => {
+                        println!("[ahci] \"ahci.lpm={word}\" is not known (off or force) - ignored");
+                        0
+                    }
+                    ahci::lpm::Option::Default => 0,
+                };
+                LPM_OPTION.store(option, core::sync::atomic::Ordering::Relaxed);
+            }
+            Ok((n, _)) => break &message[..n],
+            Err(_) => break &[][..],
+        }
     };
     let Some(mut info) = PciDeviceInfo::from_bytes(described) else {
         println!("[ahci] no usable device description");
@@ -295,10 +502,115 @@ fn main() -> i64 {
             return 2;
         }
     };
-    let mut sata = match start(&info, registers, dma, interrupt) {
-        Ok(sata) => sata,
+    let Ok(mapped) = registers_of(&info, registers) else { return 2 };
+    let first = match dma_of(dma, info.dma_physical, Some(info.dma_size as usize)) {
+        Ok(first) => first,
         Err(code) => return code,
     };
-    sata.direct = taaj::device::coherent(handle).then_some(handle);
-    block_service::serve_queued(&mut sata, "ahci", writers, readers)
+    // K80: clients' memory mapped for the HBA through the IOMMU, where
+    // its DMA sees the caches - for every disk on the controller: one
+    // device, one handle.
+    let direct = taaj::device::coherent(handle).then_some(handle);
+    if extras.is_empty() {
+        let mut sata = match start(&info, mapped, first, interrupt, None) {
+            Ok(sata) => sata,
+            Err(code) => return code,
+        };
+        sata.direct = direct;
+        return block_service::serve_queued(&mut sata, "ahci", writers, readers);
+    }
+    several(&info, mapped, first, interrupt, (writers, readers), &extras, direct)
+}
+
+/// Several disks on the controller (ahci-ports-2, K9): every port with a
+/// disk, in order, the first on init's first channels, each next on the
+/// next extra; each served by a thread of its own, its interrupt rung on
+/// its doorbell by one thread that waits on the line. Extras with no
+/// disk left for them have their channels closed: whoever asks there is
+/// told at once that nobody answers.
+fn several(info: &PciDeviceInfo, mapped: (*mut u8, usize), first: Dma, interrupt: Option<Handle>, channels: (Handle, Handle), extras: &[(Handle, u64, Handle, Handle)], direct: Option<Handle>) -> i64 {
+    let mut look = Registers { base: mapped.0, size: mapped.1, interrupt: None };
+    if let Err(why) = ahci::take_over(&mut look) {
+        println!("[ahci] the controller would not start: {why}");
+        return 5;
+    }
+    let found = ahci::disk_ports(&mut look, &first);
+    let ports: alloc::vec::Vec<usize> = (0..32).filter(|n| found & 1 << n != 0).collect();
+    println!("[ahci] the controller's disks: ports {:?}; {} more channels from init", ports, extras.len());
+    let Some(&port) = ports.first() else {
+        println!("[ahci] the controller would not start: no disk is attached");
+        return 5;
+    };
+    // Every disk polls when it waits itself (IDENTIFY, a flush): the line
+    // is the ringing thread's alone.
+    let mut disks = alloc::vec::Vec::new();
+    match start(info, mapped, first, None, Some(port)) {
+        Ok(sata) => disks.push((sata, channels)),
+        Err(code) => return code,
+    }
+    for (n, &(dma, physical, writers, readers)) in extras.iter().enumerate() {
+        let started = ports.get(n + 1).copied().ok_or(0).and_then(|port| {
+            let dma = dma_of(dma, physical, None)?;
+            start(info, mapped, dma, None, Some(port))
+        });
+        match started {
+            Ok(sata) => disks.push((sata, (writers, readers))),
+            Err(_) => {
+                for handle in [writers, readers, dma] {
+                    let _ = taaj::close(handle);
+                }
+            }
+        }
+    }
+    // The doorbells, and the thread that rings them.
+    if let Some(line) = interrupt {
+        let mut bells = alloc::vec::Vec::new();
+        for (sata, _) in disks.iter_mut() {
+            if let Ok((ring, bell)) = taaj::channel_create() {
+                sata.interrupt = Some(bell);
+                sata.bell = true;
+                bells.push(ring);
+            }
+        }
+        let rung = taaj::thread::spawn(move || loop {
+            if taaj::object_wait(&[line]).is_err() {
+                return;
+            }
+            let _ = taaj::interrupt_wait(line); // pending: returns at once
+            for &ring in &bells {
+                // A full doorbell has rung already: the disk will look.
+                let _ = taaj::send(ring, &[1], &[]);
+            }
+        });
+        if rung.is_err() {
+            println!("[ahci] no thread for the interrupt: the disks poll");
+            for (sata, _) in disks.iter_mut() {
+                sata.interrupt = None;
+                sata.bell = false;
+            }
+        }
+    }
+    for (sata, _) in disks.iter_mut() {
+        sata.direct = direct;
+    }
+    let (mut main, (writers, readers)) = disks.remove(0);
+    let mut served = alloc::vec::Vec::new();
+    for (sata, (writers, readers)) in disks {
+        let moved = Moved(sata);
+        match taaj::thread::spawn(move || {
+            let mut moved = moved;
+            let port = moved.0.disk.port();
+            let code = block_service::serve_queued(&mut moved.0, "ahci", writers, readers);
+            println!("[ahci] the disk on port {port} is no longer served ({code})");
+        }) {
+            Ok(thread) => served.push(thread),
+            Err(error) => println!("[ahci] no thread for a disk: {error:?}"),
+        }
+    }
+    let code = block_service::serve_queued(&mut main, "ahci", writers, readers);
+    // The others may still be in use: the process ends with the last.
+    for thread in served {
+        thread.join();
+    }
+    code
 }

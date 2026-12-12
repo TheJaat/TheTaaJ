@@ -764,13 +764,28 @@ fn start_test_driver(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma
     }
 }
 
+/// The drivers that read an `options` message (`devices::driver_options`:
+/// the command line's words for them, and the machine's SMBIOS names
+/// since dmi-quirks-1) before their description (nvme-apst-1). Another
+/// driver would take it for its description.
+const DRIVERS_WITH_OPTIONS: [&str; 2] = ["nvme", "ahci"];
+
 /// Starts a driver for a disk besides the system's (K12; several since
 /// K76): the same program as the system disk's kind would have, with its
 /// own device, DMA memory and request channel. Its description is sent
 /// first, as for the system's. `number` is its place among them: 0 is
 /// "install.disk", 1 "install.disk.2", ... (`devices::target_name`).
-fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
+fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle, line: &str, machine: &str) {
     let (Ok((info_tx, info_rx)), Ok((look_in, look_out))) = (taaj::channel_create(), taaj::channel_create()) else { return };
+    // Its options from the command line, as the system disk's driver
+    // (nvme-apst-1).
+    if DRIVERS_WITH_OPTIONS.contains(&name) {
+        let mut options = [0u8; abi::MESSAGE_MAX as usize];
+        let n = devices::driver_options(line, name, machine, &mut options);
+        if n > 0 {
+            let _ = taaj::send(info_tx, &options[..n], &[]);
+        }
+    }
     let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
     let grants = [
         (device, 0),
@@ -1243,6 +1258,19 @@ fn main() -> i64 {
     let _ = taaj::close(devices);
     // The command line's words (K132, K133).
     let line = core::str::from_utf8(&command_line[..command_line_len]).unwrap_or("");
+    // The machine's SMBIOS names (dmi-quirks-1, from Track D's
+    // machine_info): sent to the drivers that read options, which key
+    // some quirks by the machine as Linux's dmi_match does. None on a
+    // machine whose firmware gave none (QEMU's SeaBIOS gives the system's
+    // maker and product; AArch64's device tree, nothing).
+    let machine = match taaj::machine::Machine::read(system) {
+        Ok(m) => {
+            let pairs: alloc::vec::Vec<(&str, &str)> = devices::DMI_KEYS.iter().map(|(dmi, key)| (*dmi, m.get(key))).collect();
+            devices::machine_words(&pairs)
+        }
+        Err(_) => alloc::string::String::new(),
+    };
+    let machine = machine.as_str();
     let recovery = line.split(' ').any(|word| word == "recovery");
     let boot_slot = line.split(' ').find_map(|word| match word {
         "slot=a" => Some(b'a'),
@@ -1290,6 +1318,17 @@ fn main() -> i64 {
     // driver, unused. A missing disk: its channel is closed, and the
     // installer is told at once.
     let mut target_outs = [0; devices::TARGETS];
+    // A system disk on SATA (ahci-ports-3, K9): the controller may hold
+    // more disks than the first - a PC's chipset has one controller with
+    // several ports. Every installer's name no other disk took is offered
+    // to its driver, with DMA memory of its own: the driver serves a disk
+    // on each port it finds, and closes what it has no disk for (the
+    // installer is then told at once that nobody is there). Offered on
+    // the driver's first start only: init keeps no reading end, so that
+    // a closed one stays closed - a restarted driver serves the system
+    // disk alone.
+    let system_ahci = matches!(disk, Some((Device::Pci(info), _, _)) if (info.class, info.subclass) == (ahci::CLASS, ahci::SUBCLASS));
+    let mut ahci_extras: alloc::vec::Vec<(u64, Handle, Handle, Handle)> = alloc::vec::Vec::new();
     for (number, target) in target_disks.iter().enumerate() {
         let kept = ["target.in", "target.in.2", "target.in.3"][number];
         let Ok((target_in, target_out)) = keeper.pair(kept) else { return 2 };
@@ -1298,7 +1337,7 @@ fn main() -> i64 {
         match *target {
             Some(_) if recovering => {}
             Some((name, info, [device, dma, _])) => {
-                start_target(launcher, number, name, &info, device, dma, target_in);
+                start_target(launcher, number, name, &info, device, dma, target_in, line, machine);
                 // The driver's copy is now the only reading end:
                 // `start_target` closed init's, and keeper keeps the
                 // sending end alone (as `close_end` would). A driver that
@@ -1310,12 +1349,31 @@ fn main() -> i64 {
                 // init stopped mnt for not answering (K76's).
                 keeper.keep(kept, &[1], &[target_out]);
             }
+            None if system_ahci && recovering => {}
+            None if system_ahci => {
+                let dma = disk.and_then(|(_, [device, _, _], _)| {
+                    let key = ["ahci.extra.dma", "ahci.extra.dma.2", "ahci.extra.dma.3"][number];
+                    device_dma(&keeper, key, device, "ahci")
+                });
+                match (dma, taaj::channel_create()) {
+                    (Some((memory, physical, _)), Ok((look_in, look_out))) => {
+                        // look_out stays open, as start_target's: the
+                        // driver's read-only channel is not closed under it.
+                        let _ = look_out;
+                        ahci_extras.push((physical, memory, target_in, look_in));
+                        keeper.keep(kept, &[1], &[target_out]);
+                        println!("[init] \"{}\" offered to ahci, for a further disk on its controller", devices::target_name(number));
+                    }
+                    _ => keeper.close_end(kept, (target_in, target_out), 0),
+                }
+            }
             None => {
                 keeper.close_end(kept, (target_in, target_out), 0);
             }
         }
     }
     let [target_out, target_out_2, target_out_3] = target_outs;
+    let ahci_extras = core::cell::RefCell::new(ahci_extras);
     // The sound card's driver (K47): started once, here, and not
     // watched - like the GPU's, a driver nothing else waits on. Its
     // requests come on `audio_in`; programs reach it by the name
@@ -2092,6 +2150,26 @@ fn main() -> i64 {
         }
         // And each new disk driver, what its device is.
         if let (Some((info, _, _)), true) = (disk, service.name == disk_driver) {
+            // Its options from the command line first (nvme-apst-1), at
+            // every start: `nvme.apst=off`. Only to drivers that read
+            // them before the description.
+            if DRIVERS_WITH_OPTIONS.contains(&disk_driver) {
+                let mut options = [0u8; abi::MESSAGE_MAX as usize];
+                let n = devices::driver_options(line, disk_driver, machine, &mut options);
+                if n > 0 {
+                    let _ = taaj::send(disk_info_tx, &options[..n], &[]);
+                }
+            }
+            // The extra disks first (ahci-ports-3), once: the driver reads
+            // them until the description comes.
+            for (physical, memory, writers, readers) in ahci_extras.borrow_mut().drain(..) {
+                let handles = [memory, writers, readers];
+                if taaj::send(disk_info_tx, &physical.to_le_bytes(), &handles).is_err() {
+                    for handle in handles {
+                        let _ = taaj::close(handle);
+                    }
+                }
+            }
             match info {
                 Device::Pci(info) => taaj::send(disk_info_tx, &info.to_bytes(), &[])?,
                 Device::Mmio(info) => taaj::send(disk_info_tx, &info.to_bytes(), &[])?,

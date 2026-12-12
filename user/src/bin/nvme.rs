@@ -260,7 +260,7 @@ fn map(memory: Handle, what: &str) -> Result<*mut u8, i64> {
     })
 }
 
-fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>, device: Handle) -> Result<Nvme, i64> {
+fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>, device: Handle, options: &str) -> Result<Nvme, i64> {
     let is_nvme = (info.class, info.subclass, info.interface) == (nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE);
     // Where the registers begin in the mapping, and whether they all
     // fit in it: asked of the kernel, not taken from the description.
@@ -307,7 +307,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     // flight at once.
     let dma = unsafe { Dma::new(memory, info.dma_physical, info.dma_size as usize) };
     let vectors = if interrupt.is_some() { queues } else { 0 };
-    let disk = nvme::Disk::start_queues(bus, dma, vectors, queues).map_err(|why| {
+    let mut disk = nvme::Disk::start_queues(bus, dma, vectors, queues).map_err(|why| {
         println!("[nvme] the controller would not start: {why}");
         5
     })?;
@@ -336,6 +336,49 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
             _ => "polled",
         }
     );
+    // Its idle power states (nvme-apst-1, K83): the controller goes to
+    // them by itself when idle, if it offers APST - a laptop SSD saves
+    // most of its idle power so. QEMU's offers none.
+    //
+    // It has never run on a real drive here, and some drives hang with
+    // it: `nvme.apst=off` on the kernel's command line turns it off, and
+    // the drives Linux knows to fail (`nvme::APST_QUIRKS`) get it without
+    // their deepest state, or not at all. The log says which applied.
+    let option = nvme::apst_option(options);
+    if let nvme::ApstOption::Unknown(word) = option {
+        println!("[nvme] APST: \"nvme.apst={word}\" is not known (off or force) - ignored");
+    }
+    // The machine's names, forwarded by init (dmi-quirks-1): some
+    // quirks hold only on one machine.
+    let names = devices::DMI_KEYS.map(|(key, _)| devices::dmi_value(options, key));
+    let dmi = nvme::Dmi { sys_vendor: &names[0], product_name: &names[1], board_vendor: &names[2], board_name: &names[3] };
+    let quirk = nvme::apst_quirk(info.vendor_id, info.device_id, disk.controller.vendor, disk.controller.model(), &dmi);
+    let no_deepest = match nvme::apst_plan(option, quirk) {
+        nvme::ApstPlan::OffByOption => {
+            println!("[nvme] APST: off (nvme.apst=off on the command line)");
+            None
+        }
+        nvme::ApstPlan::OffByQuirk(q) => {
+            println!("[nvme] APST: off - the {} is known to fail with it (Linux's quirk list); nvme.apst=force turns it on", q.name);
+            None
+        }
+        nvme::ApstPlan::On { no_deepest, forced } => {
+            if let Some(q) = forced {
+                println!("[nvme] APST: forced on (nvme.apst=force), though the {} is known to fail with it", q.name);
+            }
+            if let Some(q) = no_deepest {
+                println!("[nvme] APST: the deepest power state left out - the {} drops off the bus from it (Linux's quirk list)", q.name);
+            }
+            Some(no_deepest.is_some())
+        }
+    };
+    match no_deepest.map(|no_deepest| disk.enable_apst(nvme::APST_LATENCY_MAX_US, no_deepest)) {
+        None => {}
+        Some(Ok(Some(table))) => println!("[nvme] APST: {}", nvme::ApstWords(&table, disk.controller.power_state_count)),
+        Some(Ok(None)) if disk.controller.apst => println!("[nvme] APST: no idle state wakes within {} ms: not used", nvme::APST_LATENCY_MAX_US / 1000),
+        Some(Ok(None)) => println!("[nvme] APST: not offered by the controller ({} power state(s))", disk.controller.power_state_count),
+        Some(Err(why)) => println!("[nvme] APST: {why} - the disk works without"),
+    }
     // J117: a line of its own, for the discard test - the line above
     // is matched by other tests as it is.
     if disk.controller.dataset_management {
@@ -360,11 +403,23 @@ fn main() -> i64 {
         return 1;
     };
 
+    // Its options from the kernel's command line, if there are any
+    // (nvme-apst-1: `nvme.apst=off|force`), come first; then the
+    // description.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    let described = match taaj::receive(device, &mut message, &mut []) {
-        Ok((n, _)) => &message[..n],
-        Err(_) => &[],
+    let mut options = [0u8; abi::MESSAGE_MAX as usize];
+    let mut options_len = 0;
+    let described = loop {
+        match taaj::receive(device, &mut message, &mut []) {
+            Ok((n, _)) if devices::options_words(&message[..n]).is_some() => {
+                options[..n].copy_from_slice(&message[..n]);
+                options_len = n;
+            }
+            Ok((n, _)) => break &message[..n],
+            Err(_) => break &[][..],
+        }
     };
+    let options = devices::options_words(&options[..options_len]).unwrap_or("");
     let Some(mut info) = PciDeviceInfo::from_bytes(described) else {
         println!("[nvme] no usable device description");
         return 2;
@@ -377,7 +432,7 @@ fn main() -> i64 {
             return 2;
         }
     };
-    let mut nvme = match start(&info, registers, dma, interrupt, handle) {
+    let mut nvme = match start(&info, registers, dma, interrupt, handle, options) {
         Ok(nvme) => nvme,
         Err(code) => return code,
     };

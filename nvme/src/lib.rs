@@ -139,6 +139,10 @@ pub mod admin {
     /// more than it was told it would be asked for.
     pub const SET_FEATURES: u8 = 0x09;
     pub const FEATURE_QUEUES: u32 = 0x07;
+    /// The feature "autonomous power state transition" (APST, nvme-apst-1,
+    /// K83): its data is a table of 32 entries, one per power state - after
+    /// how long idle, which state to go to.
+    pub const FEATURE_APST: u32 = 0x0C;
     /// IDENTIFY's CNS (what to identify): a namespace, the controller,
     /// the list of active namespaces.
     pub const CNS_NAMESPACE: u32 = 0;
@@ -282,6 +286,159 @@ fn text(bytes: &[u8]) -> Result<([u8; 40], usize), &'static str> {
     Ok((out, length))
 }
 
+/// What a known drive must not be asked (nvme-apst-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApstQuirk {
+    /// APST not at all (Linux's NVME_QUIRK_NO_APST).
+    NoApst,
+    /// Not the deepest state (NVME_QUIRK_NO_DEEPEST_PS).
+    NoDeepest,
+}
+
+/// Which drive a quirk is for: its PCI IDs, or the vendor IDENTIFY says
+/// with its model, exactly (space padding aside); or (dmi-quirks-1) its
+/// PCI IDs on one machine, or any drive on one machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drive {
+    Pci(u16, u16),
+    Model(u16, &'static str),
+    PciOn(u16, u16, On),
+    AnyOn(On),
+}
+
+/// A machine, by the SMBIOS names Linux's `dmi_match` compares (exactly,
+/// as `strcmp`; trailing spaces aside, which TheTaaJ's SMBIOS reader
+/// trims): the system's maker and product (type 1), or the board's
+/// maker - if given - and name (type 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum On {
+    Product(&'static str, &'static str),
+    Board(Option<&'static str>, &'static str),
+}
+
+/// The machine's SMBIOS names, as init forwards them (dmi-quirks-1);
+/// "" where the firmware gave none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dmi<'a> {
+    pub sys_vendor: &'a str,
+    pub product_name: &'a str,
+    pub board_vendor: &'a str,
+    pub board_name: &'a str,
+}
+
+impl On {
+    pub fn matches(&self, dmi: &Dmi) -> bool {
+        let is = |given: &str, wanted: &str| !wanted.is_empty() && given.trim_end_matches(' ') == wanted;
+        match *self {
+            On::Product(vendor, product) => is(dmi.sys_vendor, vendor) && is(dmi.product_name, product),
+            On::Board(vendor, name) => vendor.is_none_or(|v| is(dmi.board_vendor, v)) && is(dmi.board_name, name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quirk {
+    pub drive: Drive,
+    pub quirk: ApstQuirk,
+    /// The drive's name, for the log.
+    pub name: &'static str,
+}
+
+/// The drives Linux knows to fail with APST, and how. Taken from Linux's
+/// `drivers/nvme/host/pci.c` (`nvme_id_table`, keyed by PCI IDs) and
+/// `drivers/nvme/host/core.c` (`core_quirks`, keyed by vendor and model),
+/// at torvalds/linux 15e8f9651c20 (2026-12-10); only their APST quirks.
+/// And (dmi-quirks-1) the APST ones of pci.c's
+/// `check_vendor_combination_bug`, keyed by the machine's SMBIOS names
+/// too: Samsung 144d:a802 on two Dell laptops, 144d:a804 on two ASUS
+/// boards, any drive on a Lenovo N60z.
+pub const APST_QUIRKS: &[Quirk] = &[
+    // pci.c, check_vendor_combination_bug: "Several Samsung devices seem
+    // to drop off the PCIe bus randomly when APST is on and uses the
+    // deepest sleep state" (SM951, PM951, 950 PRO), on two Dell laptops.
+    Quirk { drive: Drive::PciOn(0x144d, 0xa802, On::Product("Dell Inc.", "XPS 15 9550")), quirk: ApstQuirk::NoDeepest, name: "Samsung SM951/PM951/950 PRO on a Dell XPS 15 9550" },
+    Quirk { drive: Drive::PciOn(0x144d, 0xa802, On::Product("Dell Inc.", "Precision 5510")), quirk: ApstQuirk::NoDeepest, name: "Samsung SM951/PM951/950 PRO on a Dell Precision 5510" },
+    // ... "Samsung SSD 960 EVO drops off the PCIe bus after system
+    // suspend" on two ASUS boards.
+    Quirk { drive: Drive::PciOn(0x144d, 0xa804, On::Board(Some("ASUSTeK COMPUTER INC."), "PRIME B350M-A")), quirk: ApstQuirk::NoApst, name: "Samsung 960 EVO on an ASUS PRIME B350M-A" },
+    Quirk { drive: Drive::PciOn(0x144d, 0xa804, On::Board(Some("ASUSTeK COMPUTER INC."), "PRIME Z370-A")), quirk: ApstQuirk::NoApst, name: "Samsung 960 EVO on an ASUS PRIME Z370-A" },
+    // ... "NVMe SSD drops off the PCIe bus after system idle for 10
+    // hours on a Lenovo N60z board" - any drive.
+    Quirk { drive: Drive::AnyOn(On::Board(None, "LXKT-ZXEG-N6")), quirk: ApstQuirk::NoApst, name: "drive on a Lenovo N60z (board LXKT-ZXEG-N6)" },
+    // pci.c
+    Quirk { drive: Drive::Pci(0x8086, 0xf1a5), quirk: ApstQuirk::NoDeepest, name: "Intel 600P/P3100" },
+    Quirk { drive: Drive::Pci(0x126f, 0x1001), quirk: ApstQuirk::NoDeepest, name: "Silicon Motion generic (126f:1001)" },
+    Quirk { drive: Drive::Pci(0x126f, 0x2262), quirk: ApstQuirk::NoDeepest, name: "Silicon Motion generic (126f:2262)" },
+    Quirk { drive: Drive::Pci(0x15b7, 0x5009), quirk: ApstQuirk::NoDeepest, name: "Sandisk SN550" },
+    Quirk { drive: Drive::Pci(0x1cc1, 0x8201), quirk: ApstQuirk::NoDeepest, name: "ADATA SX8200PNP 512GB" },
+    Quirk { drive: Drive::Pci(0x2646, 0x2262), quirk: ApstQuirk::NoDeepest, name: "Kingston SKC2000" },
+    Quirk { drive: Drive::Pci(0x2646, 0x2263), quirk: ApstQuirk::NoDeepest, name: "Kingston A2000" },
+    Quirk { drive: Drive::Pci(0x1e49, 0x0021), quirk: ApstQuirk::NoDeepest, name: "ZHITAI TiPro5000" },
+    Quirk { drive: Drive::Pci(0x1e49, 0x0041), quirk: ApstQuirk::NoDeepest, name: "ZHITAI TiPro7000" },
+    Quirk { drive: Drive::Pci(0x025e, 0xf1ac), quirk: ApstQuirk::NoDeepest, name: "Solidigm P44 Pro" },
+    // core.c: "seems to die using any APST states" (Ubuntu bug 1678184).
+    Quirk { drive: Drive::Model(0x1179, "THNSF5256GPUK TOSHIBA"), quirk: ApstQuirk::NoApst, name: "Toshiba THNSF5256GPUK" },
+    // core.c: times out and aborts I/O; set-feature cannot turn APST off after.
+    Quirk { drive: Drive::Model(0x1e0f, "KCD6XVUL6T40"), quirk: ApstQuirk::NoApst, name: "Kioxia CD6-V / HPE PE8030" },
+    // core.c: shares its PCI IDs with the 970 Evo Plus, which is fine.
+    Quirk { drive: Drive::Model(0x144d, "Samsung Portable SSD X5"), quirk: ApstQuirk::NoDeepest, name: "Samsung Portable SSD X5" },
+];
+
+/// The quirk for this drive - its PCI IDs, the vendor and model its
+/// IDENTIFY gave, and the machine it is in - the strongest if several
+/// hold (no APST before no deepest state: Linux ORs them, and no APST
+/// wins).
+pub fn apst_quirk(pci_vendor: u16, pci_device: u16, vendor: u16, model: &str, dmi: &Dmi) -> Option<&'static Quirk> {
+    let model = model.trim_end_matches(' ');
+    let holds = |q: &&Quirk| match q.drive {
+        Drive::Pci(v, d) => (v, d) == (pci_vendor, pci_device),
+        Drive::Model(v, m) => v == vendor && m == model,
+        Drive::PciOn(v, d, on) => (v, d) == (pci_vendor, pci_device) && on.matches(dmi),
+        Drive::AnyOn(on) => on.matches(dmi),
+    };
+    APST_QUIRKS.iter().filter(holds).find(|q| q.quirk == ApstQuirk::NoApst).or_else(|| APST_QUIRKS.iter().find(holds))
+}
+
+/// `nvme.apst=` on the kernel's command line: `off` (Linux:
+/// `nvme_core.default_ps_max_latency_us=0`), or `force` - on despite a
+/// quirk (Linux: `nvme_core.force_apst=1`). Anything else: as if absent,
+/// with the word given back to be said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApstOption<'a> {
+    Default,
+    Off,
+    Force,
+    Unknown(&'a str),
+}
+
+pub fn apst_option(options: &str) -> ApstOption<'_> {
+    // The last one counts, as Linux's command line does.
+    match options.split(' ').filter_map(|w| w.strip_prefix("nvme.apst=")).last() {
+        None => ApstOption::Default,
+        Some("off") => ApstOption::Off,
+        Some("force") => ApstOption::Force,
+        Some(other) => ApstOption::Unknown(other),
+    }
+}
+
+/// What to do: APST off (why), or on with or without the deepest state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApstPlan {
+    OffByOption,
+    OffByQuirk(&'static Quirk),
+    On { no_deepest: Option<&'static Quirk>, forced: Option<&'static Quirk> },
+}
+
+pub fn apst_plan(option: ApstOption, quirk: Option<&'static Quirk>) -> ApstPlan {
+    match (option, quirk) {
+        (ApstOption::Off, _) => ApstPlan::OffByOption,
+        (ApstOption::Force, Some(q)) => ApstPlan::On { no_deepest: None, forced: Some(q) },
+        (_, Some(q)) if q.quirk == ApstQuirk::NoApst => ApstPlan::OffByQuirk(q),
+        (_, Some(q)) => ApstPlan::On { no_deepest: Some(q), forced: None },
+        (_, None) => ApstPlan::On { no_deepest: None, forced: None },
+    }
+}
+
 /// What the controller said about itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Controller {
@@ -295,6 +452,100 @@ pub struct Controller {
     /// Whether it takes Dataset Management (ONCS bit 2): the command
     /// that deallocates blocks - a discard, an SSD's TRIM (J117).
     pub dataset_management: bool,
+    /// The PCI vendor ID it says it has (VID, bytes 0-1): what Linux's
+    /// model quirks are keyed by, with the model.
+    pub vendor: u16,
+    /// It moves between power states by itself when told how (APSTA,
+    /// byte 265 bit 0; nvme-apst-1).
+    pub apst: bool,
+    /// Its power states (NPSS, byte 263, is one less than how many),
+    /// from the descriptors at byte 2048, 32 bytes each.
+    pub power_states: [PowerState; POWER_STATES_MAX],
+    pub power_state_count: usize,
+}
+
+/// The most power states a controller has: 32 descriptors fit.
+pub const POWER_STATES_MAX: usize = 32;
+
+/// One power state, as its descriptor says: the most it draws (in
+/// centiwatts, or ten-thousandths of a watt if `MXPS` says so - kept as
+/// given), whether the controller stops doing I/O in it, and how long
+/// going in and coming out take (microseconds).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerState {
+    pub max_power: u16,
+    pub non_operational: bool,
+    pub entry_us: u32,
+    pub exit_us: u32,
+}
+
+/// The longest a disk may take to wake from an idle state APST takes it
+/// to, as Linux's default (`nvme_core.default_ps_max_latency_us`): 100
+/// ms. A deeper state wakes slower than that: not used.
+pub const APST_LATENCY_MAX_US: u32 = 100_000;
+
+/// APST's table (nvme-apst-1): for every power state, the shallowest
+/// non-operational state deeper than it whose exit latency is at most
+/// `latency_max_us`, and after how long idle to go there - a twentieth of
+/// that state's entry and exit latency together, in milliseconds (as
+/// Linux does: idle long enough that the transitions cost at most 5%).
+/// Each entry: bits 7:3 the state, bits 31:8 the milliseconds (24 bits).
+/// None if no state is deep enough and quick enough.
+///
+/// `no_deepest`: the deepest state is never a target (a quirk: some
+/// drives drop off the bus from it).
+pub fn apst_table(states: &[PowerState], latency_max_us: u32, no_deepest: bool) -> Option<[u64; POWER_STATES_MAX]> {
+    let mut table = [0u64; POWER_STATES_MAX];
+    let mut target: Option<u64> = None;
+    let count = states.len().min(POWER_STATES_MAX);
+    for state in (0..count).rev() {
+        if let Some(entry) = target {
+            table[state] = entry;
+        }
+        let s = states[state];
+        if !s.non_operational || s.exit_us > latency_max_us || (no_deepest && state + 1 == count) {
+            continue;
+        }
+        let total = u64::from(s.entry_us) + u64::from(s.exit_us);
+        let idle_ms = total.div_ceil(20).min((1 << 24) - 1);
+        target = Some((state as u64) << 3 | idle_ms << 8);
+    }
+    target.map(|_| table)
+}
+
+/// The table in words, for the log: `PS0-PS2 to PS3 after 2 ms; PS3 to
+/// PS4 after 51 ms` - the states that go to the same state, together.
+pub struct ApstWords<'a>(pub &'a [u64; POWER_STATES_MAX], pub usize);
+
+impl core::fmt::Display for ApstWords<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let (table, count) = (self.0, self.1.min(POWER_STATES_MAX));
+        let mut n = 0;
+        let mut first = true;
+        while n < count {
+            let entry = table[n];
+            if entry == 0 {
+                n += 1;
+                continue;
+            }
+            let mut last = n;
+            while last + 1 < count && table[last + 1] == entry {
+                last += 1;
+            }
+            if !first {
+                f.write_str("; ")?;
+            }
+            first = false;
+            if last == n {
+                write!(f, "PS{n}")?;
+            } else {
+                write!(f, "PS{n}-PS{last}")?;
+            }
+            write!(f, " to PS{} after {} ms", (entry >> 3) & 0x1F, (entry >> 8) & 0xFF_FFFF)?;
+            n = last + 1;
+        }
+        Ok(())
+    }
 }
 
 impl Controller {
@@ -309,12 +560,30 @@ impl Controller {
 pub fn identify_controller(data: &[u8; 4096]) -> Result<Controller, &'static str> {
     let (model, model_length) = text(&data[24..64])?;
     let namespaces = u32::from_le_bytes(data[516..520].try_into().unwrap_or([0; 4]));
+    // The power states (nvme-apst-1): NPSS at 263, APSTA at 265, the
+    // descriptors from 2048 - max power at 0-1, flags at 3 (bit 1: not
+    // operational), entry latency at 4-7, exit latency at 8-11.
+    let power_state_count = usize::from(data[263]) + 1;
+    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap_or([0; 4]));
+    let power_states = core::array::from_fn(|n| {
+        let at = 2048 + 32 * n;
+        PowerState {
+            max_power: u16::from_le_bytes([data[at], data[at + 1]]),
+            non_operational: data[at + 3] & 0b10 != 0,
+            entry_us: word(at + 4),
+            exit_us: word(at + 8),
+        }
+    });
     let optional = u16::from_le_bytes([data[520], data[521]]);
     Ok(Controller {
         model,
         model_length,
         transfer_max: (data[77] != 0).then_some(u32::from(data[77])),
         namespaces,
+        vendor: u16::from_le_bytes([data[0], data[1]]),
+        apst: data[265] & 1 != 0,
+        power_states,
+        power_state_count,
         dataset_management: optional & ONCS_DATASET_MANAGEMENT != 0,
     })
 }
@@ -537,6 +806,10 @@ pub struct Disk<B: Bus> {
     /// Told it is going off (`shut_down`): it must be started again
     /// before the next command.
     shut: bool,
+    /// APST's latency limit once it was switched on (nvme-apst-1): a
+    /// reset puts the controller's features back to their defaults, so
+    /// the table is given again after one.
+    apst_latency: Option<(u32, bool)>,
     pub version: (u32, u32),
     /// K10: how many slots - commands in flight at once - and how far
     /// apart their data is; where the scratch page (`transfer`) is.
@@ -603,7 +876,17 @@ impl<B: Bus> Disk<B> {
         let list_words: [u32; 1024] = core::array::from_fn(|n| (list[n / 2] >> (32 * (n % 2))) as u32);
         dma.write_words(layout::PRP_LIST, &list_words[..2 * data_pages.min(512)]);
 
-        let unknown_controller = Controller { model: [0; 40], model_length: 0, transfer_max: None, namespaces: 0, dataset_management: false };
+        let unknown_controller = Controller {
+            model: [0; 40],
+            model_length: 0,
+            transfer_max: None,
+            namespaces: 0,
+            vendor: 0,
+            apst: false,
+            power_states: [PowerState::default(); POWER_STATES_MAX],
+            power_state_count: 1,
+            dataset_management: false,
+        };
         let mut disk = Disk {
             bus,
             dma,
@@ -623,6 +906,7 @@ impl<B: Bus> Disk<B> {
             data_max: slot_pages * layout::PAGE,
             per_block: 1,
             shut: false,
+            apst_latency: None,
             version: (vs >> 16, (vs >> 8) & 0xFF),
             depth,
             slot_stride: slot_pages * layout::PAGE,
@@ -733,6 +1017,27 @@ impl<B: Bus> Disk<B> {
     /// How many I/O queue pairs it has (K79).
     pub fn queues(&self) -> usize {
         self.queues
+    }
+
+    /// APST switched on (nvme-apst-1, K83): the controller goes to its
+    /// idle power states by itself, as `apst_table` says. Ok(None) if it
+    /// does not offer APST, or has no state deep and quick enough; else
+    /// the table it was given. Not while I/O is in flight: an admin
+    /// command, at the driver's start.
+    pub fn enable_apst(&mut self, latency_max_us: u32, no_deepest: bool) -> Result<Option<[u64; POWER_STATES_MAX]>, &'static str> {
+        if !self.controller.apst {
+            return Ok(None);
+        }
+        let count = self.controller.power_state_count;
+        let Some(table) = apst_table(&self.controller.power_states[..count], latency_max_us, no_deepest) else { return Ok(None) };
+        let words: [u32; 2 * POWER_STATES_MAX] = core::array::from_fn(|n| (table[n / 2] >> (32 * (n % 2))) as u32);
+        self.dma.write_words(layout::DATA, &words);
+        let data = self.dma.physical(layout::DATA);
+        // CDW11 bit 0: APSTE, on.
+        self.admin_command(admin::SET_FEATURES, 0, data, [admin::FEATURE_APST, 1, 0, 0, 0, 0])
+            .map_err(|_| "the controller refused APST")?;
+        self.apst_latency = Some((latency_max_us, no_deepest));
+        Ok(Some(table))
     }
 
     fn identify(&mut self, cns: u32, namespace: u32) -> Result<[u8; 4096], &'static str> {
@@ -958,7 +1263,13 @@ impl<B: Bus> Disk<B> {
             }
         }
         self.enable()?;
-        self.create_io_queues()
+        self.create_io_queues()?;
+        // Its features were reset with it: APST again, if it was on. A
+        // refusal now leaves it off - the disk works without.
+        if let Some((latency, no_deepest)) = self.apst_latency {
+            let _ = self.enable_apst(latency, no_deepest);
+        }
+        Ok(())
     }
 
     /// The disk's size in sectors of 512 bytes.

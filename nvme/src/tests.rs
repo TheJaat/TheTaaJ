@@ -148,6 +148,13 @@ struct State {
     /// but kept, up to this tail, until `release_reversed`.
     hold_io: bool,
     held_tail: Option<u32>,
+    /// nvme-apst-1: whether it offers APST, its power states (max power,
+    /// not operational, entry and exit latency), and the APST table it
+    /// was given, if any.
+    apsta: bool,
+    vid: u16,
+    power_states: Vec<PowerState>,
+    apst_given: Option<Vec<u64>>,
     /// J117: it takes Dataset Management (ONCS bit 2).
     dataset_management: bool,
 }
@@ -275,6 +282,18 @@ impl State {
                             page[24..24 + self.model.len()].copy_from_slice(self.model.as_bytes());
                             page[77] = self.mdts;
                             page[516..520].copy_from_slice(&4u32.to_le_bytes());
+                            if !self.power_states.is_empty() {
+                                page[263] = (self.power_states.len() - 1) as u8;
+                            }
+                            page[265] = u8::from(self.apsta);
+                            page[0..2].copy_from_slice(&self.vid.to_le_bytes());
+                            for (n, ps) in self.power_states.iter().enumerate() {
+                                let at = 2048 + 32 * n;
+                                page[at..at + 2].copy_from_slice(&ps.max_power.to_le_bytes());
+                                page[at + 3] = if ps.non_operational { 0b10 } else { 0 };
+                                page[at + 4..at + 8].copy_from_slice(&ps.entry_us.to_le_bytes());
+                                page[at + 8..at + 12].copy_from_slice(&ps.exit_us.to_le_bytes());
+                            }
                             if self.dataset_management {
                                 page[520] = ONCS_DATASET_MANAGEMENT as u8;
                             }
@@ -300,6 +319,15 @@ impl State {
                     }
                     assert_eq!(prp1 % layout::PAGE as u64, 0, "IDENTIFY's answer goes to a page");
                     self.at(prp1, 4096).copy_from_slice(&page);
+                    0
+                }
+                admin::SET_FEATURES if c[10] & 0xFF == admin::FEATURE_APST => {
+                    if !self.apsta {
+                        return 0x02; // invalid field
+                    }
+                    assert_eq!(c[11] & 1, 1, "APSTE: on");
+                    let table: Vec<u64> = self.at(prp1, 256).chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+                    self.apst_given = Some(table);
                     0
                 }
                 admin::SET_FEATURES => {
@@ -1084,6 +1112,177 @@ fn a_reset_makes_every_queue_again() {
         done += 1;
     }
     assert_eq!(done, 4);
+}
+
+/// nvme-apst-1: a laptop SSD's power states, as a Samsung 970's say -
+/// three operational, then PS3 (0.21 ms in, 1.2 ms out) and PS4 (2 ms in,
+/// 8 ms out), both not operational.
+fn laptop_states() -> Vec<PowerState> {
+    let op = |max_power| PowerState { max_power, non_operational: false, entry_us: 0, exit_us: 0 };
+    vec![
+        op(620),
+        op(430),
+        op(210),
+        PowerState { max_power: 4, non_operational: true, entry_us: 210, exit_us: 1200 },
+        PowerState { max_power: 1, non_operational: true, entry_us: 2000, exit_us: 8000 },
+    ]
+}
+
+#[test]
+fn the_apst_table_goes_to_the_shallowest_idle_state_quick_enough() {
+    let states = laptop_states();
+    let table = apst_table(&states, APST_LATENCY_MAX_US, false).unwrap();
+    // PS3: (210 + 1200) / 20 = 70.5, so 71 ms; PS4: 10000 / 20 = 500 ms.
+    let to = |state: u64, ms: u64| state << 3 | ms << 8;
+    assert_eq!(&table[..5], &[to(3, 71), to(3, 71), to(3, 71), to(4, 500), 0]);
+    assert!(table[5..].iter().all(|&e| e == 0));
+    assert_eq!(ApstWords(&table, 5).to_string(), "PS0-PS2 to PS3 after 71 ms; PS3 to PS4 after 500 ms");
+
+    // PS4 wakes too slowly for 5 ms: PS3 is the deepest.
+    let table = apst_table(&states, 5000, false).unwrap();
+    assert_eq!(&table[..5], &[to(3, 71), to(3, 71), to(3, 71), 0, 0]);
+    assert_eq!(ApstWords(&table, 5).to_string(), "PS0-PS2 to PS3 after 71 ms");
+
+    // Nothing quick enough, or no idle state at all: no table.
+    assert_eq!(apst_table(&states, 1000, false), None);
+    assert_eq!(apst_table(&states[..3], APST_LATENCY_MAX_US, false), None);
+    assert_eq!(apst_table(&[], APST_LATENCY_MAX_US, false), None);
+
+    // A huge latency: the idle time is capped at 24 bits.
+    let slow = [PowerState { non_operational: true, entry_us: u32::MAX, exit_us: 0, max_power: 0 }];
+    let op = [PowerState::default(), slow[0]];
+    assert_eq!(apst_table(&op, APST_LATENCY_MAX_US, false).unwrap()[0] >> 8, (1 << 24) - 1);
+}
+
+#[test]
+fn apst_is_read_from_identify_and_given_to_the_controller() {
+    let sim = machine();
+    {
+        let mut s = sim.0.borrow_mut();
+        s.apsta = true;
+        s.power_states = laptop_states();
+    }
+    let mut disk = start(&sim, false).unwrap();
+    assert!(disk.controller.apst);
+    assert_eq!(disk.controller.power_state_count, 5);
+    assert_eq!(&disk.controller.power_states[..5], &laptop_states()[..]);
+    let table = disk.enable_apst(APST_LATENCY_MAX_US, false).unwrap().unwrap();
+    assert_eq!(sim.0.borrow().apst_given.as_deref(), Some(&table[..]));
+    // And the disk still works after.
+    disk.transfer(false, 3, 1).unwrap();
+    // A reset forgets features: the table is given again.
+    sim.0.borrow_mut().apst_given = None;
+    disk.reset().unwrap();
+    assert_eq!(sim.0.borrow().apst_given.as_deref(), Some(&table[..]));
+    disk.transfer(false, 4, 1).unwrap();
+}
+
+#[test]
+fn without_apst_nothing_is_asked() {
+    // QEMU's: no APSTA, one power state.
+    let sim = machine();
+    let mut disk = start(&sim, false).unwrap();
+    assert!(!disk.controller.apst);
+    assert_eq!(disk.controller.power_state_count, 1);
+    assert_eq!(disk.enable_apst(APST_LATENCY_MAX_US, false), Ok(None));
+    assert_eq!(sim.0.borrow().apst_given, None);
+    // States, but no APSTA: not asked either.
+    let sim = machine();
+    sim.0.borrow_mut().power_states = laptop_states();
+    let mut disk = start(&sim, false).unwrap();
+    assert_eq!(disk.enable_apst(APST_LATENCY_MAX_US, false), Ok(None));
+    assert_eq!(sim.0.borrow().apst_given, None);
+}
+
+#[test]
+fn the_deepest_state_can_be_left_out() {
+    let states = laptop_states();
+    let to = |state: u64, ms: u64| state << 3 | ms << 8;
+    let table = apst_table(&states, APST_LATENCY_MAX_US, true).unwrap();
+    assert_eq!(&table[..5], &[to(3, 71), to(3, 71), to(3, 71), 0, 0]);
+    // Only one idle state, and it is the deepest: no table.
+    assert_eq!(apst_table(&states[..4], APST_LATENCY_MAX_US, true), None);
+}
+
+#[test]
+fn known_drives_are_found_by_pci_ids_or_by_model() {
+    let quirk = |pv, pd, v, m| apst_quirk(pv, pd, v, m, &Dmi::default()).map(|q| (q.quirk, q.name));
+    assert_eq!(quirk(0x2646, 0x2263, 0x2646, "KINGSTON SA2000M8500G"), Some((ApstQuirk::NoDeepest, "Kingston A2000")));
+    assert_eq!(quirk(0x8086, 0xf1a5, 0x8086, "INTEL SSDPEKKW256G7"), Some((ApstQuirk::NoDeepest, "Intel 600P/P3100")));
+    // By model, the space padding aside; another model of the vendor is not.
+    assert_eq!(quirk(0x1179, 0x0115, 0x1179, "THNSF5256GPUK TOSHIBA                   "), Some((ApstQuirk::NoApst, "Toshiba THNSF5256GPUK")));
+    assert_eq!(quirk(0x1179, 0x0115, 0x1179, "THNSF5512GPUK TOSHIBA"), None);
+    // The X5 shares the 970 Evo Plus's PCI IDs: by model only.
+    assert_eq!(quirk(0x144d, 0xa808, 0x144d, "Samsung Portable SSD X5"), Some((ApstQuirk::NoDeepest, "Samsung Portable SSD X5")));
+    assert_eq!(quirk(0x144d, 0xa808, 0x144d, "Samsung SSD 970 EVO Plus 1TB"), None);
+    // QEMU's.
+    assert_eq!(quirk(0x1b36, 0x0010, 0x1b36, "QEMU NVMe Ctrl"), None);
+    // Every entry is found by its own key, and no key is listed twice.
+    for (n, q) in APST_QUIRKS.iter().enumerate() {
+        assert!(APST_QUIRKS[..n].iter().all(|other| other.drive != q.drive), "{} twice", q.name);
+    }
+}
+
+#[test]
+fn machine_keyed_quirks_need_the_machine() {
+    let dell = Dmi { sys_vendor: "Dell Inc.", product_name: "XPS 15 9550", ..Dmi::default() };
+    let asus = Dmi { board_vendor: "ASUSTeK COMPUTER INC.", board_name: "PRIME Z370-A", ..Dmi::default() };
+    let n60z = Dmi { board_vendor: "LENOVO", board_name: "LXKT-ZXEG-N6", ..Dmi::default() };
+    let quirk = |pv, pd, dmi: &Dmi| apst_quirk(pv, pd, pv, "x", dmi).map(|q| q.quirk);
+    assert_eq!(quirk(0x144d, 0xa802, &dell), Some(ApstQuirk::NoDeepest));
+    assert_eq!(quirk(0x144d, 0xa802, &Dmi { product_name: "Precision 5510", ..dell }), Some(ApstQuirk::NoDeepest));
+    assert_eq!(quirk(0x144d, 0xa802, &Dmi { product_name: "XPS 13 9350", ..dell }), None, "another Dell");
+    assert_eq!(quirk(0x144d, 0xa802, &Dmi::default()), None, "no SMBIOS: no machine quirk");
+    assert_eq!(quirk(0x144d, 0xa804, &asus), Some(ApstQuirk::NoApst));
+    assert_eq!(quirk(0x144d, 0xa804, &Dmi { board_vendor: "ASUS", ..asus }), None, "the maker is compared too");
+    assert_eq!(quirk(0x144d, 0xa804, &dell), None);
+    // Exactly, as strcmp - but trailing spaces from the firmware aside.
+    assert_eq!(quirk(0x144d, 0xa804, &Dmi { board_name: "PRIME Z370-A  ", ..asus }), Some(ApstQuirk::NoApst));
+    assert_eq!(quirk(0x144d, 0xa804, &Dmi { board_name: "PRIME Z370-A II", ..asus }), None);
+    // The N60z: any drive, and no APST beats an Intel 600P's no-deepest.
+    assert_eq!(quirk(0x1b36, 0x0010, &n60z), Some(ApstQuirk::NoApst));
+    assert_eq!(quirk(0x8086, 0xf1a5, &n60z), Some(ApstQuirk::NoApst));
+    assert_eq!(quirk(0x8086, 0xf1a5, &Dmi::default()), Some(ApstQuirk::NoDeepest));
+}
+
+#[test]
+fn the_switch_and_the_quirks_decide_together() {
+    assert_eq!(apst_option(""), ApstOption::Default);
+    assert_eq!(apst_option("nvme.apst=off"), ApstOption::Off);
+    assert_eq!(apst_option("nvme.apst=force nvme.x=1"), ApstOption::Force);
+    assert_eq!(apst_option("nvme.apst=off nvme.apst=force"), ApstOption::Force);
+    assert_eq!(apst_option("nvme.apst=maybe"), ApstOption::Unknown("maybe"));
+    let no_apst = apst_quirk(0x1179, 0, 0x1179, "THNSF5256GPUK TOSHIBA", &Dmi::default()).unwrap();
+    let no_deepest = apst_quirk(0x2646, 0x2263, 0, "", &Dmi::default()).unwrap();
+    assert_eq!(apst_plan(ApstOption::Default, None), ApstPlan::On { no_deepest: None, forced: None });
+    assert_eq!(apst_plan(ApstOption::Off, None), ApstPlan::OffByOption);
+    assert_eq!(apst_plan(ApstOption::Off, Some(no_deepest)), ApstPlan::OffByOption);
+    assert_eq!(apst_plan(ApstOption::Default, Some(no_apst)), ApstPlan::OffByQuirk(no_apst));
+    assert_eq!(apst_plan(ApstOption::Unknown("x"), Some(no_apst)), ApstPlan::OffByQuirk(no_apst));
+    assert_eq!(apst_plan(ApstOption::Default, Some(no_deepest)), ApstPlan::On { no_deepest: Some(no_deepest), forced: None });
+    assert_eq!(apst_plan(ApstOption::Force, Some(no_apst)), ApstPlan::On { no_deepest: None, forced: Some(no_apst) });
+}
+
+#[test]
+fn a_quirked_drive_is_given_the_table_without_its_deepest_state() {
+    let sim = machine();
+    {
+        let mut s = sim.0.borrow_mut();
+        s.apsta = true;
+        s.vid = 0x144d;
+        s.model = "Samsung Portable SSD X5".into();
+        s.power_states = laptop_states();
+    }
+    let mut disk = start(&sim, false).unwrap();
+    assert_eq!(disk.controller.vendor, 0x144d);
+    let quirk = apst_quirk(0x144d, 0xa808, disk.controller.vendor, disk.controller.model(), &Dmi::default()).unwrap();
+    assert_eq!(quirk.quirk, ApstQuirk::NoDeepest);
+    let table = disk.enable_apst(APST_LATENCY_MAX_US, true).unwrap().unwrap();
+    assert_eq!(table[3], 0, "PS3 goes nowhere: PS4 is left out");
+    // After a reset, the same table: still without PS4.
+    sim.0.borrow_mut().apst_given = None;
+    disk.reset().unwrap();
+    assert_eq!(sim.0.borrow().apst_given.as_deref(), Some(&table[..]));
 }
 
 /// J117: a discard deallocates the whole blocks inside it, by one

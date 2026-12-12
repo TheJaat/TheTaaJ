@@ -314,9 +314,151 @@ impl Taken {
     }
 }
 
+/// A driver's options from the kernel's command line (nvme-apst-1): the
+/// words that begin with its name and a dot, such as `nvme.apst=off`,
+/// sent to it as one message `options <word> <word>...` before its
+/// description. Written into `out`; its length, or 0 when the line has
+/// none for this driver (then nothing is sent). Words that do not fit
+/// are left out whole. `machine`: the machine's names as words
+/// (`machine_words`, dmi-quirks-1), appended after the line's - sent
+/// even when the line has none.
+pub fn driver_options(line: &str, driver: &str, machine: &str, out: &mut [u8]) -> usize {
+    const HEAD: &[u8] = b"options";
+    if out.len() < HEAD.len() {
+        return 0;
+    }
+    out[..HEAD.len()].copy_from_slice(HEAD);
+    let mut n = HEAD.len();
+    let ours = |word: &str| word.strip_prefix(driver).is_some_and(|rest| rest.starts_with('.') && rest.len() > 1);
+    let words = line.split(' ').filter(|w| ours(w)).chain(machine.split(' ').filter(|w| w.starts_with(DMI_PREFIX)));
+    for word in words {
+        if n + 1 + word.len() > out.len() {
+            continue;
+        }
+        out[n] = b' ';
+        out[n + 1..n + 1 + word.len()].copy_from_slice(word.as_bytes());
+        n += 1 + word.len();
+    }
+    if n == HEAD.len() {
+        0
+    } else {
+        n
+    }
+}
+
+/// The machine's SMBIOS names in an `options` message (dmi-quirks-1):
+/// words `dmi.<key>=<value>`, Linux's DMI field names as keys.
+pub const DMI_PREFIX: &str = "dmi.";
+
+/// The four names drivers key quirks by, as Linux's `dmi_match` fields,
+/// and the `machine_info` keys they come from (Track D's sysinfo-1).
+pub const DMI_KEYS: [(&str, &str); 4] = [
+    ("sys_vendor", "machine.maker"),
+    ("product_name", "machine.product"),
+    ("board_vendor", "board.vendor"),
+    ("board_name", "board.name"),
+];
+
+/// `(key, value)` pairs as words for `driver_options`: `dmi.key=value`,
+/// the value's spaces, `%` and anything not printable ASCII as `%XX`
+/// (a word has no space). Empty values are left out.
+pub fn machine_words(pairs: &[(&str, &str)]) -> alloc::string::String {
+    use core::fmt::Write;
+    let mut words = alloc::string::String::new();
+    for (key, value) in pairs.iter().filter(|(_, v)| !v.is_empty()) {
+        if !words.is_empty() {
+            words.push(' ');
+        }
+        let _ = write!(words, "{DMI_PREFIX}{key}=");
+        for &b in value.as_bytes() {
+            if b > b' ' && b < 0x7F && b != b'%' {
+                words.push(b as char);
+            } else {
+                let _ = write!(words, "%{b:02X}");
+            }
+        }
+    }
+    words
+}
+
+/// The value of `dmi.<key>` among an `options` message's words, decoded;
+/// "" if absent (or not text).
+pub fn dmi_value(words: &str, key: &str) -> alloc::string::String {
+    let Some(encoded) = words.split(' ').find_map(|w| w.strip_prefix(DMI_PREFIX)?.strip_prefix(key)?.strip_prefix('=')) else {
+        return alloc::string::String::new();
+    };
+    let bytes = encoded.as_bytes();
+    let mut out = alloc::vec::Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%').then(|| bytes.get(i + 1..i + 3)).flatten().and_then(|h| core::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    alloc::string::String::from_utf8(out).unwrap_or_default()
+}
+
+/// The words of an `options` message, None for any other message.
+pub fn options_words(message: &[u8]) -> Option<&str> {
+    let rest = message.strip_prefix(b"options")?;
+    if !(rest.is_empty() || rest.starts_with(b" ")) {
+        return None;
+    }
+    core::str::from_utf8(rest).ok().map(str::trim)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_driver_gets_only_its_own_words_from_the_command_line() {
+        let mut out = [0u8; 64];
+        let n = driver_options("recovery nvme.apst=off slot=a nvmex.y=1 nvme. ahci.lpm=off nvme.other=2", "nvme", "", &mut out);
+        assert_eq!(&out[..n], b"options nvme.apst=off nvme.other=2");
+        assert_eq!(options_words(&out[..n]), Some("nvme.apst=off nvme.other=2"));
+        assert_eq!(driver_options("recovery slot=b", "nvme", "", &mut out), 0);
+        assert_eq!(driver_options("", "nvme", "", &mut out), 0);
+        // A word that does not fit is left out whole.
+        let mut small = [0u8; 24];
+        let n = driver_options("nvme.apst=off nvme.something=long", "nvme", "", &mut small);
+        assert_eq!(&small[..n], b"options nvme.apst=off");
+        // Not options: a description, or a word that only begins so.
+        assert_eq!(options_words(b"optionsx"), None);
+        assert_eq!(options_words(b"pci..."), None);
+        assert_eq!(options_words(b"options"), Some(""));
+    }
+
+    #[test]
+    fn the_machines_names_travel_as_words() {
+        let words = machine_words(&[("sys_vendor", "Dell Inc."), ("product_name", ""), ("board_vendor", "ASUSTeK COMPUTER INC."), ("board_name", "100% \u{e9}t\u{e9}")]);
+        assert_eq!(words, "dmi.sys_vendor=Dell%20Inc. dmi.board_vendor=ASUSTeK%20COMPUTER%20INC. dmi.board_name=100%25%20%C3%A9t%C3%A9");
+        let mut out = [0u8; 256];
+        let n = driver_options("nvme.apst=force dmi.sys_vendor=spoofed", "nvme", &words, &mut out);
+        let sent = options_words(&out[..n]).unwrap();
+        assert!(sent.starts_with("nvme.apst=force dmi.sys_vendor=Dell%20Inc. "), "the command line's dmi. words are not passed: {sent}");
+        assert_eq!(dmi_value(sent, "sys_vendor"), "Dell Inc.");
+        assert_eq!(dmi_value(sent, "board_vendor"), "ASUSTeK COMPUTER INC.");
+        assert_eq!(dmi_value(sent, "board_name"), "100% \u{e9}t\u{e9}");
+        assert_eq!(dmi_value(sent, "product_name"), "");
+        assert_eq!(dmi_value(sent, "board"), "", "a key is matched whole");
+        // Only the machine's names: sent all the same.
+        let n = driver_options("", "ahci", &words, &mut out);
+        assert!(options_words(&out[..n]).unwrap().starts_with("dmi.sys_vendor="));
+        assert_eq!(driver_options("", "ahci", "", &mut out), 0);
+        // A broken escape is kept as it is.
+        assert_eq!(dmi_value("dmi.board_name=a%2", "board_name"), "a%2");
+        assert_eq!(dmi_value("dmi.board_name=a%zzb", "board_name"), "a%zzb");
+    }
+
 
     fn pci(vendor: u16, device: u16, class: (u8, u8, u8)) -> Pci {
         Pci { vendor, device, class: class.0, subclass: class.1, interface: class.2 }

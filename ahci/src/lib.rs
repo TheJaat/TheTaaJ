@@ -93,6 +93,14 @@ pub mod hba {
     pub const CAP_SNCQ: u32 = 1 << 30;
     /// CAP: staggered spin-up - each disk is spun up by the driver.
     pub const CAP_SSS: u32 = 1 << 27;
+    /// CAP: aggressive link power management - the HBA takes an idle
+    /// link to partial or slumber itself (PxCMD.ALPE) (ahci-alpm-1).
+    pub const CAP_SALP: u32 = 1 << 26;
+    /// CAP: the links can go to slumber, and to partial.
+    pub const CAP_SSC: u32 = 1 << 14;
+    pub const CAP_PSC: u32 = 1 << 13;
+    /// CAP2: DevSleep.
+    pub const CAP2_SDS: u32 = 1 << 3;
     pub const GHC_HR: u32 = 1 << 0;
     pub const GHC_IE: u32 = 1 << 1;
     pub const GHC_AE: u32 = 1 << 31;
@@ -160,6 +168,26 @@ pub mod port {
     pub const CMD_FRE: u32 = 1 << 4;
     pub const CMD_FR: u32 = 1 << 14;
     pub const CMD_CR: u32 = 1 << 15;
+    /// The port is hot-pluggable (HPCP) or external (ESP): no link power
+    /// management on it - AHCI 1.3.1's 7.3.1, a removal is missed in it.
+    pub const CMD_HPCP: u32 = 1 << 18;
+    pub const CMD_ESP: u32 = 1 << 21;
+    /// Aggressive link power management on (ALPE), to slumber rather
+    /// than partial (ASP); and the interface's state to ask (ICC, bits
+    /// 31:28) - 1 is "active", to wake the link.
+    pub const CMD_ALPE: u32 = 1 << 26;
+    pub const CMD_ASP: u32 = 1 << 27;
+    pub const CMD_ICC_MASK: u32 = 0xF << 28;
+    pub const CMD_ICC_ACTIVE: u32 = 1 << 28;
+    /// SCTL's IPM field (bits 11:8): transitions NOT allowed - 1 partial,
+    /// 2 slumber, 4 DevSleep.
+    pub const SCTL_IPM_MASK: u32 = 0x7 << 8;
+    pub const SCTL_IPM_NO_PARTIAL: u32 = 1 << 8;
+    pub const SCTL_IPM_NO_SLUMBER: u32 = 2 << 8;
+    pub const SCTL_IPM_NO_DEVSLEEP: u32 = 4 << 8;
+    /// SERR's DIAG.N: the PHY's ready state changed - which a link going
+    /// to sleep and back does.
+    pub const SERR_PHYRDY_CHANGE: u32 = 1 << 16;
 
     /// IS: the disk answered (register FIS), a PIO transfer was set up,
     /// a DMA one, "set device bits", a PRD with its interrupt bit done.
@@ -227,6 +255,13 @@ pub mod ata {
     /// The disk to standby now: its cache written, a spinning disk's
     /// heads parked and its platters stopped (K8, before power-off).
     pub const STANDBY_IMMEDIATE: u8 = 0xE0;
+    /// SET FEATURES (ahci-alpm-1): features 0x10 enables a SATA feature,
+    /// 0x90 disables one; the count says which - 3 is DIPM (the disk
+    /// asking for partial or slumber itself).
+    pub const SET_FEATURES: u8 = 0xEF;
+    pub const SATA_ENABLE: u8 = 0x10;
+    pub const SATA_DISABLE: u8 = 0x90;
+    pub const SATA_DIPM: u8 = 0x03;
     /// DATA SET MANAGEMENT (J117): with the feature TRIM, the sectors
     /// named in its data - blocks of 512 bytes of ranges, `trim_ranges` -
     /// are no longer needed. A DMA write of those blocks.
@@ -238,6 +273,10 @@ pub mod ata {
     /// The queued reads and writes (NCQ, K9): 48-bit sector numbers, the
     /// sector count in the features register and the slot's tag in the
     /// count register's bits 7:3.
+    /// READ LOG EXT (ahci-ncq-log-1): a log page from the disk - NCQ's
+    /// error log (log 10h) says which queued command failed.
+    pub const READ_LOG_EXT: u8 = 0x2F;
+    pub const LOG_NCQ_ERROR: u8 = 0x10;
     pub const READ_FPDMA_QUEUED: u8 = 0x60;
     pub const WRITE_FPDMA_QUEUED: u8 = 0x61;
 
@@ -260,11 +299,18 @@ pub mod layout {
     /// What the disk sent back (256-byte aligned).
     pub const RECEIVED_FIS: usize = 0x400;
     pub const RECEIVED_FIS_SIZE: usize = 0x100;
+    /// Where READ LOG EXT's page goes (ahci-ncq-log-1): 512 bytes in the
+    /// room between the received FISes and the first command table -
+    /// not a slot's buffer, which a command to send again still needs.
+    pub const LOG: usize = 0x500;
     /// Slot 0's command table (128-byte aligned): the FIS at 0, the PRD
     /// list at 0x80, one entry. Slot n's is TABLE_SIZE further on per n.
     pub const COMMAND_TABLE: usize = 0x800;
     pub const PRDT: usize = COMMAND_TABLE + 0x80;
     pub const TABLE_SIZE: usize = 0x100;
+    /// The most PRD entries a command has: as many as fit in the table
+    /// after 0x80 (ahci-4kn-1 uses three).
+    pub const PRDS_MAX: usize = (TABLE_SIZE - 0x80) / 16;
     /// The data: what a read brings, what a write sends. Slot 0's; with
     /// NCQ, slot n's is SLOT_DATA further on per n.
     pub const DATA: usize = 0x1000;
@@ -313,6 +359,10 @@ pub mod layout {
 }
 
 pub const SECTOR: usize = 512;
+
+/// The biggest logical sector taken (ahci-4kn-1): 32 KiB. 4Kn disks have
+/// 4096; ATA allows more, which no disk known uses.
+pub const LOGICAL_MAX: u32 = 32768;
 
 /// The command FIS for `command`, on `count` sectors (1 to 65536; or 256
 /// for 28-bit) from `lba` on. Zero sectors means "none" for IDENTIFY;
@@ -455,7 +505,11 @@ pub fn attached(ssts: u32, sig: u32) -> Attached {
 /// What a disk said about itself, in answer to IDENTIFY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Identity {
+    /// Its size in sectors of 512 bytes, whatever its own are.
     pub sectors: u64,
+    /// The size of its own (logical) sectors in bytes: 512, or 4096 on a
+    /// 4Kn disk (ahci-4kn-1, K9) - a power of two up to LOGICAL_MAX.
+    pub logical: u32,
     /// It knows the 48-bit commands (READ DMA EXT and friends).
     pub lba48: bool,
     /// How many queued commands (NCQ) it takes at once; 0 if none.
@@ -463,14 +517,30 @@ pub struct Identity {
     /// It takes DATA SET MANAGEMENT's TRIM (word 169 bit 0; J117) - and
     /// with the 48-bit commands only, as the command is one of them.
     pub trim: bool,
+    /// Link power management (ahci-alpm-1): it accepts the host's
+    /// requests to sleep the link (HIPM, word 76 bit 9), and can ask
+    /// itself (DIPM, word 78 bit 3).
+    pub hipm: bool,
+    pub dipm: bool,
+    /// Word 76, SATA capabilities, as the disk gave it: bits 3:1 are
+    /// the speeds it supports (only 1.5 Gb/s, 0b001: a SATA-1 disk -
+    /// dmi-quirks-1's WD quirk).
+    pub sata_capability: u16,
     model: [u8; 40],
     model_length: usize,
+    firmware: [u8; 8],
+    firmware_length: usize,
 }
 
 impl Identity {
     /// The model name, as the disk spells it: "QEMU HARDDISK".
     pub fn model(&self) -> &str {
         core::str::from_utf8(&self.model[..self.model_length]).unwrap_or("?")
+    }
+
+    /// Its firmware revision (words 23-26): "2.5+".
+    pub fn firmware(&self) -> &str {
+        core::str::from_utf8(&self.firmware[..self.firmware_length]).unwrap_or("?")
     }
 
     /// The commands to read and write with, and the most sectors one
@@ -498,13 +568,17 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
     // 01 - the standard's way of saying "this word is filled in".
     let valid = |w: u16| w & 0xC000 == 0x4000;
     let lba48 = valid(word(83)) && word(83) & (1 << 10) != 0;
-    // Bigger logical sectors (4Kn disks): the protocol above is built on
-    // 512-byte ones.
+    // Bigger logical sectors (4Kn disks, ahci-4kn-1): words 117-118 are
+    // their size in 16-bit words. The block protocol counts 512 bytes;
+    // the Disk maps its sectors onto the disk's (see `Disk::span`).
+    let mut logical = SECTOR as u32;
     if valid(word(106)) && word(106) & (1 << 12) != 0 {
         let words = u32::from(word(117)) | u32::from(word(118)) << 16;
-        if words as usize * 2 != SECTOR {
-            return Err("its sectors are not 512 bytes");
+        let bytes = words.saturating_mul(2);
+        if bytes < SECTOR as u32 || bytes > LOGICAL_MAX || !bytes.is_power_of_two() {
+            return Err("its logical sectors are of a size this driver does not take");
         }
+        logical = bytes;
     }
     // NCQ: word 76 bit 8, and the depth less one in word 75's bits 4:0.
     // A disk that is not SATA leaves word 76 0 or all ones.
@@ -518,6 +592,10 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
         (0..4).fold(0u64, |n, i| n | u64::from(word(100 + i)) << (16 * i))
     } else {
         u64::from(word(60)) | u64::from(word(61)) << 16
+    };
+    // In 512-byte sectors from here on.
+    let Some(sectors) = sectors.checked_mul(u64::from(logical) / SECTOR as u64) else {
+        return Err("the disk says it has more sectors than can be counted");
     };
     if sectors == 0 {
         return Err("the disk says it has no sectors");
@@ -536,8 +614,233 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
     if !model[..model_length].iter().all(printable) {
         return Err("the disk's name is not text");
     }
+    // The firmware revision, as the model: words 23-26. Not checked to
+    // be text - it is only matched (the LPM quirks) and said.
+    let mut firmware = [0u8; 8];
+    for n in 0..4 {
+        let [high, low] = word(23 + n).to_be_bytes();
+        firmware[2 * n] = high;
+        firmware[2 * n + 1] = low;
+    }
+    let firmware_length = firmware.iter().rposition(|&b| b != b' ' && b != 0).map_or(0, |n| n + 1);
+    if !firmware[..firmware_length].iter().all(printable) {
+        firmware = [0; 8];
+    }
+    let firmware_length = if firmware == [0; 8] { 0 } else { firmware_length };
+    // HIPM and DIPM (ahci-alpm-1), as Linux's ata_id_has_hipm/dipm: a
+    // word of 0 or all ones is not filled in.
+    let filled = |w: u16| w != 0 && w != 0xFFFF;
+    let hipm = filled(sata) && sata & (1 << 9) != 0;
+    let dipm = filled(word(78)) && word(78) & (1 << 3) != 0;
+    // TRIM (J117): DATA SET MANAGEMENT is a 48-bit command.
     let trim = lba48 && word(169) & 1 != 0;
-    Ok(Identity { sectors, lba48, queue_depth, trim, model, model_length })
+    Ok(Identity { sectors, logical, lba48, queue_depth, trim, hipm, dipm, sata_capability: sata, model, model_length, firmware, firmware_length })
+}
+
+/// Link power management (ahci-alpm-1, K83): a SATA link idle long
+/// enough goes to partial (wakes in ~10 us) or slumber (~10 ms), asked
+/// by the HBA (HIPM: PxCMD.ALPE) or by the disk (DIPM: SET FEATURES).
+/// The policy is Linux's default for laptops, `med_power_with_dipm`
+/// (CONFIG_SATA_MOBILE_LPM_POLICY=3): HIPM where the HBA and the disk
+/// have it, DIPM where the HBA has both partial and slumber, every
+/// state the HBA has allowed in SControl - DevSleep never asked for.
+/// Taken from Linux's drivers/ata (libata-eh.c `ata_eh_link_set_lpm`,
+/// libahci.c `ahci_set_lpm`, libata-sata.c `sata_link_scr_lpm`, ahci.c
+/// `ahci_update_initial_lpm_policy`), torvalds/linux 15e8f9651c20.
+pub mod lpm {
+    use super::{hba, port, Identity};
+
+    /// `ahci.lpm=` on the kernel's command line: `off` (Linux:
+    /// `ahci.mobile_lpm_policy=1`, max_power), or `force` - on despite a
+    /// quirk. Anything else: as if absent, given back to be said.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Option<'a> {
+        Default,
+        Off,
+        Force,
+        Unknown(&'a str),
+    }
+
+    pub fn option(options: &str) -> Option<'_> {
+        match options.split(' ').filter_map(|w| w.strip_prefix("ahci.lpm=")).last() {
+            None => Option::Default,
+            Some("off") => Option::Off,
+            Some("force") => Option::Force,
+            Some(other) => Option::Unknown(other),
+        }
+    }
+
+    /// A disk Linux knows to fail with LPM (ATA_QUIRK_NOLPM): its model
+    /// and, if given, firmware, as globs (`*` any run, `?` one); and
+    /// when the quirk holds.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Quirk {
+        pub model: &'static str,
+        pub firmware: core::option::Option<&'static str>,
+        pub when: When,
+    }
+
+    /// When a quirk holds (dmi-quirks-1), as libata-core.c's
+    /// `ata_dev_config_lpm`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum When {
+        /// ATA_QUIRK_NOLPM: always.
+        Always,
+        /// ATA_QUIRK_WD_BROKEN_LPM: only a SATA-1 disk - IDENTIFY word
+        /// 76 bits 3:1 just 1.5 Gb/s (`(id[76] & 0xe) == 0x2`).
+        Sata1,
+        /// ATA_QUIRK_NO_LPM_ON_ATI_AND_AMD: only behind an ATI (0x1002)
+        /// or AMD (0x1022) HBA.
+        AtiOrAmdHba,
+    }
+
+    const fn always(model: &'static str, firmware: core::option::Option<&'static str>) -> Quirk {
+        Quirk { model, firmware, when: When::Always }
+    }
+
+    /// Every ATA_QUIRK_NOLPM, ATA_QUIRK_WD_BROKEN_LPM and
+    /// ATA_QUIRK_NO_LPM_ON_ATI_AND_AMD entry of `__ata_dev_quirks` in
+    /// Linux's drivers/ata/libata-core.c at torvalds/linux 15e8f9651c20
+    /// (the last two since dmi-quirks-1).
+    pub const QUIRKS: &[Quirk] = &[
+        always("ADATA SU650", Some("XD0R3C0F")),
+        always("ADATA SU680", None),
+        always("ST1000DM010-2EP102", None),
+        always("ST2000DM008-2FR102", None),
+        always("ST1000LM024 HN-M101MBB", None),
+        always("PIONEER BD-RW   BDR-207M", None),
+        always("PIONEER BD-RW   BDR-205", None),
+        always("CT*0BX*00SSD1", None),
+        always("Crucial_CT512MX100*", None),
+        always("Crucial_CT480M500*", None),
+        always("Crucial_CT960M500*", None),
+        always("R3SL240G", None),
+        always("Apacer AS340*", None),
+        always("PNY CS900 1TB SSD", None),
+        always("MD619HXCLDE3TC", Some("TCVAID")),
+        always("MD619GXCLDE3TC", Some("TCV35D")),
+        always("SAMSUNG MZMPC128HBFU-000MV", Some("CXM14M1Q")),
+        always("SAMSUNG SSD PM830 mSATA *", Some("CXM13D1Q")),
+        always("SAMSUNG MZ7TD256HAFV-000L9", None),
+        always("SAMSUNG MZ7TE512HMHP-000L1", Some("EXT06L0Q")),
+        always("WDC WD100EFGX-68CPLN0", None),
+        always("WDC WD102KFBX-68M95N0", None),
+        always("WDC WD141KFGX-68FH9N0", None),
+        always("WD Green 2.5 480GB", None),
+        // ATA_QUIRK_WD_BROKEN_LPM: bugzilla.kernel.org 57211.
+        Quirk { model: "WDC WD800JD-*", firmware: None, when: When::Sata1 },
+        Quirk { model: "WDC WD1200JD-*", firmware: None, when: When::Sata1 },
+        Quirk { model: "WDC WD1600JD-*", firmware: None, when: When::Sata1 },
+        Quirk { model: "WDC WD2000JD-*", firmware: None, when: When::Sata1 },
+        Quirk { model: "WDC WD2500JD-*", firmware: None, when: When::Sata1 },
+        Quirk { model: "WDC WD3000JD-*", firmware: None, when: When::Sata1 },
+        Quirk { model: "WDC WD3200JD-*", firmware: None, when: When::Sata1 },
+        // ATA_QUIRK_NO_LPM_ON_ATI_AND_AMD.
+        Quirk { model: "Samsung SSD 860*", firmware: None, when: When::AtiOrAmdHba },
+        Quirk { model: "Samsung SSD 870*", firmware: None, when: When::AtiOrAmdHba },
+        Quirk { model: "SAMSUNG*MZ7LH*", firmware: None, when: When::AtiOrAmdHba },
+    ];
+
+    /// `*` and `?` globs, as Linux's glob_match for these entries.
+    pub fn glob(pattern: &str, text: &str) -> bool {
+        let (p, t) = (pattern.as_bytes(), text.as_bytes());
+        let (mut i, mut j) = (0, 0);
+        let mut star: core::option::Option<(usize, usize)> = None;
+        while j < t.len() {
+            if i < p.len() && (p[i] == b'?' || p[i] == t[j]) {
+                i += 1;
+                j += 1;
+            } else if i < p.len() && p[i] == b'*' {
+                star = Some((i, j));
+                i += 1;
+            } else if let Some((si, sj)) = star {
+                i = si + 1;
+                j = sj + 1;
+                star = Some((si, sj + 1));
+            } else {
+                return false;
+            }
+        }
+        p[i..].iter().all(|&c| c == b'*')
+    }
+
+    pub const VENDOR_ATI: u16 = 0x1002;
+    pub const VENDOR_AMD: u16 = 0x1022;
+
+    /// The quirk that holds for `identity` behind an HBA of PCI vendor
+    /// `hba_vendor`, if any.
+    pub fn quirk(identity: &Identity, hba_vendor: u16) -> core::option::Option<&'static Quirk> {
+        QUIRKS.iter().find(|q| {
+            glob(q.model, identity.model())
+                && q.firmware.is_none_or(|f| glob(f, identity.firmware()))
+                && match q.when {
+                    When::Always => true,
+                    When::Sata1 => identity.sata_capability & 0xE == 0x2,
+                    When::AtiOrAmdHba => hba_vendor == VENDOR_ATI || hba_vendor == VENDOR_AMD,
+                }
+        })
+    }
+
+    /// Why the link stays awake.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Off {
+        /// `ahci.lpm=off`.
+        ByOption,
+        /// A hot-plug or external port.
+        External,
+        /// The HBA has neither partial nor slumber (QEMU's).
+        HostHasNone,
+        /// Neither HIPM (HBA and disk) nor DIPM (disk, and the HBA with
+        /// both states) can be used.
+        NothingToUse,
+        Quirk(&'static Quirk),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Plan {
+        Off(Off),
+        /// ALPE on (HIPM); DIPM enabled on the disk; SControl's IPM bits
+        /// (the transitions not allowed); and the quirk overridden.
+        On { hipm: bool, dipm: bool, ipm: u32, forced: core::option::Option<&'static Quirk> },
+    }
+
+    /// The plan for one port: the HBA's CAP and CAP2, the port's PxCMD,
+    /// the disk's IDENTIFY, the HBA's PCI vendor, and the option.
+    pub fn plan(cap: u32, cap2: u32, command: u32, identity: &Identity, hba_vendor: u16, option: Option) -> Plan {
+        let quirk = quirk(identity, hba_vendor);
+        if option == Option::Off {
+            return Plan::Off(Off::ByOption);
+        }
+        if command & (port::CMD_HPCP | port::CMD_ESP) != 0 {
+            return Plan::Off(Off::External);
+        }
+        let (partial, slumber, devsleep) = (cap & hba::CAP_PSC != 0, cap & hba::CAP_SSC != 0, cap2 & hba::CAP2_SDS != 0);
+        if !partial && !slumber && !devsleep {
+            return Plan::Off(Off::HostHasNone);
+        }
+        let forced = match (quirk, option) {
+            (Some(q), Option::Force) => Some(q),
+            (Some(q), _) => return Plan::Off(Off::Quirk(q)),
+            (None, _) => None,
+        };
+        let hipm = cap & hba::CAP_SALP != 0 && identity.hipm;
+        // "If no Partial or no Slumber, we cannot support DIPM."
+        let dipm = partial && slumber && identity.dipm;
+        if !hipm && !dipm {
+            return Plan::Off(Off::NothingToUse);
+        }
+        let mut ipm = 0;
+        if !partial {
+            ipm |= port::SCTL_IPM_NO_PARTIAL;
+        }
+        if !slumber {
+            ipm |= port::SCTL_IPM_NO_SLUMBER;
+        }
+        if !devsleep {
+            ipm |= port::SCTL_IPM_NO_DEVSLEEP;
+        }
+        Plan::On { hipm, dipm, ipm, forced }
+    }
 }
 
 /// The controller as the driver reaches it: its registers (offsets into
@@ -627,9 +930,11 @@ pub enum Failure {
     /// No answer within COMMAND_WAIT.
     TimedOut,
     /// Queued with one that failed: NCQ's error aborts every command
-    /// the disk has not finished, and which one was at fault takes a
-    /// READ LOG EXT to learn - not done; each is failed, and the caller
-    /// may send it again.
+    /// the disk has not finished. Which one was at fault is read from
+    /// the disk's NCQ error log (READ LOG EXT, ahci-ncq-log-1) and the
+    /// others are sent again, RESEND_MAX times at most; this is what
+    /// they get when the log cannot be read or trusted, or a command
+    /// was sent again RESEND_MAX times already.
     Aborted,
 }
 
@@ -650,10 +955,30 @@ pub struct Disk<H: Hba> {
     deadline: [u64; layout::SLOTS_MAX],
     /// The slots whose command failed, not yet reported by `poll`: why.
     failing: u32,
-    failure: Failure,
+    failures: [Failure; layout::SLOTS_MAX],
+    /// Each slot's command, to send again after another one's NCQ error
+    /// (ahci-ncq-log-1): (write, sector, count), and how often it was.
+    issued: [(bool, u64, u32); layout::SLOTS_MAX],
+    /// Where each slot's data is, if not in its buffer: a client's memory
+    /// in the HBA's addresses (K80, `begin_at`) - kept for a resend.
+    issued_at: [Option<u64>; layout::SLOTS_MAX],
+    resent: [u8; layout::SLOTS_MAX],
+    /// The disk's sectors per one of its own (ahci-4kn-1): 1, or 8 on a
+    /// 4Kn disk. With more than 1, `scratch` is two of its sectors at
+    /// the end of the DMA memory: a write's edges read back, and where a
+    /// read's bytes outside the request go.
+    per_block: u32,
+    scratch: usize,
     /// What `start` found, for a log line.
     pub version: (u32, u32, u32),
     pub ports: u32,
+    /// Link power management (ahci-alpm-1): on, with DIPM or not; it was
+    /// switched off after a link error, not yet said (`lpm_dropped`); a
+    /// SET FEATURES to disable DIPM still to send, when nothing is in
+    /// flight.
+    lpm: core::option::Option<bool>,
+    lpm_dropped: bool,
+    dipm_to_disable: bool,
 }
 
 impl<H: Hba> Disk<H> {
@@ -748,7 +1073,20 @@ impl<H: Hba> Disk<H> {
             hba.write(at(port::IE), 0);
         }
 
-        let unknown = Identity { sectors: 0, lba48: false, queue_depth: 0, trim: false, model: [0; 40], model_length: 0 };
+        let unknown = Identity {
+            sectors: 0,
+            logical: SECTOR as u32,
+            lba48: false,
+            queue_depth: 0,
+            trim: false,
+            hipm: false,
+            dipm: false,
+            sata_capability: 0,
+            model: [0; 40],
+            model_length: 0,
+            firmware: [0; 8],
+            firmware_length: 0,
+        };
         let mut disk = Disk {
             hba,
             data_max: dma.size - layout::DATA,
@@ -760,9 +1098,17 @@ impl<H: Hba> Disk<H> {
             in_flight: 0,
             deadline: [0; layout::SLOTS_MAX],
             failing: 0,
-            failure: Failure::TimedOut,
+            failures: [Failure::TimedOut; layout::SLOTS_MAX],
+            issued: [(false, 0, 0); layout::SLOTS_MAX],
+            issued_at: [None; layout::SLOTS_MAX],
+            resent: [0; layout::SLOTS_MAX],
+            per_block: 1,
+            scratch: 0,
             version: hba::version(0),
             ports: hba::ports(cap),
+            lpm: None,
+            lpm_dropped: false,
+            dipm_to_disable: false,
         };
         disk.version = hba::version(disk.hba.read(hba::VS));
         disk.issue(ata::IDENTIFY, 0, 0, SECTOR as u32, false).map_err(|_| "the disk did not answer IDENTIFY")?;
@@ -773,7 +1119,20 @@ impl<H: Hba> Disk<H> {
         // NCQ when the HBA, the disk and the memory all allow more than
         // one: as many slots as the least of them. The queued commands
         // are 48-bit ones, so a 28-bit disk goes without.
-        let depth = (layout::slots_in(disk.dma.size) as u32)
+        // A 4Kn disk (ahci-4kn-1): two of its sectors of scratch at the
+        // end of the memory, the rest for the slots.
+        let mut room = disk.dma.size;
+        if disk.identity.logical > SECTOR as u32 {
+            let block = disk.identity.logical as usize;
+            if room < layout::DATA + SECTOR + 2 * block {
+                return Err("too little DMA memory for the disk's sectors");
+            }
+            room -= 2 * block;
+            disk.per_block = disk.identity.logical / SECTOR as u32;
+            disk.scratch = room;
+            disk.data_max = room - layout::DATA;
+        }
+        let depth = (layout::slots_in(room) as u32)
             .min(hba::slots(cap))
             .min(disk.identity.queue_depth) as usize;
         if cap & hba::CAP_SNCQ != 0 && disk.identity.lba48 && depth > 1 {
@@ -801,7 +1160,74 @@ impl<H: Hba> Disk<H> {
     /// The most sectors one `transfer` moves.
     pub fn sectors_max(&self) -> u32 {
         let (_, _, most) = self.identity.commands();
+        // In the disk's sectors; a request not on their edges takes one
+        // more of them than its own size.
+        let most = if self.per_block == 1 { most } else { (most - 1) * self.per_block };
         ((self.data_max / SECTOR) as u32).min(most)
+    }
+
+    /// The disk's own sector size in bytes (512, or 4096 on a 4Kn disk).
+    pub fn logical(&self) -> u32 {
+        self.identity.logical
+    }
+
+    /// Whether `count` sectors from `sector` on begin and end on the
+    /// disk's own sectors' edges - always, with 512-byte ones. A write
+    /// that does not goes by `write_unaligned`, with nothing in flight.
+    pub fn aligned(&self, sector: u64, count: u32) -> bool {
+        let per = u64::from(self.per_block);
+        sector % per == 0 && u64::from(count) % per == 0
+    }
+
+    /// Waits until nothing is in flight, giving each command that ends
+    /// to `each` - before `write_unaligned`, so that no queued command
+    /// to the same disk sector can come between its read and its write.
+    pub fn finish_all(&mut self, mut each: impl FnMut(usize, Result<(), Failure>)) {
+        while !self.idle() {
+            match self.poll() {
+                Some((slot, result)) => each(slot, result),
+                None => self.hba.pause(),
+            }
+        }
+    }
+
+    /// Nothing in flight, and nothing ended that `poll` has not said.
+    pub fn idle(&self) -> bool {
+        self.in_flight == 0 && self.failing == 0
+    }
+
+    /// The disk's sectors that hold `count` of 512 bytes from `sector`
+    /// on: the first, how many, and the bytes of them before and after
+    /// the request.
+    fn span(&self, sector: u64, count: u32) -> (u64, u32, u32, u32) {
+        let per = u64::from(self.per_block);
+        let (first, last) = (sector / per, (sector + u64::from(count) - 1) / per);
+        let before = (sector % per) as u32 * SECTOR as u32;
+        let after = ((last + 1) * per - sector - u64::from(count)) as u32 * SECTOR as u32;
+        (first, (last - first + 1) as u32, before, after)
+    }
+
+    /// A write that does not begin and end on the disk's sectors' edges
+    /// (ahci-4kn-1): the first and last of them read into `scratch`,
+    /// then all written - the bytes around the request from there, the
+    /// request's from slot `n`'s buffer. Start to finish, unqueued, with
+    /// nothing in flight: the driver lets what is in flight end first.
+    pub fn write_unaligned(&mut self, n: usize, sector: u64, count: u32) -> Result<(), Failure> {
+        assert!(self.idle(), "an unaligned write with others in flight");
+        assert!(n < self.depth && count >= 1 && count <= self.sectors_max(), "a write of {count} sectors in slot {n}");
+        let (first, blocks, before, after) = self.span(sector, count);
+        let block = self.identity.logical;
+        let (read, written, _) = self.identity.commands();
+        let (head, tail) = (self.scratch, self.scratch + block as usize);
+        if before > 0 {
+            self.issue_list(read, first, 1, &[(head, block)], false)?;
+        }
+        if after > 0 {
+            self.issue_list(read, first + u64::from(blocks) - 1, 1, &[(tail, block)], false)?;
+        }
+        let mut list = [(0, 0); 3];
+        let k = self.around(&mut list, layout::data(n), count, before, (tail + (block - after) as usize, after));
+        self.issue_pieces(written, first, blocks, &list[..k], true)
     }
 
     /// The data buffer, and how long it is: what a read left there, or
@@ -824,6 +1250,9 @@ impl<H: Hba> Disk<H> {
     /// `identity.sectors`. Only with nothing in flight.
     pub fn transfer(&mut self, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
         assert!(self.in_flight == 0 && self.failing == 0, "a transfer with others in flight");
+        if write && !self.aligned(sector, count) {
+            return self.write_unaligned(0, sector, count);
+        }
         self.begin(0, write, sector, count);
         loop {
             if let Some((_, result)) = self.poll() {
@@ -844,24 +1273,28 @@ impl<H: Hba> Disk<H> {
     /// MANAGEMENT, TRIM, one block of ranges from slot 0's data. Only
     /// with nothing in flight; the caller checks the disk takes it
     /// (`identity.trim`) and the range against the disk.
+    ///
+    /// On a 4Kn disk (ahci-4kn-1) the ranges name its own sectors, and
+    /// only those wholly inside the request are trimmed: one half in it
+    /// still holds the client's other bytes. None whole: nothing is sent.
     pub fn discard(&mut self, first: u64, count: u32) -> Result<(), Failure> {
-        assert!(self.in_flight == 0 && self.failing == 0, "a discard with others in flight");
+        assert!(self.idle(), "a discard with others in flight");
+        let per = u64::from(self.per_block.max(1));
+        let (start, end) = (first.div_ceil(per), (first + u64::from(count)) / per);
+        if end <= start {
+            return Ok(());
+        }
         // (None only for a range the caller should have refused: more than
         // one block of ranges names, or past 48 bits - the disk refuses it.)
-        let Some(ranges) = trim_ranges(first, count) else { return Err(Failure::Disk { status: 0, error: 0, interrupt_status: 0 }) };
+        let Ok(blocks) = u32::try_from(end - start) else { return Err(Failure::Disk { status: 0, error: 0, interrupt_status: 0 }) };
+        let Some(ranges) = trim_ranges(start, blocks) else { return Err(Failure::Disk { status: 0, error: 0, interrupt_status: 0 }) };
         self.dma.write_bytes(layout::data(0), &ranges);
+        self.settle_lpm();
         let mut fis = command_fis(ata::DATA_SET_MANAGEMENT, 0, 1, true);
         fis[3] = ata::FEATURE_TRIM;
-        // The ranges in slot 0's data, at its address for the HBA (iommu-2's
-        // `send` takes the data's address; trim-2 was written before it).
-        let data = self.dma.physical(layout::data(0));
-        self.send(0, &fis, data, SECTOR as u32, true);
-        loop {
-            if let Some((_, result)) = self.poll() {
-                return result;
-            }
-            self.hba.pause();
-        }
+        // The block of ranges is 512 bytes whatever the disk's sectors
+        // are: DATA SET MANAGEMENT counts its data in 512-byte blocks.
+        self.issue_fis(&fis, SECTOR as u32, true)
     }
 
     /// Before the power goes (K8): FLUSH CACHE, then STANDBY IMMEDIATE.
@@ -873,31 +1306,173 @@ impl<H: Hba> Disk<H> {
         self.issue(ata::STANDBY_IMMEDIATE, 0, 0, 0, false)
     }
 
+    /// The link power plan for this disk's port (`lpm::plan`), from the
+    /// HBA's registers, the disk's IDENTIFY and the HBA's PCI vendor.
+    pub fn lpm_plan(&mut self, option: lpm::Option, hba_vendor: u16) -> lpm::Plan {
+        let (cap, cap2) = (self.hba.read(hba::CAP), self.hba.read(hba::CAP2));
+        let command = self.hba.read(port::register(self.port, port::CMD));
+        lpm::plan(cap, cap2, command, &self.identity, hba_vendor, option)
+    }
+
+    /// Carries a plan out, in Linux's order: DIPM off on the disk, then
+    /// SControl's allowed states (and SError's PhyRdy change cleared),
+    /// then ALPE, then DIPM on. Only with nothing in flight (at the
+    /// driver's start). On a failure, the link is put back awake.
+    pub fn enable_lpm(&mut self, plan: lpm::Plan) -> Result<(), Failure> {
+        let lpm::Plan::On { hipm, dipm, ipm, .. } = plan else { return Ok(()) };
+        let n = self.port;
+        let at = move |offset| port::register(n, offset);
+        if self.identity.dipm {
+            self.set_feature(ata::SATA_DISABLE, ata::SATA_DIPM)?;
+        }
+        let control = self.hba.read(at(port::SCTL)) & !port::SCTL_IPM_MASK;
+        self.hba.write(at(port::SCTL), control | ipm);
+        self.hba.write(at(port::SERR), port::SERR_PHYRDY_CHANGE);
+        if hipm {
+            let command = self.hba.read(at(port::CMD));
+            self.hba.write(at(port::CMD), command | port::CMD_ALPE);
+        }
+        self.lpm = Some(dipm);
+        if dipm {
+            if let Err(failure) = self.set_feature(ata::SATA_ENABLE, ata::SATA_DIPM) {
+                self.link_awake();
+                self.lpm = None;
+                return Err(failure);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether link power management was switched off since the last
+    /// asking, after a link error (`look`): for the driver's log.
+    pub fn lpm_dropped(&mut self) -> bool {
+        core::mem::take(&mut self.lpm_dropped)
+    }
+
+    /// Whether link power management is on.
+    pub fn lpm_on(&self) -> bool {
+        self.lpm.is_some()
+    }
+
+    /// The link kept awake (Linux's max_power): ALPE and ASP off, the
+    /// interface asked to be active, every transition disallowed in
+    /// SControl, and 10 ms for it to come out of a sleep. DIPM is the
+    /// disk's: a SET FEATURES, sent by `begin` or `issue` when nothing is
+    /// in flight.
+    fn link_awake(&mut self) {
+        let n = self.port;
+        let at = move |offset| port::register(n, offset);
+        let command = self.hba.read(at(port::CMD)) & !(port::CMD_ALPE | port::CMD_ASP | port::CMD_ICC_MASK);
+        self.hba.write(at(port::CMD), command | port::CMD_ICC_ACTIVE);
+        let control = self.hba.read(at(port::SCTL));
+        self.hba.write(at(port::SCTL), control | port::SCTL_IPM_MASK);
+        let start = self.hba.ticks();
+        let _ = wait_for(&mut self.hba, 2, |hba| hba.ticks() > start);
+        if self.lpm == Some(true) {
+            self.dipm_to_disable = true;
+        }
+        self.lpm = None;
+    }
+
+    /// SET FEATURES with `features` and `count` (DIPM on or off).
+    fn set_feature(&mut self, features: u8, count: u8) -> Result<(), Failure> {
+        let mut fis = command_fis(ata::SET_FEATURES, 0, u32::from(count), false);
+        fis[3] = features;
+        self.issue_fis(&fis, 0, false)
+    }
+
+    /// A DIPM disable owed since a link error: sent before the next
+    /// command, with nothing in flight. Its failure is not the next
+    /// command's: the link is awake either way.
+    fn settle_lpm(&mut self) {
+        if self.dipm_to_disable && self.in_flight == 0 && self.failing == 0 {
+            self.dipm_to_disable = false;
+            let _ = self.set_feature(ata::SATA_DISABLE, ata::SATA_DIPM);
+        }
+    }
+
     /// Starts moving `count` sectors from `sector` on between the disk
     /// and slot `n`'s data buffer, and returns: `poll` says when it is
     /// done. The slot must be free and below `depth`; the caller checks
     /// the range against `identity.sectors`.
     pub fn begin(&mut self, n: usize, write: bool, sector: u64, count: u32) {
-        let data = self.dma.physical(layout::data(n));
-        self.begin_at(n, write, sector, count, data);
+        self.start_transfer(n, write, sector, count, None);
     }
 
     /// As `begin`, but the data at `data` in the HBA's addresses: a
     /// client's memory mapped for it through the IOMMU (K80), one
-    /// unbroken run of `count` sectors - one PRD entry, as the slot's
-    /// buffer is (at most 4 MiB, far more than a transfer).
+    /// unbroken run of `count` sectors - one PRD entry (`prd_can_say`).
+    ///
+    /// Only for a transfer on the disk's own sectors' edges (`aligned`:
+    /// always, with 512-byte sectors). On a 4Kn disk (ahci-4kn-1) a read
+    /// off the edges needs the scratch around the client's bytes, and a
+    /// write off them a read of the sectors it shares first
+    /// (`write_unaligned`): both go through the slot, which the caller
+    /// asks for instead (ahci-4kn-iommu).
     pub fn begin_at(&mut self, n: usize, write: bool, sector: u64, count: u32, data: u64) {
-        assert!(n < self.depth && self.in_flight & 1 << n == 0, "slot {n} is not free");
-        assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
+        assert!(self.aligned(sector, count), "a transfer at a client's memory off the disk's sectors: through the slot");
         let bytes = count * SECTOR as u32;
         assert!(prd_can_say(data, bytes), "one PRD entry cannot say {bytes} bytes at {data:#x}");
-        if self.queued {
-            self.send(n, &queued_fis(write, sector, count, n as u8), data, bytes, write);
+        self.start_transfer(n, write, sector, count, Some(data));
+    }
+
+    /// `begin` and `begin_at`: the data in slot `n`'s buffer (None) or at
+    /// an address of the HBA's (K80).
+    fn start_transfer(&mut self, n: usize, write: bool, sector: u64, count: u32, at: Option<u64>) {
+        assert!(n < self.depth && self.in_flight & 1 << n == 0, "slot {n} is not free");
+        assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
+        assert!(!write || self.aligned(sector, count), "an unaligned write: write_unaligned");
+        self.settle_lpm();
+        self.issued[n] = (write, sector, count);
+        self.issued_at[n] = at;
+        self.resent[n] = 0;
+        self.queue(n);
+    }
+
+    /// Sends slot `n`'s command as `issued` says, in the disk's sectors.
+    /// A read not on their edges (ahci-4kn-1) reads whole ones, the
+    /// bytes outside the request into `scratch`, which nobody reads -
+    /// so reads in flight together may share it. A resend (`poll`, after
+    /// a queued command failed) goes where the first did: the slot, or
+    /// the client's memory (`issued_at`).
+    fn queue(&mut self, n: usize) {
+        let (write, sector, count) = self.issued[n];
+        let (first, blocks, before, after) = self.span(sector, count);
+        let mut list = [(0, 0); 3];
+        let k = match self.issued_at[n] {
+            // `begin_at` took only transfers on the edges: no scratch.
+            Some(at) => {
+                list[0] = (at, count * SECTOR as u32);
+                1
+            }
+            None => self.around(&mut list, layout::data(n), count, before, (self.scratch, after)),
+        };
+        let fis = if self.queued {
+            queued_fis(write, first, blocks, n as u8)
         } else {
             let (read, written, _) = self.identity.commands();
-            let fis = command_fis(if write { written } else { read }, sector, count, self.identity.lba48);
-            self.send(n, &fis, data, bytes, write);
+            command_fis(if write { written } else { read }, first, blocks, self.identity.lba48)
+        };
+        self.send_list(n, &fis, &list[..k], write);
+    }
+
+    /// The PRD list of a request of `count` sectors at `data`, with
+    /// `before` bytes from `scratch` ahead of it and `after.1` bytes at
+    /// `after.0` behind - offsets in the DMA memory - in the HBA's
+    /// addresses: how many entries.
+    fn around(&self, list: &mut [(u64, u32); 3], data: usize, count: u32, before: u32, after: (usize, u32)) -> usize {
+        let mut k = 0;
+        if before > 0 {
+            list[k] = (self.dma.physical(self.scratch), before);
+            k += 1;
         }
+        list[k] = (self.dma.physical(data), count * SECTOR as u32);
+        k += 1;
+        if after.1 > 0 {
+            list[k] = (self.dma.physical(after.0), after.1);
+            k += 1;
+        }
+        k
     }
 
     /// A command that has ended: its slot, and how. None while every
@@ -911,12 +1486,7 @@ impl<H: Hba> Disk<H> {
         let ended = |bits: u32| (bits != 0).then(|| bits.trailing_zeros() as usize);
         if let Some(n) = ended(self.failing) {
             self.failing &= !(1 << n);
-            let failure = self.failure;
-            // The others were aborted by this one's failure.
-            if let Failure::Disk { .. } = failure {
-                self.failure = Failure::Aborted;
-            }
-            return Some((n, Err(failure)));
+            return Some((n, Err(self.failures[n])));
         }
         let at = |offset| port::register(self.port, offset);
         let busy = self.hba.read(at(port::SACT)) | self.hba.read(at(port::CI));
@@ -954,25 +1524,103 @@ impl<H: Hba> Disk<H> {
             Failure::TimedOut
         };
         self.in_flight &= !going;
+        // As before ahci-ncq-log-1, and whenever the log is not used: the
+        // first fails with why, every other is Aborted.
+        let mut first = true;
+        for n in (0..self.depth).filter(|n| going & 1 << n != 0) {
+            self.failures[n] = if first || !matches!(failure, Failure::Disk { .. }) { failure } else { Failure::Aborted };
+            first = false;
+        }
         self.failing = going;
-        self.failure = failure;
+        // A link error (ahci-alpm-1): a command that never ended, or the
+        // HBA's interface or bus errors - not the disk refusing one. With
+        // link power management on, it may be the cause (some disks drop
+        // the link coming out of slumber): the link is kept awake from
+        // now on, as Linux's EH falls back to max_power.
+        let link_error = failure == Failure::TimedOut || status & (port::IS_IFS | port::IS_INFS | port::IS_HBFS | port::IS_HBDS) != 0;
+        if link_error && self.lpm.is_some() {
+            self.link_awake();
+            self.lpm_dropped = true;
+        }
         self.recover();
+        // A queued command the disk refused (ahci-ncq-log-1): the disk
+        // aborted every other it held. Its NCQ error log says which one
+        // failed; that one fails, the others are sent again. Without a
+        // log that can be trusted, every one fails, as above - never a
+        // guess.
+        if self.queued && !link_error && status & port::IS_TFES != 0 {
+            if let Some((tag, log_status, log_error)) = self.ncq_error_log(going) {
+                self.failing = 1 << tag;
+                self.failures[tag] = Failure::Disk { status: log_status, error: log_error, interrupt_status: status };
+                for n in (0..self.depth).filter(|&n| going & 1 << n != 0 && n != tag) {
+                    if self.resent[n] >= RESEND_MAX {
+                        // Sent again too often: a disk that keeps failing
+                        // must not keep this one going round.
+                        self.failing |= 1 << n;
+                        self.failures[n] = Failure::Aborted;
+                    } else {
+                        self.resent[n] += 1;
+                        self.queue(n);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The disk's NCQ error log (log 10h, ATA8-ACS 4.x): the failed
+    /// queued command's tag, status and error - read into `layout::LOG`
+    /// with READ LOG EXT, in one of the failed slots (each is sent again
+    /// from `issued`, its table rebuilt). None, after the port is made
+    /// ready again, if the read fails or times out, the page's checksum
+    /// is wrong, it names no queued command (NQ), or a tag that was not
+    /// in flight (`going`).
+    fn ncq_error_log(&mut self, going: u32) -> Option<(usize, u8, u8)> {
+        let n = going.trailing_zeros() as usize;
+        let port = self.port;
+        let at = |offset| port::register(port, offset);
+        let fis = command_fis(ata::READ_LOG_EXT, u64::from(ata::LOG_NCQ_ERROR), 1, true);
+        self.send_list(n, &fis, &[(self.dma.physical(layout::LOG), SECTOR as u32)], false);
+        let ended = wait_for(&mut self.hba, COMMAND_WAIT, |hba| hba.read(at(port::CI)) & 1 << n == 0 || hba.read(at(port::IS)) & port::IS_ERRORS != 0);
+        let refused = self.hba.read(at(port::IS)) & port::IS_ERRORS != 0;
+        self.in_flight &= !(1 << n);
+        let status = self.hba.read(at(port::IS));
+        self.hba.write(at(port::IS), status);
+        if !ended || refused {
+            self.recover();
+            return None;
+        }
+        fence(Ordering::SeqCst); // the page is read after this, not before
+        let mut page = [0u8; SECTOR];
+        self.dma.read_bytes(layout::LOG, &mut page);
+        ncq_log(&page, going)
     }
 
     /// Puts a command in slot `n` and issues it: the FIS, a PRD entry
     /// for slot n's buffer if data moves, the header; then PxSACT's bit
     /// for a queued command, and PxCI's.
-    fn send(&mut self, n: usize, fis: &[u8; 20], data: u64, bytes: u32, write: bool) {
-        let at = |offset| port::register(self.port, offset);
+    fn send(&mut self, n: usize, fis: &[u8; 20], bytes: u32, write: bool) {
+        // A command that moves no data (FLUSH CACHE) has no PRD entry.
+        let list = [(self.dma.physical(layout::data(n)), bytes)];
+        self.send_list(n, fis, if bytes > 0 { &list } else { &[] }, write);
+    }
+
+    /// `send`, the data in the pieces `list` gives: (address in the HBA's
+    /// terms, bytes), a PRD entry each - at most PRDS_MAX. An address of
+    /// the DMA memory (`Dma::physical`), or a client's memory mapped
+    /// through the IOMMU (K80, `begin_at`): so not offsets in the DMA
+    /// memory, as ahci-4kn-1 had them (ahci-4kn-iommu).
+    fn send_list(&mut self, n: usize, fis: &[u8; 20], list: &[(u64, u32)], write: bool) {
+        assert!(list.len() <= layout::PRDS_MAX, "{} PRD entries", list.len());
+        let port = self.port;
+        let at = |offset| port::register(port, offset);
         let table = self.dma.physical(layout::table(n));
         self.dma.zero(layout::table(n), 0x80);
         self.dma.write_bytes(layout::table(n), fis);
-        // A command that moves no data (FLUSH CACHE) has no PRD entry.
-        let prds = u16::from(bytes > 0);
-        if bytes > 0 {
-            self.dma.write_words(layout::prdt(n), &prd(data, bytes));
+        for (i, &(data, bytes)) in list.iter().enumerate() {
+            assert!(prd_can_say(data, bytes), "one PRD entry cannot say {bytes} bytes at {data:#x}");
+            self.dma.write_words(layout::prdt(n) + 16 * i, &prd(data, bytes));
         }
-        self.dma.write_words(layout::COMMAND_LIST + 32 * n, &command_header(write, prds, table));
+        self.dma.write_words(layout::COMMAND_LIST + 32 * n, &command_header(write, list.len() as u16, table));
         // Everything above is in memory before the HBA is told: on a CPU
         // that may reorder stores to memory and to devices, a barrier.
         fence(Ordering::SeqCst);
@@ -992,10 +1640,42 @@ impl<H: Hba> Disk<H> {
     /// Puts one command in slot 0, issues it and waits for its end. Not
     /// a queued command: only with nothing in flight.
     fn issue(&mut self, command: u8, lba: u64, count: u32, bytes: u32, write: bool) -> Result<(), Failure> {
-        assert!(self.in_flight == 0 && self.failing == 0, "a command sent with others in flight");
+        self.settle_lpm();
         let fis = command_fis(command, lba, count, self.identity.lba48 || command == ata::IDENTIFY);
-        let data = self.dma.physical(layout::data(0));
-        self.send(0, &fis, data, bytes, write);
+        self.issue_fis(&fis, bytes, write)
+    }
+
+    /// `issue`, the data in the pieces `list` gives (`send_list`): offsets
+    /// in the DMA memory - the slot's buffer and the scratch.
+    fn issue_list(&mut self, command: u8, lba: u64, count: u32, list: &[(usize, u32)], write: bool) -> Result<(), Failure> {
+        assert!(self.idle(), "a command sent with others in flight");
+        self.settle_lpm();
+        let fis = command_fis(command, lba, count, self.identity.lba48);
+        let mut pieces = [(0, 0); layout::PRDS_MAX];
+        for (piece, &(offset, bytes)) in pieces.iter_mut().zip(list) {
+            *piece = (self.dma.physical(offset), bytes);
+        }
+        self.send_list(0, &fis, &pieces[..list.len().min(layout::PRDS_MAX)], write);
+        self.wait_for_end()
+    }
+
+    /// `issue_list`, the pieces already in the HBA's addresses (`around`).
+    fn issue_pieces(&mut self, command: u8, lba: u64, count: u32, list: &[(u64, u32)], write: bool) -> Result<(), Failure> {
+        assert!(self.idle(), "a command sent with others in flight");
+        self.settle_lpm();
+        let fis = command_fis(command, lba, count, self.identity.lba48);
+        self.send_list(0, &fis, list, write);
+        self.wait_for_end()
+    }
+
+    fn issue_fis(&mut self, fis: &[u8; 20], bytes: u32, write: bool) -> Result<(), Failure> {
+        assert!(self.in_flight == 0 && self.failing == 0, "a command sent with others in flight");
+        self.send(0, fis, bytes, write);
+        self.wait_for_end()
+    }
+
+    /// Until slot 0's command, the only one in flight, has ended.
+    fn wait_for_end(&mut self) -> Result<(), Failure> {
         loop {
             if let Some((_, result)) = self.poll() {
                 return result;
@@ -1023,6 +1703,25 @@ impl<H: Hba> Disk<H> {
         let command = self.hba.read(at(port::CMD));
         self.hba.write(at(port::CMD), command | port::CMD_ST);
     }
+}
+
+/// How often a queued command is sent again after other commands' NCQ
+/// errors before it fails itself (ahci-ncq-log-1).
+pub const RESEND_MAX: u8 = 3;
+
+/// NCQ's error log page (log 10h): the failed command's tag, status and
+/// error - if the page's bytes sum to 0 (its checksum, byte 511), it
+/// names a queued command (bit 7 of byte 0, NQ, clear) and that tag was
+/// in flight (`going`). Else None: not trusted.
+pub fn ncq_log(page: &[u8; SECTOR], going: u32) -> Option<(usize, u8, u8)> {
+    if page.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) != 0 {
+        return None;
+    }
+    if page[0] & 0x80 != 0 {
+        return None;
+    }
+    let tag = usize::from(page[0] & 0x1F);
+    (going & 1 << tag != 0).then_some((tag, page[2], page[3]))
 }
 
 /// Polls `done` until it holds or `limit` ticks pass. Whether it held.
