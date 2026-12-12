@@ -104,6 +104,9 @@ The project is a static library `tally` (counts words into a `std::map`, and thr
   - cmake-cxx64-test ten times under the test lock (it hung 1 in 3 before);
   - aarch64-cmake-cxx-test, cmake64-test, tcc64-test and boot64-test (clib's `child_signals`);
   - all on cmake-3-wake-test, or on cmake-3 once main is merged into it.
+- **Then tested on cmake-3-wake-test** (TheTaaJ 49d0332be, TheKernel de862bf), one at a time under the lock, 2026-12-12 17:16-17:36 UTC:
+  - cmake-cxx64 10/10, ctest "100% tests passed" in each;
+  - aarch64-cmake-cxx, cmake64, tcc64 and boot64 passed (clib's 392 checks, `child_signals` among them).
 
 ## Not done
 
