@@ -8,6 +8,10 @@
 //!     Argon2id salt and its cost, how many pages, the machine's frames,
 //!     and a tag over all of it (sealed with nothing to encrypt, the
 //!     header as associated data);
+//!   - in the same page, sealed (version 2, power-4): the kernel's six
+//!     resume words - where it goes on from, its page tables, its
+//!     text's hash, the clock (kernel64::hibernate's `Resume`). They
+//!     say where the kernel is in memory, which the disk should not;
 //!   - one record a page: its frame's number (8 bytes), the page sealed
 //!     (ChaCha20-Poly1305: encrypted, `PAGE` bytes), its tag (16).
 //!
@@ -23,7 +27,13 @@
 /// The page size images are made with (x86: the only snapshots).
 pub const PAGE: usize = 4096;
 pub const MAGIC: [u8; 8] = *b"TAAJHIBR";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+/// The kernel's resume words in the header (kernel64::hibernate's
+/// header words 6 to 11).
+pub const RESUME_WORDS: usize = 6;
+/// Where they are, sealed, and their tag after them.
+const RESUME_AT: usize = HEADER_USED + TAG;
+const RESUME_BYTES: usize = RESUME_WORDS * 8;
 /// The header's bytes on the disk: one page, its first `HEADER_USED`
 /// meaningful.
 pub const HEADER: usize = PAGE;
@@ -58,6 +68,9 @@ pub fn nonce(index: u64) -> [u8; 12] {
 }
 
 const HEADER_NONCE: [u8; 12] = [0xff; 12];
+/// The resume words' nonce: neither a record's (whose last four bytes
+/// are 0) nor the header's.
+const RESUME_NONCE: [u8; 12] = [0xfe; 12];
 
 /// A record's associated data: the image's salt (one per image - a
 /// record of another image made with the same passphrase does not
@@ -88,12 +101,39 @@ impl Header {
     /// The header's bytes, its tag in them (the sealer's key already
     /// made from the salt in it).
     pub fn encode(&self, sealer: &impl Sealer) -> [u8; HEADER] {
+        self.encode_resume(sealer, &[0; RESUME_WORDS])
+    }
+
+    /// `encode`, with the kernel's resume words sealed in it.
+    pub fn encode_resume(&self, sealer: &impl Sealer, resume: &[u64; RESUME_WORDS]) -> [u8; HEADER] {
         let mut out = [0u8; HEADER];
         let body = self.body();
         out[..HEADER_USED].copy_from_slice(&body);
         let tag = sealer.seal(&HEADER_NONCE, &body, &mut []);
         out[HEADER_USED..HEADER_USED + TAG].copy_from_slice(&tag);
+        let mut words = [0u8; RESUME_BYTES];
+        for (bytes, word) in words.chunks_exact_mut(8).zip(resume) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        let tag = sealer.seal(&RESUME_NONCE, &body, &mut words);
+        out[RESUME_AT..RESUME_AT + RESUME_BYTES].copy_from_slice(&words);
+        out[RESUME_AT + RESUME_BYTES..RESUME_AT + RESUME_BYTES + TAG].copy_from_slice(&tag);
         out
+    }
+
+    /// The kernel's resume words, opened: None if their seal fails (a
+    /// wrong key, or changed).
+    pub fn resume(&self, bytes: &[u8], sealer: &impl Sealer) -> Option<[u64; RESUME_WORDS]> {
+        let mut words: [u8; RESUME_BYTES] = bytes.get(RESUME_AT..RESUME_AT + RESUME_BYTES)?.try_into().ok()?;
+        let tag: [u8; TAG] = bytes.get(RESUME_AT + RESUME_BYTES..RESUME_AT + RESUME_BYTES + TAG)?.try_into().ok()?;
+        if !sealer.open(&RESUME_NONCE, &self.body(), &mut words, &tag) {
+            return None;
+        }
+        let mut out = [0u64; RESUME_WORDS];
+        for (word, bytes) in out.iter_mut().zip(words.chunks_exact(8)) {
+            *word = u64::from_le_bytes(bytes.try_into().unwrap());
+        }
+        Some(out)
     }
 
     /// What the header says, before its tag can be checked (the salt
@@ -267,6 +307,23 @@ mod tests {
         mixed[HEADER + RECORD..HEADER + 2 * RECORD].copy_from_slice(&other[HEADER + RECORD..HEADER + 2 * RECORD]);
         assert_eq!(check(&mixed, 9), Err("record"));
         assert_eq!(Header::peek(b"not an image at all, not at all, no, not one bit, nor a header"), None);
+    }
+
+    #[test]
+    fn the_resume_words_are_sealed_in_the_header() {
+        let (header, _) = image(7, &[300, 301]);
+        let words = [1, 2, 3, u64::MAX, 5, 6];
+        let bytes = header.encode_resume(&Toy(7), &words);
+        assert_eq!(header.resume(&bytes, &Toy(7)), Some(words));
+        assert_eq!(header.resume(&bytes, &Toy(8)), None, "another key");
+        // Not in the clear on the disk.
+        assert!(!bytes.windows(8).any(|w| w == u64::MAX.to_le_bytes()));
+        let mut changed = bytes;
+        changed[RESUME_AT + 3] ^= 1;
+        assert_eq!(header.resume(&changed, &Toy(7)), None, "a word changed");
+        // The header's own tag still checks: the words do not touch it.
+        assert!(header.verify(&bytes, &Toy(7)));
+        assert_ne!(RESUME_NONCE, nonce(u64::MAX));
     }
 
     #[test]
