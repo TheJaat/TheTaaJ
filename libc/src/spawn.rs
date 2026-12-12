@@ -60,7 +60,7 @@ const O_APPEND: c_int = 0o2000;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, CStr};
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use taaj::Handle;
 
 /// `posix_spawn_file_actions_t` (spawn.h): how many actions were added,
@@ -155,6 +155,41 @@ static NEXT_ID: AtomicI32 = AtomicI32::new(2);
 
 fn children<R>(f: impl FnOnce(&mut Vec<(c_int, Handle)>) -> R) -> R {
     f(&mut CHILDREN.lock())
+}
+
+/// SIGCHLDs that have reached this process: signal.c counts each one as
+/// the kernel brings it (`__taaj_child_signal`), blocked or not.
+static CHILD_SIGNALS: AtomicU64 = AtomicU64::new(0);
+/// How many of them a WNOHANG wait has already allowed for.
+static CHILD_SIGNALS_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// signal.c: a SIGCHLD has come.
+#[no_mangle]
+pub extern "C" fn __taaj_child_signal() {
+    CHILD_SIGNALS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// WNOHANG's question: has none of `handles` ended?
+///
+/// The kernel sends a child's SIGCHLD a moment before it makes the
+/// child's end visible (kernel/kernel64/src/process.rs, `end_current`;
+/// entry 105). A handler running on another CPU can call waitpid in
+/// that moment and find nothing, and it will not be told again
+/// (cmake-3's clib check `child_signals` saw it, 1 child in 50). So when
+/// a SIGCHLD has come that no WNOHANG has allowed for yet, the answer
+/// waits for the end to show, for a few ticks at most: it shows in a few
+/// instructions, unless the ending CPU is taken away. With no new
+/// SIGCHLD, WNOHANG doesn't wait at all.
+fn none_ended(handles: &[Handle]) -> bool {
+    if !matches!(taaj::object_wait_until(handles, 0), Ok(None)) {
+        return false;
+    }
+    let came = CHILD_SIGNALS.load(Ordering::SeqCst);
+    if CHILD_SIGNALS_SEEN.swap(came, Ordering::SeqCst) == came {
+        return true;
+    }
+    let grace = abi::TICKS_PER_SECOND / 20 + 1; // 50 ms, and the tick under way
+    matches!(taaj::object_wait_until(handles, taaj::ticks() + grace), Ok(None))
 }
 
 /// The process handle of the child numbered `id`, not yet waited for
@@ -1339,7 +1374,7 @@ pub unsafe extern "C" fn waitpid(process: c_int, status: *mut c_int, options: c_
         return crate::descriptors::fail(ECHILD);
     }
     let handles: Vec<Handle> = waiting.iter().map(|&(_, handle)| handle).collect();
-    if options & 1 != 0 && matches!(taaj::object_wait_until(&handles, 0), Ok(None)) {
+    if options & WNOHANG != 0 && none_ended(&handles) {
         return 0;
     }
     let Ok((index, code)) = taaj::wait_any(&handles) else {
@@ -1400,7 +1435,7 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
     // SAFETY: the caller's promise.
     let info = unsafe { &mut *info };
     *info = SigInfo { si_signo: 0, si_errno: 0, si_code: 0, si_pid: 0, si_addr: core::ptr::null_mut(), si_uid: 0, si_status: 0 };
-    if options & WNOHANG != 0 && matches!(taaj::object_wait_until(&handles, 0), Ok(None)) {
+    if options & WNOHANG != 0 && none_ended(&handles) {
         return 0;
     }
     let Ok((index, code)) = taaj::wait_any(&handles) else {

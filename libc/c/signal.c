@@ -187,10 +187,16 @@ static void deliver_pending(void)
 
 /* Where the entry below brings every signal the kernel delivers:
  * `context` is the abi::signal::Context of the code it interrupted. */
+void __taaj_child_signal(void);
+
 void __taaj_signal_dispatch(int signal, void *context)
 {
     if (!valid(signal))
         return;
+    /* waitpid(WNOHANG) allows for a child whose end is not yet seen
+     * (spawn.rs, none_ended). */
+    if (signal == SIGCHLD)
+        __taaj_child_signal();
     int is_blocked = (load(&blocked) & bit(signal)) != 0;
     /* A fault that cannot be handled - blocked, or meant to end the
      * program - must not return to its instruction, which would only
