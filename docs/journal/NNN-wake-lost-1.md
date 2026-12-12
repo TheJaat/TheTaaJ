@@ -93,3 +93,7 @@ So they belong on `main` (a branch from it). This branch is built on `night-b2` 
 - `make wake64-test` (in `test64`): 3000 children, about 30 s of boot (20000 took under 2 minutes with the build); `WAKE_CHILDREN=N` for more. It fails with "did not reap all" and the last progress line if the parent hangs. "SIGCHLDs that came before their child could be reaped: N" should say 0.
 - On night-b2 as it is, every boot panics in the FP self-test (bug 3) until that is fixed.
 - `cargo test --lib` in `kernel/kernel64` runs `ends::`'s three tests (about a second).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This branch was built on the old `night-b2`, so `night-b2`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict; wake-test's disk is its own (8 MiB).

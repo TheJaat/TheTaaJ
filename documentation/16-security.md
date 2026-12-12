@@ -904,7 +904,7 @@ A bank that says its vault is safe hires someone to try every door every night, 
 
 ### How TheTaaJ does it
 
-**The sandbox-escape fuzzer** (`escape`, entry NNN, K248) grows the system-call fuzzer (above). That one asks whether the kernel survives; this one asks whether a program can do more than its handles allow.
+**The sandbox-escape fuzzer** (`escape`, entry 381, K248) grows the system-call fuzzer (above). That one asks whether the kernel survives; this one asks whether a program can do more than its handles allow.
 
 Each child gets three handles, each with fewer rights than it could have:
 - a page of memory it may only read;
@@ -1034,7 +1034,7 @@ For a longer run at the shell: `with programs escape 200 50 random`.
 
 ### Read more
 
-- Entry NNN, escape-1: A sandbox-escape fuzzer, and Linux's bug kinds checked against TheTaaJ ([the journal's list](../docs/journal/README.md))
+- Entry 381, escape-1: A sandbox-escape fuzzer, and Linux's bug kinds checked against TheTaaJ ([the journal's list](../docs/journal/README.md))
 - [123 A system-call fuzzer](../docs/journal/123-fuzz.md)
 
 ---
