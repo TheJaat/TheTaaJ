@@ -397,9 +397,10 @@ fn start(info: &PciDeviceInfo, (base, size): (*mut u8, usize), dma: Dma, interru
         // A 4Kn disk (ahci-4kn-1) says so; 512-byte ones as before.
         Logical(disk.logical()),
         Depth(disk.queued(), disk.depth().min(DEPTH_MAX)),
-        match (info.msix, info.msi) {
-            (true, _) => "MSI-X interrupts",
-            (_, true) => "MSI interrupts",
+        match (info.msix, info.msi, interrupt.is_some()) {
+            (true, ..) => "MSI-X interrupts",
+            (_, true, _) => "MSI interrupts",
+            (.., true) => "its pin's interrupts (wired)",
             _ => "polled",
         }
     );
@@ -495,7 +496,11 @@ fn main() -> i64 {
         return 2;
     };
     // An AHCI controller: its registers in BAR 5 ("ABAR"), MSI-X if it has it, else MSI, else none.
-    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 5, &[abi::device::MSIX, abi::device::MSI], "ahci") {
+    // MSI-X, MSI, else its pin (K14), level and perhaps shared: `look`
+    // clears the port's and the controller's status (PxIS, IS) on every
+    // wake, which lets the pin down; a wake that was another device's
+    // finds nothing and costs one look.
+    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 5, &[abi::device::MSIX, abi::device::MSI, abi::device::WIRED], "ahci") {
         Ok(claimed) => claimed,
         Err(error) => {
             println!("[ahci] the controller's registers or interrupt: {error:?}");
