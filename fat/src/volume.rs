@@ -1292,6 +1292,42 @@ mod tests {
     }
 
     #[test]
+    fn names_are_one_name_in_any_case_as_windows_has_them() {
+        for mut v in kinds() {
+            v.write("Ä.TXT", 0, b"umlaut").unwrap();
+            // The same name, in small letters past ASCII: the same file.
+            assert_eq!(contents(&mut v, "ä.txt"), b"umlaut");
+            v.write("ä.txt", 6, b"!").unwrap();
+            assert_eq!(names(&mut v, ""), ["Ä.TXT"], "one file, not two");
+            assert_eq!(v.make_directory("ä.TXT"), Err(Error::Exists));
+            // Greek and Cyrillic.
+            v.make_directory("Ωμέγα").unwrap();
+            v.write("ΩΜΈΓΑ/привет", 0, b"hi").unwrap();
+            assert_eq!(contents(&mut v, "ωμέγα/ПРИВЕТ"), b"hi");
+            assert_eq!(v.make_directory("ΩΜΈΓΑ"), Err(Error::Exists));
+            // ß has no capital of one unit: not SS.
+            v.write("straße", 0, b"1").unwrap();
+            v.write("STRASSE", 0, b"2").unwrap();
+            assert_eq!(contents(&mut v, "STRAßE"), b"1");
+            // A rename that changes only the case keeps the file, as the
+            // new name.
+            v.rename("Ä.TXT", "ä.txt").unwrap();
+            assert_eq!(names(&mut v, "").iter().filter(|n| same_name(n, "ä.txt")).count(), 1);
+            assert!(names(&mut v, "").contains(&String::from("ä.txt")));
+            assert_eq!(contents(&mut v, "Ä.txt"), b"umlaut!");
+            // Onto another file of that name in other letters: Exists.
+            v.write("other", 0, b"o").unwrap();
+            assert_eq!(v.rename("other", "Ä.TXT"), Err(Error::Exists));
+            let mut again = Volume::mount(v.into_device()).unwrap();
+            assert_eq!(contents(&mut again, "ä.TXT"), b"umlaut!");
+        }
+    }
+
+    fn same_name(a: &str, b: &str) -> bool {
+        name::same(a, b)
+    }
+
+    #[test]
     fn dates() {
         assert_eq!(fat_to_unix(unix_to_fat(1_709_210_096).0, unix_to_fat(1_709_210_096).1), 1_709_210_096);
         assert_eq!(unix_to_fat(315_532_800), (1 << 5 | 1, 0)); // 1980-01-01

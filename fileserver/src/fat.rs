@@ -61,9 +61,9 @@ fn check_directory(path: &str) -> Result<&str, Status> {
 }
 
 /// The key a path's stamp is kept under: FAT's names are one name in
-/// any case.
+/// any case - as Windows has it, past ASCII too (fat-case-1).
 fn key(path: &str) -> String {
-    path.to_ascii_lowercase()
+    fat::name::fold(path)
 }
 
 fn no_clock() -> u64 {
@@ -419,6 +419,24 @@ mod tests {
         let room = tiny.free_bytes() as usize;
         assert_eq!(tiny.write("big", 0, &alloc::vec![1u8; room + 4096]), Err(Status::Full));
         assert_eq!(tiny.write("huge", u64::from(u32::MAX), b"x"), Err(Status::TooBig));
+    }
+
+    #[test]
+    fn names_are_one_name_in_any_case_past_ascii_too() {
+        let mut s = fresh(FatKind::Fat16, 40_000);
+        s.write("Ä.TXT", 0, b"umlaut").unwrap();
+        assert_eq!(s.write("ä.txt", APPEND, b"!"), Ok(7), "the same file");
+        assert_eq!(names(&mut s, ""), ["Ä.TXT"]);
+        assert_eq!(s.make_directory("ä.TxT"), Err(Status::Exists));
+        let stamp = s.stamp("Ä.TXT").unwrap();
+        // Its case changed: the same file, its stamp with it.
+        s.rename("Ä.TXT", "ä.txt").unwrap();
+        assert_eq!(names(&mut s, ""), ["ä.txt"]);
+        assert_eq!(s.stamp("Ä.txt"), Ok(stamp));
+        assert_eq!(contents(&mut s, "Ä.TXT"), b"umlaut!");
+        s.write("Привет", 0, b"x").unwrap();
+        assert_eq!(s.write("ПРИВЕТ", APPEND, b"y"), Ok(2));
+        assert_eq!(names(&mut s, ""), ["ä.txt", "Привет"]);
     }
 
     #[test]

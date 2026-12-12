@@ -165,6 +165,31 @@ for kind in 12 16 32; do
     mdir -i "$image" "::/made by us/sub moved/.." > /dev/null || fail "FAT$kind: a moved directory's .."
     [ "$(mdir -i "$image" -b ::/many | wc -l)" = 160 ] || fail "FAT$kind: 160 names in many"
     checks=$((checks + 4))
+    # Names in other letters past ASCII are one name, as Windows has them
+    # (fat-case-1): mtools sees one file, not two.
+    run mkdir "case"
+    run put "case/Ä Umlaut.txt" data.1
+    run put "case/ä umlaut.TXT" data.512
+    run put "case/Привет" data.1
+    run put "case/ПРИВЕТ" data.513
+    run mkdir "case/Ωμέγα"
+    "$TOOL" "$image" mkdir "case/ΩΜΈΓΑ" 2>/dev/null && fail "FAT$kind: a directory made twice, in other capitals"
+    run put "case/straße" data.1
+    run put "case/STRASSE" data.1
+    run put "case/Kyrillisch.txt" data.511
+    run mv "case/Kyrillisch.txt" "case/KYRILLISCH.txt"
+    mdir -i "$image" -b ::/case | sed 's|^::/case/||' | sort > got
+    printf '%s\n' "KYRILLISCH.txt" "STRASSE" "straße" "Ä Umlaut.txt" "Ωμέγα/" "Привет" | sort > want
+    cmp -s got want || { diff want got >&2; fail "FAT$kind: names in other letters not one name"; }
+    mcopy -n -i "$image" "::/case/Ä Umlaut.txt" got
+    cmp -s got data.512 || fail "FAT$kind: a file written by another case of its name"
+    mcopy -n -i "$image" "::/case/KYRILLISCH.txt" got
+    cmp -s got data.511 || fail "FAT$kind: a file renamed to its name in capitals"
+    # A name mtools made, found by ours in other letters.
+    mcopy -i "$image" data.2049 "::/case/Éclair.txt"
+    "$TOOL" "$image" cat "case/éCLAIR.TXT" > got || fail "FAT$kind: mtools' name not found in other letters"
+    cmp -s got data.2049 || fail "FAT$kind: mtools' file read by another case of its name"
+    checks=$((checks + 5))
     # Everything removed: the space comes back.
     free_before=$("$TOOL" "$image" free)
     run put "spare" data.70000
