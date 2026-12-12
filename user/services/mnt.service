@@ -15,6 +15,11 @@ grant files.out send
 # The other disks, by the names init serves them by (K76): the first
 # with a FAT volume is mounted.
 uses install.disk install.disk.2 install.disk.3
+# keyd (tfs-crypt-4): a volume whose key slot is keyd's ("keyd:NAME")
+# is opened by keyd's kept key NAME - mnt asks it to unwrap the master
+# key, and to say when the ring is unlocked (WaitUnlocked, which names a
+# key: keyring.admin's, as Open is, until kept keys have owners, K108).
+uses keyring.admin
 serves mnt mnt.out send delegable
 serves mnt.look mnt.look.out send delegable
 # Watched (K145), as fs is: "what does this channel allow?"

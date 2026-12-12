@@ -41,7 +41,13 @@ impl keyring::Random for KernelRandom {
     }
 }
 
-fn aad(volume_id: &[u8; 16]) -> Vec<u8> {
+/// A key slot whose name starts so is keyd's (tfs-crypt-4): its master
+/// key is wrapped under the kept key named by the rest ("keyd:disk": the
+/// key ring's `disk`), which keyd opens and mnt never sees.
+pub const KEYD_SLOT: &str = "keyd:";
+
+/// What a master key is wrapped bound to: WRAP_AAD, then the volume id.
+pub fn aad(volume_id: &[u8; 16]) -> Vec<u8> {
     [WRAP_AAD, volume_id].concat()
 }
 
