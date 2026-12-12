@@ -227,8 +227,8 @@ const ACL_OUT: u8 = 16;
 // 17: Track E's line 13 numbers its messages 10 to 16, and DUMP
 // (watchdog-1) is 18 - docs/merge-plans/devices.md, J; drivers.md, U.
 const ISO: u8 = 17;
-// 18: after ISO; watchdog-1 wrote 10 (devices.md J, drivers.md U;
-// set at night-b17's merge).
+// 18: Track E's line 13 numbers its messages 10 to 16, and ISO
+// (usb-iso-1) is 17 - docs/merge-plans/devices.md, J; drivers.md, U.
 const DUMP: u8 = 18;
 
 const KEYBOARD: u8 = 1;
