@@ -15,6 +15,8 @@ pub const OP_HIBERNATE: u8 = 4;
 pub const OP_WOKE: u8 = 5;
 pub const OP_BATTERY: u8 = 6;
 pub const OP_BATTERIES: u8 = 7;
+pub const OP_WATCH: u8 = 8;
+pub const OP_EVENT: u8 = 9;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -355,9 +357,71 @@ impl Batteries {
     }
 }
 
+/// From a program on "power.watch" (K159), passed on by init to power as it is: told Event on `events` from now until it is closed - first the state as it is (each lid, the source, the batteries), then each change.
+///
+/// Its handles, in order: events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Watch;
+
+impl Watch {
+    pub const OP: u8 = 8;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Watch)
+    }
+}
+
+/// From power to a watcher (K159). `kind`: 1 the power button pressed, 2 a lid (value 1 open, 0 closed), 3 the power source (value 1 mains, 2 the battery), 4 the batteries' charge (value the percent: at each step of 5, and at once at 10 and 5 on battery), 5 about to suspend, 6 back from suspend (value 1) or a suspend that did not happen (value 0), 7 a thermal zone at a trip point (value tenths of a degree Celsius). `text`: a line to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Event<'a> {
+    pub kind: u8,
+    pub value: u32,
+    pub text: &'a str,
+}
+
+impl<'a> Event<'a> {
+    pub const OP: u8 = 9;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.value)?;
+        put_text(out, &mut at, self.text)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let kind = get_u8(message, &mut at)?;
+        let value = get_u32(message, &mut at)?;
+        let text = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Event { kind, value, text })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Request {
+pub enum Request<'a> {
     Version(Version),
     Off(Off),
     Reset(Reset),
@@ -366,11 +430,13 @@ pub enum Request {
     Woke(Woke),
     Battery(Battery),
     Batteries(Batteries),
+    Watch(Watch),
+    Event(Event<'a>),
 }
 
-impl Request {
+impl<'a> Request<'a> {
     /// Read from `message`, by its first byte: None if it is no request of this protocol.
-    pub fn decode(message: &[u8]) -> Option<Self> {
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
         match *message.first()? {
             Version::OP => Version::decode(message).map(Request::Version),
             Off::OP => Off::decode(message).map(Request::Off),
@@ -380,6 +446,8 @@ impl Request {
             Woke::OP => Woke::decode(message).map(Request::Woke),
             Battery::OP => Battery::decode(message).map(Request::Battery),
             Batteries::OP => Batteries::decode(message).map(Request::Batteries),
+            Watch::OP => Watch::decode(message).map(Request::Watch),
+            Event::OP => Event::decode(message).map(Request::Event),
             _ => None,
         }
     }
@@ -439,5 +507,14 @@ mod written_tests {
         assert_eq!(Batteries::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Batteries(sent)));
         assert_eq!(Batteries::decode(&out[..n + 1]), None);
+        let sent = Watch;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Watch::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Watch(sent)));
+        assert_eq!(Watch::decode(&out[..n + 1]), None);
+        let sent = Event { kind: 7, value: 0x1234_5678, text: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Event::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Event(sent)));
     }
 }

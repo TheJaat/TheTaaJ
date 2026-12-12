@@ -1,0 +1,2 @@
+# powerwatch: the power events (K159), and nothing else.
+uses power.watch

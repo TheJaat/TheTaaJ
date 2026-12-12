@@ -4,5 +4,5 @@ grant names send
 # Everything else uses "net".)
 uses keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc
 uses disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power
-uses settings settings.change audit swap keyring keyring.admin packages screen.mode bluetooth
+uses settings settings.change audit swap keyring keyring.admin packages screen.mode bluetooth power.watch
 priority interactive

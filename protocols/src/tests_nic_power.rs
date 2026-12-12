@@ -192,6 +192,18 @@ fn the_power_messages_are_abis() {
     let n = answer.encode(&mut out).unwrap();
     assert_eq!(&out[..n], &[7, 2, 1, 66, 1, 0x10, 0x27, 0, 0, 180, 0, 0, 0]);
     assert_eq!(power::Batteries::decode(&out[..n]), Some(answer));
+    // K159: a watcher's channel, passed on by init with its one handle;
+    // and what power tells on it.
+    assert_eq!((power::Watch::OP, power::Watch::HANDLES, power::Event::OP), (abi::power::WATCH, 1, abi::power::EVENT));
+    let n = power::Watch.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], &[abi::power::WATCH]);
+    let event = power::Event { kind: abi::power::EVENT_LID, value: 0, text: "lid closed" };
+    let n = event.encode(&mut out).unwrap();
+    assert_eq!(&out[..6], &[abi::power::EVENT, abi::power::EVENT_LID, 0, 0, 0, 0]);
+    assert_eq!(power::Event::decode(&out[..n]), Some(event));
+    // The text is the rest of the message: only a message cut before it
+    // is not an Event.
+    assert_eq!(power::Event::decode(&out[..5]), None, "cut short");
     let n = power::Off.encode(&mut out).unwrap();
     assert_eq!(&out[..n], &[abi::power::OFF]);
     let n = power::Reset.encode(&mut out).unwrap();

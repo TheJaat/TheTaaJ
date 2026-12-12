@@ -216,6 +216,42 @@ pub fn summary(batteries: &[Battery], on_battery: Option<bool>) -> Summary {
     }
 }
 
+/// What a new reading of the batteries is told to power's watchers as
+/// (K159): (abi::power::EVENT_*, value), in that order. `before` is the
+/// last reading told; None for the first, which is told as it is (what
+/// is known of it) - a watcher that came before it learns the state
+/// then.
+/// - the power source, when it changes to one known;
+/// - the charge, when it moves to another step of 5 (a draining battery
+///   is not an event every 2 s - power reads every 2 s), or at once when
+///   it falls to BATTERY_LOW or BATTERY_CRITICAL on battery: a desktop
+///   warns at the first and should save at the second, and 10% is not a
+///   step of 5 away from 11%.
+pub fn changes(before: Option<&Summary>, now: &Summary) -> Vec<(u8, u32)> {
+    use abi::power::{BATTERY_CRITICAL, BATTERY_LOW, EVENT_BATTERY, EVENT_SOURCE};
+    let mut told = Vec::new();
+    let Some(before) = before else {
+        if now.source != 0 {
+            told.push((EVENT_SOURCE, u32::from(now.source)));
+        }
+        if now.percent != 255 {
+            told.push((EVENT_BATTERY, u32::from(now.percent)));
+        }
+        return told;
+    };
+    if now.source != 0 && now.source != before.source {
+        told.push((EVENT_SOURCE, u32::from(now.source)));
+    }
+    if now.percent != 255 {
+        let fell_to = |level: u8| now.source == 2 && now.percent <= level && (before.percent == 255 || before.percent > level);
+        let step = before.percent == 255 || now.percent / 5 != before.percent / 5;
+        if step || fell_to(BATTERY_LOW) || fell_to(BATTERY_CRITICAL) {
+            told.push((EVENT_BATTERY, u32::from(now.percent)));
+        }
+    }
+    told
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -295,5 +331,29 @@ mod tests {
         let mut out = b(0, 0, 0, 0);
         out.present = false;
         assert_eq!(summary(&[out], None), Summary { source: 0, count: 0, percent: 255, state: 0, rate_mw: 0, minutes: Summary::NOT_KNOWN });
+    }
+
+    fn at(source: u8, percent: u8) -> Summary {
+        Summary { source, count: 1, percent, state: 0, rate_mw: 0, minutes: Summary::NOT_KNOWN }
+    }
+
+    #[test]
+    fn changes_are_told_by_steps_and_at_the_low_levels() {
+        use abi::power::{EVENT_BATTERY as B, EVENT_SOURCE as S};
+        assert_eq!(changes(None, &at(2, 50)), [(S, 2), (B, 50)], "the first reading: what is known of it");
+        assert_eq!(changes(None, &at(0, 255)), [], "nothing known: nothing");
+        assert_eq!(changes(Some(&at(2, 50)), &at(2, 49)), [(B, 49)], "50 to 49 is another step of 5");
+        assert_eq!(changes(Some(&at(2, 49)), &at(2, 46)), [], "within a step: nothing");
+        assert_eq!(changes(Some(&at(2, 11)), &at(2, 10)), [(B, 10)], "at once at the low level");
+        assert_eq!(changes(Some(&at(2, 12)), &at(2, 11)), []);
+        assert_eq!(changes(Some(&at(2, 6)), &at(2, 5)), [(B, 5)], "and at the critical one");
+        assert_eq!(changes(Some(&at(2, 9)), &at(2, 6)), [], "6 to 9 are one step, above critical");
+        assert_eq!(changes(Some(&at(1, 11)), &at(1, 10)), [], "on mains 10 is no warning, and 11 to 10 is one step");
+        assert_eq!(changes(Some(&at(1, 10)), &at(1, 9)), [(B, 9)], "on mains, steps only");
+        assert_eq!(changes(Some(&at(1, 80)), &at(2, 80)), [(S, 2)], "unplugged");
+        assert_eq!(changes(Some(&at(2, 80)), &at(1, 81)), [(S, 1)], "plugged in, and charging within the step");
+        assert_eq!(changes(Some(&at(2, 80)), &at(0, 80)), [], "a source not known is not a change");
+        assert_eq!(changes(Some(&at(2, 255)), &at(2, 40)), [(B, 40)], "known at last");
+        assert_eq!(changes(Some(&at(2, 40)), &at(2, 255)), [], "not known now: nothing to tell");
     }
 }
