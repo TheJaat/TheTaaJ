@@ -129,6 +129,11 @@ Then night-b3's new tip (b0a369bd0) was merged in. It carries night-b1's startup
 - **`logspace64-test`: "two copies of a 51 KiB program did not fit".** They did fit: the program is 47,176 bytes now, and the test looked for 51,272. Fix: the size is read from the disk.
 - **`aarch64-smmu-test`: "16 refusals".** All 16 are edu's one write after its mapping closed, at the right page. QEMU translates its 64 bytes in pieces there, and the SMMU reports each one. This test had never been booted (iommu-4 left it for the night). Fix: every refusal must be that write's, however many.
 
+- **After the second full test passed (2026-12-12, 11:53 UTC; `aarch64-git-test` on its retry), merge-item refused the batch: "NNN-docs-ch15-quotes.md: no commit since main added it - is it main's own?".**
+  - Cause: `entry_order` asks `git log --diff-filter=A` which commit added each entry, and git log leaves merges out. Two entries here (`docs-ch15-quotes`, `debug-kernel-2-j57`) were written inside a merge commit, as is `term-4` in batch 8.
+  - Fix (`tools/merge-item.py`): with no ordinary commit found, the merges are asked too (`-m --full-history`), and the oldest is taken.
+  - Proof: the whole `--batch` merge run on local copies of both repositories, before the real one.
+
 ## Testing note
 
 - **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 493 pass, 2 ignored. `abi`'s tests: 74 pass.
