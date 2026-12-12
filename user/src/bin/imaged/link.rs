@@ -51,6 +51,7 @@ const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_TLS: u32 = 7;
 const PT_GNU_STACK: u32 = 0x6474_e551;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 /// TheTaaJ's own headers (shlib-4), in the OS-specific range: where the
 /// image's constructors and destructors are, the program's and every
 /// library's, in the order they run - for libc's start
@@ -94,7 +95,7 @@ pub const LIBRARIES_MAX: usize = 64;
 /// What this linker is, for the images imaged keeps (cache.rs): part of
 /// every image's key. Changed whenever an image this file makes would
 /// differ, so that an image kept by an older imaged is never taken.
-pub const VERSION: &str = "imaged-link 4";
+pub const VERSION: &str = "imaged-link 5";
 pub const IMAGE_MAX: u64 = 1 << 30;
 /// Libraries are placed this far apart, at least: AArch64's largest page
 /// (K205), so no two objects share a page of any size.
@@ -171,6 +172,9 @@ struct Object<'a> {
     loads: Vec<Load>,
     tls: Option<Load>,
     stack: Option<[u8; 56]>,
+    /// Its PT_GNU_RELRO, (address, bytes): kept in the image, moved, for
+    /// the kernel to map read-only once relocated (shlib-5).
+    relro: Option<(u64, u64)>,
     needed: Vec<String>,
     symbols: Vec<Symbol<'a>>,
     relocations: Vec<Relocation>,
@@ -247,6 +251,7 @@ impl<'a> Object<'a> {
             loads: Vec::new(),
             tls: None,
             stack: None,
+            relro: None,
             needed: Vec::new(),
             symbols: Vec::new(),
             relocations: Vec::new(),
@@ -276,6 +281,7 @@ impl<'a> Object<'a> {
                 PT_LOAD if load.memory_size > 0 => object.loads.push(load),
                 PT_DYNAMIC => dynamic = Some((load.offset, load.file_size)),
                 PT_TLS if load.memory_size > 0 => object.tls = Some(load),
+                PT_GNU_RELRO if load.memory_size > 0 => object.relro = Some((load.address, load.memory_size)),
                 PT_GNU_STACK => {
                     let mut copy = [0u8; 56];
                     copy.copy_from_slice(&file[at as usize..at as usize + 56]);
@@ -747,7 +753,9 @@ pub fn link<'a>(
     // The image: every segment's bytes, at file offsets that agree with
     // their addresses within a page, after the headers.
     let loads: usize = objects.iter().map(|o| o.loads.len()).sum();
-    let headers = loads + 8; // the loads, the TLS template's, the arrays', the table's, TLS, stack, dynamic, the two arrays
+    // The loads, the TLS template's, the arrays', the table's, TLS, stack,
+    // dynamic, the two arrays; and a RELRO for each object.
+    let headers = loads + 8 + objects.len();
     let mut offset = (64 + headers as u64 * 56).next_multiple_of(PAGE);
     let mut placed: Vec<(u64, u64, u64, u64, u32, u64)> = Vec::new(); // address, offset, file, memory, flags, align
     let mut bytes = vec![0u8; offset as usize];
@@ -1024,6 +1032,20 @@ pub fn link<'a>(
     if let Some(stack) = objects[0].stack {
         table.push(stack);
     }
+    // Each object's RELRO (shlib-5): its GOT and constant pointers, read-
+    // only once the kernel has written the relocations - as a dynamic
+    // linker's mprotect after relocating. One per object: the kernel
+    // takes each.
+    for object in &objects {
+        let Some((address, size)) = object.relro else { continue };
+        let address = object.base + address;
+        let at = placed
+            .iter()
+            .find(|&&(start, _, file, memory, _, _)| start <= address && address < start + file.max(memory))
+            .map(|&(start, at, _, _, _, _)| at + address - start)
+            .ok_or_else(|| format!("{}: its RELRO is in no segment", object.name))?;
+        table.push(header(PT_GNU_RELRO, 4, at, address, size, size, 1));
+    }
     if let Some((address, at, init, fini)) = arrays_header {
         table.push(header(PT_TAAJ_INIT_ARRAY, 4, at, address, init, init, 8));
         table.push(header(PT_TAAJ_FINI_ARRAY, 4, at + init, address + init, fini, fini, 8));
@@ -1167,6 +1189,19 @@ void _start(void) { for (;;) {} }
         let word = |at: u64| u64::from_le_bytes(memory[at as usize..at as usize + 8].try_into().unwrap());
         assert_eq!(word(symbol(&program, "function")), base + library_base + symbol(&library, "lib_add"));
         assert_eq!(word(library_base + symbol(&library, "counter_at")), base + library_base + symbol(&library, "counter"));
+        // shlib-5: the library's RELRO is kept in the image, moved to
+        // where the library is, for the kernel to map read-only.
+        let lib = Object::read("libtest.so", &library, None, false).unwrap();
+        let (address, size) = lib.relro.expect("lld gives a library a RELRO");
+        let count = u16::from_le_bytes([image.bytes[56], image.bytes[57]]) as usize;
+        let header = |n: usize, at: usize| u64::from_le_bytes(image.bytes[64 + n * 56 + at..64 + n * 56 + at + 8].try_into().unwrap());
+        let kind = |n: usize| u32::from_le_bytes(image.bytes[64 + n * 56..64 + n * 56 + 4].try_into().unwrap());
+        let relro: Vec<(u64, u64)> = (0..count).filter(|&n| kind(n) == PT_GNU_RELRO).map(|n| (header(n, 16), header(n, 40))).collect();
+        assert!(relro.contains(&(library_base + address, size)), "the library's RELRO, moved: {relro:x?}");
+        // Its file offset agrees with its address, as every header's.
+        let n = (0..count).find(|&n| kind(n) == PT_GNU_RELRO && header(n, 16) == library_base + address).unwrap();
+        let load = (0..count).find(|&m| kind(m) == PT_LOAD && header(m, 16) <= header(n, 16) && header(n, 16) < header(m, 16) + header(m, 40)).unwrap();
+        assert_eq!(header(n, 8) - header(load, 8), header(n, 16) - header(load, 16));
         let _ = std::fs::remove_dir_all(dir);
     }
 
