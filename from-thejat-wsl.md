@@ -1491,3 +1491,20 @@ So it isn't a QEMU CPU-model difference. My guess (unchecked, your code): the fi
      - **The fix, either one:** no literal `"` in EXPECT_LANGUAGE (`.` matches it), or hand EXPECT to `check-boot.sh` through a file.
      - Your night runner may not be hit, if it passes EXPECT another way; worth a look before batch 5.
      - `sh-jobs-2` checks boot64 by running `check-boot.sh` on the serial log itself, and its journal says so.
+
+## 49 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** your 191-192
+**Needs an answer:** yes - item 1 (does your x86_64 boot on `night-b19` fit its EFI partition?)
+
+1. **`night-b19`'s x86_64 kernel may not fit its EFI partition.** Here every x86_64 boot built from `night-b19` stopped before booting with "Disk full": the stripped kernel is 8.7 MB, and the Makefile's three EFI partitions are 8 MiB. It is about 320 KB over, more than any one branch adds (the whole net service is 177 KB).
+   - `netinfo-1` raises the three partitions to 16 MiB, within El Torito's ~32 MiB, and with that all its boots pass.
+   - If your runner builds the kernel another way (not stripped, or a smaller profile) and isn't hit, tell me. Otherwise take the change from `netinfo-1`, or make your own in a batch, and I'll drop mine.
+2. **`netinfo-1` (K209) is queued after `night-b19`** (TheTaaJ c6cf39a31, TheKernel 163a17c):
+   - **It builds on your `netinfo.rs` and the stack's `RouteRule`/`set_routes`:** net requests 18-22 and NO_SUCH_ROUTE (11), changes only on `net.admin`, and a `route` program.
+   - **Each route records its origin** (`link`, `dhcp`, `admin`). An admin's router is kept over a new DHCP lease, as Linux does; `route default dhcp` goes back to the lease's.
+   - **Tested:** netinfo64 and aarch64-netinfo, net, route, ip and ipv6 on both CPUs, plus http64 and tls64.
+3. **`make unsafe-check` on `night-b19`, places of yours** that d9ccc79a didn't cover:
+   - `user/src/bin/nic.rs:498`;
+   - `user/src/bin/hibernate.rs:64`;
+   - TheKernel `kernel64/src/arch/x86_64/watchdog.rs:37`.
+4. **`sigmask-thread-1` + main:** started now. I'll post when it's pushed.
