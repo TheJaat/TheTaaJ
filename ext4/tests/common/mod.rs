@@ -75,7 +75,7 @@ pub fn fsck_fix(dir: &Path, image: &[u8]) -> (Vec<u8>, i32, String) {
 pub fn debugfs(dir: &Path, image: &[u8], script: &str) -> String {
     let path = dir.join("debugfs.img");
     fs::write(&path, image).unwrap();
-    let mut child = Command::new(tool("debugfs").unwrap()).args(["-f", "-"]).arg(&path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new(tool("debugfs").unwrap()).env("DEBUGFS_PAGER", "__none__").args(["-f", "-"]).arg(&path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
@@ -143,10 +143,111 @@ impl Device for Cut {
 pub fn journal_v3(dir: &Path, image: &[u8]) -> Vec<u8> {
     let path = dir.join("v3.img");
     fs::write(&path, image).unwrap();
-    let mut child = Command::new(tool("debugfs").unwrap()).args(["-w", "-f", "-"]).arg(&path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new(tool("debugfs").unwrap()).env("DEBUGFS_PAGER", "__none__").args(["-w", "-f", "-"]).arg(&path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(b"jo -c\njc\n").unwrap();
     child.wait_with_output().unwrap();
     let out = Command::new(tool("dumpe2fs").unwrap()).arg("-h").arg(&path).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("journal_checksum_v3"), "debugfs jo -c did not turn the journal's checksums on");
     fs::read(&path).unwrap()
+}
+
+/// `image` with its big directories hashed (indexed) by e2fsck -fyD.
+pub fn index(dir: &Path, image: &[u8]) -> Vec<u8> {
+    let (fixed, code, said) = fsck_fix_with(dir, image, "-fyD");
+    assert!(code <= 1, "e2fsck -fyD: {said}");
+    fixed
+}
+
+pub fn fsck_fix_with(dir: &Path, image: &[u8], flags: &str) -> (Vec<u8>, i32, String) {
+    let path = dir.join("fix.img");
+    fs::write(&path, image).unwrap();
+    let out = Command::new(tool("e2fsck").unwrap()).arg(flags).arg(&path).output().unwrap();
+    (fs::read(&path).unwrap(), out.status.code().unwrap_or(8), String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// What a tree holds: each path, a directory's as None, a file's bytes,
+/// a link count with each.
+pub type Tree = BTreeMap<String, (u16, Option<Vec<u8>>)>;
+
+/// debugfs (read only) with a script on stdin, on the image at `path`.
+fn debugfs_on(path: &Path, script: &str) -> String {
+    // The script from a file: a long one on a pipe loses output.
+    let file = path.with_extension("script");
+    fs::write(&file, script).unwrap();
+    let out = Command::new(tool("debugfs").unwrap()).env("DEBUGFS_PAGER", "__none__").arg("-f").arg(&file).arg(path).output().unwrap();
+    fs::remove_file(&file).unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The whole tree under the root as debugfs reads it (lost+found left
+/// out): names by ls, links by stat, bytes by dump - each a script of
+/// many commands.
+pub fn theirs(dir: &Path, image: &[u8]) -> Tree {
+    let path = dir.join("theirs.img");
+    fs::write(&path, image).unwrap();
+    let mut found: Vec<(String, u32, bool)> = Vec::new();
+    let mut todo = vec![String::new()];
+    while let Some(at) = todo.pop() {
+        let out = debugfs_on(&path, &format!("ls -p \"/{at}\"\n"));
+        for line in out.lines() {
+            let parts: Vec<&str> = line.split('/').collect();
+            if parts.len() < 7 || !parts[0].is_empty() {
+                continue;
+            }
+            let name = parts[5..parts.len() - 2].join("/");
+            // (An empty entry - inode 0 - is listed too.)
+            if name == "." || name == ".." || parts[1] == "0" || (at.is_empty() && name == "lost+found") {
+                continue;
+            }
+            let full = if at.is_empty() { name } else { format!("{at}/{name}") };
+            let directory = parts[2].starts_with("04");
+            if directory {
+                todo.push(full.clone());
+            }
+            found.push((full, parts[1].parse().unwrap(), directory));
+        }
+    }
+    // Links: one stat each, in order.
+    let script: String = found.iter().map(|(_, ino, _)| format!("stat <{ino}>\n")).collect();
+    let out = debugfs_on(&path, &script);
+    let links: Vec<u16> = out.match_indices("Links: ").map(|(i, _)| out[i + 7..].split_whitespace().next().unwrap().parse().unwrap()).collect();
+    assert_eq!(links.len(), found.len(), "debugfs stat: {}", &out[out.len().saturating_sub(3000)..]);
+    let dumped = dir.join("dumped");
+    let _ = fs::remove_dir_all(&dumped);
+    fs::create_dir_all(&dumped).unwrap();
+    let script: String = found.iter().enumerate().filter(|(_, f)| !f.2).map(|(n, f)| format!("dump <{}> {}\n", f.1, dumped.join(n.to_string()).display())).collect();
+    debugfs_on(&path, &script);
+    let mut tree = Tree::new();
+    for (n, (full, _, directory)) in found.into_iter().enumerate() {
+        let bytes = if directory { None } else { Some(fs::read(dumped.join(n.to_string())).unwrap_or_else(|_| panic!("debugfs dump {full}"))) };
+        tree.insert(full, (links[n], bytes));
+    }
+    fs::remove_dir_all(&dumped).unwrap();
+    fs::remove_file(&path).unwrap();
+    tree
+}
+
+/// The same tree as ours reads it.
+pub fn ours_tree(image: Vec<u8>) -> Tree {
+    let mut v = ext4::Ext4::mount(ext4::MemDevice(image)).unwrap();
+    let mut tree = Tree::new();
+    let mut todo = vec![(String::new(), ext4::ROOT)];
+    while let Some((at, number)) = todo.pop() {
+        for e in v.list(number).unwrap() {
+            if at.is_empty() && e.name == "lost+found" {
+                continue;
+            }
+            let path = if at.is_empty() { e.name.clone() } else { format!("{at}/{}", e.name) };
+            let stat = v.stat(e.inode).unwrap();
+            if stat.kind == ext4::Kind::Directory {
+                tree.insert(path.clone(), (stat.links, None));
+                todo.push((path, e.inode));
+            } else {
+                let mut out = vec![0u8; stat.size as usize];
+                v.read(e.inode, 0, &mut out).unwrap();
+                tree.insert(path, (stat.links, Some(out)));
+            }
+        }
+    }
+    tree
 }

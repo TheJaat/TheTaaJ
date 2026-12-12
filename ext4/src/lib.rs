@@ -51,6 +51,7 @@ mod time;
 mod write;
 mod extent;
 mod change;
+mod names;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -355,6 +356,9 @@ pub struct Ext4<D: Device> {
     read_only_because: Option<&'static str>,
     /// Where the time comes from: nanoseconds since 1970.
     clock: Option<fn() -> u64>,
+    /// The volume's last write (s_wtime): the time of what is made
+    /// with no clock.
+    written_at: u32,
     /// The incompatible features at mount, before a replay's: for why it
     /// is read only.
     mounted_recovering: bool,
@@ -530,6 +534,7 @@ impl<D: Device> Ext4<D> {
             freed_now: alloc::collections::BTreeSet::new(),
             read_only_because: None,
             clock: None,
+            written_at: u32_at(&sb, 0x30),
             mounted_recovering: false,
         };
         Ok(volume)

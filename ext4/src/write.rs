@@ -43,7 +43,9 @@ const RO_COMPAT_WRITTEN: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x00
 
 /// Why a volume with an incompatible or read-only-compatible feature
 /// this crate does not write is read only.
-const NOT_WRITTEN: [(bool, u32, &str); 12] = [
+const NOT_WRITTEN: [(bool, u32, &str); 14] = [
+    (true, 0x10000, "it uses encryption, which is not written here"),
+    (true, 0x20000, "it uses casefold, which is not written here"),
     (true, 0x0100, "it uses mmp (multiple-mount protection), which is not written here"),
     (true, 0x0400, "it uses ea_inode, which is not written here"),
     (true, 0x8000, "it uses inline_data, which is not written here"),
@@ -124,6 +126,12 @@ impl<D: Device> Ext4<D> {
         }
         if self.incompat & !(INCOMPAT_WRITTEN | INCOMPAT_RECOVER) != 0 || self.ro_compat & !RO_COMPAT_WRITTEN != 0 {
             return Ok(Some(NOT_WRITTEN[NOT_WRITTEN.len() - 1].2));
+        }
+        if self.incompat & 0x0040 == 0 {
+            return Ok(Some("its files are ext3's (no extents feature), mapped by indirect blocks, which are not written here"));
+        }
+        if self.block_shift > 15 {
+            return Ok(Some("its blocks are 64 KiB, which are not written here"));
         }
         let sb = self.superblock()?;
         let journal = u32_at(&sb, 0xE0);

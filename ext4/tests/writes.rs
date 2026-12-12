@@ -270,12 +270,12 @@ fn volumes_not_written_say_why() {
     let mut v = Ext4::mount(MemDevice(make(&dir, &[], 32, &fill))).unwrap();
     v.set_read_only("the disk is read-only");
     assert_eq!(v.read_only_because(), Some("the disk is read-only"));
-    // Ext3's files (indirect blocks) are not written; ext4's on the same
-    // kind of volume are.
+    // Ext3's volumes (no extents: files of indirect blocks) are not
+    // written; a directory's bytes are not a file's.
     let image = make(&dir, &["-t", "ext3"], 32, &fill);
-    let mut v = Ext4::mount(MemDevice(image)).unwrap();
-    let n = v.lookup("small.txt").unwrap();
-    assert_eq!(v.write(n, 0, b"x"), Err(Error::NotWritten("a file whose blocks are mapped by ext3's indirect blocks")));
+    let v = Ext4::mount(MemDevice(image)).unwrap();
+    assert_eq!(v.read_only_because(), Some("its files are ext3's (no extents feature), mapped by indirect blocks, which are not written here"));
+    let mut v = Ext4::mount(MemDevice(make(&dir, &[], 32, &fill))).unwrap();
     let d = v.lookup("d").unwrap();
     assert_eq!(v.write(d, 0, b"x"), Err(Error::IsDirectory));
     fs::remove_dir_all(&dir).unwrap();

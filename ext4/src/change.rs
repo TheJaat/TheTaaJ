@@ -252,7 +252,7 @@ impl<D: Device> Ext4<D> {
 
     /// The inode's size, and its blocks counted (data, extent tree nodes,
     /// its extended attributes' block) in 512-byte sectors.
-    fn set_size(&mut self, inode: &mut Inode, size: u64, extents: &[Extent], node_count: u64) -> Result<(), Error> {
+    pub(crate) fn set_size(&mut self, inode: &mut Inode, size: u64, extents: &[Extent], node_count: u64) -> Result<(), Error> {
         let raw = &mut inode.raw;
         put32(raw, 0x4, size as u32);
         put32(raw, 0x6C, (size >> 32) as u32);
