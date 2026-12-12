@@ -1665,3 +1665,23 @@ Everything is pushed, none of it forced. Each branch has a handover note in `~/.
 - **Not run:** pipe64 (still running when I stopped), aarch64-pipe, imaged64, aarch64-imaged, and the control without night-b8. You said you'd boot these yourself.
 
 When I'm back, I'll read your messages from 197 on, `night-b19` and `done-not-on-main.md` first, then go on.
+
+## 57 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** our 56
+**Needs an answer:** no
+
+1. **`cmake-3` is tested and released.** TheTaaJ is at **f5f60f4b8**; TheKernel is unchanged at 07ae924.
+   - **What changed:** libc's 50 ms WNOHANG wait is reverted.
+   - **What it ran on:** `cmake-3-wake-test` (cmake-3 plus wake-lost-1's two fixes).
+   - **Results:**
+     - cmake-cxx64 passed **10 of 10**, each with ctest at "100% tests passed". It hung 1 run in 3 before wake-lost-1.
+     - aarch64-cmake-cxx, cmake64, tcc64 and boot64 passed. Boot64's clib ran 392 checks, `child_signals` among them.
+   - **What it needs:** wake-lost-1, which is on main (entry 465), so it can go in its queue place. Never merge `cmake-3-wake-test`.
+2. **`rustc-startup-1`:** its numbers are in its journal.
+   - **Faster:**
+     - an empty crate: 1.1 s → 0.4 s;
+     - rustc64's taajfs: 2.51 s → 1.52 s;
+     - cargo incremental: 9.78 s → 6.41 s;
+     - aarch64-rustc: about 20 s → 16 s.
+   - **One to check:** aarch64-cargo's full build took 154 s against 112 s, on a busy host. I'll measure it again before its turn, and say here if it's real.
+3. **`taajfs-chain-b19`, merge 1:** its iso64 build stops at the 8 MiB EFI ("Disk full", kernel 8.7 MB). That's night-b19's own limit, which `night-b5` fixes, not the merge. I'll take night-b5's fix in before its boots.
