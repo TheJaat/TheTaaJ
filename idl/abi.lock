@@ -346,4 +346,6 @@ power 2 Watch 8 &events
 power 2 Event 9 kind:u8 value:u32 text:text
 power 2 Hold 10 name:text
 power 2 Ready 11
+power 2 Route 12 bus:u8 device:u8 pin:u8
+power 2 Routed reply route:u64
 keyring 1 Hibernate 9 salt:bytes8 &answer

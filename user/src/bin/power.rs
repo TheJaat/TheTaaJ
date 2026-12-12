@@ -134,6 +134,9 @@ struct Firmware {
     /// critical; hibernate), sent after the watchers are told - so that
     /// a watcher hears "lid closed" before init starts switching off.
     to_init: alloc::vec::Vec<u8>,
+    /// The PCI roots' interrupt routing, from their `_PRT`s (K14): for
+    /// power::ROUTE requests.
+    routing: alloc::vec::Vec<aml::routing::Bridge>,
 }
 
 /// Byte ports: the EC's two (ec-1, as `acpi_ec` drives them) and the GPE
@@ -201,6 +204,19 @@ impl Firmware {
             let wakes = acpi_power::wake_gpes(&powered, 3);
             println!("[power] ACPI: {} devices with power methods or a wake GPE; waking from S3 by GPE {:x?}", powered.len(), wakes);
         }
+        // K14: the PCI roots' routing, worked out once - the firmware is
+        // told the APIC is used (`\_PIC(1)`) first.
+        let routing = aml::routing::routes(&mut aml, &mut machine);
+        for bridge in &routing {
+            match &bridge.routes {
+                Ok(routes) => {
+                    let low = routes.iter().map(|r| r.gsi).min().unwrap_or(0);
+                    let high = routes.iter().map(|r| r.gsi).max().unwrap_or(0);
+                    println!("[power] ACPI: {} (bus {}) routes {} PCI pins to GSIs {low}-{high} (_PRT)", bridge.path, bridge.bus, routes.len());
+                }
+                Err(error) => println!("[power] ACPI: {} (bus {}): no PCI routing - {error:?}", bridge.path, bridge.bus),
+            }
+        }
         Some(Firmware {
             aml,
             zones,
@@ -223,6 +239,7 @@ impl Firmware {
             told: alloc::vec::Vec::new(),
             summary: None,
             to_init: alloc::vec::Vec::new(),
+            routing,
         })
     }
 
@@ -303,6 +320,14 @@ impl Firmware {
         // A lid's change comes as a Notify from what just ran: read now.
         self.look_at_lids();
         !fired.is_empty()
+    }
+
+    /// Where PCI bus `bus`'s slot `device`'s pin `pin` (0-3) arrives, as
+    /// power::ROUTE answers it (K14).
+    fn route(&self, bus: u8, device: u8, pin: u8) -> Option<u64> {
+        let bridge = self.routing.iter().find(|b| b.bus == bus)?;
+        let route = aml::routing::find(bridge.routes.as_ref().ok()?, device, pin)?;
+        Some(abi::device::route(route.gsi, route.level, route.active_low))
     }
 
     /// The EC (ec-1) at the ports the kernel handed, if the namespace's
@@ -1573,6 +1598,13 @@ fn main() -> i64 {
             let said = suspended(&way, firmware.as_mut(), sleep, requests, &mut watchers);
             woke_at = Some(taaj::ticks());
             let _ = taaj::send(requests, said.as_bytes(), &[]);
+            continue;
+        }
+        // K14: a PCI pin's route - answered, and nothing else done.
+        if n == 4 && message[0] == power::ROUTE {
+            let answer = firmware.as_ref().and_then(|f| f.route(message[1], message[2], message[3]));
+            let bytes = answer.map(u64::to_le_bytes);
+            let _ = taaj::send(requests, bytes.as_ref().map_or(&[][..], |b| &b[..]), &[]);
             continue;
         }
         let why = act(&way, if n == 1 { message[0] } else { 0 });

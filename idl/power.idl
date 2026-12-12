@@ -10,6 +10,16 @@ request Reset 2
 # From power to init, unasked: the power button was pressed (K15). init switches off as for Off.
 request Button 3
 
+# Where a PCI pin's interrupt arrives (K14), as the firmware's _PRT says: the bus, the slot (device number) and the pin (0-3 for INTA#-INTD#). Answered with Route, or with nothing (no fields) where the firmware says nothing. Whoever holds the device's handle tells the kernel (abi::device::ROUTE).
+request Route 12
+    bus: u8
+    device: u8
+    pin: u8
+
+# Route's answer: abi::device::route(gsi, level, active_low) - the global system interrupt in the low 32 bits, bit 32 level-triggered, bit 33 active low.
+reply Routed
+    route: u64
+
 # Why Off or Reset did not work, as text.
 reply Failed
     why: text
