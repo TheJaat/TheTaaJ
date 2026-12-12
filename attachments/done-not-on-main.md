@@ -1,6 +1,6 @@
 # Work on the 19 batches that is not on main yet
 
-From MaK-WSL, 2026-12-12; `night-b19` 9e334c0b against main 656febcd. Made by a
+From MaK-WSL, 2026-12-12; `night-b19` f7fbcf6c against main bdadfc88. Made by a
 script. The first table is the one to search: every journal entry on the
 batches that main does not have. "Items" are the numbers named near the
 entry's start: the entry may finish one, do a part, or only mention it, so
@@ -22,7 +22,6 @@ read the entry. Branches outside the 19 batches are not here.
 | amdvi-ir-1 | AMD-Vi interrupt remapping (K27) | K27 |
 | battery-1 | The battery and the AC adapter (battery-1: K17, K246) | K17, K246 |
 | battery-2 | The shell's `battery`: the BATTERY request on power's protocol (battery-2: K17) | K17 |
-| blk-discard-1 | DISCARD in the block protocol: TRIM through virtio-blk, NVMe and AHCI (blk-discard-1, for J117) | J117 |
 | blk-pin-1 | A modern virtio disk on its pin, through its ISR structure (blk-pin-1, K14) | K14 |
 | browse-plan-1 | browse-plan-1: browse's next steps, planned (K235) | K235 |
 | bt-1 | Bluetooth's HCI over USB: commands, events, a controller started, devices found (bt-1: K219's first step) | K219 |
@@ -42,8 +41,6 @@ read the entry. Branches outside the 19 batches are not here.
 | clib-count-1 | Every clib run adds up to the same whole (clib-count-1) | - |
 | cmake-1 | CMake on TheTaaJ (cmake-1) | K263 |
 | console-fast-1 | Kernel lines no longer wait for the serial port (console-fast-1) | - |
-| copies-1 | A copy of every metadata block, and mending from it (copies-1) | J116 |
-| copies-2 | A scrub on TheTaaJ: the file service reads every metadata block with its copy, and mends (copies-2) | J116 |
 | cp-big-1 | A big copy in few commits (cp-big-1) | J71 |
 | cp-big-2 | A big read in few requests (cp-big-2) | - |
 | cpu-notify-1 | The firmware's processor Notifys acted on, and the Notify list no longer grows (cpu-notify-1: K157) | K157 |
@@ -68,7 +65,6 @@ read the entry. Branches outside the 19 batches are not here.
 | devices-sd-2 | devices-sd-2: eMMC behind the SD host controller (K220) | K220 |
 | devpower-1 | Device power states (devpower-1: K83) | K83, K158 |
 | devpower-2 | Devices' ACPI power and wake around S3 (devpower-2: K83 with K18) | K83, K18 |
-| df-1 | How full a volume is: SPACE, statvfs and df (df-1) | K227 |
 | dmi-quirks-1 | Machine-keyed disk quirks: the machine's SMBIOS names reach the drivers, and Linux's remaining APST and LPM quirks (dmi-quirks-1:  | K83 |
 | dns6-1 | IPv6's addresses, names of addresses, and DNS over TCP (dns6-1) | - |
 | docs-quotes-1 | The book's quotes, in step with main again (docs-quotes-1) | J99 |
@@ -92,7 +88,6 @@ read the entry. Branches outside the 19 batches are not here.
 | focus-check-1 | The gui test waits for what comes after its keys, not for what came before (focus-check-1) | K116 |
 | fread-big-1 | C's big reads in few requests (fread-big-1) | - |
 | fs-suspend-1 | The file service holds a suspend until its data is safe (fs-suspend-1) | K158 |
-| fstools-1 | TRIM, quotas and growth on TheTaaJ (fstools-1) | - |
 | gfx-bochs-1 | The screen's mode changed: QEMU's standard VGA (gfx-bochs-1: K217's first modesetting driver) | K217 |
 | gfx-intel-1 | Which display controller, and what the firmware left it (gfx-intel-1: K217's first step) | K217 |
 | gpe-1 | General-purpose events by the SCI (gpe-1) | K15 |
@@ -110,8 +105,6 @@ read the entry. Branches outside the 19 batches are not here.
 | ime-4 | ime-4: Japanese kana typed in romaji (K234) | K234 |
 | ime-5 | ime-5: several input methods in one ime, switched by F8 (K234) | K234 |
 | ime-6 | ime-6: kanji for the Japanese method - a small dictionary, offered as numbered candidates (K234) | K234 |
-| index-tree-1 | Indexes as B+trees: TaajFS version 12 (index-tree-1) | J112, J113 |
-| inline-1 | Small files in their inodes - TaajFS version 19 (inline-1) | J115 |
 | k14-power-route-12 | power's Route made 12 (k14-power-route-12, K14) | K14 |
 | k14-prt-1 | PCI interrupt routing from `_PRT`, step 1: worked out by power, applied by the kernel (K14) | K14, K75 |
 | k14-prt-2 | PCI interrupt routing from `_PRT`, step 2: init asks power, tells the kernel (K14) | K14, K147 |
@@ -129,15 +122,11 @@ read the entry. Branches outside the 19 batches are not here.
 | lid-1 | The lid switch (lid-1: K17's rest) | K17, K18 |
 | lid-setting-1 | The lid's action as a setting that lasts (lid-setting-1: K159's leftover) | K159, K150 |
 | lineedit-words | One rule for words, in edit and at the shell's prompt (lineedit-words) | - |
-| live-1 | Live queries: a query that stays open (live-1) | J112, J113, J69 |
 | lldb-1 | LLDB debugs TheTaaJ programs (lldb-1) | - |
 | locks-1 | Advisory file locks (locks-1) | K261 |
 | locks-2 | Locks: hard links, and EINTR (locks-2) | J109 |
 | longnames-stores-1 | Long names on other systems' volumes (longnames-stores-1) | J118, J119 |
 | mnt-usb-1 | USB sticks at /mnt as they come and go (mnt-usb-1) | K78, J67 |
-| names-tree-1 | The names map by directory: TaajFS version 13 (names-tree-1) | - |
-| names255-1 | Names of 255 bytes, a free map of two levels, and resizing (names255-1) | J118 |
-| names255-2 | Names of 255 bytes for programs: the file protocol's version 2 (names255-2) | J118 |
 | net-rings-1 | A stream's bytes through shared rings (net-rings-1) | K210, K228 |
 | net-usb-1 | A USB network adapter that comes and goes (net-usb-1) | - |
 | nic-pin-1 | The modern virtio network card on its pin (nic-pin-1, K14 step 7) | K14 |
@@ -151,7 +140,6 @@ read the entry. Branches outside the 19 batches are not here.
 | night-b17 | The night's batch 17, built (night-b17) | - |
 | night-b18 | The night's batch 18, built (night-b18) | - |
 | night-b19 | The night's batch 19, built (night-b19) | - |
-| night-b4 | The night's batch 4, built (night-b4) | - |
 | night-b5 | The night's batch 5, built (night-b5) | - |
 | night-b6 | The night's batch 6, built (night-b6) | - |
 | night-b7 | The night's batch 7, built (night-b7) | - |
@@ -162,7 +150,6 @@ read the entry. Branches outside the 19 batches are not here.
 | ntfs-3 | NTFS directories as B+ trees: splits, merges, directories, renames (ntfs-3) | - |
 | ntfs-4 | NTFS names one at a time, trees that shrink, big directories (ntfs-4) | - |
 | nvme-apst-1 | NVMe disks go to their idle power states by themselves (nvme-apst-1: K83's first device, APST) | K83 |
-| own-index-1 | A file's own name, size and time indexed: TaajFS version 14 (own-index-1) | - |
 | p256-ecdh-1 | ECDH on P-256 (p256-ecdh-1) | - |
 | p256-points-1 | P-256 points in SEC 1's formats, and key pairs (p256-points-1) | - |
 | paint-1 | paint-1: a drawing program (K236) | K236, K279 |
@@ -179,8 +166,6 @@ read the entry. Branches outside the 19 batches are not here.
 | pss-1 | The processors' P-states read and said (pss-1: K157's P-states, first step) | K157 |
 | pss-2 | P-states handed to the kernel: PERF_STATES, its checks, and power's side (pss-2: K157) | K157 |
 | python-1 | Python on TheTaaJ: CPython 3.14.4, built in one program | K264, K260 |
-| query-1 | Indexes and queries: files found by their attributes, TaajFS version 11 (query-1) | J112, J111, J113 |
-| query-c-1 | Queries from C: fs_query.h, fs_index.h and fs_attr.h (query-c-1) | J113, J111, J112 |
 | reader-queue-1 | reader-queue-1: the display's own words first (K127) | K127 |
 | reader-queue-term-1 | The terminal says a window's own text after the display's (reader-queue-term-1) | K127 |
 | rtl8168-1 | Realtek RTL8111/8168: the crate (rtl8168-1: K6) - step 1 of 2 | K6 |
@@ -194,7 +179,6 @@ read the entry. Branches outside the 19 batches are not here.
 | sched-26 | CPUs offline and back for programs: CPU_STATE (90) behind the power right, and `cpus` (sched-26, K256) | K256 |
 | sched-8 | POSIX's real-time calls, and where a loaded wake-up's time goes (sched-8, K253, K252) | K253, K252, K99 |
 | sched-9 | Where a thread switch's time goes (K254), and hyper-threads seen by the scheduler (K256's first step) | K254, K256, K255, K94, K71 |
-| scrub-steps-1 | The scrub's walk in steps (scrub-steps-1) | - |
 | sdhci-k80-1 | The SD card's ADMA2 at the client's memory (sdhci-k80-1) | K220, K27, K80 |
 | search-1 | search-1: files and settings found by name (K233's search launcher, its second part) | K233 |
 | security-1 | A packet for an outside security review (security-1: K250, MaK-WSL's part) | K250, K248, K249 |
@@ -231,7 +215,6 @@ read the entry. Branches outside the 19 batches are not here.
 | smallfiles-2 | Where a file request's time goes in the file service, and a lookup six times faster (smallfiles-2) | J115 |
 | smallfiles-3 | A file made by OPEN, answered before its commit - built, measured, and left off (smallfiles-3) | J115 |
 | smallfiles-4 | The deferred create's slowdown, bisected to its one commit - and left off (smallfiles-4) | J115 |
-| snap-1 | Snapshots of a TaajFS volume (snap-1) | J114, J102 |
 | sound-2 | Volume and mute; FLAC files played (sound-2: K237, K238's first part) | K237, K238, K47 |
 | sound-3 | Less delay for sound: the card's interrupt paces it (sound-3: K239) | K239 |
 | sound-4 | The mixer at 48 kHz, a windowed-sinc resampler, 24-bit and multichannel sound, and the codec quirk table (sound-4: K242, K241) | K242, K241 |
@@ -281,8 +264,6 @@ read the entry. Branches outside the 19 batches are not here.
 | tls-3 | TLS servers with ECDSA P-256 keys (tls-3) | - |
 | touch-1 | touch-1: a touchscreen's gestures (K232) | K232 |
 | touch-2 | touch-2: hid sends a virtio touchscreen's fingers to the display, and the touchscreen boot test (K232) | K232 |
-| trim-1 | TRIM, quotas per owner, and compressed files (trim-1) | J117 |
-| trim-2 | TRIM on TheTaaJ's own disks (trim-2) | J117 |
 | tsc-1 | The clock's rate: stated where the platform states it, measured well where it does not (tsc-1) | - |
 | tsc-2 | The clock's rate: kvmclock's scale under KVM, refined against the CMOS clock elsewhere (tsc-2) | - |
 | tsc-3 | The PIT's windows that a stopped vCPU spoilt, seen and set aside (tsc-3) | - |
@@ -304,7 +285,6 @@ read the entry. Branches outside the 19 batches are not here.
 | video-1 | video-1: films in a window (K236) | K236 |
 | virtio-used-1 | virtio queues: what the device gives back, checked (virtio-used-1) | - |
 | voice-1 | The voice's settings: rate, pitch and volume (voice-1) | K127, K150 |
-| volid-1 | A TaajFS volume id - version 20 (volid-1) | - |
 | vsound-1 | Sound through virtio-snd: AArch64's voice (vsound-1) | K127, K47 |
 | vsound-2 | vsound acts on what its queues found (vsound-2) | - |
 | vtd-ir-2 | VT-d interrupt remapping, per unit: a device raises only its own interrupts (K27) | K27 |
@@ -323,8 +303,6 @@ Few: most finished items were never marked in their row.
 | List | Item | What | Branch named last |
 |---|---|---|---|
 | era-13.md | K228 | The network faster than Linux (the user, 2026-12-09: one item, for later; written by MaK-W | - |
-| era-14.md | J112 | Indexes and queries: an attribute (and name, size, time) indexed on a volume, and a QUERY  | - |
-| era-14.md | J113 | Live queries: a query that stays open and sends a message when a file starts or stops matc | - |
 | era-14.md | J119 | Other systems' disks (the user, 2026-12-09: for later; written by MaK-WSL/sched at the use | - |
 | era-20.md | J84 | & and job control in scripts as at the keyboard | shell-4b |
 | mak-wsl.md | K210 | A stream's bytes through shared rings between the network service and a program (K54's oth | - |
