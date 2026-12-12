@@ -106,6 +106,17 @@ impl<D: Device> Ext4<D> {
         Ok(Some(root[28]))
     }
 
+    /// How many levels of index blocks a hashed directory has under its
+    /// root (its root's indirect_levels: 0 to 2), or None if it is not
+    /// hashed.
+    pub fn directory_levels(&mut self, number: u32) -> Result<Option<u8>, Error> {
+        if self.directory_hash(number)?.is_none() {
+            return Ok(None);
+        }
+        let dir = self.directory(number)?;
+        Ok(Some(self.dir_block(&dir, 0)?[30]))
+    }
+
     /// The inode named `name` in directory `number`.
     pub(crate) fn find_in(&mut self, number: u32, name: &[u8]) -> Result<u32, Error> {
         check_name(name)?;

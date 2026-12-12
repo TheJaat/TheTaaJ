@@ -19,16 +19,15 @@ impl<D: Device> Ext4<D> {
     /// yet) if not.
     pub(crate) fn transaction<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
         self.may_write()?;
-        match change(self) {
-            Ok(value) => {
-                self.commit()?;
-                Ok(value)
-            }
-            Err(error) => {
-                self.abandon();
-                Err(error)
-            }
+        // The free counts kept in memory, as committed: put back if the
+        // change is dropped.
+        let counts = (self.free_blocks, self.free_inodes);
+        let result = change(self).and_then(|value| self.commit().map(|()| value));
+        if result.is_err() {
+            self.abandon();
+            (self.free_blocks, self.free_inodes) = counts;
         }
+        result
     }
 
     /// Inode `number`, a file whose bytes this crate writes: one of

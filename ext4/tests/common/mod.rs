@@ -101,7 +101,8 @@ pub fn names(dir: &Path, image: &[u8], path: &str) -> Vec<String> {
         .lines()
         .filter_map(|l| {
             let parts: Vec<&str> = l.split('/').collect();
-            (parts.len() >= 7 && parts[0].is_empty()).then(|| parts[5..parts.len() - 2].join("/"))
+            // (Empty entries - inode 0, index blocks too - are listed.)
+            (parts.len() >= 7 && parts[0].is_empty() && parts[1] != "0").then(|| parts[5..parts.len() - 2].join("/"))
         })
         .filter(|n| n != "." && n != "..")
         .collect();
