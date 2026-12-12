@@ -60,7 +60,7 @@ Two gaps were left after ext4-4, and both matter on every disk a current Linux m
 | A shared attributes block changed | Copied into a block of the inode's own, the old counted down | Changed in place: every other inode sharing it would change too |
 | Equal blocks shared | Never made (each inode gets its own) | Linux's mbcache sharing of identical blocks: a saving, not needed for a valid volume |
 | Where a new attribute goes | The inode's space if it fits there, else the block | Always the block: Linux keeps small ones in the inode, and it costs no block |
-| Protocol attributes on ext4 | `user.<name>`, read back raw | Keeping TaajFS's type in another attribute or a prefix: it invents an on-disk convention Linux tools would show; this is a question for the coordinator |
+| Protocol attributes on ext4 | `user.<name>`, read back raw (decided by the coordinator, 2026-12-12: an ext4 volume is shared with Linux and keeps Linux's meaning, untyped `user.*` bytes; typed attributes are a TaajFS feature) | Keeping TaajFS's type in another attribute or a prefix: a convention of ours for other tools to stumble on |
 | Non-user attributes | Kept, not listed | Listed under their full names: the protocol's names have no namespace, and a TaajFS name `security.x` would mean something else |
 | A full attributes space | `Error::TooBig` → TooBig (libc's ENOSPC) | `Full`: the store would answer "the volume is full" |
 
@@ -101,7 +101,7 @@ Two gaps were left after ext4-4, and both matter on every disk a current Linux m
 
 ## Not done
 
-- **Attribute types on ext4:** read back raw. Keeping them needs an on-disk convention (a second attribute, or a prefix in the value). I haven't invented one; that's the coordinator's call.
+- **Attribute types on ext4:** read back raw, as decided (Design decisions); typed attributes stay TaajFS's.
 - **Values in their own inode (ea_inode):** volumes with it stay read only; one such value read is Unsupported.
 - **Sharing equal attribute blocks** (Linux's mbcache): each inode gets its own; shared ones are read, counted and copied.
 - **Directories' attributes through the protocol:** none listed, none taken, as the protocol says. The crate reads and writes them.
