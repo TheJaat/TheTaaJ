@@ -731,3 +731,48 @@ fn a_short_frame_whose_checksum_would_fall_outside_it_is_not_sent() {
     let frame = frame(MAC, 40, 1);
     assert!(!card.send_offloaded(&frame, Offload { checksum_start: 34, checksum_offset: 6, segment: 0 }));
 }
+
+#[test]
+fn msix_routes_each_cause_to_its_vector_as_linux_does() {
+    // Linux's layout for vectors 0, 1, 2: 0x8 | 0x9 << 8 | 0xA << 16,
+    // and bit 31.
+    assert_eq!(reg::msix::ivar(0, 1, 2), 0x800A_0908);
+    // All on one vector: the fallback with a single line.
+    assert_eq!(reg::msix::ivar(0, 0, 0), 0x8008_0808);
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    sim.0.borrow_mut().registers.insert(reg::msix::CTRL_EXT, reg::msix::CTRL_EXT_IAME | 0x40);
+    card.enable_msix(0, 1, 2);
+    let s = sim.0.borrow();
+    assert_eq!(s.register(reg::msix::IVAR), 0x800A_0908);
+    assert_ne!(s.register(reg::msix::RFCTL) & reg::msix::RFCTL_ACK_DIS, 0);
+    // IAME cleared, PBA_CLR and EIAME set, the rest kept.
+    assert_eq!(s.register(reg::msix::CTRL_EXT), 0x40 | reg::msix::CTRL_EXT_PBA_CLR | reg::msix::CTRL_EXT_EIAME);
+    assert_eq!(s.register(reg::msix::EIAC), reg::msix::RXQ0 | reg::msix::TXQ0);
+    let mask = reg::msix::RXQ0 | reg::msix::TXQ0 | reg::msix::OTHER | reg::msix::OTHER_CAUSES;
+    assert_eq!(s.register(reg::IMS), mask);
+    drop(s);
+    // A message masked its causes (EIAME): seen, they are let again.
+    sim.0.borrow_mut().registers.insert(reg::IMS, 0);
+    sim.0.borrow_mut().registers.insert(reg::ICR, reg::msix::RXQ0);
+    assert_eq!(card.interrupt_seen(), reg::msix::RXQ0);
+    assert_eq!(sim.0.borrow().register(reg::IMS), mask);
+}
+
+#[test]
+#[should_panic(expected = "an MSI-X vector the 82574L does not have")]
+fn msix_refuses_a_vector_past_the_table() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    card.enable_msix(0, 1, 5);
+}
+
+#[test]
+fn without_msix_an_interrupt_seen_changes_no_mask() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    card.enable_interrupts();
+    sim.0.borrow_mut().registers.insert(reg::IMS, 0x4);
+    let _ = card.interrupt_seen();
+    assert_eq!(sim.0.borrow().register(reg::IMS), 0x4, "MSI and the 82540's path unchanged");
+}

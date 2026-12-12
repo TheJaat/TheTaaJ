@@ -140,6 +140,48 @@ pub mod reg {
     pub const INT_RXT0: u32 = 1 << 7;
     /// The ones the driver wants to hear about.
     pub const INTERRUPTS: u32 = INT_TXDW | INT_LSC | INT_RXDMT0 | INT_RXO | INT_RXT0;
+
+    /// The 82574L's MSI-X (K79), as Linux v6.12's e1000e sets it up
+    /// (netdev.c, `e1000_configure_msix`, `e1000_irq_enable`,
+    /// `e1000_msix_other`; 82571.h, regs.h, defines.h).
+    pub mod msix {
+        /// Extended control: clear the pending-bit array on its own
+        /// (PBA_CLR), mask the causes a message auto-clears (EIAME); and
+        /// not IAME, the older auto-mask on an ICR read.
+        pub const CTRL_EXT: usize = 0x0018;
+        pub const CTRL_EXT_PBA_CLR: u32 = 0x8000_0000;
+        pub const CTRL_EXT_EIAME: u32 = 0x0100_0000;
+        pub const CTRL_EXT_IAME: u32 = 0x0800_0000;
+        /// Which causes are cleared by their own message.
+        pub const EIAC: usize = 0x00DC;
+        pub const EIAC_MASK: u32 = 0x01F0_0000;
+        /// Which vector each cause sends: receive queue 0 (bits 0-3),
+        /// transmit queue 0 (8-11), other causes (16-19) - each a vector
+        /// and a valid bit; bit 31, a transmit interrupt on every
+        /// write-back.
+        pub const IVAR: usize = 0x00E4;
+        pub const IVAR_VALID: u32 = 0x8;
+        pub const IVAR_TX_EVERY_WRITEBACK: u32 = 1 << 31;
+        /// Receive filter control: ACK_DIS, Linux's workaround for the
+        /// 82574's spurious interrupts in MSI-X mode.
+        pub const RFCTL: usize = 0x5008;
+        pub const RFCTL_ACK_DIS: u32 = 0x0000_1000;
+        /// The causes, in ICR and IMS.
+        pub const RXQ0: u32 = 0x0010_0000;
+        pub const TXQ0: u32 = 0x0040_0000;
+        pub const OTHER: u32 = 0x0100_0000;
+        /// Linux's IMS_OTHER_MASK: link change, receiver overrun, MDIO
+        /// done, small packet, ACK frame, manageability.
+        pub const OTHER_CAUSES: u32 = 0x0000_0004 | 0x0000_0040 | 0x0000_0200 | 0x0001_0000 | 0x0002_0000 | 0x0004_0000;
+        /// The 82574L has five MSI-X entries.
+        pub const ENTRIES: u8 = 5;
+
+        /// IVAR for receive, transmit and other causes on these vectors
+        /// (each below ENTRIES).
+        pub const fn ivar(receive: u8, transmit: u8, other: u8) -> u32 {
+            (IVAR_VALID | receive as u32) | (IVAR_VALID | transmit as u32) << 8 | (IVAR_VALID | other as u32) << 16 | IVAR_TX_EVERY_WRITEBACK
+        }
+    }
 }
 
 /// A descriptor's fields: offsets inside its 16 bytes, and bits.
@@ -322,6 +364,9 @@ pub struct Card<B: Bus> {
     /// Frames may be given to cut up (K58): room for the longest is
     /// kept before the ring is called full.
     segmenting: bool,
+    /// MSI-X mode (K79): the mask enabled, given again after each
+    /// interrupt (`interrupt_seen`); 0 otherwise.
+    msix_mask: u32,
     pub address: [u8; 6],
 }
 
@@ -340,7 +385,7 @@ impl<B: Bus> Card<B> {
         if dma.size < layout::NEEDED || !dma.physical.is_multiple_of(layout::PAGE as u64) {
             return Err("too little DMA memory, or not page-aligned");
         }
-        let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, segmenting: false, address: [0; 6] };
+        let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, segmenting: false, msix_mask: 0, address: [0; 6] };
         let bus = &mut card.bus;
 
         let control = bus.read(reg::CTRL);
@@ -410,10 +455,34 @@ impl<B: Bus> Card<B> {
         self.bus.write(reg::IMS, reg::INTERRUPTS);
     }
 
+    /// The 82574L only (K79): its causes routed to MSI-X vectors -
+    /// receive, transmit, and the rest (the link) - as Linux does it,
+    /// then let interrupt. Vectors may be shared (one for all, when the
+    /// kernel gave fewer lines); each must be below `msix::ENTRIES`.
+    pub fn enable_msix(&mut self, receive: u8, transmit: u8, other: u8) {
+        assert!(receive.max(transmit).max(other) < reg::msix::ENTRIES, "an MSI-X vector the 82574L does not have");
+        let bus = &mut self.bus;
+        let filter = bus.read(reg::msix::RFCTL);
+        bus.write(reg::msix::RFCTL, filter | reg::msix::RFCTL_ACK_DIS);
+        bus.write(reg::msix::IVAR, reg::msix::ivar(receive, transmit, other));
+        let control = bus.read(reg::msix::CTRL_EXT) & !reg::msix::CTRL_EXT_IAME;
+        bus.write(reg::msix::CTRL_EXT, control | reg::msix::CTRL_EXT_PBA_CLR | reg::msix::CTRL_EXT_EIAME);
+        let queues = reg::msix::RXQ0 | reg::msix::TXQ0;
+        bus.write(reg::msix::EIAC, queues & reg::msix::EIAC_MASK);
+        self.msix_mask = queues | reg::msix::OTHER | reg::msix::OTHER_CAUSES;
+        self.bus.write(reg::IMS, self.msix_mask);
+    }
+
     /// After an interrupt: why it came - and reading it is what tells
-    /// the card it was seen.
+    /// the card it was seen. In MSI-X mode a message masks its causes
+    /// (EIAME), so they are let interrupt again, as Linux's handlers
+    /// do: the driver looks at both rings after any of them.
     pub fn interrupt_seen(&mut self) -> u32 {
-        self.bus.read(reg::ICR)
+        let why = self.bus.read(reg::ICR);
+        if self.msix_mask != 0 {
+            self.bus.write(reg::IMS, self.msix_mask);
+        }
+        why
     }
 
     pub fn link_up(&mut self) -> bool {
