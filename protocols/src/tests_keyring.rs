@@ -15,6 +15,7 @@ fn round(request: Request, out: &mut [u8]) {
         Request::Unlock(m) => m.encode(out),
         Request::Lock(m) => m.encode(out),
         Request::State(m) => m.encode(out),
+        Request::Hibernate(m) => m.encode(out),
         Request::Seal(m) => m.encode(out),
         Request::Unseal(m) => m.encode(out),
         Request::Sign(m) => m.encode(out),
@@ -43,6 +44,9 @@ fn every_keyring_request_reads_back_as_itself() {
         Request::Unlock(Unlock { passphrase: b"a passphrase" }),
         Request::Lock(Lock),
         Request::State(State),
+        // keyd-hibernate-1 (K245): its 16-byte salt (TheJat-WSL's yes,
+        // mailbox 30).
+        Request::Hibernate(Hibernate { salt: &[0x5A; 16] }),
         Request::Seal(Seal { aad: b"bound", data: b"secret" }),
         Request::Seal(Seal { aad: b"", data: b"" }),
         Request::Unseal(Unseal { aad: &[7; 255], sealed: &[1; 41] }),

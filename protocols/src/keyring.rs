@@ -16,6 +16,7 @@ pub const OP_FORGET: u8 = 5;
 pub const OP_UNLOCK: u8 = 6;
 pub const OP_LOCK: u8 = 7;
 pub const OP_STATE: u8 = 8;
+pub const OP_HIBERNATE: u8 = 9;
 pub const OP_SEAL: u8 = 16;
 pub const OP_UNSEAL: u8 = 17;
 pub const OP_SIGN: u8 = 18;
@@ -289,6 +290,37 @@ impl State {
     }
 }
 
+/// On keyring.hibernate only, the channel init alone holds the sending end of and hands one `hibernate` run (keyd-hibernate-1, K245): the key a hibernation image is sealed with, for its 16-byte `salt` - derived from the master key as Derive derives (HKDF-SHA256, kind seal, "taaj hibernate v1" then the salt). Answered Answer with its 32 bytes, or LOCKED; the answer channel is closed after.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hibernate<'a> {
+    pub salt: &'a [u8],
+}
+
+impl<'a> Hibernate<'a> {
+    pub const OP: u8 = 9;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes8(out, &mut at, self.salt)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let salt = get_bytes8(message, &mut at)?;
+        (at == message.len()).then_some(Hibernate { salt })
+    }
+}
+
 /// On a seal key's channel: `data` sealed, bound to `aad`. Answered Answer with the sealed bytes (24 of nonce, the data, 16 of tag).
 ///
 /// Its handles, in order: answer.
@@ -515,6 +547,7 @@ pub enum Request<'a> {
     Unlock(Unlock<'a>),
     Lock(Lock),
     State(State),
+    Hibernate(Hibernate<'a>),
     Seal(Seal<'a>),
     Unseal(Unseal<'a>),
     Sign(Sign<'a>),
@@ -536,6 +569,7 @@ impl<'a> Request<'a> {
             Unlock::OP => Unlock::decode(message).map(Request::Unlock),
             Lock::OP => Lock::decode(message).map(Request::Lock),
             State::OP => State::decode(message).map(Request::State),
+            Hibernate::OP => Hibernate::decode(message).map(Request::Hibernate),
             Seal::OP => Seal::decode(message).map(Request::Seal),
             Unseal::OP => Unseal::decode(message).map(Request::Unseal),
             Sign::OP => Sign::decode(message).map(Request::Sign),
@@ -595,6 +629,11 @@ mod written_tests {
         assert_eq!(State::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::State(sent)));
         assert_eq!(State::decode(&out[..n + 1]), None);
+        let sent = Hibernate { salt: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Hibernate::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Hibernate(sent)));
+        assert_eq!(Hibernate::decode(&out[..n + 1]), None);
         let sent = Seal { aad: b"x", data: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Seal::decode(&out[..n]), Some(sent));

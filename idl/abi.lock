@@ -346,3 +346,4 @@ power 2 Watch 8 &events
 power 2 Event 9 kind:u8 value:u32 text:text
 power 2 Hold 10 name:text
 power 2 Ready 11
+keyring 1 Hibernate 9 salt:bytes8 &answer
