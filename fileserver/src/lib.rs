@@ -44,6 +44,7 @@ pub mod mounts;
 pub mod nodes;
 pub mod packages;
 pub mod path;
+pub mod power;
 pub mod proc;
 pub mod ram;
 pub mod save;
@@ -1173,6 +1174,13 @@ pub trait Store {
     /// not: then none of it is there, though each request that made a
     /// change had succeeded - every answer held must say so instead.
     fn commit_held(&mut self) -> Result<(), Status> {
+        Ok(())
+    }
+    /// Everything written so far on the medium, the device's own write
+    /// cache included (the block protocol's FLUSH) - after `commit_held`,
+    /// before the machine sleeps (fs-suspend-1). Nothing to do for a
+    /// store with no disk.
+    fn sync(&mut self) -> Result<(), Status> {
         Ok(())
     }
     /// Whether anything is held for `commit_held` to put on the disk.

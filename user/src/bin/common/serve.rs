@@ -322,6 +322,9 @@ struct Service<'a, S: Store> {
     name: &'a str,
     /// Where each request's time goes, if asked (smallfiles-2).
     times: Times,
+    /// The power.watch channel this service holds suspends on, if any
+    /// (fs-suspend-1).
+    power: Option<Handle>,
     /// Whether this group's changes must be on the disk before its
     /// answers go (smallfiles-3): every change but an OPEN that only made
     /// an empty file - and every request on an open file's channel, which
@@ -418,6 +421,15 @@ const WATCH: u64 = 4 << 32;
 /// closing it - a signal cut the wait short - ends the wait. (5: 4 is
 /// watch-sweep-1's WATCH; both took 4 on their own bases - night-b7.)
 const WAITER: u64 = 5 << 32;
+/// The power.watch channel: an event from power (fs-suspend-1). (6:
+/// fs-suspend-1 took 5, which locks-2's WAITER has - night-b13.)
+const POWER: u64 = 6 << 32;
+/// The power watch's name in the hold (K146).
+const POWER_HOLD: &str = "power";
+/// Power not there yet: asked again after this many ticks (a second),
+const POWER_TRY: u64 = 100;
+/// at most this many times (a minute) - then served without holding.
+const POWER_TRIES: u32 = 60;
 const KIND: u64 = !0xFFFF_FFFF;
 
 /// The service's port: what closing a stream unbinds it from.
@@ -607,6 +619,17 @@ fn bind(channel: Handle, key: u64) {
 /// commit of one, as before. Many programs at once share commits, and
 /// each costs the disk far less (journal entry 226).
 pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>) -> i64 {
+    serve_with(name, store, requests, look, None)
+}
+
+/// `serve`, holding suspends (fs-suspend-1): before each, what is held
+/// is committed and the device flushed, then Ready (`fileserver::power`).
+/// The file service's, for its disk. `find_power` makes a
+/// `taaj::power_watch` channel and sends `power_hold` on it; power.watch
+/// is served by init only after the services it starts early - the file
+/// service among them - so it is asked again once a second (POWER_TRY),
+/// up to POWER_TRIES times, until it is there.
+pub fn serve_with<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>, find_power: Option<fn() -> Option<Handle>>) -> i64 {
     let nodes = Nodes::new(store);
     let times = Times::new(store.stat(TIMES_FILE).is_ok());
     let defer = store.stat(DEFER_FILE).is_ok();
@@ -626,6 +649,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
     let mut service = Service {
         name,
         times,
+        power: None,
         must_commit: false,
         made: false,
         defer,
@@ -743,12 +767,63 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
             println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches, {lives_back} live queries; {lost} gone");
         }
     }
+    // The power watch (fs-suspend-1), kept in the hold as open files
+    // are: a service started again takes back the one it held suspends
+    // on - power, which has its HOLD already, sees one watcher, not one
+    // more at every start.
+    if find_power.is_some() {
+        let kept = service.hold.as_ref().and_then(|hold| hold.take(POWER_HOLD)).and_then(|(_, handles)| match handles[..] {
+            [watch] => Some(watch),
+            _ => {
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                None
+            }
+        });
+        if kept.is_some() {
+            println!("[{name}] took back its power watch from the last one");
+        }
+        service.power = kept.or_else(|| find_power.and_then(|find| find()));
+        if let Some(power) = service.power {
+            if let Some(hold) = service.hold.as_ref() {
+                hold.keep(POWER_HOLD, &[], &[power]);
+            }
+            bind(power, POWER);
+        }
+    }
     let mut answers: Vec<Answer> = Vec::new();
     let mut keys = [0u64; 1];
     // Files made by OPEN and not yet committed (smallfiles-3): by when
     // they are, if no request commits them first.
     let mut deferred: Option<u64> = None;
+    // Power not found yet (fs-suspend-1): when to ask again, and how
+    // many more times.
+    let mut power_try = (service.power.is_none() && find_power.is_some()).then(|| (taaj::ticks() + POWER_TRY, POWER_TRIES));
+    if service.power.is_some() {
+        println!("[{name}] holds suspends: what it holds committed and the disk flushed before each");
+    }
     loop {
+        if let (Some((when, left)), Some(find)) = (power_try, find_power) {
+            if taaj::ticks() >= when {
+                power_try = match find() {
+                    Some(power) => {
+                        service.power = Some(power);
+                        if let Some(hold) = service.hold.as_ref() {
+                            hold.keep(POWER_HOLD, &[], &[power]);
+                        }
+                        bind(power, POWER);
+                        println!("[{name}] holds suspends: what it holds committed and the disk flushed before each");
+                        None
+                    }
+                    None if left > 1 => Some((taaj::ticks() + POWER_TRY, left - 1)),
+                    None => {
+                        println!("[{name}] power.watch not found in {POWER_TRIES} tries: suspends are not held");
+                        None
+                    }
+                };
+            }
+        }
         service.times.start();
         send_inputs(service.store, &mut service.streams, &mut service.message);
         // An input stream that found no room, or has more to send: told
@@ -771,18 +846,22 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
             );
         }
         service.times.done(name, service.store.cache_counts());
-        // The sooner of the two: a scrub's or trim's next step (at once),
-        // and the commit of files made held back (smallfiles-3).
-        let wait = wait.into_iter().chain(deferred).min();
-        let mut from = match taaj::port_wait(port, &mut keys, wait) {
+        // The soonest of three: a scrub's or trim's next step (at once),
+        // the commit of files made held back (smallfiles-3), and a look
+        // for power again (fs-suspend-1).
+        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).min();
+        let mut from = match taaj::port_wait(port, &mut keys, until) {
             Ok(Some(_)) => keys[0],
             Ok(None) => {
                 // No request in time to carry the files made: committed
-                // now, on their own. A scrub's or trim's step ends the
-                // wait at once: the files made are committed then too,
-                // so a step always runs on a committed volume, as before
-                // smallfiles-3 (night-b5's merge).
-                if deferred.take().is_some() {
+                // now, on their own - when their time came, or when a
+                // scrub's or trim's step ends the wait at once: the files
+                // made are committed then too, so a step always runs on a
+                // committed volume, as before smallfiles-3 (night-b5's
+                // merge). (Or a wake to look for power again, at the top
+                // of the loop: fs-suspend-1, night-b13's merge.)
+                if deferred.is_some_and(|when| wait.is_some() || taaj::ticks() >= when) {
+                    deferred = None;
                     if let Err(status) = service.store.commit_held() {
                         println!("[{name}] cannot write the disk: {}; files made and answered are lost, and ending", status.describe());
                         return 3;
@@ -959,6 +1038,8 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         }
         // Room on an input stream: the loop's send_inputs sends.
         ROOM => return Served::Nothing,
+        // Power: a suspend coming, or the wake after one (fs-suspend-1).
+        POWER => return power_events(service),
         // A watch's channel: its client gone, the watch goes now - not
         // at the next change it would hear of (watch-sweep-1).
         WATCH => {
@@ -1580,6 +1661,59 @@ fn closed(channel: Handle) -> bool {
         }
     }
     false
+}
+
+/// Power's side of `fileserver::power`: Ready, on the watch channel.
+struct PowerReady(Handle);
+
+impl fileserver::power::PowerChannel for PowerReady {
+    fn ready(&mut self) {
+        let _ = taaj::power_ready(self.0);
+    }
+}
+
+/// Every event waiting on the power.watch channel (fs-suspend-1). A
+/// suspend coming: what is held committed, the device flushed, Ready -
+/// and how long it took, in the log. The wake: nothing to redo, since
+/// every change answered was on the disk. Power gone: nothing more to
+/// hold for.
+fn power_events<S: Store>(service: &mut Service<S>) -> Served {
+    let Some(channel) = service.power else { return Served::Nothing };
+    let name = service.name;
+    let mut message = [0u8; 256];
+    while matches!(taaj::poll(&[channel]), Ok(Some(_))) {
+        let n = match taaj::receive(channel, &mut message, &mut []) {
+            Ok((n, _)) => n,
+            Err(_) => {
+                println!("[{name}] power is gone: suspends are no longer held");
+                if let Some(hold) = service.hold.as_ref() {
+                    hold.forget(POWER_HOLD);
+                }
+                let _ = taaj::port_unbind(port(), POWER);
+                let _ = taaj::close(channel);
+                service.power = None;
+                return Served::Nothing;
+            }
+        };
+        let Some(event) = protocols::power::Event::decode(&message[..n]) else { continue };
+        let start = taaj::monotonic_ns();
+        match fileserver::power::on_event(event.kind, service.store, &mut PowerReady(channel)) {
+            Some(Ok(())) => {
+                let took = taaj::monotonic_ns() - start;
+                println!("[{name}] suspend coming: what was held committed and the disk flushed in {}.{:03} ms; ready", took / 1_000_000, took / 1000 % 1000);
+            }
+            Some(Err(status)) => {
+                println!("[{name}] suspend coming: the disk failed ({}); ready, and ending", status.describe());
+                return Served::Fail(3);
+            }
+            None if event.kind == abi::power::EVENT_WOKE => {
+                println!("[{name}] woke: nothing to redo - every change answered was on the disk");
+            }
+            None => {}
+        }
+    }
+    bind(channel, POWER);
+    Served::Nothing
 }
 
 /// The watches' channels, as `fileserver::watch::Watchers` needs them:

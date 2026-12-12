@@ -417,6 +417,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.has_held_changes()
     }
 
+    fn sync(&mut self) -> Result<(), Status> {
+        self.volume.flush().map_err(status)
+    }
+
     fn cache_counts(&self) -> Option<(u64, u64)> {
         self.volume.device().cache_counts()
     }

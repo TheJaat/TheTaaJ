@@ -80,6 +80,53 @@ const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR) as u64;
 /// of a directory of a thousand files: each STAT in it was a read of the
 /// disk, half its time (smallfiles-2, J115). On a 512 MiB machine, 3774
 /// blocks (about 15 MiB); on 128 MiB, under a fifth of that.
+/// The registry channel fs was started with (its startup handle 2: not
+/// the one `taaj::services` looks for), for `hold_suspends`.
+static REGISTRY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A power.watch channel that holds suspends (fs-suspend-1), if power
+/// is there to watch: as `taaj::power_watch` makes one (WATCH, with a
+/// channel of its own), through fs's own registry channel; then
+/// `power_hold`. Why not, said once - power.watch may come later.
+fn hold_suspends() -> Option<Handle> {
+    static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let not_yet = |why: &str| {
+        if !SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            println!("[fs] power.watch not there yet ({why}): asked again once a second");
+        }
+        None
+    };
+    let registry = REGISTRY.load(core::sync::atomic::Ordering::Relaxed);
+    if registry == 0 {
+        return not_yet("no names to ask");
+    }
+    let watch = match Services::new(registry).lookup("power.watch") {
+        Ok(watch) => watch,
+        Err(error) => return not_yet(error.describe()),
+    };
+    let (ours, theirs) = match taaj::channel_create() {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = taaj::close(watch);
+            return not_yet("no channel");
+        }
+    };
+    let sent = taaj::send(watch, &[abi::power::WATCH], &[theirs]);
+    let _ = taaj::close(watch);
+    if sent.is_err() {
+        let _ = taaj::close(ours);
+        let _ = taaj::close(theirs);
+        return not_yet("WATCH could not be sent");
+    }
+    match taaj::power_hold(ours, "fs") {
+        Ok(()) => Some(ours),
+        Err(_) => {
+            let _ = taaj::close(ours);
+            not_yet("HOLD could not be sent")
+        }
+    }
+}
+
 fn cache_blocks() -> usize {
     const LEAST: usize = (1 << 20) / BLOCK_SIZE;
     const MOST: usize = (16 << 20) / BLOCK_SIZE;
@@ -183,6 +230,9 @@ fn main() -> i64 {
     // of the requests it died serving, K148: a page of memory, not a
     // channel.)
     let registry = taaj::startup_handle(2).filter(|&handle| taaj::memory_size(handle).is_err());
+    if let Some(registry) = registry {
+        REGISTRY.store(registry, core::sync::atomic::Ordering::Relaxed);
+    }
     let disk = match registry.map(|registry| Services::new(registry).lookup("disk")) {
         Some(Ok(disk)) => Some(disk),
         Some(Err(ServiceError::NotFound)) | None => None,
@@ -208,7 +258,10 @@ fn main() -> i64 {
                 took / 1_000_000,
                 took / 1000 % 1000
             );
-            serve::serve("fs", &mut store, requests, look)
+            // Each suspend held until what is held is committed and the
+            // disk flushed (fs-suspend-1). No power.watch (an older
+            // system, a test without power): served as before.
+            serve::serve_with("fs", &mut store, requests, look, Some(hold_suspends))
         }
         None => {
             println!(
