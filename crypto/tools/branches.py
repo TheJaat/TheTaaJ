@@ -79,6 +79,7 @@ FUNCTIONS = {
     "mlkem compress_poly": "5mlkem13compress_poly",
     "mlkem pke_keygen": "5mlkem10pke_keygen",
     "mlkem keygen_internal": "5mlkem15keygen_internal",
+    "mlkem pke_keygen_expanded": "5mlkem19pke_keygen_expanded",
     "mlkem pke_encrypt": "5mlkem11pke_encrypt",
     "mlkem pke_decrypt": "5mlkem11pke_decrypt",
     "mlkem equal_mask": "5mlkem10equal_mask",

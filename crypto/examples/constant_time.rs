@@ -182,6 +182,32 @@ fn main() {
     measure("Poly1305, the key", "ours", budget, |key| {
         core::hint::black_box(crypto::poly1305::poly1305(key, &[3; 64]));
     });
+    // ML-KEM-768 (mlkem-1), ours in both suites. Decapsulation's secret
+    // is whether the ciphertext was valid (the Fujisaki-Okamoto
+    // transform's comparison and choice): the fixed class decapsulates
+    // the ciphertext made for the key; the random class, it with the 32
+    // random bytes XORed into its start - the implicit rejection.
+    let (dk, ek) = crypto::mlkem::keypair(&[5; 64]);
+    let (_, ciphertext) = crypto::mlkem::encapsulate(&ek, &[6; 32]).unwrap();
+    measure("ML-KEM-768 decapsulate, whether the ciphertext is valid", "ours", budget, |change| {
+        let mut c = ciphertext;
+        for (byte, x) in c.iter_mut().zip(change) {
+            *byte ^= x;
+        }
+        core::hint::black_box(crypto::mlkem::decapsulate(&dk, core::hint::black_box(&c)));
+    });
+    // Key generation's secret is σ. Its time depends on ρ, which the
+    // encapsulation key publishes: sampling the matrix A from ρ is
+    // rejection sampling, a varying number of SHAKE128 blocks - as in
+    // every ML-KEM. Timed from d, that dependence shows as a "leak" of d
+    // (|t| in the hundreds; mlkem-1's journal), and with ρ fixed it is
+    // gone. So ρ is held fixed and σ is the secret.
+    measure("ML-KEM-768 keypair, σ (ρ public, fixed)", "ours", budget, |sigma| {
+        core::hint::black_box(crypto::mlkem::keygen_expanded(&[5; 32], sigma, &[6; 32]));
+    });
+    measure("ML-KEM-768 encapsulate, the randomness m", "ours", budget, |m| {
+        core::hint::black_box(crypto::mlkem::encapsulate(&ek, m));
+    });
     suite::<Ours>(budget);
     suite::<Audited>(budget);
 }

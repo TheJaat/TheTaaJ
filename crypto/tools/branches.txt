@@ -21,11 +21,12 @@ aarch64-unknown-none-softfloat 1 mlkem compress_poly
 aarch64-unknown-none-softfloat 1 mlkem decapsulate
 aarch64-unknown-none-softfloat 1 mlkem equal_mask
 aarch64-unknown-none-softfloat 8 mlkem inverse_ntt
-aarch64-unknown-none-softfloat 19 mlkem keygen_internal
+aarch64-unknown-none-softfloat 1 mlkem keygen_internal
 aarch64-unknown-none-softfloat 1 mlkem multiply_add
 aarch64-unknown-none-softfloat 6 mlkem ntt
 aarch64-unknown-none-softfloat 39 mlkem pke_decrypt
 aarch64-unknown-none-softfloat 34 mlkem pke_encrypt
+aarch64-unknown-none-softfloat 19 mlkem pke_keygen_expanded
 aarch64-unknown-none-softfloat 0 p256 EcPoint::add
 aarch64-unknown-none-softfloat 7 p256 EcPoint::from_sec1
 aarch64-unknown-none-softfloat 0 p256 EcPoint::from_x
@@ -67,11 +68,12 @@ x86_64-unknown-none 1 mlkem compress_poly
 x86_64-unknown-none 1 mlkem decapsulate
 x86_64-unknown-none 1 mlkem equal_mask
 x86_64-unknown-none 8 mlkem inverse_ntt
-x86_64-unknown-none 19 mlkem keygen_internal
+x86_64-unknown-none 1 mlkem keygen_internal
 x86_64-unknown-none 1 mlkem multiply_add
 x86_64-unknown-none 6 mlkem ntt
 x86_64-unknown-none 39 mlkem pke_decrypt
 x86_64-unknown-none 34 mlkem pke_encrypt
+x86_64-unknown-none 19 mlkem pke_keygen_expanded
 x86_64-unknown-none 0 p256 EcPoint::add
 x86_64-unknown-none 7 p256 EcPoint::from_sec1
 x86_64-unknown-none 0 p256 EcPoint::from_x

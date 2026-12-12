@@ -324,6 +324,14 @@ fn wipe_vector(v: &mut Vector) {
 fn pke_keygen(d: &[u8; 32], ek: &mut [u8], dk_pke: &mut [u8]) {
     let mut g = sha3::sha3_512(&[d, &[K as u8]]);
     let (rho, sigma) = g.split_at(32);
+    pke_keygen_expanded(rho, sigma, ek, dk_pke);
+    ct::wipe(&mut g);
+}
+
+/// The rest of K-PKE.KeyGen, from ρ (public: it is in the encapsulation
+/// key) and σ (secret). Its time depends on ρ - SampleNTT is rejection
+/// sampling - and on nothing of σ's.
+fn pke_keygen_expanded(rho: &[u8], sigma: &[u8], ek: &mut [u8], dk_pke: &mut [u8]) {
     let a = matrix(rho, false);
     let (mut s, mut e) = ([ZERO; K], [ZERO; K]);
     for i in 0..K {
@@ -344,7 +352,6 @@ fn pke_keygen(d: &[u8; 32], ek: &mut [u8], dk_pke: &mut [u8]) {
     ek[384 * K..].copy_from_slice(rho);
     wipe_vector(&mut s);
     wipe_vector(&mut e);
-    ct::wipe(&mut g);
 }
 
 /// K-PKE.Encrypt (algorithm 14): m under `ek`, with the randomness r.
@@ -460,6 +467,22 @@ pub fn keygen_internal(d: &[u8; 32], z: &[u8; 32]) -> (DecapsulationKey, [u8; EK
     let mut ek = [0u8; EK];
     let mut dk = [0u8; DK];
     pke_keygen(d, &mut ek, &mut dk[..384 * K]);
+    key_pair(ek, dk, z)
+}
+
+/// A key pair from ρ and σ as G(d || k) would give them (and z): for the
+/// timing test, which holds ρ - public - fixed to see whether the time
+/// says anything of σ (examples/constant_time.rs). Not for keys.
+#[doc(hidden)]
+pub fn keygen_expanded(rho: &[u8; 32], sigma: &[u8; 32], z: &[u8; 32]) -> (DecapsulationKey, [u8; EK]) {
+    let mut ek = [0u8; EK];
+    let mut dk = [0u8; DK];
+    pke_keygen_expanded(rho, sigma, &mut ek, &mut dk[..384 * K]);
+    key_pair(ek, dk, z)
+}
+
+/// The decapsulation key's layout around K-PKE's keys: s, ek, H(ek), z.
+fn key_pair(ek: [u8; EK], mut dk: [u8; DK], z: &[u8; 32]) -> (DecapsulationKey, [u8; EK]) {
     dk[384 * K..768 * K + 32].copy_from_slice(&ek);
     dk[768 * K + 32..768 * K + 64].copy_from_slice(&sha3::sha3_256(&[&ek]));
     dk[768 * K + 64..].copy_from_slice(z);
@@ -636,5 +659,15 @@ mod tests {
         bytes[768 * K + 40] ^= 1;
         assert!(DecapsulationKey::from_bytes(&bytes).is_none(), "the hash changed");
         assert_eq!(format!("{dk:?}"), "DecapsulationKey(..)");
+    }
+
+    /// keygen_expanded, given G(d || k)'s halves, is keygen_internal.
+    #[test]
+    fn keygen_split_at_g() {
+        let (d, z) = ([11u8; 32], [12u8; 32]);
+        let g = sha3::sha3_512(&[&d, &[K as u8]]);
+        let (whole, ek) = keygen_internal(&d, &z);
+        let (split, ek2) = keygen_expanded(g[..32].try_into().unwrap(), g[32..].try_into().unwrap(), &z);
+        assert_eq!((whole.as_bytes(), ek), (split.as_bytes(), ek2));
     }
 }
