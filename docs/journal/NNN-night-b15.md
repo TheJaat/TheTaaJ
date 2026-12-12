@@ -54,3 +54,7 @@ Each line's TheKernel commit was merged first, then TheTaaJ, with `kernel` point
 - **Host tests:** `ahci` 51, `nvme` 34, `devices` 68. The three and four test-only warnings in `ahci` and `nvme` are the ones devices.md lists.
 - **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py` and `tools/journal-check.py` pass. `ready-check --full` is not run here, because the runner runs it.
 - **The night's boot tests** (order.md): `ahci64-test` (a disk per port, the installer's names, link power), `nvme64-test` (APST, and the N60z quirk), `suspend64-test`, `sysinfo64-test`.
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b14`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). TheKernel's `ahci-test.sh` conflicted: this batch's q35 line had "32768 sectors (16 MiB)" written in, where `main` works the size out; its `$SECTORS` and `$MIB` are used. The second disk is the test's own, 48 MiB, made by it, so its numbers stay.

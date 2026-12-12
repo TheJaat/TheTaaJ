@@ -78,3 +78,11 @@ The lines, in order.md's order. Each was merged in TheKernel first, then in TheT
   - `tfstool-rs` 12, `usb` 37.
 - **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`; `tools/ready-check.py --full` under the test lock.
 - **The night's boot tests** (order.md): their journals' (`taajfs`, `snap`, `copies`, `trim`, `fstools`, `inline`, `volid`, `scrub`); `boot64-test`, `aarch64-test`; `kernel64-test` (taajfs's host tests); and `discard64-test` (blk-discard-1).
+
+## Merged forward (2026-12-12)
+
+Batches 1 and 3 went into `main`, and `night-b2` was moved: the FP self-test fix (TheKernel 7a6f2cb), then `main` merged in (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `origin/night-b2` was merged into it, in both repositories (a fast-forward push, nothing forced).
+
+- **`ab-test.sh`:** this batch made the EFI system partition 24 MiB, and `main` 32 MiB, for the same reason: `kernels try` needs room for a third kernel. Main's 32 MiB is kept, as `install` makes it, with a sentence about the 24.
+- **`fstools-test.sh`** (fstools-1, this batch) had the test disk's size written in: 4096 blocks, grown to 5120, `df` 16 and 20 MiB. It now works the size out from the image, as `main`'s ahci, nvme, usb and aarch64-pci tests do since night-b3, and grows it by 1024 blocks.
+- `TEST_DISK_BLOCKS` 4096, the HTTP and languages disks' 5120, tcc's 48 MiB and escape's `NOT_RANDOM_TOO` are `main`'s. No other test of this batch writes a disk size in.

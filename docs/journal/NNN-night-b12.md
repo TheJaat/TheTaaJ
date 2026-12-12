@@ -91,3 +91,7 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
   - `thermal64-test`, `suspend64-test`, `power64-test`, `hibernate64-test`;
   - `screen64-test` (the screen off and on: K232's several scanouts, step 1), `top64-test`, `aarch64-power-test`, `audio64-test` (the card in D3hot);
   - `boot64-test`, `smp64-test`, and the RISC-V and LoongArch boots (bug 5).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b11a`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict.

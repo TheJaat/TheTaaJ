@@ -1,6 +1,6 @@
 # A round trip taken apart, and a call's handle looked up once (ipc-fast-1)
 
-*Journal entry #NNN · ipc-fast-1, written on TheJat-WSL, 2026-12-09, in the night the user asked for all of the day's items to be worked. K251 steps 0 and 1, in the `ipc` lane; stacked on lanes-1.*
+*Journal entry #379 · ipc-fast-1, written on TheJat-WSL, 2026-12-09, in the night the user asked for all of the day's items to be worked. K251 steps 0 and 1, in the `ipc` lane; stacked on lanes-1.*
 
 ## Why
 
