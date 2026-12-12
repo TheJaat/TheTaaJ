@@ -40,6 +40,18 @@ fn short_char(c: u8) -> bool {
     c.is_ascii_uppercase() || c.is_ascii_digit() || SHORT_SIGNS.contains(&c)
 }
 
+/// A character as a short name's byte, in capitals: ASCII's capitals,
+/// digits and signs, and code page 437's upper half - the OEM code page
+/// Windows writes short names in by default (fat-short-1: "Ä" is 0x8E).
+/// None for what a short name cannot hold.
+pub fn oem(c: char) -> Option<u8> {
+    let c = if (c as u32) < 0x10000 { char::from_u32(u32::from(upper(c as u16))).unwrap_or(c) } else { c };
+    if c.is_ascii() {
+        return short_char(c as u8).then_some(c as u8);
+    }
+    CP437.iter().position(|&x| x == c).map(|at| 0x80 + at as u8)
+}
+
 /// Whether a long name can be: not empty, not "." or "..", no control
 /// characters or `"*/:<>?\|`, not ending in a dot or a blank (Windows
 /// takes those away), and at most 255 UTF-16 units.
@@ -83,23 +95,45 @@ pub fn short_basis(name: &str) -> (Vec<u8>, Vec<u8>) {
         _ => (name, ""),
     };
     let convert = |part: &str, most: usize| -> Vec<u8> {
-        part.chars()
-            .filter(|&c| c != ' ' && c != '.')
-            .map(|c| {
-                // In capitals by the same table as long names are
-                // compared by; none past ASCII has one in it, so those
-                // stay underscores.
-                let c = if (c as u32) < 0x10000 { char::from_u32(u32::from(upper(c as u16))).unwrap_or(c) } else { c };
-                if c.is_ascii() && short_char(c as u8) { c as u8 } else { b'_' }
-            })
-            .take(most)
-            .collect()
+        // In capitals by the table long names are compared by, then in
+        // code page 437; what is in neither, an underscore.
+        part.chars().filter(|&c| c != ' ' && c != '.').map(|c| oem(c).unwrap_or(b'_')).take(most).collect()
     };
     let mut base = convert(base, 8);
     if base.is_empty() {
         base.push(b'_');
     }
+    // 0xE5 first means "deleted": 0x05 stands for it.
+    if base[0] == 0xE5 {
+        base[0] = 0x05;
+    }
     (base, convert(ext, 3))
+}
+
+/// The short name a long one is, with nothing lost: at most 8
+/// characters, a dot and at most 3, each one a short name can hold in
+/// capitals (code page 437's included) - "äpfel.txt" is ÄPFEL.TXT, with
+/// no "~1", as Windows makes it. None if anything would be left out,
+/// changed to an underscore or cut.
+pub fn lossless_short(name: &str) -> Option<[u8; 11]> {
+    let (base, ext) = match name.rfind('.') {
+        Some(dot) => (&name[..dot], &name[dot + 1..]),
+        None => (name, ""),
+    };
+    if base.is_empty() || base.contains('.') || (name.contains('.') && ext.is_empty()) {
+        return None;
+    }
+    let (base_bytes, ext_bytes) = short_basis(name);
+    if base.chars().count() != base_bytes.len() || ext.chars().count() != ext_bytes.len() || base_bytes.len() > 8 {
+        return None;
+    }
+    if !base.chars().chain(ext.chars()).all(|c| oem(c).is_some()) {
+        return None;
+    }
+    let mut short = [b' '; 11];
+    short[..base_bytes.len()].copy_from_slice(&base_bytes);
+    short[8..8 + ext_bytes.len()].copy_from_slice(&ext_bytes);
+    Some(short)
 }
 
 /// The short name "BASE~N.EXT", for the Nth try.
@@ -134,10 +168,22 @@ pub fn short_text(short: &[u8; 11], flags: u8) -> String {
         for (n, &c) in bytes.iter().enumerate() {
             // 0x05 stands for 0xE5 as a first byte (0xE5 means "deleted").
             let c = if first && n == 0 && c == 0x05 { 0xE5 } else { c };
-            let c = if lower { c.to_ascii_lowercase() } else { c };
             // Bytes past ASCII are in the code page DOS left: 437's, as
             // Linux reads them unless told otherwise.
-            text.push(if c < 0x80 { char::from(c) } else { CP437[usize::from(c - 0x80)] });
+            let c = if c < 0x80 { char::from(c) } else { CP437[usize::from(c - 0x80)] };
+            // In small letters where the flags say: past ASCII too
+            // (fat-short-1: mtools' "äpfel.txt" is ÄPFEL.TXT, so marked),
+            // where the small letter is one character.
+            let c = if lower {
+                let mut small = c.to_lowercase();
+                match (small.next(), small.next()) {
+                    (Some(one), None) => one,
+                    _ => c,
+                }
+            } else {
+                c
+            };
+            text.push(c);
         }
     }
     let mut text = String::new();
@@ -270,7 +316,52 @@ mod tests {
         let (base, ext) = short_basis(".profile");
         assert_eq!(&numbered(&base, &ext, 1), b"PROFIL~1   ");
         let (base, _) = short_basis("café+x");
-        assert_eq!(&base, b"CAF__X");
+        assert_eq!(&base, b"CAF\x90_X", "é is É, 0x90 in 437; + is not a short name's");
+    }
+
+    #[test]
+    fn short_names_past_ascii_are_in_code_page_437() {
+        // In capitals first, then 437: ä Ä 0x8E, é É 0x90, ü Ü 0x9A, ñ Ñ
+        // 0xA5; ß (no capital of one unit) 0xE1; Æ 0x92.
+        for (c, byte) in [('ä', 0x8E), ('Ä', 0x8E), ('é', 0x90), ('ü', 0x9A), ('ñ', 0xA5), ('ß', 0xE1), ('æ', 0x92), ('Ω', 0xEA), ('ω', 0xEA), ('a', b'A'), ('7', b'7'), ('~', b'~')] {
+            assert_eq!(oem(c), Some(byte), "{c}");
+        }
+        // Not in 437, or not in a short name: none, so an underscore.
+        for c in ['â', 'ł', 'Ψ', 'α', 'Я', '中', '😀', '+', ' ', '.'] {
+            assert_eq!(oem(c), None, "{c}");
+        }
+        assert_eq!(&lossless_short("äpfel.txt").unwrap(), b"\x8EPFEL   TXT");
+        assert_eq!(&lossless_short("Readme.Txt").unwrap(), b"README  TXT");
+        assert_eq!(&lossless_short("ß").unwrap(), b"\xE1          ");
+        for name in ["äpfel und birnen.txt", "längername.txt", "a.text", "a.b.c", "x+y", "Ψmega", ".profile", "trail."] {
+            assert_eq!(lossless_short(name), None, "{name}");
+        }
+        let (base, ext) = short_basis("ölgemälde schön.jpeg");
+        assert_eq!(&numbered(&base, &ext, 1), b"\x99LGEM\x8E~1JPE");
+        // Read back: 437's bytes as their characters.
+        assert_eq!(short_text(b"\x8EPFEL   TXT", 0), "ÄPFEL.TXT");
+        assert_eq!(short_text(b"\x99LGEM\x8E~1JPE", 0), "ÖLGEMÄ~1.JPE");
+        assert_eq!(short_text(b"\x05BC        ", 0), "σBC", "0x05 first is 0xE5");
+        // NT's flags for small letters: past ASCII too.
+        assert_eq!(short_text(b"\x8EPFEL   TXT", 0x18), "äpfel.txt");
+        assert_eq!(short_text(b"\x99L      \x90\x8E ", 0x10), "ÖL.éä");
+    }
+
+    /// The table, against Python's own cp437 codec (where python3 is).
+    #[test]
+    fn the_code_page_is_python_s_cp437() {
+        let Ok(out) = std::process::Command::new("python3")
+            .args(["-I", "-c", "import sys; sys.stdout.buffer.write(bytes(range(128, 256)).decode('cp437').encode('utf-8'))"])
+            .output()
+        else {
+            std::eprintln!("python3 is not installed: code page 437 not checked against it");
+            return;
+        };
+        let theirs: Vec<char> = String::from_utf8(out.stdout).unwrap().chars().collect();
+        assert_eq!(theirs.len(), 128);
+        for (n, (&ours, &theirs)) in CP437.iter().zip(&theirs).enumerate() {
+            assert_eq!(ours, theirs, "byte {:#x}", 0x80 + n);
+        }
     }
 
     #[test]

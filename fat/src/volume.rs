@@ -688,6 +688,8 @@ impl<D: Sectors> Volume<D> {
         let taken = |short: &[u8; 11]| existing.iter().any(|e| &e.short == short);
         let (short, long) = match name::exact_short(wanted) {
             Some(short) if !taken(&short) => (short, false),
+            // A short name with nothing lost (fat-short-1): no "~1".
+            _ if name::lossless_short(wanted).is_some_and(|short| !taken(&short)) => (name::lossless_short(wanted).expect("just made"), true),
             _ => {
                 let (base, ext) = name::short_basis(wanted);
                 let short = (1..1_000_000)
@@ -1320,6 +1322,28 @@ mod tests {
             assert_eq!(v.rename("other", "Ä.TXT"), Err(Error::Exists));
             let mut again = Volume::mount(v.into_device()).unwrap();
             assert_eq!(contents(&mut again, "ä.TXT"), b"umlaut!");
+        }
+    }
+
+    #[test]
+    fn short_names_past_ascii_are_windows_own() {
+        for mut v in kinds() {
+            let root = v.root();
+            v.write("äpfel.txt", 0, b"apples").unwrap();
+            v.write("Readme.Txt", 0, b"r").unwrap();
+            v.write("ölgemälde schön.jpeg", 0, b"oil").unwrap();
+            v.write("Ψ.txt", 0, b"psi").unwrap();
+            let shorts: Vec<([u8; 11], String)> = v.entries(root).unwrap().into_iter().map(|e| (e.short, e.name)).collect();
+            let short_of = |name: &str| shorts.iter().find(|(_, n)| n == name).unwrap().0;
+            // Unique and 8.3 in capitals: itself, with no "~1".
+            assert_eq!(&short_of("äpfel.txt"), b"\x8EPFEL   TXT");
+            assert_eq!(&short_of("Readme.Txt"), b"README  TXT");
+            // Longer: cut, numbered, still in 437.
+            assert_eq!(&short_of("ölgemälde schön.jpeg"), b"\x99LGEM\x8E~1JPE");
+            // Not in 437: an underscore, numbered.
+            assert_eq!(&short_of("Ψ.txt"), b"_~1     TXT");
+            // The long names are read, as before.
+            assert_eq!(contents(&mut v, "ÄPFEL.TXT"), b"apples");
         }
     }
 
