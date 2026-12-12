@@ -150,8 +150,8 @@ done
 echo "jobs: 10 jobs ended during their wait, $late woken late"
 
 # A signal between wait's look for one and its wait (gap.sh, its own sh
-# with the test's gap): no wake-up lost there either.
-TAAJ_SH_WAIT_GAP_MS=300 sh gap.sh
+# sending itself an INT in that gap): no wake-up lost there either.
+TAAJ_SH_WAIT_GAP_SIGNAL=2 sh gap.sh
 
 # Nothing left: no more of them listed in /proc as ended (not reaped)
 # than before the first job.

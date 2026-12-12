@@ -137,27 +137,33 @@ fn wait_step(entries: &[[taaj::Handle; 2]]) {
     let _ = taaj::object_wait_for_or_signal_ns(&entries, Some(until));
 }
 
-/// For a test only (tools/jobs-script.sh): with TAAJ_SH_WAIT_GAP_MS=N in
-/// sh's environment, `wait` sleeps N ms between looking at CAUGHT and
-/// waiting - the whole N, through any signal - so that a signal sent
-/// then comes exactly where a wake-up could be lost. Unset, nothing.
+/// Whether test_gap has sent its signal: it sends one, once.
+static GAP_SIGNALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// For a test only (tools/jobs-gap.sh): with TAAJ_SH_WAIT_GAP_SIGNAL=N in
+/// sh's environment, the first wait step sends this sh signal N between
+/// looking at CAUGHT and waiting - exactly where a wake-up could be lost.
+/// Unset, nothing.
 fn test_gap() {
     extern "C" {
         fn getenv(name: *const c_char) -> *const c_char;
+        fn raise(signal: c_int) -> c_int;
+    }
+    if GAP_SIGNALLED.load(Ordering::Acquire) {
+        return;
     }
     // SAFETY: a string ending in a zero; getenv's answer is null or one.
-    let Some(text) = (unsafe { getenv(c"TAAJ_SH_WAIT_GAP_MS".as_ptr()).as_ref() }) else {
+    let Some(text) = (unsafe { getenv(c"TAAJ_SH_WAIT_GAP_SIGNAL".as_ptr()).as_ref() }) else {
         return;
     };
     // SAFETY: getenv's answer, a string.
     let text = unsafe { core::ffi::CStr::from_ptr(text) };
-    let Some(ms) = text.to_str().ok().and_then(|text| text.parse::<u64>().ok()) else {
+    let Some(signal) = text.to_str().ok().and_then(|text| text.parse::<c_int>().ok()) else {
         return;
     };
-    let until = taaj::monotonic_ns().saturating_add(ms.saturating_mul(1_000_000));
-    while taaj::monotonic_ns() < until {
-        let _ = taaj::sleep_until_ns(until);
-    }
+    GAP_SIGNALLED.store(true, Ordering::Release);
+    // SAFETY: signal.c's raise, with a signal number.
+    unsafe { raise(signal) };
 }
 
 /// Waits until every process of `job` has ended: Ok; or Err(128 + N) if
