@@ -7399,6 +7399,28 @@ mod tests {
     }
 
     #[test]
+    fn a_scrub_whose_volume_lost_its_copies_stops_and_commits_stop_telling_it() {
+        let mut v = with_copies();
+        let mut scrub = v.scrub_start().unwrap();
+        assert!(!v.scrub_step(&mut scrub, 1).unwrap());
+        assert!(v.scrub_log.is_some(), "commits tell a scrub under way what they free");
+        // The copies dropped under it: the next step says so, and the
+        // scrub is no longer told anything.
+        v.drop_copies().unwrap();
+        assert!(matches!(v.scrub_step(&mut scrub, 1), Err(Error::NoCopies)));
+        assert!(v.scrub_log.is_none());
+        v.put("after", b"no scrub told").unwrap();
+        assert!(v.scrub_log.is_none() && v.scrub_pending.is_none());
+        // Given up by its caller: the same.
+        v.allow_copies().unwrap();
+        let mut scrub = v.scrub_start().unwrap();
+        assert!(!v.scrub_step(&mut scrub, 1).unwrap());
+        v.scrub_stop();
+        assert!(v.scrub_log.is_none());
+        assert_eq!(read(&mut v, "big"), bytes(30 * BLOCK_SIZE + 5, 7));
+    }
+
+    #[test]
     fn every_error_says_what_went_wrong() {
         // What tfstool, fsck and the file service's log print.
         let said = |e: Error| e.to_string();
