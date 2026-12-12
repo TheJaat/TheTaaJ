@@ -109,6 +109,11 @@ Then night-b3's new tip (b0a369bd0) was merged in. It carries night-b1's startup
   - Fix: `LIBC_RUST_PRIVATE` (Makefile) makes local every name both halves define: 33 more on each CPU. `tools/thin-archive.py` now stops the build if there is one, so a new toolchain cannot bring this back.
   - Proof: no name is in both, in `libc.a` for the PC, AArch64 and RISC-V.
 - **`cexec` could not exec itself: "no such file or directory" (`boot64-test`, `boot64-uefi-test`).** It asked for `/cexec`, and the disk keeps programs in `/bin` since batch 3. The same failure is in AArch64's `keys.log`, where nothing checks for it. Because `cexec` stopped there, its check that the mask crosses an exec never ran, which hid the first bug. Fix: `/bin/cexec`.
+- **What an exec'd program printed never reached the log (found by TheJat-WSL, their mailbox 43, with the path above fixed on their machine).**
+  - Evidence: `cexec` after its exec "exited with code 0", so every check had passed, but "cexec: N checks, all passed" is not in the serial log, which the boot tests read.
+  - Cause: a program on the screen writes to the display and, on the PC, to the kernel's log (K111: only with the right to). `process::start` gives that right from `abi::startup::LOG`; `process::prepare`, the exec's way in (J57), did not, so it stayed false, and the exec's "never more than the old program had" kept it so. Programs with no display to write to lost their output whole.
+  - Fix (TheKernel): `give_log_right`, called by both. An exec still never adds the right.
+  - Proof: `boot64-test`, whose EXPECT_C wants the line.
 - **`coverage`: net 96.8% (floor 97), gfx 99.6% (100), gui 94.1% (95).** The batch's new code came with too few tests. Fix: tests for the toolkit's grid and large labels, subpixel glyphs and cut glyphs, an empty glyph, and the HTTP client's refusals. Now 97.2, 100 and 95.5; the floors stay.
 - **`aarch64-crashrec-test`: "Disk full".** Its 8 MiB boot partition holds two kernels, and they have grown. Fix: 16 MiB.
 - **`trace64-test`: no trace.** It waits for "the last", from `trace`'s "the last 12 events". debug-kernel-2's self-test now says "since the last detach" at boot, so the wait ended at once, and the machine was stopped before the two seconds were over. Fix: it waits for the whole phrase.
