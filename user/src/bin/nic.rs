@@ -53,7 +53,7 @@ use abi::{MmioDeviceInfo, PciDeviceInfo};
 use taaj::port::{in16, in32, in8, out16, out32, out8};
 use taaj::nic_service::{self, Address};
 use taaj::{println, Handle};
-use virtio::modern::{self, Given, Mapped, Registers as _, Structures, Wanted};
+use virtio::modern::{self, Given, Mapped, Registers as _, Structures, Wanted, Wiring};
 use virtio::net::{self, HEADER_SIZE, HEADER_SIZE_MODERN, QUEUE_RECEIVE, QUEUE_TRANSMIT};
 use virtio::{legacy, mmio, Buffer, Layout, Queue};
 
@@ -93,8 +93,10 @@ enum Registers {
     Memory(*mut u32),
     /// A modern card on a PCI bus (K81): each queue's notify register,
     /// and the card's configuration, in the mapped BAR. Its interrupts
-    /// are MSI-X messages, or none.
-    Modern { notify: [*mut u16; 2], config: *mut u8 },
+    /// are MSI-X messages, its pin (K14, nic-pin-1) - then `isr` is its
+    /// interrupt status byte, where its capability says, read to let
+    /// the pin down - or none.
+    Modern { notify: [*mut u16; 2], config: *mut u8, isr: Option<*mut u8> },
 }
 
 impl Registers {
@@ -136,7 +138,22 @@ impl Registers {
         match self {
             #[cfg(target_arch = "x86_64")]
             Registers::Ports { .. } => {}
-            Registers::Modern { .. } => {}
+            // On its pin (nic-pin-1): the ISR read, which clears it and
+            // lets the pin down - here, before the rings are looked at
+            // (nic_service looks after every wake), so a frame arriving
+            // after the look raises the pin again. On MSI-X, nothing.
+            Registers::Modern { isr: Some(isr), .. } => {
+                // SAFETY: the ISR byte inside the BAR (`start_modern`
+                // checked it with `isr_at`). Volatile: the read is what
+                // clears it. Its cause (`modern::isr_cause`) is not
+                // needed: not ours (0) - a shared pin raised by another
+                // device - is nothing to do, and the look at the rings
+                // that follows finds nothing; a queue's is found by
+                // that look; a configuration change (bit 1) is the
+                // link's status, which `link` reads when asked.
+                let _ = unsafe { isr.read_volatile() };
+            }
+            Registers::Modern { isr: None, .. } => {}
             // SAFETY: the two interrupt registers.
             Registers::Memory(registers) => unsafe {
                 let why = Registers::read(registers, mmio::INTERRUPT_STATUS);
@@ -431,9 +448,12 @@ impl Card {
         bar: *mut u8,
         bar_size: u64,
         memory: *mut u8,
-        interrupt: bool,
+        wiring: Wiring,
         transmit_vector: &mut u16,
     ) -> Result<Card, &'static str> {
+        // MSI-X: the queues told their vectors. On its pin (K14,
+        // nic-pin-1), none: the pin, and the ISR read (`Registers`).
+        let interrupt = wiring == Wiring::Msix;
         let inside = |r: modern::Region, needed: u64| u64::from(r.offset) + u64::from(r.length) <= bar_size && u64::from(r.length) >= needed && r.offset.is_multiple_of(8);
         // The configuration's fields read: the address and the status.
         let device = structures.device.filter(|&r| inside(r, u64::from(net::CONFIG_STATUS) + 2));
@@ -473,7 +493,12 @@ impl Card {
         }
         // SAFETY: inside the BAR (checked above).
         let config = unsafe { bar.add(device.offset as usize) };
-        let registers = Registers::Modern { notify, config };
+        // SAFETY: inside the BAR (`wiring`, from `isr_at`, checked it).
+        let isr = match wiring {
+            Wiring::Pin(at) => Some(unsafe { bar.add(at as usize) }),
+            _ => None,
+        };
+        let registers = Registers::Modern { notify, config, isr };
         Ok(Card::finish(registers, receive, transmit, memory, info.dma_physical, accepted, HEADER_SIZE_MODERN))
     }
 
@@ -742,7 +767,7 @@ fn start_on_pci(_: &PciDeviceInfo, _: Handle, _: Handle, _: Option<Handle>, _: &
 
 /// A modern virtio card on a PCI bus (K81): its structures in the BAR
 /// `registers` maps (`structures` says where).
-fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: Handle, interrupt: Option<Handle>, transmit_vector: &mut u16) -> Result<Card, i64> {
+fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, bar: u8, registers: Handle, dma: Handle, interrupt: &mut Option<Handle>, transmit_vector: &mut u16) -> Result<Card, i64> {
     // Where the BAR begins in the mapping, and how much of it there is:
     // asked of the kernel, not taken from the description.
     let offset = (info.registers % taaj::page_size()) as usize; // the mapping starts on a page of the kernel's size (K205)
@@ -754,9 +779,20 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
     }
     let page = map(registers, "the card's registers")?;
     let memory = map(dma, "the DMA memory")?;
+    // MSI-X, its pin, or polled (K14, nic-pin-1). On its pin the ISR
+    // must be read to let it down, where its own capability says -
+    // never a layout assumed. If it cannot be, the pin would stay up:
+    // let it go, and poll.
+    let wiring = structures.wiring(interrupt.is_some(), info.msix, bar, size);
+    if let Wiring::Unreadable(why) = wiring {
+        println!("[nic] not on its pin: {why} - polled");
+        if let Some(line) = interrupt.take() {
+            let _ = taaj::close(line);
+        }
+    }
     // SAFETY: the BAR, `size` bytes from `offset` in the mapping; the
     // DMA memory `info` describes.
-    let card = unsafe { Card::start_modern(info, structures, page.add(offset), size, memory, interrupt.is_some(), transmit_vector) }.map_err(|why| {
+    let card = unsafe { Card::start_modern(info, structures, page.add(offset), size, memory, wiring, transmit_vector) }.map_err(|why| {
         println!("[nic] the card would not start: {why}");
         5
     })?;
@@ -769,9 +805,15 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
         if card.link_up { "up" } else { "down" },
         card.receive.size(),
         card.transmit.size(),
-        interrupts(interrupt, *transmit_vector)
+        if wiring == Wiring::Msix { interrupts(*interrupt, *transmit_vector) } else { interrupts_without_msix(*interrupt) }
     );
     Ok(card)
+}
+
+/// How a modern PCI card without MSI-X interrupts, for its line in the
+/// log (nic-pin-1).
+fn interrupts_without_msix(interrupt: Option<Handle>) -> &'static str {
+    if interrupt.is_some() { "its pin's interrupts (wired)" } else { "polled" }
 }
 
 /// The description is of a device in memory.
@@ -843,8 +885,9 @@ fn main() -> i64 {
     // receive. Without MSI-X the card is polled, as before.
     let mut transmit_line = None;
     let mut transmit_vector = 0u16;
-    let mut second = |line: Option<Handle>| {
-        if line.is_some() {
+    let mut second = |line: Option<Handle>, msix: bool| {
+        // Only an MSI-X card has a second entry (K79): a pin is one line.
+        if line.is_some() && msix {
             if let Ok(more) = taaj::device::interrupt_entry(handle, 1) {
                 transmit_line = Some(more);
                 transmit_vector = 1;
@@ -853,14 +896,16 @@ fn main() -> i64 {
     };
     let started = if let Some(mut info) = PciDeviceInfo::from_bytes(described).filter(|info| info.device_id == modern::PCI_DEVICE_NETWORK || (NO_PORTS && info.device_id == virtio::PCI_DEVICE_NETWORK)) {
         // A modern one (K81): its structures, from its capability list,
-        // all in one BAR - its interrupt MSI-X, or none.
+        // in one BAR - its interrupt MSI-X, else its pin (K14, nic-pin-1:
+        // only if its ISR structure is in that BAR too - `wiring`), else
+        // none.
         let read = |at: u8| taaj::device::config_read(handle, u64::from(at), 1).map_or(0, |byte| byte as u8);
-        match modern::structures(read).map(|found| (found, found.one_bar())) {
-            Ok((structures, Some(bar))) => match taaj::device::claim_pci(handle, &mut info, u64::from(bar), &[abi::device::MSIX], "nic") {
+        match modern::structures(read).map(|found| (found, found.main_bar())) {
+            Ok((structures, Some(bar))) => match taaj::device::claim_pci(handle, &mut info, u64::from(bar), &[abi::device::MSIX, abi::device::WIRED], "nic") {
                 Ok((registers, line)) => {
                     interrupt = line;
-                    second(line);
-                    start_modern_on_pci(&info, &structures, registers, dma, interrupt, &mut transmit_vector)
+                    second(line, info.msix);
+                    start_modern_on_pci(&info, &structures, bar, registers, dma, &mut interrupt, &mut transmit_vector)
                 }
                 Err(error) => {
                     println!("[nic] the card's registers or interrupt: {error:?}");
@@ -880,7 +925,7 @@ fn main() -> i64 {
         match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSIX], "nic") {
             Ok((ports, line)) => {
                 interrupt = line;
-                second(line);
+                second(line, info.msix);
                 start_on_pci(&info, ports, dma, interrupt, &mut transmit_vector)
             }
             Err(error) => {
