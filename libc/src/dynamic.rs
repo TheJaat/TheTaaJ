@@ -363,7 +363,9 @@ unsafe fn images() -> ([Option<(Image, bool)>; IMAGES], usize) {
         // SAFETY: the caller holds the lock; a mapped late image's table
         // stays for the program's life.
         if let Some(late) = unsafe { LATE.get(n) } {
-            all[n + 1] = Some((unsafe { Image::at(late.table as *const u8) }, late.global));
+            // SAFETY: as above: `late.table` is a mapped image's table.
+            let image = unsafe { Image::at(late.table as *const u8) };
+            all[n + 1] = Some((image, late.global));
             count = n + 2;
         }
     }
@@ -882,8 +884,8 @@ unsafe fn next(name: *const c_char, caller: usize) -> *mut c_void {
         Some(at) => (global, at + 1, length),
         // Not global (a library loaded RTLD_LOCAL): what follows it in
         // its own scope.
-        // SAFETY: as above.
         None => {
+            // SAFETY: as above.
             let (own, length) = unsafe { scope(Some(from)) };
             (own, 1, length)
         }
@@ -912,6 +914,7 @@ unsafe fn search(all: &[Option<(Image, bool)>; IMAGES], order: &[Id], wanted: &[
                 // SAFETY: an IFUNC's address is its resolver, a function
                 // of no arguments giving the implementation's address.
                 let resolve: unsafe extern "C" fn() -> *mut c_void = unsafe { core::mem::transmute(found.address) };
+                // SAFETY: as above, and its object stays mapped.
                 return unsafe { resolve() };
             }
             Ok(found) => return found.address as *mut c_void,
