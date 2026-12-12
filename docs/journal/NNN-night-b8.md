@@ -97,6 +97,10 @@ The lines, in order: `terminal-shell.md`'s 1 to 7, then 9 to 12. Line 8, `j57-6`
      - the Job has both fields, nothing stopped;
      - `kill -SIGNAL JOB` reads K45's job specs (`%%`, `%-`, `%NAME`) through `job_named`, as `kill JOB` does. shell-7's own parse took only `N` and `%N`.
    - Proof: `user` checks clean for x86-64, AArch64 and RISC-V; `lineedit`'s host tests pass. Not booted: `shell64-test`, `pipe64-test`, `boot64-test`'s jobs part and `aarch64-keys-test` are the night's.
+- **A boot that stopped in its self-tests left nothing to find the cause by (open).**
+  - Evidence: `packages64-test`'s x86_64 boot, night-b5's test of 2026-12-12 20:17: the last line is "a thread that never yields was preempted", the next is sleep(5)'s; nothing more in 150 s, while the PC was short of memory and its other machines stood still for up to 1.8 s and went on. The sleep and the one-shot timer, read through, showed no fault.
+  - Done: `qemu-boot.sh`'s report on a stall (registers, interrupt controllers, the kernel's dump) was made only when a typed line did not run. It is now one function, `cpus_now`, called for a boot that stops too. No test that passed on 2026-12-12 ends that way, so none is sent the keys or the NMI.
+  - Proof: the register part, against a stand-in machine that says one line and stops. The cause waits for the next such stop.
 
 ## Risks
 
