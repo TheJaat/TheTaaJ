@@ -411,4 +411,37 @@ mod tests {
         }
         assert!(NameTree::parse_header(&blocks[0]).unwrap_err().contains("not of the names map"));
     }
+
+    #[test]
+    fn a_names_tree_damaged_under_a_change_refuses_the_change_and_says_why() {
+        // A tree with "a/x" (file 7; directory a is 2), then one record
+        // changed as a bad disk would; what each lookup through it says.
+        let n = &mut Whole(&[]);
+        let made = || {
+            let mut tree = NameTree::new();
+            tree.insert(&mut Whole(&[]), 7, "a/x").unwrap();
+            tree
+        };
+        let a = tagged(b'p', ROOT, "a");
+        let up = tagged(b'd', 2, "a");
+        // Two numbers for one name: a new name under it is refused.
+        let mut tree = made();
+        tree.tree.insert(n, (a.clone(), 3)).unwrap();
+        assert!(tree.insert(n, 8, "a/y").unwrap_err().contains("2 records of one key"));
+        // Directory a's way up leads to itself: a loop, not a hang.
+        let mut tree = made();
+        tree.tree.remove(n, &(up.clone(), ROOT)).unwrap();
+        tree.tree.insert(n, (up.clone(), 2)).unwrap();
+        assert!(tree.paths(n, 7).unwrap_err().contains("go round in a loop at 2"));
+        // No way up at all.
+        let mut tree = made();
+        tree.tree.remove(n, &(up, ROOT)).unwrap();
+        assert!(tree.paths(n, 7).unwrap_err().contains("0 records of directory 2"));
+        // A file's record too short to hold its directory.
+        let mut tree = made();
+        tree.tree.insert(n, (b"f\0\0\0\x07".to_vec(), 7)).unwrap();
+        assert!(tree.paths(n, 7).unwrap_err().contains("a name of file 7 of 5 bytes"));
+        // The default is a new, empty map.
+        assert_eq!(NameTree::default().paths(n, 7).unwrap(), Vec::<String>::new());
+    }
 }

@@ -11405,8 +11405,11 @@ mod tests {
         v.snapshot("s2").unwrap();
         let total = v.superblock().total_blocks;
         let base = device_of(v, total + 600);
+        // Under coverage, a cut at every third write: each kind of write
+        // is still cut, and `cargo test` cuts at every one.
+        let stride = if crate::covering() { 3 } else { 1 };
         for (target, name) in [(total + 600, "grown"), (total - 64, "shrunk")] {
-            for writes_allowed in 0.. {
+            for writes_allowed in (0..).step_by(stride) {
                 let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
                 let mut v = Volume::mount(device).unwrap();
                 let done = v.resize(target).is_ok();
@@ -12780,7 +12783,10 @@ mod tests {
         format8(&mut device, 131_072).unwrap();
         let mut v = Volume::mount(device).unwrap();
         v.allow_copies().unwrap();
-        for d in 0..50 {
+        // Under coverage, 10,000 files: the same walk, its stack and its
+        // steps checked the same way, a fifth of the volume.
+        let directories: u64 = if crate::covering() { 10 } else { 50 };
+        for d in 0..directories {
             v.make_directory(&format!("d{d}")).unwrap();
             v.hold();
             for n in 0..1000 {
@@ -12796,7 +12802,7 @@ mod tests {
             steps += 1;
         }
         let counts = scrub.counts();
-        assert!(counts.pairs > 50_000, "{counts:?}");
+        assert!(counts.pairs > directories * 1000, "{counts:?}");
         assert_eq!((counts.mended, counts.lost, counts.unknown), (0, 0, 0));
         // The walk's memory: a stack of a few hundred things to visit (a
         // hashed directory's buckets, a block's entries, at each level),
@@ -12804,7 +12810,7 @@ mod tests {
         // block, as the free map.
         assert!(scrub.deepest() < 600, "{} frames", scrub.deepest());
         assert!(most <= 32 * SCRUB_READS_PER_PAIR + 2, "a step read {most} blocks");
-        assert!(steps > 50_000 / 32, "{steps} steps");
+        assert!(steps > directories * 1000 / 32, "{steps} steps");
     }
 
     #[test]
