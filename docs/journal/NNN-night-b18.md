@@ -75,6 +75,12 @@ Each line was merged in TheKernel first (its `kernel` commit), then in TheTaaJ, 
    - *Fix:* as in C.
    - *Proof:* the kernel checks clean.
 
+- **No C program could start a Rust program: `imaged` refused it.**
+  - *Evidence:* TheJat-WSL booted `night-b19` (2026-12-12): 2 of `pipe64-test`'s 119 checks failed, "a program of TheTaaJ's own (cat) in a pipe (errno 36)" and "sh: <<- and a quoted delimiter (errno 2)", with the log line `[imaged] refused /cat: it has no note of its float ABI`.
+  - *Cause:* `dynamic` (`libc/src/imaged.rs`) took any PT_DYNAMIC with something in it for a program that needs shared libraries. Every Rust program here is a static PIE (K25): its PT_DYNAMIC holds its own relocations, which the kernel writes as it loads it, and names no library (`readelf -d` of `cat`: RELA, RELASZ, FLAGS_1 and the like, no NEEDED). So `posix_spawn` asked `imaged`, which wants libc's note before it links, and a Rust program has no libc. `imaged-1`'s rule was written from the C programs, whose PT_DYNAMIC is empty.
+  - *Fix:* a program needs `imaged` if it has a PT_INTERP, or if its PT_DYNAMIC names a library (DT_NEEDED). PT_INTERP alone would not do: the programs linked with `libc.so` have none. A dynamic section that is not wholly in the file still counts as dynamic, so that `imaged` says what is wrong. A note in every Rust program was the other choice: it would have had `imaged` link, at every start, programs that need no linking.
+  - *Proof:* `libc/src/imaged.rs`'s new test, `a_static_pie_never_asks_and_one_naming_a_library_does`; its 8 tests and `plan.rs`'s 13 pass on the host. The boots to see: `pipe64-test`, `aarch64-pipe-test`, `imaged64-test`, `aarch64-imaged-test`.
+
 ## Risks
 
 - **D's stub teardown (the images dropped)** waits for batch 19, where the field comes in. Until then a replaced process's stub keeps nothing more than before.
