@@ -472,6 +472,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 462 | [debugserver on the kernel's new debugging calls (debug-server-2) (MaK-WSL/night, merged after its night test)](462-debug-server-2.md) | written | `bb00ed5a` (TheKernel `494834f`) |
 | 463 | [waitpid reports stopped and continued children (waitpid-events-1, K45) (MaK-WSL/night, merged after its night test)](463-waitpid-events-1.md) | written | `550fdaf5` (TheKernel `494834f`) |
 | 464 | [The night's batch 2, built (night-b2) (MaK-WSL/night, merged after its night test)](464-night-b2.md) | written | `fda8e0f4` (TheKernel `494834f`) |
+| 465 | [ctest's lost child: a signal handler that waited for its own thread's lock, and an end told in the wrong order (wake-lost-1) (MaK-WSL/night, merged after its night test)](465-wake-lost-1.md) | written | `fc3d1004` (TheKernel `c1e2647`) |
 
 ## How to run what the entries describe
 

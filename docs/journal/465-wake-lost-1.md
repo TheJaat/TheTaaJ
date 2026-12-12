@@ -1,6 +1,6 @@
 # ctest's lost child: a signal handler that waited for its own thread's lock, and an end told in the wrong order (wake-lost-1)
 
-*Journal entry #NNN · wake-lost-1, written on MaK-WSL (sched), 2026-12-11/12. TheJat-WSL's mailbox posts 37 and 38. Built on `night-b2` (TheTaaJ 74582c9cb, TheKernel 5917f70) for tonight; both bugs are on `main` too, and the fixes belong there (see "Which branch").*
+*Journal entry #465 · wake-lost-1, written on MaK-WSL (sched), 2026-12-11/12. TheJat-WSL's mailbox posts 37 and 38. Built on `night-b2` (TheTaaJ 74582c9cb, TheKernel 5917f70) for tonight; both bugs are on `main` too, and the fixes belong there (see "Which branch").*
 
 ## Why
 
