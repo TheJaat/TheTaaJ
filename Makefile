@@ -3050,6 +3050,16 @@ packages64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(PACKAGES64_LOG).disk $(PACKAGES64_LOG) $(USER_BIN)/pkg $(USER_BIN)/pkgcheck $(A64_USER_BIN)/pkg $(A64_USER_BIN)/pkgcheck
 	@echo "packages64-test passed"
 
+# A signed repository (J101): pkg update and pkg fetch over HTTPS from
+# openssl s_server on the host, and from a directory on the disk - a
+# forged, a replayed, a forked and an expired index refused, a tampered
+# package refused, needs fetched - on both CPUs (scripts/repo-test.sh).
+REPO64_LOG = $(BUILD_DIR)/repo64.log
+repo64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/repo-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) \
+	    $(REPO64_LOG).disk $(REPO64_LOG) $(USER_BIN)/pkg $(A64_USER_BIN)/pkg
+	@echo "repo64-test passed"
+
 # The everyday tools on TheTaaJ (J47): head, tail, sort, grep, find and
 # diff as their host build says (tools-check holds that to GNU's), and
 # cp -r, mv with several names, rm -r - on both CPUs, each on a copy of
@@ -3805,6 +3815,7 @@ TEST64_PARTS = \
 	tools64-test \
 	watch64-test \
 	packages64-test \
+	repo64-test \
 	conformance64-test \
 	aarch64-conformance-test \
 	aarch64-thread-test \

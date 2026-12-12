@@ -22,6 +22,13 @@
 //!       var/packages/NAME
 //!   pkgtool installed IMAGE
 //!       the packages an image has, and their versions
+//!   pkgtool repo DIRECTORY --key SEED --name NAME [--sequence N]
+//!                [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid]
+//!       a repository's index (J101): DIRECTORY/index, signed, listing each
+//!       DIRECTORY/NAME-X.Y.Z.pkg - its signature checked first (by --trust,
+//!       else by the repository's own key) - with its size, SHA-256 and
+//!       needs. The sequence is the last index's plus one unless given; it
+//!       expires in DAYS (7 if not given), or at SECONDS since 1970
 //!
 //! A key file (--key) is a private key of either kind; --trust each a
 //! public key of either kind. --policy: whether Ed25519 alone is taken
@@ -56,7 +63,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    String::from("usage: pkgtool key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE... | installed IMAGE")
+    String::from("usage: pkgtool key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid]")
 }
 
 fn run(arguments: &[String]) -> Result<(), String> {
@@ -71,6 +78,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         "programs" => programs(rest),
         "show" => show(rest),
         "install" => install(rest),
+        "repo" => repo(rest),
         "installed" => match rest {
             [image] => {
                 let mut volume = open_image(image)?;
@@ -327,6 +335,82 @@ fn show(arguments: &[String]) -> Result<(), String> {
     if !package.manifest.is_empty() {
         println!("manifest:\n{}", package.manifest.trim_end());
     }
+    Ok(())
+}
+
+/// A repository's index made from the packages in a directory (J101).
+fn repo(arguments: &[String]) -> Result<(), String> {
+    let options = Options::parse(arguments, &["key", "name", "sequence", "expires", "until", "trust", "policy"])?;
+    let [directory] = &options.words[..] else { return Err(usage()) };
+    let key = read_signer(options.needed("key")?)?;
+    let name = options.needed("name")?;
+    if !pkg::valid_name(name) {
+        return Err(format!("--name {name}: a repository's name is as a package's (lower-case letters, digits, '+', '-', '.')"));
+    }
+    let mut keys = trusted(&options)?;
+    if keys.is_empty() {
+        keys.push(key.public::<Audited>());
+    }
+    let policy = policy(&options)?;
+    let index_path = format!("{directory}/{}", pkg::repo::INDEX);
+    let sequence = match options.one("sequence")? {
+        Some(text) => text.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| format!("--sequence {text}: a number from 1"))?,
+        // The last index's, plus one: it must be this repository's, signed by this key.
+        None => match fs::read(&index_path) {
+            Ok(bytes) => {
+                let last = pkg::repo::open::<Audited>(&bytes, &[key.public::<Audited>()], Policy::AcceptClassic).map_err(|error| format!("{index_path}: {error} (--sequence N says what the next is)"))?;
+                if last.repository != name {
+                    return Err(format!("{index_path} is repository {}'s, not {name}'s", last.repository));
+                }
+                last.sequence.checked_add(1).ok_or("the sequence has run out")?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 1,
+            Err(error) => return Err(format!("{index_path}: {error}")),
+        },
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "the host's clock is before 1970")?.as_secs();
+    let expires = match (options.one("expires")?, options.one("until")?) {
+        (Some(_), Some(_)) => return Err(String::from("--expires or --until, not both")),
+        (_, Some(text)) => text.parse::<u64>().map_err(|_| format!("--until {text}: seconds since 1970"))?,
+        (days, None) => {
+            let days = days.unwrap_or("7");
+            now + days.parse::<u64>().ok().filter(|&d| d > 0 && d <= 3650).ok_or_else(|| format!("--expires {days}: days, 1 to 3650"))? * 86400
+        }
+    };
+    let mut files: Vec<String> = fs::read_dir(directory)
+        .map_err(|error| format!("{directory}: {error}"))?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|file| file.ends_with(".pkg"))
+        .collect();
+    files.sort();
+    let mut packages = Vec::new();
+    for file in &files {
+        let path = format!("{directory}/{file}");
+        let bytes = fs::read(&path).map_err(|error| format!("{path}: {error}"))?;
+        let package = pkg::open::<Audited>(&bytes, &keys, policy).map_err(|error| format!("{path}: {error}"))?;
+        let listed = pkg::repo::Listed {
+            name: package.header.name.clone(),
+            version: package.header.version,
+            size: bytes.len() as u64,
+            sha256: crypto::sha2::sha256(&bytes),
+            needs: package.header.needs.clone(),
+        };
+        if listed.file() != *file {
+            return Err(format!("{path}: it is {} {}, so its file must be {}", listed.name, listed.version, listed.file()));
+        }
+        if packages.iter().any(|other: &pkg::repo::Listed| other.name == listed.name) {
+            return Err(format!("{path}: two versions of {} (an index lists one of each)", listed.name));
+        }
+        packages.push(listed);
+    }
+    let index = pkg::repo::Index { repository: name.to_string(), sequence, expires, packages };
+    let mut rnd = [0u8; 32];
+    random(&mut rnd)?;
+    let bytes = pkg::repo::build::<Audited>(&index, &key, &rnd);
+    let part = format!("{index_path}.part");
+    fs::write(&part, &bytes).map_err(|error| format!("{part}: {error}"))?;
+    fs::rename(&part, &index_path).map_err(|error| format!("{index_path}: {error}"))?;
+    println!("pkgtool: {index_path}: repository {name}, sequence {sequence}, {} packages, expires {expires}", index.packages.len());
     Ok(())
 }
 

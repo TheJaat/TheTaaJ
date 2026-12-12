@@ -6,6 +6,21 @@
 //!                         /packages, and in use: all of them, or none
 //!   pkg remove NAME...    no longer in use, and their files gone; not
 //!                         if a package left in use needs one of them
+//!   pkg update [SOURCE]   a repository's index taken (J101), then each
+//!                         package in use that it has a newer version of
+//!                         fetched and added; SOURCE is kept, and without
+//!                         it the one kept is used
+//!   pkg fetch NAME...     from the index taken: each fetched, with what
+//!                         it needs and is not in use, then added
+//!
+//! A SOURCE is `https://HOST[:PORT]/PATH` - the server's certificate
+//! under one in /packages/anchors - or a directory, a USB stick's say
+//! (`/mnt/...`). The index must be signed by a key trusted, as packages
+//! are, its sequence not lower than the last seen from that repository
+//! (/packages/seen/NAME), and not expired. A package fetched must have
+//! the index's size and SHA-256, and its header the index's name,
+//! version and needs; then it is added as `pkg add` adds a file, its
+//! own signature checked too.
 //!
 //! A package is never unpacked: its file goes to /packages as it was
 //! signed, and the packages service shows its files at /system. What
@@ -32,6 +47,8 @@ use alloc::vec::Vec;
 
 use fileserver::protocol::{self, Status};
 use pkg::active::{self, Active};
+use pkg::fetch::{Download, Source};
+use pkg::repo::{self, Index, Listed, Seen};
 use pkg::{Header, Version};
 use taaj::files::{open, FileError, Files};
 use taaj::{eprintln, println};
@@ -40,9 +57,13 @@ use taaj::{eprintln, println};
 #[path = "common/packagefile.rs"]
 mod packagefile;
 
+// tlsget's exchange, the body handed on.
+#[path = "common/https.rs"]
+mod https;
+
 taaj::program!(main);
 
-const USAGE: &str = "usage: pkg list | pkg add FILE... | pkg remove NAME...";
+const USAGE: &str = "usage: pkg list | pkg add FILE... | pkg remove NAME... | pkg update [SOURCE] | pkg fetch NAME...";
 
 /// A path from the disk's root, whatever this program's directory.
 fn at_root(path: &str) -> String {
@@ -134,7 +155,9 @@ fn list(files: &Files) -> Result<(), String> {
     Ok(())
 }
 
-fn add(files: &Files, paths: &[String]) -> Result<(), String> {
+/// Each of `paths` checked and put in use; with `listed`, each must
+/// also be the package its entry (the same place in `listed`) says.
+fn add(files: &Files, paths: &[String], listed: Option<&[Listed]>) -> Result<(), String> {
     let keys = packagefile::trusted(files, "/");
     if keys.keys.is_empty() {
         return Err(alloc::format!("no keys trusted in /{}: nothing can be added", active::TRUSTED));
@@ -145,6 +168,9 @@ fn add(files: &Files, paths: &[String]) -> Result<(), String> {
         let file = files.open(path, open::READ).map_err(|error| alloc::format!("{path}: {}", error.describe()))?;
         let size = file.size().map_err(|error| alloc::format!("{path}: {}", error.describe()))?;
         let index = packagefile::check(&file, size, &keys).map_err(|why| alloc::format!("{path}: {why}"))?;
+        if let Some(entry) = listed.and_then(|listed| listed.get(added.len())) {
+            entry.matches(&index.header).map_err(|why| alloc::format!("{path}: {why}"))?;
+        }
         if added.iter().any(|(_, header)| header.name == index.header.name) {
             return Err(alloc::format!("{path}: {} is added twice", index.header.name));
         }
@@ -204,6 +230,265 @@ fn remove(files: &Files, names: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `bytes` as the whole of `path`: written beside it, then in its place.
+fn put_whole(files: &Files, path: &str, bytes: &[u8]) -> Result<(), String> {
+    let part = alloc::format!("{path}.part");
+    files.write(&part, &[]).map_err(|error| alloc::format!("{part}: {}", error.describe()))?;
+    for piece in bytes.chunks(protocol::WRITE_FROM_MAX) {
+        files.append(&part, piece).map_err(|error| alloc::format!("{part}: {}", error.describe()))?;
+    }
+    files.rename(&part, path).map_err(|error| alloc::format!("{path}: {}", error.describe()))
+}
+
+/// A file of the machine's, read whole if it is at most `max` bytes.
+fn read_at_most(files: &Files, path: &str, max: usize) -> Result<Vec<u8>, String> {
+    let file = files.open(path, open::READ).map_err(|error| alloc::format!("{path}: {}", error.describe()))?;
+    let size = file.size().map_err(|error| alloc::format!("{path}: {}", error.describe()))?;
+    if size > max as u64 {
+        return Err(alloc::format!("{path}: {size} bytes, more than {max}"));
+    }
+    let mut bytes = alloc::vec![0u8; size as usize];
+    packagefile::read_exactly(&file, 0, &mut bytes).map_err(|why| alloc::format!("{path}: {why}"))?;
+    Ok(bytes)
+}
+
+/// The certificates an HTTPS repository's server may be under.
+fn anchors(files: &Files) -> Vec<Vec<u8>> {
+    let directory = at_root(repo::ANCHORS);
+    let mut names = Vec::new();
+    let _ = files.list(&directory, |name, kind, _| {
+        if kind == fileserver::protocol::Kind::File && name.ends_with(".der") {
+            names.push(String::from(name));
+        }
+    });
+    let mut anchors = Vec::new();
+    for name in names {
+        if let Ok(der) = read_at_most(files, &alloc::format!("{directory}/{name}"), 64 * 1024) {
+            anchors.push(der);
+        }
+    }
+    anchors
+}
+
+/// `file` of the repository at `source`, as a person would name it.
+fn shown(source: &Source, file: &str) -> String {
+    match source {
+        Source::Https { .. } => alloc::format!("{source}{file}"),
+        Source::Directory(_) => source.locate(file),
+    }
+}
+
+/// `file` of the repository at `source`, whole, at most `max` bytes.
+fn get_whole(files: &Files, source: &Source, file: &str, max: usize) -> Result<Vec<u8>, String> {
+    match source {
+        Source::Directory(_) => read_at_most(files, &source.locate(file), max),
+        Source::Https { host, port, .. } => {
+            let anchors = anchors(files);
+            if anchors.is_empty() {
+                return Err(alloc::format!("no certificates in /{}: no HTTPS server can be trusted", repo::ANCHORS));
+            }
+            let mut bytes = Vec::new();
+            https::get(host, *port, &anchors, &source.locate(file), &mut |piece| {
+                if bytes.len() + piece.len() > max {
+                    return Err(alloc::format!("{file}: more than {max} bytes"));
+                }
+                bytes.extend_from_slice(piece);
+                Ok(())
+            })
+            .map_err(|why| alloc::format!("{}: {why}", shown(source, file)))?;
+            Ok(bytes)
+        }
+    }
+}
+
+/// The package `listed` from `source`, into `to`: checked as it comes
+/// against the index's size and SHA-256 (fetch::Download).
+fn get_package(files: &Files, source: &Source, listed: &Listed, to: &str) -> Result<(), String> {
+    let from = source.locate(&listed.file());
+    let name = shown(source, &listed.file());
+    let mut download = Download::new(listed);
+    files.write(to, &[]).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+    let mut held: Vec<u8> = Vec::new();
+    let mut take = |piece: &[u8], held: &mut Vec<u8>| -> Result<(), String> {
+        download.update(piece).map_err(|bad| alloc::format!("{name}: {bad}"))?;
+        held.extend_from_slice(piece);
+        if held.len() >= protocol::WRITE_FROM_MAX {
+            files.append(to, held).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+            held.clear();
+        }
+        Ok(())
+    };
+    match source {
+        Source::Directory(_) => {
+            let file = files.open(&from, open::READ).map_err(|error| alloc::format!("{from}: {}", error.describe()))?;
+            let mut piece = alloc::vec![0u8; protocol::READ_MAX];
+            let mut at = 0u64;
+            loop {
+                let n = file.read_at(at, &mut piece).map_err(|error| alloc::format!("{from}: {}", error.describe()))?;
+                if n == 0 {
+                    break;
+                }
+                take(&piece[..n], &mut held)?;
+                at += n as u64;
+            }
+        }
+        Source::Https { host, port, .. } => {
+            let anchors = anchors(files);
+            https::get(host, *port, &anchors, &from, &mut |piece| take(piece, &mut held)).map_err(|why| if why.starts_with(&name) { why } else { alloc::format!("{name}: {why}") })?;
+        }
+    }
+    if !held.is_empty() {
+        files.append(to, &held).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+    }
+    download.finish().map_err(|bad| alloc::format!("{name}: {bad}"))
+}
+
+fn now() -> u64 {
+    taaj::realtime_ns() / 1_000_000_000
+}
+
+/// What was seen of `repository`, if anything.
+fn seen(files: &Files, repository: &str) -> Result<Option<Seen>, String> {
+    let path = alloc::format!("/{}/{repository}", repo::SEEN);
+    let mut text = Vec::new();
+    match files.read(&path, |bytes| text.extend_from_slice(bytes)) {
+        Ok(_) => {}
+        Err(FileError::Refused(Status::NotFound)) => return Ok(None),
+        Err(error) => return Err(alloc::format!("{path}: {}", error.describe())),
+    }
+    // Not understood: refused, not taken as nothing seen - that would
+    // let any old index in.
+    let seen = core::str::from_utf8(&text).ok().and_then(Seen::parse).ok_or_else(|| alloc::format!("{path}: not \"SEQUENCE SHA256\""))?;
+    Ok(Some(seen))
+}
+
+/// The index in `bytes` checked: its signature by a key trusted, then
+/// fresh - not older than what was seen of its repository, not expired.
+fn checked(files: &Files, bytes: &[u8]) -> Result<(Index, [u8; 32]), String> {
+    let trust = packagefile::trusted(files, "/");
+    if trust.keys.is_empty() {
+        return Err(alloc::format!("no keys trusted in /{}: no index can be taken", active::TRUSTED));
+    }
+    let index = repo::open::<crypto::Audited>(bytes, &trust.keys, trust.policy).map_err(|why| alloc::format!("the index: {why}"))?;
+    let digest = crypto::sha2::sha256(bytes);
+    index.fresh(seen(files, &index.repository)?, &digest, now()).map_err(|why| alloc::format!("{}'s index: {why}", index.repository))?;
+    Ok((index, digest))
+}
+
+/// The index at `source` taken: checked, what was seen of its
+/// repository moved on, and it and its source kept.
+fn take(files: &Files, source: &Source) -> Result<Index, String> {
+    let bytes = get_whole(files, source, repo::INDEX, repo::INDEX_MAX)?;
+    let (index, digest) = checked(files, &bytes).map_err(|why| alloc::format!("{source}: {why}"))?;
+    for directory in [active::DIRECTORY, repo::SEEN] {
+        match files.make_directory(&at_root(directory)) {
+            Ok(()) | Err(FileError::Refused(Status::Exists)) => {}
+            Err(error) => return Err(alloc::format!("/{directory}: {}", error.describe())),
+        }
+    }
+    // What was seen first: if the machine stops between, the index kept
+    // is older than it, and refused until the next update - never an
+    // older index taken.
+    let seen = Seen { sequence: index.sequence, digest };
+    put_whole(files, &alloc::format!("/{}/{}", repo::SEEN, index.repository), seen.text().as_bytes())?;
+    put_whole(files, &at_root(repo::KEPT), &bytes)?;
+    put_whole(files, &at_root(repo::SOURCE), alloc::format!("{source}\n").as_bytes())?;
+    let days = index.expires.saturating_sub(now()) / 86400;
+    println!("pkg: {}'s index {} taken from {source}: {} packages, good for {days} more days", index.repository, index.sequence, index.packages.len());
+    Ok(index)
+}
+
+/// Where packages come from: the source kept, or `given` (then kept).
+fn source(files: &Files, given: Option<&String>) -> Result<Source, String> {
+    let text = match given {
+        Some(text) => text.clone(),
+        None => {
+            let bytes = read_at_most(files, &at_root(repo::SOURCE), 4096).map_err(|_| String::from("no repository yet: pkg update SOURCE"))?;
+            String::from(core::str::from_utf8(&bytes).unwrap_or("").trim_end())
+        }
+    };
+    Source::parse(&text).map_err(|why| alloc::format!("{text}: {why}"))
+}
+
+/// The index kept, checked again as when it was taken: it may have
+/// expired since, or been changed on the disk.
+fn kept(files: &Files) -> Result<Index, String> {
+    let bytes = read_at_most(files, &at_root(repo::KEPT), repo::INDEX_MAX).map_err(|_| String::from("no index yet: pkg update SOURCE"))?;
+    checked(files, &bytes).map(|(index, _)| index)
+}
+
+/// `names` and what they need that is not in use, as `index` lists them.
+fn with_needs(index: &Index, list: &Active, names: &[String]) -> Result<Vec<Listed>, String> {
+    let mut wanted: Vec<Listed> = Vec::new();
+    let mut queue: Vec<String> = names.to_vec();
+    while let Some(name) = queue.pop() {
+        if wanted.iter().any(|listed| listed.name == name) {
+            continue;
+        }
+        let listed = index.find(&name).ok_or_else(|| alloc::format!("{name} is not in {}'s index", index.repository))?;
+        for need in &listed.needs {
+            let enough = |version: Version| need.least.is_none_or(|least| version >= least);
+            if list.version(&need.name).is_some_and(enough) {
+                continue;
+            }
+            // Not in the index, or too old there: left for add's own
+            // check to refuse, with its reason.
+            if index.find(&need.name).is_some_and(|there| enough(there.version)) {
+                queue.push(need.name.clone());
+            }
+        }
+        wanted.push(listed.clone());
+    }
+    Ok(wanted)
+}
+
+/// `wanted` fetched from `source` into /tmp, each checked, then added
+/// as one change; the copies in /tmp removed however it ends.
+fn fetch_and_add(files: &Files, source: &Source, wanted: &[Listed]) -> Result<(), String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut done = Ok(());
+    for listed in wanted {
+        let to = alloc::format!("/tmp/{}", listed.file());
+        paths.push(to.clone());
+        done = get_package(files, source, listed, &to);
+        if done.is_err() {
+            break;
+        }
+        println!("pkg: {} {} fetched, {} bytes, its SHA-256 the index's", listed.name, listed.version, listed.size);
+    }
+    if done.is_ok() {
+        done = add(files, &paths, Some(wanted));
+    }
+    for path in &paths {
+        let _ = files.remove(path);
+    }
+    done
+}
+
+fn update(files: &Files, given: Option<&String>) -> Result<(), String> {
+    let source = source(files, given)?;
+    let index = take(files, &source)?;
+    let list = read_list(files)?;
+    let newer: Vec<String> = list
+        .packages
+        .iter()
+        .filter(|(name, version)| index.find(name).is_some_and(|listed| listed.version > *version))
+        .map(|(name, _)| name.clone())
+        .collect();
+    if newer.is_empty() {
+        println!("pkg: nothing in use has a newer version there");
+        return Ok(());
+    }
+    fetch_and_add(files, &source, &with_needs(&index, &list, &newer)?)
+}
+
+fn fetch(files: &Files, names: &[String]) -> Result<(), String> {
+    let source = source(files, None)?;
+    let index = kept(files)?;
+    let list = read_list(files)?;
+    fetch_and_add(files, &source, &with_needs(&index, &list, names)?)
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let Some(files) = taaj::file_service() else {
@@ -212,7 +497,9 @@ fn main() -> i64 {
     };
     let done = match arguments.split_first() {
         Some((command, rest)) if command == "list" && rest.is_empty() => list(&files),
-        Some((command, rest)) if command == "add" && !rest.is_empty() => add(&files, rest),
+        Some((command, rest)) if command == "add" && !rest.is_empty() => add(&files, rest, None),
+        Some((command, rest)) if command == "update" && rest.len() <= 1 => update(&files, rest.first()),
+        Some((command, rest)) if command == "fetch" && !rest.is_empty() => fetch(&files, rest),
         Some((command, rest)) if command == "remove" && !rest.is_empty() => remove(&files, rest),
         _ => {
             eprintln!("{USAGE}");

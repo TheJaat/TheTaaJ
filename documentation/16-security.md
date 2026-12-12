@@ -1777,7 +1777,7 @@ The **policy** says whether Ed25519 alone is still taken: the file `packages/pol
 
 A package is then opened in exactly that order:
 
-`pkg/src/lib.rs:430-436`
+`pkg/src/lib.rs:432-438`
 
 ```rust
 /// A package's bytes opened: its signature checked against `trusted`
@@ -1792,6 +1792,13 @@ pub fn open<'a, S: Suite>(bytes: &'a [u8], trusted: &[PublicKey], policy: Policy
 A package holds a text header (`package`, `version`, `summary`, `needs`), the program's manifest, a table of files with modes and SHA-256 hashes, the bytes, and the signature. Reading is strict: it refuses absolute paths, `.` or `..`, names over 64 bytes, control characters, duplicates, and anything at or under `var/packages` (where install records live; a second reader found a package could otherwise forge another package's record and take over its files). `tools/pkgtool` makes keys, packs, shows (only once the signature checks), and installs into a TaajFS image. Every test disk is now made of signed packages (78 of them), signed with the work tree's own key `build/signing.seed`, never committed.
 
 The boot's signature (next-but-one section) did not use this block: it uses its own `TAAJSIG1` format with a detached `.sig` file. Signed programs (K106, where a program gets its manifest's grants only if signed) are not done yet; they wait for the shell to take grants from installed packages.
+
+A package's signature says who made it, not whether it is the newest. A **repository** (J101) adds that. Its index lists each package's name, version, size, SHA-256 and needs, with a sequence number and an expiry, and is signed with the same block under the context `TheTaaJ repository 1`. `pkgtool repo DIRECTORY` makes one. On TheTaaJ, `pkg update https://HOST/PATH` (over TLS, the server's certificate under one in `/packages/anchors`) or `pkg update /mnt/...` (a USB stick) takes an index only if:
+- its signature checks;
+- its sequence is not lower than the last one seen from that repository, and if it is the same, it is the same index (`/packages/seen/NAME`);
+- it has not expired.
+
+Then each package fetched must have the index's size and hash before `pkg add`'s own checks. An old index replayed, a mirror that stops updating (past the expiry), and a package swapped for another validly signed one are all refused. A stolen repository key, and a mirror that only slows down, are not handled (TUF's threats, listed in `pkg/src/repo.rs`). `make repo64-test` shows it on both CPUs.
 
 ### Why this way
 

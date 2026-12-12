@@ -64,6 +64,7 @@ The context keeps a signature on one kind of thing from ever being good for anot
 | Context | Signs | Item |
 |---|---|---|
 | `TheTaaJ package 1` | a package: everything before its block (`pkg`) | J98 |
+| `TheTaaJ repository 1` | a repository's index: its text, everything before its block (`pkg::repo`) | J101 |
 | `TheTaaJ program 1` | a program file and its manifest | K106 - reserved |
 | `TheTaaJ boot 1` | what the machine boots | K107 - reserved for MaK-WSL to define the bytes |
 

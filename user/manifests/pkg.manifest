@@ -5,3 +5,5 @@ uses files
 uses tmp
 uses mnt
 uses packages
+# J101: pkg update and fetch get a repository over HTTPS.
+uses net
