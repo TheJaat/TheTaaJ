@@ -7,9 +7,11 @@
 //! (J119). The volume's boot sector says which. An exFAT volume is read
 //! only when the disk is (a stick's lock switch), or when its dirty flag
 //! was set when it was mounted (cut off while it was written): it says
-//! so, and why. Or Linux's ext4 (or ext2, or ext3), read only, on its
-//! Ext4Store: a whole disk, or a Linux partition (MBR type 0x83, or GPT's
-//! Linux filesystem type), told by its superblock's magic number. Or
+//! so, and why. Or Linux's ext4 (or ext2, or ext3), on its Ext4Store: a
+//! whole disk, or a Linux partition (MBR type 0x83, or GPT's Linux
+//! filesystem type), told by its superblock's magic number - written
+//! through its journal (ext4-3) if it is clean ext4 of the features the
+//! crate writes, else read only, and mnt says why. Or
 //! Windows' NTFS, on its NtfsStore: told by its boot sector's name
 //! ("NTFS    "), in a partition of the type it shares with exFAT (0x07)
 //! or GPT's basic data. One Windows left hibernated, or with its log not
@@ -211,7 +213,7 @@ fn is_ntfs(boot: &[u8]) -> bool {
 }
 
 /// The ext4 crate reads bytes, from anywhere: the sectors they are in,
-/// read whole.
+/// read whole; and writes them (ext4-3), as the NTFS crate does.
 impl ext4::Device for DiskSectors {
     fn size(&self) -> u64 {
         self.sectors * SECTOR as u64
@@ -228,6 +230,14 @@ impl ext4::Device for DiskSectors {
         Sectors::read(self, first, &mut whole).map_err(|_| ext4::DeviceError("disk read"))?;
         out.copy_from_slice(&whole[skip..skip + out.len()]);
         Ok(())
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), ext4::DeviceError> {
+        ntfs::Device::write(self, offset, data).map_err(|e| ext4::DeviceError(e.0))
+    }
+
+    fn flush(&mut self) -> Result<(), ext4::DeviceError> {
+        Sectors::flush(self).map_err(|_| ext4::DeviceError("disk flush"))
     }
 }
 
@@ -336,9 +346,16 @@ fn open(name: &str, handle: Handle, at: &str, stick: bool, look_only: bool) -> O
     }
     let mut superblock = [0u8; SECTOR];
     if count > 2 && device.disk.read(start + 2, &mut superblock).is_ok() && is_ext4(&superblock) {
-        return match Ext4Store::mount(device) {
-            Ok(store) => {
-                println!("[mnt] ready: {name}'s ext4 at sectors {start} to {last}, {} of {} KiB free, at {at}, read only", store.free_bytes() / 1024, store.total_bytes() / 1024);
+        return match Ext4Store::mount(device, !read_only) {
+            Ok(mut store) => {
+                store.set_clock(taaj::realtime_ns);
+                let why = store.read_only_because();
+                println!(
+                    "[mnt] ready: {name}'s ext4 at sectors {start} to {last}, {} of {} KiB free, at {at}{}",
+                    store.free_bytes() / 1024,
+                    store.total_bytes() / 1024,
+                    if why.is_some() { ", read only" } else { "" }
+                );
                 if let Some(transactions) = store.replayed() {
                     let s = if transactions == 1 { "" } else { "s" };
                     println!("[mnt] {name}'s ext4 volume was not unmounted cleanly: its journal ({transactions} transaction{s}) replayed in memory, read only");
@@ -348,7 +365,10 @@ fn open(name: &str, handle: Handle, at: &str, stick: bool, look_only: bool) -> O
                 if store.has_errors() {
                     println!("[mnt] {name}'s ext4 volume has errors Linux found and e2fsck has not mended");
                 }
-                Some((Box::new(store), true))
+                if let Some(why) = why {
+                    println!("[mnt] {name}'s ext4 volume is read only: {why}");
+                }
+                Some((Box::new(store), why.is_some()))
             }
             Err(error) => {
                 refused(&error);

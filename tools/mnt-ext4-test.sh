@@ -2,8 +2,9 @@
 # mnt-ext4-test.sh - /mnt on ext4 (TheTaaJ J119): an ext4 volume made on
 # this host by mkfs.ext4 -d (no root needed), in a Linux partition (MBR
 # type 0x83) at 1 MiB of a second disk, read by the machine's programs -
-# links followed, a hashed directory searched - and not written. The
-# step after mnt-exfat-test.sh, in mnt64-test and aarch64-mnt-test.
+# links followed, a hashed directory searched - and written through its
+# journal (ext4-3). The step after mnt-exfat-test.sh, in mnt64-test and
+# aarch64-mnt-test.
 #
 #   usage: mnt-ext4-test.sh ARCH IMAGE DISK LOG SCRIPTS
 #
@@ -25,10 +26,23 @@
 #   cat /mnt/link                        a fast link, followed
 #   cat /mnt/longlink                    a slow one
 #   cat /mnt/ppp...                      a name of 100 bytes (J118)
-#   write /mnt/made.txt by taaj          refused: read only
+#   write /mnt/made.txt written by taaj  a file made and written (ext4-3)
+#   cat /mnt/made.txt
+#   write /mnt/gone.txt to go            made, then
+#   rm /mnt/gone.txt                     removed
+#   write /mnt/many/added by taaj        a name more in the hashed one
+#   rm /mnt/many/n1500                   and one fewer
+#   mkdir /mnt/newdir                    a directory made
+#   mv /mnt/made.txt /mnt/newdir/moved.txt   moved across directories
+#   mv /mnt/big.txt /mnt/renamed.txt     renamed in place
+#   mkdir /mnt/empty                     made, then
+#   rm /mnt/empty                        removed
+#   ls /mnt/newdir                       moved.txt
+#   ls /mnt                              made.txt, gone.txt not there
 #
-# Then here: the disk is byte for byte as it was. And a second boot, of
-# an unclean volume (ext4-2): see below.
+# Then here: e2fsck -fn finds the volume clean, and debugfs reads it as
+# TheTaaJ left it. And a second boot, of an unclean volume (ext4-2): read
+# only, saying why, and not changed.
 
 set -u
 ARCH=$1
@@ -55,7 +69,11 @@ keys() {
 
 KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'wc /mnt/big.txt') ret ~ \
 $(keys 'cat /mnt/many/n2999') ret ~ $(keys 'cat /mnt/deep/a/b/c/bottom') ret ~ $(keys 'cat /mnt/link') ret ~ \
-$(keys 'cat /mnt/longlink') ret ~ $(keys "cat /mnt/$(printf 'p%.0s' $(seq 100))") ret ~ $(keys 'write /mnt/made.txt by taaj') ret ~"
+$(keys 'cat /mnt/longlink') ret ~ $(keys "cat /mnt/$(printf 'p%.0s' $(seq 100))") ret ~ \
+$(keys 'write /mnt/made.txt written by taaj') ret ~ $(keys 'cat /mnt/made.txt') ret ~ $(keys 'write /mnt/gone.txt to go') ret ~ \
+$(keys 'rm /mnt/gone.txt') ret ~ $(keys 'write /mnt/many/added by taaj') ret ~ $(keys 'rm /mnt/many/n1500') ret ~ \
+$(keys 'mkdir /mnt/newdir') ret ~ $(keys 'mv /mnt/made.txt /mnt/newdir/moved.txt') ret ~ $(keys 'mv /mnt/big.txt /mnt/renamed.txt') ret ~ \
+$(keys 'mkdir /mnt/empty') ret ~ $(keys 'rm /mnt/empty') ret ~ $(keys 'ls /mnt/newdir') ret ~ $(keys 'ls /mnt') ret ~"
 
 TREE=$LOG.tree
 rm -rf "$TREE"
@@ -108,7 +126,7 @@ fi
 said() {
     grep -aEq "$1" "$log" || fail "ext4: $2"
 }
-said "\[mnt\] ready: install\.disk's ext4 at sectors 2048 to [0-9]+, [0-9]+ of [0-9]+ KiB free, at /mnt, read only" "mnt did not mount the ext4 partition"
+said "\[mnt\] ready: install\.disk's ext4 at sectors 2048 to [0-9]+, [0-9]+ of [0-9]+ KiB free, at /mnt.?$" "mnt did not mount the ext4 partition to be written"
 said ' hello\.txt.?$' "ls /mnt did not list hello.txt"
 said ' many/?.?$' "ls /mnt did not list many"
 said '^hello from the host' "cat did not read hello.txt"
@@ -118,10 +136,36 @@ said '^the bottom of a deep tree' "cat did not read the deep file"
 [ "$(grep -ac '^hello from the host' "$log")" -ge 2 ] || fail "ext4: cat did not follow the fast link"
 said '^the far end of a slow link' "cat did not follow the slow link"
 said '^kept for the host' "cat did not read the file of a 100-byte name"
-said 'made\.txt: the files are read-only here' "write was not refused as read-only"
-cmp -s "$file" "$file.before" || fail "ext4: the disk was changed"
-rm -f "$file" "$file.before" "$LOG.mkfs" "$LOG.fsck"
-echo "mnt-ext4: read through a Linux partition - a hashed directory, a deep tree, fast and slow links - every change refused, the disk unchanged"
+said '/mnt/made\.txt: 16 bytes' "write did not write made.txt"
+said '^written by taaj' "cat did not read made.txt back"
+said '/mnt/gone\.txt: 6 bytes' "write did not write gone.txt"
+said '/mnt/many/added: 8 bytes' "write did not write a name into the hashed directory"
+grep -aEq '^(rm: /mnt/gone|rm: /mnt/many|mkdir: /mnt/newdir: |mv: |rm: /mnt/empty)' "$log" && fail "ext4: rm, mkdir or mv failed"
+grep -aEq ' gone\.txt.?$' "$log" && fail "ext4: ls still lists gone.txt"
+said ' moved\.txt.?$' "ls /mnt/newdir did not list the moved file"
+# Here: the volume taken out of the disk, clean by e2fsck, read by
+# debugfs as TheTaaJ left it.
+cmp -s "$file" "$file.before" && fail "ext4: nothing was written"
+VOLUME=$LOG.after.img
+dd if="$file" of="$VOLUME" bs=512 skip=2048 2>/dev/null
+truncate -s 24M "$VOLUME"
+e2fsck -f -n "$VOLUME" > "$LOG.fsck" 2>&1 || { cat "$LOG.fsck"; fail "ext4: e2fsck -fn finds what TheTaaJ wrote damaged"; }
+look() {
+    debugfs -R "$1" "$VOLUME" 2>/dev/null
+}
+(
+    set -e
+    [ "$(look 'cat newdir/moved.txt')" = "written by taaj" ]
+    [ "$(look 'cat many/added')" = "by taaj" ]
+    [ "$(look 'cat hello.txt')" = "hello from the host" ]
+    [ "$(look 'cat renamed.txt' | wc -l)" = 3000 ]
+    for gone in made.txt gone.txt empty big.txt many/n1500; do
+        look "stat $gone" 2>&1 | grep -q '^Inode:' && exit 1
+    done
+    [ "$(look 'ls -p many' | grep -c '^/[1-9]')" = 3002 ]
+) || fail "ext4: debugfs does not read what TheTaaJ wrote"
+rm -f "$file" "$file.before" "$LOG.mkfs" "$LOG.fsck" "$VOLUME"
+echo "mnt-ext4: read and written through a Linux partition - a hashed directory, a deep tree, fast and slow links; a file made, written, moved, removed; a name added to and taken from a hashed directory; a directory made and removed; e2fsck and debugfs agree"
 
 # 2. Unclean (ext4-2): a volume Linux did not unmount, its last changes
 # in its journal only - made by debugfs: a copy changed in place, the
@@ -168,7 +212,7 @@ printf 'label: dos\nstart=2048, size=%s, type=83\n' $(($(wc -c < "$VOLUME") / 51
 dd if="$VOLUME" of="$file" bs=512 seek=2048 conv=notrunc 2>/dev/null
 rm -f "$VOLUME"
 cp "$file" "$file.before"
-KEYS="$(keys 'ls /mnt/newdir') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'cat /mnt/newdir/after.txt') ret ~"
+KEYS="$(keys 'ls /mnt/newdir') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'cat /mnt/newdir/after.txt') ret ~ $(keys 'write /mnt/made.txt by taaj') ret ~"
 log=$LOG.unclean
 echo "Booting $ARCH with an unclean ext4 on a second disk (log: $log)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -183,6 +227,8 @@ said "\[mnt\] install\.disk's ext4 volume was not unmounted cleanly: its journal
 said ' after\.txt.?$' "ls /mnt/newdir did not list the journal's file"
 said '^hello from the journal' "cat read hello.txt as it was before the journal"
 said '^written after, kept in the journal only' "cat did not read the journal's file"
+said "\[mnt\] install\.disk's ext4 volume is read only: it was not unmounted cleanly" "mnt did not say why the unclean volume is read only"
+said 'made\.txt: the files are read-only here' "write was not refused as read-only"
 cmp -s "$file" "$file.before" || fail "ext4: the unclean disk was changed"
 rm -f "$file" "$file.before"
 echo "mnt-ext4: an unclean volume read as its journal's replay leaves it, in memory; the disk unchanged"

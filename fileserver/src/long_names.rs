@@ -132,7 +132,7 @@ fn ext4_long_names() {
     assert!(Command::new(mkfs).args(["-q", "-F", "-d"]).arg(dir.join("tree")).arg(&image).arg("4M").status().unwrap().success());
     let bytes = std::fs::read(&image).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    read(&mut Ext4Store::mount(ext4::MemDevice(bytes)).unwrap(), "ext4");
+    read(&mut Ext4Store::mount(ext4::MemDevice(bytes), false).unwrap(), "ext4");
 }
 
 #[test]
