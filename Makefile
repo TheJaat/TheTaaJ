@@ -207,13 +207,17 @@ HOST_LLVM := $(CURDIR)/host-tools/llvm-$(HOST_LLVM_VERSION)
 # above, and a SYSTEM_PATH of $(PATH) alone still found 23's clang
 # (llvm-23b's second night run).
 SYSTEM_PATH := $(subst $(HOST_LLVM)/bin:,,$(PATH))
-ifneq ($(wildcard $(HOST_LLVM)/bin/clang),)
+# First on PATH whether it is built yet or not: a directory that is not
+# there is passed over, and a make that builds it (host-llvm, from a
+# fresh checkout) finds it there for what comes after. Put first only
+# once it existed, it was missing for the rest of the make that built it
+# (rustc-aarch64-1's fresh build).
 export PATH := $(HOST_LLVM)/bin:$(SYSTEM_PATH)
-HAVE_HOST_LLVM = yes
-endif
 # Said before a C++ build without it: libc++ 23 with an older clang fails
 # in its first header ("attribute '__visibility__' is not supported").
-need-host-llvm = @[ "$(HAVE_HOST_LLVM)" = yes ] || { echo "LLVM 23 for the host is not built: make host-llvm first (an hour or two; make test64 does it)"; exit 1; }
+# Asked when the recipe runs, not when make starts: in a fresh checkout,
+# host-llvm builds it earlier in the same make.
+need-host-llvm = @[ -x "$(HOST_LLVM)/bin/clang" ] || { echo "LLVM 23 for the host is not built: make host-llvm first (an hour or two; make test64 does it)"; exit 1; }
 KERNEL64_ELF = $(KERNEL64_DIR)/target/x86_64-unknown-none/release/kernel64
 ISO64_DIR    = $(BUILD_DIR)/iso64
 # The kernel's signature (K107) is kept beside the ISO's tree, not in it:
@@ -3695,15 +3699,21 @@ TAAJ_A64_CXXFLAGS = $(TAAJ_A64_CXX_BASE) $(TAAJ_STACK_FLAGS) -Wall -Wextra -Werr
 TAAJ_CXX_LDFLAGS     = -static -nostdlib --gc-sections -s --eh-frame-hdr -T user/cxx.ld
 TAAJ_A64_CXX_LDFLAGS = $(TAAJ_CXX_LDFLAGS) -z max-page-size=4096 $(TAAJ_A64_SEGMENTS)
 
-$(CXX_X86_DIR)/libc++.a: $(CXX_SOURCES)
+# After the host's LLVM (only after: host-llvm builds it once, and a
+# newer one does not make libc++ again), which compiles it. Without
+# this, a fresh checkout's make -j4 rustc64 started libc++ beside the
+# host's LLVM, before it was there (rustc-aarch64-1).
+$(CXX_X86_DIR)/libc++.a: $(CXX_SOURCES) | host-llvm
 	$(need-host-llvm)
 	@LLVM_AR=$(LLVM_AR) tools/build-cxx.sh x86_64 $(CXX_X86_DIR) "$(TAAJ_CXX_BASE)"
 
-$(CXX_A64_DIR)/libc++.a: $(CXX_SOURCES)
+$(CXX_A64_DIR)/libc++.a: $(CXX_SOURCES) | host-llvm
 	$(need-host-llvm)
 	@LLVM_AR=$(LLVM_AR) tools/build-cxx.sh aarch64 $(CXX_A64_DIR) "$(TAAJ_A64_CXX_BASE)"
 
-cxx64: libc64
+# host-llvm: cxx64's own programs are compiled with LLVM 23's clang too,
+# and its make of libc++.a runs only once host-llvm is done.
+cxx64: libc64 host-llvm
 ifeq ($(HAVE_CC),yes)
 	@$(MAKE) --no-print-directory $(CXX_X86_DIR)/libc++.a
 	@mkdir -p $(CXX_X86_DIR)/bin
@@ -3717,7 +3727,7 @@ else
 	@echo "Clang or lld not found: no C++ (sudo apt install clang lld)"
 endif
 
-cxx-aarch64: cprogs-aarch64
+cxx-aarch64: cprogs-aarch64 host-llvm
 ifeq ($(HAVE_CC),yes)
 	@$(MAKE) --no-print-directory $(CXX_A64_DIR)/libc++.a
 	@mkdir -p $(CXX_A64_DIR)/bin

@@ -45,6 +45,29 @@ The tree now gets C and C++ wrappers for both CPUs (`ports/rustc/aarch64-taaj-cc
      - build-cargo.sh gives the kept std to the target's crates (`--sysroot`). The tests take std from there (`CARGO_STD` in the Makefile).
    - **Proof:** after both CPUs' builds, std-only runs for both, and both cargos built, cargo64-test and aarch64-cargo-test passed one after the other.
 2. **`cargo64` before `rustc64` under `make -j4`:** cargo64 has never depended on rustc64 (cargo-1: it doesn't rebuild rustc). Given in one `make -j4` with rustc64, it started first and found no std. That is not a fault in either, so I left it as it is: build rustc first.
+3. **A fresh checkout's `make -j4 rustc64` built libc++ before the host's LLVM.** The first build from a fresh checkout stopped with "LLVM 23 for the host is not built: make host-llvm first", while `tools/build-host-llvm.sh` went on beside it and finished.
+   - **Cause:** rustc64's prerequisites `cxx64` and `host-llvm` had no order between them, and libc++ (`cxx64`'s make of `$(CXX_X86_DIR)/libc++.a`) is compiled by LLVM 23's clang. Under `-j4` both started at once. The same held for `cxx-aarch64` under rustc-aarch64 and llvm-aarch64, and for llvm64. MaK's night test builds from nothing too, so it would have hit this.
+   - **A second gap behind it:** the check and LLVM 23's place first on PATH were decided when make started (`HAVE_HOST_LLVM`, set only if `host-tools/llvm-23.1.5/bin/clang` was there). In a make that built it, both stayed "not built" to the end, so with the order fixed the check would still have failed, and later recipes in the same make (build-rustc.sh) would have found the system's clang.
+   - **Fix:**
+     - Both libc++ targets have `| host-llvm` (order only: a newer host LLVM does not make libc++ again). `cxx64` and `cxx-aarch64` depend on `host-llvm`, since their own programs are compiled with LLVM 23 too. So cargo64 and cargo-aarch64, which depend on them, come after it as well.
+     - LLVM 23's bin is put first on PATH whether it is there yet or not, and `need-host-llvm` looks for its clang when the recipe runs.
+     - The siblings: llvm64, llvm-aarch64, rustc64 and rustc-aarch64 already had `host-llvm`. The lld the cargos use comes from llvm64/llvm-aarch64, which have it.
+   - **Proof without building LLVM:** `make -n -j4` in a new, empty worktree (no build/, no host-tools/). The unfixed Makefile, rustc64:
+     ```
+     15:make --no-print-directory build/cxx/x86_64/libc++.a
+     16:sh tools/build-host-llvm.sh
+     17:[ "" = yes ] || { echo "LLVM 23 for the host is not built: make host-llvm first ..."; exit 1; }
+     18:LLVM_AR=/usr/bin/llvm-ar tools/build-cxx.sh x86_64 build/cxx/x86_64 ...
+     ```
+     libc++'s make comes before the host's LLVM, and its check is already decided (`""`). rustc-aarch64 the same: libc++ at line 18, build-host-llvm.sh at 19. The fixed one, rustc64:
+     ```
+     15:sh tools/build-host-llvm.sh
+     16:make --no-print-directory build/cxx/x86_64/libc++.a
+     17:sh tools/build-host-llvm.sh
+     18:[ -x ".../host-tools/llvm-23.1.5/bin/clang" ] || { echo "LLVM 23 for the host is not built: ..."; exit 1; }
+     19:LLVM_AR=/usr/bin/llvm-ar tools/build-cxx.sh x86_64 build/cxx/x86_64 ...
+     ```
+     The host's LLVM first (line 17 is the inner make's own `host-llvm`, which finds it done and stops). rustc-aarch64: build-host-llvm.sh at 18, libc++ at 19, check at 21.
 
 ## How I checked it
 
