@@ -389,6 +389,19 @@ impl Writer {
         self.state = Writing::Idle;
     }
 
+    /// How many more bytes it takes before the oldest give way. The
+    /// writer of a backlog - usbserial reading the log's ring - takes no
+    /// more than this, so that the start of the stream (its first line)
+    /// is never what gives way while the line is merely slower than the
+    /// backlog; the ring then counts what it loses, newest kept. 0 for
+    /// an adapter that is gone.
+    pub fn room(&self) -> usize {
+        if self.state == Writing::Gone {
+            return 0;
+        }
+        OUTBOX - self.outbox.len()
+    }
+
     /// The adapter was pulled out: what was in flight and waiting is
     /// dropped (counted), and from now every write is refused at once.
     /// Returns how many bytes were dropped.

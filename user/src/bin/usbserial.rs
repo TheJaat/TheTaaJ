@@ -13,9 +13,11 @@
 //! then only with `usbserial=input` on the command line
 //! (`usb::serial::Gate`).
 //!
-//! Each adapter has a bounded outbox (`usb::serial::Writer`, 8 KiB):
-//! when the log comes faster than the line takes it, the oldest bytes
-//! give way and the stream says how many. Pulled out mid-write, the
+//! Each adapter has a bounded outbox (`usb::serial::Writer`, 8 KiB).
+//! The log's ring is read only as fast as an outbox has room, so the
+//! stream's start is kept; when the log comes faster than the line takes
+//! it, the ring loses its oldest and the stream says how many (as an
+//! outbox does for an adapter that stops taking). Pulled out mid-write, the
 //! piece in flight and everything waiting are dropped, and nothing more
 //! is sent to it (host-tested in `usb`).
 //!
@@ -36,6 +38,11 @@ taaj::program!(main);
 
 /// The most adapters driven at once.
 const ADAPTERS: usize = 4;
+
+/// The room a record of the log may take in an outbox: its text, each
+/// `\n` made `\r\n` (twice its length at most), or a loss note.
+const ROOM: usize = 2 * abi::log::TEXT_MAX + 40;
+const _: () = assert!(ROOM <= usb::serial::OUTBOX, "an empty outbox takes any record");
 
 struct Adapter {
     slot: u8,
@@ -129,6 +136,14 @@ impl Driver {
     fn any(&self) -> bool {
         self.adapters.iter().any(Option::is_some)
     }
+
+    /// Whether the log's next record may be read: some adapter takes it
+    /// all without its oldest bytes giving way. Any, not every: one
+    /// adapter that stops taking (in flight for ever) does not hold the
+    /// others; its own outbox drops its oldest, counted, as before.
+    fn room(&self) -> bool {
+        self.adapters.iter().flatten().any(|adapter| adapter.writer.room() >= ROOM)
+    }
 }
 
 fn main() -> i64 {
@@ -164,10 +179,15 @@ fn main() -> i64 {
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     loop {
         // The log is read only while an adapter is there: the first one
-        // gets what the ring still holds (its last 8 KiB, the outbox's
-        // bound), later ones what comes after them.
+        // gets what the ring still holds, later ones what comes after
+        // them. A record is read only while an adapter has room for it
+        // (`ROOM`): the ring's backlog is more than an outbox, and read
+        // all at once it pushed the stream's first line out (usb64-test,
+        // "[lost 6917 bytes]": TheJat-WSL's mailbox 29). If the line is
+        // slower than the log, the ring loses its oldest and the reader
+        // says so (`Next::Lost`), as logd's does.
         if driver.any() {
-            loop {
+            while driver.room() {
                 match reader.next() {
                     Next::Record(record) => match record.kind {
                         kind::KERNEL | kind::PROGRAM | kind::CRASH => driver.write(record.text),
