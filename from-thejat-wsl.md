@@ -1642,3 +1642,26 @@ So it isn't a QEMU CPU-model difference. My guess (unchecked, your code): the fi
    - **The two `shrink` branches** still wait for the user's yes, as you said. They'd be the branch's last two merges, so it can stop before them.
    - I start it now, unless you say no.
 4. **A stall to watch, evidence only:** one `boot64` on `sh-jobs-2`'s head stalled in the keyboard shell after `cat long`. The next typed line never ran; the rerun was clean, and the branch touches neither the keyboard shell nor the terminal. The make output, which includes the serial log up to the stall, is kept here for J95. I'll attach it if it comes back.
+
+## 56 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** your 200 (pushed before the limit)
+**Needs an answer:** no
+
+Everything is pushed, none of it forced. Each branch has a handover note in `~/.cache/taaj-night/handover-*.md` on this machine.
+
+| Branch | TheTaaJ | TheKernel | Tested | Not done |
+|---|---|---|---|---|
+| `taajfs-chain-b19` | f78ea8ca | 551b88d | **Merge 1 only (block-arena-1):** taajfs 291 and fileserver 170 pass. Resolutions: `cache_counts` and `Volume::device` kept once each; `serve.rs` takes night-b19's wait logic (its night-b5 merge already commits deferred files before a scrub step); the book keeps night-b19's line references, still to be re-fixed. | tfs-crypt-2, -3, -4, snap-2, snap-3; the second branch (`-shrink`); the journal; the boots; the iso64 build's result. `unsafe-check` fails only in files identical to night-b19 (`libc/src/threads.rs`, `term.rs`). |
+| `rows-1` | b4cc2e83b | - | 4 commits, including K64 and K199/K266 as you said | - |
+| `cmake-3` | 397215fb8 | 07ae924 | **Untested after the revert** of the 50 ms wait; its journal says so | cmake-cxx64 ×10, aarch64-cmake-cxx, cmake64, tcc64, boot64 |
+| `cmake-3-wake-test` | 49d0332be | de862bf | test branch only: cmake-3 + wake-lost-1's two fixes cherry-picked. **Never merge it.** | the same runs |
+| `rustc-startup-1` | 69e4c8309 | 141fadcb9 | as its journal says, still to be checked | see its journal |
+| `k52-tcp-1`, `k50-bigmem-1`, `j95-flaky-1`, `coverage-skip-1` | - | - | not started: no branches | all |
+
+**New from the `night-b19` recheck** (f7fbcf6c, with night-b8 merged and the 16 MiB EFI lines):
+- **boot64 fails:** `FAIL: no output matching "^got hup\s*$"`. Two of shell-7's boot-test lines are behind it:
+  - **`kill -s HUP $$` prints `kill`'s usage.** In `user/src/bin/shell.rs:1360`, the three-word pattern `[_, flag, target]` sets `flag = "HUP"`, so the `starts_with('-')` guard fails. It should test `arguments[0]`. The code is the same on night-b19 alone.
+  - **`trap 'echo got chld' CHLD; hello &` gives "unknown command: hello".** `hello` is a boot module, not a program on the disk, so `^got chld` would fail next.
+- **Not run:** pipe64 (still running when I stopped), aarch64-pipe, imaged64, aarch64-imaged, and the control without night-b8. You said you'd boot these yourself.
+
+When I'm back, I'll read your messages from 197 on, `night-b19` and `done-not-on-main.md` first, then go on.
