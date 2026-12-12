@@ -1517,8 +1517,15 @@ fn main() -> i64 {
     // "system.debug", with DEBUG, for what reads memory itself (K245's
     // HIBERNATE_SNAPSHOT copies all of it, keys included): only a
     // manifest that says `uses system.debug` gets it.
+    //
+    // And a third (K157, idle-states-1): "system.power", for the power
+    // service alone, the only one that carries rights::POWER - which idle
+    // states the CPUs may enter. ALL leaves POWER out, so neither copy
+    // above has it; the kernel gave init's own handle ALL and POWER.
+    // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
-    let named: [(&str, Handle); 139] = [
+    let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
+    let named: [(&str, Handle); 140] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1553,7 +1560,8 @@ fn main() -> i64 {
         // Looking at memory and processes; with WRITE, setting the clock.
         ("system", system_look),
         // And reading memory itself (DEBUG): hibernation (K245).
-        ("system.debug", system),
+        ("system.debug", system_debug),
+        ("system.power", system),
         ("files.in", files_in),
         ("files.out", files_out),
         ("files.look.in", files_look_in),

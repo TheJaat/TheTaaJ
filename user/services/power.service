@@ -6,7 +6,10 @@ grant power.info.rx receive
 stop never
 # The system handle (thermal-1): passive cooling holds the CPU at the
 # saver profile through ENERGY_INFO; battery-1 tells it the power source.
-grant system none
+# init's "system.power", with the POWER right (idle-states-1, K157): the
+# idle states from the firmware's _CST handed to the kernel. Only this
+# service gets it.
+grant system.power power
 # What closing the lid does (lid-setting-1): settingsd's power.lid, read
 # at the start and watched. Only read: changing it is the user's, with
 # `setting set power.lid ACTION`. The names channel comes last, so the

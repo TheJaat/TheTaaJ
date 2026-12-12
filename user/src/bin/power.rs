@@ -1148,12 +1148,28 @@ fn on_press(action: acpi_lid::Action, firmware: Option<&mut Firmware>, woke_at: 
 
 /// Each processor's `_CST`, said: its states, or why they could not be
 /// read; and how many processors had none (QEMU's have none).
-fn say_cstates(f: &mut Firmware) {
+///
+/// Then (K157, idle-states-1) the kernel is handed them: one table for
+/// every CPU, from the first processor's `_CST` - only if every
+/// processor with one has the same (per-CPU tables are a later step).
+/// What the kernel may not do (a port read) is left out here and said;
+/// what this CPU cannot do the kernel refuses, and its log says why.
+fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
     let mut without = 0;
+    let mut tables: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
     for path in &cpus {
         match acpi_cstate::read(&mut f.aml, path, &mut f.machine) {
-            Some(Ok(states)) if !states.is_empty() => println!("[power] C-states of {path}: {}", acpi_cstate::describe(&states)),
+            Some(Ok(states)) if !states.is_empty() => {
+                println!("[power] C-states of {path}: {}", acpi_cstate::describe(&states));
+                let (table, dropped) = acpi_cstate::kernel_table(&states);
+                if tables.is_empty() {
+                    for why in dropped {
+                        println!("[power] C-states: left out - {why}");
+                    }
+                }
+                tables.push(table);
+            }
             Some(Ok(_)) => println!("[power] C-states of {path}: _CST has none"),
             Some(Err(why)) => println!("[power] C-states of {path}: _CST could not be read ({why})"),
             None => without += 1,
@@ -1161,6 +1177,17 @@ fn say_cstates(f: &mut Firmware) {
     }
     if without > 0 {
         println!("[power] C-states: {without} of {} processors have no _CST", cpus.len());
+    }
+    let Some(first) = tables.first() else { return };
+    if tables.iter().any(|t| t != first) {
+        println!("[power] C-states: the processors' _CST differ - none handed to the kernel (one table per CPU is a later step)");
+        return;
+    }
+    let Some(system) = system else { return };
+    match taaj::idle_states(system, first) {
+        Ok(n) => println!("[power] C-states: the kernel took {n} states for every CPU"),
+        Err(taaj::Error::AccessDenied) => println!("[power] C-states: not handed over - power's system handle has no POWER right (power.service's grant)"),
+        Err(error) => println!("[power] C-states: the kernel refused them ({error:?})"),
     }
 }
 
@@ -1240,7 +1267,7 @@ fn main() -> i64 {
     // The processors' idle states (cst-1, K157's first step): read and
     // said. Using them is the kernel's idle loop's - the next step.
     if let Some(f) = firmware.as_mut() {
-        say_cstates(f);
+        say_cstates(f, system);
     }
     // What the lid and the button do (lid-setting-1, power-setting-2):
     // `power.lid` and `power.button` in settingsd, read now and watched -

@@ -101,6 +101,15 @@ fn every_ping_and_priority_is_known() {
 }
 
 #[test]
+fn the_power_right_is_a_word() {
+    // idle-states-1 (K157): power.service's grant of "system.power".
+    let read = service("power", "grant system.power power\ngrant system debug power\n").unwrap();
+    assert_eq!(read.grants[0], Grant { handle: "system.power", rights: POWER, only: None });
+    assert_eq!(read.grants[1].rights, DEBUG | POWER);
+    assert_eq!(fails("grant system powr").what, "no such right");
+}
+
+#[test]
 fn what_is_wrong_is_said_with_its_line() {
     for (text, line, what) in [
         ("grant a send\nfrobnicate", 2, "not a line a service file has"),
