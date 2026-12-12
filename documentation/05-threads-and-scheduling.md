@@ -2043,13 +2043,23 @@ The policy's half is in `kernel/kernel64/src/sched.rs` (`Scheduler::offline`, `b
 
 The mechanism's half is `threads::cpu_offline` and `cpu_online`. They call the policy, wait for the CPU to idle, and call the architecture: on AArch64, `gic::cpu_leaving` and `gic::cpu_back` move the CPU's interrupts to the boot CPU and back (K79, Track C). An offline CPU sits in its idle loop with its ticks stopped. It is not yet powered off.
 
+### Switched off, and on again (sched-25)
+
+On AArch64 an offline CPU is then switched off by the firmware: PSCI's `CPU_OFF`. Only the CPU itself can ask that, so `cpu_offline` asks it to, and the CPU does it at its next look in the idle loop (`power_off_here`):
+
+1. It checks that it runs only its idle thread.
+2. It masks its interrupts, and switches off its timer and its side of the GIC.
+3. It marks itself `Off` (`kernel64::hotplug`). From then on, nobody waits for an answer from it: the PC's TLB shootdowns use `to_ask`, which leaves such CPUs out.
+4. It calls `CPU_OFF`. If the firmware refuses, everything is put back, the refusal is logged, and the CPU idles offline as before.
+
+Bringing it back (`cpu_online`) asks `CPU_ON` again, with the same stack and number. The CPU then runs the whole start of a CPU again: vectors, the GIC's part for it, its timer and its software interrupts. Then it is its idle thread again, from the top of its stack. `ON_PENDING` and `ALREADY_ON` (its `CPU_OFF` not yet finished) are waited out; `AFFINITY_INFO` says when a CPU is really off.
+
 ### Trade-offs and what's left
 
 - Nothing but the boot self-test takes a CPU offline yet. There is no call for programs.
-- An offline PC CPU still takes the interrupts routed to it, and hands any thread they make ready to an online CPU.
-- Powering the CPU off (PSCI `CPU_OFF`) is not done.
+- An offline PC CPU is not switched off. It still takes the interrupts routed to it, and hands any thread they make ready to an online CPU.
 
-The journal is `docs/journal/NNN-sched-24.md`.
+The journals are `docs/journal/NNN-sched-24.md` and `NNN-sched-25.md`.
 
 ## Summary
 
