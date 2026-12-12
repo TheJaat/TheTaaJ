@@ -5,6 +5,7 @@ pub mod bluetooth;
 pub mod chooser;
 pub mod display;
 pub mod files;
+pub mod imaged;
 pub mod init;
 pub mod init_power;
 pub mod init_services;
