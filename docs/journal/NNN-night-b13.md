@@ -66,3 +66,7 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
   - `thermal64-test` under KVM and TCG; `hibernate64-test` (`--keyring`); `usb64-test`;
   - `fs-suspend64-test`, `suspend64-test`, `smallfiles64-test`, `scrub64-test` (step 10's wait);
   - the RISC-V and LoongArch boots (bug 3).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b12`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict.

@@ -74,3 +74,7 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
 - **Host tests:** `protocols` 41, `taajfs` 289 (one warning in a test from TheJat-WSL's branches: an unneeded `mut`), `fileserver` 145, `fat` 44, `ext4` 8, `ntfs` 7, `tfstool-rs` 12.
 - **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`; `tools/ready-check.py --full` under the test lock.
 - **The night's boot tests** (order.md): their journals' (exFAT, ext4, NTFS, long names, small files, watch sweep, write-whole, cp-big); `boot64-test`, `aarch64-test`, `mnt64-test`, `longnames64-test`; `kernel64-test` (the host tests).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b4`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict; no test of this batch writes a disk size in.

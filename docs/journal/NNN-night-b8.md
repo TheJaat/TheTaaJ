@@ -104,3 +104,7 @@ The lines, in order: `terminal-shell.md`'s 1 to 7, then 9 to 12. Line 8, `j57-6`
   - `chooser64-test` (step 6: `edit` with no FILE), `languages64-test`;
   - `pipe64-test` (`background`), `mnt64-test` and `aarch64-mnt-test` (the wildcards, and our `df`);
   - `boot64-test` (`EXPECT_JOBS`, `EXPECT_C`'s four lines), `aarch64-test`.
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b7`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict; this batch's test disks are BOOT_TEST_DISK_BLOCKS, which main keeps.

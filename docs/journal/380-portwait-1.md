@@ -1,6 +1,6 @@
 # A wait whose deadline is gone answers at once (portwait-1)
 
-*Journal entry #NNN · portwait-1, written on TheJat-WSL, 2026-12-10. A finding of smallfiles-2 (J115), in the `ipc` lane; stacked on ipc-fast-1.*
+*Journal entry #380 · portwait-1, written on TheJat-WSL, 2026-12-10. A finding of smallfiles-2 (J115), in the `ipc` lane; stacked on ipc-fast-1.*
 
 ## Why
 
