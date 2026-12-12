@@ -1709,6 +1709,8 @@ fn main() -> i64 {
     let Ok((audit_in, audit_out)) = keeper.pair("audit.in") else { return 2 };
     let Ok((audit_look_in, audit_look_out)) = keeper.pair("audit.look.in") else { return 2 };
     let Ok((swap_in, swap_out)) = keeper.pair("swap.in") else { return 2 };
+    // Prepared images (K216): imaged's requests, from libc's posix_spawn.
+    let Ok((imaged_in, imaged_out)) = keeper.pair("imaged.in") else { return 2 };
     // The keyring's two (K182): keys made and used, and the ring
     // unlocked, locked and its kept keys listed and forgotten too.
     let Ok((keyring_in, keyring_out)) = keeper.pair("keyring.in") else { return 2 };
@@ -1853,7 +1855,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 146] = [
+    let named: [(&str, Handle); 148] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1880,6 +1882,9 @@ fn main() -> i64 {
         // Swap memory, asked of swapd (E5).
         ("swap.in", swap_in),
         ("swap.out", swap_out),
+        // Prepared images, asked of imaged (K216).
+        ("imaged.in", imaged_in),
+        ("imaged.out", imaged_out),
         // The keyring (K182).
         ("keyring.in", keyring_in),
         ("keyring.out", keyring_out),

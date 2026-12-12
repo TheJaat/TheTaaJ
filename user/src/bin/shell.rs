@@ -2548,10 +2548,19 @@ impl Shell {
             // which are the same for both - writing to /dev/null changes
             // nothing, and nothing in /proc can be written.
             Grant::Files => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
-            Grant::Programs => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("init", "init")],
+            Grant::Programs => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("init", "init"), ("imaged", "imaged")],
             Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
             // A program run by name, from the disk: what its manifest says.
             Grant::Usual => &from_manifest,
+        };
+        // Who may start programs (has "init") may ask for their images
+        // too (K216): libc's posix_spawn asks imaged for a dynamic one.
+        let with_imaged: Vec<(&str, &str)>;
+        let names = if names.contains(&("init", "init")) && !names.iter().any(|&(given, _)| given == "imaged") {
+            with_imaged = names.iter().copied().chain([("imaged", "imaged")]).collect();
+            &with_imaged[..]
+        } else {
+            names
         };
         // The registry makes a channel on which only those names exist,
         // and the program gets it. With no names there is nothing to

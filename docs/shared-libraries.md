@@ -147,6 +147,14 @@ The target is K212's: a start faster than Linux's 0.36-0.49 ms on the same PC.
 | Reliable | Fallback to today's path; the image cache can be dropped and rebuilt |
 | Microkernel | No files, paths, symbols or ELF linking in the kernel; init still decides every start; ASLR per start, per object |
 
+### 3b. The first imaged (imaged-1, 2026-12-10)
+
+- `user/src/bin/imaged.rs` (and `imaged/plan.rs`): started by init, serving "imaged"; it holds nothing else. What it does is `plan.rs`'s, tested on the host, reading the header with libc's own `imaged.rs`.
+- **A static program: NOT_DYNAMIC.** libc does not ask for one; imaged reads the file rather than trust the asker.
+- **A program that names an interpreter and needs nothing of it** (ET_EXEC, PT_INTERP, PT_DYNAMIC empty or absent): the **trivial image**. It is a sealed copy with the PT_INTERP header made PT_NULL, which init starts as any file. The kernel still refuses PT_INTERP: it sees only images.
+- **The rest: REFUSED**, and why (libraries or relocations; position-independent). That stays until shlib-2.
+- `imaged64-test` and `aarch64-imaged-test` show the path end to end, through posix_spawn. Journal NNN-imaged-1.
+
 ## Order of work
 
 1. **`spawn-2` (K212 step 2):** timing inside `spawn.rs` and init, to split the 0.9-2.2 ms. This needs TheJat-WSL's yes.

@@ -1,0 +1,7 @@
+# Prepared images (K216, docs/shared-libraries.md): a program that names
+# an interpreter or shared libraries is prepared here, ahead of time,
+# into a sealed image init starts as any file. Asked on "imaged" by
+# libc's posix_spawn, for such programs only. It holds nothing else: no
+# files, no other service - it reads only the programs it is handed.
+grant imaged.in receive
+serves imaged imaged.out send
