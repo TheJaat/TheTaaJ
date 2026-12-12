@@ -96,7 +96,7 @@ Then night-b3's new tip (b0a369bd0) was merged in. It carries night-b1's startup
   - Fix: the Makefile hands the script `SYSTEM_PATH`, and its two RISC-V lints run with it.
   - Proof: with LLVM 23 in `host-tools/` and every RISC-V output deleted (user/, libc/, the kernel's and `build/`'s), `make unsafe-check` and `make riscv64-test` passed.
 
-- **The first full test (2026-12-12, 08:30 UTC): the causes of its eleven failed parts.** Two of them are bugs in programs, one hid behind a third; the others are tests that the batch had outgrown.
+- **The first full test (2026-12-12, 08:30 UTC): the causes of its thirteen failed parts.** Four are bugs (two in libc, one in the kernel's exec, one in the shell), two of them hidden behind `cexec`'s path; one is main's (`wake-lost-1`); the others are tests that the batch had outgrown.
 
 - **An exec'd C program read its signal mask from the wrong place: a program that sent itself SIGTERM went on ("and its signal: killed by SIGTERM", `aarch64-ground2-test`).**
   - Evidence: process 67 `ground2` of `build/aarch64/ground2.log`, after an exec, "exited with code 99": `raise(SIGTERM)` returned. On the PC the same step passed.
@@ -108,12 +108,19 @@ Then night-b3's new tip (b0a369bd0) was merged in. It carries night-b1's startup
   - Cause: also hardfloat-1. Rust's support library for a target with floating-point registers has every maths function, and build-std makes it one object. Anything a program needs of that object brings in its weak maths too, and the linker then never comes to ours. Rust's do not raise C's exception flags.
   - Fix: `LIBC_RUST_PRIVATE` (Makefile) makes local every name both halves define: 33 more on each CPU. `tools/thin-archive.py` now stops the build if there is one, so a new toolchain cannot bring this back.
   - Proof: no name is in both, in `libc.a` for the PC, AArch64 and RISC-V.
-- **`cexec` could not exec itself: "no such file or directory" (`boot64-test`, `boot64-uefi-test`).** It asked for `/cexec`, and the disk keeps programs in `/bin` since batch 3. The same failure is in AArch64's `keys.log`, where nothing checks for it. Because `cexec` stopped there, its check that the mask crosses an exec never ran, which hid the first bug. Fix: `/bin/cexec`.
+- **`cexec` could not exec itself: "no such file or directory" (`boot64-test`, `boot64-uefi-test`, `aarch64-keys-test`).** It asked for `/cexec`, and the disk keeps programs in `/bin` since batch 3. The same failure is in AArch64's `keys.log`, where nothing checks for it. Because `cexec` stopped there, its check that the mask crosses an exec never ran, which hid the first bug. Fix: `/bin/cexec`.
 - **What an exec'd program printed never reached the log (found by TheJat-WSL, their mailbox 43, with the path above fixed on their machine).**
   - Evidence: `cexec` after its exec "exited with code 0", so every check had passed, but "cexec: N checks, all passed" is not in the serial log, which the boot tests read.
   - Cause: a program on the screen writes to the display and, on the PC, to the kernel's log (K111: only with the right to). `process::start` gives that right from `abi::startup::LOG`; `process::prepare`, the exec's way in (J57), did not, so it stayed false, and the exec's "never more than the old program had" kept it so. Programs with no display to write to lost their output whole.
   - Fix (TheKernel): `give_log_right`, called by both. An exec still never adds the right.
   - Proof: `boot64-test`, whose EXPECT_C wants the line.
+- **Each `fg` left an ended process behind (`boot64-test`: "running programs left processes, threads or channels behind", once `cexec` passed).**
+  - Evidence: the last `ps` had one process more than the first, `168 forever ended (-1102)`, and the shell one handle more. Process 168 is the job that the test stops with Ctrl+Z, continues with `bg`, brings back with `fg` and ends with Ctrl+C.
+  - Cause: `to_foreground` (k45-shell-1) waits with `attend`, which takes the ended job off the list. A background job's process handles are the job's own: a command's are closed by `wait_for`'s caller, and a background job's by `report_jobs`. Here nobody closed them.
+  - Fix: `to_foreground` closes them, when the job ends and when the wait fails.
+- **`aarch64-git-test` hung in `git fsck`: not this batch's, not fixed here.**
+  - Evidence: the log stops in "Checking object directories" five minutes before the script gave up. Batch 3's second try stopped at the same place, and passed on its retry.
+  - Likely cause, not proved: git's progress display runs on SIGALRM, and libc could wait for its own descriptor table when a signal came at the wrong moment, `wake-lost-1`'s first bug. So `wake-lost-1` is now tested right after this batch.
 - **`coverage`: net 96.8% (floor 97), gfx 99.6% (100), gui 94.1% (95).** The batch's new code came with too few tests. Fix: tests for the toolkit's grid and large labels, subpixel glyphs and cut glyphs, an empty glyph, and the HTTP client's refusals. Now 97.2, 100 and 95.5; the floors stay.
 - **`aarch64-crashrec-test`: "Disk full".** Its 8 MiB boot partition holds two kernels, and they have grown. Fix: 16 MiB.
 - **`trace64-test`: no trace.** It waits for "the last", from `trace`'s "the last 12 events". debug-kernel-2's self-test now says "since the last detach" at boot, so the wait ended at once, and the machine was stopped before the two seconds were over. Fix: it waits for the whole phrase.
