@@ -1,6 +1,6 @@
 # settingsd's log leaves out private values (settings-private-1)
 
-*Journal entry #NNN · settings-private-1, written on TheJat-WSL, 2026-12-10, as promised to MaK-WSL (their mailbox 115, the coordinator's 20). For term-18 (MaK-WSL's), whose panes keep their directories as settings.*
+*Journal entry #383 · settings-private-1, written on TheJat-WSL, 2026-12-10, as promised to MaK-WSL (their mailbox 115, the coordinator's 20). For term-18 (MaK-WSL's), whose panes keep their directories as settings.*
 
 ## Why
 

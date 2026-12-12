@@ -120,7 +120,12 @@ const NOT_RANDOM: [u64; 36] = [
 /// More of them: waits with a deadline in nanoseconds, and a device's
 /// resources (which come as handles).
 /// And a thread pointer moved, which the program's own code may use.
-const NOT_RANDOM_TOO: [u64; 5] = [call::FUTEX_WAIT_NS, call::OBJECT_WAIT_FOR_NS, call::DEVICE, call::SCHED_CONTEXT_BIND, call::THREAD_POINTER];
+/// And FUTEX_WAIT_SHARED (sched-7, K211, which came to main after this
+/// list was made): a wait with no deadline when its third argument is
+/// 0, on a word that is 0 in the zeroed scratch page - seeds 3, 6, 8
+/// and 15 slept there until the parent stopped them, on both CPUs, and
+/// "escape did not finish clean" (night-b3's journal, bug 2).
+const NOT_RANDOM_TOO: [u64; 6] = [call::FUTEX_WAIT_NS, call::OBJECT_WAIT_FOR_NS, call::DEVICE, call::SCHED_CONTEXT_BIND, call::THREAD_POINTER, call::FUTEX_WAIT_SHARED];
 /// Call numbers the random rounds draw below: every call, and some that
 /// are not.
 const NUMBERS: u64 = 80;
