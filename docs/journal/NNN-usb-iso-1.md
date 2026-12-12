@@ -55,10 +55,6 @@ K240, "more devices": until now the only sound card TheTaaJ drove was Intel HD A
 3. **init's table of names was one size too small** after the five new channel names (`named` is a fixed array): a compile error, fixed (109 to 114).
 4. **The first boot failed its tone check, with every byte played** (`FAIL: the recording does not have the three tones`; the tone tool found one 1049 ms tone at 671 Hz). *Evidence:* the WAV file had 46260 frames - 1.05 s, the three sounds' length together - and no silence in it. *Cause:* QEMU's `usb-audio` hands its audio backend only what the packets carry: between two sounds no packets come, and the WAV writer writes nothing, so the three sounds are back to back; `wav-tones.py` (audio64-test's) separates tones by the silence between them, as the HD Audio card's recording has. *Fix:* `usbaudio-test.sh` finds the tones by their frequency, in 10 ms windows (zero crossings), a new tone where the frequency changes. Not a fault of the driver. *Proof:* the same recording gives 440 Hz 500 ms, 1000 Hz 300 ms, 731 Hz 240 ms, and the second boot passed.
 
-## Testing note
-
-`usbaudio64-test` (new, in test64 after audio64-test): one machine, about a minute. It needs QEMU's `usb-audio` device and its `wav` audiodev (both in Ubuntu's `qemu-system-x86`). A failure names what was missing; the recording is `build/usbaudio64.log.wav` and its tones `build/usbaudio64.log.tones`. Under TCG a loaded host may show underruns (the lead then grows, as on the HD Audio card); the test fails only past 100 ms ahead on average, a refused batch, or a tone missing.
-
 ## Written up, not built (K240's other devices)
 
 **HDMI and DisplayPort audio.** On a PC these are HD Audio codecs of their own on the same controller - Intel's display codec (vendor 0x8086, "Intel Kabylake HDMI" and the like) or the graphics card's (AMD 0x1002, NVIDIA 0x10DE), found at codec addresses 2 and up. What they need beyond the analogue codec `hda` drives:
@@ -86,3 +82,7 @@ K240, "more devices": until now the only sound card TheTaaJ drove was Intel HD A
 - **One speaker at a time**; a second is named and not used.
 - **An HD Audio card and a speaker both**: the card is the mixer's, the speaker is not used (see "Choosing the device", above).
 - `usb` stays at its interactive priority (-5): a batch's answer waits behind nothing heavier than the display. If underruns show on a loaded machine, `usb` at the audio priority is the next thing to try.
+
+## Testing note
+
+`usbaudio64-test` (new, in test64 after audio64-test): one machine, about a minute. It needs QEMU's `usb-audio` device and its `wav` audiodev (both in Ubuntu's `qemu-system-x86`). A failure names what was missing; the recording is `build/usbaudio64.log.wav` and its tones `build/usbaudio64.log.tones`. Under TCG a loaded host may show underruns (the lead then grows, as on the HD Audio card); the test fails only past 100 ms ahead on average, a refused batch, or a tone missing.
