@@ -7842,3 +7842,407 @@ No code changed: comments in three source files and one header, the rest is Mark
 - `make attrs64-test`: "attrs64-test passed". Its logs are `build/attrs64.log.x86_64` and `.aarch64`, with the disks' `fsck`, `attrs` and `ls` beside them.
 - On TheTaaJ: `attr set -t int32 FILE rating 5`, `attr FILE`, `attr get FILE rating`, `attr rm FILE rating`. In C: `#include <sys/xattr.h>`.
 - On the host: `tfstool attrs IMAGE PATH`, `tfstool setattr IMAGE PATH NAME TEXT`.
+
+---
+
+## 359 · No conflict markers left by a merge (merge-marker-check)
+
+[The entry](journal/359-merge-marker-check.md)
+
+- **Host:**
+  - `sh tools/marker-check-test.sh ~/scratch-taaj/marker-check`: 13 cases, all ok. It makes its own scratch repositories, with a submodule. The cases:
+    - a clean tree, with near-markers that are not markers;
+    - a merge in conflict, in git's form and in diff3's;
+    - the rows driver's conflict, kept both as `boot-arch-join` did (bug 1), and the same file resolved properly;
+    - a marker not staged, and one staged;
+    - a marker in a submodule;
+    - an allow-list by path and by glob;
+    - untracked and binary files, which are not read;
+    - not a repository (status 2).
+  - `markers_left()` of `night-test.py`, loaded with `TREE` set to the scratch repository: `''` when clean, the line and its count with a stray `=======`.
+  - `python3 tools/marker-check.py` on this branch (TheTaaJ, TheKernel, TheBootloader): status 0, 0.8 s.
+  - `python3 tools/ready-check.py`: ready.
+- **No boot:** tooling only. Its first real run is the night runner's next merge step.
+
+---
+
+## 360 · Night batches: merge-item.py --batch, journal-check, the runner (night-batch-tools)
+
+[The entry](journal/360-night-batch-tools.md)
+
+- **Host only.** `sh tools/merge-item-test.sh SCRATCH` (scratch repositories under `~/scratch-taaj`):
+  - A to D, one entry: clean, TheKernel refused, TheTaaJ refused, run again;
+  - E to G, a batch: three stacked entries with TheKernel and TheTaaJ lines; TheTaaJ refused then run again; an entry named as a numbered one refused.
+
+  Every check yes; about a minute.
+- `python3 tools/journal-check.py`, `python3 tools/ready-check.py` (this branch: a batch of 2), and `python3 tools/lanes-check.py` pass.
+- `tools/queue-check.sh` under the test64 lock, as the coordinator asked.
+- Boot tests for the night: none of their own (tools only). Tonight's first batch exercises `night-test.py`'s batch path and `merge-item.py --batch`. This branch itself is merged with `merge-item.py --batch`: two entries, `merge-marker-check` and this one.
+
+---
+
+## 361 · The night runner survives GitHub dropping it; queue-check runs the tests that type a changed program (night-checks-2)
+
+[The entry](journal/361-night-checks-2.md)
+
+How each fix was checked (the Bugs section above has the evidence):
+- `NETWORK_FAILED` (`tools/night-test.py`): checked in Python against the compiled pattern. It matches the night's exact message, "Connection to github.com closed by remote host.", and does not match "Permission denied (publickey)", where the runner must stop at once.
+- `tools/touched-parts.py`'s fourth reason: run on shell-4b's original change (only `libc/src/sh.rs` and `sh_system.rs`), it chooses pipe64-test and aarch64-pipe-test, whose `pipe-test.sh` types `sh`. On a change to `httpd` it chooses kill64-test, lossy64-test, aarch64-lossy-test, http64-test and aarch64-http-test.
+- The night runner: the next night run uses this copy (`~/.cache/taaj-night/night-test.py`). A dropped ssh connection should give "the network failed ... again in 60 s" and a retry, not a traceback.
+
+---
+
+## 362 · The night's master order (night-order)
+
+[The entry](journal/362-night-order.md)
+
+- **The trial:**
+  - batch 1 merged: kernel checks for x86-64 and AArch64, 354 kernel host tests, 64 `abi` tests, `user`, `libc`, `lanes-check.py`, `marker-check.py`;
+  - batch 2 merged (plus `cat-stall-3`, `shell-glob-1`, `shell-4b`): kernel checks for four CPUs, 489 kernel host tests, 73 `abi` tests, `user` (only `play.rs`'s known warning), `libc`, `lanes-check.py`.
+- **No boot:** each batch's boot tests are listed in `order.md`.
+
+---
+
+## 363 · A cheaper save of the vector registers at a switch: xsavec64 (sched-15, K254's next step)
+
+[The entry](journal/363-sched-15.md)
+
+Host tests in the day (boot tests run at night):
+- `cargo test --lib` (kernel64, the host's triple): 336 passed, 3 of them new, and 1 ignored (the timing):
+  - `the_cpu_decides_the_instruction_and_the_parts`: no XSAVE, XSAVEC, XSAVEOPT alone (not used), AVX-512 all or none, no AVX.
+  - `block_sizes_and_new_threads_headers`.
+  - `xsavec_round_trip_on_the_host`: ymm1 = 1, 2, 3, 4 saved, cleared and restored whole. XCOMP_BV names the compacted form. After `vzeroupper` the AVX part is marked initial and not one of its 256 bytes is written. Here the host's compacted size was 848 bytes for XCR0 0x7.
+  - `xsave_against_xsavec_on_the_host` (`--ignored --nocapture`): the timing above.
+- `cargo check --release`, x86_64 and AArch64: clean. The kernel was built once (in a sweep slot), and `llvm-objdump` shows `xsavec64` in `switch_context`.
+
+**Boot tests for the night:**
+- `vector64-test`, both boots: `by FXSAVE` on QEMU's usual CPU, and `by XSAVEC` on `-cpu max` under KVM (the host has XSAVEC). Under TCG it is `by XSAVE` or `by XSAVEC`, depending on QEMU's model. The YMM checks must pass.
+- `smp64-test` and `schedbench64-test`: compare the switch line with main's.
+
+---
+
+## 364 · A kernel thread's vector registers neither saved nor loaded at a switch (sched-16, K254)
+
+[The entry](journal/364-sched-16.md)
+
+Host, in the day:
+- `cargo check --release` of kernel64, x86_64 and AArch64: clean.
+- `cargo test --lib` (kernel64, the host): 336 passed, 1 ignored (the switch itself is in the kernel binary, not the library: its checks are the boot tests below).
+
+**Boot tests for the night:**
+- `boot64-test` and `aarch64-boot-test`: `cfloat`'s four copies, 30,000,000 rounds each with "0 wrong", preempted onto CPUs that idle between them. This is the check that a program's registers survive switches through kernel threads;
+- `vector64-test` (sched-15's: AVX values kept across switches, under KVM's `-cpu host`), `thread64-test`, `smp64-test` and `aarch64-smp-test` (AArch64's `switch_round_trip` among the self-tests);
+- `schedbench64-test`: the switch and wake times, before (`sched-15`) and after, for this journal.
+
+---
+
+## 365 · Groups of processes sharing one share (sched-17, K100)
+
+[The entry](journal/365-sched-17.md)
+
+Host, in the day:
+- `cargo test --lib` (kernel64, the host): three new tests.
+  - `a_group_of_processes_gets_what_one_thread_gets`: 3 processes × 2 busy threads in one group, against 1 thread, on one CPU for 12000 ticks. The ratio must be within 0.8-1.25, and each process 25-42 % of the group's time.
+  - `a_process_counts_in_its_group_while_one_of_its_threads_runs`: the counts and the product, three levels deep, capped.
+  - `a_groups_count_is_exact_after_racing_changes`: 8 host threads, 20000 up/downs each on 4 processes of one group; afterwards the group counts exactly the 2 processes left runnable.
+- Results: 336 passed, 0 failed (the 65 `sched::` tests included, the three new ones among them); `cargo check --release` of kernel64 for x86_64 and AArch64: clean.
+
+**Boot tests for the night:**
+- `thread64-test` (its `share (K100)` line: processes are still in no group of processes, so nothing may change);
+- `smp64-test`, `aarch64-smp-test` and `schedbench64-test`: the scheduler's paths, with one more load per tick.
+
+---
+
+## 366 · Groups of processes made and handed over: SCHED_GROUP_CREATE and startup's GROUP (sched-18, K100)
+
+[The entry](journal/366-sched-18.md)
+
+Host, in the day:
+- `cargo test --lib` (kernel64, the host): 337 passed, including `a_child_handed_no_group_goes_beside_its_starter`. `cd kernel/abi && cargo test`: 63 passed (with `a_run_with_a_group_is_still_a_program`); `protocols`: 41 passed.
+- `cargo check --release` of kernel64 for x86_64 and AArch64: clean. `user`: `cargo check` clean.
+
+**Boot tests for the night:**
+- `thread64-test`: its `share (K100)` line. Processes started by the shell now go beside it, in no group (it is at the top), so the 3-threads-to-1 result must not change.
+- `boot64-test` and `aarch64-boot-test`: every program started at boot passes through the new group check.
+- A group test, with init's step: a job of 3 busy processes in one group against 1 busy process, about 1 : 1.
+
+---
+
+## 367 · init's services and sessions groups, the shell's job groups (sched-20, K100)
+
+[The entry](journal/367-sched-20.md)
+
+Host, in the day:
+- `cargo check --release` of `user` (`init`, `shell`, every program) for x86_64, and of `init` and `shell` for AArch64: clean.
+- `protocols` (`cargo test`, which decodes init's requests): 41 passed. `kernel/abi`: 63 passed.
+- The group moved to `flags` (2026-12-11): `kernel/abi` 64 passed (the new combination test among them); `protocols` 41 passed (the GROUP case among them); `make idl-check` passed; `cargo check --release` of `user` (x86_64 and AArch64) and of `libc`: clean.
+
+**Boot tests for the night:**
+- `boot64-test`, `boot64-uefi-test`, `aarch64-boot-test`: every service and the shell now start with a group handle as their last. Any service that counts its startup handles would show here.
+- `thread64-test`: its `share (K100)` line. `threadcheck share 3 &` and `threadcheck share 1` are now two jobs, each in a group of its own, so it must still come out 1 : 1.
+- `kill64-test` (services stopped and started again: each new start makes a new group, and the old one goes with its process), `screen64-test` and `gui64-test` (terminals as sessions), `pipe64-test` and `make64-test` (a pipeline's programs in one job group; make's compilers through libc, in groups under "sessions" until mailbox 159 is done).
+- The whole `make test64`, as for any change to init. Since the group moved to `flags`, every program started through init uses the three-byte header: `boot64-test` and `pipe64-test` fail at once if any writer was missed. `thread64-test`'s `share (K100)` line shows that a job's group still arrives.
+
+---
+
+## 368 · Overflow checks in the kernel's release build (sched-19, K277)
+
+[The entry](journal/368-sched-19.md)
+
+Host, in the day:
+- `cargo build --release` for x86_64 and AArch64: clean (the sizes above).
+- `cargo test --lib` (kernel64): unchanged, since it always had the checks (the debug profile).
+
+**Boot tests for the night:**
+- **The whole `make test64`.** This change touches every arithmetic operation in the release kernel, so every boot is its test; any `panicked at ... attempt to ... with overflow` is this item's finding.
+- `schedbench64-test`, against main's numbers, for the cost.
+
+---
+
+## 369 · Spectre v1 gadgets in the system-call paths: surveyed, masked, and checked for (sched-21, K278)
+
+[The entry](journal/369-sched-21.md)
+
+Host, in the day:
+- `cargo test --lib` (kernel64): 336 passed, including the new `nospec::tests` (2) and `cap::tests::a_handle_past_the_table_is_no_handle_even_masked`.
+- `cargo check --release` of kernel64 for x86_64 and AArch64: clean. The two dispatchers were disassembled as above.
+- `python3 tools/nospec-check.py`: every call below CALLS_LIMIT; 10 reviewed sites, no new one.
+
+**Boot tests for the night:**
+- `ipcbench64-test`: the round trip before (main) and after, for this journal. Every handle lookup now has the mask.
+- `basics64-test`, `handles64-test` and `boot64-test`: every call goes through the masked dispatcher.
+- `aarch64-test`: the AArch64 dispatcher and its CSDB.
+
+---
+
+## 370 · CPUs past 64 named by programs: SCHED_AFFINITY with a buffer (sched-22, K258)
+
+[The entry](journal/370-sched-22.md)
+
+Host, in the day:
+- `cargo test --lib` (kernel64), the new tests:
+  - `smp::tests::a_cpu_set_goes_to_bytes_and_back`: the byte order; a long buffer's bits past 256 ignored; a short one; zeros past the set on get;
+  - `smp::tests::a_get_that_cannot_hold_every_cpu_is_refused`: 8 bytes for CPUs 1 and 70 refused, nothing written; 9 enough; on 64 CPUs, CPU 70 is not there and 8 are enough; "every CPU" on 96 needs 12; an empty buffer refused;
+  - `smp::tests::a_programs_affinity_names_a_cpu_there_or_is_refused`: CPUs not there ignored; none there refused; an empty buffer refused; the old mask's CPUs 0-63 the same set;
+  - `sched::tests::a_thread_kept_to_a_cpu_past_64_runs_only_there`: 70 CPUs, a thread kept to CPU 65 runs only there, the old mask reads 0, moved to CPUs 3 and 66 it leaves 65.
+- `make kernel64-test`: passed, 1572 tests (the kernel library 336, run again after the last edit); with the short-get fix the kernel library's 337.
+- `make libc64`, and `clib.c` and `schedbench.c` compiled with `-Wall -Wextra -Werror` for x86-64 and AArch64 against the new `sched.h`.
+- `cargo check --release` of kernel64 for x86-64 and AArch64; clippy: no new warning (41 before and after).
+- `python3 tools/lanes-check.py`: passes.
+
+**Boot tests for the night:**
+- `libc64-test` (`clib`): the new checks:
+  - CPU 100 alone gets EINVAL;
+  - CPUs 0, 100 and 1023 give CPU 0, read back;
+  - an 8-byte set means CPU 0;
+  - a get of 0 bytes gets EINVAL;
+  - kept to CPU 8 (on 9 CPUs or more), a 1-byte get gets EINVAL.
+- `aarch64-test` and `libc-aarch64-test`: the same on AArch64.
+- `schedbench64-test`: `pthread_setaffinity_np` with the wider `cpu_set_t`.
+- **A 96-CPU AArch64 boot** (QEMU `virt`, `-smp 96`, emulated): a thread kept to CPU 80 through `sched_setaffinity` runs there (its `sched_getcpu`), and reads back as CPU 80 alone. This needs a small test program, written with K258's measurements; listed here so that it is not forgotten.
+
+---
+
+## 371 · Futexes in shared memory (sched-7, K211)
+
+[The entry](journal/371-sched-7.md)
+
+- `make thread64-test` (and `aarch64-thread-test`):
+  - `threadcheck` maps one memory object twice. A thread sleeps on the first word through one mapping and is woken through the other by `futex_wake_shared`, while a private wake there finds nobody; then a shared wait's deadline. It prints `threadcheck: a futex word met through two mappings of one object, all passed (K211)`.
+  - `threads` checks the new attributes, and 4 threads on a process-shared mutex, condition and semaphore (8000 additions exact, a broadcast, a semaphore posted 4 times) in `threads: N checks, all passed`.
+
+---
+
+## 372 · Robust mutexes between programs: the kernel walks a dying thread's list (sched-23, K211)
+
+[The entry](journal/372-sched-23.md)
+
+Host, in the day:
+- `cargo test --lib` (kernel64), the seven `robust::tests`:
+  - `the_mutexes_a_dying_thread_owns_are_marked_and_a_waiter_woken`;
+  - `a_word_owned_by_someone_else_is_never_touched`: another's, another's waited on, an owner-died one, another's inconsistent; `owner_of`'s low bits; a free word is nobody's;
+  - `a_loop_in_the_list_ends_the_walk`: two entries pointing at each other, one at itself, two naming one word;
+  - `an_over_long_list_is_walked_to_the_limit_only`: 2058 entries, 2048 marked, the rest untouched, reads bounded; exactly 2048 is whole;
+  - `a_bad_pointer_stops_the_walk_after_what_came_before`: an entry not mapped, not aligned, a word not mapped or not aligned, the entry's second half, the head or its second half;
+  - `the_pending_slot_is_marked_if_owned_and_woken_if_let_go`: being taken, being let go, taken by another, pending and on the list, after a bad list, a pending word not mapped;
+  - `an_empty_list_changes_nothing`.
+- `make kernel64-test`: passed, 1576 tests (the kernel library 340).
+- `cargo build --release` of kernel64 (x86-64) and `cargo check` (AArch64); `make libc64` and `cprogs-aarch64` (its C library and C programs); `threadcheck` for both CPUs; clippy: nothing new in the files touched.
+
+**Boot tests for the night:**
+- `thread64-test` and `aarch64-thread-test`:
+  - `threadcheck: robust lists walked as their threads ended - owned words marked, a waiter woken, another's word kept, a loop and a bad pointer survived (K211)`, through two mappings of one object;
+  - the kernel's `robust list ended Loop (1 marked)` and `ended BadPointer (1 marked)`;
+  - `threads`' robust and process-shared checks, with the new owners and the pending slot.
+- `libc64-test` (`clib`), and every program with mutexes: a mutex's owner is now the kernel's thread number.
+- Once J57 is merged with this: a program holding a shared robust mutex that execs, and one killed holding one, each with a second program waiting that gets EOWNERDEAD. This needs a two-program test, written with the exec hook.
+
+---
+
+## 373 · The smp self-test says which CPU was missing, and whether it was stuck or late (smp-selftest)
+
+[The entry](journal/373-smp-selftest.md)
+
+- `smp64-test` and `aarch64-test` (smp4, smp8): the smp self-test's line must say `threads ran on all N CPUs at once`. A line `[selftest] smp: ... late, not stuck` before it means a CPU came after 2 s: look at the host's load at that time.
+
+---
+
+## 374 · A program's start taken apart, and big tools' load timed (spawn-1, K212 step 1, K265)
+
+[The entry](journal/374-spawn-1.md)
+
+- `make schedbench64-test` (1, 2 and 4 CPUs): `schedbench: spawn steps: find N us, read N us, call N us (init and kernel at least N us), call to waitpid N us; with a pipe: call N us, to the child's main N us, exit to waitpid N us (medians of 20; the file N KiB)`, and a table row "... find/read/init and kernel/to waitpid - piped: to main/exit to waitpid".
+- By hand, on TheTaaJ: `with programs schedbench load /clang --version` - the file's size, `read()` and mapped times, and how long the start and the run took.
+
+---
+
+## 375 · The user's items of 2026-12-09 in TheJat-WSL's lanes (lanes-1)
+
+[The entry](journal/375-lanes-1.md)
+
+- `python3 tools/lanes-check.py`: "every open item is in one lane", with 147 rows in 14 lanes. `tools/touched-parts.py` names only boot64-test and aarch64-test, which it names for every branch. They were not run: this branch changes no code, and the tree they would boot is spawn-1's.
+
+---
+
+## 376 · trap, alias, the rest of POSIX's builtins, local and pipefail (sh-1)
+
+[The entry](journal/376-sh-1.md)
+
+- `make libc-test`: "58 passed" for `sh.rs`.
+- `make pipe64-test` and `make aarch64-pipe-test`: "pipe64-test passed", "aarch64-pipe-test passed"; the `posix` part of the log has the lines above, and `"sh" exited with code 4`.
+
+---
+
+## 377 · printf's octal escapes as bytes, and rename's documentation as it is (sh-fixes-1)
+
+[The entry](journal/377-sh-fixes-1.md)
+
+- `rustc --edition 2021 --test libc/src/sh.rs -o sh-test && ./sh-test printf`: the tests pass.
+- On TheTaaJ, from `sh`: `printf '\303\251\n' | od -c` shows the two bytes of é.
+
+---
+
+## 378 · A command substitution keeps its bytes (sh-fixes-2)
+
+[The entry](journal/378-sh-fixes-2.md)
+
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`: pipe64-test passed, aarch64-pipe-test passed, boot64-test passed, aarch64-test "all passed".
+- `make libc-test` (or `rustc --edition 2021 --test libc/src/sh.rs -o libc/target/sh-test && libc/target/sh-test`).
+- On TheTaaJ: `x=$(printf '\377'); printf '%s' "$x" > f` writes a file of one byte, FF.
+
+---
+
+## 379 · A round trip taken apart, and a call's handle looked up once (ipc-fast-1)
+
+[The entry](journal/379-ipc-fast-1.md)
+
+- `cd kernel/abi && cargo test`: "63 passed". `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu`: "333 passed".
+- `make ipcparts64-test`: "ipcparts64-test passed", with the table in `build/ipcparts64.log.summary` and the line `ipcbench: a call and a send with a receive gave the same answers, 0 to 16 bytes, and the same refusals` on all four machines.
+- `make boot64-test aarch64-test` (from `tools/touched-parts.py origin/lanes-1`): "boot64-test passed", "aarch64-test: all passed".
+- `make ipcbench64-test`: "ipcbench64-test passed". `channel_call median 4982 ns` on the PC with 1 CPU.
+- `make thread64-test`: "threads on TheTaaJ (x86_64): 59 checks of pthreads on 4 CPUs passed"; "thread64-test passed".
+- `make pipe64-test aarch64-pipe-test`: "119 checks of pipes, file actions, system, sh, popen and the environment passed" on both.
+- `make kill64-test smp64-test trace64-test aarch64-trace-test`: each "... passed". The trace tests show the new kinds `ipc` and `return`, and the usage line has `[-c]`.
+- Each test was run alone under `flock /tmp/taaj-test64.lock`, after the fast path's commit.
+
+---
+
+## 380 · A wait whose deadline is gone answers at once (portwait-1)
+
+[The entry](journal/380-portwait-1.md)
+
+- `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu`: "337 passed", including the four `waits::tests`.
+- `make boot64-test aarch64-test` (from `tools/touched-parts.py origin/ipc-fast-1`): "boot64-test passed", "aarch64-test: all passed". At boot, `echoc` checks `port_wait` with the deadline now: "a port with nothing ready", "bound again, still ready, named again", "an empty channel named".
+- `make ipcparts64-test`: "ipcparts64-test passed", with `ipcbench: with its deadline gone, a ready port gave its key, an empty one and an empty channel timed out` on all four machines, traced and untraced.
+- `make thread64-test` (futex waits, with and without deadlines): "thread64-test passed".
+- `make pipe64-test aarch64-pipe-test kill64-test smp64-test fsbench64-test`: each "... passed".
+- Each test was run alone under `flock /tmp/taaj-test64.lock`, after the kernel's commit `114a631`.
+
+---
+
+## 381 · A sandbox-escape fuzzer, and Linux's bug kinds checked against TheTaaJ (escape-1)
+
+[The entry](journal/381-escape-1.md)
+
+From the root of TheTaaJ, put `escape` on the disk that `make run64` boots, then boot:
+
+```
+make run-disk
+tools/tfstool-rs/target/release/tfstool put build/taaj-disk.img escape user/target/x86_64-unknown-none/release/escape
+make run64
+```
+
+Then:
+
+| Type | You should see |
+|---|---|
+| `with programs escape 5 5` | `escape: 5 children, 5 rounds each, seeds 1 to 5`, then `escape: 10 touches of the kernel's memory, each a fault` and `escape: done - 5 sandboxed programs, ... probes, 0 escapes, 0 odd` |
+| `with programs escape 5 5 random` | Different seeds, and the same `done` line |
+| `escape` | `escape: it starts programs: run it as `with programs escape`` |
+| `echo still here` | `still here` |
+
+The kernel's log (the serial port) has no `ESCAPE` line.
+
+Automated: `make escape64-test`, `make aarch64-escape-test` (both in `make test64`).
+
+---
+
+## 382 · A soak test, faults at random moments, and the same faults on Linux (soak-1)
+
+[The entry](journal/382-soak-1.md)
+
+- New tests, not in test64 (minutes to hours each): `make soak64`, `make faults64` and `make linux-faults`. They were run tonight as above.
+- `python3 tools/touched-parts.py origin/lanes-1` names boot64-test and aarch64-test, which it names for every branch. Both were run under the lock, one after the other: "boot64-test passed" and "aarch64-test: all passed".
+
+---
+
+## 383 · settingsd's log leaves out private values (settings-private-1)
+
+[The entry](journal/383-settings-private-1.md)
+
+- `cd servicefile && cargo test`.
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`: boot64-test passed; aarch64-test "all passed".
+- On TheTaaJ, after term-18: changing a pane's directory logs `[settings] terminal.directory.N=(N bytes, private)`.
+
+---
+
+## 384 · posix_spawn sends a group of processes (spawn-group-1, K100)
+
+[The entry](journal/384-spawn-group-1.md)
+
+- `make basics64-test`: the group and handle checks are in `children_checks`. If the handle count differs, look for an early return in `ask_init` that does not close `given`.
+- `make pipe64-test` and `make tcc64-test`: many spawns each, with and without descriptors.
+
+---
+
+## 385 · Ninja on TheTaaJ (ninja-1)
+
+[The entry](journal/385-ninja-1.md)
+
+- `make libc-test`: "unix: 326 checks, all the same as the host's or as POSIX says".
+- `make ninja64-test`: "ninja64-test passed". `make aarch64-ninja-test`: "aarch64-ninja-test passed".
+- `make basics64-test`, `make aarch64-basics-test`: "basics: N checks, all passed".
+
+---
+
+## 386 · Git on TheTaaJ: upstream git 2.56.1, built for it, making repositories any git reads (git-1, K260 first step)
+
+[The entry](journal/386-git-1.md)
+
+Automated: `make git64-test` (the host needs git; the first build
+downloads git-2.56.1.tar.xz, 8 MB, into `host-tools/`).
+
+---
+
+## 387 · The night's batch 3, its test failures fixed (night-b3)
+
+[The entry](journal/387-night-b3.md)
+
+Run here, in `~/scratch-taaj/b3fix/wt`, under the test lock after the runner's run ended:
+
+To be filled in after the runs below. The tests run: `escape64-test`, `aarch64-escape-test`, `ab64-test`, `keyring64-test`, `aarch64-keyring-test`, `ahci64-test`, `nvme64-test`, `usb64-test`, `aarch64-pci-test`, `languages64-test`, `aarch64-tcc-test`. The runner then tests the whole of `make test64` again.
+
+## Risks
+
+- Every test disk is 4 MiB bigger, and so is each copy a test makes of it (usb-test makes nine). They are in `build/`, not in `/tmp`.
+- `escape` no longer probes `FUTEX_WAIT_SHARED` at random. It never probed the other waits either. A shared futex is no handle, so this probe could not find an escape.
