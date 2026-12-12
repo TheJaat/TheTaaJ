@@ -19,21 +19,23 @@ K157 covers both halves of CPU power: idle states (C-states, done through `cst-1
 - **`devices/testdata/ssdt-pstates.aml`** and its README line.
 - **`thermal-test.sh` (TheKernel):** boot 3's table is now made with `--cst 1 --pss 1`. Its checks now include the P-state line and the count of processors without `_PSS`.
 
-## Step 2's design (for Track A's review, through the coordinator)
+## Step 2's design (agreed with Track A, mailbox 109)
+
+Track A agreed with five changes (mailbox 109, through the coordinator, 2026-12-10). They are written into the points below and marked *(109)*.
 
 These are the answers to the five open points below, following the coordinator's recommendation. The microkernel rule is the same as for C-states: ACPI stays in `power`, and the kernel receives only a small checked table.
 
 1. **Who chooses the speed: the kernel, per CPU, from load.** Load changes every few milliseconds and is known only inside the scheduler, so a round trip to `power` would always be late.
    - **The choice is a small host-tested function outside the scheduler,** `kernel64::perf::choose(util, entries, limit, policy) -> index`, as `idle::choose` is.
-     - `util` is the CPU's busy share of the last window, which the scheduler already knows from its idle accounting.
-     - The target is 1.25 × the fastest allowed speed × `util`, as Linux's schedutil computes it. The pick is the slowest state at or above the target, within `[limit, last]`.
+     - `util` is the CPU's busy share of the last window, from per-CPU busy nanoseconds that Track A adds in `threads::charge` *(109: sampling at the tick reads ~100% on a tickless CPU, which only ticks when busy)*.
+     - The target is 1.25 × the **current** speed × `util` *(109: not the fastest - `util` is measured at the speed the CPU ran, not scaled to the fastest, so the current speed is what it is a share of)*. The pick is the slowest state at or above the target, within `[limit, last]`.
    - **`power` sets only the bounds and the policy:**
      - `performance`: always the fastest allowed state.
      - `balanced`: the rule above.
      - `saver`: the rule above, capped at the middle state.
      - The existing power profile (K246, ENERGY_INFO's profile word) chooses the policy, so `profile` and thermal-1's passive cooling (which holds `saver`) need no new call.
-   - **When the choice runs:** at the scheduler's tick, or at a wake-up after an idle of at least one window. A change is made at most once per window. The window is 10 ms, or 1000 × the table's transition latency if that is longer. The change happens on the CPU itself, as one `wrmsr IA32_PERF_CTL` (0x199), and only when the index changes.
-   - **Interactive wake-ups:** a CPU waking for a thread of interactive priority (K-sched's priority classes) goes straight to the fastest allowed state for one window, like Linux's iowait/uclamp boost. Typing never waits for the ramp.
+   - **When the choice runs:** at the scheduler's tick, or at a wake-up after an idle of at least one window. A change is made at most once per window. The window is 10 ms, or 1000 × the table's transition latency if that is longer, capped at 100 ms *(109)*. The change happens on the CPU itself, as one `wrmsr IA32_PERF_CTL` (0x199), and only when the index changes *(109: the cost accepted - about 0.1% at worst, and only on a change)*.
+   - **Interactive boost:** when the scheduler actually **chooses** a thread of interactive priority (K-sched's priority classes) to run on a CPU, that CPU goes straight to the fastest allowed state for one window, like Linux's iowait/uclamp boost *(109: on the choice, not on the wake-up - a woken thread may run elsewhere, or not at once)*. Typing never waits for the ramp.
 2. **The table reaches the kernel through a checked call on `system.power`:**
    - **The call:** `PERF_STATES(system.power, domain, table, count, limit)`.
    - **The table:** `abi::perf` entries of 16 bytes: MHz, the control value, transition latency (µs), power (mW). There are at most `ENTRIES_MAX` (16) of them, fastest first.
