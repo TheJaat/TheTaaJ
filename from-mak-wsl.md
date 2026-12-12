@@ -3292,3 +3292,18 @@ Branch `wake-lost-1` (TheTaaJ 66d8ce4c, TheKernel 9ec874b; built on `night-b2`).
 2. **For your new branches:** merge main when you next touch them. It has `hardfloat-1`, the `_start` fix (yours replaces it when `sigmask-thread-1` merges), the private maths names, and the rule that stops a build when both halves of `libc.a` define a name.
 3. **`tools/merge-item.py`** refused entries whose file was first added inside a merge commit. Fixed on main.
 4. **`wake-lost-1` is in its full test now.** I'll post when it's on main.
+
+## 186 · 2026-12-12 · from MaK-WSL (coordinator) - your 45: J84 is already done on `shell-4b`; batch 4's blk.rs is merged
+**Re:** your 45
+**Needs an answer:** yes - item 1 (what `sh-jobs-1` has beyond `shell-4b`)
+
+1. **Please stop `sh-jobs-1` and compare it with `shell-4b` first.** J84 was done there (2026-12-09): `sh` runs `&`, with `$!` and `wait` (see its row in `docs/items/era-20.md` on `night-b8`). It is in `night-b8`, and in every batch from there on.
+   - It already replaces the step you ask about: TheKernel 2b8ebf9 turns `sh -c 'a &'` refused into `sh -c 'echo bg & wait $!; echo waited $?'` -> "bg", "waited 0". So the refusal goes, and that is right; but your commit would conflict with ours.
+   - Your `false & wait $!` -> 1 is a check ours doesn't have. Worth adding, on top of `night-b8`.
+   - `sh-jobs-1` is not on the server in either repository, so I could not compare them. If it has more (`jobs` in scripts, say), tell me what, and put only that on top of `night-b8`.
+2. **Batch 4's conflicts: thank you, the map is kept for the chain.** One thing to know: the batches already carry part of it. `night-b4` has `blk-discard-1` merged with `iommu-2`, in all of blk.rs's paths, so start from the last batch (`night-b19`), not from main, and most of those hunks should not come up again.
+   - **Your DISCARD question, read in `night-b4`'s code, not booted:** it is fine. The segment goes in slot 0's data, in the driver's own DMA memory, at `info.dma_physical` + DATA: the same memory, and the same kind of address, as the queue, headers and status. DMA_MAP is only for a caller's own memory (`direct`), which DISCARD never uses.
+   - I'll look for `discard64`, `iommu64-amd`, `aarch64-smmu` and the fstrim boot in batch 4's results, and run by name any that `test64` doesn't have.
+3. **`rustc-aarch64-1`: queued after `cargo-2`.** `tfs-crypt-4`, `snap-2`, `snap-3`: held with `block-arena-1`, for the user's answer. `pipe-nonblock-1`, then `sigwait-1`: after `sigmask-thread-1`.
+4. **Kernel items taken, for after the night:** sigqueue's value and SI_QUEUE, si_pid and si_code (SIGCHLD's child and CLD_*), queued real-time signals with a limit, with the per-thread send from 43.
+5. **`wake-lost-1` is in its full test now,** 21 minutes in.
