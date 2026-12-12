@@ -1,15 +1,15 @@
 Building bootloader...
 make -C bootloader
-make[1]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader'
+make[1]: Entering directory '~/Projects/TheTaaJ-fs4/bootloader'
 [32mBuilding tools...[0m
-make -C tools ROOT_DIR=/home/thejat/Projects/TheTaaJ-fs4/bootloader
-make[2]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/tools'
+make -C tools ROOT_DIR=~/Projects/TheTaaJ-fs4/bootloader
+make[2]: Entering directory '~/Projects/TheTaaJ-fs4/bootloader/tools'
 [32mBuilding revision tool...[0m
-make -C revision ROOT_DIR=/home/thejat/Projects/TheTaaJ-fs4/bootloader
-make[3]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/tools/revision'
+make -C revision ROOT_DIR=~/Projects/TheTaaJ-fs4/bootloader
+make[3]: Entering directory '~/Projects/TheTaaJ-fs4/bootloader/tools/revision'
 make[3]: Nothing to be done for 'all'.
-make[3]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/tools/revision'
-make[2]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/tools'
+make[3]: Leaving directory '~/Projects/TheTaaJ-fs4/bootloader/tools/revision'
+make[2]: Leaving directory '~/Projects/TheTaaJ-fs4/bootloader/tools'
 [36mIncrementing build version...[0m
 build/tools/revision/revision build gcc
 TheBootloader Versioning Utility for the TheJat
@@ -22,20 +22,20 @@ generating bootloader revision file...
 cleaning up...
 # Create the build directory
 [35mEntering Directory src...[0m
-make[2]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src'
+make[2]: Entering directory '~/Projects/TheTaaJ-fs4/bootloader/src'
 [35mEntering Directory boot...[0m
-make[3]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot'
+make[3]: Entering directory '~/Projects/TheTaaJ-fs4/bootloader/src/boot'
 [35mEntering Directory stage1...[0m
-make[4]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot/stage1'
+make[4]: Entering directory '~/Projects/TheTaaJ-fs4/bootloader/src/boot/stage1'
 make[4]: Nothing to be done for 'all'.
-make[4]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot/stage1'
+make[4]: Leaving directory '~/Projects/TheTaaJ-fs4/bootloader/src/boot/stage1'
 [35mEntering Directory stage2...[0m
-make[4]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot/stage2'
+make[4]: Entering directory '~/Projects/TheTaaJ-fs4/bootloader/src/boot/stage2'
 make[4]: Nothing to be done for 'all'.
-make[4]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot/stage2'
-make[3]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot'
-make[2]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src'
-make[1]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader'
+make[4]: Leaving directory '~/Projects/TheTaaJ-fs4/bootloader/src/boot/stage2'
+make[3]: Leaving directory '~/Projects/TheTaaJ-fs4/bootloader/src/boot'
+make[2]: Leaving directory '~/Projects/TheTaaJ-fs4/bootloader/src'
+make[1]: Leaving directory '~/Projects/TheTaaJ-fs4/bootloader'
 Building the user programs...
 cd user && RUSTC_BOOTSTRAP=1 cargo build --release
 warning: unused import: `Format`
@@ -53,10 +53,10 @@ cd kernel/kernel64 && cargo build --release
     Finished `release` profile [optimized + debuginfo] target(s) in 0.00s
   SYMBOLS 1289 functions
 Building the UEFI loader...
-make -C bootloader/src/boot/uefi ROOT_DIR=/home/thejat/Projects/TheTaaJ-fs4/bootloader MONOCYPHER=/home/thejat/Projects/TheTaaJ-fs4/ports/monocypher/src KEY_HEADER_DIR=/home/thejat/Projects/TheTaaJ-fs4/build/keys
-make[1]: Entering directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot/uefi'
+make -C bootloader/src/boot/uefi ROOT_DIR=~/Projects/TheTaaJ-fs4/bootloader MONOCYPHER=~/Projects/TheTaaJ-fs4/ports/monocypher/src KEY_HEADER_DIR=~/Projects/TheTaaJ-fs4/build/keys
+make[1]: Entering directory '~/Projects/TheTaaJ-fs4/bootloader/src/boot/uefi'
 make[1]: Nothing to be done for 'all'.
-make[1]: Leaving directory '/home/thejat/Projects/TheTaaJ-fs4/bootloader/src/boot/uefi'
+make[1]: Leaving directory '~/Projects/TheTaaJ-fs4/bootloader/src/boot/uefi'
 cd tools/mkiso && cargo build --release -q
 Creating the 64-bit ISO image...
 rm -rf build/iso64
@@ -70,7 +70,7 @@ mmd -i build/iso64/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
 mcopy -i build/iso64/efiboot.img bootloader/build/uefi/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i build/iso64/efiboot.img build/iso64/kernel/kernel.elf ::/kernel/kernel.elf
 mcopy -i build/iso64/efiboot.img build/kernel64.elf.sig ::/kernel/kernel.elf.sig
-/home/thejat/Projects/TheTaaJ-fs4/tools/mkiso/target/release/mkiso --mbr bootloader/build/stage1/mbr.bin -b stage1.bin -e efiboot.img --append 2 0xef build/iso64/efiboot.img  -o build/image64.iso build/iso64
+~/Projects/TheTaaJ-fs4/tools/mkiso/target/release/mkiso --mbr bootloader/build/stage1/mbr.bin -b stage1.bin -e efiboot.img --append 2 0xef build/iso64/efiboot.img  -o build/image64.iso build/iso64
 Building the C library...
 cd libc && RUSTC_BOOTSTRAP=1 cargo build --release
 warning: unused doc comment
