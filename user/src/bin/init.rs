@@ -24,8 +24,8 @@
 //! The services: registry (where the others are found), display (the
 //! window server), fs (files - on the disk, if there is one), blk,
 //! ahci or nvme (the disk driver: for a virtio disk, a SATA one or an
-//! NVMe one), nic or e1000 (the network card's driver: a virtio card or
-//! an Intel one) and net (the network, for programs - both only if
+//! NVMe one), nic, e1000 or i219 (the network card's driver: a virtio
+//! card, an Intel one, or Intel's chipset Ethernet) and net (the network, for programs - both only if
 //! there is a card), shell, kbd (the PC's
 //! PS/2 keyboard and mouse), hid (virtio keyboards, mice and
 //! tablets, if there are any) and usb (an xHCI controller and its
@@ -528,7 +528,7 @@ impl Watch {
 /// A service, as its file describes it and as it runs.
 struct Service {
     /// What init calls it: its file's name, or for `$disk` and `$card`
-    /// the program that drives the device (blk, ahci, nvme; nic, e1000).
+    /// the program that drives the device (blk, ahci, nvme; nic, e1000, i219).
     name: &'static str,
     /// The program it runs.
     program: &'static str,
@@ -2040,10 +2040,12 @@ fn main() -> i64 {
         Some((Device::Pci(info), _, _)) if (info.class, info.subclass) == (sdhci::CLASS, sdhci::SUBCLASS) => "sdhci",
         _ => "blk",
     };
-    // Which program drives the network card: the virtio one or the
-    // Intel one. Both speak abi::nic, on the same channel.
+    // Which program drives the network card: the virtio one, the Intel
+    // one, or the I219's (K5: Intel's chipset Ethernet). All speak
+    // abi::nic, on the same channel.
     let driver_of = |card: &Option<(Device, [Handle; 3], usize)>| match card {
         Some((Device::Pci(info), _, _)) if e1000::model(info.vendor_id, info.device_id).is_some() => "e1000",
+        Some((Device::Pci(info), _, _)) if e1000::pch::i219(info.vendor_id, info.device_id).is_some() => "i219",
         _ => "nic",
     };
     let card_driver = driver_of(&card);

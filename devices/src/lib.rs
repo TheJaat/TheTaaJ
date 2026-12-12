@@ -50,7 +50,8 @@ pub enum Kind {
     /// system's; the others (on PCI, up to TARGETS) are where K12's
     /// installer may put TheTaaJ.
     Disk,
-    /// The network card: nic (virtio), e1000 (Intel).
+    /// The network card: nic (virtio), e1000 (Intel), i219 (Intel's
+    /// chipset Ethernet, K5).
     Card,
     /// An xHCI controller, and the keyboards, mice and sticks on it.
     Usb,
@@ -115,6 +116,8 @@ pub enum Match {
     PciSubclass(u8, u8),
     /// An Intel network card of a model the e1000 driver knows.
     IntelCard,
+    /// An Intel I219, the chipset's own Ethernet (K5).
+    IntelI219,
     /// A virtio device in memory of this kind, version 1 or 2.
     Mmio(u32),
 }
@@ -206,6 +209,9 @@ pub const DRIVERS: &[Driver] = &[
     // Two descriptor rings (a page each), 32 receive and 16 transmit
     // buffers of 2048 bytes (e1000/src/lib.rs, `layout`).
     Driver { name: "e1000", kind: Kind::Card, dma_pages: 2 + (32 + 16) / 2, matches: Match::IntelCard },
+    // The I219 (K5): the same rings and buffers as e1000's (its program
+    // uses e1000's `Card`, set up by e1000::pch).
+    Driver { name: "i219", kind: Kind::Card, dma_pages: 2 + (32 + 16) / 2, matches: Match::IntelI219 },
     // Five pages of the controller's own, four for each of 8 devices, and
     // up to 32 scratchpad pages (usb/src/xhci.rs, `layout`). The sticks'
     // buffer is memory of its own since K78: `USB_STICK_BUFFER_PAGES`.
@@ -254,6 +260,7 @@ impl Match {
             Match::PciClass(class, subclass, interface) => (pci.class, pci.subclass, pci.interface) == (class, subclass, interface),
             Match::PciSubclass(class, subclass) => (pci.class, pci.subclass) == (class, subclass),
             Match::IntelCard => e1000::model(pci.vendor, pci.device).is_some(),
+            Match::IntelI219 => e1000::pch::i219(pci.vendor, pci.device).is_some(),
             Match::Mmio(_) => false,
         }
     }
@@ -503,6 +510,10 @@ mod tests {
         assert_eq!(name(for_pci(&pci(0x1033, 0x0194, (0x0c, 3, 0x30)))), Some("usb"));
         assert_eq!(name(for_pci(&pci(0x8086, 0x100e, (2, 0, 0)))), Some("e1000"));
         assert_eq!(name(for_pci(&pci(0x8086, 0x10d3, (2, 0, 0)))), Some("e1000"));
+        // I219s (K5): the first (SPT's I219-LM), and Meteor Lake's.
+        assert_eq!(name(for_pci(&pci(0x8086, 0x156f, (2, 0, 0)))), Some("i219"));
+        assert_eq!(name(for_pci(&pci(0x8086, 0x550a, (2, 0, 0)))), Some("i219"));
+        assert_eq!(dma_pages("i219"), dma_pages("e1000"));
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, 1)), Some("blk"));
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, 2)), Some("blk"));
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_NETWORK, 2)), Some("nic"));
