@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_battery, acpi_cstate, acpi_ec, acpi_gpe, acpi_lid, acpi_power, acpi_thermal};
+use devices::{acpi_battery, acpi_cstate, acpi_ec, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_thermal};
 use taaj::{println, Handle};
 
 extern crate alloc;
@@ -1154,6 +1154,30 @@ fn on_press(action: acpi_lid::Action, firmware: Option<&mut Firmware>, woke_at: 
 /// processor with one has the same (per-CPU tables are a later step).
 /// What the kernel may not do (a port read) is left out here and said;
 /// what this CPU cannot do the kernel refuses, and its log says why.
+/// The processors' performance states (K157's P-states, pss-1): each
+/// one's `_PSS`, `_PCT` and `_PPC`, read and said - only said: which
+/// speed a CPU runs at is a policy to agree with Track A before anything
+/// reaches the kernel. Processors with the same states are said once.
+fn say_pstates(f: &mut Firmware) {
+    let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
+    let mut without = 0;
+    let mut said: alloc::vec::Vec<acpi_pstate::PStates> = alloc::vec::Vec::new();
+    for path in &cpus {
+        match acpi_pstate::read(&mut f.aml, path, &mut f.machine) {
+            Some(Ok(states)) if said.contains(&states) => {}
+            Some(Ok(states)) => {
+                println!("[power] P-states of {path}: {}", acpi_pstate::describe(&states));
+                said.push(states);
+            }
+            Some(Err(why)) => println!("[power] P-states of {path}: could not be read ({why})"),
+            None => without += 1,
+        }
+    }
+    if without > 0 {
+        println!("[power] P-states: {without} of {} processors have no _PSS", cpus.len());
+    }
+}
+
 fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
     let mut without = 0;
@@ -1268,6 +1292,7 @@ fn main() -> i64 {
     // said. Using them is the kernel's idle loop's - the next step.
     if let Some(f) = firmware.as_mut() {
         say_cstates(f, system);
+        say_pstates(f);
     }
     // What the lid and the button do (lid-setting-1, power-setting-2):
     // `power.lid` and `power.button` in settingsd, read now and watched -

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -26,6 +26,10 @@ chooses them by making the table:
               _LID is 1 (open) for its first N readings and 0 (closed)
               after - a lid closed while the machine runs, as QEMU has
               no lid to close.
+  \\_SB.CPX0   with --pss 1 (pss-1, K157) too: _PCT (both registers
+              Intel's fixed hardware: the MSRs), _PSS with 2400, 1800 and
+              800 MHz (35, 20 and 6 W, 10 us), and _PPC a method returning
+              1 (the top state not allowed).
   \\_SB.CPX0   with --cst 1 (cst-1, K157): a processor (ACPI0007, _UID 0)
               whose _CST has three idle states - C1 a halt (Intel's
               fixed hardware, class 1), C2 mwait hint 0x10, hardware
@@ -203,6 +207,24 @@ def cst_states():
     return package([integer(len(states))] + [package([buffer(r), integer(t), integer(l), integer(p)]) for r, t, l, p in states])
 
 
+def pss_states():
+    # pss-1 (K157's P-states): three performance states - 2400, 1800 and
+    # 800 MHz - each (frequency MHz, power mW, latency us, bus-master
+    # latency us, control, status), as Intel's tables give them: the
+    # control and status words are IA32_PERF_CTL's ratio (MHz / 100 in
+    # bits 15:8).
+    states = [(2400, 35000, 10, 10), (1800, 20000, 10, 10), (800, 6000, 10, 10)]
+    return package([package([integer(f), integer(p), integer(l), integer(b), integer((f // 100) << 8), integer((f // 100) << 8)])
+                    for f, p, l, b in states])
+
+
+def pct():
+    # _PCT: the control and status registers, both Intel's fixed hardware
+    # (the MSRs): Register(FFixedHW, 0, 0, 0).
+    fixed = 0x7F
+    return package([buffer(generic_register(fixed, 0, 0, 0, 0)), buffer(generic_register(fixed, 0, 0, 0, 0))])
+
+
 def add(a, b):
     return b"\x72" + a + b + b"\x00"
 
@@ -211,10 +233,18 @@ def multiply(a, b):
     return b"\x77" + a + b + b"\x00"
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None):
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None):
     sb = b""
-    if cst:
-        sb += device("CPX0", name("_HID", string("ACPI0007")) + name("_UID", integer(0)) + name("_CST", cst_states()))
+    if cst or pss:
+        cpu = name("_HID", string("ACPI0007")) + name("_UID", integer(0))
+        if cst:
+            cpu += name("_CST", cst_states())
+        if pss:
+            # pss-1: _PCT, _PSS, and _PPC a method saying 1 - the
+            # firmware allows only from the second state down (as on
+            # battery).
+            cpu += name("_PCT", pct()) + name("_PSS", pss_states()) + method("_PPC", 0, ret(integer(1)))
+        sb += device("CPX0", cpu)
     if device_power:
         # devpower-2: a PCI function's ACPI companion (_ADR 5.0) with
         # _PS0/_PS3 that record the state in PSTA, a wake GPE (_PRW:
@@ -308,6 +338,8 @@ def main(argv):
             kw["device_power"] = int(v)
         elif k == "--cst":
             kw["cst"] = int(v)
+        elif k == "--pss":
+            kw["pss"] = int(v)
         elif k == "--lid-closes-after":
             kw["lid_closes_after"] = int(v)
         else:
