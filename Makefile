@@ -6,7 +6,7 @@ KERNEL_DIR = kernel
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 riscv64-disk riscv64-disk-test riscv64-pci-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
@@ -3477,6 +3477,20 @@ endif
 THREAD64_LOG   = $(BUILD_DIR)/thread64.log
 THREAD_A64_LOG = $(BUILD_DIR)/aarch64/thread.log
 THREADS_C      = $(KERNEL64_DIR)/scripts/threads.c
+# wake-lost-1: wakestress.c, a parent in poll() noticing each of 3000
+# children end (TheJat-WSL's mailbox 37 and 38). WAKE_CHILDREN for more.
+WAKE64_LOG   = $(BUILD_DIR)/wake64.log
+WAKE_C       = $(KERNEL64_DIR)/scripts/wakestress.c
+WAKE_CHILDREN ?= 3000
+wake64-test: iso64 user64 libc64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@clang $(TAAJ_CFLAGS) -c $(WAKE_C) -o $(C_BIN)/wakestress.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/wakestress.o $(LIBC_A) -o $(C_BIN)/wakestress
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/wake-test.sh x86_64 $(ISO64_IMG) $(WAKE64_LOG).disk $(WAKE64_LOG) $(C_BIN)/wakestress $(WAKE_CHILDREN)
+	@echo "wake64-test passed"
+else
+	@echo "FAIL: the wake test needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
 thread64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	@clang $(TAAJ_CFLAGS) -c $(THREADS_C) -o $(C_BIN)/threads.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/threads.o $(LIBC_A) -o $(C_BIN)/threads

@@ -164,6 +164,11 @@ pub struct Thread {
     /// the program's, until it says another. Here, not in C's
     /// _Thread_local, which tcc's AArch64 linker cannot place.
     locale: *mut c_void,
+    /// How deep it is in parts where no signal handler may run on it
+    /// (`signals_wait`): the descriptor table's lock (descriptors.rs).
+    /// A signal that comes then waits in signal.c's `pending` until the
+    /// part is left (wake-lost-1).
+    signals_wait: AtomicU32,
 }
 
 /// locale.h's LC_GLOBAL_LOCALE: ((locale_t)-1).
@@ -194,6 +199,7 @@ impl Thread {
             robust_on: false,
             cache: heap::pieces::Cache::new(),
             locale: LC_GLOBAL_LOCALE,
+            signals_wait: AtomicU32::new(0),
         }
     }
 }
@@ -433,6 +439,35 @@ pub(crate) fn current() -> *mut Thread {
         pointer = if tp == 0 { 0 } else { *((tp - TCB) as *const usize) };
     }
     if pointer == 0 { MAIN.0.get() } else { pointer as *mut Thread }
+}
+
+/// Signal handlers wait on the running thread until the matching
+/// `signals_go` (wake-lost-1, TheJat-WSL's mailbox 37). For the parts of
+/// the library a handler would need too: a signal is delivered wherever
+/// the thread is - at the end of any system call, or of an interrupt
+/// that came while it ran its own code - so a handler that calls write()
+/// (async-signal-safe: libuv's handler writes to its signal pipe) would
+/// wait for a lock its own thread holds, for ever. ctest did, about once
+/// in 247 children, its only thread in FUTEX_WAIT on the descriptor
+/// table's lock and both CPUs idle.
+pub(crate) fn signals_wait() {
+    // SAFETY: the running thread's own record, alive while it runs.
+    unsafe { (*current()).signals_wait.fetch_add(1, Ordering::SeqCst) };
+}
+
+/// Ends a `signals_wait`; whether the thread is out of every such part
+/// (the caller then delivers what came meanwhile).
+pub(crate) fn signals_go() -> bool {
+    // SAFETY: as above.
+    unsafe { (*current()).signals_wait.fetch_sub(1, Ordering::SeqCst) == 1 }
+}
+
+/// For signal.c's dispatch: whether a signal must wait now, the running
+/// thread in a part where no handler may run (1) or not (0).
+#[no_mangle]
+pub extern "C" fn __taaj_signals_must_wait() -> core::ffi::c_int {
+    // SAFETY: as above.
+    (unsafe { (*current()).signals_wait.load(Ordering::SeqCst) } != 0) as core::ffi::c_int
 }
 
 /// The running thread's malloc cache (memory.rs): its own, so used

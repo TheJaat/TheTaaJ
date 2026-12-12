@@ -27,7 +27,12 @@ pub extern "C" fn __taaj_signal_setup(entry: u64, caught: u64, ignored: u64, on_
     // asks for the file service, three calls of a message's room (16 KiB,
     // K63) each, deep - more than a signal stack holds (ground's stack
     // overflow caught on SIGSTKSZ's 64 KiB).
-    if caught != 0 {
+    // Only once: this runs again at every signal's delivery (signal.c's
+    // `tell_kernel`), and the table's lock taken there could be one the
+    // interrupted code holds (wake-lost-1; `descriptors::with` now keeps
+    // handlers off while it is held, but a delivery need not wait for
+    // another thread's hold either).
+    if caught != 0 && !crate::descriptors::made() {
         crate::descriptors::with(|_| ());
     }
     if taaj::signal_setup(entry, caught, ignored, on_stack).is_ok() { 0 } else { -1 }
