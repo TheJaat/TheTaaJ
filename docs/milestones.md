@@ -35,9 +35,9 @@ The items are from the work list on `night-b19` (2026-12-12). An item marked par
 
 | Side | Items |
 |---|---|
-| Merging | the 19 night batches, then the queue (`~/.cache/taaj-night/queue` on TheJat-WSL, ~120 branches), in its order |
+| Merging | the 19 night batches, then the queue (`~/.cache/taaj-night/queue` on TheJat-WSL, ~120 branches), in its order; K209 (`netinfo-1`) is one of them |
 | Flaky tests | J95, K50, K52 |
-| Rows to check and mark truthfully | the partly-done rows: K61, K62, K63, K65, K66, K73, K74, K151-K154, J74-J77, J98, J100, K30, K49, K53-K58, J43, J44, K103, K105, K111, K128, and every other row the parse found half-done |
+| Rows to check and mark truthfully | every row with "Done" in it that isn't marked wholly done - about 100 (MaK-WSL's count, 196). Those named in later milestones too: J29, J58, J67, J68, J78, J79, J82, J84, J86, J88, J103, J106, J108, J109, J111-J113, J120-J123, K15, K47, K51, K59, K69, K70, K85-K94, K97-K99, K102, K107, K110, K113, K143-K150, K156, K161-K165, K167, K183, K186, K191, K192, K199-K201, K204, K205, K207, K210. Each row is read against its journal entries: if it is done, it is marked done and leaves its later milestone; if a part is left, the row says what, and that part stays where it is |
 
 **The user's manual test:**
 - `make run64` and `make run-aarch64` boot to the desktop.
@@ -100,6 +100,7 @@ The items are from the work list on `night-b19` (2026-12-12). An item marked par
 | Items |
 |---|
 | J90 and K216 (shared libraries), J59, K211, K253, K265 (big tools start fast), K45 (job control at the keyboard) |
+| Kernel items from the mailbox, numbered when they start: a signal sent to one thread, sigqueue's value with SI_QUEUE and the kernel's si_pid/si_code, queued real-time signals; the CPU's features for AArch64 programs |
 | K260 (git), K261 (cargo), K262 (a debugger), K263 (CMake and Ninja), K264 (Python), J22, J25, J110 (rustc on both CPUs), J97, J57, J86, J88, J91, J106, J108, J120-J123, J82, J84 (the shell), J29, J58, K185 (SSH) |
 
 **The user's manual test:**
