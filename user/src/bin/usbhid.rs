@@ -125,7 +125,7 @@ impl Driver {
                             return;
                         }
                     },
-                    What::Stick(_) | What::Serial { .. } | What::Network { .. } | What::Radio { .. } => return,
+                    What::Stick(_) | What::Serial { .. } | What::Network { .. } | What::Radio { .. } | What::Speaker(_) => return,
                 };
                 // Said once it is this program's: what is typed from
                 // here on arrives (tests wait for this line, not for
@@ -208,11 +208,13 @@ impl Driver {
                 }
             }
             // Requests, and answers to them, are usbstorage's, usbserial's
-            // usbnet's and usbbt's; frames are usbnet's, ACL packets usbbt's.
+            // usbnet's and usbbt's; frames are usbnet's, ACL packets usbbt's;
+            // isochronous batches usbaudio's.
             Message::Hello { .. }
             | Message::Bulk { .. }
             | Message::ClearStall { .. }
             | Message::Reset { .. }
+            | Message::Iso { .. }
             | Message::Done { .. }
             | Message::SerialOut { .. }
             | Message::NetIn { .. }

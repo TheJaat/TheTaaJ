@@ -531,7 +531,10 @@ impl Queued for Disk {
 
     /// A request the device has given back: its slot, and how it went.
     fn finished(&mut self) -> Option<(usize, u8)> {
-        let (head, _) = self.queue.take_used()?;
+        let Some((head, _)) = self.queue.take_used() else {
+            taaj::device::check_queue("blk", "request", &self.queue);
+            return None;
+        };
         let Some(slot) = self.heads.iter().position(|&h| h == Some(head)) else {
             // Not one of the slots': the device gave back what it was
             // never given. Said, and passed over.
@@ -622,6 +625,7 @@ impl Disk {
         // Wait for it to come back. The interrupt count is what makes
         // this safe: one that fires before the wait begins is not lost.
         while self.queue.take_used().is_none() {
+            taaj::device::check_queue("blk", "request", &self.queue);
             match self.interrupt {
                 Some(line) => {
                     if taaj::interrupt_wait(line).is_err() {

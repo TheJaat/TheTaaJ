@@ -860,12 +860,29 @@ fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
     let _ = taaj::close(arguments_rx);
 }
 
+/// The audio service and the card's driver run at this real-time
+/// priority (K99: -20 to -1 is real time, strict), above the way from a
+/// key to the screen (INTERACTIVE_PRIORITY, -5): since K239 only 20 ms
+/// of sound is kept ahead of the card, and a frame drawn late is seen
+/// late, where a block of sound sent late is a gap heard. They take
+/// little CPU - a 5 ms block mixed, a SAMPLES fed, at each of the
+/// card's interrupts - so nothing else waits on them for long.
+const AUDIO_PRIORITY: i64 = -8;
+
+/// `prioritize` for the audio service and the card's driver.
+fn give_audio_priority(name: &str, process: Handle) {
+    let level = abi::sched::level(AUDIO_PRIORITY);
+    if let Err(error) = taaj::sched_set(abi::sched::PROCESS, process, abi::sched::PRIORITY, level) {
+        println!("[init] could not give {name} priority {AUDIO_PRIORITY}: {error:?}");
+    }
+}
+
 /// Starts the audio service (K47's `mixer`): it sends to the driver on
 /// `card`, and serves programs' `requests`.
 fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
     let grants = [(card, SEND), (requests, RECEIVE)];
     match start(launcher, "mixer", &grants, 0) {
-        Ok(process) => prioritize("mixer", servicefile::Priority::Interactive, process),
+        Ok(process) => give_audio_priority("mixer", process),
         Err(_) => println!("[init] the audio service would not start"),
     }
     for handle in [card, requests] {
@@ -873,26 +890,36 @@ fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
     }
 }
 
-/// Starts the sound card's driver (K47) on its device: its description
+/// Starts the sound card's driver on its device: `audio` for HD Audio
+/// on PCI (K47), `vsound` for virtio-snd in memory (K127, AArch64's and
+/// RISC-V's `virt`) - both serve `abi::audio` alike. Its description
 /// first, then the driver, which serves `requests` from then on.
-fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
+fn start_audio(launcher: Handle, card: &Device, device: Handle, dma: Handle, requests: Handle) {
     let Ok((info_tx, info_rx)) = taaj::channel_create() else { return };
-    let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+    let driver = match card {
+        Device::Pci(info) => {
+            let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+            "audio"
+        }
+        Device::Mmio(info) => {
+            let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+            "vsound"
+        }
+    };
     let grants = [
         (device, 0),
         (dma, READ | WRITE),
         (info_rx, RECEIVE),
         (requests, RECEIVE),
     ];
-    // Sound is heard late or not at all when its time passes: the mixer
-    // sends the sum 100 ms ahead, and the card plays silence when that
-    // runs out. At the default priority both waited behind the watched
-    // services (fs, the disk drivers) - a program being loaded took the
-    // CPU for longer, and audio64-test heard gaps in its mixed beeps in
-    // two test64 runs of 2026-12-04. They take little CPU, so they run
-    // with the path from a key to the screen.
-    match start(launcher, "audio", &grants, 0) {
-        Ok(process) => prioritize("audio", servicefile::Priority::Interactive, process),
+    // Sound is heard late or not at all when its time passes: the card
+    // plays silence when what is ahead of it runs out. At the default
+    // priority both waited behind the watched services (fs, the disk
+    // drivers) - a program being loaded took the CPU for longer, and
+    // audio64-test heard gaps in its mixed beeps in two test64 runs of
+    // 2026-12-04. So they run before everything (AUDIO_PRIORITY).
+    match start(launcher, driver, &grants, 0) {
+        Ok(process) => give_audio_priority(driver, process),
         Err(_) => println!("[init] the sound card's driver would not start"),
     }
     // The driver has its copies; init's are not needed.
@@ -1220,6 +1247,8 @@ fn main() -> i64 {
     let mut usb_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // The USB sticks' buffer, and its physical address (K78).
     let mut usb_buffer: Option<(Handle, u64)> = None;
+    // The speakers' sound buffer (K240), likewise.
+    let mut usb_sound: Option<(Handle, u64)> = None;
     // A virtio GPU (K123): its driver makes the screen where the
     // firmware made none.
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
@@ -1230,8 +1259,9 @@ fn main() -> i64 {
     // handles. Its driver is started once, for the installer.
     // The disks besides the system's, in the order found (K12, K76).
     let mut target_disks: [Option<(&str, PciDeviceInfo, [Handle; 3])>; devices::TARGETS] = [None; devices::TARGETS];
-    // An HD Audio controller (K47): the first one.
-    let mut audio_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // A sound card: the first one - an HD Audio controller on PCI (K47),
+    // or virtio-snd in memory (K127).
+    let mut audio_device: Option<(Device, [Handle; 3], usize)> = None;
     // A device only tests have (K27, K80: QEMU's edu): its driver runs
     // its checks and says how they went.
     let mut test_device: Option<(PciDeviceInfo, [Handle; 3])> = None;
@@ -1320,11 +1350,14 @@ fn main() -> i64 {
                                 let key = alloc::format!("{dma_key}.sticks");
                                 usb_buffer = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
                                     .map(|(memory, physical, _)| (memory, physical));
+                                let key = alloc::format!("{dma_key}.sound");
+                                usb_sound = device_dma_pages(&keeper, &key, handles[0], devices::USB_SOUND_BUFFER_PAGES)
+                                    .map(|(memory, physical, _)| (memory, physical));
                                 usb_controller = Some((info, kept, 2));
                             }
                             (devices::Kind::Gpu, _) if name == "bochs" => bochs_device = Some((info, kept, 2)),
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
-                            (devices::Kind::Audio, _) => audio_device = Some((info, kept, 2)),
+                            (devices::Kind::Audio, _) => audio_device = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Test, _) => test_device = Some((info, kept)),
                             // Inputs arrive in memory (AArch64), not on PCI.
                             (devices::Kind::Input, _) => {}
@@ -1383,6 +1416,7 @@ fn main() -> i64 {
                             (devices::Kind::Card, Some(0)) => card = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Card, _) => card2 = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Input, Some(slot)) => inputs[slot] = Some((info, kept, 2)),
+                            (devices::Kind::Audio, _) => audio_device = Some((Device::Mmio(info), kept, 2)),
                             _ => {}
                         }
                         used = true;
@@ -1545,6 +1579,12 @@ fn main() -> i64 {
     // Between them, the audio service (K47's `mixer`): programs' "audio"
     // is the mixer's requests, and the driver's are the mixer's alone.
     let Ok((audio_in, audio_out)) = keeper.pair("audio.in") else { return 2 };
+    // A USB speaker's driver (K240), usbaudio, is the mixer's card when
+    // there is no HD Audio card: the mixer sends to `usbaudio.card`,
+    // which usbaudio (a service, `when usb`) is granted. With an HD
+    // Audio card too, that card is the mixer's and a speaker is not
+    // used - choosing between cards is K240's next step.
+    let Ok((usbaudio_card, usbaudio_card_out)) = keeper.pair("usbaudio.card") else { return 2 };
     // (Both started once: not again by an init started again, K147.)
     if let (Some((info, [device, dma, _])), false) = (test_device, recovering) {
         start_test_driver(launcher, &info, device, dma);
@@ -1560,6 +1600,11 @@ fn main() -> i64 {
                 keeper.close_end("audio.in", (audio_in, audio_out), 0);
             }
         },
+        None if usb_controller.is_some() => {
+            if !recovering {
+                start_mixer(launcher, usbaudio_card_out, audio_in);
+            }
+        }
         None => {
             keeper.close_end("audio.in", (audio_in, audio_out), 0);
         }
@@ -1777,6 +1822,8 @@ fn main() -> i64 {
     // only init registers names, so the driver asks here, and may name
     // only usb.disk ... usb.disk.7 and their .look.
     let Ok((usbstorage_names_tx, usbstorage_names_rx)) = keeper.pair("usbstorage.names.tx") else { return 2 };
+    let Ok((usb_audio_link, usbaudio_link)) = keeper.pair("usb.audio.link") else { return 2 };
+    let Ok((usbaudio_ping_tx, usbaudio_ping_rx)) = keeper.pair("usbaudio.ping.tx") else { return 2 };
     let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     // The registry's: one channel for what init tells it, and one per
     // client for what that client asks (each service that `uses` names
@@ -1806,7 +1853,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 141] = [
+    let named: [(&str, Handle); 146] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1927,6 +1974,13 @@ fn main() -> i64 {
         ("usbstorage.ping.tx", usbstorage_ping_tx),
         ("usbstorage.boot", usbstorage_boot),
         ("usbstorage.names", usbstorage_names_tx),
+        // USB speakers (K240): usb's channel to usbaudio, and the
+        // mixer's card when usbaudio is it.
+        ("usb.audio.link", usb_audio_link),
+        ("usbaudio.link", usbaudio_link),
+        ("usbaudio.ping.rx", usbaudio_ping_rx),
+        ("usbaudio.ping.tx", usbaudio_ping_tx),
+        ("usbaudio.card", usbaudio_card),
         // The terminal's text, for it (K44).
         ("term.text.rx", term_text_rx),
         ("tmp.in", tmp_in),
@@ -2379,23 +2433,36 @@ fn main() -> i64 {
         // channels as any disk driver is.)
         // With it, the sticks' buffer, for usb to hand to usbstorage:
         // a copy of the memory, its physical address after the
-        // description.
+        // description - and the speakers' sound buffer's after that,
+        // for usbaudio (K240), when there are both.
         if let (Some((info, _, _)), "usb") = (usb_controller, service.name) {
-            let mut message = [0u8; PciDeviceInfo::SIZE + 8];
+            let mut message = [0u8; PciDeviceInfo::SIZE + 16];
             message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
-            let mut copies = [0u64; 3];
-            let mut count = match usb_buffer {
-                Some((memory, physical)) => {
-                    message[PciDeviceInfo::SIZE..].copy_from_slice(&physical.to_le_bytes());
-                    copies[0] = taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER)?;
-                    1
+            let mut copies = [0u64; 4];
+            let mut count = 0;
+            // The buffers first: the sticks', then the sound's (K240) when
+            // there are both - each its physical address after the
+            // description, in that order (night-b17's merge).
+            for (memory, physical) in [usb_buffer, usb_sound.filter(|_| usb_buffer.is_some())].into_iter().flatten() {
+                let at = PciDeviceInfo::SIZE + 8 * count;
+                message[at..at + 8].copy_from_slice(&physical.to_le_bytes());
+                match taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER) {
+                    Ok(copy) => {
+                        copies[count] = copy;
+                        count += 1;
+                    }
+                    Err(error) => {
+                        for &copy in &copies[..count] {
+                            let _ = taaj::close(copy);
+                        }
+                        return Err(error);
+                    }
                 }
-                None => 0,
-            };
+            }
+            let length = PciDeviceInfo::SIZE + 8 * count;
             // And its ends of usbnet's channel (usbnet-1) and usbbt's
-            // (K219), in that order, after the buffer: usb has all eight
-            // startup handles a program can be given
-            // (abi::SPAWN_HANDLES_MAX), so these come here instead.
+            // (K219), in that order, after the buffers: these come here,
+            // not as startup handles (usb's comment says how they began).
             for link in [usb_net_link, usb_bt_link] {
                 match taaj::duplicate(link, SEND | RECEIVE | TRANSFER) {
                     Ok(copy) => {
@@ -2410,8 +2477,6 @@ fn main() -> i64 {
                     }
                 }
             }
-            // Only the buffer's physical address when there is a buffer.
-            let length = if usb_buffer.is_some() { message.len() } else { PciDeviceInfo::SIZE };
             if let Err(error) = taaj::send(usb_info_tx, &message[..length], &copies[..count]) {
                 for &copy in &copies[..count] {
                     let _ = taaj::close(copy);
@@ -2429,6 +2494,11 @@ fn main() -> i64 {
             }
         }
         prioritize(service.name, service.file.priority, process);
+        // A USB speaker's driver is a sound card's (K240): at the audio
+        // priority, as `audio` is.
+        if service.name == "usbaudio" {
+            give_audio_priority("usbaudio", process);
+        }
         // Kept (K147): an init started again adopts it while it runs.
         keeper.keep(&alloc::format!("process.{}", service.name), &[], &[process]);
         Ok::<Handle, Error>(process)

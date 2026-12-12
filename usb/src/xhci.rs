@@ -129,6 +129,8 @@ pub mod trb {
     pub const SETUP: u32 = 2;
     pub const DATA: u32 = 3;
     pub const STATUS: u32 = 4;
+    /// The first TRB of an isochronous TD (K240): a packet.
+    pub const ISOCH: u32 = 5;
     pub const LINK: u32 = 6;
     pub const ENABLE_SLOT: u32 = 9;
     pub const DISABLE_SLOT: u32 = 10;
@@ -153,6 +155,9 @@ pub mod trb {
     pub const IMMEDIATE: u32 = 1 << 6;
     /// Data and Status: the direction (1 = IN, to the host).
     pub const IN: u32 = 1 << 16;
+    /// Isoch: "start isoch ASAP" - in the next interval free after
+    /// what is queued, its frame number not given (K240).
+    pub const SIA: u32 = 1 << 31;
 
     pub const fn kind(control: u32) -> u32 {
         (control >> 10) & 0x3F
@@ -166,10 +171,15 @@ pub mod code {
     pub const TRANSACTION: u8 = 4;
     pub const STALL: u8 = 6;
     pub const SHORT_PACKET: u8 = 13;
+    /// Isochronous (K240): the ring ran dry (OUT), and a packet whose
+    /// interval had passed when the controller came to it - not sent.
+    pub const RING_UNDERRUN: u8 = 14;
+    pub const MISSED_SERVICE: u8 = 23;
 }
 
 /// Endpoint types, for an endpoint context.
 pub mod ep {
+    pub const ISOCH_OUT: u32 = 1;
     pub const BULK_OUT: u32 = 2;
     pub const CONTROL: u32 = 4;
     pub const INTERRUPT_IN: u32 = 7;
@@ -255,6 +265,10 @@ pub const SCRATCHPADS_MAX: usize = 32;
 /// 32 for an endpoint's.
 const RING_PAGE: usize = 256;
 const ENDPOINT_RING_TRBS: usize = 32;
+/// An isochronous endpoint's ring (K240): the whole first span of the
+/// endpoint page, 64 TRBs - a speaker has that one endpoint, and its
+/// packets come one an interval, many queued at once.
+pub const ISOCH_RING_TRBS: usize = layout::ENDPOINT_SPAN / 16;
 /// How long a command or a transfer may take: 1 s. A reset, 1 s too.
 pub const WAIT: u64 = 100;
 /// How long a bulk transfer may take: 10 s. A stick may stop to tidy
@@ -1382,6 +1396,75 @@ impl<B: Bus> Controller<B> {
             }
         }
         Ok(moved)
+    }
+
+    /// Sets up an isochronous OUT endpoint (K240: a speaker's) - its
+    /// address, largest packet and bInterval - with one Configure
+    /// Endpoint command. Returns its DCI. Its ring is `ISOCH_RING_TRBS`
+    /// long; `queue_isoch` fills it.
+    pub fn configure_isoch_out(&mut self, slot: u8, address: u8, packet: u16, b_interval: u8) -> Result<u8, &'static str> {
+        let Some(mut s) = self.slot(slot).copied() else { return Err("no such slot") };
+        let dci = 2 * (address & 0x0F);
+        if dci == 0 || address & 0x80 != 0 {
+            return Err("not an OUT endpoint, or endpoint 0");
+        }
+        let ring = Ring::new(layout::device(slot) + 3 * layout::PAGE + layout::ENDPOINT_RING, ISOCH_RING_TRBS);
+        s.endpoints = [Some((dci, ring)), None];
+        s.last_dci = s.last_dci.max(dci);
+        self.slots[usize::from(slot) - 1] = Some(s);
+        self.input_slot_and_ep0(slot, 0b1 | 1 << dci);
+        let ctx = self.input(slot, 1 + usize::from(dci));
+        let packet = u32::from(packet & 0x7FF);
+        self.dma.write32(ctx, u32::from(isoch_interval(s.speed, b_interval)) << 16);
+        // No retries (an isochronous endpoint has none: CErr must be 0),
+        // the type, no bursts, the packet size.
+        self.dma.write32(ctx + 4, ep::ISOCH_OUT << 3 | packet << 16);
+        let dequeue = ring.dequeue_for_controller(&self.dma);
+        self.dma.write64(ctx + 8, dequeue);
+        // Average TRB length: a packet; the most one interval moves: one.
+        self.dma.write32(ctx + 16, packet | packet << 16);
+        let input = self.dma.physical(self.input(slot, 0));
+        self.command(input, trb::CONFIGURE_ENDPOINT << 10 | u32::from(slot) << 24)
+            .map_err(|_| "the controller would not configure the endpoint")?;
+        Ok(dci)
+    }
+
+    /// Queues packets on isochronous endpoint `dci`: `lengths[n]` bytes
+    /// each, one after another from the physical address `start` (memory
+    /// the caller checked: a class driver's buffer, no packet crossing a
+    /// 64 KiB boundary). Each packet is one TD of one Isoch TRB, "as soon
+    /// as possible" - the interval after the last one queued; only the
+    /// last asks for an event when done. Returns that last TRB's address,
+    /// which its Transfer event names. The caller keeps count of what is
+    /// queued: at most `ISOCH_RING_TRBS - 1` at once.
+    pub fn queue_isoch(&mut self, slot: u8, dci: u8, start: u64, lengths: &[usize]) -> Result<u64, Failure> {
+        let Some(mut s) = self.slot(slot).copied() else { return Err(Failure::Code(0)) };
+        let Some((_, ring)) = s.endpoints.iter_mut().flatten().find(|(d, _)| *d == dci) else {
+            return Err(Failure::Code(0));
+        };
+        let mut at = start;
+        let mut last = 0;
+        for (n, &length) in lengths.iter().enumerate() {
+            let done = if n + 1 == lengths.len() { trb::DONE_EVENT } else { 0 };
+            last = ring.push(&mut self.dma, at, (length & 0x1_FFFF) as u32, trb::ISOCH << 10 | trb::SIA | done);
+            at += length as u64;
+        }
+        self.slots[usize::from(slot) - 1] = Some(s);
+        if !lengths.is_empty() {
+            self.ring_doorbell(slot, dci);
+        }
+        Ok(last)
+    }
+}
+
+/// An isochronous endpoint's interval, as xHCI counts it (2^n times 125
+/// us): bInterval is 2^(bInterval-1) frames of 1 ms at full speed, of
+/// 125 us microframes at high speed and above (K240).
+pub fn isoch_interval(speed: Speed, b_interval: u8) -> u8 {
+    let b = b_interval.clamp(1, 16) - 1;
+    match speed {
+        Speed::Low | Speed::Full | Speed::Unknown(_) => (b + 3).min(15),
+        Speed::High | Speed::Super => b,
     }
 }
 

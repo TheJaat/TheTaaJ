@@ -537,6 +537,7 @@ impl Card {
             self.offer(buffer);
             offered = true;
         }
+        taaj::device::check_queue("nic", "receive", &self.receive);
         if offered {
             self.registers.notify(QUEUE_RECEIVE);
         }
@@ -574,6 +575,7 @@ impl Card {
                 self.transmit_free |= core::mem::take(held);
             }
         }
+        taaj::device::check_queue("nic", "transmit", &self.transmit);
         if was_full && self.room() {
             self.transmit.quiet(true);
         }

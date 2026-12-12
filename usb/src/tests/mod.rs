@@ -1029,3 +1029,55 @@ fn a_pin_is_let_down_when_seen_and_a_shared_wake_is_left_alone() {
     assert!(!controller.interrupt_seen());
     assert_eq!(sim.0.borrow().writes, writes);
 }
+
+/// K240: a speaker (QEMU's usb-audio) is set up - configured, its
+/// endpoint an isochronous OUT one, its streaming interface in its
+/// playing setting - and packets queued on it arrive whole, in order,
+/// with one event for each batch: its last packet's.
+#[test]
+fn a_speaker_is_set_up_and_played_to() {
+    let sim = Sim::new(4, 2);
+    let n = sim.plug(1, make::speaker());
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).expect("enumerated");
+    let playing = attached.speaker.expect("a speaker set up");
+    assert_eq!(attached.speaker_problem, None);
+    assert_eq!((playing.dci, playing.rate), (2, 48_000));
+    assert_eq!(sim.0.borrow().devices[n].alternates.get(&1), Some(&1), "interface 1 in alternate 1");
+    // QEMU's says it takes no SET_CUR of its rate: none asked.
+    assert!(!sim.0.borrow().devices[n].requests.iter().any(|r| r.request_type == 0x22));
+    let _ = events(&mut controller);
+
+    // 80 batches of five 1 ms packets (192 bytes each) - round the
+    // 64-TRB ring six times - each batch from its own page.
+    let base = layout::STORAGE_DATA; // the sticks' data: unused here
+    let mut sent = Vec::new();
+    for batch in 0..80u32 {
+        let bytes: Vec<u8> = (0..5 * 192).map(|i| (batch as usize * 7 + i) as u8).collect();
+        let at = base + (batch as usize % 2) * layout::PAGE;
+        controller_write(&sim, at, &bytes);
+        let last = controller.queue_isoch(attached.slot, playing.dci, PHYSICAL + at as u64, &[192; 5]).unwrap();
+        let got = events(&mut controller);
+        assert_eq!(got, std::vec![Event::Transfer { trb: last, code: 1, remaining: 0, slot: attached.slot, endpoint: 2 }]);
+        sent.extend_from_slice(&bytes);
+    }
+    let s = sim.0.borrow();
+    assert_eq!(s.devices[n].packets, std::vec![192; 400]);
+    assert!(s.devices[n].played.as_ref().unwrap() == &sent, "every byte, in order");
+}
+
+fn controller_write(sim: &Sim, at: usize, bytes: &[u8]) {
+    sim.0.borrow_mut().memory[at..at + bytes.len()].copy_from_slice(bytes);
+}
+
+#[test]
+fn isochronous_intervals_are_xhcis() {
+    // Full speed: bInterval 1 is a frame, 8 microframes: 2^3.
+    assert_eq!(xhci::isoch_interval(Speed::Full, 1), 3);
+    assert_eq!(xhci::isoch_interval(Speed::Full, 4), 6);
+    // High speed: 2^(bInterval-1) microframes.
+    assert_eq!(xhci::isoch_interval(Speed::High, 1), 0);
+    assert_eq!(xhci::isoch_interval(Speed::High, 4), 3);
+    assert_eq!(xhci::isoch_interval(Speed::High, 0), 0, "0 is no interval: taken as 1");
+    assert_eq!(xhci::isoch_interval(Speed::Full, 16), 15);
+}

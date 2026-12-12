@@ -35,6 +35,8 @@
 //!   - `storage`: a stick's SCSI commands over the Bulk-Only Transport.
 //!   - `net`: network adapters (CDC-ECM): finding one, its address, its
 //!     notifications, and its frames put back together (usbnet-1).
+//!   - `audio`: a USB Audio Class 1 speaker's descriptors and requests,
+//!     and how its stream is cut into isochronous packets (K240).
 //!
 //! All of it is written against `xhci::Bus` and tested on the host
 //! against a simulated controller with simulated devices (`tests/`).
@@ -42,6 +44,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod audio;
 pub mod class;
 pub mod dbc;
 pub mod descriptor;

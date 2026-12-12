@@ -33,6 +33,9 @@ gl = { path = "../gl" }
 ttf = { path = "../ttf" }
 # HTML read and laid out (K235), for browse.
 html = { path = "../html" }
+# FLAC files, for `play` (K238).
+flac = { path = "../flac" }
+wav = { path = "../wav" }
 script = { path = "../script" }
 heap = { path = "../heap" }
 fileserver = { path = "../fileserver" }
@@ -56,6 +59,7 @@ sdhci = { path = "../sdhci" }
 bluetooth = { path = "../bluetooth" }
 e1000 = { path = "../e1000" }
 hda = { path = "../hda" }
+vsound = { path = "../vsound" }
 usb = { path = "../usb" }
 # HID report descriptors, for USB devices beyond the boot protocol.
 hid = { path = "../hid" }

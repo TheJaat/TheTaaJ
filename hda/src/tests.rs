@@ -28,6 +28,10 @@ struct Node {
     children: (u8, u8),
     group_type: u32,
     out_amp_caps: u32,
+    /// The root node's VENDOR_ID; a converter's SUPPORTED_PCM (K241,
+    /// K242).
+    vendor: u32,
+    pcm: u32,
     // Set by commands.
     power: Option<u8>,
     stream: Option<u8>,
@@ -66,6 +70,8 @@ struct State {
     input: Stream,
     /// How many bytes the input stream has written: byte n is `heard(n)`.
     heard: u64,
+    /// Interrupt control, as last written.
+    intctl: u32,
 }
 
 #[derive(Default)]
@@ -105,6 +111,8 @@ impl State {
                     verb::PIN_CAPS => n.pin_caps,
                     verb::CONNECTION_COUNT => u32::from(n.connection_count),
                     verb::OUT_AMP_CAPS => n.out_amp_caps,
+                    verb::VENDOR_ID => n.vendor,
+                    verb::SUPPORTED_PCM => n.pcm,
                     other => panic!("parameter {other:#x}"),
                 };
             }
@@ -265,6 +273,7 @@ impl Bus for Sim {
                 }
             }
             reg::ICOI => s.icoi = value,
+            reg::INTCTL => s.intctl = value,
             r if r == OUTPUT_SD + reg::sd::CTL => {
                 if value & reg::sd::CTL_RESET != 0 {
                     s.lpib = 0;
@@ -377,6 +386,7 @@ fn machine(nodes: Vec<Node>, pages: usize) -> Sim {
         mute_codec: false,
         input: Stream::default(),
         heard: 0,
+        intctl: 0,
     })))
 }
 
@@ -487,8 +497,11 @@ fn taken_too_late_the_oldest_is_lost_and_counted() {
     let n = p.take(&mut buffer).unwrap();
     let (recorded, lost) = p.record_stop().unwrap();
     assert!(lost > 0, "nothing counted lost");
-    assert_eq!(lost + n as u64, recorded, "each byte either taken or lost");
-    assert!(lost % 4 == 0, "lost in whole frames");
+    // Taken in multiples of 8 bytes (sound-7): 15876 recorded leaves 4
+    // for the next take.
+    let left = recorded - lost - n as u64;
+    assert!(left < 8, "each byte taken, lost, or (under 8) left for the next take: {left} left");
+    assert!(lost % 8 == 0 && n % 8 == 0, "lost and taken in whole frames of any format");
     assert!(buffer[..n].iter().enumerate().all(|(k, &b)| b == heard(lost + k as u64)), "what is taken follows on from what was lost");
 }
 
@@ -543,6 +556,14 @@ fn formats_are_the_words_the_standard_gives() {
     assert_eq!(format(8_000, 1), Some(0x0510));
     assert_eq!(format(11_025, 2), None);
     assert_eq!(format(48_000, 3), None);
+    // K242: 24 and 32 bits, in 32-bit containers.
+    assert_eq!(format_bits(48_000, 2, 24), Some(0x0031));
+    assert_eq!(format_bits(48_000, 2, 32), Some(0x0041));
+    assert_eq!(format_bits(48_000, 2, 20), None);
+    assert_eq!(bytes_per_second(0x0011), Some(192_000));
+    assert_eq!(bytes_per_second(0x0031), Some(384_000));
+    assert_eq!(bytes_per_second(0x0041), Some(384_000));
+    assert_eq!(bytes_per_second(0x0021), None, "20 bits: not made here");
 }
 
 #[test]
@@ -585,6 +606,77 @@ fn the_way_out_is_found_through_a_selector_and_a_mixer() {
     assert_eq!(s.nodes[9].chosen, Some(1));
     assert_eq!(s.nodes[9].in_amp, Some(1 << 14 | 3 << 12 | 1 << 8), "the mixer's input from the DAC unmuted");
     assert_eq!(s.nodes[7].out_amp, Some(1 << 15 | 3 << 12 | 0x1F));
+}
+
+/// K241: the quirk table's pin configurations come before the codec's
+/// own. Pin 6 says "nothing connected" and is passed over; a quirk for
+/// this codec that says it is a speaker makes it the way out.
+#[test]
+fn a_quirk_puts_a_pin_back_that_the_codec_said_was_not_there() {
+    static FIXED: &[quirks::Quirk] = &[quirks::Quirk { id: 0x10EC_0001, name: "a test codec", pins: &[(6, 0x9017_0110)], only_16_bits: false, note: "pin 6 is the speaker" }];
+    let mut nodes = mixer_codec();
+    nodes[0].vendor = 0x10EC_0001;
+    let sim = machine(nodes.clone(), 8);
+    let mut c = Controller::start(sim.clone()).unwrap();
+    assert_eq!(c.find_output().unwrap().pin, 7, "without the quirk");
+    c.quirks = FIXED;
+    assert_eq!(c.quirk(0).map(|q| q.name), Some("a test codec"));
+    let path = c.find_output().unwrap();
+    assert_eq!((path.dac, path.pin), (4, 6), "the pin the quirk says is a speaker");
+    // Another codec: the quirk is not its.
+    nodes[0].vendor = 0x10EC_0002;
+    let mut c = Controller::start(machine(nodes, 8)).unwrap();
+    c.quirks = FIXED;
+    assert_eq!((c.quirk(0), c.find_output().unwrap().pin), (None, 7));
+}
+
+/// K242: the DAC's sample sizes, from its SUPPORTED_PCM - or its
+/// group's when it says none - and a quirk that keeps it at 16.
+#[test]
+fn the_dacs_sample_sizes_are_read() {
+    let mut nodes = qemu_output();
+    let mut bits = |dac_pcm: u32, group_pcm: u32, only_16: bool| {
+        static SIXTEEN: &[quirks::Quirk] = &[quirks::Quirk { id: 0x1234_5678, name: "16 only", pins: &[], only_16_bits: true, note: "plays 24 bits as noise" }];
+        nodes[0].vendor = 0x1234_5678;
+        nodes[2].pcm = dac_pcm;
+        nodes[1].pcm = group_pcm;
+        let mut c = Controller::start(machine(nodes.clone(), 8)).unwrap();
+        if only_16 {
+            c.quirks = SIXTEEN;
+        }
+        let path = c.find_output().unwrap();
+        c.dac_bits(&path)
+    };
+    assert_eq!(bits(1 << 17, 0, false), 16, "16 bits only (QEMU's)");
+    assert_eq!(bits(1 << 17 | 1 << 19, 0, false), 24);
+    assert_eq!(bits(1 << 17 | 1 << 19 | 1 << 20, 0, false), 32);
+    assert_eq!(bits(0, 1 << 17 | 1 << 20, false), 32, "the group's, when the DAC says none");
+    assert_eq!(bits(1 << 20, 0, true), 16, "kept at 16 by its quirk");
+}
+
+/// sound-7: the ADC's sizes, read as the DAC's are; QEMU's micro codec
+/// says 16 only.
+#[test]
+fn the_adcs_sample_sizes_are_read() {
+    let mut nodes = qemu_micro();
+    let mut bits = |adc_pcm: u32, group_pcm: u32, only_16: bool| {
+        static SIXTEEN: &[quirks::Quirk] = &[quirks::Quirk { id: 0x1234_5678, name: "16 only", pins: &[], only_16_bits: true, note: "records 24 bits as noise" }];
+        nodes[0].vendor = 0x1234_5678;
+        nodes[4].pcm = adc_pcm;
+        nodes[1].pcm = group_pcm;
+        let mut c = Controller::start(machine(nodes.clone(), 8)).unwrap();
+        if only_16 {
+            c.quirks = SIXTEEN;
+        }
+        let way = c.find_input().unwrap();
+        c.adc_bits(&way)
+    };
+    assert_eq!(bits(1 << 17, 0, false), 16, "16 bits only (QEMU's)");
+    assert_eq!(bits(1 << 17 | 1 << 18, 0, false), 16, "20 bits is used at 16");
+    assert_eq!(bits(1 << 17 | 1 << 19, 0, false), 24);
+    assert_eq!(bits(1 << 17 | 1 << 19 | 1 << 20, 0, false), 32);
+    assert_eq!(bits(0, 1 << 17 | 1 << 19, false), 24, "the group's, when the ADC says none");
+    assert_eq!(bits(1 << 19, 0, true), 16, "kept at 16 by its quirk");
 }
 
 #[test]
@@ -662,9 +754,10 @@ fn starved_it_plays_silence_and_then_what_comes() {
     assert!(start > 0, "silence between them");
     assert!(gap[start..start + 3000].iter().all(|&b| b == 0x22), "the second sound whole");
     assert!(gap[start + 3000..].iter().all(|&b| b == 0), "then silence, not the ring again");
-    // Once fed, the second sound waits only for the few ticks of silence
-    // kept ahead (SILENCE_TICKS: 3 at 44.1 kHz stereo are 5292 bytes),
-    // not a quarter of the ring.
+    // Once fed, the second sound waits only for the segment it is put
+    // ahead of the controller (AHEAD_OF_CONTROLLER, 1 KiB) and the tick
+    // the simulated controller plays at once - not a quarter of the
+    // ring, nor (K239) three ticks of silence kept ahead.
     let waited = 3000 + start - fed_at;
     assert!(waited <= 4 * 1764, "it was heard {waited} bytes after it was fed");
 }
@@ -680,4 +773,89 @@ fn the_ring_counts_what_is_played_round_its_end() {
     assert_eq!(ring.played, 1100);
     assert!(ring.drained());
     assert_eq!(ring.at(), 900);
+}
+
+/// K239: no more is taken than the lead - 20 ms, 3528 bytes at 44.1 kHz
+/// stereo - and once that much is in, the stream starts on its own.
+#[test]
+fn what_is_taken_is_bounded_by_the_lead_and_starts_the_stream() {
+    let sim = machine(qemu_output(), 1 + 16);
+    let mut p = player(&sim).unwrap();
+    p.start(format(44_100, 2).unwrap()).unwrap();
+    assert_eq!(p.lead(), 3528);
+    let sound = vec![0x33u8; 20_000];
+    assert_eq!(p.feed(&sound), 3528, "the lead and no more");
+    assert_eq!(p.feed(&sound), 0, "nothing more until the controller moves");
+    assert!(!p.running());
+    p.poll().unwrap();
+    assert!(p.running(), "a lead's worth starts it");
+    p.controller.bus().pause(); // a tick: 1764 bytes played
+    assert_eq!(p.feed(&sound), 1764, "room as it plays");
+    assert_eq!(p.underruns, 0);
+}
+
+/// K239: the feeding falling behind the controller (past the start's
+/// grace) is an underrun: counted, and the lead grows by 10 ms - to the
+/// old 100 ms at most. Within the start's grace it is not one.
+#[test]
+fn an_underrun_lengthens_the_lead_up_to_its_most() {
+    let sim = machine(qemu_output(), 1 + 32);
+    let mut p = player(&sim).unwrap();
+    p.start(format(44_100, 2).unwrap()).unwrap();
+    let piece = vec![0x44u8; 3528];
+    assert_eq!(p.feed(&piece), 3528);
+    p.poll().unwrap();
+    // Starved within the first 100 ms (two ticks played): the device
+    // filling its own buffer, not counted.
+    for _ in 0..2 {
+        p.controller.bus().pause();
+    }
+    assert!(p.feed(&piece) > 0);
+    assert_eq!((p.underruns, p.lead()), (0, 3528));
+    let mut leads = Vec::new();
+    for _ in 0..12 {
+        // Starved for long past the grace: the controller passes all of it.
+        for _ in 0..12 {
+            p.controller.bus().pause();
+        }
+        assert!(p.feed(&piece) > 0);
+        leads.push(p.lead());
+    }
+    assert_eq!(p.underruns, 12);
+    assert_eq!(&leads[..3], &[5292, 7056, 8820], "10 ms more each time");
+    assert_eq!(*leads.last().unwrap(), 17640, "100 ms at most");
+}
+
+/// K239: the output's BDL is in segments of a quarter page, each one
+/// interrupting when read, and the stream's interrupt is let through:
+/// its IOCE, and GIE with its bit in INTCTL (stream descriptor 1 - the
+/// input's is 0).
+#[test]
+fn the_output_interrupts_at_every_segment() {
+    let sim = machine(qemu_output(), 1 + 8);
+    let mut p = player(&sim).unwrap();
+    p.controller.interrupts();
+    p.start(format(48_000, 2).unwrap()).unwrap();
+    let s = sim.0.borrow();
+    assert_eq!(usize::from(s.lvi) + 1, 8 * PAGE / SEGMENT);
+    for n in 0..=usize::from(s.lvi) {
+        let at = (s.bdl - PHYSICAL) as usize + 16 * n;
+        let words: Vec<u32> = (0..4).map(|w| u32::from_le_bytes(s.memory[at + 4 * w..at + 4 * w + 4].try_into().unwrap())).collect();
+        assert_eq!(words[2], SEGMENT as u32);
+        assert_eq!(words[3] & 1, 1, "IOC on entry {n}");
+    }
+    assert_ne!(s.ctl & reg::sd::CTL_IOCE, 0);
+    assert_eq!(s.intctl, reg::INTCTL_GIE | 1 << 1);
+}
+
+/// Without `interrupts` nothing is let through: a driver that polls
+/// gets no interrupts it does not answer.
+#[test]
+fn a_polling_player_leaves_interrupts_off() {
+    let sim = machine(qemu_output(), 1 + 8);
+    let mut p = player(&sim).unwrap();
+    p.start(format(48_000, 2).unwrap()).unwrap();
+    let s = sim.0.borrow();
+    assert_eq!(s.ctl & reg::sd::CTL_IOCE, 0);
+    assert_eq!(s.intctl, 0);
 }

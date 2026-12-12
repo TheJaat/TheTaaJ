@@ -22,10 +22,17 @@
 //! its two bulk endpoints; `storage::Storage::start`, in the stick's
 //! class driver, asks it what it is (K78).
 //!
+//! A device with none of those but with a speaker (USB Audio Class 1,
+//! K240: an AudioStreaming setting that plays PCM) is configured, its
+//! streaming interface put in that setting, its rate set where it may
+//! be, and its isochronous endpoint configured; its class driver,
+//! `usbaudio`, sends the packets.
+//!
 //! A device that has none of these keeps its slot and address (it
 //! answers, and can be told about), but nothing more: the caller may
 //! give the slot back.
 
+use crate::audio::{self, Speaker};
 use crate::descriptor::{self, Configuration, Interface};
 use crate::storage::Pipes;
 use crate::xhci::{Bus, Controller, Speed};
@@ -96,6 +103,11 @@ pub struct Attached {
     /// A Bluetooth radio (K219): configured, its event endpoint asked
     /// for its first packet. Driven by `usbbt`.
     pub radio: Option<Radio>,
+    /// A speaker (K240): set up, its endpoint ready for packets. Played
+    /// to by its class driver, `usbaudio`.
+    pub speaker: Option<Playing>,
+    /// A speaker that is not driven: why.
+    pub speaker_problem: Option<&'static str>,
 }
 
 /// A Bluetooth radio's interface, its event endpoint (interrupt IN) and
@@ -149,6 +161,14 @@ impl Network {
             crate::net::Framing::Ncm(ntb) => crate::net::ntb_zero_length_after(length, packet, ntb.out_max),
         }
     }
+}
+
+/// A speaker, set up: its setting, its endpoint's DCI, the rate set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Playing {
+    pub speaker: Speaker,
+    pub dci: u8,
+    pub rate: u32,
 }
 
 impl Attached {
@@ -228,6 +248,8 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
     let total = descriptor::configuration_length(controller.control_data(n)).ok_or("the configuration descriptor is not one")?;
     let n = read(controller, descriptor::CONFIGURATION, total.min(4096))?;
     let config = descriptor::configuration(controller.control_data(n)).ok_or("the configuration descriptor is not one")?;
+    // Read from the same bytes, before the next request overwrites them.
+    let found_speaker = audio::speaker(controller.control_data(n));
     // A network adapter (usbnet-1): in this configuration, or - an
     // adapter with several, RNDIS's first, as QEMU's usb-net and many
     // phones have - in another. NCM is taken before ECM where a device
@@ -260,6 +282,8 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
         serial: None,
         network: None,
         radio: None,
+        speaker: None,
+        speaker_problem: None,
     };
     if device.class == descriptor::CLASS_HUB || attached.class == descriptor::CLASS_HUB {
         let status = config.interfaces.iter().flatten().find(|i| i.class == descriptor::CLASS_HUB).and_then(|i| i.interrupt_in);
@@ -299,6 +323,11 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
             match set_up_radio(controller, slot, config.value, &interface) {
                 Ok(radio) => attached.radio = Some(radio),
                 Err(why) => attached.storage_problem = Some(why),
+            }
+        } else if let Some(speaker) = found_speaker {
+            match set_up_speaker(controller, slot, config.value, speaker, speed) {
+                Ok(playing) => attached.speaker = Some(playing),
+                Err(why) => attached.speaker_problem = Some(why),
             }
         }
         return Ok(attached); // nothing else here this driver uses
@@ -626,6 +655,31 @@ fn set_up_ntb<B: Bus>(controller: &mut Controller<B>, slot: u8, control: u8, cap
             .map_err(|_| "the adapter would not take this driver's largest NTB")?;
     }
     Ok(setup.layout)
+}
+
+/// A speaker (K240): configured; its isochronous endpoint set up; its
+/// streaming interface put in the setting chosen (`audio::speaker`) -
+/// from alternate 0, which has no endpoint and uses no bandwidth; and
+/// its rate set, if its endpoint takes that (a speaker of one rate need
+/// not). Its rate: 48 kHz if it takes it (`Speaker::best_rate`).
+fn set_up_speaker<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8, speaker: Speaker, speed: Speed) -> Result<Playing, &'static str> {
+    let rate = speaker.best_rate();
+    if !speaker.fits(rate, matches!(speed, Speed::High | Speed::Super)) {
+        return Err("its largest packet does not hold an interval of its rate");
+    }
+    controller
+        .control(slot, descriptor::set_configuration(configuration), &[])
+        .map_err(|_| "the device would not take its configuration")?;
+    let dci = controller.configure_isoch_out(slot, speaker.endpoint, speaker.packet, speaker.interval)?;
+    controller
+        .control(slot, audio::set_interface(speaker.interface, speaker.alternate), &[])
+        .map_err(|_| "the device would not take its streaming setting")?;
+    if speaker.rate_control {
+        controller
+            .control(slot, audio::set_rate(speaker.endpoint), &audio::rate_bytes(rate))
+            .map_err(|_| "the device would not take its rate")?;
+    }
+    Ok(Playing { speaker, dci, rate })
 }
 
 /// A hub (K2, journal entry 260): configured, the controller told it is

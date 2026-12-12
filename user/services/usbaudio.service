@@ -1,0 +1,10 @@
+# USB speakers (K240): handed over by usb, the bus driver, with the
+# sound buffer. The audio service's sound, made the speaker's rate and
+# format, goes to it in isochronous packets - the mixer's card when
+# there is no HD Audio card (init gives it usbaudio.card).
+when usb
+grant usbaudio.link send receive
+grant usbaudio.card receive
+grant usbaudio.ping.rx receive
+watch usbaudio.ping.tx ping 200
+priority interactive

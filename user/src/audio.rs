@@ -124,9 +124,18 @@ impl Audio {
 
     /// Ready to play `rate` Hz, `channels` channels (1 or 2), 16 bits.
     pub fn start(&self, rate: u32, channels: u8) -> Result<(), AudioError> {
-        let mut request = [audio::START, 0, 0, 0, 0, channels];
+        self.start_bits(rate, channels, 16)
+    }
+
+    /// Ready to play `rate` Hz, `channels` channels (the mixer takes 1
+    /// to 8 - 5.1 and 7.1 folded to two), samples of `bits`: 16, 24
+    /// (three bytes) or 32 (four), little-endian (K242). 16 is asked
+    /// for in START's old five bytes, so an older driver takes it too.
+    pub fn start_bits(&self, rate: u32, channels: u8, bits: u8) -> Result<(), AudioError> {
+        let mut request = [audio::START, 0, 0, 0, 0, channels, bits];
         request[1..5].copy_from_slice(&rate.to_le_bytes());
-        self.ask(&request, &mut [0; 160]).map(|_| ())
+        let length = if bits == 16 { 6 } else { 7 };
+        self.ask(&request[..length], &mut [0; 160]).map(|_| ())
     }
 
     /// Samples, in as many requests as they need; returns when they
@@ -149,9 +158,18 @@ impl Audio {
 
     /// Recording `rate` Hz, `channels` channels, 16 bits, from now.
     pub fn record(&self, rate: u32, channels: u8) -> Result<(), AudioError> {
-        let mut request = [audio::RECORD, 0, 0, 0, 0, channels];
+        self.record_bits(rate, channels, 16)
+    }
+
+    /// As `record`, with samples of `bits` (sound-7): 16, or 24 or 32 -
+    /// each taken as four bytes, the sample at their top. A card whose
+    /// input does not take them refuses (`AudioError::Refused` with
+    /// UNSUPPORTED): ask for 16. 16 is asked as before, in five bytes.
+    pub fn record_bits(&self, rate: u32, channels: u8, bits: u8) -> Result<(), AudioError> {
+        let mut request = [audio::RECORD, 0, 0, 0, 0, channels, bits];
         request[1..5].copy_from_slice(&rate.to_le_bytes());
-        self.ask(&request, &mut [0; 160]).map(|_| ())
+        let length = if bits == 16 { 6 } else { 7 };
+        self.ask(&request[..length], &mut [0; 160]).map(|_| ())
     }
 
     /// What has been recorded since the last take, into `buffer` (a
@@ -191,6 +209,24 @@ impl Audio {
 
     pub fn stop(&self) -> Result<(), AudioError> {
         self.ask(&[audio::STOP], &mut [0; 160]).map(|_| ())
+    }
+
+    /// The volume (K237): the whole sound's (`all`), or this stream's
+    /// own, 0 to 100, and muted. The audio service's: the driver alone
+    /// refuses it.
+    pub fn set_volume(&self, all: bool, level: u8, muted: bool) -> Result<(), AudioError> {
+        let which = if all { audio::VOLUME_ALL } else { audio::VOLUME_STREAM };
+        self.ask(&[audio::VOLUME, which, level, u8::from(muted)], &mut [0; 160]).map(|_| ())
+    }
+
+    /// The volume: `((level, muted) of the whole sound, (level, muted)
+    /// of this stream)`.
+    pub fn volume(&self) -> Result<((u8, bool), (u8, bool)), AudioError> {
+        let mut reply = [0u8; 160];
+        if self.ask(&[audio::VOLUME_GET], &mut reply)? < 4 {
+            return Err(AudioError::Unreachable(Error::InvalidArgument));
+        }
+        Ok(((reply[1], reply[2] != 0), (reply[3], reply[4] != 0)))
     }
 
     /// The card, described by its driver.

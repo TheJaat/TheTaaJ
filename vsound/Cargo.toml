@@ -1,0 +1,8 @@
+[package]
+name = "vsound"
+version = "0.1.0"
+edition = "2021"
+description = "virtio-snd (virtio 1.2, 5.14): the sound device's messages, read as untrusted, and playing and recording through it"
+publish = false
+
+[dependencies]

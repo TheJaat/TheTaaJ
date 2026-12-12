@@ -230,6 +230,12 @@ pub const DRIVERS: &[Driver] = &[
     // Each ring: its BDL's page and 16 pages (64 KiB) - the output's,
     // then the input's (K48).
     Driver { name: "audio", kind: Kind::Audio, dma_pages: 2 * (1 + 16), matches: Match::PciSubclass(hda::CLASS, hda::SUBCLASS) },
+    // virtio-snd (K127: sound where there is no HD Audio - AArch64's and
+    // RISC-V's `virt`): four queues of two pages, a page for control
+    // messages and events, then four transmit and four receive slots of
+    // 16 KiB (user/src/bin/vsound.rs, `DMA_NEEDED`). Modern only: vsound
+    // refuses a version 1 device, with a message.
+    Driver { name: "vsound", kind: Kind::Audio, dma_pages: 41, matches: Match::Mmio(virtio::mmio::DEVICE_SOUND) },
     // QEMU's teaching device, in `iommu64-test` only: a page to copy
     // through (user/src/bin/edu.rs).
     Driver { name: "edu", kind: Kind::Test, dma_pages: 1, matches: Match::PciIds(EDU_VENDOR, &[EDU_DEVICE]) },
@@ -274,6 +280,11 @@ pub fn for_mmio(kind: u32, version: u32) -> Option<&'static Driver> {
 /// Apart from the controller's own memory, so that usbstorage reaches
 /// nothing of the controller's rings and contexts.
 pub const USB_STICK_BUFFER_PAGES: u64 = usb::storage::BUFFER.div_ceil(4096) as u64;
+
+/// The USB speakers' sound buffer (K240): DMA memory of the controller's
+/// too, given by init to usb, which hands it to usbaudio - a page for
+/// each batch of isochronous packets (`usb::audio::BUFFER`).
+pub const USB_SOUND_BUFFER_PAGES: u64 = usb::audio::BUFFER.div_ceil(4096) as u64;
 
 /// How many pages of DMA memory `driver`'s device gets: the same for
 /// every row of that driver.
@@ -499,6 +510,7 @@ mod tests {
         // QEMU's standard VGA, and bochs-display (K217).
         assert_eq!(name(for_pci(&pci(0x1234, 0x1111, (3, 0, 0)))), Some("bochs"));
         assert_eq!(name(for_pci(&pci(0x1234, 0x1111, (3, 0x80, 0)))), Some("bochs"), "bochs-display");
+        assert_eq!(name(for_mmio(virtio::mmio::DEVICE_SOUND, 2)), Some("vsound"));
     }
 
     #[test]
@@ -526,7 +538,9 @@ mod tests {
         // The controller's own; the sticks' buffer is apart since K78.
         assert_eq!(dma_pages("usb"), Some(69));
         assert_eq!(USB_STICK_BUFFER_PAGES, 33);
+        assert_eq!(USB_SOUND_BUFFER_PAGES, 16);
         assert_eq!(dma_pages("audio"), Some(34));
+        assert_eq!(dma_pages("vsound"), Some(41));
         assert_eq!(dma_pages("shell"), None);
     }
 

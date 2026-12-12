@@ -1,0 +1,562 @@
+//! usbaudio - the class driver for USB speakers (TheTaaJ K240).
+//!
+//! `usb`, the bus driver, enumerates what is plugged in; a speaker (USB
+//! Audio Class 1: an AudioStreaming setting that plays PCM) it sets up -
+//! its streaming setting chosen, its rate set, its isochronous endpoint
+//! configured - and hands here (`usb::class`), with the sound buffer: DMA
+//! memory of this program's, init's, which the controller reads the
+//! packets from.
+//!
+//! This program is a sound card's driver to the audio service (`mixer`):
+//! it answers the same requests on the same protocol as `audio`, the HD
+//! Audio driver (abi::audio: START, SAMPLES, DRAIN, STOP, INFO). What the
+//! mixer sends (its 44.1 kHz stereo) is made the speaker's rate (48 kHz
+//! for QEMU's `usb-audio`: `hda::mix::Resampler::between`) and format
+//! (its channels, its bytes per sample), and cut into batches of packets
+//! - a packet an interval (1 ms at full speed), a batch 5 ms - each
+//! written to a page of the sound buffer and sent to `usb` as one `Iso`.
+//! The bus queues them on the endpoint; the controller sends one packet
+//! each interval, by its own clock, and answers when a batch's last has
+//! gone. That answer is this program's clock, as the HD Audio card's
+//! interrupt is `audio`'s: SAMPLES is answered once what is ahead of the
+//! speaker - queued here and in flight - is within the lead (20 ms, 10
+//! more after each underrun, at most 100: `hda::LEAD_MS`'s rule), which
+//! paces the mixer (K239).
+//!
+//! Isochronous packets are never retried: one the controller could not
+//! send in its interval is lost, and said so (a missed interval). When
+//! nothing is queued the speaker plays silence: an underrun, counted.
+//!
+//! Startup handles, from init:
+//!   0  the channel to usb (send and receive)
+//!   1  the sound card's requests (abi::audio), from the mixer - when
+//!      there is no HD Audio card, the mixer's card is this program
+//!   2  pings from init (abi::PING)
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use abi::audio;
+use alloc::collections::VecDeque;
+use hda::mix::{self, Format, Frame, Resampler};
+use taaj::{println, Error, Handle};
+use usb::audio::{packets_for, BATCH_PACKETS_MAX, BATCH_SPAN, BUFFER};
+use usb::class::{Message, Place, Sound, What, MESSAGE_MAX};
+
+taaj::program!(main);
+
+/// What is kept ahead of the speaker, in ms: as `hda::Player`'s lead.
+const LEAD_MS: u64 = 20;
+const LEAD_STEP_MS: u64 = 10;
+const LEAD_MOST_MS: u64 = 100;
+/// A batch: this long, or fewer packets if they are long (a page holds
+/// a batch) or more than a batch may have.
+const BATCH_MS: u64 = 5;
+/// How long the bus may take to answer a batch, in ticks: far more than
+/// the 100 ms most that is queued.
+const PATIENCE: u64 = 100;
+
+/// The speaker handed over.
+#[derive(Clone, Copy)]
+struct Speaker {
+    slot: u8,
+    port: u8,
+    route: u32,
+    vendor: u16,
+    product: u16,
+    sound: Sound,
+}
+
+impl Speaker {
+    /// Packets in a batch, and frames in a full one.
+    fn batch(&self) -> (usize, usize) {
+        let per_packet = self.sound.frames_per_packet().max(1);
+        let by_time = (BATCH_MS * 1000 / u64::from(self.sound.interval_us.max(1))).max(1) as usize;
+        let by_page = (BATCH_SPAN / (per_packet * self.sound.frame_bytes()).max(1)).max(1);
+        let packets = by_time.min(by_page).min(BATCH_PACKETS_MAX);
+        (packets, packets * per_packet)
+    }
+}
+
+/// A batch sent and not yet answered.
+struct InFlight {
+    seq: u32,
+    frames: usize,
+}
+
+/// The stream the mixer started.
+struct Stream {
+    /// START's rate and channels: what SAMPLES's bytes are.
+    rate: u32,
+    frame_bytes: usize,
+    resampler: Resampler,
+    /// Frames at the speaker's rate, not yet sent.
+    queue: VecDeque<Frame>,
+    /// A SAMPLES's answer, held until what is ahead is within the lead.
+    held: Option<Handle>,
+    /// A DRAIN's answer, held until everything has gone.
+    draining: Option<Handle>,
+    /// Bytes given (START's format), for the drain's line.
+    given: u64,
+    /// How far ahead of the speaker each SAMPLES left the sound (frames
+    /// at the speaker's rate): least, most, sum, count - K239's measure.
+    ahead: (u64, u64, u64, u64),
+    underruns: u32,
+    /// Batches the bus answered with an error (a packet not sent in
+    /// its interval), and the last completion code said.
+    missed: u32,
+    missed_code: u8,
+    /// The first batch has been sent: from then on, nothing in flight
+    /// and nothing queued is an underrun.
+    flowing: bool,
+}
+
+struct Driver {
+    link: Handle,
+    /// The sound buffer, mapped; its handle.
+    buffer: Option<(*mut u8, Handle)>,
+    speaker: Option<Speaker>,
+    /// The noise that dithers the mixer's 24 bits for a 16-bit speaker
+    /// (sound-6; `mix::Dither`), kept from batch to batch.
+    dither: mix::Dither,
+    stream: Option<Stream>,
+    in_flight: VecDeque<InFlight>,
+    seq: u32,
+    /// The page of the sound buffer the next batch goes in.
+    page: usize,
+    /// When the bus last answered (or the first batch went), in ticks.
+    heard_at: u64,
+}
+
+fn answer(to: Handle, reply: &[u8]) {
+    let _ = taaj::send(to, reply, &[]);
+    let _ = taaj::close(to);
+}
+
+impl Driver {
+    fn lead_frames(&self) -> usize {
+        let (Some(speaker), Some(stream)) = (&self.speaker, &self.stream) else { return 0 };
+        let ms = (LEAD_MS + LEAD_STEP_MS * u64::from(stream.underruns)).min(LEAD_MOST_MS);
+        (u64::from(speaker.sound.rate) * ms / 1000) as usize
+    }
+
+    /// Frames ahead of the speaker: queued here, and in flight.
+    fn ahead(&self) -> usize {
+        self.stream.as_ref().map_or(0, |s| s.queue.len()) + self.in_flight.iter().map(|b| b.frames).sum::<usize>()
+    }
+
+    /// What is ahead, as bytes of START's format: SAMPLES's answer.
+    fn pending_bytes(&self) -> u32 {
+        let (Some(speaker), Some(stream)) = (&self.speaker, &self.stream) else { return 0 };
+        let frames = self.ahead() as u64 * u64::from(stream.rate) / u64::from(speaker.sound.rate.max(1));
+        u32::try_from(frames * stream.frame_bytes as u64).unwrap_or(u32::MAX)
+    }
+
+    /// The stream ended (STOP, or the speaker gone): held answers given
+    /// `status`. What is in flight goes on, and is answered by the bus.
+    fn end(&mut self, status: u8) {
+        if let Some(stream) = self.stream.take() {
+            for held in [stream.held, stream.draining].into_iter().flatten() {
+                answer(held, &[status]);
+            }
+        }
+    }
+
+    /// The speaker went (or the bus started again): everything about it
+    /// forgotten.
+    fn lose_speaker(&mut self, why: &str) {
+        if let Some(speaker) = self.speaker.take() {
+            println!("[usbaudio] port {}: the speaker {why}", Place(speaker.port, speaker.route));
+        }
+        self.end(audio::DEVICE);
+        self.in_flight.clear();
+    }
+
+    /// Sends what is queued, a batch at a time, while the lead has room
+    /// in flight: full batches - or, draining, the last one short.
+    fn pump(&mut self) {
+        let Some(speaker) = self.speaker else { return };
+        let Some((base, _)) = self.buffer else { return };
+        let (packets_max, batch_frames) = speaker.batch();
+        let per_packet = speaker.sound.frames_per_packet().max(1);
+        let lead = self.lead_frames().max(batch_frames);
+        loop {
+            let in_flight: usize = self.in_flight.iter().map(|b| b.frames).sum();
+            let Some(stream) = self.stream.as_mut() else { return };
+            let draining = stream.draining.is_some();
+            let ready = stream.queue.len() >= batch_frames || (draining && !stream.queue.is_empty());
+            if !ready || in_flight >= lead || self.in_flight.len() >= BUFFER / BATCH_SPAN - 1 {
+                return;
+            }
+            let frames = stream.queue.len().min(batch_frames);
+            // The sound's last batch: made whole packets with silence
+            // (less than a packet's time, under a millisecond). QEMU's
+            // `usb-audio` takes a packet only if it is exactly its
+            // nominal size (192 bytes: `streambuf_put` in
+            // hw/usb/dev-audio.c returns 0 for any other) and the
+            // controller answers the batch with Short Packet (13) - one
+            // per sound, whenever its frames were not a whole number of
+            // packets, and that last packet was not heard. A real
+            // speaker takes a shorter packet; a whole one costs nothing.
+            let silence = if draining && frames == stream.queue.len() && frames % per_packet != 0 { per_packet - frames % per_packet } else { 0 };
+            let silence = if frames + silence <= batch_frames { silence } else { 0 };
+            stream.queue.extend(core::iter::repeat_n((0, 0), silence));
+            let frames = frames + silence;
+            let packets = packets_for(frames, per_packet).min(packets_max);
+            let at = self.page * BATCH_SPAN;
+            let bytes = speaker.sound.frame_bytes();
+            // SAFETY: the sound buffer is BUFFER bytes, mapped writable
+            // (checked when it came); a batch is at most a page
+            // (`Speaker::batch`), in its own page.
+            let page = unsafe { core::slice::from_raw_parts_mut(base.add(at), BATCH_SPAN) };
+            for (n, frame) in stream.queue.drain(..frames).enumerate() {
+                put_frame(frame, &speaker.sound, &mut self.dither, &mut page[n * bytes..(n + 1) * bytes]);
+            }
+            self.seq = self.seq.wrapping_add(1);
+            let request = Message::Iso {
+                seq: self.seq,
+                slot: speaker.slot,
+                dci: speaker.sound.dci,
+                at: at as u32,
+                frames: frames as u32,
+                frame: bytes as u8,
+                packets: packets as u8,
+            };
+            let mut out = [0u8; MESSAGE_MAX];
+            let n = request.encode(&mut out);
+            if taaj::send(self.link, &out[..n], &[]).is_err() {
+                return;
+            }
+            if self.in_flight.is_empty() {
+                self.heard_at = taaj::ticks();
+            }
+            self.in_flight.push_back(InFlight { seq: self.seq, frames });
+            stream.flowing = true;
+            self.page = (self.page + 1) % (BUFFER / BATCH_SPAN);
+        }
+    }
+
+    /// The bus answered batch `seq` (and any before it).
+    fn done(&mut self, seq: u32, failed: Option<u8>) {
+        let Some(index) = self.in_flight.iter().position(|b| b.seq == seq) else { return };
+        self.in_flight.drain(..=index);
+        self.heard_at = taaj::ticks();
+        if let Some(stream) = self.stream.as_mut() {
+            if let Some(code) = failed {
+                stream.missed += 1;
+                stream.missed_code = code;
+            }
+            let draining = stream.draining.is_some();
+            if self.in_flight.is_empty() && stream.flowing && !draining && stream.queue.len() < self.speaker.map_or(1, |s| s.batch().1) {
+                // Nothing left to send: the speaker hears silence.
+                stream.underruns += 1;
+                stream.flowing = false;
+            }
+        }
+        self.pump();
+        self.settle();
+    }
+
+    /// Answers what is held, if its time has come: a SAMPLES once what is
+    /// ahead is within the lead, a DRAIN once all has gone.
+    fn settle(&mut self) {
+        let ahead = self.ahead();
+        let lead = self.lead_frames();
+        let pending = self.pending_bytes();
+        let Some(stream) = self.stream.as_mut() else { return };
+        if ahead <= lead {
+            if let Some(held) = stream.held.take() {
+                let a = ahead as u64;
+                stream.ahead = (stream.ahead.0.min(a), stream.ahead.1.max(a), stream.ahead.2 + a, stream.ahead.3 + 1);
+                let mut reply = [audio::OK, 0, 0, 0, 0];
+                reply[1..5].copy_from_slice(&pending.to_le_bytes());
+                answer(held, &reply);
+            }
+        }
+        if stream.draining.is_some() && ahead == 0 {
+            let rate = u64::from(self.speaker.map_or(1, |s| s.sound.rate).max(1));
+            let ms = |frames: u64| frames * 1000 / rate;
+            let lead_ms = (LEAD_MS + LEAD_STEP_MS * u64::from(stream.underruns)).min(LEAD_MOST_MS);
+            let a = stream.ahead;
+            let delay = if a.3 > 0 {
+                let code = if stream.missed > 0 { alloc::format!(" (completion code {})", stream.missed_code) } else { alloc::string::String::new() };
+                alloc::format!("; ahead of the speaker {} to {} ms, {} on average; lead {lead_ms} ms, {} underrun(s), {} missed{code}", ms(a.0), ms(a.1), ms(a.2 / a.3), stream.underruns, stream.missed)
+            } else {
+                alloc::string::String::new()
+            };
+            println!("[usbaudio] played {} bytes{delay}", stream.given);
+            let drained = stream.draining.take();
+            self.stream = None;
+            if let Some(to) = drained {
+                answer(to, &[audio::OK]);
+            }
+        }
+    }
+
+    /// A request from the mixer.
+    fn request(&mut self, request: &[u8], reply_to: Option<Handle>) {
+        let give = |status: u8| {
+            if let Some(to) = reply_to {
+                answer(to, &[status]);
+            }
+        };
+        match request.split_first() {
+            Some((&audio::INFO, [])) => {
+                let text = match &self.speaker {
+                    Some(s) => alloc::format!(
+                        "USB speaker {:04x}:{:04x} at port {}: {} channel(s), {}-bit, {} Hz",
+                        s.vendor,
+                        s.product,
+                        Place(s.port, s.route),
+                        s.sound.channels,
+                        s.sound.bits,
+                        s.sound.rate
+                    ),
+                    None => alloc::string::String::from("USB audio: no speaker plugged in"),
+                };
+                if let Some(to) = reply_to {
+                    let mut reply = alloc::vec![audio::OK];
+                    reply.extend_from_slice(&text.as_bytes()[..text.len().min(159)]);
+                    answer(to, &reply);
+                }
+            }
+            Some((&audio::START, start)) if start.len() == 5 || start.len() == 6 => {
+                // Any format the mixer's resampler reads (K242: 16, 24
+                // or 32 bits, 1 to 8 channels): made the speaker's rate
+                // here, its samples' size in `put_frame`.
+                let Some(format) = Format::from_start(start) else { return give(audio::UNSUPPORTED) };
+                let (rate, channels) = (format.rate, format.channels);
+                let Some(speaker) = self.speaker.filter(|_| self.buffer.is_some()) else { return give(audio::DEVICE) };
+                let Some(resampler) = Resampler::of(format, speaker.sound.rate) else { return give(audio::UNSUPPORTED) };
+                self.end(audio::OK);
+                println!(
+                    "[usbaudio] playing: {rate} Hz, {channels} channel(s), {}-bit, made {} Hz, {} channel(s), {}-bit",
+                    format.bits, speaker.sound.rate, speaker.sound.channels, speaker.sound.bits
+                );
+                self.stream = Some(Stream {
+                    rate,
+                    frame_bytes: format.frame_bytes(),
+                    resampler,
+                    queue: VecDeque::new(),
+                    held: None,
+                    draining: None,
+                    given: 0,
+                    ahead: (u64::MAX, 0, 0, 0),
+                    underruns: 0,
+                    missed: 0,
+                    missed_code: 0,
+                    flowing: false,
+                });
+                give(audio::OK)
+            }
+            Some((&audio::SAMPLES, samples)) => {
+                let Some(stream) = self.stream.as_mut() else { return give(audio::NOT_STARTED) };
+                if stream.held.is_some() || stream.draining.is_some() {
+                    return give(audio::BAD_REQUEST);
+                }
+                stream.resampler.push(samples, &mut stream.queue);
+                stream.given += samples.len() as u64;
+                match reply_to {
+                    Some(to) => stream.held = Some(to),
+                    None => return,
+                }
+                self.pump();
+                self.settle();
+            }
+            Some((&audio::DRAIN, [])) => {
+                let Some(stream) = self.stream.as_mut() else { return give(audio::NOT_STARTED) };
+                if stream.draining.is_some() {
+                    return give(audio::BAD_REQUEST);
+                }
+                stream.resampler.finish(&mut stream.queue);
+                match reply_to {
+                    Some(to) => stream.draining = Some(to),
+                    None => {
+                        self.stream = None;
+                        return;
+                    }
+                }
+                self.pump();
+                self.settle();
+            }
+            Some((&audio::STOP, [])) => {
+                self.end(audio::OK);
+                give(audio::OK)
+            }
+            Some((&audio::RECORD | &audio::TAKE | &audio::RECORD_STOP, _)) => give(audio::NO_INPUT),
+            _ => give(audio::BAD_REQUEST),
+        }
+    }
+
+    /// A message from the bus.
+    fn message(&mut self, message: Message, handles: &[Handle]) {
+        match message {
+            Message::Welcome { .. } => {
+                self.lose_speaker("is forgotten: the bus driver started again");
+                match (self.buffer, handles.first()) {
+                    (None, Some(&memory)) => match map_buffer(memory) {
+                        Some(base) => self.buffer = Some((base, memory)),
+                        None => {
+                            println!("[usbaudio] the sound buffer could not be mapped: speakers not driven");
+                            let _ = taaj::close(memory);
+                        }
+                    },
+                    // The same memory again (init keeps it): the mapping
+                    // already made is used.
+                    (Some(_), Some(&memory)) => {
+                        let _ = taaj::close(memory);
+                    }
+                    (_, None) => {}
+                }
+            }
+            Message::Attached(device) => {
+                if let What::Speaker(sound) = device.what {
+                    let place = Place(device.port, device.route);
+                    if self.speaker.is_some() {
+                        println!("[usbaudio] port {place}: a second speaker - not used (one at a time)");
+                        return;
+                    }
+                    // What `usb::audio::speaker` lets through, checked
+                    // again (the bus is another program): and an
+                    // interval's packet within a batch's page.
+                    let packet_bytes = sound.frames_per_packet() * sound.frame_bytes();
+                    if !(1..=8).contains(&sound.channels) || !(1..=4).contains(&sound.sample_bytes) || packet_bytes == 0 || packet_bytes > BATCH_SPAN {
+                        println!("[usbaudio] port {place}: a speaker of a format not played here");
+                        return;
+                    }
+                    println!(
+                        "[usbaudio] port {place}: speaker {:04x}:{:04x} - {} channel(s), {}-bit, {} Hz, {} us packets",
+                        device.vendor, device.product, sound.channels, sound.bits, sound.rate, sound.interval_us
+                    );
+                    self.speaker = Some(Speaker { slot: device.slot, port: device.port, route: device.route, vendor: device.vendor, product: device.product, sound });
+                }
+            }
+            Message::Detached { slot } if self.speaker.is_some_and(|s| s.slot == slot) => self.lose_speaker("was unplugged"),
+            Message::Done { seq, result } => self.done(
+                seq,
+                match result {
+                    Ok(_) => None,
+                    Err(usb::xhci::Failure::Code(code)) => Some(code),
+                    Err(usb::xhci::Failure::TimedOut) => Some(0),
+                },
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// Maps the sound buffer, if it is all there.
+fn map_buffer(memory: Handle) -> Option<*mut u8> {
+    if !taaj::memory_size(memory).is_ok_and(|size| size as usize >= BUFFER) {
+        return None;
+    }
+    taaj::memory_map(memory, true).ok()
+}
+
+/// A frame of the mixer's (24-bit stereo, K242) as the speaker's: its
+/// first two channels left and right (one: their mean; more: silence in
+/// the rest), each sample in its bytes, little-endian, at the top (USB
+/// audio's samples are MSB-justified: 16 bits in 3 bytes are the top
+/// two). A 16-bit speaker's samples are dithered to 16 (sound-6), as the
+/// mixer's are for a 16-bit card: before, their low 8 bits were cut
+/// off, which is rounding's buzz and a half-step's bias too.
+fn put_frame(frame: Frame, sound: &Sound, dither: &mut mix::Dither, out: &mut [u8]) {
+    let bytes = usize::from(sound.sample_bytes);
+    for channel in 0..usize::from(sound.channels) {
+        let sample = match (sound.channels, channel) {
+            (1, _) => (frame.0 + frame.1) / 2,
+            (_, 0) => frame.0,
+            (_, 1) => frame.1,
+            _ => 0,
+        };
+        let sample = sample.clamp(-mix::FULL, mix::FULL - 1);
+        let slot = &mut out[channel * bytes..(channel + 1) * bytes];
+        if bytes == 2 {
+            slot.copy_from_slice(&dither.narrow(sample).to_le_bytes());
+        } else {
+            // The top `bytes` bytes of the 32-bit sample.
+            slot.copy_from_slice(&(sample << 8).to_le_bytes()[4 - bytes..]);
+        }
+    }
+}
+
+fn main() -> i64 {
+    let (Some(link), Some(requests)) = (taaj::startup_handle(0), taaj::startup_handle(1)) else {
+        println!("[usbaudio] started without its channels");
+        return 1;
+    };
+    let mut pings = taaj::startup_handle(2);
+    let mut out = [0u8; MESSAGE_MAX];
+    // A number of this life's own: the Welcome that answers it ends
+    // what was meant for the last one (as usbhid's).
+    let nonce = (taaj::ticks() as u32) | 1;
+    let n = Message::Hello { nonce }.encode(&mut out);
+    if taaj::send(link, &out[..n], &[]).is_err() {
+        println!("[usbaudio] usb is not there");
+        return 2;
+    }
+    let mut driver = Driver { link, buffer: None, speaker: None, dither: mix::Dither::new(), stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0 };
+    let mut welcomed = false;
+    let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    loop {
+        let mut waiting = [link, requests, 0];
+        let length = match pings {
+            Some(channel) => {
+                waiting[2] = channel;
+                3
+            }
+            None => 2,
+        };
+        // Batches in flight: the bus answers within PATIENCE, or the
+        // speaker is taken as gone.
+        let deadline = if driver.in_flight.is_empty() { u64::MAX } else { driver.heard_at + PATIENCE };
+        match taaj::object_wait_until(&waiting[..length], deadline) {
+            Ok(Some(0)) => match taaj::receive(link, &mut message, &mut handles) {
+                Ok((n, given)) => {
+                    let decoded = Message::decode(&message[..n]);
+                    if let Some(m) = decoded {
+                        welcomed |= m == Message::Welcome { nonce };
+                    }
+                    match decoded.filter(|_| welcomed) {
+                        Some(m) => driver.message(m, &handles[..given]),
+                        None => {
+                            for &handle in &handles[..given] {
+                                let _ = taaj::close(handle);
+                            }
+                        }
+                    }
+                }
+                Err(Error::PeerClosed) => return 0,
+                Err(_) => return 3,
+            },
+            Ok(Some(1)) => match taaj::receive(requests, &mut message, &mut handles) {
+                Ok((n, given)) => {
+                    for &extra in handles.iter().take(given).skip(1) {
+                        let _ = taaj::close(extra);
+                    }
+                    let reply = (given >= 1).then(|| handles[0]);
+                    driver.request(&message[..n], reply);
+                }
+                Err(Error::PeerClosed) => return 0,
+                Err(_) => {}
+            },
+            Ok(Some(_)) => {
+                if let Some(channel) = pings {
+                    if !taaj::answer_pings(channel) {
+                        pings = None;
+                    }
+                }
+            }
+            Ok(None) => {
+                if !driver.in_flight.is_empty() && taaj::ticks() >= driver.heard_at + PATIENCE {
+                    driver.lose_speaker("does not take its packets: given up");
+                }
+            }
+            Err(Error::PeerClosed) => return 0,
+            Err(_) => return 3,
+        }
+    }
+}

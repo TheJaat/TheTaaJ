@@ -160,6 +160,8 @@ impl Gpu {
             if answered >= count {
                 return true;
             }
+            // virtio-used-1: what the device gave back, checked.
+            taaj::device::check_queue("gpu", "control", &self.queue);
             if taaj::ticks() - started > 300 {
                 return false; // three seconds: the device is not answering
             }

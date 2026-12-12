@@ -849,6 +849,8 @@ DISK_PROGRAMS += powerwatch
 DISK_PROGRAMS += temp energy
 # Hibernation's first step (K245): an image of memory, on test disks.
 DISK_PROGRAMS += hibernate
+# The volume (K237), on a line of its own.
+DISK_PROGRAMS += volume
 # The voice (K127): text spoken, by the screen reader's synthesizer.
 DISK_PROGRAMS += say
 # The installer (K12), on a line of its own too, and the kernels' A and
@@ -1553,6 +1555,16 @@ endif
 # and the recording is measured on the host (scripts/audio-test.sh,
 # wav-tones.py, mixed-tones.py). A second codec with a microphone
 # (QEMU's silence) for `record` (K48).
+# A USB speaker (K240): QEMU's usb-audio on an xHCI controller, no HD
+# Audio card - usbaudio is the audio service's card; QEMU's recording of
+# it is measured as audio64-test's.
+USBAUDIO64_LOG = $(BUILD_DIR)/usbaudio64.log
+.PHONY: usbaudio64-test
+usbaudio64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(USBAUDIO64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/usbaudio-test.sh $(ISO64_IMG) $(USBAUDIO64_LOG).disk $(USBAUDIO64_LOG)
+	@echo "usbaudio64-test passed"
+
 AUDIO64_LOG = $(BUILD_DIR)/audio64.log
 .PHONY: audio64-test
 audio64-test: iso64 cprogs64 tfstool-rs
@@ -2199,6 +2211,7 @@ kernel64-test:
 	cd e1000 && cargo test
 	cd hid && cargo test
 	cd hda && cargo test
+	cd vsound && cargo test
 	cd usb && cargo test
 	cd bluetooth && cargo test
 	cd devices && cargo test
@@ -2225,6 +2238,8 @@ kernel64-test:
 	@# gl in debug, overflow checked: --release hid an overflow (gl-2, bug 1).
 	cd gl && cargo test
 	cd html && cargo test
+	cd flac && cargo test --release
+	cd wav && cargo test
 	$(MAKE) libc-test
 
 # Constant time, checked (K179). crypto-ct-test: the conditional branches
@@ -3300,6 +3315,21 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-http-disk,$(LOSSY_A64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/lossy-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LOSSY_A64_LOG).disk $(LOSSY_A64_LOG) $(LOSSY_A64_LOG).disk.big
 	@echo "aarch64-lossy-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# Sound on AArch64 (K127): virtio-snd in memory, driven by `vsound` -
+# two tones from `beep`, measured in QEMU's recording
+# (scripts/aarch64-sound-test.sh).
+SOUND_A64_LOG = $(BUILD_DIR)/aarch64/sound.log
+.PHONY: aarch64-sound-test
+aarch64-sound-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SOUND_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/aarch64-sound-test.sh $(KERNEL_A64_IMAGE) $(SOUND_A64_LOG).disk $(SOUND_A64_LOG)
+	@echo "aarch64-sound-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -4950,12 +4980,14 @@ TEST64_PARTS = \
 	install64-test \
 	ab64-test \
 	audio64-test \
+	usbaudio64-test \
 	speech64-test \
 	video64-test \
 	paint64-test \
 	chooser64-test \
 	chooser-view64-test \
 	chooser-media64-test \
+	aarch64-sound-test \
 	kill64-test \
 	power64-test \
 	prt64-test \

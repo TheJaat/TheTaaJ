@@ -81,6 +81,11 @@ pub struct Device {
     /// The data of the last control request that had some going out
     /// (NCM's SET_NTB_INPUT_SIZE; usbnet-2).
     pub out_data: Vec<u8>,
+    /// A speaker (K240): every byte its isochronous endpoint was sent,
+    /// and each packet's length; its interfaces' alternate settings.
+    pub played: Option<Vec<u8>>,
+    pub packets: Vec<usize>,
+    pub alternates: HashMap<u8, u16>,
 }
 
 /// A simulated CDC-ECM adapter's wire: frames waiting to come in, and
@@ -686,6 +691,13 @@ impl State {
                     match kind {
                         7 | 6 => assert_eq!(dci % 2, 1, "an IN endpoint has an odd DCI"),
                         2 => assert_eq!(dci % 2, 0, "an OUT endpoint has an even DCI"),
+                        1 => {
+                            assert_eq!(dci % 2, 0, "an OUT endpoint has an even DCI");
+                            assert_eq!((e1 >> 1) & 3, 0, "an isochronous endpoint with retries (CErr must be 0)");
+                            let interval = (self.word(ctx) >> 16) & 0xFF;
+                            let speed = self.devices[device].speed;
+                            assert!(speed != 1 || interval >= 3, "a full-speed isochronous interval under a frame");
+                        }
                         other => panic!("an endpoint of type {other}"),
                     }
                     assert!(dequeue & 1 == 1, "a ring starting with cycle 1");
@@ -825,6 +837,8 @@ impl State {
             (0x01, 11) => {
                 assert!(d.configured.is_some(), "SET_INTERFACE before SET_CONFIGURATION");
                 d.settings.insert(setup.index as u8, setup.value);
+                // A speaker's (K240), as its own tests look for them.
+                d.alternates.insert(setup.index as u8, setup.value);
                 Some(Vec::new())
             }
             (0x21, 0x43) if d.network.is_some() => {
@@ -930,6 +944,9 @@ impl State {
                 assert!(d.configured.is_some(), "an adapter set up before SET_CONFIGURATION");
                 (d.serial_refuses != Some(setup.request)).then(Vec::new)
             }
+            // A speaker's (K240) SET_CUR of its rate. (Its SET_INTERFACE is
+            // the general arm's above, which records `alternates` too.)
+            (0x22, 1) if d.played.is_some() && setup.value == 0x0100 && setup.length == 3 => Some(Vec::new()),
             // A hub's (K2): its descriptor, its ports' features, status.
             // A USB 2 hub's descriptor, or a USB 3 hub's (K2): each only
             // its own kind - the other is a stall.
@@ -1155,6 +1172,29 @@ impl State {
         }
     }
 
+    /// A speaker's isochronous endpoint (K240): each Isoch TRB a packet,
+    /// played at once (the simulator keeps no time: what a real one
+    /// plays an interval apart).
+    fn isoch(&mut self, slot: u8, dci: u8) {
+        let device = self.slots[&slot].device;
+        let packet = self.slots[&slot].endpoints[&dci].packet as usize;
+        while let Some((at, buffer, status, control)) = self.next_trb(slot, dci) {
+            assert_eq!(trb::kind(control), trb::ISOCH, "an isochronous endpoint is sent Isoch TRBs");
+            assert!(control & trb::SIA != 0, "a packet without its time or SIA");
+            let length = (status & 0x1FFFF) as usize;
+            assert!(length <= packet, "a packet of {length} bytes on an endpoint of {packet}");
+            assert!(length == 0 || buffer / 0x10000 == (buffer + length as u64 - 1) / 0x10000, "a TRB crossing a 64 KiB boundary");
+            assert!(!self.devices[device].alternates.is_empty(), "packets before SET_INTERFACE: QEMU's usb-audio stalls them");
+            let bytes = self.at(buffer, length).to_vec();
+            let d = &mut self.devices[device];
+            d.played.as_mut().unwrap().extend_from_slice(&bytes);
+            d.packets.push(length);
+            if control & trb::DONE_EVENT != 0 {
+                self.complete_transfer(at, 1, 0, slot, dci);
+            }
+        }
+    }
+
     fn write(&mut self, register: usize, value: u32) {
         if self.reset_until.is_some() {
             assert!(register == OP || register == OP + 4, "register {register:#x} written during the controller's reset");
@@ -1203,6 +1243,8 @@ impl State {
                     } else if self.devices[self.slots[&slot].device].serial && dci.is_multiple_of(2) {
                         // An adapter's output; its input is never asked for here.
                         self.bulk(slot, dci);
+                    } else if self.devices[self.slots[&slot].device].played.is_some() {
+                        self.isoch(slot, dci);
                     } else {
                         self.pump();
                     }
@@ -1900,6 +1942,18 @@ pub mod make {
             descriptor: device(64, 0x8087, 0x0a2b),
             config: c,
             network: Some(super::Network { in_address: 0x82, out_address: 0x02, packet: 64, ..Default::default() }),
+            ..super::Device::default()
+        }
+    }
+
+    /// QEMU's `usb-audio` (K240): full speed, its descriptors as
+    /// `audio::tests` has them.
+    pub fn speaker() -> super::Device {
+        super::Device {
+            speed: 1,
+            descriptor: device(8, 0x46F4, 0x0002),
+            config: crate::audio::tests::qemu_usb_audio(),
+            played: Some(Vec::new()),
             ..super::Device::default()
         }
     }

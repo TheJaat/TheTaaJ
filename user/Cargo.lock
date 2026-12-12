@@ -79,6 +79,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "flac"
+version = "0.1.0"
+
+[[package]]
 name = "gdbremote"
 version = "0.1.0"
 
@@ -251,6 +255,7 @@ dependencies = [
  "ext4",
  "fat",
  "fileserver",
+ "flac",
  "gdbremote",
  "gfx",
  "gl",
@@ -280,8 +285,18 @@ dependencies = [
  "ttf",
  "usb",
  "virtio",
+ "vsound",
+ "wav",
 ]
 
 [[package]]
 name = "virtio"
+version = "0.1.0"
+
+[[package]]
+name = "vsound"
+version = "0.1.0"
+
+[[package]]
+name = "wav"
 version = "0.1.0"

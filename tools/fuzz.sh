@@ -90,6 +90,34 @@ seed() { # seed TARGET DIR
         python3 -I "$ROOT/tools/make-test-avi.py" "$2/sound.avi" --width 16 --height 16 --fps 10 --seconds 0.3 > /dev/null
         python3 -I "$ROOT/tools/make-test-avi.py" "$2/silent.avi" --width 24 --height 8 --fps 25 --seconds 0.2 --no-sound --no-index > /dev/null
         ;;
+    flac)
+        # The FLAC decoder's test files (K238): every subframe type,
+        # 8, 16 and 24 bits, mono and stereo.
+        cp "$ROOT"/flac/testdata/*.flac "$2"/ 2>/dev/null
+        ;;
+    wav)
+        # One file of each encoding the wav crate reads (sound-5): 16-bit
+        # PCM with a LIST chunk, 8-bit, 24-bit and float in extensible
+        # chunks, A-law and mu-law.
+        python3 -I - "$2" <<'WAV' 2>/dev/null
+import struct, sys
+def wav(name, tag, bits, channels, extensible, extra=b""):
+    block = bits // 8 * channels
+    fmt = struct.pack("<HHIIHH", 0xFFFE if extensible else tag, channels, 8000, 8000 * block, block, bits)
+    if extensible:
+        fmt += struct.pack("<HHI", 22, bits, 3) + struct.pack("<H", tag) + bytes([0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71])
+    data = bytes((n * 37) & 0xFF for n in range(block * 16))
+    chunks = b"fmt " + struct.pack("<I", len(fmt)) + fmt + extra + b"data" + struct.pack("<I", len(data)) + data
+    open(f"{sys.argv[1]}/{name}.wav", "wb").write(b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks)
+wav("pcm16", 1, 16, 2, False, b"LIST\x03\0\0\0abc\0")
+wav("pcm8", 1, 8, 1, False)
+wav("pcm24", 1, 24, 2, True)
+wav("float32", 3, 32, 2, True)
+wav("float64", 3, 64, 1, False)
+wav("alaw", 6, 8, 1, False)
+wav("mulaw", 7, 8, 1, True)
+WAV
+        ;;
     devicetree)
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt.dtb" -cpu cortex-a57 -nographic > /dev/null 2>&1
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt-smp4.dtb" -cpu cortex-a57 -smp 4 -m 1G -nographic > /dev/null 2>&1

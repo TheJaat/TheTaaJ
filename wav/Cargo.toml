@@ -1,0 +1,8 @@
+[package]
+name = "wav"
+version = "0.1.0"
+edition = "2021"
+description = "WAV files' headers and sample encodings (K48's rest): PCM of 8 to 32 bits, IEEE float, A-law and mu-law, made samples the mixer takes - no machine in it, tested on the host"
+publish = false
+
+[dependencies]

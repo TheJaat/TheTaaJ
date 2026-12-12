@@ -14,5 +14,9 @@ grant usb.ping.rx receive
 grant usb.serial.link send receive
 # power's selective suspend policy (usb-suspend-1): the eighth handle.
 grant usb.power.rx receive
+# The speakers' class driver (K240): the ninth handle (startup handle 8;
+# 6 at vsound-2, before usbserial-1 and usb-suspend-1 took 6 and 7 -
+# night-b17's merge).
+grant usb.audio.link send receive
 watch usb.ping.tx ping 200
 priority interactive

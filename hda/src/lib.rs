@@ -40,6 +40,7 @@
 use core::sync::atomic::{fence, Ordering};
 
 pub mod mix;
+pub mod quirks;
 
 #[cfg(test)]
 mod tests;
@@ -73,6 +74,10 @@ pub mod reg {
     /// input streams' first, then the output streams'.
     pub const STREAMS: usize = 0x80;
     pub const STREAM_SIZE: usize = 0x20;
+    /// Interrupt control: GIE (bit 31) lets the controller interrupt at
+    /// all, SIE bit n for stream descriptor n (K239).
+    pub const INTCTL: usize = 0x20;
+    pub const INTCTL_GIE: u32 = 1 << 31;
 
     /// A stream descriptor's registers, from its start.
     pub mod sd {
@@ -80,6 +85,9 @@ pub mod reg {
         pub const CTL: usize = 0x00;
         pub const CTL_RESET: u32 = 1 << 0;
         pub const CTL_RUN: u32 = 1 << 1;
+        /// Interrupt on completion: a BDL entry marked IOC raises the
+        /// stream's interrupt when it has been read (K239).
+        pub const CTL_IOCE: u32 = 1 << 2;
         /// The stream's tag, 1 to 15, in bits 23:20.
         pub const CTL_TAG_SHIFT: u32 = 20;
         pub const STS: usize = 0x03;
@@ -119,7 +127,12 @@ pub mod verb {
     pub const SET_AMP: u32 = 0x3;
 
     /// Parameters.
+    /// The root node's: the codec's vendor (31:16) and device (15:0).
+    pub const VENDOR_ID: u32 = 0x00;
     pub const NODE_COUNT: u32 = 0x04;
+    /// A converter's (or its group's) sample sizes and rates: bits
+    /// 16-20 are 8, 16, 20, 24 and 32 bits (K242).
+    pub const SUPPORTED_PCM: u32 = 0x0A;
     pub const GROUP_TYPE: u32 = 0x05;
     pub const WIDGET_CAPS: u32 = 0x09;
     pub const PIN_CAPS: u32 = 0x0C;
@@ -171,6 +184,19 @@ pub trait Bus {
     fn pause(&mut self);
 }
 
+/// The largest sample size a SUPPORTED_PCM word names that TheTaaJ
+/// uses: 32 (bit 20), 24 (bit 19), else 16. (A converter of 20 bits
+/// at most, bit 18, is used at 16.)
+pub const fn largest_bits(pcm: u32) -> u8 {
+    if pcm & 1 << 20 != 0 {
+        32
+    } else if pcm & 1 << 19 != 0 {
+        24
+    } else {
+        16
+    }
+}
+
 /// How long the controller may take to come out of reset, and a codec
 /// to answer a command, in ticks.
 pub const RESET_WAIT: u64 = 50;
@@ -179,6 +205,19 @@ pub const COMMAND_WAIT: u64 = 10;
 /// The format word for `rate` Hz, 16 bits, `channels` (1 or 2): the
 /// rates a 48 kHz or 44.1 kHz base gives whole. None for any other.
 pub fn format(rate: u32, channels: u8) -> Option<u16> {
+    format_bits(rate, channels, 16)
+}
+
+/// As `format`, with samples of `bits`: 16, or 24 or 32 - each in a
+/// 32-bit container, the sample at its top (K242). The mixer's 32-bit
+/// stream (24 bits used) is the same bytes for a DAC of 24 or of 32.
+pub fn format_bits(rate: u32, channels: u8, bits: u8) -> Option<u16> {
+    let size: u16 = match bits {
+        16 => 1,
+        24 => 3,
+        32 => 4,
+        _ => return None,
+    };
     // Base (bit 14: 44.1 kHz), multiple (13:11), divisor (10:8).
     let rate_bits: u16 = match rate {
         48_000 => 0,
@@ -193,8 +232,9 @@ pub fn format(rate: u32, channels: u8) -> Option<u16> {
     if !(1..=2).contains(&channels) {
         return None;
     }
-    // Bits per sample (6:4): 001 is 16. Channels - 1 (3:0).
-    Some(rate_bits | 1 << 4 | u16::from(channels - 1))
+    // Bits per sample (6:4): 001 is 16, 011 24, 100 32. Channels - 1
+    // (3:0).
+    Some(rate_bits | size << 4 | u16::from(channels - 1))
 }
 
 /// Why something failed.
@@ -250,13 +290,19 @@ pub struct Controller<B: Bus> {
     pub version: (u8, u8),
     inputs: usize,
     outputs: usize,
+    /// The output stream interrupts as each BDL entry is read (K239):
+    /// set by `interrupts`.
+    interrupting: bool,
+    /// The codecs known and their fixes (K241): `quirks::QUIRKS`; a
+    /// test gives its own.
+    pub quirks: &'static [quirks::Quirk],
 }
 
 impl<B: Bus> Controller<B> {
     /// Resets the controller and its link: CRST 0, then 1, then a wait
     /// for the codecs to say they are there (STATESTS).
     pub fn start(bus: B) -> Result<Controller<B>, Failure> {
-        let mut c = Controller { bus, codecs: 0, version: (0, 0), inputs: 0, outputs: 0 };
+        let mut c = Controller { bus, codecs: 0, version: (0, 0), inputs: 0, outputs: 0, interrupting: false, quirks: quirks::QUIRKS };
         let gctl = c.bus.read32(reg::GCTL);
         c.bus.write32(reg::GCTL, gctl & !reg::GCTL_RUN);
         if !c.wait(RESET_WAIT, |bus| bus.read32(reg::GCTL) & reg::GCTL_RUN == 0) {
@@ -317,6 +363,52 @@ impl<B: Bus> Controller<B> {
         self.command(verb::command(codec, node, verb::GET_PARAMETER, which as u8))
     }
 
+    /// A codec's vendor and device id (K241).
+    pub fn vendor(&mut self, codec: u8) -> Result<u32, Failure> {
+        self.parameter(codec, 0, verb::VENDOR_ID)
+    }
+
+    /// The codec's entry in the quirk table, if it has one.
+    pub fn quirk(&mut self, codec: u8) -> Option<&'static quirks::Quirk> {
+        let id = self.vendor(codec).ok()?;
+        quirks::find(self.quirks, id)
+    }
+
+    /// A pin's default configuration: the quirk table's, if it has one
+    /// for this codec and pin (K241), else the codec's own.
+    fn config_default(&mut self, codec: u8, pin: u8) -> Result<u32, Failure> {
+        if let Some(config) = self.quirk(codec).and_then(|q| q.pin(pin)) {
+            return Ok(config);
+        }
+        self.command(verb::command(codec, pin, verb::GET_CONFIG_DEFAULT, 0))
+    }
+
+    /// The largest sample a path's DAC takes, in bits: 32, 24 or 16
+    /// (K242) - its own SUPPORTED_PCM, or its group's when it has none;
+    /// 16 for a codec the quirk table says to keep at 16.
+    pub fn dac_bits(&mut self, path: &Path) -> u8 {
+        self.converter_bits(path.codec, path.group, path.dac)
+    }
+
+    /// The same for the way in's ADC (sound-7: recording at 24 bits).
+    /// The quirk that keeps a codec's DAC at 16 keeps its ADC there
+    /// too: the codecs it is for (noise at 24 bits) have one clock and
+    /// one sample size for both.
+    pub fn adc_bits(&mut self, path: &InputPath) -> u8 {
+        self.converter_bits(path.codec, path.group, path.adc)
+    }
+
+    fn converter_bits(&mut self, codec: u8, group: u8, node: u8) -> u8 {
+        if self.quirk(codec).is_some_and(|q| q.only_16_bits) {
+            return 16;
+        }
+        let mut pcm = self.parameter(codec, node, verb::SUPPORTED_PCM).unwrap_or(0);
+        if pcm == 0 {
+            pcm = self.parameter(codec, group, verb::SUPPORTED_PCM).unwrap_or(0);
+        }
+        largest_bits(pcm)
+    }
+
     /// A node's children: (first, how many).
     fn children(&mut self, codec: u8, node: u8) -> Result<(u8, u8), Failure> {
         let count = self.parameter(codec, node, verb::NODE_COUNT)?;
@@ -375,7 +467,7 @@ impl<B: Bus> Controller<B> {
                 continue;
             }
             // Port connectivity (31:30): 01 is "nothing is connected".
-            let config = self.command(verb::command(codec, pin, verb::GET_CONFIG_DEFAULT, 0))?;
+            let config = self.config_default(codec, pin)?;
             if config >> 30 == 1 {
                 continue;
             }
@@ -453,7 +545,7 @@ impl<B: Bus> Controller<B> {
                 // Input-capable (pin caps bit 5), and something is
                 // connected (port connectivity 01 is "nothing").
                 let input = self.parameter(codec, next, verb::PIN_CAPS)? & (1 << 5) != 0;
-                let config = self.command(verb::command(codec, next, verb::GET_CONFIG_DEFAULT, 0))?;
+                let config = self.config_default(codec, next)?;
                 if input && config >> 30 != 1 {
                     path.pin = next;
                     return Ok(true);
@@ -548,7 +640,30 @@ impl<B: Bus> Controller<B> {
     /// Not yet running.
     pub fn stream_setup(&mut self, tag: u8, bdl: u64, entries: u16, length: u32, format: u16) -> Result<(), Failure> {
         let sd = self.stream()?;
-        self.setup_at(sd, tag, bdl, entries, length, format)
+        self.setup_at(sd, tag, bdl, entries, length, format)?;
+        if self.interrupting {
+            // Its interrupt on: the stream's IOCE, its bit in INTCTL and
+            // the controller's (GIE).
+            let ctl = self.bus.read32(sd + reg::sd::CTL);
+            self.bus.write32(sd + reg::sd::CTL, ctl | reg::sd::CTL_IOCE);
+            let n = (sd - reg::STREAMS) / reg::STREAM_SIZE;
+            self.bus.write32(reg::INTCTL, reg::INTCTL_GIE | 1 << n);
+        }
+        Ok(())
+    }
+
+    /// The output stream to interrupt as it reads each BDL entry (an
+    /// entry is a `SEGMENT`): from its next `stream_setup` (K239).
+    pub fn interrupts(&mut self) {
+        self.interrupting = true;
+    }
+
+    /// The output stream's interrupt answered: its status bits cleared
+    /// (BCIS among them), so that the next completion interrupts again.
+    pub fn acknowledge(&mut self) -> Result<(), Failure> {
+        let sd = self.stream()?;
+        self.bus.write8(sd + reg::sd::STS, 0x1C);
+        Ok(())
     }
 
     /// `stream_setup` for the first input stream.
@@ -661,10 +776,11 @@ impl Ring {
 }
 
 /// A buffer descriptor list entry: the buffer's address and length,
-/// and whether to interrupt when it is done (not used: this crate
-/// polls).
-pub fn bdl_entry(address: u64, length: u32) -> [u32; 4] {
-    [address as u32, (address >> 32) as u32, length, 0]
+/// and whether to interrupt when it has been read (IOC, bit 0 of the
+/// last word: K239 - the output's entries have it; the input's do not,
+/// it is polled).
+pub fn bdl_entry(address: u64, length: u32, interrupt: bool) -> [u32; 4] {
+    [address as u32, (address >> 32) as u32, length, u32::from(interrupt)]
 }
 
 /// The driver's DMA memory: physically contiguous, its address known.
@@ -678,6 +794,12 @@ pub struct Dma {
 /// The layout: the BDL in the first page, the ring after it.
 pub const PAGE: usize = 4096;
 pub const RING: usize = PAGE;
+/// The output ring's BDL entries: a quarter of a page, each one an
+/// interrupt when it has been read - 5.8 ms at 44.1 kHz stereo, so that
+/// the driver hears of room in the ring that often, not every 23 ms (a
+/// page) or at the next 10 ms tick (K239). At most 32 pages of ring,
+/// 128 entries: under the BDL's 256.
+pub const SEGMENT: usize = PAGE / 4;
 
 impl Dma {
     /// # Safety
@@ -742,36 +864,67 @@ pub struct Player<B: Bus> {
     /// the stream runs, so it cannot say when the sound has ended.)
     fed: u64,
     running: bool,
-    /// A tick's worth of the stream's bytes (from its format).
-    per_tick: u32,
+    /// The stream's bytes a second (from its format).
+    per_second: u32,
+    /// How far ahead of the controller what is fed may be, in bytes:
+    /// `feed` takes no more (K239). Starts at `LEAD_MS`, and grows by
+    /// `LEAD_STEP_MS` with each underrun, to `LEAD_MOST_MS`.
+    lead: u32,
+    /// Underruns since `start`: the controller caught up with what was
+    /// fed while the sound went on.
+    pub underruns: u32,
+    /// Bytes played and made silent again behind the controller.
+    cleared: u64,
     /// Asked to start whatever is fed so far (`begin`).
     begun: bool,
     /// The way in, if the card has one (K48).
     pub recorder: Option<Recorder>,
 }
 
-/// How many ticks of sound the ring holds before the stream starts on
-/// its own (`poll`): enough that a program feeding at its pace stays
-/// ahead. A drain starts it sooner (`begin`).
-pub const START_TICKS: u32 = 10;
-/// How far ahead of the card silence is kept when the feeding falls
-/// behind, in ticks. The driver looks every tick, so a few are enough;
-/// and what is fed next comes after them, so they are a gap in the
-/// sound - it was a quarter of the ring, 371 ms at 22.05 kHz mono, and
-/// `audio64-test` heard a file's sound broken by it.
-pub const SILENCE_TICKS: u32 = 3;
+/// How far ahead of the controller sound is kept at first, in
+/// milliseconds: the delay from a sample's arrival to its being read
+/// (K239). It was 100 ms (ten ticks), the mixer's own lead on top. The
+/// stream starts on its own once this much is fed; a drain starts it
+/// sooner (`begin`).
+pub const LEAD_MS: u32 = 20;
+/// An underrun - the feeding fell behind the controller - makes the
+/// lead this much longer, up to `LEAD_MOST_MS` (the old 100 ms): a
+/// machine that cannot keep up with 20 ms gets the lead it can keep,
+/// with one gap per step, not a gap every few milliseconds.
+pub const LEAD_STEP_MS: u32 = 10;
+pub const LEAD_MOST_MS: u32 = 100;
+/// The first this many milliseconds of a stream do not count as
+/// underruns: a device first fills a buffer of its own at once (QEMU's
+/// `hda-output` takes 8 KiB, 46 ms at 44.1 kHz stereo), and catches up
+/// with the ring that once, not again.
+pub const START_GRACE_MS: u32 = 100;
+/// When the feeding has fallen behind, what comes next is written this
+/// far ahead of the controller, in bytes: past what it may already have
+/// read (a segment). The gap of silence an underrun costs.
+pub const AHEAD_OF_CONTROLLER: u32 = SEGMENT as u32;
 
-/// A format word's bytes a second (16-bit samples), and None for a word
-/// `format` would not make.
+/// `ms` milliseconds of a stream of `per_second` bytes, in whole 4-byte
+/// steps (a 16-bit stereo frame; a 32-bit one is two - the ring is
+/// bytes, and what is fed whole frames, so a lead that ends inside one
+/// only means the rest of it is fed with the next).
+pub fn bytes_for(ms: u32, per_second: u32) -> u32 {
+    (u64::from(per_second) * u64::from(ms) / 1000 / 4 * 4).max(4) as u32
+}
+
+/// A format word's bytes a second, and None for a word `format_bits`
+/// would not make.
 pub fn bytes_per_second(format: u16) -> Option<u32> {
     let base = if format & 1 << 14 != 0 { 44_100 } else { 48_000 };
     let multiple = u32::from((format >> 11) & 7) + 1;
     let divisor = u32::from((format >> 8) & 7) + 1;
-    if (format >> 4) & 7 != 1 {
-        return None;
-    }
+    // 16 bits in two bytes; 24 and 32 in four (K242).
+    let container = match (format >> 4) & 7 {
+        1 => 2,
+        3 | 4 => 4,
+        _ => return None,
+    };
     let channels = u32::from(format & 0xF) + 1;
-    Some(base * multiple / divisor * channels * 2)
+    Some(base * multiple / divisor * channels * container)
 }
 
 /// The stream tag the driver uses: any of 1 to 15, the same on both
@@ -804,8 +957,8 @@ impl<B: Bus> Player<B> {
         if buffers < 2 {
             return Err(Failure::NoStream);
         }
-        for n in 0..buffers {
-            let entry = bdl_entry(dma.physical + (RING + n * PAGE) as u64, PAGE as u32);
+        for n in 0..buffers * (PAGE / SEGMENT) {
+            let entry = bdl_entry(dma.physical + (RING + n * SEGMENT) as u64, SEGMENT as u32, true);
             dma.write_words(16 * n, &entry);
         }
         Ok(Player {
@@ -815,7 +968,10 @@ impl<B: Bus> Player<B> {
             ring: Ring::new((buffers * PAGE) as u32),
             fed: 0,
             running: false,
-            per_tick: 1764,
+            per_second: 176_400,
+            lead: bytes_for(LEAD_MS, 176_400),
+            underruns: 0,
+            cleared: 0,
             begun: false,
             recorder,
         })
@@ -831,16 +987,37 @@ impl<B: Bus> Player<B> {
         self.ring = Ring::new(size);
         self.fed = 0;
         self.begun = false;
-        // Whole frames (4 bytes at most), at least one.
-        self.per_tick = (bytes_per_second(format).unwrap_or(176_400) / 100 / 4 * 4).max(4);
+        self.per_second = bytes_per_second(format).unwrap_or(176_400);
+        self.lead = bytes_for(LEAD_MS, self.per_second).min(size / 2);
+        self.underruns = 0;
+        self.cleared = 0;
         self.controller.open(&self.path, TAG, format)?;
-        let buffers = (size as usize / PAGE) as u16;
-        self.controller.stream_setup(TAG, self.dma.physical, buffers, size, format)
+        let entries = (size as usize / SEGMENT) as u16;
+        self.controller.stream_setup(TAG, self.dma.physical, entries, size, format)
     }
 
-    /// Writes as much of `samples` as there is room for; how much.
+    /// Writes as much of `samples` as there is room for - in the ring,
+    /// and within the lead; how much.
     pub fn feed(&mut self, samples: &[u8]) -> usize {
-        let n = (self.ring.room() as usize).min(samples.len());
+        // Where the controller is now, not at the last look: what is
+        // fed must not land behind it.
+        if self.running && self.poll().is_err() {
+            return 0;
+        }
+        if self.running && !samples.is_empty() && self.ring.played + u64::from(AHEAD_OF_CONTROLLER) > self.ring.written {
+            // The controller has caught up with what was fed (or nearly:
+            // it may have read ahead): what comes now goes after where
+            // it is - the ring there is silence, `poll` keeps it so.
+            if self.ring.played >= self.fed && self.ring.played > u64::from(bytes_for(START_GRACE_MS, self.per_second)) {
+                self.underruns += 1;
+                let most = bytes_for(LEAD_MOST_MS, self.per_second).min(self.ring.size / 2);
+                self.lead = (self.lead + bytes_for(LEAD_STEP_MS, self.per_second)).min(most);
+            }
+            self.ring.written = self.ring.played + u64::from(AHEAD_OF_CONTROLLER);
+        }
+        let ahead = self.ring.written.saturating_sub(self.ring.played);
+        let within = u64::from(self.lead).saturating_sub(ahead) as usize;
+        let n = (self.ring.room() as usize).min(samples.len()).min(within);
         let mut done = 0;
         while done < n {
             let at = self.ring.at() as usize;
@@ -855,14 +1032,17 @@ impl<B: Bus> Player<B> {
         n
     }
 
-    /// Reads where the controller is; starts it once something is fed;
-    /// and keeps a quarter of the ring of silence ahead of it if the
-    /// feeding has fallen behind.
+    /// Reads where the controller is, and starts it once a lead's worth
+    /// is fed (or when asked: `begin`). What it has played is made
+    /// silent again behind it: if the feeding falls behind, it plays
+    /// silence, never the ring's old sound - and nothing is written
+    /// ahead of it that is not sound, so that what is fed in time is
+    /// never kept waiting behind padding (K239: before, three ticks of
+    /// silence were kept ahead of it, a gap in the sound whenever the
+    /// lead was shorter than they were).
     pub fn poll(&mut self) -> Result<(), Failure> {
         if !self.running {
-            // Started once there is enough to stay ahead, or when asked
-            // (a drain: no more is coming).
-            let enough = u64::from((START_TICKS * self.per_tick).min(self.ring.size / 2));
+            let enough = u64::from(self.lead);
             if self.ring.written == 0 || (self.ring.written < enough && !self.begun) {
                 return Ok(());
             }
@@ -871,20 +1051,23 @@ impl<B: Bus> Player<B> {
         }
         let position = self.controller.position()?;
         self.ring.advance(position);
-        let floor = self.ring.played + u64::from((SILENCE_TICKS * self.per_tick).min(self.ring.size / 4));
-        if self.ring.written < floor {
-            // Starved: what was written has all been played. Silence
-            // from where the controller is, so that what comes next is
-            // not behind it.
-            self.ring.written = self.ring.written.max(self.ring.played);
-            while self.ring.written < floor {
-                let at = self.ring.at() as usize;
-                let piece = ((floor - self.ring.written) as usize).min(self.ring.size as usize - at);
-                self.dma.zero(RING + at, piece);
-                self.ring.written += piece as u64;
-            }
+        // Silence behind it - at most a ring's worth, the rest already is.
+        let behind = self.ring.played.saturating_sub(self.cleared).min(u64::from(self.ring.size));
+        let mut at = ((self.ring.played - behind) % u64::from(self.ring.size)) as usize;
+        let mut left = behind as usize;
+        while left > 0 {
+            let piece = left.min(self.ring.size as usize - at);
+            self.dma.zero(RING + at, piece);
+            left -= piece;
+            at = (at + piece) % self.ring.size as usize;
         }
+        self.cleared = self.ring.played;
         Ok(())
+    }
+
+    /// The lead now, in bytes (`LEAD_MS`, longer after underruns).
+    pub fn lead(&self) -> u32 {
+        self.lead
     }
 
     /// Starts the stream at the next `poll`, however little is fed: no
@@ -950,8 +1133,9 @@ impl<B: Bus> Player<B> {
     }
 
     /// What has been recorded and not yet taken, as much as fits in
-    /// `out` (whole 4-byte frames' worth of a stereo stream: a multiple
-    /// of 4); how much.
+    /// `out`, in multiples of 8 bytes - whole frames of every format
+    /// (sound-7: a stereo frame of 24 bits in 32 is 8 bytes; 4 would
+    /// split one between two takes); how much.
     pub fn take(&mut self, out: &mut [u8]) -> Result<usize, Failure> {
         self.record_poll()?;
         let recorder = self.recorder.as_mut().ok_or(Failure::NoInput)?;
@@ -1003,7 +1187,7 @@ impl Recorder {
             return Err(Failure::NoInput);
         }
         for n in 0..buffers {
-            let entry = bdl_entry(dma.physical + (RING + n * PAGE) as u64, PAGE as u32);
+            let entry = bdl_entry(dma.physical + (RING + n * PAGE) as u64, PAGE as u32, false);
             dma.write_words(16 * n, &entry);
         }
         Ok(Recorder { path, dma, ring: Ring::new((buffers * PAGE) as u32), taken: 0, lost: 0, per_second: 176_400, running: false })
@@ -1027,12 +1211,13 @@ impl Recorder {
     /// If the controller is about to write over what was not taken (more
     /// than the ring less an eighth waits: the buffer it writes next),
     /// the oldest is given up - counted as lost - down to half the ring,
-    /// in whole 4-byte frames, so that what is taken stays in order.
+    /// in multiples of 8 bytes (whole frames of every format), so that
+    /// what is taken stays in order.
     fn keep_up(&mut self) {
         let waiting = self.waiting();
         let most = u64::from(self.ring.size - self.ring.size / 8);
         if waiting > most {
-            let drop = (waiting - u64::from(self.ring.size / 2)) / 4 * 4;
+            let drop = (waiting - u64::from(self.ring.size / 2)) / 8 * 8;
             self.taken += drop;
             self.lost += drop;
         }
@@ -1040,7 +1225,7 @@ impl Recorder {
 
     fn take(&mut self, out: &mut [u8]) -> usize {
         self.keep_up();
-        let n = (self.waiting() as usize).min(out.len()) / 4 * 4;
+        let n = (self.waiting() as usize).min(out.len()) / 8 * 8;
         let mut done = 0;
         while done < n {
             let at = (self.taken % u64::from(self.ring.size)) as usize;

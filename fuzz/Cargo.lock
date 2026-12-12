@@ -48,12 +48,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "flac"
+version = "0.1.0"
+
+[[package]]
 name = "fuzz"
 version = "0.1.0"
 dependencies = [
  "acpi",
  "bluetooth",
  "fileserver",
+ "flac",
  "hid",
  "image",
  "kernel64",
@@ -61,6 +66,7 @@ dependencies = [
  "pattern",
  "taajfs",
  "usb",
+ "wav",
 ]
 
 [[package]]
@@ -117,4 +123,8 @@ version = "0.1.0"
 
 [[package]]
 name = "virtio"
+version = "0.1.0"
+
+[[package]]
+name = "wav"
 version = "0.1.0"
