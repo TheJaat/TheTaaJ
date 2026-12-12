@@ -45,6 +45,7 @@ put cat "$CAT"
 put forever "$FOREVER"
 "$TFSTOOL" mkdir "$DISK" t > /dev/null || fail "cannot make t on the disk"
 put t/jobs.sh "$HERE/jobs-script.sh"
+put t/gap.sh "$HERE/jobs-gap.sh"
 
 steps="$(keys 'cd t') ret ~ $(keys 'with programs sh jobs.sh') ret see~~:jobs:,waiting,for,an,INT ~ ctrl-c"
 steps="$steps see~~:jobs:,done"
@@ -80,6 +81,10 @@ has 'jobs: a trapped INT ended wait: 130' 'Ctrl+C (an INT with a trap) did not e
 has 'jobs: INT trapped (2)' 'the INT trap did not run after the wait it ended'
 has 'jobs: after that wait, the job is Running' 'the job was not kept after its wait was ended'
 has 'jobs: 10 jobs ended during their wait, 0 woken late' 'a wait woke late for a job that ended during it'
+has 'jobs: gap: the INT came in the gap' 'the INT was not sent during wait'"'"'s gap (TAAJ_SH_WAIT_GAP_MS), so the case was not tested'
+has 'jobs: gap: wait ended within 0.1 s of the gap' 'an INT just before wait'"'"'s wait was lost until the step'
+has 'jobs: gap: INT trapped' 'the INT trap did not run after the gap'
+has 'jobs: gap: done' 'gap.sh did not finish'
 has 'jobs: 0 ended processes left behind .*' 'processes were left behind, ended and not reaped'
 has 'jobs: the exit trap ran' 'the EXIT trap did not run'
 grep -aq '"sh" exited with code 0' "$LOG.text" || fail "sh did not exit with code 0"

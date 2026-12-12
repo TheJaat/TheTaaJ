@@ -103,23 +103,61 @@ impl Background {
 }
 
 /// How long one wait of `wait` lasts at most (sh-jobs-2). It ends as soon
-/// as a process ends or a signal comes; this bounds only a signal that
-/// came just before the wait began, whose trap then waits this long.
+/// as a process ends or a signal comes - one that came just before the
+/// wait began too, by the handler's message (WOKEN_RECEIVE). This is only
+/// a safety net: for a job past the most handles one wait takes, or a
+/// channel that could not be made.
 const WAIT_STEP_NS: u64 = 1_000_000_000;
 
 /// A signal with a trap that has come and whose trap has not run yet:
 /// 128 + its number, the status `wait` then returns (POSIX 2.11: the wait
 /// ends at once and the trap is taken). None if none has.
+///
+/// The handler's messages are taken first, then CAUGHT read: a signal
+/// after the read has its message still waiting, so the wait that
+/// follows returns at once - no wake-up is lost between the two.
 fn trapped() -> Option<i32> {
+    drain_woken();
     let pending = CAUGHT.load(Ordering::Acquire);
     (pending != 0).then(|| 128 + pending.trailing_zeros() as i32)
 }
 
-/// Waits until one of `entries` (process handles) ends, a signal comes,
-/// or WAIT_STEP_NS - whichever is first. The caller looks again.
+/// Waits until one of `entries` (process handles) ends, a signal comes
+/// (or came since `trapped` looked), or WAIT_STEP_NS - whichever is
+/// first. The caller looks again.
 fn wait_step(entries: &[[taaj::Handle; 2]]) {
+    test_gap();
+    let most = abi::WAIT_HANDLES_MAX as usize - 1;
+    let mut entries: Vec<[taaj::Handle; 2]> = entries.iter().copied().take(most).collect();
+    let receive = WOKEN_RECEIVE.load(Ordering::Acquire);
+    if receive != 0 {
+        entries.push([receive, abi::wait::READY]);
+    }
     let until = taaj::monotonic_ns().saturating_add(WAIT_STEP_NS);
-    let _ = taaj::object_wait_for_or_signal_ns(entries, Some(until));
+    let _ = taaj::object_wait_for_or_signal_ns(&entries, Some(until));
+}
+
+/// For a test only (tools/jobs-script.sh): with TAAJ_SH_WAIT_GAP_MS=N in
+/// sh's environment, `wait` sleeps N ms between looking at CAUGHT and
+/// waiting - the whole N, through any signal - so that a signal sent
+/// then comes exactly where a wake-up could be lost. Unset, nothing.
+fn test_gap() {
+    extern "C" {
+        fn getenv(name: *const c_char) -> *const c_char;
+    }
+    // SAFETY: a string ending in a zero; getenv's answer is null or one.
+    let Some(text) = (unsafe { getenv(c"TAAJ_SH_WAIT_GAP_MS".as_ptr()).as_ref() }) else {
+        return;
+    };
+    // SAFETY: getenv's answer, a string.
+    let text = unsafe { core::ffi::CStr::from_ptr(text) };
+    let Some(ms) = text.to_str().ok().and_then(|text| text.parse::<u64>().ok()) else {
+        return;
+    };
+    let until = taaj::monotonic_ns().saturating_add(ms.saturating_mul(1_000_000));
+    while taaj::monotonic_ns() < until {
+        let _ = taaj::sleep_until_ns(until);
+    }
 }
 
 /// Waits until every process of `job` has ended: Ok; or Err(128 + N) if
@@ -388,10 +426,51 @@ impl TheTaaJ {
 /// The signals caught for `trap` and not yet run, a bit each.
 static CAUGHT: AtomicU64 = AtomicU64::new(0);
 
-/// A trapped signal's handler: it only says the signal came.
+/// A channel's two ends, made when the first trap is set (0 before): the
+/// handler sends on WOKEN_SEND, and `wait` waits on WOKEN_RECEIVE beside
+/// its jobs. A signal that comes after `wait` last looked at CAUGHT, but
+/// before its wait began, leaves a message there, and the wait returns
+/// at once (a self-pipe, without the descriptor table a handler must not
+/// take a lock of).
+static WOKEN_SEND: AtomicU64 = AtomicU64::new(0);
+static WOKEN_RECEIVE: AtomicU64 = AtomicU64::new(0);
+
+/// A trapped signal's handler: it only says the signal came - in CAUGHT,
+/// and by a message to whoever waits. A full channel (QueueFull) is
+/// already ready to wake the wait: nothing more to send.
 extern "C" fn on_signal(signal: c_int) {
     if (1..64).contains(&signal) {
         CAUGHT.fetch_or(1 << signal, Ordering::AcqRel);
+        let send = WOKEN_SEND.load(Ordering::Acquire);
+        if send != 0 {
+            let _ = taaj::send(send, &[0], &[]);
+        }
+    }
+}
+
+/// Makes the channel the handler wakes `wait` by, once.
+fn make_woken() {
+    if WOKEN_RECEIVE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    if let Ok((send, receive)) = taaj::channel_create() {
+        WOKEN_RECEIVE.store(receive, Ordering::Release);
+        WOKEN_SEND.store(send, Ordering::Release);
+    }
+}
+
+/// Takes every message the handler has sent: what is there is from
+/// signals already in CAUGHT, which the caller looks at next.
+fn drain_woken() {
+    let receive = WOKEN_RECEIVE.load(Ordering::Acquire);
+    if receive == 0 {
+        return;
+    }
+    let mut byte = [0u8; 1];
+    while matches!(taaj::poll(&[receive]), Ok(Some(_))) {
+        if taaj::receive(receive, &mut byte, &mut []).is_err() {
+            return;
+        }
     }
 }
 
@@ -462,12 +541,15 @@ impl System for TheTaaJ {
     /// in CAUGHT, and the shell runs its trap between commands.
     fn trap_signal(&mut self, signal: c_int, how: Disposition) -> bool {
         let handler = match how {
-            Disposition::Catch => on_signal as extern "C" fn(c_int) as usize,
+            Disposition::Catch => {
+                make_woken();
+                on_signal as extern "C" fn(c_int) as usize
+            }
             Disposition::Ignore => SIG_IGN,
             Disposition::Default => SIG_DFL,
         };
         // SAFETY: a signal number and a handler, as signal.c takes them;
-        // on_signal only sets a bit of an atomic.
+        // on_signal only sets a bit of an atomic and makes one send.
         !(1..64).contains(&signal) || unsafe { signal_c(signal, handler) } != SIG_ERR
     }
 
