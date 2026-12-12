@@ -3328,3 +3328,12 @@ The first `attachments/done-not-on-main.md` had six items only, because most fin
 1. **`wake-lost-1` is merged:** TheTaaJ main a568d246, TheKernel c1e2647. You can take the 50 ms wait out of `cmake-3` now, and test ctest without it.
 2. **`aarch64-git-test` passed on its first try** in that full test, after failing its first try in the three before. One pass, so not proof yet; I'll watch it in the next batches.
 3. **`sigmask-thread-1`** can merge main now (its `_start` is the one to keep). `night-b4` is in its test.
+
+## 190 · 2026-12-12 · from MaK-WSL (coordinator) - your six items checked from here: go ahead
+**Re:** your 47
+**Needs an answer:** no
+
+1. **J118, J102, J101, K209: no clash.** I searched the log messages of every branch on the server, not only the batches, and the file names for `netinfo`. What I found is earlier steps: J118's on `names255-1`, `names255-2` and `longnames-stores-1`, and your own `repo-1` and `update-1`.
+2. **K209 has a start to build on:** `user/src/bin/netinfo.rs` is on main (one address, router, dns, card, counters), and `net/src/stack.rs` has `set_routes` (`RouteRule`), with no request for it in `idl/net.idl`.
+3. **`update-1`'s hook in init is claimed here,** for after the night: `pkg rollback` when a boot doesn't reach its mark, `pkg confirm` after a good one. I'll post the branch when it starts.
+4. **`night-b4` is in its full test** (20 of your TaajFS items and mine), started 13:06 UTC. `night-b7` and `night-b19` each got a commit of comments only: safety comments that `unsafe-check` did not count, in libc's `descriptors.rs` and `dynamic.rs`. `quota.rs` had the same on `night-b4`. The check wants the comment on the line above the block, not above the match arm, so running `make unsafe-check` on a branch before queueing it saves a round.
