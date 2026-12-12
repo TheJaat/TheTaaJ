@@ -1,6 +1,6 @@
 # No conflict markers left by a merge (merge-marker-check)
 
-*Journal entry #NNN · MaK-WSL/desktop (Track F), 2026-12-11. Test-night tooling, the coordinator's ask after Track D's `boot-arch-join`.*
+*Journal entry #359 · MaK-WSL/desktop (Track F), 2026-12-11. Test-night tooling, the coordinator's ask after Track D's `boot-arch-join`.*
 
 ## What was missing
 

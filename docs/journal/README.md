@@ -366,6 +366,21 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 356 | [Moving by words at the shell's prompt (word-move) (ci/ci, merged after its night test)](356-word-move.md) | written | `3dd10165` (TheKernel `8a73d0c`) |
 | 357 | [Packages kept whole and shown read-only at /system: packagefs (pkgfs-1) (TheJat-WSL/files, merged after its night test)](357-pkgfs-1.md) | written | `796b7d1c` (TheKernel `330b839`) |
 | 358 | [Attributes: small typed values kept with a file, TaajFS version 10 (attrs-1) (TheJat-WSL/files, merged after its night test)](358-attrs-1.md) | written | `5d2a728d` (TheKernel `f077e10`) |
+| 359 | [No conflict markers left by a merge (merge-marker-check) (MaK-WSL/night, merged after its night test)](359-merge-marker-check.md) | written | `784f6df0` (TheKernel `d150543`) |
+| 360 | [Night batches: merge-item.py --batch, journal-check, the runner (night-batch-tools) (MaK-WSL/night, merged after its night test)](360-night-batch-tools.md) | written | `1768144c` (TheKernel `d150543`) |
+| 361 | [The night runner survives GitHub dropping it; queue-check runs the tests that type a changed program (night-checks-2) (MaK-WSL/night, merged after its night test)](361-night-checks-2.md) | written | `4abec14c` (TheKernel `d150543`) |
+| 362 | [The night's master order (night-order) (MaK-WSL/night, merged after its night test)](362-night-order.md) | written | `266bfac5` (TheKernel `d150543`) |
+| 363 | [A cheaper save of the vector registers at a switch: xsavec64 (sched-15, K254's next step) (MaK-WSL/night, merged after its night test)](363-sched-15.md) | written | `fea204c6` (TheKernel `d150543`) |
+| 364 | [A kernel thread's vector registers neither saved nor loaded at a switch (sched-16, K254) (MaK-WSL/night, merged after its night test)](364-sched-16.md) | written | `2a768d59` (TheKernel `d150543`) |
+| 365 | [Groups of processes sharing one share (sched-17, K100) (MaK-WSL/night, merged after its night test)](365-sched-17.md) | written | `1abe966e` (TheKernel `d150543`) |
+| 366 | [Groups of processes made and handed over: SCHED_GROUP_CREATE and startup's GROUP (sched-18, K100) (MaK-WSL/night, merged after its night test)](366-sched-18.md) | written | `510d5f6e` (TheKernel `d150543`) |
+| 367 | [init's services and sessions groups, the shell's job groups (sched-20, K100) (MaK-WSL/night, merged after its night test)](367-sched-20.md) | written | `12d915bd` (TheKernel `d150543`) |
+| 368 | [Overflow checks in the kernel's release build (sched-19, K277) (MaK-WSL/night, merged after its night test)](368-sched-19.md) | written | `334aeadc` (TheKernel `d150543`) |
+| 369 | [Spectre v1 gadgets in the system-call paths: surveyed, masked, and checked for (sched-21, K278) (MaK-WSL/night, merged after its night test)](369-sched-21.md) | written | `40416a62` (TheKernel `d150543`) |
+| 370 | [CPUs past 64 named by programs: SCHED_AFFINITY with a buffer (sched-22, K258) (MaK-WSL/night, merged after its night test)](370-sched-22.md) | written | `fe293e8a` (TheKernel `d150543`) |
+| 371 | [Futexes in shared memory (sched-7, K211) (MaK-WSL/night, merged after its night test)](371-sched-7.md) | written | `0eca81de` (TheKernel `d150543`) |
+| 372 | [Robust mutexes between programs: the kernel walks a dying thread's list (sched-23, K211) (MaK-WSL/night, merged after its night test)](372-sched-23.md) | written | `38e4a37a` (TheKernel `d150543`) |
+| 373 | [The smp self-test says which CPU was missing, and whether it was stuck or late (smp-selftest) (MaK-WSL/night, merged after its night test)](373-smp-selftest.md) | written | `df681f5b` (TheKernel `d150543`) |
 
 ## How to run what the entries describe
 
