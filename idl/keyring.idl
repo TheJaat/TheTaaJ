@@ -1,5 +1,5 @@
-# The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
-protocol keyring 1
+# The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 3 (K184, tfs-crypt-4) it also takes a key in from outside (Import), and answers when the ring is unlocked (WaitUnlocked). Version 2 is keyring-pq-1's (SignBlock 22): 23 and 24 are kept clear of it. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+protocol keyring 3
 
 # Init's watchdog asks: answered Answer with OK.
 request Ping 1
@@ -70,6 +70,18 @@ request Derive 20
 
 # On a key's channel: answered Answer with its kind, one byte, and whether it is kept or comes from one (1) or not (0).
 request Describe 21
+    handle answer
+
+# Since version 3 (K184). keyring.admin's: `secret` (32 bytes) kept as `name`, a key of `kind`, sealed as Make's kept keys are - a key made elsewhere (an encrypted volume's, made with tfstool) taken into the ring, so that the file it came in can go. The ring unlocked; EXISTS if a key has that name. Answered Answer.
+request Import 23
+    kind: u8
+    name: text8
+    secret: bytes
+    handle answer
+
+# Since version 3 (K184). Answered Answer with OK once the ring is unlocked and, if `name` is not empty, a key is kept by that name - at once if that is so already. keyd keeps `answer` until then: what mnt waits on before it mounts a volume whose key is in the ring. On "keyring" `name` must be empty (REFUSED): which keys are kept is keyring.admin's to know.
+request WaitUnlocked 24
+    name: text8
     handle answer
 
 # What a request is answered: its status, and what it asked for.

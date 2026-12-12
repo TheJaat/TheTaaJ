@@ -1,11 +1,11 @@
-/* The `keyring` protocol, version 1. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+/* The `keyring` protocol, version 3. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 3 (K184, tfs-crypt-4) it also takes a key in from outside (Import), and answers when the ring is unlocked (WaitUnlocked). Version 2 is keyring-pq-1's (SignBlock 22): 23 and 24 are kept clear of it. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
  * Written by tools/idl from idl/keyring.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_KEYRING_H
 #define TAAJ_PROTOCOL_KEYRING_H
 
 #include <taaj/wire.h>
 
-#define KEYRING_VERSION 1
+#define KEYRING_VERSION 3
 #define KEYRING_OP_VERSION 0
 #define KEYRING_OP_PING 1
 #define KEYRING_OP_MAKE 2
@@ -21,6 +21,8 @@
 #define KEYRING_OP_PUBLIC 19
 #define KEYRING_OP_DERIVE 20
 #define KEYRING_OP_DESCRIBE 21
+#define KEYRING_OP_IMPORT 23
+#define KEYRING_OP_WAIT_UNLOCKED 24
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t keyring_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -179,6 +181,32 @@ static inline size_t keyring_describe_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 21))
+        return 0;
+    return at;
+}
+
+/* Since version 3 (K184). keyring.admin's: `secret` (32 bytes) kept as `name`, a key of `kind`, sealed as Make's kept keys are - a key made elsewhere (an encrypted volume's, made with tfstool) taken into the ring, so that the file it came in can go. The ring unlocked; EXISTS if a key has that name. Answered Answer. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t keyring_import_encode(unsigned char *out, size_t room, uint8_t kind, const void *name, size_t name_length, const void *secret, size_t secret_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 23))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, secret, secret_length))
+        return 0;
+    return at;
+}
+
+/* Since version 3 (K184). Answered Answer with OK once the ring is unlocked and, if `name` is not empty, a key is kept by that name - at once if that is so already. keyd keeps `answer` until then: what mnt waits on before it mounts a volume whose key is in the ring. On "keyring" `name` must be empty (REFUSED): which keys are kept is keyring.admin's to know. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t keyring_wait_unlocked_encode(unsigned char *out, size_t room, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 24))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
         return 0;
     return at;
 }

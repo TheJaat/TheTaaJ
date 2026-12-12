@@ -286,3 +286,21 @@ files 2 QuotaSet 103 name:text16 number:u64 data:bytes &answer
 files 2 Resize 104 name:text16 number:u64 data:bytes &answer
 files 2 WriteWhole 107 name:text16 number:u64 data:bytes &answer
 files 2 ReadIntoAt 108 name:text16 number:u64 data:bytes &answer &memory
+keyring 3 Version 0 version:u16 &answer
+keyring 3 Ping 1 &answer
+keyring 3 Make 2 kind:u8 name:text &answer &key
+keyring 3 Open 3 name:text &answer &key
+keyring 3 List 4 &answer
+keyring 3 Forget 5 name:text &answer
+keyring 3 Unlock 6 passphrase:bytes &answer
+keyring 3 Lock 7 &answer
+keyring 3 State 8 &answer
+keyring 3 Seal 16 aad:bytes8 data:bytes &answer
+keyring 3 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 3 Sign 18 data:bytes &answer
+keyring 3 Public 19 &answer
+keyring 3 Derive 20 kind:u8 context:bytes &answer &key
+keyring 3 Describe 21 &answer
+keyring 3 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 3 WaitUnlocked 24 name:text8 &answer
+keyring 3 Answer reply status:u8 data:bytes

@@ -217,6 +217,66 @@ impl Keyring {
         let length = protocol::Forget { name }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
         ask(self.channel, &message[..length], None).map(|_| ())
     }
+
+    /// keyring.admin's (K184): `secret`, 32 bytes made elsewhere, kept as
+    /// `name`, a key of `kind`. The message holding it is wiped.
+    pub fn import(&self, kind: Kind, name: &str, secret: &[u8]) -> Result<(), KeyError> {
+        let mut message = alloc::vec![0u8; 3 + NAME_MAX + secret.len() + 8];
+        let length = protocol::Import { kind: kind as u8, name, secret }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()));
+        let result = length.and_then(|length| ask(self.channel, &message[..length], None));
+        crypto::ct::wipe(&mut message);
+        result.map(|_| ())
+    }
+
+    /// Asks keyd to answer once the ring is unlocked and, if `name` is
+    /// not empty, a key is kept by that name (K184): what is waited on,
+    /// without waiting here - `Waiting::answered` says when.
+    pub fn wait_unlocked(&self, name: &str) -> Result<Waiting, KeyError> {
+        let mut message = [0u8; 2 + NAME_MAX + 8];
+        let length = protocol::WaitUnlocked { name }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        let (ours, theirs) = crate::channel_create().map_err(KeyError::Unreachable)?;
+        if let Err(error) = crate::send(self.channel, &message[..length], &[theirs]) {
+            let _ = crate::close(ours);
+            let _ = crate::close(theirs);
+            return Err(KeyError::Unreachable(error));
+        }
+        Ok(Waiting { channel: ours })
+    }
+}
+
+/// A WaitUnlocked keyd has not answered yet: the channel its answer comes
+/// on (closed when dropped).
+pub struct Waiting {
+    channel: Handle,
+}
+
+impl Waiting {
+    /// The channel, to wait on with other objects.
+    pub fn channel(&self) -> Handle {
+        self.channel
+    }
+
+    /// keyd's answer, if it has come (waiting no longer than `deadline`):
+    /// Ok once the ring is unlocked (and the key is there); keyd's refusal,
+    /// or Unreachable(PeerClosed) if keyd stopped (its waiters with it).
+    pub fn answered(&self, deadline: u64) -> Option<Result<(), KeyError>> {
+        let mut reply = [0u8; 256];
+        match crate::receive_until(self.channel, &mut reply, &mut [], deadline) {
+            Err(Error::TimedOut) => None,
+            Err(error) => Some(Err(KeyError::Unreachable(error))),
+            Ok((length, _)) => Some(match protocol::Answer::decode(&reply[..length]) {
+                Some(answer) if answer.status == OK => Ok(()),
+                Some(answer) => Err(KeyError::Refused(answer.status, String::from_utf8(answer.data.to_vec()).unwrap_or_default())),
+                None => Err(KeyError::Refused(REFUSED, String::new())),
+            }),
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let _ = crate::close(self.channel);
+    }
 }
 
 impl Drop for Keyring {

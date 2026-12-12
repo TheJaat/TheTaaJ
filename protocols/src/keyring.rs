@@ -1,11 +1,11 @@
-//! The `keyring` protocol, version 1. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+//! The `keyring` protocol, version 3. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 3 (K184, tfs-crypt-4) it also takes a key in from outside (Import), and answers when the ring is unlocked (WaitUnlocked). Version 2 is keyring-pq-1's (SignBlock 22): 23 and 24 are kept clear of it. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
 //!
 //! Written by tools/idl from idl/keyring.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "keyring";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 3;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_PING: u8 = 1;
@@ -22,6 +22,8 @@ pub const OP_SIGN: u8 = 18;
 pub const OP_PUBLIC: u8 = 19;
 pub const OP_DERIVE: u8 = 20;
 pub const OP_DESCRIBE: u8 = 21;
+pub const OP_IMPORT: u8 = 23;
+pub const OP_WAIT_UNLOCKED: u8 = 24;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -476,6 +478,74 @@ impl Describe {
     }
 }
 
+/// Since version 3 (K184). keyring.admin's: `secret` (32 bytes) kept as `name`, a key of `kind`, sealed as Make's kept keys are - a key made elsewhere (an encrypted volume's, made with tfstool) taken into the ring, so that the file it came in can go. The ring unlocked; EXISTS if a key has that name. Answered Answer.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Import<'a> {
+    pub kind: u8,
+    pub name: &'a str,
+    pub secret: &'a [u8],
+}
+
+impl<'a> Import<'a> {
+    pub const OP: u8 = 23;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.kind)?;
+        put_text8(out, &mut at, self.name)?;
+        put_bytes(out, &mut at, self.secret)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let kind = get_u8(message, &mut at)?;
+        let name = get_text8(message, &mut at)?;
+        let secret = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Import { kind, name, secret })
+    }
+}
+
+/// Since version 3 (K184). Answered Answer with OK once the ring is unlocked and, if `name` is not empty, a key is kept by that name - at once if that is so already. keyd keeps `answer` until then: what mnt waits on before it mounts a volume whose key is in the ring. On "keyring" `name` must be empty (REFUSED): which keys are kept is keyring.admin's to know.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitUnlocked<'a> {
+    pub name: &'a str,
+}
+
+impl<'a> WaitUnlocked<'a> {
+    pub const OP: u8 = 24;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text8(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text8(message, &mut at)?;
+        (at == message.len()).then_some(WaitUnlocked { name })
+    }
+}
+
 /// What a request is answered: its status, and what it asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
@@ -521,6 +591,8 @@ pub enum Request<'a> {
     Public(Public),
     Derive(Derive<'a>),
     Describe(Describe),
+    Import(Import<'a>),
+    WaitUnlocked(WaitUnlocked<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -542,6 +614,8 @@ impl<'a> Request<'a> {
             Public::OP => Public::decode(message).map(Request::Public),
             Derive::OP => Derive::decode(message).map(Request::Derive),
             Describe::OP => Describe::decode(message).map(Request::Describe),
+            Import::OP => Import::decode(message).map(Request::Import),
+            WaitUnlocked::OP => WaitUnlocked::decode(message).map(Request::WaitUnlocked),
             _ => None,
         }
     }
@@ -621,6 +695,15 @@ mod written_tests {
         assert_eq!(Describe::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Describe(sent)));
         assert_eq!(Describe::decode(&out[..n + 1]), None);
+        let sent = Import { kind: 7, name: "x", secret: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Import::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Import(sent)));
+        let sent = WaitUnlocked { name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(WaitUnlocked::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::WaitUnlocked(sent)));
+        assert_eq!(WaitUnlocked::decode(&out[..n + 1]), None);
         let sent = Answer { status: 7, data: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

@@ -37,6 +37,8 @@ const MADE: u8 = 12;
 /// The most keys open at once: a program that leaks its channels runs
 /// into this, not keyd into the end of its memory.
 const KEYS_MAX: usize = 1024;
+/// WaitUnlocked answers keyd keeps at once (K184): mnt's, a few more.
+const WAITERS_MAX: usize = 32;
 /// The port's keys for the two request channels. A key's channel is its
 /// slot's index, with the slot's generation above it: a slot freed and
 /// given to a new key while the port still held the old one's readiness
@@ -146,6 +148,9 @@ struct Keyd {
     /// refused.
     failures: u32,
     not_before: u64,
+    /// The WaitUnlocked not answered yet (K184): each one's answer
+    /// channel, and the kept key it waits for ("" for none).
+    waiters: Vec<(Handle, String)>,
 }
 
 impl Keyd {
@@ -187,10 +192,35 @@ impl Keyd {
         }
     }
 
-    /// A request on "keyring" (or, `admin`, "keyring.admin").
-    fn request(&mut self, admin: bool, message: &[u8], handles: &[Handle], reply: &mut Vec<u8>) {
+    /// Whether a WaitUnlocked for `name` is answered now: the ring
+    /// unlocked, and a key kept by that name if one is named.
+    fn waited_for(&mut self, name: &str) -> bool {
+        self.ring.is_unlocked() && (name.is_empty() || self.ring.names(&mut self.disk).is_ok_and(|names| names.iter().any(|kept| kept == name)))
+    }
+
+    /// The waiters whose wait is over answered OK (after an unlock, or a
+    /// key kept); those whose client let go of the answer forgotten.
+    fn wake(&mut self) {
+        let waiters = core::mem::take(&mut self.waiters);
+        for (answer, name) in waiters {
+            if self.waited_for(&name) {
+                let _ = taaj::send(answer, &[OK], &[]);
+                let _ = taaj::close(answer);
+            } else if gone(answer) {
+                let _ = taaj::close(answer);
+            } else {
+                self.waiters.push((answer, name));
+            }
+        }
+    }
+
+    /// A request on "keyring" (or, `admin`, "keyring.admin"): true if
+    /// its answer channel was kept, to be answered later (WaitUnlocked).
+    fn request(&mut self, admin: bool, message: &[u8], handles: &[Handle], reply: &mut Vec<u8>) -> bool {
         let key_channel = handles.get(1).copied();
         let mut used_key = false;
+        let mut kept_answer = false;
+        let mut woken = false;
         match protocol::Request::decode(message) {
             Some(protocol::Request::Ping(_)) => reply.push(OK),
             Some(protocol::Request::Version(_)) => {
@@ -210,6 +240,52 @@ impl Keyd {
                 used_key = self.handed(made, key_channel, reply);
                 if used_key && !name.is_empty() {
                     println!("[keyd] made {name}, a {} key", Kind::from_u8(kind).map_or("?", Kind::name));
+                    woken = true;
+                }
+            }
+            Some(protocol::Request::Import(protocol::Import { kind, name, secret })) if admin => {
+                let imported = match (Kind::from_u8(kind), <[u8; 32]>::try_from(secret)) {
+                    (None, _) => Err(Error::WrongKind),
+                    (_, Err(_)) => Err(Error::Length),
+                    (Some(kind), Ok(bytes)) => {
+                        let secret = Secret::new(bytes);
+                        self.ring.import_kept::<Audited>(name, kind, &secret, &mut self.disk, &mut TaajRandom)
+                    }
+                };
+                match imported {
+                    Ok(()) => {
+                        println!("[keyd] imported {name}, a {} key", Kind::from_u8(kind).map_or("?", Kind::name));
+                        reply.push(OK);
+                        woken = true;
+                    }
+                    Err(error) => reply.push(status(error)),
+                }
+            }
+            Some(protocol::Request::WaitUnlocked(protocol::WaitUnlocked { name })) => {
+                if !admin && !name.is_empty() {
+                    reply.push(REFUSED);
+                    reply.extend_from_slice(b"waiting for a kept key by name is keyring.admin's");
+                } else if self.waited_for(name) {
+                    reply.push(OK);
+                } else {
+                    // Room made by forgetting those whose client let go.
+                    self.waiters.retain(|&(answer, _)| {
+                        let gone = gone(answer);
+                        if gone {
+                            let _ = taaj::close(answer);
+                        }
+                        !gone
+                    });
+                    match handles.first() {
+                        Some(&answer) if self.waiters.len() < WAITERS_MAX => {
+                            self.waiters.push((answer, String::from(name)));
+                            kept_answer = true;
+                        }
+                        _ => {
+                            reply.push(REFUSED);
+                            reply.extend_from_slice(b"as many waiting as keyd keeps");
+                        }
+                    }
                 }
             }
             Some(protocol::Request::Open(protocol::Open { name })) if key_channel.is_some() && admin => {
@@ -244,6 +320,7 @@ impl Keyd {
                             self.failures = 0;
                             reply.push(if how == Unlocked::Made { MADE } else { OK });
                             println!("[keyd] unlocked{}", if how == Unlocked::Made { ": a new ring made" } else { "" });
+                            woken = true;
                         }
                         Err(error) => {
                             if error == Error::Forged {
@@ -279,6 +356,10 @@ impl Keyd {
                 let _ = taaj::close(channel);
             }
         }
+        if woken {
+            self.wake();
+        }
+        kept_answer
     }
 
     /// A made, opened or derived key handed out on `channel`, and the
@@ -360,6 +441,12 @@ impl Keyd {
     }
 }
 
+/// Whether the client that gave `answer` let go of its end.
+fn gone(answer: Handle) -> bool {
+    let mut nothing = [0u8; 1];
+    matches!(taaj::poll(&[answer]), Ok(Some(_))) && taaj::receive(answer, &mut nothing, &mut []).is_err()
+}
+
 fn main() -> i64 {
     let (Some(requests), Some(admin), Some(files)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
         println!("[keyd] started without its channels");
@@ -377,6 +464,7 @@ fn main() -> i64 {
         generation: 0,
         failures: 0,
         not_before: 0,
+        waiters: Vec::with_capacity(WAITERS_MAX),
     };
     keyd.bind(requests, REQUESTS);
     keyd.bind(admin, ADMIN);
@@ -425,10 +513,15 @@ fn main() -> i64 {
                 Err(_) => return 0,
             };
             reply.clear();
-            let answer = handles[..given].first().copied();
+            let mut answer = handles[..given].first().copied();
             if answer.is_some() {
                 match which {
-                    REQUESTS | ADMIN => keyd.request(admin, &message[..length], &handles[..given], &mut reply),
+                    REQUESTS | ADMIN => {
+                        // Kept to be answered later (WaitUnlocked).
+                        if keyd.request(admin, &message[..length], &handles[..given], &mut reply) {
+                            answer = None;
+                        }
+                    }
                     _ => keyd.use_key(slot, &message[..length], &handles[..given], &mut reply),
                 }
             }

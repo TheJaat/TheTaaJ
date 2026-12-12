@@ -21,6 +21,8 @@ fn round(request: Request, out: &mut [u8]) {
         Request::Public(m) => m.encode(out),
         Request::Derive(m) => m.encode(out),
         Request::Describe(m) => m.encode(out),
+        Request::Import(m) => m.encode(out),
+        Request::WaitUnlocked(m) => m.encode(out),
     }
     .expect("fits");
     assert_eq!(Request::decode(&out[..n]), Some(request), "{request:?}");
@@ -51,6 +53,9 @@ fn every_keyring_request_reads_back_as_itself() {
         Request::Public(Public),
         Request::Derive(Derive { kind: 1, context: b"disk 1" }),
         Request::Describe(Describe),
+        Request::Import(Import { kind: 1, name: "volume", secret: &[9; 32] }),
+        Request::WaitUnlocked(WaitUnlocked { name: "volume" }),
+        Request::WaitUnlocked(WaitUnlocked { name: "" }),
     ] {
         round(request, &mut out);
     }
@@ -58,6 +63,8 @@ fn every_keyring_request_reads_back_as_itself() {
     assert_eq!(Answer::decode(&out[..n]), Some(Answer { status: 12, data: b"x" }));
     // The numbers and handles idl/keyring.idl gives.
     assert_eq!((OP_SEAL, OP_SIGN, OP_DERIVE, Derive::HANDLES, Make::HANDLES, Sign::HANDLES), (16, 18, 20, 2, 2, 1));
+    // Version 3's (K184), clear of version 2's SignBlock (22).
+    assert_eq!((VERSION, OP_IMPORT, OP_WAIT_UNLOCKED, Import::HANDLES, WaitUnlocked::HANDLES), (3, 23, 24, 1, 1));
     // A name that is not UTF-8, and additional data longer than its byte says.
     assert_eq!(Open::decode(&[3, 0xff]), None);
     assert_eq!(Seal::decode(&[16, 5, 1, 2]), None);
