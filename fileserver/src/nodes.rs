@@ -977,6 +977,34 @@ mod tests {
     }
 
     #[test]
+    fn open_files_follow_their_file_on_ext4() {
+        let Some(mut store) = crate::ext4::tests::empty_volume() else { return };
+        open_files_follow_their_file(&mut store);
+        // What was removed while open was on the orphan list, never in a
+        // directory: e2fsck finds nothing left of it.
+        assert_eq!(crate::ext4::tests::not_clean(store), None);
+    }
+
+    #[test]
+    fn a_removed_open_file_on_ext4_left_by_a_stop_is_freed_at_the_next_mount() {
+        let Some(mut store) = crate::ext4::tests::volume_written(true) else { return };
+        let mut nodes = Nodes::new(&mut store);
+        let before = store.free_bytes();
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "tmp", &[7u8; 2000]), Status::Ok);
+        let open = open_node(&mut nodes, &mut store, ROOT, "tmp", open::READ).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "tmp", 0, &[]).0, Status::Ok);
+        assert_eq!(read(&mut nodes, &mut store, open, ""), Ok(vec![7u8; 2000]), "still read");
+        assert!(store.free_bytes() < before);
+        // The service stops here, its node never closed; the volume is
+        // mounted again: the orphan list emptied, its blocks free.
+        let mut store = crate::ext4::Ext4Store::mount(store.into_device(), true).unwrap();
+        assert!(store.stat(REMOVED).is_err(), "REMOVED was never on the disk");
+        assert_eq!(store.free_bytes(), before, "freed at the mount");
+        let _nodes = Nodes::new(&mut store);
+        assert_eq!(crate::ext4::tests::not_clean(store), None);
+    }
+
+    #[test]
     fn a_removed_open_file_left_by_a_stop_is_removed_at_the_start() {
         let mut device = MemDevice::new(256);
         format_volume(&mut device, 256).unwrap();

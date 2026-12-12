@@ -470,7 +470,7 @@ impl<D: Device> Ext4<D> {
 
     /// An inode's links moved by `by` (a directory's past LINKS_MAX
     /// counted 1, with dir_nlink); its time changed now.
-    fn add_links(&mut self, number: u32, by: i32) -> Result<(), Error> {
+    pub(crate) fn add_links(&mut self, number: u32, by: i32) -> Result<(), Error> {
         let mut inode = self.inode(number)?;
         let links = u16_at(&inode.raw, 0x1A);
         let directory = inode.kind() == Kind::Directory;
@@ -497,7 +497,7 @@ impl<D: Device> Ext4<D> {
 
     /// A file whose last name is gone (or a directory whose own "." is
     /// all it has left): its blocks and inode freed.
-    fn release(&mut self, mut inode: Inode) -> Result<(), Error> {
+    pub(crate) fn release(&mut self, mut inode: Inode) -> Result<(), Error> {
         let directory = inode.kind() == Kind::Directory;
         if inode.flags() & INODE_FLAG_EXTENTS != 0 {
             let (extents, nodes) = self.extents(&inode)?;
@@ -507,9 +507,10 @@ impl<D: Device> Ext4<D> {
             for &n in &nodes {
                 self.free_blocks_run(n, 1)?;
             }
-        } else if inode.kind() != Kind::Symlink || u32_at(&inode.raw, 0x1C) != 0 {
+        } else if inode.kind() != Kind::Symlink || inode.sectors(false, self.block_shift) > u64::from(inode.xattr_block() != 0) << (self.block_shift - 9) {
             return Err(Error::NotWritten("a file mapped by ext3's indirect blocks, removed"));
         }
+        self.drop_attributes(&mut inode)?;
         let raw = &mut inode.raw;
         put16(raw, 0x1A, 0);
         put32(raw, 0x4, 0);
@@ -536,18 +537,9 @@ impl<D: Device> Ext4<D> {
         self.free_inode(inode.number, directory)
     }
 
-    /// Whether removing `inode`'s last name can be done here: no
-    /// extended attributes' block (shared, counted), no indirect blocks.
-    fn removable(&self, inode: &Inode) -> Result<(), Error> {
-        if inode.xattr_block() != 0 {
-            return Err(Error::NotWritten("a file with an extended attributes block, removed"));
-        }
-        Ok(())
-    }
-
     /// A new inode of `mode`, near directory `parent`: written, with no
     /// blocks yet and `links` links.
-    fn new_inode(&mut self, parent: u32, mode: u16, links: u16) -> Result<Inode, Error> {
+    pub(crate) fn new_inode(&mut self, parent: u32, mode: u16, links: u16) -> Result<Inode, Error> {
         let directory = mode & 0o170000 == S_IFDIR;
         let near = (parent - 1) / self.inodes_per_group;
         let number = self.alloc_inode(near, directory)?;
@@ -580,7 +572,7 @@ impl<D: Device> Ext4<D> {
     }
 
     /// The directory named `name` in `parent`, which must not have it.
-    fn check_new(&mut self, parent: u32, name: &[u8]) -> Result<(), Error> {
+    pub(crate) fn check_new(&mut self, parent: u32, name: &[u8]) -> Result<(), Error> {
         check_name(name)?;
         match self.find_in(parent, name) {
             Ok(_) => Err(Error::Exists),
@@ -633,9 +625,6 @@ impl<D: Device> Ext4<D> {
             if inode.kind() == Kind::Directory {
                 return Err(Error::IsDirectory);
             }
-            if u16_at(&inode.raw, 0x1A) == 1 {
-                v.removable(&inode)?;
-            }
             v.remove_name(parent, name)?;
             v.add_links(number, -1)
         })
@@ -655,7 +644,6 @@ impl<D: Device> Ext4<D> {
         if !self.list(number)?.is_empty() {
             return Err(Error::NotEmpty);
         }
-        self.removable(&inode)?;
         self.remove_name(parent, name)?;
         self.release(inode)?;
         self.add_links(parent, -1)
@@ -727,9 +715,6 @@ impl<D: Device> Ext4<D> {
                 (true, false) => return Err(Error::NotDirectory),
                 (true, true) => self.drop_directory(to_dir, to, there)?,
                 (false, false) => {
-                    if u16_at(&other.raw, 0x1A) == 1 {
-                        self.removable(&other)?;
-                    }
                     self.remove_name(to_dir, to)?;
                     self.add_links(there, -1)?;
                 }

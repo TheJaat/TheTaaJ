@@ -21,16 +21,25 @@
 //! A file's stamp (protocol::STAT) is its time changed, to 2^-16 of a
 //! second: seconds shifted up 16 bits, the nanoseconds' top bits below.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use ext4::{Device, Entry, Error, Ext4, Kind as Ext4Kind};
 
+use crate::nodes::REMOVED;
 use crate::protocol::{self, FileMeta, Kind, Status};
 use crate::{valid_directory, valid_path, Store};
 
 pub struct Ext4Store<D: Device> {
     volume: Ext4<D>,
+    /// REMOVED (ext4-4): files removed while open, by the name the file
+    /// service gave each there - on the volume's orphan list, with no
+    /// name of their own. None: REMOVED is not there. It is never on
+    /// the volume, so a cut leaves nothing for Linux to show: e2fsck and
+    /// every mount free what the orphan list holds.
+    removed: Option<BTreeMap<String, u32>>,
+    clock: Option<fn() -> u64>,
 }
 
 /// The permissions of what is made: the file service has no umask of
@@ -73,7 +82,7 @@ impl<D: Device> Ext4Store<D> {
         if !write {
             volume.set_read_only("the disk is read-only");
         }
-        Ok(Ext4Store { volume })
+        Ok(Ext4Store { volume, removed: None, clock: None })
     }
 
     /// Why it is read-only; None if it is written.
@@ -84,6 +93,12 @@ impl<D: Device> Ext4Store<D> {
     /// Where the time comes from: nanoseconds since 1970.
     pub fn set_clock(&mut self, clock: fn() -> u64) {
         self.volume.set_clock(clock);
+        self.clock = Some(clock);
+    }
+
+    /// The name in REMOVED `path` is, if it is in REMOVED.
+    fn aside<'a>(path: &'a str) -> Option<&'a str> {
+        path.strip_prefix(REMOVED)?.strip_prefix('/')
     }
 
     fn writable(&self) -> bool {
@@ -146,6 +161,13 @@ impl<D: Device> Ext4Store<D> {
         if !valid_directory(path) {
             return Err(Status::BadName);
         }
+        if let Some(name) = Self::aside(path) {
+            return self.removed.as_ref().and_then(|r| r.get(name).copied()).ok_or(Status::NotFound);
+        }
+        if path == REMOVED && self.removed.is_some() {
+            // Not on the volume: nothing but its listing and its removal.
+            return Err(Status::IsDirectory);
+        }
         self.volume.lookup(path).map_err(status)
     }
 
@@ -178,6 +200,16 @@ impl<D: Device> Ext4Store<D> {
 
 impl<D: Device> Store for Ext4Store<D> {
     fn list(&mut self, directory: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64) -> bool) -> Result<(), Status> {
+        if directory == REMOVED {
+            let removed: Vec<(String, u32)> = self.removed.as_ref().ok_or(Status::NotFound)?.iter().map(|(k, &v)| (k.clone(), v)).collect();
+            for (name, inode) in removed.into_iter().skip(from) {
+                let size = self.volume.stat(inode).map_err(status)?.size;
+                if !each(&name, Kind::File, size) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
         let inode = self.inode(directory)?;
         let mut entries: Vec<Entry> = self.volume.list(inode).map_err(status)?;
         entries.sort_by(|a, b| a.bytes.cmp(&b.bytes));
@@ -194,6 +226,9 @@ impl<D: Device> Store for Ext4Store<D> {
     }
 
     fn stat(&mut self, path: &str) -> Result<(Kind, u64), Status> {
+        if path == REMOVED && self.removed.is_some() {
+            return Ok((Kind::Directory, 0));
+        }
         let stat = self.stat_of(path)?;
         Ok(match stat.kind {
             Ext4Kind::Directory => (Kind::Directory, 0),
@@ -207,6 +242,9 @@ impl<D: Device> Store for Ext4Store<D> {
     }
 
     fn stamp(&mut self, path: &str) -> Result<u64, Status> {
+        if path == REMOVED && self.removed.is_some() {
+            return Ok(0);
+        }
         let stat = self.stat_of(path)?;
         if stat.kind == Ext4Kind::Directory {
             return Ok(0);
@@ -231,16 +269,43 @@ impl<D: Device> Store for Ext4Store<D> {
         })
     }
 
-    fn set_mode(&mut self, path: &str, _mode: u16) -> Result<(), Status> {
-        Err(self.refuse_existing(path))
+    fn set_mode(&mut self, path: &str, mode: u16) -> Result<(), Status> {
+        if !self.writable() {
+            return Err(self.refuse_existing(path));
+        }
+        let inode = self.inode(path)?;
+        self.volume.set_mode(inode, mode).map_err(status)
     }
 
-    fn set_owner(&mut self, path: &str, _owner: u32, _group: u32) -> Result<(), Status> {
-        Err(self.refuse_existing(path))
+    fn set_owner(&mut self, path: &str, owner: u32, group: u32) -> Result<(), Status> {
+        if !self.writable() {
+            return Err(self.refuse_existing(path));
+        }
+        let inode = self.inode(path)?;
+        self.volume.set_owner(inode, owner, group).map_err(status)
     }
 
-    fn set_times(&mut self, path: &str, _accessed: Option<u64>, _modified: Option<u64>) -> Result<(), Status> {
-        Err(self.refuse_existing(path))
+    fn set_times(&mut self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<(), Status> {
+        if !self.writable() {
+            return Err(self.refuse_existing(path));
+        }
+        let inode = self.inode(path)?;
+        self.volume.set_times(inode, accessed, modified).map_err(status)
+    }
+
+    fn symlink(&mut self, path: &str, target: &[u8]) -> Result<(), Status> {
+        if !valid_path(path) {
+            return Err(Status::BadName);
+        }
+        if !self.writable() {
+            return Err(match self.stat_of(path) {
+                Ok(_) => Status::Exists,
+                Err(Status::NotFound) => Status::ReadOnly,
+                Err(status) => status,
+            });
+        }
+        let (parent, name) = self.parent_of(path)?;
+        self.volume.symlink(parent, name.as_bytes(), target).map(drop).map_err(status)
     }
 
     fn read_link(&mut self, path: &str) -> Result<Vec<u8>, Status> {
@@ -276,12 +341,27 @@ impl<D: Device> Store for Ext4Store<D> {
         if !valid_path(name) {
             return Err(Status::BadName);
         }
-        self.file(name).map(drop)
+        let inode = self.file(name)?;
+        // Changed now, with a clock (a file just made already is).
+        match self.clock {
+            Some(clock) => self.volume.set_times(inode, None, Some(clock())).map_err(status),
+            None => Ok(()),
+        }
     }
 
     fn make_directory(&mut self, path: &str) -> Result<(), Status> {
         if !valid_path(path) {
             return Err(Status::BadName);
+        }
+        if path == REMOVED && self.writable() {
+            // Kept in memory: what goes into it is on the orphan list.
+            return match self.removed {
+                Some(_) => Err(Status::Exists),
+                None => {
+                    self.removed = Some(BTreeMap::new());
+                    Ok(())
+                }
+            };
         }
         match self.stat_of(path) {
             Ok(_) => Err(Status::Exists),
@@ -346,6 +426,25 @@ impl<D: Device> Store for Ext4Store<D> {
         if !self.writable() {
             return Err(self.refuse_existing(name));
         }
+        if name == REMOVED {
+            return match &self.removed {
+                None => Err(Status::NotFound),
+                Some(r) if !r.is_empty() => Err(Status::NotEmpty),
+                Some(_) => {
+                    self.removed = None;
+                    Ok(())
+                }
+            };
+        }
+        if let Some(aside) = Self::aside(name) {
+            // Let go by its last reader: freed, off the orphan list.
+            let inode = self.inode(name)?;
+            self.volume.release_orphan(inode).map_err(status)?;
+            if let Some(r) = self.removed.as_mut() {
+                r.remove(aside);
+            }
+            return Ok(());
+        }
         let inode = self.inode(name)?;
         let (parent, leaf) = self.parent_of(name)?;
         if self.volume.stat(inode).map_err(status)?.kind == Ext4Kind::Directory {
@@ -362,7 +461,28 @@ impl<D: Device> Store for Ext4Store<D> {
         if !self.writable() {
             return Err(self.refuse_existing(from));
         }
-        self.inode(from)?;
+        let number = self.inode(from)?;
+        match (Self::aside(from), Self::aside(to)) {
+            (None, None) => {}
+            // Removed while open: on the orphan list, not in a directory.
+            (None, Some(aside)) => {
+                if self.removed.as_ref().is_none_or(|r| r.contains_key(aside)) {
+                    return Err(Status::NotFound);
+                }
+                let (parent, name) = self.parent_of(from)?;
+                let inode = self.volume.orphan(parent, name.as_bytes()).map_err(status)?;
+                self.removed.as_mut().expect("checked").insert(String::from(aside), inode);
+                return Ok(());
+            }
+            // Put back (the rename it was set aside for failed).
+            (Some(aside), None) => {
+                let (parent, name) = self.parent_of(to)?;
+                self.volume.adopt(number, parent, name.as_bytes()).map_err(status)?;
+                self.removed.as_mut().expect("it was there").remove(aside);
+                return Ok(());
+            }
+            (Some(_), Some(_)) => return Err(Status::BadRequest),
+        }
         let (from_parent, from_name) = self.parent_of(from)?;
         let (to_parent, to_name) = self.parent_of(to)?;
         self.volume.rename(from_parent, from_name.as_bytes(), to_parent, to_name.as_bytes()).map_err(status)
@@ -382,7 +502,7 @@ impl<D: Device> Store for Ext4Store<D> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::protocol::{self, Request, MESSAGE_MAX};
     use crate::{serve, Access};
@@ -396,7 +516,33 @@ mod tests {
         volume_written(false)
     }
 
-    fn volume_written(write: bool) -> Option<Ext4Store<MemDevice>> {
+    /// e2fsck -fn's verdict on what the store leaves: None if clean,
+    /// else what it said (None too without e2fsck).
+    pub(crate) fn not_clean(store: Ext4Store<MemDevice>) -> Option<String> {
+        let e2fsck = ["/usr/sbin/e2fsck", "/sbin/e2fsck"].into_iter().find(|p| Path::new(p).exists())?;
+        let image = Path::new(env!("CARGO_MANIFEST_DIR")).join(alloc::format!("target/ext4-check-{}-{:?}.img", std::process::id(), std::thread::current().id()));
+        std::fs::write(&image, store.into_device().0).unwrap();
+        let out = Command::new(e2fsck).args(["-f", "-n"]).arg(&image).output().unwrap();
+        std::fs::remove_file(&image).unwrap();
+        (!out.status.success()).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// An empty volume, written - lost+found taken away too, as a test
+    /// that lists the root from nothing wants it.
+    pub(crate) fn empty_volume() -> Option<Ext4Store<MemDevice>> {
+        let mkfs = ["/usr/sbin/mkfs.ext4", "/sbin/mkfs.ext4"].into_iter().find(|p| Path::new(p).exists())?;
+        let image = Path::new(env!("CARGO_MANIFEST_DIR")).join(alloc::format!("target/ext4-empty-{}-{:?}.img", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_file(&image);
+        let ok = Command::new(mkfs).args(["-q", "-F"]).arg(&image).arg("16M").status().unwrap().success();
+        assert!(ok, "mkfs.ext4");
+        let bytes = std::fs::read(&image).unwrap();
+        std::fs::remove_file(&image).unwrap();
+        let mut store = Ext4Store::mount(MemDevice(bytes), true).unwrap();
+        store.remove("lost+found").unwrap();
+        Some(store)
+    }
+
+    pub(crate) fn volume_written(write: bool) -> Option<Ext4Store<MemDevice>> {
         let mkfs = ["/usr/sbin/mkfs.ext4", "/sbin/mkfs.ext4"].into_iter().find(|p| Path::new(p).exists());
         let Some(mkfs) = mkfs else {
             std::eprintln!("mkfs.ext4 is not installed: not tested");
@@ -546,6 +692,37 @@ mod tests {
         let out = Command::new(e2fsck).args(["-f", "-n"]).arg(&image).output().unwrap();
         std::fs::remove_file(&image).unwrap();
         assert!(out.status.success(), "e2fsck -fn: {}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    #[test]
+    fn links_modes_owners_and_times_are_set() {
+        let Some(mut s) = volume_written(true) else { return };
+        s.set_clock(|| 1_765_432_100_000_000_000);
+        assert_eq!(s.symlink("fast", b"hello.txt"), Ok(()));
+        let long = "docs/deeper/".repeat(8);
+        assert_eq!(s.symlink("docs/slow", long.as_bytes()), Ok(()));
+        assert_eq!(s.symlink("fast", b"x"), Err(Status::Exists));
+        assert_eq!(s.read_link("fast"), Ok(b"hello.txt".to_vec()));
+        assert_eq!(s.read_link("docs/slow"), Ok(long.clone().into_bytes()));
+        assert_eq!(s.stat("fast"), Ok((Kind::Symlink, 9)));
+        assert_eq!(s.find_link("fast", true), Some((4, b"hello.txt".to_vec())));
+        assert_eq!(s.set_mode("hello.txt", 0o600), Ok(()));
+        assert_eq!(s.set_owner("hello.txt", 1000, 100), Ok(()));
+        assert_eq!(s.set_times("hello.txt", Some(1_000_000_000_500), Some(2_000_000_000_250)), Ok(()));
+        assert_eq!(s.set_mode("missing", 0o600), Err(Status::NotFound));
+        let meta = s.metadata("hello.txt").unwrap();
+        assert_eq!((meta.mode, meta.owner, meta.group, meta.accessed), (0o600, 1000, 100, 1_000_000_000_500));
+        assert_eq!(s.time("hello.txt"), Ok(2_000_000_000_250));
+        assert_eq!(meta.changed, 1_765_432_100_000_000_000);
+        assert_eq!(s.touch("big"), Ok(()));
+        assert_eq!(s.time("big"), Ok(1_765_432_100_000_000_000));
+        assert_eq!(s.remove("fast"), Ok(()));
+        assert_eq!(not_clean(s), None);
+        // Read only: refused.
+        let Some(mut s) = volume() else { return };
+        assert_eq!(s.symlink("new", b"x"), Err(Status::ReadOnly));
+        assert_eq!(s.symlink("hello.txt", b"x"), Err(Status::Exists));
+        assert_eq!(s.set_mode("hello.txt", 0o600), Err(Status::ReadOnly));
     }
 
     #[test]

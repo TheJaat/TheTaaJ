@@ -186,7 +186,8 @@ fn debugfs_on(path: &Path, script: &str) -> String {
 pub fn theirs(dir: &Path, image: &[u8]) -> Tree {
     let path = dir.join("theirs.img");
     fs::write(&path, image).unwrap();
-    let mut found: Vec<(String, u32, bool)> = Vec::new();
+    // (path, inode, a directory, a symbolic link)
+    let mut found: Vec<(String, u32, bool, bool)> = Vec::new();
     let mut todo = vec![String::new()];
     while let Some(at) = todo.pop() {
         let out = debugfs_on(&path, &format!("ls -p \"/{at}\"\n"));
@@ -205,22 +206,38 @@ pub fn theirs(dir: &Path, image: &[u8]) -> Tree {
             if directory {
                 todo.push(full.clone());
             }
-            found.push((full, parts[1].parse().unwrap(), directory));
+            found.push((full, parts[1].parse().unwrap(), directory, parts[2].starts_with("12")));
         }
     }
     // Links: one stat each, in order.
-    let script: String = found.iter().map(|(_, ino, _)| format!("stat <{ino}>\n")).collect();
+    let script: String = found.iter().map(|f| format!("stat <{}>\n", f.1)).collect();
     let out = debugfs_on(&path, &script);
     let links: Vec<u16> = out.match_indices("Links: ").map(|(i, _)| out[i + 7..].split_whitespace().next().unwrap().parse().unwrap()).collect();
+    // A fast link's target, from its stat (dump reads no block of it).
+    let fast: Vec<Option<Vec<u8>>> = out
+        .split("debugfs: stat <")
+        .skip(1)
+        .map(|chunk| {
+            let line = chunk.lines().find(|l| l.starts_with("Fast link dest: \""))?;
+            let quoted = &line["Fast link dest: \"".len()..];
+            Some(quoted[..quoted.rfind('"')?].as_bytes().to_vec())
+        })
+        .collect();
     assert_eq!(links.len(), found.len(), "debugfs stat: {}", &out[out.len().saturating_sub(3000)..]);
     let dumped = dir.join("dumped");
     let _ = fs::remove_dir_all(&dumped);
     fs::create_dir_all(&dumped).unwrap();
-    let script: String = found.iter().enumerate().filter(|(_, f)| !f.2).map(|(n, f)| format!("dump <{}> {}\n", f.1, dumped.join(n.to_string()).display())).collect();
+    let script: String = found.iter().enumerate().filter(|(n, f)| !f.2 && fast.get(*n).is_none_or(Option::is_none)).map(|(n, f)| format!("dump <{}> {}\n", f.1, dumped.join(n.to_string()).display())).collect();
     debugfs_on(&path, &script);
     let mut tree = Tree::new();
-    for (n, (full, _, directory)) in found.into_iter().enumerate() {
-        let bytes = if directory { None } else { Some(fs::read(dumped.join(n.to_string())).unwrap_or_else(|_| panic!("debugfs dump {full}"))) };
+    for (n, (full, _, directory, _)) in found.into_iter().enumerate() {
+        let bytes = if directory {
+            None
+        } else if let Some(Some(target)) = fast.get(n) {
+            Some(target.clone())
+        } else {
+            Some(fs::read(dumped.join(n.to_string())).unwrap_or_else(|_| panic!("debugfs dump {full}")))
+        };
         tree.insert(full, (links[n], bytes));
     }
     fs::remove_dir_all(&dumped).unwrap();
@@ -243,6 +260,8 @@ pub fn ours_tree(image: Vec<u8>) -> Tree {
             if stat.kind == ext4::Kind::Directory {
                 tree.insert(path.clone(), (stat.links, None));
                 todo.push((path, e.inode));
+            } else if stat.kind == ext4::Kind::Symlink {
+                tree.insert(path, (stat.links, Some(v.read_link(e.inode).unwrap())));
             } else {
                 let mut out = vec![0u8; stat.size as usize];
                 v.read(e.inode, 0, &mut out).unwrap();
