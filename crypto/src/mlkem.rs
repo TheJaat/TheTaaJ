@@ -440,6 +440,13 @@ impl DecapsulationKey {
         Some(DecapsulationKey(*bytes))
     }
 
+    /// A key made whole by a key generation (the audited suite's):
+    /// nothing to check.
+    #[cfg(feature = "audited")]
+    pub(crate) fn checked(bytes: &[u8; DK]) -> DecapsulationKey {
+        DecapsulationKey(*bytes)
+    }
+
     pub fn as_bytes(&self) -> &[u8; DK] {
         &self.0
     }

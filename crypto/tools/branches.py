@@ -9,6 +9,12 @@ ladder's masked swap back into `test ..., 1; jne` on the secret bit. So
 this looks at the machine code, for both CPUs TheTaaJ builds for, with
 the toolchain the system is built with (the kernel's rust-toolchain.toml).
 
+And the same for mlkem-native (mlkem-2, the audited suite's ML-KEM):
+its C, compiled by clang as crypto/build.rs compiles it, and on AArch64
+its assembly (the native backends), disassembled - every function that
+holds s, y, e, the message or the shared secret. BearSSL and Monocypher
+are not counted here.
+
 It cannot tell a branch on a secret from one on a length or a loop
 counter - that takes a reader. What it does: every function below has had
 its branches read and found to be on public values, and their counts are
@@ -86,6 +92,30 @@ FUNCTIONS = {
     "mlkem decapsulate": "5mlkem11decapsulate",
 }
 
+# mlkem-native's (mlkem-2) functions that touch secrets, by their names
+# after taaj_mlkem_ (crypto/c/mlkem_config.h's prefix); the C on both
+# CPUs.
+MLKEM_C = [
+    "keypair_derand", "enc_derand", "dec", "indcpa_keypair_derand", "indcpa_enc", "indcpa_dec",
+    "poly_cbd2", "poly_getnoise_eta1_4x", "poly_frommsg", "poly_tomsg", "poly_compress_d4", "poly_compress_d10",
+    "polyvec_compress_du", "poly_ntt", "polyvec_ntt", "poly_invntt_tomont", "polyvec_invntt_tomont",
+    "polyvec_basemul_acc_montgomery_cached", "poly_mulcache_compute", "polyvec_mulcache_compute", "poly_reduce",
+    "polyvec_reduce", "poly_tomont", "polyvec_tomont", "poly_add", "poly_sub", "polyvec_add", "poly_tobytes",
+    "polyvec_tobytes", "poly_frombytes", "polyvec_frombytes", "sha3_512", "shake256", "shake256x4",
+    "keccakf1600_xor_bytes", "keccakf1600_extract_bytes", "keccakf1600x4_xor_bytes",
+    "keccakf1600x4_extract_bytes", "keccakf1600_permute", "keccakf1600x4_permute",
+]
+# And its AArch64 assembly: every function but rej_uniform (which samples
+# the public matrix A).
+MLKEM_ASM = [
+    "intt_aarch64_asm", "ntt_aarch64_asm", "poly_compress_d10_aarch64_asm", "poly_compress_d4_aarch64_asm",
+    "poly_decompress_d10_aarch64_asm", "poly_decompress_d4_aarch64_asm", "poly_frombytes_aarch64_asm",
+    "poly_mulcache_compute_aarch64_asm", "poly_reduce_aarch64_asm", "poly_tobytes_aarch64_asm",
+    "poly_tomont_aarch64_asm", "polyvec_basemul_acc_montgomery_cached_k3_aarch64_asm",
+    "keccak_f1600_x1_scalar_aarch64_asm", "keccak_f1600_x4_v8a_scalar_hybrid_aarch64_asm",
+]
+CLANG_TARGET = {"x86_64-unknown-none": "x86_64-unknown-none-elf", "aarch64-unknown-none-softfloat": "aarch64-unknown-none-elf"}
+
 CONDITIONAL = {
     "x86_64-unknown-none": re.compile(r"^\s+j(?!mp\b)[a-z]+\s"),
     "aarch64-unknown-none-softfloat": re.compile(r"^\s+(b\.[a-z]+|cbn?z|tbn?z)\s"),
@@ -104,6 +134,50 @@ def assembly(target):
     return open(files[-1]).read().splitlines()
 
 
+def mlkem_counts(target):
+    """mlkem-native's functions, compiled with crypto/build.rs's flags."""
+    mlkem = os.path.join(ROOT, "ports/mlkem-native/mlkem")
+    out = os.path.join(CRATE, "target", "branches", "mlkem-native")
+    os.makedirs(out, exist_ok=True)
+    flags = ["clang", "-O2", "-std=c99", f"--target={CLANG_TARGET[target]}", "-ffreestanding", "-fno-stack-protector", "-fPIE",
+             "-nostdlibinc", "-isystem", os.path.join(ROOT, "libc/include"), f'-DMLK_CONFIG_FILE="{os.path.join(CRATE, "c/mlkem_config.h")}"']
+    if target.startswith("x86_64"):
+        flags.append("-mno-red-zone")
+    found = {}
+    s = os.path.join(out, target + ".s")
+    subprocess.run(flags + ["-S", os.path.join(mlkem, "mlkem_native.c"), "-o", s], check=True)
+    lines = open(s).read().splitlines()
+    for name in MLKEM_C:
+        label = f"taaj_mlkem_{name}:"
+        start = next((i for i, line in enumerate(lines) if line.split()[:1] == [label]), None)
+        if start is None:
+            found["mlkem-native " + name] = None
+            continue
+        count = 0
+        for line in lines[start + 1 :]:
+            if line.startswith(".Lfunc_end") or re.match(r"^taaj_mlkem_\w+:", line):
+                break
+            count += bool(CONDITIONAL[target].match(line))
+        found["mlkem-native " + name] = count
+    if target.startswith("aarch64"):
+        o = os.path.join(out, target + "-asm.o")
+        subprocess.run(flags + ["-c", os.path.join(mlkem, "mlkem_native_asm.S"), "-o", o], check=True)
+        lines = subprocess.run(["llvm-objdump", "-d", "--no-show-raw-insn", o], check=True, capture_output=True, text=True).stdout.splitlines()
+        instruction = re.compile(r"^\s+[0-9a-f]+:\s+(b\.[a-z]+|cbn?z|tbn?z)\s")
+        for name in MLKEM_ASM:
+            start = next((i for i, line in enumerate(lines) if line.endswith(f"<taaj_mlkem_{name}>:")), None)
+            if start is None:
+                found["mlkem-native asm " + name] = None
+                continue
+            count = 0
+            for line in lines[start + 1 :]:
+                if re.match(r"^[0-9a-f]+ <taaj_mlkem_", line):
+                    break
+                count += bool(instruction.match(line))
+            found["mlkem-native asm " + name] = count
+    return found
+
+
 def counts(target):
     lines = assembly(target)
     found = {}
@@ -118,6 +192,7 @@ def counts(target):
                 break
             count += bool(CONDITIONAL[target].match(line))
         found[name] = count
+    found.update(mlkem_counts(target))
     return found
 
 

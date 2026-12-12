@@ -1,6 +1,7 @@
 //! With the `audited` feature (K177): Monocypher and the parts of BearSSL
-//! the crate calls (ports/monocypher, ports/bearssl) compiled for the
-//! target and linked in, as libtaaj_audited.a. For the host's tests,
+//! the crate calls (ports/monocypher, ports/bearssl), and mlkem-native's
+//! ML-KEM-768 (ports/mlkem-native, mlkem-2), compiled for the target and
+//! linked in, as libtaaj_audited.a. For the host's tests,
 //! with the host's compiler; for TheTaaJ, with the flags the C library
 //! is built with (the Makefile's TAAJ_CFLAGS and TAAJ_A64_CFLAGS).
 //!
@@ -72,6 +73,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../ports/monocypher");
     println!("cargo:rerun-if-changed=../ports/bearssl");
+    println!("cargo:rerun-if-changed=../ports/mlkem-native");
+    println!("cargo:rerun-if-changed=c/mlkem_config.h");
     println!("cargo:rerun-if-changed=c/audited.c");
     if env::var_os("CARGO_FEATURE_AUDITED").is_none() {
         return;
@@ -126,6 +129,21 @@ fn main() {
             run(Command::new(&compiler).args(&flags).arg("-c").arg(base.join(file)).arg("-o").arg(&object));
             objects.push(object);
         }
+    }
+    // mlkem-native (mlkem-2): its one C unit, which includes all of its
+    // src/, configured by crypto/c/mlkem_config.h - and on AArch64 its
+    // one assembly unit, the native backends that configuration picks
+    // there. Its own includes are relative to its files.
+    let mlkem = root.join("ports/mlkem-native/mlkem");
+    let config = format!("-DMLK_CONFIG_FILE=\"{}\"", crate_dir.join("c/mlkem_config.h").display());
+    let mut units = vec!["mlkem_native.c"];
+    if target.starts_with("aarch64") {
+        units.push("mlkem_native_asm.S");
+    }
+    for unit in units {
+        let object = out.join(format!("mlkem-native_{}.o", unit.replace('.', "_")));
+        run(Command::new(&compiler).args(&flags).arg(&config).arg("-c").arg(mlkem.join(unit)).arg("-o").arg(&object));
+        objects.push(object);
     }
     let library = out.join("libtaaj_audited.a");
     let _ = std::fs::remove_file(&library);

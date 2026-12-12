@@ -1,0 +1,37 @@
+mlkem-native v2.1.0 (https://github.com/pq-code-package/mlkem-native), by
+the mlkem-native project authors (the PQ Code Package, Linux Foundation),
+a fork of the public-domain Kyber reference code. The library (mlkem/) is
+under the user's choice of Apache-2.0, ISC or MIT (LICENSE; every file
+says so in its SPDX line); TheTaaJ takes it under MIT.
+
+Verified: CBMC proofs of memory and type safety for the C code, and
+HOL-Light proofs of functional correctness for the AArch64 and x86_64
+assembly (v2.1 replays the HOL-Light proofs with HOLTrace; see the
+project's SOUNDNESS.md). Not audited by a third party that we know of.
+
+Taken from tag v2.1.0, commit 4d69d6b0358e678e3a694ea1bb8404a41770f68e
+(the tag and commit are unsigned). The project publishes no checksum of
+its releases, so: the tarball GitHub serves for the tag,
+https://codeload.github.com/pq-code-package/mlkem-native/tar.gz/refs/tags/v2.1.0,
+had SHA-256
+ae8d178cc14c15721644898cbe36234a434568306e8d5e3000e36b538f41d598
+on 2026-12-12, and every file copied here has the git blob hash of the
+same path in that commit's tree (GitHub's API: 83 files, 83 the same).
+SHA256SUMS lists them.
+
+Copied unchanged: mlkem/ (the library: mlkem_native.c and
+mlkem_native_asm.S, which bundle all of src/ into one C and one assembly
+unit; mlkem_native.h, the API; mlkem_native_config.h, its default
+configuration; src/) and LICENSE. Left out: the native backends TheTaaJ
+does not build - src/native/x86_64, src/native/riscv64,
+src/native/ppc64le, src/fips202/native/x86_64, src/fips202/native/armv81m
+- and everything outside mlkem/ (tests, proofs, examples, scripts).
+
+TheTaaJ's crypto crate (mlkem-2) builds it with its `audited` feature
+(crypto/build.rs) through its own configuration, crypto/c/mlkem_config.h:
+ML-KEM-768 only, the namespace taaj_mlkem, only the deterministic
+("derand") API - the randomness is the caller's - and no global state.
+On AArch64 the native backends (Neon arithmetic and Keccak, the
+HOL-Light-proven assembly); on x86_64 the portable C: its AVX2 backend
+needs a CPU that QEMU's usual one is not, and a run-time choice between
+two builds - not done. It is `crypto::Audited`'s ML-KEM-768.

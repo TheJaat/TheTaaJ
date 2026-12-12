@@ -25,6 +25,18 @@ use std::time::{Duration, Instant};
 
 use crypto::{Audited, Ours, Suite};
 
+/// mlkem-native's polynomial (mlkem-2): 256 coefficients, aligned to 32.
+#[repr(C, align(32))]
+struct Poly([i16; 256]);
+
+// mlkem-native's own functions under the audited suite's ML-KEM, for
+// timing key generation's secret half (below): in libtaaj_audited.a,
+// named by crypto/c/mlkem_config.h.
+extern "C" {
+    fn taaj_mlkem_poly_getnoise_eta1_4x(r0: *mut Poly, r1: *mut Poly, r2: *mut Poly, r3: *mut Poly, seed: *const u8, n0: u8, n1: u8, n2: u8, n3: u8);
+    fn taaj_mlkem_polyvec_ntt(r: *mut [Poly; 3]);
+}
+
 /// A cycle count, or nanoseconds.
 #[inline(always)]
 fn now() -> u64 {
@@ -182,7 +194,7 @@ fn main() {
     measure("Poly1305, the key", "ours", budget, |key| {
         core::hint::black_box(crypto::poly1305::poly1305(key, &[3; 64]));
     });
-    // ML-KEM-768 (mlkem-1), ours in both suites. Decapsulation's secret
+    // ML-KEM-768 (mlkem-1), ours. Decapsulation's secret
     // is whether the ciphertext was valid (the Fujisaki-Okamoto
     // transform's comparison and choice): the fixed class decapsulates
     // the ciphertext made for the key; the random class, it with the 32
@@ -207,6 +219,34 @@ fn main() {
     });
     measure("ML-KEM-768 encapsulate, the randomness m", "ours", budget, |m| {
         core::hint::black_box(crypto::mlkem::encapsulate(&ek, m));
+    });
+    // The same through the audited suite (mlkem-2): mlkem-native.
+    let (dk, ek) = Audited::mlkem768_keypair(&[5; 64]);
+    let (_, ciphertext) = Audited::mlkem768_encapsulate(&ek, &[6; 32]).unwrap();
+    measure("ML-KEM-768 decapsulate, whether the ciphertext is valid", "audited", budget, |change| {
+        let mut c = ciphertext;
+        for (byte, x) in c.iter_mut().zip(change) {
+            *byte ^= x;
+        }
+        core::hint::black_box(Audited::mlkem768_decapsulate(&dk, core::hint::black_box(&c)));
+    });
+    // mlkem-native's API takes d, not ρ and σ: so its key generation's
+    // secret half is timed in its own functions - s and e sampled from σ
+    // (four polynomials at a time, as its key generation does), and s's
+    // NTT.
+    measure("ML-KEM-768 keypair, σ (noise sampling and NTT)", "audited", budget, |sigma| {
+        let mut v = [Poly([0; 256]), Poly([0; 256]), Poly([0; 256])];
+        let mut e = Poly([0; 256]);
+        // SAFETY: four distinct polynomials and a 32-byte seed, as it takes.
+        unsafe {
+            let [a, b, c] = &mut v;
+            taaj_mlkem_poly_getnoise_eta1_4x(a, b, c, &mut e, sigma.as_ptr(), 0, 1, 2, 3);
+            taaj_mlkem_polyvec_ntt(&mut v);
+        }
+        core::hint::black_box((&v, &e));
+    });
+    measure("ML-KEM-768 encapsulate, the randomness m", "audited", budget, |m| {
+        core::hint::black_box(Audited::mlkem768_encapsulate(&ek, m)).ok();
     });
     suite::<Ours>(budget);
     suite::<Audited>(budget);

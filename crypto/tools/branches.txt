@@ -27,6 +27,60 @@ aarch64-unknown-none-softfloat 6 mlkem ntt
 aarch64-unknown-none-softfloat 39 mlkem pke_decrypt
 aarch64-unknown-none-softfloat 34 mlkem pke_encrypt
 aarch64-unknown-none-softfloat 19 mlkem pke_keygen_expanded
+aarch64-unknown-none-softfloat 2 mlkem-native asm intt_aarch64_asm
+aarch64-unknown-none-softfloat 1 mlkem-native asm keccak_f1600_x1_scalar_aarch64_asm
+aarch64-unknown-none-softfloat 2 mlkem-native asm keccak_f1600_x4_v8a_scalar_hybrid_aarch64_asm
+aarch64-unknown-none-softfloat 2 mlkem-native asm ntt_aarch64_asm
+aarch64-unknown-none-softfloat 0 mlkem-native asm poly_compress_d10_aarch64_asm
+aarch64-unknown-none-softfloat 1 mlkem-native asm poly_compress_d4_aarch64_asm
+aarch64-unknown-none-softfloat 1 mlkem-native asm poly_decompress_d10_aarch64_asm
+aarch64-unknown-none-softfloat 1 mlkem-native asm poly_decompress_d4_aarch64_asm
+aarch64-unknown-none-softfloat 1 mlkem-native asm poly_frombytes_aarch64_asm
+aarch64-unknown-none-softfloat 1 mlkem-native asm poly_mulcache_compute_aarch64_asm
+aarch64-unknown-none-softfloat 1 mlkem-native asm poly_reduce_aarch64_asm
+aarch64-unknown-none-softfloat 1 mlkem-native asm poly_tobytes_aarch64_asm
+aarch64-unknown-none-softfloat 1 mlkem-native asm poly_tomont_aarch64_asm
+aarch64-unknown-none-softfloat 1 mlkem-native asm polyvec_basemul_acc_montgomery_cached_k3_aarch64_asm
+aarch64-unknown-none-softfloat 3 mlkem-native dec
+aarch64-unknown-none-softfloat 1 mlkem-native enc_derand
+aarch64-unknown-none-softfloat 0 mlkem-native indcpa_dec
+aarch64-unknown-none-softfloat 0 mlkem-native indcpa_enc
+aarch64-unknown-none-softfloat 0 mlkem-native indcpa_keypair_derand
+aarch64-unknown-none-softfloat 10 mlkem-native keccakf1600_extract_bytes
+aarch64-unknown-none-softfloat 0 mlkem-native keccakf1600_permute
+aarch64-unknown-none-softfloat 11 mlkem-native keccakf1600_xor_bytes
+aarch64-unknown-none-softfloat 37 mlkem-native keccakf1600x4_extract_bytes
+aarch64-unknown-none-softfloat 0 mlkem-native keccakf1600x4_permute
+aarch64-unknown-none-softfloat 41 mlkem-native keccakf1600x4_xor_bytes
+aarch64-unknown-none-softfloat 0 mlkem-native keypair_derand
+aarch64-unknown-none-softfloat 3 mlkem-native poly_add
+aarch64-unknown-none-softfloat 4 mlkem-native poly_cbd2
+aarch64-unknown-none-softfloat 0 mlkem-native poly_compress_d10
+aarch64-unknown-none-softfloat 0 mlkem-native poly_compress_d4
+aarch64-unknown-none-softfloat 0 mlkem-native poly_frombytes
+aarch64-unknown-none-softfloat 1 mlkem-native poly_frommsg
+aarch64-unknown-none-softfloat 1 mlkem-native poly_getnoise_eta1_4x
+aarch64-unknown-none-softfloat 0 mlkem-native poly_invntt_tomont
+aarch64-unknown-none-softfloat 0 mlkem-native poly_mulcache_compute
+aarch64-unknown-none-softfloat 0 mlkem-native poly_ntt
+aarch64-unknown-none-softfloat 0 mlkem-native poly_reduce
+aarch64-unknown-none-softfloat 3 mlkem-native poly_sub
+aarch64-unknown-none-softfloat 0 mlkem-native poly_tobytes
+aarch64-unknown-none-softfloat 0 mlkem-native poly_tomont
+aarch64-unknown-none-softfloat 4 mlkem-native poly_tomsg
+aarch64-unknown-none-softfloat 9 mlkem-native polyvec_add
+aarch64-unknown-none-softfloat 0 mlkem-native polyvec_basemul_acc_montgomery_cached
+aarch64-unknown-none-softfloat 0 mlkem-native polyvec_compress_du
+aarch64-unknown-none-softfloat 0 mlkem-native polyvec_frombytes
+aarch64-unknown-none-softfloat 0 mlkem-native polyvec_invntt_tomont
+aarch64-unknown-none-softfloat 0 mlkem-native polyvec_mulcache_compute
+aarch64-unknown-none-softfloat 0 mlkem-native polyvec_ntt
+aarch64-unknown-none-softfloat 0 mlkem-native polyvec_reduce
+aarch64-unknown-none-softfloat 0 mlkem-native polyvec_tobytes
+aarch64-unknown-none-softfloat 0 mlkem-native polyvec_tomont
+aarch64-unknown-none-softfloat 0 mlkem-native sha3_512
+aarch64-unknown-none-softfloat 12 mlkem-native shake256
+aarch64-unknown-none-softfloat 3 mlkem-native shake256x4
 aarch64-unknown-none-softfloat 0 p256 EcPoint::add
 aarch64-unknown-none-softfloat 7 p256 EcPoint::from_sec1
 aarch64-unknown-none-softfloat 0 p256 EcPoint::from_x
@@ -74,6 +128,46 @@ x86_64-unknown-none 6 mlkem ntt
 x86_64-unknown-none 39 mlkem pke_decrypt
 x86_64-unknown-none 34 mlkem pke_encrypt
 x86_64-unknown-none 19 mlkem pke_keygen_expanded
+x86_64-unknown-none 3 mlkem-native dec
+x86_64-unknown-none 1 mlkem-native enc_derand
+x86_64-unknown-none 15 mlkem-native indcpa_dec
+x86_64-unknown-none 16 mlkem-native indcpa_enc
+x86_64-unknown-none 12 mlkem-native indcpa_keypair_derand
+x86_64-unknown-none 13 mlkem-native keccakf1600_extract_bytes
+x86_64-unknown-none 1 mlkem-native keccakf1600_permute
+x86_64-unknown-none 13 mlkem-native keccakf1600_xor_bytes
+x86_64-unknown-none 49 mlkem-native keccakf1600x4_extract_bytes
+x86_64-unknown-none 0 mlkem-native keccakf1600x4_permute
+x86_64-unknown-none 49 mlkem-native keccakf1600x4_xor_bytes
+x86_64-unknown-none 0 mlkem-native keypair_derand
+x86_64-unknown-none 3 mlkem-native poly_add
+x86_64-unknown-none 3 mlkem-native poly_cbd2
+x86_64-unknown-none 1 mlkem-native poly_compress_d10
+x86_64-unknown-none 1 mlkem-native poly_compress_d4
+x86_64-unknown-none 3 mlkem-native poly_frombytes
+x86_64-unknown-none 1 mlkem-native poly_frommsg
+x86_64-unknown-none 1 mlkem-native poly_getnoise_eta1_4x
+x86_64-unknown-none 9 mlkem-native poly_invntt_tomont
+x86_64-unknown-none 3 mlkem-native poly_mulcache_compute
+x86_64-unknown-none 8 mlkem-native poly_ntt
+x86_64-unknown-none 1 mlkem-native poly_reduce
+x86_64-unknown-none 3 mlkem-native poly_sub
+x86_64-unknown-none 1 mlkem-native poly_tobytes
+x86_64-unknown-none 1 mlkem-native poly_tomont
+x86_64-unknown-none 3 mlkem-native poly_tomsg
+x86_64-unknown-none 9 mlkem-native polyvec_add
+x86_64-unknown-none 5 mlkem-native polyvec_basemul_acc_montgomery_cached
+x86_64-unknown-none 3 mlkem-native polyvec_compress_du
+x86_64-unknown-none 9 mlkem-native polyvec_frombytes
+x86_64-unknown-none 10 mlkem-native polyvec_invntt_tomont
+x86_64-unknown-none 9 mlkem-native polyvec_mulcache_compute
+x86_64-unknown-none 24 mlkem-native polyvec_ntt
+x86_64-unknown-none 3 mlkem-native polyvec_reduce
+x86_64-unknown-none 3 mlkem-native polyvec_tobytes
+x86_64-unknown-none 3 mlkem-native polyvec_tomont
+x86_64-unknown-none 0 mlkem-native sha3_512
+x86_64-unknown-none 11 mlkem-native shake256
+x86_64-unknown-none 3 mlkem-native shake256x4
 x86_64-unknown-none 0 p256 EcPoint::add
 x86_64-unknown-none 7 p256 EcPoint::from_sec1
 x86_64-unknown-none 0 p256 EcPoint::from_x

@@ -406,3 +406,73 @@ fn p256_ecdh() {
         same("shared secret", Ours::p256_ecdh(&secret, &peer), Audited::p256_ecdh(&secret, &peer))
     });
 }
+
+/// ML-KEM-768 (mlkem-2), ours against mlkem-native: a random seed gives
+/// both suites the same key pair; then each suite's encapsulation to the
+/// key is decapsulated by the other (ours encapsulates, mlkem-native
+/// decapsulates, and back), each giving the encapsulator's secret; and
+/// now and then the ciphertext changed (a bit, a byte, all random: both
+/// give the same implicit rejection key), or the key given a coefficient
+/// of q or more (both refuse it).
+#[test]
+fn mlkem768() {
+    use crypto::mlkem::CT;
+    differential("ML-KEM-768", rounds(), |r| {
+        let seed = r.array::<64>();
+        let (dk_ours, mut ek) = Ours::mlkem768_keypair(&seed);
+        let (dk_audited, ek_audited) = Audited::mlkem768_keypair(&seed);
+        same("ek", &ek[..], &ek_audited[..])?;
+        same("dk", &dk_ours.as_bytes()[..], &dk_audited.as_bytes()[..])?;
+        let m = r.array::<32>();
+        if r.between(0, 7) == 0 {
+            // One of t's 3 x 256 12-bit coefficients (two in three
+            // bytes; ρ follows them) set to q to 4095.
+            let at = r.between(0, 3 * 256 - 1);
+            let value = r.between(3329, 4095) as u16;
+            let i = at / 2 * 3;
+            if at % 2 == 0 {
+                ek[i] = value as u8;
+                ek[i + 1] = (ek[i + 1] & 0xf0) | (value >> 8) as u8;
+            } else {
+                ek[i + 1] = (ek[i + 1] & 0x0f) | ((value << 4) as u8);
+                ek[i + 2] = (value >> 4) as u8;
+            }
+            let (ours, audited) = (Ours::mlkem768_encapsulate(&ek, &m), Audited::mlkem768_encapsulate(&ek, &m));
+            if ours.is_ok() || audited.is_ok() {
+                return Err(format!("a key with a coefficient of {value}: ours {:?}, audited {:?}", ours.is_ok(), audited.is_ok()));
+            }
+            return Ok(());
+        }
+        let (k_ours, mut c_ours) = Ours::mlkem768_encapsulate(&ek, &m).map_err(|e| format!("ours refused its key: {e:?}"))?;
+        let (k_audited, mut c_audited) = Audited::mlkem768_encapsulate(&ek, &m).map_err(|e| format!("audited refused the key: {e:?}"))?;
+        same("encapsulation", (&k_ours, &c_ours[..]), (&k_audited, &c_audited[..]))?;
+        // Ours encapsulates, mlkem-native decapsulates; and back.
+        same("ours to audited", k_ours, Audited::mlkem768_decapsulate(&dk_audited, &c_ours))?;
+        same("audited to ours", Ours::mlkem768_decapsulate(&dk_ours, &c_audited), k_audited)?;
+        let original = c_ours;
+        let changed = match r.between(0, 3) {
+            0 => {
+                c_ours[r.between(0, CT - 1)] ^= 1 << r.between(0, 7);
+                true
+            }
+            1 => {
+                c_ours[r.between(0, CT - 1)] = r.next() as u8;
+                true
+            }
+            2 => {
+                c_ours = r.array::<CT>();
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            c_audited = c_ours;
+            let (ours, audited) = (Ours::mlkem768_decapsulate(&dk_ours, &c_ours), Audited::mlkem768_decapsulate(&dk_audited, &c_audited));
+            same("a changed ciphertext", ours, audited)?;
+            if ours == k_ours && c_ours != original {
+                return Err("a changed ciphertext gave the real key".into());
+            }
+        }
+        Ok(())
+    });
+}

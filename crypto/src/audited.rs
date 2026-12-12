@@ -12,7 +12,7 @@
 //! | ECDSA P-256 signed (RFC 6979) | BearSSL (`ecdsa_i31_sign_raw`, `hmac_drbg`) |
 //! | RSA-PSS checked | BearSSL's RSA (`rsa_i31_public`), the PSS block read by ours (BearSSL 0.6 has none) |
 //! | BLAKE2s | neither: `Error::Unsupported` |
-//! | SHA-3, SHAKE, ML-KEM-768 | neither: ours (`Suite`'s own methods), for TLS's X25519MLKEM768, beside the audited X25519 |
+//! | ML-KEM-768 | mlkem-native (mlkem-2, ports/mlkem-native): the native AArch64 backends there, the portable C on x86_64 (`MLKEM_BACKEND`) |
 //!
 //! The lengths each refuses are checked here, before C is called, so
 //! that both suites refuse the same things - the libraries assume their
@@ -47,6 +47,11 @@ extern "C" {
     fn __taaj_audited_ed25519_public(out: *mut u8, seed: *const u8);
     fn __taaj_audited_ed25519_sign(signature: *mut u8, seed: *const u8, message: *const u8, length: usize);
     fn __taaj_audited_ed25519_verify(signature: *const u8, public: *const u8, message: *const u8, length: usize) -> i32;
+    // mlkem-native's deterministic API (mlkem-2), named by
+    // crypto/c/mlkem_config.h; 0 for success.
+    fn taaj_mlkem_keypair_derand(pk: *mut u8, sk: *mut u8, coins: *const u8) -> i32;
+    fn taaj_mlkem_enc_derand(ct: *mut u8, ss: *mut u8, pk: *const u8, coins: *const u8) -> i32;
+    fn taaj_mlkem_dec(ss: *mut u8, ct: *const u8, sk: *const u8) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn __taaj_audited_argon2id(
         out: *mut u8,
@@ -79,8 +84,12 @@ fn status(code: i32, error: Error) -> Result<(), Error> {
     }
 }
 
-/// Monocypher and BearSSL.
+/// Monocypher, BearSSL and mlkem-native.
 pub struct Audited;
+
+/// Which of mlkem-native's backends `Audited`'s ML-KEM-768 is
+/// (crypto/c/mlkem_config.h chooses by the CPU).
+pub const MLKEM_BACKEND: &str = if cfg!(target_arch = "aarch64") { "mlkem-native, native AArch64 (Neon)" } else { "mlkem-native, portable C" };
 
 // SAFETY (for every call below): each pointer comes from a slice or an
 // array of the length passed with it, or of the length the C function
@@ -381,5 +390,40 @@ impl Suite for Audited {
         // Volatile, as in ours: a plain fill before the free may be dropped.
         crate::ct::wipe_words(&mut work);
         Ok(())
+    }
+    /// mlkem-native (mlkem-2). Its secret key is FIPS 203's decapsulation
+    /// key, the layout ours has: so the same `DecapsulationKey` carries
+    /// either suite's.
+    fn mlkem768_keypair(seed: &[u8; 64]) -> (crate::mlkem::DecapsulationKey, [u8; crate::mlkem::EK]) {
+        let mut ek = [0u8; crate::mlkem::EK];
+        let mut dk = [0u8; crate::mlkem::DK];
+        // SAFETY: see above; ek, dk and seed are the sizes it takes.
+        let done = unsafe { taaj_mlkem_keypair_derand(ek.as_mut_ptr(), dk.as_mut_ptr(), seed.as_ptr()) };
+        // Only a pairwise test or an allocator could fail it, and the
+        // configuration has neither.
+        debug_assert_eq!(done, 0);
+        let key = crate::mlkem::DecapsulationKey::checked(&dk);
+        crate::ct::wipe(&mut dk);
+        (key, ek)
+    }
+    fn mlkem768_encapsulate(ek: &[u8; crate::mlkem::EK], random: &[u8; 32]) -> Result<([u8; 32], [u8; crate::mlkem::CT]), Error> {
+        let (mut shared, mut ciphertext) = ([0u8; 32], [0u8; crate::mlkem::CT]);
+        // SAFETY: see above.
+        let done = unsafe { taaj_mlkem_enc_derand(ciphertext.as_mut_ptr(), shared.as_mut_ptr(), ek.as_ptr(), random.as_ptr()) };
+        // Its one refusal: FIPS 203's check of the key (a coefficient >= q).
+        if done != 0 {
+            return Err(Error::BadKey);
+        }
+        Ok((shared, ciphertext))
+    }
+    fn mlkem768_decapsulate(dk: &crate::mlkem::DecapsulationKey, ciphertext: &[u8; crate::mlkem::CT]) -> [u8; 32] {
+        let mut shared = [0u8; 32];
+        // SAFETY: see above.
+        let done = unsafe { taaj_mlkem_dec(shared.as_mut_ptr(), ciphertext.as_ptr(), dk.as_bytes().as_ptr()) };
+        // Its one refusal is a key whose hash of ek is wrong - and a
+        // DecapsulationKey has passed that check (`from_bytes`) or was
+        // made whole.
+        debug_assert_eq!(done, 0);
+        shared
     }
 }
