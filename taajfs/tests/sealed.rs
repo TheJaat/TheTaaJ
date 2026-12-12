@@ -399,9 +399,9 @@ fn a_cut_at_any_write_leaves_the_volume_as_before_or_as_after() {
 fn no_block_key_is_used_twice_over_long_runs_remounts_cuts_and_a_cloned_disk() {
     let crypto = Test::new();
     let mut v = made(&crypto, 4096);
-    // A long run: many commits rewriting the same few blocks (copy on
+    // A long run (over a hundred thousand seals): many commits rewriting the same few blocks (copy on
     // write gives the same addresses out again and again).
-    for round in 0..1000u32 {
+    for round in 0..12_000u32 {
         v.put(&format!("f{}", round % 7), &pattern(20_000 + (round as usize % 5) * 4096, round as u8)).unwrap();
     }
     let mut disk = disk(v);
@@ -436,7 +436,7 @@ fn no_block_key_is_used_twice_over_long_runs_remounts_cuts_and_a_cloned_disk() {
         d = disk_of(v);
     }
     println!("{} seals, {} keys, {} repeats", crypto.seals.get(), crypto.keys.borrow().len(), crypto.repeats.get());
-    assert!(crypto.seals.get() > 10_000);
+    assert!(crypto.seals.get() > 100_000);
     assert_eq!(crypto.repeats.get(), 0, "a block key used twice");
 }
 
@@ -458,4 +458,67 @@ fn what_an_encrypted_volume_does_not_do_it_says() {
     assert_eq!(volume_blocks(7), None);
     let (blocks, region) = volume_blocks(1 << 20).unwrap();
     assert!(u64::from(blocks) + region <= 1 << 20 && region < (1 << 20) / 50, "{blocks} {region}");
+}
+
+#[test]
+fn through_a_cache_blocks_go_in_runs_and_a_scrub_mends_a_damaged_copy() {
+    use taajfs::Cache;
+    let crypto = Test::new();
+    let mut v = filled(&crypto);
+    v.allow_copies().unwrap();
+    let expected = tree(&mut v).unwrap();
+    let disk = disk(v);
+    // Mounted as the file service mounts it: a cache over the sealed
+    // device, which reads and writes runs of blocks.
+    let open = |disk: MemDevice| {
+        let sealed = Sealed::open(disk, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+        Volume::mount(Cache::new(sealed, 64)).unwrap()
+    };
+    let mut v = open(disk);
+    assert_eq!(tree(&mut v).unwrap(), expected);
+    let big = pattern(2_000_000, 7);
+    v.put("bigger.bin", &big).unwrap();
+    let file = v.lookup("bigger.bin").unwrap();
+    assert_eq!(v.read_all(&file).unwrap(), big);
+    let total = v.superblock().total_blocks;
+    let mut disk = v.into_device().into_device().into_inner();
+    let mut v = open(disk.clone_blocks());
+    let file = v.lookup("bigger.bin").unwrap();
+    assert_eq!(v.read_all(&file).unwrap(), big);
+    // A metadata block damaged on the disk (the root directory, the
+    // superblock's root): the scrub reads it from the medium, finds the
+    // seal does not hold, and writes it again from its copy.
+    let root = v.superblock().root_dir;
+    drop(v);
+    disk.blocks[root as usize][100] ^= 0x40;
+    let mut v = open(disk);
+    let mut scrub = v.scrub_start().unwrap();
+    while !v.scrub_step(&mut scrub, 64).unwrap() {}
+    let counts = scrub.counts();
+    assert!(counts.mended >= 1 && counts.lost == 0, "{counts:?}");
+    let mut sealed = v.into_device().into_device();
+    let report = taajfs::check::check(&mut sealed).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    // Blocks outside the volume's sealed ones are not the volume's to
+    // read or write through the seal.
+    let mut block = [0u8; BLOCK_SIZE];
+    assert!(sealed.read_block(total, &mut block).is_err());
+    assert!(sealed.write_block(total + 5, &block).is_err());
+    assert!(sealed.write_blocks(total - 1, &[0u8; 2 * BLOCK_SIZE]).is_err());
+    assert_eq!(sealed.key_names(), vec![KEY_NAME.to_string()]);
+    assert_eq!(BlockDevice::blocks(&mut sealed), Some(total));
+}
+
+#[test]
+fn a_new_encrypted_volume_refuses_what_it_cannot_be() {
+    let crypto = Test::new();
+    let wrapped = [0u8; WRAPPED_SIZE];
+    let make = |id: [u8; 16], name: &str, blocks: u32| Sealed::create(MemDevice::new(blocks), crypto.clone(), u64::from(blocks), &[1; 32], id, name, &wrapped).err();
+    assert!(matches!(make([0; 16], KEY_NAME, 64), Some(OpenError::Damaged(_))), "no volume id");
+    assert!(matches!(make(ID, "", 64), Some(OpenError::Damaged(_))), "no key name");
+    assert!(matches!(make(ID, &"k".repeat(65), 64), Some(OpenError::Damaged(_))), "a key name too long");
+    assert!(matches!(make(ID, KEY_NAME, 4), Some(OpenError::Damaged(_))), "too small");
+    // A disk that cannot be read: its error, as the device gave it.
+    let device_error: OpenError = DeviceError::new("x").into();
+    assert!(matches!(device_error, OpenError::Device(_)));
 }
