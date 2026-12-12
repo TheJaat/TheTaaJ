@@ -197,6 +197,10 @@ pub enum Message {
     AclIn { slot: u8, lost: bool, length: u16, data: [u8; ACL_PIECE] },
     /// usbbt's: one ACL packet to send out of the radio in `slot` (bt-3).
     AclOut { seq: u32, slot: u8, length: u16, data: [u8; ACL_OUT_MAX] },
+    /// From a keyboard's class driver: Ctrl+Alt+SysRq was pressed - the
+    /// bus driver asks the kernel for its state dump (K222) with the
+    /// controller's interrupt, which the class driver does not hold.
+    Dump,
 }
 
 /// The most bytes one `SerialOut` carries: what fits beside its header.
@@ -223,6 +227,9 @@ const ACL_OUT: u8 = 16;
 // 17: Track E's line 13 numbers its messages 10 to 16, and DUMP
 // (watchdog-1) is 18 - docs/merge-plans/devices.md, J; drivers.md, U.
 const ISO: u8 = 17;
+// 18: after ISO; watchdog-1 wrote 10 (devices.md J, drivers.md U;
+// set at night-b17's merge).
+const DUMP: u8 = 18;
 
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
@@ -452,6 +459,7 @@ impl Message {
                 };
                 put.u32(value);
             }
+            Message::Dump => put.u8(DUMP),
         }
         put.at
     }
@@ -627,6 +635,7 @@ impl Message {
                 };
                 Message::Done { seq, result }
             }
+            DUMP => Message::Dump,
             _ => return None,
         };
         Some(message)
@@ -773,6 +782,7 @@ mod tests {
             Message::NetIn { slot: 7, lost: true, length: 0, data: [0; crate::net::PIECE] },
             Message::NetOut { seq: 16, slot: 7, length: crate::net::NTB_OUT_MAX as u16, data: [9; crate::net::NTB_OUT_MAX] },
             Message::NetOut { seq: 17, slot: 7, length: 0, data: [0; crate::net::NTB_OUT_MAX] },
+            Message::Dump,
         ] {
             round(m);
         }

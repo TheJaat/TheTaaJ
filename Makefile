@@ -1889,6 +1889,19 @@ lldb64-test: iso64 cprogs64 tfstool-rs
 	@echo "lldb64-test passed"
 endif
 
+# The kernel's state dump (K222): Ctrl+Alt+SysRq on the PS/2 keyboard,
+# every CPU's state and backtrace (the others stopped for it by an NMI)
+# and every thread's state on the serial line; the system goes on. And
+# on a USB keyboard (usbhid, through usb), and on AArch64's virtio
+# keyboard (hid) where QEMU has AArch64 (scripts/sysrq-test.sh).
+SYSRQ64_LOG = $(BUILD_DIR)/sysrq64.log
+.PHONY: sysrq64-test
+sysrq64-test: iso64 cprogs64 tfstool-rs kernel-aarch64 user-aarch64 cprogs-aarch64
+	$(call make-test-disk,$(SYSRQ64_LOG).disk)
+	$(if $(filter yes,$(HAVE_A64)),$(call make-test-disk-from,$(SYSRQ64_LOG).a64.base,$(A64_USER_BIN),$(C_A64_BIN)))
+	@$(KERNEL64_DIR)/scripts/sysrq-test.sh $(ISO64_IMG) $(SYSRQ64_LOG).disk $(SYSRQ64_LOG) $(if $(filter yes,$(HAVE_A64)),$(KERNEL_A64_IMAGE) $(SYSRQ64_LOG).a64.base)
+	@echo "sysrq64-test passed"
+
 # The same ISO, the same kernel, booted by UEFI firmware instead.
 boot64-uefi-test: iso64 cprogs64 tfstool-rs | smp64-test
 ifneq ($(HAVE_CLANG),yes)
@@ -2518,6 +2531,16 @@ crash64-test: build-bootloader user64 cprogs64 tfstool-rs mkiso
 	$(call make-test-disk,$(BUILD_DIR)/crash64.disk)
 	@$(KERNEL64_DIR)/scripts/crash-test.sh $(STAGE1_BIN) $(STAGE2_BIN) $(BUILD_DIR)/crash64.disk $(BUILD_DIR)
 	@echo "crash64-test passed"
+
+# The watchdog (K223): a kernel built to hang a CPU once; another CPU
+# finds it, writes where each was into the crash record, and q35's TCO
+# timer resets the machine; the next boot finds the record
+# (scripts/hang-test.sh).
+.PHONY: hang64-test
+hang64-test: build-bootloader user64 cprogs64 tfstool-rs mkiso
+	$(call make-test-disk,$(BUILD_DIR)/hang64.disk)
+	@$(KERNEL64_DIR)/scripts/hang-test.sh $(STAGE1_BIN) $(STAGE2_BIN) $(BUILD_DIR)/hang64.disk $(BUILD_DIR)
+	@echo "hang64-test passed"
 
 # The gdb stub (K198): a kernel built for gdb waits for it on COM2; gdb
 # here reads its registers, stack and memory, stops it at a breakpoint
@@ -5009,6 +5032,7 @@ TEST64_PARTS = \
 	debugserver64-test \
 	lldb64-test \
 	aarch64-lldb-test \
+	sysrq64-test \
 	aarch64-power-test \
 	aarch64-keys-test \
 	clang64-test \
@@ -5046,6 +5070,7 @@ TEST64_PARTS = \
 	$(FAULT64_PARTS) \
 	protect64-test \
 	crash64-test \
+	hang64-test \
 	gdb64-test \
 	aarch64-test \
 	aarch64-uefi-test \

@@ -199,6 +199,9 @@ struct Driver {
     /// The same for devices nobody drives behind hubs (hub-suspend-1),
     /// suspended through their hub.
     beneath: usb::suspend::Beneath,
+    /// The controller's interrupt, if it has one: what the kernel asks
+    /// of a driver that wants its state dump (K222, for usbhid).
+    interrupt: Option<Handle>,
 }
 
 impl Driver {
@@ -398,6 +401,19 @@ impl Driver {
     fn from_class(&mut self, class: ClassOf, message: Message) {
         let (seq, result) = match (class, message) {
             (_, Message::Hello { nonce }) => return self.welcome(class, nonce),
+            // A keyboard's Ctrl+Alt+SysRq (K222): asked with the
+            // controller's interrupt, which usbhid does not hold.
+            (ClassOf::Hid, Message::Dump) => {
+                match self.interrupt {
+                    Some(line) => {
+                        if let Err(error) = taaj::kernel_dump(line) {
+                            println!("[usb] the kernel would not dump its state: {error:?}");
+                        }
+                    }
+                    None => println!("[usb] Ctrl+Alt+SysRq: this controller is polled - no interrupt to ask the kernel with"),
+                }
+                return;
+            }
             (ClassOf::Storage, Message::Bulk { seq, slot, dci, at, length }) => {
                 let result = match (self.stick(slot), &self.buffer) {
                     (Some(pipes), Some(buffer)) if class::bulk_allowed(&pipes, dci, at, length) => {
@@ -1244,6 +1260,7 @@ fn main() -> i64 {
         idle: usb::suspend::Ports::default(),
         suspend_after: None,
         beneath: usb::suspend::Beneath::default(),
+        interrupt,
     };
     // power's policy for selective suspend (usb-suspend-1): handle 7,
     // after usbserial's. Nothing is suspended until it comes.

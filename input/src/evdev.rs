@@ -14,6 +14,19 @@
 //! them codes of their own above 88, set 1 gives them a 0xE0 prefix and
 //! a code that a key of the old keyboard also has.
 
+/// KEY_SYSRQ: Print Screen / SysRq, one key in Linux's codes (a USB
+/// keyboard's PrintScreen usage, 0x46, and virtio's alike).
+pub const KEY_SYSRQ: u16 = 99;
+
+/// Whether key `code` going down, with Ctrl and Alt as given, is
+/// Ctrl+Alt+SysRq: the kernel's state dump (K222). Set 1 has no single
+/// byte for the key (it is 0xE0 0x37, or 0x54 with Alt held), so the
+/// drivers that get Linux's codes - `hid`, `usbhid` - look before the
+/// scancode is made.
+pub fn is_sysrq(code: u16, pressed: bool, control: bool, alt: bool) -> bool {
+    code == KEY_SYSRQ && pressed && control && alt
+}
+
 /// The set-1 bytes for key `code` going down or up: one or two, and how
 /// many. None for keys set 1 has no code for here.
 pub fn scancode(code: u16, pressed: bool) -> Option<([u8; 2], usize)> {
@@ -75,6 +88,17 @@ pub fn from_scancode(extended: bool, code: u8) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ctrl_alt_sysrq_is_the_dump_and_nothing_less() {
+        assert!(is_sysrq(KEY_SYSRQ, true, true, true));
+        assert!(!is_sysrq(KEY_SYSRQ, false, true, true), "its release");
+        assert!(!is_sysrq(KEY_SYSRQ, true, false, true), "without Ctrl");
+        assert!(!is_sysrq(KEY_SYSRQ, true, true, false), "without Alt");
+        assert!(!is_sysrq(98, true, true, true), "another key");
+        assert_eq!(crate::usb::key_code(0x46), Some(KEY_SYSRQ), "a USB keyboard's PrintScreen");
+    }
+
     use super::*;
     use crate::{Decoder, Key, KeyEvent};
 

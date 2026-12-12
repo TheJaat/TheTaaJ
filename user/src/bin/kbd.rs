@@ -21,6 +21,11 @@
 //! F12 is a deliberate bug - the driver reads address 0 - so that the
 //! crash and the restart can be tested (and seen).
 //!
+//! Ctrl+Alt+SysRq (K222) asks the kernel to print every CPU's and every
+//! thread's state to the serial line and the log (KERNEL_DUMP) - here,
+//! as soon as the key is decoded, before it is sent anywhere: a frozen
+//! display or window manager does not stop it. The key goes no further.
+//!
 //! The 8042: status bit 0 says a byte is waiting at 0x60; bit 1 says the
 //! controller has not yet taken the last byte written.
 
@@ -36,6 +41,8 @@ use taaj::{keys, println};
 taaj::program!(main);
 
 const DATA: u16 = 0x60;
+/// SysRq's scancode (set 1), as Print Screen is sent with Alt held.
+const SYSRQ: u8 = 0x54;
 const STATUS: u16 = 0x64;
 const COMMAND: u16 = 0x64;
 
@@ -296,6 +303,19 @@ fn main() -> i64 {
                 continue;
             }
             let Some(event) = decoder.feed(byte) else { continue };
+            // SysRq: scancode 0x54, which a keyboard sends for Print Screen
+            // while Alt is held (and QEMU's `sysrq` always). With Ctrl and
+            // Alt: the kernel's state dump (K222); neither its press nor its
+            // release is passed on.
+            if event.key == Key::Unknown(SYSRQ) && decoder.control_held() && decoder.alt_held() {
+                if event.pressed {
+                    println!("[kbd] Ctrl+Alt+SysRq: the kernel's state, to the serial line and the log");
+                    if let Err(error) = taaj::kernel_dump(interrupt) {
+                        println!("[kbd] the kernel would not dump its state: {error:?}");
+                    }
+                }
+                continue;
+            }
             // The key itself, to the display, for a window that wants keys
             // and not bytes (K42) - Shift alone, a key going up.
             if let code @ 1.. = decoder.code() {
