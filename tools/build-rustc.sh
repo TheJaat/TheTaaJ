@@ -11,6 +11,20 @@
 #          build-rustc.sh aarch64      rustc for AArch64 TheTaaJ
 #                                      (rustc-aarch64-1): .../build/
 #                                      aarch64-unknown-taaj/stage2/bin/rustc
+#          build-rustc.sh std ARCH     std for ARCH-unknown-taaj alone,
+#                                      kept as below (both do that too)
+#
+# std for each target is kept in build/taaj-sysroot/ARCH-unknown-taaj
+# (lib/rustlib/ARCH-unknown-taaj/lib: the files x.py's std stamp names,
+# and the stamp as libstd-stamp), where cargo's build and the tests take
+# it. Not from x.py's stage 1 sysroot: x.py builds the stage 1 compiler
+# one way for a library and another for a stage 2 compiler (step d
+# below compiles it again, and the next step a compiles it back), and
+# each time it clears every target's std there, building again only the
+# one asked for - with two targets, each build took the other's std away
+# (rustc-aarch64-1). The host's own std goes too, which cargo's build
+# scripts need (tools/build-cargo.sh): step a builds it with the target's,
+# so whichever of these ran last, it is there.
 #          build-rustc.sh x.py ARGS... x.py run in the tree with ARGS
 #
 # It needs this checkout's LLVM 23 for the host (make host-llvm) and its
@@ -164,7 +178,12 @@ if [ "$1" = x.py ]; then
     shift
     exec env -u CC_x86_64-unknown-linux-gnu -u CXX_x86_64-unknown-linux-gnu ./x.py "$@"
 fi
-ARCH=$1
+STD_ONLY=
+if [ "$1" = std ]; then
+    STD_ONLY=1
+    shift
+fi
+ARCH=${1:-}
 case $ARCH in
 x86_64)
     LIBC=$ROOT/build/c/libc.a
@@ -179,7 +198,7 @@ aarch64)
     CPU_FLAGS="--target=aarch64-unknown-none-elf"
     ;;
 *)
-    echo "usage: build-rustc.sh [x86_64 | aarch64 | x.py ARGS...]" >&2
+    echo "usage: build-rustc.sh [x86_64 | aarch64 | std ARCH | x.py ARGS...]" >&2
     exit 2
     ;;
 esac
@@ -204,9 +223,29 @@ xpy() {
     fi
 }
 
+# keep_std: std for TARGET, as x.py's stage 1 sysroot has it now, into
+# build/taaj-sysroot/TARGET (above): the files its stamp names.
+keep_std() {
+    stamp=build/x86_64-unknown-linux-gnu/stage1-std/$TARGET/dist/.libstd-stamp
+    from=build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/$TARGET/lib
+    kept=build/taaj-sysroot/$TARGET
+    [ -f "$stamp" ] || { echo "build-rustc: no $stamp" >&2; exit 1; }
+    rm -rf "$kept"
+    mkdir -p "$kept/lib/rustlib/$TARGET/lib"
+    for name in $(tr '\0' '\n' < "$stamp" | sed -n 's|^t.*/\(lib[^/]*\.r[a-z]*\)$|\1|p' | sort -u); do
+        cp "$from/$name" "$kept/lib/rustlib/$TARGET/lib/" || { echo "build-rustc: no $from/$name" >&2; exit 1; }
+    done
+    cp "$stamp" "$kept/libstd-stamp"
+    echo "build-rustc: std for $TARGET kept in $DEST/$kept ($(ls "$kept/lib/rustlib/$TARGET/lib" | wc -l) files)"
+}
+
 # a. The host's LLVM (the fork), stage 1, std for TheTaaJ.
 echo "build-rustc: stage 1 and std for $TARGET (and Rust's LLVM for the host, the first time: an hour or so)..."
-xpy build/taaj-step-a.log build --stage 1 library --target "$TARGET" --warnings warn
+xpy build/taaj-step-a.log build --stage 1 library --target "$TARGET,x86_64-unknown-linux-gnu" --warnings warn
+if [ -n "$STD_ONLY" ]; then
+    keep_std
+    exit 0
+fi
 
 # b. LLVM's libraries for TheTaaJ, where rustc's build looks for them.
 CONFIG=build/x86_64-unknown-linux-gnu/llvm/bin/llvm-config
@@ -238,4 +277,5 @@ for l in m rt pthread; do "$HOST_LLVM/bin/llvm-ar" rc "$LIB/lib$l.a"; done
 # d. rustc for TheTaaJ.
 echo "build-rustc: rustc for $TARGET..."
 xpy build/taaj-step-d.log build --stage 2 compiler/rustc --host "$TARGET" --target "$TARGET" --warnings warn
+keep_std
 echo "build-rustc: $DEST/build/$TARGET/stage2/bin/rustc"

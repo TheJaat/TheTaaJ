@@ -3058,6 +3058,8 @@ endif
 CARGO_DIR     = $(BUILD_DIR)/cargo
 CARGO64_LOG   = $(BUILD_DIR)/cargo64.log
 CARGO_RELEASE = host-tools/rustc-1.100.0/build/x86_64-unknown-linux-gnu
+# std for each TheTaaJ, as tools/build-rustc.sh keeps it.
+CARGO_STD     = host-tools/rustc-1.100.0/build/taaj-sysroot
 # rustc for TheTaaJ: x.py's stage 2, or where x.py's cargo left it.
 # lld for TheTaaJ (make llvm64), unless given: CARGO_LLD=path.
 CARGO_LLD    ?= $(LLVM_X86_DIR)/bin/lld
@@ -3071,9 +3073,9 @@ endif
 
 cargo64-test: iso64 user64 cprogs64 tfstool-rs cargo64
 	$(call make-test-disk,$(CARGO64_LOG).disk,163840)
-	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append STD_STAMP=$(CARGO_RELEASE)/stage1-std/x86_64-unknown-taaj/dist/.libstd-stamp \
+	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append STD_STAMP=$(CARGO_STD)/x86_64-unknown-taaj/libstd-stamp \
 	    $(KERNEL64_DIR)/scripts/cargo-test.sh $(ISO64_IMG) $(CARGO64_LOG).disk $(CARGO64_LOG) \
-	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_RELEASE)/stage1/lib/rustlib/x86_64-unknown-taaj/lib \
+	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib \
 	    $(CARGO_LLD) $(CARGO_DIR)/lib
 	@echo "cargo64-test passed"
 
@@ -3101,9 +3103,9 @@ ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(CARGO_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),163840)
 	@ARCH=aarch64 SPEED=$(CARGO_A64_SPEED) TFSTOOL=$(TFSTOOL_RS) APPEND=$(A64_USER_BIN)/append \
-	    STD_STAMP=$(CARGO_RELEASE)/stage1-std/aarch64-unknown-taaj/dist/.libstd-stamp \
+	    STD_STAMP=$(CARGO_STD)/aarch64-unknown-taaj/libstd-stamp \
 	    $(KERNEL64_DIR)/scripts/cargo-test.sh $(KERNEL_A64_IMAGE) $(CARGO_A64_LOG).disk $(CARGO_A64_LOG) \
-	    $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) $(CARGO_RELEASE)/stage1/lib/rustlib/aarch64-unknown-taaj/lib \
+	    $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) $(CARGO_STD)/aarch64-unknown-taaj/lib/rustlib/aarch64-unknown-taaj/lib \
 	    $(CARGO_A64_LLD) $(CARGO_A64_DIR)/lib
 	@echo "aarch64-cargo-test passed"
 else

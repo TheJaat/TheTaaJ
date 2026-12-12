@@ -42,7 +42,11 @@ TARGET=$ARCH-unknown-taaj
 LLVM=$ROOT/host-tools/llvm-23.1.5/bin
 CRATES="tempfile-3.27.0 gix-index-0.53.0 getrandom-0.3.4 getrandom-0.2.17 filetime-0.2.29 curl-sys-0.4.90+curl-8.21.0 socket2-0.6.4 gix-prompt-0.15.1 jobserver-0.1.34"
 
-[ -x "$STAGE1/bin/rustc" ] && [ -d "$STAGE1/lib/rustlib/$TARGET/lib" ] \
+# std for TARGET as build-rustc.sh keeps it (not x.py's stage 1 sysroot,
+# which loses one target's std when another is built), given to the
+# target's crates alone: build scripts run on the host, with its std.
+STD_SYSROOT=$RELEASE/build/taaj-sysroot/$TARGET
+[ -x "$STAGE1/bin/rustc" ] && [ -d "$STD_SYSROOT/lib/rustlib/$TARGET/lib" ] \
     || { echo "build-cargo: no rustc 1.100.0 with std for $TARGET in $RELEASE (tools/build-rustc.sh $ARCH)" >&2; exit 1; }
 rustup run 1.100.0 cargo -V > /dev/null 2>&1 \
     || { echo "build-cargo: the host's cargo 1.100.0 drives the build (rustup toolchain install 1.100.0 --profile minimal)" >&2; exit 1; }
@@ -113,7 +117,7 @@ echo "  CARGO   cargo 1.100.0 ($TARGET)"
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
     export "CC_$ENV_TARGET=$OUT/bin/$ARCH-taaj-cc" "CXX_$ENV_TARGET=$OUT/bin/$ARCH-taaj-c++"
     export "AR_$ENV_TARGET=$LLVM/llvm-ar" "CARGO_TARGET_${ENV_TARGET_UPPER}_LINKER=$LLVM/lld"
-    export "CARGO_TARGET_${ENV_TARGET_UPPER}_RUSTFLAGS=-Clink-arg=-L$OUT/lib -Clink-arg=-T$OUT/lib/cxx.ld"
+    export "CARGO_TARGET_${ENV_TARGET_UPPER}_RUSTFLAGS=--sysroot=$STD_SYSROOT -Clink-arg=-L$OUT/lib -Clink-arg=-T$OUT/lib/cxx.ld"
     rustup run 1.100.0 cargo build --frozen --release --target "$TARGET" \
         --no-default-features --features http-transport-none --bin cargo > "$OUT/build.log" 2>&1
 ) || { grep -E '^error|error:' "$OUT/build.log" | head -20 >&2; echo "build-cargo: cargo did not build (all of it: $OUT/build.log)" >&2; exit 1; }
