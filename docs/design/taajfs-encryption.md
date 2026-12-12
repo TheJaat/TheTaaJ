@@ -1,6 +1,6 @@
 # TaajFS encryption (K184): the design
 
-*Written on TheJat-WSL, 2026-12-12, on branch `tfs-crypt-1`, before any code. K184's first step: per-volume keys. Per-user keys wait for K108. Status: proposed; the decisions marked **(user)** have a recommended default, which is what the first slice builds.*
+*Written on TheJat-WSL, 2026-12-12, before any code (first on `tfs-crypt-1`, now on `tfs-crypt-2`). K184's first step: per-volume keys. Per-user keys wait for K108. Status: approved by the coordinator, 2026-12-12, the seal tree included; the decisions marked **(user)** have a recommended default, which is what the first slice builds.*
 
 ## What it is for
 
@@ -51,7 +51,7 @@ aad       = volume id (16) || block number (u64 LE) || version (u32 LE)
 This is the construction keyd already uses for its seals (K182, `keyring`): one random nonce, a key made from it for one message, then the AEAD with a zero nonce. keyd uses HKDF-SHA256 and 24 bytes; here BLAKE2b and 16 bytes keep the cost per 4 KiB block small (one BLAKE2b compression, not four SHA-256 ones) and the seal 32 bytes. Both libraries have both primitives: Monocypher (the audited suite, which real secrets must use until K180) and ours.
 
 **Why ChaCha20-Poly1305 and not AES-256-GCM:**
-- **Constant time:** neither library uses AES instructions. Our AES computes its S-box to stay constant-time, and BearSSL's constant-time AES is slow in software too. ChaCha20 is constant-time and fast with plain integer instructions, on x86_64 and AArch64 alike.
+- **Constant time without hardware:** AES is constant-time and fast only with AES instructions (AES-NI, ARMv8's AES, which `aes-ni-1` brings to the crypto crate). Without them it must compute its S-box (ours) or use a bitsliced form (BearSSL's), both slow. ChaCha20 is constant-time and fast with plain integer instructions on every CPU TheTaaJ runs on, with or without them.
 - **The nonce limit:** with GCM's 96-bit nonce drawn at random, one key may seal at most 2^32 blocks (NIST SP 800-38D). That is 16 TiB of writes, which a busy disk reaches over its life. So GCM would need per-block keys anyway, and then it brings nothing ChaCha20-Poly1305 lacks.
 - **One construction across TheTaaJ:** it is already keyd's and swapd's (K183).
 
@@ -196,4 +196,4 @@ A cut between the commits leaves a volume either key opens. The data is not touc
 - **(user)** TRIM on encrypted volumes: off, by default.
 - **(user)** Compression with encryption: allowed, by default.
 - **(user)** Rollback protection: keyd remembering each volume's newest generation, so a whole-volume rollback is caught when keyd is reachable. Not in the first slice.
-- **The version number:** 21, the next after `volid-1`'s 20. The code then needs a base that has versions 11-20, which `ext4-5` (version 10) does not; see the report.
+- **The version number:** 21, the next after `volid-1`'s 20; no pushed branch claims 21 (checked 2026-12-12). The code is built on `block-arena-1`, the tip of the TaajFS chain (`tfs-crypt-2`; `tfs-crypt-1`, on `ext4-5`, held the design alone and is superseded).
