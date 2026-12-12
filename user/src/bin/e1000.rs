@@ -192,11 +192,15 @@ fn main() -> i64 {
         println!("[e1000] no usable device description");
         return 2;
     };
-    // Its registers in BAR 0; MSI, or no interrupt. Not MSI-X, which an
-    // 82574L has: in MSI-X mode it routes each cause to a vector of its
-    // own (IVAR), which this driver does not set up; with MSI it
-    // behaves as the 82540EM does. (Until K75 the kernel knew this.)
-    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSI], "e1000") {
+    // Its registers in BAR 0; MSI, else its pin (K14: wired where the
+    // firmware's `_PRT` says, if init could ask power), else no
+    // interrupt. Not MSI-X, which an 82574L has: in MSI-X mode it routes
+    // each cause to a vector of its own (IVAR), which this driver does
+    // not set up; with MSI it behaves as the 82540EM does. (Until K75
+    // the kernel knew this.) A pin's line may be shared (level, active
+    // low): nic_service reads ICR on every wake, so a wake that was
+    // another device's costs one look and nothing more.
+    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSI, abi::device::WIRED], "e1000") {
         Ok(claimed) => claimed,
         Err(error) => {
             println!("[e1000] the card's registers or interrupt: {error:?}");

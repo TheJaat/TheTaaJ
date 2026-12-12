@@ -176,6 +176,130 @@ enum Device {
     Mmio(MmioDeviceInfo),
 }
 
+/// A driver held back (K14): its PCI device has neither MSI-X nor MSI,
+/// only pin `pin` (1-4), and where that arrives is the firmware's
+/// (`_PRT`), which power reads - and power starts last. So init asks
+/// power, tells the kernel (abi::device::ROUTE), and only then starts
+/// the driver. Init's loop goes on serving everything meanwhile.
+struct Held<'a> {
+    driver: HeldDriver<'a>,
+    info: PciDeviceInfo,
+    device: Handle,
+    pin: u8,
+}
+
+enum HeldDriver<'a> {
+    /// A service, by name (the disk's, a card's, usb).
+    Service(&'a str),
+    /// One of the installer's other disks (`start_target`'s arguments).
+    Target { number: usize, name: &'a str, dma: Handle, requests: Handle },
+}
+
+impl Held<'_> {
+    fn name(&self) -> &str {
+        match self.driver {
+            HeldDriver::Service(name) | HeldDriver::Target { name, .. } => name,
+        }
+    }
+}
+
+/// The held drivers' questions to power, asked all at once; power
+/// answers in order, so each answer is the oldest question's.
+struct Routes<'a> {
+    held: alloc::collections::VecDeque<Held<'a>>,
+    /// When the questions stop being waited for: their drivers are then
+    /// started without their pins.
+    deadline: u64,
+    /// Questions given up on whose answers may still come (to be
+    /// dropped, not taken as a later question's).
+    late: usize,
+}
+
+impl<'a> Routes<'a> {
+    /// Power answers once its firmware's AML is loaded: a second or
+    /// two under emulation, so 10 s.
+    const PATIENCE: u64 = 10 * abi::TICKS_PER_SECOND;
+
+    /// Asks power about each held driver's pin. Those it cannot be
+    /// asked about are returned at once, to be started without.
+    fn ask(&mut self, power: Option<Handle>) -> alloc::vec::Vec<Held<'a>> {
+        let mut unasked = alloc::vec::Vec::new();
+        let mut asked = alloc::collections::VecDeque::new();
+        for held in self.held.drain(..) {
+            let question = [abi::power::ROUTE, held.info.bus, held.info.device, held.pin - 1];
+            match power.map(|power| taaj::send(power, &question, &[])) {
+                Some(Ok(())) => asked.push_back(held),
+                _ => unasked.push(held),
+            }
+        }
+        self.held = asked;
+        self.deadline = taaj::ticks() + Self::PATIENCE;
+        unasked
+    }
+
+    /// When init's wait must end for them.
+    fn wake(&self) -> u64 {
+        if self.held.is_empty() { u64::MAX } else { self.deadline }
+    }
+
+    /// Power's answer `said` (8 bytes: a route; none: the firmware does
+    /// not say): the held driver it is for, and the route. None if no
+    /// question was waiting for it.
+    fn answered(&mut self, said: &[u8]) -> Option<(Held<'a>, Option<u64>)> {
+        if self.late > 0 {
+            self.late -= 1;
+            return None;
+        }
+        let held = self.held.pop_front()?;
+        let route = <[u8; 8]>::try_from(said).ok().map(u64::from_le_bytes);
+        Some((held, route))
+    }
+
+    /// Before switching off (K14): the answers power still owes are
+    /// taken off its channel - waited for until the questions' deadline,
+    /// and a second more for the late ones - so that the answer
+    /// shut_down waits for is not one of them. A press of the button
+    /// among them changes nothing: the machine is switching off already.
+    fn settle(&mut self, power: Handle) {
+        let mut owed = self.held.len() + self.late;
+        let end = self.deadline.max(taaj::ticks() + abi::TICKS_PER_SECOND);
+        let mut said = [0u8; 16];
+        while owed > 0 && matches!(taaj::object_wait_until(&[power], end), Ok(Some(_))) {
+            match taaj::receive(power, &mut said, &mut []) {
+                Ok((0 | 8, _)) => owed -= 1,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        self.held.clear();
+        self.late = 0;
+    }
+
+    /// The held drivers waited for too long, at `now`: all of them (they
+    /// were asked together).
+    fn expired(&mut self, now: u64) -> alloc::vec::Vec<Held<'a>> {
+        if now < self.deadline {
+            return alloc::vec::Vec::new();
+        }
+        self.late += self.held.len();
+        self.held.drain(..).collect()
+    }
+}
+
+/// Tells the kernel where `held`'s pin arrives, if power said (K14), and
+/// says what came of it.
+fn tell_route(held: &Held, route: Result<u64, &str>) {
+    let (bus, slot, function) = (held.info.bus, held.info.device, held.info.function);
+    let (driver, pin) = (held.name(), (b'A' + held.pin - 1) as char);
+    match route {
+        Ok(route) => match taaj::device::route(held.device, route) {
+            Ok(()) => println!("[init] {driver}: {bus:02x}:{slot:02x}.{function} has no MSI: INT{pin}# arrives at GSI {}", route & u64::from(u32::MAX)),
+            Err(error) => println!("[init] {driver}: the kernel refused {bus:02x}:{slot:02x}.{function}'s route: {error:?}"),
+        },
+        Err(why) => println!("[init] {driver}: {bus:02x}:{slot:02x}.{function} has no MSI, and {why}: started without INT{pin}#"),
+    }
+}
+
 /// DMA memory for the device a handle names, as much as `driver` gets:
 /// the memory's handle, its physical address and its size. Kept by
 /// init, so that a restarted driver is given the same memory, and the
@@ -1329,6 +1453,10 @@ fn main() -> i64 {
     // disk alone.
     let system_ahci = matches!(disk, Some((Device::Pci(info), _, _)) if (info.class, info.subclass) == (ahci::CLASS, ahci::SUBCLASS));
     let mut ahci_extras: alloc::vec::Vec<(u64, Handle, Handle, Handle)> = alloc::vec::Vec::new();
+    // The drivers held back until power has said where their pins
+    // arrive (K14): these disks', and some services' below. Not when
+    // init starts again: the first init told the kernel, which keeps it.
+    let mut routes = Routes { held: alloc::collections::VecDeque::new(), deadline: 0, late: 0 };
     for (number, target) in target_disks.iter().enumerate() {
         let kept = ["target.in", "target.in.2", "target.in.3"][number];
         let Ok((target_in, target_out)) = keeper.pair(kept) else { return 2 };
@@ -1337,7 +1465,10 @@ fn main() -> i64 {
         match *target {
             Some(_) if recovering => {}
             Some((name, info, [device, dma, _])) => {
-                start_target(launcher, number, name, &info, device, dma, target_in, line, machine);
+                match taaj::device::wired_only_pin(device) {
+                    Some(pin) => routes.held.push_back(Held { driver: HeldDriver::Target { number, name, dma, requests: target_in }, info, device, pin }),
+                    None => start_target(launcher, number, name, &info, device, dma, target_in, line, machine),
+                }
                 // The driver's copy is now the only reading end:
                 // `start_target` closed init's, and keeper keeps the
                 // sending end alone (as `close_end` would). A driver that
@@ -2275,6 +2406,42 @@ fn main() -> i64 {
     // An init started again (K147) adopts each service still running -
     // its process kept by the init before - and starts the rest.
     let mut adopted = alloc::vec::Vec::new();
+    // K14: the services whose PCI device has neither MSI-X nor MSI are
+    // held back with the disks above (`Held`).
+    let pci_of = |held: Option<(Device, [Handle; 3], usize)>| match held {
+        Some((Device::Pci(info), [handle, ..], _)) => Some((info, handle)),
+        _ => None,
+    };
+    for (name, held) in [
+        (disk_driver, pci_of(disk)),
+        (card_driver, pci_of(card)),
+        ("card2", pci_of(card2)),
+        ("usb", usb_controller.map(|(info, [handle, ..], _)| (info, handle))),
+    ] {
+        let Some((info, device)) = held.filter(|_| !recovering) else { continue };
+        if let Some(pin) = taaj::device::wired_only_pin(device) {
+            routes.held.push_back(Held { driver: HeldDriver::Service(name), info, device, pin });
+        }
+    }
+    let start = |service: &mut Service| match launch(service) {
+        Ok(process) => service.process = process,
+        Err(error) => {
+            println!("[init] could not start {}: {error:?}", service.name);
+            service.given_up = true;
+        }
+    };
+    // A held driver, started: told its route first, if there is one.
+    let release = |held: Held, route: Result<u64, &str>, services: &mut [Service]| {
+        tell_route(&held, route);
+        match held.driver {
+            HeldDriver::Service(name) => {
+                for service in services.iter_mut().filter(|s| s.name == name && !s.given_up && s.process == 0) {
+                    start(service);
+                }
+            }
+            HeldDriver::Target { number, name, dma, requests } => start_target(launcher, number, name, &held.info, held.device, dma, requests, line, machine),
+        }
+    };
     for service in services.iter_mut().filter(|s| !s.given_up) {
         if recovering {
             if let Some(process) = keeper.running(&alloc::format!("process.{}", service.name)) {
@@ -2283,12 +2450,18 @@ fn main() -> i64 {
                 continue;
             }
         }
-        match launch(service) {
-            Ok(process) => service.process = process,
-            Err(error) => {
-                println!("[init] could not start {}: {error:?}", service.name);
-                service.given_up = true;
-            }
+        if routes.held.iter().any(|held| matches!(held.driver, HeldDriver::Service(name) if name == service.name)) {
+            continue;
+        }
+        start(service);
+    }
+    // Power is the last service: running now, if it is on this machine.
+    // Asked about every held driver at once; the answers come in
+    // init's loop, which goes on serving everything meanwhile.
+    if !routes.held.is_empty() {
+        let power_runs = services.iter().any(|s| s.name == "power" && !s.given_up && s.process != 0);
+        for held in routes.ask(power_runs.then_some(power_ask)) {
+            release(held, Err("power cannot be asked"), &mut services);
         }
     }
     // One line, written at once: other services are already printing.
@@ -2322,6 +2495,11 @@ fn main() -> i64 {
     }
 
     loop {
+        // Held drivers whose answers did not come in time (K14): started
+        // without their pins.
+        for held in routes.expired(taaj::ticks()) {
+            release(held, Err("power did not say in time where its pin arrives"), &mut services);
+        }
         // Watch every service still running, and the request channel.
         // Room for all a wait may take (the kernel's limit). Each service
         // is up to three of them - its process, its watchdog's answers,
@@ -2333,7 +2511,8 @@ fn main() -> i64 {
         let mut which = [0usize; WATCHED_MAX];
         let mut count = 0;
         for (n, service) in services.iter().enumerate() {
-            if !service.given_up {
+            // (A driver still held back, K14, has no process yet.)
+            if !service.given_up && service.process != 0 {
                 watched[count] = service.process;
                 which[count] = n;
                 count += 1;
@@ -2346,10 +2525,10 @@ fn main() -> i64 {
         // too long - its process then ends, and is restarted below like
         // any service that ended.
         let now = taaj::ticks();
-        let mut wake = u64::MAX;
+        let mut wake = routes.wake();
         for (n, service) in services.iter_mut().enumerate() {
             let (process, name) = (service.process, service.name);
-            let Some(watch) = service.watch.as_mut().filter(|_| !service.given_up) else { continue };
+            let Some(watch) = service.watch.as_mut().filter(|_| !service.given_up && process != 0) else { continue };
             watch.ask(now);
             if watch.deadline.is_some_and(|deadline| now >= deadline) {
                 println!("[init] {name} has not answered for {} s - stopping it", watch.limit() / 100);
@@ -2483,6 +2662,9 @@ fn main() -> i64 {
                 let _ = taaj::send(off_in, b"error: this machine cannot be switched off or reset from here", &[]);
                 continue;
             }
+            // Power's answers about pins first (K14): shut_down's answer
+            // from power must not be one of them.
+            routes.settle(power_ask);
             shut_down(&mut services, action, power_ask);
         }
         if index >= holds_from {
@@ -2583,12 +2765,22 @@ fn main() -> i64 {
                 }
                 continue;
             }
-            let pressed = matches!(got, Ok((1, _)) if said[0] == abi::power::BUTTON);
-            if pressed {
+            // Asked, it answers where a held driver's pin arrives (K14):
+            // eight bytes, or none.
+            let n = match got {
+                Ok((n, _)) => n,
+                Err(_) => continue,
+            };
+            if n == 1 && said[0] == abi::power::BUTTON {
                 println!("[init] the power button was pressed: switching off");
+                routes.settle(power_ask);
                 // As `poweroff` does, the disk told to finish its writes
                 // first (K8, `devices-storage`).
                 shut_down(&mut services, abi::power::OFF, power_ask);
+            } else if n == 0 || n == 8 {
+                if let Some((held, route)) = routes.answered(&said[..n]) {
+                    release(held, route.ok_or("the firmware does not say where its pin arrives"), &mut services);
+                }
             }
             continue;
         }
