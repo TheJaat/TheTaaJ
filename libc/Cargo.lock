@@ -50,6 +50,7 @@ dependencies = [
  "e1000",
  "hda",
  "nvme",
+ "rtl8168",
  "sdhci",
  "usb",
  "virtio",
@@ -194,6 +195,10 @@ name = "ring"
 version = "0.1.0"
 
 [[package]]
+name = "rtl8168"
+version = "0.1.0"
+
+[[package]]
 name = "script"
 version = "0.1.0"
 
@@ -285,6 +290,7 @@ dependencies = [
  "protocols",
  "registry",
  "ring",
+ "rtl8168",
  "script",
  "sdhci",
  "servicefile",
