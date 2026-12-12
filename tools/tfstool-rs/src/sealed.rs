@@ -172,6 +172,15 @@ impl BlockDevice for Disk {
     fn scrub_own(&mut self) -> Result<Option<(u64, u64, u64)>, DeviceError> {
         each!(self, d => d.scrub_own())
     }
+    fn shrinks_to(&mut self) -> Option<u32> {
+        match self {
+            Disk::Plain(d) => d.shrinks_to(),
+            Disk::Sealed(d, _) => d.shrinks_to(),
+        }
+    }
+    fn shrink_own(&mut self, total: u32) -> Result<(), DeviceError> {
+        each!(self, d => d.shrink_own(total))
+    }
 }
 
 impl KeySlots for Disk {

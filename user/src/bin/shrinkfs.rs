@@ -6,6 +6,11 @@
 //! way. The disk or partition stays as big as it was: the volume no
 //! longer reaches its end.
 //!
+//! An encrypted volume (shrink-2) has its seal tree moved too: a whole
+//! new one written just after the new end, which the commit that makes
+//! the volume smaller switches to. It must fit inside the old end, so
+//! such a volume is made smaller by about 3% of it at least.
+//!
 //! ```text
 //! shrinkfs [PATH] BLOCKS   PATH's volume ("/" if none)
 //! ```
@@ -61,11 +66,11 @@ fn main() -> i64 {
             1
         }
         Err(FileError::Refused(Status::NotSupported)) => {
-            eprintln!("shrinkfs: {path}: this volume is not made smaller (not TaajFS, or encrypted)");
+            eprintln!("shrinkfs: {path}: this volume is not made smaller (not TaajFS, or a clone)");
             2
         }
         Err(FileError::Refused(Status::BadRequest)) => {
-            eprintln!("shrinkfs: {path}: {blocks} blocks is not smaller than the volume");
+            eprintln!("shrinkfs: {path}: {blocks} blocks is not smaller than the volume (encrypted: not by enough for its seal tree to move inside the old end)");
             2
         }
         Err(error) => {

@@ -134,6 +134,10 @@ pub enum Error {
     Encrypted(&'static str),
     /// What is not done inside a writable clone (snap-2, `in_clone`): why.
     InClone(&'static str),
+    /// An encrypted volume made smaller by too little for its seal tree
+    /// to move inside the old end (shrink-2): the most blocks it may be
+    /// made smaller to.
+    SealRoom(u32),
 }
 
 impl fmt::Display for Error {
@@ -163,6 +167,7 @@ impl fmt::Display for Error {
             Error::Checksum(block) => write!(f, "volume is damaged: block {block} is not what was written there (its checksum does not match)"),
             Error::Encrypted(why) => write!(f, "not done on an encrypted volume: {why}"),
             Error::InClone(why) => write!(f, "not done inside a clone: {why}"),
+            Error::SealRoom(most) => write!(f, "an encrypted volume's seal tree moves inside its old end: it is made {most} blocks or fewer"),
         }
     }
 }
@@ -3449,7 +3454,8 @@ impl<D: BlockDevice> Volume<D> {
         // - only in the same layout, with the same copies, of as many
         // chunks (a volume grown or shrunk has a new map throughout).
         let old_copies = on_disk.is_some_and(|m| m.copies);
-        let inside = |m: &&FreeMap| m.chunks.iter().map(|c| c.0).chain(m.groups.iter().map(|g| g.0)).all(|n| n < total);
+        let end = total.min(self.ceiling);
+        let inside = |m: &&FreeMap| m.chunks.iter().map(|c| c.0).chain(m.groups.iter().map(|g| g.0)).all(|n| n < end);
         let old = on_disk.filter(|m| m.eight == eight && m.copies == copies && m.chunks.len() == chunks && m.groups.len() == groups && inside(m));
         if let Some(map) = on_disk {
             set_map(&mut used, map.index, false, map.copies);
@@ -3814,7 +3820,14 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(());
         }
         if self.encrypted() {
-            return Err(Error::Encrypted("not resized: its seal tree is past its last block, and moving it is not done"));
+            if total > self.sb.total_blocks {
+                return Err(Error::Encrypted("not grown: its seal tree is after its last block, and moving it out is not done"));
+            }
+            // Checked before anything moves (`resize_now` tells the device).
+            let most = self.device.shrinks_to().unwrap_or(u32::MAX);
+            if total > most {
+                return Err(Error::SealRoom(most));
+            }
         }
         if !(8..=MAX_BLOCKS17).contains(&total) {
             return Err(Error::BadSize);
@@ -3864,7 +3877,9 @@ impl<D: BlockDevice> Volume<D> {
                 let mut moves = Moves { limit, moved: BTreeMap::new() };
                 let root = v.committed_root();
                 let new_root = v.moved_dir(root, How::Tree { depth: 0, whole: true }, &mut moves)?;
-                if new_root != root {
+                // The free map too, when it is past the limit: written
+                // again below it by the commit (`write_map_blocks`).
+                if new_root != root || v.map_blocks().iter().any(|&n| n >= limit) {
                     v.commit_as(new_root, v.sb.version)?;
                 }
                 Ok(())
@@ -4111,7 +4126,11 @@ impl<D: BlockDevice> Volume<D> {
             if self.used_count + self.reserve_at(total, Spending::Change) > total {
                 return Err(if past > 0 { Error::InUse(past) } else { Error::Full });
             }
-            if past > 0 {
+            // An encrypted volume's seal tree is written between the new
+            // end and the old before the switch (shrink-2): the free map
+            // on the disk must not be there either.
+            let map_past = self.encrypted() && self.map_blocks().iter().any(|&n| n >= total);
+            if past > 0 || map_past {
                 match self.move_below(total) {
                     Err(Error::Full) => return Err(Error::InUse(past)),
                     result => result?,
@@ -4126,6 +4145,9 @@ impl<D: BlockDevice> Volume<D> {
             // The device has them: its last block reads.
             let mut block = empty_block();
             self.device.read_block(total - 1, &mut block).map_err(Error::Device)?;
+        }
+        if total < old {
+            self.device.shrink_own(total).map_err(Error::Device)?;
         }
         let saved = (self.sb, self.used.clone(), self.used_count, core::mem::take(&mut self.fresh));
         self.pinned = None;

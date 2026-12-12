@@ -362,6 +362,14 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     fn scrub_own(&mut self) -> Result<Option<(u64, u64, u64)>, DeviceError> {
         self.device.scrub_own()
     }
+
+    fn shrinks_to(&mut self) -> Option<u32> {
+        self.device.shrinks_to()
+    }
+
+    fn shrink_own(&mut self, total: u32) -> Result<(), DeviceError> {
+        self.device.shrink_own(total)
+    }
 }
 
 #[cfg(test)]

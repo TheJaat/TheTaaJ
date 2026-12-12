@@ -45,7 +45,7 @@ fn status(error: Error) -> Status {
         Error::IsDirectory => Status::IsDirectory,
         Error::NotEmpty => Status::NotEmpty,
         Error::IntoItself => Status::IntoItself,
-        Error::BadSize => Status::BadRequest,
+        Error::BadSize | Error::SealRoom(_) => Status::BadRequest,
         // A request that reached a symbolic link (J77) where it wanted
         // what the link points to: the client follows it (`find_link`).
         // READLINK of something that is not one: EINVAL.
