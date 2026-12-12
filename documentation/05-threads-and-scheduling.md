@@ -900,6 +900,10 @@ A CPU that is not busy can run slower and save power; one that is busy should ru
 - **The boost.** When an interactive thread (`abi::sched::INTERACTIVE`) is chosen on a CPU coming out of idle, that CPU goes to the fastest allowed entry for one window, so typing never waits for the rule to climb. A thread chosen out of idle again within 100 ms of its last time does not boost. A periodic waker, such as the sound services, would otherwise hold the CPU fast while sound plays.
 - The table is read with `try_read`, never waiting on its writer. With no table (QEMU, KVM, HWP, AArch64), nothing changes.
 
+#### Work ahead: frames zeroed while idle (spawn-6, K212)
+
+Before the masked part, after the debug log's queue, the idle loop does work ahead (`IdleCpu::work_ahead`). It zeroes one frame per step into a small per-CPU pool (`kernel64::memory::ahead`, 32 frames), filled only while memory is plentiful. A page fault on that CPU then takes a ready frame (`mm::zeroed_program_frame`). Between steps interrupts are on, so a woken thread waits for one frame's zeroing at most (about 0.4 µs). The gain for small programs is small (journal NNN-spawn-6 has the numbers), and it is **off by default** (`AHEAD` is 0 without the kernel's `zero-ahead` feature). The night's `schedbench` run with it on decides.
+
 ### Why this way
 
 From entries 047, 181 and 252:
