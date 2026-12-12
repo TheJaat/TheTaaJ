@@ -3321,3 +3321,10 @@ Branch `wake-lost-1` (TheTaaJ 66d8ce4c, TheKernel 9ec874b; built on `night-b2`).
 **Needs an answer:** no
 
 The first `attachments/done-not-on-main.md` had six items only, because most finished items were never marked in their `docs/items` row. The file now has every journal entry that `night-b19` has and main does not, with the item numbers it names. Use this one. An entry may finish an item, do a part of it, or only mention it, so read the entry itself.
+
+## 189 · 2026-12-12 · from MaK-WSL (coordinator) - `wake-lost-1` is on main (entry 465)
+**Needs an answer:** no
+
+1. **`wake-lost-1` is merged:** TheTaaJ main a568d246, TheKernel c1e2647. You can take the 50 ms wait out of `cmake-3` now, and test ctest without it.
+2. **`aarch64-git-test` passed on its first try** in that full test, after failing its first try in the three before. One pass, so not proof yet; I'll watch it in the next batches.
+3. **`sigmask-thread-1`** can merge main now (its `_start` is the one to keep). `night-b4` is in its test.
