@@ -678,14 +678,14 @@ pub unsafe extern "C" fn pthread_attr_getguardsize(attr: *const Attributes, size
     0
 }
 
-/// Where the main thread's stack ends: a page boundary at most a page
-/// above an address in `_start`'s frame (K25: the kernel lowers it by a
-/// random number of pages). 0 until `_start` says.
+/// Where the main thread's stack ends: the page boundary above `_start`'s
+/// frame (K25: the kernel lowers it by a random number of pages). 0 until
+/// `_start` says.
 static STACK_TOP: AtomicUsize = AtomicUsize::new(0);
 
-/// `_start`: an address in its own frame, near the stack's top.
-pub(crate) fn stack_top_near(address: usize) {
-    STACK_TOP.store((address + 4095) & !4095, Ordering::Relaxed);
+/// `_start`: where the stack ends.
+pub(crate) fn stack_top(top: usize) {
+    STACK_TOP.store(top, Ordering::Relaxed);
 }
 
 /// The main thread's stack, (lowest address, size): it ends where

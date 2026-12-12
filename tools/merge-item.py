@@ -340,6 +340,14 @@ def entry_order(entries, commits):
         added = git("log", "--format=%H", "--diff-filter=A", "origin/main..HEAD", "--", f"docs/journal/{entry}").split()
         added = [c for c in added if c in position]
         if not added:
+            # Written while a merge was being resolved (docs-ch15-quotes,
+            # debug-kernel-2-j57: night-b2, 2026-12-12): only a merge
+            # commit adds it, which git log leaves out. `-m` shows each
+            # merge against each parent - so later merges that only bring
+            # the file along too, but the oldest is the one that wrote it.
+            added = git("log", "-m", "--full-history", "--format=%H", "--diff-filter=A", "origin/main..HEAD", "--", f"docs/journal/{entry}").split()
+            added = [c for c in added if c in position]
+        if not added:
             stop(f"{entry}: no commit since main added it - is it main's own?")
         first[entry] = min(added, key=position.get)
     return sorted(entries, key=lambda e: (position[first[e]], e)), first

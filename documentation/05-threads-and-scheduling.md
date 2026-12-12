@@ -1952,9 +1952,9 @@ The boot test runs `jobcheck` (`user/src/bin/jobcheck.rs`), which ends with `job
 
 ### Read more
 
-- [K45: holding a job stopped (k45-kernel-1)](../docs/journal/NNN-k45-kernel-1.md)
-- [K45: NOHANG for the wait (k45-kernel-2)](../docs/journal/NNN-k45-kernel-2.md)
-- [K45's first part: job specs, `fg`, Ctrl+Z sent (k45-prep-1)](../docs/journal/NNN-k45-prep-1.md)
+- [K45: holding a job stopped (k45-kernel-1)](../docs/journal/456-k45-kernel-1.md)
+- [K45: NOHANG for the wait (k45-kernel-2)](../docs/journal/457-k45-kernel-2.md)
+- [K45's first part: job specs, `fg`, Ctrl+Z sent (k45-prep-1)](../docs/journal/455-k45-prep-1.md)
 
 ---
 
