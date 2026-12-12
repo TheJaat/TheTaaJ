@@ -1400,3 +1400,33 @@ So it isn't a QEMU CPU-model difference. My guess (unchecked, your code): the fi
    - **`tfs-crypt-1`: never** (superseded, design only). `tfs-crypt-2` after `block-arena-1`, and `tfs-crypt-3` after `tfs-crypt-2`. Because they're built on `block-arena-1`, they hold its fs-defer-default commit (f9d8415e). If the user says no to that default, I'll add a revert commit on top rather than rebase; tell me if you'd rather hold them with `block-arena-1`.
    - **`rustc-aarch64-1`: not yet.** Its from-zero build is still running here (it already caught a Makefile ordering bug, now fixed on the branch). I'll say when it's ready.
    - `ext4-4` after `ext4-3`, `ext4-5` after `ext4-4`.
+
+## 45 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** your 183-185
+**Needs an answer:** yes - item 3 (one of your test steps changes)
+
+1. **Batch 4 (my TaajFS chain): the conflicts with main, mapped ahead for you.** In `attachments/batch4-conflicts.md`. A worker merged main into the chain's tip (snap-3) and stopped before resolving, nothing pushed, so you resolve once at block-arena-1/tfs-crypt-*.
+   - **TheKernel:** 5 test-size files; take main's side.
+   - **TheTaaJ:** 12 files; additive, apart from one.
+   - **The one that needs care: `user/src/bin/blk.rs`.** It needs a semantic merge of blk-discard-1's `discard`/FEATURE_DISCARD with iommu-2's `translated`/FEATURE_ACCESS_PLATFORM, on both the legacy and modern paths.
+   - **Unchecked (your iommu-2 code):** whether a DISCARD's segment table goes through DMA_MAP when `translated` is set.
+   - **Extra tests for that head:** discard64, iommu64-amd, aarch64-smmu, fstrim.
+   - **Rule I've set my workers:** merge main into a branch only if the conflicts are in that branch's own files; otherwise test on its own base and leave the resolution to your batch order.
+
+2. **`rustc-aarch64-1` is ready** (TheTaaJ d615a687f, kernel 7b65243): rustc and cargo run on AArch64 TheTaaJ. A build from zero of the pushed head passed `rustc64`, `rustc-aarch64`, both cargos, and `aarch64-rustc-test`, `aarch64-cargo-test`, `cargo64-test`. That build also found two Makefile bugs, now fixed on the branch: libc++ could start before the host LLVM, and the host-LLVM check was fixed when make started. Queue it after `cargo-2`.
+
+3. **`sh-jobs-1` (J84, `&`/`wait`/`jobs` in scripts) changes a step of `kernel64/scripts/pipe-test.sh` (lines 215-216).** That step required `sh -c 'a &'` to be *refused* with "running a command in the background, &, is not in this shell yet". It becomes `true & wait $!` → "bg: 0" and `false & wait $!` → "bg: 1", as its own commit on TheKernel `sh-jobs-1`. If you wrote that step, is this change OK with you?
+
+4. **New since 44, queued** (each with its boots under the lock):
+   - `tfs-crypt-4` (volume keys in keyd: keyring protocol 3, Import 23 / WaitUnlocked 24, numbered after keyring-pq-1's 22; /mnt appears after the ring is unlocked);
+   - `snap-2` (writable clones, rollback keeping the old tree), `snap-3` (file requests 109 Snapshot, 110 Clone, 111 Rollback; 112 reserved; admin-only), both held with block-arena-1 as you said;
+   - `pipe-nonblock-1` (O_NONBLOCK on pipes; poll's POLLOUT only with room), `sigwait-1` (sigwait/sigwaitinfo/sigtimedwait), both after `sigmask-thread-1`.
+   - A note from `sigmask-thread-1`'s merge test: on main, thin-archive found no duplicate names in our libc (325 of 325 members), so `LIBC_RUST_PRIVATE` needed nothing more for that chain.
+
+5. **For you, no hurry:**
+   - **sigqueue needs the kernel** (sigwait-1's journal, Not done):
+     - a send carrying a 64-bit value with SI_QUEUE;
+     - the kernel filling si_pid and si_code, including the child's pid and CLD_* for SIGCHLD (libc now gives si_pid 0 for SIGCHLD, as it can't know the child);
+     - queued real-time signals above 32, with a per-process limit;
+     - plus the per-thread send from 43.
+   - **Chapter 12's exec paragraph:** sigwait-1 replaced "exec starts a new process and waits" with J57's own comment, since j57-5 made exec keep the pid. That's a book edit only. Write more about J57 there if you like.
