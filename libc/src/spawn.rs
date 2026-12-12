@@ -921,6 +921,11 @@ fn start(
     // The file, as a path from the root ("" is the root): a command is
     // a file in the root; anything else is a path from here.
     let search = command && !path.contains('/');
+    // K212 step 2: with TAAJ_SPAWN_TIMES=1 in the new program's
+    // environment (as init looks for it too), each step of a start is
+    // timed and said on stderr. Off otherwise: one look through the
+    // environment per start.
+    let mut times = Times::new(environment);
     let directories = if search { search_path() } else { Vec::new() };
     let found = with(|state| {
         let here: &taaj::files::Files = state.files().ok_or(ENOENT)?;
@@ -961,20 +966,25 @@ fn start(
         } else {
             files.resolve(path)
         };
+        times.mark(0);
         // `file` is from the root; the calls below take a path from the
         // current directory, so it goes to them as one from the root.
         let from_root = alloc::format!("/{file}");
         let size = files.size(&from_root).map_err(|_| ENOENT)?;
+        times.mark(1);
         if size == 0 || size > abi::PROGRAM_IMAGE_MAX {
             return Err(ENOEXEC);
         }
         let memory = taaj::memory_create(size).map_err(|_| ENOMEM)?;
+        times.mark(2);
         match files.read_into(&from_root, memory) {
             Ok(got) if got == size => {
+                times.mark(3);
                 // Read-only for good: the kernel may then use its pages as
                 // they are (J58). If the file service still has it mapped
                 // writable, it stays as it was, which is no error.
                 let _ = taaj::memory_seal(memory);
+                times.mark(4);
                 Ok((file, String::from(files.directory()), memory))
             }
             _ => {
@@ -987,7 +997,10 @@ fn start(
         // In its own tree, it starts at its root.
         Ok((file, directory, memory)) => {
             let directory = if root.is_some() { String::new() } else { directory };
-            ask_init(&file, &directory, memory, name, arguments, standard, environment, root.as_ref(), exec)
+            let asked = ask_init(&file, &directory, memory, name, arguments, standard, environment, root.as_ref(), exec);
+            times.mark(5);
+            times.say();
+            asked
         }
         Err(code) => {
             standard.close();
@@ -1005,6 +1018,49 @@ extern "C" {
 /// directory), or, with no PATH, the root and then /bin. Commands have
 /// always been files in the root here; /bin is where a Unix program
 /// expects them.
+/// K212 step 2: a start's steps timed, when TAAJ_SPAWN_TIMES=1 is in
+/// the new program's environment - the search, the size, the memory
+/// object, the read, the seal, and init's answer (whose own steps init
+/// says in the log). Said on stderr, one line per start.
+struct Times {
+    on: bool,
+    from: u64,
+    at: [u64; 6],
+}
+
+impl Times {
+    fn new(environment: &[u8]) -> Times {
+        let on = environment.split(|&byte| byte == 0).any(|entry| entry == b"TAAJ_SPAWN_TIMES=1");
+        Times { on, from: if on { taaj::monotonic_ns() } else { 0 }, at: [0; 6] }
+    }
+
+    fn mark(&mut self, step: usize) {
+        if self.on {
+            self.at[step] = taaj::monotonic_ns();
+        }
+    }
+
+    fn say(&self) {
+        if !self.on {
+            return;
+        }
+        let mut before = self.from;
+        let mut us = [0u64; 6];
+        for (step, &at) in self.at.iter().enumerate() {
+            // A step not reached (an error) counts as nothing.
+            let at = at.max(before);
+            us[step] = (at - before) / 1000;
+            before = at;
+        }
+        let line = alloc::format!(
+            "spawn times: search {} us, size {} us, memory_create {} us, read_into {} us, seal {} us, init's answer {} us\n",
+            us[0], us[1], us[2], us[3], us[4], us[5]
+        );
+        // SAFETY: the line's bytes, for as long as the call.
+        let _ = unsafe { crate::descriptors::write(2, line.as_ptr().cast(), line.len()) };
+    }
+}
+
 fn search_path() -> Vec<String> {
     // SAFETY: a string ending in a zero; getenv's answer is null or one.
     let path = unsafe { getenv(c"PATH".as_ptr()).as_ref() };

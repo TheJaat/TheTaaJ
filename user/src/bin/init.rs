@@ -3024,6 +3024,10 @@ fn serve_request(launcher: Handle, requests: Handle) {
     // One handle for the image, one for each flag, one for the
     // descriptors and one for the reply if they come - no more, no
     // fewer.
+    // K212 step 2: when the program's environment says
+    // TAAJ_SPAWN_TIMES=1, init says how long its part of the start took
+    // (the log, after the reply: the asker is not kept waiting for it).
+    let started_at = taaj::monotonic_ns();
     let run = Run::decode(&message[..n]).filter(|run| {
         let flags = u64::from(run.flags);
         // GROUP: a group of processes to start it in (K100), its handle
@@ -3206,12 +3210,15 @@ fn serve_request(launcher: Handle, requests: Handle) {
     }
     let given = &given[..length];
 
+    let timed = run.parts().1.split(|&byte| byte == 0).any(|entry| entry == b"TAAJ_SPAWN_TIMES=1");
+    let before_kernel = taaj::monotonic_ns();
     let result = match (ticket.0, image) {
         // Not started: prepared, for the asker to become (PROCESS_EXEC).
         // Never stopped: an exec is not started for a debugger.
         (Some(ticket), image) => taaj::prepare_exec(launcher, image.unwrap_or(0), run.name, given, flags, ticket),
         (None, image) => taaj::spawn_from(launcher, image, run.name, given, flags, run.stopped()),
     };
+    let after_kernel = taaj::monotonic_ns();
     // The image: the kernel has its own copy by now.
     if let Some(image) = image {
         close(&[image]);
@@ -3232,6 +3239,15 @@ fn serve_request(launcher: Handle, requests: Handle) {
             // started stopped then goes on, as its debugger let go of it.
             if taaj::send(to, b"ok", &[process]).is_err() {
                 close(&[process]);
+            }
+            if timed {
+                let replied = taaj::monotonic_ns();
+                println!(
+                    "[init] spawn times: request read and handles made {} us, the kernel's spawn_image {} us, the reply {} us",
+                    before_kernel.saturating_sub(started_at) / 1000,
+                    after_kernel.saturating_sub(before_kernel) / 1000,
+                    replied.saturating_sub(after_kernel) / 1000
+                );
             }
         }
         Err(error) => {
