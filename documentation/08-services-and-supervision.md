@@ -205,7 +205,7 @@ Where it stops: a swimmer pulled out can explain. A killed service cannot; and a
 
 **The ping is an ordinary request.** For the file service it is "what does this channel allow?" (the `ACCESS` request), sent on its read-only channel; for the disk driver, "what disk is this?" (`INFO`). Neither service knows it is being watched.
 
-`user/src/bin/init.rs:193-194`
+`user/src/bin/init.rs:195-196`
 ```rust
 /// The file service's ping: "what does this channel allow?"
 const FILES_PING: [u8; 10] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -660,7 +660,7 @@ Notice how the capability ideas of chapter 07 appear as words: `grant` lines are
 
 `init.conf` gives the start order:
 
-`user/services/init.conf:1-33`
+`user/services/init.conf:1-34`
 ```
 # What init starts, in this order (K143): the services' own files are
 # NAME.service. A name already started is passed over - usb and
@@ -680,6 +680,7 @@ start mnt
 start dev
 start logd
 start proc
+start packages
 start auditd
 start settingsd
 start swapd
@@ -1010,7 +1011,7 @@ Where it stops: a building's switch is physical. Here the "key" is a registry na
 
 Before entry 298, switching off was asked on "init", init's request channel. The shell gives "init" to programs run `with programs`, and to `debug`. Any of them could switch the machine off. Now it is asked on "init.power":
 
-`user/services/init.conf:52-54`
+`user/services/init.conf:53-55`
 ```
 # Switching off and resetting (K28): the shell keeps it for its own
 # `poweroff` and `reboot`, and gives it to no program.

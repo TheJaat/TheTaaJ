@@ -2043,7 +2043,7 @@ The rules a C program sees (entry 118): `rename` between two mounts fails with `
 
 Every program's own start builds its namespace this way:
 
-`user/src/lib.rs:1510-1511`
+`user/src/lib.rs:1510-1513`
 
 ```rust
 pub const MOUNTS: [(&str, &str, &str); 5] =

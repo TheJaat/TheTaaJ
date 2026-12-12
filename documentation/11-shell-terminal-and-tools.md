@@ -1325,7 +1325,7 @@ The keyboard's shell refuses what its programs cannot be given yet, by name: the
 
 `lineedit` is pure logic: bytes in, bytes to show out. It understands Left, Right, Home, End (and Ctrl+B, F, A, E); Backspace, Delete; Ctrl+U, Ctrl+K, Ctrl+W; Up and Down through the history; Ctrl+R to search back; and Tab, for which it hands control back to the shell:
 
-`lineedit/src/lib.rs:66-76`
+`lineedit/src/lib.rs:70-80`
 ```rust
 /// What a piece of keys came to.
 #[derive(Debug, PartialEq, Eq)]

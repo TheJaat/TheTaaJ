@@ -503,7 +503,7 @@ Rust notes for this snippet:
 
 The order in which init starts things:
 
-`user/services/init.conf:1-33`
+`user/services/init.conf:1-34`
 ```
 # What init starts, in this order (K143): the services' own files are
 # NAME.service. A name already started is passed over - usb and
@@ -523,6 +523,7 @@ start mnt
 start dev
 start logd
 start proc
+start packages
 start auditd
 start settingsd
 start swapd
@@ -962,7 +963,7 @@ The steps, with the code behind each.
                     core::hint::spin_loop();
                 }
             }
-            let Some(bytes) = terminal_bytes(event, decoder.control_held()) else { continue };
+            let Some(bytes) = terminal_bytes(event, decoder.control_held(), decoder.alt_held()) else { continue };
             // A reader that lags gets its keys later (held), not never.
             out.bytes(bytes.as_bytes());
 ```

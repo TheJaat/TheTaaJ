@@ -1510,7 +1510,7 @@ A key code is a seat number in a theatre; the character is the name of whoever s
         for &byte in &bytes[..length] {
             event = self.decoder.feed(byte);
         }
-        terminal_bytes(event?, self.decoder.control_held())
+        terminal_bytes(event?, self.decoder.control_held(), self.decoder.alt_held())
     }
 ```
 

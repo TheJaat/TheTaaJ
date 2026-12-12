@@ -110,7 +110,7 @@ Entry 008 has no design table; these rows come from its text. Reasons marked "in
 
 ### See it work
 
-Every boot runs the user-mode self-test. Its line is printed by `kernel/kernel64/src/selftest/user.rs:64-69`:
+Every boot runs the user-mode self-test. Its line is printed at lines 64-69 of `kernel/kernel64/src/selftest/user.rs`:
 
 ```
 [selftest] user: hello exited 42, ... exited 0, ... were killed; ... processes, nothing leaked
@@ -1007,7 +1007,7 @@ From entry 017's text (no design table there):
 
 ### See it work
 
-Every boot prints (`kernel/kernel64/src/selftest/user.rs:250`):
+Every boot prints (line 250 of `kernel/kernel64/src/selftest/user.rs`):
 
 ```
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started - each stopped within 3 ticks; nothing leaked

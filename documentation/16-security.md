@@ -1877,7 +1877,7 @@ A notary's stamp on a document, with the stamp also saying "deed of sale". The s
 
 Checking, in order: a `TSIG` block must be there ("not signed"); version and algorithm known; the key id a trusted key's ("signed by a key not trusted"); the signature good ("forged"); only then is anything else read:
 
-`pkg/src/signature.rs:75-92`
+`pkg/src/signature.rs:79-104`
 
 ```rust
 /// `signed` - bytes with a signature block at their end - checked: the
@@ -1885,7 +1885,15 @@ Checking, in order: a `TSIG` block must be there ("not signed"); version and alg
 pub fn verify<'a, S: Suite>(context: &str, signed: &'a [u8], trusted: &[[u8; 32]]) -> Result<(&'a [u8], [u8; 32]), Refused> {
     let at = signed.len().checked_sub(BLOCK).ok_or(Refused::Unsigned)?;
     let (bytes, block) = signed.split_at(at);
-    if block[..4] != MAGIC {
+    let key = check_block::<S>(context, &S::sha256(bytes), block, trusted)?;
+    Ok((bytes, key))
+}
+
+/// A signature `block` checked for bytes whose SHA-256 is `digest`
+/// (worked out as they went by, J99: a package too big to hold): the
+/// trusted key that signed them. `verify`'s checks, in its order.
+pub fn check_block<S: Suite>(context: &str, digest: &[u8; 32], block: &[u8], trusted: &[[u8; 32]]) -> Result<[u8; 32], Refused> {
+    if block.len() != BLOCK || block[..4] != MAGIC {
         return Err(Refused::Unsigned);
     }
     if block[4] != VERSION || block[5] != ED25519 {
@@ -1894,11 +1902,13 @@ pub fn verify<'a, S: Suite>(context: &str, signed: &'a [u8], trusted: &[[u8; 32]
     let id = &block[6..38];
     let key = trusted.iter().find(|key| key_id::<S>(key) == id).ok_or(Refused::UntrustedKey)?;
     let signature: &[u8; 64] = block[38..].try_into().map_err(|_| Refused::Unsigned)?;
-    let (message, length) = message::<S>(context, bytes);
+    let (message, length) = message_for(context, digest);
     S::ed25519_verify(key, &message[..length], signature).map_err(|_| Refused::Forged)?;
-    Ok((bytes, *key))
+    Ok(*key)
 }
 ```
+
+`verify` hashes the bytes and hands the block to `check_block`, which makes the checks. A package too big to hold in memory is hashed as it goes by, and its block checked the same way (J99).
 
 Rust notes: `'a` is a **lifetime**: it says the returned slice `&'a [u8]` points into the same memory as `signed`, so the caller cannot free `signed` while still using the result. The compiler checks this. `checked_sub` returns `None` for input shorter than a block, and `ok_or` turns `None` into the error.
 
