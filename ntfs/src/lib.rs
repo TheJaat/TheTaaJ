@@ -57,6 +57,7 @@ mod data;
 mod index;
 mod lznt1;
 mod record;
+mod tree;
 mod write;
 
 use alloc::string::String;
@@ -66,6 +67,7 @@ use core::fmt;
 
 pub use index::Entry;
 pub use lznt1::decompress_chunk;
+pub use tree::Shape;
 use record::{Attribute, Record};
 
 /// Where a volume's bytes come from.
@@ -153,6 +155,10 @@ pub enum Error {
     Full,
     /// A name that is there already (in any case).
     Exists,
+    /// A directory with names in it, asked to be removed.
+    NotEmpty,
+    /// A directory asked to move into itself.
+    IntoItself,
 }
 
 impl From<DeviceError> for Error {
@@ -180,6 +186,8 @@ impl fmt::Display for Error {
             Error::NotWritten(what) => write!(f, "{what}: not written here"),
             Error::Full => f.write_str("no free space"),
             Error::Exists => f.write_str("already exists"),
+            Error::NotEmpty => f.write_str("not empty"),
+            Error::IntoItself => f.write_str("a directory cannot move into itself"),
         }
     }
 }
@@ -206,6 +214,7 @@ const AT_VOLUME_INFORMATION: u32 = 0x70;
 const AT_DATA: u32 = 0x80;
 const AT_INDEX_ROOT: u32 = 0x90;
 const AT_INDEX_ALLOCATION: u32 = 0xA0;
+const AT_BITMAP: u32 = 0xB0;
 const AT_REPARSE_POINT: u32 = 0xC0;
 
 // File attributes ($STANDARD_INFORMATION, $FILE_NAME).
