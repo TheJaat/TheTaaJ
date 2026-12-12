@@ -102,6 +102,8 @@ mkfs.ext4 -q -F -b 4096 -N 4000 -L taajext4 -d "$TREE" "$VOLUME" 24M > "$LOG.mkf
 e2fsck -f -y -D "$VOLUME" > /dev/null 2>&1
 [ $? -le 1 ] || fail "e2fsck -D could not index the volume's directories"
 e2fsck -f -n "$VOLUME" > "$LOG.fsck" 2>&1 || { cat "$LOG.fsck"; fail "e2fsck finds the volume damaged"; }
+# What mkfs.ext4 made, with this host's defaults: the features written.
+dumpe2fs -h "$VOLUME" 2>/dev/null | grep -E '^(Filesystem features|Block size):' | sed 's/^/mnt-ext4: /'
 rm -rf "$TREE"
 
 file=$LOG.parted.img
