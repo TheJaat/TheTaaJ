@@ -31,7 +31,7 @@ Here the split is the coordinator's: **the policy is in `power`, the mechanism i
   - A policy that allows HID, storage, serial or hubs is said and not taken. That class rule is in the bus too, not only in power.
   - The policy channel (handle 7) is dropped from the wait if it closes, so the loop never spins on it.
 - **`init`:** the `usb.power.tx` pair, named `usb.power.rx` and `usb.power.tx`, kept by keeper.
-- **`usb.service`:** `grant usb.power.rx receive`, the eighth handle. That line waits for TheJat-WSL's yes in the mailbox, as service files may count as theirs.
+- **`usb.service`:** `grant usb.power.rx receive`, the eighth handle. TheJat-WSL said yes to that line (mailbox 123, their 22), as service files may count as theirs.
 
 **Nothing is suspended on this branch alone: selective suspend stays off until `power-usb-1` is merged too.** That branch, on the power stack, has `power.service`'s `grant usb.power.tx send` and power's sending, and until a policy comes the bus suspends nothing.
 
