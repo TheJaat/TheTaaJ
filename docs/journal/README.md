@@ -366,6 +366,35 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 356 | [Moving by words at the shell's prompt (word-move) (ci/ci, merged after its night test)](356-word-move.md) | written | `3dd10165` (TheKernel `8a73d0c`) |
 | 357 | [Packages kept whole and shown read-only at /system: packagefs (pkgfs-1) (TheJat-WSL/files, merged after its night test)](357-pkgfs-1.md) | written | `796b7d1c` (TheKernel `330b839`) |
 | 358 | [Attributes: small typed values kept with a file, TaajFS version 10 (attrs-1) (TheJat-WSL/files, merged after its night test)](358-attrs-1.md) | written | `5d2a728d` (TheKernel `f077e10`) |
+| 359 | [No conflict markers left by a merge (merge-marker-check) (MaK-WSL/night, merged after its night test)](359-merge-marker-check.md) | written | `784f6df0` (TheKernel `d150543`) |
+| 360 | [Night batches: merge-item.py --batch, journal-check, the runner (night-batch-tools) (MaK-WSL/night, merged after its night test)](360-night-batch-tools.md) | written | `1768144c` (TheKernel `d150543`) |
+| 361 | [The night runner survives GitHub dropping it; queue-check runs the tests that type a changed program (night-checks-2) (MaK-WSL/night, merged after its night test)](361-night-checks-2.md) | written | `4abec14c` (TheKernel `d150543`) |
+| 362 | [The night's master order (night-order) (MaK-WSL/night, merged after its night test)](362-night-order.md) | written | `266bfac5` (TheKernel `d150543`) |
+| 363 | [A cheaper save of the vector registers at a switch: xsavec64 (sched-15, K254's next step) (MaK-WSL/night, merged after its night test)](363-sched-15.md) | written | `fea204c6` (TheKernel `d150543`) |
+| 364 | [A kernel thread's vector registers neither saved nor loaded at a switch (sched-16, K254) (MaK-WSL/night, merged after its night test)](364-sched-16.md) | written | `2a768d59` (TheKernel `d150543`) |
+| 365 | [Groups of processes sharing one share (sched-17, K100) (MaK-WSL/night, merged after its night test)](365-sched-17.md) | written | `1abe966e` (TheKernel `d150543`) |
+| 366 | [Groups of processes made and handed over: SCHED_GROUP_CREATE and startup's GROUP (sched-18, K100) (MaK-WSL/night, merged after its night test)](366-sched-18.md) | written | `510d5f6e` (TheKernel `d150543`) |
+| 367 | [init's services and sessions groups, the shell's job groups (sched-20, K100) (MaK-WSL/night, merged after its night test)](367-sched-20.md) | written | `12d915bd` (TheKernel `d150543`) |
+| 368 | [Overflow checks in the kernel's release build (sched-19, K277) (MaK-WSL/night, merged after its night test)](368-sched-19.md) | written | `334aeadc` (TheKernel `d150543`) |
+| 369 | [Spectre v1 gadgets in the system-call paths: surveyed, masked, and checked for (sched-21, K278) (MaK-WSL/night, merged after its night test)](369-sched-21.md) | written | `40416a62` (TheKernel `d150543`) |
+| 370 | [CPUs past 64 named by programs: SCHED_AFFINITY with a buffer (sched-22, K258) (MaK-WSL/night, merged after its night test)](370-sched-22.md) | written | `fe293e8a` (TheKernel `d150543`) |
+| 371 | [Futexes in shared memory (sched-7, K211) (MaK-WSL/night, merged after its night test)](371-sched-7.md) | written | `0eca81de` (TheKernel `d150543`) |
+| 372 | [Robust mutexes between programs: the kernel walks a dying thread's list (sched-23, K211) (MaK-WSL/night, merged after its night test)](372-sched-23.md) | written | `38e4a37a` (TheKernel `d150543`) |
+| 373 | [The smp self-test says which CPU was missing, and whether it was stuck or late (smp-selftest) (MaK-WSL/night, merged after its night test)](373-smp-selftest.md) | written | `df681f5b` (TheKernel `d150543`) |
+| 374 | [A program's start taken apart, and big tools' load timed (spawn-1, K212 step 1, K265) (MaK-WSL/night, merged after its night test)](374-spawn-1.md) | written | `6321b433` (TheKernel `141857e`) |
+| 375 | [The user's items of 2026-12-09 in TheJat-WSL's lanes (lanes-1) (MaK-WSL/night, merged after its night test)](375-lanes-1.md) | written | `e04af67d` (TheKernel `141857e`) |
+| 376 | [trap, alias, the rest of POSIX's builtins, local and pipefail (sh-1) (MaK-WSL/night, merged after its night test)](376-sh-1.md) | written | `c33d0069` (TheKernel `141857e`) |
+| 377 | [printf's octal escapes as bytes, and rename's documentation as it is (sh-fixes-1) (MaK-WSL/night, merged after its night test)](377-sh-fixes-1.md) | written | `0d6ef149` (TheKernel `141857e`) |
+| 378 | [A command substitution keeps its bytes (sh-fixes-2) (MaK-WSL/night, merged after its night test)](378-sh-fixes-2.md) | written | `35563c4d` (TheKernel `141857e`) |
+| 379 | [A round trip taken apart, and a call's handle looked up once (ipc-fast-1) (MaK-WSL/night, merged after its night test)](379-ipc-fast-1.md) | written | `e63379a1` (TheKernel `141857e`) |
+| 380 | [A wait whose deadline is gone answers at once (portwait-1) (MaK-WSL/night, merged after its night test)](380-portwait-1.md) | written | `05faa93a` (TheKernel `141857e`) |
+| 381 | [A sandbox-escape fuzzer, and Linux's bug kinds checked against TheTaaJ (escape-1) (MaK-WSL/night, merged after its night test)](381-escape-1.md) | written | `f6d10c4b` (TheKernel `141857e`) |
+| 382 | [A soak test, faults at random moments, and the same faults on Linux (soak-1) (MaK-WSL/night, merged after its night test)](382-soak-1.md) | written | `2641c59e` (TheKernel `141857e`) |
+| 383 | [settingsd's log leaves out private values (settings-private-1) (MaK-WSL/night, merged after its night test)](383-settings-private-1.md) | written | `2a2da1c7` (TheKernel `141857e`) |
+| 384 | [posix_spawn sends a group of processes (spawn-group-1, K100) (MaK-WSL/night, merged after its night test)](384-spawn-group-1.md) | written | `13e203bd` (TheKernel `141857e`) |
+| 385 | [Ninja on TheTaaJ (ninja-1) (MaK-WSL/night, merged after its night test)](385-ninja-1.md) | written | `a7c00fcd` (TheKernel `141857e`) |
+| 386 | [Git on TheTaaJ: upstream git 2.56.1, built for it, making repositories any git reads (git-1, K260 first step) (MaK-WSL/night, merged after its night test)](386-git-1.md) | written | `f25bea21` (TheKernel `141857e`) |
+| 387 | [The night's batch 3, its test failures fixed (night-b3) (MaK-WSL/night, merged after its night test)](387-night-b3.md) | written | `fa22970e` (TheKernel `141857e`) |
 
 ## How to run what the entries describe
 
