@@ -232,13 +232,47 @@ extern "C" {
 /// parent's flags as the two arguments (see taaj::program!). C's `main`
 /// wants something else: a count, and an array of pointers to strings
 /// that each end in a zero byte, with a null pointer after the last.
-#[no_mangle]
-pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
+///
+/// `_start` itself is the two instructions below: they add the stack
+/// pointer the kernel started the program with as a third argument and
+/// go on to `start`, the stack as the kernel left it - as if called.
+/// The kernel puts nothing above that pointer but the calling
+/// convention's gap (`ENTRY_GAP`) and, after an exec, the two words of
+/// abi::startup::EXEC (`EXEC_WORDS` bytes): the arguments and the
+/// environment come by calls (taaj::command_line), never on the stack
+/// (TheKernel's process.rs, `start` and `prepare`). So the stack's end
+/// is that pointer plus those, exactly, however much the program was
+/// given. It used to be found from the address of one of `_start`'s
+/// own locals, rounded up to a page - and `_start`'s frame is more than
+/// a page (16 KiB on x86_64, with what is inlined into it): the end K25
+/// records was pages low, and after an exec the mask and the ignored
+/// signals were read from the frame's own bytes (sigmask-thread-1).
+/// A debugger that moves the stack pointer before the first instruction
+/// (abi::SPAWN_STOPPED) moves the end found with it.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(".globl _start", "_start:", "mov rdx, rsp", "jmp {start}", start = sym start);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".globl _start", "_start:", "mov x2, sp", "b {start}", start = sym start);
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(".globl _start", "_start:", "mv a2, sp", "j {start}", start = sym start);
+
+/// What the kernel leaves between the stack pointer it starts a program
+/// with and what is above (TheKernel's ENTRY_STACK_GAP): the return
+/// address's room on x86_64, 16 bytes for the 16-byte alignment on the
+/// others.
+#[cfg(target_arch = "x86_64")]
+const ENTRY_GAP: usize = 8;
+#[cfg(not(target_arch = "x86_64"))]
+const ENTRY_GAP: usize = 16;
+
+extern "C" fn start(startup_handles: u64, argument: u64, entry_stack: usize) -> ! {
     // Where the stack ends (K25): no longer abi::stack::TOP, but a
-    // random page below it. This frame is a few hundred bytes under the
-    // top, which the kernel keeps page-aligned.
-    let here = 0u8;
-    threads::stack_top_near(core::ptr::addr_of!(here) as usize);
+    // random page below it - just above the gap, and after an exec the
+    // two words (see `_start`).
+    let above = entry_stack + ENTRY_GAP;
+    let exec = argument & abi::startup::EXEC != 0;
+    let top = if exec { above + abi::startup::EXEC_WORDS as usize } else { above };
+    threads::stack_top_near(top);
     // First: the main thread's record and thread pointer, which errno
     // and the locks need (threads.rs).
     threads::init();
@@ -250,11 +284,11 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
     // ignored signals, which the kernel left at the top of this stack
     // (abi::startup::EXEC) - taken after the stack protector's guard (signal.c is C) and
     // before any of the program's code runs.
-    if argument & abi::startup::EXEC != 0 {
-        let top = (core::ptr::addr_of!(here) as usize + 4095) & !4095;
-        let words = (top - abi::startup::EXEC_WORDS as usize) as *const u64;
-        // SAFETY: the kernel wrote both words there, in this stack's top
-        // page, above this frame; 8-aligned (the top is a page boundary).
+    if exec {
+        let words = above as *const u64;
+        // SAFETY: the kernel wrote both words there, just above the
+        // entry gap; 8-aligned (the stack pointer it starts a program
+        // with is 16-aligned less the gap).
         let (mask, ignored) = unsafe { (words.read_volatile(), words.add(1).read_volatile()) };
         // SAFETY: a C function of libc's (signal.c), taking two numbers.
         unsafe { __taaj_signal_inherit(mask, ignored) };

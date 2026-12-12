@@ -1898,12 +1898,38 @@ static void *masks_brief(void *how)
  * thread's mask. */
 static char masks_self[PATH_MAX];
 
+/* An environment too big for an exec (it travels in one message,
+ * abi::MESSAGE_MAX - never on the new program's stack), and one that
+ * fits. */
+#define MASKS_TOO_BIG 65536
+#define MASKS_BIG 12288
+
 static void *masks_exec_thread(void *unused)
 {
     (void)unused;
     masks_set(SIG_BLOCK, SIGUSR2);
-    char *argv[] = {masks_self, "job-child", "mask-report", NULL};
-    execv(masks_self, argv);
+    /* With a big environment: what the program after is given must not
+     * move where it finds its stack's end. 64 KiB is refused, E2BIG
+     * ('b'), and nothing else changes; then 12 KiB. */
+    static char big[sizeof "SIGMASK_BIG=" + MASKS_TOO_BIG];
+    memcpy(big, "SIGMASK_BIG=", sizeof "SIGMASK_BIG=" - 1);
+    memset(big + sizeof "SIGMASK_BIG=" - 1, 'e', MASKS_TOO_BIG);
+    big[sizeof big - 1] = '\0';
+    size_t count = 0;
+    while (environ[count])
+        count++;
+    char **environment = malloc((count + 2) * sizeof *environment);
+    if (environment) {
+        memcpy(environment, environ, count * sizeof *environment);
+        environment[count] = big;
+        environment[count + 1] = NULL;
+        char *argv[] = {masks_self, "job-child", "mask-report", NULL};
+        errno = 0;
+        int refused = execve(masks_self, argv, environment) == -1 && errno == E2BIG;
+        write(1, refused ? "b" : "z", 1);
+        big[sizeof "SIGMASK_BIG=" - 1 + MASKS_BIG] = '\0';
+        execve(masks_self, argv, environment);
+    }
     write(1, "x", 1);
     return NULL;
 }
@@ -1922,12 +1948,36 @@ static int masks_exec_child(void)
 }
 
 /* The program after the exec: 'Y' if it has SIGUSR2 blocked and SIGUSR1
- * not, as the thread that started it had. */
+ * not, as the thread that started it had; its 64 KiB of environment;
+ * and its main stack's end (K25) where the kernel put it - a local of
+ * this function's within the stack, and the exec's mask, the kernel's
+ * word (abi::startup::EXEC), just under the end, as it is in the mask
+ * the library took: 'M', 'E' or 'S' for the first that is not so.
+ * (libc found that end from a local of _start's, pages low: its frame
+ * is more than a page, and the mask it took was its own bytes.) */
 static int masks_report(void)
 {
     sigset_t now;
     sigprocmask(SIG_BLOCK, NULL, &now);
-    write(1, sigismember(&now, SIGUSR2) && !sigismember(&now, SIGUSR1) ? "Y" : "N", 1);
+    int mask_right = sigismember(&now, SIGUSR2) && !sigismember(&now, SIGUSR1);
+    const char *big = getenv("SIGMASK_BIG");
+    int environment_right = big && strlen(big) == MASKS_BIG;
+    int stack_right = 0;
+    pthread_attr_t attributes;
+    if (pthread_getattr_np(pthread_self(), &attributes) == 0) {
+        void *low;
+        unsigned long size;
+        if (pthread_attr_getstack(&attributes, &low, &size) == 0) {
+            volatile char here = 0;
+            char *top = (char *)low + size;
+            uint64_t word;
+            memcpy(&word, top - 32, sizeof word);
+            uint64_t both = (1ULL << SIGUSR1) | (1ULL << SIGUSR2);
+            stack_right = (char *)&here > (char *)low && (char *)&here < top && (word & both) == (1ULL << SIGUSR2);
+        }
+        pthread_attr_destroy(&attributes);
+    }
+    write(1, !mask_right ? "M" : !environment_right ? "E" : !stack_right ? "S" : "Y", 1);
     return 0;
 }
 
@@ -2160,9 +2210,15 @@ static void thread_masks(void)
      * Unix; TheTaaJ starts programs by spawn and exec, and a spawned
      * program starts with none). */
     child = start_job_child("exec-mask", &output, NULL);
-    char said = 0;
+    char refused = 0, said = 0;
+    check(child > 0 && read(output, &refused, 1) == 1 && refused == 'b',
+          "exec with 64 KiB of environment: E2BIG (one message carries it)");
     check(child > 0 && read(output, &said, 1) == 1 && said == 'Y',
-          "exec from a thread with SIGUSR2 blocked: the program after has that thread's mask, not the main thread's");
+          "exec from a thread with SIGUSR2 blocked, with 12 KiB of environment: the program after has that thread's mask, "
+          "not the main thread's, and its stack's end where the kernel put it");
+    if (said != 'Y')
+        printf("clib: the program after the exec said '%c' (M: its mask, E: its environment, S: its stack's end; x: no exec)\n",
+               said ? said : '-');
     if (child > 0) {
         waitpid(child, &status, 0);
         close(output);
