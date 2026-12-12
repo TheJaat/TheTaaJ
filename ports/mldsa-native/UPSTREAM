@@ -1,0 +1,38 @@
+mldsa-native v2.1.0 (https://github.com/pq-code-package/mldsa-native), by
+the mldsa-native project authors (the PQ Code Package, Linux Foundation),
+a fork of the public-domain Dilithium reference code. The library (mldsa/)
+is under the user's choice of Apache-2.0, ISC or MIT (LICENSE; every file
+says so in its SPDX line); TheTaaJ takes it under MIT.
+
+Verified: CBMC proofs of memory and type safety (no out-of-bounds access,
+no integer overflow) for the C code, and HOL-Light proofs of functional
+correctness, memory safety and secret-independent timing for the AArch64
+and x86_64 assembly; its constant-time claims are also tested with
+valgrind (see the project's README.md and SOUNDNESS.md). Not audited by a
+third party that we know of.
+
+Taken from tag v2.1.0, commit c9999d77599a9f0f0281ad745ad59a83f177b22c
+(the tag and commit are unsigned). The project publishes no checksum of
+its releases, so: the tarball GitHub serves for the tag,
+https://codeload.github.com/pq-code-package/mldsa-native/tar.gz/refs/tags/v2.1.0,
+had SHA-256
+6983c47f9df878dc327d09bf512ccbf092b8077f8dcde8c7c4c43935f5220a5f
+on 2026-12-12, and every file copied here has the git blob hash of the
+same path in that commit's tree (GitHub's API: 79 files, 79 the same).
+SHA256SUMS lists them.
+
+Copied unchanged: mldsa/ (the library: mldsa_native.c and
+mldsa_native_asm.S, which bundle all of src/ into one C and one assembly
+unit; mldsa_native.h, the API; mldsa_native_config.h, its default
+configuration; src/) and LICENSE. Left out: the native backends TheTaaJ
+does not build - src/native/x86_64, src/native/rv32im,
+src/fips202/native/x86_64, src/fips202/native/armv81m - and everything
+outside mldsa/ (tests, proofs, examples, scripts).
+
+TheTaaJ's crypto crate (mldsa-2) builds it with its `audited` feature
+(crypto/build.rs) through its own configuration, crypto/c/mldsa_config.h:
+ML-DSA-65 only, the namespace taaj_mldsa, only the deterministic API -
+the randomness is the caller's - and no global state. On AArch64 the
+native backends (Neon arithmetic and Keccak, the HOL-Light-proven
+assembly); on x86_64 the portable C, as for mlkem-native. It is
+`crypto::Audited`'s ML-DSA-65.

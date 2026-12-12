@@ -1,6 +1,7 @@
 //! With the `audited` feature (K177): Monocypher and the parts of BearSSL
 //! the crate calls (ports/monocypher, ports/bearssl), and mlkem-native's
-//! ML-KEM-768 (ports/mlkem-native, mlkem-2), compiled for the target and
+//! ML-KEM-768 (ports/mlkem-native, mlkem-2) and mldsa-native's ML-DSA-65
+//! (ports/mldsa-native, mldsa-2), compiled for the target and
 //! linked in, as libtaaj_audited.a. For the host's tests,
 //! with the host's compiler; for TheTaaJ, with the flags the C library
 //! is built with (the Makefile's TAAJ_CFLAGS and TAAJ_A64_CFLAGS).
@@ -75,6 +76,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../ports/bearssl");
     println!("cargo:rerun-if-changed=../ports/mlkem-native");
     println!("cargo:rerun-if-changed=c/mlkem_config.h");
+    println!("cargo:rerun-if-changed=../ports/mldsa-native");
+    println!("cargo:rerun-if-changed=c/mldsa_config.h");
     println!("cargo:rerun-if-changed=c/audited.c");
     if env::var_os("CARGO_FEATURE_AUDITED").is_none() {
         return;
@@ -130,20 +133,27 @@ fn main() {
             objects.push(object);
         }
     }
-    // mlkem-native (mlkem-2): its one C unit, which includes all of its
-    // src/, configured by crypto/c/mlkem_config.h - and on AArch64 its
-    // one assembly unit, the native backends that configuration picks
-    // there. Its own includes are relative to its files.
-    let mlkem = root.join("ports/mlkem-native/mlkem");
-    let config = format!("-DMLK_CONFIG_FILE=\"{}\"", crate_dir.join("c/mlkem_config.h").display());
-    let mut units = vec!["mlkem_native.c"];
-    if target.starts_with("aarch64") {
-        units.push("mlkem_native_asm.S");
-    }
-    for unit in units {
-        let object = out.join(format!("mlkem-native_{}.o", unit.replace('.', "_")));
-        run(Command::new(&compiler).args(&flags).arg(&config).arg("-c").arg(mlkem.join(unit)).arg("-o").arg(&object));
-        objects.push(object);
+    // mlkem-native (mlkem-2) and mldsa-native (mldsa-2): each its one C
+    // unit, which includes all of its src/, configured by its file in
+    // crypto/c/ - and on AArch64 its one assembly unit, the native
+    // backends that configuration picks there. Their own includes are
+    // relative to their files; their names have their own prefixes
+    // (taaj_mlkem_, taaj_mldsa_), so the two link side by side.
+    for (port, name, define, config) in [
+        ("ports/mlkem-native/mlkem", "mlkem", "MLK_CONFIG_FILE", "c/mlkem_config.h"),
+        ("ports/mldsa-native/mldsa", "mldsa", "MLD_CONFIG_FILE", "c/mldsa_config.h"),
+    ] {
+        let source = root.join(port);
+        let config = format!("-D{define}=\"{}\"", crate_dir.join(config).display());
+        let mut units = vec![format!("{name}_native.c")];
+        if target.starts_with("aarch64") {
+            units.push(format!("{name}_native_asm.S"));
+        }
+        for unit in units {
+            let object = out.join(format!("{name}-native_{}.o", unit.replace('.', "_")));
+            run(Command::new(&compiler).args(&flags).arg(&config).arg("-c").arg(source.join(&unit)).arg("-o").arg(&object));
+            objects.push(object);
+        }
     }
     let library = out.join("libtaaj_audited.a");
     let _ = std::fs::remove_file(&library);

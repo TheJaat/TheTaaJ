@@ -476,3 +476,70 @@ fn mlkem768() {
         Ok(())
     });
 }
+
+/// ML-DSA-65 (mldsa-2), ours against mldsa-native: a random seed gives
+/// both suites the same key pair; the same message, context and rnd (all
+/// zeros half the time: the deterministic variant) give the same
+/// signature; and each suite's signature is verified by the other (ours
+/// signs, mldsa-native verifies, and back). Then a change - a bit of the
+/// signature, the public key, the message or the context, or a signature
+/// of random bytes - must be refused by both; and a context longer than
+/// 255 bytes is refused by both, signing and verifying.
+#[test]
+fn mldsa65() {
+    use crypto::mldsa::{PK, SIG};
+    differential("ML-DSA-65", rounds(), |r| {
+        let seed = r.array::<32>();
+        let (key_ours, mut public) = Ours::mldsa65_keypair(&seed);
+        let (key_audited, public_audited) = Audited::mldsa65_keypair(&seed);
+        same("public key", &public[..], &public_audited[..])?;
+        same("secret key", &key_ours.as_bytes()[..], &key_audited.as_bytes()[..])?;
+        let size = r.between(0, 300);
+        let mut message = r.bytes(size);
+        let length = if r.between(0, 15) == 0 { r.between(256, 300) } else { r.between(0, 255) };
+        let mut context = r.bytes(length);
+        let random = if r.between(0, 1) == 0 { [0u8; 32] } else { r.array::<32>() };
+        let ours = Ours::mldsa65_sign(&key_ours, &message, &context, &random);
+        let audited = Audited::mldsa65_sign(&key_audited, &message, &context, &random);
+        if length > 255 {
+            same("signing in a long context", ours, audited)?;
+            let signature = r.array::<SIG>();
+            return same(
+                "verifying in a long context",
+                Ours::mldsa65_verify(&public, &message, &context, &signature),
+                Audited::mldsa65_verify(&public, &message, &context, &signature),
+            );
+        }
+        let ours = ours.map_err(|e| format!("ours refused to sign: {e:?}"))?;
+        let audited = audited.map_err(|e| format!("audited refused to sign: {e:?}"))?;
+        same("signature", &ours[..], &audited[..])?;
+        // Ours signs, mldsa-native verifies; and back.
+        same("ours to audited", Audited::mldsa65_verify(&public, &message, &context, &ours), Ok(()))?;
+        same("audited to ours", Ours::mldsa65_verify(&public, &message, &context, &audited), Ok(()))?;
+        let mut signature = ours;
+        match r.between(0, 4) {
+            0 => signature[r.between(0, SIG - 1)] ^= 1 << r.between(0, 7),
+            1 => public[r.between(0, PK - 1)] ^= 1 << r.between(0, 7),
+            2 => {
+                if message.is_empty() {
+                    message.push(0);
+                } else {
+                    let at = r.between(0, message.len() - 1);
+                    message[at] ^= 1 << r.between(0, 7);
+                }
+            }
+            3 => {
+                if context.is_empty() || context.len() < 255 && r.between(0, 1) == 0 {
+                    context.push(r.next() as u8);
+                } else {
+                    let at = r.between(0, context.len() - 1);
+                    context[at] ^= 1 << r.between(0, 7);
+                }
+            }
+            _ => signature = r.array::<SIG>(),
+        }
+        let (ours, audited) = (Ours::mldsa65_verify(&public, &message, &context, &signature), Audited::mldsa65_verify(&public, &message, &context, &signature));
+        same("a change", ours, audited)?;
+        same("a change refused", ours, Err(Error::Forged))
+    });
+}

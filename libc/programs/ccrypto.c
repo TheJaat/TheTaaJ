@@ -197,6 +197,23 @@ static void post_quantum(void)
     check(S->mldsa65_sign(mldsa_signature, mldsa_secret, message, 11, NULL, 0, zeros) == -1, "and a secret key that is none");
 }
 
+/* ML-DSA-65 across the suites (mldsa-2): ours and mldsa-native sign
+ * alike from the same seed and rnd, and each verifies the other's. */
+static void across(void)
+{
+    static uint8_t public_key[TAAJ_MLDSA65_PUBLIC], secret[TAAJ_MLDSA65_SECRET], ours[TAAJ_MLDSA65_SIGNATURE], audited[TAAJ_MLDSA65_SIGNATURE];
+    uint8_t seed[32], random[32];
+    const uint8_t *message = (const uint8_t *)"a package", *context = (const uint8_t *)"taaj-pkg";
+    memset(seed, 0x2a, sizeof seed);
+    memset(random, 7, sizeof random);
+    taaj_mldsa65_keypair(public_key, secret, seed);
+    check(taaj_mldsa65_sign(ours, secret, message, 9, context, 8, random) == 0
+              && taaj_audited_mldsa65_sign(audited, secret, message, 9, context, 8, random) == 0
+              && memcmp(ours, audited, sizeof ours) == 0, "ML-DSA-65: ours and mldsa-native sign alike");
+    check(taaj_audited_mldsa65_verify(ours, public_key, message, 9, context, 8) == 0, "mldsa-native verifies ours");
+    check(taaj_mldsa65_verify(audited, public_key, message, 9, context, 8) == 0, "and ours mldsa-native's");
+}
+
 static void passwords(void)
 {
     uint8_t password[64], salt[16], tag[32];
@@ -220,6 +237,7 @@ int main(void)
         post_quantum();
         passwords();
     }
+    across();
     if (failures == 0)
         printf("crypto: %d checks, all passed\n", checks);
     else

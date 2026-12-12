@@ -13,6 +13,7 @@
 //! | RSA-PSS checked | BearSSL's RSA (`rsa_i31_public`), the PSS block read by ours (BearSSL 0.6 has none) |
 //! | BLAKE2s | neither: `Error::Unsupported` |
 //! | ML-KEM-768 | mlkem-native (mlkem-2, ports/mlkem-native): the native AArch64 backends there, the portable C on x86_64 (`MLKEM_BACKEND`) |
+//! | ML-DSA-65 | mldsa-native (mldsa-2, ports/mldsa-native): the same choice of backends (`MLDSA_BACKEND`) |
 //!
 //! The lengths each refuses are checked here, before C is called, so
 //! that both suites refuse the same things - the libraries assume their
@@ -52,6 +53,13 @@ extern "C" {
     fn taaj_mlkem_keypair_derand(pk: *mut u8, sk: *mut u8, coins: *const u8) -> i32;
     fn taaj_mlkem_enc_derand(ct: *mut u8, ss: *mut u8, pk: *const u8, coins: *const u8) -> i32;
     fn taaj_mlkem_dec(ss: *mut u8, ct: *const u8, sk: *const u8) -> i32;
+    // mldsa-native's deterministic API (mldsa-2), named by
+    // crypto/c/mldsa_config.h; 0 for success.
+    fn taaj_mldsa_keypair_internal(pk: *mut u8, sk: *mut u8, seed: *const u8) -> i32;
+    fn taaj_mldsa_signature_internal(sig: *mut u8, m: *const u8, mlen: usize, pre: *const u8, prelen: usize, rnd: *const u8, sk: *const u8, externalmu: i32) -> i32;
+    // No length for the signature: it is MLDSA_BYTES, from its type.
+    fn taaj_mldsa_verify(sig: *const u8, m: *const u8, mlen: usize, ctx: *const u8, ctxlen: usize, pk: *const u8) -> i32;
+    fn taaj_mldsa_prepare_domain_separation_prefix(prefix: *mut u8, ph: *const u8, phlen: usize, ctx: *const u8, ctxlen: usize, hashalg: i32) -> usize;
     #[allow(clippy::too_many_arguments)]
     fn __taaj_audited_argon2id(
         out: *mut u8,
@@ -84,12 +92,19 @@ fn status(code: i32, error: Error) -> Result<(), Error> {
     }
 }
 
-/// Monocypher, BearSSL and mlkem-native.
+/// Monocypher, BearSSL, mlkem-native and mldsa-native.
 pub struct Audited;
 
 /// Which of mlkem-native's backends `Audited`'s ML-KEM-768 is
 /// (crypto/c/mlkem_config.h chooses by the CPU).
 pub const MLKEM_BACKEND: &str = if cfg!(target_arch = "aarch64") { "mlkem-native, native AArch64 (Neon)" } else { "mlkem-native, portable C" };
+
+/// Which of mldsa-native's backends `Audited`'s ML-DSA-65 is
+/// (crypto/c/mldsa_config.h chooses by the CPU, as for ML-KEM).
+pub const MLDSA_BACKEND: &str = if cfg!(target_arch = "aarch64") { "mldsa-native, native AArch64 (Neon)" } else { "mldsa-native, portable C" };
+
+/// FIPS 204's longest context string.
+const MLDSA_CONTEXT: usize = 255;
 
 // SAFETY (for every call below): each pointer comes from a slice or an
 // array of the length passed with it, or of the length the C function
@@ -425,5 +440,54 @@ impl Suite for Audited {
         // made whole.
         debug_assert_eq!(done, 0);
         shared
+    }
+    /// mldsa-native (mldsa-2): FIPS 204's ML-DSA.KeyGen_internal on the
+    /// seed ξ. Its secret key has the layout ours has, so the same
+    /// `SigningKey` carries either suite's.
+    fn mldsa65_keypair(seed: &[u8; 32]) -> (crate::mldsa::SigningKey, [u8; crate::mldsa::PK]) {
+        let mut pk = [0u8; crate::mldsa::PK];
+        let mut sk = [0u8; crate::mldsa::SK];
+        // SAFETY: see above; pk, sk and seed are the sizes it takes.
+        let done = unsafe { taaj_mldsa_keypair_internal(pk.as_mut_ptr(), sk.as_mut_ptr(), seed.as_ptr()) };
+        // Only a pairwise test or an allocator could fail it, and the
+        // configuration has neither.
+        debug_assert_eq!(done, 0);
+        let key = crate::mldsa::SigningKey::checked(&sk);
+        crate::ct::wipe(&mut sk);
+        (key, pk)
+    }
+    /// FIPS 204's ML-DSA.Sign with its rnd given: mldsa-native's
+    /// signature_internal on M' = 0 || |ctx| || ctx || M, its prefix made
+    /// by mldsa-native too.
+    fn mldsa65_sign(key: &crate::mldsa::SigningKey, message: &[u8], context: &[u8], random: &[u8; 32]) -> Result<[u8; crate::mldsa::SIG], Error> {
+        if context.len() > MLDSA_CONTEXT {
+            return Err(Error::Length);
+        }
+        let mut prefix = [0u8; 2 + 255 + 11 + 64];
+        // SAFETY: see above; prefix is MLD_DOMAIN_SEPARATION_MAX_BYTES
+        // long, and no digest is read for pure ML-DSA (hashalg 0).
+        let length = unsafe { taaj_mldsa_prepare_domain_separation_prefix(prefix.as_mut_ptr(), core::ptr::null(), 0, context.as_ptr(), context.len(), 0) };
+        debug_assert_eq!(length, 2 + context.len());
+        let mut signature = [0u8; crate::mldsa::SIG];
+        // SAFETY: see above; the key's bytes are a SigningKey's, which
+        // ours checked when it was read (`SigningKey::from_bytes`) or a
+        // key generation made whole - mldsa-native assumes a valid key.
+        let done = unsafe {
+            taaj_mldsa_signature_internal(signature.as_mut_ptr(), message.as_ptr(), message.len(), prefix.as_ptr(), length, random.as_ptr(), key.as_bytes().as_ptr(), 0)
+        };
+        // Its one refusal left: more attempts than its counter holds,
+        // with a chance far below 2^-256. It zeroes the signature then.
+        if done != 0 {
+            return Err(Error::Length);
+        }
+        Ok(signature)
+    }
+    fn mldsa65_verify(public: &[u8; crate::mldsa::PK], message: &[u8], context: &[u8], signature: &[u8; crate::mldsa::SIG]) -> Result<(), Error> {
+        if context.len() > MLDSA_CONTEXT {
+            return Err(Error::Forged);
+        }
+        // SAFETY: see above.
+        let done = unsafe { taaj_mldsa_verify(signature.as_ptr(), message.as_ptr(), message.len(), context.as_ptr(), context.len(), public.as_ptr()) };
+        status(done, Error::Forged)
     }
 }

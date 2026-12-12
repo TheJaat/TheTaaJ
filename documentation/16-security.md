@@ -1143,10 +1143,10 @@ On TheTaaJ, typed by `make boot64-test` and `make aarch64-keys-test`:
 ccrypto
 ```
 
-Expected (36 checks through the C names for each of the two suites; ML-DSA-65 since mldsa-1):
+Expected (36 checks through the C names for each of the two suites, ML-DSA-65 since mldsa-1; and 3 across them, since mldsa-2 made the audited ML-DSA-65 mldsa-native's):
 
 ```text
-crypto: 72 checks, all passed
+crypto: 75 checks, all passed
 ```
 
 ### Read more

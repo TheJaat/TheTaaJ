@@ -449,6 +449,13 @@ impl SigningKey {
         (bad == 0).then(|| SigningKey(*bytes))
     }
 
+    /// A key made whole by a key generation (the audited suite's):
+    /// nothing to check.
+    #[cfg(feature = "audited")]
+    pub(crate) fn checked(bytes: &[u8; SK]) -> SigningKey {
+        SigningKey(*bytes)
+    }
+
     pub fn as_bytes(&self) -> &[u8; SK] {
         &self.0
     }

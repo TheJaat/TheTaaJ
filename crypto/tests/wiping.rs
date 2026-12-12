@@ -29,7 +29,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crypto::argon2::Params;
 use crypto::{Audited, Ours, Suite};
 
-const DEPTH: usize = 64 * 1024;
+/// How far below the caller the stack is looked at: 256 KiB, past the
+/// deepest frames of the functions under test - mldsa-native's signing
+/// uses up to 68 KiB of stack (its MLD_TOTAL_ALLOC_65_SIGN), and 64 KiB
+/// missed its leftovers there (mldsa-2).
+const DEPTH: usize = 256 * 1024;
 
 /// The stack pointer, now.
 #[inline(always)]
@@ -271,8 +275,10 @@ fn heap(work: impl FnOnce()) -> (usize, usize) {
 }
 
 /// The heap's cases: Argon2id's memory, and ML-DSA's expanded key and
-/// workspace (mldsa-1).
-fn heaps<S: Suite>() -> Vec<(&'static str, (usize, usize))> {
+/// workspace (mldsa-1) - ours only: mldsa-native keeps all of its on the
+/// stack (mldsa-2), where the stack's cases look for it. The flag says
+/// whether the suite must free a block there.
+fn heaps<S: Suite>() -> Vec<(&'static str, (usize, usize), bool)> {
     let mut tag = [0u8; 32];
     let argon2 = heap(|| S::argon2id(Params { passes: 2, memory: 64, lanes: 2 }, b"password", b"saltsaltsalt", b"", b"", &mut tag).unwrap());
     let mut keys = None;
@@ -281,7 +287,8 @@ fn heaps<S: Suite>() -> Vec<(&'static str, (usize, usize))> {
     let sign = heap(|| {
         S::mldsa65_sign(&key, b"message", b"", &[12; 32]).unwrap();
     });
-    vec![("Argon2id's memory", argon2), ("ML-DSA-65 keypair's vectors", keypair), ("ML-DSA-65 sign's key and workspace", sign)]
+    let ours = S::NAME == Ours::NAME;
+    vec![("Argon2id's memory", argon2, true), ("ML-DSA-65 keypair's vectors", keypair, ours), ("ML-DSA-65 sign's key and workspace", sign, ours)]
 }
 
 /// Leftovers known and written down, by suite, case and secret - each
@@ -311,12 +318,12 @@ fn secrets_are_wiped() {
         assert!(still, "{suite} {what}: {needle} is wiped now - take it out of KNOWN");
     }
     for (name, cases) in [(Ours::NAME, heaps::<Ours>()), (Audited::NAME, heaps::<Audited>())] {
-        for (what, (checked, dirty)) in cases {
+        for (what, (checked, dirty), on_heap) in cases {
             report += &format!("| {what} | {name} | {dirty} of {checked} freed blocks not zeroed |\n");
             if dirty > 0 {
                 unexpected.push(format!("{name} {what}: {dirty} of {checked} blocks freed unwiped"));
             }
-            assert!(checked > 0, "{name}: {what}: no block freed to check");
+            assert_eq!(checked > 0, on_heap, "{name}: {what}: {checked} blocks freed");
         }
     }
     println!("{report}");

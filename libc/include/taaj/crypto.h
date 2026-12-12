@@ -95,7 +95,7 @@ void taaj_audited_ed25519_public(uint8_t public_key[32], const uint8_t seed[32])
 void taaj_audited_ed25519_sign(uint8_t signature[64], const uint8_t seed[32], const uint8_t *message, size_t length);
 int taaj_audited_ed25519_verify(const uint8_t signature[64], const uint8_t public_key[32], const uint8_t *message, size_t length);
 int taaj_audited_argon2id(uint8_t *out, size_t out_length, const uint8_t *password, size_t password_length, const uint8_t *salt, size_t salt_length, uint32_t passes, uint32_t memory_kib, uint32_t lanes);
-/* ML-DSA-65: ours in this suite too, until the audited one is vendored. */
+/* ML-DSA-65: mldsa-native (mldsa-2). */
 void taaj_audited_mldsa65_keypair(uint8_t public_key[TAAJ_MLDSA65_PUBLIC], uint8_t secret[TAAJ_MLDSA65_SECRET], const uint8_t seed[32]);
 int taaj_audited_mldsa65_sign(uint8_t signature[TAAJ_MLDSA65_SIGNATURE], const uint8_t secret[TAAJ_MLDSA65_SECRET], const uint8_t *message, size_t length,
                               const uint8_t *context, size_t context_length, const uint8_t random[32]);
