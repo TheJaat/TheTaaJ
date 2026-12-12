@@ -890,6 +890,16 @@ A PC idles in its shallowest state with `hlt`. Deeper states (C2, C3, ...) save 
 - **Never waiting on a writer.** The loop reads the table with `try_read`, which gives up if the power service is writing it. A masked CPU spinning on a preempted writer could wait as long as that writer did. It then halts, and reads again next time.
 - `mwait` runs with interrupts masked and ECX bit 0, so a masked interrupt ends it. Like AArch64's `wfi`, it is taken when the loop unmasks. With no table, under TCG (no MONITOR), and on AArch64, nothing changes.
 
+#### The CPU's speed: P-states (perf-loop-1, K157)
+
+A CPU that is not busy can run slower and save power; one that is busy should run fast. The speeds a PC's CPU has are in ACPI (`_PSS`), so the power service reads them, and the kernel takes only a small checked table (`kernel64::perf`, Track C's `pss-2`). The scheduler chooses an entry from it for each CPU (`perf::governor`):
+
+- **The load is time.** `threads::charge` adds the nanoseconds each CPU spent on threads other than its idle thread. A tick sample would not do: under tickless idle, an idle CPU ticks only when it is busy.
+- **The rule** is Linux's schedutil: 1.25 × the speed the CPU ran at × its busy share, then the slowest entry at least that fast. The power profile chooses the policy: performance is always the fastest allowed, saver never goes past the middle entry, and balanced uses the rule.
+- **Once per window** (10 ms to 100 ms), at the tick or when the CPU leaves its idle thread. IA32_PERF_CTL is written only when the entry changes.
+- **The boost.** When an interactive thread (`abi::sched::INTERACTIVE`) is chosen on a CPU coming out of idle, that CPU goes to the fastest allowed entry for one window, so typing never waits for the rule to climb. A thread chosen out of idle again within 100 ms of its last time does not boost. A periodic waker, such as the sound services, would otherwise hold the CPU fast while sound plays.
+- The table is read with `try_read`, never waiting on its writer. With no table (QEMU, KVM, HWP, AArch64), nothing changes.
+
 ### Why this way
 
 From entries 047, 181 and 252:
@@ -907,6 +917,7 @@ From entries 047, 181 and 252:
 | Idle CPUs' tick | Stopped, except on CPU 0 (252) | 100 interrupts a second each for nothing |
 | The idle loop's last look | With interrupts masked, up to a halt that keeps them masked (sched-13) | With interrupts on: an interrupt between the look and the halt could leave the CPU halted, claimed, with nobody to interrupt it |
 | Deeper idle states | The deepest whose residency fits the time to the CPU's timer, exit at most 200 µs; `monitor` armed before the last look (idle-loop-1) | Always the deepest: a short sleep would cost more to leave than it saved. Armed at the halt: a request between the look and the arming would be slept through |
+| The CPU's speed | By busy time per window, 1.25 × the current speed × the busy share; a boost for an interactive thread out of idle (perf-loop-1) | Tick samples: an idle CPU without ticks would read busy. 1.25 × the fastest speed: the load is not scaled by speed, so a CPU busy at its slowest would climb too slowly |
 
 ### See it work
 
