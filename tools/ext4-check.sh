@@ -104,4 +104,73 @@ for shape in "ext4|-b 4096" "csum-off|-b 1024 -O ^metadata_csum,^64bit,uninit_bg
     checks=$((checks + 1))
     rm -f "$image"
 done
-echo "ext4-check: $checks checks, mkfs.ext4's volumes read back as the tree they were made from (7 kinds: ext4, no checksums or 64bit, inline_data, meta_bg, TEA's hash, ext3, ext2)"
+summary="$checks checks, mkfs.ext4's volumes read back as the tree they were made from (7 kinds: ext4, no checksums or 64bit, inline_data, meta_bg, TEA's hash, ext3, ext2)"
+
+# 2. Unclean volumes (ext4-2): a volume whose journal holds what was
+# last written, not yet written home - as Linux leaves a disk pulled out.
+# Made with debugfs: a copy is changed (written in place), and the blocks
+# that changed are written into the first's journal as transactions
+# (jo, jw, jc: e2fsprogs 1.43 and later). The crate's reading of it, its
+# journal replayed in memory, must be what debugfs dumps of a copy that
+# e2fsck has replayed and finds clean - byte for byte.
+if ! command -v debugfs > /dev/null || debugfs -w -R "jo" /dev/null 2>&1 | grep -q "Unknown request"; then
+    echo "ext4-check: $summary; unclean volumes not checked (this debugfs has no jo/jw)"
+    exit 0
+fi
+UN=$WORK/unclean-tree
+mkdir -p "$UN/dir"
+head -c 30000 "$SRC/big.bin" > "$UN/file"
+for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo "$n" > "$UN/dir/$n"; done
+head -c 50000 /dev/urandom > "$WORK/new.bin"
+{ printf '\300\073\071\230'; head -c 3000 /dev/urandom; } > "$WORK/magic.bin"
+echo "inside" > "$WORK/inner"
+# Blocks where two images differ, one number a line.
+changed_blocks() { # A B BLOCKSIZE
+    cmp -l "$1" "$2" | awk -v bs="$3" '{ b = int(($1 - 1) / bs); if (b != last) print b; last = b }'
+}
+unclean=0
+for shape in "v3-4k|-b 4096|-c -v 3" "v2-1k|-b 1024|-c -v 2" "ext3-1k|-t ext3 -b 1024|"; do
+    name=unclean-${shape%%|*}
+    rest=${shape#*|}
+    args=${rest%%|*}
+    open=${rest#*|}
+    a=$WORK/$name.img
+    b=$WORK/$name.b.img
+    # shellcheck disable=SC2086
+    mkfs.ext4 -q -F -N 256 $args -d "$UN" "$a" 8M > "$WORK/mkfs" 2>&1 || fail "$name: mkfs.ext4 $args"
+    bs=$(dumpe2fs -h "$a" 2>/dev/null | sed -n 's/^Block size: *//p')
+    cp "$a" "$b"
+    printf 'rm file\nwrite %s file\nwrite %s escaped\nmkdir newdir\ncd newdir\nwrite %s inner\ncd /\nsymlink newlink newdir/inner\nrm dir/7\n' \
+        "$WORK/new.bin" "$WORK/magic.bin" "$WORK/inner" | debugfs -w -f - "$b" > "$WORK/debugfs" 2>&1 || fail "$name: debugfs's changes"
+    changed_blocks "$a" "$b" "$bs" > "$WORK/blocks"
+    : > "$WORK/data"
+    while read -r n; do
+        dd if="$b" bs="$bs" skip="$n" count=1 2> /dev/null >> "$WORK/data"
+    done < "$WORK/blocks"
+    printf 'jo %s\njw -b %s %s\njc\n' "$open" "$(paste -sd, "$WORK/blocks")" "$WORK/data" | debugfs -w -f - "$a" > "$WORK/debugfs" 2>&1 || fail "$name: debugfs jw"
+    dumpe2fs -h "$a" 2>/dev/null | grep -q needs_recovery || fail "$name: not left needing recovery"
+    [ "$("$TOOL" "$a" replayed)" = 1 ] || fail "$name: ext4tool did not replay its one transaction: $("$TOOL" "$a" replayed 2>&1)"
+    # e2fsck's replay, on a copy; clean after; dumped by debugfs.
+    cp "$a" "$WORK/replayed.img"
+    e2fsck -E journal_only -y "$WORK/replayed.img" > /dev/null 2>&1
+    e2fsck -f -n "$WORK/replayed.img" > "$WORK/fsck" 2>&1 || fail "$name: e2fsck's replay is not clean: $(tail -3 "$WORK/fsck")"
+    rm -rf "$WORK/dump" && mkdir "$WORK/dump"
+    debugfs -R "rdump / $WORK/dump" "$WORK/replayed.img" > /dev/null 2>&1
+    (cd "$WORK/dump" && find . -mindepth 1 | sed 's|^\./||' | while IFS= read -r path; do
+        if [ -L "$path" ]; then echo "l $path $(readlink "$path")";
+        elif [ -d "$path" ]; then echo "d $path";
+        else echo "f $path $(wc -c < "$path" | tr -d ' ')"; fi
+    done) | grep -v '^d lost+found$' | LC_ALL=C sort > "$WORK/want"
+    grep -q '^d newdir$' "$WORK/want" && ! grep -q '^f dir/7 ' "$WORK/want" || fail "$name: e2fsck's replay lacks the changes"
+    "$TOOL" "$a" tree | grep -v '^d lost+found$' | LC_ALL=C sort > "$WORK/got" || fail "$name: ext4tool cannot walk it"
+    cmp -s "$WORK/want" "$WORK/got" || fail "$name: not the replayed tree: $(diff "$WORK/want" "$WORK/got" | head -5)"
+    unclean=$((unclean + $(wc -l < "$WORK/want")))
+    sed -n 's/^f \([^ ]*\) .*/\1/p' "$WORK/want" > "$WORK/files"
+    while read -r path; do
+        "$TOOL" "$a" cat "$path" | cmp -s - "$WORK/dump/$path" || fail "$name: $path is not what e2fsck's replay holds"
+        unclean=$((unclean + 1))
+    done < "$WORK/files"
+    cmp -s "$WORK/dump/escaped" "$WORK/magic.bin" || fail "$name: the block that starts with the journal's magic"
+    rm -f "$a" "$b" "$WORK/replayed.img"
+done
+echo "ext4-check: $summary; $unclean checks of 3 unclean volumes (csum v3 at 4 KiB, v2 at 1 KiB, ext3's), read as e2fsck's replay leaves them"

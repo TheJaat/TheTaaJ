@@ -58,7 +58,7 @@ fn walk(volume: &mut Ext4<Image>, inode: u32, path: &str, out: &mut Vec<String>)
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        fail("usage: ext4tool IMAGE tree|cat PATH|stat PATH|label|free");
+        fail("usage: ext4tool IMAGE tree|cat PATH|stat PATH|label|free|replayed");
     }
     let file = std::fs::File::open(&args[1]).unwrap_or_else(|e| fail(format!("{}: {e}", args[1])));
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -92,6 +92,12 @@ fn main() {
         }
         "label" => println!("{}", volume.label()),
         "free" => println!("{} {}", volume.free_blocks(), volume.block_size()),
-        other => fail(format!("{other}: tree, cat, stat, label or free")),
+        // How many journal transactions the mount replayed in memory, or
+        // "clean" (ext4-2).
+        "replayed" => match volume.replayed() {
+            Some(n) => println!("{n}"),
+            None => println!("clean"),
+        },
+        other => fail(format!("{other}: tree, cat, stat, label, free or replayed")),
     }
 }

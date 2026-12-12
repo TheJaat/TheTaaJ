@@ -330,7 +330,22 @@ fn what_must_be_refused_is_and_says_why() {
         reseal(&mut bad);
         Ext4::mount(MemDevice(bad)).err()
     };
-    assert_eq!(feature(0x0004), Some(Error::NeedsRecovery));
+    // needs_recovery with nothing in the journal: read, nothing replayed.
+    let flagged = |bit: u32| {
+        let mut bad = image.clone();
+        let incompat = u32::from_le_bytes(bad[1024 + 0x60..1024 + 0x64].try_into().unwrap()) | bit;
+        bad[1024 + 0x60..1024 + 0x64].copy_from_slice(&incompat.to_le_bytes());
+        bad
+    };
+    let mut recover = flagged(0x0004);
+    reseal(&mut recover);
+    assert_eq!(Ext4::mount(MemDevice(recover)).unwrap().replayed(), Some(0));
+    // ... but a journal on another device is not read.
+    let mut external = flagged(0x0004);
+    external[1024 + 0xE0..1024 + 0xE4].fill(0);
+    external[1024 + 0xD0..1024 + 0xE0].copy_from_slice(&[0x42; 16]);
+    reseal(&mut external);
+    assert_eq!(Ext4::mount(MemDevice(external)).err(), Some(Error::ExternalJournal([0x42; 16])));
     assert_eq!(feature(0x0001), Some(Error::Unsupported("compression")));
     assert_eq!(feature(0x0008), Some(Error::Unsupported("journal_dev")));
     assert_eq!(feature(0x1000), Some(Error::Unsupported("dirdata")));
@@ -439,5 +454,368 @@ fn random_damage_gives_errors_never_a_panic() {
             let _ = v.lookup("dir/150");
         }
         assert!(errors > 0, "{name}: no damage was found at all");
+    }
+}
+
+// ---- unclean volumes: the journal replayed in memory (ext4-2) ----------
+
+/// debugfs with a script on stdin, on `image`; its output.
+fn debugfs(image: &Path, script: &str) -> String {
+    use std::io::Write;
+    let mut child = Command::new(tool("debugfs").unwrap())
+        .args(["-w", "-f", "-"])
+        .arg(image)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "debugfs: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+}
+
+/// Whether this debugfs writes journal transactions (jo, jw, jc:
+/// e2fsprogs 1.43 and later).
+fn have_journal_writes() -> bool {
+    static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(probe_journal_writes)
+}
+
+fn probe_journal_writes() -> bool {
+    if !have_tools() || tool("debugfs").is_none() {
+        return false;
+    }
+    let dir = scratch("jo-probe");
+    let tree = dir.join("tree");
+    fs::create_dir(&tree).unwrap();
+    let image = dir.join("probe.img");
+    fs::write(&image, make_volume("jo-probe", &tree, &["-b", "1024", "-N", "64"], 2)).unwrap();
+    let ok = !debugfs(&image, "jo\njc\n").contains("Unknown request");
+    if !ok {
+        eprintln!("this debugfs has no jo/jw/jc: unclean volumes not tested");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+    ok
+}
+
+/// The blocks where two images differ.
+fn changed(a: &[u8], b: &[u8], block: usize) -> Vec<u64> {
+    (0..a.len() / block).filter(|&n| a[n * block..(n + 1) * block] != b[n * block..(n + 1) * block]).map(|n| n as u64).collect()
+}
+
+/// A jw command writing `blocks` as they are in `image`, their bytes
+/// put in the file `data`.
+fn journal_write(blocks: &[u64], image: &[u8], block: usize, data: &Path) -> String {
+    let mut bytes = Vec::new();
+    for &n in blocks {
+        bytes.extend_from_slice(&image[n as usize * block..(n as usize + 1) * block]);
+    }
+    fs::write(data, bytes).unwrap();
+    let list: Vec<String> = blocks.iter().map(u64::to_string).collect();
+    format!("jw -b {} {}\n", list.join(","), data.display())
+}
+
+/// An unclean volume, as Linux leaves one pulled out mid-work: a small
+/// volume (A) whose journal holds, not yet written home,
+///
+/// - transaction 1: A's changes to B1 (files written, removed, moved,
+///   one whose first bytes are the journal's magic number);
+/// - transaction 2: B1's changes to B2, and junk in a block no change
+///   touches: the inode table's, of a file left alone (`junk_file`);
+/// - transaction 3: that block revoked.
+///
+/// With B1 and B2 as debugfs made them (clean), and where the junk went.
+struct Unclean {
+    image: Vec<u8>,
+    b1: Vec<u8>,
+    b2: Vec<u8>,
+    block: usize,
+    junk_at: u64,
+    junk_file: String,
+}
+
+fn unclean(name: &str, args: &[&str], mib: u32, open: &str) -> Unclean {
+    let dir = scratch(name);
+    let tree = dir.join("tree");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("file"), bytes(20_000, 3)).unwrap();
+    fs::create_dir(tree.join("dir")).unwrap();
+    for n in 0..200 {
+        fs::write(tree.join(format!("dir/{n:03}")), format!("{n}")).unwrap();
+    }
+    let mut args = args.to_vec();
+    args.extend(["-N", "512"]);
+    let a = make_volume(name, &tree, &args, mib);
+    let block = 1024usize << u32::from_le_bytes(a[1024 + 0x18..1024 + 0x1C].try_into().unwrap());
+    // B1 and B2, by debugfs on copies (written in place, not journaled).
+    let host = |file: &str, content: &[u8]| {
+        let path = dir.join(file);
+        fs::write(&path, content).unwrap();
+        path.display().to_string()
+    };
+    let mut magic = vec![0xC0, 0x3B, 0x39, 0x98];
+    magic.extend(bytes(5000, 9));
+    let stage1 = format!(
+        "rm file\nwrite {} file\nwrite {} escaped\nmkdir newdir\ncd newdir\nwrite {} inner\ncd /\nsymlink newlink newdir/inner\nrm dir/007\n",
+        host("new-file", &bytes(30_000, 5)),
+        host("escaped", &magic),
+        host("inner", b"inside the new directory\n"),
+    );
+    let stage2 = format!("write {} later\nmkdir newdir/sub\nrm dir/100\nrm escaped\nwrite {} escaped\n", host("later", &bytes(60_000, 7)), host("escaped2", &magic[..1500]));
+    let image = dir.join("b.img");
+    fs::write(&image, &a).unwrap();
+    debugfs(&image, &stage1);
+    let b1 = fs::read(&image).unwrap();
+    debugfs(&image, &stage2);
+    let b2 = fs::read(&image).unwrap();
+    // The inode block of a file no change touches: junk in transaction
+    // 2, revoked in 3.
+    let touched: Vec<u64> = changed(&a, &b2, block);
+    let (junk_file, junk_at) = (150..200)
+        .map(|n| format!("dir/{n:03}"))
+        .find_map(|file| {
+            let imap = debugfs(&image, &format!("imap {file}\n"));
+            let at: u64 = imap.split("located at block ").nth(1)?.split(',').next()?.trim().parse().ok()?;
+            (!touched.contains(&at)).then_some((file, at))
+        })
+        .expect("an inode block no change touches");
+    // A's journal, written with them.
+    fs::write(&image, &a).unwrap();
+    let one = changed(&a, &b1, block);
+    let mut two = changed(&b1, &b2, block);
+    let mut junked = b2.clone();
+    junked[junk_at as usize * block..(junk_at as usize + 1) * block].fill(0xA5);
+    two.push(junk_at);
+    let script = format!(
+        "jo {open}\n{}{}jw -r {junk_at} /dev/null\njc\n",
+        journal_write(&one, &b1, block, &dir.join("t1")),
+        journal_write(&two, &junked, block, &dir.join("t2")),
+    );
+    let out = debugfs(&image, &script);
+    assert!(!out.contains("rror"), "{name}: {out}");
+    let image_bytes = fs::read(&image).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    assert_ne!(u32::from_le_bytes(image_bytes[1024 + 0x60..1024 + 0x64].try_into().unwrap()) & 0x4, 0, "{name}: needs_recovery");
+    // The journal is of the shape asked for: csum v3 or v2, 64 or 32-bit
+    // tags.
+    let (sb, _, _) = journal_blocks(&image_bytes, block).into_iter().find(|&(_, kind, _)| kind == 4).unwrap();
+    let incompat = u32::from_be_bytes(image_bytes[sb + 0x28..sb + 0x2C].try_into().unwrap());
+    let want = if open.contains("-v 3") { 0x10 } else if open.contains("-v 2") { 0x8 } else { 0 };
+    assert_eq!(incompat & 0x18, want, "{name}: the journal's checksums");
+    assert_eq!(incompat & 0x2 != 0, !args.contains(&"ext3"), "{name}: the journal's tags");
+    Unclean { image: image_bytes, b1, b2, block, junk_at, junk_file }
+}
+
+/// What e2fsck makes of an image: its journal replayed (on a copy), then
+/// checked with -fn; the image after.
+fn e2fsck_replayed(name: &str, image: &[u8]) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-replayed.img"));
+    fs::write(&path, image).unwrap();
+    let replay = Command::new(tool("e2fsck").unwrap()).args(["-E", "journal_only", "-y"]).arg(&path).output().unwrap();
+    assert!(replay.status.code().unwrap_or(8) <= 1, "{name}: e2fsck journal_only: {}", String::from_utf8_lossy(&replay.stdout));
+    let check = Command::new(tool("e2fsck").unwrap()).args(["-f", "-n"]).arg(&path).output().unwrap();
+    assert!(check.status.success(), "{name}: not clean after the replay: {}", String::from_utf8_lossy(&check.stdout));
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    bytes
+}
+
+/// The blocks of the journal's file (inode 8), by debugfs.
+fn journal_file(name: &str, image: &[u8]) -> Vec<u64> {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-blocks.img"));
+    fs::write(&path, image).unwrap();
+    let out = Command::new(tool("debugfs").unwrap()).args(["-R", "blocks <8>"]).arg(&path).output().unwrap();
+    fs::remove_file(&path).unwrap();
+    let blocks: Vec<u64> = String::from_utf8_lossy(&out.stdout).split_whitespace().filter_map(|n| n.parse().ok()).collect();
+    assert!(blocks.len() >= 1024, "{name}: the journal's blocks");
+    blocks
+}
+
+/// The journal's blocks in an image: (offset, type, sequence) of each
+/// block with jbd2's magic number.
+fn journal_blocks(image: &[u8], block: usize) -> Vec<(usize, u32, u32)> {
+    (0..image.len() / block)
+        .map(|n| n * block)
+        .filter(|&at| image[at..at + 4] == [0xC0, 0x3B, 0x39, 0x98])
+        .map(|at| (at, u32::from_be_bytes(image[at + 4..at + 8].try_into().unwrap()), u32::from_be_bytes(image[at + 8..at + 12].try_into().unwrap())))
+        .collect()
+}
+
+/// The shapes of journal: 64-bit tags with csum v3 at 4 KiB, csum v2 at
+/// 1 KiB, and 32-bit tags with no checksums (ext3's).
+const JOURNALS: [(&str, &[&str], u32, &str); 3] = [
+    ("unclean-v3-4k", &["-b", "4096"], 8, "-c -v 3"),
+    ("unclean-v2-1k", &["-b", "1024"], 4, "-c -v 2"),
+    ("unclean-ext3", &["-t", "ext3", "-b", "1024", "-O", "^metadata_csum"], 4, ""),
+];
+
+#[test]
+fn an_unclean_volume_is_read_as_its_journal_replayed_leaves_it() {
+    if !have_journal_writes() {
+        return;
+    }
+    for (name, args, mib, open) in JOURNALS {
+        let u = unclean(name, args, mib, open);
+        let want = volume_tree(&mut Ext4::mount(MemDevice(u.b2.clone())).unwrap());
+        assert!(want.contains_key("later") && !want.contains_key("dir/007") && want.contains_key("newdir/sub"), "{name}");
+        let mut v = Ext4::mount(MemDevice(u.image.clone())).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(v.replayed(), Some(3), "{name}");
+        assert!(volume_tree(&mut v) == want, "{name}: not B2's tree");
+        // A block whose first word is the journal's magic, escaped there.
+        let escaped = v.lookup("escaped").unwrap();
+        let mut first = [0u8; 4];
+        v.read(escaped, 0, &mut first).unwrap();
+        assert_eq!(first, [0xC0, 0x3B, 0x39, 0x98], "{name}");
+        // Nothing was written: the device is the image as it was.
+        assert!(v.into_device().0 == u.image, "{name}: the disk was written");
+        // e2fsck's own replay, on a copy, reads the same - and its blocks
+        // are B2's (but the superblock's and the journal's own).
+        let replayed = e2fsck_replayed(name, &u.image);
+        assert!(volume_tree(&mut Ext4::mount(MemDevice(replayed.clone())).unwrap()) == want, "{name}: e2fsck's replay differs");
+        let journal = journal_file(name, &u.image);
+        let differ: Vec<u64> = changed(&replayed, &u.b2, u.block).into_iter().filter(|n| !journal.contains(n)).collect();
+        // (The superblock: e2fsck's replay clears needs_recovery.)
+        assert!(differ.iter().all(|&n| n as usize * u.block <= 1024), "{name}: blocks not B2's: {differ:?}");
+    }
+}
+
+#[test]
+fn a_revoked_block_is_not_replayed() {
+    if !have_journal_writes() {
+        return;
+    }
+    let (name, args, mib, open) = JOURNALS[1];
+    let u = unclean(&format!("{name}-revoke"), args, mib, open);
+    // Replayed, the file's inode is as it was, not the junk transaction
+    // 2 held.
+    let mut v = Ext4::mount(MemDevice(u.image.clone())).unwrap();
+    let inode = v.lookup(&u.junk_file).unwrap();
+    assert!(v.stat(inode).is_ok());
+    // The revoke block's record turned into another block's number: the
+    // junk is replayed, and the root's inode is junk.
+    let mut unrevoked = u.image.clone();
+    let revoke = journal_blocks(&u.image, u.block).into_iter().find(|&(_, kind, _)| kind == 5).unwrap().0;
+    let record = revoke + 16;
+    let wide = u32::from_be_bytes(unrevoked[revoke + 12..revoke + 16].try_into().unwrap()) as usize >= 16 + 8;
+    let at = if wide { record + 4 } else { record };
+    assert_eq!(u32::from_be_bytes(unrevoked[at..at + 4].try_into().unwrap()) as u64, u.junk_at);
+    unrevoked[at..at + 4].copy_from_slice(&(u.junk_at as u32 + 1).to_be_bytes());
+    // (Its checksum made again: csum v2, the block's last 4 bytes.)
+    let seed = journal_seed(&u.image, u.block);
+    unrevoked[revoke + u.block - 4..revoke + u.block].fill(0);
+    let sum = ext4::crc32c(seed, &unrevoked[revoke..revoke + u.block]);
+    unrevoked[revoke + u.block - 4..revoke + u.block].copy_from_slice(&sum.to_be_bytes());
+    let mut v = Ext4::mount(MemDevice(unrevoked)).unwrap();
+    assert_eq!(v.replayed(), Some(3));
+    assert!(matches!(v.stat(inode), Err(Error::Checksum(..)) | Err(Error::Corrupt(_))), "the junk, unrevoked, is the file's inode");
+}
+
+/// The journal's checksum seed: CRC32C of its superblock's UUID.
+fn journal_seed(image: &[u8], block: usize) -> u32 {
+    let (sb, _, _) = journal_blocks(image, block).into_iter().find(|&(_, kind, _)| kind == 4).unwrap();
+    ext4::crc32c(!0, &image[sb + 0x30..sb + 0x40])
+}
+
+#[test]
+fn a_damaged_commit_ends_the_replay_at_the_last_good_transaction() {
+    if !have_journal_writes() {
+        return;
+    }
+    for (name, args, mib, open) in JOURNALS {
+        let u = unclean(&format!("{name}-commit"), args, mib, open);
+        let commits: Vec<(usize, u32)> = journal_blocks(&u.image, u.block).into_iter().filter(|&(_, kind, _)| kind == 2).map(|(at, _, seq)| (at, seq)).collect();
+        assert_eq!(commits.len(), 3, "{name}");
+        let second = commits.iter().min_by_key(|c| c.1).unwrap().1 + 1;
+        let (at, _) = *commits.iter().find(|c| c.1 == second).unwrap();
+        let mut bad = u.image.clone();
+        // With checksums, a byte the checksum covers; without, the magic.
+        if open.is_empty() {
+            bad[at] ^= 0xFF;
+        } else {
+            bad[at + 0x40] ^= 1;
+        }
+        let want = volume_tree(&mut Ext4::mount(MemDevice(u.b1.clone())).unwrap());
+        let mut v = Ext4::mount(MemDevice(bad.clone())).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(v.replayed(), Some(1), "{name}");
+        assert!(volume_tree(&mut v) == want, "{name}: not B1's tree");
+        let replayed = e2fsck_replayed(&format!("{name}-commit"), &bad);
+        assert!(volume_tree(&mut Ext4::mount(MemDevice(replayed)).unwrap()) == want, "{name}: e2fsck stopped elsewhere");
+    }
+}
+
+#[test]
+fn a_replay_bigger_than_the_overlay_may_hold_is_refused() {
+    if !have_journal_writes() {
+        return;
+    }
+    let (name, args, mib, open) = JOURNALS[1];
+    let u = unclean(&format!("{name}-bound"), args, mib, open);
+    assert_eq!(
+        Ext4::mount_bounded(MemDevice(u.image.clone()), 8 * 1024).err(),
+        Some(Error::Journal("its replay would hold more than the overlay may (64 MiB)"))
+    );
+    assert!(Ext4::mount_bounded(MemDevice(u.image), 64 << 20).is_ok());
+}
+
+#[test]
+fn random_damage_to_a_journal_gives_errors_never_a_panic() {
+    if !have_journal_writes() {
+        return;
+    }
+    for (name, args, mib, open) in JOURNALS {
+        let u = unclean(&format!("{name}-fuzz"), args, mib, open);
+        let blocks = journal_blocks(&u.image, u.block);
+        let first = blocks.iter().map(|b| b.0).min().unwrap();
+        let last = blocks.iter().map(|b| b.0).max().unwrap() + u.block;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut read, mut refused) = (0, 0);
+        for round in 0..400 {
+            let mut bad = u.image.clone();
+            for _ in 0..(1 + next() % 6) {
+                // In the journal; now and then, a number of its
+                // superblock's or a tag's, made big.
+                let at = first + (next() % (last - first) as u64) as usize;
+                if round % 4 == 0 {
+                    bad[at & !3] = 0xFF;
+                } else {
+                    bad[at] ^= 1 << (next() % 8);
+                }
+            }
+            match Ext4::mount(MemDevice(bad)) {
+                Ok(mut v) => {
+                    read += 1;
+                    let mut todo = vec![ext4::ROOT];
+                    let mut budget = 600;
+                    while let Some(inode) = todo.pop() {
+                        let Ok(entries) = v.list(inode) else { continue };
+                        for entry in entries {
+                            budget -= 1;
+                            if budget == 0 {
+                                break;
+                            }
+                            match entry.kind {
+                                Kind::Directory => todo.push(entry.inode),
+                                Kind::Symlink => drop(v.read_link(entry.inode)),
+                                _ => drop(v.read(entry.inode, 0, &mut [0u8; 70_000])),
+                            }
+                        }
+                        if budget == 0 {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => refused += 1,
+            }
+        }
+        eprintln!("{name}: {read} read, {refused} refused");
+        assert!(read > 0 && refused > 0, "{name}");
     }
 }

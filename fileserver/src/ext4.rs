@@ -36,7 +36,7 @@ fn status(error: Error) -> Status {
         Error::IsDirectory => Status::IsDirectory,
         Error::NotLink => Status::BadRequest,
         Error::Name => Status::BadName,
-        Error::Device(_) | Error::NotExt4(_) | Error::Unsupported(_) | Error::NeedsRecovery | Error::Corrupt(_) | Error::Checksum(..) => {
+        Error::Device(_) | Error::NotExt4(_) | Error::Unsupported(_) | Error::Journal(_) | Error::ExternalJournal(_) | Error::Corrupt(_) | Error::Checksum(..) => {
             Status::DiskError
         }
     }
@@ -64,6 +64,12 @@ impl<D: Device> Ext4Store<D> {
     /// nothing replayed, it is read all the same).
     pub fn clean(&self) -> bool {
         self.volume.clean()
+    }
+
+    /// How many journal transactions were replayed in memory, if it was
+    /// not cleanly unmounted and so its journal was (ext4-2).
+    pub fn replayed(&self) -> Option<u32> {
+        self.volume.replayed()
     }
 
     /// Whether Linux found errors in it that e2fsck has not mended.
@@ -392,6 +398,7 @@ mod tests {
         assert_eq!(Status::from_u8(reply[0]), Status::Ok, "{:?}", &reply[..length]);
         assert!(reply[..length].windows(19).any(|w| w == b"hello from the host"));
         assert_eq!(status(Error::Checksum("an inode", 9)), Status::DiskError);
-        assert_eq!(status(Error::NeedsRecovery), Status::DiskError);
+        assert_eq!(status(Error::Journal("x")), Status::DiskError);
+        assert_eq!(status(Error::ExternalJournal([0; 16])), Status::DiskError);
     }
 }

@@ -39,7 +39,8 @@ fn what_is_not_ext4_is_refused() {
         (Error::Name, "a name ext4 cannot have"),
         (Error::Device(DeviceError("gone")), "device: gone"),
         (Error::Unsupported("casefold"), "it uses the feature casefold, which is not read here"),
-        (Error::NeedsRecovery, "its journal needs recovery"),
+        (Error::Journal("why"), "its journal needs replaying and cannot be: why"),
+        (Error::ExternalJournal([0x11; 16]), "its journal needs replaying and is on another device (UUID 11111111-1111-1111-1111-111111111111), which is not read here"),
         (Error::Corrupt("x"), "damaged: x"),
         (Error::Checksum("an inode", 7), "damaged: an inode is not what its checksum says (block 7)"),
     ] {

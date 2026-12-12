@@ -21,11 +21,14 @@
 //!   with its seed) - as Linux does;
 //! - **symbolic links**, fast (in the inode) and slow (in a block).
 //!
+//! - **the journal** (`journal.rs`, ext4-2), when the volume was not
+//!   unmounted cleanly (`needs_recovery`): replayed in memory, into an
+//!   overlay every read looks in first. Nothing is ever written.
+//!
 //! What is refused, with its reason, rather than read wrong: an
 //! incompatible feature this crate does not know (by its name); a
-//! journal that needs recovery (`needs_recovery`: what the disk holds is
-//! not what was last written - Linux or e2fsck must replay it first); an
-//! external journal's device. A checksum that fails names its block.
+//! journal that cannot be replayed (damaged where no transaction ends,
+//! or a replay of more than 64 MiB); a journal on another device. A checksum that fails names its block.
 //! Every number read from the disk is checked before it is used as a
 //! size, a place or a count: a damaged volume gives an error that says
 //! what, never a panic, and never an allocation bigger than what it
@@ -42,9 +45,11 @@ extern crate alloc;
 
 mod crc;
 mod dir;
+mod journal;
 mod map;
 mod time;
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -52,6 +57,7 @@ use core::fmt;
 
 pub use crc::{crc16, crc32c};
 pub use dir::{hash_name, Entry};
+pub use journal::OVERLAY_MOST;
 pub use time::Time;
 
 /// Where a volume's bytes come from.
@@ -105,8 +111,11 @@ pub enum Error {
     /// would be read wrong.
     Unsupported(&'static str),
     /// The journal holds changes not yet written where they belong
-    /// (needs_recovery): Linux, or e2fsck, must replay it first.
-    NeedsRecovery,
+    /// (needs_recovery), and it cannot be replayed: why.
+    Journal(&'static str),
+    /// The journal to replay is on another device (its UUID), which is
+    /// not read here.
+    ExternalJournal([u8; 16]),
     /// What is on the disk makes no sense.
     Corrupt(&'static str),
     /// A checksum that does not hold: of what, and in which block.
@@ -130,8 +139,16 @@ impl fmt::Display for Error {
             Error::Device(error) => write!(f, "device: {error}"),
             Error::NotExt4(why) => write!(f, "not an ext4 volume: {why}"),
             Error::Unsupported(feature) => write!(f, "it uses the feature {feature}, which is not read here"),
-            Error::NeedsRecovery => {
-                f.write_str("its journal needs recovery (it was not unmounted cleanly): Linux, or e2fsck, must replay it first")
+            Error::Journal(why) => write!(f, "its journal needs replaying and cannot be: {why}"),
+            Error::ExternalJournal(uuid) => {
+                f.write_str("its journal needs replaying and is on another device (UUID ")?;
+                for (n, byte) in uuid.iter().enumerate() {
+                    if [4, 6, 8, 10].contains(&n) {
+                        f.write_str("-")?;
+                    }
+                    write!(f, "{byte:02x}")?;
+                }
+                f.write_str("), which is not read here")
             }
             Error::Corrupt(what) => write!(f, "damaged: {what}"),
             Error::Checksum(what, block) => write!(f, "damaged: {what} is not what its checksum says (block {block})"),
@@ -285,16 +302,69 @@ pub struct Ext4<D: Device> {
     desc_cache: Option<(u64, Vec<u8>)>,
     /// The last extent or indirect block read, for files read in order.
     map_cache: Option<(u64, Vec<u8>)>,
+    /// The journal's replay (ext4-2): blocks as it would write them, read
+    /// in place of the disk's. Empty if nothing was replayed.
+    overlay: BTreeMap<u64, Vec<u8>>,
+    /// How many transactions were replayed, if the journal was.
+    replayed: Option<u32>,
 }
 
 impl<D: Device> Ext4<D> {
-    /// The ext4 volume on `device`, checked as far as a mount can.
-    pub fn mount(mut device: D) -> Result<Ext4<D>, Error> {
+    /// The ext4 volume on `device`, checked as far as a mount can. One
+    /// not cleanly unmounted (needs_recovery) is read as its journal's
+    /// replay leaves it, the replay kept in memory.
+    pub fn mount(device: D) -> Result<Ext4<D>, Error> {
+        Self::mount_bounded(device, OVERLAY_MOST)
+    }
+
+    /// As `mount`, a journal's replay of more than `most` bytes refused
+    /// (`mount`'s is `OVERLAY_MOST`, 64 MiB).
+    pub fn mount_bounded(device: D, most: u64) -> Result<Ext4<D>, Error> {
+        let mut volume = Self::open(device, BTreeMap::new())?;
+        if volume.incompat & INCOMPAT_RECOVER != 0 {
+            let number = u32_at(&volume.superblock()?, 0xE0);
+            if number == 0 {
+                let sb = volume.superblock()?;
+                return Err(Error::ExternalJournal(sb[0xD0..0xE0].try_into().expect("16 bytes")));
+            }
+            let replay = volume.replay(number, most)?;
+            // Again, through the replay: the superblock and the group
+            // descriptors may be in it.
+            volume = Self::open(volume.device, replay.blocks)?;
+            volume.replayed = Some(replay.transactions);
+        }
+        // The root must be a directory, read and checked.
+        if volume.stat(ROOT)?.kind != Kind::Directory {
+            return Err(Error::Corrupt("the root's inode is not a directory"));
+        }
+        Ok(volume)
+    }
+
+    /// The superblock's bytes, as read (through the overlay).
+    fn superblock(&mut self) -> Result<Vec<u8>, Error> {
+        let mut sb = vec![0u8; SUPERBLOCK_SIZE];
+        let block = SUPERBLOCK >> self.block_shift;
+        self.read_block_part(block, (SUPERBLOCK - (block << self.block_shift)) as usize, &mut sb)?;
+        Ok(sb)
+    }
+
+    /// The volume on `device`, its blocks in `overlay` read in place of
+    /// the device's: checked as far as its superblock goes.
+    fn open(mut device: D, overlay: BTreeMap<u64, Vec<u8>>) -> Result<Ext4<D>, Error> {
         if device.size() < SUPERBLOCK + SUPERBLOCK_SIZE as u64 {
             return Err(Error::NotExt4("the device is too small for a superblock"));
         }
         let mut sb = vec![0u8; SUPERBLOCK_SIZE];
         device.read(SUPERBLOCK, &mut sb)?;
+        if u16_at(&sb, 0x38) == MAGIC && u32_at(&sb, 0x18) <= 6 {
+            // The replay's superblock, if it has one.
+            let shift = 10 + u32_at(&sb, 0x18);
+            let block = SUPERBLOCK >> shift;
+            if let Some(bytes) = overlay.get(&block) {
+                let within = (SUPERBLOCK - (block << shift)) as usize;
+                sb.copy_from_slice(&bytes[within..within + SUPERBLOCK_SIZE]);
+            }
+        }
         if u16_at(&sb, 0x38) != MAGIC {
             return Err(Error::NotExt4("no ext2/3/4 magic number in its superblock"));
         }
@@ -321,9 +391,6 @@ impl<D: Device> Ext4<D> {
             return Err(Error::Unsupported(INCOMPAT[INCOMPAT.len() - 1].1));
         }
         let _ = INCOMPAT_JOURNAL_DEV;
-        if incompat & INCOMPAT_RECOVER != 0 {
-            return Err(Error::NeedsRecovery);
-        }
         let rev = u32_at(&sb, 0x4C);
         if rev > 1 {
             return Err(Error::Unsupported("a revision of ext2 after 1"));
@@ -404,12 +471,9 @@ impl<D: Device> Ext4<D> {
             free_inodes: u32_at(&sb, 0x10),
             desc_cache: None,
             map_cache: None,
+            overlay,
+            replayed: None,
         };
-        let mut volume = volume;
-        // The root must be a directory, read and checked.
-        if volume.stat(ROOT)?.kind != Kind::Directory {
-            return Err(Error::Corrupt("the root's inode is not a directory"));
-        }
         Ok(volume)
     }
 
@@ -453,6 +517,13 @@ impl<D: Device> Ext4<D> {
         self.state & STATE_ERRORS != 0
     }
 
+    /// How many of its journal's transactions were replayed (in memory),
+    /// if it was not cleanly unmounted and so its journal was; None if
+    /// nothing needed replaying.
+    pub fn replayed(&self) -> Option<u32> {
+        self.replayed
+    }
+
     /// Whether it has a journal (ext3's and ext4's).
     pub fn journaled(&self) -> bool {
         self.compat & COMPAT_HAS_JOURNAL != 0
@@ -491,6 +562,10 @@ impl<D: Device> Ext4<D> {
     fn read_block_part(&mut self, block: u64, within: usize, out: &mut [u8]) -> Result<(), Error> {
         if block >= self.blocks || within + out.len() > 1 << self.block_shift {
             return Err(Error::Corrupt("a block number is outside the volume"));
+        }
+        if let Some(bytes) = self.overlay.get(&block) {
+            out.copy_from_slice(&bytes[within..within + out.len()]);
+            return Ok(());
         }
         self.device.read((block << self.block_shift) + within as u64, out)?;
         Ok(())

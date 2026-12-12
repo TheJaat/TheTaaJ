@@ -2454,9 +2454,26 @@ Linux's disks, and many of its sticks, are ext4 (or ext2 and ext3, which it grew
 - **symbolic links**, fast (in the inode) and slow (in a block). The file service follows them itself, as it does on its own disk;
 - modes, owners, groups, link counts and times to the nanosecond, which FAT never had.
 
-A volume whose journal needs recovery is refused: what its blocks hold is not what was last written, and replaying a journal is writing. A volume that was not unmounted cleanly but has nothing to replay is read, and `mnt` says so.
+A volume whose journal needs recovery was refused at first: what its blocks hold is not what was last written, and replaying a journal is writing. (Since ext4-2, below, it is read.) A volume that was not unmounted cleanly but has nothing to replay is read, and `mnt` says so.
 
 The tests make volumes with Linux's own `mkfs.ext4 -d` (no root needed) in seven shapes: ext4 as mkfs makes it, without checksums or 64bit, with inline data, with meta_bg and TEA's hash, with the legacy hash, ext3, and ext2. They read each back against the tree it was made from, and flip random bytes in small ones, which must give errors, never a panic. `make ext4check` runs them and `tools/ext4-check.sh`. `make mnt64-test` then boots a volume in a Linux partition (MBR type 0x83) and reads it at `/mnt`.
+
+### Since entry NNN: ext4 pulled out, read through its journal
+
+A Linux disk pulled out without unmounting is the common case for a stick, and its last changes may be only in its **journal** (jbd2): transactions, each a list of blocks with their new bytes, ended by a commit block. Linux writes them home at its next mount; until then the superblock says `needs_recovery`.
+
+TheTaaJ reads such a volume **as the replay would leave it, without writing the replay**:
+- the journal is read in jbd2's three passes: find the transactions that are whole (each block numbered in order, its checksums right, ended by a commit), gather the blocks later transactions **revoked**, then replay;
+- the replayed blocks go into an **overlay** in memory, block number to bytes, and every read of the volume looks there first. The superblock and the group descriptors may themselves be in it, so the volume is opened again through it;
+- nothing is written to the disk, ever. The volume is read-only, and `mnt` says `was not unmounted cleanly: its journal (N transactions) replayed in memory, read only`;
+- a transaction without a good commit ends the replay, as in jbd2. A replay that would hold more than 64 MiB is refused with its reason, and so is a journal on another device.
+
+The tests make real unclean volumes with Linux's own `debugfs`: a copy of a volume is changed, and the blocks that changed are written into the first volume's journal as transactions, not yet written home (`jo`, `jw`, `jc`). Then the crate's reading must be what `e2fsck` makes of the same volume after its own replay, on a copy:
+- with checksums v3 and v2 and without (ext3's 32-bit tags);
+- with a revoked block, and a damaged commit, where both stop in the same place;
+- with random damage to the journal, which gives errors, never a panic.
+
+`make mnt64-test` boots an unclean volume too and reads the files only its journal holds.
 
 ### Since entry NNN: NTFS, read
 
@@ -2480,6 +2497,7 @@ With this, all four systems J119 names are read: FAT, exFAT, ext4 and NTFS.
 - Entry NNN, exfat-2: exFAT at /mnt, read only ([the journal's list](../docs/journal/README.md))
 - Entry NNN, exfat-3: exFAT written ([the journal's list](../docs/journal/README.md))
 - Entry NNN, ext4-1: ext4, read only ([the journal's list](../docs/journal/README.md))
+- Entry NNN, ext4-2: an unclean ext4, its journal replayed in memory ([the journal's list](../docs/journal/README.md))
 - Entry NNN, ntfs-1: NTFS, read only ([the journal's list](../docs/journal/README.md))
 
 ---
