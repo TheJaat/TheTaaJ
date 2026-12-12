@@ -58,6 +58,14 @@ def main():
         defined = {m: symbols(nm, os.path.join(work, m), "--defined-only", "-g") for m in names}
         undefined = {m: symbols(nm, os.path.join(work, m), "-u") for m in names}
         keep = {m for m in names if not SUPPORT.match(m)}
+        # A name both halves define is the linker's choice, not ours: it
+        # takes the support library's (weak) one if it came to that
+        # object first. The maths functions were that, after hardfloat-1
+        # (night-b2, LIBC_RUST_PRIVATE in the Makefile): the build stops.
+        ours = set().union(*(defined[m] for m in keep))
+        both = sorted(ours & set().union(*(defined[m] for m in names if m not in keep)))
+        if both:
+            sys.exit(f"thin-archive: {archive}: also in Rust's support library, to be made local in LIBC_RUST_PRIVATE: {' '.join(both)}")
         need = set(ALWAYS).union(*(undefined[m] for m in keep))
         # What is kept already defines some of that: a member is taken
         # only for a symbol nothing kept has, so that no symbol is

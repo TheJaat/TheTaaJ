@@ -11,7 +11,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 riscv64-disk riscv64-disk-test riscv64-pci-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
@@ -373,12 +373,22 @@ LIBM_LD_A64  = $(filter-out $(LIBM_LD_MUSL_DOUBLE),$(LIBM_LD_X86)) $(LIBM_LD128)
 # - before the C half joins it: a C program then links with the C
 # library's own (libc/c/fp128.c, float.c), or not at all, never with
 # one that would read its arguments from the wrong registers.
+# Since hardfloat-1 the Rust half has floating-point registers, and its
+# support library has every maths function, as one object (build-std):
+# a program that needed anything of that object got its weak log1p,
+# expm1, sinh, tgamma and the rest too, before the linker came to ours.
+# Rust's do not raise C's exception flags as they must (libc-test's
+# math/log1p and seven more, in batch 2's night test). So every name
+# both halves define is made local in Rust's: the third and fourth
+# lines are the ones the first two did not have.
 # The Rust objects also carry their LLVM bitcode (.llvmbc, .llvmcmd), for
 # link-time optimisation by a linker that can do it; no linker here
 # does, and it is most of their size, so it goes too.
 LIBC_RUST_PRIVATE = --remove-section=.llvmbc --remove-section=.llvmcmd \
                     --regex --localize-symbol='^__[a-z]*tf[a-z]*[0-9]?$$' \
-                    --localize-symbol='^(sqrt|rint|cbrt|hypot|fmin|fmax|fma|floor|ceil|trunc|round|exp|exp2|log|log2|log10|pow|sin|cos|tan|atan|atan2|fabs|copysign|fmod|ldexp|frexp|scalbn)[fl]?$$'
+                    --localize-symbol='^(sqrt|rint|cbrt|hypot|fmin|fmax|fma|floor|ceil|trunc|round|exp|exp2|log|log2|log10|pow|sin|cos|tan|atan|atan2|fabs|copysign|fmod|ldexp|frexp|scalbn)[fl]?$$' \
+                    --localize-symbol='^(a?(sin|cos|tan)h?|erfc?|expm1|log1p|fdim|[lt]gamma)f?(_r)?$$' \
+                    --localize-symbol='^(lgammaf?_r|wcslen|__(mul|div)[sd]c3)$$'
 # The stack protector and stack probes (K26), for every C and C++ program
 # and libc's own C:
 #   -fstack-protector-strong   a function with an array, or a local whose
@@ -1199,11 +1209,12 @@ iso64: build-bootloader kernel64 uefi-loader mkiso
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(ISO64_DIR)/kernel/kernel.elf
 	mv $(ISO64_DIR)/kernel/kernel.elf.sig $(KERNEL64_SIG)
 ifeq ($(HAVE_CLANG),yes)
-# 8 MiB, as the big disk's and AArch64's: the kernel, with the programs
+# 16 MiB, as the big disk's and AArch64's: the kernel, with the programs
 # it carries, outgrew 4 (4.1 MB with the NIC rings, K54: "Disk full";
 # 4.2 MB once swapd sealed its pages with the audited library, K183; and
-# past 4 MiB when the programs became position-independent, K25).
-	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 8192 >/dev/null
+# past 4 MiB when the programs became position-independent, K25), and was
+# 7.1 MB of 8 at night-b4, 8.7 MB at night-b19 (TheJat-WSL, 2026-12-12).
+	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 16384 >/dev/null
 	mmd -i $(ESP64_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(ESP64_IMG) $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $(ESP64_IMG) $(ISO64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
@@ -1763,7 +1774,7 @@ big64-test: build-bootloader user64 uefi-loader mkiso
 	mv $(BIG64_DIR)/kernel/kernel.elf.sig $(BIG64_SIG)
 	head -c 8192 /dev/urandom > $(BIG64_DIR)/RAMDISK.MDR
 ifeq ($(HAVE_CLANG),yes)
-	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img 8192 >/dev/null
+	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img 16384 >/dev/null
 	mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
@@ -1824,8 +1835,12 @@ idl-check:
 	@for h in protocols/include/taaj/*.h; do printf '#include <taaj/%s>\nint main(void) { return 0; }\n' "$$(basename $$h)" | cc -x c -fsyntax-only -Wall -Werror -Iprotocols/include - || exit 1; done
 	@echo "idl-check: every protocol is what idl/ says, no released layout changed under its version, and the C headers compile"
 
-unsafe-check: user64 user-aarch64
-	@USER_A64_BINS="$(USER_A64_BINS)" sh tools/unsafe-check.sh
+# user-riscv64 and cprogs-riscv64 too: the RISC-V kernel it lints takes those programs in with
+# include_bytes!, and a tree that never built them stopped ready-check
+# ("couldn't read .../riscv64gc-unknown-none-elf/release/hello": night-b2's
+# night test, 2026-12-12).
+unsafe-check: user64 user-aarch64 user-riscv64 cprogs-riscv64
+	@USER_A64_BINS="$(USER_A64_BINS)" SYSTEM_PATH="$(SYSTEM_PATH)" sh tools/unsafe-check.sh
 
 # The host tests under Miri, every crate with unsafe in it (K187): a
 # nightly job - minutes to an hour - not part of test64.
@@ -2415,6 +2430,13 @@ HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n 
 # The programs first: the kernel embeds them (programs.rs), as
 # AArch64's does - every one built for RISC-V, and ctls for the boot's
 # check of the C library's thread-locals.
+# RISC-V and LoongArch C is compiled by the system's clang (LLVM 18 here),
+# not host-tools' LLVM 23: tools/build-host-llvm.sh builds 23 for X86 and
+# AArch64 only, and with it first on PATH crypto's build script stopped:
+# 'No available targets are compatible with triple "riscv64-unknown-unknown-elf"'
+# (night-b2's night test, 2026-12-12 - a tree without host-tools built them
+# with the system's clang, so the branches' own runs passed).
+user-riscv64 cprogs-riscv64 kernel-riscv64 riscv64-disk kernel-loongarch64: PATH := $(SYSTEM_PATH)
 kernel-riscv64: user-riscv64
 	$(MAKE) --no-print-directory cprogs-riscv64 C_RV64_PROGRAMS=ctls
 	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_RV64_TARGET)
@@ -2625,7 +2647,7 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	$(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) aarch64
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(KERNEL_A64_IMAGE)
 	@rm -f $(A64_ESP_IMG)
-	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 8192 >/dev/null
+	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 16384 >/dev/null
 	mmd -i $(A64_ESP_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(A64_ESP_IMG) $(UEFI_A64_EFI) ::/EFI/BOOT/BOOTAA64.EFI
 	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE) ::/kernel/Image
@@ -3604,6 +3626,20 @@ endif
 THREAD64_LOG   = $(BUILD_DIR)/thread64.log
 THREAD_A64_LOG = $(BUILD_DIR)/aarch64/thread.log
 THREADS_C      = $(KERNEL64_DIR)/scripts/threads.c
+# wake-lost-1: wakestress.c, a parent in poll() noticing each of 3000
+# children end (TheJat-WSL's mailbox 37 and 38). WAKE_CHILDREN for more.
+WAKE64_LOG   = $(BUILD_DIR)/wake64.log
+WAKE_C       = $(KERNEL64_DIR)/scripts/wakestress.c
+WAKE_CHILDREN ?= 3000
+wake64-test: iso64 user64 libc64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@clang $(TAAJ_CFLAGS) -c $(WAKE_C) -o $(C_BIN)/wakestress.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/wakestress.o $(LIBC_A) -o $(C_BIN)/wakestress
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/wake-test.sh x86_64 $(ISO64_IMG) $(WAKE64_LOG).disk $(WAKE64_LOG) $(C_BIN)/wakestress $(WAKE_CHILDREN)
+	@echo "wake64-test passed"
+else
+	@echo "FAIL: the wake test needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
 thread64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	@clang $(TAAJ_CFLAGS) -c $(THREADS_C) -o $(C_BIN)/threads.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/threads.o $(LIBC_A) -o $(C_BIN)/threads
@@ -3843,13 +3879,13 @@ endif
 ESCAPE64_LOG   = $(BUILD_DIR)/escape64.log
 ESCAPE_A64_LOG = $(BUILD_DIR)/aarch64/escape.log
 escape64-test: iso64 user64 tfstool-rs
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/escape-test.sh x86_64 $(ISO64_IMG) $(ESCAPE64_LOG).disk $(ESCAPE64_LOG) user/target/x86_64-unknown-none/release/escape
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/escape-test.sh x86_64 $(ISO64_IMG) $(ESCAPE64_LOG).disk $(ESCAPE64_LOG) $(USER_BIN)/escape
 	@echo "escape64-test passed"
 
 aarch64-escape-test: kernel-aarch64 user-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/escape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(ESCAPE_A64_LOG).disk $(ESCAPE_A64_LOG) user/target/$(KERNEL_A64_TARGET)/release/escape
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/escape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(ESCAPE_A64_LOG).disk $(ESCAPE_A64_LOG) $(A64_USER_BIN)/escape
 	@echo "aarch64-escape-test passed"
 else
 	@echo "NOTE: aarch64-escape-test skipped - it needs qemu-system-aarch64"
@@ -4009,7 +4045,7 @@ ifeq ($(HAVE_CC),yes)
 	@clang $(TAAJ_CFLAGS) -c $(TMP_C) -o $(C_BIN)/tmptest.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/tmptest.o $(LIBC_A) -o $(C_BIN)/tmptest
 	@clang $(TAAJ_CFLAGS) -c $(DEV_C) -o $(C_BIN)/devtest.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/devtest.o $(LIBC_A) -o $(C_BIN)/devtest
 	@clang $(TAAJ_CFLAGS) -c $(PROC_C) -o $(C_BIN)/proctest.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/proctest.o $(LIBC_A) -o $(C_BIN)/proctest
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/handles-test.sh x86_64 $(ISO64_IMG) $(HANDLES_LOG).disk $(HANDLES_LOG) $(C_BIN)/handles $(C_BIN)/namespace $(C_BIN)/at $(C_BIN)/tmptest $(C_BIN)/devtest $(C_BIN)/proctest
+	@TFSTOOL=$(TFSTOOL_RS) CAT=$(USER_BIN)/cat $(KERNEL64_DIR)/scripts/handles-test.sh x86_64 $(ISO64_IMG) $(HANDLES_LOG).disk $(HANDLES_LOG) $(C_BIN)/handles $(C_BIN)/namespace $(C_BIN)/at $(C_BIN)/tmptest $(C_BIN)/devtest $(C_BIN)/proctest
 	@echo "handles64-test passed"
 else
 	@echo "FAIL: the handles test needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -4024,7 +4060,7 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@clang $(TAAJ_A64_CFLAGS) -c $(TMP_C) -o $(C_A64_BIN)/tmptest.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/tmptest.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/tmptest
 	@clang $(TAAJ_A64_CFLAGS) -c $(DEV_C) -o $(C_A64_BIN)/devtest.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/devtest.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/devtest
 	@clang $(TAAJ_A64_CFLAGS) -c $(PROC_C) -o $(C_A64_BIN)/proctest.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/proctest.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/proctest
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/handles-test.sh aarch64 $(KERNEL_A64_IMAGE) $(HANDLES_A64_LOG).disk $(HANDLES_A64_LOG) $(C_A64_BIN)/handles $(C_A64_BIN)/namespace $(C_A64_BIN)/at $(C_A64_BIN)/tmptest $(C_A64_BIN)/devtest $(C_A64_BIN)/proctest
+	@TFSTOOL=$(TFSTOOL_RS) CAT=$(A64_USER_BIN)/cat $(KERNEL64_DIR)/scripts/handles-test.sh aarch64 $(KERNEL_A64_IMAGE) $(HANDLES_A64_LOG).disk $(HANDLES_A64_LOG) $(C_A64_BIN)/handles $(C_A64_BIN)/namespace $(C_A64_BIN)/at $(C_A64_BIN)/tmptest $(C_A64_BIN)/devtest $(C_A64_BIN)/proctest
 	@echo "aarch64-handles-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 handles boot is not run"

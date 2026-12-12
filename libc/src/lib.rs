@@ -235,13 +235,29 @@ extern "C" {
 /// parent's flags as the two arguments (see taaj::program!). C's `main`
 /// wants something else: a count, and an array of pointers to strings
 /// that each end in a zero byte, with a null pointer after the last.
+///
+/// Only the stack's top is found here, and everything else is `begin`'s,
+/// never inlined: this frame must be small for its address to be in the
+/// stack's top page. Reading the messages that come at the start takes
+/// several 4 KiB buffers, and inlined here (from the day the library
+/// was built with build-std, hardfloat-1) they made this frame 16 KiB:
+/// the top came out four pages too low, and an exec'd program read its
+/// signal mask from whatever was there (night-b2: a SIGTERM to itself
+/// was kept as blocked, on AArch64).
 #[no_mangle]
 pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
     // Where the stack ends (K25): no longer abi::stack::TOP, but a
-    // random page below it. This frame is a few hundred bytes under the
-    // top, which the kernel keeps page-aligned.
+    // random page below it. This frame is right under the top, which the
+    // kernel keeps page-aligned.
     let here = 0u8;
-    threads::stack_top_near(core::ptr::addr_of!(here) as usize);
+    begin(startup_handles, argument, (core::ptr::addr_of!(here) as usize + 4095) & !4095)
+}
+
+/// `_start`'s work, in a frame of its own (see there). `top`: where the
+/// stack ends.
+#[inline(never)]
+fn begin(startup_handles: u64, argument: u64, top: usize) -> ! {
+    threads::stack_top(top);
     // First: the main thread's record and thread pointer, which errno
     // and the locks need (threads.rs).
     threads::init();
@@ -254,10 +270,9 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
     // (abi::startup::EXEC) - taken after the stack protector's guard (signal.c is C) and
     // before any of the program's code runs.
     if argument & abi::startup::EXEC != 0 {
-        let top = (core::ptr::addr_of!(here) as usize + 4095) & !4095;
         let words = (top - abi::startup::EXEC_WORDS as usize) as *const u64;
         // SAFETY: the kernel wrote both words there, in this stack's top
-        // page, above this frame; 8-aligned (the top is a page boundary).
+        // page, above `_start`'s frame; 8-aligned (the top is a page boundary).
         let (mask, ignored) = unsafe { (words.read_volatile(), words.add(1).read_volatile()) };
         // SAFETY: a C function of libc's (signal.c), taking two numbers.
         unsafe { __taaj_signal_inherit(mask, ignored) };

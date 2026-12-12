@@ -389,7 +389,7 @@ struct Scrubbing {
 }
 
 /// Metadata pairs a scrub step reads at most: two block reads each, so a
-/// step is short beside a commit (entry NNN measures it).
+/// step is short beside a commit (entry 480 measures it).
 const SCRUB_BUDGET: usize = 32;
 
 // Every channel the service waits on is bound to one port (K?-port), each
