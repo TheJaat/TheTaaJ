@@ -42,6 +42,11 @@ The lines, in order.md's order. Each was merged in TheKernel first, then in TheT
 
 ## Bugs
 
+- **`crashrec64-test` failed on `wake-lost-1`'s first full test (2026-12-12): "boot 3: the kernel's SetVariable did not write the record". The test's fault, fixed here.**
+  - Evidence: `boot-3.log` ends in the middle of the line "[efi] runtime services at ... mapped where they are, i". The same boot in `night-b2`'s test goes on, with "[efi] crashrec=write: a crash record of 78 bytes written with SetVariable" as its next line.
+  - Cause: on x86 the script ends each boot at "[efi] runtime services", and boot 3's own line comes after it. Under load QEMU was stopped in between.
+  - Fix (`crashrec-test.sh`): boot 3 lasts until the write's line, whichever way the write went.
+  - Proof: the new wait matches `night-b2`'s complete log and not the cut one. Not booted on its own: this batch's full test runs it.
 1. **`ahci`'s `discard` did not compile on night-b2.**
    - Evidence: `cargo test` in `ahci`, E0061: `self.send(0, &fis, SECTOR as u32, true)`. `iommu-2`'s `send` takes the data's address too.
    - Cause: `blk-discard-1` (inside `trim-2`) was written before `iommu-2`. This is `drivers.md`'s C, met here because trim-2 brings blk-discard-1 into the TaajFS batch.
