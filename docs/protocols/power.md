@@ -138,3 +138,20 @@ From power to a watcher (K159). `kind`: 1 the power button pressed, 2 a lid (val
 | 2 | value | u32 |
 | 6 | text | text |
 
+## Hold (request 10)
+
+From a watcher to power, on its watch channel (suspend-3, K158): wait for my Ready before each suspend. Sent once; power reads it when a suspend comes. `name`: what power calls it in its log if it does not answer.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 10 |
+| 1 | name | text |
+
+## Ready (request 11)
+
+From a watcher that holds, to power, after Event kind 5 (about to suspend): done - the machine may sleep. power waits 2 s at most for every holder's (abi::power::SUSPEND_WAIT_MS), then suspends anyway and says who did not answer.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 11 |
+

@@ -67,3 +67,10 @@ request Event 9
     kind: u8
     value: u32
     text: text
+
+# From a watcher to power, on its watch channel (suspend-3, K158): wait for my Ready before each suspend. Sent once; power reads it when a suspend comes. `name`: what power calls it in its log if it does not answer.
+request Hold 10
+    name: text
+
+# From a watcher that holds, to power, after Event kind 5 (about to suspend): done - the machine may sleep. power waits 2 s at most for every holder's (abi::power::SUSPEND_WAIT_MS), then suspends anyway and says who did not answer.
+request Ready 11

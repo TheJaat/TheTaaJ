@@ -33,6 +33,7 @@ pub mod acpi_gpe;
 pub mod acpi_lid;
 pub mod acpi_power;
 pub mod acpi_thermal;
+pub mod suspend_hold;
 
 /// What a driver is to the rest of the system: the service it stands
 /// in for. init wires each kind to its clients (fs to the disk, net to

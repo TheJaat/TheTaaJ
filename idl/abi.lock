@@ -344,3 +344,5 @@ power 2 Battery 6
 power 2 Batteries 7 source:u8 count:u8 percent:u8 state:u8 rate_mw:u32 minutes:u32
 power 2 Watch 8 &events
 power 2 Event 9 kind:u8 value:u32 text:text
+power 2 Hold 10 name:text
+power 2 Ready 11

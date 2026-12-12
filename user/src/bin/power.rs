@@ -578,8 +578,17 @@ fn event_text(kind: u8, value: u32, summary: &acpi_battery::Summary) -> alloc::s
 /// The programs watching (K159): each a channel power tells EVENTs on,
 /// passed by init from "power.watch". A watcher whose end is closed is
 /// forgotten; one whose queue is full (it does not read) misses that
-/// event and is kept - power never waits for a watcher.
-struct Watchers(alloc::vec::Vec<Handle>);
+/// event and is kept - power never waits for a watcher, except for a
+/// holder before a suspend, and then for SUSPEND_WAIT_MS at most
+/// (suspend-3).
+struct Watchers(alloc::vec::Vec<Watcher>);
+
+struct Watcher {
+    channel: Handle,
+    /// It sent HOLD (suspend-3): waited for before each suspend, by
+    /// this name in the log.
+    holds: Option<alloc::string::String>,
+}
 
 /// The most watchers: a desktop, a few applets, the tests.
 const WATCHERS_MAX: usize = 16;
@@ -600,13 +609,72 @@ impl Watchers {
             text = &text[..end];
         }
         let Some(n) = (protocols::power::Event { kind, value, text }).encode(&mut out) else { return };
-        self.0.retain(|&watcher| match taaj::send(watcher, &out[..n], &[]) {
+        self.0.retain(|watcher| match taaj::send(watcher.channel, &out[..n], &[]) {
             Ok(()) | Err(taaj::Error::QueueFull) => true,
             Err(_) => {
-                let _ = taaj::close(watcher);
+                let _ = taaj::close(watcher.channel);
                 false
             }
         });
+    }
+
+    /// What the watchers sent since the last look (suspend-3): HOLD
+    /// marks one a holder; a READY from a round that had ended (it came
+    /// too late) is dropped here, so it cannot answer the next round.
+    /// Read when a suspend comes - nothing else is ever sent to power on
+    /// these channels.
+    fn read_holds(&mut self) {
+        let mut message = [0u8; 128];
+        self.0.retain_mut(|watcher| loop {
+            if !matches!(taaj::object_wait_until(&[watcher.channel], taaj::ticks()), Ok(Some(_))) {
+                return true;
+            }
+            let Ok((n, _)) = taaj::receive(watcher.channel, &mut message, &mut []) else {
+                let _ = taaj::close(watcher.channel);
+                return false; // closed
+            };
+            if let Some(hold) = protocols::power::Hold::decode(&message[..n]) {
+                let name = if hold.name.is_empty() { "a watcher" } else { hold.name };
+                watcher.holds = Some(alloc::string::String::from(name));
+            }
+        });
+    }
+
+    /// After EVENT_SUSPENDING is told (suspend-3): every holder's READY,
+    /// waited for SUSPEND_WAIT_MS at most in all. What happened, for
+    /// the log.
+    fn wait_for_holders(&mut self) -> alloc::string::String {
+        let holders: alloc::vec::Vec<usize> = (0..self.0.len()).filter(|&n| self.0[n].holds.is_some()).collect();
+        if holders.is_empty() {
+            return alloc::string::String::new();
+        }
+        let mut round = devices::suspend_hold::Round::new(holders.iter().copied(), taaj::ticks(), abi::TICKS_PER_SECOND);
+        let mut message = [0u8; 128];
+        while !round.over(taaj::ticks()) {
+            let waiting: alloc::vec::Vec<usize> = round.waiting().to_vec();
+            let channels: alloc::vec::Vec<Handle> = waiting.iter().map(|&n| self.0[n].channel).collect();
+            let Ok(Some(at)) = taaj::object_wait_until(&channels, round.deadline()) else { break };
+            let who = waiting[at];
+            match taaj::receive(channels[at], &mut message, &mut []) {
+                Ok((n, _)) if n == 1 && message[0] == power::READY => {
+                    round.ready(who);
+                }
+                Ok(_) => {} // a second HOLD, or anything else: still waited for
+                Err(_) => round.gone(who),
+            }
+        }
+        let late: alloc::vec::Vec<&str> = round.waiting().iter().filter_map(|&n| self.0[n].holds.as_deref()).collect();
+        if late.is_empty() {
+            alloc::format!("{} of {} holders ready", holders.len(), holders.len())
+        } else {
+            alloc::format!(
+                "{} of {} holders ready; not answered in {} ms, suspending anyway: {}",
+                holders.len() - late.len(),
+                holders.len(),
+                power::SUSPEND_WAIT_MS,
+                late.join(", ")
+            )
+        }
     }
 
     /// What the firmware's looks found, told in order; then what they
@@ -729,7 +797,15 @@ fn say_done(when: &str, done: &acpi_power::Done) {
 /// all.
 fn suspended(way: &Way, mut firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u8, u8))>, requests: Handle, watchers: &mut Watchers) -> alloc::string::String {
     if sleep.is_some() {
+        // suspend-3 (K158): who holds is read first, then everyone is
+        // told, then the holders are waited for - at most
+        // SUSPEND_WAIT_MS.
+        watchers.read_holds();
         watchers.tell(power::EVENT_SUSPENDING, 0, "suspending to RAM");
+        let waited = watchers.wait_for_holders();
+        if !waited.is_empty() {
+            println!("[power] suspend: {waited}");
+        }
     }
     let said = suspend(way, firmware.as_deref_mut(), sleep, requests);
     if sleep.is_some() {
@@ -1019,15 +1095,27 @@ fn main() -> i64 {
         // init with the program's channel: told the state now, then each
         // change. No answer: the events are the answer.
         if n == 1 && message[0] == power::WATCH && count == 1 {
+            // Those whose program has gone dropped first: their channel's
+            // peer closed, which `read_holds` finds (a wait is ready on
+            // it, and the receive fails). Before, a watcher stayed until
+            // a send to it failed - so a program init started again (it
+            // watches again at once) was counted twice, and as a holder
+            // twice (TheJat-WSL's mailbox 27). A HOLD read here is taken
+            // as at a suspend; nothing else is sent on these channels.
+            let before = watchers.0.len();
+            watchers.read_holds();
+            if watchers.0.len() < before {
+                println!("[power] {} watcher(s) gone: dropped", before - watchers.0.len());
+            }
             if watchers.0.len() >= WATCHERS_MAX {
                 println!("[power] a watcher refused: {WATCHERS_MAX} already");
                 let _ = taaj::close(handles[0]);
                 continue;
             }
-            watchers.0.push(handles[0]);
+            watchers.0.push(Watcher { channel: handles[0], holds: None });
             println!("[power] a watcher added ({} now)", watchers.0.len());
             let state = firmware.as_ref().map(Firmware::state).unwrap_or_default();
-            let mut new = Watchers(alloc::vec![handles[0]]);
+            let mut new = Watchers(alloc::vec![Watcher { channel: handles[0], holds: None }]);
             for (kind, value, text) in &state {
                 new.tell(*kind, *value, text);
             }
