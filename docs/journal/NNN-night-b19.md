@@ -74,3 +74,7 @@ Each line was merged in TheKernel first (its `kernel` commit), then in TheTaaJ, 
   - `kernel64-test --features zero-ahead`;
   - `schedbench64-test KERNEL64_FEATURES=zero-ahead`;
   - an exec of a program linked against `libc.so` (D's check).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b18`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). K212's row in era-13.md, changed on both sides, was merged by its words.

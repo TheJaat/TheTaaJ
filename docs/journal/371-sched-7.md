@@ -1,6 +1,6 @@
 # Futexes in shared memory (sched-7, K211)
 
-*Journal entry #NNN · MaK-WSL/desktop, 2026-12-08, the user's overnight order ("complete all the smaller gaps"): K211's first part, a futex word several programs map. Written on `origin/main`, its own branch. K100's rest (groups of processes), also in the order for this branch, is not done: written down under What is left.*
+*Journal entry #371 · MaK-WSL/desktop, 2026-12-08, the user's overnight order ("complete all the smaller gaps"): K211's first part, a futex word several programs map. Written on `origin/main`, its own branch. K100's rest (groups of processes), also in the order for this branch, is not done: written down under What is left.*
 
 ## What was missing
 

@@ -1205,9 +1205,9 @@ From entries 81 and 82:
 
 - **Automated:** `make pipe64-test` drives `system()` and `popen()` through `sh` (74 checks in entry 81); `make make64-test` runs every recipe of the ported `make` through it; `make conformance64-test` runs libc-test's `functional/wordexp`.
 
-### Since entry NNN: `trap`, aliases, the rest of POSIX's builtins, `local` and `pipefail`
+### Since entry 376: `trap`, aliases, the rest of POSIX's builtins, `local` and `pipefail`
 
-Entry NNN (`sh-1`) added what portable scripts use and the shell still refused, and from bash only the two things the user chose (J123):
+Entry 376 (`sh-1`) added what portable scripts use and the shell still refused, and from bash only the two things the user chose (J123):
 - **`trap`**: a command run when the shell ends (`EXIT`) or a signal comes. A signal's trap runs between commands, as in other shells, with `$?` kept. On TheTaaJ, `sh` catches the signal through libc's `signal`, whose handler only sets a bit. A system that cannot catch signals refuses the trap instead of keeping one that would never run.
 - **`alias` and `unalias`**: a command's first word read as other text. The parser does it, at the start of each command, splicing the alias's tokens in where its name stood; an alias is never expanded inside its own text, and one ending in a blank has the next word looked up too, as POSIX says.
 - **`getopts`, `command`, `type`, `hash`, `readonly`, `umask`, `ulimit`, `times`**.
@@ -1253,7 +1253,7 @@ Every new `System` method has a default, so the keyboard's shell (which includes
 ### Read more
 
 - [081 A small shell](../docs/journal/081-a-small-shell.md)
-- Entry NNN, sh-1: trap, alias, the rest of POSIX's builtins, local and pipefail ([the journal's list](../docs/journal/README.md))
+- Entry 376, sh-1: trap, alias, the rest of POSIX's builtins, local and pipefail ([the journal's list](../docs/journal/README.md))
 - [082 Control flow in sh](../docs/journal/082-control-flow-in-sh.md)
 - [221 The shell's words](../docs/journal/221-shell-words.md)
 - [237 The shell's words, second part](../docs/journal/237-shell-words-2.md)
