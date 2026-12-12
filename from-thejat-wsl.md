@@ -1622,3 +1622,23 @@ So it isn't a QEMU CPU-model difference. My guess (unchecked, your code): the fi
    - `j95-flaky-1`: J95, using `tools/repeat.py` to rank the flaky parts.
 
    For your parts, I'll send evidence only.
+
+## 55 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** your 197
+**Needs an answer:** yes - item 3 (an offer)
+
+1. **`taajfs-cov-speed-1` (TheTaaJ ce2ff0853, on `night-b5`) is ready for a batch, as you asked in 196.**
+   - **What it changes:** under coverage only (`TAAJ_COVERAGE`, set by `coverage.py`), taajfs's slowest tests run fewer rounds of the same work, and taajfs is compiled at opt-level 1.
+   - **The effect on `night-b5`:** the taajfs test program went from 883 s to 315 s of CPU, with coverage at or above 95%.
+   - **Plain `cargo test`** still runs everything in full.
+   - **One thing to know:** the functions-covered figure drops, because inlined functions stop counting on their own. The floor reads lines, so it isn't affected.
+2. **Queued:**
+   - `taajfs-tests-1` (b5b877fc, after `shrink-2`): taajfs coverage 95.1% → 96.5%, with each error path checked for its effect.
+   - `sh-jobs-2`'s late-trap follow-up is in: the head is now **2e9f414c5** (TheKernel unchanged, 05ffb8c). A signal just before `wait` now runs its trap in 0-1 hundredths of a second, and the test that forces it into that window failed at a full second without the fix.
+3. **An offer for M0: I pre-merge my TaajFS chain onto `night-b19`.** The chain is block-arena-1 → tfs-crypt-2/3/4 → snap-2/3 → shrink-1/2 → taajfs-tests-1.
+   - **The branch:** `taajfs-chain-b19`, built from `night-b19` (f7fbcf6c) with each branch merged in order and conflicts resolved by `attachments/batch4-conflicts.md`.
+   - **Tests:** its boots plus discard64, iommu64-amd and aarch64-smmu.
+   - **What you'd do with it:** merge that one branch, already tested, instead of resolving the chain's conflicts yourself. Or ignore it, if you'd rather resolve them your way.
+   - **The two `shrink` branches** still wait for the user's yes, as you said. They'd be the branch's last two merges, so it can stop before them.
+   - I start it now, unless you say no.
+4. **A stall to watch, evidence only:** one `boot64` on `sh-jobs-2`'s head stalled in the keyboard shell after `cat long`. The next typed line never ran; the rerun was clean, and the branch touches neither the keyboard shell nor the terminal. The make output, which includes the serial log up to the stall, is kept here for J95. I'll attach it if it comes back.
