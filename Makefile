@@ -3069,9 +3069,10 @@ else
 	@echo "FAIL: cargo for TheTaaJ needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
-cargo64-test: iso64 user64 tfstool-rs cargo64
+cargo64-test: iso64 user64 cprogs64 tfstool-rs cargo64
 	$(call make-test-disk,$(CARGO64_LOG).disk,163840)
-	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append $(KERNEL64_DIR)/scripts/cargo-test.sh $(ISO64_IMG) $(CARGO64_LOG).disk $(CARGO64_LOG) \
+	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append STD_STAMP=$(CARGO_RELEASE)/stage1-std/x86_64-unknown-taaj/dist/.libstd-stamp \
+	    $(KERNEL64_DIR)/scripts/cargo-test.sh $(ISO64_IMG) $(CARGO64_LOG).disk $(CARGO64_LOG) \
 	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_RELEASE)/stage1/lib/rustlib/x86_64-unknown-taaj/lib \
 	    $(CARGO_LLD) $(CARGO_DIR)/lib
 	@echo "cargo64-test passed"
