@@ -152,6 +152,9 @@ pub struct Thread {
     /// the program's, until it says another. Here, not in C's
     /// _Thread_local, which tcc's AArch64 linker cannot place.
     locale: *mut c_void,
+    /// Its slot in signal.c's table of threads' signals - its mask, and
+    /// what is pending for it (sigmask-thread-1). 0 for the main thread.
+    signal_slot: c_int,
 }
 
 /// locale.h's LC_GLOBAL_LOCALE: ((locale_t)-1).
@@ -181,6 +184,7 @@ impl Thread {
             robust: Vec::new(),
             cache: heap::pieces::Cache::new(),
             locale: LC_GLOBAL_LOCALE,
+            signal_slot: 0,
         }
     }
 }
@@ -373,6 +377,26 @@ pub(crate) fn kernel_id(pthread: usize) -> Option<u64> {
     // SAFETY: one of the program's records, alive until joined.
     let id = unsafe { (*thread).kernel.load(Ordering::Acquire) };
     (id != 0).then_some(id)
+}
+
+extern "C" {
+    /// signal.c: a slot for a thread about to start, with the caller's
+    /// mask; -1 if there is none.
+    fn __taaj_signal_thread_new() -> c_int;
+    /// signal.c: a slot given back, its thread never started.
+    fn __taaj_signal_thread_free(slot: c_int);
+    /// signal.c: the running thread's slot given back as it ends.
+    fn __taaj_signal_thread_end();
+    /// signal.c: `signal` to the thread in `slot`; 0 or EINVAL.
+    fn __taaj_signal_thread(slot: c_int, signal: c_int) -> c_int;
+}
+
+/// `__taaj_signal_slot()`: the running thread's slot in signal.c's
+/// table - asked by signal.c, a handler too.
+#[no_mangle]
+pub extern "C" fn __taaj_signal_slot() -> c_int {
+    // SAFETY: the running thread's record is live while it runs.
+    unsafe { (*current()).signal_slot }
 }
 
 /// The running thread's record.
@@ -699,7 +723,16 @@ pub unsafe extern "C" fn pthread_create(
         (stack, stack as usize, size)
     };
 
+    // SAFETY: a C function of libc's, taking nothing.
+    let slot = unsafe { __taaj_signal_thread_new() };
+    if slot < 0 {
+        if !stack.is_null() {
+            let _ = taaj::memory_unmap(stack);
+        }
+        return EAGAIN;
+    }
     let mut record = Box::new(Thread::new(NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+    record.signal_slot = slot;
     record.start = start;
     record.argument = argument;
     record.stack = stack;
@@ -708,7 +741,10 @@ pub unsafe extern "C" fn pthread_create(
     let thread = Box::into_raw(record);
     let Some((area, layout, tp)) = tls_area(thread) else {
         // SAFETY: just made, never shared; this unmaps its stack too.
-        unsafe { free_thread(thread) };
+        unsafe {
+            free_thread(thread);
+            __taaj_signal_thread_free(slot);
+        }
         return EAGAIN;
     };
     // SAFETY: just made, not yet shared.
@@ -738,7 +774,10 @@ pub unsafe extern "C" fn pthread_create(
             }
             LIVE.fetch_sub(1, Ordering::Relaxed);
             // SAFETY: no thread was started with it.
-            unsafe { free_thread(thread) };
+            unsafe {
+                free_thread(thread);
+                __taaj_signal_thread_free(slot);
+            }
             EAGAIN
         }
     }
@@ -773,6 +812,9 @@ pub unsafe extern "C" fn pthread_exit(result: *mut c_void) -> ! {
         // mutex is not destroyed while locked).
         unsafe { (*mutex).owner_died() };
     }
+    // No more signals for this thread; its slot free (signal.c).
+    // SAFETY: a C function of libc's, for the running thread.
+    unsafe { __taaj_signal_thread_end() };
     if LIVE.fetch_sub(1, Ordering::AcqRel) == 1 {
         crate::exit(0);
     }
@@ -970,9 +1012,8 @@ pub unsafe extern "C" fn pthread_setcanceltype(kind: c_int, old: *mut c_int) -> 
 }
 
 /// pthread_kill: signal 0 asks whether `thread` still runs (ESRCH if
-/// not). Any other signal goes to the process - TheTaaJ's signals are a
-/// process's, taken by whichever of its threads next heads for user
-/// mode - so a handler may run on another thread than the one named.
+/// not). Any other signal is that thread's (signal.c): its handler runs
+/// there, or it waits, pending for it, while that thread blocks it.
 #[no_mangle]
 pub extern "C" fn pthread_kill(thread: usize, signal: c_int) -> c_int {
     let thread = thread as *mut Thread;
@@ -983,7 +1024,8 @@ pub extern "C" fn pthread_kill(thread: usize, signal: c_int) -> c_int {
     if signal == 0 {
         return 0;
     }
-    if crate::signals::__taaj_signal_self(signal) == 0 { 0 } else { EINVAL }
+    // SAFETY: as above; a C function of libc's.
+    unsafe { __taaj_signal_thread((*thread).signal_slot, signal) }
 }
 
 #[no_mangle]

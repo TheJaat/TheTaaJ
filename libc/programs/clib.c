@@ -50,6 +50,7 @@
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h> /* tcc: the __atomic builtins */
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -1509,8 +1510,22 @@ static void attributes(void)
  * one ends it. For "blocked": SIGTSTP blocked first; after a byte on
  * standard input, 'b' if a SIGTSTP is pending by then (else 'n'), then
  * unblocks it - which must stop it here - and says 'u' once continued. */
+static int masks_exec_child(void);
+static int masks_report(void);
+
 static int job_child(const char *what)
 {
+    /* sigmask-thread-1's: "exit" says 'r' and ends; "exec-mask" execs
+     * from a thread with SIGUSR2 blocked; "mask-report" is the program
+     * that exec starts. */
+    if (strcmp(what, "exit") == 0) {
+        write(1, "r", 1);
+        return 0;
+    }
+    if (strcmp(what, "exec-mask") == 0)
+        return masks_exec_child();
+    if (strcmp(what, "mask-report") == 0)
+        return masks_report();
     if (strcmp(what, "blocked") == 0) {
         sigset_t tstp;
         sigemptyset(&tstp);
@@ -1684,6 +1699,359 @@ static void job_control(void)
     alarm(0);
 }
 
+/* ---- each thread its own signal mask (sigmask-thread-1) ---- */
+
+/* What the handler saw: how many times it ran, on which thread the last
+ * time, and the last siginfo. Changed only by handlers; one signal is
+ * outstanding at a time in these checks, but handlers may run on any
+ * thread, so the count is atomic. */
+static int masks_count;
+static pthread_t masks_on;
+static int masks_signo, masks_code, masks_pid;
+
+static void masks_handler(int signal, siginfo_t *info, void *context)
+{
+    (void)context;
+    masks_on = pthread_self();
+    masks_signo = info ? info->si_signo : -1;
+    masks_code = info ? info->si_code : -1;
+    masks_pid = info ? info->si_pid : -1;
+    __atomic_fetch_add(&masks_count, 1, __ATOMIC_SEQ_CST);
+    (void)signal;
+}
+
+static int masks_seen(void)
+{
+    return __atomic_load_n(&masks_count, __ATOMIC_SEQ_CST);
+}
+
+/* Waits until the handler has run `count` times in all, for at most
+ * `ms` milliseconds; whether it did. */
+static int masks_wait(int count, int ms)
+{
+    long long until = now_ns(CLOCK_MONOTONIC) + ms * 1000000LL;
+    while (masks_seen() < count && now_ns(CLOCK_MONOTONIC) < until)
+        usleep(200);
+    return masks_seen() >= count;
+}
+
+static void masks_set(int how, int signal)
+{
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, signal);
+    pthread_sigmask(how, &one, NULL);
+}
+
+static int masks_blocks(int signal)
+{
+    sigset_t now;
+    pthread_sigmask(SIG_BLOCK, NULL, &now);
+    return sigismember(&now, signal);
+}
+
+/* A thread with every signal unblocked that waits until told to stop
+ * (`masks_stop`), for whatever signal is handed to it. */
+static int masks_stop, masks_ready;
+
+static void *masks_taker(void *unused)
+{
+    (void)unused;
+    sigset_t none;
+    sigemptyset(&none);
+    pthread_sigmask(SIG_SETMASK, &none, NULL);
+    __atomic_store_n(&masks_ready, 1, __ATOMIC_SEQ_CST);
+    while (!__atomic_load_n(&masks_stop, __ATOMIC_SEQ_CST))
+        usleep(1000);
+    return NULL;
+}
+
+/* Starts a taker, and waits until it has its mask. */
+static void masks_start_taker(pthread_t *taker)
+{
+    masks_stop = 0;
+    masks_ready = 0;
+    pthread_create(taker, NULL, masks_taker, NULL);
+    while (!__atomic_load_n(&masks_ready, __ATOMIC_SEQ_CST))
+        usleep(200);
+}
+
+static void masks_stop_taker(pthread_t taker)
+{
+    __atomic_store_n(&masks_stop, 1, __ATOMIC_SEQ_CST);
+    pthread_join(taker, NULL);
+}
+
+/* The pthread_kill check's thread: blocks SIGUSR2, says so, waits to be
+ * told to look, says whether SIGUSR2 is pending for it (and the handler
+ * has not run), then unblocks it - the handler must run here, then. */
+static int kill_step;
+static int kill_pending_here;
+
+static void *masks_kill_target(void *unused)
+{
+    (void)unused;
+    masks_set(SIG_BLOCK, SIGUSR2);
+    __atomic_store_n(&kill_step, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&kill_step, __ATOMIC_SEQ_CST) != 2)
+        usleep(500);
+    sigset_t waiting;
+    sigpending(&waiting);
+    kill_pending_here = sigismember(&waiting, SIGUSR2) && masks_seen() == 0;
+    masks_set(SIG_UNBLOCK, SIGUSR2);
+    __atomic_store_n(&kill_step, 3, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+/* libuv's way around its signal lock and its spawns: every signal
+ * blocked, a little work, the mask put back - at least 1000 times, and
+ * on until told to stop. Starts with nothing blocked; says whether its
+ * mask was the one it started with each time. */
+static int libuv_stop, libuv_ready;
+
+static void *masks_libuv(void *unused)
+{
+    (void)unused;
+    sigset_t all, saved, start, now;
+    sigfillset(&all);
+    sigemptyset(&start);
+    pthread_sigmask(SIG_SETMASK, &start, NULL);
+    __atomic_fetch_add(&libuv_ready, 1, __ATOMIC_SEQ_CST);
+    long same = 1;
+    for (int i = 0; i < 1000 || !__atomic_load_n(&libuv_stop, __ATOMIC_SEQ_CST); i++) {
+        pthread_sigmask(SIG_SETMASK, &all, &saved);
+        for (volatile int spin = 0; spin < 200; spin++) {
+        }
+        pthread_sigmask(SIG_SETMASK, &saved, NULL);
+        pthread_sigmask(SIG_BLOCK, NULL, &now);
+        same &= memcmp(&now, &start, sizeof now) == 0;
+    }
+    return (void *)same;
+}
+
+/* The race's thread: takes SIGUSR1 for a moment, then blocks it (`how`
+ * 0) or ends (1) - while a signal may be on its way to it. */
+static void *masks_brief(void *how)
+{
+    masks_set(SIG_UNBLOCK, SIGUSR1);
+    for (volatile int spin = 0; spin < 20000; spin++) {
+    }
+    if (how == 0)
+        masks_set(SIG_BLOCK, SIGUSR1);
+    return NULL;
+}
+
+/* exec's side: a thread blocks SIGUSR2 (the main thread does not) and
+ * replaces the program from there - the program after has that
+ * thread's mask. */
+static char masks_self[PATH_MAX];
+
+static void *masks_exec_thread(void *unused)
+{
+    (void)unused;
+    masks_set(SIG_BLOCK, SIGUSR2);
+    char *argv[] = {masks_self, "job-child", "mask-report", NULL};
+    execv(masks_self, argv);
+    write(1, "x", 1);
+    return NULL;
+}
+
+static int masks_exec_child(void)
+{
+    ssize_t named = readlink("/proc/self/exe", masks_self, sizeof masks_self - 1);
+    if (named <= 0)
+        return 1;
+    masks_self[named] = '\0';
+    write(1, "r", 1);
+    pthread_t thread;
+    pthread_create(&thread, NULL, masks_exec_thread, NULL);
+    pthread_join(thread, NULL);
+    return 1; /* never: the exec ends this program */
+}
+
+/* The program after the exec: 'Y' if it has SIGUSR2 blocked and SIGUSR1
+ * not, as the thread that started it had. */
+static int masks_report(void)
+{
+    sigset_t now;
+    sigprocmask(SIG_BLOCK, NULL, &now);
+    write(1, sigismember(&now, SIGUSR2) && !sigismember(&now, SIGUSR1) ? "Y" : "N", 1);
+    return 0;
+}
+
+static int chld_count;
+
+static void masks_on_chld(int signal)
+{
+    (void)signal;
+    __atomic_fetch_add(&chld_count, 1, __ATOMIC_SEQ_CST);
+}
+
+static void thread_masks(void)
+{
+    alarm(120); /* a hand-off that hung must not hang the test */
+    struct sigaction action = {0}, old1, old2;
+    action.sa_sigaction = masks_handler;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &action, &old1);
+    sigaction(SIGUSR2, &action, &old2);
+
+    /* 1. Two threads, two masks; a signal to the process goes to the
+     * thread that does not block it. Its siginfo is what a signal run
+     * here directly has. */
+    masks_count = 0;
+    check(raise(SIGUSR1) == 0 && masks_seen() == 1 && pthread_equal(masks_on, pthread_self()), "raise, unblocked: run here");
+    int signo = masks_signo, code = masks_code, pid = masks_pid;
+    masks_set(SIG_BLOCK, SIGUSR1);
+    pthread_t taker;
+    masks_start_taker(&taker);
+    masks_count = 0;
+    check(kill(getpid(), SIGUSR1) == 0 && masks_wait(1, 2000) && pthread_equal(masks_on, taker),
+          "a signal to the process: run on the thread that does not block it");
+    check(masks_signo == signo && masks_code == code && masks_pid == pid && signo == SIGUSR1 && pid == getpid(),
+          "its siginfo handed on with it: si_signo, si_code, si_pid as when run directly");
+    check(masks_blocks(SIGUSR1) && masks_seen() == 1, "this thread's mask is its own: SIGUSR1 still blocked here, run once");
+    masks_stop_taker(taker);
+
+    /* raise is this thread's: blocked here, it waits here, though no
+     * other thread blocks it. */
+    masks_start_taker(&taker);
+    masks_count = 0;
+    raise(SIGUSR1);
+    usleep(30000);
+    sigset_t waiting;
+    sigpending(&waiting);
+    int stayed = masks_seen() == 0 && sigismember(&waiting, SIGUSR1);
+    masks_set(SIG_UNBLOCK, SIGUSR1);
+    check(stayed && masks_seen() == 1 && pthread_equal(masks_on, pthread_self()),
+          "raise, blocked here: pending for this thread, not run on the other; run here when unblocked");
+    masks_stop_taker(taker);
+
+    /* 2. pthread_kill to a thread that blocks it: pending for that
+     * thread until it unblocks it - then run there. */
+    masks_count = 0;
+    kill_step = 0;
+    pthread_t target;
+    pthread_create(&target, NULL, masks_kill_target, NULL);
+    while (__atomic_load_n(&kill_step, __ATOMIC_SEQ_CST) != 1)
+        usleep(500);
+    check(pthread_kill(target, SIGUSR2) == 0, "pthread_kill to a thread that blocks it");
+    usleep(30000);
+    sigpending(&waiting);
+    int not_here = !sigismember(&waiting, SIGUSR2) && masks_seen() == 0;
+    __atomic_store_n(&kill_step, 2, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&kill_step, __ATOMIC_SEQ_CST) != 3)
+        usleep(500);
+    check(not_here && kill_pending_here && masks_seen() == 1 && pthread_equal(masks_on, target),
+          "pending for that thread alone until it unblocks it, then run there");
+    pthread_join(target, NULL);
+
+    /* 3. libuv's pattern in two threads at once, 1000 times each, while
+     * this thread - SIGUSR1 blocked, so every signal it takes is handed
+     * on - sends signals to the process, one at a time: each must run
+     * once, none lost, none twice. One at a time, so none merge. */
+    masks_set(SIG_BLOCK, SIGUSR1);
+    masks_count = 0;
+    pthread_t a, b;
+    libuv_stop = 0;
+    libuv_ready = 0;
+    pthread_create(&a, NULL, masks_libuv, NULL);
+    pthread_create(&b, NULL, masks_libuv, NULL);
+    while (__atomic_load_n(&libuv_ready, __ATOMIC_SEQ_CST) < 2)
+        usleep(200);
+    int sent = 0, slow = 0;
+    void *same_a = NULL, *same_b = NULL;
+    for (; sent < 200; sent++) {
+        kill(getpid(), SIGUSR1);
+        if (!masks_wait(sent + 1, 3000)) {
+            slow++;
+            break;
+        }
+    }
+    __atomic_store_n(&libuv_stop, 1, __ATOMIC_SEQ_CST);
+    pthread_join(a, &same_a);
+    pthread_join(b, &same_b);
+    check(same_a && same_b, "libuv's block-all and restore in two threads at once: each thread's mask put back, 1000 times");
+    usleep(20000);
+    check(!slow && masks_seen() == sent, "signals to the process meanwhile: each run once, none lost, none twice");
+    printf("clib: %d signals sent while two threads blocked and unblocked every signal, %d run\n", sent, masks_seen());
+    masks_start_taker(&taker);
+    int before = masks_seen();
+    check(kill(getpid(), SIGUSR1) == 0 && masks_wait(before + 1, 2000), "and signals still delivered after");
+    masks_stop_taker(taker);
+
+    /* The hand-off's race: the only thread that takes the signal ends,
+     * or blocks it, while the signal is on its way to it. Never a hang,
+     * never lost, never twice: when this thread unblocks it, it has run
+     * exactly once - there, or here. */
+    int wrong = 0;
+    for (int round = 0; round < 200; round++) {
+        masks_count = 0;
+        pthread_t brief;
+        pthread_create(&brief, NULL, masks_brief, (void *)(long)(round & 1));
+        kill(getpid(), SIGUSR1);
+        pthread_join(brief, NULL);
+        masks_set(SIG_UNBLOCK, SIGUSR1);
+        wrong += masks_seen() != 1;
+        masks_set(SIG_BLOCK, SIGUSR1);
+    }
+    check(wrong == 0, "a hand-off to a thread that ends or blocks it meanwhile: run once, no hang (200 rounds)");
+    masks_set(SIG_UNBLOCK, SIGUSR1);
+
+    sigaction(SIGUSR1, &old1, NULL);
+    sigaction(SIGUSR2, &old2, NULL);
+
+    /* SIGCHLD through hand-offs: this thread blocks it, another takes it;
+     * one for each child, no more. */
+    int output = -1;
+    pid_t child = start_job_child("exit", &output, NULL);
+    if (child <= 0) {
+        printf("clib: SIGCHLD and exec with a thread's mask not checked: this program may not start programs\n");
+        alarm(0);
+        return;
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    close(output);
+    usleep(50000); /* its SIGCHLD, ignored, before the handler is there */
+    struct sigaction chld = {0}, old_chld;
+    chld.sa_handler = masks_on_chld;
+    sigaction(SIGCHLD, &chld, &old_chld);
+    masks_set(SIG_BLOCK, SIGCHLD);
+    masks_start_taker(&taker);
+    chld_count = 0;
+    int children = 0, each_once = 1;
+    for (; children < 5; children++) {
+        child = start_job_child("exit", &output, NULL);
+        if (child <= 0)
+            break;
+        waitpid(child, &status, 0);
+        close(output);
+        long long until = now_ns(CLOCK_MONOTONIC) + 2000000000LL;
+        while (__atomic_load_n(&chld_count, __ATOMIC_SEQ_CST) < children + 1 && now_ns(CLOCK_MONOTONIC) < until)
+            usleep(500);
+        each_once &= __atomic_load_n(&chld_count, __ATOMIC_SEQ_CST) == children + 1;
+    }
+    usleep(20000);
+    check(children == 5 && each_once && chld_count == 5, "SIGCHLD handed to the thread that takes it: once for each of 5 children");
+    masks_stop_taker(taker);
+    masks_set(SIG_UNBLOCK, SIGCHLD);
+    sigaction(SIGCHLD, &old_chld, NULL);
+
+    /* exec keeps the mask of the thread that called it (fork's rule on
+     * Unix; TheTaaJ starts programs by spawn and exec, and a spawned
+     * program starts with none). */
+    child = start_job_child("exec-mask", &output, NULL);
+    char said = 0;
+    check(child > 0 && read(output, &said, 1) == 1 && said == 'Y',
+          "exec from a thread with SIGUSR2 blocked: the program after has that thread's mask, not the main thread's");
+    if (child > 0) {
+        waitpid(child, &status, 0);
+        close(output);
+    }
+    alarm(0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && strcmp(argv[1], "job-child") == 0)
@@ -1715,6 +2083,7 @@ int main(int argc, char **argv)
     zones();
     for_rust_std();
     job_control();
+    thread_masks();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

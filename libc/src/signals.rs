@@ -33,6 +33,38 @@ pub extern "C" fn __taaj_signal_setup(entry: u64, caught: u64, ignored: u64, on_
     if taaj::signal_setup(entry, caught, ignored, on_stack).is_ok() { 0 } else { -1 }
 }
 
+/// `__taaj_signal_refuse(refuse)`: whether the running thread takes its
+/// process's signals (SIGNALS_REFUSE) - signal.c's hand-off of one
+/// signal to another thread, for a moment.
+#[no_mangle]
+pub extern "C" fn __taaj_signal_refuse(refuse: c_int) {
+    let _ = taaj::signals_refuse(refuse != 0);
+}
+
+/// `__taaj_signal_wait(word, seen, ns)`: waits while `*word` is `seen`,
+/// for at most `ns` nanoseconds - once: woken, interrupted or timed out,
+/// it returns, and the caller looks again.
+///
+/// # Safety
+/// `word` must point to a live, 4-byte-aligned word.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_signal_wait(word: *const u32, seen: u32, ns: u64) {
+    // SAFETY: the caller's promise; an AtomicU32 has a u32's layout.
+    let word = unsafe { &*(word as *const core::sync::atomic::AtomicU32) };
+    let _ = taaj::futex_wait_ns_once(word, seen, taaj::monotonic_ns().saturating_add(ns));
+}
+
+/// `__taaj_signal_wake(word)`: wakes every thread waiting on `word`.
+///
+/// # Safety
+/// `word` must point to a live, 4-byte-aligned word.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_signal_wake(word: *const u32) {
+    // SAFETY: the caller's promise.
+    let word = unsafe { &*(word as *const core::sync::atomic::AtomicU32) };
+    let _ = taaj::futex_wake(word, u32::MAX);
+}
+
 /// signal.h's stack_t, as Linux lays it out.
 #[repr(C)]
 pub struct StackT {

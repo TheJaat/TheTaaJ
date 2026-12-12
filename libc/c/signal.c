@@ -16,10 +16,23 @@
  *   ignored  signals set to SIG_IGN
  * and it is told again whenever either changes (`tell_kernel`).
  *
- * The mask and the pending set are the process's, not each thread's:
- * pthread_sigmask is sigprocmask. Both are changed with atomic
- * operations, because a handler can run in the middle of anything -
- * including a change to them. */
+ * Each thread has its own mask (sigprocmask and pthread_sigmask both
+ * change the calling thread's, as on Linux; sigsuspend too), and its own
+ * pending set, for signals sent to it (raise, pthread_kill) while it
+ * blocks them. The process has one more pending set, for signals sent
+ * to it while no thread could take them (sigmask-thread-1).
+ *
+ * The kernel keeps no mask: it gives a caught signal to whichever
+ * thread of the process heads back to user mode first. A thread that
+ * takes one it blocks hands it on, if another thread has it unblocked
+ * or it was sent to another thread (`hand_off`): it refuses signals for
+ * a moment (SIGNALS_REFUSE), sends it again, and waits until another
+ * thread has taken it. A hand-off that cannot finish - the thread it
+ * was meant for blocked it meanwhile, or ended - is not waited
+ * through: the signal goes to the pending set it belongs in.
+ *
+ * Every set is changed with atomic operations, because a handler can
+ * run in the middle of anything - including a change to them. */
 
 #include <errno.h>
 #include <setjmp.h>
@@ -33,10 +46,54 @@ int __taaj_signal_setup(uint64_t entry, uint64_t caught, uint64_t ignored, uint6
 int __taaj_signal_self(int signal);
 int __taaj_signal_child(int id, int signal);
 void __taaj_signal_entry(void);
+/* signals.rs and threads.rs: this thread's slot below; refusing the
+ * process's signals or not; a futex wait of at most `ns`, and a wake. */
+int __taaj_signal_slot(void);
+void __taaj_signal_refuse(int refuse);
+void __taaj_signal_wait(uint32_t *word, uint32_t seen, uint64_t ns);
+void __taaj_signal_wake(uint32_t *word);
+
+/* One thread's signals. Slot 0 is the main thread's; pthread_create
+ * takes one for each thread it makes (as many as the kernel lets a
+ * process have, abi::THREADS_MAX). */
+struct thread_signals {
+    uint32_t used;     /* 0 free, 1 a thread's, 2 being made */
+    uint32_t refusing; /* in a hand-off: the kernel gives it none */
+    sigset_t blocked;  /* its mask */
+    sigset_t pending;  /* sent to it while it blocked them */
+    sigset_t directed; /* sent to it through the kernel, not yet taken */
+    /* Handed off and not taken (`hand_off` gave up): when this thread
+     * takes one back from the kernel, it goes to the pending set of
+     * slot `retake_to` (-1: the process's) - if it is that one, which
+     * `retake_seen` (taken[signal] when it gave up) tells. */
+    sigset_t retake;
+    int retake_to[NSIG];
+    uint32_t retake_seen[NSIG];
+    uint32_t handled; /* handlers run on it: sigsuspend's count */
+};
+
+#define SLOTS 64
+static struct thread_signals slots[SLOTS] = {[0] = {.used = 1}};
 
 static struct sigaction actions[NSIG];
-static sigset_t blocked;
+/* Sent to the process while no thread could take them. */
 static sigset_t pending;
+/* Each signal's count of times a thread took it from the kernel: what a
+ * thread handing one on waits on. */
+static uint32_t taken[NSIG];
+/* Signals the program is ending by (`die`): never caught again. */
+static sigset_t dying;
+/* Every change to what the kernel must be told (`tell_kernel`). */
+static uint32_t changes;
+
+/* How long a hand-off waits for another thread to take the signal: at
+ * most HAND_OFF_TRIES waits of HAND_OFF_NS each. A thread running its
+ * code takes it at its next tick (10 ms); one waiting, at once. */
+#define HAND_OFF_TRIES 200
+#define HAND_OFF_NS 1000000
+
+/* SIGKILL and SIGSTOP are never blocked. */
+#define UNBLOCKABLE ((1UL << SIGKILL) | (1UL << SIGSTOP))
 
 static int valid(int signal)
 {
@@ -104,38 +161,82 @@ static void find_xsave(void)
 }
 #endif
 
-/* Tells the kernel which signals to deliver here and which to drop. */
+/* The running thread's slot. */
+static struct thread_signals *me(void)
+{
+    int slot = __taaj_signal_slot();
+    return &slots[slot >= 0 && slot < SLOTS ? slot : 0];
+}
+
+static uint32_t load32(uint32_t *word)
+{
+    return __atomic_load_n(word, __ATOMIC_SEQ_CST);
+}
+
+/* Whether the thread in `slot` would take `signal` now: it is a thread,
+ * not in a hand-off, and does not block it. */
+static int takes(struct thread_signals *slot, int signal)
+{
+    return load32(&slot->used) == 1 && !load32(&slot->refusing) && !(load(&slot->blocked) & bit(signal));
+}
+
+/* Whether a thread other than `self` would take `signal` now. */
+static int another_takes(struct thread_signals *self, int signal)
+{
+    for (int i = 0; i < SLOTS; i++)
+        if (&slots[i] != self && takes(&slots[i], signal))
+            return 1;
+    return 0;
+}
+
+/* Tells the kernel which signals to deliver here and which to drop. A
+ * signal with no handler is caught only while every thread blocks it:
+ * then it must wait, here; while any thread does not, the kernel does
+ * what it does by default - to the whole process, as POSIX has it.
+ * Told again until no change came while it was told (another thread's,
+ * or a handler's on this one), so the kernel is left with the last. */
 static void tell_kernel(void)
 {
 #if defined(__x86_64__)
     find_xsave();
 #endif
-    sigset_t caught = 0, ignored = 0, on_stack = 0;
-    sigset_t now_blocked = load(&blocked);
-    for (int signal = 1; signal < NSIG; signal++) {
-        sighandler_t handler = actions[signal].sa_handler;
-        if (handler == SIG_IGN)
-            ignored |= bit(signal);
-        else if (handler != SIG_DFL || (now_blocked & bit(signal)))
-            caught |= bit(signal);
-        /* On the thread's signal stack (sigaltstack), if it has one. */
-        if (actions[signal].sa_flags & SA_ONSTACK)
-            on_stack |= bit(signal);
-    }
-    __taaj_signal_setup((uint64_t)(uintptr_t)__taaj_signal_entry, caught, ignored, on_stack);
+    __atomic_fetch_add(&changes, 1, __ATOMIC_SEQ_CST);
+    uint32_t seen;
+    do {
+        seen = load32(&changes);
+        sigset_t every = ~0UL;
+        for (int i = 0; i < SLOTS; i++)
+            if (load32(&slots[i].used) == 1)
+                every &= load(&slots[i].blocked);
+        every &= ~load(&dying);
+        sigset_t caught = 0, ignored = 0, on_stack = 0;
+        for (int signal = 1; signal < NSIG; signal++) {
+            sighandler_t handler = actions[signal].sa_handler;
+            if (handler == SIG_IGN)
+                ignored |= bit(signal);
+            else if (handler != SIG_DFL || (every & bit(signal)))
+                caught |= bit(signal);
+            /* On the thread's signal stack (sigaltstack), if it has one. */
+            if (actions[signal].sa_flags & SA_ONSTACK)
+                on_stack |= bit(signal);
+        }
+        __taaj_signal_setup((uint64_t)(uintptr_t)__taaj_signal_entry, caught, ignored, on_stack);
+    } while (load32(&changes) != seen);
 }
 
-/* The mask now: what an exec gives the program after (J57, spawn.rs). */
+/* The running thread's mask now: what an exec gives the program after
+ * (J57, spawn.rs) - the mask of the thread that called it. */
 uint64_t __taaj_signal_blocked(void)
 {
-    return load(&blocked);
+    return load(&me()->blocked);
 }
 
 /* The signals kept here, pending (blocked when they came): an exec hands
- * them to the kernel, which keeps them pending for the program after. */
+ * them to the kernel, which keeps them pending for the program after -
+ * the process's and the calling thread's, as Linux keeps them. */
 uint64_t __taaj_signal_kept(void)
 {
-    return load(&pending);
+    return load(&pending) | load(&me()->pending);
 }
 
 /* A program started by an exec (J57, abi::startup::EXEC) learns the mask
@@ -144,16 +245,68 @@ uint64_t __taaj_signal_kept(void)
  * already. The kernel has held the masked signals pending since the
  * swap; telling it where signals go ends that hold, and from then this
  * file keeps them (a blocked signal is caught, and waits in `pending`).
- * Called by _start (lib.rs) before the program's code runs. */
+ * Called by _start (lib.rs) before the program's code runs, on the main
+ * thread. */
 void __taaj_signal_inherit(uint64_t mask, uint64_t ignored)
 {
     for (int signal = 1; signal < NSIG; signal++)
         if (ignored & bit(signal))
             actions[signal].sa_handler = SIG_IGN;
-    mask &= ~(bit(SIGKILL) | bit(SIGSTOP)); /* these two cannot be blocked */
-    __atomic_store_n(&blocked, mask, __ATOMIC_SEQ_CST);
+    mask &= ~UNBLOCKABLE;
+    __atomic_store_n(&slots[0].blocked, mask, __ATOMIC_SEQ_CST);
     if (mask || ignored)
         tell_kernel();
+}
+
+/* pthread_create, before the thread starts: a slot for it, with the
+ * creating thread's mask (POSIX). -1 if every slot is taken. */
+int __taaj_signal_thread_new(void)
+{
+    sigset_t mask = load(&me()->blocked);
+    for (int i = 1; i < SLOTS; i++) {
+        uint32_t free = 0;
+        if (!__atomic_compare_exchange_n(&slots[i].used, &free, 2, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            continue;
+        struct thread_signals *slot = &slots[i];
+        __atomic_store_n(&slot->refusing, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&slot->blocked, mask, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&slot->pending, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&slot->directed, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&slot->retake, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&slot->handled, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&slot->used, 1, __ATOMIC_SEQ_CST);
+        return i;
+    }
+    return -1;
+}
+
+/* A slot pthread_create took for a thread it could not start. */
+void __taaj_signal_thread_free(int slot)
+{
+    if (slot > 0 && slot < SLOTS) {
+        __atomic_store_n(&slots[slot].used, 0, __ATOMIC_SEQ_CST);
+        tell_kernel();
+    }
+}
+
+/* pthread_exit: the running thread takes no more signals, and its slot
+ * is free - the main thread's too, when it ends before the others (its
+ * slot, 0, is never given to another thread). What was pending for it
+ * alone is gone with it. */
+void __taaj_signal_thread_end(void)
+{
+    struct thread_signals *self = me();
+    __taaj_signal_refuse(1);
+    __atomic_store_n(&self->refusing, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&self->used, 0, __ATOMIC_SEQ_CST);
+    tell_kernel();
+}
+
+/* libc's own helper thread (timers.rs): every signal blocked, so no
+ * signal is ever handed to it. It refuses them in the kernel too. */
+void __taaj_signal_helper(void)
+{
+    __atomic_store_n(&me()->blocked, ~UNBLOCKABLE, __ATOMIC_SEQ_CST);
 }
 
 /* The program ends by `signal`, as if nothing had caught it: the kernel
@@ -161,7 +314,8 @@ void __taaj_signal_inherit(uint64_t mask, uint64_t ignored)
 _Noreturn static void die(int signal)
 {
     actions[signal].sa_handler = SIG_DFL;
-    __atomic_fetch_and(&blocked, ~bit(signal), __ATOMIC_SEQ_CST);
+    __atomic_fetch_or(&dying, bit(signal), __ATOMIC_SEQ_CST);
+    __atomic_fetch_and(&me()->blocked, ~bit(signal), __ATOMIC_SEQ_CST);
     tell_kernel();
     __taaj_signal_self(signal);
     _exit(128 + signal); /* not reached: the kernel ends it on the way back */
@@ -169,9 +323,10 @@ _Noreturn static void die(int signal)
 
 static void deliver_pending(void);
 
-/* Runs what `signal` does now that it is not blocked. */
+/* Runs what `signal` does now that it is not blocked, on this thread. */
 static void deliver(int signal, void *context)
 {
+    struct thread_signals *self = me();
     struct sigaction action = actions[signal];
     if (action.sa_handler == SIG_IGN)
         return;
@@ -194,12 +349,13 @@ static void deliver(int signal, void *context)
         actions[signal].sa_handler = SIG_DFL;
     /* While the handler runs, its mask is blocked too - and the signal
      * itself, unless SA_NODEFER. */
-    sigset_t extra = action.sa_mask;
+    sigset_t extra = action.sa_mask & ~UNBLOCKABLE;
     if (!(action.sa_flags & SA_NODEFER))
         extra |= bit(signal);
-    sigset_t before = __atomic_fetch_or(&blocked, extra, __ATOMIC_SEQ_CST);
+    sigset_t before = __atomic_fetch_or(&self->blocked, extra, __ATOMIC_SEQ_CST);
     if (extra & ~before)
         tell_kernel();
+    __atomic_fetch_add(&self->handled, 1, __ATOMIC_SEQ_CST);
     if (action.sa_flags & SA_SIGINFO) {
         siginfo_t info = {0};
         info.si_signo = signal;
@@ -208,21 +364,111 @@ static void deliver(int signal, void *context)
     } else {
         action.sa_handler(signal);
     }
-    __atomic_store_n(&blocked, before, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&self->blocked, before, __ATOMIC_SEQ_CST);
     tell_kernel();
     deliver_pending();
 }
 
-/* Delivers what waited while it was blocked and no longer is. */
+/* Takes `signal` out of `set` and runs it, if it was there. */
+static void deliver_from(sigset_t *set, int signal)
+{
+    sigset_t was = __atomic_fetch_and(set, ~bit(signal), __ATOMIC_SEQ_CST);
+    if (was & bit(signal))
+        deliver(signal, 0);
+}
+
+/* Delivers what waited while it was blocked and no longer is: sent to
+ * this thread, or to the process. */
 static void deliver_pending(void)
 {
+    struct thread_signals *self = me();
     for (int signal = 1; signal < NSIG; signal++) {
-        if ((load(&pending) & bit(signal)) && !(load(&blocked) & bit(signal))) {
-            sigset_t was = __atomic_fetch_and(&pending, ~bit(signal), __ATOMIC_SEQ_CST);
-            if (was & bit(signal))
+        if (load(&self->blocked) & bit(signal))
+            continue;
+        if (load(&self->pending) & bit(signal))
+            deliver_from(&self->pending, signal);
+        if (!(load(&self->blocked) & bit(signal)) && (load(&pending) & bit(signal)))
+            deliver_from(&pending, signal);
+    }
+}
+
+/* `signal`, pending for the process: kept, unless a thread unblocked it
+ * while this one looked (its own look at `pending` may have come
+ * first) - then it is taken back and handed on. */
+static void keep_for_process(struct thread_signals *self, int signal);
+
+/* `signal`, pending for thread `slot`: kept, unless that thread unblocked
+ * it meanwhile - then it is taken back and sent to it again. */
+static void keep_for_thread(int slot, int signal);
+
+static void hand_off(struct thread_signals *self, int signal, int target);
+
+/* Sends `signal` to thread `slot` through the kernel, marked for it. */
+static int send_to(int slot, int signal)
+{
+    __atomic_fetch_or(&slots[slot].directed, bit(signal), __ATOMIC_SEQ_CST);
+    return __taaj_signal_self(signal);
+}
+
+static void keep_for_thread(int slot, int signal)
+{
+    struct thread_signals *to = &slots[slot];
+    __atomic_fetch_or(&to->pending, bit(signal), __ATOMIC_SEQ_CST);
+    /* (One in a hand-off is left to find it there as the hand-off ends.) */
+    if (load32(&to->used) == 1 && !load32(&to->refusing) && !(load(&to->blocked) & bit(signal))) {
+        sigset_t was = __atomic_fetch_and(&to->pending, ~bit(signal), __ATOMIC_SEQ_CST);
+        if (was & bit(signal)) {
+            if (to == me())
                 deliver(signal, 0);
+            else
+                send_to(slot, signal);
         }
     }
+}
+
+static void keep_for_process(struct thread_signals *self, int signal)
+{
+    __atomic_fetch_or(&pending, bit(signal), __ATOMIC_SEQ_CST);
+    if (another_takes(self, signal)) {
+        sigset_t was = __atomic_fetch_and(&pending, ~bit(signal), __ATOMIC_SEQ_CST);
+        if (was & bit(signal))
+            hand_off(self, signal, -1);
+    }
+}
+
+/* This thread took `signal` from the kernel and may not run it: another
+ * thread should - `target`'s, or any that has it unblocked (-1). This
+ * one refuses signals, sends it again, and waits until a thread has
+ * taken it (`taken` moved). It waits no longer than HAND_OFF_TRIES
+ * times HAND_OFF_NS, and not at all once no thread would take it: then
+ * it takes the signal back from the kernel itself (on its way back from
+ * SIGNALS_REFUSE), and keeps it pending where it belongs (`retake`). */
+static void hand_off(struct thread_signals *self, int signal, int target)
+{
+    uint32_t seen = load32(&taken[signal]);
+    __atomic_store_n(&self->refusing, 1, __ATOMIC_SEQ_CST);
+    __taaj_signal_refuse(1);
+    __taaj_signal_self(signal);
+    int moved = 0;
+    for (int i = 0; i < HAND_OFF_TRIES; i++) {
+        if (load32(&taken[signal]) != seen) {
+            moved = 1;
+            break;
+        }
+        int would = target >= 0 ? takes(&slots[target], signal) : another_takes(self, signal);
+        if (!would)
+            break;
+        __taaj_signal_wait(&taken[signal], seen, HAND_OFF_NS);
+    }
+    if (!moved && load32(&taken[signal]) == seen) {
+        self->retake_to[signal] = target;
+        __atomic_store_n(&self->retake_seen[signal], seen, __ATOMIC_SEQ_CST);
+        __atomic_fetch_or(&self->retake, bit(signal), __ATOMIC_SEQ_CST);
+    }
+    __atomic_store_n(&self->refusing, 0, __ATOMIC_SEQ_CST);
+    __taaj_signal_refuse(0);
+    /* What was kept for this thread, or the process, while it refused. */
+    deliver_pending();
 }
 
 /* Where the entry below brings every signal the kernel delivers:
@@ -231,17 +477,63 @@ void __taaj_signal_dispatch(int signal, void *context)
 {
     if (!valid(signal))
         return;
-    int is_blocked = (load(&blocked) & bit(signal)) != 0;
-    /* A fault that cannot be handled - blocked, or meant to end the
-     * program - must not return to its instruction, which would only
-     * fault again: it ends the program now. */
-    if (is_fault(signal) && (is_blocked || actions[signal].sa_handler == SIG_DFL))
-        die(signal);
-    if (is_blocked) {
-        __atomic_fetch_or(&pending, bit(signal), __ATOMIC_SEQ_CST);
+    struct thread_signals *self = me();
+    sigset_t one = bit(signal);
+    uint32_t count = __atomic_fetch_add(&taken[signal], 1, __ATOMIC_SEQ_CST);
+    __taaj_signal_wake(&taken[signal]);
+    int is_blocked = (load(&self->blocked) & one) != 0;
+    /* A fault is this thread's own. One that cannot be handled -
+     * blocked, or meant to end the program - must not return to its
+     * instruction, which would only fault again: it ends the program
+     * now. */
+    if (is_fault(signal)) {
+        if (is_blocked || actions[signal].sa_handler == SIG_DFL)
+            die(signal);
+        deliver(signal, context);
         return;
     }
-    deliver(signal, context);
+    /* Taken back after a hand-off that gave up (and not someone else's
+     * since): pending where it belongs. */
+    if (__atomic_fetch_and(&self->retake, ~one, __ATOMIC_SEQ_CST) & one) {
+        if (load32(&self->retake_seen[signal]) == count) {
+            int to = self->retake_to[signal];
+            if (to >= 0)
+                keep_for_thread(to, signal);
+            else
+                keep_for_process(self, signal);
+            return;
+        }
+    }
+    /* Sent to this thread (raise, pthread_kill). */
+    if (__atomic_fetch_and(&self->directed, ~one, __ATOMIC_SEQ_CST) & one) {
+        if (is_blocked)
+            keep_for_thread((int)(self - slots), signal);
+        else
+            deliver(signal, context);
+        return;
+    }
+    /* Sent to another thread: handed on to it, or pending for it if it
+     * blocks it now; nothing if it has ended. */
+    for (int i = 0; i < SLOTS; i++) {
+        if (&slots[i] == self || !(load(&slots[i].directed) & one))
+            continue;
+        if (takes(&slots[i], signal)) {
+            hand_off(self, signal, i);
+        } else if (__atomic_fetch_and(&slots[i].directed, ~one, __ATOMIC_SEQ_CST) & one) {
+            if (load32(&slots[i].used) == 1)
+                keep_for_thread(i, signal);
+        }
+        return;
+    }
+    /* Sent to the process. */
+    if (!is_blocked) {
+        deliver(signal, context);
+        return;
+    }
+    if (another_takes(self, signal))
+        hand_off(self, signal, -1);
+    else
+        keep_for_process(self, signal);
 }
 
 /* The entry: started by the kernel with the signal in the first
@@ -384,16 +676,54 @@ sighandler_t signal(int signal, sighandler_t handler)
     return old.sa_handler;
 }
 
-/* Through the kernel, like any other signal: caught, it is delivered -
- * its handler run - before the call returns; blocked, it waits; not
- * caught, it ends the program. */
+/* `signal` to thread `slot` (pthread_kill, raise): pending for it while
+ * it blocks the signal; otherwise through the kernel, marked for it -
+ * a handler runs on that thread, and on the calling one before this
+ * returns, if it is the one. With no handler, what the signal does by
+ * default is the process's, whichever thread takes it. 0 or EINVAL. */
+int __taaj_signal_thread(int slot, int signal)
+{
+    if (!valid(signal) || slot < 0 || slot >= SLOTS)
+        return EINVAL;
+    struct thread_signals *to = &slots[slot];
+    sigset_t one = bit(signal);
+    sighandler_t handler = actions[signal].sa_handler;
+    if (load(&to->blocked) & one) {
+        keep_for_thread(slot, signal);
+        return 0;
+    }
+    if (handler == SIG_IGN || handler == SIG_DFL)
+        return __taaj_signal_self(signal) == 0 ? 0 : EINVAL;
+    if (send_to(slot, signal) != 0) {
+        __atomic_fetch_and(&to->directed, ~one, __ATOMIC_SEQ_CST);
+        return EINVAL;
+    }
+    /* To this thread: the kernel delivers it on the way back from the
+     * send - unless another thread took it first and hands it back,
+     * which takes a moment more. Not waited for past the hand-off's
+     * own limit, nor once the handler is gone. */
+    if (to == me())
+        for (int i = 0; i < HAND_OFF_TRIES && (load(&to->directed) & one); i++) {
+            uint32_t seen = load32(&taken[signal]);
+            if (!(load(&to->directed) & one) || actions[signal].sa_handler == SIG_DFL ||
+                actions[signal].sa_handler == SIG_IGN)
+                break;
+            __taaj_signal_wait(&taken[signal], seen, HAND_OFF_NS);
+        }
+    return 0;
+}
+
+/* The calling thread's own (POSIX: pthread_kill(pthread_self(), signal)):
+ * caught, its handler has run on this thread before this returns;
+ * blocked, it waits for this thread; not caught, it ends the program. */
 int raise(int signal)
 {
-    if (!valid(signal)) {
-        errno = EINVAL;
+    int error = __taaj_signal_thread((int)(me() - slots), signal);
+    if (error) {
+        errno = error;
         return -1;
     }
-    return __taaj_signal_self(signal);
+    return 0;
 }
 
 /* This program, or a child it started (signals.rs says why no other).
@@ -404,8 +734,9 @@ int kill(pid_t process, int signal)
         errno = EINVAL;
         return -1;
     }
+    /* The process's: taken by any thread that does not block it. */
     if (process == 0 || process == getpid())
-        return signal == 0 ? 0 : raise(signal);
+        return signal == 0 ? 0 : __taaj_signal_self(signal);
     int error = __taaj_signal_child(process, signal);
     if (error) {
         errno = error;
@@ -455,15 +786,19 @@ int sigismember(const sigset_t *set, int signal)
     return (*set & bit(signal)) != 0;
 }
 
+/* What waits for the calling thread: sent to it, or to the process. */
 int sigpending(sigset_t *set)
 {
-    *set = load(&pending);
+    *set = load(&pending) | load(&me()->pending);
     return 0;
 }
 
+/* The calling thread's mask (Linux's way: POSIX leaves it open for a
+ * program with threads). */
 int sigprocmask(int how, const sigset_t *set, sigset_t *old)
 {
-    sigset_t was = load(&blocked);
+    struct thread_signals *self = me();
+    sigset_t was = load(&self->blocked);
     if (set) {
         sigset_t now;
         switch (how) {
@@ -472,8 +807,8 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *old)
         case SIG_SETMASK: now = *set; break;
         default: errno = EINVAL; return -1;
         }
-        now &= ~(bit(SIGKILL) | bit(SIGSTOP)); /* these two cannot be blocked */
-        __atomic_store_n(&blocked, now, __ATOMIC_SEQ_CST);
+        now &= ~UNBLOCKABLE;
+        __atomic_store_n(&self->blocked, now, __ATOMIC_SEQ_CST);
         tell_kernel();
         deliver_pending();
     }
@@ -482,22 +817,25 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *old)
     return 0;
 }
 
-/* With the mask the process's, a thread's mask is the process's. */
 int pthread_sigmask(int how, const sigset_t *set, sigset_t *old)
 {
     return sigprocmask(how, set, old) == 0 ? 0 : errno;
 }
 
-/* Waits, with `mask` as the mask, until a handler has run; the mask is
- * then as it was. Always -1 with EINTR. One that was pending and is
- * unblocked by `mask` runs at once. */
+/* Waits, with `mask` as the calling thread's mask, until a handler has
+ * run on it; the mask is then as it was. Always -1 with EINTR. One that
+ * was pending and is unblocked by `mask` runs at once. A signal this
+ * thread took only to hand on wakes the wait but ran no handler here:
+ * it waits on. */
 int sigsuspend(const sigset_t *mask)
 {
+    struct thread_signals *self = me();
+    uint32_t before = load32(&self->handled);
     sigset_t was;
     sigprocmask(SIG_SETMASK, mask, &was);
-    int ran = pause();
+    while (load32(&self->handled) == before)
+        pause();
     sigprocmask(SIG_SETMASK, &was, 0);
-    (void)ran;
     errno = EINTR;
     return -1;
 }
