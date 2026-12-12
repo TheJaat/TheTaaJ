@@ -36,6 +36,7 @@ extern crate alloc;
 pub mod active;
 pub mod fetch;
 pub mod repo;
+pub mod switch;
 pub mod signature;
 pub mod stream;
 

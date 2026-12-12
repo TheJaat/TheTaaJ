@@ -3060,6 +3060,15 @@ repo64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(REPO64_LOG).disk $(REPO64_LOG) $(USER_BIN)/pkg $(A64_USER_BIN)/pkg
 	@echo "repo64-test passed"
 
+# System updates (J102): pkg update switches the whole set and keeps the
+# old one, pkg rollback puts it back, pkg confirm lets it go - three
+# boots of one disk, on both CPUs (scripts/update-test.sh).
+UPDATE64_LOG = $(BUILD_DIR)/update64.log
+update64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/update-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) \
+	    $(UPDATE64_LOG).disk $(UPDATE64_LOG) $(USER_BIN)/pkg $(A64_USER_BIN)/pkg
+	@echo "update64-test passed"
+
 # The everyday tools on TheTaaJ (J47): head, tail, sort, grep, find and
 # diff as their host build says (tools-check holds that to GNU's), and
 # cp -r, mv with several names, rm -r - on both CPUs, each on a copy of
@@ -3816,6 +3825,7 @@ TEST64_PARTS = \
 	watch64-test \
 	packages64-test \
 	repo64-test \
+	update64-test \
 	conformance64-test \
 	aarch64-conformance-test \
 	aarch64-thread-test \

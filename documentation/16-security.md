@@ -1777,7 +1777,7 @@ The **policy** says whether Ed25519 alone is still taken: the file `packages/pol
 
 A package is then opened in exactly that order:
 
-`pkg/src/lib.rs:432-438`
+`pkg/src/lib.rs:433-439`
 
 ```rust
 /// A package's bytes opened: its signature checked against `trusted`
@@ -1799,6 +1799,8 @@ A package's signature says who made it, not whether it is the newest. A **reposi
 - it has not expired.
 
 Then each package fetched must have the index's size and hash before `pkg add`'s own checks. An old index replayed, a mirror that stops updating (past the expiry), and a package swapped for another validly signed one are all refused. A stolen repository key, and a mirror that only slows down, are not handled (TUF's threats, listed in `pkg/src/repo.rs`). `make repo64-test` shows it on both CPUs.
+
+An update (J102) switches the whole set in one RENAME of `/packages/active`. It keeps the set it replaced, as `active.previous` with every package that set names, until `pkg confirm` says the new set has run. Until then, `pkg rollback` puts the old set back, also in one step, so a crash leaves one set or the other in use (`pkg/src/switch.rs`; `make update64-test` reboots between the steps).
 
 ### Why this way
 
