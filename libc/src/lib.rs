@@ -224,31 +224,31 @@ extern "C" {
     fn __taaj_signal_inherit(mask: u64, ignored: u64);
 }
 
-/// Where the kernel starts the program - what C calls crt0, "C runtime,
-/// part zero": the code that runs before `main` and makes the world
-/// `main` expects.
-///
-/// The kernel enters with the number of startup handles and the
-/// parent's flags as the two arguments (see taaj::program!). C's `main`
-/// wants something else: a count, and an array of pointers to strings
-/// that each end in a zero byte, with a null pointer after the last.
-///
-/// `_start` itself is the two instructions below: they add the stack
-/// pointer the kernel started the program with as a third argument and
-/// go on to `start`, the stack as the kernel left it - as if called.
-/// The kernel puts nothing above that pointer but the calling
-/// convention's gap (`ENTRY_GAP`) and, after an exec, the two words of
-/// abi::startup::EXEC (`EXEC_WORDS` bytes): the arguments and the
-/// environment come by calls (taaj::command_line), never on the stack
-/// (TheKernel's process.rs, `start` and `prepare`). So the stack's end
-/// is that pointer plus those, exactly, however much the program was
-/// given. It used to be found from the address of one of `_start`'s
-/// own locals, rounded up to a page - and `_start`'s frame is more than
-/// a page (16 KiB on x86_64, with what is inlined into it): the end K25
-/// records was pages low, and after an exec the mask and the ignored
-/// signals were read from the frame's own bytes (sigmask-thread-1).
-/// A debugger that moves the stack pointer before the first instruction
-/// (abi::SPAWN_STOPPED) moves the end found with it.
+// Where the kernel starts the program - what C calls crt0, "C runtime,
+// part zero": the code that runs before `main` and makes the world
+// `main` expects.
+//
+// The kernel enters with the number of startup handles and the
+// parent's flags as the two arguments (see taaj::program!). C's `main`
+// wants something else: a count, and an array of pointers to strings
+// that each end in a zero byte, with a null pointer after the last.
+//
+// `_start` itself is the two instructions below: they add the stack
+// pointer the kernel started the program with as a third argument and
+// go on to `start`, the stack as the kernel left it - as if called.
+// The kernel puts nothing above that pointer but the calling
+// convention's gap (`ENTRY_GAP`) and, after an exec, the two words of
+// abi::startup::EXEC (`EXEC_WORDS` bytes): the arguments and the
+// environment come by calls (taaj::command_line), never on the stack
+// (TheKernel's process.rs, `start` and `prepare`). So the stack's end
+// is that pointer plus those, exactly, however much the program was
+// given. It used to be found from the address of one of `_start`'s
+// own locals, rounded up to a page - and `_start`'s frame is more than
+// a page (16 KiB on x86_64, with what is inlined into it): the end K25
+// records was pages low, and after an exec the mask and the ignored
+// signals were read from the frame's own bytes (sigmask-thread-1).
+// A debugger that moves the stack pointer before the first instruction
+// (abi::SPAWN_STOPPED) moves the end found with it.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(".globl _start", "_start:", "mov rdx, rsp", "jmp {start}", start = sym start);
 #[cfg(target_arch = "aarch64")]
