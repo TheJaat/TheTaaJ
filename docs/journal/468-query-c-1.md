@@ -1,6 +1,6 @@
 # Queries from C: fs_query.h, fs_index.h and fs_attr.h (query-c-1)
 
-*Journal entry #NNN · query-c-1, written on TheJat-WSL, 2026-12-09, after the user's "go ahead with the C query API". After live-1 (J113), whose queries it opens from C.*
+*Journal entry #468 · query-c-1, written on TheJat-WSL, 2026-12-09, after the user's "go ahead with the C query API". After live-1 (J113), whose queries it opens from C.*
 
 ## Why
 

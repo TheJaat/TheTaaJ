@@ -9255,3 +9255,218 @@ A `note: ... host stall suspected` in a part's output is not a failure. Many in 
 ## Merged forward (2026-12-12)
 
 `night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This branch was built on the old `night-b2`, so `night-b2`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict; wake-test's disk is its own (8 MiB).
+
+---
+
+## 466 · Indexes and queries: files found by their attributes, TaajFS version 11 (query-1)
+
+[The entry](journal/466-query-1.md)
+
+- `make query64-test`: "query64-test passed". Its logs are `build/query64.log.x86_64` and `.aarch64`, with each disk's `fsck` beside them.
+- On TheTaaJ: `index make -t int32 rating`, `attr set -t int32 FILE rating 5`, `query 'rating > 3'`, `query -d DIR 'from == "a*" && size > 100'`, `index`, `index rm rating`.
+- On the host: `tfstool mkindex IMAGE NAME TYPE`, `tfstool indexes IMAGE`, `tfstool query IMAGE DIR QUERY`.
+
+---
+
+## 467 · Live queries: a query that stays open (live-1)
+
+[The entry](journal/467-live-1.md)
+
+- `make live64-test`: "live64-test passed". Its logs are `build/live64.log.x86_64` and `.aarch64`, with each disk's `fsck` beside them.
+- On TheTaaJ: `index make -t int32 rating`, then `query -l 'rating > 3'` in one shell, and `attr set -t int32 FILE rating 5` in another.
+
+---
+
+## 468 · Queries from C: fs_query.h, fs_index.h and fs_attr.h (query-c-1)
+
+[The entry](journal/468-query-c-1.md)
+
+- `make boot64-test`: the line "library: 321 checks, all passed" in `build/serial64.log`.
+- From C on TheTaaJ: `#include <fs_query.h>`, `fs_open_query("/", "rating > 3", 0)`, and `readdir` the result.
+
+---
+
+## 469 · Indexes as B+trees: TaajFS version 12 (index-tree-1)
+
+[The entry](journal/469-index-tree-1.md)
+
+- `cd taajfs && cargo test`: "206 passed". `a_change_to_a_big_index_writes_a_few_blocks_of_it_not_all` compares the blocks one change writes.
+- `make query64-test`: the disks are made at version 12 by `tfstool mkindex`, and `tfstool fsck` checks the trees after the boot.
+
+---
+
+## 470 · The names map by directory: TaajFS version 13 (names-tree-1)
+
+[The entry](journal/470-names-tree-1.md)
+
+- `cd taajfs && cargo test`: "214 passed". `renaming_a_directory_writes_two_records_not_every_path_under_it` compares the blocks a rename writes.
+- `make query64-test`: the disks are made at version 13, and `tfstool fsck` checks the names tree after the boot.
+
+---
+
+## 471 · A file's own name, size and time indexed: TaajFS version 14 (own-index-1)
+
+[The entry](journal/471-own-index-1.md)
+
+- `cd taajfs && cargo test`: "217 passed". `a_files_own_name_size_and_time_are_indexed_and_kept_true_by_every_change` walks each change.
+- `make query64-test`: "20 answers as they should be" on each CPU; its disk is version 14 after the boot.
+
+---
+
+## 472 · Snapshots of a TaajFS volume (snap-1)
+
+[The entry](journal/472-snap-1.md)
+
+- `cd taajfs && cargo test`: "224 passed".
+- `tfstool snapshot v.img take before`, a change, `tfstool snapshot v.img get before a` gives the old contents; `tfstool fsck v.img` says "version 15" and "clean".
+
+---
+
+## 473 · A copy of every metadata block, and mending from it (copies-1)
+
+[The entry](journal/473-copies-1.md)
+
+- `cd taajfs && cargo test`: "228 passed".
+- `tfstool copies v.img`, a byte of a metadata block flipped, then `tfstool fsck v.img`: "mended from its copy - block N is not what was written ...; its copy, block M, is - read from it". `tfstool fsck v.img --repair`, then "clean".
+
+---
+
+## 474 · Names of 255 bytes, a free map of two levels, and resizing (names255-1)
+
+[The entry](journal/474-names255-1.md)
+
+- `cd taajfs && cargo test`: "244 passed".
+- `tfstool grow v.img 10000`, then `tfstool fsck v.img`: "clean". `tfstool shrink v.img 5000`: "shrink: 10000 -> 5000 blocks". A shrink over used blocks: "N blocks at or past the new end are in use".
+
+---
+
+## 475 · TRIM, quotas per owner, and compressed files (trim-1)
+
+[The entry](journal/475-trim-1.md)
+
+- `cd taajfs && cargo test`: "264 passed".
+- `tfstool quota v.img 0 100 5`, then a `put` past it: "put: owner 0 would be past its quota". `tfstool compress v.img log`: "compress: log: 35 blocks saved".
+
+---
+
+## 476 · DISCARD in the block protocol: TRIM through virtio-blk, NVMe and AHCI (blk-discard-1, for J117)
+
+[The entry](journal/476-blk-discard-1.md)
+
+Copied from this entry's "How I checked it" above, so that `docs/testing-notes.md` has it:
+
+- Host tests:
+  - `nvme`: 26, with `a_discard_deallocates_the_whole_blocks_inside_it` (the simulator takes Dataset Management only from a controller that says it has it, zeroes the range, and checks one range with Deallocate).
+  - `ahci`: 28, with `a_discard_is_a_trim_of_ranges` (ranges split at 65535, the limits, the simulator zeroing each range, an error past the end and the port going on).
+  - `protocols`: 41 (version 3's `Described` and `Discard` match `abi::block`).
+  - `abi`: 62. `virtio`: 26.
+  - `idl check`: clean.
+- `cargo check --release` of blk, ahci, nvme and discardcheck: clean.
+- Boot: `make discard64-test` (new; KVM, under the test lock) passed on its first run:
+  - `[blk] takes discards: up to 4194303 sectors each, aligned to 1` (the system disk's too);
+  - `[nvme] takes discards: Dataset Management, in blocks of 512 bytes`;
+  - `[ahci] takes discards: TRIM, up to 4194240 sectors each`;
+  - `[discardcheck] install.disk`, `.2` and `.3`, each: `2048 sectors from 4096 discarded; the wrong ones refused`, then `3 disk(s), every check held`;
+  - each image zeros in sectors 4096-6143 and unchanged elsewhere: `discard: blk, nvme and ahci each threw away 2048 sectors, and nothing else`.
+- Regression, as the protocol and blk changed every boot: `make boot64-test aarch64-test` passed (x86 PCI and AArch64 MMIO virtio-blk).
+
+---
+
+## 477 · TRIM on TheTaaJ's own disks (trim-2)
+
+[The entry](journal/477-trim-2.md)
+
+- `cd taajfs && cargo test`: "266 passed".
+- `make trimdisk64-test`: "trimdisk: blk: 495 of the pattern's 512 blocks are zeros again, no copy's block left; fsck clean", the same for nvme with 493, then "trimdisk64-test passed".
+
+---
+
+## 478 · Names of 255 bytes for programs: the file protocol's version 2 (names255-2)
+
+[The entry](journal/478-names255-2.md)
+
+- `cd fileserver && cargo test`: "95 passed".
+- `make longnames64-test`: "names255: clong's checks passed; the shell removed and renamed names of 255 bytes; the host read P back; fsck clean", then "longnames64-test passed".
+
+---
+
+## 479 · How full a volume is: SPACE, statvfs and df (df-1)
+
+[The entry](journal/479-df-1.md)
+
+- `cd fileserver && cargo test --release`: "95 passed".
+- `make mnt64-test`: "mnt: whole: read, written, its size said by df, and clean by fsck.fat", the same for "parted", then "mnt64-test passed".
+- `make aarch64-mnt-test`: the same lines and "aarch64-mnt-test passed".
+
+---
+
+## 480 · A scrub on TheTaaJ: the file service reads every metadata block with its copy, and mends (copies-2)
+
+[The entry](journal/480-copies-2.md)
+
+- `cd taajfs && cargo test scrub`: "5 passed".
+- `make scrub64-test`: "scrub64-test passed", after "scrub: d/kept.txt read whole through two damaged blocks; scrub mended both".
+- On TheTaaJ, on a disk with copies: `scrub` prints `scrub: N metadata blocks read with their copies; 0 mended, 0 lost, 0 unknown`.
+
+---
+
+## 481 · TRIM, quotas and growth on TheTaaJ (fstools-1)
+
+[The entry](journal/481-fstools-1.md)
+
+- `cd fileserver && cargo test`: "103 passed". `cd taajfs && cargo test`: "272 passed".
+- `make fstools64-test`: the line above, then "fstools64-test passed".
+- boot64, aarch64, ahci64, nvme64, usb64, aarch64-pci, aarch64-noncoherent, aarch64-its, mnt64, aarch64-mnt, fstools64, kill64, scrub64, trimdisk64, packages64: each "passed".
+
+---
+
+## 482 · Small files in their inodes - TaajFS version 19 (inline-1)
+
+[The entry](journal/482-inline-1.md)
+
+- `cd taajfs && cargo test`: "277 passed". `cd fileserver && cargo test`: "103 passed".
+- boot64, aarch64, query64, scrub64, kill64: each "passed".
+- And the boot tests that read their disks back on the host: attrs64, live64, times64, pipe64, packages64, fsbench64, trimdisk64, fstools64, longnames64: each "passed".
+- After the raise moved to the first small write, run again one at a time under the lock: boot64, aarch64, query64 and those nine, each "passed". boot64's disk after the boot: version 19, 48 files `(inline)`, raised by the small files the boot writes.
+
+---
+
+## 483 · A TaajFS volume id - version 20 (volid-1)
+
+[The entry](journal/483-volid-1.md)
+
+- `cd taajfs && cargo test`: "281 passed". `cd fileserver && cargo test`: "105 passed". `make tfscheck`: "crosscheck passed", "gpt-check passed".
+- boot64, aarch64, kill64, mnt64, fstools64: each "passed".
+
+---
+
+## 484 · The scrub's walk in steps (scrub-steps-1)
+
+[The entry](journal/484-scrub-steps-1.md)
+
+- `cd taajfs && cargo test`: "285 passed". `cd fileserver && cargo test`: "105 passed".
+- boot64, aarch64, scrub64: each "passed".
+
+---
+
+## 485 · The night's batch 4, built (night-b4)
+
+[The entry](journal/485-night-b4.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 493 pass. `abi`: 74 pass.
+- **`user`:** checked for x86-64, AArch64 and RISC-V, with only `play.rs`'s known warning.
+- **`libc`:** checked for x86-64 and AArch64.
+- **Host tests:**
+  - `protocols` 41, `taajfs` 285, `fileserver` 110;
+  - `ahci` 29 (three warnings in its tests, from older commits: none from this batch);
+  - `tfstool-rs` 12, `usb` 37.
+- **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`; `tools/ready-check.py --full` under the test lock.
+- **The night's boot tests** (order.md): their journals' (`taajfs`, `snap`, `copies`, `trim`, `fstools`, `inline`, `volid`, `scrub`); `boot64-test`, `aarch64-test`; `kernel64-test` (taajfs's host tests); and `discard64-test` (blk-discard-1).
+
+## Merged forward (2026-12-12)
+
+Batches 1 and 3 went into `main`, and `night-b2` was moved: the FP self-test fix (TheKernel 7a6f2cb), then `main` merged in (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `origin/night-b2` was merged into it, in both repositories (a fast-forward push, nothing forced).
+
+- **`ab-test.sh`:** this batch made the EFI system partition 24 MiB, and `main` 32 MiB, for the same reason: `kernels try` needs room for a third kernel. Main's 32 MiB is kept, as `install` makes it, with a sentence about the 24.
+- **`fstools-test.sh`** (fstools-1, this batch) had the test disk's size written in: 4096 blocks, grown to 5120, `df` 16 and 20 MiB. It now works the size out from the image, as `main`'s ahci, nvme, usb and aarch64-pci tests do since night-b3, and grows it by 1024 blocks.
+- `TEST_DISK_BLOCKS` 4096, the HTTP and languages disks' 5120, tcc's 48 MiB and escape's `NOT_RANDOM_TOO` are `main`'s. No other test of this batch writes a disk size in.

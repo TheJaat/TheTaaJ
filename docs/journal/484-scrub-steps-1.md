@@ -1,6 +1,6 @@
 # The scrub's walk in steps (scrub-steps-1)
 
-*Journal entry #NNN · scrub-steps-1, written on TheJat-WSL, 2026-12-10. copies-2's Not done, in the `taajfs` lane; on volid-1.*
+*Journal entry #484 · scrub-steps-1, written on TheJat-WSL, 2026-12-10. copies-2's Not done, in the `taajfs` lane; on volid-1.*
 
 ## Why
 

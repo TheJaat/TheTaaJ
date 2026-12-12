@@ -1,10 +1,10 @@
 # TRIM, quotas and growth on TheTaaJ (fstools-1)
 
-*Journal entry #NNN · fstools-1, written on TheJat-WSL, 2026-12-10. The Not done of trim-1, trim-2 and names255-1, in the `taajfs` and `files` lanes; on copies-2, with files-v2-df merged in.*
+*Journal entry #481 · fstools-1, written on TheJat-WSL, 2026-12-10. The Not done of trim-1, trim-2 and names255-1, in the `taajfs` and `files` lanes; on copies-2, with files-v2-df merged in.*
 
 ## Why
 
-TaajFS could trim a volume, keep quotas and grow (entries NNN `trim-1` and `names255-1`), and tfstool could ask for each on the host. Nothing on TheTaaJ itself could: no request of the file protocol reached them, so no program could either.
+TaajFS could trim a volume, keep quotas and grow (entries 481 `trim-1` and `names255-1`), and tfstool could ask for each on the host. Nothing on TheTaaJ itself could: no request of the file protocol reached them, so no program could either.
 
 ## What it is
 

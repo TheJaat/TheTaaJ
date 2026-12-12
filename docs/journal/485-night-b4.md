@@ -1,6 +1,6 @@
 # The night's batch 4, built (night-b4)
 
-*Journal entry #NNN · MaK-WSL/devices (Track E), 2026-12-11, the test night. Asked for by the coordinator. On `night-b2` (74582c9cb, TheKernel 5917f70, TheBootloader d7f804a), which holds batches 1 to 3. This is `docs/merge-plans/order.md`'s batch 4 (branch `night-order`, 70a45efeb): TheJat-WSL's TaajFS chain, first half, with their merge notes from mailbox post 34.*
+*Journal entry #485 · MaK-WSL/devices (Track E), 2026-12-11, the test night. Asked for by the coordinator. On `night-b2` (74582c9cb, TheKernel 5917f70, TheBootloader d7f804a), which holds batches 1 to 3. This is `docs/merge-plans/order.md`'s batch 4 (branch `night-order`, 70a45efeb): TheJat-WSL's TaajFS chain, first half, with their merge notes from mailbox post 34.*
 
 ## Why
 

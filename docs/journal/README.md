@@ -473,6 +473,26 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 463 | [waitpid reports stopped and continued children (waitpid-events-1, K45) (MaK-WSL/night, merged after its night test)](463-waitpid-events-1.md) | written | `550fdaf5` (TheKernel `494834f`) |
 | 464 | [The night's batch 2, built (night-b2) (MaK-WSL/night, merged after its night test)](464-night-b2.md) | written | `fda8e0f4` (TheKernel `494834f`) |
 | 465 | [ctest's lost child: a signal handler that waited for its own thread's lock, and an end told in the wrong order (wake-lost-1) (MaK-WSL/night, merged after its night test)](465-wake-lost-1.md) | written | `fc3d1004` (TheKernel `c1e2647`) |
+| 466 | [Indexes and queries: files found by their attributes, TaajFS version 11 (query-1) (MaK-WSL/night, merged after its night test)](466-query-1.md) | written | `a2ccea1a` (TheKernel `a5ae96e`) |
+| 467 | [Live queries: a query that stays open (live-1) (MaK-WSL/night, merged after its night test)](467-live-1.md) | written | `8324060e` (TheKernel `a5ae96e`) |
+| 468 | [Queries from C: fs_query.h, fs_index.h and fs_attr.h (query-c-1) (MaK-WSL/night, merged after its night test)](468-query-c-1.md) | written | `b0db95dc` (TheKernel `a5ae96e`) |
+| 469 | [Indexes as B+trees: TaajFS version 12 (index-tree-1) (MaK-WSL/night, merged after its night test)](469-index-tree-1.md) | written | `83c5b438` (TheKernel `a5ae96e`) |
+| 470 | [The names map by directory: TaajFS version 13 (names-tree-1) (MaK-WSL/night, merged after its night test)](470-names-tree-1.md) | written | `6cbd9e79` (TheKernel `a5ae96e`) |
+| 471 | [A file's own name, size and time indexed: TaajFS version 14 (own-index-1) (MaK-WSL/night, merged after its night test)](471-own-index-1.md) | written | `c7bef5a1` (TheKernel `a5ae96e`) |
+| 472 | [Snapshots of a TaajFS volume (snap-1) (MaK-WSL/night, merged after its night test)](472-snap-1.md) | written | `3c5d74d6` (TheKernel `a5ae96e`) |
+| 473 | [A copy of every metadata block, and mending from it (copies-1) (MaK-WSL/night, merged after its night test)](473-copies-1.md) | written | `e4687f18` (TheKernel `a5ae96e`) |
+| 474 | [Names of 255 bytes, a free map of two levels, and resizing (names255-1) (MaK-WSL/night, merged after its night test)](474-names255-1.md) | written | `ebc17ac7` (TheKernel `a5ae96e`) |
+| 475 | [TRIM, quotas per owner, and compressed files (trim-1) (MaK-WSL/night, merged after its night test)](475-trim-1.md) | written | `895c403d` (TheKernel `a5ae96e`) |
+| 476 | [DISCARD in the block protocol: TRIM through virtio-blk, NVMe and AHCI (blk-discard-1, for J117) (MaK-WSL/night, merged after its night test)](476-blk-discard-1.md) | written | `9207bec4` (TheKernel `a5ae96e`) |
+| 477 | [TRIM on TheTaaJ's own disks (trim-2) (MaK-WSL/night, merged after its night test)](477-trim-2.md) | written | `d020d197` (TheKernel `a5ae96e`) |
+| 478 | [Names of 255 bytes for programs: the file protocol's version 2 (names255-2) (MaK-WSL/night, merged after its night test)](478-names255-2.md) | written | `06a2998b` (TheKernel `a5ae96e`) |
+| 479 | [How full a volume is: SPACE, statvfs and df (df-1) (MaK-WSL/night, merged after its night test)](479-df-1.md) | written | `0df49d81` (TheKernel `a5ae96e`) |
+| 480 | [A scrub on TheTaaJ: the file service reads every metadata block with its copy, and mends (copies-2) (MaK-WSL/night, merged after its night test)](480-copies-2.md) | written | `1baaeb88` (TheKernel `a5ae96e`) |
+| 481 | [TRIM, quotas and growth on TheTaaJ (fstools-1) (MaK-WSL/night, merged after its night test)](481-fstools-1.md) | written | `7767761f` (TheKernel `a5ae96e`) |
+| 482 | [Small files in their inodes - TaajFS version 19 (inline-1) (MaK-WSL/night, merged after its night test)](482-inline-1.md) | written | `ec25994d` (TheKernel `a5ae96e`) |
+| 483 | [A TaajFS volume id - version 20 (volid-1) (MaK-WSL/night, merged after its night test)](483-volid-1.md) | written | `8dd74a2c` (TheKernel `a5ae96e`) |
+| 484 | [The scrub's walk in steps (scrub-steps-1) (MaK-WSL/night, merged after its night test)](484-scrub-steps-1.md) | written | `77c6674e` (TheKernel `a5ae96e`) |
+| 485 | [The night's batch 4, built (night-b4) (MaK-WSL/night, merged after its night test)](485-night-b4.md) | written | `52d239e2` (TheKernel `a5ae96e`) |
 
 ## How to run what the entries describe
 

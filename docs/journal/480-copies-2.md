@@ -1,6 +1,6 @@
 # A scrub on TheTaaJ: the file service reads every metadata block with its copy, and mends (copies-2)
 
-*Journal entry #NNN · copies-2, written on TheJat-WSL, 2026-12-10, the night the user asked for every item's next real step. J116, in the `taajfs` lane; stacked on names255-2 (the file protocol's version 2).*
+*Journal entry #480 · copies-2, written on TheJat-WSL, 2026-12-10, the night the user asked for every item's next real step. J116, in the `taajfs` lane; stacked on names255-2 (the file protocol's version 2).*
 
 ## Why
 
@@ -75,7 +75,7 @@ No bug was found in the code by the tests; the review points above (data blocks 
 - **The longest pause is one step of 32 pairs plus,** after a commit, the walk that makes the list again: one metadata walk, the same as a mount's. A volume with very many files would want that walk in steps too.
 - **A scrub is not started on its own:** there is no schedule. `scrub` asks.
 - **Data blocks are not read.** A file's data has no copy (copies-1); its checksum is read at every read of the file.
-- **J116's row** lives on `spawn-1`, not under this branch: its note ("a scrub on TheTaaJ, entry NNN") waits for a later branch, as J114's and J118's do.
+- **J116's row** lives on `spawn-1`, not under this branch: its note ("a scrub on TheTaaJ, entry 480") waits for a later branch, as J114's and J118's do.
 - **If the file service is started again mid-scrub,** the scrub's answer is lost (it is not in the hold, K146): `scrub` reports that it could not be asked, and can be run again.
 
 ## Testing note

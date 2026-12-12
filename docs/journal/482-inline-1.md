@@ -1,6 +1,6 @@
 # Small files in their inodes - TaajFS version 19 (inline-1)
 
-*Journal entry #NNN · inline-1, written on TheJat-WSL, 2026-12-10. J115's plan item 3 (smallfiles-1's ranked list), in the `taajfs` lane; on fstools-1.*
+*Journal entry #482 · inline-1, written on TheJat-WSL, 2026-12-10. J115's plan item 3 (smallfiles-1's ranked list), in the `taajfs` lane; on fstools-1.*
 
 ## Why
 

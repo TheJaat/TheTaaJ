@@ -1,6 +1,6 @@
 # A copy of every metadata block, and mending from it (copies-1)
 
-*Journal entry #NNN · copies-1, written on TheJat-WSL, 2026-12-09, the night the user asked for every item's next real step. J116, in the `taajfs` lane; stacked on snap-1. TaajFS version 16.*
+*Journal entry #473 · copies-1, written on TheJat-WSL, 2026-12-09, the night the user asked for every item's next real step. J116, in the `taajfs` lane; stacked on snap-1. TaajFS version 16.*
 
 ## Why
 

@@ -1,6 +1,6 @@
 # A TaajFS volume id - version 20 (volid-1)
 
-*Journal entry #NNN · volid-1, written on TheJat-WSL, 2026-12-10, promised to MaK-WSL (their mailbox 101, the coordinator's 19). In the `taajfs` lane; on inline-1.*
+*Journal entry #483 · volid-1, written on TheJat-WSL, 2026-12-10, promised to MaK-WSL (their mailbox 101, the coordinator's 19). In the `taajfs` lane; on inline-1.*
 
 ## Why
 

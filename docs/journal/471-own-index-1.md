@@ -1,6 +1,6 @@
 # A file's own name, size and time indexed: TaajFS version 14 (own-index-1)
 
-*Journal entry #NNN · own-index-1, written on TheJat-WSL, 2026-12-09. The third of the storage lane's leftovers, after index-tree-1 and names-tree-1.*
+*Journal entry #471 · own-index-1, written on TheJat-WSL, 2026-12-09. The third of the storage lane's leftovers, after index-tree-1 and names-tree-1.*
 
 ## Why
 

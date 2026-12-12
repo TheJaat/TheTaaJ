@@ -1,6 +1,6 @@
 # Indexes as B+trees: TaajFS version 12 (index-tree-1)
 
-*Journal entry #NNN · index-tree-1, written on TheJat-WSL, 2026-12-09, after the user's "start this lane's leftovers". The first of the storage lane's leftovers from J112 and J113; after query-c-1.*
+*Journal entry #469 · index-tree-1, written on TheJat-WSL, 2026-12-09, after the user's "start this lane's leftovers". The first of the storage lane's leftovers from J112 and J113; after query-c-1.*
 
 ## Why
 

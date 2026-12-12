@@ -1,6 +1,6 @@
 # Indexes and queries: files found by their attributes, TaajFS version 11 (query-1)
 
-*Journal entry #NNN · query-1, written on TheJat-WSL, 2026-12-08, at the user's request: "go ahead with J112 indexes and queries". After attrs-1 (J111), whose attributes it indexes.*
+*Journal entry #466 · query-1, written on TheJat-WSL, 2026-12-08, at the user's request: "go ahead with J112 indexes and queries". After attrs-1 (J111), whose attributes it indexes.*
 
 ## Why
 

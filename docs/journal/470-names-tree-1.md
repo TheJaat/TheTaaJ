@@ -1,6 +1,6 @@
 # The names map by directory: TaajFS version 13 (names-tree-1)
 
-*Journal entry #NNN · names-tree-1, written on TheJat-WSL, 2026-12-09, after the user's "go ahead with the names map". The second of the storage lane's leftovers; after index-tree-1.*
+*Journal entry #470 · names-tree-1, written on TheJat-WSL, 2026-12-09, after the user's "go ahead with the names map". The second of the storage lane's leftovers; after index-tree-1.*
 
 ## Why
 

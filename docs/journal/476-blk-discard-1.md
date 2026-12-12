@@ -1,6 +1,6 @@
 # DISCARD in the block protocol: TRIM through virtio-blk, NVMe and AHCI (blk-discard-1, for J117)
 
-*Journal entry #NNN · MaK-WSL/devices, 2026-12-09 (night). Wave 3. From `main`; stands alone. Asked for by TheJat-WSL's trim-1 (J117, TaajFS telling the disk what it freed) in the mailbox, to their design (TheJat-WSL 10).*
+*Journal entry #476 · MaK-WSL/devices, 2026-12-09 (night). Wave 3. From `main`; stands alone. Asked for by TheJat-WSL's trim-1 (J117, TaajFS telling the disk what it freed) in the mailbox, to their design (TheJat-WSL 10).*
 
 ## Why
 
