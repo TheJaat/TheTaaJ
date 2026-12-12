@@ -493,8 +493,8 @@ impl Card {
         }
         // SAFETY: inside the BAR (checked above).
         let config = unsafe { bar.add(device.offset as usize) };
-        // SAFETY: inside the BAR (`wiring`, from `isr_at`, checked it).
         let isr = match wiring {
+            // SAFETY: inside the BAR (`wiring`, from `isr_at`, checked it).
             Wiring::Pin(at) => Some(unsafe { bar.add(at as usize) }),
             _ => None,
         };

@@ -43,13 +43,22 @@ pub const NOT_DYNAMIC: u32 = 1;
 pub const REFUSED: u32 = 2;
 pub const NOT_NOW: u32 = 3;
 
-/// Whether a program is linked against shared libraries: it has a
-/// PT_INTERP, or a PT_DYNAMIC that holds something. None if it is not
-/// a 64-bit little-endian ELF file libc can read the header of.
+/// Whether a program is linked against shared libraries, and so needs
+/// imaged: it has a PT_INTERP, or its PT_DYNAMIC names a library
+/// (DT_NEEDED). None if it is not a 64-bit little-endian ELF file libc
+/// can read the header of. `file` is the whole file.
 ///
-/// A PT_DYNAMIC alone is not enough: every static program TheTaaJ links
-/// today has an empty one (size 0, at offset 0, from the linker), and
-/// those must never ask.
+/// A PT_DYNAMIC alone is not enough. A static C program has an empty one
+/// (size 0, at offset 0, from the linker). And every Rust program here is
+/// a static PIE (K25): its PT_DYNAMIC holds its own relocations, which
+/// the kernel writes as it loads it, and names no library. Those must
+/// never ask: counted as dynamic, they were refused for having no note
+/// of their float ABI, and no C program could start one (night-b18).
+/// The programs linked with libc.so have no PT_INTERP either
+/// (tools/build-libc-so.sh), so DT_NEEDED is the only sign of them.
+///
+/// A PT_DYNAMIC that is not wholly in the file counts as dynamic: imaged
+/// then says what is wrong with it.
 pub fn dynamic(file: &[u8]) -> Option<bool> {
     const PT_DYNAMIC: u32 = 2;
     const PT_INTERP: u32 = 3;
@@ -73,12 +82,30 @@ pub fn dynamic(file: &[u8]) -> Option<bool> {
     }
     for header in (first..end).step_by(size) {
         let kind = u32::from_le_bytes(file[header..header + 4].try_into().ok()?);
+        let offset = u64::from_le_bytes(file[header + 8..header + 16].try_into().ok()?);
         let file_size = u64::from_le_bytes(file[header + 32..header + 40].try_into().ok()?);
-        if kind == PT_INTERP || (kind == PT_DYNAMIC && file_size > 0) {
+        if kind == PT_INTERP || (kind == PT_DYNAMIC && needs_a_library(file, offset, file_size)) {
             return Some(true);
         }
     }
     Some(false)
+}
+
+/// Whether the dynamic section at `offset`, `size` bytes of it, names a
+/// library - or cannot be read, being past the end of the file.
+fn needs_a_library(file: &[u8], offset: u64, size: u64) -> bool {
+    const DT_NULL: u64 = 0;
+    const DT_NEEDED: u64 = 1;
+    let section = usize::try_from(offset).ok().zip(usize::try_from(size).ok());
+    let Some(entries) = section.and_then(|(at, size)| file.get(at..at.checked_add(size)?)) else {
+        return size > 0;
+    };
+    // Each entry is a tag and a value, 8 bytes each; DT_NULL ends them.
+    entries
+        .chunks_exact(16)
+        .map(|entry| entry[..8].iter().rev().fold(0u64, |tag, &byte| tag << 8 | u64::from(byte)))
+        .take_while(|&tag| tag != DT_NULL)
+        .any(|tag| tag == DT_NEEDED)
 }
 
 /// Prepare, written into `out`: its length. The path is cut to
@@ -363,6 +390,37 @@ mod tests {
         let mut reason = [0; REASON_MAX];
         assert_eq!(decide(&mut imaged, &file, "/bin/chello", &mut reason), Start::File);
         assert!(imaged.asked.is_empty());
+    }
+
+    /// A program whose PT_DYNAMIC holds these entries (tag, value).
+    fn with_dynamic(entries: &[(u64, u64)]) -> Vec<u8> {
+        let mut file = elf(&[(1, 0x1000), (2, 16 * entries.len() as u64)]);
+        let at = file.len() as u64;
+        file[64 + 56 + 8..64 + 56 + 16].copy_from_slice(&at.to_le_bytes());
+        for (tag, value) in entries {
+            file.extend_from_slice(&tag.to_le_bytes());
+            file.extend_from_slice(&value.to_le_bytes());
+        }
+        file
+    }
+
+    #[test]
+    fn a_static_pie_never_asks_and_one_naming_a_library_does() {
+        // As /cat's: FLAGS_1 (PIE), DEBUG, RELA, RELASZ, and the end. A
+        // DT_NEEDED after the end is not one.
+        let pie = [(0x6fff_fffb, 0x0800_0001), (21, 0), (7, 0x40_6b88), (8, 816), (0, 0), (1, 5)];
+        let file = with_dynamic(&pie);
+        assert_eq!(dynamic(&file), Some(false));
+        let mut imaged = Pretend { answer: Some((REFUSED, "no note", None)), ..Default::default() };
+        let mut reason = [0; REASON_MAX];
+        assert_eq!(decide(&mut imaged, &file, "/cat", &mut reason), Start::File);
+        assert!(imaged.asked.is_empty());
+        // The same with a library named, wherever it stands in the list.
+        assert_eq!(dynamic(&with_dynamic(&[(1, 5), (7, 0x40_6b88), (0, 0)])), Some(true));
+        assert_eq!(dynamic(&with_dynamic(&[(7, 0x40_6b88), (1, 5), (0, 0)])), Some(true));
+        // Cut short: not known, so imaged is asked, and says why.
+        let cut = with_dynamic(&pie);
+        assert_eq!(dynamic(&cut[..cut.len() - 1]), Some(true));
     }
 
     #[test]

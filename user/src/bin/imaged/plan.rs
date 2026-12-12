@@ -4,8 +4,9 @@
 //!
 //! It knows three kinds of program:
 //!
-//! - a static one: NOT_DYNAMIC (libc never asks for one, but imaged reads
-//!   the file itself rather than trust that);
+//! - a static one, at a fixed address or position-independent (every Rust
+//!   program: the kernel relocates it): NOT_DYNAMIC (libc never asks for
+//!   one, but imaged reads the file itself rather than trust that);
 //! - one that names an interpreter (PT_INTERP) but needs nothing from
 //!   one: a fixed-address program (ET_EXEC) whose PT_DYNAMIC, if any, is
 //!   empty - so no library is needed and nothing is relocated. Its
@@ -13,9 +14,9 @@
 //!   the kernel starts as it starts any static program. This is the
 //!   trivial image, and the path every image will take: prepared,
 //!   sealed, handed back, started by init;
-//! - anything else dynamic (libraries named, relocations, a
-//!   position-independent program): linked ahead of time (link.rs,
-//!   shlib-2), if its float ABI is this system's; else REFUSED, with why.
+//! - anything else dynamic (it names libraries): linked ahead of time
+//!   (link.rs, shlib-2), if its float ABI is this system's; else REFUSED,
+//!   with why.
 
 // The reading of a program's header is libc's, the same code, so the
 // two never disagree on what is dynamic.
