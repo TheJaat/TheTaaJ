@@ -104,7 +104,7 @@ fn image(files: &taaj::files::Files, passphrase: &str) -> i64 {
         // and every other, goes on from here (power-4).
         Ok(abi::hibernate::RESUMED) => {
             println!("hibernate: resumed - this machine is back where it was when the image was made");
-            return 0;
+            return restart_drivers();
         }
         Ok(handle) => handle,
         Err(abi::Error::AccessDenied) if taaj::system_info(system).is_ok_and(|i| i.cpus > 1) => {
@@ -318,6 +318,35 @@ fn resume(files: &taaj::files::Files, passphrase: &str) -> i64 {
     let _ = files.rename(USED, FILE);
     println!("hibernate: the kernel did not restore the image ({refused:?}) - made by another kernel, or on a machine with other memory? /{FILE} is back");
     1
+}
+
+/// After a resume (power-5): the devices were set up again by the boot
+/// that restored, their DMA stopped - init restarts their drivers and
+/// what uses them ("resumed", on init.services).
+fn restart_drivers() -> i64 {
+    let Some(services) = taaj::services().and_then(|s| s.lookup("init.services").ok()) else {
+        println!("hibernate: not given init.services - the drivers were not restarted");
+        return 1;
+    };
+    let Ok((answer, theirs)) = taaj::channel_create() else { return 1 };
+    let mut request = alloc::vec![abi::init::services::RESTART];
+    request.extend_from_slice(b"resumed");
+    if taaj::send(services, &request, &[theirs]).is_err() {
+        println!("hibernate: init was not told of the resume");
+        return 1;
+    }
+    // Each stop waits up to 2 s for its service to end: room for many.
+    let mut reply = [0u8; abi::MESSAGE_MAX as usize];
+    match taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + 6000) {
+        Ok((n, _)) if n > 0 && reply[0] == abi::init::services::OK => {
+            println!("hibernate: {}", core::str::from_utf8(&reply[1..n]).unwrap_or("?"));
+            0
+        }
+        _ => {
+            println!("hibernate: init did not restart the drivers");
+            1
+        }
+    }
 }
 
 /// The snapshot's header (kernel64::hibernate's: magic, version, frames,

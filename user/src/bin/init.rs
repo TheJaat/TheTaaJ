@@ -2903,6 +2903,19 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
         let _ = taaj::close(answer);
         return;
     }
+    // After a resume (power-5): not a service's name but the machine's
+    // news, asked by `hibernate` - restart what drives a device, and
+    // what uses it. (No new request in the protocol: a name no service
+    // has, as "init" is above.)
+    if name == RESUMED && message.first() == Some(&RESTART) && found.is_none() {
+        let restarted = restart_after_resume(services, launch);
+        let mut reply = alloc::vec![OK];
+        reply.extend_from_slice(restarted.as_bytes());
+        reply.truncate(abi::MESSAGE_MAX as usize);
+        let _ = taaj::send(answer, &reply, &[]);
+        let _ = taaj::close(answer);
+        return;
+    }
     let status = match (message.first().copied().filter(|_| n >= 1), found) {
         (Some(LIST), _) if n == 1 => {
             for service in services.iter() {
@@ -2976,6 +2989,64 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
     reply.extend_from_slice(&text.as_bytes()[..text.len().min(abi::MESSAGE_MAX as usize - 1)]);
     let _ = taaj::send(answer, &reply, &[]);
     let _ = taaj::close(answer);
+}
+
+/// The name `hibernate` restarts after a resume.
+const RESUMED: &str = "resumed";
+
+/// After a resume (power-5, K245): the machine's memory is the image's,
+/// but its devices were set up again by the boot that restored it, and
+/// their DMA stopped by it. So every driver of a device that moves
+/// memory - a service granted DMA memory (`grant NAME.dma`) - is
+/// stopped and started again, and with it every service that uses
+/// what a restarted one serves (the file service, whose cache is from
+/// before the image was written, after the disk's; net after the
+/// card's), transitively. Stopped in the reverse of the start order,
+/// started in it, as at shutdown and boot. Not the registry, the shell
+/// or a service that stays: the system runs on them, and the shell's
+/// state is what the resume kept. Each is killed, not finished: a
+/// file service's cache must not be written over what the disk has
+/// now. Answers what it restarted.
+fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> Result<Handle, Error>) -> alloc::string::String {
+    let keep = |s: &Service| matches!(s.file.name, "registry" | "shell") || s.file.stays || state(s) != "running";
+    let mut chosen: alloc::vec::Vec<bool> = services.iter().map(|s| !keep(s) && s.file.grants.iter().any(|g| g.handle.ends_with(".dma"))).collect();
+    loop {
+        let served: alloc::vec::Vec<&str> = services.iter().zip(&chosen).filter(|(_, &c)| c).flat_map(|(s, _)| s.file.serves.iter().map(|v| v.name)).collect();
+        let mut more = false;
+        for (s, c) in services.iter().zip(chosen.iter_mut()) {
+            if !*c && !keep(s) && s.file.uses.iter().any(|u| served.contains(u)) {
+                *c = true;
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    for (service, _) in services.iter_mut().zip(&chosen).rev().filter(|(_, &c)| c) {
+        let ended = stop_service(service);
+        println!("[init] resumed: stopped {}{}", service.name, if ended { "" } else { " (it did not end within 2 s)" });
+    }
+    let mut said = alloc::string::String::from("restarted after the resume:");
+    for (service, _) in services.iter_mut().zip(&chosen).filter(|(_, &c)| c) {
+        match launch(service) {
+            Ok(process) => {
+                service.process = process;
+                service.restart_count = 0;
+                if let Some(watch) = service.watch.as_mut() {
+                    watch.restarted(taaj::ticks());
+                }
+                println!("[init] resumed: started {}", service.name);
+                let _ = write!(said, " {}", service.name);
+            }
+            Err(error) => {
+                println!("[init] resumed: {} could not be started ({error:?})", service.name);
+                let _ = write!(said, " {} (failed: {error:?})", service.name);
+            }
+        }
+    }
+    audit(&said);
+    said
 }
 
 /// Switches off or resets (K149): every service stopped in the reverse
