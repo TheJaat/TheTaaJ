@@ -121,7 +121,7 @@ One passed every test: the ‖ct0‖∞ ≥ γ2 check removed from signing.
 - **Coverage:** crypto 98.0% (floor 97).
 - **On TheTaaJ** (under the lock, one at a time): boot64-test, aarch64-test and aarch64-keys-test all passed.
   - ccrypto printed "crypto: 72 checks, all passed" on x86_64 (boot64-test) and on AArch64 (aarch64-keys-test).
-  - aarch64-test itself does not run ccrypto; that is where it found the first time it was looked for.
+  - aarch64-test itself does not run ccrypto; on AArch64 only aarch64-keys-test does, which I learned by looking for the line in aarch64-test's log first.
 
 ## Not done
 
