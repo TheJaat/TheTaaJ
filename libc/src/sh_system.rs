@@ -47,6 +47,8 @@ struct TheTaaJ {
     last: Option<c_int>,
     /// The next job's number: 1, 2, ... as at the keyboard.
     next: u32,
+    /// `set -m` (sh-jobs-2): a job keeps the script's input.
+    monitor: bool,
 }
 
 /// A job started with `&` (J84): its processes (a pipeline's, in
@@ -87,11 +89,131 @@ impl Background {
     fn status(&self) -> i32 {
         self.statuses.last().copied().flatten().unwrap_or(0)
     }
+
+    /// Its processes not known to have ended, with their handles.
+    fn running(&self) -> Vec<[taaj::Handle; 2]> {
+        self.ids
+            .iter()
+            .zip(self.statuses.iter())
+            .filter(|(_, status)| status.is_none())
+            .filter_map(|(&id, _)| crate::spawn::child_process(id))
+            .map(|handle| [handle, abi::wait::READY])
+            .collect()
+    }
+}
+
+/// How long one wait of `wait` lasts at most (sh-jobs-2). It ends as soon
+/// as a process ends or a signal comes; this bounds only a signal that
+/// came just before the wait began, whose trap then waits this long.
+const WAIT_STEP_NS: u64 = 1_000_000_000;
+
+/// A signal with a trap that has come and whose trap has not run yet:
+/// 128 + its number, the status `wait` then returns (POSIX 2.11: the wait
+/// ends at once and the trap is taken). None if none has.
+fn trapped() -> Option<i32> {
+    let pending = CAUGHT.load(Ordering::Acquire);
+    (pending != 0).then(|| 128 + pending.trailing_zeros() as i32)
+}
+
+/// Waits until one of `entries` (process handles) ends, a signal comes,
+/// or WAIT_STEP_NS - whichever is first. The caller looks again.
+fn wait_step(entries: &[[taaj::Handle; 2]]) {
+    let until = taaj::monotonic_ns().saturating_add(WAIT_STEP_NS);
+    let _ = taaj::object_wait_for_or_signal_ns(entries, Some(until));
+}
+
+/// Waits until every process of `job` has ended: Ok; or Err(128 + N) if
+/// signal N, which has a trap, came first - the job stays, to be waited
+/// for again. No wake-up is lost: a process that ends before the wait
+/// begins leaves its handle ready, and the wait returns at once.
+fn finish_or_trap(job: &mut Background) -> Result<(), i32> {
+    loop {
+        if job.ended() {
+            return Ok(());
+        }
+        if let Some(status) = trapped() {
+            return Err(status);
+        }
+        let entries = job.running();
+        if entries.is_empty() {
+            // Not children of this program any more: reap says so (127).
+            job.finish();
+            return Ok(());
+        }
+        wait_step(&entries);
+    }
 }
 
 impl TheTaaJ {
+    /// The job a job spec names (sh-jobs-2, POSIX 2.12's forms, as the
+    /// keyboard's K45 reads them): `%N`; `%%`, `%+`, `%` the current job
+    /// (the newest), `%-` the one before; `%TEXT` the one whose line
+    /// starts so, `%?TEXT` the one whose line has it. Ok(None) for `%N`
+    /// or the current or previous job when there is none - `wait` then
+    /// gives 127, as shell-4b's did for an unknown `%N`; Err for a name
+    /// that fits none, or two.
+    fn job_named(&self, spec: &str) -> Result<Option<usize>, String> {
+        let name = spec.strip_prefix('%').unwrap_or(spec);
+        let mut order: Vec<usize> = (0..self.started.len()).collect();
+        order.sort_by_key(|&at| self.started[at].number);
+        let found: Vec<usize> = match name {
+            "" | "%" | "+" => return Ok(order.last().copied()),
+            "-" => return Ok(order.iter().rev().nth(1).copied()),
+            _ if name.bytes().all(|b| b.is_ascii_digit()) => {
+                let number = name.parse::<u32>().map_err(|_| format!("wait: {spec}: not a job"))?;
+                return Ok(self.started.iter().position(|job| job.number == number));
+            }
+            _ => match name.strip_prefix('?') {
+                Some(text) => order.into_iter().filter(|&at| self.started[at].text.contains(text)).collect(),
+                None => order.into_iter().filter(|&at| self.started[at].text.starts_with(name)).collect(),
+            },
+        };
+        match found[..] {
+            [at] => Ok(Some(at)),
+            [] => Err(format!("wait: {spec}: no such job")),
+            _ => Err(format!("wait: {spec}: names more than one job")),
+        }
+    }
+
+    /// `wait -n [OPERAND]...` (sh-jobs-2; POSIX 2024's wait -n): until the
+    /// next of the jobs named - or of all - ends (one already ended
+    /// counts), its status, and it is forgotten; 127 if there is none.
+    fn wait_next(&mut self, which: &[String]) -> Result<i32, String> {
+        let mut chosen = Vec::new();
+        for operand in which {
+            let at = match operand.strip_prefix('%') {
+                Some(_) => self.job_named(operand)?,
+                None => {
+                    let id = operand.parse::<c_int>().map_err(|_| format!("wait: {operand}: not a process number"))?;
+                    self.started.iter().position(|job| job.ids.contains(&id))
+                }
+            };
+            chosen.extend(at.map(|at| self.started[at].number));
+        }
+        loop {
+            let mut entries = Vec::new();
+            for at in 0..self.started.len() {
+                let job = &mut self.started[at];
+                if !which.is_empty() && !chosen.contains(&job.number) {
+                    continue;
+                }
+                if job.ended() {
+                    return Ok(self.started.remove(at).status());
+                }
+                entries.extend(job.running());
+            }
+            if entries.is_empty() {
+                return Ok(127);
+            }
+            if let Some(status) = trapped() {
+                return Ok(status);
+            }
+            wait_step(&entries);
+        }
+    }
+
     fn new(myself: String, backgrounds: bool) -> TheTaaJ {
-        TheTaaJ { myself, backgrounds, started: Vec::new(), last: None, next: 1 }
+        TheTaaJ { myself, backgrounds, started: Vec::new(), last: None, next: 1, monitor: false }
     }
 }
 
@@ -282,6 +404,9 @@ extern "C" {
     /// signal.c's `signal`.
     #[link_name = "signal"]
     fn signal_c(signal: c_int, handler: usize) -> usize;
+    /// signal.c's `kill`.
+    #[link_name = "kill"]
+    fn kill_c(process: c_int, signal: c_int) -> c_int;
 }
 
 impl System for TheTaaJ {
@@ -399,7 +524,7 @@ impl System for TheTaaJ {
         let Some((mut jobs, heres)) = self.jobs(commands) else { return 1 };
         // Opened here, not by the job's actions: a system with no
         // /dev/null still starts the job, with the script's input.
-        let null = if commands[0].redirections.iter().any(|redirection| redirection.fd() == 0) {
+        let null = if self.monitor || commands[0].redirections.iter().any(|redirection| redirection.fd() == 0) {
             None
         } else {
             open("/dev/null", O_RDONLY).ok()
@@ -428,20 +553,26 @@ impl System for TheTaaJ {
         self.last
     }
 
+    /// sh-jobs-2 adds to shell-4b's: `wait -n`; the job specs `%%`,
+    /// `%+`, `%-`, `%TEXT` and `%?TEXT` beside `%N`; and a signal with a
+    /// trap ending the wait (128 + N, the job kept).
     fn wait_jobs(&mut self, which: &[String]) -> Result<i32, String> {
+        if which.first().is_some_and(|first| first == "-n") {
+            return self.wait_next(&which[1..]);
+        }
         if which.is_empty() {
-            for mut job in core::mem::take(&mut self.started) {
-                job.finish();
+            for job in self.started.iter_mut() {
+                if let Err(status) = finish_or_trap(job) {
+                    return Ok(status);
+                }
             }
+            self.started.clear();
             return Ok(0);
         }
         let mut status = 0;
         for operand in which {
             let found = match operand.strip_prefix('%') {
-                Some(number) => {
-                    let number = number.parse::<u32>().map_err(|_| format!("wait: {operand}: not a job"))?;
-                    self.started.iter().position(|job| job.number == number).map(|at| (at, None))
-                }
+                Some(_) => self.job_named(operand)?.map(|at| (at, None)),
                 None => {
                     let id = operand.parse::<c_int>().map_err(|_| format!("wait: {operand}: not a process number"))?;
                     self.started.iter().position(|job| job.ids.contains(&id)).map(|at| (at, Some(id)))
@@ -452,8 +583,10 @@ impl System for TheTaaJ {
             status = match found {
                 None => 127,
                 Some((at, id)) => {
-                    let mut job = self.started.remove(at);
-                    job.finish();
+                    if let Err(status) = finish_or_trap(&mut self.started[at]) {
+                        return Ok(status);
+                    }
+                    let job = self.started.remove(at);
                     match id.and_then(|id| job.ids.iter().position(|&each| each == id)) {
                         Some(k) => job.statuses[k].unwrap_or(0),
                         None => job.status(),
@@ -462,6 +595,59 @@ impl System for TheTaaJ {
             };
         }
         Ok(status)
+    }
+
+    fn reap_jobs(&mut self) {
+        for job in self.started.iter_mut() {
+            job.ended();
+        }
+    }
+
+    fn kill_jobs(&mut self, signal: c_int, which: &[String]) -> Result<(), Vec<String>> {
+        let mut problems = Vec::new();
+        for operand in which {
+            let ids: Vec<c_int> = if operand.starts_with('%') {
+                match self.job_named(operand) {
+                    Ok(Some(at)) => {
+                        let job = &mut self.started[at];
+                        job.ended();
+                        job.ids.iter().zip(job.statuses.iter()).filter(|(_, status)| status.is_none()).map(|(&id, _)| id).collect()
+                    }
+                    Ok(None) => {
+                        problems.push(format!("kill: {operand}: no such job"));
+                        continue;
+                    }
+                    Err(why) => {
+                        problems.push(why.replacen("wait:", "kill:", 1));
+                        continue;
+                    }
+                }
+            } else {
+                match operand.parse::<c_int>() {
+                    Ok(id) if id > 0 => alloc::vec![id],
+                    _ => {
+                        problems.push(format!("kill: {operand}: not a process number or a job (there are no process groups)"));
+                        continue;
+                    }
+                }
+            };
+            for id in ids {
+                // SAFETY: two numbers, as signal.c's kill takes them.
+                if unsafe { kill_c(id, signal) } != 0 {
+                    problems.push(format!("kill: {operand}: {}", why()));
+                }
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems)
+        }
+    }
+
+    fn job_control(&mut self, on: bool) -> bool {
+        self.monitor = on;
+        true
     }
 
     fn list_jobs(&mut self) -> Vec<String> {
