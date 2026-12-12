@@ -138,6 +138,12 @@ The rest of the volume is sealed. The MAC is checked as soon as the master key i
 
 **On the host and in tests,** `tfstool` takes the wrapping key as 32 bytes from a file (`--key-file`), in place of keyd. The same seal format, so a volume made on the host mounts on TheTaaJ through keyd once the same key is kept there under the slot's name.
 
+**As built (tfs-crypt-4):**
+- **A slot named `keyd:NAME` is the key ring's.** Its master key is wrapped (keyd's seal, bound to "TaajFS master key" and the volume id) under the kept key NAME. mnt asks keyd to open NAME and `Unseal` the slot; the wrapping key never leaves keyd. Any other slot name is a key file's (`/etc/mnt/key`, the fallback, with a warning that it is in the clear).
+- **The key is made where the volume is made, and taken into the ring once.** `tfstool --key-file KEY mkfs IMAGE --encrypt=keyd:NAME` (or `rekey IMAGE KEY keyd:NAME`, the same key, to rename an existing slot), then on TheTaaJ `keyring import seal NAME FILE` (keyring protocol 3's `Import`) and the file removed. Nothing of keyd's is ever exported: the key goes in, never out.
+- **The ring locked at boot:** mnt sends keyd `WaitUnlocked NAME`, which keyd answers once the ring is unlocked and NAME kept. Until then /mnt is absent and mnt says it is waiting for the key ring; the first request after keyd's answer mounts it.
+- The derived key above (`derive(machine key, Seal, "TaajFS volume " || id)`) is not used yet: an imported seal key is simpler and is what a volume made on the host needs. A volume made on TheTaaJ could use either.
+
 **Rotation is rewrapping:**
 1. The master key is opened with the old slot's key and sealed under the new key into the empty slot.
 2. A commit writes the superblock with both slots.
