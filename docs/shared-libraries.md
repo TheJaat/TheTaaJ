@@ -188,7 +188,8 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
   - Chapter 6 §4 describes it.
 - **What is built:** all of it - libc's part (the lock, the flags, the records), the kernel's calls (82-84), init granting the linker to imaged only, imaged's protocol version 2 (`Load`, `Image`) and `link_late`, and libc's dlopen over them (constructors under the lock, destructors at exit, dlsym/dladdr/dl_iterate_phdr over every image). Checked in `imaged64-test` and `aarch64-imaged-test` (`dlopentest`, `maplate`). Journal NNN-shlib-8.
 - **Spawn and map differ on purpose** (TheJat-WSL's mailbox 25): `PROCESS_SPAWN_IMAGE` is gated by the launcher and takes any readable image (a start is init's decision; static and self-built programs must run); `PROCESS_MAP_IMAGE` takes only images imaged marked - the one door for code into a running process.
-- **Not yet:** thread-locals in a late library (shlib-9), `RTLD_NEXT` (shlib-10), and libc.so exporting `memcpy` and the other compiler helpers (a library calling them cannot be linked yet: shlib-8's Bugs).
+- **`RTLD_NEXT`** (shlib-10): dlsym's C front (`libc/c/dlfcn.c`) passes its return address; the search starts after the caller's object - in the global scope, or in the caller's own scope for a library loaded local.
+- **Not yet:** thread-locals in a late library (shlib-9, designed in mailbox 148), and libc.so exporting `memcpy` and the other compiler helpers (a library calling them cannot be linked yet: shlib-8's Bugs).
 
 ### 5a. The float ABI (with hardfloat-1, 2026-12-10)
 

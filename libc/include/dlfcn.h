@@ -1,10 +1,11 @@
-/* dlfcn.h - the objects of a program's image, at run time
+/* dlfcn.h - the objects of a program's images, at run time
  * (libc/src/dynamic.rs). In a program imaged linked with its libraries,
  * dlopen gives a handle for any object the image holds, and dlsym and
- * dladdr read their symbol tables (shlib-7); loading a library the image
- * does not hold is not built yet. In a program linked whole, dlopen(NULL)
- * gives a handle for the program and dlsym finds nothing. dlerror says
- * why a call failed. */
+ * dladdr read their symbol tables (shlib-7); a library it does not hold
+ * is loaded from /system/lib (shlib-8); dlsym(RTLD_NEXT, name) finds the
+ * next definition after the caller's object (shlib-10). In a program
+ * linked whole, dlopen(NULL) gives a handle for the program and dlsym
+ * finds nothing. dlerror says why a call failed. */
 #ifndef _DLFCN_H
 #define _DLFCN_H
 

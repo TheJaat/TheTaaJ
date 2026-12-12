@@ -2448,7 +2448,7 @@ __attribute__((constructor)) static void dep_make(void) { dep_made = seen + 1; }
         let start = Images(vec![Held::read(0, false, &image).unwrap()]);
         let made = link_late("liblate.so", &start, files, no_float_check).unwrap();
         assert_eq!(made.libraries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["liblate.so", "liblatedep.so"]);
-        assert_eq!(made.foreign, 2, "strcmp in libc.so and dlopentest_value in the program, both image 0");
+        assert_eq!(made.foreign, 3, "strcmp and dlsym in libc.so, dlopentest_value in the program: all image 0");
         let (bias0, base) = (0x7_0000_0000u64, 0x20_0000_0000u64);
         let memory = map_late(&made.bytes, base, &[bias0]);
         let word = |at: u64| u64::from_le_bytes(memory[at as usize..at as usize + 8].try_into().unwrap());

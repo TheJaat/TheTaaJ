@@ -756,26 +756,30 @@ pub unsafe extern "C" fn dlopen(name: *const c_char, flags: c_int) -> *mut c_voi
 /// - RTLD_DEFAULT (null) or dlopen(NULL)'s handle: the global scope -
 ///   the program, its libraries breadth first, then the libraries loaded
 ///   later with RTLD_GLOBAL, in load order;
-/// - a library's handle: it, then what it needs, breadth first.
+/// - a library's handle: it, then what it needs, breadth first;
+/// - RTLD_NEXT (shlib-10): the objects after the caller's - in the
+///   global scope if the caller's object is in it, else in the caller's
+///   own scope - so a wrapper finds what it wraps. `caller` is the
+///   caller's return address, from dlsym's C front (libc/c/dlfcn.c).
 ///
 /// Null, with dlerror saying why, for a name no object defines, a
 /// thread-local (its address differs by thread, and the image's one
-/// block does not say where each library's part is), RTLD_NEXT (it
-/// needs the caller's address: not yet), or a program linked whole
-/// (no table of objects). An STT_GNU_IFUNC's resolver is called, and
-/// its answer given, as a dynamic linker does.
+/// block does not say where each library's part is), RTLD_NEXT from an
+/// address no object holds, or a program linked whole (no table of
+/// objects). An STT_GNU_IFUNC's resolver is called, and its answer
+/// given, as a dynamic linker does.
 ///
 /// # Safety
-/// `name` a string; `handle` one dlopen gave, or RTLD_DEFAULT.
+/// `name` a string; `handle` one dlopen gave, RTLD_DEFAULT or RTLD_NEXT.
 #[no_mangle]
-pub unsafe extern "C" fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void {
+pub unsafe extern "C" fn __taaj_dlsym(handle: *mut c_void, name: *const c_char, caller: *const c_void) -> *mut c_void {
     if name.is_null() {
         failed(c"dlsym: no name");
         return ptr::null_mut();
     }
     if handle as isize == -1 {
-        failed(c"dlsym: RTLD_NEXT is not supported yet");
-        return ptr::null_mut();
+        // SAFETY: the caller's string.
+        return unsafe { next(name, caller as usize) };
     }
     let Some(which) = handle_object(handle) else {
         failed(c"dlsym: not a handle dlopen gave");
@@ -796,8 +800,68 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut
     }
     // SAFETY: as above.
     let (order, length) = unsafe { scope(which) };
+    // SAFETY: the lock is held; `wanted` the caller's name.
+    unsafe { search(&all, &order[..length], wanted) }
+}
+
+/// The object of any image that holds `address`.
+///
+/// # Safety
+/// The dlopen lock is held.
+unsafe fn holding(address: usize) -> Option<Id> {
+    // SAFETY: the caller's promise.
+    let (all, count) = unsafe { images() };
+    all[..count].iter().enumerate().find_map(|(k, image)| {
+        let (image, _) = image.as_ref()?;
+        // SAFETY: an object of an image, mapped whole.
+        (0..image.count).find(|&o| unsafe { image.object(o).0.contains(address) }).map(|o| Id { k, o })
+    })
+}
+
+/// dlsym(RTLD_NEXT, name), called from `caller`.
+///
+/// # Safety
+/// `name` a string.
+unsafe fn next(name: *const c_char, caller: usize) -> *mut c_void {
+    if Image::find().is_none() {
+        failed(c"dlsym: RTLD_NEXT in a program linked whole (it holds one object)");
+        return ptr::null_mut();
+    }
+    // SAFETY: the caller's string.
+    let wanted = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
+    let _locked = Locked::take();
+    // SAFETY: the dlopen lock is held.
+    let Some(from) = (unsafe { holding(caller) }) else {
+        failed(c"dlsym: RTLD_NEXT from code no object holds");
+        return ptr::null_mut();
+    };
+    // SAFETY: as above.
+    let (all, _) = unsafe { images() };
+    // SAFETY: as above.
+    let (global, length) = unsafe { scope(None) };
+    let after = match global[..length].iter().position(|&id| id == from) {
+        Some(at) => (global, at + 1, length),
+        // Not global (a library loaded RTLD_LOCAL): what follows it in
+        // its own scope.
+        // SAFETY: as above.
+        None => {
+            let (own, length) = unsafe { scope(Some(from)) };
+            (own, 1, length)
+        }
+    };
+    let (order, first, past) = after;
+    // SAFETY: as above.
+    unsafe { search(&all, &order[first..past], wanted) }
+}
+
+/// The first definition of `wanted` in `order`'s objects - or null, and
+/// dlerror says why.
+///
+/// # Safety
+/// The dlopen lock is held; `all` is `images()`'s answer under it.
+unsafe fn search(all: &[Option<(Image, bool)>; IMAGES], order: &[Id], wanted: &[u8]) -> *mut c_void {
     let mut thread_local = false;
-    for &Id { k, o } in &order[..length] {
+    for &Id { k, o } in order {
         let Some((image, _)) = all[k] else { continue };
         let (object, _) = image.object(o);
         // SAFETY: an object of an image, mapped whole for the program's
