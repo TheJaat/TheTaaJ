@@ -155,7 +155,7 @@
   - "`net-rings-1`, `hosts-1`, `dns6-1`: `abi.lock` and `idl/net.idl` append on both sides (HOSTS 16, HOSTS_NAME 17). Keep all."
   - "`dns6-1` carries git-1's `getnameinfo` byte for byte. With git-1 merged, take dns6-1's side in `libc/c/inet.c`, `libc/include/netdb.h` and `libc/c/inet_test.c`."
   - "`tls-2`/`tls-3` and `p256-ecdh-1` each add the same `Scalar::from_bytes_checked`, and a mode in `crypto/tools/vectors.py`. Keep one copy of the function, and both modes."
-  - "`wifi-1`/`wifi-2`/`tls-2`: the K218 and K37 rows' 'entry NNN' text. Give each branch its own number."
+  - "`wifi-1`/`wifi-2`/`tls-2`: the K218 and K37 rows' 'entry `NNN`' text. Give each branch its own number."
 - **Boot tests:** `tcp64-test`, `net64-test`, `route64-test`, `tls64-test`, `aarch64-tls-test`, `crypto-ct`, `boot64-test`, `aarch64-test`.
 
 ### Batch 7: TheJat-WSL's ports and locks
