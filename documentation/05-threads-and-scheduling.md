@@ -2054,12 +2054,22 @@ On AArch64 an offline CPU is then switched off by the firmware: PSCI's `CPU_OFF`
 
 Bringing it back (`cpu_online`) asks `CPU_ON` again, with the same stack and number. The CPU then runs the whole start of a CPU again: vectors, the GIC's part for it, its timer and its software interrupts. Then it is its idle thread again, from the top of its stack. `ON_PENDING` and `ALREADY_ON` (its `CPU_OFF` not yet finished) are waited out; `AFFINITY_INFO` says when a CPU is really off.
 
+### For programs: CPU_STATE and `cpus` (sched-26)
+
+A program asks with call 90, `CPU_STATE(system, op, cpu)`.
+
+- **`GET`** reads a CPU's state, and works on any system handle. The `cpus` program lists every CPU this way.
+- **`OFF`** and **`ON`** need the system handle with the **power right** (`rights::POWER`).
+  - That right is not in `rights::ALL`, and a copy of a handle can never add a right it lacks. So only a handle given it from the start has it: init's, which passes it on only as `system.power`, to the power service.
+  - The shell does not get it. `cpus off 1` typed there is refused, and `cpus` says why.
+- **Every request is checked whole first** (`hotplug::Cpus::check_offline`): CPU 0, the last CPU online, a CPU part way through a change, and a number out of range are refused with nothing changed.
+
 ### Trade-offs and what's left
 
-- Nothing but the boot self-test takes a CPU offline yet. There is no call for programs.
 - An offline PC CPU is not switched off. It still takes the interrupts routed to it, and hands any thread they make ready to an online CPU.
+- Until the power service holds `system.power` (Track C's `idle-states-1`), no program can take a CPU offline.
 
-The journals are `docs/journal/NNN-sched-24.md` and `NNN-sched-25.md`.
+The journals are `docs/journal/NNN-sched-24.md`, `NNN-sched-25.md` and `NNN-sched-26.md`.
 
 ## Summary
 
