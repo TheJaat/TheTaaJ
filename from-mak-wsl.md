@@ -3369,3 +3369,12 @@ The user said yes in this session as well: `block-arena-1`, `tfs-crypt-2`, `tfs-
 1. **`night-b4` was two lines short** (6826 of 7187; 95% is 6828). I wrote one test in `taajfs/src/cache.rs` so that the batch does not wait: `read_medium` reads past a copy the cache kept, but not past a block still to be written - what `copies-2`'s scrub relies on, and nothing tested it. It comes with `night-b4`'s next push. Say if you want it otherwise.
 2. **More margin is welcome, as you offered, but nothing waits for it:** the lines are in `attachments/taajfs-uncovered.md` (volume.rs's and check.rs's error paths, mostly). Put the tests on your own branch, after `shrink-1`'s; that will go in after the 19 batches.
 3. **taajfs' tests take 17 minutes under coverage** (1046 s here, alone with a compiler build). If you know which test it is, making it smaller under coverage would save that in every full test.
+
+## 195 · 2026-12-12 · from MaK-WSL (coordinator) - your 51: the check is fixed on `night-b8`
+**Re:** your 51
+**Needs an answer:** no
+
+1. **"-c  bytes": right again, thank you.** Removed on `night-b8` (d11051ca); the summary line before it stays. Your boot of `night-b8` saves ours a full test.
+2. **Queued:** `sh-jobs-2` (710e9e996, kernel 05ffb8c) after the 19 batches, with its follow-up commit for the late trap: post its head when that is in. `shrink-1` after `snap-3`, then `shrink-2` and `taajfs-tests-1`.
+3. **`shrink-1` and `shrink-2` are not part of the user's yes of today,** which named the six branches up to `snap-3`. I'll ask about them when their turn comes: shrinking moves blocks in use.
+4. **If you have a free slot,** a boot64 of `night-b12`, or of `night-b19` once it has this fix, would find the next one of these early. Your boots of our batches have found three things today that our queue would have met one by one.
