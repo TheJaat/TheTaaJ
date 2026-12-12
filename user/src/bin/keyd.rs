@@ -1,5 +1,8 @@
 //! keyd - the keyring (K182): a program is given a channel to a key, never
 //! the key itself, and asks keyd to seal, open, sign or derive with it.
+//! A signing key is Ed25519 alone, or hybrid (Ed25519 and ML-DSA-65,
+//! keyring-pq-1), which signs only signature blocks, as packages are
+//! signed (`keyring::sign_block`, `docs/signatures.md`).
 //!
 //! Two request channels: "keyring", on which keys are made for the moment,
 //! and "keyring.admin", on which kept keys are also made, opened, listed
@@ -204,7 +207,7 @@ impl Keyd {
             Some(protocol::Request::Make(protocol::Make { kind, name })) if key_channel.is_some() && (admin || name.is_empty()) => {
                 let made = match Kind::from_u8(kind) {
                     None => Err(Error::WrongKind),
-                    Some(kind) if name.is_empty() => keyring::make(&mut TaajRandom).map(|secret| (kind, secret, false)),
+                    Some(kind) if name.is_empty() => keyring::make_for(kind, &mut TaajRandom).map(|secret| (kind, secret, false)),
                     Some(kind) => self.ring.make_kept::<Audited>(name, kind, &mut self.disk, &mut TaajRandom).map(|secret| (kind, secret, true)),
                 };
                 used_key = self.handed(made, key_channel, reply);
@@ -318,7 +321,12 @@ impl Keyd {
             Some(protocol::Request::Seal(protocol::Seal { aad, data })) if kind == Kind::Seal => keyring::seal::<Audited>(&key.secret, aad, data, &mut TaajRandom),
             Some(protocol::Request::Unseal(protocol::Unseal { aad, sealed })) if kind == Kind::Seal => keyring::open::<Audited>(&key.secret, aad, sealed),
             Some(protocol::Request::Sign(protocol::Sign { data })) if kind == Kind::Sign => Ok(keyring::sign::<Audited>(&key.secret, data).to_vec()),
-            Some(protocol::Request::Public(_)) if kind == Kind::Sign => Ok(keyring::public::<Audited>(&key.secret).to_vec()),
+            Some(protocol::Request::Public(_)) if matches!(kind, Kind::Sign | Kind::SignHybrid) => keyring::public_key::<Audited>(&key.secret, kind),
+            // keyring-pq-1: a block of docs/signatures.md, by either kind
+            // of signing key - a sign-hybrid key signs only these.
+            Some(protocol::Request::SignBlock(protocol::SignBlock { context, digest })) if matches!(kind, Kind::Sign | Kind::SignHybrid) => {
+                keyring::sign_block::<Audited>(&key.secret, kind, context.as_bytes(), digest, &mut TaajRandom)
+            }
             Some(protocol::Request::Describe(_)) => Ok([kind as u8, kept as u8].to_vec()),
             Some(protocol::Request::Derive(protocol::Derive { kind: wanted, context })) if kind == Kind::Derive && new_channel.is_some() => {
                 let derived = Kind::from_u8(wanted)
@@ -333,7 +341,9 @@ impl Keyd {
                 }
                 return;
             }
-            Some(protocol::Request::Seal(_) | protocol::Request::Unseal(_) | protocol::Request::Sign(_) | protocol::Request::Public(_) | protocol::Request::Derive(_)) => {
+            Some(
+                protocol::Request::Seal(_) | protocol::Request::Unseal(_) | protocol::Request::Sign(_) | protocol::Request::Public(_) | protocol::Request::Derive(_) | protocol::Request::SignBlock(_),
+            ) => {
                 Err(Error::WrongKind)
             }
             _ => {

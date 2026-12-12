@@ -116,7 +116,8 @@ fn lengths_out_of_range_are_refused() {
     assert_eq!(open::<Ours>(&k, &[0; AAD_MAX + 1], &[0; SEALED_EXTRA]), Err(Error::Length));
     assert_eq!(derive::<Ours>(&k, Kind::Seal, &[0; CONTEXT_MAX + 1]).map(|_| ()), Err(Error::Length));
     assert_eq!(seal::<Ours>(&k, b"", b"x", &mut Empty), Err(Error::Random));
-    assert_eq!(make(&mut Empty).map(|_| ()), Err(Error::Random));
+    assert_eq!(make_for(Kind::Seal, &mut Empty).map(|_| ()), Err(Error::Random));
+    assert_eq!(make_for(Kind::SignHybrid, &mut Empty).map(|_| ()), Err(Error::Random));
 }
 
 /// The construction, pinned: an independent computation of one seal
@@ -175,8 +176,8 @@ fn names() {
         assert!(!valid_name(bad), "{bad:?}");
     }
     assert_eq!(Kind::from_u8(0), None);
-    assert_eq!(Kind::from_u8(4), None);
-    for kind in [Kind::Seal, Kind::Sign, Kind::Derive] {
+    assert_eq!(Kind::from_u8(5), None);
+    for kind in [Kind::Seal, Kind::Sign, Kind::Derive, Kind::SignHybrid] {
         assert_eq!(Kind::from_u8(kind as u8), Some(kind));
         assert!(!kind.name().is_empty());
     }
@@ -399,4 +400,135 @@ fn kept_keys_are_at_most_kept_max() {
     assert!(listed + 1 < 16 * 1024);
     ring.forget("k0", &mut disk).unwrap();
     assert!(ring.make_kept::<Ours>("one-more", Kind::Seal, &mut disk, &mut random).is_ok());
+}
+
+// ---- hybrid signing keys (keyring-pq-1) ----
+
+use pkg::signature::{check_block, verify, Policy, PublicKey, Refused};
+
+const PACKAGE: &str = "TheTaaJ package 1";
+
+/// `bytes` with `kind`'s block of `PACKAGE` over them, by `key`.
+fn signed<S: Suite>(key: &Secret, kind: Kind, bytes: &[u8]) -> Vec<u8> {
+    let block = sign_block::<S>(key, kind, PACKAGE.as_bytes(), &S::sha256(bytes), &mut Counter(40)).unwrap();
+    [bytes, &block[..]].concat()
+}
+
+fn hybrid_blocks<S: Suite>() {
+    let key = make_for(Kind::SignHybrid, &mut Counter(30)).unwrap();
+    assert_eq!(key.bytes().len(), 64);
+    let public = PublicKey::from_bytes(&public_key::<S>(&key, Kind::SignHybrid).unwrap()).unwrap();
+    assert!(public.is_hybrid());
+    // The same key as a package key's file of the same 64 bytes.
+    assert_eq!(pkg::Signer::from_seed::<S>(key.bytes()).unwrap().public::<S>(), public);
+    // Its block is pkg's version 2: checked as a package's is.
+    let bytes = signed::<S>(&key, Kind::SignHybrid, b"a package's bytes");
+    assert_eq!(bytes.len(), 17 + tsig::BLOCK_HYBRID);
+    for policy in [Policy::AcceptClassic, Policy::RequireHybrid] {
+        assert_eq!(verify::<S>(PACKAGE, &bytes, &[public.clone()], policy), Ok((&b"a package's bytes"[..], public.clone())));
+    }
+    // In another context, or over other bytes: forged.
+    assert_eq!(verify::<S>("TheTaaJ program 1", &bytes, &[public.clone()], Policy::AcceptClassic).err(), Some(Refused::Forged));
+    let block = &bytes[17..];
+    assert_eq!(check_block::<S>(PACKAGE, &S::sha256(b"other bytes"), block, &[public.clone()], Policy::AcceptClassic).err(), Some(Refused::Forged));
+    // Either half changed: forged.
+    for at in [0, 1000, block.len() - 64, block.len() - 1] {
+        let mut changed = block.to_vec();
+        changed[at] ^= 1;
+        assert_eq!(check_block::<S>(PACKAGE, &S::sha256(b"a package's bytes"), &changed, &[public.clone()], Policy::AcceptClassic).err(), Some(Refused::Forged), "byte {at}");
+    }
+
+    // A Sign key's block is version 1: Ed25519 alone, under the policy.
+    let classic = make_for(Kind::Sign, &mut Counter(31)).unwrap();
+    let classic_public = PublicKey::from_bytes(&public_key::<S>(&classic, Kind::Sign).unwrap()).unwrap();
+    assert_eq!(public_key::<S>(&classic, Kind::Sign).unwrap(), crate::public::<S>(&classic));
+    let bytes = signed::<S>(&classic, Kind::Sign, b"x");
+    assert_eq!(bytes.len(), 1 + tsig::BLOCK);
+    assert!(verify::<S>(PACKAGE, &bytes, &[classic_public.clone()], Policy::AcceptClassic).is_ok());
+    assert_eq!(verify::<S>(PACKAGE, &bytes, &[classic_public], Policy::RequireHybrid).err(), Some(Refused::ClassicOnly));
+}
+
+#[test]
+fn a_hybrid_key_signs_blocks_pkg_checks() {
+    hybrid_blocks::<Ours>();
+    #[cfg(feature = "audited")]
+    hybrid_blocks::<Audited>();
+}
+
+#[cfg(feature = "audited")]
+#[test]
+fn either_suite_checks_the_others_blocks() {
+    let key = make_for(Kind::SignHybrid, &mut Counter(32)).unwrap();
+    let public = PublicKey::from_bytes(&public_key::<Ours>(&key, Kind::SignHybrid).unwrap()).unwrap();
+    assert_eq!(public_key::<Audited>(&key, Kind::SignHybrid).unwrap(), public.to_bytes());
+    // The same rnd (Counter(40)): the same block from either suite.
+    assert_eq!(signed::<Ours>(&key, Kind::SignHybrid, b"b"), signed::<Audited>(&key, Kind::SignHybrid, b"b"));
+    assert!(verify::<Audited>(PACKAGE, &signed::<Ours>(&key, Kind::SignHybrid, b"b"), &[public], Policy::RequireHybrid).is_ok());
+}
+
+#[test]
+fn signing_blocks_refused() {
+    let hybrid = make_for(Kind::SignHybrid, &mut Counter(33)).unwrap();
+    let digest = [0u8; DIGEST];
+    let block = |key: &Secret, kind, context: &[u8], digest: &[u8]| sign_block::<Ours>(key, kind, context, digest, &mut Counter(1)).map(|_| ());
+    // Not a signing key.
+    for kind in [Kind::Seal, Kind::Derive] {
+        assert_eq!(block(&key(1), kind, b"c", &digest), Err(Error::WrongKind));
+        assert_eq!(public_key::<Ours>(&key(1), kind), Err(Error::WrongKind));
+    }
+    // A secret not its kind's length.
+    assert_eq!(block(&key(1), Kind::SignHybrid, b"c", &digest), Err(Error::Length));
+    assert_eq!(block(&hybrid, Kind::Sign, b"c", &digest), Err(Error::Length));
+    assert_eq!(public_key::<Ours>(&hybrid, Kind::Sign), Err(Error::Length));
+    // Contexts and digests out of range.
+    let long = [b'x'; 65];
+    for context in [&b""[..], b"tab\t", b"\xff", &long[..]] {
+        assert_eq!(block(&hybrid, Kind::SignHybrid, context, &digest), Err(Error::Length), "{context:?}");
+    }
+    assert!(block(&hybrid, Kind::SignHybrid, &long[..64], &digest).is_ok());
+    for digest in [&[0u8; 31][..], &[0u8; 33], &[]] {
+        assert_eq!(block(&hybrid, Kind::SignHybrid, b"c", digest), Err(Error::Length));
+    }
+    // No random bytes for ML-DSA's rnd.
+    assert_eq!(sign_block::<Ours>(&hybrid, Kind::SignHybrid, b"c", &digest, &mut Empty).map(|_| ()), Err(Error::Random));
+    assert_eq!(Secret::of(&[0; 33]).map(|_| ()), None);
+}
+
+#[test]
+fn hybrid_keys_derived_and_kept() {
+    // Derived: 64 bytes, the same each time, not a Sign key's.
+    let k = key(5);
+    let a = derive::<Ours>(&k, Kind::SignHybrid, b"ctx").unwrap();
+    assert_eq!(a.bytes().len(), 64);
+    assert_eq!(a.bytes(), derive::<Ours>(&k, Kind::SignHybrid, b"ctx").unwrap().bytes());
+    assert_ne!(&a.bytes()[..32], derive::<Ours>(&k, Kind::Sign, b"ctx").unwrap().bytes());
+    assert!(sign_block::<Ours>(&a, Kind::SignHybrid, b"c", &[0; 32], &mut Counter(2)).is_ok());
+
+    // Kept: a file of 9 + 64 + 40 bytes, sealed; opened as it was made.
+    let mut disk = Disk::default();
+    let mut random = Counter(50);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    let made = ring.make_kept::<Ours>("h", Kind::SignHybrid, &mut disk, &mut random).unwrap();
+    let file = disk.files["var/keys/h.key"].clone();
+    assert_eq!(file.len(), 9 + 64 + SEALED_EXTRA);
+    assert!(!file.windows(32).any(|w| w == &made.bytes()[..32] || w == &made.bytes()[32..]));
+    let (kind, opened) = ring.open_kept::<Ours>("h", &mut disk).unwrap();
+    assert_eq!((kind, opened.bytes()), (Kind::SignHybrid, made.bytes()));
+    // Its kind byte made Sign, or a Sign key's made SignHybrid: the
+    // length is not the kind's.
+    let mut changed = file.clone();
+    changed[8] = Kind::Sign as u8;
+    disk.files.insert("var/keys/h.key".to_string(), changed);
+    assert_eq!(ring.open_kept::<Ours>("h", &mut disk).map(|_| ()), Err(Error::Damaged));
+    ring.make_kept::<Ours>("s", Kind::Sign, &mut disk, &mut random).unwrap();
+    let mut changed = disk.files["var/keys/s.key"].clone();
+    changed[8] = Kind::SignHybrid as u8;
+    disk.files.insert("var/keys/s.key".to_string(), changed);
+    assert_eq!(ring.open_kept::<Ours>("s", &mut disk).map(|_| ()), Err(Error::Damaged));
+    // Too short for any kind.
+    disk.files.insert("var/keys/h.key".to_string(), file[..8].to_vec());
+    assert_eq!(ring.open_kept::<Ours>("h", &mut disk).map(|_| ()), Err(Error::Damaged));
+    disk.files.insert("var/keys/h.key".to_string(), file);
+    assert!(ring.open_kept::<Ours>("h", &mut disk).is_ok());
 }

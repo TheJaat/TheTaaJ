@@ -236,3 +236,18 @@ fn a_key_id_collision_attempt() {
     hybrid_with_classic_id[at..at + 32].copy_from_slice(&classic_key.id::<Ours>());
     assert_eq!(verify::<Ours>(CONTEXT, &hybrid_with_classic_id, &[classic_key, public.clone()], Policy::AcceptClassic), Err(Refused::UntrustedKey));
 }
+
+#[test]
+fn signed_from_a_digest() {
+    for key in [classic(), hybrid(9)] {
+        assert_eq!(
+            sign_digest::<Ours>(CONTEXT, &Ours::sha256(b"some bytes"), &key, &[3; 32]),
+            sign::<Ours>(CONTEXT, b"some bytes", &key, &[3; 32])
+        );
+    }
+    assert!(valid_context(CONTEXT) && valid_context(" ") && valid_context(&"x".repeat(CONTEXT_MAX)));
+    for bad in ["", "tab\there", "nul\0", "\u{e9}t\u{e9}"] {
+        assert!(!valid_context(bad), "{bad:?}");
+    }
+    assert!(!valid_context(&"x".repeat(CONTEXT_MAX + 1)));
+}

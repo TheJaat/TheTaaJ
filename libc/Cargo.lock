@@ -96,6 +96,7 @@ name = "keyring"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "pkg",
 ]
 
 [[package]]

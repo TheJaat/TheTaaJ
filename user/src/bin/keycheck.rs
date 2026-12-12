@@ -6,6 +6,9 @@
 //!                       "keycheck-passphrase" (a test disk's ring)
 //!   keycheck kept NAME  the kept key NAME still opens and seals (after
 //!                       a restart of the machine or of keyd)
+//!
+//! Hybrid signing keys (keyring-pq-1): their blocks' form here; that
+//! they check, by `pkg add` in keyring-test (`hybrid` says why).
 
 #![no_std]
 #![no_main]
@@ -14,6 +17,7 @@ extern crate alloc;
 
 use alloc::vec;
 use crypto::{Audited, Suite};
+use pkg::signature::{BLOCK, BLOCK_HYBRID, PUBLIC_HYBRID};
 use taaj::keyring::{Key, KeyError, Keyring, Kind, BAD_NAME, DATA_MAX, EXISTS, FORGED, LENGTH, LOCKED, NO_SUCH, REFUSED, WRONG_KIND};
 use taaj::println;
 
@@ -61,6 +65,50 @@ fn unlock(admin: &Keyring) -> Result<bool, KeyError> {
     admin.unlock(PASSPHRASE)
 }
 
+const PACKAGE: &str = "TheTaaJ package 1";
+
+/// Hybrid signing keys (keyring-pq-1), through keyd's channels; `seal`
+/// and `signer`: a sealing key and an Ed25519 key. Their blocks' form is
+/// checked here; whether they check is pkg's to say - `pkg add` takes a
+/// package signed this way in keyring-test, and the keyring crate's host
+/// tests run every refusal. (Checking them here would put ML-DSA's
+/// verification in keycheck, on every test disk: 86 KiB, more room than
+/// a test disk has to spare.)
+fn hybrid(checks: &mut Checks, ring: &Keyring, seal: &Key, signer: &Key) {
+    let hybrid = ring.make(Kind::SignHybrid).expect("a hybrid signing key");
+    checks.check(hybrid.describe().ok() == Some((Kind::SignHybrid, false)), "a hybrid key describes itself");
+    let public = hybrid.public_key().expect("its public key");
+    checks.check(public.len() == PUBLIC_HYBRID, "a hybrid public key is 1984 bytes");
+    let id = Audited::sha256(&[&b"TheTaaJ hybrid key 1\0"[..], &public].concat());
+    // Its blocks: version 2, algorithm 2, its id.
+    let digest = Audited::sha256(b"a package's bytes");
+    let block = hybrid.sign_block(PACKAGE, &digest).expect("a block");
+    let tail = &block[block.len().saturating_sub(BLOCK)..];
+    checks.check(block.len() == BLOCK_HYBRID && tail[..6] == *b"TSIG\x02\x02" && tail[6..38] == id, "a hybrid key's block is version 2's, with its id");
+    checks.check(hybrid.sign_block(PACKAGE, &digest).ok().is_some_and(|again| again.len() == block.len() && again[..3309] != block[..3309] && again[3309..] == block[3309..]), "each block's ML-DSA half drawn afresh (hedged), its Ed25519 half the same");
+    // Its halves sign together only: no Ed25519 signature alone.
+    checks.check(refused(hybrid.sign(b"x"), WRONG_KIND), "a hybrid key does not sign alone with Ed25519");
+    checks.check(refused(hybrid.public(), LENGTH), "nor has an Ed25519 public key alone");
+    checks.check(refused(hybrid.seal(b"", b"x"), WRONG_KIND), "a hybrid key does not seal");
+    checks.check(refused(seal.sign_block(PACKAGE, &digest), WRONG_KIND), "a sealing key signs no block");
+    for context in ["", "tab\there", "\u{e9}", &"x".repeat(65)] {
+        checks.check(refused(hybrid.sign_block(context, &digest), LENGTH), "a context not 1 to 64 printable ASCII is LENGTH");
+    }
+    // An Ed25519 key's block: version 1, and its signature is Ed25519's
+    // over pkg's message.
+    let ed = signer.public().expect("its public key");
+    let block = signer.sign_block(PACKAGE, &digest).expect("an Ed25519 key's block");
+    let message = [PACKAGE.as_bytes(), &[0], &digest].concat();
+    let signature: [u8; 64] = block[38..].try_into().unwrap_or([0; 64]);
+    checks.check(block.len() == BLOCK && block[..6] == *b"TSIG\x01\x01" && block[6..38] == Audited::sha256(&ed), "an Ed25519 key's block is version 1's, with its id");
+    checks.check(Audited::ed25519_verify(&ed, &message, &signature).is_ok(), "and its signature is over pkg's message");
+    // Derived: the same hybrid key each time for the same context.
+    let root = ring.make(Kind::Derive).expect("a deriving key");
+    let one = root.derive(Kind::SignHybrid, b"hybrid").expect("a derived hybrid key");
+    let two = root.derive(Kind::SignHybrid, b"hybrid").expect("derived again");
+    checks.check(one.public_key().ok().is_some_and(|key| key.len() == PUBLIC_HYBRID) && one.public_key().ok() == two.public_key().ok(), "a derived hybrid key is the same each time");
+}
+
 fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     // A key for as long as it is held: sealed and opened.
     let seal = ring.make(Kind::Seal).expect("a sealing key");
@@ -92,6 +140,7 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     checks.check(Audited::ed25519_verify(&public, b"a package's bytes", &signature).is_ok(), "a signature verifies with its public key");
     checks.check(Audited::ed25519_verify(&public, b"another's bytes", &signature).is_err(), "and not for other bytes");
     checks.check(refused(signer.seal(b"", b"x"), WRONG_KIND), "a signing key does not seal");
+    hybrid(checks, ring, &seal, &signer);
 
     // Deriving: the same key each time for the same context.
     let root = ring.make(Kind::Derive).expect("a deriving key");
@@ -141,6 +190,14 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     let reopened = admin.open("keycheck").expect("the kept key opened");
     checks.check(reopened.unseal(b"kept", &kept_seal).is_ok(), "the kept key opened again opens what it sealed");
     checks.check(admin.list().map(|names| names.iter().any(|n| n == "keycheck")).unwrap_or(false), "listed");
+    // A kept hybrid key: opened again, the same key.
+    let _ = admin.forget("keycheck-hybrid");
+    let kept_hybrid = admin.make_kept(Kind::SignHybrid, "keycheck-hybrid").expect("a kept hybrid key");
+    checks.check(kept_hybrid.describe().ok() == Some((Kind::SignHybrid, true)), "a kept hybrid key describes itself");
+    let hybrid_again = admin.open("keycheck-hybrid").expect("the kept hybrid key opened");
+    checks.check(kept_hybrid.public_key().ok().is_some_and(|key| key.len() == 1984) && kept_hybrid.public_key().ok() == hybrid_again.public_key().ok(), "and opened again it is the same key");
+    admin.forget("keycheck-hybrid").expect("forgotten");
+    drop((kept_hybrid, hybrid_again));
 
     // Locked: kept keys' channels close; others go on.
     admin.lock().expect("locked");

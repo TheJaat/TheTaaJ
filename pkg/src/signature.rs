@@ -217,7 +217,21 @@ fn message(context: &str, digest: &[u8; 32], header: Option<&[u8]>) -> Vec<u8> {
 /// ML-DSA's rnd (FIPS 204's hedged signing; zeros for the deterministic
 /// one); an Ed25519 key does not use it.
 pub fn sign<S: Suite>(context: &str, bytes: &[u8], key: &Signer, random: &[u8; 32]) -> Vec<u8> {
-    let digest = S::sha256(bytes);
+    sign_digest::<S>(context, &S::sha256(bytes), key, random)
+}
+
+/// Whether `context` may be one: 1 to CONTEXT_MAX bytes of printable
+/// ASCII. For contexts not this crate's own - the keyring's, asked by a
+/// program (keyring-pq-1) - to be checked before `sign_digest`.
+pub fn valid_context(context: &str) -> bool {
+    (1..=CONTEXT_MAX).contains(&context.len()) && context.bytes().all(|byte| (0x20..0x7f).contains(&byte))
+}
+
+/// `sign`, for bytes whose SHA-256 is `digest`: the same block, by the
+/// same rules. The keyring signs this way, given the digest and never
+/// the bytes (keyring-pq-1).
+pub fn sign_digest<S: Suite>(context: &str, digest: &[u8; 32], key: &Signer, random: &[u8; 32]) -> Vec<u8> {
+    let digest = *digest;
     let id = key.public::<S>().id::<S>();
     let mut tail = [0u8; BLOCK];
     tail[..4].copy_from_slice(&MAGIC);

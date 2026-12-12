@@ -1,11 +1,11 @@
-/* The `keyring` protocol, version 1. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+/* The `keyring` protocol, version 2. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
  * Written by tools/idl from idl/keyring.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_KEYRING_H
 #define TAAJ_PROTOCOL_KEYRING_H
 
 #include <taaj/wire.h>
 
-#define KEYRING_VERSION 1
+#define KEYRING_VERSION 2
 #define KEYRING_OP_VERSION 0
 #define KEYRING_OP_PING 1
 #define KEYRING_OP_MAKE 2
@@ -21,6 +21,7 @@
 #define KEYRING_OP_PUBLIC 19
 #define KEYRING_OP_DERIVE 20
 #define KEYRING_OP_DESCRIBE 21
+#define KEYRING_OP_SIGN_BLOCK 22
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t keyring_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -141,7 +142,7 @@ static inline size_t keyring_unseal_encode(unsigned char *out, size_t room, cons
     return at;
 }
 
-/* On a sign key's channel: an Ed25519 signature of `data`. Answered Answer with its 64 bytes. Handles: answer. Its length, or 0 if it does not fit. */
+/* On a sign key's channel (kind 2): an Ed25519 signature of `data`. Answered Answer with its 64 bytes. A sign-hybrid key answers WRONG_KIND: its halves sign together, in blocks (SignBlock). Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t keyring_sign_encode(unsigned char *out, size_t room, const void *data, size_t data_length)
 {
     size_t at = 0;
@@ -152,7 +153,7 @@ static inline size_t keyring_sign_encode(unsigned char *out, size_t room, const 
     return at;
 }
 
-/* On a sign key's channel: answered Answer with its 32-byte public key. Handles: answer. Its length, or 0 if it does not fit. */
+/* On a sign key's channel: answered Answer with its public key as its `.pub` file holds it (docs/signatures.md): 32 bytes, or a sign-hybrid key's 1984 (Ed25519's, then ML-DSA-65's). Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t keyring_public_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
@@ -179,6 +180,19 @@ static inline size_t keyring_describe_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 21))
+        return 0;
+    return at;
+}
+
+/* Since version 2 (keyring-pq-1). On a sign or sign-hybrid key's channel: the signature block of docs/signatures.md for `context` (1 to 64 printable ASCII bytes: what is signed, as "TheTaaJ package 1") over bytes whose SHA-256 is `digest` (32 bytes) - version 1 for a sign key, version 2 (both signatures over the same message) for a sign-hybrid one, what pkg checks. Answered Answer with the block, or LENGTH. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t keyring_sign_block_encode(unsigned char *out, size_t room, const void *context, size_t context_length, const void *digest, size_t digest_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 22))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, context, context_length))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, digest, digest_length))
         return 0;
     return at;
 }

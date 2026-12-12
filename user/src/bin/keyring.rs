@@ -6,9 +6,21 @@
 //!   keyring unlock shown           the same, typed at the keyboard
 //!   keyring lock                   the master key forgotten
 //!   keyring list                   the kept keys
-//!   keyring make seal|sign|derive NAME   a new key, kept
+//!   keyring make seal|sign|sign-hybrid|derive NAME   a new key, kept
 //!   keyring public NAME            a kept signing key's public key, in hex
+//!   keyring public NAME raw        the same as its .pub file holds it
+//!                                  (keyring public k raw > k.pub)
+//!   keyring sign NAME CONTEXT... < IN > OUT
+//!                                  IN copied to OUT with a signature block
+//!                                  of CONTEXT after it (docs/signatures.md),
+//!                                  by the kept key NAME - the context's
+//!                                  words joined by spaces (the shell has
+//!                                  no quotes): a package signed with
+//!                                  `keyring sign k TheTaaJ package 1`
 //!   keyring forget NAME            a kept key removed
+//!
+//! A sign-hybrid key (keyring-pq-1) is Ed25519 and ML-DSA-65; it signs
+//! blocks only, version 2, both halves over the same message.
 //!
 //! The passphrase is never an argument: the shell writes each line it
 //! runs to the log. It is read from standard input, a line, and wiped.
@@ -23,7 +35,7 @@
 
 extern crate alloc;
 
-use taaj::keyring::{KeyError, Keyring, Kind, PASSPHRASE_MAX};
+use taaj::keyring::{KeyError, Keyring, Kind, DIGEST, PASSPHRASE_MAX};
 use taaj::{eprintln, print, println};
 
 taaj::program!(main);
@@ -32,6 +44,7 @@ fn kind(word: &str) -> Option<Kind> {
     match word {
         "seal" => Some(Kind::Seal),
         "sign" => Some(Kind::Sign),
+        "sign-hybrid" => Some(Kind::SignHybrid),
         "derive" => Some(Kind::Derive),
         _ => None,
     }
@@ -59,8 +72,45 @@ fn read_passphrase(out: &mut [u8; PASSPHRASE_MAX + 2]) -> Option<usize> {
 }
 
 fn usage() -> i64 {
-    eprintln!("usage: keyring state | unlock [shown] | lock | list | make seal|sign|derive NAME | public NAME | forget NAME");
+    eprintln!("usage: keyring state | unlock [shown] | lock | list | make seal|sign|sign-hybrid|derive NAME | public NAME [raw] | sign NAME CONTEXT... < IN > OUT | forget NAME");
     2
+}
+
+/// `keyring sign`: standard input to standard output, and the block
+/// after it. The bytes are hashed as they go by; only the digest goes to
+/// keyd, and the key never leaves it.
+fn sign(ring: &Keyring, name: &str, context: &str) -> i64 {
+    let mut input = taaj::input();
+    if !input.is_given() || taaj::output_is_screen() {
+        eprintln!("keyring: sign reads what it signs from standard input, and writes it to a file: keyring sign {name} CONTEXT < IN > OUT");
+        return 1;
+    }
+    let key = match ring.open(name) {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("keyring: {name}: {}", error.describe());
+            return 1;
+        }
+    };
+    let mut digest = crypto::sha2::Sha256::new();
+    let mut length = 0u64;
+    input.each(|piece| {
+        digest.update(piece);
+        length += piece.len() as u64;
+        let _ = taaj::write(piece);
+    });
+    let sum: [u8; DIGEST] = digest.finish();
+    match key.sign_block(context, &sum) {
+        Ok(block) => {
+            let _ = taaj::write(&block);
+            eprintln!("keyring: {length} bytes signed by {name}, a {} key: a block of {} bytes", key.kind().name(), block.len());
+            0
+        }
+        Err(error) => {
+            eprintln!("keyring: {}", error.describe());
+            1
+        }
+    }
 }
 
 fn main() -> i64 {
@@ -106,12 +156,22 @@ fn main() -> i64 {
             Some(kind) => ring.make_kept(kind, name).map(|_| println!("keyring: made {name}, a {which} key")),
             None => return usage(),
         },
-        ["public", name] => ring.open(name).and_then(|key| key.public()).map(|public| {
+        ["public", name] => ring.open(name).and_then(|key| key.public_key()).map(|public| {
             for byte in public {
                 print!("{byte:02x}");
             }
             println!();
         }),
+        ["public", name, "raw"] => {
+            if taaj::output_is_screen() {
+                eprintln!("keyring: raw bytes are for a file: keyring public {name} raw > FILE");
+                return 1;
+            }
+            ring.open(name).and_then(|key| key.public_key()).map(|public| {
+                let _ = taaj::write(&public);
+            })
+        }
+        ["sign", name, ref context @ ..] if !context.is_empty() => return sign(&ring, name, &context.join(" ")),
         ["forget", name] => ring.forget(name).map(|()| println!("keyring: forgot {name}")),
         _ => return usage(),
     };

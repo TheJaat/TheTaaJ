@@ -1,8 +1,8 @@
 # The `keyring` protocol
 
-*Version 1. Written by `tools/idl` from `idl/keyring.idl`.*
+*Version 2. Written by `tools/idl` from `idl/keyring.idl`.*
 
-The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
@@ -128,7 +128,7 @@ Handles, in order: answer.
 
 ## Sign (request 18)
 
-On a sign key's channel: an Ed25519 signature of `data`. Answered Answer with its 64 bytes.
+On a sign key's channel (kind 2): an Ed25519 signature of `data`. Answered Answer with its 64 bytes. A sign-hybrid key answers WRONG_KIND: its halves sign together, in blocks (SignBlock).
 
 | Byte | Field | Type |
 |---|---|---|
@@ -139,7 +139,7 @@ Handles, in order: answer.
 
 ## Public (request 19)
 
-On a sign key's channel: answered Answer with its 32-byte public key.
+On a sign key's channel: answered Answer with its public key as its `.pub` file holds it (docs/signatures.md): 32 bytes, or a sign-hybrid key's 1984 (Ed25519's, then ML-DSA-65's).
 
 | Byte | Field | Type |
 |---|---|---|
@@ -166,6 +166,18 @@ On a key's channel: answered Answer with its kind, one byte, and whether it is k
 | Byte | Field | Type |
 |---|---|---|
 | 0 | (what it is) | u8 = 21 |
+
+Handles, in order: answer.
+
+## SignBlock (request 22)
+
+Since version 2 (keyring-pq-1). On a sign or sign-hybrid key's channel: the signature block of docs/signatures.md for `context` (1 to 64 printable ASCII bytes: what is signed, as "TheTaaJ package 1") over bytes whose SHA-256 is `digest` (32 bytes) - version 1 for a sign key, version 2 (both signatures over the same message) for a sign-hybrid one, what pkg checks. Answered Answer with the block, or LENGTH.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 22 |
+| 1 | context | text8 |
+| after | digest | bytes |
 
 Handles, in order: answer.
 

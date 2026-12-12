@@ -1304,8 +1304,9 @@ swap64-test: iso64 cprogs64 tfstool-rs
 KEYRING64_LOG = $(BUILD_DIR)/keyring64.log
 KEYRING_A64_LOG = $(BUILD_DIR)/aarch64/keyring.log
 keyring64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(KEYRING64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/keyring-test.sh x86_64 $(ISO64_IMG) $(KEYRING64_LOG).disk $(KEYRING64_LOG)
+	@# 4096 blocks: its second boot puts pkg and a package on it (keyring-pq-1).
+	$(call make-test-disk,$(KEYRING64_LOG).disk,4096)
+	@PKG=$(USER_BIN)/pkg PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/keyring-test.sh x86_64 $(ISO64_IMG) $(KEYRING64_LOG).disk $(KEYRING64_LOG)
 	@echo "keyring64-test passed"
 
 # Files while the disk's driver is stopped as hung (K186): written and
@@ -2472,8 +2473,8 @@ endif
 aarch64-keyring-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(KEYRING_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
-	@$(KERNEL64_DIR)/scripts/keyring-test.sh aarch64 $(KERNEL_A64_IMAGE) $(KEYRING_A64_LOG).disk $(KEYRING_A64_LOG)
+	$(call make-test-disk-from,$(KEYRING_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),4096)
+	@PKG=$(A64_USER_BIN)/pkg PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/keyring-test.sh aarch64 $(KERNEL_A64_IMAGE) $(KEYRING_A64_LOG).disk $(KEYRING_A64_LOG)
 	@echo "aarch64-keyring-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"

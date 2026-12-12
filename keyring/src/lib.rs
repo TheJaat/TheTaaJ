@@ -6,12 +6,23 @@
 //! constructions and the rules - so that the host tests can reach every
 //! line of it.
 //!
-//! **Kinds.** A key is 32 secret bytes and what they are for:
-//! - `Seal`: sealing and opening (authenticated encryption, below);
-//! - `Sign`: an Ed25519 seed - signing, and its public key;
-//! - `Derive`: only for deriving other keys from (HKDF-SHA256), the same
-//!   ones each time for the same context: a disk's key from the machine's,
-//!   say (K109), with nothing more kept.
+//! **Kinds.** A key is secret bytes and what they are for:
+//! - `Seal`: 32 bytes, for sealing and opening (authenticated encryption,
+//!   below);
+//! - `Sign`: an Ed25519 seed, 32 bytes - signing, and its public key;
+//! - `SignHybrid` (keyring-pq-1): 64 bytes, an Ed25519 seed and ML-DSA-65's
+//!   seed ξ, as a hybrid package key's file holds them
+//!   (`docs/signatures.md`). It signs only signature blocks, by the same
+//!   rules as packages: both halves over the same message (`sign_block`);
+//! - `Derive`: 32 bytes, only for deriving other keys from (HKDF-SHA256),
+//!   the same ones each time for the same context: a disk's key from the
+//!   machine's, say (K109), with nothing more kept.
+//!
+//! **Signature blocks.** A signing key of either kind makes a block of
+//! `docs/signatures.md` for a context and a digest it is given: version 1
+//! for a `Sign` key, version 2 for a `SignHybrid` one, made by
+//! `pkg::signature` itself, so that `pkg` checks it as it checks a
+//! package's.
 //!
 //! **Sealing.** Each seal draws 24 random bytes, `nonce`; the key for this
 //! one message is HKDF-SHA256 keyed by the key (its salt, so HMAC's key)
@@ -42,6 +53,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use crypto::argon2::Params;
 use crypto::Suite;
+use pkg::signature::{self as tsig, Signer};
 
 /// The longest name a kept key may have.
 pub const NAME_MAX: usize = 64;
@@ -54,6 +66,10 @@ pub const SEALED_EXTRA: usize = NONCE + TAG;
 pub const AAD_MAX: usize = 255;
 /// The longest context a key is derived for.
 pub const CONTEXT_MAX: usize = 255;
+/// The most secret bytes a key has: a `SignHybrid` key's.
+pub const SECRET_MAX: usize = 64;
+/// A signature block's digest: SHA-256's.
+pub const DIGEST: usize = 32;
 /// The longest passphrase taken.
 pub const PASSPHRASE_MAX: usize = 256;
 /// The most kept keys: their names, a line each, must fit one answer
@@ -101,6 +117,7 @@ pub enum Kind {
     Seal = 1,
     Sign = 2,
     Derive = 3,
+    SignHybrid = 4,
 }
 
 impl Kind {
@@ -109,6 +126,7 @@ impl Kind {
             1 => Some(Kind::Seal),
             2 => Some(Kind::Sign),
             3 => Some(Kind::Derive),
+            4 => Some(Kind::SignHybrid),
             _ => None,
         }
     }
@@ -118,6 +136,15 @@ impl Kind {
             Kind::Seal => "seal",
             Kind::Sign => "sign",
             Kind::Derive => "derive",
+            Kind::SignHybrid => "sign-hybrid",
+        }
+    }
+
+    /// How many secret bytes a key of this kind has.
+    pub fn secret_length(self) -> usize {
+        match self {
+            Kind::SignHybrid => SECRET_MAX,
+            Kind::Seal | Kind::Sign | Kind::Derive => 32,
         }
     }
 }
@@ -168,22 +195,42 @@ impl Error {
     }
 }
 
-/// 32 secret bytes, wiped when dropped.
-pub struct Secret([u8; 32]);
+/// A key's secret bytes - 32, or a `SignHybrid` key's 64 - wiped when
+/// dropped.
+pub struct Secret {
+    bytes: [u8; SECRET_MAX],
+    length: usize,
+}
 
 impl Secret {
     pub fn new(bytes: [u8; 32]) -> Secret {
-        Secret(bytes)
+        Secret::of(&bytes).expect("32 bytes")
     }
 
-    pub fn bytes(&self) -> &[u8; 32] {
-        &self.0
+    /// From 32 or 64 bytes: None for other lengths.
+    pub fn of(bytes: &[u8]) -> Option<Secret> {
+        if bytes.len() != 32 && bytes.len() != SECRET_MAX {
+            return None;
+        }
+        let mut secret = Secret { bytes: [0; SECRET_MAX], length: bytes.len() };
+        secret.bytes[..bytes.len()].copy_from_slice(bytes);
+        Some(secret)
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+
+    /// The first 32 bytes: all of a 32-byte key; a `SignHybrid` key's
+    /// Ed25519 seed.
+    fn first(&self) -> &[u8; 32] {
+        self.bytes[..32].try_into().expect("32 bytes")
     }
 }
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        crypto::ct::wipe(&mut self.0);
+        crypto::ct::wipe(&mut self.bytes);
     }
 }
 
@@ -212,20 +259,22 @@ pub trait Storage {
     fn make_directory(&mut self, path: &str) -> Result<(), Error>;
 }
 
-/// A new secret, from `random`.
-pub fn make(random: &mut dyn Random) -> Result<Secret, Error> {
-    let mut bytes = [0u8; 32];
-    random.fill(&mut bytes)?;
-    Ok(Secret(bytes))
+/// A new secret for a key of `kind`, from `random`: as long as its kind
+/// says (keyring-pq-1 - there is no kindless one, whose 32 bytes a
+/// SignHybrid key would have been made with).
+pub fn make_for(kind: Kind, random: &mut dyn Random) -> Result<Secret, Error> {
+    let mut secret = Secret { bytes: [0; SECRET_MAX], length: kind.secret_length() };
+    random.fill(&mut secret.bytes[..secret.length])?;
+    Ok(secret)
 }
 
 /// The key one message is sealed with (see the crate's comment).
 fn message_key<S: Suite>(key: &Secret, nonce: &[u8]) -> Secret {
-    let mut out = [0u8; 32];
+    let mut once = Secret { bytes: [0; SECRET_MAX], length: 32 };
     // HKDF-Extract is HMAC with the salt as its key: the secret there,
     // the public nonce as the message - a PRF keyed by the secret.
-    S::hkdf_sha256(&key.0, nonce, SEAL_INFO, &mut out).expect("32 bytes is in range");
-    Secret(out)
+    S::hkdf_sha256(key.bytes(), nonce, SEAL_INFO, &mut once.bytes[..32]).expect("32 bytes is in range");
+    once
 }
 
 /// `data` sealed under `key`, bound to `aad`: `nonce || ciphertext || tag`.
@@ -243,7 +292,7 @@ fn seal_with<S: Suite>(key: &Secret, aad: &[u8], data: &[u8], nonce: &[u8; NONCE
     let mut out = Vec::with_capacity(NONCE + data.len() + TAG);
     out.extend_from_slice(nonce);
     out.extend_from_slice(data);
-    let tag = S::chacha20poly1305_seal(&once.0, &[0u8; 12], aad, &mut out[NONCE..]);
+    let tag = S::chacha20poly1305_seal(once.first(), &[0u8; 12], aad, &mut out[NONCE..]);
     out.extend_from_slice(&tag);
     out
 }
@@ -258,7 +307,7 @@ pub fn open<S: Suite>(key: &Secret, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>
     let once = message_key::<S>(key, nonce);
     let mut data = body.to_vec();
     let tag: &[u8; TAG] = tag.try_into().expect("16 bytes");
-    if S::chacha20poly1305_open(&once.0, &[0u8; 12], aad, &mut data, tag).is_err() {
+    if S::chacha20poly1305_open(once.first(), &[0u8; 12], aad, &mut data, tag).is_err() {
         crypto::ct::wipe(&mut data);
         return Err(Error::Forged);
     }
@@ -267,7 +316,8 @@ pub fn open<S: Suite>(key: &Secret, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>
 
 /// The key of `kind` derived from `key` for `context`: the same each time.
 /// The kind is part of what it is derived for, so the same context gives
-/// a sealing key and a signing key that have nothing in common.
+/// a sealing key and a signing key that have nothing in common. A
+/// `SignHybrid` key is 64 bytes of HKDF's output, both its seeds.
 pub fn derive<S: Suite>(key: &Secret, kind: Kind, context: &[u8]) -> Result<Secret, Error> {
     if context.len() > CONTEXT_MAX {
         return Err(Error::Length);
@@ -275,19 +325,52 @@ pub fn derive<S: Suite>(key: &Secret, kind: Kind, context: &[u8]) -> Result<Secr
     let mut info = Vec::with_capacity(1 + context.len());
     info.push(kind as u8);
     info.extend_from_slice(context);
-    let mut out = [0u8; 32];
-    S::hkdf_sha256(DERIVE_SALT, &key.0, &info, &mut out).expect("32 bytes is in range");
-    Ok(Secret(out))
+    let mut derived = Secret { bytes: [0; SECRET_MAX], length: kind.secret_length() };
+    S::hkdf_sha256(DERIVE_SALT, key.bytes(), &info, &mut derived.bytes[..derived.length]).expect("64 bytes is in range");
+    Ok(derived)
 }
 
-/// An Ed25519 signature of `message` by the seed `key`.
+/// An Ed25519 signature of `message` by the seed `key` (a `Sign` key's).
 pub fn sign<S: Suite>(key: &Secret, message: &[u8]) -> [u8; 64] {
-    S::ed25519_sign(&key.0, message)
+    S::ed25519_sign(key.first(), message)
 }
 
-/// The public half of the Ed25519 seed `key`.
+/// The public half of the Ed25519 seed `key` (a `Sign` key's).
 pub fn public<S: Suite>(key: &Secret) -> [u8; 32] {
-    S::ed25519_public(&key.0)
+    S::ed25519_public(key.first())
+}
+
+/// The signer a key of `kind` is: Ed25519 alone for `Sign`, hybrid for
+/// `SignHybrid`; WrongKind for the others.
+fn signer<S: Suite>(key: &Secret, kind: Kind) -> Result<Signer, Error> {
+    match kind {
+        Kind::Sign | Kind::SignHybrid if key.length == kind.secret_length() => Signer::from_seed::<S>(key.bytes()).ok_or(Error::Length),
+        Kind::Sign | Kind::SignHybrid => Err(Error::Length),
+        Kind::Seal | Kind::Derive => Err(Error::WrongKind),
+    }
+}
+
+/// A signing key's public key, as its `.pub` file holds it
+/// (`docs/signatures.md`): 32 bytes for `Sign`, 1984 for `SignHybrid`.
+pub fn public_key<S: Suite>(key: &Secret, kind: Kind) -> Result<Vec<u8>, Error> {
+    Ok(signer::<S>(key, kind)?.public::<S>().to_bytes())
+}
+
+/// The signature block (`docs/signatures.md`) of `context` over bytes
+/// whose SHA-256 is `digest`, by the signing key `key` of `kind`: what
+/// `pkg::signature::check_block` checks. Version 1 for `Sign`, version 2
+/// (Ed25519 and ML-DSA-65, ML-DSA's rnd drawn from `random`) for
+/// `SignHybrid`. Refused (Length) for a context not 1 to 64 printable
+/// ASCII bytes, or a digest not 32 bytes.
+pub fn sign_block<S: Suite>(key: &Secret, kind: Kind, context: &[u8], digest: &[u8], random: &mut dyn Random) -> Result<Vec<u8>, Error> {
+    let signer = signer::<S>(key, kind)?;
+    let context = core::str::from_utf8(context).ok().filter(|context| tsig::valid_context(context)).ok_or(Error::Length)?;
+    let digest: &[u8; DIGEST] = digest.try_into().map_err(|_| Error::Length)?;
+    let mut rnd = [0u8; 32];
+    random.fill(&mut rnd)?;
+    let block = tsig::sign_digest::<S>(context, digest, &signer, &rnd);
+    crypto::ct::wipe(&mut rnd);
+    Ok(block)
 }
 
 /// Whether `name` may name a kept key: 1 to NAME_MAX of `a-z 0-9 . _ -`,
@@ -366,9 +449,9 @@ impl RingFile {
 }
 
 fn master_from<S: Suite>(passphrase: &[u8], ring: &RingFile) -> Result<Secret, Error> {
-    let mut out = [0u8; 32];
-    S::argon2id(ring.params(), passphrase, &ring.salt, &[], b"TheTaaJ keyring master", &mut out).map_err(|_| Error::Damaged)?;
-    Ok(Secret(out))
+    let mut master = Secret { bytes: [0; SECRET_MAX], length: 32 };
+    S::argon2id(ring.params(), passphrase, &ring.salt, &[], b"TheTaaJ keyring master", &mut master.bytes[..32]).map_err(|_| Error::Damaged)?;
+    Ok(master)
 }
 
 /// How an unlock went.
@@ -461,8 +544,8 @@ impl Ring {
         if self.names(storage)?.len() >= KEPT_MAX {
             return Err(Error::Full);
         }
-        let secret = make(random)?;
-        let sealed = seal::<S>(master, &key_aad(kind, name), &secret.0, random)?;
+        let secret = make_for(kind, random)?;
+        let sealed = seal::<S>(master, &key_aad(kind, name), secret.bytes(), random)?;
         let mut file = Vec::with_capacity(9 + sealed.len());
         file.extend_from_slice(KEY_MAGIC);
         file.push(kind as u8);
@@ -478,20 +561,23 @@ impl Ring {
         }
         let master = self.master()?;
         let file = storage.read(&key_path(name))?.ok_or(Error::NoSuch)?;
-        if file.len() != 9 + 32 + SEALED_EXTRA || &file[..8] != KEY_MAGIC {
+        if file.len() < 9 || &file[..8] != KEY_MAGIC {
             return Err(Error::Damaged);
         }
+        // Its length is its kind's: 32 secret bytes, or 64 for SignHybrid.
         let kind = Kind::from_u8(file[8]).ok_or(Error::Damaged)?;
+        if file.len() != 9 + kind.secret_length() + SEALED_EXTRA {
+            return Err(Error::Damaged);
+        }
         let mut bytes = match open::<S>(master, &key_aad(kind, name), &file[9..]) {
             Ok(bytes) => bytes,
             // Under this ring's master key, a seal that does not open is
             // a file changed, renamed or from another ring.
             Err(_) => return Err(Error::Damaged),
         };
-        let mut secret = [0u8; 32];
-        secret.copy_from_slice(&bytes);
+        let secret = Secret::of(&bytes).ok_or(Error::Damaged);
         crypto::ct::wipe(&mut bytes);
-        Ok((kind, Secret(secret)))
+        Ok((kind, secret?))
     }
 
     /// The kept key `name` removed from the disk. (Its channels already

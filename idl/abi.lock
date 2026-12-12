@@ -219,3 +219,20 @@ files 1 Attrs 26 name:text8 number:u64 data:bytes &answer
 files 1 AttrRead 27 name:text8 number:u64 data:bytes &answer
 files 1 AttrWrite 28 name:text8 number:u64 data:bytes &answer
 files 1 AttrRemove 29 name:text8 number:u64 data:bytes &answer
+keyring 2 Version 0 version:u16 &answer
+keyring 2 Ping 1 &answer
+keyring 2 Make 2 kind:u8 name:text &answer &key
+keyring 2 Open 3 name:text &answer &key
+keyring 2 List 4 &answer
+keyring 2 Forget 5 name:text &answer
+keyring 2 Unlock 6 passphrase:bytes &answer
+keyring 2 Lock 7 &answer
+keyring 2 State 8 &answer
+keyring 2 Seal 16 aad:bytes8 data:bytes &answer
+keyring 2 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 2 Sign 18 data:bytes &answer
+keyring 2 Public 19 &answer
+keyring 2 Derive 20 kind:u8 context:bytes &answer &key
+keyring 2 Describe 21 &answer
+keyring 2 SignBlock 22 context:text8 digest:bytes &answer
+keyring 2 Answer reply status:u8 data:bytes

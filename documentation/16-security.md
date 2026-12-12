@@ -1593,20 +1593,20 @@ A bank's safe-deposit room: you never take the master key home. You ask the cler
 
 `keyd` is the service; `keyring/` is all of its logic, tested on the host. A program is given a **channel to a key**, and on it asks keyd to seal and unseal, sign and give the public key, or derive another key. Dropping the channel lets go of the key, and keyd wipes it.
 
-Each key has a kind, and does only what its kind does (`WRONG_KIND` otherwise): `seal`, `sign` (an Ed25519 seed), or `derive` (only for making other keys with HKDF). Kept keys live in `/var/keys/NAME.key`, sealed under the master key and bound to their kind and name, so a renamed file does not open. The master key is kept nowhere: Argon2id makes it from the passphrase at each unlock (8 MiB, 3 passes, one lane, the parameters and a 16-byte salt kept in `/var/keys/ring`).
+Each key has a kind, and does only what its kind does (`WRONG_KIND` otherwise): `seal`, `sign` (an Ed25519 seed), `sign-hybrid` (an Ed25519 seed and an ML-DSA-65 seed, 64 bytes, since keyring-pq-1), or `derive` (only for making other keys with HKDF). Either signing kind makes the signature blocks packages carry (`SignBlock`, by the rules of the package signing section): a `sign-hybrid` key signs only those, both halves over the same message, so a program that signs through the keyring gets the same scheme and the same check as a package. Its Ed25519 half is never used alone. Kept keys live in `/var/keys/NAME.key`, sealed under the master key and bound to their kind and name, so a renamed file does not open. The master key is kept nowhere: Argon2id makes it from the passphrase at each unlock (8 MiB, 3 passes, one lane, the parameters and a 16-byte salt kept in `/var/keys/ring`).
 
 The sealing construction derives a fresh key for every message:
 
-`keyring/src/lib.rs:222-249`
+`keyring/src/lib.rs:271-298`
 
 ```rust
 /// The key one message is sealed with (see the crate's comment).
 fn message_key<S: Suite>(key: &Secret, nonce: &[u8]) -> Secret {
-    let mut out = [0u8; 32];
+    let mut once = Secret { bytes: [0; SECRET_MAX], length: 32 };
     // HKDF-Extract is HMAC with the salt as its key: the secret there,
     // the public nonce as the message - a PRF keyed by the secret.
-    S::hkdf_sha256(&key.0, nonce, SEAL_INFO, &mut out).expect("32 bytes is in range");
-    Secret(out)
+    S::hkdf_sha256(key.bytes(), nonce, SEAL_INFO, &mut once.bytes[..32]).expect("32 bytes is in range");
+    once
 }
 
 /// `data` sealed under `key`, bound to `aad`: `nonce || ciphertext || tag`.
@@ -1624,13 +1624,13 @@ fn seal_with<S: Suite>(key: &Secret, aad: &[u8], data: &[u8], nonce: &[u8; NONCE
     let mut out = Vec::with_capacity(NONCE + data.len() + TAG);
     out.extend_from_slice(nonce);
     out.extend_from_slice(data);
-    let tag = S::chacha20poly1305_seal(&once.0, &[0u8; 12], aad, &mut out[NONCE..]);
+    let tag = S::chacha20poly1305_seal(once.first(), &[0u8; 12], aad, &mut out[NONCE..]);
     out.extend_from_slice(&tag);
     out
 }
 ```
 
-Rust notes: `Secret` is a struct around 32 bytes with a `Drop` that wipes them, so every `once` key is wiped when the function ends. `&mut dyn Random` is a **trait object**: any type implementing `Random` (the kernel's generator in keyd, a seeded one in tests), chosen at run time. This is how the host tests can make the code deterministic.
+Rust notes: `Secret` is a struct around a key's bytes (32, or a hybrid signing key's 64) with a `Drop` that wipes them, so every `once` key is wiped when the function ends. `&mut dyn Random` is a **trait object**: any type implementing `Random` (the kernel's generator in keyd, a seeded one in tests), chosen at run time. This is how the host tests can make the code deterministic.
 
 ```text
  seal(key, aad, data):
@@ -1664,7 +1664,7 @@ Not done yet: unlocking at login and sealing the master key to a TPM (with users
 On the host: `make keyring64-test` (and `make aarch64-keyring-test`) boots twice on one disk. The first boot runs `keycheck`'s 44 checks; the second finds the ring, opens the kept key, refuses a typed unlock and takes one from a file. Then, from the host, it checks the passphrase is in neither `/var/keys` nor `/var/log/system.log`. Its last line:
 
 ```text
-x86_64: keys used through keyd's channels and never read; the ring made, kept on the disk (94 + 81 bytes), found again and unlocked; the passphrase in neither /var/keys nor the system log
+x86_64: keys used through keyd's channels and never read; the ring made, kept on the disk (94 + 81 bytes), found again and unlocked; the passphrase in neither /var/keys nor the system log; a package signed on the machine by a kept hybrid key (113 bytes), taken by pkg and by pkgtool
 ```
 
 At TheTaaJ's shell (`make run64`), from entry 327's testing note:
@@ -1674,6 +1674,7 @@ At TheTaaJ's shell (`make run64`), from entry 327's testing note:
 | `keyring state` | `keyring: locked` |
 | `keyring unlock` | a refusal: ``keyring: give it from a file (keyring unlock < FILE), or say `keyring unlock shown` `` |
 | `keyring make sign mine` then `keyring public mine` | `keyring: made mine, a sign key`, then 64 hex digits |
+| `keyring make sign-hybrid pq` then `keyring sign pq TheTaaJ package 1 < FILE > signed` | `keyring: made pq, a sign-hybrid key`, then `keyring: N bytes signed by pq, a sign-hybrid key: a block of 3411 bytes`, N the file's size |
 
 (The passphrase file is put on the disk from the host with `tfstool put build/run64.disk pass FILE`, so that it is never typed.)
 
@@ -1729,7 +1730,7 @@ Since `pkgsig-pq-1` a key can be **hybrid**: an Ed25519 key and an ML-DSA-65 key
 
 Checking, in order: a `TSIG` block must be there ("not signed"); version and algorithm a known pair; under a policy that takes only hybrid signatures, no version 1 ("hybrid signatures are required"); the key id a trusted key's of the block's kind ("signed by a key not trusted"); a version 1 block not by the Ed25519 half of a trusted hybrid key ("trusted only as hybrid"); every signature good ("forged"); only then is anything else read:
 
-`pkg/src/signature.rs:286-319`
+`pkg/src/signature.rs:300-333`
 
 ```rust
     if tail[4] == VERSION {
