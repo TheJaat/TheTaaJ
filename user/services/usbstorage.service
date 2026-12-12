@@ -7,6 +7,9 @@ grant usbstorage.link send receive
 grant usbstorage.ping.rx receive
 # The sticks' names, asked of init (K78): it alone registers names.
 grant usbstorage.names send
+# The disk booted from, as written on it (K78): which stick is the
+# system's disk. Always the fourth handle, before the disk's.
+grant usbstorage.boot read
 grant disk.in receive if usb-disk
 grant disk.look.in receive if usb-disk
 watch disk.look.out block-info 200 if usb-disk

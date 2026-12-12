@@ -710,7 +710,7 @@ fn a_device_swapped_on_a_hub_port_between_reports_is_a_connection_change() {
 }
 
 mod disks {
-    use crate::disks::{choose, look_name, name, Choice, Identity, Names, Publication, NAMES};
+    use crate::disks::{choose, choose_by_boot_disk, look_name, name, BootDisk, Choice, Identity, Names, Publication, NAMES};
 
     #[test]
     fn sticks_get_the_lowest_free_name_and_give_it_back_when_pulled_out() {
@@ -776,6 +776,64 @@ mod disks {
         assert!(!a.same_stick(&other_make));
     }
 
+    /// A disk's first two sectors: an MBR with `signature`, or (GPT) a
+    /// protective one and a header with `guid`.
+    fn start(signature: u32, guid: Option<[u8; 16]>) -> std::vec::Vec<u8> {
+        let mut s = std::vec![0u8; 1024];
+        s[510] = 0x55;
+        s[511] = 0xAA;
+        s[440..444].copy_from_slice(&signature.to_le_bytes());
+        if let Some(guid) = guid {
+            s[446 + 4] = 0xEE;
+            s[512..520].copy_from_slice(b"EFI PART");
+            s[512 + 56..512 + 72].copy_from_slice(&guid);
+        }
+        s
+    }
+
+    #[test]
+    fn the_boot_disk_is_read_off_a_stick_as_the_loaders_read_it() {
+        let mbr = BootDisk::of_disk(&start(0x1234_5678, None)).expect("an MBR's signature");
+        assert_eq!((mbr.kind, mbr.length, &mbr.id[..5]), (crate::disks::BOOT_DISK_MBR, 4, &[0x78, 0x56, 0x34, 0x12, 0][..]));
+        let gpt = BootDisk::of_disk(&start(0x1234_5678, Some([7; 16]))).expect("a GPT disk's GUID");
+        assert_eq!((gpt.kind, gpt.length, gpt.id), (crate::disks::BOOT_DISK_GPT, 16, [7; 16]));
+        // None: zeroes, no 55 AA, a protective MBR without a header, too short.
+        assert_eq!(BootDisk::of_disk(&start(0, None)), None);
+        let mut no_mark = start(1, None);
+        no_mark[511] = 0;
+        assert_eq!(BootDisk::of_disk(&no_mark), None);
+        let mut no_header = start(1, Some([7; 16]));
+        no_header[512] = b'X';
+        assert_eq!(BootDisk::of_disk(&no_header), None, "a protective MBR is not taken by its signature");
+        assert_eq!(BootDisk::of_disk(&start(1, None)[..512]), None);
+        // As init lends it: kind, length, 16 bytes - and as read, equal.
+        let mut lent = [0u8; crate::disks::BOOT_DISK_SIZE];
+        lent[0] = crate::disks::BOOT_DISK_MBR;
+        lent[1] = 4;
+        lent[2..6].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert_eq!(BootDisk::from_bytes(&lent), Some(mbr));
+        assert_eq!(BootDisk::from_bytes(&[0; crate::disks::BOOT_DISK_SIZE]), None, "none known");
+        lent[1] = 16;
+        assert_eq!(BootDisk::from_bytes(&lent), None, "an MBR signature of 16 bytes makes no sense");
+        assert_eq!(BootDisk::from_bytes(&lent[..10]), None);
+    }
+
+    #[test]
+    fn the_system_stick_is_the_one_bearing_the_boot_disk() {
+        let boot = BootDisk::of_disk(&start(0xAAAA_0001, None)).unwrap();
+        let other = BootDisk::of_disk(&start(0xBBBB_0002, None)).unwrap();
+        // The one bearing it, wherever it is.
+        assert_eq!(choose_by_boot_disk(&[Some(Some(other)), None, Some(Some(boot))], &boot), Choice::Stick(2));
+        // Not in (or not yet): nothing - never another stick.
+        assert_eq!(choose_by_boot_disk(&[Some(Some(other))], &boot), Choice::Nothing);
+        // A stick whose first sectors could not be read is never it.
+        assert_eq!(choose_by_boot_disk(&[Some(None), Some(Some(other))], &boot), Choice::Nothing);
+        assert_eq!(choose_by_boot_disk(&[Some(None), Some(Some(boot))], &boot), Choice::Stick(1));
+        // A copy made with dd: two bear it - ambiguous (the caller falls
+        // back to the stick's identity).
+        assert_eq!(choose_by_boot_disk(&[Some(Some(boot)), Some(Some(boot))], &boot), Choice::Ambiguous);
+    }
+
     #[test]
     fn what_usbstorage_tells_init_names_only_its_own() {
         for message in [Publication::Publish(0), Publication::Publish(NAMES - 1), Publication::Withdraw(3)] {
@@ -796,4 +854,150 @@ mod disks {
         assert_eq!(Publication::decode(&[1, 0, 0], 2), None);
         assert_eq!(Publication::decode(&[9, 0], 0), None);
     }
+}
+
+
+/// A TaajFS superblock slot's first sector, as volid-1's tfstool writes
+/// it: the id `fill`, `fill + 1`, ... (0: zeroes) and its CRC.
+fn volume_slot(version: u32, generation: u32, features: u32, fill: u8) -> [u8; 512] {
+    use crate::disks::volume;
+    let mut s = [0u8; 512];
+    for (n, word) in [volume::MAGIC, version, volume::BLOCK_SIZE, 1000, generation, 2, 0, features].iter().enumerate() {
+        s[4 * n..4 * n + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    for i in 0..16 {
+        s[volume::ID_AT + i] = if fill == 0 { 0 } else { fill + i as u8 };
+    }
+    let crc = volume::crc32(&s[..volume::CHECK_AT]);
+    s[volume::CHECK_AT..volume::CHECK_AT + 4].copy_from_slice(&crc.to_le_bytes());
+    s
+}
+
+/// usb-volid-1: the volume id read as the loaders read it - the same
+/// cases as TheBootloader's bootdisk_test.c.
+#[test]
+fn the_volume_id_is_read_from_the_slot_that_holds_with_the_higher_generation() {
+    use crate::disks::volume::{self, id};
+    assert_eq!(volume::crc32(b"123456789"), 0xCBF4_3926, "zlib's CRC-32");
+    let ids = |fill: u8| -> [u8; 16] { core::array::from_fn(|i| fill + i as u8) };
+    let mut a = volume_slot(20, 7, 0x10, 0x40);
+    let mut b = volume_slot(20, 6, 0x10, 0x40);
+    assert_eq!(id(Some(&a), Some(&b)), Some(ids(0x40)));
+    b = volume_slot(20, 8, 0x10, 0x80);
+    assert_eq!(id(Some(&a), Some(&b)), Some(ids(0x80)), "slot 1's higher generation");
+    a = volume_slot(20, 9, 0x10, 0x20);
+    assert_eq!(id(Some(&a), Some(&b)), Some(ids(0x20)), "slot 0's higher generation");
+    // A bad CRC: the other slot, even with the lower generation.
+    a[volume::ID_AT + 3] ^= 1;
+    assert_eq!(id(Some(&a), Some(&b)), Some(ids(0x80)), "an id whose CRC fails");
+    a = volume_slot(20, 9, 0x10, 0x20);
+    a[16] ^= 0x40;
+    assert_eq!(id(Some(&a), Some(&b)), Some(ids(0x80)), "a generation the CRC does not cover");
+    b[volume::CHECK_AT] ^= 1;
+    assert_eq!(id(Some(&a), Some(&b)), None, "neither holds");
+    // No bit, an older version, zeroes, another block size, not TaajFS.
+    assert_eq!(id(Some(&volume_slot(20, 1, 0, 0x40)), None), None);
+    assert_eq!(id(Some(&volume_slot(19, 1, 0x10, 0x40)), None), None);
+    assert_eq!(id(Some(&volume_slot(20, 1, 0x10, 0)), None), None);
+    let mut c = volume_slot(20, 1, 0x10, 0x40);
+    c[8..12].copy_from_slice(&8192u32.to_le_bytes());
+    assert_eq!(id(Some(&c), None), None);
+    c = volume_slot(20, 1, 0x10, 0x40);
+    c[0] ^= 0xFF;
+    assert_eq!(id(Some(&c), None), None);
+    // One slot alone; later versions and other features kept.
+    assert_eq!(id(None, Some(&volume_slot(21, 3, 0x18, 0x55))), Some(ids(0x55)));
+    assert_eq!(id(None, None), None);
+    // Short reads are none, never a panic.
+    assert_eq!(id(Some(&a[..90]), Some(&[])), None);
+}
+
+/// A slot made by Python's zlib, not by this crate's CRC: the reader
+/// agrees with the CRC volid-1's tfstool and the loaders compute.
+#[test]
+fn a_slot_checked_by_zlib_is_read() {
+    let hex = "4a4146531400000000100000000800000500000002000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf8b291972";
+    let mut slot = [0u8; 512];
+    for (n, byte) in slot[..92].iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * n..2 * n + 2], 16).unwrap();
+    }
+    let id: [u8; 16] = core::array::from_fn(|i| 0xA0 + i as u8);
+    assert_eq!(crate::disks::volume::id(Some(&slot), None), Some(id));
+}
+
+/// usb-volid-1: the volume found where the loaders find it, the record's
+/// id read only when it is there, and the choice by it.
+#[test]
+fn the_volume_is_found_on_a_stick_and_the_system_stick_chosen_by_its_id() {
+    use crate::disks::{self, volume};
+    // A stick: the ISO's entry, then TaajFS (0x7F) at 20.
+    let mut disk = std::vec![0u8; 64 * 512];
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+    disk[446 + 4] = 0x17;
+    disk[446 + 16 + 4] = 0x7F;
+    disk[446 + 16 + 8] = 20;
+    disk[446 + 16 + 12] = 40;
+    disk[20 * 512..21 * 512].copy_from_slice(&volume_slot(20, 4, 0x10, 0x30));
+    disk[28 * 512..29 * 512].copy_from_slice(&volume_slot(20, 5, 0x10, 0x60));
+    let image = disk.clone();
+    let mut read = |n: u64| -> Option<[u8; 512]> { image.get(n as usize * 512..(n as usize + 1) * 512).map(|s| s.try_into().unwrap()) };
+    let ids = |fill: u8| -> [u8; 16] { core::array::from_fn(|i| fill + i as u8) };
+    assert_eq!(volume::find(&disk[..1024], &mut read), Some(20));
+    assert_eq!(volume::of_disk(&disk[..1024], &mut read), Some(ids(0x60)));
+    // Too small a partition for two slots: passed over.
+    let mut small = disk.clone();
+    small[446 + 16 + 12] = 8;
+    assert_eq!(volume::find(&small[..1024], &mut read), None);
+    // A whole-disk volume.
+    let whole = volume_slot(20, 1, 0x10, 0x11);
+    let mut both = std::vec![0u8; 1024];
+    both[..512].copy_from_slice(&whole);
+    assert_eq!(volume::find(&both, &mut read), Some(0));
+    // A GPT: TaajFS's entry the sixth, on the entries' second sector.
+    let mut gpt = std::vec![0u8; 64 * 512];
+    gpt[510] = 0x55;
+    gpt[511] = 0xAA;
+    gpt[446 + 4] = 0xEE;
+    gpt[512..520].copy_from_slice(b"EFI PART");
+    gpt[512 + 72] = 2;
+    gpt[512 + 80] = 128;
+    gpt[512 + 84] = 128;
+    let e = 2 * 512 + 128 * 5;
+    gpt[e..e + 16].copy_from_slice(&volume::GPT_TYPE);
+    gpt[e + 32] = 40;
+    gpt[e + 40] = 63;
+    gpt[40 * 512..41 * 512].copy_from_slice(&volume_slot(20, 1, 0x10, 0x77));
+    let image = gpt.clone();
+    let mut read = |n: u64| -> Option<[u8; 512]> { image.get(n as usize * 512..(n as usize + 1) * 512).map(|s| s.try_into().unwrap()) };
+    assert_eq!(volume::of_disk(&gpt[..1024], &mut read), Some(ids(0x77)), "slot 1 unread (zeroes): slot 0's");
+    gpt[512 + 84] = 100;
+    assert_eq!(volume::find(&gpt[..1024], &mut read), None, "entries of 100 bytes");
+
+    // The record: the id after the disk's 18 bytes, only with its length.
+    let mut record = [0u8; 35];
+    record[18] = 16;
+    record[19..].copy_from_slice(&ids(0x60));
+    assert_eq!(volume::of_record(&record), Some(ids(0x60)));
+    assert_eq!(volume::of_record(&record[..18]), None, "a kernel of before: 18 bytes");
+    assert_eq!(volume::of_record(&record[..34]), None, "cut short");
+    record[18] = 4;
+    assert_eq!(volume::of_record(&record), None, "a length not 16");
+    record[18] = 16;
+    record[19..].fill(0);
+    assert_eq!(volume::of_record(&record), None, "zeroes");
+
+    // The choice.
+    let boot = ids(0x60);
+    let other = ids(0x10);
+    let mut keep = [true; 4];
+    assert_eq!(disks::choose_by_volume(&[Some(Some(other)), None, Some(Some(boot)), Some(None)], &boot, &mut keep), Some(2));
+    // Two bearing it: only they kept.
+    let mut keep = [true; 4];
+    assert_eq!(disks::choose_by_volume(&[Some(Some(boot)), Some(None), Some(Some(boot)), Some(Some(other))], &boot, &mut keep), None);
+    assert_eq!(keep, [true, false, true, false]);
+    // None bearing it: another volume's sticks out, the unread ones in.
+    let mut keep = [true; 4];
+    assert_eq!(disks::choose_by_volume(&[Some(Some(other)), Some(None), None, Some(Some(other))], &boot, &mut keep), None);
+    assert_eq!(keep, [false, true, true, false]);
 }

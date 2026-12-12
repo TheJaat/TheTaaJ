@@ -6,7 +6,8 @@
 //!
 //! - **0-15, the system area**: zeros; or, for a hybrid image, a master
 //!   boot record (the bootloader's `mbr.bin`, its first 432 bytes) with
-//!   the BIOS boot image's place at 0x1B0 and a partition table.
+//!   the BIOS boot image's place at 0x1B0, the disk signature at 0x1B8
+//!   and a partition table.
 //! - **16 on, the volume descriptors**: the primary one; El Torito's boot
 //!   record, if the image boots; the terminator.
 //! - **For a hybrid image, a second set** at the partition's own block 16
@@ -110,6 +111,25 @@ pub struct Options {
     pub append: Vec<(u8, u8, Vec<u8>)>,
     /// Seconds since 1970 for every date, or none given.
     pub time: Option<u64>,
+    /// A hybrid image's MBR disk signature (bytes 440-443): what the
+    /// loaders hand the kernel as the boot disk's identity, and the USB
+    /// stick driver finds the system's stick by (TheTaaJ K78). None, or
+    /// 0: one made from the image's own bytes - the same files still
+    /// make the same bytes. `mkiso` gives each image a random one.
+    pub disk_id: Option<u32>,
+}
+
+/// Where a hybrid image's MBR keeps its disk signature.
+pub const DISK_SIGNATURE: usize = 0x1B8;
+
+/// A signature from the image's bytes (FNV-1a), never 0: an image with
+/// no signature given still has one, the same for the same files.
+pub fn signature_of(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811C_9DC5;
+    for &byte in bytes {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    hash.max(1)
 }
 
 /// The tree in `dir`, read from the disk.
@@ -688,6 +708,20 @@ pub fn make(root: &Node, options: &Options) -> Result<Vec<u8>, Error> {
         }
         sector[510] = 0x55;
         sector[511] = 0xAA;
+        // The disk signature: given, or from what is on the disk (the
+        // ISO, the MBR as written so far, the appended partitions).
+        let signature = match options.disk_id.filter(|&id| id != 0) {
+            Some(id) => id,
+            None => {
+                let mut hash = signature_of(&sector);
+                hash ^= signature_of(&image[512..]).rotate_left(7);
+                for (_, bytes) in &appended {
+                    hash ^= signature_of(bytes).rotate_left(13);
+                }
+                hash.max(1)
+            }
+        };
+        sector[DISK_SIGNATURE..DISK_SIGNATURE + 4].copy_from_slice(&signature.to_le_bytes());
         image[..512].copy_from_slice(&sector);
         for (first, bytes) in appended {
             let start = (first * SECTOR) as usize;
