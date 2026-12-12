@@ -31,7 +31,10 @@ All references are to POSIX.1-2024, XCU (Shell and Utilities).
 
 - **Inside shell-4b's design.** The job list, its numbers and its `jobs` lines stay in `sh_system.rs`. The language gains three `System` methods with defaults (`reap_jobs`, `kill_jobs`, `job_control`); `wait -n` and the job specs go into `wait_jobs`' operands, which it already received.
 - **How `wait` notices a trap.** A script's traps are already caught by sh_system's own handler, which sets a bit in `CAUGHT`. The run of traps after each command clears those bits. `wait` waits on its jobs' process handles with `object_wait_for_or_signal_ns`, which a signal ends, and looks at `CAUGHT` before each wait. A bit set means it returns 128 + N, and the trap then runs.
-- **No lost wake-up.** A process's handle stays ready once it has ended, so a job that ends just before the wait begins makes the wait return at once. Each wait lasts at most 1 s (`WAIT_STEP_NS`). That bound matters only for a signal that comes between the look at `CAUGHT` and the wait: its trap then waits that long at most.
+- **No lost wake-up.**
+  - **A job that ends just before the wait:** a process's handle stays ready once it has ended, so the wait returns at once.
+  - **A signal between the look at `CAUGHT` and the wait:** the kernel ends a wait only for a signal that comes during it, so this window would otherwise last until the 1 s step (`WAIT_STEP_NS`). The fix is a self-pipe made of a kernel channel. The first `trap` makes a channel, and the handler sends one byte on it as well as setting its bit; a full channel (QueueFull) is already ready. `wait` takes every byte and only then reads `CAUGHT`, and it puts the channel's other end in its wait beside the jobs' handles. A signal after the read leaves its byte, so the wait returns at once. The handler uses the raw channel, not a pipe descriptor, because libc's descriptor table takes a lock a handler must not take (wake-lost-1, entry 465, fixed one such deadlock).
+  - **The 1 s step stays as a safety net only:** for a channel that could not be made, or the end of a process past the most one wait takes (`WAIT_HANDLES_MAX`, 256, less the channel).
 - **`$!` is libc's number.** libc numbers its children itself (`spawn::adopt`), so `$!` is not the number /proc uses. The boot test counts processes in /proc by name and state instead.
 
 ## Bugs
@@ -39,6 +42,7 @@ All references are to POSIX.1-2024, XCU (Shell and Utilities).
 1. **The boot test's `%1`.** shell-4b does not count job numbers from 1 again after a job is forgotten, so the 26th job was `[26]`. My script's `kill %1` named no job, and the `wait` after it waited for ever for a job nobody had killed. The script now reads the number from `jobs`' own line, and uses `%%`.
 2. **The pretend system** logged its reaps where shell-4b's test compares what was asked, which broke that test. They are counted separately now.
 3. **My own unsafe-check fix did not compile.** `make unsafe-check` (the coordinator asked for it before the push) found two SAFETY comments of libc's not on the line above their unsafe block: descriptors.rs's `handler_ran` and quota.rs's Q_GETQUOTA write. Both were already on night-b8 and night-b19. In fixing descriptors.rs I made the closure a block that began a statement with `unsafe { ... } != before`, which Rust reads as a statement of its own. My check of unsafe-check's output looked only for its "missing a safety comment" lines, so the compile error went by until the boot tests' build stopped on it. Fixed with a binding, and unsafe-check's whole output read since: libc and user are clean. (The kernel's part stops on RISC-V programs not built in this tree.)
+4. **The first gap test could not send its signal.** It had a subshell send the INT to its parent sh while the parent's `wait` slept in a test gap. TheTaaJ refuses that ("sh: kill: 110: not permitted": a child may not signal its parent), so the parent waited for ever and the test timed out. Now sh sends the signal to itself, from inside the gap (`TAAJ_SH_WAIT_GAP_SIGNAL`). That is also the exact window, with no timing involved.
 
 ## How I checked it
 
@@ -53,6 +57,7 @@ All references are to POSIX.1-2024, XCU (Shell and Utilities).
   - `kill -INT $$` runs the INT trap, and the job runs on;
   - **a trapped signal ending `wait`:** the test types Ctrl+C at the keyboard while sh is in `wait` for a job that never ends. The keyboard's shell sends sh SIGINT, `wait` returns 130, the trap runs, and the job is still running;
   - **jobs ending during their wait:** 10 times `forever for 20 &` (200 ms), then `wait $!`, timed by /proc/uptime. Each wait ended within 0.9 s ("0 woken late"); a lost wake-up would have shown as a wait lasting until the 1 s step;
+  - **a signal between `wait`'s look and its wait** (`tools/jobs-gap.sh`, run as `TAAJ_SH_WAIT_GAP_SIGNAL=2 sh gap.sh`): with that variable set, sh's first wait step sends sh the INT itself, once, after reading `CAUGHT` and before waiting. With the variable unset, nothing changes. `wait` for a job that never ends must return 130 in under 0.1 s, timed by /proc/uptime, and the trap must run. A negative check was run: with the channel left out of the wait, the same test failed, the wait taking 100 hundredths (the whole step);
   - nothing is left behind: as many sh, cat and forever processes in /proc as "ended" as before the first job (0 and 0). First, /proc is seen to list the running sh and its job, so the count has something to find. A negative check (a job deliberately left unreaped) was not run;
   - the EXIT trap runs, and sh exits with 0.
 - **pipe64-test and aarch64-pipe-test**, with TheKernel's sh-jobs-2: shell-4b's background step unchanged, plus a step beside it, `false & wait $!; echo waited $?`, which must say `waited 1`.
@@ -65,6 +70,13 @@ The results on a6aa53fe1, which has night-b8's d9ccc79ad merged in:
 - **`make unsafe-check`** is clean for libc and the user programs. Its kernel part stops here only because the RISC-V programs are not built in this tree.
 - **boot64-test** ran normally once d9ccc79ad was merged; an earlier check by hand from its serial log was not needed in the end. It passed everything (464 library checks) but one line of EXPECT_SH1, `^-c  bytes\s*$`: the note beside wc's `-c` in a Tab listing. The log has "[shell] Tab listed 3 names, 3 with what they do: -c -l -w", but the notes themselves are drawn on the screen only. The check is shell-9's, and plain origin/night-b8 (d9ccc79ad, the kernel at 79a97b2) fails it the same way, so it is not this branch's. It is reported to MaK-WSL.
 
+After the wake-up channel (65a304b54), all of these were run again:
+
+- **Passed:** libc-test, jobs64-test, aarch64-jobs-test, pipe64-test, aarch64-pipe-test, smp64-test and aarch64-test.
+- **The gap case:** the wait returned 130 after 0 hundredths on the PC and 1 on AArch64, with the trap run.
+- **`make unsafe-check`:** libc and user clean, as before.
+- **boot64-test:** the first run stalled in the keyboard's shell after `cat long` (the next typed line never ran). That is the keyboard's shell and terminal, which this change does not touch. The rerun failed only night-b8's `-c  bytes` line, as above.
+
 ## Not done
 
 - **The keyboard's `wait`, `jobs` and `kill`** are K45's (MaK-WSL's `shell.rs`) and differ from a script's:
@@ -75,7 +87,7 @@ The results on a6aa53fe1, which has night-b8's d9ccc79ad merged in:
   The language's builtins come after the keyboard's own commands, so nothing changed there. Making them one is MaK-WSL's to decide.
 - **`jobs -l` and `jobs -p`** are not added: shell-4b's `list_jobs` takes no options.
 - **Real job control in scripts** (process groups, `fg`, `bg`, stopping) is not there: `set -m` only keeps a job's input.
-- **A signal just before `wait`** reaches its trap within 1 s, not at once (Design decisions).
+- **A `wait` on more than 255 processes** waits on the first 255 and the channel. A later process's end is seen at the next 1 s step, not at once.
 
 ## Testing note
 

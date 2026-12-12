@@ -4,7 +4,8 @@
 # jobs each waited for by number with its own status, $!, wait with no
 # operands, a background pipeline, a job's empty input, jobs, kill %N,
 # kill -s KILL, an INT trap with a job there, a Ctrl+C ending a wait
-# (its trap run), jobs ending during their wait (no wake-up lost), the
+# (its trap run), jobs ending during their wait (no wake-up lost), a
+# signal between wait's look and its wait (jobs-gap.sh), the
 # EXIT trap, and no process left behind (/proc).
 #
 #   usage: jobs-test.sh ARCH IMAGE DISK LOG

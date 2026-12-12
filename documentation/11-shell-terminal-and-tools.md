@@ -1119,7 +1119,7 @@ This is a **syntax tree** written as Rust enums. `Box<Cmd>` puts the function's 
 
 **A fork without fork.** TheTaaJ has no `fork` (see [chapter 06](06-processes-and-system-calls.md)). Where a Unix shell would fork a copy of itself, TheTaaJ's `sh` starts its own program file again, with the text to run:
 
-`libc/src/sh_system.rs:326-337`
+`libc/src/sh_system.rs:370-381`
 ```rust
         let environment = environment_bytes(&command.environment);
         if let Some(copy) = &command.shell {
@@ -1315,7 +1315,7 @@ What the keyboard's shell keeps of its own, through the trait's extra methods (e
 - `wait -n`;
 - the job specs `%%`, `%+`, `%-`, `%TEXT` and `%?TEXT`;
 - reaping ended jobs before each command;
-- a signal with a trap ending `wait` (status 128 + N, the trap run, the job kept);
+- a signal with a trap ending `wait` (status 128 + N, the trap run, the job kept), even one that comes just before the wait begins: the handler also sends a byte on a channel the wait waits on (a self-pipe);
 - `set -m`, which here only keeps a job's input.
 
 `wait`, `jobs` and `kill` are regular builtins, so at the keyboard its own commands of those names come first, as before.
