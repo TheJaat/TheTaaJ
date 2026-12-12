@@ -64,7 +64,17 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
   - *Evidence:* `test64`'s `coverage`, 2026-12-12, on MaK-WSL. The same log has `ntfs-check: mkntfs is not installed ... not checked`.
   - *Cause:* the machine, not the batch. `ntfs`'s tests make volumes with `mkntfs` and fill them through `ntfs-3g`; `fileserver`'s NTFS tests do too. Without those programs the tests skip themselves and pass, and the lines they would run are not counted. The batch was built on TheJat-WSL, which has them.
   - *Fix:* `ntfs-3g` and `exfatprogs` installed on the machine that tests. Unpacking the package is not enough: without root, `ntfs-3g` mounts only as the installed program, which is setuid root. The floors are left as they are.
-  - *Proof:* `coverage` on a machine that has them.
+  - *Proof:* with both installed (the user, 2026-12-12), on the same commit's tests: `ntfs` 90.9%, `fileserver` 90.1%, both above their floors.
+- **`uefi-place64-test`: "with no place=random the kernel was not at its linked place, physical 0x100000, but at '0x1900000'".**
+  - *Evidence:* the boot's own log: the kernel is 7470 KiB (0x74b818), so from 0x100000 it ends at 0x84b818, and the memory map has 0x800000-0x808000 as ACPI NVS. The batch before, 7130 KiB, ended 38 KiB below 0x800000.
+  - *Cause:* the test, not the loader. OVMF keeps memory from 0x800000 up, so a kernel of more than 7 MiB cannot be at its linked place there. The loader asks for each place 2 MiB further up and took the first one free, as K135 made it to; the kernel ran from it and passed its self-tests.
+  - *Fix:* `uefi-place-test.sh` reads the memory map the kernel prints. With nothing the firmware keeps in the kernel's way, the kernel must be at its linked place, as before. Otherwise it must say it was moved, and be clear of everything the firmware keeps.
+  - *Proof:* the new check run on five logs: this boot's and night-b4's pass, and three altered ones are refused (moved and not said; put over the firmware's memory; moved with nothing in the way). The boot is in the batch's next test64.
+- **`gui64-test`: "disk-room: build/gui64.log.disk has 158 blocks free of 4096".**
+  - *Evidence:* the message; no other test disk made in that run is near the 160 asked for, but `logspace64`'s, which is filled on purpose.
+  - *Cause:* that disk has five applications and the site on top of every program, and the programs grew with the batch.
+  - *Fix:* 24 MiB for that disk alone.
+  - *Proof:* the rule checks the disk where it is made; the boot is in the batch's next test64.
 
 `taajfs-cov-speed-1` (TheJat-WSL) was merged in here, so that the rest of the queue has it. Under coverage only (`TAAJ_COVERAGE`, set by `tools/coverage.py`), taajfs's longest tests run fewer rounds and the crate is built at opt-level 1: 883 s of CPU to 315 s on TheJat-WSL, with its lines still at 95% or more. `cargo test` in `kernel64-test` runs them whole, so every cut is still tested on every night.
 
