@@ -730,6 +730,7 @@ DISK_PROGRAMS += query index
 DISK_PROGRAMS += scrub
 # Encrypted volumes (K184): the boot test's program.
 DISK_PROGRAMS += tfscrypt
+DISK_PROGRAMS += snapcheck
 # TRIM, quotas and growth on TheTaaJ (fstools-1): fstrim, quota, growfs.
 DISK_PROGRAMS += fstrim quota growfs
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
@@ -2747,6 +2748,27 @@ discard64-test: iso64 cprogs64 tfstool-rs
 # with that key (another refused), read and written, mounted again and
 # read back; then read back here with the key, fsck'd clean, refused
 # without it, and searched for anything in the clear.
+# Snapshots, a writable clone and a roll back (J114, snap-2,
+# tools/snapshot-test.sh): on two CPUs, a plain and an encrypted volume
+# made here, a snapshot, an update, a clone written in and a roll back
+# keeping the update there; read back here, fsck'd clean.
+SNAPSHOT64_LOG  = $(BUILD_DIR)/snapshot64.log
+SNAPSHOT_A64_LOG = $(BUILD_DIR)/aarch64/snapshot.log
+snapshot64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SNAPSHOT64_LOG).disk)
+	@sh tools/snapshot-test.sh x86_64 $(ISO64_IMG) $(SNAPSHOT64_LOG).disk $(SNAPSHOT64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
+	@echo "snapshot64-test passed"
+
+aarch64-snapshot-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SNAPSHOT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@sh tools/snapshot-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SNAPSHOT_A64_LOG).disk $(SNAPSHOT_A64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
+	@echo "aarch64-snapshot-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 TFSCRYPT64_LOG  = $(BUILD_DIR)/tfscrypt64.log
 TFSCRYPT_A64_LOG = $(BUILD_DIR)/aarch64/tfscrypt.log
 tfscrypt64-test: iso64 cprogs64 tfstool-rs
@@ -3916,6 +3938,8 @@ TEST64_PARTS = \
 	discard64-test \
 	tfscrypt64-test \
 	aarch64-tfscrypt-test \
+	snapshot64-test \
+	aarch64-snapshot-test \
 	trimdisk64-test \
 	scrub64-test \
 	longnames64-test \

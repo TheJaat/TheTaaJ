@@ -34,6 +34,11 @@
 //!   tfstool snapshot <image> list                 the snapshots' names
 //!   tfstool snapshot <image> ls <snapshot> [dir]  a directory as the snapshot keeps it
 //!   tfstool snapshot <image> get <snapshot> <name>  a file as the snapshot keeps it, to stdout
+//!   tfstool snapshot <image> rollback <snapshot> [--keep NAME | --no-keep]
+//!                                             the live tree kept as a snapshot by the time, or NAME (snap-2)
+//!   tfstool snapshot <image> clone <snapshot> <name>   a writable clone of a snapshot (snap-2)
+//!   tfstool snapshot <image> clones | delete-clone <name>
+//!   tfstool snapshot <image> in <clone> put <name> <file> | get <name> | ls [dir] | rm <name> | mkdir <name>
 //!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
 //!   tfstool bios  <disk> <mbr> <stage1> <stage2>  that GPT disk made to boot by BIOS too: the loader's boot code in the gap before its first partition (K134)
 //!
@@ -89,6 +94,9 @@ usage: tfstool [--key-file FILE] <command> ...   FILE: the 32-byte key of an enc
        tfstool snapshot <image> list
        tfstool snapshot <image> ls <snapshot> [dir]
        tfstool snapshot <image> get <snapshot> <name>
+       tfstool snapshot <image> rollback <snapshot> [--keep NAME | --no-keep]   the live tree kept (snap-2)
+       tfstool snapshot <image> clone <snapshot> <name> | clones | delete-clone <name>
+       tfstool snapshot <image> in <clone> put <name> <file> | get <name> | ls [dir] | rm <name> | mkdir <name>
        tfstool gpt   <disk> <image> [esp]
        tfstool bios  <disk> <mbr> <stage1> <stage2>";
 
@@ -420,9 +428,73 @@ fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
             v.delete_snapshot(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
             println!("snapshot: {name} deleted, {} blocks free", v.free_blocks());
         }
-        ["rollback", name] => {
-            v.roll_back(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
-            println!("snapshot: the volume is {name} again");
+        // The live tree as it was kept as a snapshot in the same commit
+        // (snap-2): named by the time, or `--keep NAME`; `--no-keep` not.
+        ["rollback", name, how @ ..] => {
+            let keep = match how {
+                [] => Some(v.rollback_name().map_err(|e| format!("snapshot: {e}"))?),
+                ["--keep", keep] => Some(keep.to_string()),
+                ["--no-keep"] => None,
+                _ => return Err(USAGE.to_string()),
+            };
+            v.roll_back_keeping(name, keep.as_deref()).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            match keep {
+                Some(keep) => println!("snapshot: the volume is {name} again; what it was is the snapshot {keep}"),
+                None => println!("snapshot: the volume is {name} again"),
+            }
+        }
+        // Writable clones (snap-2).
+        ["clone", snapshot, name] => {
+            v.clone_snapshot(snapshot, name).map_err(|e| format!("snapshot: clone {name} of {snapshot}: {e}"))?;
+            println!("snapshot: {name} is a writable clone of {snapshot}");
+        }
+        ["clones"] => {
+            let mut names = v.clones().map_err(|e| format!("snapshot: {e}"))?;
+            names.sort();
+            for name in &names {
+                println!("  {name}");
+            }
+            println!("  {} clones", names.len());
+        }
+        ["delete-clone", name] => {
+            v.delete_clone(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            println!("snapshot: the clone {name} deleted, {} blocks free", v.free_blocks());
+        }
+        ["in", name, command @ ..] => {
+            let name = *name;
+            let done = v.in_clone(name, |v| -> taajfs::volume::Result<Option<Vec<u8>>> {
+                match command {
+                    ["put", path, source] => {
+                        let data = fs::read(source).map_err(|e| taajfs::Error::Corrupt(format!("cannot read {source}: {e}")))?;
+                        v.put(path, &data).map(|()| None)
+                    }
+                    ["get", path] => {
+                        let file = v.lookup(path)?;
+                        v.read_all(&file).map(Some)
+                    }
+                    ["ls", directory @ ..] if directory.len() <= 1 => {
+                        let mut entries = v.list_in(directory.first().copied().unwrap_or(""))?;
+                        entries.sort_by(|a, b| a.name.cmp(&b.name));
+                        let mut out = String::new();
+                        for entry in &entries {
+                            match entry.kind {
+                                TYPE_DIR => out.push_str(&format!("  {:<24} {:>8}\n", format!("{}/", entry.name), "dir")),
+                                _ => out.push_str(&format!("  {:<24} {:>8}\n", entry.name, entry.size)),
+                            }
+                        }
+                        Ok(Some(out.into_bytes()))
+                    }
+                    ["rm", path] => v.delete(path).map(|()| None),
+                    ["mkdir", path] => v.make_directory(path).map(|()| None),
+                    _ => Err(taajfs::Error::Name),
+                }
+            });
+            match done {
+                Err(taajfs::Error::Name) if !matches!(command, ["put" | "get" | "rm" | "mkdir", ..] | ["ls", ..]) => return Err(USAGE.to_string()),
+                Err(e) => return Err(format!("snapshot: in {name}: {e}")),
+                Ok(Some(bytes)) => io::stdout().lock().write_all(&bytes).map_err(|e| format!("snapshot: {e}"))?,
+                Ok(None) => {}
+            }
         }
         ["list"] => {
             let mut names = v.snapshots().map_err(|e| format!("snapshot: {e}"))?;
@@ -795,6 +867,41 @@ mod tests {
 
     fn id_of(image: &Image) -> Option<[u8; 16]> {
         open(&image.0).unwrap().volume_id()
+    }
+
+    #[test]
+    fn a_clone_is_written_in_and_a_roll_back_keeps_the_live_tree() {
+        let (image, file) = (super::tests::image("clones"), super::tests::image("clone-file"));
+        KEY.with(|k| k.set(None));
+        run(&["mkfs", &image.0, "512"]).unwrap();
+        fs::write(&file.0, b"one").unwrap();
+        run(&["put", &image.0, "a", &file.0]).unwrap();
+        run(&["snapshot", &image.0, "take", "s"]).unwrap();
+        fs::write(&file.0, b"two").unwrap();
+        run(&["put", &image.0, "a", &file.0]).unwrap();
+        run(&["snapshot", &image.0, "clone", "s", "c"]).unwrap();
+        run(&["snapshot", &image.0, "in", "c", "put", "new", &file.0]).unwrap();
+        run(&["snapshot", &image.0, "in", "c", "mkdir", "d"]).unwrap();
+        run(&["snapshot", &image.0, "in", "c", "rm", "a"]).unwrap();
+        assert!(run(&["snapshot", &image.0, "in", "c", "frob"]).is_err());
+        assert!(run(&["snapshot", &image.0, "in", "none", "get", "a"]).is_err());
+        run(&["snapshot", &image.0, "rollback", "s", "--keep", "updated"]).unwrap();
+        run(&["snapshot", &image.0, "rollback", "updated", "--no-keep"]).unwrap();
+        run(&["snapshot", &image.0, "rollback", "s"]).unwrap();
+        let mut v = open(&image.0).unwrap();
+        let file_a = v.lookup("a").unwrap();
+        assert_eq!(v.read_all(&file_a).unwrap(), b"one");
+        let mut names = v.snapshots().unwrap();
+        names.sort();
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(names[0].starts_with("rolled-back-"), "{names:?}");
+        assert_eq!(&names[1..], ["s", "updated"]);
+        let clone: Vec<String> = v.in_clone("c", |v| Ok(v.list_in("")?.into_iter().map(|f| f.name).collect())).unwrap();
+        assert_eq!(clone.len(), 2, "{clone:?}");
+        drop(v);
+        run(&["snapshot", &image.0, "clones"]).unwrap();
+        run(&["snapshot", &image.0, "delete-clone", "c"]).unwrap();
+        run(&["fsck", &image.0]).unwrap();
     }
 
     #[test]

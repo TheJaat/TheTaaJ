@@ -1,0 +1,6 @@
+# snapcheck: snapshots, a writable clone and a roll back (J114, snap-2) -
+# the plain volume on the second disk, the encrypted one on the third, and
+# the key file it reads.
+uses install.disk
+uses install.disk.2
+uses files from files.look
