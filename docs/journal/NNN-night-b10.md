@@ -50,7 +50,13 @@ None found in this batch's merge. (The indentation in step 7 was this merge's ow
 
 ## Risks
 
-- **Kernel commits authored `TheJat`** (not `The-Jat`) come in with `tsc-2`, `tsc-3` and `console-fast-1` (4 commits). `tsc-2`'s journal says they are re-authored at the merge into main (the user's decision). They are not rewritten here: no force-push.
+- **Kernel commits authored `TheJat`, re-authored here (night-b10a).** `tsc-2`, `tsc-3` and `console-fast-1` brought 4 TheKernel commits authored and committed as `TheJat` (not `The-Jat`). The user's decision: they are re-authored at the merge, never by force-pushing their own branches. So TheKernel's side of this batch was rebuilt as the new branch `night-b10a`: every commit after night-b9's kernel (ba7759d) written again with `git filter-branch --env-filter`, which changed only the author's and committer's name `TheJat` to `The-Jat` (email, dates, messages and trees as they were). A commit whose name and parents did not change kept its hash; those after a re-authored one got new hashes. The four:
+  - `71087c2` -> `5120eca` (console-fast-1, the selftest);
+  - `98d4cab` -> `322a06f` (console-fast-1, COM1's transmit interrupt);
+  - `a9f8649` -> `ae2f540` (tsc-2);
+  - `29709f0` -> `b07eab3` (tsc-3).
+
+  `night-b10`'s TheKernel (87744e6) and `night-b10a`'s (9e77783) have the same tree. TheTaaJ's `night-b10a` is `night-b10` with `kernel` at 9e77783 and this note. `night-b10` itself is left as it was: no force-push.
 - **INFO's form (step 2)** is Q's resolution applied to `gfx-bochs-1`: a `mode` change now re-sends INFO with the monitors to the display. `mode64-test` and `screen64-test` test it.
 - **Nothing here is booted.** The night's `make test64` is the test.
 
