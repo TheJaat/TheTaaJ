@@ -35,6 +35,12 @@
 # hidden, so libc.so cannot give them to a program: each program has
 # its own copy, as a static one has, and libc.so its own (as GCC's
 # libgcc.a is linked into every program, not shared).
+# Except six, which a library loaded later needs from libc.so, having no
+# libc_nonshared.a (shlib-11, mailbox 145): memcpy, memmove, memset,
+# memcmp, bcmp and strlen are libc.so's own C (libc/c/mem.c), exported;
+# in libc.so's copy of the Rust half the support library's are made
+# local, since a hidden definition would hide the C one too (the most
+# constraining visibility wins). libc.a and libc_nonshared.a keep theirs.
 #
 # A program is linked -pie -z now with user.ld, as a static PIE is, but
 # with libc_nonshared.a and libc.so in place of libc.a: imaged links it
@@ -102,9 +108,22 @@ else
     "$LLVM_OBJCOPY" --strip-debug "$@" "$OUT/pic/rust.a"
     objects=""
     for part in $PARTS; do objects="$objects $OUT/pic/$part.o"; done
+    # The memory and string helpers libc.so exports (above): -fno-builtin,
+    # so the compiler does not make the loops calls to themselves.
+    # shellcheck disable=SC2086
+    clang $PIC_FLAGS -fno-builtin -c libc/c/mem.c -o "$OUT/pic/mem.o"
+    MEM_NAMES="memcpy memmove memset memcmp bcmp strlen"
+    cp "$OUT/pic/rust.a" "$OUT/pic/rust-so.a"
+    # shellcheck disable=SC2046
+    "$LLVM_OBJCOPY" $(for name in $MEM_NAMES; do printf -- '--localize-symbol=%s ' "$name"; done) "$OUT/pic/rust-so.a"
     # shellcheck disable=SC2086
     ld.lld -shared -z now -Bsymbolic -z undefs --gc-sections -s $SO_PAGES -soname libc.so \
-        -o "$OUT/libc.so.new" --whole-archive "$OUT/pic/rust.a" --no-whole-archive $objects
+        -o "$OUT/libc.so.new" --whole-archive "$OUT/pic/rust-so.a" --no-whole-archive $objects "$OUT/pic/mem.o"
+    # Each of them exported, or libc.so is not made.
+    exported=$("${LLVM_NM:-llvm-nm}" -D --defined-only "$OUT/libc.so.new" | awk '{print $NF}')
+    for name in $MEM_NAMES; do
+        echo "$exported" | grep -qx "$name" || { echo "build-libc-so: libc.so does not export $name" >&2; exit 1; }
+    done
     mv -f "$OUT/libc.so.new" "$OUT/libc.so"
 
     # The note libc.so carries (libc/src/imaged.rs), for the programs'.
