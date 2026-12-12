@@ -232,6 +232,51 @@ impl Header {
 
 /// Record `index` (frame `frame`, the page in `page`, encrypted in
 /// place) into `out`.
+/// Where an image is written (hibernate-key-1): its file, as the file
+/// service offers it - each call one commit, on the disk before it
+/// returns (TaajFS's copy-on-write), but a call cut short by a power
+/// cut may leave any part of its bytes written.
+pub trait Out {
+    /// The file's contents replaced by `data`.
+    fn replace(&mut self, data: &[u8]) -> bool;
+    /// `data` written from `at` on.
+    fn write_at(&mut self, at: u64, data: &[u8]) -> bool;
+}
+
+/// An image being written, in the one order that leaves either the whole
+/// new image or none at all, wherever it is cut - by a power cut, or
+/// init killing a run that took too long:
+///
+/// 1. `begin`: the file replaced by a header of zeros, which `peek`
+///    refuses - the old image, if there was one, is gone first, so no
+///    later cut can leave its header in front of the new body.
+/// 2. `body`: the records, each after the last.
+/// 3. `finish`: the real header, last, over the zeros. Until every byte
+///    of it is there, its tag (or the resume words' seal, which follow
+///    it) does not check; and once it is, the body before it is whole.
+///
+/// A file cut short is refused as well (its length is not the header's),
+/// and each record has its own seal.
+pub struct Writing {
+    at: u64,
+}
+
+impl Writing {
+    pub fn begin(out: &mut impl Out) -> Option<Writing> {
+        out.replace(&[0; HEADER]).then_some(Writing { at: HEADER as u64 })
+    }
+
+    pub fn body(&mut self, out: &mut impl Out, records: &[u8]) -> bool {
+        let written = out.write_at(self.at, records);
+        self.at += records.len() as u64;
+        written
+    }
+
+    pub fn finish(self, out: &mut impl Out, header: &[u8; HEADER]) -> bool {
+        out.write_at(0, header)
+    }
+}
+
 pub fn seal_record(header: &Header, index: u64, frame: u64, page: &[u8], sealer: &impl Sealer, out: &mut [u8; RECORD]) {
     out[..8].copy_from_slice(&frame.to_le_bytes());
     out[8..8 + PAGE].copy_from_slice(page);
@@ -338,6 +383,78 @@ mod tests {
             last = Some(frame);
         }
         Ok(header.count)
+    }
+
+    /// A file written by `Writing`, every call kept as it came.
+    #[derive(Default)]
+    struct Calls(Vec<(Option<u64>, Vec<u8>)>);
+
+    impl Out for Calls {
+        fn replace(&mut self, data: &[u8]) -> bool {
+            self.0.push((None, data.to_vec()));
+            true
+        }
+        fn write_at(&mut self, at: u64, data: &[u8]) -> bool {
+            self.0.push((Some(at), data.to_vec()));
+            true
+        }
+    }
+
+    /// `file` after `calls`, the last of them cut after `bytes` of its
+    /// data - as a power cut might leave it.
+    fn after(mut file: Vec<u8>, calls: &[(Option<u64>, Vec<u8>)], bytes: usize) -> Vec<u8> {
+        for (n, (at, data)) in calls.iter().enumerate() {
+            let data = if n + 1 == calls.len() { &data[..bytes] } else { &data[..] };
+            let at = match at {
+                None => {
+                    file.clear();
+                    0
+                }
+                Some(at) => *at as usize,
+            };
+            if file.len() < at + data.len() {
+                file.resize(at + data.len(), 0);
+            }
+            file[at..at + data.len()].copy_from_slice(data);
+        }
+        file
+    }
+
+    #[test]
+    fn an_image_cut_anywhere_while_written_is_no_image_never_a_torn_one() {
+        // On the disk before: an older image, with the same key.
+        let (_, old) = image(9, &[256, 300]);
+        assert_eq!(check(&old, 9), Ok(2));
+        // The new one, written as hibernate writes it.
+        let (header, new) = image(9, &[256, 257, 300, 4000]);
+        let resume = [5u64; RESUME_WORDS];
+        let first: [u8; HEADER] = header.encode_resume(&Toy(9), &resume);
+        let mut calls = Calls::default();
+        let mut writing = Writing::begin(&mut calls).unwrap();
+        for records in new[HEADER..].chunks(2 * RECORD) {
+            assert!(writing.body(&mut calls, records));
+        }
+        assert!(writing.finish(&mut calls, &first));
+        assert_eq!(calls.0.last().unwrap().0, Some(0), "the header is written last");
+        let whole = after(old.clone(), &calls.0, first.len());
+        assert_eq!(check(&whole, 9), Ok(4));
+        assert_eq!(Header::peek(&whole).unwrap().resume(&whole, &Toy(9)), Some(resume));
+        // Cut in every call, at its start, after one byte, halfway, one
+        // byte short - and in the header's call, at every byte: never
+        // the old image, never a part of the new one taken as whole.
+        for n in 1..=calls.0.len() {
+            let length = calls.0[n - 1].1.len();
+            let cuts: Vec<usize> = if n == calls.0.len() { (0..length).collect() } else { [0, 1, length / 2, length - 1].into() };
+            for bytes in cuts {
+                let file = after(old.clone(), &calls.0[..n], bytes);
+                // Taken only if it is the whole new image: past the
+                // header's last used byte, the rest of its page is the
+                // zeros `begin` put there already.
+                let taken = check(&file, 9).is_ok() && Header::peek(&file).unwrap().resume(&file, &Toy(9)).is_some();
+                assert!(!taken || file == whole, "cut in call {n} of {} after {bytes} bytes: taken as an image", calls.0.len());
+                assert!(!taken || n == calls.0.len(), "an image before its header was written");
+            }
+        }
     }
 
     #[test]
