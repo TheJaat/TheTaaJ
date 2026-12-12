@@ -38,5 +38,14 @@ pub mod seal;
 pub mod volume;
 
 pub use cache::Cache;
+
+/// Whether the tests run under `tools/coverage.py`, which sets
+/// TAAJ_COVERAGE (taajfs-tests-1): there, the longest tests run fewer
+/// rounds of the same work - the same lines, so the same coverage - and
+/// `cargo test` runs them whole.
+#[cfg(test)]
+pub(crate) fn covering() -> bool {
+    std::env::var_os("TAAJ_COVERAGE").is_some()
+}
 pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, MemDevice};
 pub use volume::{format as format_volume, format8 as format_volume8, format_encrypted, Error, FileInfo, Scrub, ScrubCounts, Trim, Volume};

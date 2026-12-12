@@ -78,7 +78,10 @@ def measure(crate, rust, profdata, cov):
     raw = os.path.join(OUT, "raw", crate.replace("/", "-"))
     shutil.rmtree(raw, ignore_errors=True)
     os.makedirs(raw)
+    # TAAJ_COVERAGE: a crate's longest tests may run smaller here (the
+    # same lines, fewer rounds: taajfs's `covering()`).
     env = dict(os.environ,
+               TAAJ_COVERAGE="1",
                RUSTFLAGS="-C instrument-coverage",
                CARGO_TARGET_DIR=os.path.join(OUT, "target"),
                LLVM_PROFILE_FILE=os.path.join(raw, "%p-%m.profraw"))

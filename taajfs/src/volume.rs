@@ -7323,6 +7323,127 @@ mod tests {
         assert_eq!(contents(&mut v, "f"), b"data");
     }
 
+    // ---- damage the volume finds and refuses (taajfs-tests-1) ---------
+
+    /// The live superblock slot's, as it is on `device`.
+    fn live_slot(device: &MemDevice) -> u32 {
+        let generation = |n: u32| Superblock::parse(&device.blocks[n as usize]).generation;
+        if Superblock::block_is_valid(&device.blocks[SUPER_B as usize]) && generation(SUPER_B) > generation(SUPER_A) { SUPER_B } else { SUPER_A }
+    }
+
+    #[test]
+    fn a_directory_chain_that_leaves_the_volume_or_loops_is_refused_and_nothing_changes() {
+        // No checks (version 4): a chain is what its blocks say. The
+        // damage is made under the mounted volume, as a disk going bad
+        // would (a mount walks the tree, and would refuse it).
+        let mut good = fresh_big();
+        good.make_directory("d").unwrap();
+        good.put("d/f", b"in d").unwrap();
+        good.put("kept", b"elsewhere").unwrap();
+        assert!(good.superblock().version < VERSION_CHECKSUMS);
+        let total = good.superblock().total_blocks;
+        let d = good.lookup("d").unwrap().inode;
+        let root = good.superblock().root_dir;
+        let good = good.into_device();
+        let forged = |change: &dyn Fn(&mut MemDevice)| {
+            let mut v = mounted(&good);
+            change(&mut v.device);
+            v
+        };
+        for (next, what) in [(total + 5, "is outside the volume"), (d, "loops at block")] {
+            let mut v = forged(&|device: &mut MemDevice| {
+                let mut dir = DirBlock::parse(&device.blocks[d as usize]);
+                dir.next = next;
+                device.blocks[d as usize] = dir.to_block();
+            });
+            let generation = v.superblock().generation;
+            assert!(matches!(v.list_in("d"), Err(Error::Corrupt(ref why)) if why.contains(what)), "{what}");
+            assert!(matches!(v.put("d/g", b"new"), Err(Error::Corrupt(_))), "{what}");
+            assert_eq!(v.superblock().generation, generation, "{what}: nothing committed");
+            assert_eq!(read(&mut v, "kept"), b"elsewhere", "{what}: the rest reads");
+        }
+        // A name for a directory whose block is past the volume; one for a
+        // file whose block is no inode.
+        let mut v = forged(&|device: &mut MemDevice| {
+            let mut dir = DirBlock::parse(&device.blocks[root as usize]);
+            for entry in dir.entries.iter_mut() {
+                if entry.is_named("d") {
+                    entry.inode = total + 9;
+                }
+                if entry.is_named("kept") {
+                    entry.inode = total - 2;
+                }
+            }
+            device.blocks[root as usize] = dir.to_block();
+        });
+        assert!(matches!(v.list_in("d"), Err(Error::Corrupt(ref why)) if why.contains(&format!("directory block {} is outside the volume", total + 9))));
+        let kept = v.lookup("kept").unwrap();
+        assert!(matches!(v.read_all(&kept), Err(Error::Magic)));
+    }
+
+    #[test]
+    fn a_generation_at_its_last_value_commits_nothing() {
+        let mut v = fresh_big();
+        v.put("before", b"there").unwrap();
+        let mut device = v.into_device();
+        let live = live_slot(&device);
+        let mut sb = Superblock::parse(&device.blocks[live as usize]);
+        sb.generation = u32::MAX;
+        device.blocks[live as usize] = sb.sealed().to_block();
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(v.superblock().generation, u32::MAX);
+        assert!(matches!(v.put("after", b"never"), Err(Error::Corrupt(ref why)) if why.contains("generation")));
+        let mut v = Volume::mount(v.into_device()).unwrap();
+        assert!(v.lookup("after").is_err(), "nothing committed");
+        assert_eq!(read(&mut v, "before"), b"there");
+    }
+
+    #[test]
+    fn every_error_says_what_went_wrong() {
+        // What tfstool, fsck and the file service's log print.
+        let said = |e: Error| e.to_string();
+        assert_eq!(said(Error::Magic), "not a TaajFS volume");
+        assert!(said(Error::NoSuper).contains("superblock"));
+        assert!(said(Error::Full).contains("free"));
+        assert!(said(Error::NotFound).contains("not found"));
+        assert!(said(Error::Exists).contains("exists"));
+        assert!(said(Error::Name).contains(&LONG_NAME_MAX.to_string()));
+        assert!(said(Error::TooBig).contains("size"));
+        assert!(said(Error::BadSize).contains(&MAX_BLOCKS17.to_string()));
+        assert!(said(Error::NotDirectory).contains("not a directory"));
+        assert!(said(Error::IsDirectory).contains("is a directory"));
+        assert!(said(Error::NotEmpty).contains("not empty"));
+        assert!(said(Error::IntoItself).contains("into itself"));
+        assert!(said(Error::Corrupt("a loop".into())).ends_with("a loop"));
+        assert!(said(Error::Checksum(77)).contains("block 77"));
+        assert!(said(Error::IsLink).contains("symbolic link"));
+        assert!(said(Error::NotLink).contains("not a symbolic link"));
+        assert!(said(Error::Query("no term".into())).ends_with("no term"));
+        assert!(said(Error::NotIndexed).contains("index"));
+        assert!(said(Error::Quota(1000)).contains("owner 1000"));
+        assert!(said(Error::NoCopies).contains("copies"));
+        assert!(said(Error::InUse(12)).starts_with("12 blocks"));
+        assert!(said(Error::Encrypted("why")).ends_with("why"));
+        assert!(said(Error::InClone("why")).ends_with("why"));
+        assert!(said(Error::SealRoom(7680)).contains("7680 blocks or fewer"));
+        assert!(said(Error::Device(DeviceError::new("gone"))).contains("gone"));
+    }
+
+    #[test]
+    fn attributes_with_a_bad_name_or_value_are_refused_and_the_old_ones_kept() {
+        let mut v = fresh_big();
+        v.put("f", b"x").unwrap();
+        v.set_attribute("f", Attribute::new("kept", attribute_type::STRING, b"yes")).unwrap();
+        let before = v.attributes("f").unwrap();
+        let generation = v.superblock().generation;
+        let bad_name = vec![Attribute::new("", attribute_type::STRING, b"v")];
+        assert!(matches!(v.set_attributes("f", bad_name), Err(Error::Name)));
+        let too_big = vec![Attribute::new("int", attribute_type::INT32, b"five bytes")];
+        assert!(matches!(v.set_attributes("f", too_big), Err(Error::BadSize)));
+        assert_eq!(v.attributes("f").unwrap(), before);
+        assert_eq!(v.superblock().generation, generation);
+    }
+
     // ---- big files (version 3) ----------------------------------------
 
     use crate::format::{DIRECT_MAX, VERSION_BIG_FILES};
@@ -12538,7 +12659,11 @@ mod tests {
         let total = v.superblock().total_blocks;
         let end = 2400;
         let base = v.into_device();
-        for writes_allowed in 0.. {
+        // Under coverage, a cut at every fifth write: each kind of write
+        // (a moved block, a pointer to it, the map, a superblock) is
+        // still cut, and `cargo test` cuts at every one.
+        let stride = if crate::covering() { 5 } else { 1 };
+        for writes_allowed in (0..).step_by(stride) {
             let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
             let mut v = Volume::mount(device).unwrap();
             let done = v.resize(end).is_ok();
@@ -13845,7 +13970,10 @@ mod tests {
         format8(&mut device, 131_072).unwrap();
         let mut v = Volume::mount(device).unwrap();
         v.allow_copies().unwrap();
-        for d in 0..50 {
+        // Under coverage, 10,000 files: the same walk, its stack and its
+        // steps checked the same way, a fifth of the volume.
+        let directories: u64 = if crate::covering() { 10 } else { 50 };
+        for d in 0..directories {
             v.make_directory(&format!("d{d}")).unwrap();
             v.hold();
             for n in 0..1000 {
@@ -13861,7 +13989,7 @@ mod tests {
             steps += 1;
         }
         let counts = scrub.counts();
-        assert!(counts.pairs > 50_000, "{counts:?}");
+        assert!(counts.pairs > directories * 1000, "{counts:?}");
         assert_eq!((counts.mended, counts.lost, counts.unknown), (0, 0, 0));
         // The walk's memory: a stack of a few hundred things to visit (a
         // hashed directory's buckets, a block's entries, at each level),
@@ -13869,7 +13997,7 @@ mod tests {
         // block, as the free map.
         assert!(scrub.deepest() < 600, "{} frames", scrub.deepest());
         assert!(most <= 32 * SCRUB_READS_PER_PAIR + 2, "a step read {most} blocks");
-        assert!(steps > 50_000 / 32, "{steps} steps");
+        assert!(steps > directories * 1000 / 32, "{steps} steps");
     }
 
     #[test]
