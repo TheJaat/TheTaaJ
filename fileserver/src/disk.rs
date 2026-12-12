@@ -510,6 +510,58 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.resize(new).map_err(status)?;
         Ok((old, new))
     }
+
+    // Snapshots and clones (J114, snap-3): the volume's own. What changes
+    // which trees there are waits for a scrub or a trim to end, as grow
+    // does: each walks the trees as they were when it began.
+    fn snapshot_take(&mut self, name: &str) -> Result<(), Status> {
+        self.not_walking()?;
+        self.volume.snapshot(name).map_err(status)
+    }
+
+    fn snapshot_names(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        self.volume.snapshots().map_err(status)
+    }
+
+    fn snapshot_delete(&mut self, name: &str) -> Result<(), Status> {
+        self.not_walking()?;
+        self.volume.delete_snapshot(name).map_err(status)
+    }
+
+    fn clone_make(&mut self, snapshot: &str, name: &str) -> Result<(), Status> {
+        self.not_walking()?;
+        self.volume.clone_snapshot(snapshot, name).map_err(status)
+    }
+
+    fn clone_names(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        self.volume.clones().map_err(status)
+    }
+
+    fn clone_delete(&mut self, name: &str) -> Result<(), Status> {
+        self.not_walking()?;
+        self.volume.delete_clone(name).map_err(status)
+    }
+
+    fn roll_back(&mut self, name: &str, keep: Option<&str>) -> Result<Option<alloc::string::String>, Status> {
+        self.not_walking()?;
+        let keep = match keep {
+            Some("") => Some(self.volume.rollback_name().map_err(status)?),
+            Some(keep) => Some(alloc::string::String::from(keep)),
+            None => None,
+        };
+        self.volume.roll_back_keeping(name, keep.as_deref()).map_err(status)?;
+        Ok(keep)
+    }
+}
+
+impl<D: BlockDevice> DiskStore<D> {
+    /// Busy while a scrub or a trim runs.
+    fn not_walking(&self) -> Result<(), Status> {
+        match self.scrub.is_some() || self.trim.is_some() {
+            true => Err(Status::Busy),
+            false => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]

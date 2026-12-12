@@ -730,7 +730,7 @@ DISK_PROGRAMS += query index
 DISK_PROGRAMS += scrub
 # Encrypted volumes (K184): the boot test's program.
 DISK_PROGRAMS += tfscrypt
-DISK_PROGRAMS += snapcheck
+DISK_PROGRAMS += snapcheck snap
 # TRIM, quotas and growth on TheTaaJ (fstools-1): fstrim, quota, growfs.
 DISK_PROGRAMS += fstrim quota growfs
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is

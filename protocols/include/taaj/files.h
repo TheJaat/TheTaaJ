@@ -49,6 +49,9 @@
 #define FILES_OP_RESIZE 104
 #define FILES_OP_WRITE_WHOLE 107
 #define FILES_OP_READ_INTO_AT 108
+#define FILES_OP_SNAPSHOT 109
+#define FILES_OP_CLONE 110
+#define FILES_OP_ROLLBACK 111
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -681,6 +684,51 @@ static inline size_t files_read_into_at_encode(unsigned char *out, size_t room, 
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 108))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The snapshots of the volume `name` is on (J114, snap-3), by `number`: 0 take, 1 list, 2 delete. Take and delete name the snapshot in `data` (one name, as a path's); list answers an Answer whose payload is each snapshot's name as a text8. Only on the root channel that may change files, as Resize (ReadOnly on one for reading, NotPermitted on an opened file's); NotSupported where the store keeps none (not TaajFS). Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_snapshot_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 109))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The writable clones of the volume `name` is on (J114, snap-3), by `number`: 0 make - `data` the snapshot's name as a text8, then the clone's; 1 list, answered as Snapshot's; 2 delete, `data` the clone's name. Refused as Snapshot is. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_clone_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 110))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The volume `name` is on rolled back to a snapshot (J114, snap-3): `data` the snapshot's name as a text8, then the name to keep the live tree by as a snapshot, in the same commit (empty: one made from the time, rolled-back-SECONDS); `number` 1 keeps none. Answered an Answer whose payload is the kept snapshot's name (empty for none). Refused as Snapshot is. (112 is snap-3's, spare.) Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_rollback_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 111))
         return 0;
     if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;

@@ -493,6 +493,13 @@ impl Store for Later<'_> {
         quotas(owner: Option<u32>) -> Result<Vec<(u32, [u64; 4])>, Status>;
         set_quota(owner: u32, blocks: u64, files: u64) -> Result<(), Status>;
         grow(blocks: Option<u32>) -> Result<(u32, u32), Status>;
+        snapshot_take(name: &str) -> Result<(), Status>;
+        snapshot_names() -> Result<Vec<String>, Status>;
+        snapshot_delete(name: &str) -> Result<(), Status>;
+        clone_make(snapshot: &str, name: &str) -> Result<(), Status>;
+        clone_names() -> Result<Vec<String>, Status>;
+        clone_delete(name: &str) -> Result<(), Status>;
+        roll_back(name: &str, keep: Option<&str>) -> Result<Option<String>, Status>;
     }
 
     // Waiting, nothing is read-only: what is asked of /mnt is refused as

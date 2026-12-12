@@ -563,6 +563,45 @@ ReadInto with the object's place named (cp-big-2): `name`'s bytes from offset `n
 
 Handles, in order: answer, memory.
 
+## Snapshot (request 109)
+
+The snapshots of the volume `name` is on (J114, snap-3), by `number`: 0 take, 1 list, 2 delete. Take and delete name the snapshot in `data` (one name, as a path's); list answers an Answer whose payload is each snapshot's name as a text8. Only on the root channel that may change files, as Resize (ReadOnly on one for reading, NotPermitted on an opened file's); NotSupported where the store keeps none (not TaajFS).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 109 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Clone (request 110)
+
+The writable clones of the volume `name` is on (J114, snap-3), by `number`: 0 make - `data` the snapshot's name as a text8, then the clone's; 1 list, answered as Snapshot's; 2 delete, `data` the clone's name. Refused as Snapshot is.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 110 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Rollback (request 111)
+
+The volume `name` is on rolled back to a snapshot (J114, snap-3): `data` the snapshot's name as a text8, then the name to keep the live tree by as a snapshot, in the same commit (empty: one made from the time, rolled-back-SECONDS); `number` 1 keeps none. Answered an Answer whose payload is the kept snapshot's name (empty for none). Refused as Snapshot is. (112 is snap-3's, spare.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 111 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What most requests are answered: a Status (0 Ok ... 24 OldProtocol), then what the request says.

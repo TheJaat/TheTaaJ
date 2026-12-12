@@ -1231,6 +1231,16 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             let (old, new) = (protocol::number(&reply[1..]).unwrap_or(0), protocol::number(&reply[9..]).unwrap_or(0));
             println!("[{name}] the volume grown: {old} -> {new} blocks");
         }
+        // A roll back (snap-3) changed every file at once, behind the
+        // changes the MAP cache follows: every copy it keeps forgotten.
+        if message[0] == protocol::ROLLBACK && reply[0] == Status::Ok as u8 {
+            let_go(service.maps.cache.clear());
+            let to = Request::decode(&message[..n]).and_then(|request| protocol::text8_list(request.data)).and_then(|names| names.first().map(|n| String::from(*n))).unwrap_or_default();
+            match core::str::from_utf8(&reply[1..length]) {
+                Ok(kept) if !kept.is_empty() => println!("[{name}] rolled back to the snapshot {to}; the tree before kept as {kept}"),
+                _ => println!("[{name}] rolled back to the snapshot {to}"),
+            }
+        }
         return Served::Answer(answer(handles[0], &reply[..length]));
     }
     // A whole-volume trim (fstools-1): answered when it is done, its

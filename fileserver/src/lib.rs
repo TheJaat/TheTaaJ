@@ -361,6 +361,53 @@ pub mod protocol {
     /// offset in the object, so a big file read through it needs an object
     /// as big; this one reads it through a window.
     pub const READ_INTO_AT: u8 = LONG + 44;
+    /// The volume's snapshots (J114, snap-3), by `number`: SNAP_TAKE,
+    /// SNAP_LIST or SNAP_DELETE; `data` the snapshot's name (take,
+    /// delete). LIST's payload: each name as a text8 (`text8_list`). Only on
+    /// the root channel that may change files, as RESIZE; NotSupported
+    /// where the store keeps none.
+    pub const SNAPSHOT: u8 = LONG + 45;
+    /// The volume's writable clones (snap-3), by `number`: SNAP_TAKE (make
+    /// - `data` the snapshot's name and the clone's, a text8 each),
+    /// SNAP_LIST, SNAP_DELETE (`data` the clone's name). As SNAPSHOT.
+    pub const CLONE: u8 = LONG + 46;
+    /// The volume rolled back to a snapshot (snap-3): `data` its name and
+    /// the name to keep the live tree by (a text8 each; the second empty:
+    /// one from the time), `number` ROLLBACK_NO_KEEP to keep none. The
+    /// payload: the kept snapshot's name, empty for none. As SNAPSHOT.
+    pub const ROLLBACK: u8 = LONG + 47;
+    /// SNAPSHOT's and CLONE's `number`s.
+    pub const SNAP_TAKE: u64 = 0;
+    pub const SNAP_LIST: u64 = 1;
+    pub const SNAP_DELETE: u64 = 2;
+    /// ROLLBACK's `number` to keep no snapshot of the live tree.
+    pub const ROLLBACK_NO_KEEP: u64 = 1;
+
+    /// Names as SNAPSHOT's list (and ROLLBACK's data) lays them out: each
+    /// a text8.
+    pub fn text8s(names: &[&str]) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::new();
+        for name in names {
+            let bytes = &name.as_bytes()[..name.len().min(255)];
+            out.push(bytes.len() as u8);
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+
+    /// The text8s of `payload`; None if one runs past its end or is not
+    /// UTF-8.
+    pub fn text8_list(payload: &[u8]) -> Option<alloc::vec::Vec<&str>> {
+        let mut out = alloc::vec::Vec::new();
+        let mut at = 0;
+        while at < payload.len() {
+            let length = usize::from(payload[at]);
+            let name = payload.get(at + 1..at + 1 + length)?;
+            out.push(core::str::from_utf8(name).ok()?);
+            at += 1 + length;
+        }
+        Some(out)
+    }
     /// QUOTA_GET's `number` for every owner.
     pub const ALL_OWNERS: u64 = u64::MAX;
     /// One owner's quota in QUOTA_GET's answer: the owner (u32), then the
@@ -1182,6 +1229,37 @@ pub trait Store {
     fn grow(&mut self, _blocks: Option<u32>) -> Result<(u32, u32), Status> {
         Err(Status::NotSupported)
     }
+    /// The snapshots (SNAPSHOT, snap-3): one taken as `name`.
+    /// NotSupported where the store keeps none (all but TaajFS).
+    fn snapshot_take(&mut self, _name: &str) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// The snapshots' names.
+    fn snapshot_names(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        Err(Status::NotSupported)
+    }
+    /// The snapshot `name` deleted.
+    fn snapshot_delete(&mut self, _name: &str) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// A writable clone `name` of the snapshot `snapshot` (CLONE).
+    fn clone_make(&mut self, _snapshot: &str, _name: &str) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// The clones' names.
+    fn clone_names(&mut self) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        Err(Status::NotSupported)
+    }
+    /// The clone `name` deleted.
+    fn clone_delete(&mut self, _name: &str) -> Result<(), Status> {
+        Err(Status::NotSupported)
+    }
+    /// The live tree rolled back to the snapshot `name` (ROLLBACK), the
+    /// tree it was kept in the same commit as `keep` - Some("") a name
+    /// from the time - or not (None). The name it was kept by.
+    fn roll_back(&mut self, _name: &str, _keep: Option<&str>) -> Result<Option<alloc::string::String>, Status> {
+        Err(Status::NotSupported)
+    }
 }
 
 /// Whether an administrative request (fstools-1: TRIM, QUOTA_GET,
@@ -1205,7 +1283,7 @@ pub fn admin_allowed(access: Access, root: bool) -> Result<(), Status> {
 /// `Store::trim_start`.)
 pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
     let op = *message.first()?;
-    if ![protocol::QUOTA_GET, protocol::QUOTA_SET, protocol::RESIZE].contains(&op) {
+    if ![protocol::QUOTA_GET, protocol::QUOTA_SET, protocol::RESIZE, protocol::SNAPSHOT, protocol::CLONE, protocol::ROLLBACK].contains(&op) {
         return None;
     }
     let answered = (|| -> Result<alloc::vec::Vec<u8>, Status> {
@@ -1231,6 +1309,45 @@ pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: 
                 let limit = |at: usize| request.data.get(at..at + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
                 let (Some(blocks), Some(files), 16) = (limit(0), limit(8), request.data.len()) else { return Err(Status::BadRequest) };
                 store.set_quota(owner, blocks, files).map(|()| alloc::vec::Vec::new())
+            }
+            protocol::SNAPSHOT | protocol::CLONE => {
+                let name = || core::str::from_utf8(request.data).map_err(|_| Status::BadName);
+                let snapshots = op == protocol::SNAPSHOT;
+                match request.number {
+                    protocol::SNAP_TAKE if snapshots => store.snapshot_take(name()?).map(|()| alloc::vec::Vec::new()),
+                    protocol::SNAP_TAKE => match protocol::text8_list(request.data).as_deref() {
+                        Some([snapshot, clone]) => store.clone_make(snapshot, clone).map(|()| alloc::vec::Vec::new()),
+                        _ => Err(Status::BadRequest),
+                    },
+                    protocol::SNAP_LIST => {
+                        let mut names = if snapshots { store.snapshot_names()? } else { store.clone_names()? };
+                        names.sort();
+                        let mut out = alloc::vec::Vec::new();
+                        for name in &names {
+                            if out.len() + 1 + name.len() > MESSAGE_MAX - 1 {
+                                break;
+                            }
+                            out.extend_from_slice(&protocol::text8s(&[name]));
+                        }
+                        Ok(out)
+                    }
+                    protocol::SNAP_DELETE if snapshots => store.snapshot_delete(name()?).map(|()| alloc::vec::Vec::new()),
+                    protocol::SNAP_DELETE => store.clone_delete(name()?).map(|()| alloc::vec::Vec::new()),
+                    _ => Err(Status::BadRequest),
+                }
+            }
+            protocol::ROLLBACK => {
+                let (snapshot, keep) = match protocol::text8_list(request.data).as_deref() {
+                    Some([snapshot, keep]) => (*snapshot, *keep),
+                    Some([snapshot]) => (*snapshot, ""),
+                    _ => return Err(Status::BadRequest),
+                };
+                let keep = match request.number {
+                    0 => Some(keep),
+                    protocol::ROLLBACK_NO_KEEP => None,
+                    _ => return Err(Status::BadRequest),
+                };
+                store.roll_back(snapshot, keep).map(|kept| kept.map(alloc::string::String::into_bytes).unwrap_or_default())
             }
             _ => {
                 let blocks = match request.number {
@@ -1751,6 +1868,7 @@ mod idl_tests {
             Scrub = protocol::SCRUB,
             Trim = protocol::TRIM, QuotaGet = protocol::QUOTA_GET, QuotaSet = protocol::QUOTA_SET, Resize = protocol::RESIZE,
             WriteWhole = protocol::WRITE_WHOLE, ReadIntoAt = protocol::READ_INTO_AT,
+            Snapshot = protocol::SNAPSHOT, Clone = protocol::CLONE, Rollback = protocol::ROLLBACK,
         );
     }
 
@@ -2334,6 +2452,59 @@ mod tests {
 
     fn limits(blocks: u64, files: u64) -> Vec<u8> {
         [blocks.to_le_bytes(), files.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn snapshots_clones_and_a_roll_back_through_the_protocol() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let rw = Access::ReadWrite;
+        let names = |payload: &[u8]| protocol::text8_list(payload).unwrap().into_iter().map(String::from).collect::<Vec<String>>();
+        ask(&mut store, rw, WRITE, "app.cfg", b"version 1");
+        // Only on the root channel that may change files.
+        assert_eq!(admin(&mut store, Access::ReadOnly, true, protocol::SNAPSHOT, protocol::SNAP_TAKE, b"s").0, Status::ReadOnly);
+        assert_eq!(admin(&mut store, rw, false, protocol::SNAPSHOT, protocol::SNAP_LIST, &[]).0, Status::NotPermitted);
+        assert_eq!(admin(&mut store, Access::ReadOnly, true, protocol::ROLLBACK, 0, &protocol::text8s(&["s"])).0, Status::ReadOnly);
+        assert_eq!(admin(&mut store, Access::ReadOnly, true, protocol::CLONE, protocol::SNAP_LIST, &[]).0, Status::ReadOnly);
+        // Taken, listed.
+        assert_eq!(admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_TAKE, b"before").0, Status::Ok);
+        assert_eq!(admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_TAKE, b"before").0, Status::Exists);
+        assert_eq!(admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_TAKE, b"a/b").0, Status::BadName);
+        assert_eq!(admin(&mut store, rw, true, protocol::SNAPSHOT, 9, b"x").0, Status::BadRequest);
+        let (status, payload) = admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_LIST, &[]);
+        assert_eq!((status, names(&payload)), (Status::Ok, vec!["before".to_string()]));
+        // A bad change; a clone; a roll back keeping it by the time.
+        ask(&mut store, rw, WRITE, "app.cfg", b"version 2, broken");
+        assert_eq!(admin(&mut store, rw, true, protocol::CLONE, protocol::SNAP_TAKE, &protocol::text8s(&["before", "trial"])).0, Status::Ok);
+        assert_eq!(admin(&mut store, rw, true, protocol::CLONE, protocol::SNAP_TAKE, &protocol::text8s(&["none", "x"])).0, Status::NotFound);
+        assert_eq!(admin(&mut store, rw, true, protocol::CLONE, protocol::SNAP_TAKE, b"\x05short").0, Status::BadRequest);
+        assert_eq!(names(&admin(&mut store, rw, true, protocol::CLONE, protocol::SNAP_LIST, &[]).1), ["trial"]);
+        let (status, kept) = admin(&mut store, rw, true, protocol::ROLLBACK, 0, &protocol::text8s(&["before", ""]));
+        assert_eq!(status, Status::Ok);
+        let kept = String::from_utf8(kept).unwrap();
+        assert!(kept.starts_with("rolled-back-"), "{kept}");
+        assert_eq!(ask(&mut store, rw, protocol::READ, "app.cfg", &[]).1, b"version 1");
+        // Named, and none kept.
+        assert_eq!(admin(&mut store, rw, true, protocol::ROLLBACK, 0, &protocol::text8s(&[&kept, "undone"])).1, b"undone");
+        assert_eq!(ask(&mut store, rw, protocol::READ, "app.cfg", &[]).1, b"version 2, broken");
+        let (status, none) = admin(&mut store, rw, true, protocol::ROLLBACK, protocol::ROLLBACK_NO_KEEP, &protocol::text8s(&["before"]));
+        assert_eq!((status, none.len()), (Status::Ok, 0));
+        assert_eq!(admin(&mut store, rw, true, protocol::ROLLBACK, 0, &protocol::text8s(&["none"])).0, Status::NotFound);
+        assert_eq!(admin(&mut store, rw, true, protocol::ROLLBACK, 7, &protocol::text8s(&["before"])).0, Status::BadRequest);
+        assert_eq!(names(&admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_LIST, &[]).1), ["before", kept.as_str(), "undone"]);
+        // Deleted.
+        assert_eq!(admin(&mut store, rw, true, protocol::CLONE, protocol::SNAP_DELETE, b"trial").0, Status::Ok);
+        assert_eq!(admin(&mut store, rw, true, protocol::CLONE, protocol::SNAP_DELETE, b"trial").0, Status::NotFound);
+        assert_eq!(admin(&mut store, rw, true, protocol::SNAPSHOT, protocol::SNAP_DELETE, b"undone").0, Status::Ok);
+        // A store that keeps none: NotSupported.
+        let mut ram = RamStore::new();
+        for op in [protocol::SNAPSHOT, protocol::CLONE] {
+            assert_eq!(admin(&mut ram, rw, true, op, protocol::SNAP_LIST, &[]).0, Status::NotSupported);
+        }
+        assert_eq!(admin(&mut ram, rw, true, protocol::ROLLBACK, 0, &protocol::text8s(&["s"])).0, Status::NotSupported);
+        let mut device = store.into_device();
+        assert!(taajfs::check::check(&mut device).unwrap().problems.is_empty());
     }
 
     #[test]

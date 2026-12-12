@@ -742,6 +742,60 @@ impl Files {
         Ok(protocol::quota_records(&reply[1..=n]).collect())
     }
 
+    /// A snapshot (J114, snap-3) of the volume `path` is on, taken as
+    /// `name`. Only on the channel that may change files (as `grow`).
+    pub fn snapshot_take(&self, path: &str, name: &str) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::SNAPSHOT, path, protocol::SNAP_TAKE, name.as_bytes(), &mut reply).map(|_| ())
+    }
+
+    /// The snapshots of the volume `path` is on, by name.
+    pub fn snapshots(&self, path: &str) -> Result<Vec<String>, FileError> {
+        self.snap_names(protocol::SNAPSHOT, path)
+    }
+
+    /// The snapshot `name` of the volume `path` is on deleted.
+    pub fn snapshot_delete(&self, path: &str, name: &str) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::SNAPSHOT, path, protocol::SNAP_DELETE, name.as_bytes(), &mut reply).map(|_| ())
+    }
+
+    /// A writable clone `name` of the snapshot `snapshot` (snap-3).
+    pub fn clone_make(&self, path: &str, snapshot: &str, name: &str) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::CLONE, path, protocol::SNAP_TAKE, &protocol::text8s(&[snapshot, name]), &mut reply).map(|_| ())
+    }
+
+    /// The writable clones of the volume `path` is on, by name.
+    pub fn clones(&self, path: &str) -> Result<Vec<String>, FileError> {
+        self.snap_names(protocol::CLONE, path)
+    }
+
+    /// The clone `name` deleted.
+    pub fn clone_delete(&self, path: &str, name: &str) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::CLONE, path, protocol::SNAP_DELETE, name.as_bytes(), &mut reply).map(|_| ())
+    }
+
+    /// The volume `path` is on rolled back to the snapshot `name` (snap-3),
+    /// the live tree kept as `keep` - Some("") a name from the time - or
+    /// not (None): the name it was kept by.
+    pub fn roll_back(&self, path: &str, name: &str, keep: Option<&str>) -> Result<Option<String>, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let number = if keep.is_some() { 0 } else { protocol::ROLLBACK_NO_KEEP };
+        let data = protocol::text8s(&[name, keep.unwrap_or("")]);
+        let n = self.call_with(protocol::ROLLBACK, path, number, &data, &mut reply)?;
+        let kept = core::str::from_utf8(&reply[1..=n]).map_err(|_| FileError::Refused(Status::BadRequest))?;
+        Ok((!kept.is_empty()).then(|| String::from(kept)))
+    }
+
+    fn snap_names(&self, op: u8, path: &str) -> Result<Vec<String>, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call_with(op, path, protocol::SNAP_LIST, &[], &mut reply)?;
+        let names = protocol::text8_list(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))?;
+        Ok(names.into_iter().map(String::from).collect())
+    }
+
     /// An owner's limits on the volume `path` is on (fstools-1): in blocks
     /// and in files, 0 for none.
     pub fn set_quota(&self, path: &str, owner: u32, blocks: u64, files: u64) -> Result<(), FileError> {

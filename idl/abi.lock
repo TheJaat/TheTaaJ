@@ -304,3 +304,6 @@ keyring 3 Describe 21 &answer
 keyring 3 Import 23 kind:u8 name:text8 secret:bytes &answer
 keyring 3 WaitUnlocked 24 name:text8 &answer
 keyring 3 Answer reply status:u8 data:bytes
+files 2 Snapshot 109 name:text16 number:u64 data:bytes &answer
+files 2 Clone 110 name:text16 number:u64 data:bytes &answer
+files 2 Rollback 111 name:text16 number:u64 data:bytes &answer
