@@ -8084,3 +8084,165 @@ Host, in the day:
 [The entry](journal/373-smp-selftest.md)
 
 - `smp64-test` and `aarch64-test` (smp4, smp8): the smp self-test's line must say `threads ran on all N CPUs at once`. A line `[selftest] smp: ... late, not stuck` before it means a CPU came after 2 s: look at the host's load at that time.
+
+---
+
+## 374 · A program's start taken apart, and big tools' load timed (spawn-1, K212 step 1, K265)
+
+[The entry](journal/374-spawn-1.md)
+
+- `make schedbench64-test` (1, 2 and 4 CPUs): `schedbench: spawn steps: find N us, read N us, call N us (init and kernel at least N us), call to waitpid N us; with a pipe: call N us, to the child's main N us, exit to waitpid N us (medians of 20; the file N KiB)`, and a table row "... find/read/init and kernel/to waitpid - piped: to main/exit to waitpid".
+- By hand, on TheTaaJ: `with programs schedbench load /clang --version` - the file's size, `read()` and mapped times, and how long the start and the run took.
+
+---
+
+## 375 · The user's items of 2026-12-09 in TheJat-WSL's lanes (lanes-1)
+
+[The entry](journal/375-lanes-1.md)
+
+- `python3 tools/lanes-check.py`: "every open item is in one lane", with 147 rows in 14 lanes. `tools/touched-parts.py` names only boot64-test and aarch64-test, which it names for every branch. They were not run: this branch changes no code, and the tree they would boot is spawn-1's.
+
+---
+
+## 376 · trap, alias, the rest of POSIX's builtins, local and pipefail (sh-1)
+
+[The entry](journal/376-sh-1.md)
+
+- `make libc-test`: "58 passed" for `sh.rs`.
+- `make pipe64-test` and `make aarch64-pipe-test`: "pipe64-test passed", "aarch64-pipe-test passed"; the `posix` part of the log has the lines above, and `"sh" exited with code 4`.
+
+---
+
+## 377 · printf's octal escapes as bytes, and rename's documentation as it is (sh-fixes-1)
+
+[The entry](journal/377-sh-fixes-1.md)
+
+- `rustc --edition 2021 --test libc/src/sh.rs -o sh-test && ./sh-test printf`: the tests pass.
+- On TheTaaJ, from `sh`: `printf '\303\251\n' | od -c` shows the two bytes of é.
+
+---
+
+## 378 · A command substitution keeps its bytes (sh-fixes-2)
+
+[The entry](journal/378-sh-fixes-2.md)
+
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`: pipe64-test passed, aarch64-pipe-test passed, boot64-test passed, aarch64-test "all passed".
+- `make libc-test` (or `rustc --edition 2021 --test libc/src/sh.rs -o libc/target/sh-test && libc/target/sh-test`).
+- On TheTaaJ: `x=$(printf '\377'); printf '%s' "$x" > f` writes a file of one byte, FF.
+
+---
+
+## 379 · A round trip taken apart, and a call's handle looked up once (ipc-fast-1)
+
+[The entry](journal/379-ipc-fast-1.md)
+
+- `cd kernel/abi && cargo test`: "63 passed". `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu`: "333 passed".
+- `make ipcparts64-test`: "ipcparts64-test passed", with the table in `build/ipcparts64.log.summary` and the line `ipcbench: a call and a send with a receive gave the same answers, 0 to 16 bytes, and the same refusals` on all four machines.
+- `make boot64-test aarch64-test` (from `tools/touched-parts.py origin/lanes-1`): "boot64-test passed", "aarch64-test: all passed".
+- `make ipcbench64-test`: "ipcbench64-test passed". `channel_call median 4982 ns` on the PC with 1 CPU.
+- `make thread64-test`: "threads on TheTaaJ (x86_64): 59 checks of pthreads on 4 CPUs passed"; "thread64-test passed".
+- `make pipe64-test aarch64-pipe-test`: "119 checks of pipes, file actions, system, sh, popen and the environment passed" on both.
+- `make kill64-test smp64-test trace64-test aarch64-trace-test`: each "... passed". The trace tests show the new kinds `ipc` and `return`, and the usage line has `[-c]`.
+- Each test was run alone under `flock /tmp/taaj-test64.lock`, after the fast path's commit.
+
+---
+
+## 380 · A wait whose deadline is gone answers at once (portwait-1)
+
+[The entry](journal/380-portwait-1.md)
+
+- `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu`: "337 passed", including the four `waits::tests`.
+- `make boot64-test aarch64-test` (from `tools/touched-parts.py origin/ipc-fast-1`): "boot64-test passed", "aarch64-test: all passed". At boot, `echoc` checks `port_wait` with the deadline now: "a port with nothing ready", "bound again, still ready, named again", "an empty channel named".
+- `make ipcparts64-test`: "ipcparts64-test passed", with `ipcbench: with its deadline gone, a ready port gave its key, an empty one and an empty channel timed out` on all four machines, traced and untraced.
+- `make thread64-test` (futex waits, with and without deadlines): "thread64-test passed".
+- `make pipe64-test aarch64-pipe-test kill64-test smp64-test fsbench64-test`: each "... passed".
+- Each test was run alone under `flock /tmp/taaj-test64.lock`, after the kernel's commit `114a631`.
+
+---
+
+## 381 · A sandbox-escape fuzzer, and Linux's bug kinds checked against TheTaaJ (escape-1)
+
+[The entry](journal/381-escape-1.md)
+
+From the root of TheTaaJ, put `escape` on the disk that `make run64` boots, then boot:
+
+```
+make run-disk
+tools/tfstool-rs/target/release/tfstool put build/taaj-disk.img escape user/target/x86_64-unknown-none/release/escape
+make run64
+```
+
+Then:
+
+| Type | You should see |
+|---|---|
+| `with programs escape 5 5` | `escape: 5 children, 5 rounds each, seeds 1 to 5`, then `escape: 10 touches of the kernel's memory, each a fault` and `escape: done - 5 sandboxed programs, ... probes, 0 escapes, 0 odd` |
+| `with programs escape 5 5 random` | Different seeds, and the same `done` line |
+| `escape` | `escape: it starts programs: run it as `with programs escape`` |
+| `echo still here` | `still here` |
+
+The kernel's log (the serial port) has no `ESCAPE` line.
+
+Automated: `make escape64-test`, `make aarch64-escape-test` (both in `make test64`).
+
+---
+
+## 382 · A soak test, faults at random moments, and the same faults on Linux (soak-1)
+
+[The entry](journal/382-soak-1.md)
+
+- New tests, not in test64 (minutes to hours each): `make soak64`, `make faults64` and `make linux-faults`. They were run tonight as above.
+- `python3 tools/touched-parts.py origin/lanes-1` names boot64-test and aarch64-test, which it names for every branch. Both were run under the lock, one after the other: "boot64-test passed" and "aarch64-test: all passed".
+
+---
+
+## 383 · settingsd's log leaves out private values (settings-private-1)
+
+[The entry](journal/383-settings-private-1.md)
+
+- `cd servicefile && cargo test`.
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`: boot64-test passed; aarch64-test "all passed".
+- On TheTaaJ, after term-18: changing a pane's directory logs `[settings] terminal.directory.N=(N bytes, private)`.
+
+---
+
+## 384 · posix_spawn sends a group of processes (spawn-group-1, K100)
+
+[The entry](journal/384-spawn-group-1.md)
+
+- `make basics64-test`: the group and handle checks are in `children_checks`. If the handle count differs, look for an early return in `ask_init` that does not close `given`.
+- `make pipe64-test` and `make tcc64-test`: many spawns each, with and without descriptors.
+
+---
+
+## 385 · Ninja on TheTaaJ (ninja-1)
+
+[The entry](journal/385-ninja-1.md)
+
+- `make libc-test`: "unix: 326 checks, all the same as the host's or as POSIX says".
+- `make ninja64-test`: "ninja64-test passed". `make aarch64-ninja-test`: "aarch64-ninja-test passed".
+- `make basics64-test`, `make aarch64-basics-test`: "basics: N checks, all passed".
+
+---
+
+## 386 · Git on TheTaaJ: upstream git 2.56.1, built for it, making repositories any git reads (git-1, K260 first step)
+
+[The entry](journal/386-git-1.md)
+
+Automated: `make git64-test` (the host needs git; the first build
+downloads git-2.56.1.tar.xz, 8 MB, into `host-tools/`).
+
+---
+
+## 387 · The night's batch 3, its test failures fixed (night-b3)
+
+[The entry](journal/387-night-b3.md)
+
+Run here, in `~/scratch-taaj/b3fix/wt`, under the test lock after the runner's run ended:
+
+To be filled in after the runs below. The tests run: `escape64-test`, `aarch64-escape-test`, `ab64-test`, `keyring64-test`, `aarch64-keyring-test`, `ahci64-test`, `nvme64-test`, `usb64-test`, `aarch64-pci-test`, `languages64-test`, `aarch64-tcc-test`. The runner then tests the whole of `make test64` again.
+
+## Risks
+
+- Every test disk is 4 MiB bigger, and so is each copy a test makes of it (usb-test makes nine). They are in `build/`, not in `/tmp`.
+- `escape` no longer probes `FUTEX_WAIT_SHARED` at random. It never probed the other waits either. A shared futex is no handle, so this probe could not find an escape.

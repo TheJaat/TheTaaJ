@@ -381,6 +381,20 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 371 | [Futexes in shared memory (sched-7, K211) (MaK-WSL/night, merged after its night test)](371-sched-7.md) | written | `0eca81de` (TheKernel `d150543`) |
 | 372 | [Robust mutexes between programs: the kernel walks a dying thread's list (sched-23, K211) (MaK-WSL/night, merged after its night test)](372-sched-23.md) | written | `38e4a37a` (TheKernel `d150543`) |
 | 373 | [The smp self-test says which CPU was missing, and whether it was stuck or late (smp-selftest) (MaK-WSL/night, merged after its night test)](373-smp-selftest.md) | written | `df681f5b` (TheKernel `d150543`) |
+| 374 | [A program's start taken apart, and big tools' load timed (spawn-1, K212 step 1, K265) (MaK-WSL/night, merged after its night test)](374-spawn-1.md) | written | `6321b433` (TheKernel `141857e`) |
+| 375 | [The user's items of 2026-12-09 in TheJat-WSL's lanes (lanes-1) (MaK-WSL/night, merged after its night test)](375-lanes-1.md) | written | `e04af67d` (TheKernel `141857e`) |
+| 376 | [trap, alias, the rest of POSIX's builtins, local and pipefail (sh-1) (MaK-WSL/night, merged after its night test)](376-sh-1.md) | written | `c33d0069` (TheKernel `141857e`) |
+| 377 | [printf's octal escapes as bytes, and rename's documentation as it is (sh-fixes-1) (MaK-WSL/night, merged after its night test)](377-sh-fixes-1.md) | written | `0d6ef149` (TheKernel `141857e`) |
+| 378 | [A command substitution keeps its bytes (sh-fixes-2) (MaK-WSL/night, merged after its night test)](378-sh-fixes-2.md) | written | `35563c4d` (TheKernel `141857e`) |
+| 379 | [A round trip taken apart, and a call's handle looked up once (ipc-fast-1) (MaK-WSL/night, merged after its night test)](379-ipc-fast-1.md) | written | `e63379a1` (TheKernel `141857e`) |
+| 380 | [A wait whose deadline is gone answers at once (portwait-1) (MaK-WSL/night, merged after its night test)](380-portwait-1.md) | written | `05faa93a` (TheKernel `141857e`) |
+| 381 | [A sandbox-escape fuzzer, and Linux's bug kinds checked against TheTaaJ (escape-1) (MaK-WSL/night, merged after its night test)](381-escape-1.md) | written | `f6d10c4b` (TheKernel `141857e`) |
+| 382 | [A soak test, faults at random moments, and the same faults on Linux (soak-1) (MaK-WSL/night, merged after its night test)](382-soak-1.md) | written | `2641c59e` (TheKernel `141857e`) |
+| 383 | [settingsd's log leaves out private values (settings-private-1) (MaK-WSL/night, merged after its night test)](383-settings-private-1.md) | written | `2a2da1c7` (TheKernel `141857e`) |
+| 384 | [posix_spawn sends a group of processes (spawn-group-1, K100) (MaK-WSL/night, merged after its night test)](384-spawn-group-1.md) | written | `13e203bd` (TheKernel `141857e`) |
+| 385 | [Ninja on TheTaaJ (ninja-1) (MaK-WSL/night, merged after its night test)](385-ninja-1.md) | written | `a7c00fcd` (TheKernel `141857e`) |
+| 386 | [Git on TheTaaJ: upstream git 2.56.1, built for it, making repositories any git reads (git-1, K260 first step) (MaK-WSL/night, merged after its night test)](386-git-1.md) | written | `f25bea21` (TheKernel `141857e`) |
+| 387 | [The night's batch 3, its test failures fixed (night-b3) (MaK-WSL/night, merged after its night test)](387-night-b3.md) | written | `fa22970e` (TheKernel `141857e`) |
 
 ## How to run what the entries describe
 

@@ -1,6 +1,6 @@
 # The night's batch 3, its test failures fixed (night-b3)
 
-*Journal entry #NNN · MaK-WSL (asked for by the coordinator), 2026-12-12, the test night. On `night-b3` as the night runner tested it: `b0a369bd` with main (`313e233c`) merged in (`a5579704`, TheKernel `0cccd28`). The runner's first `make test64` of it (`~/.cache/taaj-night/logs/20261211-233911/night-b3-1.log`) failed 56 parts (61 counting those not remade) for four causes. None is a bug of the system: three are tests the batch's branches outgrew, and one is a fuzzer that did not know a call that came to main beside it.*
+*Journal entry #387 · MaK-WSL (asked for by the coordinator), 2026-12-12, the test night. On `night-b3` as the night runner tested it: `b0a369bd` with main (`313e233c`) merged in (`a5579704`, TheKernel `0cccd28`). The runner's first `make test64` of it (`~/.cache/taaj-night/logs/20261211-233911/night-b3-1.log`) failed 56 parts (61 counting those not remade) for four causes. None is a bug of the system: three are tests the batch's branches outgrew, and one is a fuzzer that did not know a call that came to main beside it.*
 
 ## Why
 
