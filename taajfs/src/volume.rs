@@ -1144,12 +1144,6 @@ impl<D: BlockDevice> Volume<D> {
         self.sb.total_blocks - self.used_count
     }
 
-    /// The device, for a test to damage what is on it behind the volume.
-    #[cfg(test)]
-    pub(crate) fn device_mut(&mut self) -> &mut D {
-        &mut self.device
-    }
-
     /// Unmounts and hands the device back.
     pub fn into_device(self) -> D {
         self.device
@@ -1158,6 +1152,22 @@ impl<D: BlockDevice> Volume<D> {
     /// The device, to look at (its cache's counts, say).
     pub fn device(&self) -> &D {
         &self.device
+    }
+
+    /// The device, to change what it keeps of its own (K184: an
+    /// encrypted volume's key slots, `seal::Sealed::add_key`), which the
+    /// next commit writes (`commit_superblock`). Not its blocks: the
+    /// volume's own reads and writes are the only ones it expects.
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.device
+    }
+
+    /// A commit of nothing but the superblock (K184: key slots changed
+    /// on the device): the next generation, written to the other slot,
+    /// over the tree as it is.
+    pub fn commit_superblock(&mut self) -> Result<()> {
+        self.commit_held_first()?;
+        self.commit_as(self.committed_root(), self.sb.version)
     }
 
     // ---- block helpers ----------------------------------------------
@@ -2700,6 +2710,9 @@ impl<D: BlockDevice> Volume<D> {
     pub fn set_volume_id(&mut self, id: [u8; VOLUME_ID_SIZE]) -> Result<()> {
         if id == [0; VOLUME_ID_SIZE] {
             return Err(Error::BadSize);
+        }
+        if self.encrypted() {
+            return Err(Error::Encrypted("its volume id binds every block's seal: it is not changed"));
         }
         self.giving_id = true;
         let result = (|| {

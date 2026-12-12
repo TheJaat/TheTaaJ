@@ -163,6 +163,12 @@ impl<D: BlockDevice> Cache<D> {
         &self.device
     }
 
+    /// The device, for what it keeps of its own (an encrypted volume's
+    /// key slots): not its blocks, which this cache may hold.
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.device
+    }
+
     /// Drops the cache, handing the device back. What it holds to be
     /// written is dropped with it, as a power cut would: flush first.
     pub fn into_device(self) -> D {

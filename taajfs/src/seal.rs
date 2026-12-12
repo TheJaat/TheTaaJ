@@ -47,6 +47,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::device::{BlockDevice, DeviceError};
+use crate::volume::Volume;
 use crate::format::{
     block_check, empty_block, Block, Superblock, BLOCK_SIZE, FEATURE_ENCRYPTED, POINTER, SUPER8_SIZE, SUPER_SIZE, VERSION_ENCRYPTED,
     VOLUME_ID_AT, VOLUME_ID_SIZE,
@@ -454,6 +455,51 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
                 (length > 0).then(|| String::from_utf8_lossy(&s[..length]).into_owned())
             })
             .collect()
+    }
+
+    /// A key slot given to the key `name`, the master key `wrapped` under
+    /// it (rotation, `tfstool rekey`): the empty slot. Written by the next
+    /// commit (`Volume::commit_superblock`); the slots already there are
+    /// kept, so a cut before it leaves the old key working, and after it
+    /// both.
+    pub fn add_key(&mut self, name: &str, wrapped: &[u8; WRAPPED_SIZE]) -> Result<(), &'static str> {
+        if name.is_empty() || name.len() > KEY_NAME_MAX || name.contains('\0') {
+            return Err("a key's name is 1 to 64 bytes, with no NUL");
+        }
+        if self.key_names().iter().any(|n| n == name) {
+            return Err("a key slot by that name already");
+        }
+        let Some(slot) = self.slots.iter_mut().find(|s| s[..KEY_NAME_MAX].iter().all(|&b| b == 0)) else {
+            return Err("both key slots are in use: retire one first");
+        };
+        slot.fill(0);
+        slot[..name.len()].copy_from_slice(name.as_bytes());
+        slot[KEY_NAME_MAX..].copy_from_slice(wrapped);
+        Ok(())
+    }
+
+    /// The key slot of `name` emptied (its key retired), at the next
+    /// commit. Never the last: a volume no key opens is lost.
+    pub fn remove_key(&mut self, name: &str) -> Result<(), &'static str> {
+        let names = self.key_names();
+        if !names.iter().any(|n| n == name) {
+            return Err("no key slot by that name");
+        }
+        if names.len() < 2 {
+            return Err("the last key slot is not emptied: no key would open the volume");
+        }
+        for slot in self.slots.iter_mut() {
+            let length = slot[..KEY_NAME_MAX].iter().position(|&b| b == 0).unwrap_or(KEY_NAME_MAX);
+            if &slot[..length] == name.as_bytes() {
+                slot.fill(0);
+            }
+        }
+        Ok(())
+    }
+
+    /// The volume id every seal is bound to (a key slot's wrapping too).
+    pub fn volume_id(&self) -> [u8; VOLUME_ID_SIZE] {
+        self.volume_id
     }
 
     /// Lets discards reach the disk (TRIM, off by default on an
@@ -1002,3 +1048,49 @@ impl<D: BlockDevice, C: Crypto> Sealed<D, C> {
         Ok(self.block_seal(number)?.written())
     }
 }
+
+/// What changes a volume's key slots: `Sealed`, or a device holding one.
+pub trait KeySlots {
+    fn add_key(&mut self, name: &str, wrapped: &[u8; WRAPPED_SIZE]) -> Result<(), &'static str>;
+    fn remove_key(&mut self, name: &str) -> Result<(), &'static str>;
+}
+
+impl<D: BlockDevice, C: Crypto> KeySlots for Sealed<D, C> {
+    fn add_key(&mut self, name: &str, wrapped: &[u8; WRAPPED_SIZE]) -> Result<(), &'static str> {
+        Sealed::add_key(self, name, wrapped)
+    }
+    fn remove_key(&mut self, name: &str) -> Result<(), &'static str> {
+        Sealed::remove_key(self, name)
+    }
+}
+
+impl<D: BlockDevice + KeySlots> KeySlots for crate::cache::Cache<D> {
+    fn add_key(&mut self, name: &str, wrapped: &[u8; WRAPPED_SIZE]) -> Result<(), &'static str> {
+        self.device_mut().add_key(name, wrapped)
+    }
+    fn remove_key(&mut self, name: &str) -> Result<(), &'static str> {
+        self.device_mut().remove_key(name)
+    }
+}
+
+/// The volume's key changed (rotation): the master key, `wrapped` under
+/// the new key `name`, put in the empty slot and committed; then the
+/// slot of `retire` emptied, in two commits, so that neither superblock
+/// keeps it. The data is not touched (the master key is the same).
+///
+/// A cut at any write leaves a slot that opens the volume: before the
+/// first commit, the old key's; from it to the third, both keys' (each
+/// superblock has one or the other, and opening tries every slot of
+/// both); after, the new key's alone.
+pub fn rekey<D: BlockDevice + KeySlots>(volume: &mut Volume<D>, retire: &str, name: &str, wrapped: &[u8; WRAPPED_SIZE]) -> Result<(), crate::volume::Error> {
+    use crate::volume::Error;
+    if retire == name {
+        return Err(Error::Encrypted("the new key's name is the old one's: give it another"));
+    }
+    volume.device_mut().add_key(name, wrapped).map_err(Error::Encrypted)?;
+    volume.commit_superblock()?;
+    volume.device_mut().remove_key(retire).map_err(Error::Encrypted)?;
+    volume.commit_superblock()?;
+    volume.commit_superblock()
+}
+

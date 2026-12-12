@@ -15,7 +15,7 @@ use crypto::{Audited, Suite};
 use keyring::Secret;
 use taajfs::device::{BlockDevice, DeviceError};
 use taajfs::format::Block;
-use taajfs::seal::{Crypto, OpenError, Sealed, WRAPPED_SIZE};
+use taajfs::seal::{Crypto, KeySlots, OpenError, Sealed, WRAPPED_SIZE};
 
 use crate::device::FileDevice;
 
@@ -81,7 +81,8 @@ pub fn unwrap(key: &[u8; 32], volume_id: &[u8; 16], wrapped: &[u8; WRAPPED_SIZE]
 /// key of an encrypted volume on it.
 pub enum Disk {
     Plain(FileDevice),
-    Sealed(Box<Sealed<FileDevice, HostCrypto>>),
+    /// The volume opened, and the name of the key slot that opened it.
+    Sealed(Box<Sealed<FileDevice, HostCrypto>>, String),
 }
 
 impl Disk {
@@ -92,8 +93,16 @@ impl Disk {
             // its version and features, which a mount refuses no further.
             return Ok(Disk::Plain(device));
         };
-        match Sealed::open(device, HostCrypto, |_, id, wrapped| unwrap(key, id, wrapped)) {
-            Ok(sealed) => Ok(Disk::Sealed(Box::new(sealed))),
+        let mut by = String::new();
+        let opened = Sealed::open(device, HostCrypto, |name, id, wrapped| {
+            let master = unwrap(key, id, wrapped);
+            if master.is_some() {
+                by = name.to_string();
+            }
+            master
+        });
+        match opened {
+            Ok(sealed) => Ok(Disk::Sealed(Box::new(sealed), by)),
             Err(OpenError::NotEncrypted) => Err("--key-file given, but the volume is not encrypted".to_string()),
             Err(OpenError::WrongKey(names)) => Err(format!("the key file's key opens none of the volume's key slots ({})", names.join(", "))),
             Err(OpenError::Damaged(why)) => Err(format!("the encrypted volume is damaged: {why}")),
@@ -101,10 +110,18 @@ impl Disk {
         }
     }
 
+    /// The name of the key slot the key file opened.
+    pub fn opened_by(&self) -> Option<&str> {
+        match self {
+            Disk::Plain(_) => None,
+            Disk::Sealed(_, name) => Some(name),
+        }
+    }
+
     pub fn sealed(&mut self) -> Option<&mut Sealed<FileDevice, HostCrypto>> {
         match self {
             Disk::Plain(_) => None,
-            Disk::Sealed(s) => Some(s),
+            Disk::Sealed(s, _) => Some(s),
         }
     }
 }
@@ -113,7 +130,7 @@ macro_rules! each {
     ($self:ident, $d:ident => $e:expr) => {
         match $self {
             Disk::Plain($d) => $e,
-            Disk::Sealed($d) => $e,
+            Disk::Sealed($d, _) => $e,
         }
     };
 }
@@ -146,7 +163,7 @@ impl BlockDevice for Disk {
     fn blocks(&mut self) -> Option<u32> {
         match self {
             Disk::Plain(d) => d.blocks(),
-            Disk::Sealed(d) => BlockDevice::blocks(&mut **d),
+            Disk::Sealed(d, _) => BlockDevice::blocks(&mut **d),
         }
     }
     fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
@@ -154,5 +171,14 @@ impl BlockDevice for Disk {
     }
     fn scrub_own(&mut self) -> Result<Option<(u64, u64, u64)>, DeviceError> {
         each!(self, d => d.scrub_own())
+    }
+}
+
+impl KeySlots for Disk {
+    fn add_key(&mut self, name: &str, wrapped: &[u8; WRAPPED_SIZE]) -> Result<(), &'static str> {
+        self.sealed().ok_or("the volume is not encrypted")?.add_key(name, wrapped)
+    }
+    fn remove_key(&mut self, name: &str) -> Result<(), &'static str> {
+        self.sealed().ok_or("the volume is not encrypted")?.remove_key(name)
     }
 }

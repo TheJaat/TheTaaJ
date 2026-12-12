@@ -652,3 +652,72 @@ fn a_volume_with_one_copy_of_its_seal_tree_still_opens_and_works() {
     assert_eq!(v.device().seal_copies().0, 1);
     assert!(Sealed::create_with_copies(MemDevice::new(64), crypto.clone(), 64, &master, ID, KEY_NAME, &wrapped, 3).is_err());
 }
+
+/// The volume on `disk` opened with the key `wrapping`, if it opens.
+fn opens_with(crypto: &Test, disk: &MemDevice, wrapping: &[u8; 32]) -> Option<BTreeMap<String, Vec<u8>>> {
+    let sealed = Sealed::open(disk.clone_blocks(), crypto.clone(), |_, _, w| unwrap(wrapping, w)).ok()?;
+    let mut v = Volume::mount(sealed).ok()?;
+    tree(&mut v).ok()
+}
+
+#[test]
+fn rekey_moves_the_volume_to_a_new_key_and_a_cut_anywhere_leaves_a_key_that_opens_it() {
+    use taajfs::seal::rekey;
+    const NEW: [u8; 32] = [42; 32];
+    let crypto = Test::new();
+    let start = disk(filled(&crypto));
+    let expected = opens_with(&crypto, &start, &WRAPPING).unwrap();
+    // The master key, wrapped under the new key, as tfstool rekey does.
+    let master = {
+        let mut found = None;
+        let _ = Sealed::open(start.clone_blocks(), crypto.clone(), |_, _, w| {
+            found = unwrap(&WRAPPING, w);
+            found
+        });
+        found.unwrap()
+    };
+    let mut c = crypto.clone();
+    let wrapped = wrap(&mut c, &NEW, &master);
+    let run = |disk: MemDevice| {
+        let sealed = Sealed::open(disk, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
+        let mut v = Volume::mount(sealed).unwrap();
+        let result = rekey(&mut v, KEY_NAME, "new key", &wrapped);
+        (result, disk_of(v))
+    };
+    // Whole: the new key opens it, the old one no longer.
+    let mut whole = start.clone_blocks();
+    whole.writes_left = Some(usize::MAX);
+    let (result, mut done) = run(whole);
+    result.unwrap();
+    let writes = usize::MAX - done.writes_left.take().unwrap();
+    assert_eq!(opens_with(&crypto, &done, &NEW).as_ref(), Some(&expected));
+    assert_eq!(opens_with(&crypto, &done, &WRAPPING), None, "the old key still opens it");
+    let names = Sealed::open(done.clone_blocks(), crypto.clone(), |_, _, w| unwrap(&NEW, w)).unwrap().key_names();
+    assert_eq!(names, vec!["new key".to_string()]);
+    // Cut at every write: one key or the other opens it, and reads it.
+    for allowed in 0..writes {
+        let mut d = start.clone_blocks();
+        d.writes_left = Some(allowed);
+        let (result, mut d) = run(d);
+        assert!(result.is_err(), "cut after {allowed}: not felt");
+        d.writes_left = None;
+        let old = opens_with(&crypto, &d, &WRAPPING);
+        let new = opens_with(&crypto, &d, &NEW);
+        assert!(old.is_some() || new.is_some(), "cut after {allowed} of {writes}: no key opens the volume");
+        for got in [old, new].into_iter().flatten() {
+            assert_eq!(got, expected, "cut after {allowed} of {writes}");
+        }
+    }
+    println!("rekey: {writes} writes, each cut");
+    // What is refused: the last slot emptied, a third key, the same name.
+    let sealed = Sealed::open(done, crypto.clone(), |_, _, w| unwrap(&NEW, w)).unwrap();
+    let mut v = Volume::mount(sealed).unwrap();
+    assert!(matches!(rekey(&mut v, "new key", "new key", &wrapped), Err(Error::Encrypted(_))));
+    assert!(v.device_mut().remove_key("new key").is_err(), "the last slot emptied");
+    v.device_mut().add_key("second", &wrapped).unwrap();
+    assert!(v.device_mut().add_key("third", &wrapped).is_err(), "a third slot");
+    assert!(v.device_mut().add_key("second", &wrapped).is_err(), "a name twice");
+    assert!(v.device_mut().remove_key("nobody").is_err());
+    // And the volume id, which binds every seal, is not changed.
+    assert!(matches!(v.set_volume_id([9; 16]), Err(Error::Encrypted(_))));
+}
