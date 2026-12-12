@@ -95,6 +95,7 @@ The tests print `dumpe2fs -h` for every volume they make (`cargo test -- --nocap
 - **Boots, one at a time under the lock, all passed on their first run:**
   - mnt64 and aarch64-mnt: the ext4 step writes (a file made, written, moved, removed; a name added to and taken from the hashed `many`; a directory made and removed), then e2fsck -fn is clean and debugfs reads every change; the unclean volume is read only, says why, refuses a write, and is unchanged;
   - boot64 and aarch64.
+  - After the defaults were added to the tests, mnt64 and aarch64-mnt passed again. The boot step now prints the written volume's features: the host's defaults, with 4 KiB blocks.
 
 ## Not done
 
