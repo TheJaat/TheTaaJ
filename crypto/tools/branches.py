@@ -90,6 +90,21 @@ FUNCTIONS = {
     "mlkem pke_decrypt": "5mlkem11pke_decrypt",
     "mlkem equal_mask": "5mlkem10equal_mask",
     "mlkem decapsulate": "5mlkem11decapsulate",
+    # ML-DSA-65 (mldsa-1): what holds ξ, ρ', K, s1, s2, t0, ρ'', y, z,
+    # w, cs1, cs2, ct0 or the hints.
+    "mldsa ntt": "5mldsa3ntt",
+    "mldsa inverse_ntt": "5mldsa11inverse_ntt",
+    "mldsa multiply_add": "5mldsa12multiply_add",
+    "mldsa sample_eta": "5mldsa10sample_eta",
+    "mldsa sample_mask": "5mldsa11sample_mask",
+    "mldsa pack_signed": "5mldsa11pack_signed",
+    "mldsa unpack_signed": "5mldsa13unpack_signed",
+    "mldsa from_secrets": "5mldsa12from_secrets",
+    "mldsa keygen_internal": "5mldsa15keygen_internal",
+    "mldsa SigningKey::from_bytes": "10SigningKey10from_bytes",
+    "mldsa Expanded::new": "8Expanded3new",
+    "mldsa check": "5mldsa5check",
+    "mldsa sign_mu": "5mldsa7sign_mu",
 }
 
 # mlkem-native's (mlkem-2) functions that touch secrets, by their names

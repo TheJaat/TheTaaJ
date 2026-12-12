@@ -287,6 +287,67 @@ macro_rules! c_names {
                 // SAFETY: the caller's promise.
                 status(unsafe { S::argon2id(params, input(password, password_length), input(salt, salt_length), &[], &[], output(out, out_length)) })
             }
+
+            /// ML-DSA-65 (mldsa-1): the keys from 32 random bytes.
+            ///
+            /// # Safety
+            /// `public` 1952 writable bytes, `secret` 4032, `seed` 32 readable.
+            #[export_name = concat!($prefix, "mldsa65_keypair")]
+            pub unsafe extern "C" fn mldsa65_keypair(public: *mut u8, secret: *mut u8, seed: *const u8) {
+                // SAFETY: the caller's promise.
+                let (key, made) = S::mldsa65_keypair(unsafe { fixed(seed) });
+                // SAFETY: the caller's promise.
+                unsafe {
+                    *fixed_mut::<{ crate::mldsa::PK }>(public) = made;
+                    *fixed_mut::<{ crate::mldsa::SK }>(secret) = *key.as_bytes();
+                }
+            }
+
+            /// -1 for a key that is not one, or a context over 255 bytes.
+            ///
+            /// # Safety
+            /// `signature` 3309 writable bytes, `secret` 4032 readable,
+            /// `random` 32, the others their lengths'.
+            #[export_name = concat!($prefix, "mldsa65_sign")]
+            pub unsafe extern "C" fn mldsa65_sign(
+                signature: *mut u8,
+                secret: *const u8,
+                message: *const u8,
+                length: usize,
+                context: *const u8,
+                context_length: usize,
+                random: *const u8,
+            ) -> i32 {
+                // SAFETY: the caller's promise.
+                let Some(key) = crate::mldsa::SigningKey::from_bytes(unsafe { fixed(secret) }) else {
+                    return -1;
+                };
+                // SAFETY: the caller's promise.
+                match unsafe { S::mldsa65_sign(&key, input(message, length), input(context, context_length), fixed(random)) } {
+                    Ok(made) => {
+                        // SAFETY: the caller's promise.
+                        unsafe { *fixed_mut::<{ crate::mldsa::SIG }>(signature) = made };
+                        0
+                    }
+                    Err(_) => -1,
+                }
+            }
+
+            /// # Safety
+            /// `signature` 3309 readable bytes, `public` 1952, the others
+            /// their lengths'.
+            #[export_name = concat!($prefix, "mldsa65_verify")]
+            pub unsafe extern "C" fn mldsa65_verify(
+                signature: *const u8,
+                public: *const u8,
+                message: *const u8,
+                length: usize,
+                context: *const u8,
+                context_length: usize,
+            ) -> i32 {
+                // SAFETY: the caller's promise.
+                status(unsafe { S::mldsa65_verify(fixed(public), input(message, length), input(context, context_length), fixed(signature)) })
+            }
         }
     };
 }

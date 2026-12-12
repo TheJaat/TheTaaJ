@@ -37,10 +37,15 @@ struct suite {
     void (*ed25519_sign)(uint8_t signature[64], const uint8_t seed[32], const uint8_t *message, size_t length);
     int (*ed25519_verify)(const uint8_t signature[64], const uint8_t public_key[32], const uint8_t *message, size_t length);
     int (*argon2id)(uint8_t *out, size_t out_length, const uint8_t *password, size_t password_length, const uint8_t *salt, size_t salt_length, uint32_t passes, uint32_t memory_kib, uint32_t lanes);
+    void (*mldsa65_keypair)(uint8_t public_key[TAAJ_MLDSA65_PUBLIC], uint8_t secret[TAAJ_MLDSA65_SECRET], const uint8_t seed[32]);
+    int (*mldsa65_sign)(uint8_t signature[TAAJ_MLDSA65_SIGNATURE], const uint8_t secret[TAAJ_MLDSA65_SECRET], const uint8_t *message, size_t length,
+                        const uint8_t *context, size_t context_length, const uint8_t random[32]);
+    int (*mldsa65_verify)(const uint8_t signature[TAAJ_MLDSA65_SIGNATURE], const uint8_t public_key[TAAJ_MLDSA65_PUBLIC], const uint8_t *message, size_t length,
+                          const uint8_t *context, size_t context_length);
 };
 
-static const struct suite OURS = {"ours", taaj_sha256, taaj_sha512, taaj_blake2b, taaj_blake2s, taaj_hmac_sha256, taaj_hmac_sha512, taaj_hkdf_sha256, taaj_hkdf_sha512, taaj_chacha20poly1305_seal, taaj_chacha20poly1305_open, taaj_aes_gcm_seal, taaj_aes_gcm_open, taaj_x25519_public, taaj_x25519, taaj_ed25519_public, taaj_ed25519_sign, taaj_ed25519_verify, taaj_argon2id};
-static const struct suite AUDITED = {"audited", taaj_audited_sha256, taaj_audited_sha512, taaj_audited_blake2b, taaj_audited_blake2s, taaj_audited_hmac_sha256, taaj_audited_hmac_sha512, taaj_audited_hkdf_sha256, taaj_audited_hkdf_sha512, taaj_audited_chacha20poly1305_seal, taaj_audited_chacha20poly1305_open, taaj_audited_aes_gcm_seal, taaj_audited_aes_gcm_open, taaj_audited_x25519_public, taaj_audited_x25519, taaj_audited_ed25519_public, taaj_audited_ed25519_sign, taaj_audited_ed25519_verify, taaj_audited_argon2id};
+static const struct suite OURS = {"ours", taaj_sha256, taaj_sha512, taaj_blake2b, taaj_blake2s, taaj_hmac_sha256, taaj_hmac_sha512, taaj_hkdf_sha256, taaj_hkdf_sha512, taaj_chacha20poly1305_seal, taaj_chacha20poly1305_open, taaj_aes_gcm_seal, taaj_aes_gcm_open, taaj_x25519_public, taaj_x25519, taaj_ed25519_public, taaj_ed25519_sign, taaj_ed25519_verify, taaj_argon2id, taaj_mldsa65_keypair, taaj_mldsa65_sign, taaj_mldsa65_verify};
+static const struct suite AUDITED = {"audited", taaj_audited_sha256, taaj_audited_sha512, taaj_audited_blake2b, taaj_audited_blake2s, taaj_audited_hmac_sha256, taaj_audited_hmac_sha512, taaj_audited_hkdf_sha256, taaj_audited_hkdf_sha512, taaj_audited_chacha20poly1305_seal, taaj_audited_chacha20poly1305_open, taaj_audited_aes_gcm_seal, taaj_audited_aes_gcm_open, taaj_audited_x25519_public, taaj_audited_x25519, taaj_audited_ed25519_public, taaj_audited_ed25519_sign, taaj_audited_ed25519_verify, taaj_audited_argon2id, taaj_audited_mldsa65_keypair, taaj_audited_mldsa65_sign, taaj_audited_mldsa65_verify};
 
 /* The suite being checked. */
 static const struct suite *S;
@@ -162,6 +167,36 @@ static void curves(void)
     check(S->ed25519_verify(signature, public_key, (const uint8_t *)"x", 1) == -1, "but not for another message");
 }
 
+/* ML-DSA-65 (mldsa-1): Wycheproof's signing cases from the seed of 42s
+ * (mldsa_65_sign_seed_test), deterministic: the signatures' SHA-256. */
+static uint8_t mldsa_public[TAAJ_MLDSA65_PUBLIC], mldsa_secret[TAAJ_MLDSA65_SECRET], mldsa_signature[TAAJ_MLDSA65_SIGNATURE];
+
+static void post_quantum(void)
+{
+    uint8_t seed[32], zeros[32] = {0}, random[32], digest[32];
+    const uint8_t *message = (const uint8_t *)"Hello world", *context = (const uint8_t *)"Context";
+    memset(seed, 0x2a, sizeof seed);
+    S->mldsa65_keypair(mldsa_public, mldsa_secret, seed);
+    check(S->mldsa65_sign(mldsa_signature, mldsa_secret, message, 11, NULL, 0, zeros) == 0, "ML-DSA-65 signs");
+    S->sha256(mldsa_signature, sizeof mldsa_signature, digest);
+    check(is(digest, 32, "39fbbb0d97a52c79844213b325af823a7f16a174e00a5b3daeb3e6e6d1c89681"), "its deterministic signature (Wycheproof)");
+    check(S->mldsa65_sign(mldsa_signature, mldsa_secret, message, 11, context, 7, zeros) == 0, "and in a context");
+    S->sha256(mldsa_signature, sizeof mldsa_signature, digest);
+    check(is(digest, 32, "c32dd9c1fdb53c049ebb75d98604d27593e32f5da2b1201c9289692de6ebea2e"), "that signature too (Wycheproof)");
+    check(S->mldsa65_verify(mldsa_signature, mldsa_public, message, 11, context, 7) == 0, "which verifies");
+    check(S->mldsa65_verify(mldsa_signature, mldsa_public, message, 11, NULL, 0) == -1, "but not without its context");
+    check(S->mldsa65_verify(mldsa_signature, mldsa_public, (const uint8_t *)"Hello World", 11, context, 7) == -1, "nor for another message");
+    mldsa_signature[1000] ^= 4;
+    check(S->mldsa65_verify(mldsa_signature, mldsa_public, message, 11, context, 7) == -1, "nor changed");
+    memset(random, 7, sizeof random);
+    check(S->mldsa65_sign(mldsa_signature, mldsa_secret, message, 11, context, 7, random) == 0
+              && S->mldsa65_verify(mldsa_signature, mldsa_public, message, 11, context, 7) == 0, "a hedged signature verifies");
+    uint8_t long_context[256] = {0};
+    check(S->mldsa65_sign(mldsa_signature, mldsa_secret, message, 11, long_context, 256, zeros) == -1, "a context of 256 bytes is refused");
+    mldsa_secret[128] = 0xff;
+    check(S->mldsa65_sign(mldsa_signature, mldsa_secret, message, 11, NULL, 0, zeros) == -1, "and a secret key that is none");
+}
+
 static void passwords(void)
 {
     uint8_t password[64], salt[16], tag[32];
@@ -182,6 +217,7 @@ int main(void)
         hashes();
         aeads();
         curves();
+        post_quantum();
         passwords();
     }
     if (failures == 0)

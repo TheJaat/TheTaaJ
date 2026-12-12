@@ -227,17 +227,61 @@ fn cases<S: Suite>() -> Vec<(String, Vec<&'static str>)> {
         core::hint::black_box(S::mlkem768_decapsulate(&dk, core::hint::black_box(&c)));
     });
     results.push(("ML-KEM-768 decapsulate".to_string(), found));
+
+    // ML-DSA-65 (mldsa-1). Key generation: ρ' and K from H(ξ || k || l),
+    // and the first bytes of s1's sampling, SHAKE256(ρ' || 0).
+    let xi = secret;
+    let mut seeds = [0u8; 128];
+    crypto::sha3::shake256(&[&xi, &[6, 5]], &mut seeds);
+    let mut prf = [0u8; 64];
+    crypto::sha3::shake256(&[&seeds[32..96], &[0, 0]], &mut prf);
+    let needles = [("ML-DSA's ρ'", seeds[32..96].to_vec()), ("ML-DSA's s1 bytes", prf.to_vec())];
+    let mut keys = None;
+    let found = left_on_stack(&needles, || {
+        keys = Some(S::mldsa65_keypair(core::hint::black_box(&xi)));
+    });
+    results.push(("ML-DSA-65 keypair".to_string(), found));
+    // Signing: ρ'' = H(K || rnd || μ), and the first attempt's y bytes,
+    // SHAKE256(ρ'' || 0). (K itself is in the key, the caller's.)
+    let (key, _) = keys.unwrap();
+    let sk = key.as_bytes();
+    let mut mu = [0u8; 64];
+    crypto::sha3::shake256(&[&sk[64..128], &[0, 0], b"message"], &mut mu);
+    let rnd = [13u8; 32];
+    let mut rho2 = [0u8; 64];
+    crypto::sha3::shake256(&[&sk[32..64], &rnd, &mu], &mut rho2);
+    crypto::sha3::shake256(&[&rho2, &[0, 0]], &mut prf);
+    let needles = [("ML-DSA's ρ''", rho2.to_vec()), ("ML-DSA's y bytes", prf.to_vec())];
+    let found = left_on_stack(&needles, || {
+        core::hint::black_box(S::mldsa65_sign(&key, b"message", b"", core::hint::black_box(&rnd)).unwrap());
+    });
+    results.push(("ML-DSA-65 sign".to_string(), found));
     results
 }
 
-fn heap<S: Suite>() -> (usize, usize) {
+/// The blocks of 1 KiB or more that `work` frees: how many, and how
+/// many not all zeros.
+fn heap(work: impl FnOnce()) -> (usize, usize) {
     FREED_DIRTY.store(0, Ordering::Relaxed);
     FREED_CHECKED.store(0, Ordering::Relaxed);
-    let mut tag = [0u8; 32];
     WATCHING.with(|w| w.set(true));
-    S::argon2id(Params { passes: 2, memory: 64, lanes: 2 }, b"password", b"saltsaltsalt", b"", b"", &mut tag).unwrap();
+    work();
     WATCHING.with(|w| w.set(false));
     (FREED_CHECKED.load(Ordering::Relaxed), FREED_DIRTY.load(Ordering::Relaxed))
+}
+
+/// The heap's cases: Argon2id's memory, and ML-DSA's expanded key and
+/// workspace (mldsa-1).
+fn heaps<S: Suite>() -> Vec<(&'static str, (usize, usize))> {
+    let mut tag = [0u8; 32];
+    let argon2 = heap(|| S::argon2id(Params { passes: 2, memory: 64, lanes: 2 }, b"password", b"saltsaltsalt", b"", b"", &mut tag).unwrap());
+    let mut keys = None;
+    let keypair = heap(|| keys = Some(S::mldsa65_keypair(&[11; 32])));
+    let (key, _) = keys.unwrap();
+    let sign = heap(|| {
+        S::mldsa65_sign(&key, b"message", b"", &[12; 32]).unwrap();
+    });
+    vec![("Argon2id's memory", argon2), ("ML-DSA-65 keypair's vectors", keypair), ("ML-DSA-65 sign's key and workspace", sign)]
 }
 
 /// Leftovers known and written down, by suite, case and secret - each
@@ -266,12 +310,14 @@ fn secrets_are_wiped() {
         let still = table.iter().any(|(s, w, f)| s == suite && w == what && f.contains(needle));
         assert!(still, "{suite} {what}: {needle} is wiped now - take it out of KNOWN");
     }
-    for (name, (checked, dirty)) in [(Ours::NAME, heap::<Ours>()), (Audited::NAME, heap::<Audited>())] {
-        report += &format!("| Argon2id's memory | {name} | {dirty} of {checked} freed blocks not zeroed |\n");
-        if dirty > 0 {
-            unexpected.push(format!("{name} Argon2id: {dirty} of {checked} blocks freed unwiped"));
+    for (name, cases) in [(Ours::NAME, heaps::<Ours>()), (Audited::NAME, heaps::<Audited>())] {
+        for (what, (checked, dirty)) in cases {
+            report += &format!("| {what} | {name} | {dirty} of {checked} freed blocks not zeroed |\n");
+            if dirty > 0 {
+                unexpected.push(format!("{name} {what}: {dirty} of {checked} blocks freed unwiped"));
+            }
+            assert!(checked > 0, "{name}: {what}: no block freed to check");
         }
-        assert!(checked > 0, "{name}: Argon2id freed no block to check");
     }
     println!("{report}");
     assert!(unexpected.is_empty(), "secrets left behind:{report}\nnot known: {unexpected:?}");

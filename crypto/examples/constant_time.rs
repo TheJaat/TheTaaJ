@@ -220,6 +220,30 @@ fn main() {
     measure("ML-KEM-768 encapsulate, the randomness m", "ours", budget, |m| {
         core::hint::black_box(crypto::mlkem::encapsulate(&ek, m));
     });
+    // ML-DSA-65 (mldsa-1). Signing's secret path is one attempt: y from
+    // ρ'' (the secret here, with the key fixed), w, c, z = y + cs1, w -
+    // cs2, ct0, the hints and the four checks folded into one bit. The
+    // number of attempts is what FIPS 204 lets leak (accept or reject), so
+    // one attempt is timed alone - without the loop, and without encoding
+    // an accepted signature, which only an accepted one does.
+    let (signing, _) = crypto::mldsa::keypair(&[8; 32]);
+    measure("ML-DSA-65 sign, one attempt: ρ'' (y, z, the checks)", "ours", budget, |secret| {
+        let rho2: [u8; 64] = core::array::from_fn(|i| secret[i % 32]);
+        core::hint::black_box(crypto::mldsa::sign_attempt(&signing, &[9; 64], &rho2, 0));
+    });
+    // Key generation's secret is s1 and s2. Their sampling from ρ' is
+    // rejection (nibbles above 2η refused), whose count says nothing about
+    // the values kept; the rest - t = A s1 + s2, Power2Round, the
+    // encodings - is timed here from s1 and s2 made from the secret (two
+    // nibbles of 0..=7 a byte), ρ fixed.
+    measure("ML-DSA-65 keypair after ExpandS: s1, s2 (ρ fixed)", "ours", budget, |secret| {
+        let mut s = [0u8; 1408];
+        crypto::sha3::shake256(&[secret], &mut s);
+        for byte in s.iter_mut() {
+            *byte &= 0x77;
+        }
+        core::hint::black_box(crypto::mldsa::keygen_from_secrets(&[1; 32], &[2; 32], &s));
+    });
     // The same through the audited suite (mlkem-2): mlkem-native.
     let (dk, ek) = Audited::mlkem768_keypair(&[5; 64]);
     let (_, ciphertext) = Audited::mlkem768_encapsulate(&ek, &[6; 32]).unwrap();

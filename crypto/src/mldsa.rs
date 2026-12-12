@@ -449,12 +449,6 @@ impl SigningKey {
         (bad == 0).then(|| SigningKey(*bytes))
     }
 
-    /// A key a key generation made whole: nothing to check.
-    #[cfg(feature = "audited")]
-    pub(crate) fn checked(bytes: &[u8; SK]) -> SigningKey {
-        SigningKey(*bytes)
-    }
-
     pub fn as_bytes(&self) -> &[u8; SK] {
         &self.0
     }
@@ -572,7 +566,7 @@ const T0_AT: usize = S2_AT + K;
 const EXPANDED: usize = T0_AT + K;
 
 /// A signing key decoded and in the NTT domain, with A: what every
-/// signing attempt reads. On the heap (47 KiB), wiped on drop.
+/// signing attempt reads. On the heap (47 KiB), wiped on drop (A too).
 struct Expanded {
     polys: Vec<Poly>,
     k: [u8; 32],
@@ -601,8 +595,10 @@ impl Expanded {
 }
 
 impl Drop for Expanded {
+    // A is public, but wiped too: cheap beside signing, and then no
+    // freed block holds anything (the wiping test checks them).
     fn drop(&mut self) {
-        for poly in &mut self.polys[S1_AT..] {
+        for poly in &mut self.polys {
             ct::wipe_value(poly, ZERO);
         }
         ct::wipe(&mut self.k);
@@ -645,10 +641,23 @@ impl Drop for Work {
 }
 
 /// One attempt of Sign_internal's loop (algorithm 7), for κ: the
-/// signature into `signature` and true, or false for a rejection. Every
-/// check is computed, and folded into one bit, before the one branch.
-#[inline(never)]
+/// signature into `signature` and true, or false for a rejection.
 fn attempt(key: &Expanded, work: &mut Work, mu: &[u8; 64], rho2: &[u8; 64], kappa: u16, signature: &mut [u8; SIG]) -> bool {
+    let mut ctilde = [0u8; CTILDE];
+    let reject = check(key, work, mu, rho2, kappa, &mut ctilde);
+    if reject != 0 {
+        ct::wipe(&mut ctilde);
+        return false;
+    }
+    encode(work, &ctilde, signature);
+    true
+}
+
+/// An attempt's secret part: y, w, c~ (into `ctilde`), z, w - cs2, ct0
+/// and the hints into `work`, and FIPS 204's four checks folded into one
+/// bit without a branch: 1 to reject.
+#[inline(never)]
+fn check(key: &Expanded, work: &mut Work, mu: &[u8; 64], rho2: &[u8; 64], kappa: u16, ctilde: &mut [u8; CTILDE]) -> u32 {
     let p = &mut work.polys;
     for r in 0..L {
         p[Y_AT + r] = sample_mask(rho2, kappa.wrapping_add(r as u16));
@@ -670,9 +679,8 @@ fn attempt(key: &Expanded, work: &mut Work, mu: &[u8; 64], rho2: &[u8; 64], kapp
         p[W_AT + i] = w;
         ct::wipe_value(&mut w, ZERO);
     }
-    let mut ctilde = [0u8; CTILDE];
-    sha3::shake256(&[mu, &work.w1], &mut ctilde);
-    p[C_AT] = sample_in_ball(&ctilde);
+    sha3::shake256(&[mu, &work.w1], ctilde);
+    p[C_AT] = sample_in_ball(ctilde);
     ntt(&mut p[C_AT]);
     // z = y + cs1; r = w - cs2; ct0.
     for j in 0..L {
@@ -704,12 +712,14 @@ fn attempt(key: &Expanded, work: &mut Work, mu: &[u8; 64], rho2: &[u8; 64], kapp
         }
     }
     reject |= (OMEGA as u32).wrapping_sub(count) >> 31;
-    if core::hint::black_box(reject) != 0 {
-        ct::wipe(&mut ctilde);
-        return false;
-    }
-    // Accepted: the signature (sigEncode, algorithm 26) is public.
-    signature[..CTILDE].copy_from_slice(&ctilde);
+    core::hint::black_box(reject)
+}
+
+/// sigEncode (algorithm 26) of an accepted attempt: public.
+#[inline(never)]
+fn encode(work: &Work, ctilde: &[u8; CTILDE], signature: &mut [u8; SIG]) {
+    let p = &work.polys;
+    signature[..CTILDE].copy_from_slice(ctilde);
     for j in 0..L {
         pack_signed(&p[Z_AT + j], 20, GAMMA1, &mut signature[CTILDE + 640 * j..][..640]);
     }
@@ -725,7 +735,6 @@ fn attempt(key: &Expanded, work: &mut Work, mu: &[u8; 64], rho2: &[u8; 64], kapp
         }
         hints[OMEGA + i] = index as u8;
     }
-    true
 }
 
 /// ML-DSA.Sign_internal (algorithm 7) from μ = H(tr || M', 64): FIPS 204's
@@ -745,12 +754,13 @@ pub fn sign_mu(key: &SigningKey, mu: &[u8; 64], rnd: &[u8; 32]) -> [u8; SIG] {
     signature
 }
 
-/// One signing attempt alone, for timing the secret path apart from the
-/// number of attempts (the timing example): whether it was accepted.
+/// One signing attempt's secret part alone - without the loop, and
+/// without encoding an accepted signature - for timing apart from the
+/// number of attempts (the timing example): whether it would be accepted.
 #[doc(hidden)]
 pub fn sign_attempt(key: &SigningKey, mu: &[u8; 64], rho2: &[u8; 64], kappa: u16) -> bool {
-    let mut signature = [0u8; SIG];
-    attempt(&Expanded::new(key), &mut Work::new(), mu, rho2, kappa, &mut signature)
+    let mut ctilde = [0u8; CTILDE];
+    check(&Expanded::new(key), &mut Work::new(), mu, rho2, kappa, &mut ctilde) == 0
 }
 
 /// μ = H(tr || pieces, 64).
@@ -933,6 +943,23 @@ mod tests {
         assert_eq!(power(1753, 256), u64::from(Q - 1));
         assert_eq!(mul(N_INVERSE, 256), 1);
         assert_eq!((PK, SK, SIG), (1952, 4032, 3309));
+    }
+
+    /// FIPS 204's check ||ct0|| < γ2 cannot fail for ML-DSA-65: c has τ
+    /// coefficients ±1 and |t0| <= 2^12, so |ct0| <= τ 2^12 = 200704, below
+    /// γ2 = 261888 (it can for ML-DSA-44). So no test can see the check
+    /// go (mldsa-1's mutations); it stays, as the standard writes it.
+    #[test]
+    fn the_ct0_check_cannot_fail() {
+        assert!(TAU as u32 * (1 << (D - 1)) < GAMMA2);
+        let (key, _) = keypair(&[3; 32]);
+        let expanded = Expanded::new(&key);
+        let mut work = Work::new();
+        let mut signature = [0u8; SIG];
+        for kappa in 0..10u16 {
+            attempt(&expanded, &mut work, &[4; 64], &[5; 64], kappa * L as u16, &mut signature);
+            assert_eq!(exceeds(&work.polys[CT0_AT..CT0_AT + K], TAU as u32 * (1 << (D - 1)) + 1), 0);
+        }
     }
 
     #[test]
