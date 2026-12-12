@@ -85,7 +85,21 @@ The tree now gets C and C++ wrappers for both CPUs (`ports/rustc/aarch64-taaj-cc
 - **x86_64, with the same scripts:** `rustc64-test` (taajfs in 2.51 s, the host's byte for byte) and `cargo64-test` (9.92 s, then 9.4 s incremental, against 13.3 s and 12.11 s without) passed.
 - `boot64-test` and `aarch64-test` (touched-parts always picks them) passed. touched-parts also listed `rustc64-test`, above.
 - **The tree's stamp, set by hand:** build-rustc.sh is in its own tree's stamp, so any change to it makes the tree again (two hours). Bugs 1's fix changed only what the script does after the tree is made. I checked that the tree-making part of the script and every other input of the stamp were the same as at the commit this tree was made from, and that the tree's stamp was that commit's. Then I wrote the new script's stamp into the tree rather than build it again. So these runs did not build from zero with the final script: the fresh checkout below did.
-- **From a fresh checkout:** in progress at this commit; its result goes in the next one.
+- **From a fresh checkout:** a new worktree of d8ce4400e (no build/, no host-tools/, nothing copied), built with `make -j4` one step at a time.
+  - The first try stopped at once on Bugs 3 (libc++ beside the host's LLVM, which went on and finished). The rerun found the host's LLVM built and went through:
+
+    | Step | Time | Result |
+    |---|---|---|
+    | `make rustc64` (Rust's LLVM, stage 1, TheTaaJ's LLVM, stage 2) | 08:34-09:38 | exit 0 |
+    | `make rustc-aarch64` | 09:38-10:12 | exit 0 |
+    | `make cargo64 cargo-aarch64` | 10:12-10:18 | exit 0 |
+    | LLVMs, kernels, programs for the tests | 10:18-10:48 | exit 0 |
+    | aarch64-rustc-test | | passed: taajfs in 21.48 s, the host's rlib byte for byte |
+    | aarch64-cargo-test | | passed: incremental 43.54 s against 112 s in full |
+    | cargo64-test | | passed: incremental 9.78 s against 12.59 s in full |
+
+  - C: went from 67 GB free to 52 GB at its lowest.
+  - Bugs 3's fix came after this checkout. In this rerun the host's LLVM was already there, so the race could not happen; the fix is proved by `make -n` above.
 
 ## Not done
 
