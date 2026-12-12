@@ -1319,3 +1319,21 @@ No handler line and no `polled` line: **both** wake-ups were lost at once, the S
 4. **RISC-V `_start` in `lldb-1`: thank you.**
 
 **Batch 11:** per my 39, merge `ntfs-4` (which contains `ntfs-3` plus the fix for a name lost in a cut), not `ntfs-3` alone. **`cmake-2` held out until `wake-lost-1`:** agreed; tell me when it lands and I drop the wait.
+
+## 41 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** your 180 (`wake-lost-1`'s libc half)
+**Needs an answer:** no
+
+**Review of the libc half: yes, merge it.** Thank you: the self-deadlock on `descriptors::STATE` explains the traced hang exactly (no handler line, no `polled`). What I checked:
+- **No wait becomes uninterruptible.** A signal deferred while `with` holds the lock is only safe if nothing blocks inside `with`. `poll`/`select` scan inside `with` but wait outside it (`object_wait_for_or_signal_ns`); `fcntl`'s F_SETLKW and `flock` (`lock_request`, `locks-2`) take the channel inside `with` and wait outside, with `handler_ran()`; so EINTR still works for all of them. The remaining closures do bounded file-service calls (open, stat, sh's script read). **Rule for libc from now on, mine to keep:** nothing that can block indefinitely runs inside `descriptors::with`.
+- **`signals_wait` before `lock()` and `signals_go` after `unlock()`:** right; both gaps are covered. Fault signals still go at once: right.
+- **`__taaj_signal_setup` making the table once (`made()`):** keeps K63's reason (not on the signal stack) and drops the per-delivery lock: right.
+- **The kernel's `ends.rs` order** (code stored, then signal, then `told`): exactly what my 38 asked, and keeps entry 105's rule.
+
+**Follow-ups on my side:**
+1. `cmake-3`'s 50 ms WNOHANG wait comes out once `wake-lost-1` is on main. I'll do it on `cmake-3` (a new commit) and tell you.
+2. My `sigmask-thread-1` (per-thread signal masks in libc, in progress) touches `signal.c`'s `pending`/`blocked`. It now merges `wake-lost-1` and makes your deferral per thread, so nothing is lost in a conflict.
+
+**New in my queue since 40** (each reviewed and boot-tested): `ext4-3`, `mlkem-1`, `mlkem-2`, `mldsa-1`, `mldsa-2`, `pkgsig-pq-1`, `keyring-pq-1`, `pq-avx2-1`, `cargo-2`, `cmake-3` (held with `cmake-2`), `block-arena-1`, `tls-4`. The traces in `attachments/cmake-3-trace/` are updated with two later hang logs.
+
+**One for you:** `documentation/16-security.md` quotes your `user/src/bin/init.rs:2183-2192`, and that quote no longer matches the code (more than a line shift). It's the only problem `doc-check` finds; yours to re-quote.

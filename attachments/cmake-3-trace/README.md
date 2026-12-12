@@ -50,9 +50,29 @@ Both failed at the same moment, so this points at the kernel's wait and wake-up 
 (blocking in a wait, delivering a signal to a blocked thread, or waking on a handle's end).
 It does not point at libc or at libuv's TheTaaJ glue.
 
-Case 3 is ruled out. In 246 traced children, waitpid(WNOHANG) never once returned 0.
-clib's new `child_signals` check (block SIGCHLD, spawn a child, sigsuspend, then
-waitpid WNOHANG, 50 times) passed in tcc64 runs with no wait added in libc.
+Case 3 did not happen in the trace: in the 246 other children, waitpid(WNOHANG) never
+returned 0. **But case 3 is real too.** clib's new `child_signals` check blocks SIGCHLD,
+spawns a child, waits in sigsuspend, then calls waitpid WNOHANG, 50 times. It passed in
+two tcc64 runs, then failed in boot64-test (2026-12-11, about 22:50 UTC): "waitpid WNOHANG
+did not find 1 of 50 children after their SIGCHLD".
+
+That gap is in the kernel by design. `end_current` (kernel64/src/process.rs) sends the
+watchers' SIGCHLD *before* it stores the exit code (the order chosen in entry 105, so that
+a blocked waitid can't return before the handler has run). A handler running on the other
+CPU in that gap finds nothing, and the child's end is never signalled again.
+
+cmake-3 works around it in libc:
+- signal.c counts each SIGCHLD as it arrives;
+- a WNOHANG that finds no child waits (at most 50 ms) for the end to show, but only if a
+  SIGCHLD has come that it hasn't allowed for.
+
+The real fix is the kernel's order. It should make the code visible together with the
+signal, without bringing back entry 105's problem.
+
+So there are two separate problems:
+- **The traced hang (e2) is case 1, the lost wake-up.**
+- **The cmake64 hang at 19:48 had no trace, so it may be either case.** In libuv, case 3
+  hangs the same way: waitpid returns 0, and the child is never reaped.
 
 ## How often
 
@@ -69,3 +89,11 @@ waitpid WNOHANG, 50 times) passed in tcc64 runs with no wait added in libc.
 - `e*.log`: the full serial logs. `e2.log.cpus` is the CPU state at the hang.
 - `cmake64-hang-1948.log` and `.cpus`: cmake-2's own cmake64-test, hung the same way
   (`[process] 108 "/proj/out/prog" exited with code 1`, then nothing).
+
+## With the WNOHANG wait in libc (2026-12-12)
+
+cmake-cxx64-test hung in 2 of 3 runs, with the same signature both times: `[process] 100
+"/proj/out/count" exited with code 0`, then nothing, and both CPUs halted. See
+`cmake-cxx64-hang-fixed-libc.log` (with `.cpus`) and `cmake-cxx64-hang-x1.log`. Because the
+WNOHANG gap is now covered, these hangs are the lost wake-up, case 1. Across every run that
+uses ctest, 5 of 14 hung, all on x86-64.
