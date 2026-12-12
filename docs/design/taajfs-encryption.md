@@ -1,0 +1,199 @@
+# TaajFS encryption (K184): the design
+
+*Written on TheJat-WSL, 2026-12-12, on branch `tfs-crypt-1`, before any code. K184's first step: per-volume keys. Per-user keys wait for K108. Status: proposed; the decisions marked **(user)** have a recommended default, which is what the first slice builds.*
+
+## What it is for
+
+TaajFS has checked every block since version 8 (J74). A pointer carries the CRC32 of the block it points to, so a disk that returns wrong bytes is an error, not wrong data. A CRC32 is not a secret, though: anyone holding the disk can read every file, and can change a block and its pointer's CRC together without being caught.
+
+Encryption replaces that check with authenticated encryption. Every block but the superblock is sealed: its bytes encrypted, and a tag that only the volume's key can make kept where the block's parent can check it. The tags chain up to the superblock, which is authenticated too. So the whole tree is secret and tamper-evident from the superblock down, as ZFS's native encryption is. This is one step past ZFS, which leaves its block-pointer tree readable (below).
+
+## Threat model
+
+**Protected:**
+- **A disk taken (theft, a lost stick, a disk thrown away):** no file's bytes, names, sizes, owners, times, attributes, directory shape or link counts can be read without the key.
+- **A disk changed while away from its owner:** any change to any block (data, metadata, the encryption's own tree, the superblock's authenticated fields) is found when that block is read, and reported as a checksum error. That includes putting back an older copy of a block, moving a block to another address, and splicing in blocks from another volume. Where version 16's copies exist, a block that fails is read from its copy, as today.
+
+**Not protected:**
+- **A running system:** while the volume is mounted, the file service holds its key in memory, and anything that can read that memory or ask the file service has the files. That is the job of the kernel's isolation, K108's users and keyd.
+- **Rollback of the whole volume:** both superblocks and every block put back to an older state together is a valid older volume, so it is not detected. Detecting it needs a counter the attacker cannot reset (a TPM, or keyd remembering the newest generation it has seen per volume id). Noted for later.
+- **What the layout shows:**
+  - the volume's size, block size and features;
+  - how many commits it has had (the generation);
+  - its volume id and the name of the key it uses;
+  - which blocks are in use, if TRIM is on (see Interactions);
+  - with two or more images of the same disk taken over time, which blocks changed between them, though not what they hold.
+- **Traffic:** how much is written and when.
+- **Denial:** an attacker can always destroy the disk or make blocks unreadable; that is detected, not prevented.
+- **A weak passphrase:** the key is only as strong as what keyd's ring is unlocked with (Argon2id).
+
+## On disk
+
+### Version and feature
+
+- **Version:** the next free TaajFS format number. The branches merged or queued for merging reach version 20 (`volid-1`, FEATURE_VOLUME_ID), so encryption is version 21, `VERSION_ENCRYPTED`.
+- **Feature:** `FEATURE_ENCRYPTED = 32` in version 17's features word. Code of 20 or older refuses the volume by its version, as every format change has done.
+- **A volume id is required** (version 20's FEATURE_VOLUME_ID): it is bound into every block's seal and into the key's wrapping.
+
+A volume is made encrypted by mkfs. Encrypting a volume that exists, or decrypting one, is a later step (Not in the first slice).
+
+### The algorithm
+
+**ChaCha20-Poly1305 (RFC 8439), with a key for each block, made from a random 128-bit nonce:**
+
+```
+nonce     = 16 bytes: BLAKE2b-128(32 random bytes || mount id || write count)
+block key = BLAKE2b-256(key = data key, message = "TaajFS block" || nonce)
+sealed    = ChaCha20-Poly1305(block key, 12 zero bytes, aad, block) -> ciphertext (4096 bytes), tag (16 bytes)
+aad       = volume id (16) || block number (u64 LE) || version (u32 LE)
+```
+
+This is the construction keyd already uses for its seals (K182, `keyring`): one random nonce, a key made from it for one message, then the AEAD with a zero nonce. keyd uses HKDF-SHA256 and 24 bytes; here BLAKE2b and 16 bytes keep the cost per 4 KiB block small (one BLAKE2b compression, not four SHA-256 ones) and the seal 32 bytes. Both libraries have both primitives: Monocypher (the audited suite, which real secrets must use until K180) and ours.
+
+**Why ChaCha20-Poly1305 and not AES-256-GCM:**
+- **Constant time:** neither library uses AES instructions. Our AES computes its S-box to stay constant-time, and BearSSL's constant-time AES is slow in software too. ChaCha20 is constant-time and fast with plain integer instructions, on x86_64 and AArch64 alike.
+- **The nonce limit:** with GCM's 96-bit nonce drawn at random, one key may seal at most 2^32 blocks (NIST SP 800-38D). That is 16 TiB of writes, which a busy disk reaches over its life. So GCM would need per-block keys anyway, and then it brings nothing ChaCha20-Poly1305 lacks.
+- **One construction across TheTaaJ:** it is already keyd's and swapd's (K183).
+
+XChaCha20-Poly1305 (24-byte nonces, no derived key) would also do, but neither suite has HChaCha20, and its nonce costs 8 bytes more per block. The derived key gives the same safety with what is there.
+
+**Nonce uniqueness under copy-on-write.** Copy-on-write writes a block at an address that held another block before: freed in one commit, given out again in a later one. With a nonce made from the address and the generation, three things would reuse a (key, nonce) pair with different bytes, which for ChaCha20-Poly1305 gives away both plaintexts' XOR and lets an attacker forge tags:
+- a commit cut before its superblock is written, so the next commit reuses its generation;
+- a disk image cloned and both copies mounted;
+- a superblock that fell back to the older slot.
+
+A random nonce depends on none of them. 128 random bits per write make two writes share a block key with probability at most n²/2^129: after 2^48 block writes (an exbibyte) that is about 2^-33.
+
+The nonce is **hedged**: the random bytes are hashed with a mount id and a count of writes in this mount. A weak or stuck random source then still gives distinct nonces within a mount, and the mount id (random, and checked to differ from the last one, which the superblock keeps) gives distinct ones across mounts. At mount the file service also refuses a random source that returns the same 32 bytes twice.
+
+### Where the tags live: the seal tree
+
+**The choice.** A tag and its nonce are 32 bytes per block. ZFS keeps them in its 128-byte block pointer, which had the room. TaajFS's pointer is 12 bytes (a u64 block number and the CRC32), and it is part of every layout from version 8 to 20: directory slots, inodes, index blocks, the free map's two levels, attribute blocks, the index and name B+trees, snapshots and quotas. Widening it to 44 bytes would mean a new layout for each of them, twenty versions' worth of code, and fewer pointers per block (341 in an index block now, 93 then).
+
+So the seals live in a tree of their own, beside the tree they protect, and every layout stays as it is.
+
+**The seal tree:**
+- **Leaves:** a leaf block holds the seals (nonce 16, tag 16) of 128 consecutive block addresses, in address order. The leaf for address *n* is *n* / 128, its place *n* % 128.
+- **Nodes:** a node holds the seals of up to 102 children (nonce 16, tag 16, which of the child's two places holds it: 1 byte, then 7 spare). Levels are added until one node covers every leaf. A 4 GiB volume (2^20 blocks) has 8192 leaves under 81 nodes under one root, three levels. A 10.6 TiB one (version 17's most) has five: leaves and four levels of nodes.
+- **The root's seal and place** are in the superblock (below).
+- **Leaves and nodes are sealed like any block,** their aad naming them as the seal tree's (block number ORed with 1 << 63), so a seal block can never pass for a data block or the reverse.
+- **The region:** every leaf and node has two fixed places, A and B, in a region mkfs sets aside and marks used in the free map. The superblock records where the region is. It costs about 1.6% of the volume (two places of 32 bytes per block), and nothing is ever allocated for it at a commit. That is what keeps it out of the free map's way: the free map's own blocks are sealed in the tree, and the tree never takes a block from the map.
+
+**A commit:**
+1. Writing a block (any of TaajFS's, by its usual code) seals it with a fresh nonce and puts its seal in its leaf, in memory.
+2. Before the superblock is written:
+   - each leaf changed since the last commit is written, sealed, to whichever of its two places the committed tree does **not** use;
+   - then each node above a changed leaf, the same way, its entry naming the leaf's new place and seal;
+   - then the root.
+3. The superblock is written with the root's place and seal, as today, alternating between blocks 0 and 1.
+
+Nothing the committed superblock reaches is overwritten, so a cut at any write leaves the last committed tree whole:
+- a cut before the superblock leaves the old superblock, whose tree is untouched;
+- a cut in the superblock's own write leaves the other slot.
+
+This is the copy-on-write rule TaajFS already keeps, applied to the seal tree with two fixed places instead of allocation. The older superblock slot's tree stays intact for as long as that slot can be fallen back to: a commit writes into the place the newest committed tree does not use, which is the place only the superblock being overwritten might still use.
+
+**Reading a block:** its leaf, then the leaf's node and so on up, are opened first (and kept in the cache). The block is then opened with its seal. A tag that fails is `Error::Checksum`, which the copies of version 16 already catch: the block is read from its copy, which has a seal of its own at its own address.
+
+**The CRC32 in pointers stays,** checked after opening. It costs little, keeps every layout and its code, and is itself inside sealed blocks, so it gives nothing away. The superblock's two plaintext checks (root, free map) are written as 0 on an encrypted volume, which TaajFS already reads as "not checked": the seal tree checks those blocks, and a CRC of a block's plaintext in the clear would tell something about it.
+
+**Compared with ZFS's.** ZFS's indirect blocks hold its block pointers unencrypted but authenticated (a SHA-512 of the MACs below), and its dnodes are only partly encrypted. A scrub can walk it without the key, but anyone can read the shape of every file. Here the structure is sealed too, and the seal tree carries the authentication. A scrub then needs the key (Interactions), and gives nothing away.
+
+### The superblock
+
+Plaintext, because a mount must read it before it has a key. In one 512-byte sector, after version 20's 92 bytes:
+
+| Bytes | What |
+|---|---|
+| 92 | crypto version (1) and algorithm (1: ChaCha20-Poly1305 with BLAKE2b block keys) |
+| 96 | the seal region: first block (u64), leaves (u64), nodes per level (u32 ×4) |
+| 128 | the seal tree's root: its place (A or B), its nonce and tag (33, padded to 40) |
+| 168 | the last mount id (16): the next must differ |
+| 184 | key slot 1: the key's name in keyd (up to 64, NUL-padded), then the wrapped master key (keyd's sealed form: nonce 24, key 32, tag 16 = 72) |
+| 320 | key slot 2: the same, empty unless a key is being changed (rotation below) |
+| 456 | the superblock's MAC: BLAKE2b-256 keyed by the superblock key over bytes 0-455 |
+| 488 | end (24 bytes spare in the sector) |
+
+Everything a mount needs before the key stays readable:
+- the magic, version, features, block size and block count;
+- the generation;
+- the root directory's and free map's block numbers (no checks: they are 0);
+- the volume id and the crypto header.
+
+The rest of the volume is sealed. The MAC is checked as soon as the master key is unwrapped: a superblock changed in any field, or pointing at another seal root, is refused before a block is read.
+
+## Keys
+
+**Three keys, as ZFS and fscrypt both have:**
+- **The master key:** 32 random bytes, made by mkfs, never stored in the clear and never changed. A volume's data stays readable across a key change without re-encrypting it.
+- **Keys made from it with BLAKE2b** (keyed by the master key, over a label and the volume id):
+  - the data key, which seals blocks;
+  - the superblock key, which MACs the superblock;
+  - later, per-user keys' wrapping (K108).
+- **The wrapping key:** held by keyd, never by the file service. The master key is kept wrapped in a key slot: sealed by keyd under a key derived for this volume (`derive(machine or user key, Seal, "TaajFS volume " || volume id)`, keyd's Derive kind, K182). The slot names that key.
+  - To mount, the file service asks keyd to open the wrapped key, and gets the master key's bytes back. It needs them to seal blocks; that is the running-system limit in the threat model.
+  - A wrong key is the wrapped key's tag failing in keyd. It is told as "wrong key" before anything else is read, and the volume is not mounted.
+
+**On the host and in tests,** `tfstool` takes the wrapping key as 32 bytes from a file (`--key-file`), in place of keyd. The same seal format, so a volume made on the host mounts on TheTaaJ through keyd once the same key is kept there under the slot's name.
+
+**Rotation is rewrapping:**
+1. The master key is opened with the old slot's key and sealed under the new key into the empty slot.
+2. A commit writes the superblock with both slots.
+3. A second commit empties the old slot.
+
+A cut between the commits leaves a volume either key opens. The data is not touched, as with ZFS's `change-key`. Changing the master key itself (re-encrypting every block) is not part of this design; with copy-on-write it would be a background rewrite, later if ever.
+
+**Per-user keys (K108, later).** fscrypt's shape: a directory gets its own key, a user's, derived and wrapped like the volume's, and the blocks under it are sealed with it instead of the data key. The seal tree stays one tree. The volume's key still authenticates the structure, so a user's files are secret from other users and still tamper-evident to all.
+
+## Interactions
+
+- **Scrub without the key (user):** the structure is sealed, so without the key there is nothing to walk. The superblock's plaintext fields are the only things checked. **Default: no scrub without the key;** `fsck` and scrub ask for it. ZFS keeps its pointers in the clear so that scrubs and resilvers run locked. The price here is that a locked volume cannot be scrubbed, which on TheTaaJ, where the file service mounts it, costs little.
+- **TRIM (J117) (user):** telling the disk which blocks are free tells anyone reading the disk which blocks are free, as dm-crypt's `allow_discards` does. **Default: off on encrypted volumes,** a mount option to turn it on (an SSD's wear and speed against a leak of the free map's shape).
+- **Snapshots (J114) and copies (J116):**
+  - **Snapshots:** a snapshot shares its blocks with the live tree. A block is never rewritten in place, so a shared block keeps one seal until both stop reaching it and it is freed. Snapshots need nothing new, and stay readable across a key rotation, because the master key does not change.
+  - **Copies:** a metadata block's copy is written at its own address, so it is sealed separately (its own nonce and seal in its own leaf). Version 16's fallback works unchanged.
+- **Compression (J117):** compress, then seal; ciphertext does not compress. A compressed cluster's size shows how compressible its bytes were, the leak behind CRIME. ZFS has the same trade-off. **Default: allowed, as J117 asks per file,** and said in the attribute's documentation.
+- **Inline files (J115), quotas, indexes, names trees, the inode table:** all are blocks, so all are sealed, with nothing to do.
+- **Hard links, owners, attributes:** inside sealed blocks.
+- **Growing a volume (J118):** the seal region would have to grow. Refused on an encrypted volume in the first slice.
+- **The page cache and MAP (J79):** they hold opened blocks, as they hold checked ones today. Sealing happens at the device's edge, in the file service's process.
+
+## How it differs from ZFS and fscrypt
+
+| | ZFS native encryption | fscrypt (ext4, f2fs) | TaajFS (this design) |
+|---|---|---|---|
+| Unit | dataset | directory tree (a policy) | volume (K108: then directory) |
+| Cipher | AES-256-GCM (or CCM) | AES-256-XTS (contents), AES-256-CTS-CBC or HCTR2 (names) | ChaCha20-Poly1305, a key per block |
+| Nonce | 96-bit random IV, with a 64-bit salt changed every 400 million blocks | per file: a 16-byte nonce, keys from HKDF-SHA512 | 128-bit random (hedged), a key per block |
+| Integrity | MAC in the block pointer; indirect blocks a hash of MACs | none (fs-verity or dm-verity apart) | Poly1305 tag in the seal tree, up to a MAC'd superblock |
+| Structure | readable: pointers, dnodes partly, sizes, names of datasets | readable: everything but names and contents | sealed: all but the superblock |
+| Scrub without key | yes | yes (no integrity to check) | no |
+| Key change | rewrap (`change-key`) | add a new policy and copy | rewrap (two slots) |
+
+## The first slice (`tfs-crypt-1`)
+
+**What it builds:**
+- version 21, FEATURE_ENCRYPTED;
+- mkfs with a key (`tfstool mkfs --encrypt --key-file`), and the file service's mkfs through keyd;
+- the seal tree, the hedged nonces and the wrapped master key;
+- mounting with the key (keyd, or the key file on the host), and refusing a wrong key cleanly;
+- every block of a new volume sealed, tampering detected as a checksum error;
+- TRIM off and scrub refused without the key, as the defaults above;
+- rotation, growing and converting a volume refused, saying so.
+
+**Its tests:**
+- **Host:**
+  - round trips through every kind of block;
+  - a wrong key;
+  - a flipped bit in every block of every kind, including the seal tree's leaves and nodes and the superblock's fields, each found (and mended from a copy where there is one);
+  - a cut at every write of each kind of change;
+  - nonce uniqueness: every nonce of a long run (hundreds of thousands of writes, remounts and cuts among them) distinct, a stuck random source still giving distinct nonces, and a cloned image mounted twice giving distinct nonces.
+- **Boot, under the lock:** a volume made encrypted on TheTaaJ, mounted, read, written, remounted, read again.
+
+## Not decided here
+
+- **(user)** Scrub without the key: none, by default (Interactions).
+- **(user)** TRIM on encrypted volumes: off, by default.
+- **(user)** Compression with encryption: allowed, by default.
+- **(user)** Rollback protection: keyd remembering each volume's newest generation, so a whole-volume rollback is caught when keyd is reachable. Not in the first slice.
+- **The version number:** 21, the next after `volid-1`'s 20. The code then needs a base that has versions 11-20, which `ext4-5` (version 10) does not; see the report.
