@@ -168,7 +168,7 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
 /// stand first. (echo, cd, pwd, exit and source are the language's
 /// builtins, sh.rs's, since J82.)
 const OWN_COMMANDS: &[&str] =
-    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "fg", "bg", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "profile", "history"];
+    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "fg", "bg", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "profile", "lid", "suspend", "history"];
 /// The largest script `source` and `.` read - and the most a `read`
 /// takes in from a file at once.
 const SCRIPT_MAX: u64 = 64 * 1024;
@@ -256,6 +256,8 @@ const HELP: &[(&str, &str)] = &[
     ("clear", "clear   clear the screen\n"),
     ("uptime", "uptime   the time since the machine started\n"),
     ("profile", "profile [saver|balanced|performance|auto]  the power profile (K246)\n"),
+    ("lid", "lid [nothing|suspend|hibernate|off]  what closing the lid does (K17)\n"),
+    ("suspend", "suspend          suspend to RAM (ACPI S3) until woken (K18)\n"),
     ("mem", "mem   the memory: in use, free, the kernel's\n"),
     ("ps", "ps   the processes\n"),
     ("> >> <", "COMMAND > FILE, >> FILE, < FILE   output into FILE, added to it; input from it\n  (with no input given, a program reads what is typed; Ctrl+D ends it)\n"),
@@ -1328,6 +1330,8 @@ impl Shell {
             "clear" => self.screen_only(b"\x0c"),
             "uptime" => self.uptime(),
             "profile" => self.profile(rest.trim()),
+            "lid" => self.lid(rest.trim()),
+            "suspend" => self.ask_power(abi::power::ASK_SUSPEND),
             "terminal" => self.open_terminal(),
             "stty" => match arguments {
                 [word] if word == "size" => self.terminal_size(),
@@ -1812,8 +1816,9 @@ impl Shell {
     /// The power profile (K246): shown, or set - the CPU's side by the
     /// kernel (ENERGY_INFO), the screen's blank time by the display
     /// (as `display blank`). `auto`: the saver on battery, else
-    /// balanced (devices::power::automatic) - no battery is read yet
-    /// (K17), so it is balanced, and says so.
+    /// balanced - the kernel works it out (energy::effective) from the
+    /// source `power` reports; with no AC adapter or battery found it
+    /// is balanced, and says so.
     fn profile(&self, name: &str) {
         use devices::power;
         let Some(system) = self.system else {
@@ -1822,7 +1827,9 @@ impl Shell {
         };
         let chosen = match name {
             "" => None,
-            "auto" => Some(power::automatic(None)),
+            // The kernel follows the power source from now on (the saver
+            // on battery), as the `power` service reads it (battery-1).
+            "auto" => Some(&power::AUTO),
             other => match power::by_name(other) {
                 Some(p) => Some(p),
                 None => {
@@ -1839,13 +1846,29 @@ impl Shell {
             }
         };
         let Some(now) = power::by_number(words[6]) else { return };
-        if let Some(p) = chosen {
+        // The screen as the profile in force says (under auto, the one
+        // the power source chose).
+        if chosen.is_some() {
             if let Some(screen) = self.screen {
-                let _ = taaj::send(screen, &[abi::display::BLANK, p.blank_minutes], &[]);
+                let _ = taaj::send(screen, &[abi::display::BLANK, now.blank_minutes], &[]);
             }
         }
         let cpu = if words[7] != 0 { "the CPU's speed preference set" } else { "no CPU speed control here (no HWP; K157 for others)" };
-        let why = if name == "auto" { " (auto: no battery is read yet - K17 - so balanced)" } else { "" };
+        let flags = words[8];
+        let why = {
+            use abi::energy::{FLAG_AUTO, FLAG_ON_BATTERY, FLAG_SLOWED, FLAG_SOURCE_KNOWN};
+            if flags & FLAG_SLOWED != 0 {
+                " (held at the saver: a thermal zone asks for passive cooling)"
+            } else if flags & FLAG_AUTO == 0 {
+                ""
+            } else if flags & FLAG_SOURCE_KNOWN == 0 {
+                " (auto: no AC adapter or battery found, so balanced)"
+            } else if flags & FLAG_ON_BATTERY != 0 {
+                " (auto: on battery)"
+            } else {
+                " (auto: on mains)"
+            }
+        };
         say!(self, "profile: {}{why} - {}; {cpu}\n", now.name, now.about);
     }
 
@@ -1945,6 +1968,41 @@ impl Shell {
                 Ok(None) => {}
                 Err(_) => return,
             }
+        }
+    }
+
+    /// `suspend` (suspend-1): asked of power through init, as `lid` is;
+    /// the answer comes once the machine is back (or at once, if it
+    /// cannot suspend).
+    fn ask_power(&self, ask: &[u8]) {
+        let Some(power) = self.power else {
+            return self.write(b"cannot reach init\n");
+        };
+        if taaj::send(power, ask, &[]).is_err() {
+            return self.write(b"cannot reach init\n");
+        }
+        let mut reply = [0u8; 128];
+        if let Ok((n, _)) = taaj::receive(power, &mut reply, &mut []) {
+            self.write(&reply[..n]);
+            self.write(b"\n");
+        }
+    }
+
+    /// `lid [ACTION]` (lid-1): what closing the lid does - shown, or set.
+    /// The setting is the power service's; asked through init, on the
+    /// channel `poweroff` uses, which passes it on and the answer back.
+    fn lid(&self, word: &str) {
+        let Some(power) = self.power else {
+            return self.write(b"cannot reach init\n");
+        };
+        let ask = if word.is_empty() { alloc::string::String::from("lid") } else { alloc::format!("lid {word}") };
+        if taaj::send(power, ask.as_bytes(), &[]).is_err() {
+            return self.write(b"cannot reach init\n");
+        }
+        let mut reply = [0u8; 128];
+        if let Ok((n, _)) = taaj::receive(power, &mut reply, &mut []) {
+            self.write(&reply[..n]);
+            self.write(b"\n");
         }
     }
 

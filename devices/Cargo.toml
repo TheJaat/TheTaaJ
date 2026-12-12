@@ -14,3 +14,4 @@ sdhci = { path = "../sdhci" }
 e1000 = { path = "../e1000" }
 usb = { path = "../usb" }
 hda = { path = "../hda" }
+aml = { path = "../aml" }

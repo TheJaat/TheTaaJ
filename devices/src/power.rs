@@ -40,6 +40,12 @@ pub const PROFILES: [Profile; 3] = [
     Profile { name: "performance", number: 2, blank_minutes: 30, device_idle_seconds: 600, about: "the CPU kept fast, the screen off after 30 minutes" },
 ];
 
+/// `profile auto` (thermal-1, battery-1): not a profile but "follow
+/// the power source" - the kernel holds the saver on battery, balanced
+/// on mains or when it is not known (`automatic`'s rule, now applied
+/// whenever the `power` service reads the source change).
+pub static AUTO: Profile = Profile { number: abi::energy::PROFILE_AUTO, ..PROFILES[1] };
+
 pub fn by_name(name: &str) -> Option<&'static Profile> {
     PROFILES.iter().find(|p| p.name == name)
 }

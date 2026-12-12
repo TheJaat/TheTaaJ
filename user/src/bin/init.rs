@@ -1023,6 +1023,9 @@ fn main() -> i64 {
     // the SCI's line come too. It was 5, and a PC's 6 were refused - init
     // started no `power`, found by power64-test.)
     let mut power: Option<(PowerInfo, [Handle; POWER_HANDLES], usize)> = None;
+    // S3's power handle (suspend-1), in the kernel's "sleep" message:
+    // passed to power after its description.
+    let mut sleep: Option<Handle> = None;
     // How many devices of each kind have a driver so far: the first of
     // each, as the device manager's table says (K76).
     let mut taken = devices::Taken::new();
@@ -1121,6 +1124,9 @@ fn main() -> i64 {
         } else if message == b"trace" && (1..=2).contains(&count) {
             trace_memory = handles[0];
             trace_symbols = if count == 2 { handles[1] } else { 0 };
+            used = true;
+        } else if (message, count) == (&b"sleep"[..], 1) && sleep.is_none() {
+            sleep = Some(handles[0]);
             used = true;
         } else if let Some(info) = message.strip_prefix(b"power").and_then(PowerInfo::from_bytes) {
             if power.is_none() && count == info.handles() && count <= POWER_HANDLES {
@@ -2024,7 +2030,9 @@ fn main() -> i64 {
                 // The DSDT to read; the SCI's line (K15), the last when
                 // there is one, to wait on - which needs RECEIVE: with
                 // none, power's wait failed and it ended at once
-                // (power64-test's pc-button). Ports need no rights.
+                // (power64-test's pc-button). Ports need no rights. The
+                // first handle holds all the AML - the DSDT and the
+                // SSDTs (gpe-1) - to read.
                 let line = info.kind == abi::power::ACPI && info.sci != 0 && n == count - 1;
                 let rights = if info.kind == abi::power::ACPI && n == 0 {
                     READ
@@ -2040,6 +2048,14 @@ fn main() -> i64 {
                     let _ = taaj::close(copy);
                 }
                 return Err(error);
+            }
+            // Then S3's handle, if the kernel found a FACS (suspend-1).
+            if let Some(sleep) = sleep {
+                let copy = taaj::duplicate(sleep, TRANSFER)?;
+                if let Err(error) = taaj::send(power_info_tx, b"sleep", &[copy]) {
+                    let _ = taaj::close(copy);
+                    return Err(error);
+                }
             }
         }
         // And each new USB bus driver, what its controller is. (A stick
@@ -2262,6 +2278,17 @@ fn main() -> i64 {
             for &handle in &handles[..count] {
                 let _ = taaj::close(handle);
             }
+            // `lid [ACTION]` (lid-1): the lid's setting is power's - passed
+            // on, and its answer passed back (below, on power's channel).
+            // `suspend` (suspend-1) too: power does it, and answers when
+            // the machine is back.
+            if asked[..n].starts_with(b"lid") || &asked[..n] == abi::power::ASK_SUSPEND {
+                if !services.iter().any(|s| s.name == "power" && !s.given_up) || taaj::send(power_ask, &asked[..n], &[]).is_err() {
+                    let what = if asked[..n].starts_with(b"lid") { &b"lid: power is not running"[..] } else { &b"suspend: power is not running"[..] };
+                    let _ = taaj::send(off_in, what, &[]);
+                }
+                continue;
+            }
             let action = match &asked[..n] {
                 ask if ask == abi::power::ASK_OFF => abi::power::OFF,
                 ask if ask == abi::power::ASK_RESET => abi::power::RESET,
@@ -2335,11 +2362,35 @@ fn main() -> i64 {
             continue;
         }
         if index == power_index {
-            // Unasked, power says only one thing: the button (K15). It is
-            // switched off as `poweroff` would - if power is there to
+            // Unasked, power says only one thing: the button (K15); and
+            // it answers `lid` (lid-1), passed on to the shell. The button
+            // is switched off as `poweroff` would - if power is there to
             // finish it.
-            let mut said = [0u8; 16];
-            let pressed = matches!(taaj::receive(power_ask, &mut said, &mut []), Ok((1, _)) if said[0] == abi::power::BUTTON);
+            let mut said = [0u8; 128];
+            let got = taaj::receive(power_ask, &mut said, &mut []);
+            // Its answer to `lid` (lid-1): back to the shell that asked.
+            if let Ok((n, _)) = got {
+                if said[..n].starts_with(b"lid") || said[..n].starts_with(b"usage: lid") || said[..n].starts_with(b"suspend") {
+                    let _ = taaj::send(off_in, &said[..n], &[]);
+                    continue;
+                }
+            }
+            // Back from S3 (suspend-1): every device was reset - their
+            // drivers restarted, and what uses them, as after a resume.
+            if matches!(got, Ok((1, _)) if said[0] == abi::power::WOKE) {
+                let restarted = restart_after_resume(&mut services, &launch, true);
+                println!("[init] woke from S3: {restarted}");
+                continue;
+            }
+            // The lid asks to hibernate (suspend-1). `hibernate image`
+            // seals the image with a passphrase, and nobody is there to
+            // type one: until the user decides where it comes from
+            // (suspend-1's journal), said and not done.
+            if matches!(got, Ok((1, _)) if said[0] == abi::power::HIBERNATE) {
+                println!("[init] the lid asks to hibernate: hibernate needs a passphrase, and none is kept for the lid yet - nothing done");
+                continue;
+            }
+            let pressed = matches!(got, Ok((1, _)) if said[0] == abi::power::BUTTON);
             if pressed {
                 println!("[init] the power button was pressed: switching off");
                 // As `poweroff` does, the disk told to finish its writes
@@ -2908,7 +2959,7 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
     // what uses it. (No new request in the protocol: a name no service
     // has, as "init" is above.)
     if name == RESUMED && message.first() == Some(&RESTART) && found.is_none() {
-        let restarted = restart_after_resume(services, launch);
+        let restarted = restart_after_resume(services, launch, false);
         let mut reply = alloc::vec![OK];
         reply.extend_from_slice(restarted.as_bytes());
         reply.truncate(abi::MESSAGE_MAX as usize);
@@ -3007,9 +3058,19 @@ const RESUMED: &str = "resumed";
 /// state is what the resume kept. Each is killed, not finished: a
 /// file service's cache must not be written over what the disk has
 /// now. Answers what it restarted.
-fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> Result<Handle, Error>) -> alloc::string::String {
-    let keep = |s: &Service| matches!(s.file.name, "registry" | "shell") || s.file.stays || state(s) != "running";
-    let mut chosen: alloc::vec::Vec<bool> = services.iter().map(|s| !keep(s) && s.file.grants.iter().any(|g| g.handle.ends_with(".dma"))).collect();
+///
+/// After S3 (suspend-1, `every_device`) more lost their state than the
+/// DMA devices: every device was reset (QEMU's wake is a reset; a real
+/// board cuts their power) - so every driver with a device, a DMA
+/// buffer or an interrupt line of its own is restarted (the PS/2
+/// keyboard's too), and what uses them. Not power: it is the one that
+/// suspended, and puts its own registers back.
+fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> Result<Handle, Error>, every_device: bool) -> alloc::string::String {
+    let keep = |s: &Service| matches!(s.file.name, "registry" | "shell" | "power") || s.file.stays || state(s) != "running";
+    let drives = |s: &Service| {
+        s.file.grants.iter().any(|g| g.handle.ends_with(".dma") || (every_device && (g.handle.ends_with(".device") || g.handle == "interrupt")))
+    };
+    let mut chosen: alloc::vec::Vec<bool> = services.iter().map(|s| !keep(s) && drives(s)).collect();
     loop {
         let served: alloc::vec::Vec<&str> = services.iter().zip(&chosen).filter(|(_, &c)| c).flat_map(|(s, _)| s.file.serves.iter().map(|v| v.name)).collect();
         let mut more = false;

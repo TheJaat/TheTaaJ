@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N]
+
+An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
+thermal zones, no battery and no AC adapter, so the tests give it some
+with `-acpitable file=OUT`. The values are fixed per boot - the test
+chooses them by making the table:
+
+  \\_TZ.TZ00   a thermal zone: _TMP, _CRT, _PSV, _AC0 (degrees Celsius
+              given, deci-Kelvin in the table, as ACPI says), _AL0 the
+              fan \\_SB.FAN0, _TSP;
+  \\_SB.FAN0   a fan (PNP0C0B) whose _PR0 is \\_SB.PFAN, a power resource
+              with _STA/_ON/_OFF over a name (FONN) the test can see
+              through the log;
+  \\_SB.BAT0   a battery (PNP0C0A): _STA, _BIF, _BST (mWh, mW);
+  \\_SB.ADP0   an AC adapter (ACPI0003): _PSR;
+  \\_SB.EC0    with --ec (ec-1): an embedded controller (PNP0C09), _CRS
+              ports 0x62/0x66, _GPE 0x17, an EmbeddedControl region
+              ECOR with fields TMPC (byte 0: degrees Celsius) and BRMC
+              (bytes 2-3: the battery's remaining mWh), _REG (stores its
+              second argument in ECOK), _Q50 (stores 1 in QHIT). With
+              --ec, the zone's _TMP is a method reading TMPC (--tmp is
+              then not needed), and the battery's _BST its remaining
+              capacity from BRMC;
+  \\_SB.LID0   with --lid-closes-after N (lid-1): a lid (PNP0C0D) whose
+              _LID is 1 (open) for its first N readings and 0 (closed)
+              after - a lid closed while the machine runs, as QEMU has
+              no lid to close.
+
+Hand-assembled AML (no iasl on these machines): the encodings are
+ACPI 6.5's section 20.2. Also used to make the host tests' tables
+(devices/testdata).
+"""
+import struct
+import sys
+
+ROOT = b"\\"
+
+
+def pkg_length(body_len):
+    # PkgLength counts its own bytes (ACPI 20.2.4).
+    for n in (1, 2, 3, 4):
+        total = body_len + n
+        if n == 1 and total < 0x40:
+            return bytes([total])
+        if n > 1 and total < (1 << (4 + 8 * (n - 1))):
+            out = [((n - 1) << 6) | (total & 0xF)]
+            rest = total >> 4
+            for _ in range(n - 1):
+                out.append(rest & 0xFF)
+                rest >>= 8
+            return bytes(out)
+    raise ValueError("too long")
+
+
+def seg(name):
+    name = name.encode()
+    assert 1 <= len(name) <= 4
+    return name.ljust(4, b"_")
+
+
+def namestring(path):
+    """'\\_SB.FAN0', '_TMP' or 'TZ00'."""
+    root = path.startswith("\\")
+    parts = [p for p in path.lstrip("\\").split(".") if p]
+    out = ROOT if root else b""
+    if len(parts) == 1:
+        return out + seg(parts[0])
+    if len(parts) == 2:
+        return out + b"\x2E" + seg(parts[0]) + seg(parts[1])
+    return out + b"\x2F" + bytes([len(parts)]) + b"".join(seg(p) for p in parts)
+
+
+def integer(v):
+    if v == 0:
+        return b"\x00"
+    if v == 1:
+        return b"\x01"
+    if v < 0x100:
+        return b"\x0A" + bytes([v])
+    if v < 0x10000:
+        return b"\x0B" + struct.pack("<H", v)
+    if v < 0x100000000:
+        return b"\x0C" + struct.pack("<I", v)
+    return b"\x0E" + struct.pack("<Q", v)
+
+
+def string(s):
+    return b"\x0D" + s.encode() + b"\x00"
+
+
+def package(items):
+    body = bytes([len(items)]) + b"".join(items)
+    return b"\x12" + pkg_length(len(body)) + body
+
+
+def name(n, value):
+    return b"\x08" + namestring(n) + value
+
+
+def method(n, args, body):
+    inner = namestring(n) + bytes([args]) + body
+    return b"\x14" + pkg_length(len(inner)) + inner
+
+
+def ret(value):
+    return b"\xA4" + value
+
+
+def store(value, target):
+    return b"\x70" + value + namestring(target)
+
+
+def scope(n, body):
+    inner = namestring(n) + body
+    return b"\x10" + pkg_length(len(inner)) + inner
+
+
+def device(n, body):
+    inner = namestring(n) + body
+    return b"\x5B\x82" + pkg_length(len(inner)) + inner
+
+
+def thermal_zone(n, body):
+    inner = namestring(n) + body
+    return b"\x5B\x85" + pkg_length(len(inner)) + inner
+
+
+def power_resource(n, level, order, body):
+    inner = namestring(n) + bytes([level]) + struct.pack("<H", order) + body
+    return b"\x5B\x84" + pkg_length(len(inner)) + inner
+
+
+def eisa_id(text):
+    """'PNP0C0A' as ACPI's compressed id (a DWord, bytes as stored)."""
+    c = lambda ch: ord(ch) - 0x40
+    v = (c(text[0]) << 26) | (c(text[1]) << 21) | (c(text[2]) << 16) | int(text[3:], 16)
+    return integer(struct.unpack("<I", struct.pack(">I", v))[0])
+
+
+def dk(celsius):
+    # Tenths of a kelvin.
+    return integer(int(round(celsius * 10 + 2732)))
+
+
+def table(body, oem_table=b"TAAJFAKE"):
+    length = 36 + len(body)
+    header = b"SSDT" + struct.pack("<I", length) + bytes([2, 0]) + b"TAAJ  " + oem_table + struct.pack("<I", 1) + b"TAAJ" + struct.pack("<I", 1)
+    data = bytearray(header + body)
+    data[9] = (-sum(data)) & 0xFF
+    return bytes(data)
+
+
+def region(n, space, offset, length):
+    return b"\x5B\x80" + namestring(n) + bytes([space]) + integer(offset) + integer(length)
+
+
+def field(region_name, flags, fields):
+    # Named fields (a NameSeg and its width in bits, PkgLength-coded
+    # without counting itself) and reserved gaps (0x00, then the bits).
+    body = namestring(region_name) + bytes([flags])
+    for n, bits in fields:
+        assert bits < 0x40
+        body += (b"\x00" if n is None else seg(n)) + bytes([bits])
+    return b"\x5B\x81" + pkg_length(len(body)) + body
+
+
+def buffer(data):
+    body = integer(len(data)) + data
+    return b"\x11" + pkg_length(len(body)) + body
+
+
+def io_port(port):
+    # IO (Decode16, port, port, 0, 1): a small descriptor, type 8.
+    return bytes([0x47, 0x01]) + struct.pack("<HH", port, port) + bytes([0x00, 0x01])
+
+
+EMBEDDED_CONTROL = 3
+ARG1 = b"\x69"
+
+
+def add(a, b):
+    return b"\x72" + a + b + b"\x00"
+
+
+def multiply(a, b):
+    return b"\x77" + a + b + b"\x00"
+
+
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None):
+    sb = b""
+    if lid_closes_after is not None:
+        # Method (_LID) { Increment (LCNT); If (LGreater (LCNT, N)) {
+        # Return (0) } Return (1) }
+        count = b"\x75" + namestring("LCNT")
+        test = b"\x94" + namestring("LCNT") + integer(lid_closes_after)
+        closed = ret(integer(0))
+        if_op = b"\xA0" + pkg_length(len(test) + len(closed)) + test + closed
+        sb += device("LID0", name("_HID", eisa_id("PNP0C0D")) + name("LCNT", integer(0))
+                     + method("_LID", 0, count + if_op + ret(integer(1))))
+    tz = b""
+    if ec:
+        sb += device("EC0", name("_HID", eisa_id("PNP0C09"))
+                     + name("_CRS", buffer(io_port(0x62) + io_port(0x66) + b"\x79\x00"))
+                     + name("_GPE", integer(0x17))
+                     + name("ECOK", integer(0))
+                     + name("QHIT", integer(0))
+                     + region("ECOR", EMBEDDED_CONTROL, 0, 0xFF)
+                     # ByteAcc (1), Lock (0x10), Preserve.
+                     + field("ECOR", 0x11, [("TMPC", 8), (None, 8), ("BRMC", 16)])
+                     + method("_REG", 2, store(ARG1, "ECOK"))
+                     + method("_Q50", 0, store(integer(1), "QHIT")))
+    if tmp is not None or ec:
+        sb += power_resource("PFAN", 0, 0,
+                             name("FONN", integer(0))
+                             + method("_STA", 0, ret(namestring("FONN")))
+                             + method("_ON", 0, store(integer(1), "FONN"))
+                             + method("_OFF", 0, store(integer(0), "FONN")))
+        sb += device("FAN0", name("_HID", eisa_id("PNP0C0B")) + name("_PR0", package([namestring("\\_SB.PFAN")])))
+        if ec:
+            # Celsius from the EC, into tenths of a kelvin.
+            temperature = method("_TMP", 0, ret(add(multiply(namestring("\\_SB.EC0.TMPC"), integer(10)), integer(2732))))
+        else:
+            temperature = name("_TMP", dk(tmp))
+        zone = temperature + name("_TSP", integer(100))
+        if crt is not None:
+            zone += name("_CRT", dk(crt))
+        if psv is not None:
+            zone += name("_PSV", dk(psv))
+        if ac0 is not None:
+            zone += name("_AC0", dk(ac0)) + name("_AL0", package([namestring("\\_SB.FAN0")]))
+        tz = scope("\\_TZ", thermal_zone("TZ00", zone))
+    if battery is not None:
+        state, remaining, full, rate = battery
+        bif = package([integer(0), integer(50000), integer(full), integer(1), integer(11100), integer(full // 10), integer(full // 20),
+                       integer(1), integer(1), string("FAKE1"), string("0001"), string("LION"), string("TheTaaJ")])
+        if ec:
+            # _BST as firmware writes it: a package whose remaining
+            # capacity is stored from the EC at each call - Store
+            # (\_SB.EC0.BRMC, Index (PBST, 2)); Return (PBST). (A name
+            # inside a Package is a reference, not read.)
+            index = b"\x88" + namestring("PBST") + integer(2) + b"\x00"
+            bst = (name("PBST", package([integer(state), integer(rate), integer(0), integer(11100)]))
+                   + method("_BST", 0, b"\x70" + namestring("\\_SB.EC0.BRMC") + index + ret(namestring("PBST"))))
+        else:
+            bst = name("_BST", package([integer(state), integer(rate), integer(remaining), integer(11100)]))
+        sb += device("BAT0", name("_HID", eisa_id("PNP0C0A")) + name("_UID", integer(1)) + name("_STA", integer(0x1F)) + name("_BIF", bif) + bst)
+    if ac is not None:
+        sb += device("ADP0", name("_HID", string("ACPI0003")) + name("_PSR", integer(ac)))
+    body = (scope("\\_SB", sb) if sb else b"") + tz
+    return table(body)
+
+
+def main(argv):
+    out = argv[1]
+    args = argv[2:]
+    kw = {}
+    i = 0
+    while i < len(args):
+        k, v = args[i], args[i + 1]
+        i += 2
+        if k == "--battery":
+            kw["battery"] = tuple(int(x) for x in v.split(","))
+        elif k == "--ac":
+            kw["ac"] = int(v)
+        elif k == "--ec":
+            kw["ec"] = int(v)
+        elif k == "--lid-closes-after":
+            kw["lid_closes_after"] = int(v)
+        else:
+            kw[k[2:]] = float(v)
+    with open(out, "wb") as f:
+        f.write(build(**kw))
+
+
+if __name__ == "__main__":
+    main(sys.argv)

@@ -1,0 +1,29 @@
+# Test tables
+
+Fake SSDTs for the host tests of `acpi_thermal` (and, from battery-1,
+`acpi_battery`), made by `tools/fake-ssdt.py` - hand-assembled AML, as
+there is no `iasl` on the machines that build TheTaaJ:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-thermal-warm.aml --tmp 70 --crt 100 --psv 60 --ac0 40
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-thermal-critical.aml --tmp 105 --crt 100 --ac0 40
+
+The boot tests make theirs the same way and give them to QEMU with
+`-acpitable file=...`.
+
+For `acpi_battery` (battery-1): a battery at 30000 of 45000 mWh, rate
+10000 mW, discharging with the adapter out, then charging with it in:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-battery-discharging.aml --battery 1,30000,45000,10000 --ac 0
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-battery-charging.aml --battery 2,30000,45000,10000 --ac 1
+
+For `acpi_ec` (ec-1): an embedded controller `\_SB.EC0` with an
+EmbeddedControl region; the zone's `_TMP` and the battery's `_BST` read
+it (TMPC at byte 0, BRMC at bytes 2-3), as a laptop's do. The host test
+answers through a simulated EC:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-ec.aml --ec 1 --crt 100 --psv 60 --ac0 40 --battery 1,30000,45000,10000 --ac 0
+
+For `acpi_lid` (lid-1): a lid open for its first 3 readings of `_LID`,
+closed after:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-lid-closing.aml --lid-closes-after 3

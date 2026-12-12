@@ -33,7 +33,10 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
+use devices::{acpi_battery, acpi_ec, acpi_gpe, acpi_lid, acpi_thermal};
 use taaj::{println, Handle};
+
+extern crate alloc;
 
 taaj::program!(main);
 
@@ -81,7 +84,411 @@ impl acpi::Ports for Ports {
 }
 
 /// Reads the description and its handles, and gets ready.
-fn start(described: Handle) -> Result<Way, &'static str> {
+/// The firmware's AML (thermal-1), loaded from the DSDT and SSDTs, and
+/// what is watched in it: the thermal zones, each with its policy;
+/// the batteries and AC adapters (battery-1), and the source last told
+/// to the kernel.
+struct Firmware {
+    aml: aml::Interpreter,
+    zones: alloc::vec::Vec<(alloc::string::String, acpi_thermal::Policy)>,
+    batteries: alloc::vec::Vec<alloc::string::String>,
+    adapters: alloc::vec::Vec<alloc::string::String>,
+    /// What the kernel was told: Some(true) on battery. None until the
+    /// machine says (a desktop, a VM never does).
+    on_battery: Option<bool>,
+    /// The batteries as last logged, so that a change is logged once.
+    seen: alloc::vec::Vec<acpi_battery::Battery>,
+    looked: bool,
+    /// The interpreter's host: the EC, if one answers (ec-1).
+    machine: Machine,
+    /// The EC device's path, when it is used: its `_Qxx` events run.
+    ec: Option<alloc::string::String>,
+    /// Its death said (once).
+    ec_dead_said: bool,
+    /// The GPE blocks (gpe-1), with a handler for each GPE enabled.
+    gpes: acpi_gpe::Gpes,
+    /// The EC's events come by the SCI (its `_GPE` enabled): the poll
+    /// is then only the fallback, and says so when it finds one.
+    ec_by_sci: bool,
+    fallback_said: bool,
+    /// The lids (lid-1), each with its last reading, and what a close
+    /// does (`lid ACTION`).
+    lids: alloc::vec::Vec<(alloc::string::String, acpi_lid::Watch)>,
+    lid_action: acpi_lid::Action,
+    /// Set by a lid's close when the setting is suspend (suspend-1):
+    /// the main loop, which holds the way to S3, does it.
+    wants_suspend: bool,
+    /// Whether this machine can suspend: S3's sleep types and the
+    /// kernel's handle for it both came (suspend-1). For `lid`'s text.
+    can_suspend: bool,
+}
+
+/// Byte ports: the EC's two (ec-1, as `acpi_ec` drives them) and the GPE
+/// blocks (gpe-1, `acpi_gpe`) - enabled at start with the rest of the
+/// kernel's port handles.
+struct BytePorts;
+
+impl acpi_ec::Ports for BytePorts {
+    fn inb(&mut self, port: u16) -> u8 {
+        // SAFETY: the EC's data or status port, enabled at start;
+        // reading data takes the byte the protocol is waiting for.
+        #[cfg(target_arch = "x86_64")]
+        return unsafe { taaj::port::in8(port) };
+        #[cfg(not(target_arch = "x86_64"))]
+        return { let _ = port; 0xFF };
+    }
+    fn outb(&mut self, port: u16, value: u8) {
+        // SAFETY: as for inb; the protocol's bytes.
+        #[cfg(target_arch = "x86_64")]
+        unsafe { taaj::port::out8(port, value) };
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (port, value);
+    }
+}
+
+/// The machine as the interpreter sees it: `EmbeddedControl` regions
+/// through the EC when there is one (ec-1); every other space refused,
+/// so a method that needs other hardware (the chipset's registers,
+/// SMBus) fails and says so.
+type Machine = acpi_ec::Board<BytePorts>;
+
+/// How often the thermal zones, batteries and adapters are read: every 2 s.
+const LOOK_TICKS: u64 = 200;
+
+impl Firmware {
+    /// The tables (the DSDT first) loaded; None if none loads.
+    fn load(tables: &[&[u8]], ec_ports: Option<(u16, u16)>, blocks: alloc::vec::Vec<acpi_gpe::Block>) -> Option<Firmware> {
+        let mut aml = aml::Interpreter::new();
+        let mut machine = Machine { ec: None, ports: BytePorts };
+        let mut loaded = 0;
+        for (i, table) in tables.iter().enumerate() {
+            match aml.load(table, &mut machine) {
+                Ok(()) => {
+                    println!("[power] ACPI: {} loaded ({} bytes)", core::str::from_utf8(table.get(..4).unwrap_or(b"????")).unwrap_or("?"), table.len());
+                    loaded += 1;
+                }
+                // Its objects are kept: what loaded is used.
+                Err(error) => {
+                    println!("[power] ACPI: table {i} ({}) loaded in part: {error:?}", core::str::from_utf8(table.get(..4).unwrap_or(b"????")).unwrap_or("?"));
+                    loaded += 1;
+                }
+            }
+        }
+        if loaded == 0 {
+            return None;
+        }
+        let ec = ec_ports.and_then(|ports| Self::connect_ec(&mut aml, &mut machine, ports));
+        let zones = acpi_thermal::zones(&aml).into_iter().map(|z| (z, acpi_thermal::Policy::default())).collect();
+        let batteries = acpi_battery::batteries(&mut aml, &mut machine);
+        let adapters = acpi_battery::adapters(&mut aml, &mut machine);
+        let (gpes, ec_by_sci) = Self::enable_gpes(&mut aml, &mut machine, ec.as_deref(), blocks);
+        let lids = acpi_lid::lids(&mut aml, &mut machine).into_iter().map(|l| (l, acpi_lid::Watch::default())).collect();
+        Some(Firmware {
+            aml,
+            zones,
+            batteries,
+            adapters,
+            on_battery: None,
+            seen: alloc::vec::Vec::new(),
+            looked: false,
+            machine,
+            ec,
+            ec_dead_said: false,
+            gpes,
+            ec_by_sci,
+            fallback_said: false,
+            lids,
+            lid_action: acpi_lid::Action::DEFAULT,
+            wants_suspend: false,
+            can_suspend: false,
+        })
+    }
+
+    /// The GPEs (gpe-1): all disabled and cleared, then each with a
+    /// handler enabled - the firmware's `\_GPE._Lxx`/`_Exx`, and the
+    /// EC's (its `_GPE`), which runs its queries. Whether the EC's
+    /// events now come by the SCI.
+    fn enable_gpes(aml: &mut aml::Interpreter, machine: &mut Machine, ec: Option<&str>, blocks: alloc::vec::Vec<acpi_gpe::Block>) -> (acpi_gpe::Gpes, bool) {
+        let mut gpes = acpi_gpe::Gpes::new(blocks);
+        if gpes.blocks.is_empty() {
+            return (gpes, false);
+        }
+        gpes.reset(&mut machine.ports);
+        let methods = gpes.methods(aml.names().map(|(path, _)| path.as_str()));
+        for (n, handler) in methods {
+            gpes.install(&mut machine.ports, n, handler);
+        }
+        let mut ec_by_sci = false;
+        if let Some(ec) = ec {
+            match aml.evaluate(&alloc::format!("{ec}._GPE"), &[], machine) {
+                Ok(aml::Object::Integer(n)) if gpes.install(&mut machine.ports, n as u32, acpi_gpe::Handler::Ec) => ec_by_sci = true,
+                Ok(aml::Object::Integer(n)) => println!("[power] GPE: the EC's _GPE {n:#x} is in no block handed - its events polled"),
+                // A package (a GPE block device's) or none: polled.
+                _ => println!("[power] GPE: the EC names no GPE in the FADT's blocks - its events polled"),
+            }
+        }
+        let list: alloc::vec::Vec<_> = gpes
+            .handlers
+            .iter()
+            .map(|(n, h)| match h {
+                acpi_gpe::Handler::Method(path, acpi_gpe::Kind::Level) => alloc::format!("{n:#04x} {path} (level)"),
+                acpi_gpe::Handler::Method(path, acpi_gpe::Kind::Edge) => alloc::format!("{n:#04x} {path} (edge)"),
+                acpi_gpe::Handler::Ec => alloc::format!("{n:#04x} the EC"),
+            })
+            .collect();
+        println!("[power] GPE: {} enabled, by the SCI: {}", list.len(), list.join(", "));
+        (gpes, ec_by_sci)
+    }
+
+    /// After an SCI (gpe-1): the GPEs that fired, each handled - its
+    /// method run, or the EC queried - edge ones cleared before, level
+    /// ones after (acpi_gpe). True if any fired.
+    fn on_sci(&mut self, requests: Handle) -> bool {
+        let fired = self.gpes.take(&mut self.machine.ports, taaj::ticks());
+        for f in &fired {
+            match &f.handler {
+                acpi_gpe::Handler::Ec => self.query_ec(false),
+                acpi_gpe::Handler::Method(path, _) => match self.aml.evaluate(path, &[], &mut self.machine) {
+                    Ok(_) => println!("[power] GPE {:#04x}: {path} run, by the SCI", f.number),
+                    Err(error) => println!("[power] GPE {:#04x}: {path} failed ({error:?}), by the SCI", f.number),
+                },
+            }
+        }
+        for n in self.gpes.finish(&mut self.machine.ports, &fired) {
+            println!("[power] GPE {n:#04x}: fired {} times in a second - a storm: disabled", acpi_gpe::STORM);
+        }
+        // A lid's change comes as a Notify from what just ran: read now.
+        self.look_at_lids(requests);
+        !fired.is_empty()
+    }
+
+    /// The EC (ec-1) at the ports the kernel handed, if the namespace's
+    /// PNP0C09 device names the same ones (`_CRS`) and something
+    /// answers there; then `_REG`, so the firmware knows its regions
+    /// work. Its path, or None (and why, said).
+    fn connect_ec(aml: &mut aml::Interpreter, machine: &mut Machine, (data, command): (u16, u16)) -> Option<alloc::string::String> {
+        let Some((path, crs)) = acpi_ec::find(aml, machine) else {
+            println!("[power] EC: ports {data:#x}/{command:#x} handed, but no PNP0C09 device in the namespace - not used");
+            return None;
+        };
+        if let Some((d, c)) = crs.filter(|&p| p != (data, command)) {
+            println!("[power] EC {path}: its _CRS names {d:#x}/{c:#x}, not the ports handed ({data:#x}/{command:#x}) - not used");
+            return None;
+        }
+        let mut ec = acpi_ec::Ec::new(data, command);
+        let status = match ec.probe(&mut machine.ports) {
+            Ok(status) => status,
+            Err(status) => {
+                println!("[power] EC {path} at {data:#x}/{command:#x}: nothing answers (status {status:#x}) - its regions are not read");
+                return None;
+            }
+        };
+        machine.ec = Some(ec);
+        let reg = match acpi_ec::connect(aml, &path, machine) {
+            Ok(true) => alloc::string::String::from("; _REG run"),
+            Ok(false) => alloc::string::String::from("; no _REG"),
+            Err(error) => alloc::format!("; _REG failed ({error:?})"),
+        };
+        println!("[power] EC {path} at {data:#x}/{command:#x}: status {status:#x}, its regions read through it{reg}");
+        Some(path)
+    }
+
+    /// The EC's events (ec-1): while SCI_EVT says one waits, its query
+    /// number read and the firmware's `_Qxx` run - the lid, a hot key,
+    /// a battery plugged in. By the SCI when its GPE is enabled (gpe-1:
+    /// `on_sci`); else, and as the fallback, polled every LOOK_TICKS
+    /// (`polled`) - a poll that finds an event when the SCI should have
+    /// brought it says so, once. At most 8 at a time, so a stuck
+    /// SCI_EVT cannot hold `power`.
+    fn query_ec(&mut self, polled: bool) {
+        let Some(path) = self.ec.clone() else { return };
+        for _ in 0..8 {
+            let acpi_ec::Board { ec, ports } = &mut self.machine;
+            let Some(ec) = ec.as_mut() else { return };
+            let q = match ec.query(ports) {
+                Ok(Some(q)) => q,
+                Ok(None) => break,
+                Err(error) => {
+                    println!("[power] EC {path}: a query failed ({error:?})");
+                    break;
+                }
+            };
+            if polled && self.ec_by_sci && !self.fallback_said {
+                self.fallback_said = true;
+                println!("[power] EC {path}: an event waited, and no SCI came for it - found by the poll (the fallback)");
+            }
+            let method = acpi_ec::query_method(&path, q);
+            if self.aml.get(&method).is_none() {
+                println!("[power] EC {path}: event {q:#04x}, and no {method} to run");
+                continue;
+            }
+            match self.aml.evaluate(&method, &[], &mut self.machine) {
+                Ok(_) => println!("[power] EC {path}: event {q:#04x} - {method} run"),
+                Err(error) => println!("[power] EC {path}: event {q:#04x} - {method} failed ({error:?})"),
+            }
+        }
+        if self.machine.ec.as_ref().is_some_and(|ec| ec.is_dead()) && !self.ec_dead_said {
+            self.ec_dead_said = true;
+            println!("[power] EC {path}: no answer {} times running - taken for dead, its regions no longer read", acpi_ec::FAILS_MAX);
+        }
+    }
+
+    /// Anything to read every LOOK_TICKS.
+    fn watching(&self) -> bool {
+        !self.zones.is_empty() || !self.batteries.is_empty() || !self.adapters.is_empty() || self.ec.is_some() || !self.lids.is_empty()
+    }
+
+    /// What `lid` says the setting is, and what it does on this machine.
+    fn lid_setting(&self) -> alloc::string::String {
+        use acpi_lid::Action;
+        let what = match self.lid_action {
+            Action::Nothing => "nothing is done",
+            // suspend-1: S3 where the machine has it (the DSDT's \_S3,
+            // the FACS); where it has not, "nothing".
+            Action::Suspend if self.can_suspend => "the machine is suspended to RAM (ACPI S3)",
+            Action::Suspend => "this machine cannot suspend (no \\_S3, or no FACS): nothing is done",
+            // Asked of init, which needs a passphrase for the image
+            // (suspend-1's journal: the user's decision).
+            Action::Hibernate => "init is asked to hibernate (it cannot yet without a passphrase: nothing is done)",
+            Action::SwitchOff => "the machine is switched off, through init",
+        };
+        alloc::format!("on close: {} - {what}", self.lid_action.word())
+    }
+
+    /// The lids (lid-1): each read; a change said, and a close acted on
+    /// as the setting says. After every SCI and every LOOK_TICKS.
+    fn look_at_lids(&mut self, requests: Handle) {
+        for n in 0..self.lids.len() {
+            let path = self.lids[n].0.clone();
+            let now = acpi_lid::open(&mut self.aml, &path, &mut self.machine);
+            let first = self.lids[n].1.open.is_none() && now.is_some();
+            match self.lids[n].1.step(now, self.lid_action) {
+                _ if first => println!("[power] lid {path}: {}; {}", if now == Some(true) { "open" } else { "closed" }, self.lid_setting()),
+                None => {}
+                Some(acpi_lid::Change::Opened) => println!("[power] lid {path}: opened"),
+                Some(acpi_lid::Change::Closed(action)) => {
+                    println!("[power] lid {path}: closed; {}", self.lid_setting());
+                    match action {
+                        acpi_lid::Action::SwitchOff => {
+                            let _ = taaj::send(requests, &[power::BUTTON], &[]);
+                        }
+                        acpi_lid::Action::Suspend => self.wants_suspend = self.can_suspend,
+                        acpi_lid::Action::Hibernate => {
+                            let _ = taaj::send(requests, &[power::HIBERNATE], &[]);
+                        }
+                        acpi_lid::Action::Nothing => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// The batteries and adapters read (battery-1): a battery's state
+    /// logged when it changes (its percent by whole steps of 5, so a
+    /// draining battery is not a line every 2 s), and the kernel told
+    /// the source when it changes - under `profile auto` it then holds
+    /// the saver on battery (energy::effective).
+    fn look_at_batteries(&mut self, system: Option<Handle>) {
+        let read: alloc::vec::Vec<_> = self.batteries.iter().map(|b| acpi_battery::read(&mut self.aml, b, &mut self.machine)).collect();
+        let online: alloc::vec::Vec<_> = self.adapters.iter().map(|a| acpi_battery::online(&mut self.aml, a, &mut self.machine)).collect();
+        for (n, b) in read.iter().enumerate() {
+            let step = |b: &acpi_battery::Battery| (b.present, b.state, b.percent().map(|p| p / 5));
+            if self.seen.get(n).is_some_and(|old| step(old) == step(b)) {
+                continue;
+            }
+            match (b.present, b.percent()) {
+                (false, _) => println!("[power] battery {}: not in its bay", b.path),
+                (true, percent) => println!(
+                    "[power] battery {}: {}{}, {} of {} mWh (design {}), {}{}",
+                    b.path,
+                    if b.model.is_empty() { "a battery" } else { b.model.as_str() },
+                    percent.map(|p| alloc::format!(" at {p}%")).unwrap_or_default(),
+                    b.remaining.map(|v| alloc::format!("{v}")).unwrap_or("?".into()),
+                    b.full.map(|v| alloc::format!("{v}")).unwrap_or("?".into()),
+                    b.design.map(|v| alloc::format!("{v}")).unwrap_or("?".into()),
+                    b.state_text(),
+                    b.rate.map(|r| alloc::format!(" at {r} mW")).unwrap_or_default(),
+                ),
+            }
+        }
+        if !self.looked {
+            for (path, on) in self.adapters.iter().zip(&online) {
+                let what = match on {
+                    Some(true) => "plugged in",
+                    Some(false) => "unplugged",
+                    None => "says nothing (_PSR)",
+                };
+                println!("[power] AC adapter {path}: {what}");
+            }
+        }
+        let now = acpi_battery::on_battery(&online, &read);
+        self.seen = read;
+        if now.is_some() && now != self.on_battery {
+            let what = if now == Some(true) { abi::energy::SOURCE_BATTERY } else { abi::energy::SOURCE_MAINS };
+            let done = system.is_some_and(|s| taaj::energy_info(s, what).is_ok());
+            println!(
+                "[power] the power source: {}{}",
+                if now == Some(true) { "the battery" } else { "mains" },
+                if done { " - told to the kernel" } else { " (not told: no system handle)" }
+            );
+            self.on_battery = now;
+        }
+    }
+
+    /// Each zone read, and what it calls for done: fans through their
+    /// power resources, passive cooling through the kernel's profile
+    /// (the saver held), and at `_CRT` init told to switch off - as the
+    /// power button does, so the system stops cleanly.
+    fn look(&mut self, requests: Handle, system: Option<Handle>) {
+        use acpi_thermal::{celsius, Action};
+        self.query_ec(true);
+        self.look_at_lids(requests);
+        self.look_at_batteries(system);
+        let first = !self.looked;
+        self.looked = true;
+        for (path, policy) in self.zones.iter_mut() {
+            let zone = acpi_thermal::read(&mut self.aml, path, &mut self.machine);
+            let Some(t) = zone.temperature else {
+                if first {
+                    println!("[power] thermal: {path}: its temperature cannot be read (_TMP)");
+                }
+                continue;
+            };
+            if first {
+                let trip = |name: &str, v: Option<u64>| v.map(|v| alloc::format!(", {name} {} °C", celsius(v))).unwrap_or_default();
+                let mut active = alloc::string::String::new();
+                for (x, (trip, fans)) in zone.active.iter().enumerate() {
+                    active.push_str(&alloc::format!(", active {x} {} °C ({})", celsius(*trip), fans.join(" ")));
+                }
+                println!("[power] thermal: {path} at {} °C{}{}{}{active}", celsius(t), trip("critical", zone.critical), trip("hot", zone.hot), trip("passive", zone.passive));
+            }
+            for action in policy.step(&zone) {
+                match action {
+                    Action::SwitchOff => {
+                        println!("[power] thermal: {path} at {} °C, at or over its critical {} °C - switching off, through init", celsius(t), zone.critical.map(celsius).unwrap_or_default());
+                        let _ = taaj::send(requests, &[power::BUTTON], &[]);
+                    }
+                    Action::Slow(on) => {
+                        let what = if on { abi::energy::THERMAL_SLOW } else { abi::energy::THERMAL_NORMAL };
+                        let done = system.is_some_and(|s| taaj::energy_info(s, what).is_ok());
+                        println!(
+                            "[power] thermal: {path} at {} °C - passive cooling {}{}",
+                            celsius(t),
+                            if on { "on: the CPU held at the saver profile" } else { "off: the profile as chosen again" },
+                            if done { "" } else { " (not done: no system handle)" }
+                        );
+                    }
+                    Action::Fan(device, on) => match acpi_thermal::set_fan(&mut self.aml, &device, on, &mut self.machine) {
+                        Ok(ran) => println!("[power] thermal: {path} at {} °C - fan {device} {} ({ran})", celsius(t), if on { "on" } else { "off" }),
+                        Err(error) => println!("[power] thermal: fan {device} could not be switched {} ({error:?})", if on { "on" } else { "off" }),
+                    },
+                }
+            }
+        }
+    }
+}
+
+fn start(described: Handle) -> Result<(Way, Option<Firmware>, Option<(u8, u8)>), &'static str> {
     let mut message = [0u8; 64];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let (n, count) = taaj::receive(described, &mut message, &mut handles).map_err(|_| "no description from init")?;
@@ -90,15 +497,15 @@ fn start(described: Handle) -> Result<Way, &'static str> {
         return Err("a description without its handles");
     }
     match info.kind {
-        power::PSCI => Ok(Way::Firmware(handles[0], "PSCI")),
-        power::SBI => Ok(Way::Firmware(handles[0], "SBI")),
+        power::PSCI => Ok((Way::Firmware(handles[0], "PSCI"), None, None)),
+        power::SBI => Ok((Way::Firmware(handles[0], "SBI"), None, None)),
         power::ACPI => acpi_start(&info, &handles[..count]),
         _ => Err("a kind of power control this program does not know"),
     }
 }
 
-fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<Way, &'static str> {
-    // The ports: every handle after the DSDT's - but the SCI's line,
+fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<(Way, Option<Firmware>, Option<(u8, u8)>), &'static str> {
+    // The ports: every handle after the tables' - but the SCI's line,
     // the last, if it came.
     let (ports, sci) = match info.sci {
         0 => (&handles[1..], None),
@@ -115,21 +522,116 @@ fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<Way, &'static str>
         reset_port: info.reset_port,
         reset_value: info.reset_value,
     };
-    // The DSDT, mapped read-only: the handle allows nothing else.
-    let offset = (info.dsdt % taaj::page_size()) as usize;
-    let length = info.dsdt_length as usize;
-    let fits = taaj::memory_size(handles[0]).is_ok_and(|size| (offset + length) as u64 <= size);
-    let types = match (fits, taaj::memory_map(handles[0], false)) {
-        (true, Ok(page)) => {
-            // SAFETY: inside the mapping (checked above), which nothing
-            // writes: the firmware's table, read-only.
-            let table = unsafe { core::slice::from_raw_parts(page.add(offset), length) };
-            acpi::sleep_type(table, 5)
-        }
-        _ => Err("the DSDT could not be read"),
+    // The AML, mapped read-only (the handle allows nothing else): the
+    // DSDT from the object's first byte, then the SSDTs (thermal-1), one
+    // after another, each table's length in its header.
+    let mut tables: alloc::vec::Vec<&[u8]> = alloc::vec::Vec::new();
+    let size = taaj::memory_size(handles[0]).unwrap_or(0) as usize;
+    let all: &'static [u8] = match taaj::memory_map(handles[0], false) {
+        // SAFETY: the object's `size` bytes, mapped read-only for as
+        // long as this program runs; nothing writes them.
+        Ok(page) => unsafe { core::slice::from_raw_parts(page, size) },
+        Err(_) => &[],
     };
+    let dsdt_length = info.dsdt_length as usize;
+    let types = match all.get(..dsdt_length) {
+        Some(dsdt) => {
+            tables.push(dsdt);
+            acpi::sleep_type(dsdt, 5)
+        }
+        None => Err("the DSDT could not be read"),
+    };
+    // S3's (suspend-1), if the DSDT has \_S3 (QEMU's q35 only with
+    // `-global ICH9-LPC.disable_s3=0`).
+    let s3 = all.get(..dsdt_length).and_then(|dsdt| acpi::sleep_type(dsdt, 3).ok());
+    let mut at = dsdt_length;
+    for _ in 0..info.ssdts {
+        let length = all.get(at + 4..at + 8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+        let Some(table) = all.get(at..at + length).filter(|_| length >= 36) else {
+            println!("[power] ACPI: the SSDT at {at} of the copy has a bad length ({length}): the rest are not read");
+            break;
+        };
+        tables.push(table);
+        at += length;
+    }
+    let ec_ports = (info.ec_data != 0).then_some((info.ec_data, info.ec_command));
+    // The GPE blocks (gpe-1): GPE0's events from 0, GPE1's from its base.
+    let mut blocks = alloc::vec::Vec::new();
+    if info.gpe0_block != 0 {
+        blocks.push(acpi_gpe::Block { port: info.gpe0_block, length: info.gpe0_length, base: 0 });
+    }
+    if info.gpe1_block != 0 {
+        blocks.push(acpi_gpe::Block { port: info.gpe1_block, length: info.gpe1_length, base: u32::from(info.gpe1_base) });
+    }
+    let firmware = Firmware::load(&tables, ec_ports, blocks);
     let button = sci.and_then(|line| arm_button(info, &controls).map(|events| (events, line)));
-    Ok(Way::Acpi(controls, types, button))
+    Ok((Way::Acpi(controls, types, button), firmware, s3))
+}
+
+/// Suspends the machine to RAM (K18, suspend-1): `\_PTS(3)`, the
+/// kernel's SUSPEND with S3's sleep types - and, back, what the sleep
+/// lost put back: ACPI mode and the power button, `\_WAK(3)`, the GPEs,
+/// the EC's state; then init told (abi::power::WOKE), which restarts
+/// the drivers. Returns what to say: done, or why not.
+fn suspend(way: &Way, firmware: Option<&mut Firmware>, sleep: Option<(Handle, (u8, u8))>, requests: Handle) -> alloc::string::String {
+    let Some((handle, types)) = sleep else {
+        return alloc::string::String::from("suspend: this machine cannot (no \\_S3, or no FACS)");
+    };
+    let mut firmware = firmware;
+    let three = [aml::Object::Integer(3)];
+    if let Some(f) = firmware.as_deref_mut() {
+        if f.aml.get("\\_PTS").is_some() {
+            if let Err(error) = f.aml.evaluate("\\_PTS", &three, &mut f.machine) {
+                println!("[power] suspend: \\_PTS(3) failed ({error:?}) - going on");
+            }
+        }
+    }
+    println!("[power] suspend: to S3 (sleep type {}/{})", types.0, types.1);
+    taaj::sleep(SAID);
+    let slept = match taaj::suspend(handle, types) {
+        Ok(slept) => slept,
+        Err(error) => {
+            // Not asleep: the firmware is told the machine is awake.
+            if let Some(f) = firmware.as_deref_mut() {
+                let _ = f.aml.evaluate("\\_WAK", &three, &mut f.machine);
+            }
+            return alloc::format!("suspend: the kernel did not ({error:?})");
+        }
+    };
+    println!("[power] suspend: awake after {slept} s");
+    #[cfg(target_arch = "x86_64")]
+    if let Way::Acpi(controls, _, button) = way {
+        // The chipset was reset: ACPI mode and the button again.
+        match acpi::enable_acpi_mode(&mut Ports, controls) {
+            Ok(()) => {
+                if let Some((events, _)) = button {
+                    acpi::arm_power_button(&mut Ports, events);
+                }
+            }
+            Err(why) => println!("[power] suspend: after the wake, {why}"),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = way;
+    if let Some(f) = firmware {
+        if f.aml.get("\\_WAK").is_some() {
+            if let Err(error) = f.aml.evaluate("\\_WAK", &three, &mut f.machine) {
+                println!("[power] suspend: \\_WAK(3) failed ({error:?})");
+            }
+        }
+        let gpes = f.gpes.rearm(&mut f.machine.ports);
+        // The EC was reset with the rest: its handshake state and any
+        // count of timeouts start again.
+        if let Some(ec) = f.machine.ec.as_mut() {
+            *ec = acpi_ec::Ec::new(ec.data, ec.command);
+        }
+        f.ec_dead_said = false;
+        println!("[power] suspend: ACPI mode, the button, {gpes} GPEs and the EC put back");
+        // The lid was opened (or the button pressed): read now.
+        f.look_at_lids(requests);
+    }
+    let _ = taaj::send(requests, &[power::WOKE], &[]);
+    alloc::format!("suspend: slept {slept} s, and back")
 }
 
 /// K15: ACPI mode, so that the button raises the SCI and does not go
@@ -200,8 +702,11 @@ fn main() -> i64 {
         println!("[power] started without its handles");
         return 1;
     };
-    let way = match start(described) {
-        Ok(way) => way,
+    // The system's handle (thermal-1): the profile held at the saver
+    // for passive cooling - and the power source (battery-1).
+    let system = taaj::startup_handle(2);
+    let (way, mut firmware, s3) = match start(described) {
+        Ok(started) => started,
         Err(why) => {
             println!("[power] {why} - cannot switch off or reset");
             return 2;
@@ -235,26 +740,78 @@ fn main() -> i64 {
         Way::Firmware(_, "PSCI") => println!("[power] PSCI: SYSTEM_OFF and SYSTEM_RESET; ready"),
         Way::Firmware(_, name) => println!("[power] {name}: off and reset; ready"),
     }
+    // S3's handle (suspend-1): a second message on the description
+    // channel, after the first, when the kernel found a FACS. Init
+    // sends both before this runs - so a short wait is enough.
+    let mut sleep_handle = None;
+    if matches!(way, Way::Acpi(..)) && matches!(taaj::object_wait_until(&[described], taaj::ticks() + 10), Ok(Some(0))) {
+        let mut said = [0u8; 8];
+        let mut handles = [0u64; 1];
+        if let Ok((n, 1)) = taaj::receive(described, &mut said, &mut handles) {
+            if &said[..n] == b"sleep" {
+                sleep_handle = Some(handles[0]);
+            }
+        }
+    }
+    let sleep = sleep_handle.zip(s3);
+    match (sleep_handle, s3) {
+        (Some(_), Some((a, b))) => println!("[power] suspend: S3 is sleep type {a}/{b} (\\_S3)"),
+        (None, Some(_)) => println!("[power] suspend: the DSDT has \\_S3, but the kernel found no FACS - no S3"),
+        (_, None) if matches!(way, Way::Acpi(..)) => println!("[power] suspend: no \\_S3 in the DSDT - this machine does not offer S3"),
+        _ => {}
+    }
+    if let Some(f) = firmware.as_mut() {
+        f.can_suspend = sleep.is_some();
+    }
     let mut button = match &way {
         Way::Acpi(_, _, Some((events, line))) => Some((*events, *line)),
         _ => None,
     };
+    if let Some(f) = firmware.as_ref() {
+        println!("[power] ACPI: the firmware's AML loaded ({} names); {} thermal zones, {} batteries, {} AC adapters", f.aml.names().count(), f.zones.len(), f.batteries.len(), f.adapters.len());
+    }
     // Told init of a press: once is enough - it is switching off.
     let mut told = false;
-    let mut message = [0u8; 8];
+    let mut message = [0u8; 32];
+    let mut next_look = taaj::ticks();
     loop {
+        // The thermal zones (thermal-1), the batteries and adapters
+        // (battery-1), every LOOK_TICKS, between requests and presses.
+        let watching = firmware.as_ref().is_some_and(Firmware::watching);
+        if watching && taaj::ticks() >= next_look {
+            if let Some(f) = firmware.as_mut() {
+                f.look(requests, system);
+            }
+            next_look = taaj::ticks() + LOOK_TICKS;
+        }
+        // A lid closed with the setting at suspend (suspend-1).
+        if firmware.as_ref().is_some_and(|f| f.wants_suspend) {
+            if let Some(f) = firmware.as_mut() {
+                f.wants_suspend = false;
+            }
+            let said = suspend(&way, firmware.as_mut(), sleep, requests);
+            println!("[power] {said}");
+            continue;
+        }
+        let deadline = if watching { next_look } else { u64::MAX };
         if let Some((events, line)) = button {
             // The SCI as well as requests: whichever comes.
-            match taaj::object_wait(&[requests, line]) {
-                Ok(1) => {
+            match taaj::object_wait_until(&[requests, line], deadline) {
+                Ok(None) => continue,
+                Ok(Some(1)) => {
                     let _ = taaj::interrupt_wait(line); // taken: it fired
+                    // The SCI is shared: the button (PM1's fixed event)
+                    // and the GPEs (gpe-1) - each looked at.
                     if pressed(&events) && !told {
                         println!("[power] the power button was pressed - telling init");
                         told = taaj::send(requests, &[power::BUTTON], &[]).is_ok();
                     }
+                    if let Some(f) = firmware.as_mut() {
+                        f.on_sci(requests);
+                    }
                     continue;
                 }
-                Ok(_) => {}
+                Ok(Some(_)) => {}
                 // The line cannot be waited on: said, and on without the
                 // button - switching off and resetting still work. (It
                 // used to end here, silently, and be restarted for ever.)
@@ -265,9 +822,39 @@ fn main() -> i64 {
                 }
             }
         }
+        if button.is_none() && watching && matches!(taaj::object_wait_until(&[requests], deadline), Ok(None)) {
+            continue;
+        }
         let Ok((n, _)) = taaj::receive(requests, &mut message, &mut []) else {
             return 0; // init has gone: nobody can ask any more
         };
+        // `lid [ACTION]` (lid-1), from the shell through init: shown or
+        // set; answered on the same channel, which init passes back.
+        if let Some(rest) = message[..n].strip_prefix(b"lid") {
+            let word = core::str::from_utf8(rest).unwrap_or("").trim();
+            let answer = match (firmware.as_mut(), word) {
+                (Some(f), _) if f.lids.is_empty() => alloc::string::String::from("lid: this machine has no lid"),
+                (None, _) => alloc::string::String::from("lid: this machine has no lid"),
+                (Some(f), "") => alloc::format!("lid: {}", f.lid_setting()),
+                (Some(f), word) => match acpi_lid::Action::parse(word) {
+                    Some(action) => {
+                        f.lid_action = action;
+                        println!("[power] lid: the setting is now {}", action.word());
+                        alloc::format!("lid: {}", f.lid_setting())
+                    }
+                    None => alloc::string::String::from("usage: lid [nothing|suspend|hibernate|off]"),
+                },
+            };
+            let _ = taaj::send(requests, answer.as_bytes(), &[]);
+            continue;
+        }
+        // `suspend` (suspend-1), from the shell through init: answered
+        // when back - or at once, if it cannot.
+        if &message[..n] == power::ASK_SUSPEND {
+            let said = suspend(&way, firmware.as_mut(), sleep, requests);
+            let _ = taaj::send(requests, said.as_bytes(), &[]);
+            continue;
+        }
         let why = act(&way, if n == 1 { message[0] } else { 0 });
         println!("[power] could not: {why}");
         let _ = taaj::send(requests, why.as_bytes(), &[]);

@@ -61,6 +61,7 @@ usb = { path = "../usb" }
 hid = { path = "../hid" }
 # The device manager's table: which driver takes which device (K76).
 devices = { path = "../devices" }
+aml = { path = "../aml" }
 acpi = { path = "../acpi" }
 net = { path = "../net" }
 gdbremote = { path = "../gdbremote" }

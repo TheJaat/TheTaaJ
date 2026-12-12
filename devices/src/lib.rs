@@ -27,6 +27,11 @@ pub mod usb_power;
 
 pub mod hibernate;
 pub mod power;
+pub mod acpi_battery;
+pub mod acpi_ec;
+pub mod acpi_gpe;
+pub mod acpi_lid;
+pub mod acpi_thermal;
 
 /// What a driver is to the rest of the system: the service it stands
 /// in for. init wires each kind to its clients (fs to the disk, net to
