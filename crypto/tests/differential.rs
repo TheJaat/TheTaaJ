@@ -416,11 +416,22 @@ fn p256_ecdh() {
 /// of q or more (both refuse it).
 #[test]
 fn mlkem768() {
+    mlkem768_against::<crypto::audited::AuditedOn<{ crypto::audited::BASELINE }>>();
+    if crypto::audited::avx2_usable() {
+        mlkem768_against::<crypto::audited::AuditedOn<{ crypto::audited::AVX2 }>>();
+    } else {
+        eprintln!("mlkem768: no AVX2 here, its build not run");
+    }
+}
+
+/// The above, against build `A` of the audited library (pq-avx2-1: the
+/// baseline, and the AVX2 build where this CPU can run it).
+fn mlkem768_against<A: Suite>() {
     use crypto::mlkem::CT;
-    differential("ML-KEM-768", rounds(), |r| {
+    differential(&format!("ML-KEM-768 against {}", A::NAME), rounds(), |r| {
         let seed = r.array::<64>();
         let (dk_ours, mut ek) = Ours::mlkem768_keypair(&seed);
-        let (dk_audited, ek_audited) = Audited::mlkem768_keypair(&seed);
+        let (dk_audited, ek_audited) = A::mlkem768_keypair(&seed);
         same("ek", &ek[..], &ek_audited[..])?;
         same("dk", &dk_ours.as_bytes()[..], &dk_audited.as_bytes()[..])?;
         let m = r.array::<32>();
@@ -437,17 +448,17 @@ fn mlkem768() {
                 ek[i + 1] = (ek[i + 1] & 0x0f) | ((value << 4) as u8);
                 ek[i + 2] = (value >> 4) as u8;
             }
-            let (ours, audited) = (Ours::mlkem768_encapsulate(&ek, &m), Audited::mlkem768_encapsulate(&ek, &m));
+            let (ours, audited) = (Ours::mlkem768_encapsulate(&ek, &m), A::mlkem768_encapsulate(&ek, &m));
             if ours.is_ok() || audited.is_ok() {
                 return Err(format!("a key with a coefficient of {value}: ours {:?}, audited {:?}", ours.is_ok(), audited.is_ok()));
             }
             return Ok(());
         }
         let (k_ours, mut c_ours) = Ours::mlkem768_encapsulate(&ek, &m).map_err(|e| format!("ours refused its key: {e:?}"))?;
-        let (k_audited, mut c_audited) = Audited::mlkem768_encapsulate(&ek, &m).map_err(|e| format!("audited refused the key: {e:?}"))?;
+        let (k_audited, mut c_audited) = A::mlkem768_encapsulate(&ek, &m).map_err(|e| format!("audited refused the key: {e:?}"))?;
         same("encapsulation", (&k_ours, &c_ours[..]), (&k_audited, &c_audited[..]))?;
         // Ours encapsulates, mlkem-native decapsulates; and back.
-        same("ours to audited", k_ours, Audited::mlkem768_decapsulate(&dk_audited, &c_ours))?;
+        same("ours to audited", k_ours, A::mlkem768_decapsulate(&dk_audited, &c_ours))?;
         same("audited to ours", Ours::mlkem768_decapsulate(&dk_ours, &c_audited), k_audited)?;
         let original = c_ours;
         let changed = match r.between(0, 3) {
@@ -467,7 +478,7 @@ fn mlkem768() {
         };
         if changed {
             c_audited = c_ours;
-            let (ours, audited) = (Ours::mlkem768_decapsulate(&dk_ours, &c_ours), Audited::mlkem768_decapsulate(&dk_audited, &c_audited));
+            let (ours, audited) = (Ours::mlkem768_decapsulate(&dk_ours, &c_ours), A::mlkem768_decapsulate(&dk_audited, &c_audited));
             same("a changed ciphertext", ours, audited)?;
             if ours == k_ours && c_ours != original {
                 return Err("a changed ciphertext gave the real key".into());
@@ -487,11 +498,22 @@ fn mlkem768() {
 /// 255 bytes is refused by both, signing and verifying.
 #[test]
 fn mldsa65() {
+    mldsa65_against::<crypto::audited::AuditedOn<{ crypto::audited::BASELINE }>>();
+    if crypto::audited::avx2_usable() {
+        mldsa65_against::<crypto::audited::AuditedOn<{ crypto::audited::AVX2 }>>();
+    } else {
+        eprintln!("mldsa65: no AVX2 here, its build not run");
+    }
+}
+
+/// The above, against build `A` of the audited library (pq-avx2-1: the
+/// baseline, and the AVX2 build where this CPU can run it).
+fn mldsa65_against<A: Suite>() {
     use crypto::mldsa::{PK, SIG};
-    differential("ML-DSA-65", rounds(), |r| {
+    differential(&format!("ML-DSA-65 against {}", A::NAME), rounds(), |r| {
         let seed = r.array::<32>();
         let (key_ours, mut public) = Ours::mldsa65_keypair(&seed);
-        let (key_audited, public_audited) = Audited::mldsa65_keypair(&seed);
+        let (key_audited, public_audited) = A::mldsa65_keypair(&seed);
         same("public key", &public[..], &public_audited[..])?;
         same("secret key", &key_ours.as_bytes()[..], &key_audited.as_bytes()[..])?;
         let size = r.between(0, 300);
@@ -500,21 +522,21 @@ fn mldsa65() {
         let mut context = r.bytes(length);
         let random = if r.between(0, 1) == 0 { [0u8; 32] } else { r.array::<32>() };
         let ours = Ours::mldsa65_sign(&key_ours, &message, &context, &random);
-        let audited = Audited::mldsa65_sign(&key_audited, &message, &context, &random);
+        let audited = A::mldsa65_sign(&key_audited, &message, &context, &random);
         if length > 255 {
             same("signing in a long context", ours, audited)?;
             let signature = r.array::<SIG>();
             return same(
                 "verifying in a long context",
                 Ours::mldsa65_verify(&public, &message, &context, &signature),
-                Audited::mldsa65_verify(&public, &message, &context, &signature),
+                A::mldsa65_verify(&public, &message, &context, &signature),
             );
         }
         let ours = ours.map_err(|e| format!("ours refused to sign: {e:?}"))?;
         let audited = audited.map_err(|e| format!("audited refused to sign: {e:?}"))?;
         same("signature", &ours[..], &audited[..])?;
         // Ours signs, mldsa-native verifies; and back.
-        same("ours to audited", Audited::mldsa65_verify(&public, &message, &context, &ours), Ok(()))?;
+        same("ours to audited", A::mldsa65_verify(&public, &message, &context, &ours), Ok(()))?;
         same("audited to ours", Ours::mldsa65_verify(&public, &message, &context, &audited), Ok(()))?;
         let mut signature = ours;
         match r.between(0, 4) {
@@ -538,7 +560,7 @@ fn mldsa65() {
             }
             _ => signature = r.array::<SIG>(),
         }
-        let (ours, audited) = (Ours::mldsa65_verify(&public, &message, &context, &signature), Audited::mldsa65_verify(&public, &message, &context, &signature));
+        let (ours, audited) = (Ours::mldsa65_verify(&public, &message, &context, &signature), A::mldsa65_verify(&public, &message, &context, &signature));
         same("a change", ours, audited)?;
         same("a change refused", ours, Err(Error::Forged))
     });

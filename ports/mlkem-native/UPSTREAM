@@ -16,22 +16,25 @@ https://codeload.github.com/pq-code-package/mlkem-native/tar.gz/refs/tags/v2.1.0
 had SHA-256
 ae8d178cc14c15721644898cbe36234a434568306e8d5e3000e36b538f41d598
 on 2026-12-12, and every file copied here has the git blob hash of the
-same path in that commit's tree (GitHub's API: 83 files, 83 the same).
-SHA256SUMS lists them.
+same path in that commit's tree (GitHub's API: 83 files, 83 the same;
+and the x86_64 backends, added by pq-avx2-1 from the same tarball, 37
+files, 37 the same). SHA256SUMS lists them.
 
 Copied unchanged: mlkem/ (the library: mlkem_native.c and
 mlkem_native_asm.S, which bundle all of src/ into one C and one assembly
 unit; mlkem_native.h, the API; mlkem_native_config.h, its default
 configuration; src/) and LICENSE. Left out: the native backends TheTaaJ
-does not build - src/native/x86_64, src/native/riscv64,
-src/native/ppc64le, src/fips202/native/x86_64, src/fips202/native/armv81m
-- and everything outside mlkem/ (tests, proofs, examples, scripts).
+does not build - src/native/riscv64, src/native/ppc64le,
+src/fips202/native/armv81m - and everything outside mlkem/ (tests,
+proofs, examples, scripts).
 
 TheTaaJ's crypto crate (mlkem-2) builds it with its `audited` feature
 (crypto/build.rs) through its own configuration, crypto/c/mlkem_config.h:
 ML-KEM-768 only, the namespace taaj_mlkem, only the deterministic
 ("derand") API - the randomness is the caller's - and no global state.
 On AArch64 the native backends (Neon arithmetic and Keccak, the
-HOL-Light-proven assembly); on x86_64 the portable C: its AVX2 backend
-needs a CPU that QEMU's usual one is not, and a run-time choice between
-two builds - not done. It is `crypto::Audited`'s ML-KEM-768.
+HOL-Light-proven assembly). On x86_64 it is built twice (pq-avx2-1): the
+portable C, and with -mavx2 the AVX2 backends (arithmetic and 4-way
+Keccak, HOL-Light-proven too) under the namespace taaj_mlkem_avx2; the
+crate chooses between them once, at run time, by CPUID and XCR0. It is
+`crypto::Audited`'s ML-KEM-768.

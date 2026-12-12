@@ -37,6 +37,26 @@ macro_rules! for_each_suite {
     };
 }
 
+/// ML-KEM's and ML-DSA's: ours, and each build of mlkem-native and
+/// mldsa-native this CPU can run (pq-avx2-1) - the baseline, and on
+/// x86_64 with AVX2 the AVX2 build - each named, whichever `Audited`
+/// would choose.
+macro_rules! for_each_pq_build {
+    ($test:ident) => {
+        $test::<Ours>();
+        #[cfg(feature = "audited")]
+        {
+            use crypto::audited::{avx2_usable, AuditedOn, AVX2, BASELINE};
+            $test::<AuditedOn<BASELINE>>();
+            if avx2_usable() {
+                $test::<AuditedOn<AVX2>>();
+            } else {
+                eprintln!("{}: no AVX2 here, its build not run", stringify!($test));
+            }
+        }
+    };
+}
+
 const RFC: &str = include_str!("vectors/rfc.txt");
 
 /// What each kind of line in rfc.txt and host-*.txt checks.
@@ -831,7 +851,7 @@ fn mlkem768_nist<S: Suite>() {
 
 #[test]
 fn mlkem768_nist_each_suite() {
-    for_each_suite!(mlkem768_nist);
+    for_each_pq_build!(mlkem768_nist);
 }
 
 /// Wycheproof's ML-KEM-768 cases, each suite: decapsulation from a seed
@@ -892,7 +912,7 @@ fn mlkem768_wycheproof<S: Suite>() {
 
 #[test]
 fn mlkem768_wycheproof_each_suite() {
-    for_each_suite!(mlkem768_wycheproof);
+    for_each_pq_build!(mlkem768_wycheproof);
 }
 
 /// SHA-3 and SHAKE against hashlib, at lengths around every rate.
@@ -927,7 +947,7 @@ fn mlkem768_through_the_suite<S: Suite>() {
 
 #[test]
 fn mlkem768_each_suite() {
-    for_each_suite!(mlkem768_through_the_suite);
+    for_each_pq_build!(mlkem768_through_the_suite);
 }
 
 /// HashML-DSA's function, by vectors.py's name for it.
@@ -1005,7 +1025,7 @@ fn mldsa65_nist<S: Suite>() {
 
 #[test]
 fn mldsa65_nist_each_suite() {
-    for_each_suite!(mldsa65_nist);
+    for_each_pq_build!(mldsa65_nist);
 }
 
 /// Wycheproof's ML-DSA-65 cases, each suite. Signing, from a signing key
@@ -1061,7 +1081,7 @@ fn mldsa65_wycheproof<S: Suite>() {
 
 #[test]
 fn mldsa65_wycheproof_each_suite() {
-    for_each_suite!(mldsa65_wycheproof);
+    for_each_pq_build!(mldsa65_wycheproof);
 }
 
 /// Each suite's ML-DSA-65 refuses what it must (mldsa-1): a flipped bit
@@ -1097,5 +1117,5 @@ fn mldsa65_mutations<S: Suite>() {
 
 #[test]
 fn mldsa65_mutations_each_suite() {
-    for_each_suite!(mldsa65_mutations);
+    for_each_pq_build!(mldsa65_mutations);
 }

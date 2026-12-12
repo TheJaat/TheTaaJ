@@ -1,7 +1,8 @@
 //! With the `audited` feature (K177): Monocypher and the parts of BearSSL
 //! the crate calls (ports/monocypher, ports/bearssl), and mlkem-native's
 //! ML-KEM-768 (ports/mlkem-native, mlkem-2) and mldsa-native's ML-DSA-65
-//! (ports/mldsa-native, mldsa-2), compiled for the target and
+//! (ports/mldsa-native, mldsa-2) - on x86_64 twice, portable and AVX2
+//! (pq-avx2-1) - compiled for the target and
 //! linked in, as libtaaj_audited.a. For the host's tests,
 //! with the host's compiler; for TheTaaJ, with the flags the C library
 //! is built with (the Makefile's TAAJ_CFLAGS and TAAJ_A64_CFLAGS).
@@ -139,20 +140,33 @@ fn main() {
     // backends that configuration picks there. Their own includes are
     // relative to their files; their names have their own prefixes
     // (taaj_mlkem_, taaj_mldsa_), so the two link side by side.
+    //
+    // On x86_64 each is built twice (pq-avx2-1): as above, the portable
+    // C; and with -mavx2 -DTAAJ_PQ_AVX2, its AVX2 backends, C and
+    // assembly, under the prefixes taaj_mlkem_avx2_ and taaj_mldsa_avx2_.
+    // crypto::audited calls the second only on a CPU that has AVX2 and
+    // whose kernel saves YMM (CPUID and XCR0).
+    let x86_64 = target.starts_with("x86_64");
+    let mut builds: Vec<(&str, Vec<String>)> = vec![("", Vec::new())];
+    if x86_64 {
+        builds.push(("-avx2", vec!["-mavx2".into(), "-DTAAJ_PQ_AVX2".into()]));
+    }
     for (port, name, define, config) in [
         ("ports/mlkem-native/mlkem", "mlkem", "MLK_CONFIG_FILE", "c/mlkem_config.h"),
         ("ports/mldsa-native/mldsa", "mldsa", "MLD_CONFIG_FILE", "c/mldsa_config.h"),
     ] {
         let source = root.join(port);
         let config = format!("-D{define}=\"{}\"", crate_dir.join(config).display());
-        let mut units = vec![format!("{name}_native.c")];
-        if target.starts_with("aarch64") {
-            units.push(format!("{name}_native_asm.S"));
-        }
-        for unit in units {
-            let object = out.join(format!("{name}-native_{}.o", unit.replace('.', "_")));
-            run(Command::new(&compiler).args(&flags).arg(&config).arg("-c").arg(source.join(&unit)).arg("-o").arg(&object));
-            objects.push(object);
+        for (suffix, extra) in &builds {
+            let mut units = vec![format!("{name}_native.c")];
+            if target.starts_with("aarch64") || !suffix.is_empty() {
+                units.push(format!("{name}_native_asm.S"));
+            }
+            for unit in units {
+                let object = out.join(format!("{name}-native{suffix}_{}.o", unit.replace('.', "_")));
+                run(Command::new(&compiler).args(&flags).args(extra).arg(&config).arg("-c").arg(source.join(&unit)).arg("-o").arg(&object));
+                objects.push(object);
+            }
         }
     }
     let library = out.join("libtaaj_audited.a");

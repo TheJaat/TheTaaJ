@@ -257,6 +257,73 @@ x86_64-unknown-none 0 mldsa-native shake256x4_release
 x86_64-unknown-none 10 mldsa-native shake256x4_squeezeblocks
 x86_64-unknown-none 65 mldsa-native signature_internal
 x86_64-unknown-none 27 mldsa-native unpack_sk
+x86_64-unknown-none 0 mldsa-native-avx2 asm invntt_avx2_asm
+x86_64-unknown-none 1 mldsa-native-avx2 asm keccak_f1600_x4_avx2_asm
+x86_64-unknown-none 0 mldsa-native-avx2 asm ntt_avx2_asm
+x86_64-unknown-none 0 mldsa-native-avx2 asm nttunpack_avx2_asm
+x86_64-unknown-none 1 mldsa-native-avx2 asm pointwise_acc_l5_avx2_asm
+x86_64-unknown-none 1 mldsa-native-avx2 asm pointwise_avx2_asm
+x86_64-unknown-none 0 mldsa-native-avx2 asm poly_caddq_avx2_asm
+x86_64-unknown-none 0 mldsa-native-avx2 asm poly_chknorm_avx2_asm
+x86_64-unknown-none 0 mldsa-native-avx2 asm poly_decompose_32_avx2_asm
+x86_64-unknown-none 1 mldsa-native-avx2 asm poly_use_hint_32_avx2_asm
+x86_64-unknown-none 0 mldsa-native-avx2 asm polyz_unpack_19_avx2_asm
+x86_64-unknown-none 10 mldsa-native-avx2 asm rej_uniform_eta2_avx2_asm
+x86_64-unknown-none 10 mldsa-native-avx2 asm rej_uniform_eta4_avx2_asm
+x86_64-unknown-none 13 mldsa-native-avx2 keccakf1600_extract_bytes
+x86_64-unknown-none 1 mldsa-native-avx2 keccakf1600_permute
+x86_64-unknown-none 13 mldsa-native-avx2 keccakf1600_xor_bytes
+x86_64-unknown-none 49 mldsa-native-avx2 keccakf1600x4_extract_bytes
+x86_64-unknown-none 0 mldsa-native-avx2 keccakf1600x4_permute
+x86_64-unknown-none 49 mldsa-native-avx2 keccakf1600x4_xor_bytes
+x86_64-unknown-none 11 mldsa-native-avx2 keypair_internal
+x86_64-unknown-none 8 mldsa-native-avx2 pack_sig_h
+x86_64-unknown-none 3 mldsa-native-avx2 pack_sig_z
+x86_64-unknown-none 0 mldsa-native-avx2 pack_sk_rho_key_tr
+x86_64-unknown-none 2 mldsa-native-avx2 poly_add
+x86_64-unknown-none 0 mldsa-native-avx2 poly_caddq
+x86_64-unknown-none 2 mldsa-native-avx2 poly_chknorm
+x86_64-unknown-none 0 mldsa-native-avx2 poly_decompose
+x86_64-unknown-none 0 mldsa-native-avx2 poly_invntt_tomont
+x86_64-unknown-none 0 mldsa-native-avx2 poly_ntt
+x86_64-unknown-none 0 mldsa-native-avx2 poly_pointwise_montgomery
+x86_64-unknown-none 3 mldsa-native-avx2 poly_power2round
+x86_64-unknown-none 1 mldsa-native-avx2 poly_reduce
+x86_64-unknown-none 0 mldsa-native-avx2 poly_shiftl
+x86_64-unknown-none 2 mldsa-native-avx2 poly_sub
+x86_64-unknown-none 56 mldsa-native-avx2 poly_uniform_eta_4x
+x86_64-unknown-none 9 mldsa-native-avx2 poly_uniform_gamma1
+x86_64-unknown-none 1 mldsa-native-avx2 poly_uniform_gamma1_4x
+x86_64-unknown-none 3 mldsa-native-avx2 polyeta_pack
+x86_64-unknown-none 3 mldsa-native-avx2 polyeta_unpack
+x86_64-unknown-none 3 mldsa-native-avx2 polyt0_pack
+x86_64-unknown-none 1 mldsa-native-avx2 polyt0_unpack
+x86_64-unknown-none 0 mldsa-native-avx2 polyvec_matrix_pointwise_montgomery_row_eager
+x86_64-unknown-none 0 mldsa-native-avx2 polyvec_matrix_pointwise_montgomery_yvec_eager
+x86_64-unknown-none 0 mldsa-native-avx2 polyveck_caddq
+x86_64-unknown-none 18 mldsa-native-avx2 polyveck_decompose_pack_w1
+x86_64-unknown-none 0 mldsa-native-avx2 polyveck_invntt_tomont
+x86_64-unknown-none 0 mldsa-native-avx2 polyveck_ntt
+x86_64-unknown-none 18 mldsa-native-avx2 polyveck_unpack_eta
+x86_64-unknown-none 3 mldsa-native-avx2 polyvecl_chknorm
+x86_64-unknown-none 0 mldsa-native-avx2 polyvecl_ntt
+x86_64-unknown-none 0 mldsa-native-avx2 polyvecl_pointwise_acc_montgomery
+x86_64-unknown-none 0 mldsa-native-avx2 polyvecl_uniform_gamma1
+x86_64-unknown-none 15 mldsa-native-avx2 polyvecl_unpack_eta
+x86_64-unknown-none 3 mldsa-native-avx2 polyw1_pack_32
+x86_64-unknown-none 3 mldsa-native-avx2 polyz_pack
+x86_64-unknown-none 25 mldsa-native-avx2 shake256
+x86_64-unknown-none 30 mldsa-native-avx2 shake256_absorb
+x86_64-unknown-none 0 mldsa-native-avx2 shake256_finalize
+x86_64-unknown-none 0 mldsa-native-avx2 shake256_init
+x86_64-unknown-none 0 mldsa-native-avx2 shake256_release
+x86_64-unknown-none 15 mldsa-native-avx2 shake256_squeeze
+x86_64-unknown-none 0 mldsa-native-avx2 shake256x4_absorb_once
+x86_64-unknown-none 0 mldsa-native-avx2 shake256x4_init
+x86_64-unknown-none 0 mldsa-native-avx2 shake256x4_release
+x86_64-unknown-none 10 mldsa-native-avx2 shake256x4_squeezeblocks
+x86_64-unknown-none 24 mldsa-native-avx2 signature_internal
+x86_64-unknown-none 0 mldsa-native-avx2 unpack_sk
 x86_64-unknown-none 2 mlkem cbd
 x86_64-unknown-none 1 mlkem compress_poly
 x86_64-unknown-none 1 mlkem decapsulate
@@ -308,6 +375,60 @@ x86_64-unknown-none 3 mlkem-native polyvec_tomont
 x86_64-unknown-none 0 mlkem-native sha3_512
 x86_64-unknown-none 11 mlkem-native shake256
 x86_64-unknown-none 3 mlkem-native shake256x4
+x86_64-unknown-none 0 mlkem-native-avx2 asm invntt_avx2_asm
+x86_64-unknown-none 1 mlkem-native-avx2 asm keccak_f1600_x4_avx2_asm
+x86_64-unknown-none 0 mlkem-native-avx2 asm ntt_avx2_asm
+x86_64-unknown-none 0 mlkem-native-avx2 asm nttfrombytes_avx2_asm
+x86_64-unknown-none 0 mlkem-native-avx2 asm ntttobytes_avx2_asm
+x86_64-unknown-none 0 mlkem-native-avx2 asm nttunpack_avx2_asm
+x86_64-unknown-none 0 mlkem-native-avx2 asm poly_compress_d10_avx2_asm
+x86_64-unknown-none 0 mlkem-native-avx2 asm poly_compress_d4_avx2_asm
+x86_64-unknown-none 0 mlkem-native-avx2 asm poly_decompress_d10_avx2_asm
+x86_64-unknown-none 0 mlkem-native-avx2 asm poly_decompress_d4_avx2_asm
+x86_64-unknown-none 0 mlkem-native-avx2 asm poly_mulcache_compute_avx2_asm
+x86_64-unknown-none 0 mlkem-native-avx2 asm polyvec_basemul_acc_montgomery_cached_k3_avx2_asm
+x86_64-unknown-none 0 mlkem-native-avx2 asm reduce_avx2_asm
+x86_64-unknown-none 0 mlkem-native-avx2 asm tomont_avx2_asm
+x86_64-unknown-none 2 mlkem-native-avx2 dec
+x86_64-unknown-none 1 mlkem-native-avx2 enc_derand
+x86_64-unknown-none 0 mlkem-native-avx2 indcpa_dec
+x86_64-unknown-none 0 mlkem-native-avx2 indcpa_enc
+x86_64-unknown-none 0 mlkem-native-avx2 indcpa_keypair_derand
+x86_64-unknown-none 13 mlkem-native-avx2 keccakf1600_extract_bytes
+x86_64-unknown-none 1 mlkem-native-avx2 keccakf1600_permute
+x86_64-unknown-none 13 mlkem-native-avx2 keccakf1600_xor_bytes
+x86_64-unknown-none 49 mlkem-native-avx2 keccakf1600x4_extract_bytes
+x86_64-unknown-none 0 mlkem-native-avx2 keccakf1600x4_permute
+x86_64-unknown-none 49 mlkem-native-avx2 keccakf1600x4_xor_bytes
+x86_64-unknown-none 0 mlkem-native-avx2 keypair_derand
+x86_64-unknown-none 2 mlkem-native-avx2 poly_add
+x86_64-unknown-none 3 mlkem-native-avx2 poly_cbd2
+x86_64-unknown-none 0 mlkem-native-avx2 poly_compress_d10
+x86_64-unknown-none 0 mlkem-native-avx2 poly_compress_d4
+x86_64-unknown-none 0 mlkem-native-avx2 poly_frombytes
+x86_64-unknown-none 1 mlkem-native-avx2 poly_frommsg
+x86_64-unknown-none 1 mlkem-native-avx2 poly_getnoise_eta1_4x
+x86_64-unknown-none 0 mlkem-native-avx2 poly_invntt_tomont
+x86_64-unknown-none 0 mlkem-native-avx2 poly_mulcache_compute
+x86_64-unknown-none 0 mlkem-native-avx2 poly_ntt
+x86_64-unknown-none 0 mlkem-native-avx2 poly_reduce
+x86_64-unknown-none 2 mlkem-native-avx2 poly_sub
+x86_64-unknown-none 0 mlkem-native-avx2 poly_tobytes
+x86_64-unknown-none 0 mlkem-native-avx2 poly_tomont
+x86_64-unknown-none 3 mlkem-native-avx2 poly_tomsg
+x86_64-unknown-none 6 mlkem-native-avx2 polyvec_add
+x86_64-unknown-none 0 mlkem-native-avx2 polyvec_basemul_acc_montgomery_cached
+x86_64-unknown-none 0 mlkem-native-avx2 polyvec_compress_du
+x86_64-unknown-none 0 mlkem-native-avx2 polyvec_frombytes
+x86_64-unknown-none 0 mlkem-native-avx2 polyvec_invntt_tomont
+x86_64-unknown-none 0 mlkem-native-avx2 polyvec_mulcache_compute
+x86_64-unknown-none 0 mlkem-native-avx2 polyvec_ntt
+x86_64-unknown-none 0 mlkem-native-avx2 polyvec_reduce
+x86_64-unknown-none 0 mlkem-native-avx2 polyvec_tobytes
+x86_64-unknown-none 0 mlkem-native-avx2 polyvec_tomont
+x86_64-unknown-none 0 mlkem-native-avx2 sha3_512
+x86_64-unknown-none 8 mlkem-native-avx2 shake256
+x86_64-unknown-none 3 mlkem-native-avx2 shake256x4
 x86_64-unknown-none 0 p256 EcPoint::add
 x86_64-unknown-none 7 p256 EcPoint::from_sec1
 x86_64-unknown-none 0 p256 EcPoint::from_x

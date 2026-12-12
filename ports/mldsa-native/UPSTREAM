@@ -18,21 +18,23 @@ https://codeload.github.com/pq-code-package/mldsa-native/tar.gz/refs/tags/v2.1.0
 had SHA-256
 6983c47f9df878dc327d09bf512ccbf092b8077f8dcde8c7c4c43935f5220a5f
 on 2026-12-12, and every file copied here has the git blob hash of the
-same path in that commit's tree (GitHub's API: 79 files, 79 the same).
-SHA256SUMS lists them.
+same path in that commit's tree (GitHub's API: 79 files, 79 the same;
+and the x86_64 backends, added by pq-avx2-1 from the same tarball, 32
+files, 32 the same). SHA256SUMS lists them.
 
 Copied unchanged: mldsa/ (the library: mldsa_native.c and
 mldsa_native_asm.S, which bundle all of src/ into one C and one assembly
 unit; mldsa_native.h, the API; mldsa_native_config.h, its default
 configuration; src/) and LICENSE. Left out: the native backends TheTaaJ
-does not build - src/native/x86_64, src/native/rv32im,
-src/fips202/native/x86_64, src/fips202/native/armv81m - and everything
-outside mldsa/ (tests, proofs, examples, scripts).
+does not build - src/native/rv32im, src/fips202/native/armv81m - and
+everything outside mldsa/ (tests, proofs, examples, scripts).
 
 TheTaaJ's crypto crate (mldsa-2) builds it with its `audited` feature
 (crypto/build.rs) through its own configuration, crypto/c/mldsa_config.h:
 ML-DSA-65 only, the namespace taaj_mldsa, only the deterministic API -
 the randomness is the caller's - and no global state. On AArch64 the
 native backends (Neon arithmetic and Keccak, the HOL-Light-proven
-assembly); on x86_64 the portable C, as for mlkem-native. It is
+assembly); on x86_64 the portable C and, built a second time with
+-mavx2 under the namespace taaj_mldsa_avx2, the AVX2 backends, chosen
+between at run time as for mlkem-native (pq-avx2-1). It is
 `crypto::Audited`'s ML-DSA-65.

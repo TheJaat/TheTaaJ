@@ -157,11 +157,30 @@ MLDSA_ASM = [
     "polyvecl_pointwise_acc_montgomery_l5_aarch64_asm", "polyz_unpack_19_aarch64_asm", "rej_uniform_eta4_aarch64_asm",
     "keccak_f1600_x1_scalar_aarch64_asm", "keccak_f1600_x4_v8a_scalar_hybrid_aarch64_asm",
 ]
-# The two libraries: where, their names' prefix, their configuration, and
-# what is counted.
+# Their AVX2 assembly (pq-avx2-1), x86_64's second build: again every
+# function but rej_uniform (A). mlkem-native's 4-way Keccak is assembly
+# there; its 1-way stays the C (keccakf1600_permute, counted above).
+MLKEM_AVX2_ASM = [
+    "invntt_avx2_asm", "ntt_avx2_asm", "nttfrombytes_avx2_asm", "ntttobytes_avx2_asm", "nttunpack_avx2_asm",
+    "poly_compress_d10_avx2_asm", "poly_compress_d4_avx2_asm", "poly_decompress_d10_avx2_asm",
+    "poly_decompress_d4_avx2_asm", "poly_mulcache_compute_avx2_asm", "polyvec_basemul_acc_montgomery_cached_k3_avx2_asm",
+    "reduce_avx2_asm", "tomont_avx2_asm", "keccak_f1600_x4_avx2_asm",
+]
+MLDSA_AVX2_ASM = [
+    "invntt_avx2_asm", "ntt_avx2_asm", "nttunpack_avx2_asm", "pointwise_acc_l5_avx2_asm", "pointwise_avx2_asm",
+    "poly_caddq_avx2_asm", "poly_chknorm_avx2_asm", "poly_decompose_32_avx2_asm", "poly_use_hint_32_avx2_asm",
+    "polyz_unpack_19_avx2_asm", "rej_uniform_eta2_avx2_asm", "rej_uniform_eta4_avx2_asm", "keccak_f1600_x4_avx2_asm",
+]
+AVX2 = ["-mavx2", "-DTAAJ_PQ_AVX2"]
+# The two libraries' builds: their name here, where, their names' prefix,
+# their configuration, what is counted - the C, and the assembly - and
+# the flags of the build, the targets it is built for (build.rs), and the
+# CPU whose assembly it has.
 NATIVE = [
-    ("mlkem-native", "ports/mlkem-native/mlkem/mlkem_native", "taaj_mlkem_", "MLK_CONFIG_FILE", "c/mlkem_config.h", MLKEM_C, MLKEM_ASM),
-    ("mldsa-native", "ports/mldsa-native/mldsa/mldsa_native", "taaj_mldsa_", "MLD_CONFIG_FILE", "c/mldsa_config.h", MLDSA_C, MLDSA_ASM),
+    ("mlkem-native", "ports/mlkem-native/mlkem/mlkem_native", "taaj_mlkem_", "MLK_CONFIG_FILE", "c/mlkem_config.h", MLKEM_C, MLKEM_ASM, [], TARGETS, "aarch64"),
+    ("mldsa-native", "ports/mldsa-native/mldsa/mldsa_native", "taaj_mldsa_", "MLD_CONFIG_FILE", "c/mldsa_config.h", MLDSA_C, MLDSA_ASM, [], TARGETS, "aarch64"),
+    ("mlkem-native-avx2", "ports/mlkem-native/mlkem/mlkem_native", "taaj_mlkem_avx2_", "MLK_CONFIG_FILE", "c/mlkem_config.h", MLKEM_C, MLKEM_AVX2_ASM, AVX2, ["x86_64-unknown-none"], "x86_64"),
+    ("mldsa-native-avx2", "ports/mldsa-native/mldsa/mldsa_native", "taaj_mldsa_avx2_", "MLD_CONFIG_FILE", "c/mldsa_config.h", MLDSA_C, MLDSA_AVX2_ASM, AVX2, ["x86_64-unknown-none"], "x86_64"),
 ]
 CLANG_TARGET = {"x86_64-unknown-none": "x86_64-unknown-none-elf", "aarch64-unknown-none-softfloat": "aarch64-unknown-none-elf"}
 
@@ -183,7 +202,7 @@ def assembly(target):
     return open(files[-1]).read().splitlines()
 
 
-def native_counts(target, library, unit, prefix, define, config, c_names, asm_names):
+def native_counts(target, library, unit, prefix, define, config, c_names, asm_names, extra, targets, asm_cpu):
     """A library's functions, compiled with crypto/build.rs's flags."""
     out = os.path.join(CRATE, "target", "branches", library)
     os.makedirs(out, exist_ok=True)
@@ -191,6 +210,7 @@ def native_counts(target, library, unit, prefix, define, config, c_names, asm_na
              "-nostdlibinc", "-isystem", os.path.join(ROOT, "libc/include"), f'-D{define}="{os.path.join(CRATE, config)}"']
     if target.startswith("x86_64"):
         flags.append("-mno-red-zone")
+    flags += extra
     found = {}
     s = os.path.join(out, target + ".s")
     subprocess.run(flags + ["-S", os.path.join(ROOT, unit + ".c"), "-o", s], check=True)
@@ -207,11 +227,14 @@ def native_counts(target, library, unit, prefix, define, config, c_names, asm_na
                 break
             count += bool(CONDITIONAL[target].match(line))
         found[f"{library} {name}"] = count
-    if target.startswith("aarch64"):
+    if target.startswith(asm_cpu):
         o = os.path.join(out, target + "-asm.o")
         subprocess.run(flags + ["-c", os.path.join(ROOT, unit + "_asm.S"), "-o", o], check=True)
         lines = subprocess.run(["llvm-objdump", "-d", "--no-show-raw-insn", o], check=True, capture_output=True, text=True).stdout.splitlines()
-        instruction = re.compile(r"^\s+[0-9a-f]+:\s+(b\.[a-z]+|cbn?z|tbn?z)\s")
+        # (A function's local labels are symbols in the object too, but
+        # without the prefix: its count runs on through them.)
+        branch = {"aarch64": r"(b\.[a-z]+|cbn?z|tbn?z)", "x86_64": r"j(?!mp\b)[a-z]+"}[asm_cpu]
+        instruction = re.compile(r"^\s+[0-9a-f]+:\s+" + branch + r"\s")
         for name in asm_names:
             start = next((i for i, line in enumerate(lines) if line.endswith(f"<{prefix}{name}>:")), None)
             if start is None:
@@ -241,7 +264,8 @@ def counts(target):
             count += bool(CONDITIONAL[target].match(line))
         found[name] = count
     for native in NATIVE:
-        found.update(native_counts(target, *native))
+        if target in native[8]:
+            found.update(native_counts(target, *native))
     return found
 
 

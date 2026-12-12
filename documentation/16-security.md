@@ -763,7 +763,7 @@ pub unsafe extern "C" fn getrandom(buffer: *mut c_void, length: usize, flags: c_
 
 Where one reason covers many calls, the code says so once. The audited crypto shim does that for every C call in its `impl`:
 
-`crypto/src/audited.rs:109-120`
+`crypto/src/audited.rs:289-304`
 
 ```rust
 // SAFETY (for every call below): each pointer comes from a slice or an
@@ -771,8 +771,12 @@ Where one reason covers many calls, the code says so once. The audited crypto sh
 // takes for it (32, 64 or 16 bytes, from the Rust array types), valid for
 // the call; outputs are exclusive borrows. The C functions keep no
 // pointer after they return.
-impl Suite for Audited {
-    const NAME: &'static str = "audited";
+impl<const B: u8> Suite for AuditedOn<B> {
+    const NAME: &'static str = match B {
+        AUTO => "audited",
+        BASELINE => "audited (baseline)",
+        _ => "audited (AVX2)",
+    };
 
     fn sha256(data: &[u8]) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -1221,6 +1225,8 @@ int __taaj_audited_aes_gcm_open(const uint8_t *key, size_t key_length, const uin
 ```
 
 `crypto/build.rs` compiles the 18 C files with clang and archives them with `llvm-ar`, with no `cc` crate (no outside crates). The `Audited` side also checks the lengths ours refuses before calling C, "because the libraries assume their callers are right", so that both suites refuse the same things.
+
+**Two builds on x86_64** (journal entry pq-avx2-1). Since mlkem-2 and mldsa-2, the audited ML-KEM-768 and ML-DSA-65 are mlkem-native's and mldsa-native's. Their AVX2 backends are only compiled in with `-mavx2`, which also lets the compiler use AVX2 anywhere in their C, so one build cannot serve both an old CPU and a new one. `build.rs` therefore compiles each library twice on x86_64: the portable C, and the AVX2 build under its own prefix (`taaj_mlkem_avx2_`, `taaj_mldsa_avx2_`). At the first call, `crypto::audited::backend` checks CPUID (AVX, AVX2, and OSXSAVE, which says the kernel turned XSAVE on) and XGETBV (whether the kernel saves the YMM registers on a switch), and picks AVX2 only if all say yes. The choice is kept; `set_backend` changes it for tests, and `mlkem_backend`/`mldsa_backend` say which it is. On the host the AVX2 build is 2 to 4 times as fast. The tests run every vector and the differential test through each build by name (`AuditedOn<BASELINE>`, `AuditedOn<AVX2>`), and the boot test `tls64-test` checks which build `tlsserve` used: the portable C on QEMU's default CPU, AVX2 with `TAAJ_CPU=host` under KVM.
 
 **A difference found**: Wycheproof has an Ed25519 signature whose R encodes "negative zero" (y = 1, x = 0 with the sign bit set), which RFC 8032 says to reject. Ours refuses it; Monocypher accepts it. It is not a forgery, but a verifier that must accept exactly one encoding of each signature cannot use Monocypher's check as is. The test records it by suite and signature (`ED25519_KNOWN`), so any other difference fails, and this one fails too once a newer Monocypher fixes it.
 

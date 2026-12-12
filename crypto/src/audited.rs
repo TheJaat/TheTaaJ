@@ -12,8 +12,20 @@
 //! | ECDSA P-256 signed (RFC 6979) | BearSSL (`ecdsa_i31_sign_raw`, `hmac_drbg`) |
 //! | RSA-PSS checked | BearSSL's RSA (`rsa_i31_public`), the PSS block read by ours (BearSSL 0.6 has none) |
 //! | BLAKE2s | neither: `Error::Unsupported` |
-//! | ML-KEM-768 | mlkem-native (mlkem-2, ports/mlkem-native): the native AArch64 backends there, the portable C on x86_64 (`MLKEM_BACKEND`) |
-//! | ML-DSA-65 | mldsa-native (mldsa-2, ports/mldsa-native): the same choice of backends (`MLDSA_BACKEND`) |
+//! | ML-KEM-768 | mlkem-native (mlkem-2, ports/mlkem-native): the native AArch64 backends there; on x86_64 its AVX2 backends where the CPU has AVX2 and the kernel saves YMM, else the portable C (pq-avx2-1; `mlkem_backend`) |
+//! | ML-DSA-65 | mldsa-native (mldsa-2, ports/mldsa-native): the same choice of backends (`mldsa_backend`) |
+//!
+//! **Two builds on x86_64** (pq-avx2-1). build.rs compiles mlkem-native
+//! and mldsa-native twice there: portable, and with -mavx2 under the
+//! prefixes `taaj_mlkem_avx2_` and `taaj_mldsa_avx2_`. The second's C is
+//! vectorised by the compiler as well as its assembly, so it must not
+//! run on a CPU without AVX2. The choice is made once, at the first call
+//! (`backend`): AVX2 if CPUID says the CPU has it and the kernel turned
+//! on XSAVE (OSXSAVE), and XGETBV says the kernel saves the YMM registers
+//! (XCR0's SSE and AVX bits). `set_backend` changes it, to test; nothing
+//! is kept between calls, so either build may follow the other.
+//! `AuditedOn<BASELINE>` and `AuditedOn<AVX2>` are the suite with one
+//! build named, for the tests.
 //!
 //! The lengths each refuses are checked here, before C is called, so
 //! that both suites refuse the same things - the libraries assume their
@@ -92,16 +104,185 @@ fn status(code: i32, error: Error) -> Result<(), Error> {
     }
 }
 
-/// Monocypher, BearSSL, mlkem-native and mldsa-native.
-pub struct Audited;
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    // The AVX2 build of each (pq-avx2-1): the same functions, prefixed
+    // by crypto/c/mlkem_config.h and mldsa_config.h with TAAJ_PQ_AVX2.
+    fn taaj_mlkem_avx2_keypair_derand(pk: *mut u8, sk: *mut u8, coins: *const u8) -> i32;
+    fn taaj_mlkem_avx2_enc_derand(ct: *mut u8, ss: *mut u8, pk: *const u8, coins: *const u8) -> i32;
+    fn taaj_mlkem_avx2_dec(ss: *mut u8, ct: *const u8, sk: *const u8) -> i32;
+    fn taaj_mldsa_avx2_keypair_internal(pk: *mut u8, sk: *mut u8, seed: *const u8) -> i32;
+    fn taaj_mldsa_avx2_signature_internal(sig: *mut u8, m: *const u8, mlen: usize, pre: *const u8, prelen: usize, rnd: *const u8, sk: *const u8, externalmu: i32) -> i32;
+    fn taaj_mldsa_avx2_verify(sig: *const u8, m: *const u8, mlen: usize, ctx: *const u8, ctxlen: usize, pk: *const u8) -> i32;
+    fn taaj_mldsa_avx2_prepare_domain_separation_prefix(prefix: *mut u8, ph: *const u8, phlen: usize, ctx: *const u8, ctxlen: usize, hashalg: i32) -> usize;
+}
 
-/// Which of mlkem-native's backends `Audited`'s ML-KEM-768 is
-/// (crypto/c/mlkem_config.h chooses by the CPU).
-pub const MLKEM_BACKEND: &str = if cfg!(target_arch = "aarch64") { "mlkem-native, native AArch64 (Neon)" } else { "mlkem-native, portable C" };
+/// Monocypher, BearSSL, mlkem-native and mldsa-native, with the build of
+/// the last two named by `B`: AUTO (the one `backend` chose), BASELINE
+/// or AVX2.
+pub struct AuditedOn<const B: u8>;
 
-/// Which of mldsa-native's backends `Audited`'s ML-DSA-65 is
-/// (crypto/c/mldsa_config.h chooses by the CPU, as for ML-KEM).
-pub const MLDSA_BACKEND: &str = if cfg!(target_arch = "aarch64") { "mldsa-native, native AArch64 (Neon)" } else { "mldsa-native, portable C" };
+/// The suite: Monocypher, BearSSL, mlkem-native and mldsa-native, the
+/// build of the last two chosen for this CPU.
+pub type Audited = AuditedOn<AUTO>;
+
+/// `AuditedOn`'s builds: the one chosen (`backend`); the baseline - the
+/// portable C on x86_64, the Neon backends on AArch64; the AVX2 one,
+/// x86_64 only (a panic where it is not usable, rather than a fault).
+pub const AUTO: u8 = 0;
+pub const BASELINE: u8 = 1;
+pub const AVX2: u8 = 2;
+
+/// mlkem-native's and mldsa-native's builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Baseline,
+    Avx2,
+}
+
+/// One build's functions.
+struct Pq {
+    mlkem: &'static str,
+    mldsa: &'static str,
+    kem_keypair: unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> i32,
+    kem_enc: unsafe extern "C" fn(*mut u8, *mut u8, *const u8, *const u8) -> i32,
+    kem_dec: unsafe extern "C" fn(*mut u8, *const u8, *const u8) -> i32,
+    dsa_keypair: unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> i32,
+    dsa_sign: unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, *const u8, *const u8, i32) -> i32,
+    dsa_verify: unsafe extern "C" fn(*const u8, *const u8, usize, *const u8, usize, *const u8) -> i32,
+    dsa_prefix: unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, i32) -> usize,
+}
+
+static BASELINE_PQ: Pq = Pq {
+    mlkem: if cfg!(target_arch = "aarch64") { "mlkem-native, native AArch64 (Neon)" } else { "mlkem-native, portable C" },
+    mldsa: if cfg!(target_arch = "aarch64") { "mldsa-native, native AArch64 (Neon)" } else { "mldsa-native, portable C" },
+    kem_keypair: taaj_mlkem_keypair_derand,
+    kem_enc: taaj_mlkem_enc_derand,
+    kem_dec: taaj_mlkem_dec,
+    dsa_keypair: taaj_mldsa_keypair_internal,
+    dsa_sign: taaj_mldsa_signature_internal,
+    dsa_verify: taaj_mldsa_verify,
+    dsa_prefix: taaj_mldsa_prepare_domain_separation_prefix,
+};
+
+#[cfg(target_arch = "x86_64")]
+static AVX2_PQ: Pq = Pq {
+    mlkem: "mlkem-native, AVX2",
+    mldsa: "mldsa-native, AVX2",
+    kem_keypair: taaj_mlkem_avx2_keypair_derand,
+    kem_enc: taaj_mlkem_avx2_enc_derand,
+    kem_dec: taaj_mlkem_avx2_dec,
+    dsa_keypair: taaj_mldsa_avx2_keypair_internal,
+    dsa_sign: taaj_mldsa_avx2_signature_internal,
+    dsa_verify: taaj_mldsa_avx2_verify,
+    dsa_prefix: taaj_mldsa_avx2_prepare_domain_separation_prefix,
+};
+
+/// Whether the AVX2 build may run here: the CPU has AVX and AVX2
+/// (CPUID 1 ECX bit 28, CPUID 7 EBX bit 5); the kernel turned XSAVE on
+/// (OSXSAVE, CPUID 1 ECX bit 27, so XGETBV may be asked); and it saves
+/// the SSE and AVX registers across switches (XCR0 bits 1 and 2) - else
+/// a switch would lose the upper halves of YMM in the middle of an NTT.
+#[cfg(target_arch = "x86_64")]
+pub fn avx2_usable() -> bool {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    const OSXSAVE: u32 = 1 << 27;
+    const AVX: u32 = 1 << 28;
+    const AVX2: u32 = 1 << 5;
+    const XCR0_SSE_AVX: u32 = 0b110;
+    // (CPUID is unsafe in older Rusts, safe in newer: hence the allow.)
+    #[allow(unused_unsafe)]
+    // SAFETY: every x86_64 CPU has CPUID, and leaves 0 and 1.
+    let (highest, leaf1) = unsafe { (__cpuid(0).eax, __cpuid(1)) };
+    if highest < 7 || leaf1.ecx & (OSXSAVE | AVX) != OSXSAVE | AVX {
+        return false;
+    }
+    #[allow(unused_unsafe)]
+    // SAFETY: leaf 7 is there: leaf 0 said so (above).
+    let leaf7 = unsafe { __cpuid_count(7, 0) };
+    if leaf7.ebx & AVX2 == 0 {
+        return false;
+    }
+    let (xcr0, _high): (u32, u32);
+    // SAFETY: OSXSAVE is set (above), so XGETBV with ECX = 0 is allowed
+    // at any privilege; it reads, and changes nothing.
+    unsafe { core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") xcr0, out("edx") _high, options(nomem, nostack, preserves_flags)) };
+    xcr0 & XCR0_SSE_AVX == XCR0_SSE_AVX
+}
+
+/// There is no AVX2 build here.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn avx2_usable() -> bool {
+    false
+}
+
+/// The build chosen: 0 until the first call, then 1 (BASELINE) or 2 (AVX2).
+static CHOSEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(AUTO);
+
+/// The build `Audited` uses: chosen at the first call - AVX2 where it
+/// is usable, else the baseline - and the same after, unless
+/// `set_backend` changes it.
+pub fn backend() -> Backend {
+    use core::sync::atomic::Ordering;
+    match CHOSEN.load(Ordering::Relaxed) {
+        BASELINE => Backend::Baseline,
+        AVX2 => Backend::Avx2,
+        _ => {
+            let chosen = if avx2_usable() { AVX2 } else { BASELINE };
+            // Two first calls at once choose the same.
+            CHOSEN.store(chosen, Ordering::Relaxed);
+            if chosen == AVX2 {
+                Backend::Avx2
+            } else {
+                Backend::Baseline
+            }
+        }
+    }
+}
+
+/// The knob, to test: `Audited`'s build from now on. Unsupported for
+/// AVX2 where it is not usable (`avx2_usable`).
+pub fn set_backend(backend: Backend) -> Result<(), Error> {
+    let code = match backend {
+        Backend::Baseline => BASELINE,
+        Backend::Avx2 if avx2_usable() => AVX2,
+        Backend::Avx2 => return Err(Error::Unsupported),
+    };
+    CHOSEN.store(code, core::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// The functions of build `B` (AUTO: the one chosen).
+fn pq(b: u8) -> &'static Pq {
+    let b = if b == AUTO {
+        match backend() {
+            Backend::Baseline => BASELINE,
+            Backend::Avx2 => AVX2,
+        }
+    } else {
+        b
+    };
+    match b {
+        #[cfg(target_arch = "x86_64")]
+        AVX2 => {
+            assert!(avx2_usable(), "the AVX2 build named on a CPU that cannot run it");
+            &AVX2_PQ
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        AVX2 => panic!("no AVX2 build on this CPU"),
+        _ => &BASELINE_PQ,
+    }
+}
+
+/// Which of mlkem-native's builds `Audited`'s ML-KEM-768 is now.
+pub fn mlkem_backend() -> &'static str {
+    pq(AUTO).mlkem
+}
+
+/// Which of mldsa-native's builds `Audited`'s ML-DSA-65 is now.
+pub fn mldsa_backend() -> &'static str {
+    pq(AUTO).mldsa
+}
 
 /// FIPS 204's longest context string.
 const MLDSA_CONTEXT: usize = 255;
@@ -111,8 +292,12 @@ const MLDSA_CONTEXT: usize = 255;
 // takes for it (32, 64 or 16 bytes, from the Rust array types), valid for
 // the call; outputs are exclusive borrows. The C functions keep no
 // pointer after they return.
-impl Suite for Audited {
-    const NAME: &'static str = "audited";
+impl<const B: u8> Suite for AuditedOn<B> {
+    const NAME: &'static str = match B {
+        AUTO => "audited",
+        BASELINE => "audited (baseline)",
+        _ => "audited (AVX2)",
+    };
 
     fn sha256(data: &[u8]) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -413,7 +598,7 @@ impl Suite for Audited {
         let mut ek = [0u8; crate::mlkem::EK];
         let mut dk = [0u8; crate::mlkem::DK];
         // SAFETY: see above; ek, dk and seed are the sizes it takes.
-        let done = unsafe { taaj_mlkem_keypair_derand(ek.as_mut_ptr(), dk.as_mut_ptr(), seed.as_ptr()) };
+        let done = unsafe { (pq(B).kem_keypair)(ek.as_mut_ptr(), dk.as_mut_ptr(), seed.as_ptr()) };
         // Only a pairwise test or an allocator could fail it, and the
         // configuration has neither.
         debug_assert_eq!(done, 0);
@@ -424,7 +609,7 @@ impl Suite for Audited {
     fn mlkem768_encapsulate(ek: &[u8; crate::mlkem::EK], random: &[u8; 32]) -> Result<([u8; 32], [u8; crate::mlkem::CT]), Error> {
         let (mut shared, mut ciphertext) = ([0u8; 32], [0u8; crate::mlkem::CT]);
         // SAFETY: see above.
-        let done = unsafe { taaj_mlkem_enc_derand(ciphertext.as_mut_ptr(), shared.as_mut_ptr(), ek.as_ptr(), random.as_ptr()) };
+        let done = unsafe { (pq(B).kem_enc)(ciphertext.as_mut_ptr(), shared.as_mut_ptr(), ek.as_ptr(), random.as_ptr()) };
         // Its one refusal: FIPS 203's check of the key (a coefficient >= q).
         if done != 0 {
             return Err(Error::BadKey);
@@ -434,7 +619,7 @@ impl Suite for Audited {
     fn mlkem768_decapsulate(dk: &crate::mlkem::DecapsulationKey, ciphertext: &[u8; crate::mlkem::CT]) -> [u8; 32] {
         let mut shared = [0u8; 32];
         // SAFETY: see above.
-        let done = unsafe { taaj_mlkem_dec(shared.as_mut_ptr(), ciphertext.as_ptr(), dk.as_bytes().as_ptr()) };
+        let done = unsafe { (pq(B).kem_dec)(shared.as_mut_ptr(), ciphertext.as_ptr(), dk.as_bytes().as_ptr()) };
         // Its one refusal is a key whose hash of ek is wrong - and a
         // DecapsulationKey has passed that check (`from_bytes`) or was
         // made whole.
@@ -448,7 +633,7 @@ impl Suite for Audited {
         let mut pk = [0u8; crate::mldsa::PK];
         let mut sk = [0u8; crate::mldsa::SK];
         // SAFETY: see above; pk, sk and seed are the sizes it takes.
-        let done = unsafe { taaj_mldsa_keypair_internal(pk.as_mut_ptr(), sk.as_mut_ptr(), seed.as_ptr()) };
+        let done = unsafe { (pq(B).dsa_keypair)(pk.as_mut_ptr(), sk.as_mut_ptr(), seed.as_ptr()) };
         // Only a pairwise test or an allocator could fail it, and the
         // configuration has neither.
         debug_assert_eq!(done, 0);
@@ -466,14 +651,14 @@ impl Suite for Audited {
         let mut prefix = [0u8; 2 + 255 + 11 + 64];
         // SAFETY: see above; prefix is MLD_DOMAIN_SEPARATION_MAX_BYTES
         // long, and no digest is read for pure ML-DSA (hashalg 0).
-        let length = unsafe { taaj_mldsa_prepare_domain_separation_prefix(prefix.as_mut_ptr(), core::ptr::null(), 0, context.as_ptr(), context.len(), 0) };
+        let length = unsafe { (pq(B).dsa_prefix)(prefix.as_mut_ptr(), core::ptr::null(), 0, context.as_ptr(), context.len(), 0) };
         debug_assert_eq!(length, 2 + context.len());
         let mut signature = [0u8; crate::mldsa::SIG];
         // SAFETY: see above; the key's bytes are a SigningKey's, which
         // ours checked when it was read (`SigningKey::from_bytes`) or a
         // key generation made whole - mldsa-native assumes a valid key.
         let done = unsafe {
-            taaj_mldsa_signature_internal(signature.as_mut_ptr(), message.as_ptr(), message.len(), prefix.as_ptr(), length, random.as_ptr(), key.as_bytes().as_ptr(), 0)
+            (pq(B).dsa_sign)(signature.as_mut_ptr(), message.as_ptr(), message.len(), prefix.as_ptr(), length, random.as_ptr(), key.as_bytes().as_ptr(), 0)
         };
         // Its one refusal left: more attempts than its counter holds,
         // with a chance far below 2^-256. It zeroes the signature then.
@@ -487,7 +672,7 @@ impl Suite for Audited {
             return Err(Error::Forged);
         }
         // SAFETY: see above.
-        let done = unsafe { taaj_mldsa_verify(signature.as_ptr(), message.as_ptr(), message.len(), context.as_ptr(), context.len(), public.as_ptr()) };
+        let done = unsafe { (pq(B).dsa_verify)(signature.as_ptr(), message.as_ptr(), message.len(), context.as_ptr(), context.len(), public.as_ptr()) };
         status(done, Error::Forged)
     }
 }
