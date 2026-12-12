@@ -2345,6 +2345,207 @@ static void pipes_nonblocking(void)
     alarm(0);
 }
 
+/* sigwait-1: sigwait, sigwaitinfo and sigtimedwait. The classic pattern
+ * (every thread blocks the signals, one thread takes them with sigwait),
+ * a pending one taken without its handler, timeouts, EINTR, two threads
+ * racing for the same signal (each taken once), and SIGCHLD taken by
+ * sigwait as a child ends. */
+static int waited_handler_runs, waited_usr2_runs;
+static int waited_count;
+static int racers_taken[2], racers_stop;
+
+static void waited_on_usr1(int signal)
+{
+    (void)signal;
+    __atomic_fetch_add(&waited_handler_runs, 1, __ATOMIC_SEQ_CST);
+}
+
+static void waited_on_usr2(int signal)
+{
+    (void)signal;
+    __atomic_fetch_add(&waited_usr2_runs, 1, __ATOMIC_SEQ_CST);
+}
+
+static void *waited_signal_thread(void *unused)
+{
+    (void)unused;
+    sigset_t both;
+    sigemptyset(&both);
+    sigaddset(&both, SIGUSR1);
+    sigaddset(&both, SIGUSR2);
+    for (;;) {
+        int signal = 0;
+        if (sigwait(&both, &signal) != 0)
+            return (void *)1;
+        if (signal == SIGUSR2)
+            return NULL;
+        __atomic_fetch_add(&waited_count, 1, __ATOMIC_SEQ_CST);
+    }
+}
+
+static void *waited_racer(void *which)
+{
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR1);
+    struct timespec step = {0, 100 * 1000000L};
+    while (!__atomic_load_n(&racers_stop, __ATOMIC_SEQ_CST)) {
+        if (sigtimedwait(&one, NULL, &step) == SIGUSR1)
+            __atomic_fetch_add(&racers_taken[(intptr_t)which], 1, __ATOMIC_SEQ_CST);
+    }
+    return NULL;
+}
+
+static void *waited_interrupter(void *main_thread)
+{
+    masks_set(SIG_BLOCK, SIGUSR2);
+    struct timespec moment = {0, 50 * 1000000L};
+    nanosleep(&moment, NULL);
+    pthread_kill(*(pthread_t *)main_thread, SIGUSR2);
+    return NULL;
+}
+
+static void sigwait_checks(void)
+{
+    alarm(120);
+    sigset_t old_mask, both, usr1, chld;
+    sigemptyset(&both);
+    sigaddset(&both, SIGUSR1);
+    sigaddset(&both, SIGUSR2);
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigemptyset(&chld);
+    sigaddset(&chld, SIGCHLD);
+    struct sigaction handler = {0}, old_usr1, old_usr2;
+    handler.sa_handler = waited_on_usr1;
+    sigaction(SIGUSR1, &handler, &old_usr1);
+    handler.sa_handler = waited_on_usr2;
+    sigaction(SIGUSR2, &handler, &old_usr2);
+    /* Blocked here first, so every thread made from now on has them
+     * blocked too. */
+    pthread_sigmask(SIG_BLOCK, &both, &old_mask);
+    struct timespec none = {0, 0};
+    siginfo_t info;
+    sigtimedwait(&both, NULL, &none); /* nothing left over from before */
+    waited_handler_runs = 0;
+
+    /* A pending one: taken, its handler not run, its siginfo filled. */
+    raise(SIGUSR1);
+    memset(&info, 0x5a, sizeof info);
+    check(sigtimedwait(&usr1, &info, &none) == SIGUSR1 && info.si_signo == SIGUSR1 && info.si_code == 0 &&
+              info.si_pid == getpid() && waited_handler_runs == 0,
+          "sigtimedwait: a pending SIGUSR1 taken, its handler not run, siginfo its number, SI_USER, this process");
+    sigset_t now_pending;
+    sigpending(&now_pending);
+    check(!sigismember(&now_pending, SIGUSR1), "and it is no longer pending");
+    kill(getpid(), SIGUSR1);
+    check(sigwaitinfo(&usr1, &info) == SIGUSR1 && info.si_signo == SIGUSR1 && waited_handler_runs == 0,
+          "sigwaitinfo: one sent to the process, taken");
+
+    /* Timeouts. */
+    errno = 0;
+    long long start = now_ns(CLOCK_MONOTONIC);
+    check(sigtimedwait(&usr1, NULL, &none) == -1 && errno == EAGAIN, "sigtimedwait with a zero timeout and nothing pending: EAGAIN");
+    struct timespec fifty = {0, 50 * 1000000L};
+    errno = 0;
+    start = now_ns(CLOCK_MONOTONIC);
+    int timed = sigtimedwait(&usr1, NULL, &fifty);
+    long long took_ms = (now_ns(CLOCK_MONOTONIC) - start) / 1000000;
+    check(timed == -1 && errno == EAGAIN && took_ms >= 50 && took_ms < 2000, "sigtimedwait(50 ms) with nothing sent: EAGAIN after 50 ms");
+    struct timespec bad = {0, 1000000000L};
+    errno = 0;
+    check(sigtimedwait(&usr1, NULL, &bad) == -1 && errno == EINVAL, "sigtimedwait with a timeout that is not a time: EINVAL");
+
+    /* EINTR: a handled signal this thread does not block, sent to it
+     * while it waits for SIGUSR1, ends the wait; sigwait itself goes on. */
+    sigset_t usr2;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pthread_sigmask(SIG_UNBLOCK, &usr2, NULL);
+    waited_usr2_runs = 0;
+    pthread_t self = pthread_self(), interrupter;
+    struct timespec long_wait = {5, 0};
+    errno = 0;
+    start = now_ns(CLOCK_MONOTONIC);
+    int interrupted = pthread_create(&interrupter, NULL, waited_interrupter, &self) == 0 ? sigtimedwait(&usr1, NULL, &long_wait) : 0;
+    int interrupted_errno = errno;
+    took_ms = (now_ns(CLOCK_MONOTONIC) - start) / 1000000;
+    pthread_join(interrupter, NULL);
+    check(interrupted == -1 && interrupted_errno == EINTR && waited_usr2_runs == 1 && took_ms < 4000,
+          "sigtimedwait: a handler run on this thread meanwhile ends it with EINTR, not at its timeout");
+    pthread_sigmask(SIG_BLOCK, &both, NULL);
+
+    /* The classic pattern: every thread blocks them; one thread takes
+     * them with sigwait. 100 sent to the process, one at a time. */
+    waited_count = 0;
+    pthread_t signal_thread;
+    int sent = 0, all_taken = 1;
+    if (pthread_create(&signal_thread, NULL, waited_signal_thread, NULL) == 0) {
+        for (; sent < 100; sent++) {
+            kill(getpid(), SIGUSR1);
+            long long until = now_ns(CLOCK_MONOTONIC) + 2000000000LL;
+            while (__atomic_load_n(&waited_count, __ATOMIC_SEQ_CST) <= sent && now_ns(CLOCK_MONOTONIC) < until)
+                usleep(200);
+            all_taken &= __atomic_load_n(&waited_count, __ATOMIC_SEQ_CST) == sent + 1;
+        }
+        kill(getpid(), SIGUSR2);
+        void *ended = (void *)1;
+        pthread_join(signal_thread, &ended);
+        all_taken &= ended == NULL;
+    } else {
+        all_taken = 0;
+    }
+    check(all_taken && waited_count == 100 && waited_handler_runs == 0 && waited_usr2_runs == 1,
+          "a signal thread: 100 SIGUSR1 to the process, each taken by its sigwait, no handler run; SIGUSR2 ended it");
+
+    /* Two threads racing for the same signal: each sent one taken once. */
+    racers_taken[0] = racers_taken[1] = 0;
+    racers_stop = 0;
+    pthread_t racers[2];
+    int racing = pthread_create(&racers[0], NULL, waited_racer, (void *)0) == 0 &&
+                 pthread_create(&racers[1], NULL, waited_racer, (void *)1) == 0;
+    int race_sent = 0;
+    for (; racing && race_sent < 200; race_sent++) {
+        kill(getpid(), SIGUSR1);
+        long long until = now_ns(CLOCK_MONOTONIC) + 2000000000LL;
+        while (__atomic_load_n(&racers_taken[0], __ATOMIC_SEQ_CST) + __atomic_load_n(&racers_taken[1], __ATOMIC_SEQ_CST) <= race_sent &&
+               now_ns(CLOCK_MONOTONIC) < until)
+            usleep(200);
+    }
+    usleep(150000); /* none taken twice: nothing more comes after */
+    __atomic_store_n(&racers_stop, 1, __ATOMIC_SEQ_CST);
+    if (racing) {
+        pthread_join(racers[0], NULL);
+        pthread_join(racers[1], NULL);
+    }
+    check(racing && racers_taken[0] + racers_taken[1] == 200 && waited_handler_runs == 0,
+          "two threads in sigtimedwait for SIGUSR1: 200 sent, 200 taken, none twice, none lost");
+    if (racers_taken[0] + racers_taken[1] != 200)
+        printf("clib: the racers took %d and %d of %d\n", racers_taken[0], racers_taken[1], race_sent);
+
+    /* SIGCHLD, blocked, taken by sigwait as a child ends. */
+    pthread_sigmask(SIG_BLOCK, &chld, NULL);
+    sigtimedwait(&chld, NULL, &none); /* one left over from before */
+    int output = -1;
+    pid_t child = start_job_child("exit", &output, NULL);
+    if (child > 0) {
+        struct timespec five = {5, 0};
+        memset(&info, 0, sizeof info);
+        int got = sigtimedwait(&chld, &info, &five);
+        int status = 0;
+        check(got == SIGCHLD && info.si_signo == SIGCHLD && waitpid(child, &status, 0) == child && WIFEXITED(status),
+              "SIGCHLD blocked: taken by sigtimedwait as a child ends, then waitpid");
+        close(output);
+    } else {
+        printf("clib: SIGCHLD by sigwait not checked: this program may not start programs\n");
+    }
+
+    pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+    sigaction(SIGUSR1, &old_usr1, NULL);
+    sigaction(SIGUSR2, &old_usr2, NULL);
+    alarm(0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && strcmp(argv[1], "job-child") == 0)
@@ -2379,6 +2580,7 @@ int main(int argc, char **argv)
     job_control();
     thread_masks();
     pipes_nonblocking();
+    sigwait_checks();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

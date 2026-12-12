@@ -15,6 +15,10 @@
  *   sigprocmask         block signals: one that comes while blocked
  *                       waits, and is delivered when it is unblocked
  *   sigpending, sigsuspend, and sigset_t and its functions
+ *   sigwait, sigwaitinfo, sigtimedwait
+ *                       take a pending signal of a set without running
+ *                       its handler, waiting for one if none is (the
+ *                       set blocked in every thread, as POSIX asks)
  *   alarm, pause        (unistd.h)
  *
  * A call that waits - for input, a child, a lock - and is interrupted
@@ -156,6 +160,10 @@ int sigpending(sigset_t *set);
 int sigsuspend(const sigset_t *mask);
 int pthread_sigmask(int how, const sigset_t *set, sigset_t *old);
 int pthread_kill(unsigned long thread, int signal); /* J59: see pthread.h */
+struct timespec;
+int sigwait(const sigset_t *set, int *signal);
+int sigwaitinfo(const sigset_t *set, siginfo_t *info);
+int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *timeout);
 
 /* What a timer does when it runs out (timer_create, time.h): signal
  * the process, call a function, or nothing. Linux's layout. */
