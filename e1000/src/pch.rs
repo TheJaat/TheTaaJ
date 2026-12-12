@@ -1491,7 +1491,9 @@ pub fn rings<B: Bus>(bus: B, dma: Dma, address: [u8; 6]) -> Result<Card<B>, &'st
     if dma.size < layout::NEEDED || !dma.physical.is_multiple_of(layout::PAGE as u64) {
         return Err("too little DMA memory, or not page-aligned");
     }
-    let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, segmenting: false, address };
+    // No MSI-X vectors set up (k79-nic-msix-1's field): the I219 uses
+    // the one line, as at its start (night-b17's merge, devices.md K).
+    let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, segmenting: false, msix_mask: 0, address };
     for n in 0..RX_DESCRIPTORS {
         let at = layout::RX_RING + n * desc::SIZE;
         let buffer = card.dma.physical(layout::RX_BUFFERS + n * BUFFER);
