@@ -90,6 +90,13 @@ pub fn dma(handle: Handle, pages: u64) -> Result<(Handle, u64), Error> {
     Ok((memory, physical))
 }
 
+/// The device to D-state `state` (abi::device::D0 or D3HOT; K83): its
+/// state before. Returns once it may be used; back in D0 it was reset
+/// unless it says otherwise, so its driver sets it up again.
+pub fn power(handle: Handle, state: u64) -> Result<u64, Error> {
+    device(handle, op::POWER, state, 0)
+}
+
 /// Whether the device's DMA sees the CPUs' caches (K164). If not, its
 /// driver makes its DMA memory agree with them around each transfer
 /// (`dma_sync`, or `sync_through` and `sync_physical`). A kernel that
