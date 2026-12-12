@@ -66,6 +66,13 @@ Then night-b3's new tip (b0a369bd0) was merged in. It carries night-b1's startup
     - **The boot-lane programs and drivers** (`blk`, `ahci`, `nvme`, `gpu`, `serial`, `display`, `logd`, `power`, `proc`): read numbered handles through `startup_handle`, which now leaves the group out.
     - **`keeper` and `init`:** the kernel starts them, and gives them no group.
 
+- **Every boot stopped in hardfloat-1's FP self-test: "a new thread's FP registers are not the reset state" (`selftest/fpu.rs:327`).**
+  - *Evidence:* every boot of night-b2 as pushed (74582c9c, TheKernel 5917f70) panicked there, in `[selftest] fpu`, the boot's first threads test. It is the exact failure hardfloat-1's journal entry shows for its "scratch 1", a kernel whose switch loads no FP state.
+  - *Cause:* the two lines are each right alone and wrong together. sched-16 (K254, TheKernel cea0c41, on main as entry 364) leaves out the save and the load of the vector registers for a kernel thread (`arch::SKIP_SAVE`, `SKIP_LOAD`; `process.is_none()` in `threads::schedule_as`): the kernel is built soft float, so its threads never use them. hardfloat-1's self-test (TheKernel f5b285a) proves the switch with two *kernel* threads (`threads::spawn`) that fill every vector register. Once merged with K254, the new thread arrives without its reset frame being loaded, so it finds the first thread's values. And the two threads would lose their own registers at every preemption too: the self-test's second check.
+  - *Not a leak to programs; main's sched-16 stands.* A program's thread is always saved when it leaves and loaded whole when it arrives, its new frame holding the reset state (`initial_stack`). A thread's `process` is set when it is made and never changed, so a frame left unsaved as a kernel thread's is never loaded as a program's. The skipped registers are only ever seen by kernel code that does not read them. Main has no hardfloat-1, so main boots. The fix matters for main when hardfloat-1 is merged there.
+  - *Fix (TheKernel):* `threads::spawn_fp`, a kernel thread whose vector registers are its own. It sets `Thread::own_fp` before the thread is queued, so even its first arrival loads its reset frame. `Thread::keeps_fp()` (a process, or `own_fp`) decides the skip in place of `process.is_none()`. The self-test makes its two threads with `spawn_fp`. They then go through the same save and load as a program's threads, with skipped kernel threads (the idle thread) switched in between: the test still checks what it was written for, and K254's skip with it. The test's expectation is unchanged; nothing is skipped. Every other kernel thread keeps K254's saving.
+  - *Proof:* see the testing note below.
+
 ## Risks
 
 - **None of this is booted here.** The night's `make test64` on this branch is the test. `riscv64-test` and `loongarch64-test` cover the two kernels' `_skip`.
@@ -79,3 +86,12 @@ Then night-b3's new tip (b0a369bd0) was merged in. It carries night-b1's startup
 - **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`.
 - **`ready-check --full`:** run under the test lock.
 - **For the night:** order.md's tests for batch 2, as one `make test64` on `night-b2`.
+- **The FP self-test fix (Bugs, above),** in `~/scratch-taaj/b2fix`, booted under the test lock. Every boot printed `[selftest] fpu: new threads start with the reset FP state; two threads on one CPU kept their ... vector registers and rounding modes across 8 and 8 switches`:
+  - `make smp64-test` (20, 2 and 1 CPUs) on all three of the PC's save modes:
+    - KVM, QEMU's default CPU: FXSAVE (512 bytes);
+    - KVM, `TAAJ_CPU=host`: XSAVEC (832 bytes);
+    - TCG (`TAAJ_ACCEL=tcg`), `TAAJ_CPU=max`: XSAVE (832 bytes);
+    - TCG, QEMU's default CPU: FXSAVE.
+  - `make aarch64-test`: all passed, with 33 boots showing the fpu line.
+  - `make kernel64-test`: everything passed. The kernel's host tests were 493 passed, 2 ignored. `libc-test` was run with LLVM 18.1.3 on `PATH`: this machine's `make` wrapper does not cover a tree under `~/scratch-taaj`, and LLVM 21 has no sanitizer runtimes here.
+  - `cargo check --release` for AArch64, RISC-V and LoongArch, and the x86-64 kernel built by the boots: no errors, no warnings.

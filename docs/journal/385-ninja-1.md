@@ -1,6 +1,6 @@
 # Ninja on TheTaaJ (ninja-1)
 
-*Journal entry #NNN · ninja-1, written on TheJat-WSL, 2026-12-09, the night the user asked for every item's next real step. K263's first step, in the `ci` lane. Repos: TheTaaJ and TheKernel (the boot test and basics.c).*
+*Journal entry #385 · ninja-1, written on TheJat-WSL, 2026-12-09, the night the user asked for every item's next real step. K263's first step, in the `ci` lane. Repos: TheTaaJ and TheKernel (the boot test and basics.c).*
 
 ## Why
 
