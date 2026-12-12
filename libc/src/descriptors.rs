@@ -303,12 +303,36 @@ unsafe impl Sync for StateLock {}
 
 static STATE: StateLock = StateLock { locked: Lock::new(), state: UnsafeCell::new(None) };
 
+/// Whether the table has been made (`with`'s first call): the signal
+/// set-up makes it then, but never again (`made`).
+static MADE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn made() -> bool {
+    MADE.load(Ordering::Acquire)
+}
+
+/// Runs `f` on the table, its lock held. No signal handler runs on this
+/// thread meanwhile (threads::signals_wait, wake-lost-1): one that
+/// called write() - async-signal-safe, and what libuv's handler does -
+/// would wait for this lock, which its own thread holds, for ever. A
+/// signal that comes meanwhile is delivered as the lock is let go.
+/// Waiting starts before the lock is taken and ends after it is let go:
+/// a signal in either gap would find the lock held by its own thread.
 pub(crate) fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    crate::threads::signals_wait();
     STATE.locked.lock();
     // SAFETY: the lock is held, so this is the only reference.
     let state = unsafe { &mut *STATE.state.get() };
     let result = f(state.get_or_insert_with(State::new));
+    MADE.store(true, Ordering::Release);
     STATE.locked.unlock();
+    if crate::threads::signals_go() {
+        extern "C" {
+            fn __taaj_signal_run_waiting();
+        }
+        // SAFETY: signal.c's; delivers what came while this ran.
+        unsafe { __taaj_signal_run_waiting() };
+    }
     result
 }
 

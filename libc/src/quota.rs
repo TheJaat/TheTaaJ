@@ -106,8 +106,8 @@ pub unsafe extern "C" fn quotactl(cmd: c_int, special: *const c_char, id: c_int,
     if command == Q_GETQUOTA {
         return match files.quotas(path, Some(owner)) {
             Ok(quotas) => match quotas.first() {
-                // SAFETY: not null, and the caller's promise.
                 Some(&(_, quota)) => {
+                    // SAFETY: not null, and the caller's promise.
                     unsafe { block.write(from_quota(quota)) };
                     0
                 }

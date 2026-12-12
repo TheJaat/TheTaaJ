@@ -42,6 +42,7 @@ The lines, in order.md's order. Each was merged in TheKernel first, then in TheT
 
 ## Bugs
 
+- **ready-check stopped this batch: "unsafe block missing a safety comment" (2026-12-12).** The comment in `libc/src/quota.rs` stood above the match arm, not above the block, where clippy does not count it. Moved. `make unsafe-check` passes on this batch with main merged in. The same lint on libc in the last batch found four more, fixed on `night-b7` and `night-b19`.
 - **`crashrec64-test` failed on `wake-lost-1`'s first full test (2026-12-12): "boot 3: the kernel's SetVariable did not write the record". The test's fault, fixed here.**
   - Evidence: `boot-3.log` ends in the middle of the line "[efi] runtime services at ... mapped where they are, i". The same boot in `night-b2`'s test goes on, with "[efi] crashrec=write: a crash record of 78 bytes written with SetVariable" as its next line.
   - Cause: on x86 the script ends each boot at "[efi] runtime services", and boot 3's own line comes after it. Under load QEMU was stopped in between.

@@ -1969,4 +1969,35 @@ mod tests {
         assert_eq!(grid.selected(), None, "an empty cell is never selected");
     }
 
+    #[test]
+    fn a_grid_draws_its_selected_cell_and_the_edge_of_its_marked_one() {
+        let format = Format::XRGB8888;
+        let t = theme();
+        let (w, h) = (4 * CELL_WIDTH, text_height() + 8);
+        let mut grid = Grid::new(Rect::new(0, 0, 3 * w, h), 3, 1);
+        assert_eq!((grid.columns(), grid.rows()), (3, 1));
+        grid.set(0, "1");
+        grid.set(1, "2");
+        grid.select(Some(0));
+        grid.mark(Some(1));
+        assert_eq!(grid.key(Key::Home), GridOutcome::Selected(0));
+        assert_eq!(grid.key(Key::Tab), GridOutcome::Nothing, "not a key of its own");
+        for focused in [true, false] {
+            let mut pixels = vec![0u32; (3 * w * h) as usize];
+            let mut surface = Surface::new(&mut pixels, 3 * w, h, 3 * w as usize).unwrap();
+            grid.draw(&mut surface, &t, focused, &mut None, &format);
+            let at = |x: u32, y: u32| surface.get(x as i32, y as i32).unwrap();
+            assert_eq!(at(1, 1), if focused { t.title_focused } else { t.title_unfocused }, "the selected cell, inside its edge");
+            assert_eq!(at(0, 0), t.panel, "the edge itself left");
+            // The marked cell: its four edges, and the panel inside them.
+            for (x, y) in [(w, 0), (2 * w - 1, 0), (w, h - 1), (2 * w - 1, h - 1)] {
+                assert_eq!(at(x, y), t.button_edge);
+            }
+            assert_eq!(at(w + 1, 1), t.panel);
+            // Text in the first two cells, centred; none in the third.
+            let has = |from: u32, colour: u32| (0..h).any(|y| (from..from + w).any(|x| at(x, y) == colour));
+            assert!(has(0, t.title_text) && has(w, t.text) && !has(2 * w, t.text));
+        }
+    }
+
 }

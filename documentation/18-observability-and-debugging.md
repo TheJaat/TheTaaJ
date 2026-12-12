@@ -1458,7 +1458,7 @@ The plate riveted inside a car's door: the maker, the model, the engine, the yea
 
 ### How TheTaaJ does it
 
-The kernel answers one system call, `machine_info` (K227, entry NNN), with text - one `key=value` line each (`abi::machine` lists the keys). Text, so that a later kernel can say more without a new call. It holds:
+The kernel answers one system call, `machine_info` (K227, entry 389), with text - one `key=value` line each (`abi::machine` lists the keys). Text, so that a later kernel can say more without a new call. It holds:
 
 - the CPU: on a PC from CPUID (vendor, brand string, family, model, stepping, threads per core, caches); on AArch64 from `MIDR_EL1` (maker, part, revision);
 - the machine and firmware: on a PC from **SMBIOS**, the firmware's table describing the machine - found by the kernel where a BIOS leaves it, or passed by the UEFI loader in the boot info's `Smbios` field; on AArch64 from the device tree's `model`;
