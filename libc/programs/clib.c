@@ -2081,7 +2081,6 @@ static void thread_masks(void)
      * 300 signals to the process, sent by this thread one at a time,
      * every one run - its byte in the pipe - and nothing hangs. */
     if (pipe(write_pipe) == 0) {
-        fcntl(write_pipe[0], F_SETFL, O_NONBLOCK);
         struct sigaction writes = {0}, old_writes;
         writes.sa_handler = masks_write_handler;
         sigaction(SIGUSR1, &writes, &old_writes);
@@ -2096,10 +2095,18 @@ static void thread_masks(void)
             while (__atomic_load_n(&write_runs, __ATOMIC_SEQ_CST) <= i && now_ns(CLOCK_MONOTONIC) < until)
                 fcntl(write_pipe[0], F_GETFL);
             done += __atomic_load_n(&write_runs, __ATOMIC_SEQ_CST) > i;
+            /* Only the bytes known to be there: a pipe here does not
+             * keep O_NONBLOCK (descriptors.rs), so a read of an empty
+             * one would wait - for ever, once the signals are done. */
             char bytes[64];
-            ssize_t got;
-            while ((got = read(write_pipe[0], bytes, sizeof bytes)) > 0)
+            int there = __atomic_load_n(&write_runs, __ATOMIC_SEQ_CST) - read_back;
+            while (there > 0) {
+                ssize_t got = read(write_pipe[0], bytes, there < (int)sizeof bytes ? (size_t)there : sizeof bytes);
+                if (got <= 0)
+                    break;
                 read_back += (int)got;
+                there -= (int)got;
+            }
         }
         __atomic_store_n(&write_stop, 1, __ATOMIC_SEQ_CST);
         pthread_join(other, NULL);
