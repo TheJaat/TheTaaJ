@@ -1,0 +1,13 @@
+#!/bin/sh
+# aarch64-taaj-c++ - C++ for TheTaaJ on AArch64, as aarch64-taaj-cc:
+# libc++ 23's headers (ports/llvm, as the Makefile's TAAJ_A64_CXX_BASE
+# builds them).
+ROOT=@ROOT@
+for a in "$@"; do
+    shift
+    case $a in --target=*|-target) [ "$a" = -target ] && skip_next=1; continue ;; esac
+    if [ -n "${skip_next:-}" ]; then skip_next=; continue; fi
+    set -- "$@" "$a"
+done
+exec "$ROOT/host-tools/llvm-23.1.5/bin/clang++" --target=aarch64-unknown-none-elf -fno-pic -nostdlibinc -nostdinc++ \
+    -isystem "$ROOT/build/cxx/aarch64/include/c++/v1" -isystem "$ROOT/build/cxx/aarch64/include" -isystem "$ROOT/libc/include" -D__TAAJ__ "$@"

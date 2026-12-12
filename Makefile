@@ -3077,6 +3077,39 @@ cargo64-test: iso64 user64 cprogs64 tfstool-rs cargo64
 	    $(CARGO_LLD) $(CARGO_DIR)/lib
 	@echo "cargo64-test passed"
 
+# cargo for AArch64 TheTaaJ (rustc-aarch64-1), from the same release, with
+# rustc for AArch64 (make rustc-aarch64) and lld for AArch64 TheTaaJ
+# (make llvm-aarch64). aarch64-cargo-test is cargo64-test there, under
+# TCG: hello with itoa, built, built again after an edit (incremental),
+# its tests run.
+.PHONY: cargo-aarch64 aarch64-cargo-test
+CARGO_A64_DIR   = $(BUILD_DIR)/cargo-aarch64
+CARGO_A64_LOG   = $(BUILD_DIR)/aarch64/cargo.log
+CARGO_A64_LLD  ?= $(LLVM_A64_DIR)/bin/lld
+# Whether the edited build must be faster there (check), or its time is
+# only said (say): see the journal of rustc-aarch64-1.
+CARGO_A64_SPEED ?= check
+cargo-aarch64: cxx-aarch64
+ifeq ($(HAVE_CC),yes)
+	@nice -n 19 tools/build-cargo.sh $(CARGO_A64_DIR) aarch64
+else
+	@echo "FAIL: cargo for TheTaaJ needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-cargo-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs cargo-aarch64
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(CARGO_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),163840)
+	@ARCH=aarch64 SPEED=$(CARGO_A64_SPEED) TFSTOOL=$(TFSTOOL_RS) APPEND=$(A64_USER_BIN)/append \
+	    STD_STAMP=$(CARGO_RELEASE)/stage1-std/aarch64-unknown-taaj/dist/.libstd-stamp \
+	    $(KERNEL64_DIR)/scripts/cargo-test.sh $(KERNEL_A64_IMAGE) $(CARGO_A64_LOG).disk $(CARGO_A64_LOG) \
+	    $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) $(CARGO_RELEASE)/stage1/lib/rustlib/aarch64-unknown-taaj/lib \
+	    $(CARGO_A64_LLD) $(CARGO_A64_DIR)/lib
+	@echo "aarch64-cargo-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cargo boot is not run"
+endif
+
 # make on TheTaaJ: pdpmake builds a program with tcc there, and then
 # only what each change puts out of date (journal entry 078).
 MAKE64_LOG   = $(BUILD_DIR)/make64.log
@@ -3850,6 +3883,29 @@ ifeq ($(HAVE_CC),yes)
 	@nice -n 19 tools/build-rustc.sh x86_64
 else
 	@echo "FAIL: rustc for TheTaaJ needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# rustc for AArch64 TheTaaJ (rustc-aarch64-1): the same release and
+# tree, its std, LLVM and stage 2 for aarch64-unknown-taaj.
+# aarch64-rustc-test runs it there as rustc64-test does, under TCG.
+RUSTC_TAAJ_A64 = host-tools/rustc-1.100.0/build/aarch64-unknown-taaj/stage2/bin/rustc
+RUSTC_A64_LOG  = $(BUILD_DIR)/aarch64/rustc.log
+.PHONY: rustc-aarch64 aarch64-rustc-test
+rustc-aarch64: cprogs-aarch64 cxx-aarch64 host-llvm
+ifeq ($(HAVE_CC),yes)
+	@nice -n 19 tools/build-rustc.sh aarch64
+else
+	@echo "FAIL: rustc for TheTaaJ needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-rustc-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rustc-aarch64
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(RUSTC_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),81920)
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/rustc-test.sh $(KERNEL_A64_IMAGE) $(RUSTC_A64_LOG).disk $(RUSTC_A64_LOG) $(RUSTC_TAAJ_A64)
+	@echo "aarch64-rustc-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 rustc boot is not run"
 endif
 
 rustc64-test: iso64 cprogs64 tfstool-rs rustc64

@@ -1,11 +1,12 @@
 # TheTaaJ (J21): rustc 1.100.0 for TheTaaJ - step 1, the Linux host's
-# stage 1 compiler with the taaj targets, and std for x86_64-unknown-taaj.
+# stage 1 compiler with the taaj targets, and std for x86_64-unknown-taaj
+# and aarch64-unknown-taaj (rustc-aarch64-1).
 change-id = "ignore"
 
 [build]
 build = "x86_64-unknown-linux-gnu"
 host = ["x86_64-unknown-linux-gnu"]
-target = ["x86_64-unknown-linux-gnu", "x86_64-unknown-taaj"]
+target = ["x86_64-unknown-linux-gnu", "x86_64-unknown-taaj", "aarch64-unknown-taaj"]
 # As rustup's 1.100.0 says its version (R0): no "(built from a source tarball)".
 description = ""
 vendor = true
@@ -57,3 +58,16 @@ llvm-config = "@DEST@/taaj-bin/llvm-config-x86_64"
 # TheTaaJ's link: its C library, libc++ and libunwind (taaj-lib/x86_64),
 # and its C++ linker script, which keeps the unwind tables (std-1's way).
 rustflags = ["-Clink-arg=-L@DEST@/taaj-lib/x86_64", "-Clink-arg=-T@DEST@/taaj-lib/x86_64/cxx.ld"]
+
+# The same for AArch64 TheTaaJ (rustc-aarch64-1): its C and C++
+# (taaj-bin/aarch64-taaj-*), its LLVM (build/aarch64-unknown-taaj/llvm)
+# and what it links with (taaj-lib/aarch64). Its pages of 4 KiB are the
+# target's own link argument (rustc_target's aarch64_unknown_taaj).
+[target.aarch64-unknown-taaj]
+cc = "@DEST@/taaj-bin/aarch64-taaj-cc"
+cxx = "@DEST@/taaj-bin/aarch64-taaj-c++"
+ar = "@ROOT@/host-tools/llvm-23.1.5/bin/llvm-ar"
+linker = "@ROOT@/host-tools/llvm-23.1.5/bin/lld"
+rpath = false
+llvm-config = "@DEST@/taaj-bin/llvm-config-aarch64"
+rustflags = ["-Clink-arg=-L@DEST@/taaj-lib/aarch64", "-Clink-arg=-T@DEST@/taaj-lib/aarch64/cxx.ld"]

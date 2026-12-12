@@ -8,12 +8,17 @@
 #          build-rustc.sh x86_64       and rustc for x86_64 TheTaaJ:
 #                                      host-tools/rustc-1.100.0/build/
 #                                      x86_64-unknown-taaj/stage2/bin/rustc
+#          build-rustc.sh aarch64      rustc for AArch64 TheTaaJ
+#                                      (rustc-aarch64-1): .../build/
+#                                      aarch64-unknown-taaj/stage2/bin/rustc
 #          build-rustc.sh x.py ARGS... x.py run in the tree with ARGS
 #
 # It needs this checkout's LLVM 23 for the host (make host-llvm) and its
-# C library and C++ library for TheTaaJ (make cxx64): the C and C++ a
-# few of rustc's crates and LLVM are compiled with, and what rustc is
-# linked with.
+# C library and C++ library for TheTaaJ (make cxx64, or cxx-aarch64 and
+# cprogs-aarch64 for AArch64): the C and C++ a few of rustc's crates and
+# LLVM are compiled with, and what rustc is linked with. Both CPUs share
+# the tree, the host's LLVM and stage 1 compiler; each has its own std,
+# LLVM for TheTaaJ, libraries and stage 2.
 #
 # The tree is host-tools/rustc-1.100.0 (git ignores host-tools):
 #   1. the source release, rustc-1.100.0-src.tar.xz, downloaded once
@@ -42,13 +47,15 @@
 #      but not for one from a path;
 #   5. ports/rustc/bootstrap.toml as its configuration, and taaj-bin/: C
 #      and C++ for TheTaaJ over this checkout's LLVM 23 and C++ library
-#      (ports/rustc/*.in), and an llvm-config for LLVM for TheTaaJ.
+#      (ports/rustc/*.in), and an llvm-config for LLVM for TheTaaJ - each
+#      for x86_64 and for AArch64.
 #
 # The tree is made again only when one of its inputs changed (a stamp in
 # host-tools/rustc-1.100.0/.taaj-stamp); x.py's own build/ goes with it,
 # so a changed patch never meets objects built without it.
 #
-# rustc for x86_64 TheTaaJ (build-rustc.sh x86_64):
+# rustc for x86_64 TheTaaJ (build-rustc.sh x86_64; for AArch64 the same,
+# its own flags and libraries, and the host's LLVM of a. built once):
 #   a. x.py builds Rust's LLVM for the host (the fork rustc 1.100.0 is
 #      built with: what TheTaaJ's rustc writes must be what the host's
 #      rustup 1.100.0 writes, byte for byte - R4), a stage 1 compiler
@@ -118,14 +125,16 @@ if [ ! -f "$DEST/.taaj-stamp" ] || [ "$(cat "$DEST/.taaj-stamp")" != "$stamp" ];
     python3 "$ROOT/tools/rust-libc-taaj.py" "$ROOT/ports/rust/libc-taaj.manifest" "$DEST/taaj-libc/src/unix/taaj/mod.rs"
     # C and C++ for TheTaaJ, and the llvm-config for its LLVM.
     mkdir -p "$DEST/taaj-bin"
-    for tool in x86_64-taaj-cc x86_64-taaj-c++; do
-        sed "s|@ROOT@|$ROOT|g" "$PORT/$tool.in" > "$DEST/taaj-bin/$tool"
-        chmod +x "$DEST/taaj-bin/$tool"
+    for arch in x86_64 aarch64; do
+        for tool in $arch-taaj-cc $arch-taaj-c++; do
+            sed "s|@ROOT@|$ROOT|g" "$PORT/$tool.in" > "$DEST/taaj-bin/$tool"
+            chmod +x "$DEST/taaj-bin/$tool"
+        done
+        sed -e "s|@HOST_CONFIG@|$DEST/build/x86_64-unknown-linux-gnu/llvm/bin/llvm-config|" \
+            -e "s|@LLVM_OUT@|$DEST/build/taaj-llvm/$arch|" -e "s|@PROJECT@|$DEST/src/llvm-project|" \
+            -e "s|@CXX_LIB@|$DEST/taaj-lib/$arch|" "$PORT/llvm-config-taaj.in" > "$DEST/taaj-bin/llvm-config-$arch"
+        chmod +x "$DEST/taaj-bin/llvm-config-$arch"
     done
-    sed -e "s|@HOST_CONFIG@|$DEST/build/x86_64-unknown-linux-gnu/llvm/bin/llvm-config|" \
-        -e "s|@LLVM_OUT@|$DEST/build/taaj-llvm/x86_64|" -e "s|@PROJECT@|$DEST/src/llvm-project|" \
-        -e "s|@CXX_LIB@|$DEST/taaj-lib/x86_64|" "$PORT/llvm-config-taaj.in" > "$DEST/taaj-bin/llvm-config-x86_64"
-    chmod +x "$DEST/taaj-bin/llvm-config-x86_64"
     sed -e "s|@ROOT@|$ROOT|g" -e "s|@DEST@|$DEST|g" -e "s|@LLVM_REVISION@|$LLVM_REVISION|g" \
         -e "s|@LLVM_REPOSITORY@|$LLVM_REPOSITORY|g" "$PORT/bootstrap.toml" > "$DEST/bootstrap.toml"
     echo "$stamp" > "$DEST/.taaj-stamp"
@@ -155,10 +164,29 @@ if [ "$1" = x.py ]; then
     shift
     exec env -u CC_x86_64-unknown-linux-gnu -u CXX_x86_64-unknown-linux-gnu ./x.py "$@"
 fi
-[ "$1" = x86_64 ] || { echo "usage: build-rustc.sh [x86_64 | x.py ARGS...]" >&2; exit 2; }
-TARGET=x86_64-unknown-taaj
-for need in "$HOST_LLVM/bin/clang" "$ROOT/build/c/libc.a" "$ROOT/build/cxx/x86_64/libc++.a"; do
-    [ -e "$need" ] || { echo "build-rustc: no $need (make host-llvm cxx64 first)" >&2; exit 1; }
+ARCH=$1
+case $ARCH in
+x86_64)
+    LIBC=$ROOT/build/c/libc.a
+    MAKES="host-llvm cxx64"
+    # As the Makefile's TAAJ_LLVM_CXXFLAGS and TAAJ_LLVM_CFLAGS.
+    CPU_FLAGS="--target=x86_64-unknown-none-elf -mno-red-zone"
+    ;;
+aarch64)
+    LIBC=$ROOT/build/c-aarch64/libc.a
+    MAKES="host-llvm cprogs-aarch64 cxx-aarch64"
+    # As TAAJ_A64_LLVM_CXXFLAGS and TAAJ_A64_LLVM_CFLAGS.
+    CPU_FLAGS="--target=aarch64-unknown-none-elf"
+    ;;
+*)
+    echo "usage: build-rustc.sh [x86_64 | aarch64 | x.py ARGS...]" >&2
+    exit 2
+    ;;
+esac
+TARGET=$ARCH-unknown-taaj
+CXX_DIR=$ROOT/build/cxx/$ARCH
+for need in "$HOST_LLVM/bin/clang" "$LIBC" "$CXX_DIR/libc++.a"; do
+    [ -e "$need" ] || { echo "build-rustc: no $need (make $MAKES first)" >&2; exit 1; }
 done
 
 # xpy LOG ARGS...: x.py, its output in LOG; any warning but the
@@ -187,24 +215,24 @@ LIBRARIES=$("$CONFIG" --link-static --libs ipo bitreader bitwriter linker asmpar
 echo "build-rustc: rustc's LLVM for $TARGET ($(echo "$LIBRARIES" | wc -l) libraries)..."
 PATH=$HOST_LLVM/bin:$PATH LLVM_PROJECT=$DEST/src/llvm-project LLVM_VERSION_SUFFIX=$LLVM_VERSION_SUFFIX \
     LLVM_REVISION=$LLVM_REVISION LLVM_REPOSITORY=$LLVM_REPOSITORY LLVM_ENABLE_THREADS=1 LLVM_JOBS=$JOBS LLVM_TBLGEN=$DEST/build/x86_64-unknown-linux-gnu/llvm/bin/llvm-tblgen \
-    LLVM_AR=$HOST_LLVM/bin/llvm-ar python3 "$ROOT/tools/build-llvm.py" x86_64 "$DEST/build/taaj-llvm/x86_64" \
-    "--target=x86_64-unknown-none-elf -std=c++17 -O2 -fno-stack-protector -fno-pic -mno-red-zone -nostdlibinc -D__TAAJ__ -ffunction-sections -fdata-sections -fno-rtti -fno-exceptions -w -nostdinc++ -isystem $ROOT/build/cxx/x86_64/include/c++/v1 -isystem $ROOT/build/cxx/x86_64/include -isystem $ROOT/libc/include" \
-    "--target=x86_64-unknown-none-elf -std=c11 -O2 -fno-stack-protector -fno-pic -mno-red-zone -nostdlibinc -isystem $ROOT/libc/include -w" \
+    LLVM_AR=$HOST_LLVM/bin/llvm-ar python3 "$ROOT/tools/build-llvm.py" "$ARCH" "$DEST/build/taaj-llvm/$ARCH" \
+    "$CPU_FLAGS -std=c++17 -O2 -fno-stack-protector -fno-pic -nostdlibinc -D__TAAJ__ -ffunction-sections -fdata-sections -fno-rtti -fno-exceptions -w -nostdinc++ -isystem $CXX_DIR/include/c++/v1 -isystem $CXX_DIR/include -isystem $ROOT/libc/include" \
+    "$CPU_FLAGS -std=c11 -O2 -fno-stack-protector -fno-pic -nostdlibinc -isystem $ROOT/libc/include -w" \
     $LIBRARIES > build/taaj-step-b.log 2>&1 || { tail -30 build/taaj-step-b.log >&2; echo "build-rustc: LLVM for $TARGET did not build" >&2; exit 1; }
 LAID=build/$TARGET/llvm
 rm -rf "$LAID"
 mkdir -p "$LAID/include"
 cp -a src/llvm-project/llvm/include/llvm src/llvm-project/llvm/include/llvm-c "$LAID/include/"
-(cd build/taaj-llvm/x86_64/gen/include && tar -cf - --exclude='*.d' .) | (cd "$LAID/include" && tar -xf -)
-ln -s "$DEST/build/taaj-llvm/x86_64/lib" "$LAID/lib"
+(cd "build/taaj-llvm/$ARCH/gen/include" && tar -cf - --exclude='*.d' .) | (cd "$LAID/include" && tar -xf -)
+ln -s "$DEST/build/taaj-llvm/$ARCH/lib" "$LAID/lib"
 
 # c. What rustc for TheTaaJ is linked with. The libc crate asks for
 # libm, librt and libpthread too: all of it is in libc.a (empty ones).
-LIB=taaj-lib/x86_64
+LIB=taaj-lib/$ARCH
 rm -rf "$LIB"
 mkdir -p "$LIB"
-cp "$ROOT/build/c/libc.a" "$ROOT/build/cxx/x86_64/libc++.a" "$ROOT/user/cxx.ld" "$LIB/"
-"$HOST_LLVM/bin/llvm-ar" rcs "$LIB/libunwind.a" "$ROOT"/build/cxx/x86_64/obj/unwind/*.o
+cp "$LIBC" "$CXX_DIR/libc++.a" "$ROOT/user/cxx.ld" "$LIB/"
+"$HOST_LLVM/bin/llvm-ar" rcs "$LIB/libunwind.a" "$CXX_DIR"/obj/unwind/*.o
 for l in m rt pthread; do "$HOST_LLVM/bin/llvm-ar" rc "$LIB/lib$l.a"; done
 
 # d. rustc for TheTaaJ.

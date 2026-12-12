@@ -1,15 +1,16 @@
 #!/bin/sh
 # build-cargo.sh - cargo for TheTaaJ (ports/cargo, K261): the cargo of
 # Rust 1.100.0 - the release tools/build-rustc.sh builds rustc from - for
-# x86_64 TheTaaJ, cross-compiled on the host.
+# x86_64 or AArch64 TheTaaJ, cross-compiled on the host.
 #
-#   usage: build-cargo.sh OUT
+#   usage: build-cargo.sh OUT [ARCH]     ARCH: x86_64 (the default) or
+#                                        aarch64 (rustc-aarch64-1)
 #
-# What it needs, as rustc64-test does: tools/build-rustc.sh x86_64 done
+# What it needs, as rustc64-test does: tools/build-rustc.sh ARCH done
 # (host-tools/rustc-1.100.0: its stage 1 compiler on the host, std for
-# x86_64-unknown-taaj, and the release's vendored crates), the host's
+# ARCH-unknown-taaj, and the release's vendored crates), the host's
 # rustup 1.100.0 (its cargo drives the build), TheTaaJ's C library and
-# libc++ (make libc64 cxx64). Nothing is downloaded: cargo's sources and
+# libc++ for ARCH (make libc64 cxx64, or cprogs-aarch64 cxx-aarch64). Nothing is downloaded: cargo's sources and
 # every crate it uses are the release's own (src/tools/cargo, vendor/,
 # pinned by its Cargo.lock and checked by their .cargo-checksum.json).
 #
@@ -25,18 +26,28 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=$1
+ARCH=${2:-x86_64}
+case $ARCH in
+x86_64) LIBC=$ROOT/build/c/libc.a; MAKES="libc64 cxx64" ;;
+aarch64) LIBC=$ROOT/build/c-aarch64/libc.a; MAKES="cprogs-aarch64 cxx-aarch64" ;;
+*) echo "usage: build-cargo.sh OUT [x86_64 | aarch64]" >&2; exit 2 ;;
+esac
+CXX_DIR=$ROOT/build/cxx/$ARCH
+# Cargo's and cc-rs's names for the target in the environment.
+ENV_TARGET=${ARCH}_unknown_taaj
+ENV_TARGET_UPPER=$(echo "$ENV_TARGET" | tr a-z A-Z)
 RELEASE=$ROOT/host-tools/rustc-1.100.0
 STAGE1=$RELEASE/build/x86_64-unknown-linux-gnu/stage1
-TARGET=x86_64-unknown-taaj
+TARGET=$ARCH-unknown-taaj
 LLVM=$ROOT/host-tools/llvm-23.1.5/bin
 CRATES="tempfile-3.27.0 gix-index-0.53.0 getrandom-0.3.4 getrandom-0.2.17 filetime-0.2.29 curl-sys-0.4.90+curl-8.21.0 socket2-0.6.4 gix-prompt-0.15.1 jobserver-0.1.34"
 
 [ -x "$STAGE1/bin/rustc" ] && [ -d "$STAGE1/lib/rustlib/$TARGET/lib" ] \
-    || { echo "build-cargo: no rustc 1.100.0 with std for $TARGET in $RELEASE (tools/build-rustc.sh x86_64)" >&2; exit 1; }
+    || { echo "build-cargo: no rustc 1.100.0 with std for $TARGET in $RELEASE (tools/build-rustc.sh $ARCH)" >&2; exit 1; }
 rustup run 1.100.0 cargo -V > /dev/null 2>&1 \
     || { echo "build-cargo: the host's cargo 1.100.0 drives the build (rustup toolchain install 1.100.0 --profile minimal)" >&2; exit 1; }
-[ -f "$ROOT/build/c/libc.a" ] && [ -f "$ROOT/build/cxx/x86_64/libc++.a" ] \
-    || { echo "build-cargo: TheTaaJ's C library and libc++ first (make libc64 cxx64)" >&2; exit 1; }
+[ -f "$LIBC" ] && [ -f "$CXX_DIR/libc++.a" ] \
+    || { echo "build-cargo: TheTaaJ's C library and libc++ for $ARCH first (make $MAKES)" >&2; exit 1; }
 
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -67,20 +78,20 @@ fi
 #    with: TheTaaJ's C library (libm, librt and libpthread are in it: the
 #    libc crate asks for them, empty), libunwind, the C++ linker script.
 mkdir -p "$OUT/bin" "$OUT/lib" "$OUT/home"
-for tool in x86_64-taaj-cc x86_64-taaj-c++; do
+for tool in $ARCH-taaj-cc $ARCH-taaj-c++; do
     sed "s|@ROOT@|$ROOT|g" "$ROOT/ports/rustc/$tool.in" > "$OUT/bin/$tool"
     chmod +x "$OUT/bin/$tool"
 done
-cp "$ROOT/build/c/libc.a" "$ROOT/user/cxx.ld" "$OUT/lib/"
+cp "$LIBC" "$ROOT/user/cxx.ld" "$OUT/lib/"
 rm -f "$OUT/lib/libunwind.a"
-"$LLVM/llvm-ar" rcs "$OUT/lib/libunwind.a" "$ROOT"/build/cxx/x86_64/obj/unwind/*.o
+"$LLVM/llvm-ar" rcs "$OUT/lib/libunwind.a" "$CXX_DIR"/obj/unwind/*.o
 for l in m rt pthread; do rm -f "$OUT/lib/lib$l.a"; "$LLVM/llvm-ar" rc "$OUT/lib/lib$l.a"; done
 # cargo tracks its sources, not the libraries it is linked with: a new C
 # library makes it link again. The program cargo makes is in its build
 # directory (build/cargo/HASH/out/cargo); target/.../cargo is a hard link
 # to it, which cargo would only make again: every link of it goes.
 BUILT=$OUT/target/$TARGET/release/cargo
-if [ -f "$BUILT" ] && [ "$ROOT/build/c/libc.a" -nt "$BUILT" ]; then
+if [ -f "$BUILT" ] && [ "$LIBC" -nt "$BUILT" ]; then
     find "$OUT/target/$TARGET/release" -samefile "$BUILT" -delete
 fi
 # The release's vendored crates, and nothing from the network.
@@ -100,9 +111,9 @@ echo "  CARGO   cargo 1.100.0 ($TARGET)"
     cd "$OUT/src"
     export CARGO_HOME="$OUT/home" RUSTC="$STAGE1/bin/rustc" CARGO_TARGET_DIR="$OUT/target"
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
-    export CC_x86_64_unknown_taaj="$OUT/bin/x86_64-taaj-cc" CXX_x86_64_unknown_taaj="$OUT/bin/x86_64-taaj-c++"
-    export AR_x86_64_unknown_taaj="$LLVM/llvm-ar" CARGO_TARGET_X86_64_UNKNOWN_TAAJ_LINKER="$LLVM/lld"
-    export CARGO_TARGET_X86_64_UNKNOWN_TAAJ_RUSTFLAGS="-Clink-arg=-L$OUT/lib -Clink-arg=-T$OUT/lib/cxx.ld"
+    export "CC_$ENV_TARGET=$OUT/bin/$ARCH-taaj-cc" "CXX_$ENV_TARGET=$OUT/bin/$ARCH-taaj-c++"
+    export "AR_$ENV_TARGET=$LLVM/llvm-ar" "CARGO_TARGET_${ENV_TARGET_UPPER}_LINKER=$LLVM/lld"
+    export "CARGO_TARGET_${ENV_TARGET_UPPER}_RUSTFLAGS=-Clink-arg=-L$OUT/lib -Clink-arg=-T$OUT/lib/cxx.ld"
     rustup run 1.100.0 cargo build --frozen --release --target "$TARGET" \
         --no-default-features --features http-transport-none --bin cargo > "$OUT/build.log" 2>&1
 ) || { grep -E '^error|error:' "$OUT/build.log" | head -20 >&2; echo "build-cargo: cargo did not build (all of it: $OUT/build.log)" >&2; exit 1; }
