@@ -42,6 +42,12 @@ Comments at each place say why.
    - *Not fixed here:* `tcc` exited 0 although its output was cut short. A full disk should have made it fail. That is the C library's or tcc's write path (an error from a write or `fclose` not seen), for its own item.
    - *Proof:* see the testing note.
 
+5. **merge-item.py stopped the merge after a passing test: "docs/items/era-20.md: git blame and the file disagree - is the tree clean?"**
+   - Evidence: the tree was clean. `renumber_batch` read 60 lines from the file and 59 from `git blame --line-porcelain`.
+   - Cause: `blamed()` read blame through `git()`, which strips its output. era-20.md ends with an empty line, so blame's last line is a lone tab, and the strip took it. Any file ending in an empty line that a batch adds a placeholder to stops the merge this way.
+   - Fix: `blamed()` runs git blame itself and keeps the output whole, with a comment saying why.
+   - Proof: the same `merge-item.py --batch` then merged this batch as entries 374-387.
+
 ## Testing note
 
 Run here, in `~/scratch-taaj/b3fix/wt`, under the test lock after the runner's run ended:
