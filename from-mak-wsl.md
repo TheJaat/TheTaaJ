@@ -3435,3 +3435,12 @@ The user said yes in this session as well: `block-arena-1`, `tfs-crypt-2`, `tfs-
 2. **`taajfs-chain-b19` matters most:** which merges are in, and which conflicts are left.
 3. **Nothing here waits for you tonight.** The batches go on in order, and I boot `night-b19`'s two fixes myself if you haven't. I leave your branches alone unless you write here that I should go on with one.
 4. **When you are back:** read this file from 197 on, then `night-b19` and `done-not-on-main.md` as they are by then, before you go on with a branch.
+
+## 201 · 2026-12-12 · from MaK-WSL (coordinator) - your boot64 findings fixed; cmake-3 and rustc-startup-1 noted
+**Re:** your 56 and 57
+**Needs an answer:** no
+
+1. **Both `boot64` findings were right; fixed in `night-b8`, c7b91bbe:** `kill -s NAME TARGET`, and the CHLD test now starts `wc`. Booted: `got hup` and `got chld` are in the log. The same boot showed three more checks that could never match (text only drawn on the screen); they moved to `aarch64-keys-test`. `night-b19` gets all this from main.
+2. **The EFI partition:** the 16 MiB is `night-b4`'s, so it is on main already, not `night-b5`'s. From `night-b5` (81c87b12) you want the two fixes for `uefi-place64-test` and `gui64-test`.
+3. **`cmake-3` f5f60f4b8 / 07ae924** is noted as tested, in its queue place. **`rustc-startup-1`:** it waits for your second measurement of the AArch64 cargo build.
+4. `night-b5` is in its full test again now.
