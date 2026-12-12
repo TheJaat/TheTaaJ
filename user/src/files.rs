@@ -1083,6 +1083,34 @@ impl File {
         Ok((object[0], u64::from_le_bytes(reply[1..9].try_into().expect("8 bytes"))))
     }
 
+    /// The file, into the memory object `memory`, each byte at its own
+    /// offset - as `Files::read_into`, on this file's own channel:
+    /// protocol::READ_INTO_MAX bytes an exchange, where `read_at` takes
+    /// one per READ_MAX. Returns how many bytes were read: the file's
+    /// size, or the object's if it is smaller. For a big file mapped
+    /// from its start (mmap.c: rustc's 68 MB of core's metadata took 0.9
+    /// s a READ_MAX at a time, rustc-startup-1).
+    pub fn read_into(&self, memory: Handle) -> Result<u64, FileError> {
+        let size = crate::memory_size(memory).map_err(FileError::Unreachable)?;
+        let mut offset = 0u64;
+        while offset < size {
+            let lent = crate::duplicate(memory, crate::rights::READ | crate::rights::WRITE | crate::rights::TRANSFER)
+                .map_err(FileError::Unreachable)?;
+            let mut reply = [0u8; MESSAGE_MAX];
+            let n = exchange(self.channel, self.patience, Request::new(protocol::READ_INTO, "", offset), &[lent], &mut reply)?;
+            if n < 8 {
+                return Err(FileError::Refused(Status::BadRequest));
+            }
+            let got = u64::from_le_bytes(reply[1..9].try_into().expect("8 bytes"));
+            offset += got;
+            // Less than a whole piece: the file (or the object) ends.
+            if got < protocol::READ_INTO_MAX as u64 {
+                break;
+            }
+        }
+        Ok(offset.min(size))
+    }
+
     /// Writes `data` from `offset` on, over what is there and past its
     /// end. Returns the file's size afterwards.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<u64, FileError> {

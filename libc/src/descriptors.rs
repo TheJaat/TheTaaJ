@@ -747,6 +747,36 @@ pub unsafe extern "C" fn __taaj_file_map(fd: c_int, offset: i64, length: u64, ob
     }
 }
 
+/// `__taaj_file_read_into(fd, object, got)` (for mmap.c,
+/// rustc-startup-1): the file `fd` reads, from its start, into the
+/// memory object `object` at the same offsets - in pieces of
+/// protocol::READ_INTO_MAX, where pread takes one exchange per message.
+/// 0 with how many bytes are the file's in `*got`; -1 if it cannot -
+/// not a file read through this descriptor, or the service refused -
+/// and errno untouched: the caller reads the file itself.
+///
+/// # Safety
+/// `got` must be valid for a write.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_file_read_into(fd: c_int, object: u64, got: *mut u64) -> c_int {
+    if got.is_null() {
+        return -1;
+    }
+    let Some(Open::File(file)) = with(|state| state.entry(fd)) else { return -1 };
+    let file = file.lock();
+    if !file.reads() {
+        return -1;
+    }
+    match file.file.read_into(object) {
+        Ok(bytes) => {
+            // SAFETY: the caller's promise; not null.
+            unsafe { got.write(bytes) };
+            0
+        }
+        Err(_) => -1,
+    }
+}
+
 /// `pwrite(fd, buffer, count, offset)`: as write, at `offset` in the
 /// file, without moving where the next read or write starts - even
 /// with O_APPEND, as POSIX says (Linux appends there instead). ESPIPE

@@ -35,6 +35,7 @@ void *__taaj_object_map(unsigned long long handle, int writable);
 void __taaj_object_close(unsigned long long handle);
 int __taaj_file_map(int fd, long long offset, unsigned long long length, unsigned long long *handle,
                     unsigned long long *file_bytes);
+int __taaj_file_read_into(int fd, unsigned long long handle, unsigned long long *got);
 
 /* No memory object behind a mapping. */
 #define NO_OBJECT (~0ULL)
@@ -194,9 +195,18 @@ static void *map_private(size_t rounded, int writable, int fd, off_t offset)
         return MAP_FAILED;
     }
     /* To the end of the last page - not only `length`: another mapping
-     * of the same pages, longer but within them, is given this object. */
+     * of the same pages, longer but within them, is given this object.
+     * From the file's start, the file service writes it into the object
+     * itself, a few MiB an exchange (READ_INTO); pread takes one per
+     * message - rustc's 68 MB of core's metadata, too big for MAP, took
+     * 0.9 s that way (rustc-startup-1). Elsewhere, or if that fails,
+     * pread. */
     size_t got = 0;
-    while (got < rounded) {
+    unsigned long long into;
+    int whole = offset == 0 && __taaj_file_read_into(fd, m.object, &into) == 0;
+    if (whole)
+        got = into < rounded ? (size_t)into : rounded;
+    while (!whole && got < rounded) {
         ssize_t n = pread(fd, fill + got, rounded - got, offset + (off_t)got);
         if (n < 0) {
             int why = errno;
