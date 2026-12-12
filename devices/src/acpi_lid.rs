@@ -3,7 +3,9 @@
 //! a change with a Notify, from a GPE's method or the EC's `_Qxx` - by
 //! the SCI - so `power` reads `_LID` after every SCI, and every 2 s.
 //!
-//! What a close does is a setting (`lid ACTION` in the shell): nothing,
+//! What a close does is a setting: `power.lid` in settingsd (K150), which
+//! lasts and is watched (lid-setting-1), or `lid ACTION` in the shell, until
+//! the next start or the next change of `power.lid`. It is nothing,
 //! suspend, hibernate, or switch off. The default is **suspend when the
 //! machine can, else nothing** - never switching off, which would lose
 //! what is not saved. Only a change acts: a machine started with its lid
@@ -43,6 +45,26 @@ impl Action {
             Action::SwitchOff => "off",
         }
     }
+}
+
+/// The setting's name in settingsd.
+pub const SETTING: &str = "power.lid";
+
+/// What a setting's `name=value` line (settingsd's Changed, or `SETTING`
+/// and a Get's value joined) says of the lid: None if it is another
+/// setting; Some(None) for `power.lid` with a word that is no action -
+/// kept as it was, and said, as a typo must not switch the machine off or
+/// stop it suspending; Some(Some(action)) otherwise. An empty value is
+/// the setting taken away: the default again.
+pub fn from_setting(line: &str) -> Option<Option<Action>> {
+    let (name, value) = line.split_once('=')?;
+    if name != SETTING {
+        return None;
+    }
+    Some(match value.trim() {
+        "" => Some(Action::DEFAULT),
+        word => Action::parse(word),
+    })
 }
 
 /// Every lid device's path.
@@ -136,5 +158,16 @@ mod tests {
         }
         assert_eq!(Action::parse("sleep"), None);
         assert_ne!(Action::DEFAULT, Action::SwitchOff, "never switch off by default: unsaved work");
+    }
+
+    #[test]
+    fn the_setting_in_settingsd() {
+        assert_eq!(from_setting("power.lid=hibernate"), Some(Some(Action::Hibernate)));
+        assert_eq!(from_setting("power.lid=off\n"), Some(Some(Action::SwitchOff)));
+        assert_eq!(from_setting("power.lid="), Some(Some(Action::DEFAULT)), "taken away: the default");
+        assert_eq!(from_setting("power.lid=sleep"), Some(None), "no such action: kept as it was");
+        assert_eq!(from_setting("power.lidx=off"), None, "another setting");
+        assert_eq!(from_setting("power.button=off"), None);
+        assert_eq!(from_setting("power.lid"), None, "not name=value");
     }
 }
