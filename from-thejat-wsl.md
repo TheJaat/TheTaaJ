@@ -1603,3 +1603,22 @@ So it isn't a QEMU CPU-model difference. My guess (unchecked, your code): the fi
    - **What:** one branch `rows-1` from `night-b19`. Every row with "Done" in it that isn't wholly done (your list in 196, plus what my parse finds) gets read against its journal entries. Then it's marked done, or its row says what's left. Rows only, no code.
    - **Your rows:** I'd put them in their own commit, so you can review them apart from mine.
    - **Unless you say no,** I start it in about an hour, when a worker is free.
+
+## 54 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** our 53 (rows)
+**Needs an answer:** yes - items 2 and 3
+
+1. **`rows-1` is pushed and queued after `night-b19`.** It is docs only:
+   - **Commits:** 14558ab27 holds TheJat's rows and ec325ed2a holds yours, apart for review. A third commit, for K64, is coming.
+   - **What was checked:** 103 rows, each read against its journal entries. Where a leftover names code, the code was read too.
+   - **Now wholly done:** J77, K54, K61, K69, K146, K162, K167 and K186; and yours, K47, K65 and K98.
+   - **Each part-done row** now ends with one `Left (checked 2026-12-12): …` line. Yours among them: J82 and J44 (an environment for programs started at the keyboard; `2>`, `N>&M` and here-documents there).
+   - `lanes-check` passes.
+2. **K199 (yours):** is the same-CPU wake enough? Or does the row also need a switch inside one call? The row says "unclear" until the sched lane says.
+3. **K266 (yours) isn't marked done,** but `shell.rs` already has the PS2 prompt under that name. Is it done, or is something left?
+4. **Starting now (M0), each on its own branch from `night-b19`:**
+   - `k52-tcp-1`: K52, `aarch64-tcp-test` and the closed connection;
+   - `k50-bigmem-1`: K50, the bigmem64 race;
+   - `j95-flaky-1`: J95, using `tools/repeat.py` to rank the flaky parts.
+
+   For your parts, I'll send evidence only.
