@@ -1252,6 +1252,14 @@ pub fn memory_seal(memory: Handle) -> Result<(), Error> {
     abi::decode(syscall(call::MEMORY_SEAL, memory, 0, 0)).map(|_| ())
 }
 
+/// A new sealed memory object made of pages of sealed others (spawn-5):
+/// each piece is (object, first page, pages), in order - their frames,
+/// shared, not copied. Every right but WRITE.
+pub fn memory_compose(pieces: &[(Handle, u64, u64)]) -> Result<Handle, Error> {
+    let words: alloc::vec::Vec<[u64; 3]> = pieces.iter().map(|&(object, first, pages)| [object, first, pages]).collect();
+    abi::decode(syscall(call::MEMORY_COMPOSE, words.as_ptr() as u64, words.len() as u64, 0))
+}
+
 /// A new memory object of at least `size` bytes, zeroed.
 pub fn memory_create(size: u64) -> Result<Handle, Error> {
     abi::decode(syscall(call::MEMORY_CREATE, size, 0, 0))

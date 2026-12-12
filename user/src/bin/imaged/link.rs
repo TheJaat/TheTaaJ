@@ -83,7 +83,7 @@ pub const LIBRARIES_MAX: usize = 64;
 /// What this linker is, for the images imaged keeps (cache.rs): part of
 /// every image's key. Changed whenever an image this file makes would
 /// differ, so that an image kept by an older imaged is never taken.
-pub const VERSION: &str = "imaged-link 1";
+pub const VERSION: &str = "imaged-link 2";
 pub const IMAGE_MAX: u64 = 1 << 30;
 /// Libraries are placed this far apart, at least: AArch64's largest page
 /// (K205), so no two objects share a page of any size.
@@ -472,6 +472,14 @@ pub struct Image {
     pub libraries: Vec<(String, u64)>,
     /// The RELATIVE relocations the kernel will write at each start.
     pub relocations: usize,
+    /// Where each library's segments are in `bytes`, for imaged to share
+    /// the pages that are still the library's own (spawn-5): (the
+    /// library, by its place in `libraries`; the offset in `bytes`; the
+    /// offset in the library's file; how many bytes). The two offsets
+    /// differ by a multiple of the segment's alignment, so a page of the
+    /// image is a page of the library's file wherever no relocation
+    /// changed it.
+    pub from_libraries: Vec<(usize, u64, u64, u64)>,
 }
 
 /// Links the program `program` (`path`, for messages) with the libraries
@@ -543,14 +551,22 @@ pub fn link<'a>(
     let mut offset = (64 + headers as u64 * 56).next_multiple_of(PAGE);
     let mut placed: Vec<(u64, u64, u64, u64, u32, u64)> = Vec::new(); // address, offset, file, memory, flags, align
     let mut bytes = vec![0u8; offset as usize];
-    for object in &objects {
+    let mut from_libraries = Vec::new();
+    for (n, object) in objects.iter().enumerate() {
         for load in &object.loads {
             let address = object.base + load.address;
-            // Same place within a page as its address.
-            offset = offset.next_multiple_of(PAGE) + (address & (PAGE - 1));
+            // Same place within a page as its address - within the
+            // library's own alignment, for a library: then its pages are
+            // the file's pages whatever size the machine's pages are
+            // (up to SPACING), and imaged can share them (spawn-5).
+            let align = if n == 0 { PAGE } else { load.align.clamp(PAGE, SPACING).next_power_of_two() };
+            offset = offset.next_multiple_of(align) + (address & (align - 1));
             bytes.resize(offset as usize, 0);
             bytes.extend_from_slice(&object.file[load.offset as usize..(load.offset + load.file_size) as usize]);
             placed.push((address, offset, load.file_size, load.memory_size, load.flags, load.align.max(1)));
+            if n > 0 && load.file_size > 0 {
+                from_libraries.push((n - 1, offset, load.offset, load.file_size));
+            }
             offset += load.file_size;
         }
     }
@@ -722,6 +738,7 @@ pub fn link<'a>(
         bytes,
         libraries: objects.iter().skip(1).map(|o| (o.name.clone(), o.base)).collect(),
         relocations: relative.len(),
+        from_libraries,
     })
 }
 

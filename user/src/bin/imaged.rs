@@ -37,11 +37,14 @@ mod plan;
 mod link;
 #[path = "imaged/cache.rs"]
 mod cache;
+#[path = "imaged/share.rs"]
+mod share;
 
 use cache::{Cache, Hash};
 use crypto::sha2::Sha256;
 use plan::Plan;
 use protocols::imaged::{Prepare, Prepared, Request, Version, VERSION};
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use taaj::files::Files;
@@ -68,6 +71,16 @@ const CACHE_BYTES: u64 = 32 << 20;
 const SIGNED_HASH: &str = "taaj:sha256";
 /// The libraries kept, checked, for the next link (System::checked).
 const LIBRARY_BYTES: usize = 8 << 20;
+/// The rights of the handles to an image imaged hands out: every one
+/// but WRITE. A composed image's handle has no WRITE (MEMORY_COMPOSE:
+/// it is sealed), and a duplicate cannot ask for more than its handle
+/// has - asking for all of them, as before spawn-5, would be refused,
+/// and no image kept. A sealed copy is written by nobody either.
+const IMAGE_RIGHTS: u32 = abi::rights::ALL & !abi::rights::WRITE;
+/// The zeroes images are composed of where they have nothing else
+/// (spawn-5): the gaps between a library's segments, up to its alignment
+/// - 64 KiB on AArch64.
+const ZERO_BYTES: u64 = 64 << 10;
 
 fn close(handles: &[Handle]) {
     for &handle in handles {
@@ -117,14 +130,64 @@ fn sealed(bytes: &[u8], change: impl FnOnce(&mut [u8])) -> Option<Handle> {
     Some(image)
 }
 
-/// Prepare: the program in `file` judged, and `to` answered.
+/// `bytes` in a new sealed memory object, and that mapped read-only:
+/// the handle, and where. None if memory for it cannot be had.
+fn sealed_and_mapped(bytes: &[u8]) -> Option<(Handle, *const u8)> {
+    let object = sealed(bytes, |_| {})?;
+    match taaj::memory_map(object, false) {
+        Ok(at) => Some((object, at)),
+        Err(_) => {
+            close(&[object]);
+            None
+        }
+    }
+}
+
+/// A library checked against its signed hash, kept (System::checked):
+/// in a sealed memory object of its own (spawn-5), read through a
+/// read-only mapping of it - the bytes linked - and whose pages the
+/// images linked with it are composed of, shared, not copied
+/// (share.rs). Unmapped and closed when the last holder lets it go: an
+/// image composed of its pages keeps them (the kernel holds the object).
+struct Kept {
+    hash: Hash,
+    object: Handle,
+    at: *const u8,
+    length: usize,
+}
+
+impl Kept {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: a read-only mapping of a sealed object, `length` bytes,
+        // unmapped only when this is dropped.
+        unsafe { core::slice::from_raw_parts(self.at, self.length) }
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        let _ = taaj::memory_unmap(self.at as *mut u8);
+        close(&[self.object]);
+    }
+}
+
 /// A library read from /system/lib, and the hash its package was
 /// signed with, if packagefs says it - then its bytes were checked
-/// against it.
+/// against it, and they are kept (`kept`; `bytes` then empty).
 struct Library {
     name: String,
     bytes: Vec<u8>,
+    kept: Option<Rc<Kept>>,
     signed: Option<Hash>,
+}
+
+impl Library {
+    fn bytes(&self) -> &[u8] {
+        match &self.kept {
+            Some(kept) => kept.bytes(),
+            None => &self.bytes,
+        }
+    }
 }
 
 fn sha256(parts: &[&[u8]]) -> Hash {
@@ -140,6 +203,9 @@ struct State {
     system: System,
     /// The images made, for the next start of the same program.
     images: Cache<Handle>,
+    /// ZERO_BYTES of zeroes, sealed, made at the first image that needs
+    /// them (spawn-5).
+    zero: Option<Handle>,
 }
 
 /// /system, where the libraries are; None if init gave none.
@@ -148,8 +214,9 @@ struct System {
     /// Libraries read and checked against their signed hash, by it: a
     /// new program linked with libc.so neither reads it again (1.1 MB
     /// through the file protocol) nor hashes it again (3.2 ms on the
-    /// host). Oldest out first past LIBRARY_BYTES.
-    checked: Vec<(Hash, Vec<u8>)>,
+    /// host). Oldest out first past LIBRARY_BYTES. Each in a sealed
+    /// object, which images share (Kept).
+    checked: Vec<Rc<Kept>>,
 }
 
 impl System {
@@ -173,8 +240,8 @@ impl System {
         }
         let signed = self.signed_hash(name);
         if let Some(hash) = signed {
-            if let Some((_, bytes)) = self.checked.iter().find(|(have, _)| *have == hash) {
-                return Ok(Library { name: String::from(name), bytes: bytes.clone(), signed });
+            if let Some(kept) = self.checked.iter().find(|kept| kept.hash == hash) {
+                return Ok(Library { name: String::from(name), bytes: Vec::new(), kept: Some(Rc::clone(kept)), signed });
             }
         }
         let packages = self.packages.as_ref().ok_or("imaged has no /system to find its libraries in")?;
@@ -189,13 +256,19 @@ impl System {
                 return Err(alloc::format!("its library {name} is not what its package was signed with"));
             }
             if bytes.len() <= LIBRARY_BYTES {
-                while self.checked.iter().map(|(_, b)| b.len()).sum::<usize>() + bytes.len() > LIBRARY_BYTES {
+                // Put out, its mapping stays while a Library of this
+                // request still holds it (Rc).
+                while self.checked.iter().map(|kept| kept.length).sum::<usize>() + bytes.len() > LIBRARY_BYTES {
                     self.checked.remove(0);
                 }
-                self.checked.push((hash, bytes.clone()));
+                if let Some((object, at)) = sealed_and_mapped(&bytes) {
+                    let kept = Rc::new(Kept { hash, object, at, length: bytes.len() });
+                    self.checked.push(Rc::clone(&kept));
+                    return Ok(Library { name: String::from(name), bytes: Vec::new(), kept: Some(kept), signed });
+                }
             }
         }
-        Ok(Library { name: String::from(name), bytes, signed })
+        Ok(Library { name: String::from(name), bytes, kept: None, signed })
     }
 
     /// The libraries `bytes` needs, and theirs, read from /system/lib:
@@ -212,7 +285,7 @@ impl System {
                 return Err(alloc::format!("more than {} libraries", link::LIBRARIES_MAX));
             }
             let library = self.read_library(&name)?;
-            wanted.extend(link::needed(&library.name, &library.bytes, false)?);
+            wanted.extend(link::needed(&library.name, library.bytes(), false)?);
             found.push(library);
         }
         Ok(found)
@@ -236,7 +309,7 @@ impl State {
             program = Some(hash);
             let system = &self.system;
             if let Some(&image) = self.images.find(&hash, |name| system.signed_hash(name)) {
-                let mine = taaj::duplicate(image, abi::rights::ALL).map_err(|_| String::from("no handle for the image now"))?;
+                let mine = taaj::duplicate(image, IMAGE_RIGHTS).map_err(|_| String::from("no handle for the image now"))?;
                 let (count, held) = self.images.held();
                 return Ok((
                     mine,
@@ -254,15 +327,20 @@ impl State {
         let image = link::link(
             path,
             bytes,
-            |name| found.iter().find(|have| have.name == name).map(|have| &have.bytes[..]),
+            |name| found.iter().find(|have| have.name == name).map(|have| have.bytes()),
             plan::float_abi_refusal,
         )?;
         // Kept only if every library's package says its hash (and then
         // the bytes linked were checked against it, read_library).
         let signed: Option<Vec<(String, Hash)>> = found.iter().map(|library| library.signed.map(|hash| (library.name.clone(), hash))).collect();
-        let handle = sealed(&image.bytes, |_| {}).ok_or("no memory for the image now")?;
+        // Of the library's pages where they are still its own (spawn-5);
+        // a plain sealed copy if that cannot be done.
+        let (handle, own_bytes, shared) = match self.composed(&image, &found) {
+            Some((handle, own_bytes, shared)) => (handle, own_bytes, shared),
+            None => (sealed(&image.bytes, |_| {}).ok_or("no memory for the image now")?, image.bytes.len() as u64, String::new()),
+        };
         let line = alloc::format!(
-            "[imaged] linked /{path} with {} ahead of time: {} bytes, {} relocations for the kernel, in {} us{}",
+            "[imaged] linked /{path} with {} ahead of time: {} bytes, {} relocations for the kernel, in {} us{shared}{}",
             image.libraries.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "),
             image.bytes.len(),
             image.relocations,
@@ -272,12 +350,72 @@ impl State {
         let Some(signed) = signed else { return Ok((handle, line)) };
         // The asker gets a handle of its own; without one, the image
         // goes to it and is not kept.
-        let Ok(mine) = taaj::duplicate(handle, abi::rights::ALL) else {
+        let Ok(mine) = taaj::duplicate(handle, IMAGE_RIGHTS) else {
             return Ok((handle, line));
         };
         let program = program.unwrap_or_else(key);
-        close(&self.images.insert(program, signed, image.bytes.len() as u64, handle));
+        // Counted by its own pages: the library's are held once, however
+        // many images share them.
+        close(&self.images.insert(program, signed, own_bytes, handle));
         Ok((mine, line))
+    }
+
+    /// `image` as a sealed object composed of its own pages, the kept
+    /// libraries' pages that are the same, and zeroes (share.rs,
+    /// MEMORY_COMPOSE): the handle, the bytes of its own, and what to
+    /// add to the log line. None if it could not be made - the caller
+    /// then seals a copy of it all, as before.
+    fn composed(&mut self, image: &link::Image, found: &[Library]) -> Option<(Handle, u64, String)> {
+        let page = taaj::page_size();
+        // The image's libraries, in its order, with the bytes of those
+        // kept in a sealed object.
+        let kept: Vec<Option<&Kept>> = image
+            .libraries
+            .iter()
+            .map(|(name, _)| found.iter().find(|have| have.name == *name).and_then(|have| have.kept.as_deref()))
+            .collect();
+        let files: Vec<Option<&[u8]>> = kept.iter().map(|k| k.map(Kept::bytes)).collect();
+        let pages = share::pages(&image.bytes, &image.from_libraries, &files, page);
+        let zero_pages = (ZERO_BYTES / page).max(1);
+        let (runs, own) = share::runs(&pages, zero_pages);
+        let from_libraries = pages.iter().filter(|p| matches!(p, share::Page::Library { .. })).count();
+        if from_libraries == 0 || runs.len() > 1024 {
+            return None;
+        }
+        if runs.iter().any(|run| run.0 == share::Source::Zero) && self.zero.is_none() {
+            self.zero = Some(sealed(&alloc::vec![0u8; (zero_pages * page) as usize], |_| {})?);
+        }
+        // Its own pages, in the order they come, in an object of their own.
+        let mut mine = Vec::with_capacity((own * page) as usize);
+        for (n, p) in pages.iter().enumerate() {
+            if *p == share::Page::Own {
+                let start = n * page as usize;
+                let end = (start + page as usize).min(image.bytes.len());
+                mine.extend_from_slice(&image.bytes[start..end]);
+                mine.resize(mine.len().next_multiple_of(page as usize), 0);
+            }
+        }
+        let own_object = if own > 0 { Some(sealed(&mine, |_| {})?) } else { None };
+        let pieces: Option<Vec<(Handle, u64, u64)>> = runs
+            .iter()
+            .map(|&(source, first, count)| {
+                let object = match source {
+                    share::Source::Own => own_object?,
+                    share::Source::Zero => self.zero?,
+                    share::Source::Library(n) => kept.get(n).copied().flatten()?.object,
+                };
+                Some((object, first, count))
+            })
+            .collect();
+        let composed = pieces.ok_or(abi::Error::InvalidArgument).and_then(|pieces| taaj::memory_compose(&pieces));
+        // The composed object holds its own pages: this handle is not
+        // needed any more.
+        if let Some(own_object) = own_object {
+            close(&[own_object]);
+        }
+        let handle = composed.ok()?;
+        let line = alloc::format!(", {from_libraries} of {} pages the libraries' own, {own} its own", pages.len());
+        Some((handle, own * page, line))
     }
 }
 
@@ -353,7 +491,7 @@ fn main() -> i64 {
         "[imaged] ready: static programs start as they are; dynamic ones are linked ahead of time with /system/lib's libraries{} (K216)",
         if packages.is_some() { "" } else { " - but there is no /system: they are refused" }
     );
-    let mut state = State { system: System { packages, checked: Vec::new() }, images: Cache::new(CACHE_IMAGES, CACHE_BYTES) };
+    let mut state = State { system: System { packages, checked: Vec::new() }, images: Cache::new(CACHE_IMAGES, CACHE_BYTES), zero: None };
     // Not dynamic, imaged, refused.
     let mut counts = [0u64; 3];
     let mut message = alloc::vec![0u8; MESSAGE_MAX];
