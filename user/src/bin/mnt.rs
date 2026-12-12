@@ -10,10 +10,12 @@
 //! so, and why. Or Linux's ext4 (or ext2, or ext3), read only, on its
 //! Ext4Store: a whole disk, or a Linux partition (MBR type 0x83, or GPT's
 //! Linux filesystem type), told by its superblock's magic number. Or
-//! Windows' NTFS, read only, on its NtfsStore: told by its boot sector's
-//! name ("NTFS    "), in a partition of the type it shares with exFAT
-//! (0x07) or GPT's basic data. One Windows left hibernated, or with its
-//! log not clean, is not mounted, and mnt says why.
+//! Windows' NTFS, on its NtfsStore: told by its boot sector's name
+//! ("NTFS    "), in a partition of the type it shares with exFAT (0x07)
+//! or GPT's basic data. One Windows left hibernated, or with its log not
+//! clean, is not mounted, and mnt says why; one marked dirty is mounted
+//! read only (ntfs-2), and so is one on a read-only disk. Otherwise its
+//! files are written: in place, grown, cut, made and removed.
 //!
 //! Its startup handles are fs's:
 //!
@@ -182,6 +184,25 @@ impl ntfs::Device for DiskSectors {
     fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<(), ntfs::DeviceError> {
         ext4::Device::read(self, offset, out).map_err(|e| ntfs::DeviceError(e.0))
     }
+
+    /// Bytes written anywhere (ntfs-2): the sectors they fall in, read
+    /// first where they are not written whole.
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), ntfs::DeviceError> {
+        let first = offset / SECTOR as u64;
+        let skip = (offset % SECTOR as u64) as usize;
+        if skip == 0 && data.len() % SECTOR == 0 {
+            return Sectors::write(self, first, data).map_err(|_| ntfs::DeviceError("disk write"));
+        }
+        let count = (skip + data.len()).div_ceil(SECTOR);
+        let mut whole = alloc::vec![0u8; count * SECTOR];
+        Sectors::read(self, first, &mut whole).map_err(|_| ntfs::DeviceError("disk read"))?;
+        whole[skip..skip + data.len()].copy_from_slice(data);
+        Sectors::write(self, first, &whole).map_err(|_| ntfs::DeviceError("disk write"))
+    }
+
+    fn flush(&mut self) -> Result<(), ntfs::DeviceError> {
+        Sectors::flush(self).map_err(|_| ntfs::DeviceError("disk flush"))
+    }
 }
 
 /// Whether a boot sector is NTFS's: its name at bytes 3 to 10.
@@ -297,13 +318,15 @@ fn open(name: &str, handle: Handle, at: &str, stick: bool, look_only: bool) -> O
         };
     }
     if is_ntfs(&boot) {
-        return match NtfsStore::mount(device) {
+        return match NtfsStore::mount(device, !read_only) {
             Ok(mut store) => {
-                println!("[mnt] ready: {name}'s NTFS at sectors {start} to {last}, {} of {} KiB free, at {at}, read only", store.free_bytes() / 1024, store.total_bytes() / 1024);
-                if store.dirty() {
-                    println!("[mnt] {name}'s NTFS volume is marked dirty: Windows wants chkdsk run on it");
+                store.set_clock(taaj::realtime_ns);
+                println!("[mnt] ready: {name}'s NTFS at sectors {start} to {last}, {} of {} KiB free, at {at}", store.free_bytes() / 1024, store.total_bytes() / 1024);
+                if let Some(why) = store.read_only_because() {
+                    println!("[mnt] {name}'s NTFS volume is read only: {why}");
                 }
-                Some((Box::new(store), true))
+                let read_only = store.read_only_because().is_some();
+                Some((Box::new(store), read_only))
             }
             Err(error) => {
                 refused(&error);

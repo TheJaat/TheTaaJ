@@ -152,5 +152,5 @@ fn ntfs_long_names() {
     assert!(Command::new(tool("fusermount").unwrap()).arg("-u").arg(&m).status().unwrap().success());
     let bytes = std::fs::read(&image).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    read(&mut NtfsStore::mount(ntfs::MemDevice(bytes)).unwrap(), "NTFS");
+    read(&mut NtfsStore::mount(ntfs::MemDevice(bytes), false).unwrap(), "NTFS");
 }

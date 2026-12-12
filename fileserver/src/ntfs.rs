@@ -1,11 +1,23 @@
-//! Files on an NTFS volume, read only (TheTaaJ J119): Windows' disks
-//! and the sticks and external disks people carry from it, through the
-//! same protocol as every other file service, on the `ntfs` crate.
+//! Files on an NTFS volume (TheTaaJ J119): Windows' disks and the
+//! sticks and external disks people carry from it, through the same
+//! protocol as every other file service, on the `ntfs` crate.
 //!
-//! Nothing here changes: the store says it is read-only, so every
-//! channel to it is (an open to write is refused at once, EROFS), and a
-//! change asked for all the same is refused with ReadOnly - or with what
-//! another store would say first: NotFound, Exists, IsDirectory.
+//! **Written** (ntfs-2) when mounted so and the volume is clean: files'
+//! bytes, in place and past their end; files cut and grown; files made
+//! and removed in a directory there. What the crate does not write -
+//! directories made, removed or renamed, renames, a compressed, sparse or
+//! encrypted file, a directory index that would have to split - is
+//! NotSupported, and nothing changes. Modes, owners and times asked for
+//! are taken and kept nowhere, as on FAT: NTFS keeps no POSIX ones. A
+//! change is flushed at once, or at the end of a group the request loop
+//! holds (`hold`, `commit_held`).
+//!
+//! **Read only** when mounted so (the disk is read-only), or when the
+//! volume is marked dirty (`read_only_because` says which): the store
+//! says it is read-only, so every channel to it is (an open to write is
+//! refused at once, EROFS), and a change asked for all the same is
+//! refused with ReadOnly - or with what another store would say first:
+//! NotFound, Exists, IsDirectory.
 //!
 //! Names are found as Windows finds them: as written, or else in other
 //! letters (by the volume's $UpCase). A file's hard links are its names;
@@ -16,6 +28,7 @@
 //! owners or modes: files show as r--, directories as r-x. A file's stamp
 //! is its time changed, to 2^-16 of a second.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -26,6 +39,25 @@ use crate::{valid_directory, valid_path, Store};
 
 pub struct NtfsStore<D: Device> {
     volume: Ntfs<D>,
+    /// Why nothing is written, if it is not.
+    read_only_because: Option<&'static str>,
+    /// Stamps given here, by record: past the volume's own, always
+    /// growing.
+    stamps: BTreeMap<u64, u64>,
+    last_stamp: u64,
+    clock: fn() -> u64,
+    /// In a group the request loop commits at its end.
+    held: bool,
+}
+
+fn no_clock() -> u64 {
+    0
+}
+
+/// A time, in nanoseconds since 1970, as a stamp: seconds, then 2^-16
+/// of one.
+fn stamp_of(ns: u64) -> u64 {
+    ((ns / 1_000_000_000) << 16) | ((ns % 1_000_000_000) >> 14)
 }
 
 fn status(error: Error) -> Status {
@@ -37,6 +69,10 @@ fn status(error: Error) -> Status {
         Error::Name => Status::BadName,
         Error::Unsupported(_) => Status::NotSupported,
         Error::Device(_) | Error::NotNtfs(_) | Error::Hibernated | Error::Unclean | Error::Corrupt(_) | Error::Torn(..) => Status::DiskError,
+        Error::ReadOnly(_) => Status::ReadOnly,
+        Error::NotWritten(_) => Status::NotSupported,
+        Error::Full => Status::Full,
+        Error::Exists => Status::Exists,
     }
 }
 
@@ -49,10 +85,68 @@ fn kind(kind: NtfsKind) -> Kind {
 }
 
 impl<D: Device> NtfsStore<D> {
-    /// Mounts the NTFS volume on `device`; the error says why not (a
-    /// hibernated Windows, a log not clean, damage).
-    pub fn mount(device: D) -> Result<NtfsStore<D>, Error> {
-        Ok(NtfsStore { volume: Ntfs::mount(device)? })
+    /// Mounts the NTFS volume on `device` - written, if `write` and the
+    /// volume may be (see `read_only_because`); the error says why not
+    /// (a hibernated Windows, a log not clean, damage).
+    pub fn mount(device: D, write: bool) -> Result<NtfsStore<D>, Error> {
+        let volume = Ntfs::mount(device)?;
+        let read_only_because = if write { volume.read_only_because() } else { Some("the disk is read-only") };
+        Ok(NtfsStore { volume, read_only_because, stamps: BTreeMap::new(), last_stamp: 0, clock: no_clock, held: false })
+    }
+
+    /// Why it is read-only; None if it is written.
+    pub fn read_only_because(&self) -> Option<&'static str> {
+        self.read_only_because
+    }
+
+    /// Where the time comes from: nanoseconds since 1970.
+    pub fn set_clock(&mut self, clock: fn() -> u64) {
+        self.clock = clock;
+        self.volume.set_clock(clock);
+    }
+
+    fn writable(&self) -> bool {
+        self.read_only_because.is_none()
+    }
+
+    /// A new stamp for record `record`: past every one given, past the
+    /// time, and past the one its time on the volume gave it.
+    fn changed(&mut self, record: u64) {
+        let now = ((self.clock)() / 1_000_000_000) << 16;
+        let before = match self.stamps.get(&record) {
+            Some(&stamp) => stamp,
+            None => self.volume.stat(record).map_or(0, |stat| stamp_of(stat.modified)),
+        };
+        self.last_stamp = (self.last_stamp + 1).max(now).max(before + 1);
+        self.stamps.insert(record, self.last_stamp);
+    }
+
+    /// A change made: on the disk, unless the request loop commits a
+    /// group later.
+    fn done<T>(&mut self, result: Result<T, Status>) -> Result<T, Status> {
+        if !self.held {
+            self.volume.flush().map_err(status)?;
+        }
+        result
+    }
+
+    /// The directory a path is in, and its last name.
+    fn parent_of<'a>(&mut self, path: &'a str) -> Result<(u64, &'a str), Status> {
+        let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let record = self.record(directory)?;
+        Ok((record, name))
+    }
+
+    /// The file at `path`, made (empty) if it is not there.
+    fn file(&mut self, path: &str) -> Result<u64, Status> {
+        match self.record(path) {
+            Ok(record) => Ok(record),
+            Err(Status::NotFound) => {
+                let (parent, name) = self.parent_of(path)?;
+                self.volume.create(parent, name).map_err(status)
+            }
+            Err(status) => Err(status),
+        }
     }
 
     pub fn label(&self) -> &str {
@@ -139,7 +233,7 @@ impl<D: Device> Store for NtfsStore<D> {
     }
 
     fn read_only(&self) -> bool {
-        true
+        !self.writable()
     }
 
     fn stamp(&mut self, path: &str) -> Result<u64, Status> {
@@ -147,8 +241,10 @@ impl<D: Device> Store for NtfsStore<D> {
         if stat.kind == NtfsKind::Directory {
             return Ok(0);
         }
-        let ns = stat.modified;
-        Ok(((ns / 1_000_000_000) << 16) | ((ns % 1_000_000_000) >> 14))
+        if let Some(&stamp) = self.stamps.get(&stat.record) {
+            return Ok(stamp);
+        }
+        Ok(stamp_of(stat.modified))
     }
 
     fn time(&mut self, path: &str) -> Result<u64, Status> {
@@ -167,14 +263,23 @@ impl<D: Device> Store for NtfsStore<D> {
     }
 
     fn set_mode(&mut self, path: &str, _mode: u16) -> Result<(), Status> {
+        if self.writable() {
+            return self.stat_of(path).map(|_| ());
+        }
         Err(self.refuse_existing(path))
     }
 
     fn set_owner(&mut self, path: &str, _owner: u32, _group: u32) -> Result<(), Status> {
+        if self.writable() {
+            return self.stat_of(path).map(|_| ());
+        }
         Err(self.refuse_existing(path))
     }
 
     fn set_times(&mut self, path: &str, _accessed: Option<u64>, _modified: Option<u64>) -> Result<(), Status> {
+        if self.writable() {
+            return self.stat_of(path).map(|_| ());
+        }
         Err(self.refuse_existing(path))
     }
 
@@ -208,7 +313,17 @@ impl<D: Device> Store for NtfsStore<D> {
     }
 
     fn touch(&mut self, name: &str) -> Result<(), Status> {
-        Err(self.refuse_existing(name))
+        if !self.writable() {
+            return Err(self.refuse_existing(name));
+        }
+        if !valid_path(name) {
+            return Err(Status::BadName);
+        }
+        let result = self.file(name);
+        if let Ok(record) = result {
+            self.changed(record);
+        }
+        self.done(result.map(drop))
     }
 
     fn make_directory(&mut self, path: &str) -> Result<(), Status> {
@@ -217,6 +332,7 @@ impl<D: Device> Store for NtfsStore<D> {
         }
         Err(match self.stat_of(path) {
             Ok(_) => Status::Exists,
+            Err(Status::NotFound) if self.writable() => Status::NotSupported,
             Err(Status::NotFound) => Status::ReadOnly,
             Err(status) => status,
         })
@@ -233,26 +349,77 @@ impl<D: Device> Store for NtfsStore<D> {
         self.volume.read(record, offset, out).map_err(status)
     }
 
-    fn write(&mut self, name: &str, _offset: u64, _data: &[u8]) -> Result<u64, Status> {
-        Err(self.refuse(name))
+    fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<u64, Status> {
+        if !self.writable() {
+            return Err(self.refuse(name));
+        }
+        if !valid_path(name) {
+            return Err(Status::BadName);
+        }
+        let record = self.file(name)?;
+        let stat = self.volume.stat(record).map_err(status)?;
+        if stat.kind == NtfsKind::Directory {
+            return Err(Status::IsDirectory);
+        }
+        let start = if offset == protocol::APPEND { stat.size } else { offset };
+        // The file's size after, as every store answers.
+        let result = self.volume.write(record, start, data).map_err(status).map(|()| stat.size.max(start + data.len() as u64));
+        if result.is_ok() {
+            self.changed(record);
+        }
+        self.done(result)
     }
 
-    fn truncate(&mut self, name: &str, _length: u64) -> Result<(), Status> {
-        Err(self.refuse(name))
+    fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status> {
+        if !self.writable() {
+            return Err(self.refuse(name));
+        }
+        if !valid_path(name) {
+            return Err(Status::BadName);
+        }
+        // Made if it is not there, as every store does.
+        let record = self.file(name)?;
+        let result = self.volume.truncate(record, length).map_err(status);
+        if result.is_ok() {
+            self.changed(record);
+        }
+        self.done(result)
     }
 
     fn remove(&mut self, name: &str) -> Result<(), Status> {
         if !valid_path(name) {
             return Err(Status::BadName);
         }
-        Err(self.refuse_existing(name))
+        if !self.writable() {
+            return Err(self.refuse_existing(name));
+        }
+        let record = self.record(name)?;
+        let (parent, leaf) = self.parent_of(name)?;
+        let result = self.volume.remove(parent, leaf).map_err(status);
+        if result.is_ok() {
+            self.stamps.remove(&record);
+        }
+        self.done(result)
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
         if !valid_path(from) || !valid_path(to) {
             return Err(Status::BadName);
         }
+        if self.writable() {
+            self.record(from)?;
+            return Err(Status::NotSupported);
+        }
         Err(self.refuse_existing(from))
+    }
+
+    fn hold(&mut self) {
+        self.held = true;
+    }
+
+    fn commit_held(&mut self) -> Result<(), Status> {
+        self.held = false;
+        self.volume.flush().map_err(status)
     }
 }
 
@@ -294,7 +461,7 @@ mod tests {
         assert!(Command::new(tool("fusermount").unwrap()).arg("-u").arg(&m).status().unwrap().success());
         let bytes = std::fs::read(&image).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        Some(NtfsStore::mount(MemDevice(bytes)).unwrap())
+        Some(NtfsStore::mount(MemDevice(bytes), false).unwrap())
     }
 
     fn names(s: &mut NtfsStore<MemDevice>, directory: &str) -> Vec<(String, Kind, u64)> {
@@ -305,6 +472,78 @@ mod tests {
         })
         .unwrap();
         out
+    }
+
+    fn contents(s: &mut NtfsStore<MemDevice>, path: &str) -> Vec<u8> {
+        let mut out = alloc::vec![0u8; 200_000];
+        let n = s.read(path, 0, &mut out).unwrap();
+        out.truncate(n);
+        out
+    }
+
+    #[test]
+    fn files_are_written_made_cut_and_removed() {
+        let Some(s) = volume() else { return };
+        let mut s = NtfsStore::mount(s.into_device(), true).unwrap();
+        assert_eq!(s.read_only_because(), None);
+        assert!(!s.read_only());
+        let stamp = s.stamp("hello.txt").unwrap();
+        // In place, appended, past the end.
+        assert_eq!(s.write("hello.txt", 0, b"HELLO"), Ok(20), "the size after, not the bytes written");
+        assert_eq!(s.write("hello.txt", protocol::APPEND, b"more\n"), Ok(25), "the size after");
+        assert_eq!(contents(&mut s, "hello.txt"), b"HELLO from the host\nmore\n");
+        assert_eq!(contents(&mut s, "also hello"), b"HELLO from the host\nmore\n", "a hard link is the same file");
+        assert!(s.stamp("hello.txt").unwrap() > stamp);
+        // Made by a write, by touch; cut; grown.
+        assert_eq!(s.write("docs/new file", 0, &[3u8; 9000]), Ok(9000));
+        s.touch("docs/deeper/empty").unwrap();
+        assert_eq!(s.stat("docs/deeper/empty"), Ok((Kind::File, 0)));
+        s.truncate("big", 10).unwrap();
+        assert_eq!(contents(&mut s, "big"), [7u8; 10]);
+        s.truncate("big", 20).unwrap();
+        assert_eq!(contents(&mut s, "big"), [&[7u8; 10][..], &[0u8; 10]].concat());
+        // Removed; then gone.
+        s.remove("docs/deeper/note").unwrap();
+        assert_eq!(s.stat("docs/deeper/note"), Err(Status::NotFound));
+        // Not written here: NotSupported, nothing changed.
+        assert_eq!(s.make_directory("newdir"), Err(Status::NotSupported));
+        assert_eq!(s.rename("big", "bigger"), Err(Status::NotSupported));
+        assert_eq!(s.remove("docs"), Err(Status::NotSupported));
+        assert_eq!(s.remove("also hello"), Err(Status::NotSupported));
+        assert_eq!(s.make_directory("docs"), Err(Status::Exists));
+        // Modes, owners and times: taken, kept nowhere.
+        assert_eq!(s.set_mode("big", 0o600), Ok(()));
+        assert_eq!(s.set_owner("big", 1, 1), Ok(()));
+        assert_eq!(s.set_times("big", Some(1), None), Ok(()));
+        assert_eq!(s.set_mode("nothing", 0o600), Err(Status::NotFound));
+        // What is not a file, or not there, or not a name.
+        assert_eq!(s.write("docs", 0, b"x"), Err(Status::IsDirectory));
+        // Cutting a file that is not there makes it (the client's `write`
+        // cuts first, then writes).
+        assert_eq!(s.truncate("made by a cut", 0), Ok(()));
+        assert_eq!(s.stat("made by a cut"), Ok((Kind::File, 0)));
+        assert_eq!(s.truncate("no/such/dir", 0), Err(Status::NotFound));
+        assert_eq!(s.remove("nothing"), Err(Status::NotFound));
+        assert_eq!(s.rename("nothing", "x"), Err(Status::NotFound));
+        assert_eq!(s.write("no/such/dir/file", 0, b"x"), Err(Status::NotFound));
+        assert_eq!(s.touch("bad:name"), Err(Status::BadName));
+        assert_eq!(s.write("", 0, b"x"), Err(Status::BadName));
+        // touch of a file that is there: its stamp moves on, its bytes
+        // stay.
+        let before = s.stamp("big").unwrap();
+        s.touch("big").unwrap();
+        assert!(s.stamp("big").unwrap() > before);
+        assert_eq!(contents(&mut s, "big").len(), 20);
+        // A group: written as it goes, flushed at its end.
+        s.hold();
+        assert_eq!(s.write("held", 0, b"in a group"), Ok(10));
+        s.commit_held().unwrap();
+        assert_eq!(contents(&mut s, "held"), b"in a group");
+        // Mounted again: all of it there.
+        let mut again = NtfsStore::mount(s.into_device(), true).unwrap();
+        assert_eq!(contents(&mut again, "docs/new file"), [3u8; 9000]);
+        assert_eq!(contents(&mut again, "hello.txt"), b"HELLO from the host\nmore\n");
+        assert_eq!(again.stat("docs/deeper/note"), Err(Status::NotFound));
     }
 
     #[test]

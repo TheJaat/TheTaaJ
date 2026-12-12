@@ -289,7 +289,7 @@ impl<D: Device> Ntfs<D> {
     }
 
     /// A unit's capital, by $UpCase.
-    fn up(&self, unit: u16) -> u16 {
+    pub(crate) fn up(&self, unit: u16) -> u16 {
         self.upcase.get(usize::from(unit)).copied().unwrap_or(unit)
     }
 }

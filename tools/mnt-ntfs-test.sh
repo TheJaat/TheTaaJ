@@ -2,9 +2,9 @@
 # mnt-ntfs-test.sh - /mnt on NTFS (TheTaaJ J119): an NTFS volume made on
 # this host by mkntfs and filled through ntfs-3g (FUSE, no root needed),
 # in a partition of type 0x07 - the type exFAT shares, so mnt must tell
-# them apart by the boot sector - at 1 MiB of a second disk, read by the
-# machine's programs, and not written. The step after mnt-ext4-test.sh,
-# in mnt64-test and aarch64-mnt-test.
+# them apart by the boot sector - at 1 MiB of a second disk, read and
+# written by the machine's programs (ntfs-2). The step after
+# mnt-ext4-test.sh, in mnt64-test and aarch64-mnt-test.
 #
 #   usage: mnt-ntfs-test.sh ARCH IMAGE DISK LOG SCRIPTS
 #
@@ -26,9 +26,15 @@
 #   cat /mnt/hardlink                    the same file's other name
 #   wc /mnt/packed/text.txt              decompressed
 #   cat /mnt/ppp...                      a name of 100 bytes (J118)
-#   write /mnt/made.txt by taaj          refused: read only
+#   write /mnt/made.txt written by taaj  a file made and written
+#   cat /mnt/made.txt
+#   write /mnt/gone.txt to go            made, then
+#   rm /mnt/gone.txt                     removed
+#   ls /mnt                              made.txt, not gone.txt
+#   mkdir /mnt/newdir                    refused: not written here
 #
-# Then here: the disk is byte for byte as it was.
+# Then here: ntfsfix -n finds the volume whole, and ntfs-3g reads it as
+# TheTaaJ left it - made.txt there, gone.txt not, the rest as it was.
 
 set -u
 ARCH=$1
@@ -57,7 +63,8 @@ keys() {
 KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/HELLO.TXT') ret ~ $(keys 'wc /mnt/big.txt') ret ~ \
 $(keys 'cat /mnt/many/n1999') ret ~ $(keys 'cat /mnt/deep/a/b/c/bottom') ret ~ $(keys 'cat /mnt/link') ret ~ \
 $(keys 'cat /mnt/hardlink') ret ~ $(keys 'wc /mnt/packed/text.txt') ret ~ $(keys "cat /mnt/$(printf 'p%.0s' $(seq 100))") ret ~ \
-$(keys 'write /mnt/made.txt by taaj') ret ~"
+$(keys 'write /mnt/made.txt written by taaj') ret ~ $(keys 'cat /mnt/made.txt') ret ~ $(keys 'write /mnt/gone.txt to go') ret ~ \
+$(keys 'rm /mnt/gone.txt') ret ~ $(keys 'ls /mnt') ret ~ $(keys 'mkdir /mnt/newdir') ret ~"
 
 VOLUME=$LOG.volume.img
 M=$LOG.m
@@ -93,7 +100,8 @@ BYTES=$(seq -f 'a line of text that compresses well, number %g' 1 2000 | wc -c)
 file=$LOG.parted.img
 rm -f "$file"
 dd if=/dev/zero of="$file" bs=1M count=26 2>/dev/null
-printf 'label: dos\nstart=2048, size=%s, type=7\n' $(($(wc -c < "$VOLUME") / 512)) | sfdisk -q "$file" || fail "sfdisk could not make the partition table"
+SECTORS=$(($(wc -c < "$VOLUME") / 512))
+printf 'label: dos\nstart=2048, size=%s, type=7\n' $SECTORS | sfdisk -q "$file" || fail "sfdisk could not make the partition table"
 dd if="$VOLUME" of="$file" bs=512 seek=2048 conv=notrunc 2>/dev/null
 rm -f "$VOLUME"
 cp "$file" "$file.before"
@@ -112,7 +120,7 @@ fi
 said() {
     grep -aEq "$1" "$log" || fail "ntfs: $2"
 }
-said "\[mnt\] ready: install\.disk's NTFS at sectors 2048 to [0-9]+, [0-9]+ of [0-9]+ KiB free, at /mnt, read only" "mnt did not mount the NTFS partition"
+said "\[mnt\] ready: install\.disk's NTFS at sectors 2048 to [0-9]+, [0-9]+ of [0-9]+ KiB free, at /mnt.?$" "mnt did not mount the NTFS partition to be written"
 said ' hello\.txt.?$' "ls /mnt did not list hello.txt"
 said ' many/?.?$' "ls /mnt did not list many"
 said '/mnt/big\.txt: 3000 lines, 18000 words, 78000 bytes' "wc did not count big.txt"
@@ -121,8 +129,32 @@ said '^the bottom of a deep tree' "cat did not read the deep file"
 [ "$(grep -ac '^hello from the host' "$log")" -ge 3 ] || fail "ntfs: HELLO.TXT, the link and the hard link did not all read hello.txt"
 said "/mnt/packed/text\\.txt: $LINES lines, $WORDS words, $BYTES bytes" "wc did not count the compressed file right"
 said '^kept for the host' "cat did not read the file of a 100-byte name"
-said 'made\.txt: the files are read-only here' "write was not refused as read-only"
-cmp -s "$file" "$file.before" || fail "ntfs: the disk was changed"
-rm -f "$file" "$file.before" "$LOG.mkntfs"
-echo "mnt-ntfs: read through a partition of type 0x07 - names in any case, an index of several levels, a link, a hard link, a compressed file - every change refused, the disk unchanged"
+said '/mnt/made\.txt: 16 bytes' "write did not write made.txt"
+said '^written by taaj' "cat did not read made.txt back"
+said '/mnt/gone\.txt: 6 bytes' "write did not write gone.txt"
+grep -aEq 'rm: /mnt/gone' "$log" && fail "ntfs: rm did not remove gone.txt"
+grep -aEq ' gone\.txt.?$' "$log" && fail "ntfs: ls still lists gone.txt"
+said 'mkdir: /mnt/newdir: ' "mkdir was not refused"
+# Here: the volume taken out of the disk, whole by ntfsfix, and read by
+# ntfs-3g as TheTaaJ left it.
+cmp -s "$file" "$file.before" && fail "ntfs: nothing was written"
+VOLUME=$LOG.after.img
+# Exactly the partition: NTFS keeps a copy of its boot sector in its
+# last sector, where ntfsfix looks for it.
+dd if="$file" of="$VOLUME" bs=512 skip=2048 count=$SECTORS 2>/dev/null
+ntfsfix -n "$VOLUME" > "$LOG.ntfsfix" 2>&1 || { cat "$LOG.ntfsfix"; fail "ntfs: ntfsfix -n finds the volume damaged"; }
+mkdir -p "$M"
+ntfs-3g -o ro "$VOLUME" "$M" || fail "ntfs: ntfs-3g cannot mount the volume TheTaaJ wrote"
+(
+    set -e
+    [ "$(cat "$M/made.txt")" = "written by taaj" ]
+    [ ! -e "$M/gone.txt" ]
+    [ "$(cat "$M/hello.txt")" = "hello from the host" ]
+    [ "$(ls "$M/many" | wc -l)" = 2000 ]
+    [ ! -e "$M/newdir" ]
+) || { fusermount -u "$M"; fail "ntfs: ntfs-3g does not read what TheTaaJ wrote"; }
+fusermount -u "$M"
+rmdir "$M"
+rm -f "$file" "$file.before" "$LOG.mkntfs" "$LOG.ntfsfix" "$VOLUME"
+echo "mnt-ntfs: read and written through a partition of type 0x07 - names in any case, an index of several levels, a link, a hard link, a compressed file; a file made, written, removed; ntfsfix and ntfs-3g agree"
 exit 0
