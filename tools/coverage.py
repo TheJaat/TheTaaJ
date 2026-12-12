@@ -211,4 +211,5 @@ def main():
     print("coverage: every crate at or above its floor")
 
 
-main()
+if __name__ == "__main__":
+    main()

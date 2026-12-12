@@ -1181,11 +1181,12 @@ iso64: build-bootloader kernel64 uefi-loader mkiso
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(ISO64_DIR)/kernel/kernel.elf
 	mv $(ISO64_DIR)/kernel/kernel.elf.sig $(KERNEL64_SIG)
 ifeq ($(HAVE_CLANG),yes)
-# 8 MiB, as the big disk's and AArch64's: the kernel, with the programs
+# 16 MiB, as the big disk's and AArch64's: the kernel, with the programs
 # it carries, outgrew 4 (4.1 MB with the NIC rings, K54: "Disk full";
 # 4.2 MB once swapd sealed its pages with the audited library, K183; and
-# past 4 MiB when the programs became position-independent, K25).
-	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 8192 >/dev/null
+# past 4 MiB when the programs became position-independent, K25), and was
+# 7.1 MB of 8 at night-b4, 8.7 MB at night-b19 (TheJat-WSL, 2026-12-12).
+	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 16384 >/dev/null
 	mmd -i $(ESP64_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(ESP64_IMG) $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $(ESP64_IMG) $(ISO64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
@@ -1745,7 +1746,7 @@ big64-test: build-bootloader user64 uefi-loader mkiso
 	mv $(BIG64_DIR)/kernel/kernel.elf.sig $(BIG64_SIG)
 	head -c 8192 /dev/urandom > $(BIG64_DIR)/RAMDISK.MDR
 ifeq ($(HAVE_CLANG),yes)
-	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img 8192 >/dev/null
+	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img 16384 >/dev/null
 	mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
@@ -3793,13 +3794,13 @@ endif
 ESCAPE64_LOG   = $(BUILD_DIR)/escape64.log
 ESCAPE_A64_LOG = $(BUILD_DIR)/aarch64/escape.log
 escape64-test: iso64 user64 tfstool-rs
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/escape-test.sh x86_64 $(ISO64_IMG) $(ESCAPE64_LOG).disk $(ESCAPE64_LOG) user/target/x86_64-unknown-none/release/escape
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/escape-test.sh x86_64 $(ISO64_IMG) $(ESCAPE64_LOG).disk $(ESCAPE64_LOG) $(USER_BIN)/escape
 	@echo "escape64-test passed"
 
 aarch64-escape-test: kernel-aarch64 user-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/escape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(ESCAPE_A64_LOG).disk $(ESCAPE_A64_LOG) user/target/$(KERNEL_A64_TARGET)/release/escape
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/escape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(ESCAPE_A64_LOG).disk $(ESCAPE_A64_LOG) $(A64_USER_BIN)/escape
 	@echo "aarch64-escape-test passed"
 else
 	@echo "NOTE: aarch64-escape-test skipped - it needs qemu-system-aarch64"
@@ -3959,7 +3960,7 @@ ifeq ($(HAVE_CC),yes)
 	@clang $(TAAJ_CFLAGS) -c $(TMP_C) -o $(C_BIN)/tmptest.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/tmptest.o $(LIBC_A) -o $(C_BIN)/tmptest
 	@clang $(TAAJ_CFLAGS) -c $(DEV_C) -o $(C_BIN)/devtest.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/devtest.o $(LIBC_A) -o $(C_BIN)/devtest
 	@clang $(TAAJ_CFLAGS) -c $(PROC_C) -o $(C_BIN)/proctest.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/proctest.o $(LIBC_A) -o $(C_BIN)/proctest
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/handles-test.sh x86_64 $(ISO64_IMG) $(HANDLES_LOG).disk $(HANDLES_LOG) $(C_BIN)/handles $(C_BIN)/namespace $(C_BIN)/at $(C_BIN)/tmptest $(C_BIN)/devtest $(C_BIN)/proctest
+	@TFSTOOL=$(TFSTOOL_RS) CAT=$(USER_BIN)/cat $(KERNEL64_DIR)/scripts/handles-test.sh x86_64 $(ISO64_IMG) $(HANDLES_LOG).disk $(HANDLES_LOG) $(C_BIN)/handles $(C_BIN)/namespace $(C_BIN)/at $(C_BIN)/tmptest $(C_BIN)/devtest $(C_BIN)/proctest
 	@echo "handles64-test passed"
 else
 	@echo "FAIL: the handles test needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -3974,7 +3975,7 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@clang $(TAAJ_A64_CFLAGS) -c $(TMP_C) -o $(C_A64_BIN)/tmptest.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/tmptest.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/tmptest
 	@clang $(TAAJ_A64_CFLAGS) -c $(DEV_C) -o $(C_A64_BIN)/devtest.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/devtest.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/devtest
 	@clang $(TAAJ_A64_CFLAGS) -c $(PROC_C) -o $(C_A64_BIN)/proctest.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/proctest.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/proctest
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/handles-test.sh aarch64 $(KERNEL_A64_IMAGE) $(HANDLES_A64_LOG).disk $(HANDLES_A64_LOG) $(C_A64_BIN)/handles $(C_A64_BIN)/namespace $(C_A64_BIN)/at $(C_A64_BIN)/tmptest $(C_A64_BIN)/devtest $(C_A64_BIN)/proctest
+	@TFSTOOL=$(TFSTOOL_RS) CAT=$(A64_USER_BIN)/cat $(KERNEL64_DIR)/scripts/handles-test.sh aarch64 $(KERNEL_A64_IMAGE) $(HANDLES_A64_LOG).disk $(HANDLES_A64_LOG) $(C_A64_BIN)/handles $(C_A64_BIN)/namespace $(C_A64_BIN)/at $(C_A64_BIN)/tmptest $(C_A64_BIN)/devtest $(C_A64_BIN)/proctest
 	@echo "aarch64-handles-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 handles boot is not run"

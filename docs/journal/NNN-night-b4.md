@@ -42,6 +42,14 @@ The lines, in order.md's order. Each was merged in TheKernel first, then in TheT
 
 ## Bugs
 
+- **`handles64-test`, `aarch64-handles-test`, `escape64-test` and `aarch64-escape-test` failed in this batch's first full test (2026-12-12): "cat: /proc/uptime: the file service did not understand", "escape: cannot read /escape".**
+  - Evidence: the x86_64 `cat` and `escape` those tests read were dated before `hardfloat-1` reached the tree; the ones beside them, in the new directory, were from the day's build.
+  - Cause: `hardfloat-1` (night-b2) gave programs targets, and so directories, of their own. `handles-test.sh` and the two escape recipes still named the old directories, where the last programs built before it lay. Old programs speak version 1 of the file protocol, which `names255-2`'s services refuse. **On main since night-b2 these four tests passed with old copies of `cat` and `escape`.** In a new tree they would have failed at once.
+  - Fix: the paths come from the Makefile's own variables; `handles-test.sh` is given `CAT`.
+- **`coverage` failed: `kernel/abi` at 86.8% (its floor is 87) and `taajfs` just under 95.** abi: tests of DISCARD's request, the block statuses and `FramebufferInfo` (90.8% now). Writing them showed that the status UNSUPPORTED (blk-discard-1) had no text of its own and was told as "the disk service did not understand"; it has one now.
+- **`aarch64-test`: "pages-16k: the boot did not finish".** Its log stops after "[smp] 4 CPUs run threads", with no error. All 15 earlier logs kept of that boot finish. Not explained: watch the next runs.
+- **The x86_64 EFI partitions were nearly full** (TheJat-WSL, on `night-b19`: "Disk full"): the kernel is 7.1 MB here, 8.7 MB there, in 8 MiB. 16 MiB now, as AArch64's.
+- **`tools/coverage.py` ran itself when imported.** It has the usual guard now.
 - **ready-check stopped this batch: "unsafe block missing a safety comment" (2026-12-12).** The comment in `libc/src/quota.rs` stood above the match arm, not above the block, where clippy does not count it. Moved. `make unsafe-check` passes on this batch with main merged in. The same lint on libc in the last batch found four more, fixed on `night-b7` and `night-b19`.
 - **`crashrec64-test` failed on `wake-lost-1`'s first full test (2026-12-12): "boot 3: the kernel's SetVariable did not write the record". The test's fault, fixed here.**
   - Evidence: `boot-3.log` ends in the middle of the line "[efi] runtime services at ... mapped where they are, i". The same boot in `night-b2`'s test goes on, with "[efi] crashrec=write: a crash record of 78 bytes written with SetVariable" as its next line.
