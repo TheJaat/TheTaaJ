@@ -23,6 +23,12 @@ rsa_signature_2048_sha256_test and rsa_pss_2048_sha256_mgf1_32_test).
 KAS_ECC_CDH_PrimitiveTest.txt and Wycheproof's
 ecdh_secp256r1_ecpoint_test.json in DIR.
 
+`vectors.py --mldsa DIR` makes only the ML-DSA-65 files (mldsa-1):
+NIST's ACVP-Server ML-DSA-keyGen-FIPS204, ML-DSA-sigGen-FIPS204 and
+ML-DSA-sigVer-FIPS204 (internalProjection.json, saved in DIR under those
+names, with .json), and Wycheproof's mldsa_65_sign_noseed_test,
+mldsa_65_sign_seed_test and mldsa_65_verify_test.
+
 `vectors.py --mlkem DIR` makes only the ML-KEM-768 and SHA-3 files
 (mlkem-1): from NIST's ACVP-Server (gen-val/json-files/, public domain),
 ML-KEM-keyGen-FIPS203/internalProjection.json and
@@ -419,7 +425,82 @@ def mlkem(directory):
     write("host-sha3.txt", lines)
 
 
+def mldsa(directory):
+    """ML-DSA-65 (mldsa-1): NIST's ACVP cases and Wycheproof's. HashML-DSA's
+    digests are made here, with hashlib, from the cases' messages."""
+    def load(name):
+        with open(os.path.join(directory, name + ".json")) as f:
+            return json.load(f)
+
+    def digest(text):
+        return "#" + hashlib.sha256(bytes.fromhex(text)).hexdigest()
+
+    def groups(data):
+        for group in data["testGroups"]:
+            if group["parameterSet"] == "ML-DSA-65":
+                for test in group["tests"]:
+                    yield group, test
+
+    # ACVP's names for HashML-DSA's functions, ours, and hashlib's.
+    hashes = {
+        "SHA2-224": ("sha224", lambda m: hashlib.sha224(m).digest()),
+        "SHA2-256": ("sha256", lambda m: hashlib.sha256(m).digest()),
+        "SHA2-384": ("sha384", lambda m: hashlib.sha384(m).digest()),
+        "SHA2-512": ("sha512", lambda m: hashlib.sha512(m).digest()),
+        "SHA2-512/224": ("sha512_224", lambda m: hashlib.new("sha512_224", m).digest()),
+        "SHA2-512/256": ("sha512_256", lambda m: hashlib.new("sha512_256", m).digest()),
+        "SHA3-224": ("sha3_224", lambda m: hashlib.sha3_224(m).digest()),
+        "SHA3-256": ("sha3_256", lambda m: hashlib.sha3_256(m).digest()),
+        "SHA3-384": ("sha3_384", lambda m: hashlib.sha3_384(m).digest()),
+        "SHA3-512": ("sha3_512", lambda m: hashlib.sha3_512(m).digest()),
+        "SHAKE-128": ("shake128", lambda m: hashlib.shake_128(m).digest(32)),
+        "SHAKE-256": ("shake256", lambda m: hashlib.shake_256(m).digest(64)),
+    }
+
+    def what(group, test):
+        """The interface, and what it signs: pure MESSAGE CONTEXT; prehash
+        HASH DIGEST CONTEXT; internal M'; mu MU."""
+        if group["signatureInterface"] == "internal":
+            return f"mu {test['mu']} -" if group["externalMu"] else f"internal {h(bytes.fromhex(test['message']))} -"
+        if group["preHash"] == "preHash":
+            name, function = hashes[test["hashAlg"]]
+            return f"prehash:{name} {function(bytes.fromhex(test['message'])).hex()} {h(bytes.fromhex(test['context']))}"
+        return f"pure {h(bytes.fromhex(test['message']))} {h(bytes.fromhex(test['context']))}"
+
+    # ξ, SHA-256 of pk and of sk.
+    write("nist-mldsa65-keygen.txt", [f"{t['seed']} {digest(t['pk'])} {digest(t['sk'])}" for _, t in groups(load("ML-DSA-keyGen-FIPS204"))])
+    # sk, KIND DATA CONTEXT, rnd ("-": deterministic), SHA-256 of the signature.
+    write("nist-mldsa65-sign.txt", [f"{t['sk']} {what(g, t)} {t.get('rnd', '-')} {digest(t['signature'])}" for g, t in groups(load("ML-DSA-sigGen-FIPS204"))])
+    # pk, KIND DATA CONTEXT, signature, valid or invalid.
+    write("nist-mldsa65-verify.txt", [f"{t['pk']} {what(g, t)} {t['signature']} {'valid' if t['testPassed'] else 'invalid'}" for g, t in groups(load("ML-DSA-sigVer-FIPS204"))])
+
+    # Wycheproof: a "key" line (the signing key, the seed, or the public
+    # key), then its tests. Signing: mu MU or pure MESSAGE CONTEXT, rnd,
+    # SHA-256 of the signature, result. A context absent is empty.
+    def tests(group, kinds):
+        for t in group["tests"]:
+            context = h(bytes.fromhex(t.get("ctx", "")))
+            data = f"mu {t['mu']} -" if "Internal" in t["flags"] else f"pure {h(bytes.fromhex(t['msg']))} {context}"
+            yield kinds(t, data)
+
+    lines = []
+    for name, field in [("mldsa_65_sign_noseed_test", "privateKey"), ("mldsa_65_sign_seed_test", "privateSeed")]:
+        for group in load(name)["testGroups"]:
+            lines.append(f"key {'sk' if field == 'privateKey' else 'seed'} {h(bytes.fromhex(group[field]))}")
+            lines += tests(group, lambda t, data: f"{data} {t.get('rnd', '-')} {digest(t['sig']) if t['sig'] else '-'} {t['result']}")
+    write("wycheproof-mldsa65-sign.txt", lines)
+    lines = []
+    for group in load("mldsa_65_verify_test")["testGroups"]:
+        lines.append(f"key pk {h(bytes.fromhex(group['publicKey']))}")
+        lines += tests(group, lambda t, data: f"{data} {h(bytes.fromhex(t['sig']))} {t['result']}")
+    write("wycheproof-mldsa65-verify.txt", lines)
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--mldsa":
+        os.makedirs(OUT, exist_ok=True)
+        mldsa(sys.argv[2])
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--mlkem":
         os.makedirs(OUT, exist_ok=True)
         mlkem(sys.argv[2])

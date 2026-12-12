@@ -8,7 +8,7 @@
 //! | Module | What |
 //! |---|---|
 //! | `sha2` | SHA-256, SHA-512 |
-//! | `sha3` | SHA3-256, SHA3-512, SHAKE128, SHAKE256 (FIPS 202), for ML-KEM |
+//! | `sha3` | SHA3-256, SHA3-512, SHAKE128, SHAKE256 (FIPS 202), for ML-KEM and ML-DSA |
 //! | `sha1` | SHA-1: WPA2's, and for nothing new (broken for signatures) |
 //! | `blake2` | BLAKE2b, BLAKE2s, keyed or not, any output length |
 //! | `hmac`, `hkdf`, `pbkdf2` | HMAC, HKDF and PBKDF2 over any `Hash` |
@@ -17,6 +17,7 @@
 //! | `aes`, `gcm` | AES-128, -192, -256, and GCM over it |
 //! | `x25519` | key agreement (RFC 7748) |
 //! | `mlkem` | ML-KEM-768 (FIPS 203): post-quantum key encapsulation |
+//! | `mldsa` | ML-DSA-65 (FIPS 204): post-quantum signatures, hedged or deterministic, and HashML-DSA |
 //! | `p256` | NIST P-256 points and scalars, and the hash-to-curve map, for WPA3's SAE |
 //! | `p384` | NIST P-384 points, for checking ECDSA signatures |
 //! | `ecdsa`, `rsa` | signatures checked (FIPS 186-5, RFC 8017): P-256 ECDSA, RSA PKCS #1 v1.5 and PSS - public keys only |
@@ -67,6 +68,7 @@ pub mod hkdf;
 pub mod hmac;
 pub mod keywrap;
 pub mod mlkem;
+pub mod mldsa;
 mod montgomery;
 pub mod p256;
 pub mod p384;

@@ -110,6 +110,25 @@ pub trait Suite {
     fn mlkem768_decapsulate(dk: &crate::mlkem::DecapsulationKey, ciphertext: &[u8; crate::mlkem::CT]) -> [u8; 32] {
         crate::mlkem::decapsulate(dk, ciphertext)
     }
+    /// ML-DSA-65 (FIPS 204, mldsa-1): a signing key and its public key
+    /// from 32 random bytes (ξ).
+    fn mldsa65_keypair(seed: &[u8; 32]) -> (crate::mldsa::SigningKey, [u8; crate::mldsa::PK]) {
+        crate::mldsa::keypair(seed)
+    }
+    /// `message` signed in `context` (at most 255 bytes, else Length).
+    /// `random` is FIPS 204's rnd: 32 random bytes for the hedged
+    /// signature, zeros for the deterministic one.
+    fn mldsa65_sign(key: &crate::mldsa::SigningKey, message: &[u8], context: &[u8], random: &[u8; 32]) -> Result<[u8; crate::mldsa::SIG], Error> {
+        crate::mldsa::sign(key, message, context, random).ok_or(Error::Length)
+    }
+    /// Forged unless `signature` is `public`'s, on `message` in `context`.
+    fn mldsa65_verify(public: &[u8; crate::mldsa::PK], message: &[u8], context: &[u8], signature: &[u8; crate::mldsa::SIG]) -> Result<(), Error> {
+        if crate::mldsa::verify(public, message, context, signature) {
+            Ok(())
+        } else {
+            Err(Error::Forged)
+        }
+    }
 }
 
 /// This crate's own (K176).

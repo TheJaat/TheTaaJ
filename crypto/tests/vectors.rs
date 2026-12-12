@@ -929,3 +929,173 @@ fn mlkem768_through_the_suite<S: Suite>() {
 fn mlkem768_each_suite() {
     for_each_suite!(mlkem768_through_the_suite);
 }
+
+/// HashML-DSA's function, by vectors.py's name for it.
+fn prehash(name: &str) -> crypto::mldsa::PreHash {
+    use crypto::mldsa::PreHash::*;
+    match name {
+        "sha224" => Sha224,
+        "sha256" => Sha256,
+        "sha384" => Sha384,
+        "sha512" => Sha512,
+        "sha512_224" => Sha512_224,
+        "sha512_256" => Sha512_256,
+        "sha3_224" => Sha3_224,
+        "sha3_256" => Sha3_256,
+        "sha3_384" => Sha3_384,
+        "sha3_512" => Sha3_512,
+        "shake128" => Shake128,
+        "shake256" => Shake256,
+        _ => panic!("no hash {name}"),
+    }
+}
+
+/// A vector's signing (mldsa-1): KIND DATA CONTEXT - pure (the suite's
+/// own ML-DSA.Sign), prehash:HASH (HashML-DSA on a digest), internal
+/// (Sign_internal on M') or mu (on μ). None: refused.
+fn mldsa_sign<S: Suite>(key: &crypto::mldsa::SigningKey, kind: &str, data: &str, context: &str, rnd: &[u8; 32]) -> Option<[u8; crypto::mldsa::SIG]> {
+    use crypto::mldsa;
+    match kind {
+        "pure" => S::mldsa65_sign(key, &hex(data), &hex(context), rnd).ok(),
+        "internal" => Some(mldsa::sign_internal(key, &hex(data), rnd)),
+        "mu" => Some(mldsa::sign_mu(key, &array(&hex(data)).unwrap(), rnd)),
+        _ => mldsa::sign_prehashed(key, prehash(kind.strip_prefix("prehash:").unwrap()), &hex(data), &hex(context), rnd),
+    }
+}
+
+fn mldsa_verify<S: Suite>(public: &[u8; crypto::mldsa::PK], kind: &str, data: &str, context: &str, signature: &[u8; crypto::mldsa::SIG]) -> bool {
+    use crypto::mldsa;
+    match kind {
+        "pure" => S::mldsa65_verify(public, &hex(data), &hex(context), signature).is_ok(),
+        "internal" => mldsa::verify_internal(public, &hex(data), signature),
+        "mu" => mldsa::verify_mu(public, &array(&hex(data)).unwrap(), signature),
+        _ => mldsa::verify_prehashed(public, prehash(kind.strip_prefix("prehash:").unwrap()), &hex(data), &hex(context), signature),
+    }
+}
+
+/// ML-DSA-65 (mldsa-1), NIST's ACVP cases, each suite: KeyGen from ξ;
+/// SigGen, deterministic and hedged, through each interface (the
+/// external one with contexts, HashML-DSA with its twelve functions,
+/// the internal one on M' and on μ); SigVer, with signatures whose z,
+/// hints or commitment were changed, and changed messages.
+fn mldsa65_nist<S: Suite>() {
+    use crypto::mldsa::{SigningKey, SIG};
+    for fields in lines(include_str!("vectors/nist-mldsa65-keygen.txt")) {
+        let (key, public) = S::mldsa65_keypair(&array(&hex(fields[0])).unwrap());
+        assert!(same(fields[1], &public) && same(fields[2], key.as_bytes()), "{}: keygen {}", S::NAME, fields[0]);
+    }
+    let mut kinds = std::collections::BTreeMap::new();
+    for fields in lines(include_str!("vectors/nist-mldsa65-sign.txt")) {
+        let key = SigningKey::from_bytes(&array(&hex(fields[0])).unwrap()).unwrap();
+        let rnd = array(&hex(fields[4])).unwrap_or([0; 32]);
+        let signature = mldsa_sign::<S>(&key, fields[1], fields[2], fields[3], &rnd).unwrap();
+        assert!(same(fields[5], &signature), "{}: sign {} {}", S::NAME, fields[1], &fields[2][..fields[2].len().min(16)]);
+        *kinds.entry(fields[1].split(':').next().unwrap()).or_insert(0) += 1;
+    }
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), [("internal", 30), ("mu", 30), ("prehash", 30), ("pure", 30)]);
+    let mut results = [0; 2];
+    for fields in lines(include_str!("vectors/nist-mldsa65-verify.txt")) {
+        let signature: [u8; SIG] = array(&hex(fields[4])).unwrap();
+        let ok = mldsa_verify::<S>(&array(&hex(fields[0])).unwrap(), fields[1], fields[2], fields[3], &signature);
+        assert_eq!(ok, fields[5] == "valid", "{}: verify {}", S::NAME, fields[1]);
+        results[usize::from(ok)] += 1;
+    }
+    assert_eq!(results, [48, 12]);
+}
+
+#[test]
+fn mldsa65_nist_each_suite() {
+    for_each_suite!(mldsa65_nist);
+}
+
+/// Wycheproof's ML-DSA-65 cases, each suite. Signing, from a signing key
+/// or from a seed: contexts (empty, long, 255 bytes, and one too long,
+/// refused), NIST's rejection-case and rejection-count cases on μ, keys
+/// of the wrong length, and keys whose s1 or s2 is out of range (refused
+/// by `SigningKey::from_bytes`). Verifying: z at and past its bound,
+/// hint encodings out of order or too many, changed signatures, wrong
+/// lengths of key or signature, and public keys of zeros.
+fn mldsa65_wycheproof<S: Suite>() {
+    use crypto::mldsa::{SigningKey, PK, SIG, SK};
+    let (mut key, mut counts) = (None, [0usize; 4]);
+    for fields in lines(include_str!("vectors/wycheproof-mldsa65-sign.txt")) {
+        if fields[0] == "key" {
+            let bytes = hex(fields[2]);
+            key = match fields[1] {
+                "sk" => array::<SK>(&bytes).map(|sk| SigningKey::from_bytes(&sk)),
+                _ => array::<32>(&bytes).map(|seed| Some(S::mldsa65_keypair(&seed).0)),
+            };
+            continue;
+        }
+        let rnd = array(&hex(fields[3])).unwrap_or([0; 32]);
+        let signature = match &key {
+            Some(Some(key)) => mldsa_sign::<S>(key, fields[0], fields[1], fields[2], &rnd),
+            _ => None,
+        };
+        match fields[5] {
+            "valid" => {
+                assert!(same(fields[4], &signature.expect("a valid case signs")), "{}: sign {}", S::NAME, fields[1]);
+                counts[0] += 1;
+            }
+            _ => {
+                assert!(signature.is_none(), "{}: an invalid case signed", S::NAME);
+                counts[1] += 1;
+            }
+        }
+    }
+    let mut public = None;
+    for fields in lines(include_str!("vectors/wycheproof-mldsa65-verify.txt")) {
+        if fields[0] == "key" {
+            public = array::<PK>(&hex(fields[2]));
+            continue;
+        }
+        let ok = match (&public, array::<SIG>(&hex(fields[3]))) {
+            (Some(public), Some(signature)) => mldsa_verify::<S>(public, fields[0], fields[1], fields[2], &signature),
+            _ => false,
+        };
+        assert_eq!(ok, fields[4] == "valid", "{}: verify {}", S::NAME, &fields[3][..32.min(fields[3].len())]);
+        counts[2 + usize::from(ok)] += 1;
+    }
+    assert_eq!(counts, [174, 9, 131, 79]);
+}
+
+#[test]
+fn mldsa65_wycheproof_each_suite() {
+    for_each_suite!(mldsa65_wycheproof);
+}
+
+/// Each suite's ML-DSA-65 refuses what it must (mldsa-1): a flipped bit
+/// anywhere in the signature, the public key or the message, and a
+/// wrong context.
+fn mldsa65_mutations<S: Suite>() {
+    use crypto::mldsa::{PK, SIG};
+    let (key, public) = S::mldsa65_keypair(&[42; 32]);
+    let message = b"a package, signed".to_vec();
+    let signature = S::mldsa65_sign(&key, &message, b"taaj-pkg", &[7; 32]).unwrap();
+    assert_eq!(S::mldsa65_verify(&public, &message, b"taaj-pkg", &signature), Ok(()));
+    assert_eq!(S::mldsa65_verify(&public, &message, b"taaj-pkh", &signature), Err(Error::Forged));
+    assert_eq!(S::mldsa65_verify(&public, &message, b"", &signature), Err(Error::Forged));
+    assert_eq!(S::mldsa65_sign(&key, &message, &[0; 256], &[7; 32]), Err(Error::Length));
+    // Every byte of the signature (a bit of each), every 7th of the
+    // public key, every bit of the message.
+    for i in 0..SIG {
+        let mut changed = signature;
+        changed[i] ^= 1 << (i % 8);
+        assert!(S::mldsa65_verify(&public, &message, b"taaj-pkg", &changed).is_err(), "{}: signature byte {i}", S::NAME);
+    }
+    for i in (0..PK).step_by(7) {
+        let mut changed = public;
+        changed[i] ^= 1 << (i % 8);
+        assert!(S::mldsa65_verify(&changed, &message, b"taaj-pkg", &signature).is_err(), "{}: public key byte {i}", S::NAME);
+    }
+    for bit in 0..8 * message.len() {
+        let mut changed = message.clone();
+        changed[bit / 8] ^= 1 << (bit % 8);
+        assert!(S::mldsa65_verify(&public, &changed, b"taaj-pkg", &signature).is_err(), "{}: message bit {bit}", S::NAME);
+    }
+}
+
+#[test]
+fn mldsa65_mutations_each_suite() {
+    for_each_suite!(mldsa65_mutations);
+}
