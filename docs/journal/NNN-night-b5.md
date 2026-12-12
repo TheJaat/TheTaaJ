@@ -82,6 +82,16 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
   - *Fix:* two tests of TheJat-WSL's `taajfs-tests-1` (efe48455), unchanged, which merges later: a B-tree whose nodes are put together wrongly, and a names tree damaged under a change, are refused with the reason.
   - *Proof:* `tools/coverage.py taajfs`: 95.2%.
 
+- **`riscv64-test`'s fault boots were stopped after a second.**
+  - *Evidence:* fault-page, fault-null and fault-stack failed in the batch's second full test, and fault-nx in its retry, each with a log that just stops ("terminating on signal 15"). fault-nx's kernel was built at 18:43:53 and its log ended at 18:43:54, where the test should wait up to 120 s.
+  - *Cause:* the script starts QEMU in the background with its output to the log, and looks in the log at once. The shell empties the file in the child, so the first look can come before that and read the last run's log, which has the line it waits for. It needs an old log, so a first run in a clean tree never shows it.
+  - *Fix:* the old log is removed before QEMU starts, in `riscv64-test.sh`, and in `riscv64-disk-test.sh`, `riscv64-pci-test.sh` and `loongarch64-test.sh`, which wait in the same way. The other scripts that start QEMU themselves did it already.
+  - *Proof:* the start of a background command and the first look at its log, 1000 times with an old log in place, 48 busy loops running beside it: the old way read the old log 167 times, with the log removed first 0; on an idle PC 0 both ways, which is why a test by itself passes. The changed loop boots fault-null, fault-nx and fault-stack four times each, all passed. `riscv64-test` whole is in the batch's next test64.
+
+- **`aarch64-gui-test`: "counter was told Enter came up, but its down went to the terminal (K116)", three times running.**
+  - *Cause and fix:* known: `focus-check-1`, which is in batch 8. The check took any Enter up for the fault, and some waits were met by an older line. Its kernel commit (561d52a, scripts only) is brought forward to this batch, as the test no longer passed on its retry.
+  - *Proof:* `aarch64-gui-test` by itself with it: passed; and in the batch's next test64.
+
 `taajfs-cov-speed-1` (TheJat-WSL) was merged in here, so that the rest of the queue has it. Under coverage only (`TAAJ_COVERAGE`, set by `tools/coverage.py`), taajfs's longest tests run fewer rounds and the crate is built at opt-level 1: 883 s of CPU to 315 s on TheJat-WSL, with its lines still at 95% or more. `cargo test` in `kernel64-test` runs them whole, so every cut is still tested on every night.
 
 ## Risks
