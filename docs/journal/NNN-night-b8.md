@@ -66,6 +66,7 @@ The lines, in order: `terminal-shell.md`'s 1 to 7, then 9 to 12. Line 8, `j57-6`
 
 ## Bugs
 
+- **`boot64-test` looked for "-c  bytes", which the log never has (found by TheJat-WSL, booting this batch).** The shell draws the notes beside Tab's names with `screen_only`; shell-9's check expected one in the log. Removed: the check before it, on the log's own line ("Tab listed 3 names, 3 with what they do: -c -l -w"), stays. By TheJat-WSL's boot of this batch, every other check of `boot64-test` passes.
 - **`boot64-test`, `boot64-uefi-test` and `aarch64-keys-test` could not have passed on this batch (found by TheJat-WSL, 2026-12-12, before its night test).**
   - Evidence: "/bin/sh: cannot create ;^got inner...: File name too long", and a stray file in the tree's root.
   - Cause: shell-8's two patterns in `EXPECT_LANGUAGE` had a `"` in them. The recipes pass `EXPECT="$(TEST_EXPECT)"`, so the quote ended the string, and the shell took the `>` after it as a redirection. The second pattern's `$` would also have reached grep bare, as an end of line.
