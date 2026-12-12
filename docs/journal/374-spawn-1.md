@@ -1,6 +1,6 @@
 # A program's start taken apart, and big tools' load timed (spawn-1, K212 step 1, K265)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-09, the user's day of development ("we have to do entire development today only"): K212's first step, measuring each step of one spawn, and K265's measurement. Measured only: nothing in libc's `spawn.rs`, init or the kernel changed - those are TheJat-WSL's lanes, and steps 2-4 of K212 will be told to TheJat-WSL first.*
+*Journal entry #374 · MaK-WSL/sched, 2026-12-09, the user's day of development ("we have to do entire development today only"): K212's first step, measuring each step of one spawn, and K265's measurement. Measured only: nothing in libc's `spawn.rs`, init or the kernel changed - those are TheJat-WSL's lanes, and steps 2-4 of K212 will be told to TheJat-WSL first.*
 
 ## Why
 

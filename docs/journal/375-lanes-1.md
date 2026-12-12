@@ -1,6 +1,6 @@
 # The user's items of 2026-12-09 in TheJat-WSL's lanes (lanes-1)
 
-*Journal entry #NNN · lanes-1, written on TheJat-WSL, 2026-12-09, after the user's decision to work all of the day's items through the night. Stacked on MaK-WSL's spawn-1, which holds the items and the user's decisions U9, U10 and J123.*
+*Journal entry #375 · lanes-1, written on TheJat-WSL, 2026-12-09, after the user's decision to work all of the day's items through the night. Stacked on MaK-WSL's spawn-1, which holds the items and the user's decisions U9, U10 and J123.*
 
 ## Why
 

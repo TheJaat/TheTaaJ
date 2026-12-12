@@ -56,3 +56,7 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
 - **Host tests:** `devices` 66.
 - **The rest:** `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`. `ready-check --full` is not run here: the runner runs it before the batch's test64 (the coordinator's word).
 - **The night's boot tests** (order.md): `schedbench64-test` (plain, and `KERNEL64_FEATURES=x2apic` under KVM), `smp64-test` (2, 4 and 20 CPUs), `smp4-repeat.sh IMAGE OUT 20`, `aarch64-test` (`smp4`, `smp8`, `smp20`), `trace64-test`, `ipcparts64-test`, `top64-test`, `sysinfo64-test`; the RISC-V and LoongArch boots (bug 1).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b13`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict.
