@@ -76,6 +76,12 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
   - *Fix:* 24 MiB for that disk alone.
   - *Proof:* the rule checks the disk where it is made; the boot is in the batch's next test64.
 
+- **`taajfs` fell to 94.9% under coverage (floor 95) with `taajfs-cov-speed-1`.**
+  - *Evidence:* the batch's third full test, and the same figure measured again by itself. Before, 95.0%.
+  - *Cause:* it stood just above its floor, and the smaller rounds reach a few lines fewer.
+  - *Fix:* two tests of TheJat-WSL's `taajfs-tests-1` (efe48455), unchanged, which merges later: a B-tree whose nodes are put together wrongly, and a names tree damaged under a change, are refused with the reason.
+  - *Proof:* `tools/coverage.py taajfs`: 95.2%.
+
 `taajfs-cov-speed-1` (TheJat-WSL) was merged in here, so that the rest of the queue has it. Under coverage only (`TAAJ_COVERAGE`, set by `tools/coverage.py`), taajfs's longest tests run fewer rounds and the crate is built at opt-level 1: 883 s of CPU to 315 s on TheJat-WSL, with its lines still at 95% or more. `cargo test` in `kernel64-test` runs them whole, so every cut is still tested on every night.
 
 ## Risks
