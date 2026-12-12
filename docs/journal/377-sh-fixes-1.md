@@ -1,6 +1,6 @@
 # printf's octal escapes as bytes, and rename's documentation as it is (sh-fixes-1)
 
-*Journal entry #NNN · two fixes MaK-WSL found (mailbox 88 and 89), on branch `sh-fixes-1` from `sh-1`. Written on TheJat-WSL, 2026-12-10. libc's shell (`libc/src/sh.rs`, `sh_system.rs`), and two comments.*
+*Journal entry #377 · two fixes MaK-WSL found (mailbox 88 and 89), on branch `sh-fixes-1` from `sh-1`. Written on TheJat-WSL, 2026-12-10. libc's shell (`libc/src/sh.rs`, `sh_system.rs`), and two comments.*
 
 ## Why
 

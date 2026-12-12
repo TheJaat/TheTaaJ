@@ -1,6 +1,6 @@
 # A sandbox-escape fuzzer, and Linux's bug kinds checked against TheTaaJ (escape-1)
 
-*Journal entry #NNN · K248 and K249, first step. Written on TheJat-WSL, 2026-12-09. The design's main claim is that a program reaches only what it was handed. Now `escape` tests that claim on every run: programs hold a few handles with few rights and try every way past them, hundreds of thousands of times per test. None got through. The security chapter also lists the kinds of bug behind Linux's serious CVEs, and says for each whether it is possible here. Some are.*
+*Journal entry #381 · K248 and K249, first step. Written on TheJat-WSL, 2026-12-09. The design's main claim is that a program reaches only what it was handed. Now `escape` tests that claim on every run: programs hold a few handles with few rights and try every way past them, hundreds of thousands of times per test. None got through. The security chapter also lists the kinds of bug behind Linux's serious CVEs, and says for each whether it is possible here. Some are.*
 
 ## Why
 
