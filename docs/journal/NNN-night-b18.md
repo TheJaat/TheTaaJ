@@ -93,3 +93,7 @@ Each line was merged in TheKernel first (its `kernel` commit), then in TheTaaJ, 
   - `cpus` at a shell;
   - `imaged64-test`, `aarch64-imaged-test`, `libc-test`, `kernel64-test`, `boot64-test`;
   - the RISC-V and LoongArch boots (bug 1).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b17`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict.
