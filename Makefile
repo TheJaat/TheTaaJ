@@ -4162,7 +4162,9 @@ IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
 # a program linked with it has of its own) - and the C programs in
 # LIBC_SO_PROGRAMS linked with it, in build/c/dynamic. imaged links them
 # with /system/lib/libc.so ahead of time. tools/build-libc-so.sh says how.
-LIBC_SO_PROGRAMS = chello clib
+LIBC_SO_PROGRAMS = chello clib dyntls
+# Test libraries for them (shlib-3): libc/programs/libNAME.c.
+export LIBC_SO_LIBRARIES = tls
 libc-shared64: libc64
 ifeq ($(HAVE_CC),yes)
 	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_AR=$(LLVM_AR) tools/build-libc-so.sh x86_64 $(C_BIN) "$(TAAJ_CFLAGS)" "$(LIBC_C_X86)" "$(LIBC_SO_PROGRAMS)" $(LIBC_RUST_PRIVATE)

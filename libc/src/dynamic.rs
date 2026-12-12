@@ -223,3 +223,60 @@ pub struct DlInfo {
 pub unsafe extern "C" fn dladdr(_address: *const c_void, _info: *mut DlInfo) -> c_int {
     0
 }
+
+// ---- Thread-locals of libraries linked ahead of time (shlib-3) --------
+//
+// imaged links a program and its libraries into one image with one
+// thread-local block (user/src/bin/imaged/link.rs, `combined_template`),
+// laid out as libc lays out a static program's (threads.rs). Code built
+// position-independent reaches its thread-locals in one of three ways;
+// imaged writes the fixed answer for two of them in the image, and these
+// two functions are what the code then calls:
+// - a TLS descriptor (AArch64's default): the code calls the descriptor's
+//   first word with the descriptor's address (x0; x86_64's rax), and
+//   adds what comes back to the thread pointer. imaged makes the first
+//   word `__taaj_tlsdesc_static` and the second the offset from the
+//   thread pointer, fixed since the block is made at the start: this
+//   gives the second word back, touching no other register (the
+//   descriptor ABI's promise to the caller);
+// - the general dynamic model (x86_64's default): the code calls
+//   `__tls_get_addr` with a (module, offset) pair; imaged wrote module 1
+//   - the one block - and the offset in it.
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".globl __taaj_tlsdesc_static",
+    ".type __taaj_tlsdesc_static, @function",
+    "__taaj_tlsdesc_static:",
+    "mov rax, [rax + 8]",
+    "ret",
+    ".size __taaj_tlsdesc_static, . - __taaj_tlsdesc_static",
+);
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl __taaj_tlsdesc_static",
+    ".type __taaj_tlsdesc_static, %function",
+    "__taaj_tlsdesc_static:",
+    "ldr x0, [x0, #8]",
+    "ret",
+    ".size __taaj_tlsdesc_static, . - __taaj_tlsdesc_static",
+);
+
+/// `__tls_get_addr(&{module, offset})`: the address of `offset` in this
+/// thread's block. Module 1 is the only one (the image's one block);
+/// another is a program's bug, and gets null.
+///
+/// # Safety
+/// `index` points at two words.
+#[no_mangle]
+pub unsafe extern "C" fn __tls_get_addr(index: *const usize) -> *mut c_void {
+    // SAFETY: the caller's two words.
+    let (module, offset) = unsafe { (*index, *index.add(1)) };
+    let block = crate::threads::tls_block();
+    if module != 1 || block.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: an offset the linker placed inside the block.
+    unsafe { block.add(offset).cast() }
+}

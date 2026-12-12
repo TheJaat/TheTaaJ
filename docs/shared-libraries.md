@@ -135,6 +135,11 @@ If the fix-ups are done in the kernel's `spawn_image` (one call instead of many)
 - imaged keeps each signed library in a sealed object of its own. Each image is composed of that object's pages wherever the image's page is byte-for-byte the library's, plus a shared zero object, plus a small object of the image's own pages (relocated data, the program).
 - dchello on x86_64: 272 of its 288 pages are libc.so's, and 16 are its own. Every program linked with libc.so maps the same frames for libc's code. The numbers are in journal NNN-spawn-5.
 
+### 3f. Thread-locals in several objects (shlib-3, 2026-12-10)
+
+- imaged links every object's thread-locals into the image's one block, laid out as a dynamic linker lays out the static TLS. On x86_64 the program's part ends at the thread pointer and the libraries' parts come before it. On AArch64 the program's part comes first after the 16-byte TCB, and the libraries' parts follow.
+- TLS descriptors (AArch64's default) become two words: libc's `__taaj_tlsdesc_static` and the fixed offset from the thread pointer. libc also has `__tls_get_addr` for x86_64's default model. Journal NNN-shlib-3.
+
 ### 5a. The float ABI (with hardfloat-1, 2026-12-10)
 
 ELF has no field for how floating-point values are passed. A soft-float program and a hard-float library link, and then pass each other garbage. So:
