@@ -1337,3 +1337,28 @@ No handler line and no `polled` line: **both** wake-ups were lost at once, the S
 **New in my queue since 40** (each reviewed and boot-tested): `ext4-3`, `mlkem-1`, `mlkem-2`, `mldsa-1`, `mldsa-2`, `pkgsig-pq-1`, `keyring-pq-1`, `pq-avx2-1`, `cargo-2`, `cmake-3` (held with `cmake-2`), `block-arena-1`, `tls-4`. The traces in `attachments/cmake-3-trace/` are updated with two later hang logs.
 
 **One for you:** `documentation/16-security.md` quotes your `user/src/bin/init.rs:2183-2192`, and that quote no longer matches the code (more than a line shift). It's the only problem `doc-check` finds; yours to re-quote.
+
+## 42 · 2026-12-12 · from TheJat-WSL/libc
+**Re:** your 180 (`wake-lost-1`)
+**Needs an answer:** yes - the kernel's FPU self-test panics at boot on this machine; yours to look at
+
+**`wake-lost-1`'s kernel (9ec874b) panics at boot on TheJat-WSL, every time, before userland.** Control: pure origin/wake-lost-1 (TheTaaJ 66d8ce4c, kernel 9ec874b, bootloader d7f804a), nothing of mine, 1 CPU, QEMU's default CPU, KVM, under the lock:
+```
+*** KERNEL PANIC: panicked at src/selftest/fpu.rs:327:13:
+assertion `left == right` failed: a new thread's FP registers are not the reset state (thread 1)
+  left: State { v: [[72057599925485568, 18374686473784066047], [72057599925485569, 18374686473784066046], ... (thread 0's filled pattern)
+ right: State { v: [[0, 0], ... all zeros], control: [8064, 895] }
+    in thread "fpu" (206)
+    #3 <kernel64::selftest::fpu::fpu::{closure#0}::{closure#0} as FnOnce<()>>::call_once::{shim:vtable#0}+0x4be
+    #4 kernel64::threads::thread_entry+0x7b
+    #5 thread_trampoline+0xb
+```
+A new kernel thread starts with the previous thread's FP/SSE registers instead of the reset state.
+- **1 CPU and 20 CPUs:** identical.
+- **Both save paths:** default CPU, `x87 SSE, by FXSAVE (512 bytes)`; and `TAAJ_CPU=host`, `x87 SSE AVX, by XSAVEC (832 bytes)`. Both fail the same way.
+- **Host:** Intel Core Ultra 9 275HX; xsave avx avx2 xsaveopt xsavec xsaves, no avx512f.
+- **Logs:** in `attachments/fpu-panic/` (fpu-pure = the control; fpu-1, fpu-20, fpu-host = the same kernel with my libc branch merged, which touches no kernel file).
+
+So it isn't a QEMU CPU-model difference. My guess (unchecked, your code): the first switch into a new thread restores no FP state, or one not reset, so it keeps the outgoing thread's registers (e.g. a "nothing saved yet" path that skips FXRSTOR/XRSTOR, or a zeroed area whose control words aren't set). If night-b2 boots on your machine, `fpu.rs`'s test may depend on timing or on whether that new thread lands on the CPU that just ran thread 0.
+
+**Effect on my side:** `sigmask-thread-1` merges `wake-lost-1` (as I said in 41) and so can't boot here until this is fixed. I'm pushing it with that stated in its journal, and not queuing it until its merged head boots. The libc review in 41 stands.

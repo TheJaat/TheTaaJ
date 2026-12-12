@@ -1,0 +1,81 @@
+[stage2] started
+[stage2] memory map, A20 and GDT done; choosing a screen mode
+[stage2] screen mode chosen; reading the kernel
+[stage2] kernel read
+[stage2] kernel loaded (ELF)
+[stage2] ramdisk done
+[stage2] setting the screen mode
+[stage2] screen mode set
+[stage2] page tables built; to the kernel
+
+Hello from TheTaaJ!
+64-bit kernel, kernel_main at 0xffffffff8013dc50
+[cpu] speculation: the kernel's branches not kept from programs' guesses (no enhanced IBRS, and no retpolines); guesses dropped between programs: no (no IBPB); buffers emptied on return to a program: not needed (MDS_NO, or no MD_CLEAR)
+[cpu] GDT, TSS and IDT loaded
+[cpu] each thread's registers: x87 SSE, by FXSAVE (512 bytes)
+[cpu] breakpoint at 0xffffffff8013ddcc - continuing
+[cpu] resumed after the breakpoint - exceptions round-trip
+
+boot info:
+  loader         TheTaaJBoot (BIOS)
+  kernel         0x6a4818 bytes at physical 0x100000, virtual 0xffffffff80100000
+  ramdisk        none
+  ACPI RSDP      0xf5280
+  framebuffer    1024x768, 32 bpp, pitch 4096, at 0xfd000000
+  memory map     7 regions:
+    0x000000000000 - 0x00000009fc00         639 KiB  usable
+    0x00000009fc00 - 0x0000000a0000           1 KiB  reserved
+    0x0000000f0000 - 0x000000100000          64 KiB  reserved
+    0x000000100000 - 0x00001ffe0000      523136 KiB  usable
+    0x00001ffe0000 - 0x000020000000         128 KiB  reserved
+    0x0000feffc000 - 0x0000ff000000          16 KiB  reserved
+    0x0000fffc0000 - 0x000100000000         256 KiB  reserved
+  usable memory  511 MiB
+
+[memory] page tables of 4 levels (X86_64), pages of 4 KiB
+[memory] 128789 frames free of 131040 (503 MiB), bitmap 47 KiB at 0x7a5000
+[memory] the kernel's reserve: 4024 frames (16096 KiB) programs cannot take
+[memory] SMEP off, SMAP off: this CPU does not have both
+[memory] own page tables at 0x7b1000: direct map 0xffff800000000000, NX on, write protection on
+[memory] heap at 0xffffc00000000000, 1024 KiB to start
+[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free
+[selftest] top of memory: the highest free frame, at 0x1feff000, written and read back
+[selftest] paging: map, alias through the direct map, unmap
+[selftest] protections: code RX, rodata R, data RW+NX, null and stack guard unmapped
+[selftest] heap: Box, Vec, String; grew from 1024 KiB to 6144 KiB
+[selftest] heap: gave back 6136 KiB it no longer used, and grew again
+[selftest] memory: all passed
+
+[acpi] revision 0, OEM "BOCHS", tables: FACP APIC HPET WAET 
+[acpi] 1 CPU(s), APIC ids [0]
+[irq] local APIC id 0; legacy PICs remapped and masked
+[irq] I/O APIC 0 at 0xfec00000: GSIs 0-23
+[irq] APIC timer at 100 Hz (bus clock 62 MHz), TSC 3075 MHz: measured against the PIT
+[irq] the interrupt controller: local APIC; the timer: TSC and local APIC timer
+[irq] PS/2 keyboard on GSI 1
+[irq] PS/2 mouse on GSI 12, sharing the keyboard's vector
+[irq] COM1 on GSI 4: programs' output written as its transmitter asks (K22)
+[iommu] none: devices reach all of memory
+[machine] SMBIOS 2.8: QEMU Ubuntu 26.04 PC (i440FX + PIIX, 1996); firmware SeaBIOS 1.17.0-debian-1.17.0-1ubuntu1 (04/01/2014)
+[random] seeded from 256 timings (no random instruction on this CPU)
+[clock] the CMOS clock says 2026-12-12 05:00:18 UTC; time is counted from here at 3075670700 Hz
+[selftest] timer: 10 interrupts in 100 ms (expected 100); the clock says 111 ms since it started, 11 ticks
+[selftest] late interrupts: 35 ms without any, then 1 came; the tick count moved on by 3 (at least 3) in 35 ms
+[memory] separate tables for programs (K94): this CPU leaks kernel memory (Meltdown)
+[smp] 1 CPU: no others to start
+[selftest] threads: two yielding threads ran as "bababa"
+[selftest] threads: a thread that never yields was preempted
+[selftest] threads: sleep(5) took 5 ticks; 200 threads spawned and reaped, nothing leaked
+
+*** KERNEL PANIC: panicked at src/selftest/fpu.rs:327:13:
+assertion `left == right` failed: a new thread's FP registers are not the reset state (thread 1)
+  left: State { v: [[72057599925485568, 18374686473784066047], [72057599925485569, 18374686473784066046], [72057599925485570, 18374686473784066045], [72057599925485571, 18374686473784066044], [72057599925485572, 18374686473784066043], [72057599925485573, 18374686473784066042], [72057599925485574, 18374686473784066041], [72057599925485575, 18374686473784066040], [72057599925485576, 18374686473784066039], [72057599925485577, 18374686473784066038], [72057599925485578, 18374686473784066037], [72057599925485579, 18374686473784066036], [72057599925485580, 18374686473784066035], [72057599925485581, 18374686473784066034], [72057599925485582, 18374686473784066033], [72057599925485583, 18374686473784066032], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]], control: [16256, 1919] }
+ right: State { v: [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]], control: [8064, 895] }
+    in thread "fpu" (206)
+    backtrace:
+    #0  0xffffffff801943bc  core::panicking::panic_fmt+0x2c
+    #1  0xffffffff8019436b  core::panicking::assert_failed_inner+0xee
+    #2  0xffffffff801630e6  core::panicking::assert_failed+0x38
+    #3  0xffffffff8012847e  <kernel64::selftest::fpu::fpu::{closure#0}::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}+0x4be
+    #4  0xffffffff8012ba9b  kernel64::threads::thread_entry+0x7b
+    #5  0xffffffff8012f415  thread_trampoline+0xb
