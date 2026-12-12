@@ -176,6 +176,7 @@ def io_port(port):
 
 
 EMBEDDED_CONTROL = 3
+ARG0 = b"\x68"
 ARG1 = b"\x69"
 
 
@@ -187,8 +188,21 @@ def multiply(a, b):
     return b"\x77" + a + b + b"\x00"
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None):
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None):
     sb = b""
+    if device_power:
+        # devpower-2: a PCI function's ACPI companion (_ADR 5.0) with
+        # _PS0/_PS3 that record the state in PSTA, a wake GPE (_PRW:
+        # GPE 0x0E, from S3 at most) and _PSW, which records what it was
+        # told in WAKE; and a lid that wakes from S4 (GPE 0x0D).
+        sb += device("PWR1", name("_ADR", integer(0x00050000)) + name("PSTA", integer(0)) + name("WAKE", integer(0))
+                     + method("_PS0", 0, store(integer(0), "PSTA"))
+                     + method("_PS3", 0, store(integer(3), "PSTA"))
+                     + name("_PRW", package([integer(0x0E), integer(3)]))
+                     + method("_PSW", 1, store(ARG0, "WAKE")))
+        if lid_closes_after is None:
+            sb += device("LID1", name("_HID", eisa_id("PNP0C0D")) + method("_LID", 0, ret(integer(1)))
+                         + name("_PRW", package([integer(0x0D), integer(4)])))
     if lid_closes_after is not None:
         # Method (_LID) { Increment (LCNT); If (LGreater (LCNT, N)) {
         # Return (0) } Return (1) }
@@ -265,6 +279,8 @@ def main(argv):
             kw["ac"] = int(v)
         elif k == "--ec":
             kw["ec"] = int(v)
+        elif k == "--device-power":
+            kw["device_power"] = int(v)
         elif k == "--lid-closes-after":
             kw["lid_closes_after"] = int(v)
         else:
