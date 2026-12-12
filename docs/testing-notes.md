@@ -9652,3 +9652,133 @@ Batches 1 and 3 went into `main`, and `night-b2` was moved: the FP self-test fix
 ## Merged forward (2026-12-12)
 
 `night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b4`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict; no test of this batch writes a disk size in.
+
+---
+
+## 503 · A stream's bytes through shared rings (net-rings-1)
+
+[The entry](journal/503-net-rings-1.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `netbench` against `netbench-host.py` (`make netbench64-test`) | each TCP line ending `(rings)`, loopback `(rings, rings)` |
+| `httpd`, fetched from the host (`make http64-test`) | the 1 MiB file whole, through rings |
+
+---
+
+## 504 · /etc/hosts and localhost before DNS (hosts-1)
+
+[The entry](journal/504-hosts-1.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `cnet resolve localhost` | `cnet: localhost is 127.0.0.1, port 80` |
+| `append /etc/hosts 127.0.0.1 here.test`, then `cnet resolve here.test` | `cnet: here.test is 127.0.0.1, port 80` |
+| `cnet loop here.test` | `cnet: loop here.test: 127.0.0.1, 15 bytes across` |
+
+---
+
+## 505 · IPv6's addresses, names of addresses, and DNS over TCP (dns6-1)
+
+[The entry](journal/505-dns6-1.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `cnet addrs localhost any 10.0.2.3:53` | `cnet: addrs localhost any: 127.0.0.1 ::1` |
+| `cnet name 127.0.0.1 10.0.2.3:53` | `cnet: name 127.0.0.1: localhost` |
+| `cnet host localhost 10.0.2.3:53` | `cnet: host localhost: localhost, 127.0.0.1` |
+
+---
+
+## 506 · Wi-Fi above the card: frames, WPA2's handshake and CCMP (wifi-1)
+
+[The entry](journal/506-wifi-1.md)
+
+- `cd wifi && cargo test` (also in `make kernel64-test`); `python3 tools/coverage.py wifi`.
+- `cd crypto && cargo test --release --features c,audited`; `make crypto-ct-test`.
+- boot64-test and aarch64-test were run under `/tmp/taaj-test64.lock`; results are in the commit message.
+- `tools/ready-check.py` will find three unnumbered journal entries on this branch (lanes-1's, spawn-1's and this one) until those two are merged and numbered.
+
+---
+
+## 507 · WPA3's SAE: commit and confirm on P-256 (wifi-2)
+
+[The entry](journal/507-wifi-2.md)
+
+- `cd wifi && cargo test` (also in `make kernel64-test`); `python3 tools/coverage.py wifi`.
+- `cd crypto && cargo test --release --features c,audited`; `make crypto-ct-test`.
+- boot64-test and aarch64-test were run under `/tmp/taaj-test64.lock`; results are in the commit message.
+- `tools/ready-check.py` will find this branch's unnumbered entries (lanes-1's, spawn-1's, wifi-1's and this one) until the earlier ones are merged and numbered.
+
+---
+
+## 508 · TLS with the public web's certificates: RSA and ECDSA (tls-2)
+
+[The entry](journal/508-tls-2.md)
+
+- `cd crypto && cargo test --release --features c,audited`; `make crypto-ct-test`.
+- `cd tls && cargo test --features audited` (the OpenSSL tests need `openssl` on the host; they say so when it is missing).
+- `make tls64-test` and `make aarch64-tls-test`: "tls64-test passed" and "aarch64-tls-test passed"; their logs are `build/tls64.log` and `build/aarch64/tls.log`, with s_server's beside them.
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`, after bug 3's fix:
+  - tls64-test passed;
+  - aarch64-tls-test passed;
+  - boot64-test passed;
+  - aarch64-test "all passed" (its "KERNEL STACK OVERFLOW" lines are the fault-stack boots, on purpose);
+  - tcp64-test passed (its `tlsget`, with the Ed25519 chain, through the changed client).
+- After each of them, no `openssl s_server` was left running (`pgrep -x openssl` found none), and no lock holder was this tree's.
+- On TheTaaJ: `tlsget ADDRESS PORT NAME ROOT.der` with an RSA or ECDSA root.
+- `tools/ready-check.py` will find this branch's unnumbered entries (lanes-1's, spawn-1's, wifi-1's, wifi-2's and this one) until the earlier ones are merged.
+
+---
+
+## 509 · TLS servers with ECDSA P-256 keys (tls-3)
+
+[The entry](journal/509-tls-3.md)
+
+- `cd crypto && cargo test --release --features c,audited`; `make crypto-ct-test`.
+- `cd tls && cargo test --features audited` (the OpenSSL tests need `openssl` on the host).
+- `make tls64-test` and `make aarch64-tls-test`: s_client's view of the machine's server is `build/tls64.log.sclient` (and aarch64's).
+- Run on TheJat-WSL, 2026-12-10, one at a time under `/tmp/taaj-test64.lock`: tls64-test and aarch64-tls-test passed - on both CPUs s_client said "Verify return code: 0 (ok)", "Peer signature type: ecdsa_secp256r1_sha256" and got the page - crypto-ct-test passed, boot64-test passed, aarch64-test "all passed"; no openssl left after them.
+- On TheTaaJ: `tlsserve 8443 1 ec-leaf.pk8.der ec-leaf.der ec-intermediate.der`; from another machine, `openssl s_client -connect ADDRESS:8443 -CAfile ec-root.pem -servername taaj.test`.
+
+---
+
+## 510 · ECDH on P-256 (p256-ecdh-1)
+
+[The entry](journal/510-p256-ecdh-1.md)
+
+- `cd crypto && cargo test --release --features c,audited`; `make crypto-ct-test`.
+- `cd crypto && python3 tools/vectors.py --ecdh DIR` remakes the two files from `KAS_ECC_CDH_PrimitiveTest.txt` (in NIST's `ecccdhtestvectors.zip`) and Wycheproof's `testvectors_v1/ecdh_secp256r1_ecpoint_test.json`, both put in DIR.
+- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock` (touched-parts: crypto-ct, boot64, aarch64): crypto-ct-test passed, boot64-test passed ("disk check: all 10 checks passed"), aarch64-test "all passed".
+
+---
+
+## 511 · P-256 points in SEC 1's formats, and key pairs (p256-points-1)
+
+[The entry](journal/511-p256-points-1.md)
+
+- `cd crypto && cargo test --release --features c,audited`; also in debug, as coverage does; `make crypto-ct-test`.
+- Run on TheJat-WSL, 2026-12-11, one at a time under `/tmp/taaj-test64.lock`, beside MaK-WSL's test night (touched-parts: crypto-ct, boot64, aarch64): crypto-ct-test passed, boot64-test passed ("crypto: 50 checks, all passed", "disk check: all 10 checks passed"), aarch64-test "all passed".
+
+---
+
+## 512 · The night's batch 6, built (night-b6)
+
+[The entry](journal/512-night-b6.md)
+
+- **Kernel:** `cargo check --release` for x86-64, AArch64, RISC-V and LoongArch: no errors, no warnings. The host tests: 493 pass. `abi`: 74 pass.
+- **`user`:** checked for x86-64, AArch64 and RISC-V, with only `play.rs`'s known warning (`Format`).
+- **`libc`:** checked for x86-64 and AArch64.
+- **Host tests:** `protocols` 41, `net` 145, `ring` 11, `wifi` 29, `tls` 38 (with `audited`), `crypto` 57 (`--release --features c,audited`, as the Makefile runs them).
+- **The rest:** `make idl-check`, `tools/lanes-check.py`, `tools/marker-check.py`, `tools/journal-check.py`; `tools/ready-check.py --full` under the test lock.
+- **The night's boot tests** (order.md): `tcp64-test`, `net64-test`, `route64-test`, `tls64-test`, `aarch64-tls-test`, `crypto-ct`, `boot64-test`, `aarch64-test`; their journals' (hosts, DNS over IPv6, the rings).
+
+## Merged forward (2026-12-12)
+
+`night-b2` was moved: its FP self-test fix (TheKernel 7a6f2cb), then `main` merged in, with batches 1 and 3 and the test disks' sizes worked out (TheKernel d239df3, TheTaaJ bb57b828). This batch was built on the old `night-b2`, so `night-b5`, already merged forward, was merged into it, in both repositories (a fast-forward push, nothing forced). It merged with no conflict; this batch's test disks are BOOT_TEST_DISK_BLOCKS, which main keeps.

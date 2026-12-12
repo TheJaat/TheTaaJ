@@ -510,6 +510,16 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 500 | [C's big reads in few requests (fread-big-1) (MaK-WSL/night, merged after its night test)](500-fread-big-1.md) | written | `47e14d6e` (TheKernel `6774e82`) |
 | 501 | [Every clib run adds up to the same whole (clib-count-1) (MaK-WSL/night, merged after its night test)](501-clib-count-1.md) | written | `541cdba7` (TheKernel `6774e82`) |
 | 502 | [The night's batch 5, built (night-b5) (MaK-WSL/night, merged after its night test)](502-night-b5.md) | written | `54338699` (TheKernel `6774e82`) |
+| 503 | [A stream's bytes through shared rings (net-rings-1) (MaK-WSL/night, merged after its night test)](503-net-rings-1.md) | written | `30a8606d` (TheKernel `4cf1520`) |
+| 504 | [/etc/hosts and localhost before DNS (hosts-1) (MaK-WSL/night, merged after its night test)](504-hosts-1.md) | written | `0a11603c` (TheKernel `4cf1520`) |
+| 505 | [IPv6's addresses, names of addresses, and DNS over TCP (dns6-1) (MaK-WSL/night, merged after its night test)](505-dns6-1.md) | written | `4cdd23a8` (TheKernel `4cf1520`) |
+| 506 | [Wi-Fi above the card: frames, WPA2's handshake and CCMP (wifi-1) (MaK-WSL/night, merged after its night test)](506-wifi-1.md) | written | `598f6557` (TheKernel `4cf1520`) |
+| 507 | [WPA3's SAE: commit and confirm on P-256 (wifi-2) (MaK-WSL/night, merged after its night test)](507-wifi-2.md) | written | `5bbd3ef0` (TheKernel `4cf1520`) |
+| 508 | [TLS with the public web's certificates: RSA and ECDSA (tls-2) (MaK-WSL/night, merged after its night test)](508-tls-2.md) | written | `05eb1e72` (TheKernel `4cf1520`) |
+| 509 | [TLS servers with ECDSA P-256 keys (tls-3) (MaK-WSL/night, merged after its night test)](509-tls-3.md) | written | `cd1f766b` (TheKernel `4cf1520`) |
+| 510 | [ECDH on P-256 (p256-ecdh-1) (MaK-WSL/night, merged after its night test)](510-p256-ecdh-1.md) | written | `222320c5` (TheKernel `4cf1520`) |
+| 511 | [P-256 points in SEC 1's formats, and key pairs (p256-points-1) (MaK-WSL/night, merged after its night test)](511-p256-points-1.md) | written | `409db9bc` (TheKernel `4cf1520`) |
+| 512 | [The night's batch 6, built (night-b6) (MaK-WSL/night, merged after its night test)](512-night-b6.md) | written | `7fd1fba1` (TheKernel `4cf1520`) |
 
 ## How to run what the entries describe
 

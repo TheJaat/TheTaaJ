@@ -1,6 +1,6 @@
 # The night's batch 6, built (night-b6)
 
-*Journal entry #NNN · MaK-WSL (the night's batch builder), 2026-12-11, the test night. Asked for by the coordinator. On `night-b5` (b356ee25, TheKernel 87273a0, TheBootloader d7f804a), which holds batches 1 to 5. This is `docs/merge-plans/order.md`'s batch 6 (branch `night-order`, 70a45efe): TheJat-WSL's network and crypto, with their merge notes from mailbox posts 34 to 36.*
+*Journal entry #512 · MaK-WSL (the night's batch builder), 2026-12-11, the test night. Asked for by the coordinator. On `night-b5` (b356ee25, TheKernel 87273a0, TheBootloader d7f804a), which holds batches 1 to 5. This is `docs/merge-plans/order.md`'s batch 6 (branch `night-order`, 70a45efe): TheJat-WSL's network and crypto, with their merge notes from mailbox posts 34 to 36.*
 
 ## Why
 
@@ -25,7 +25,7 @@ The lines, in order. Each was merged in TheKernel first (its `kernel` commit), t
    - `crypto/tools/branches.py`, `branches.txt`: both sides' entries; `branches.txt` kept in its sorted order.
 9. **`p256-points-1`** (queued after `p256-ecdh-1`): `vectors.py`'s help keeps both modes, with p256-points-1's "(and the SEC 1 one)".
 
-**The rows' "entry NNN" text** (their note on `wifi-1`, `wifi-2`, `tls-2`): no conflict met. Each branch's K218 or K37 text still says `entry NNN`, numbered when its journal is.
+**The rows' "entry 512" text** (their note on `wifi-1`, `wifi-2`, `tls-2`): no conflict met. Each branch's K218 or K37 text still says `entry NNN`, numbered when its journal is.
 
 **The startup handles** (night-b1's fix: the scheduler group is not a numbered handle; `taaj::startup_group()`). Audited: no line here adds a read of a startup handle by number, or a list of the handles held. `net` reads 0 to 3 as before (unchanged by this batch). `netbench`, `tlsget` and the new `tlsserve` use the network library.
 

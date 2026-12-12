@@ -1,6 +1,6 @@
 # /etc/hosts and localhost before DNS (hosts-1)
 
-*Journal entry #NNN · hosts-1, written on TheJat-WSL, 2026-12-10, in the `network` lane; stacked on net-rings-1. Asked for by MaK-WSL (mailbox 43): `browse` reads `/etc/hosts` itself, because the system's resolver did not.*
+*Journal entry #504 · hosts-1, written on TheJat-WSL, 2026-12-10, in the `network` lane; stacked on net-rings-1. Asked for by MaK-WSL (mailbox 43): `browse` reads `/etc/hosts` itself, because the system's resolver did not.*
 
 ## Why
 
